@@ -249,7 +249,7 @@ impl SessionContext {
         self.runtime
             .temp_views
             .iter()
-            .map(|(k, (_, schema))| (k, schema))
+            .map(|(k, view)| (k, &view.schema))
             .chain(self.runtime.bound.iter().flat_map(|w| {
                 w.views
                     .iter()
@@ -286,8 +286,8 @@ impl SessionContext {
         if self.registered_source(name).is_some() {
             return None;
         }
-        if let Some((_, schema)) = self.runtime.temp_views.get(name) {
-            return Some(schema);
+        if let Some(view) = self.runtime.temp_views.get(name) {
+            return Some(&view.schema);
         }
         Some(&self.runtime.bound.as_ref()?.views.get(name)?.schema)
     }

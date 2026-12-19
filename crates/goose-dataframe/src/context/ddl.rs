@@ -635,11 +635,13 @@ impl SessionContext {
                 "Cannot modify a read-only mounted table"
             ));
         }
-        if self
+        if let Some(location) = self
             .catalog_mutation(name, mount, namespace, table, true, purge)
             .map_err(DataFrameError::from_io)?
         {
+            self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &location));
             self.clear_adhoc_sources();
+            self.storage_committed(&location);
             return Ok(Some(format!("Dropped table '{name}'")));
         }
         if mount.kind == goose_io::mounts::MountKind::IcebergS3 {

@@ -43,6 +43,20 @@ impl ControlSchemaProvider<'_> {
 }
 
 impl SchemaProvider for ControlSchemaProvider<'_> {
+    fn bind_catalog_definition(
+        &self,
+        name: &str,
+        sql: &str,
+    ) -> exn::Result<Option<goose_ir::LogicalPlan>, goose_sql::SqlError> {
+        self.validate_source_read()?;
+        let plan = self.session.bind_catalog_definition(name, sql)?;
+        if let Some(plan) = &plan {
+            for source in plan.referenced_tables() {
+                self.check_source(&source)?;
+            }
+        }
+        Ok(plan)
+    }
     fn candidate_table_names(&self, scope: &[String]) -> Vec<String> {
         if !self.query_read {
             return Vec::new();

@@ -18,8 +18,11 @@ use goose_io::iceberg::ViewMetadata;
 use goose_io::iceberg::ViewRepresentation;
 use goose_io::iceberg::rest_client::IcebergRestClient;
 use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::Transformed;
+use goose_ir::transform_expr_up_infallible;
+use goose_ir::transform_plan_exprs_infallible;
 use goose_ir::transform_plan_up_infallible;
 use goose_sql::SqlBinder;
 use goose_sql::SqlStatement;
@@ -27,6 +30,23 @@ use goose_sql::StatementSource;
 use goose_sql::StatementSources;
 
 use super::*;
+
+#[derive(Clone)]
+pub(super) struct TempView {
+    sql: String,
+    pub(super) schema: Schema,
+    database: Option<String>,
+    namespace: Option<String>,
+}
+
+fn optional_endpoint(error: &IoError) -> bool {
+    error.code == ErrorCode::TableNotFound
+        || ["405", "501"].iter().any(|status| {
+            error
+                .to_string()
+                .contains(&format!("Iceberg REST returned HTTP {status}"))
+        })
+}
 
 enum Store {
     Directory(Box<DirectoryCatalog>),
@@ -49,7 +69,7 @@ impl Store {
                     c.load_view(&id.namespace.join("\x1f"), &id.name).await
                 }) {
                     Ok(v) => Ok(Some((v.metadata, Some(v.metadata_location)))),
-                    Err(e) if e.code == ErrorCode::TableNotFound => Ok(None),
+                    Err(e) if optional_endpoint(&e) => Ok(None),
                     Err(e) => Err(e),
                 };
             }
@@ -138,10 +158,10 @@ impl SessionContext {
         leaf: &str,
         drop_table: bool,
         purge: bool,
-    ) -> exn::Result<bool, IoError> {
+    ) -> exn::Result<Option<String>, IoError> {
         let id = directory_table_id(ns, leaf);
         let Some(store) = self.view_store(m)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if store.load(&id)?.is_some() {
             exn::bail!(IoError::invalid_sql(format!(
@@ -151,7 +171,7 @@ impl SessionContext {
         match store {
             Store::Directory(c) => {
                 let Some((table, rev)) = c.lookup(&id)? else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let path = &rev.metadata_location;
                 self.location_policy().check_read_path(path)?;
@@ -180,7 +200,7 @@ impl SessionContext {
                         ));
                     }
                     c.drop_table(&table, &rev, &goose_io::new_run_id())?;
-                    return Ok(true);
+                    return Ok(Some(md.location));
                 }
             }
             Store::Rest(c) => {
@@ -188,7 +208,7 @@ impl SessionContext {
                     c.load_table(&id.namespace.join("\x1f"), &id.name).await
                 }) {
                     Ok(response) => response,
-                    Err(e) if e.code == ErrorCode::TableNotFound => return Ok(false),
+                    Err(e) if e.code == ErrorCode::TableNotFound => return Ok(None),
                     Err(e) => return Err(e),
                 };
                 self.check_owner(
@@ -207,7 +227,7 @@ impl SessionContext {
             }
             Store::S3(_) => {}
         }
-        Ok(false)
+        Ok(None)
     }
     fn view_store(&self, m: &MountSpec) -> exn::Result<Option<Store>, IoError> {
         m.check_caller(self.caller.as_ref())?;
@@ -274,7 +294,7 @@ impl SessionContext {
             };
             for (parts, name) in ids {
                 let n = parts.join("\x1f");
-                if self.visible_table(&format!("{db}.{n}.{name}")) {
+                if self.visible_table(&format!("{db}.{}.{name}", parts.join("."))) {
                     names.insert((name, n));
                 }
             }
@@ -286,20 +306,24 @@ impl SessionContext {
         db: &str,
         ns: Option<&str>,
     ) -> exn::Result<Vec<(String, String)>, DataFrameError> {
-        let mut names: BTreeSet<_> = self.catalog_views(db, ns)?.into_iter().collect();
+        let mut names = self.catalog_views(db, ns)?;
         if self.runtime.database() == Some(db)
             && ns.is_none_or(|s| Some(s) == self.runtime.namespace())
         {
             for (name, _) in self.views().filter(|(name, _)| self.visible_table(name)) {
-                names.insert((
+                names.push((
                     name.clone(),
                     self.runtime.namespace().unwrap_or_default().into(),
                 ));
             }
         }
-        Ok(names.into_iter().collect())
+        names.sort();
+        Ok(names)
     }
     fn checked_view_plan(&self, name: &str, sql: &str) -> exn::Result<LogicalPlan, DataFrameError> {
+        if sql.trim().is_empty() {
+            exn::bail!(DataFrameError::invalid_sql("Missing view query SQL"));
+        }
         let sources = StatementSources::for_view(sql, |candidate| {
             self.registered_source(candidate).is_some() || self.view_schema(candidate).is_some()
         })
@@ -315,13 +339,42 @@ impl SessionContext {
                 ));
             }
         }
-        self.bind_view_query(name, sql, &SqlBinder::new(self))
+        let plan = self.bind_view_query(name, sql, &SqlBinder::new(self))?;
+        for source in plan.referenced_tables() {
+            if self.registered_source(&source).is_none()
+                && let Some((m, ns, leaf)) = self.runtime_mount_for_table(&source)
+            {
+                let qualified = match ns {
+                    Some(n) => format!("{}.{n}.{leaf}", m.alias),
+                    None => format!("{}.{leaf}", m.alias),
+                };
+                if !self.visible_table(&qualified) {
+                    exn::bail!(DataFrameError::access_denied("View source access denied"));
+                }
+            }
+        }
+        Ok(plan)
+    }
+    pub(in crate::context) fn catalog_definition(
+        &self,
+        name: &str,
+        sql: &str,
+    ) -> exn::Result<Option<LogicalPlan>, DataFrameError> {
+        let Some((m, ns, leaf)) = self.runtime.name_parts(name) else {
+            return Ok(None);
+        };
+        let namespace = directory_table_id(ns, leaf).namespace.join("\x1f");
+        let key = format!("{}.{namespace}.{leaf}", m.alias);
+        let child = self.view_scope(&key, Some(m.alias.clone()), Some(namespace), true)?;
+        let plan = child.checked_view_plan(name, sql)?;
+        Ok(Some(child.qualify_view_scans(plan)))
     }
     fn view_scope(
         &self,
         key: &str,
         db: Option<String>,
         ns: Option<String>,
+        catalog: bool,
     ) -> exn::Result<Self, DataFrameError> {
         let mut child = self.fork();
         let rt = Arc::make_mut(&mut child.runtime);
@@ -331,9 +384,15 @@ impl SessionContext {
                 "View dependency cycle or excessive nesting at '{key}'"
             )));
         }
-        if db.is_some() {
-            rt.database = db;
-            rt.namespace = ns;
+        rt.database = db;
+        rt.namespace = ns;
+        if catalog {
+            // A persisted definition never inherits session or workspace relations.
+            rt.temp_views.clear();
+            rt.bound = None;
+            child.catalog.clear();
+            child.sink_targets.clear();
+            child.inherited_tables.clear();
         }
         Ok(child)
     }
@@ -362,20 +421,23 @@ impl SessionContext {
         {
             return Ok(None);
         }
-        let (child, sql, aliases) = if let Some((sql, schema)) = self.runtime.temp_views.get(name) {
+        let (child, sql, metadata) = if let Some(view) = self.runtime.temp_views.get(name) {
             (
-                self.view_scope(name, None, None)?,
-                sql.clone(),
-                schema
-                    .fields()
-                    .iter()
-                    .map(|f| f.name.clone())
-                    .collect::<Vec<_>>(),
+                self.view_scope(name, view.database.clone(), view.namespace.clone(), false)?,
+                view.sql.clone(),
+                None,
             )
         } else {
             let Some((m, ns, leaf)) = self.runtime_mount_for_table(name) else {
                 return Ok(None);
             };
+            if self
+                .resolve_adhoc_uri_source_checked(name)
+                .map_err(DataFrameError::from_io)?
+                .is_some()
+            {
+                return Ok(None);
+            }
             let Some(store) = self.view_store(m).map_err(DataFrameError::from_io)? else {
                 return Ok(None);
             };
@@ -409,45 +471,90 @@ impl SessionContext {
                         .unwrap_or_else(|| m.alias.clone()),
                 ),
                 Some(ver.default_namespace.join("\x1f")),
+                true,
             )?;
-            let fields = &md
-                .current_schema()
-                .map_err(|e| DataFrameError::invalid_sql(e.to_string()))?
-                .fields;
-            (
-                child,
-                sql.to_owned(),
-                fields.iter().map(|f| f.name.clone()).collect(),
-            )
+            (child, sql.to_owned(), Some(md))
         };
         let mut plan = child.checked_view_plan(name, &sql)?;
-        let binder = SqlBinder::new(&child);
-        child.expand_workspace_views(&mut plan, &binder)?;
+        if metadata.is_none() {
+            child.expand_workspace_views(&mut plan, &SqlBinder::new(&child))?;
+        }
         child.expand_dynamic_views(&mut plan)?;
-        let mut plan = transform_plan_up_infallible(plan, &mut |mut node| {
-            if let LogicalPlan::TableScan(scan) = &mut node
-                && child.registered_source(&scan.table_name).is_none()
-                && let Some((m, ns, leaf)) = child.runtime_mount_for_table(&scan.table_name)
+        let plan = child.qualify_view_scans(plan);
+        let schema = plan.schema();
+        let mismatch = || {
+            DataFrameError::invalid_sql(format!(
+                "View '{name}' definition no longer matches its schema; re-create the view"
+            ))
+        };
+        let aliases: Vec<_> = if let Some(md) = metadata {
+            let expected = md
+                .current_schema()
+                .map_err(|e| DataFrameError::invalid_sql(e.to_string()))?;
+            let actual = goose_io::iceberg::writer::ir_schema_to_iceberg_spec_schema(&schema)
+                .map_err(|_| mismatch())?;
+            if !expected
+                .fields
+                .iter()
+                .map(|f| (&f.ty, f.required))
+                .eq(actual.fields.iter().map(|f| (&f.ty, f.required)))
             {
-                scan.table_name = format!("{}.{}.{leaf}", m.alias, ns.unwrap_or("default"));
+                exn::bail!(mismatch());
+            }
+            expected.fields.iter().map(|f| f.name.clone()).collect()
+        } else {
+            let expected = &self.runtime.temp_views[name].schema;
+            if !expected
+                .fields()
+                .iter()
+                .map(|f| (&f.data_type, f.nullable))
+                .eq(schema.fields().iter().map(|f| (&f.data_type, f.nullable)))
+            {
+                exn::bail!(mismatch());
+            }
+            expected.fields().iter().map(|f| f.name.clone()).collect()
+        };
+        let mut fields = schema.fields().to_vec();
+        for (f, n) in fields.iter_mut().zip(aliases) {
+            f.name = n;
+        }
+        Ok(Some(LogicalPlan::Project {
+            exprs: schema.fields().iter().map(goose_ir::col_ref).collect(),
+            schema: Schema::new(fields),
+            input: Box::new(plan),
+        }))
+    }
+    fn qualify_view_scans(&self, plan: LogicalPlan) -> LogicalPlan {
+        transform_plan_up_infallible(plan, &mut |mut node| {
+            if let LogicalPlan::TableScan(scan) = &mut node
+                && self.registered_source(&scan.table_name).is_none()
+                && let Some((m, ns, leaf)) = self.runtime_mount_for_table(&scan.table_name)
+            {
+                if !matches!(
+                    m.kind,
+                    MountKind::IcebergS3 | MountKind::IcebergDirectory | MountKind::IcebergRest
+                ) {
+                    return Transformed::no(node);
+                }
+                scan.table_name = match ns {
+                    Some(n) => format!("{}.{n}.{leaf}", m.alias),
+                    None => format!("{}.{leaf}", m.alias),
+                };
                 return Transformed::yes(node);
             }
-            Transformed::no(node)
+            transform_plan_exprs_infallible(node, &mut |expr| {
+                transform_expr_up_infallible(expr, &mut |mut e| match &mut e {
+                    Expr::ScalarSubquery(q)
+                    | Expr::InSubquery { subquery: q, .. }
+                    | Expr::Exists { subquery: q, .. } => {
+                        **q = self.qualify_view_scans(q.take());
+                        Transformed::yes(e)
+                    }
+                    _ => Transformed::no(e),
+                })
+            })
         })
-        .data;
-        let schema = plan.schema();
-        if aliases.len() == schema.len() {
-            let mut fields = schema.fields().to_vec();
-            for (f, n) in fields.iter_mut().zip(aliases) {
-                f.name = n;
-            }
-            plan = LogicalPlan::Project {
-                exprs: schema.fields().iter().map(goose_ir::col_ref).collect(),
-                schema: Schema::new(fields),
-                input: Box::new(plan),
-            };
-        }
-        Ok(Some(plan))
+        .data
     }
     pub(in crate::context) fn expand_dynamic_views(
         &self,
@@ -470,6 +577,34 @@ impl SessionContext {
             }
         }
         if !defs.is_empty() {
+            fn validate(
+                plan: &LogicalPlan,
+                names: &BTreeMap<String, (u64, Schema)>,
+            ) -> exn::Result<(), DataFrameError> {
+                plan.try_visit(&mut |node| {
+                    if let LogicalPlan::TableScan(scan) = node
+                        && let Some((_, schema)) = names.get(&scan.table_name)
+                        && !crate::context::same_columns(&scan.schema, schema)
+                    {
+                        exn::bail!(DataFrameError::invalid_sql(format!(
+                            "View '{}' changed during binding; retry the query",
+                            scan.table_name
+                        )));
+                    }
+                    let mut result = Ok(());
+                    node.any_direct_expr(&mut |expr| {
+                        if let Expr::ScalarSubquery(q)
+                        | Expr::InSubquery { subquery: q, .. }
+                        | Expr::Exists { subquery: q, .. } = expr
+                        {
+                            result = validate(q, names);
+                        }
+                        result.is_err()
+                    });
+                    result
+                })
+            }
+            validate(plan, &names)?;
             *plan = LogicalPlan::WithCtes {
                 ctes: defs,
                 body: Box::new(workspace::views::replace_scans(plan.take(), &names)),
@@ -532,15 +667,19 @@ impl SessionContext {
         let mut target = None;
         let mut expected = None;
         let mut key = name.clone();
-        let mut db = None;
-        let mut ns = None;
+        let temp = temp
+            || (create.is_none()
+                && !name.contains('.')
+                && self.runtime.temp_views.contains_key(&name));
+        let mut db = self.runtime.database.clone();
+        let mut ns = self.runtime.namespace.clone();
         if temp {
             if name.contains('.') {
                 exn::bail!(DataFrameError::invalid_sql(
                     "TEMP VIEW requires an unqualified name"
                 ));
             }
-            if self.registered_source(&name).is_some() {
+            if create.is_some() && self.registered_source(&name).is_some() {
                 exn::bail!(exists());
             }
             if create.is_none() {
@@ -586,7 +725,24 @@ impl SessionContext {
                 .map_err(DataFrameError::from_io)?
                 .ok_or_else(no_catalog)?;
             let id = directory_table_id(namespace, leaf);
+            if create.is_some()
+                && self
+                    .mounted_table(&name)
+                    .map_err(DataFrameError::from_io)?
+                    .is_some()
+            {
+                exn::bail!(exists());
+            }
             let current = store.load(&id).map_err(DataFrameError::from_io)?;
+            if let Some((md, _)) = &current
+                && (create.is_none() || replace)
+            {
+                self.check_owner(
+                    &name,
+                    md.properties.get("goose.managed_by").map(String::as_str),
+                )
+                .map_err(DataFrameError::from_io)?;
+            }
             if create.is_none() {
                 if current.is_some() {
                     store.remove(id).map_err(DataFrameError::from_io)?;
@@ -624,9 +780,15 @@ impl SessionContext {
         let Some((sql, cols)) = create else {
             exn::bail!(missing())
         };
-        let child = self.view_scope(&key, db, ns)?;
+        let child = self.view_scope(&key, db.clone(), ns.clone(), !temp)?;
         let mut plan = child.checked_view_plan(&name, &sql)?;
         child.expand_dynamic_views(&mut plan)?;
+        let plan = child.qualify_view_scans(plan);
+        for source in plan.referenced_tables() {
+            if !child.visible_table(&source) {
+                exn::bail!(DataFrameError::access_denied("View source access denied"));
+            }
+        }
         let mut fields = plan.schema().fields().to_vec();
         if let Some(cols) = cols {
             if cols.len() != fields.len() {
@@ -660,9 +822,15 @@ impl SessionContext {
                 .publish(id, req, expected)
                 .map_err(DataFrameError::from_io)?;
         } else {
-            Arc::make_mut(&mut self.runtime)
-                .temp_views
-                .insert(name.clone(), (sql, schema.with_qualifier(&name)));
+            Arc::make_mut(&mut self.runtime).temp_views.insert(
+                name.clone(),
+                TempView {
+                    sql,
+                    schema: schema.with_qualifier(&name),
+                    database: db,
+                    namespace: ns,
+                },
+            );
         }
         Ok(created)
     }

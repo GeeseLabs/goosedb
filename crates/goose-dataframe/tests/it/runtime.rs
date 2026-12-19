@@ -756,3 +756,128 @@ read_only=false"#,
     ctx.execute_etl_sql("DROP TABLE managed_t").unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn sql_views_scope_and_schema() {
+    let root = std::env::temp_dir().join(goose_io::new_run_id());
+    let mut ctx = SessionContext::new();
+    let workspace = format!(
+        r#"[defaults]
+use="lake.sales"
+[catalogs.lake]
+type="iceberg"
+uri="{}"
+read_only=false"#,
+        root.to_string_lossy().replace('\\', "\\\\")
+    );
+    ctx.edit_workspace(&workspace).unwrap();
+
+    for sql in [
+        "CREATE TABLE t AS SELECT 1 AS n",
+        "CREATE VIEW stable AS SELECT * FROM t",
+        "CREATE VIEW lake.other.t AS SELECT 2 AS n",
+        "CREATE TEMP VIEW pinned AS SELECT n FROM t",
+    ] {
+        ctx.execute_etl_sql(sql).unwrap();
+    }
+    ctx.edit_workspace(&workspace.replace("lake.sales", "lake.other"))
+        .unwrap();
+    assert_eq!(
+        scalar(ctx.fixture_output("SELECT n FROM pinned").unwrap()),
+        ScalarValue::Int64(1)
+    );
+    ctx.edit_workspace(&workspace).unwrap();
+    ctx.execute_etl_sql("CREATE TEMP VIEW t AS SELECT 42 AS n")
+        .unwrap();
+    assert_eq!(
+        scalar(ctx.fixture_output("SELECT n FROM stable").unwrap()),
+        ScalarValue::Int64(1)
+    );
+    ctx.execute_etl_sql("CREATE TEMP VIEW stable AS SELECT 99 AS n")
+        .unwrap();
+    for sql in ["SHOW VIEWS", "SHOW VIEWS FROM lake.sales"] {
+        let SqlOutput::Rows { batches, .. } = ctx.fixture_output(sql).unwrap() else {
+            panic!("expected views")
+        };
+        assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 4);
+    }
+    ctx.execute_etl_sql("DROP VIEW stable").unwrap();
+    assert_eq!(
+        scalar(ctx.fixture_output("SELECT n FROM stable").unwrap()),
+        ScalarValue::Int64(1)
+    );
+    ctx.execute_etl_sql("DROP TEMP VIEW t").unwrap();
+    ctx.execute_etl_sql("DROP TEMP VIEW IF EXISTS t").unwrap();
+    assert!(
+        ctx.execute_etl_sql("CREATE OR REPLACE VIEW t AS SELECT 8 AS n")
+            .is_err()
+    );
+    let mut limited = ctx.fork();
+    limited.set_catalog_filter(|name, _, _, _| name != "lake.other.t");
+    assert!(
+        limited
+            .execute_etl_sql("CREATE VIEW lake.other.denied AS SELECT * FROM t")
+            .is_err()
+    );
+    ctx.execute_etl_sql("CREATE VIEW lake.other.allowed AS SELECT * FROM t")
+        .unwrap();
+    assert_eq!(
+        scalar(
+            ctx.fixture_output("SELECT n FROM lake.other.allowed")
+                .unwrap()
+        ),
+        ScalarValue::Int64(2)
+    );
+    ctx.execute_etl_sql("CREATE VIEW evolving AS SELECT 1 AS n")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE VIEW projection AS SELECT * FROM evolving")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP VIEW temp_projection AS SELECT * FROM evolving")
+        .unwrap();
+    for new_sql in ["SELECT 1 AS n, 2 AS m", "SELECT 'text' AS n"] {
+        ctx.execute_etl_sql(&format!("CREATE OR REPLACE VIEW evolving AS {new_sql}"))
+            .unwrap();
+        for name in ["projection", "temp_projection"] {
+            let Err(err) = ctx.fixture_output(&format!("SELECT * FROM {name}")) else {
+                panic!("expected schema mismatch")
+            };
+            assert!(format!("{err:?}").contains("re-create the view"), "{err:?}");
+        }
+    }
+    let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
+        root.to_str().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut id = TableIdentifier {
+        namespace: vec!["sales".into()],
+        name: "stable".into(),
+    };
+    let md = catalog.load_view(&id).unwrap().unwrap().metadata;
+    let mut req = goose_io::iceberg::CreateViewRequest::new(
+        md.current_schema().unwrap().clone(),
+        vec![goose_io::iceberg::ViewRepresentation::goose_sql(
+            "SELECT 1 AS n",
+        )],
+        id.namespace.clone(),
+        md.current_version().unwrap().timestamp_ms,
+    );
+    req.properties
+        .insert("goose.managed_by".into(), "gooseflow".into());
+    id.name = "owned".into();
+    catalog.create_view(&id, req).unwrap();
+    for sql in [
+        "DROP VIEW owned",
+        "CREATE OR REPLACE VIEW owned AS SELECT 3 AS n",
+    ] {
+        let err = ctx.execute_etl_sql(sql).unwrap_err();
+        assert!(format!("{err:?}").contains("gooseflow"), "{err:?}");
+    }
+    ctx.set_write_origin(goose_ir::WriteOriginWire::Managed("gooseflow".into()));
+    ctx.execute_etl_sql("CREATE OR REPLACE VIEW owned AS SELECT 3 AS n")
+        .unwrap();
+    ctx.execute_etl_sql("DROP VIEW owned").unwrap();
+    ctx.execute_etl_sql("DROP TABLE t").unwrap();
+    assert!(ctx.fixture_output("SELECT * FROM t").is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}

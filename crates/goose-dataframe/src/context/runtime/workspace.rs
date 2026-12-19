@@ -448,6 +448,14 @@ impl SessionContext {
         let limits = workspace_limits(spec);
         let _deadline = QueryDeadline::after_ms(limits.timeout_ms).enter();
         let mut runtime = self.compile_declarations(spec, &posture, limits)?;
+        if matches!(posture, TrustPosture::TrustedHost)
+            && matches!(
+                self.runtime.workspace_posture(),
+                Some(TrustPosture::TrustedHost)
+            )
+        {
+            runtime.temp_views.clone_from(&self.runtime.temp_views);
+        }
         for (name, auth) in &spec.auth {
             if let Some(secret) = goose_io::workspace::compile_auth(name, auth, &posture)
                 .map_err(DataFrameError::from_io)?

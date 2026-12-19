@@ -114,6 +114,15 @@ impl SinkResolution {
 }
 
 pub trait SchemaProvider {
+    /// Bind a persisted definition in its destination catalog, if supported.
+    fn bind_catalog_definition(
+        &self,
+        _name: &str,
+        _sql: &str,
+    ) -> exn::Result<Option<LogicalPlan>, SqlError> {
+        Ok(None)
+    }
+
     /// Checks permission to read a query source before resolving its schema.
     fn validate_source_read(&self) -> exn::Result<(), SqlError> {
         Ok(())
@@ -418,17 +427,8 @@ impl<'a> SqlBinder<'a> {
     }
 
     fn bind_sql(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
-        let mut stmt = self
-            .bind_statement_inner(crate::syntax::parser::parse(sql)?, false)
-            .map_err(|error| locate_error(sql, error))?;
-        if let SqlStatement::CreateView {
-            view, query_sql, ..
-        } = &mut stmt
-        {
-            let span = view.query_sql_span;
-            *query_sql = sql[span.start..span.end].trim().to_owned();
-        }
-        Ok(stmt)
+        self.bind_statement_inner(crate::syntax::parser::parse(sql)?, false, sql)
+            .map_err(|error| locate_error(sql, error))
     }
 
     fn resolve_table_reference(
@@ -457,6 +457,7 @@ impl<'a> SqlBinder<'a> {
         &mut self,
         stmt: Statement,
         explaining: bool,
+        sql: &str,
     ) -> exn::Result<SqlStatement, SqlError> {
         match stmt {
             Statement::Sample(call) => self.bind_sample_call(call),
@@ -496,7 +497,22 @@ impl<'a> SqlBinder<'a> {
             }),
             Statement::CreateView(view) => {
                 sources::validate_view_query(&view.query)?;
-                let input = self.bind_query(&view.query)?;
+                let span = view.query_sql_span;
+                let query_sql = sql[span.start..span.end].trim().to_owned();
+                let name = view
+                    .name
+                    .0
+                    .iter()
+                    .map(declared_name)
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let input = if !view.temporary
+                    && let Some(plan) = self.provider.bind_catalog_definition(&name, &query_sql)?
+                {
+                    plan
+                } else {
+                    self.bind_query(&view.query)?
+                };
                 if view
                     .columns
                     .as_ref()
@@ -509,7 +525,7 @@ impl<'a> SqlBinder<'a> {
                 Ok(SqlStatement::CreateView {
                     view,
                     input,
-                    query_sql: String::new(),
+                    query_sql,
                 })
             }
             Statement::ShowTables => Ok(SqlStatement::ShowTables),
@@ -551,7 +567,7 @@ impl<'a> SqlBinder<'a> {
                 }
                 let prior = self.explain_only;
                 self.explain_only |= !options.analyze;
-                let inner = self.bind_statement_inner(*statement, true);
+                let inner = self.bind_statement_inner(*statement, true, sql);
                 self.explain_only = prior;
                 match inner? {
                     SqlStatement::Query(plan) => Ok(SqlStatement::Explain {

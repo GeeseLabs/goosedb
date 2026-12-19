@@ -599,6 +599,13 @@ impl SchemaProvider for SessionContext {
         Ok(())
     }
 
+    fn bind_catalog_definition(
+        &self,
+        name: &str,
+        sql: &str,
+    ) -> exn::Result<Option<LogicalPlan>, goose_sql::SqlError> {
+        self.catalog_definition(name, sql).map_err(df_to_sql)
+    }
     fn has_custom_format(&self, name: &str) -> bool {
         self.format_driver(name).is_some()
     }

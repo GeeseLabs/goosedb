@@ -110,16 +110,23 @@ impl SessionContext {
         ) = self.current_mount_tables()
         {
             let schema = statement.result_schema();
-            let mut tables: std::collections::BTreeMap<_, _> = if views_only {
-                self.list_sql_views(database, namespace.as_deref())?
-                    .into_iter()
-                    .collect()
-            } else {
-                self.list_mounted_tables(database, namespace.as_deref())
-                    .map_err(DataFrameError::from_io)?
-                    .into_iter()
-                    .collect()
-            };
+            if views_only {
+                let super::SqlOutput::Rows {
+                    batches, schema, ..
+                } = self.read_context_statement(&goose_sql::ContextStatement::ShowViewsFrom {
+                    database: database.clone(),
+                    namespace: namespace.clone(),
+                })?
+                else {
+                    unreachable!()
+                };
+                return Ok((batches, schema));
+            }
+            let mut tables: std::collections::BTreeMap<_, _> = self
+                .list_mounted_tables(database, namespace.as_deref())
+                .map_err(DataFrameError::from_io)?
+                .into_iter()
+                .collect();
             for name in registered
                 .keys()
                 .chain(self.views().map(|(name, _)| name))
