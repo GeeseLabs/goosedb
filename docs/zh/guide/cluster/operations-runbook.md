@@ -104,6 +104,44 @@ kubectl apply -f deploy/k8s/keda-scaledobject.yaml
 
 在规则中填写相对于存储桶的对象键前缀。保留期应长于最长作业运行时间与客户端重试或取回结果所需时间之和。各对象的创建时间可能不同。幂等键映射过期后，在新实例上重试可能再次执行 SQL。
 
+#### 本地 S3 重启验证
+
+仅在本机回环地址上使用以下 HTTP 和免认证配置。先启动本地 S3 服务，准备好 `Goosefile.toml`，并在两个终端中设置本地服务的 `AWS_ACCESS_KEY_ID` 和 `AWS_SECRET_ACCESS_KEY`。在两个终端执行以下环境变量设置。用 AWS CLI 建桶只需执行一次，桶已存在时跳过建桶命令。使用空的 `state/` 前缀。
+
+```bash
+export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
+export AWS_ENDPOINT_URL=http://127.0.0.1:9000
+export AWS_ENDPOINT_URL_S3="$AWS_ENDPOINT_URL" AWS_ALLOW_HTTP=true
+aws --endpoint-url "$AWS_ENDPOINT_URL" s3 mb s3://warehouse
+```
+
+在终端一启动协调器。
+
+```bash
+goose serve -w Goosefile.toml --http 127.0.0.1:8080 --insecure-no-auth --no-config \
+  --job-store-tier object-store --state-uri s3://warehouse/state
+```
+
+在终端二用 Python 3 读取租约，首次应为 1。提交作业并等到 `SUCCEEDED`，保留此终端。
+
+```bash
+read_epoch() {
+  aws --endpoint-url "$AWS_ENDPOINT_URL" s3 cp s3://warehouse/state/lease.json - |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["epoch"])'
+}
+read_epoch
+url=http://127.0.0.1:8080
+job_id=$(goose sql --no-config --endpoint "$url" --detach -c 'SELECT 155 AS total')
+goose job --no-config --endpoint "$url" wait "$job_id"
+```
+
+在终端一按 Ctrl+C，等旧进程退出后，原样重跑启动命令。在终端二确认 epoch 变为 2，并用原作业 ID 读回 `{"total":155}`，无需重新提交 SQL。
+
+```bash
+read_epoch
+goose job --no-config --endpoint "$url" result "$job_id" --format jsonl
+```
+
 ## 3. 零停机升级与协议兼容性
 
 当前 Worker 内部通信协议版本为 **v1**，握手与作业准入阶段都会校验交换哈希与 CTE 剖析标识的布局标记：
