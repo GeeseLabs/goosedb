@@ -399,6 +399,10 @@ fn garbage_collection_requires_readable_references_and_preserves_statistics() {
     std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     let orphan = dir.join("data/unreferenced");
     std::fs::write(&orphan, b"not a table file").unwrap();
+    std::fs::File::open(&orphan)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
     let current = resolve_iceberg_path(
         &dir,
         &metadata

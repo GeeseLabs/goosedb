@@ -202,7 +202,12 @@ fn commit_data_compaction_remote(
     let location = plan.location();
     let t0 = Instant::now();
     let staging_dirs: BTreeSet<PathBuf> = outcomes.iter().map(|o| o.staging_dir.clone()).collect();
-    let res = crate::canonicalize_remote_uri(&location).and_then(|canonical| {
+    let canonical = if s3_cas.is_some() && !crate::is_remote_uri(&location) {
+        Ok(location.to_string())
+    } else {
+        crate::canonicalize_remote_uri(&location)
+    };
+    let res = canonical.and_then(|canonical| {
         let backend = match s3_cas {
             Some(target) => CompactBackend::from_s3_cas(&canonical, target, credentials)?,
             None => CompactBackend::from_location(&canonical, credentials)?,

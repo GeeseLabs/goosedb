@@ -14,7 +14,7 @@
 
 pub mod compact;
 pub mod deletion_vector;
-pub mod directory_catalog;
+pub mod local_fs_cas_store;
 pub mod manifest;
 pub mod metadata;
 pub mod metadata_tables;
@@ -51,6 +51,7 @@ pub use compact::execute_compaction_group_location;
 pub use compact::expire_snapshots;
 pub use compact::expire_snapshots_location;
 pub use compact::expire_snapshots_s3_cas;
+pub use compact::orphan_cutoff_ms;
 pub use compact::plan_data_compaction;
 pub use compact::plan_data_compaction_location;
 pub use compact::plan_data_compaction_s3_cas;

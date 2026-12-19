@@ -91,7 +91,7 @@ async fn iceberg_s3_sql_end_to_end_lifecycle_time_travel_metadata_diff_optimize(
             alias_dbs
                 .iter()
                 .any(|r| r[0] == ScalarValue::Utf8("lake".into())
-                    && r[1] == ScalarValue::Utf8("iceberg-s3".into())),
+                    && r[1] == ScalarValue::Utf8("iceberg".into())),
             "{alias_dbs:?}"
         );
 
@@ -440,7 +440,7 @@ async fn iceberg_s3_control_plane_e2e_and_read_only_guard() {
             .unwrap();
 
         let (record, report) = control.describe_catalog_table("lake.sales.items").unwrap();
-        assert_eq!(record.kind, TableKind::IcebergS3);
+        assert_eq!(record.kind, TableKind::Iceberg);
         assert_eq!(report.file_count, 2);
 
         let resp = control

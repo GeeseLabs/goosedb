@@ -200,7 +200,7 @@ fn validate_section_patches(
                     "read_only",
                     "limits",
                 ],
-                Some("remote") => &["type", "compute", "read_only"],
+                Some("remote") => &["type", "compute", "connection", "read_only"],
                 Some("iceberg" | "iceberg-s3" | "iceberg_s3" | "directory") => {
                     &["type", "uri", "auth", "read_only", "limits"]
                 }
@@ -212,6 +212,8 @@ fn validate_section_patches(
                     ));
                 }
                 None => &[
+                    "compute",
+                    "connection",
                     "uri",
                     "warehouse",
                     "prefix",
@@ -277,7 +279,20 @@ fn patch<T: Serialize + DeserializeOwned>(
     changes: BTreeMap<String, ResourcePatch>,
     allow_auth_clear: fn(&Map<String, Value>) -> bool,
 ) -> exn::Result<(), IoError> {
-    for (name, ResourcePatch(fields)) in changes {
+    for (name, ResourcePatch(mut fields)) in changes {
+        if section == "catalogs" {
+            if let Some(value) = fields.remove("compute")
+                && fields.insert("connection".into(), value).is_some()
+            {
+                exn::bail!(IoError::invalid_sql("Duplicate remote connection"))
+            }
+            if matches!(
+                fields.get("type").and_then(Value::as_str),
+                Some("iceberg_s3" | "iceberg-s3")
+            ) {
+                fields.insert("type".into(), Value::String("iceberg".into()));
+            }
+        }
         if name.trim().is_empty() {
             exn::bail!(IoError::invalid_sql("Empty profile resource name"));
         }

@@ -245,18 +245,7 @@ impl SessionContext {
             let namespaces = (|| {
                 mount.check_caller(self.caller.as_ref())?;
                 Ok(match mount.kind {
-                    MountKind::IcebergDirectory => {
-                        let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
-                            &mount.source,
-                            self.mount_credentials(mount, &mount.source)?,
-                        )?;
-                        catalog
-                            .tables()?
-                            .into_iter()
-                            .map(|t| t.identifier.namespace.join("."))
-                            .collect()
-                    }
-                    MountKind::IcebergS3 => {
+                    MountKind::Iceberg => {
                         let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                             &mount.source,
                             self.mount_credentials(mount, &mount.source)?,

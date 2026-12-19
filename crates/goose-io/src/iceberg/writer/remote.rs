@@ -186,12 +186,8 @@ impl IcebergTableWriter {
             .iceberg_catalog
             .as_deref()
             .map(|target| {
-                crate::iceberg::directory_catalog::CatalogCommit::open(
-                    target,
-                    &base_uri,
-                    credentials,
-                )
-                .map(|catalog| catalog.with_write_origin(&options.write_origin))
+                crate::iceberg::s3_cas_catalog::CatalogCommit::open(target, &base_uri, credentials)
+                    .map(|catalog| catalog.with_write_origin(&options.write_origin))
             })
             .transpose()?;
         if let Some(pq_err) = deferred_remote_format_check {
@@ -310,7 +306,7 @@ impl IcebergTableWriter {
             if let Some(catalog) = &catalog {
                 attempt_artifacts.keys.clear();
                 uploaded_data_artifacts.keys.clear();
-                if let Err(err) = catalog.publish(&attempt_id, next_ver, meta_bytes) {
+                if let Err(err) = catalog.publish(meta_bytes) {
                     crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
                     return Err(err);
                 }

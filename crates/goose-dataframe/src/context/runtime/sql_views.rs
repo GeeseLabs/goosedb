@@ -53,8 +53,7 @@ fn optional_endpoint(error: &IoError) -> bool {
 }
 
 enum Store {
-    Directory(Box<DirectoryCatalog>),
-    S3(Box<S3CasCatalogAdapter>),
+    Cas(Box<S3CasCatalogAdapter>),
     Rest(Box<IcebergRestClient>),
 }
 
@@ -64,8 +63,7 @@ impl Store {
         id: &TableIdentifier,
     ) -> exn::Result<Option<(ViewMetadata, Option<String>)>, IoError> {
         let loaded = match self {
-            Self::Directory(c) => c.load_view(id)?,
-            Self::S3(c) => c.load_view(&id.namespace, &id.name)?,
+            Self::Cas(c) => c.load_view(&id.namespace, &id.name)?,
             Self::Rest(c) => {
                 let c = c.clone();
                 let id = id.clone();
@@ -85,6 +83,7 @@ impl Store {
         id: TableIdentifier,
         req: CreateViewRequest,
         etag: Option<String>,
+        origin: &goose_ir::WriteOriginWire,
     ) -> exn::Result<(), IoError> {
         if let Some(tag) = etag {
             let mut r = ReplaceViewRequest::new(
@@ -97,11 +96,8 @@ impl Store {
             r.default_catalog = req.default_catalog;
             r.properties = Some(req.properties);
             match self {
-                Self::Directory(c) => {
-                    c.replace_view(&id, r)?;
-                }
-                Self::S3(c) => {
-                    c.replace_view(&id.namespace, &id.name, r)?;
+                Self::Cas(c) => {
+                    c.replace_view_with_origin(&id.namespace, &id.name, r, origin)?;
                 }
                 Self::Rest(c) => {
                     goose_io::run_io(async move {
@@ -112,10 +108,7 @@ impl Store {
             }
         } else {
             match self {
-                Self::Directory(c) => {
-                    c.create_view(&id, req)?;
-                }
-                Self::S3(c) => {
+                Self::Cas(c) => {
                     c.ensure_namespace_path(&id.namespace)?;
                     c.create_view(&id.namespace, &id.name, req)?;
                 }
@@ -129,10 +122,20 @@ impl Store {
         }
         Ok(())
     }
-    fn remove(self, id: TableIdentifier) -> exn::Result<(), IoError> {
+    fn remove(
+        self,
+        id: TableIdentifier,
+        etag: Option<String>,
+        origin: &goose_ir::WriteOriginWire,
+    ) -> exn::Result<(), IoError> {
         match self {
-            Self::Directory(c) => c.drop_view(&id),
-            Self::S3(c) => c.drop_view(&id.namespace, &id.name),
+            Self::Cas(c) => c.drop_view_if_match_with_origin(
+                &id.namespace,
+                &id.name,
+                etag.as_deref()
+                    .ok_or_else(|| IoError::cas_conflict("Missing view revision"))?,
+                origin,
+            ),
             Self::Rest(c) => {
                 goose_io::run_io(
                     async move { c.drop_view(&id.namespace.join("\x1f"), &id.name).await },
@@ -162,7 +165,6 @@ impl SessionContext {
         ns: Option<&str>,
         leaf: &str,
         drop_table: bool,
-        purge: bool,
     ) -> exn::Result<Option<String>, IoError> {
         let id = directory_table_id(ns, leaf);
         let Some(store) = self.view_store(m)? else {
@@ -174,40 +176,6 @@ impl SessionContext {
             )));
         }
         match store {
-            Store::Directory(c) => {
-                let Some((table, rev)) = c.lookup(&id)? else {
-                    return Ok(None);
-                };
-                let path = &rev.metadata_location;
-                self.location_policy().check_read_path(path)?;
-                use goose_io::iceberg::IcebergTableMetadata;
-                let md = if goose_io::is_remote_uri(path) {
-                    let store: Arc<dyn goose_io::ObjectStore> =
-                        Arc::new(goose_io::OpenDalObjectStore::from_uri(
-                            path,
-                            self.mount_credentials(m, &m.source)?,
-                        )?);
-                    IcebergTableMetadata::load_from_store(&store, path)?
-                } else {
-                    IcebergTableMetadata::load_from_file(&goose_io::local_path_from_location(
-                        path,
-                    )?)?
-                };
-                goose_io::iceberg::ownership::check_table_write(
-                    name,
-                    &md.properties,
-                    &self.write_origin,
-                )?;
-                if drop_table {
-                    if purge {
-                        exn::bail!(IoError::invalid_sql(
-                            "PURGE is unsupported for directory catalog tables"
-                        ));
-                    }
-                    c.drop_table(&table, &rev, &goose_io::new_run_id())?;
-                    return Ok(Some(md.location));
-                }
-            }
             Store::Rest(c) => {
                 let response = match goose_io::run_io(async move {
                     c.load_table(&id.namespace.join("\x1f"), &id.name).await
@@ -230,18 +198,14 @@ impl SessionContext {
                     ));
                 }
             }
-            Store::S3(_) => {}
+            Store::Cas(_) => {}
         }
         Ok(None)
     }
     fn view_store(&self, m: &MountSpec) -> exn::Result<Option<Store>, IoError> {
         m.check_caller(self.caller.as_ref())?;
         Ok(Some(match m.kind {
-            MountKind::IcebergDirectory => Store::Directory(Box::new(DirectoryCatalog::open(
-                &m.source,
-                self.mount_credentials(m, &m.source)?,
-            )?)),
-            MountKind::IcebergS3 => Store::S3(Box::new(S3CasCatalogAdapter::open(
+            MountKind::Iceberg => Store::Cas(Box::new(S3CasCatalogAdapter::open(
                 &m.source,
                 self.mount_credentials(m, &m.source)?,
             )?)),
@@ -264,10 +228,7 @@ impl SessionContext {
         let mut names = BTreeSet::new();
         if let Some(store) = self.view_store(mount).map_err(DataFrameError::from_io)? {
             let ids = match &store {
-                Store::Directory(c) if ns.is_none() => {
-                    c.list_all_views().map_err(DataFrameError::from_io)?
-                }
-                Store::S3(c) if ns.is_none() => {
+                Store::Cas(c) if ns.is_none() => {
                     c.list_all_views().map_err(DataFrameError::from_io)?
                 }
                 _ => {
@@ -283,8 +244,7 @@ impl SessionContext {
                     for n in spaces {
                         let parts = directory_table_id(Some(&n), "").namespace;
                         let rows = match &store {
-                            Store::Directory(c) => c.list_views(&parts),
-                            Store::S3(c) => c.list_views(&parts),
+                            Store::Cas(c) => c.list_views(&parts),
                             Store::Rest(c) => {
                                 let c = c.clone();
                                 goose_io::run_io(async move { c.list_views(&n).await })
@@ -533,10 +493,7 @@ impl SessionContext {
                 && self.registered_source(&scan.table_name).is_none()
                 && let Some((m, ns, leaf)) = self.runtime_mount_for_table(&scan.table_name)
             {
-                if !matches!(
-                    m.kind,
-                    MountKind::IcebergS3 | MountKind::IcebergDirectory | MountKind::IcebergRest
-                ) {
+                if !matches!(m.kind, MountKind::Iceberg | MountKind::IcebergRest) {
                     return Transformed::no(node);
                 }
                 scan.table_name = match ns {
@@ -748,8 +705,10 @@ impl SessionContext {
                     .map_err(DataFrameError::from_io)?;
             }
             if create.is_none() {
-                if current.is_some() {
-                    store.remove(id).map_err(DataFrameError::from_io)?;
+                if let Some((_, etag)) = current {
+                    store
+                        .remove(id, etag, &self.write_origin)
+                        .map_err(DataFrameError::from_io)?;
                     return Ok(dropped);
                 }
                 if self
@@ -842,7 +801,7 @@ impl SessionContext {
             .with_default_catalog(alias)
             .with_properties(properties);
             store
-                .publish(id, req, expected)
+                .publish(id, req, expected, &self.write_origin)
                 .map_err(DataFrameError::from_io)?;
         } else {
             Arc::make_mut(&mut self.runtime).temp_views.insert(

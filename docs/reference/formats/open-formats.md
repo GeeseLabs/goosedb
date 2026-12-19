@@ -35,7 +35,7 @@ SELECT filename, COUNT(*) FROM read_parquet('s3://bucket/logs/*.parquet', filena
 
 ## Apache Iceberg (v1–v3)
 
-GooseDB reads Iceberg v1–v3 tables and writes v2 or v3 (default **v3**) over warehouse paths, directory Iceberg mounts, serverless S3-CAS Iceberg catalogs (`type = "iceberg-s3"`), and Iceberg REST catalogs:
+GooseDB reads Iceberg v1–v3 tables and writes v2 or v3 (default **v3**) over warehouse paths, local and S3 warehouse mounts (`type = "iceberg"`), and Iceberg REST catalogs:
 
 ```toml
 # Workspace catalog configuration for a serverless S3-CAS Iceberg catalog
@@ -46,7 +46,7 @@ access_key_id = { env = "AWS_ACCESS_KEY_ID" }
 secret_access_key = { env = "AWS_SECRET_ACCESS_KEY" }
 
 [catalogs.lake]
-type = "iceberg-s3"
+type = "iceberg"
 uri = "s3://my-bucket/warehouse"
 auth = "s3_lake"
 read_only = false
@@ -66,7 +66,7 @@ CREATE ICEBERG TABLE lake.analytics.orders (
 WITH (FORMAT_VERSION = 3, COMPRESSION = 'snappy');
 ```
 
-- **Serverless S3-CAS catalog (`iceberg-s3`)**: Stores namespace markers (`_catalog/namespaces/<encoded>/_namespace.json`) and table pointers (`_catalog/tables/<encoded>/<table-name>.json`) directly in S3 without running a separate catalog service. Every table create and commit publishes an immutable `metadata/v<N>-<uuid>.metadata.json` file and atomically advances the pointer with S3 conditional writes (`If-None-Match: *` and `If-Match: <etag>`), cleaning up staged metadata on definitive `412 Precondition Failed` conflicts while preserving staged metadata on uncertain transport errors. Supports full SQL `CREATE [OR REPLACE] TABLE`, `INSERT`, `COPY`, `OPTIMIZE TABLE`, `DROP TABLE [PURGE]`, `REGISTER TABLE`, `SHOW CATALOGS` / `SHOW SCHEMAS` / `SHOW TABLES`, `FOR VERSION` / `FOR TIMESTAMP AS OF` time travel, metadata tables, and `iceberg_diff`.
+- **S3 warehouse (`iceberg`, legacy alias `iceberg-s3`)**: Stores namespace markers (`_catalog/namespaces/<encoded>/_namespace.json`) and table pointers (`_catalog/tables/<encoded>/<table-name>.json`) directly in S3 without running a separate catalog service. Every table create and commit publishes an immutable `metadata/v<N>-<uuid>.metadata.json` file and atomically advances the pointer with S3 conditional writes (`If-None-Match: *` and `If-Match: <etag>`), cleaning up staged metadata on definitive `412 Precondition Failed` conflicts while preserving staged metadata on uncertain transport errors. Supports full SQL `CREATE [OR REPLACE] TABLE`, `INSERT`, `COPY`, `OPTIMIZE TABLE`, `DROP TABLE [PURGE]`, `REGISTER TABLE`, `SHOW CATALOGS` / `SHOW SCHEMAS` / `SHOW TABLES`, `FOR VERSION` / `FOR TIMESTAMP AS OF` time travel, metadata tables, and `iceberg_diff`.
 
 - **Persisted write properties**: Table properties under `goose.write.*` preserve `profile`, `compression`, per-column encodings/codecs, and stripe/row-group sizing across `INSERT` and `OPTIMIZE TABLE`.
 - **Manifest pruning & row-level deletes**: Prunes manifests and data files across `identity`, `year`, `month`, `day`, `hour`, `bucket[N]`, and `truncate[W]` transforms. Scans lazily apply v2 positional and equality delete files as well as v3 Puffin Deletion Vectors (`deletion-vector-v1`).

@@ -31,9 +31,8 @@ use crate::secrets::SecretType;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountKind {
     Directory,
-    IcebergDirectory,
+    Iceberg,
     IcebergRest,
-    IcebergS3,
     Sample,
 }
 
@@ -49,15 +48,13 @@ pub enum AuthMode {
 }
 
 impl MountKind {
-    pub(crate) const EXPECTED: &str =
-        "'directory', 'iceberg', 'iceberg_rest', 'iceberg-s3', or 'sample'";
+    pub(crate) const EXPECTED: &str = "'directory', 'iceberg', 'iceberg_rest', or 'sample'";
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Directory => "directory",
-            Self::IcebergDirectory => "iceberg",
+            Self::Iceberg => "iceberg",
             Self::IcebergRest => "iceberg_rest",
-            Self::IcebergS3 => "iceberg-s3",
             Self::Sample => "sample",
         }
     }
@@ -73,10 +70,10 @@ impl MountKind {
             Some("iceberg")
                 if !(source.starts_with("https://") || source.starts_with("http://")) =>
             {
-                Self::IcebergDirectory
+                Self::Iceberg
             }
             Some("iceberg" | "iceberg_rest" | "rest") => Self::IcebergRest,
-            Some("iceberg-s3" | "iceberg_s3") => Self::IcebergS3,
+            Some("iceberg-s3" | "iceberg_s3") => Self::Iceberg,
             Some("sample") => Self::Sample,
             Some(other) => {
                 let kind: String = other
@@ -228,23 +225,10 @@ impl MountSpec {
             exn::bail!(IoError::invalid_sql("Unsupported mount option"));
         }
         match kind {
-            MountKind::Directory | MountKind::IcebergDirectory => {
+            MountKind::Directory | MountKind::Iceberg => {
                 if endpoint.is_some() || prefix.is_some() {
                     exn::bail!(IoError::invalid_sql(
                         "Endpoint and prefix require a catalog mount"
-                    ));
-                }
-                policy.check_read_path(&source)?;
-            }
-            MountKind::IcebergS3 => {
-                if endpoint.is_some() || prefix.is_some() {
-                    exn::bail!(IoError::invalid_sql(
-                        "Endpoint and prefix require a catalog mount"
-                    ));
-                }
-                if !crate::iceberg::s3_cas_catalog::is_s3_warehouse_uri(&source) {
-                    exn::bail!(IoError::invalid_sql(
-                        "Iceberg S3 catalog requires an s3:// warehouse URI"
                     ));
                 }
                 policy.check_read_path(&source)?;

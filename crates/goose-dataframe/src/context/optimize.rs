@@ -243,7 +243,7 @@ impl SessionContext {
                     "Cannot optimize a read-only mount"
                 ));
             }
-            if mount.kind == MountKind::IcebergS3 {
+            if mount.kind == MountKind::Iceberg {
                 if kind == OptimizeKind::Database {
                     exn::bail!(DataFrameError::invalid_sql(
                         "OPTIMIZE DATABASE is no longer supported; use OPTIMIZE on an Iceberg table"
@@ -289,11 +289,8 @@ impl SessionContext {
                     }),
                 }));
             }
-            if matches!(
-                mount.kind,
-                MountKind::IcebergDirectory | MountKind::IcebergRest
-            ) {
-                self.catalog_mutation(name, mount, namespace, table, false, false)
+            if matches!(mount.kind, MountKind::IcebergRest) {
+                self.catalog_mutation(name, mount, namespace, table, false)
                     .map_err(io)?;
                 exn::bail!(DataFrameError::invalid_sql(
                     "Maintenance for named Iceberg catalog tables requires a catalog commit"
@@ -495,6 +492,12 @@ pub fn execute_optimize_target_with_cancel(
     let s3_cas = target.s3_cas_catalog.as_ref();
     // Every maintenance action runs as the writer that plans data compaction.
     let origin = &options.data_config.write_origin;
+    let age = options
+        .older_than_secs
+        .map(|s| i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX));
+    if options.remove_orphans {
+        orphan_cutoff_ms(age, origin).map_err(io)?;
+    }
     if options.data {
         let plan = if let Some(cas) = s3_cas {
             plan_data_compaction_s3_cas(location, cas, &options.data_config, creds).map_err(io)?
@@ -575,10 +578,10 @@ pub fn execute_optimize_target_with_cancel(
     }
     if options.remove_orphans {
         let report = if let Some(cas) = s3_cas {
-            remove_orphan_files_s3_cas(location, cas, cutoff, options.dry_run, creds, origin)
+            remove_orphan_files_s3_cas(location, cas, age, options.dry_run, creds, origin)
                 .map_err(io)?
         } else {
-            remove_orphan_files_location(location, cutoff, options.dry_run, creds, origin)
+            remove_orphan_files_location(location, age, options.dry_run, creds, origin)
                 .map_err(io)?
         };
         counts.files_before += report.orphan_files_found as u64;
