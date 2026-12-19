@@ -21,9 +21,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use goose_iceberg_catalog::CasObjectStore;
+use goose_iceberg_catalog::CatalogError;
 use goose_iceberg_catalog::ConditionalWrite;
+use goose_iceberg_catalog::CreateViewRequest;
 use goose_iceberg_catalog::DurabilityUncertain;
+use goose_iceberg_catalog::LoadedView;
 use goose_iceberg_catalog::ObjectIO;
+use goose_iceberg_catalog::ReplaceViewRequest;
 use goose_iceberg_catalog::S3CasCatalog;
 use goose_iceberg_catalog::S3CasError;
 use goose_iceberg_catalog::VersionedObject;
@@ -35,6 +39,7 @@ use goose_iceberg_catalog::s3_cas::NamespacePropertiesUpdate;
 use goose_iceberg_catalog::s3_cas::TableIdent;
 use goose_iceberg_spec::TableMetadata;
 use goose_ir::ErrorCode;
+use goose_ir::WriteOriginWire;
 use goose_ir::plan::IcebergCatalogKind;
 use goose_ir::plan::IcebergCatalogWrite;
 
@@ -109,6 +114,9 @@ fn io_to_anyhow(err: exn::Exn<IoError>) -> anyhow::Error {
 fn map_cas_error(err: anyhow::Error) -> exn::Exn<IoError> {
     if let Some(bridge) = err.downcast_ref::<IoErrBridge>() {
         return IoError::new(bridge.code, bridge.message.clone()).into();
+    }
+    if let Some(catalog) = err.downcast_ref::<CatalogError>() {
+        return super::ownership::catalog_error(catalog).into();
     }
     if let Some(cas) = err.downcast_ref::<S3CasError>() {
         let io = match cas {
@@ -455,6 +463,7 @@ impl S3CasCatalogAdapter {
         Ok(out)
     }
 
+    /// Advances a table as an ad-hoc writer. A table owned by a manager rejects the commit.
     pub fn commit_table(
         &self,
         namespace: &[String],
@@ -462,9 +471,33 @@ impl S3CasCatalogAdapter {
         expected_etag: &str,
         next: &TableMetadata,
     ) -> exn::Result<CommittedTable, IoError> {
+        self.commit_table_with_origin(
+            namespace,
+            name,
+            expected_etag,
+            next,
+            &WriteOriginWire::Adhoc,
+        )
+    }
+
+    /// Advances a table as `origin`. The catalog checks the replaced and the new metadata
+    /// against the table's `goose.managed_by` owner within the conditional update.
+    pub fn commit_table_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        expected_etag: &str,
+        next: &TableMetadata,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<CommittedTable, IoError> {
         let ident = build_ident(namespace, name)?;
         self.inner
-            .commit_table(&ident, expected_etag, next)
+            .commit_table_with_origin(
+                &ident,
+                expected_etag,
+                next,
+                &super::ownership::write_origin(origin),
+            )
             .map_err(map_cas_error)
     }
 
@@ -488,6 +521,80 @@ impl S3CasCatalogAdapter {
         let from = build_ident(from_namespace, from_name)?;
         let to = build_ident(to_namespace, to_name)?;
         self.inner.rename_table(&from, &to).map_err(map_cas_error)
+    }
+
+    /// Creates a view. A table or view with the same name makes this fail as already existing.
+    pub fn create_view(
+        &self,
+        namespace: &[String],
+        name: &str,
+        request: CreateViewRequest,
+    ) -> exn::Result<LoadedView, IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.inner
+            .create_view(&ident, request)
+            .map_err(map_cas_error)
+    }
+
+    /// Loads a view with its ETag, or `None` when no view has this name.
+    pub fn load_view(
+        &self,
+        namespace: &[String],
+        name: &str,
+    ) -> exn::Result<Option<LoadedView>, IoError> {
+        let ident = build_ident(namespace, name)?;
+        match self.inner.load_view(&ident) {
+            Ok(loaded) => Ok(Some(loaded)),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<CatalogError>(),
+                    Some(CatalogError::NotFound(_))
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(map_cas_error(err)),
+        }
+    }
+
+    /// Appends a new view version. An `expected_etag` that no longer matches is a conflict.
+    pub fn replace_view(
+        &self,
+        namespace: &[String],
+        name: &str,
+        request: ReplaceViewRequest,
+    ) -> exn::Result<LoadedView, IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.inner
+            .replace_view(&ident, request)
+            .map_err(map_cas_error)
+    }
+
+    pub fn drop_view(&self, namespace: &[String], name: &str) -> exn::Result<(), IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.inner.drop_view(&ident).map_err(map_cas_error)
+    }
+
+    pub fn view_exists(&self, namespace: &[String], name: &str) -> exn::Result<bool, IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.inner.view_exists(&ident).map_err(map_cas_error)
+    }
+
+    pub fn list_views(&self, namespace: &[String]) -> exn::Result<Vec<String>, IoError> {
+        let ns = build_namespace(namespace)?;
+        let views = self.inner.list_views(&ns).map_err(map_cas_error)?;
+        Ok(views.into_iter().map(|v| v.name).collect())
+    }
+
+    /// Lists `(namespace_levels, view_name)` across all namespaces in the warehouse.
+    pub fn list_all_views(&self) -> exn::Result<Vec<(Vec<String>, String)>, IoError> {
+        let mut out = Vec::new();
+        for ns in self.list_all_namespaces()? {
+            for view in self.list_views(&ns)? {
+                out.push((ns.clone(), view));
+            }
+        }
+        Ok(out)
     }
 
     /// Registers an existing Iceberg table at `location` (table root or `.metadata.json`)
@@ -644,13 +751,20 @@ impl S3CasCatalogCommit {
             .transpose()
     }
 
-    pub(crate) fn publish(&self, bytes: Vec<u8>) -> exn::Result<String, IoError> {
+    pub(crate) fn publish(
+        &self,
+        bytes: Vec<u8>,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<String, IoError> {
         let next = TableMetadata::parse(&bytes).map_err(map_cas_error)?;
         let committed = match &self.previous {
-            Some(loaded) => {
-                self.catalog
-                    .commit_table(&self.namespace, &self.name, &loaded.etag, &next)?
-            }
+            Some(loaded) => self.catalog.commit_table_with_origin(
+                &self.namespace,
+                &self.name,
+                &loaded.etag,
+                &next,
+                origin,
+            )?,
             None => {
                 self.catalog.ensure_namespace_path(&self.namespace)?;
                 self.catalog

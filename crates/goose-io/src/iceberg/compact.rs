@@ -36,6 +36,7 @@ pub use execute::execute_compaction_group;
 pub use execute::execute_compaction_group_location;
 pub use execute::execute_managed_compaction_group;
 use goose_ir::ScalarValue;
+use goose_ir::WriteOriginWire;
 pub use maintenance::expire_snapshots;
 pub use maintenance::expire_snapshots_location;
 pub use maintenance::expire_snapshots_s3_cas;
@@ -112,6 +113,13 @@ pub struct DataCompactionConfig {
     pub force_rewrite_all: bool,
     pub sort_by: Vec<String>,
     pub encoder: AdaptiveEncoderConfig,
+    /// Writer identity checked against the table's ownership when planning and committing.
+    #[serde(
+        default,
+        skip_serializing_if = "WriteOriginWire::is_adhoc",
+        with = "crate::iceberg::ownership::WriteOriginDef"
+    )]
+    pub write_origin: WriteOriginWire,
 }
 
 impl Default for DataCompactionConfig {
@@ -124,6 +132,7 @@ impl Default for DataCompactionConfig {
             force_rewrite_all: false,
             sort_by: Vec::new(),
             encoder: AdaptiveEncoderConfig::default(),
+            write_origin: WriteOriginWire::Adhoc,
         }
     }
 }
@@ -660,19 +669,61 @@ impl CompactBackend {
         })
     }
 
+    /// Loads the table a maintenance action changes and rejects the action when the table is
+    /// owned by a writer other than `origin`.
+    pub(super) fn load_for_write(
+        &self,
+        missing_prefix: &str,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<LoadedTable, IoError> {
+        let loaded = self.load_metadata(missing_prefix)?;
+        crate::iceberg::ownership::check_table_write(
+            &self.table_label(),
+            &loaded.metadata.properties,
+            origin,
+        )?;
+        Ok(loaded)
+    }
+
+    fn table_label(&self) -> String {
+        match self {
+            Self::Local(table_dir) => table_dir.display().to_string(),
+            Self::Remote {
+                s3_cas: Some((target, _)),
+                ..
+            } => target
+                .namespace
+                .iter()
+                .chain([&target.name])
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("."),
+            Self::Remote { base_uri, .. } => redact_uri(base_uri),
+        }
+    }
+
+    /// Publishes through the catalog, which repeats the ownership check for `origin`
+    /// within its conditional update.
     pub(super) fn publish_s3_cas_metadata(
         target: &S3CasTableTarget,
         credentials: &StorageCredentials,
         expected_etag: &str,
         metadata: &IcebergTableMetadata,
         prior_log: Option<(i64, String)>,
+        origin: &WriteOriginWire,
     ) -> exn::Result<(), IoError> {
         let bytes = serialize_iceberg_metadata_json(metadata, prior_log)?;
         let parsed = goose_iceberg_spec::TableMetadata::parse(&bytes).map_err(|e| {
             IoError::data_corruption(format!("Invalid Iceberg metadata for S3-CAS commit: {e}"))
         })?;
         let catalog = S3CasCatalogAdapter::open(&target.warehouse, credentials.clone())?;
-        catalog.commit_table(&target.namespace, &target.name, expected_etag, &parsed)?;
+        catalog.commit_table_with_origin(
+            &target.namespace,
+            &target.name,
+            expected_etag,
+            &parsed,
+            origin,
+        )?;
         Ok(())
     }
 
@@ -1102,6 +1153,7 @@ impl<'a> ManifestWriteGuard<'a> {
         metadata: &IcebergTableMetadata,
         next_ver: u64,
         prior_log: Option<(i64, String)>,
+        origin: &WriteOriginWire,
     ) -> exn::Result<(), IoError> {
         match &mut self {
             Self::Local {
@@ -1127,7 +1179,7 @@ impl<'a> ManifestWriteGuard<'a> {
             } => {
                 if let Some((target, creds, etag)) = s3_cas {
                     let result = CompactBackend::publish_s3_cas_metadata(
-                        target, creds, etag, metadata, prior_log,
+                        target, creds, etag, metadata, prior_log, origin,
                     );
                     match result {
                         Ok(()) => {

@@ -59,3 +59,57 @@ mod sink_format_tests {
         }
     }
 }
+
+mod sink_options_tests {
+    use std::collections::BTreeMap;
+
+    use goose_ir::SinkOptions;
+    use goose_ir::WriteOriginWire;
+
+    fn round_trip(options: &SinkOptions) -> SinkOptions {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(options).unwrap();
+        rkyv::from_bytes::<SinkOptions, rkyv::rancor::Error>(&bytes).unwrap()
+    }
+
+    #[test]
+    fn write_origin_and_table_properties_cross_the_wire() {
+        let defaults = SinkOptions::default();
+        assert!(defaults.write_origin.is_adhoc());
+        assert!(defaults.iceberg_table_properties.is_empty());
+        assert_eq!(round_trip(&defaults), defaults);
+
+        for origin in [
+            WriteOriginWire::Managed("postberg".into()),
+            WriteOriginWire::Override,
+        ] {
+            let options = SinkOptions::new()
+                .with_write_origin(origin.clone())
+                .with_iceberg_table_property("goose.managed_by", "postberg")
+                .with_iceberg_table_properties(BTreeMap::from([(
+                    "owner".to_owned(),
+                    "ops".to_owned(),
+                )]));
+            let decoded = round_trip(&options);
+            assert_eq!(decoded.write_origin, origin);
+            assert_eq!(
+                decoded.iceberg_table_properties,
+                BTreeMap::from([
+                    ("goose.managed_by".to_owned(), "postberg".to_owned()),
+                    ("owner".to_owned(), "ops".to_owned()),
+                ])
+            );
+            assert_eq!(decoded, options);
+        }
+    }
+
+    #[test]
+    fn write_origin_labels_name_the_writer() {
+        assert_eq!(WriteOriginWire::Adhoc.label(), "adhoc");
+        assert_eq!(
+            WriteOriginWire::Managed("gooseflow".into()).label(),
+            "gooseflow"
+        );
+        assert_eq!(WriteOriginWire::Override.label(), "override");
+        assert!(!WriteOriginWire::Override.is_adhoc());
+    }
+}

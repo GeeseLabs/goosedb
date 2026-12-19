@@ -121,6 +121,7 @@ impl IcebergTableWriter {
                     &table_uri,
                     credentials,
                 )
+                .map(|catalog| catalog.with_write_origin(&options.write_origin))
             })
             .transpose()?;
         validate_format_version(options.effective_iceberg_format_version())?;

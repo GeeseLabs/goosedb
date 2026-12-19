@@ -250,6 +250,16 @@ pub struct SinkConfig {
     pub iceberg_expected_snapshot_id: Option<Option<i64>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub iceberg_summary_properties: BTreeMap<String, String>,
+    /// Writer identity checked against the ownership of an existing Iceberg table.
+    #[serde(
+        default,
+        skip_serializing_if = "goose_ir::WriteOriginWire::is_adhoc",
+        with = "crate::iceberg::ownership::WriteOriginDef"
+    )]
+    pub write_origin: goose_ir::WriteOriginWire,
+    /// Properties recorded on the Iceberg table when this write creates it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub iceberg_table_properties: BTreeMap<String, String>,
     pub max_file_size_bytes: u64,
     pub encoder: AdaptiveEncoderConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,6 +295,8 @@ impl SinkConfig {
             iceberg_temporal_columns: BTreeMap::new(),
             iceberg_expected_snapshot_id: None,
             iceberg_summary_properties: BTreeMap::new(),
+            write_origin: goose_ir::WriteOriginWire::Adhoc,
+            iceberg_table_properties: BTreeMap::new(),
             max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
             encoder: AdaptiveEncoderConfig::default(),
             goose_options: None,
@@ -318,6 +330,10 @@ impl SinkConfig {
         options
             .iceberg_summary_properties
             .clone_from(&self.iceberg_summary_properties);
+        options.write_origin.clone_from(&self.write_origin);
+        options
+            .iceberg_table_properties
+            .clone_from(&self.iceberg_table_properties);
         options.iceberg_catalog = self
             .iceberg_catalog
             .as_ref()
@@ -632,6 +648,9 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
             cfg.iceberg_expected_snapshot_id = spec.options.iceberg_expected_snapshot_id;
             cfg.iceberg_summary_properties
                 .clone_from(&spec.options.iceberg_summary_properties);
+            cfg.write_origin.clone_from(&spec.options.write_origin);
+            cfg.iceberg_table_properties
+                .clone_from(&spec.options.iceberg_table_properties);
             cfg.custom_options.clone_from(&spec.options.format_options);
             SinkFormat::Iceberg
         }

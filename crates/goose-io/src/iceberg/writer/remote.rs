@@ -191,6 +191,7 @@ impl IcebergTableWriter {
                     &base_uri,
                     credentials,
                 )
+                .map(|catalog| catalog.with_write_origin(&options.write_origin))
             })
             .transpose()?;
         if let Some(pq_err) = deferred_remote_format_check {

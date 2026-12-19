@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fastant::Instant;
+use goose_ir::WriteOriginWire;
 
 use super::CompactBackend;
 use super::CompactionGroupOutcome;
@@ -243,7 +244,8 @@ fn commit_data_compaction_with_backend(
         });
     }
 
-    let mut loaded_table = backend.load_metadata("Iceberg table disappeared")?;
+    let origin = &plan.write_options.write_origin;
+    let mut loaded_table = backend.load_for_write("Iceberg table disappeared", origin)?;
     if loaded_table.metadata.current_snapshot_id != Some(plan.base_snapshot_id)
         || loaded_table.prev_ver != plan.base_metadata_version
     {
@@ -528,6 +530,7 @@ fn commit_data_compaction_with_backend(
         metadata,
         ids.next_ver,
         Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
+        origin,
     )?;
 
     Ok(DataCompactionReport {
@@ -700,47 +703,65 @@ fn prune_obsolete_deletes(
 
 /// Compacts fragmented Avro manifests into target-sized manifests grouped by `(content, spec_id)`
 /// with accurate partition summaries, committing an atomic `replace` snapshot.
+///
+/// Runs as an ad-hoc writer, so a table owned by a manager rejects it.
 pub fn rewrite_manifests(
     table_dir: &Path,
     target_manifest_size_bytes: u64,
 ) -> exn::Result<RewriteManifestsReport, IoError> {
-    let _lock = lock_sink_target(table_dir)?;
-    let backend = CompactBackend::Local(table_dir.to_path_buf());
-    rewrite_manifests_with_backend(&backend, target_manifest_size_bytes)
+    rewrite_manifests_local(
+        table_dir,
+        target_manifest_size_bytes,
+        &WriteOriginWire::Adhoc,
+    )
 }
 
-/// Rewrites fragmented manifests for either a local path or a remote Iceberg location.
+fn rewrite_manifests_local(
+    table_dir: &Path,
+    target_manifest_size_bytes: u64,
+    origin: &WriteOriginWire,
+) -> exn::Result<RewriteManifestsReport, IoError> {
+    let _lock = lock_sink_target(table_dir)?;
+    let backend = CompactBackend::Local(table_dir.to_path_buf());
+    rewrite_manifests_with_backend(&backend, target_manifest_size_bytes, origin)
+}
+
+/// Rewrites fragmented manifests for either a local path or a remote Iceberg location as
+/// `origin`.
 pub fn rewrite_manifests_location(
     location: &str,
     target_manifest_size_bytes: u64,
     credentials: &StorageCredentials,
+    origin: &WriteOriginWire,
 ) -> exn::Result<RewriteManifestsReport, IoError> {
     if !is_remote_uri(location) {
         let local = local_path_from_location(location)?;
-        return rewrite_manifests(&local, target_manifest_size_bytes);
+        return rewrite_manifests_local(&local, target_manifest_size_bytes, origin);
     }
 
     let backend = CompactBackend::from_location(location, credentials)?;
-    rewrite_manifests_with_backend(&backend, target_manifest_size_bytes)
+    rewrite_manifests_with_backend(&backend, target_manifest_size_bytes, origin)
 }
 
-/// Rewrites fragmented manifests for a table managed by an `iceberg-s3` catalog.
+/// Rewrites fragmented manifests for a table managed by an `iceberg-s3` catalog as `origin`.
 pub fn rewrite_manifests_s3_cas(
     location: &str,
     target: &crate::iceberg::s3_cas_catalog::S3CasTableTarget,
     target_manifest_size_bytes: u64,
     credentials: &StorageCredentials,
+    origin: &WriteOriginWire,
 ) -> exn::Result<RewriteManifestsReport, IoError> {
     let backend = CompactBackend::from_s3_cas(location, target, credentials)?;
-    rewrite_manifests_with_backend(&backend, target_manifest_size_bytes)
+    rewrite_manifests_with_backend(&backend, target_manifest_size_bytes, origin)
 }
 
 fn rewrite_manifests_with_backend(
     backend: &CompactBackend,
     target_manifest_size_bytes: u64,
+    origin: &WriteOriginWire,
 ) -> exn::Result<RewriteManifestsReport, IoError> {
     let t0 = Instant::now();
-    let mut loaded_table = backend.load_metadata("No Iceberg table found")?;
+    let mut loaded_table = backend.load_for_write("No Iceberg table found", origin)?;
     let metadata = &mut loaded_table.metadata;
     let Some(prev_snap) = metadata.resolve_snapshot(None)?.cloned() else {
         return Ok(RewriteManifestsReport {
@@ -884,6 +905,7 @@ fn rewrite_manifests_with_backend(
         metadata,
         ids.next_ver,
         Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
+        origin,
     )?;
 
     Ok(RewriteManifestsReport {

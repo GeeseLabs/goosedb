@@ -21,6 +21,8 @@ use goose_ir::SinkOptions;
 
 use super::IcebergTableWriter;
 use super::commit::validate_format_version;
+use super::prepare::apply_new_table_properties;
+use super::prepare::check_write_origin;
 use super::prepare::new_empty_metadata;
 use super::prepare::upgrade_table_format;
 use super::prepare::validate_bound_table;
@@ -92,7 +94,8 @@ impl IcebergTableWriter {
                 target,
                 location,
                 credentials,
-            )?;
+            )?
+            .with_write_origin(&options.write_origin);
             let remote = is_remote_uri(location);
             let table_uri = if remote {
                 location.trim_end_matches('/').to_owned()
@@ -222,6 +225,7 @@ fn build_empty_table_metadata(
                 spec.conflict_label
             ))));
         }
+        check_write_origin(Some(&prev_meta), &spec.table_uri, spec.options)?;
         let prev_ts = prev_meta.last_updated_ms;
         let next_ver = prev_ver
             .checked_add(1)
@@ -264,6 +268,7 @@ fn build_empty_table_metadata(
             Some(part_spec),
             spec.schema.len() as i32,
         );
+        apply_new_table_properties(&mut metadata, spec.options);
         metadata.set_write_options(spec.options);
         metadata.apply_requested_data_format(spec.options)?;
         Ok(BuiltTableMetadata {

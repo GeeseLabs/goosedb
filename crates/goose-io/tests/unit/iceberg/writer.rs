@@ -63,6 +63,7 @@ use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
+use goose_ir::WriteOriginWire;
 use goose_ir::col;
 use goose_ir::lit;
 use goose_ir::plan::IcebergTemporalType;
@@ -160,7 +161,8 @@ fn check_concurrent_snapshots(location: &str, dir: &Path, creds: &StorageCredent
     // The losing creator must retry as an append. Concurrent appends retry internally.
     let [first, retry] = race(SinkWriteMode::ErrorIfExists);
     let [third, fourth] = race(SinkWriteMode::Append);
-    let rewrite = rewrite_manifests_location(location, 1 << 20, creds).unwrap();
+    let rewrite =
+        rewrite_manifests_location(location, 1 << 20, creds, &WriteOriginWire::Adhoc).unwrap();
     assert!(rewrite.committed);
     let overwrite = commit(&[], SinkWriteMode::Overwrite).unwrap();
     let ids = [
@@ -1601,4 +1603,45 @@ fn v1_append_reconstructs_missing_deleted_rows_count_when_deleted_files_present(
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].deleted_files_count, 1);
     assert_eq!(entries[0].deleted_rows_count, 5);
+}
+
+#[test]
+fn spec_schema_numbers_fields_from_one_and_keeps_nullability() {
+    use goose_io::iceberg::writer::ir_schema_to_iceberg_spec_schema;
+
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("price", DataType::Decimal(10, 2), true),
+        Field::new("at", DataType::TimestampMicros, false),
+        Field::new("day", DataType::Date32, true),
+        Field::new("flag", DataType::Boolean, true),
+    ]);
+    let converted = ir_schema_to_iceberg_spec_schema(&schema).unwrap();
+    assert_eq!(converted.schema_id, 0);
+    assert!(converted.identifier_field_ids.is_empty());
+    let fields: Vec<_> = converted
+        .fields
+        .iter()
+        .map(|f| (f.id, f.name.as_str(), f.ty.as_str(), f.required))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            (1, "id", "long", true),
+            (2, "name", "string", false),
+            (3, "price", "decimal(10,2)", false),
+            (4, "at", "timestamp", true),
+            (5, "day", "date", false),
+            (6, "flag", "boolean", false),
+        ]
+    );
+
+    for unsupported in [DataType::UInt32, DataType::Variant] {
+        let schema = Schema::new(vec![Field::new("v", unsupported, true)]);
+        assert_eq!(
+            ir_schema_to_iceberg_spec_schema(&schema).unwrap_err().code,
+            goose_ir::ErrorCode::InvalidSql
+        );
+    }
 }

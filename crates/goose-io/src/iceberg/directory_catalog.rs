@@ -205,7 +205,7 @@ pub(crate) mod storage {
             Ok((file, metadata))
         }
 
-        fn object(&self, relative: &str) -> exn::Result<String, IoError> {
+        pub(super) fn object(&self, relative: &str) -> exn::Result<String, IoError> {
             // All callers use internal relative keys. Checking the final location
             // also protects local warehouses containing pre-existing symbolic links.
             let key = child_location(&self.root, &format!("_goose_catalog/{relative}"))?;
@@ -330,22 +330,7 @@ pub(crate) mod storage {
                 };
             }
             let path = Path::new(&key);
-            let parent = path
-                .parent()
-                .ok_or_else(|| IoError::invalid_sql("Missing catalog parent directory"))?;
-            fs::create_dir_all(parent).map_err(io_error)?;
-            let lock_path = format!("{key}.lock");
-            if canonical(&lock_path)? != lock_path {
-                exn::bail!(IoError::access_denied("Invalid Iceberg lock path"));
-            }
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(lock_path)
-                .map_err(io_error)?;
-            lock.lock().map_err(io_error)?;
+            let (parent, _lock) = lock_local_object(&key)?;
             let current = match fs::read(path) {
                 Ok(bytes) => Some(bytes),
                 Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -372,6 +357,74 @@ pub(crate) mod storage {
             }
             result.map_err(|e| io_error(e).into())
         }
+
+        /// Removes an object that still holds `expected`. A missing object is already removed.
+        ///
+        /// A local object is compared and removed under its lock. Object storage has no
+        /// conditional delete, so the revision is compared first and a replacement published
+        /// between the two requests is removed with it.
+        pub fn delete(&self, relative: &str, expected: &Object) -> exn::Result<(), IoError> {
+            let key = self.object(relative)?;
+            self.credentials.location_policy().check_write_path(&key)?;
+            if crate::is_remote_uri(&key) {
+                let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
+                let probe = store.clone();
+                let probe_key = key.clone();
+                let Some(current) = run_io(async move { probe.write_etag(&probe_key).await })?
+                else {
+                    return Ok(());
+                };
+                if expected.etag.as_deref() != Some(current.as_str()) {
+                    exn::bail!(IoError::cas_conflict(
+                        "Iceberg catalog object changed before commit"
+                    ));
+                }
+                return match run_io(async move { store.delete_object(&key).await }) {
+                    Err(error) if error.code == goose_ir::ErrorCode::TableNotFound => Ok(()),
+                    result => result,
+                };
+            }
+            let path = Path::new(&key);
+            let (parent, _lock) = lock_local_object(&key)?;
+            match fs::read(path) {
+                Ok(bytes) if bytes == expected.bytes => {}
+                Ok(_) => exn::bail!(IoError::cas_conflict(
+                    "Iceberg catalog object changed before commit"
+                )),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(io_error(e).into()),
+            }
+            fs::remove_file(path).map_err(io_error)?;
+            #[cfg(unix)]
+            File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(io_error)?;
+            #[cfg(not(unix))]
+            let _ = parent;
+            Ok(())
+        }
+    }
+
+    /// Holds the advisory lock that serializes conditional updates of one local object,
+    /// creating its parent directory. Returns the parent directory with the lock.
+    fn lock_local_object(key: &str) -> exn::Result<(&Path, File), IoError> {
+        let parent = Path::new(key)
+            .parent()
+            .ok_or_else(|| IoError::invalid_sql("Missing catalog parent directory"))?;
+        fs::create_dir_all(parent).map_err(io_error)?;
+        let lock_path = format!("{key}.lock");
+        if canonical(&lock_path)? != lock_path {
+            exn::bail!(IoError::access_denied("Invalid Iceberg lock path"));
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(io_error)?;
+        lock.lock().map_err(io_error)?;
+        Ok((parent, lock))
     }
 
     fn read_local(key: &str) -> exn::Result<Option<Object>, IoError> {
@@ -387,6 +440,13 @@ pub(crate) mod storage {
     }
 }
 
+use goose_iceberg_catalog::CatalogError;
+use goose_iceberg_catalog::CreateViewRequest;
+use goose_iceberg_catalog::LoadedView;
+use goose_iceberg_catalog::Namespace;
+use goose_iceberg_catalog::ReplaceViewRequest;
+use goose_iceberg_catalog::TableIdent;
+use goose_iceberg_spec::ViewMetadata;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -407,10 +467,14 @@ pub struct NamedTable {
     pub table_uuid: String,
 }
 
+/// The names index is the single publication point for table and view names, so a table and
+/// a view can never share an identifier.
 #[derive(Default, Deserialize, Serialize)]
 struct Names {
     generation: u64,
     tables: Vec<NamedTable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    views: Vec<TableIdentifier>,
 }
 
 /// A metadata location and revision pinned together at planning time.
@@ -447,15 +511,7 @@ impl DirectoryCatalog {
         let mut path = warehouse.trim_end_matches(['/', '\\']).to_owned();
         for component in id.namespace.iter().chain([&id.name]) {
             path.push(sep);
-            for byte in location_key(component).bytes() {
-                if byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
-                {
-                    path.push(char::from(byte));
-                } else {
-                    use std::fmt::Write;
-                    write!(path, "~{byte:02x}").expect("writing to a String");
-                }
-            }
+            push_escaped(&mut path, &location_key(component));
         }
         path
     }
@@ -478,6 +534,9 @@ impl DirectoryCatalog {
                 "Table already exists at its registered location"
             )),
             None => {
+                if self.index()?.views.iter().any(|view| same_name(view, id)) {
+                    return Err(view_error(&CatalogError::AlreadyExists(label(id))));
+                }
                 let key = location_key(&location);
                 for entry in self.entries()? {
                     if intersects(&key, &location_key(&entry.location))
@@ -526,14 +585,17 @@ impl DirectoryCatalog {
     }
 
     fn entries(&self) -> exn::Result<Vec<NamedTable>, IoError> {
+        Ok(self.index()?.tables)
+    }
+
+    fn index(&self) -> exn::Result<Names, IoError> {
         Ok(self
             .store
             .get(NAMES)?
             .as_ref()
             .map(decode::<Names>)
             .transpose()?
-            .unwrap_or_default()
-            .tables)
+            .unwrap_or_default())
     }
 
     fn names(&self) -> exn::Result<(Option<Object>, Names), IoError> {
@@ -574,6 +636,15 @@ impl DirectoryCatalog {
         };
         check_id(&table.table_uuid)?;
         let (before, mut names) = self.names()?;
+        if names
+            .views
+            .iter()
+            .any(|view| same_name(view, &table.identifier))
+        {
+            return Err(view_error(&CatalogError::AlreadyExists(label(
+                &table.identifier,
+            ))));
+        }
         let folded = location_key(&table.location);
         let mut retired = Vec::new();
         for existing in &names.tables {
@@ -655,10 +726,11 @@ impl DirectoryCatalog {
     pub fn rename(&self, old: &NamedTable, name: TableIdentifier) -> exn::Result<(), IoError> {
         check_name(&name)?;
         let (before, mut names) = self.names()?;
-        if names
-            .tables
-            .iter()
-            .any(|t| same_name(&t.identifier, &name) && t.table_uuid != old.table_uuid)
+        if names.views.iter().any(|view| same_name(view, &name))
+            || names
+                .tables
+                .iter()
+                .any(|t| same_name(&t.identifier, &name) && t.table_uuid != old.table_uuid)
         {
             exn::bail!(IoError::cas_conflict(format!(
                 "Table {} already exists",
@@ -878,6 +950,183 @@ impl DirectoryCatalog {
     }
 }
 
+/// Iceberg views. A view's definition is one catalog object at
+/// `_goose_catalog/views/<namespace>/<name>.json` holding its View Spec v1 metadata. Its
+/// name is published in the names index before the definition is written and removed after
+/// the definition is deleted, so the index decides every create and drop race.
+///
+/// A view's concurrency token is the BLAKE3 digest of its stored metadata. Replacement checks
+/// the caller's token and then conditionally replaces the object: locally by comparing bytes
+/// under the object lock, in object storage by the object's revision.
+impl DirectoryCatalog {
+    pub fn create_view(
+        &self,
+        id: &TableIdentifier,
+        request: CreateViewRequest,
+    ) -> exn::Result<LoadedView, IoError> {
+        let ident = view_ident(id)?;
+        let key = view_key(id)?;
+        let location = match &request.location {
+            Some(location) => {
+                let location = canonical(location)?;
+                self.check_warehouse_location(&location)?;
+                location
+            }
+            None => Self::default_location(self.store.root(), id),
+        };
+        let metadata = ViewMetadata::create(
+            super::writer::prepare::new_table_uuid(),
+            location,
+            request.schema,
+            request.representations,
+            request.default_catalog,
+            request.default_namespace,
+            request.properties,
+            request.timestamp_ms,
+        )
+        .map_err(invalid_view)?;
+        let bytes = metadata.to_bytes().map_err(invalid_view)?;
+
+        let (before, mut names) = self.names()?;
+        if names.views.iter().any(|view| same_name(view, id)) || self.has_table(&names, id)? {
+            return Err(view_error(&CatalogError::AlreadyExists(label(id))));
+        }
+        names.views.push(id.clone());
+        self.publish_names(before.as_ref(), &mut names)?;
+        // Only the creator that published the name writes the definition. An object left by an
+        // interrupted drop is replaced.
+        let written = self
+            .store
+            .get_for_update(&key)
+            .and_then(|current| self.store.replace(&key, current.as_ref(), bytes.clone()));
+        if let Err(error) = written {
+            let _ = self.unlink_view(id);
+            return Err(error);
+        }
+        Ok(LoadedView {
+            ident,
+            metadata,
+            etag: Some(view_etag(&bytes)),
+            metadata_location: Some(self.store.object(&key)?),
+        })
+    }
+
+    /// Loads a view, or `None` when no view has this name.
+    pub fn load_view(&self, id: &TableIdentifier) -> exn::Result<Option<LoadedView>, IoError> {
+        let ident = view_ident(id)?;
+        let key = view_key(id)?;
+        if !self.index()?.views.iter().any(|view| same_name(view, id)) {
+            return Ok(None);
+        }
+        let Some(object) = self.store.get(&key)? else {
+            return Ok(None);
+        };
+        let metadata = ViewMetadata::parse(&object.bytes).map_err(corrupt_view)?;
+        Ok(Some(LoadedView {
+            ident,
+            metadata,
+            etag: Some(view_etag(&object.bytes)),
+            metadata_location: Some(self.store.object(&key)?),
+        }))
+    }
+
+    /// Appends a new version to a view, keeping every earlier version.
+    pub fn replace_view(
+        &self,
+        id: &TableIdentifier,
+        request: ReplaceViewRequest,
+    ) -> exn::Result<LoadedView, IoError> {
+        let ident = view_ident(id)?;
+        let key = view_key(id)?;
+        let current = match self.store.get_for_update(&key)? {
+            Some(object) if self.index()?.views.iter().any(|view| same_name(view, id)) => object,
+            _ => return Err(view_error(&CatalogError::NotFound(label(id)))),
+        };
+        let etag = view_etag(&current.bytes);
+        let conflict = |expected: &str| {
+            view_error(&CatalogError::CommitConflict {
+                resource: label(id),
+                detail: format!("expected etag {expected}"),
+            })
+        };
+        if let Some(expected) = request.expected_etag.as_deref()
+            && expected != etag
+        {
+            return Err(conflict(expected));
+        }
+        let prior = ViewMetadata::parse(&current.bytes).map_err(corrupt_view)?;
+        let next = prior
+            .replace(
+                request.schema,
+                request.representations,
+                request.default_catalog,
+                request.default_namespace,
+                request.properties,
+                request.timestamp_ms,
+            )
+            .map_err(invalid_view)?;
+        next.validate_transition(&prior).map_err(invalid_view)?;
+        let bytes = next.to_bytes().map_err(invalid_view)?;
+        match self.store.replace(&key, Some(&current), bytes.clone()) {
+            Err(error) if error.code == goose_ir::ErrorCode::CasConflict => {
+                return Err(conflict(etag.as_str()));
+            }
+            result => result?,
+        }
+        Ok(LoadedView {
+            ident,
+            metadata: next,
+            etag: Some(view_etag(&bytes)),
+            metadata_location: Some(self.store.object(&key)?),
+        })
+    }
+
+    pub fn drop_view(&self, id: &TableIdentifier) -> exn::Result<(), IoError> {
+        let key = view_key(id)?;
+        if !self.index()?.views.iter().any(|view| same_name(view, id)) {
+            return Err(view_error(&CatalogError::NotFound(label(id))));
+        }
+        // Delete the definition while the name is still published. A concurrent create of
+        // the same name must first publish it, so this drop cannot delete its definition.
+        if let Some(current) = self.store.get_for_update(&key)? {
+            self.store.delete(&key, &current)?;
+        }
+        self.unlink_view(id)
+    }
+
+    /// Names of the views directly in `namespace`, sorted.
+    pub fn list_views(&self, namespace: &[String]) -> exn::Result<Vec<String>, IoError> {
+        let mut views: Vec<String> = self
+            .index()?
+            .views
+            .into_iter()
+            .filter(|view| view.namespace == namespace)
+            .map(|view| view.name)
+            .collect();
+        views.sort();
+        Ok(views)
+    }
+
+    fn unlink_view(&self, id: &TableIdentifier) -> exn::Result<(), IoError> {
+        let (before, mut names) = self.names()?;
+        let count = names.views.len();
+        names.views.retain(|view| !same_name(view, id));
+        if names.views.len() == count {
+            return Ok(());
+        }
+        self.publish_names(before.as_ref(), &mut names)
+    }
+
+    fn has_table(&self, names: &Names, id: &TableIdentifier) -> exn::Result<bool, IoError> {
+        for table in names.tables.iter().filter(|t| same_name(&t.identifier, id)) {
+            if !self.read_head(table)?.dropped {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 pub(super) fn pinned_write_metadata(
     root: &str,
     metadata: &str,
@@ -906,6 +1155,7 @@ pub(crate) mod test_internal {
 
     pub struct CatalogCommit {
         pub(super) inner: CatalogCommitInner,
+        pub(super) write_origin: goose_ir::WriteOriginWire,
     }
 }
 pub(crate) use test_internal::CatalogCommit;
@@ -923,6 +1173,7 @@ impl CatalogCommit {
                 super::s3_cas_catalog::S3CasCatalogCommit::open(target, location, credentials)?;
             return Ok(Self {
                 inner: CatalogCommitInner::S3Cas(Box::new(commit)),
+                write_origin: goose_ir::WriteOriginWire::Adhoc,
             });
         }
         let catalog = DirectoryCatalog::open(&target.warehouse, credentials.clone())?;
@@ -954,7 +1205,15 @@ impl CatalogCommit {
                 root,
                 previous,
             })),
+            write_origin: goose_ir::WriteOriginWire::Adhoc,
         })
+    }
+
+    /// Identifies the writer. A catalog that enforces table ownership itself checks the
+    /// published metadata against this origin; the default is an ad-hoc writer.
+    pub fn with_write_origin(mut self, origin: &goose_ir::WriteOriginWire) -> Self {
+        self.write_origin = origin.clone();
+        self
     }
 
     pub fn existing(
@@ -993,7 +1252,7 @@ impl CatalogCommit {
         bytes: Vec<u8>,
     ) -> exn::Result<String, IoError> {
         match &self.inner {
-            CatalogCommitInner::S3Cas(commit) => commit.publish(bytes),
+            CatalogCommitInner::S3Cas(commit) => commit.publish(bytes, &self.write_origin),
             CatalogCommitInner::Directory(dir) => {
                 check_id(commit_id)?;
                 let filename = format!("catalog-v{version}-{commit_id}.metadata.json");
@@ -1036,6 +1295,64 @@ fn check_name(name: &TableIdentifier) -> exn::Result<(), IoError> {
         exn::bail!(IoError::invalid_sql("Invalid Iceberg table name"));
     }
     Ok(())
+}
+
+fn label(id: &TableIdentifier) -> String {
+    id.namespace
+        .iter()
+        .chain([&id.name])
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn view_ident(id: &TableIdentifier) -> exn::Result<TableIdent, IoError> {
+    check_name(id)?;
+    Namespace::new(id.namespace.iter().cloned())
+        .and_then(|namespace| TableIdent::new(namespace, id.name.clone()))
+        .map_err(|e| IoError::invalid_sql(format!("Invalid Iceberg view name: {e}")).into())
+}
+
+/// Every namespace level and the name become one escaped path segment each.
+fn view_key(id: &TableIdentifier) -> exn::Result<String, IoError> {
+    check_name(id)?;
+    let mut key = String::from("views");
+    for component in id.namespace.iter().chain([&id.name]) {
+        key.push('/');
+        push_escaped(&mut key, component);
+    }
+    key.push_str(".json");
+    Ok(key)
+}
+
+fn view_etag(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+fn view_error(error: &CatalogError) -> exn::Exn<IoError> {
+    super::ownership::catalog_error(error).into()
+}
+
+fn invalid_view(error: anyhow::Error) -> IoError {
+    IoError::invalid_sql(format!("Invalid Iceberg view: {error:#}"))
+}
+
+fn corrupt_view(error: anyhow::Error) -> IoError {
+    IoError::data_corruption(format!("Invalid Iceberg view metadata: {error:#}"))
+}
+
+/// Appends `component`, keeping lowercase ASCII letters, digits, `_` and `-` and writing every
+/// other byte as `~xx`. Distinct components never map to the same path segment, even on a
+/// case-insensitive filesystem.
+fn push_escaped(path: &mut String, component: &str) {
+    for byte in component.bytes() {
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-') {
+            path.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(path, "~{byte:02x}").expect("writing to a String");
+        }
+    }
 }
 
 fn check_id(id: &str) -> exn::Result<(), IoError> {

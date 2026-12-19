@@ -140,6 +140,7 @@ async fn orphan_removal_preserves_canonical_version_hint_and_checks_age() {
             Some(0),
             false,
             &credentials,
+            &goose_ir::WriteOriginWire::Adhoc,
         )
         .unwrap();
         assert_eq!(protected.orphan_files_deleted, 0);
@@ -157,6 +158,7 @@ async fn orphan_removal_preserves_canonical_version_hint_and_checks_age() {
                 Some(cutoff),
                 dry_run,
                 &credentials,
+                &goose_ir::WriteOriginWire::Adhoc,
             )
             .unwrap()
         };
@@ -1112,7 +1114,14 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
         );
 
         // Expire S1 & S2 on remote S3 (retain only S3), refresh registration, and verify fail-closed.
-        let report = expire_snapshots_location(&uri, 1, Some(TS3_MS as i64), &creds).unwrap();
+        let report = expire_snapshots_location(
+            &uri,
+            1,
+            Some(TS3_MS as i64),
+            &creds,
+            &goose_ir::WriteOriginWire::Adhoc,
+        )
+        .unwrap();
         assert_eq!(report.snapshots_expired, 2);
         ctx.register_iceberg_location("remote_events", &uri, None, creds)
             .unwrap();
@@ -1268,8 +1277,14 @@ async fn remote_s3_iceberg_metadata_tables_and_maintenance_receipts() {
         );
 
         // Expire older snapshots on remote S3 and verify metadata tables reflect the receipt.
-        let report =
-            expire_snapshots_location(&uri, 1, Some((BASE_TS_MS + 30_000) as i64), &creds).unwrap();
+        let report = expire_snapshots_location(
+            &uri,
+            1,
+            Some((BASE_TS_MS + 30_000) as i64),
+            &creds,
+            &goose_ir::WriteOriginWire::Adhoc,
+        )
+        .unwrap();
         assert_eq!(report.snapshots_expired, 2);
         ctx.register_iceberg_location("remote_sales", &uri, None, creds)
             .unwrap();

@@ -481,6 +481,8 @@ pub fn execute_optimize_target_with_cancel(
     }
     let mut counts = MaintenanceCounts::default();
     let s3_cas = target.s3_cas_catalog.as_ref();
+    // Every maintenance action runs as the writer that plans data compaction.
+    let origin = &options.data_config.write_origin;
     if options.data {
         let plan = if let Some(cas) = s3_cas {
             plan_data_compaction_s3_cas(location, cas, &options.data_config, creds).map_err(io)?
@@ -521,10 +523,10 @@ pub fn execute_optimize_target_with_cancel(
     }
     if options.manifests && !options.dry_run {
         let report = if let Some(cas) = s3_cas {
-            rewrite_manifests_s3_cas(location, cas, DEFAULT_COMPACT_MANIFEST_BYTES, creds)
+            rewrite_manifests_s3_cas(location, cas, DEFAULT_COMPACT_MANIFEST_BYTES, creds, origin)
                 .map_err(io)?
         } else {
-            rewrite_manifests_location(location, DEFAULT_COMPACT_MANIFEST_BYTES, creds)
+            rewrite_manifests_location(location, DEFAULT_COMPACT_MANIFEST_BYTES, creds, origin)
                 .map_err(io)?
         };
         counts.files_before += report.manifests_before as u64;
@@ -545,10 +547,11 @@ pub fn execute_optimize_target_with_cancel(
     }
     if options.expire_snapshots && !options.dry_run {
         let report = if let Some(cas) = s3_cas {
-            expire_snapshots_s3_cas(location, cas, options.retain_last, cutoff, creds)
+            expire_snapshots_s3_cas(location, cas, options.retain_last, cutoff, creds, origin)
                 .map_err(io)?
         } else {
-            expire_snapshots_location(location, options.retain_last, cutoff, creds).map_err(io)?
+            expire_snapshots_location(location, options.retain_last, cutoff, creds, origin)
+                .map_err(io)?
         };
         counts.files_before += report.files_deleted as u64;
         counts.bytes_before += report.bytes_freed;
@@ -560,9 +563,11 @@ pub fn execute_optimize_target_with_cancel(
     }
     if options.remove_orphans {
         let report = if let Some(cas) = s3_cas {
-            remove_orphan_files_s3_cas(location, cas, cutoff, options.dry_run, creds).map_err(io)?
+            remove_orphan_files_s3_cas(location, cas, cutoff, options.dry_run, creds, origin)
+                .map_err(io)?
         } else {
-            remove_orphan_files_location(location, cutoff, options.dry_run, creds).map_err(io)?
+            remove_orphan_files_location(location, cutoff, options.dry_run, creds, origin)
+                .map_err(io)?
         };
         counts.files_before += report.orphan_files_found as u64;
         counts.files_after += report

@@ -304,6 +304,39 @@ pub(super) fn ir_schema_to_iceberg(
     })
 }
 
+/// Converts a Goose schema to an Iceberg schema with schema ID 0 and field IDs assigned from 1
+/// in column order. A nullable column becomes an optional field.
+///
+/// Views record their output schema in this form. Types without an Iceberg equivalent are
+/// rejected.
+pub fn ir_schema_to_iceberg_spec_schema(
+    schema: &Schema,
+) -> exn::Result<goose_iceberg_spec::Schema, IoError> {
+    let fields = ir_schema_to_iceberg(schema, 0, &SinkOptions::default())?
+        .fields
+        .into_iter()
+        .map(|field| {
+            let ty = field.primitive_type().ok_or_else(|| {
+                IoError::invalid_sql(format!(
+                    "Iceberg schemas do not support nested column '{}'",
+                    field.name
+                ))
+            })?;
+            Ok(goose_iceberg_spec::Field::new(
+                field.id,
+                field.name.clone(),
+                ty,
+                field.required,
+            ))
+        })
+        .collect::<exn::Result<Vec<_>, IoError>>()?;
+    let converted = goose_iceberg_spec::Schema::new(0, fields);
+    converted
+        .validate()
+        .map_err(|e| IoError::invalid_sql(format!("Unsupported Iceberg schema: {e}")))?;
+    Ok(converted)
+}
+
 pub fn build_partition_spec(
     schema: &IcebergSchema,
     partition_by: &[String],

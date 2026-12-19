@@ -297,6 +297,36 @@ impl IcebergTemporalType {
     }
 }
 
+/// Identity of the writer of an Iceberg table mutation. Storage checks it against the
+/// `goose.managed_by` property of the table before every commit or maintenance action.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+pub enum WriteOriginWire {
+    /// An unmanaged writer such as ad-hoc SQL. Rejected on managed tables.
+    #[default]
+    Adhoc,
+    /// A managed writer identified by its component name. Allowed only on tables it owns.
+    Managed(String),
+    /// An explicit operator override for recovery. Allowed on every table.
+    Override,
+}
+
+impl WriteOriginWire {
+    pub fn is_adhoc(&self) -> bool {
+        matches!(self, Self::Adhoc)
+    }
+
+    /// Writer name reported in ownership errors.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Adhoc => "adhoc",
+            Self::Managed(owner) => owner.as_str(),
+            Self::Override => "override",
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]
@@ -340,6 +370,11 @@ pub struct SinkOptions {
     /// Driver-specific options for a registered custom format.
     #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
     pub format_options: BTreeMap<String, String>,
+    /// Writer identity checked against the ownership of an existing Iceberg table.
+    pub write_origin: WriteOriginWire,
+    /// Properties recorded on a newly created Iceberg table. Existing tables keep theirs.
+    #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
+    pub iceberg_table_properties: BTreeMap<String, String>,
 }
 
 impl SinkOptions {
@@ -434,6 +469,32 @@ impl SinkOptions {
         properties: impl IntoIterator<Item = (String, String)>,
     ) -> Self {
         self.iceberg_summary_properties.extend(properties);
+        self
+    }
+
+    /// Identifies the writer for the Iceberg table ownership check.
+    pub fn with_write_origin(mut self, origin: WriteOriginWire) -> Self {
+        self.write_origin = origin;
+        self
+    }
+
+    /// Adds a property recorded on the Iceberg table when this write creates it.
+    pub fn with_iceberg_table_property(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.iceberg_table_properties
+            .insert(key.into(), value.into());
+        self
+    }
+
+    /// Adds properties recorded on the Iceberg table when this write creates it.
+    pub fn with_iceberg_table_properties(
+        mut self,
+        properties: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.iceberg_table_properties.extend(properties);
         self
     }
 

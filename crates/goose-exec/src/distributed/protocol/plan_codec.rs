@@ -350,7 +350,9 @@ pub(super) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
         || opts.iceberg_base_table_uuid.is_some()
         || !opts.iceberg_temporal_columns.is_empty()
         || opts.iceberg_expected_snapshot_id.is_some()
-        || !opts.iceberg_summary_properties.is_empty();
+        || !opts.iceberg_summary_properties.is_empty()
+        || !opts.iceberg_table_properties.is_empty()
+        || !opts.write_origin.is_adhoc();
     if has_iceberg_extra && spec.format != SinkFormat::Iceberg {
         exn::bail!(DistributedError::data_corruption(
             "Iceberg options require an Iceberg sink"
