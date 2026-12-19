@@ -8,7 +8,7 @@ SQL parse error: Expected a SQL statement; did you mean 'SELECT'? at line 1, col
   | ^^^^^
 
 === CREATE TABL t (a INT) ===
-SQL parse error: Expected SECRET or TABLE or SCHEMA or VIEW; did you mean 'TABLE'? at line 1, column 8
+SQL parse error: Expected SECRET or VIEW or TABLE or SCHEMA; did you mean 'TABLE'? at line 1, column 8
 1 | CREATE TABL t (a INT)
   |        ^^^^
 

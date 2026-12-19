@@ -192,6 +192,11 @@ impl SessionContext {
                 let msg = self.execute_drop_table_ddl(&name, if_exists, purge, temporary)?;
                 ddl_status_output(&msg)
             }
+            SqlStatement::ShowViews
+            | SqlStatement::CreateView { .. }
+            | SqlStatement::DropView { .. } => exn::bail!(DataFrameError::invalid_sql(
+                "VIEW statements are not supported yet"
+            )),
             SqlStatement::NoOp { message } => ddl_status_output(&message),
             _ => exn::bail!(DataFrameError::invalid_sql(
                 "Expected a metadata or DDL statement"

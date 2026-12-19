@@ -243,3 +243,34 @@ fn managed_tables_reject_maintenance_from_other_writers() {
     assert!(expired.snapshots_expired > 0);
     assert!(metadata_versions(&managed.table) > versions);
 }
+
+#[test]
+fn create_records_identity_order_by_schema_id() {
+    let root = tempfile::tempdir().unwrap();
+    let table = root.path().join("ordered");
+    let schema = Schema::new(vec![
+        Field::new("x", DataType::Int64, false),
+        Field::new("y", DataType::Int64, true),
+    ]);
+    let mut options = SinkOptions::default();
+    options.sort_order.push(goose_ir::SinkSortField {
+        name: "y".into(),
+        asc: false,
+        nulls_first: true,
+    });
+    IcebergTableWriter::create_empty_table_with_options(
+        table.to_str().unwrap(),
+        &schema,
+        &[],
+        &options,
+        false,
+        &StorageCredentials::default(),
+    )
+    .unwrap();
+    let m = IcebergTableMetadata::load_from_table_dir(&table).unwrap();
+    assert_eq!(m.extra["default-sort-order-id"], 1);
+    assert_eq!(
+        m.extra["sort-orders"],
+        serde_json::json!([{"order-id":0,"fields":[]},{"order-id":1,"fields":[{"source-id":2,"transform":"identity","direction":"desc","null-order":"nulls-first"}]}])
+    );
+}

@@ -80,6 +80,47 @@ pub fn load_existing_metadata_version(
     Ok(Some((ver, path, meta)))
 }
 
+/// Only called when creating metadata. Existing table orders survive later writes.
+pub(super) fn set_new_sort_order(
+    metadata: &mut IcebergTableMetadata,
+    keys: &[goose_ir::SinkSortField],
+) -> exn::Result<(), IoError> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let schema = metadata.current_schema()?;
+    let mut fields = Vec::with_capacity(keys.len());
+    for key in keys {
+        let field = schema
+            .fields
+            .iter()
+            .find(|f| f.name == key.name)
+            .ok_or_else(|| {
+                IoError::invalid_sql(format!("Unknown Iceberg sort column '{}'", key.name))
+            })?;
+        fields.push(serde_json::json!({
+            "source-id": field.id,
+            "transform": "identity",
+            "direction": if key.asc {"asc"} else {"desc"},
+            "null-order": if key.nulls_first {"nulls-first"} else {"nulls-last"},
+        }));
+    }
+    let mut orders = metadata
+        .extra
+        .get("sort-orders")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| vec![serde_json::json!({"order-id": 0, "fields": []})]);
+    orders.push(serde_json::json!({"order-id":1,"fields":fields}));
+    metadata
+        .extra
+        .insert("sort-orders".into(), serde_json::Value::Array(orders));
+    metadata
+        .extra
+        .insert("default-sort-order-id".into(), serde_json::json!(1));
+    Ok(())
+}
+
 pub(crate) fn serialize_iceberg_metadata_json(
     metadata: &IcebergTableMetadata,
     prior_meta_log: Option<(i64, String)>,

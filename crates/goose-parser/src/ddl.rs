@@ -218,8 +218,19 @@ impl From<Ident> for PartitionExpr {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ParsedCreateView {
+    pub name: super::ast::ObjectName,
+    pub columns: Option<Vec<Ident>>,
+    pub query: Box<Query>,
+    pub query_sql_span: SourceSpan,
+    pub or_replace: bool,
+    pub if_not_exists: bool,
+    pub temporary: bool,
+}
 #[derive(Debug)]
 pub struct ParsedCreate {
+    pub order_by: Vec<super::ast::OrderByExpr>,
     pub temporary: bool,
     pub table_name: super::ast::ObjectName,
     pub source: CreateSource,

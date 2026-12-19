@@ -125,6 +125,7 @@ pub use plan::ScanKeySet;
 pub use plan::SetOp;
 pub use plan::SinkFormat;
 pub use plan::SinkOptions;
+pub use plan::SinkSortField;
 pub use plan::SinkSpec;
 pub use plan::SinkWriteMode;
 pub use plan::SortExpr;

@@ -269,6 +269,7 @@ fn build_empty_table_metadata(
             spec.schema.len() as i32,
         );
         apply_new_table_properties(&mut metadata, spec.options);
+        super::publish::set_new_sort_order(&mut metadata, &spec.options.sort_order)?;
         metadata.set_write_options(spec.options);
         metadata.apply_requested_data_format(spec.options)?;
         Ok(BuiltTableMetadata {

@@ -30,6 +30,12 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
             namespace: ns.map(|(_, n)| n),
         },
     );
+    let views = rule! { "SHOW" ~ "VIEWS" ~ ("FROM" | "IN") ~ ^#ident ~ ("." ~ ^#ident)? }.map(
+        |(_, _, _, database, ns)| CatalogCommand::ShowViewsFrom {
+            database,
+            namespace: ns.map(|(_, n)| n),
+        },
+    );
     let table_name = super::name;
     let path = storage::string;
     let register = rule! { "REGISTER" ~ ^"TABLE" ~ ^#table_name ~ ^"USING" ~ ^"ICEBERG" ~ ^"LOCATION" ~ ^#path }
@@ -56,7 +62,7 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
                 options: options.unwrap_or_default(),
             },
         );
-    rule! { #restricted | #dbs | #schemas | #tables | #register | #optimize }.parse(i)
+    rule! { #restricted | #dbs | #schemas | #views | #tables | #register | #optimize }.parse(i)
 }
 
 fn restricted(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {

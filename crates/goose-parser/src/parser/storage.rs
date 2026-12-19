@@ -187,6 +187,7 @@ fn column(i: Grammar<'_>) -> Parsed<'_, Column> {
     ))
 }
 enum StorageClause {
+    OrderBy(Vec<crate::ast::OrderByExpr>),
     Options(Vec<SqlOption>),
     Named(SqlOption),
     Partition(Vec<PartitionExpr>, Vec<Column>, SourceSpan),
@@ -302,7 +303,9 @@ fn clause(i: Grammar<'_>) -> Parsed<'_, StorageClause> {
     });
     let partition = rule! {("PARTITION" | "PARTITIONED") ~ ^"BY" ~ ^(#fields | #single)}
         .map(|(_, _, clause)| clause);
-    rule! {#opts | #named | #partition}.parse(i)
+    let order = rule! {"ORDER" ~ ^"BY" ~ ^#comma1(query::order,false)}
+        .map(|(_, _, v)| StorageClause::OrderBy(v));
+    rule! {#order | #opts | #named | #partition}.parse(i)
 }
 
 pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
@@ -334,8 +337,18 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
         col
     };
     let columns = declared.map(|cols| cols.into_iter().map(&mut take_column).collect());
+    let mut order_by = Vec::new();
     for clause in clauses {
         match clause {
+            StorageClause::OrderBy(v) => {
+                if !order_by.is_empty() {
+                    return Err(nom::Err::Failure(SyntaxError::at_span(
+                        span,
+                        "Duplicate CREATE TABLE ORDER BY",
+                    )));
+                }
+                order_by = v;
+            }
             StorageClause::Options(opts) => options.extend(opts),
             StorageClause::Named(opt) => options.push(opt),
             StorageClause::Partition(fields, cols, span) => {
@@ -362,6 +375,7 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
     Ok((
         rest,
         Statement::Create(Box::new(ParsedCreate {
+            order_by,
             temporary: temp.is_some(),
             table_name,
             source,

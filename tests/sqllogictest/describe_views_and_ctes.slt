@@ -114,18 +114,18 @@ widened:Int32:null
 unsigned_sum:UInt16:null
 shout:Utf8:null
 
-# Views are not supported. Every form is rejected without creating anything.
+# View DDL parses and binds, but view execution is not implemented yet. Every form is rejected without creating anything.
 
-statement error InvalidSql Unsupported SQL statement: CREATE
+statement error InvalidSql VIEW statements are not supported yet
 CREATE VIEW describe_view AS SELECT id FROM describe_types
 
-statement error InvalidSql Unsupported SQL statement: CREATE
+statement error InvalidSql VIEW statements are not supported yet
 CREATE OR REPLACE VIEW describe_view AS SELECT id FROM describe_types
 
-statement error InvalidSql Unsupported SQL statement: CREATE
+statement error InvalidSql VIEW statements are not supported yet
 CREATE TEMP VIEW describe_view AS SELECT id FROM describe_types
 
-statement error InvalidSql Unsupported SQL statement: CREATE
+statement error InvalidSql VIEW statements are not supported yet
 CREATE VIEW describe_types AS SELECT 1 AS id
 
 statement error TableNotFound
@@ -134,7 +134,7 @@ DESCRIBE describe_view
 statement error TableNotFound
 SELECT * FROM describe_view
 
-statement error InvalidSql
+statement error InvalidSql VIEW statements are not supported yet
 DROP VIEW describe_view
 
 # The rejected view over an existing table name left the table unchanged.

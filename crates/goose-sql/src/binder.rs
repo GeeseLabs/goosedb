@@ -295,6 +295,16 @@ pub enum SqlStatement {
         analyze: bool,
         format: crate::ExplainFormat,
     },
+    ShowViews,
+    CreateView {
+        view: Box<crate::syntax::ddl::ParsedCreateView>,
+        input: LogicalPlan,
+    },
+    DropView {
+        name: String,
+        if_exists: bool,
+        temporary: bool,
+    },
     ShowTables,
     DescribeTable {
         table_name: String,
@@ -464,6 +474,30 @@ impl<'a> SqlBinder<'a> {
                 source,
                 overwrite,
             } => self.bind_insert(&table, &columns, &source, overwrite),
+            Statement::ShowViews => Ok(SqlStatement::ShowViews),
+            Statement::DropView {
+                name,
+                if_exists,
+                temporary,
+            } => Ok(SqlStatement::DropView {
+                name: expr::object_name_str(&name),
+                if_exists,
+                temporary,
+            }),
+            Statement::CreateView(view) => {
+                sources::validate_view_query(&view.query)?;
+                let input = self.bind_query(&view.query)?;
+                if view
+                    .columns
+                    .as_ref()
+                    .is_some_and(|cols| cols.len() != input.schema().len())
+                {
+                    exn::bail!(SqlError::invalid_sql(
+                        "CREATE VIEW column count must match query output"
+                    ));
+                }
+                Ok(SqlStatement::CreateView { view, input })
+            }
             Statement::ShowTables => Ok(SqlStatement::ShowTables),
             Statement::Describe(table_name) => {
                 let name = self.resolve_table_reference(&table_name)?;

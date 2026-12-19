@@ -58,6 +58,13 @@ pub enum Statement {
         if_exists: bool,
         purge: bool,
     },
+    ShowViews,
+    CreateView(Box<super::ddl::ParsedCreateView>),
+    DropView {
+        name: ObjectName,
+        if_exists: bool,
+        temporary: bool,
+    },
     ShowTables,
     Describe(ObjectName),
     Unsupported(&'static str),
