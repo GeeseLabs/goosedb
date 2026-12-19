@@ -271,6 +271,6 @@ fn create_records_identity_order_by_schema_id() {
     assert_eq!(m.extra["default-sort-order-id"], 1);
     assert_eq!(
         m.extra["sort-orders"],
-        serde_json::json!([{"order-id":1,"fields":[{"source-id":2,"transform":"identity","direction":"desc","null-order":"nulls-first"}]}])
+        serde_json::json!([{"order-id":0,"fields":[]},{"order-id":1,"fields":[{"source-id":2,"transform":"identity","direction":"desc","null-order":"nulls-first"}]}])
     );
 }

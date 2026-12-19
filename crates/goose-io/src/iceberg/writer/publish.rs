@@ -105,10 +105,16 @@ pub(super) fn set_new_sort_order(
             "null-order": if key.nulls_first {"nulls-first"} else {"nulls-last"},
         }));
     }
-    metadata.extra.insert(
-        "sort-orders".into(),
-        serde_json::json!([{"order-id":1,"fields":fields}]),
-    );
+    let mut orders = metadata
+        .extra
+        .get("sort-orders")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| vec![serde_json::json!({"order-id": 0, "fields": []})]);
+    orders.push(serde_json::json!({"order-id":1,"fields":fields}));
+    metadata
+        .extra
+        .insert("sort-orders".into(), serde_json::Value::Array(orders));
     metadata
         .extra
         .insert("default-sort-order-id".into(), serde_json::json!(1));
