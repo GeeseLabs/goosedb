@@ -426,7 +426,8 @@ impl SqlBinder<'_> {
             partition_span,
             partition_columns,
             storage_span,
-            options: raw_options,
+            options: mut raw_options,
+            table_properties,
             iceberg,
             column_overrides,
             or_replace,
@@ -457,6 +458,12 @@ impl SqlBinder<'_> {
             SinkWriteMode::ErrorIfExists
         };
         let mut options = EtlOptionBuilder::new(format, iceberg, mode);
+        options.table_properties(table_properties, &mut raw_options)?;
+        if temporary && !options.options.iceberg_table_properties.is_empty() {
+            exn::bail!(SqlError::invalid_sql(
+                "TBLPROPERTIES requires an Iceberg table"
+            ));
+        }
         if temporary {
             if let Some(column) = column_overrides.first() {
                 exn::bail!(
@@ -494,6 +501,13 @@ impl SqlBinder<'_> {
             && self.provider.default_table_format_for(&table_name) == Some(SinkFormat::Iceberg)
         {
             options.format = SinkFormat::Iceberg;
+        }
+        if options.format != SinkFormat::Iceberg
+            && !options.options.iceberg_table_properties.is_empty()
+        {
+            exn::bail!(SqlError::invalid_sql(
+                "TBLPROPERTIES requires an Iceberg table"
+            ));
         }
         let declared = bind_declared_schema(&source, &partition_columns, &mut options)?;
         options.finish_format_options("CREATE TABLE")?;

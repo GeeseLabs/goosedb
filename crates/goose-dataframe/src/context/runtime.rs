@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod sql_views;
 mod workspace;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -46,6 +47,10 @@ use crate::DataFrameError;
 
 #[derive(Clone, Default)]
 pub struct RuntimeContext {
+    temp_views: BTreeMap<String, (String, Schema)>,
+    expanding: BTreeSet<String>,
+    // Only child binders populate this. Discard with the view's binding scope.
+    bound_dependencies: Arc<parking_lot::Mutex<BTreeMap<String, Option<goose_ir::LogicalPlan>>>>,
     mounts: MountRegistry,
     secrets: SecretRegistry,
     database: Option<String>,
@@ -882,6 +887,19 @@ impl SessionContext {
                 .into_iter()
                 .map(|(catalog, namespace)| {
                     vec![ScalarValue::Utf8(namespace), ScalarValue::Utf8(catalog)]
+                })
+                .collect(),
+            ContextStatement::ShowViewsFrom {
+                database,
+                namespace,
+            } => self
+                .list_sql_views(database, namespace.as_deref())?
+                .into_iter()
+                .map(|(name, ns)| {
+                    vec![
+                        ScalarValue::Utf8(name),
+                        ScalarValue::Utf8(ns.replace('\x1f', ".")),
+                    ]
                 })
                 .collect(),
             ContextStatement::ShowTablesFrom {

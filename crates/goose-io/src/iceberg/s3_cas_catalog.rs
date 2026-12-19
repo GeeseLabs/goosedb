@@ -511,6 +511,20 @@ impl S3CasCatalogAdapter {
         self.inner.drop_table(&ident, purge).map_err(map_cas_error)
     }
 
+    /// Drops a table after checking the caller against the current catalog metadata.
+    pub fn drop_table_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        purge: bool,
+        origin: &goose_ir::WriteOriginWire,
+    ) -> exn::Result<(), IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.inner
+            .drop_table_with_origin(&ident, purge, &super::ownership::write_origin(origin))
+            .map_err(map_cas_error)
+    }
+
     pub fn rename_table(
         &self,
         from_namespace: &[String],

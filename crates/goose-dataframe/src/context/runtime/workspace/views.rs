@@ -124,7 +124,7 @@ pub(super) fn dependency_order(
 }
 
 impl SessionContext {
-    fn bind_view_query(
+    pub(in crate::context::runtime) fn bind_view_query(
         &self,
         name: &str,
         sql: &str,
@@ -246,12 +246,19 @@ impl SessionContext {
     }
 
     pub fn views(&self) -> impl Iterator<Item = (&String, &Schema)> {
-        self.runtime.bound.iter().flat_map(|w| {
-            w.views
-                .iter()
-                .filter(|(name, _)| self.registered_source(name).is_none())
-                .map(|(name, v)| (name, &v.schema))
-        })
+        self.runtime
+            .temp_views
+            .iter()
+            .map(|(k, (_, schema))| (k, schema))
+            .chain(self.runtime.bound.iter().flat_map(|w| {
+                w.views
+                    .iter()
+                    .filter(|(name, _)| {
+                        self.registered_source(name).is_none()
+                            && !self.runtime.temp_views.contains_key(*name)
+                    })
+                    .map(|(name, v)| (name, &v.schema))
+            }))
     }
 
     /// Resolve a direct relation reference through the bound view graph, without
@@ -279,6 +286,9 @@ impl SessionContext {
         if self.registered_source(name).is_some() {
             return None;
         }
+        if let Some((_, schema)) = self.runtime.temp_views.get(name) {
+            return Some(schema);
+        }
         Some(&self.runtime.bound.as_ref()?.views.get(name)?.schema)
     }
 
@@ -295,6 +305,7 @@ impl SessionContext {
         let mut needed = BTreeMap::new();
         while let Some(name) = pending.pop() {
             if self.registered_source(&name).is_none()
+                && !self.runtime.temp_views.contains_key(&name)
                 && let Some(view) = workspace.views.get(&name)
                 && needed.insert(view.id, (name, view)).is_none()
             {
@@ -332,7 +343,10 @@ impl SessionContext {
     }
 }
 
-fn replace_scans(plan: LogicalPlan, views: &BTreeMap<String, (u64, Schema)>) -> LogicalPlan {
+pub(in crate::context::runtime) fn replace_scans(
+    plan: LogicalPlan,
+    views: &BTreeMap<String, (u64, Schema)>,
+) -> LogicalPlan {
     transform_plan_up_infallible(plan, &mut |node| {
         if let LogicalPlan::TableScan(scan) = &node
             && let Some((id, schema)) = views.get(&scan.table_name)

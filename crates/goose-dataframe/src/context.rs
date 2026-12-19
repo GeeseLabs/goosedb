@@ -240,6 +240,7 @@ enum TableStorageOwnership {
 type CatalogFilter = dyn Fn(&str, Option<&str>, Option<&str>, bool) -> bool + Send + Sync;
 
 pub struct SessionContext {
+    write_origin: goose_ir::WriteOriginWire,
     catalog_filter: Option<Arc<CatalogFilter>>,
     catalog_suggestions: bool,
     caller: Option<goose_io::auth::CallerIdentity>,
@@ -636,6 +637,9 @@ impl SchemaProvider for SessionContext {
         if let Some(ts) = self.registered_source(name) {
             return Ok(Some(ts.schema().clone()));
         }
+        if let Some(view) = self.dynamic_view(name).map_err(df_to_sql)? {
+            return Ok(Some(view.schema().with_qualifier(name)));
+        }
         self.resolve_adhoc_uri_source_checked(name)
             .map(|ts| ts.map(|ts| ts.schema().clone()))
             .map_err(io_to_sql)
@@ -653,6 +657,9 @@ impl SchemaProvider for SessionContext {
         }
         if let Some(source) = self.registered_source(name) {
             return Ok(Some(source.scan_schema().clone()));
+        }
+        if let Some(view) = self.dynamic_view(name).map_err(df_to_sql)? {
+            return Ok(Some(view.schema().with_qualifier(name)));
         }
         self.resolve_adhoc_uri_source_checked(name)
             .map(|source| source.map(|source| source.scan_schema().clone()))
@@ -704,7 +711,9 @@ impl SchemaProvider for SessionContext {
         plan: &mut LogicalPlan,
         binder: &goose_sql::SqlBinder<'_>,
     ) -> exn::Result<(), goose_sql::SqlError> {
-        self.expand_workspace_views(plan, binder).map_err(df_to_sql)
+        self.expand_workspace_views(plan, binder)
+            .map_err(df_to_sql)?;
+        self.expand_dynamic_views(plan).map_err(df_to_sql)
     }
 
     fn discover_pivot_values(
@@ -953,6 +962,7 @@ impl SessionContext {
             stdin_buffer: None,
             read_only: false,
             runtime: Arc::new(RuntimeContext::default()),
+            write_origin: Default::default(),
             restricted_runtime: false,
             workspace_baseline: None,
             spill_dir: None,
@@ -1205,6 +1215,7 @@ impl SessionContext {
             stdin_buffer: self.stdin_buffer.clone(),
             read_only: self.read_only,
             runtime: self.runtime.clone(),
+            write_origin: self.write_origin.clone(),
             restricted_runtime: self.restricted_runtime,
             workspace_baseline: self.workspace_baseline.clone(),
             spill_dir: self.spill_dir.clone(),
@@ -1554,7 +1565,27 @@ impl SessionContext {
         Ok(statement)
     }
 
-    pub fn runtime_statement(&self, statement: SqlStatement) -> SqlStatement {
+    pub fn set_write_origin(&mut self, origin: goose_ir::WriteOriginWire) {
+        self.write_origin = origin;
+    }
+    pub fn write_origin(&self) -> &goose_ir::WriteOriginWire {
+        &self.write_origin
+    }
+    pub fn runtime_statement(&self, mut statement: SqlStatement) -> SqlStatement {
+        match &mut statement {
+            SqlStatement::Sink { spec, .. }
+            | SqlStatement::Explain {
+                sink: Some(spec), ..
+            } if spec.format == goose_ir::SinkFormat::Iceberg => {
+                spec.options.write_origin = self.write_origin.clone()
+            }
+            SqlStatement::CreateTable {
+                options,
+                format: goose_ir::SinkFormat::Iceberg,
+                ..
+            } => options.write_origin = self.write_origin.clone(),
+            _ => {}
+        }
         statement
     }
 
@@ -1705,12 +1736,9 @@ impl SessionContext {
             SqlStatement::Explain { .. } => exn::bail!(DataFrameError::invalid_sql(
                 "EXPLAIN requires statement execution"
             )),
-            SqlStatement::ShowViews
-            | SqlStatement::CreateView { .. }
-            | SqlStatement::DropView { .. } => exn::bail!(DataFrameError::invalid_sql(
-                "VIEW statements are not supported yet"
-            )),
-            metadata @ (SqlStatement::ShowTables | SqlStatement::DescribeTable { .. }) => {
+            metadata @ (SqlStatement::ShowViews
+            | SqlStatement::ShowTables
+            | SqlStatement::DescribeTable { .. }) => {
                 let (batches, schema) = self.metadata_batches(metadata, |_| None)?;
                 let rows = batches
                     .iter()
@@ -1734,7 +1762,9 @@ impl SessionContext {
             SqlStatement::LoadSample(_) => exn::bail!(DataFrameError::invalid_sql(
                 "Sample imports require execute_etl_sql"
             )),
-            SqlStatement::CreateTable { .. }
+            SqlStatement::CreateView { .. }
+            | SqlStatement::DropView { .. }
+            | SqlStatement::CreateTable { .. }
             | SqlStatement::DropTable { .. }
             | SqlStatement::NoOp { .. } => exn::bail!(DataFrameError::invalid_sql(
                 "DDL requires statement execution"

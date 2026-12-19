@@ -297,6 +297,7 @@ pub enum SqlStatement {
     },
     ShowViews,
     CreateView {
+        query_sql: String,
         view: Box<crate::syntax::ddl::ParsedCreateView>,
         input: LogicalPlan,
     },
@@ -417,8 +418,17 @@ impl<'a> SqlBinder<'a> {
     }
 
     fn bind_sql(&mut self, sql: &str) -> exn::Result<SqlStatement, SqlError> {
-        self.bind_statement_inner(crate::syntax::parser::parse(sql)?, false)
-            .map_err(|error| locate_error(sql, error))
+        let mut stmt = self
+            .bind_statement_inner(crate::syntax::parser::parse(sql)?, false)
+            .map_err(|error| locate_error(sql, error))?;
+        if let SqlStatement::CreateView {
+            view, query_sql, ..
+        } = &mut stmt
+        {
+            let span = view.query_sql_span;
+            *query_sql = sql[span.start..span.end].trim().to_owned();
+        }
+        Ok(stmt)
     }
 
     fn resolve_table_reference(
@@ -496,7 +506,11 @@ impl<'a> SqlBinder<'a> {
                         "CREATE VIEW column count must match query output"
                     ));
                 }
-                Ok(SqlStatement::CreateView { view, input })
+                Ok(SqlStatement::CreateView {
+                    view,
+                    input,
+                    query_sql: String::new(),
+                })
             }
             Statement::ShowTables => Ok(SqlStatement::ShowTables),
             Statement::Describe(table_name) => {

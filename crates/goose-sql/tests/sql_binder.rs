@@ -598,6 +598,24 @@ fn test_catalog() -> TestCatalog {
 }
 
 #[test]
+fn iceberg_properties_survive_ctas_and_reject_duplicates() {
+    let catalog = test_catalog();
+    let stmt=sql_to_plan("CREATE TABLE out USING ICEBERG TBLPROPERTIES ('goose.managed_by' = 'gooseflow') AS SELECT 1 AS id",&catalog).unwrap();
+    let (_, spec) = sink(&stmt);
+    assert_eq!(
+        spec.options.iceberg_table_properties["goose.managed_by"],
+        "gooseflow"
+    );
+    for sql in [
+        "CREATE TABLE out USING ICEBERG TBLPROPERTIES ('x'='1','x'='2') AS SELECT 1 AS id",
+        "CREATE TABLE out USING PARQUET TBLPROPERTIES ('x'='1') AS SELECT 1 AS id",
+        "CREATE TEMP TABLE out TBLPROPERTIES ('x'='1') AS SELECT 1 AS id",
+    ] {
+        assert!(sql_to_plan(sql, &catalog).is_err(), "{sql}");
+    }
+}
+
+#[test]
 fn scoped_write_options_use_output_names_and_identifier_quoting() {
     let catalog = test_catalog();
     for key in [

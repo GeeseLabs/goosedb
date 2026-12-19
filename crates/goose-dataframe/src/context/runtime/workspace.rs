@@ -15,7 +15,7 @@
 //! Compile an active Goosefile into an isolated runtime before publishing any bindings.
 mod auth;
 mod tables;
-mod views;
+pub(super) mod views;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;

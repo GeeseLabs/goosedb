@@ -71,8 +71,9 @@ impl ControlPlane {
             .session
             .resolve_optimize_location(kind, target)
             .map_err(ControlError::from_dataframe)?;
-        let options =
+        let mut options =
             OptimizeOptions::from_sql(options.clone()).map_err(ControlError::from_dataframe)?;
+        options.data_config.write_origin = state.session.write_origin().clone();
         Ok((target, options))
     }
 
@@ -254,6 +255,9 @@ impl ControlPlane {
                 let label = match &direct {
                     SqlStatement::CreateTable { .. } => "CreateTable",
                     SqlStatement::DropTable { .. } => "DropTable",
+                    SqlStatement::CreateView { .. } => "CreateView",
+                    SqlStatement::DropView { .. } => "DropView",
+                    SqlStatement::ShowViews => "ShowViews",
                     SqlStatement::ShowTables => "ShowTables",
                     SqlStatement::DescribeTable { .. } => "DescribeTable",
                     _ => "NoOp",

@@ -482,3 +482,27 @@ async fn iceberg_s3_control_plane_e2e_and_read_only_guard() {
     shutdown.request_shutdown();
     let _ = handle.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_views_s3() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = common::mock_s3::start(state, BUCKET, None).await;
+    tokio::task::spawn_blocking(move||{
+ let mut ctx=SessionContext::new();
+ ctx.apply_workspace_text(&workspace_toml(addr,"iceberg-s3",false),TrustPosture::TrustedHost).unwrap();
+ ctx.execute_etl_sql("CREATE VIEW lake.analytics.v AS SELECT 3 AS n").unwrap();
+ assert_eq!(query_rows(&mut ctx,"SHOW VIEWS IN lake.analytics").len(),1);
+ assert_eq!(query_rows(&mut ctx,"SELECT n FROM lake.analytics.v")[0][0],ScalarValue::Int64(3));
+ ctx.execute_etl_sql("DROP VIEW lake.analytics.v").unwrap();
+ ctx.execute_etl_sql("CREATE TABLE lake.analytics.t (n BIGINT) TBLPROPERTIES ('goose.managed_by' = 'gooseflow')").unwrap();
+ for sql in ["DROP TABLE lake.analytics.t","OPTIMIZE lake.analytics.t","INSERT INTO lake.analytics.t VALUES (2)"]{
+ let err=ctx.execute_etl_sql(sql).unwrap_err();
+ assert!(format!("{err:?}").contains("gooseflow"),"{sql}: {err:?}");
+ }
+ ctx.set_write_origin(goose_ir::WriteOriginWire::Managed("gooseflow".into()));
+ ctx.execute_etl_sql("INSERT INTO lake.analytics.t VALUES (1)").unwrap();
+ ctx.execute_etl_sql("DROP TABLE lake.analytics.t").unwrap();
+ }).await.unwrap();
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}

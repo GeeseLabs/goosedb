@@ -47,12 +47,7 @@ impl SessionContext {
             SqlStatement::DynamicPivot(_) => exn::bail!(DataFrameError::invalid_sql(
                 "The output columns of a dynamic PIVOT require execution"
             )),
-            SqlStatement::ShowViews
-            | SqlStatement::CreateView { .. }
-            | SqlStatement::DropView { .. } => exn::bail!(DataFrameError::invalid_sql(
-                "VIEW statements are not supported yet"
-            )),
-            SqlStatement::ShowTables => self
+            SqlStatement::ShowViews | SqlStatement::ShowTables => self
                 .current_mount_tables()
                 .map(|statement| statement.result_schema())
                 .unwrap_or_else(show_tables_schema),
@@ -60,7 +55,9 @@ impl SessionContext {
                 .describe_goose_location(table_name)?
                 .map(|(_, schema)| schema)
                 .unwrap_or_else(describe_fields_schema),
-            SqlStatement::CreateTable { .. }
+            SqlStatement::CreateView { .. }
+            | SqlStatement::DropView { .. }
+            | SqlStatement::CreateTable { .. }
             | SqlStatement::DropTable { .. }
             | SqlStatement::NoOp { .. } => ddl_status_schema(),
         })
@@ -72,7 +69,8 @@ impl SessionContext {
         virtual_table_schema: impl FnOnce(&str) -> Option<Schema>,
     ) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
         match stmt {
-            SqlStatement::ShowTables => self.build_show_tables_batch(),
+            SqlStatement::ShowViews => self.build_show_tables_batch(true),
+            SqlStatement::ShowTables => self.build_show_tables_batch(false),
             SqlStatement::DescribeTable { table_name } => {
                 if super::is_information_schema_table(&table_name) {
                     let view = super::InformationView::named(&table_name).ok_or_else(|| {
@@ -96,8 +94,14 @@ impl SessionContext {
         })
     }
 
-    fn build_show_tables_batch(&self) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
-        let registered = self.registered_catalog();
+    fn build_show_tables_batch(
+        &self,
+        views_only: bool,
+    ) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
+        let mut registered = self.registered_catalog();
+        if views_only {
+            registered.clear();
+        }
         if let Some(
             ref statement @ goose_sql::ContextStatement::ShowTablesFrom {
                 ref database,
@@ -106,11 +110,16 @@ impl SessionContext {
         ) = self.current_mount_tables()
         {
             let schema = statement.result_schema();
-            let mut tables: std::collections::BTreeMap<_, _> = self
-                .list_mounted_tables(database, namespace.as_deref())
-                .map_err(DataFrameError::from_io)?
-                .into_iter()
-                .collect();
+            let mut tables: std::collections::BTreeMap<_, _> = if views_only {
+                self.list_sql_views(database, namespace.as_deref())?
+                    .into_iter()
+                    .collect()
+            } else {
+                self.list_mounted_tables(database, namespace.as_deref())
+                    .map_err(DataFrameError::from_io)?
+                    .into_iter()
+                    .collect()
+            };
             for name in registered
                 .keys()
                 .chain(self.views().map(|(name, _)| name))
@@ -249,6 +258,9 @@ impl SessionContext {
     ) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
         if let Some(schema) = self.view_schema(table_name) {
             return describe_fields_batch(schema, &[]);
+        }
+        if let Some(plan) = self.dynamic_view(table_name)? {
+            return describe_fields_batch(&plan.schema(), &[]);
         }
         if let Some(output) = self.describe_goose_location(table_name)? {
             return Ok(output);
