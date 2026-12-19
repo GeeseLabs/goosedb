@@ -263,7 +263,7 @@ impl SessionContext {
         &self,
         table_name: &str,
     ) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
-        if let Some(schema) = self.view_schema(table_name) {
+        if let Some(schema) = self.workspace_view_schema(table_name) {
             return describe_fields_batch(schema, &[]);
         }
         if let Some(plan) = self.dynamic_view(table_name)? {

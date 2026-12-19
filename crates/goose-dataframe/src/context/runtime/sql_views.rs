@@ -31,8 +31,12 @@ use goose_sql::StatementSources;
 
 use super::*;
 
+const PINNED_COLUMNS: &str = "goose.view.columns";
+const MANAGED_BY: &str = "goose.managed_by";
+
 #[derive(Clone)]
 pub(super) struct TempView {
+    pinned: bool,
     sql: String,
     pub(super) schema: Schema,
     database: Option<String>,
@@ -91,6 +95,7 @@ impl Store {
             )
             .with_expected_etag(tag);
             r.default_catalog = req.default_catalog;
+            r.properties = Some(req.properties);
             match self {
                 Self::Directory(c) => {
                     c.replace_view(&id, r)?;
@@ -144,7 +149,7 @@ impl SessionContext {
         owner: Option<&str>,
     ) -> exn::Result<(), IoError> {
         let properties = owner
-            .map(|o| ("goose.managed_by".into(), o.to_owned()))
+            .map(|o| (MANAGED_BY.into(), o.to_owned()))
             .into_iter()
             .collect();
         goose_io::iceberg::ownership::check_table_write(name, &properties, &self.write_origin)
@@ -482,38 +487,36 @@ impl SessionContext {
         child.expand_dynamic_views(&mut plan)?;
         let plan = child.qualify_view_scans(plan);
         let schema = plan.schema();
-        let mismatch = || {
-            DataFrameError::invalid_sql(format!(
-                "View '{name}' definition no longer matches its schema; re-create the view"
-            ))
-        };
-        let aliases: Vec<_> = if let Some(md) = metadata {
+        // A stored schema supplies names only. The current plan owns types and nullability.
+        let (aliases, pinned): (Vec<_>, bool) = if let Some(md) = metadata {
             let expected = md
                 .current_schema()
                 .map_err(|e| DataFrameError::invalid_sql(e.to_string()))?;
-            let actual = goose_io::iceberg::writer::ir_schema_to_iceberg_spec_schema(&schema)
-                .map_err(|_| mismatch())?;
-            if !expected
-                .fields
-                .iter()
-                .map(|f| (&f.ty, f.required))
-                .eq(actual.fields.iter().map(|f| (&f.ty, f.required)))
-            {
-                exn::bail!(mismatch());
-            }
-            expected.fields.iter().map(|f| f.name.clone()).collect()
+            (
+                expected.fields.iter().map(|f| f.name.clone()).collect(),
+                md.properties
+                    .get(PINNED_COLUMNS)
+                    .is_some_and(|v| v == "pinned"),
+            )
         } else {
-            let expected = &self.runtime.temp_views[name].schema;
-            if !expected
-                .fields()
-                .iter()
-                .map(|f| (&f.data_type, f.nullable))
-                .eq(schema.fields().iter().map(|f| (&f.data_type, f.nullable)))
-            {
-                exn::bail!(mismatch());
-            }
-            expected.fields().iter().map(|f| f.name.clone()).collect()
+            let view = &self.runtime.temp_views[name];
+            (
+                view.schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.name.clone())
+                    .collect(),
+                view.pinned,
+            )
         };
+        if aliases.len() != schema.len() {
+            if pinned {
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "View '{name}' column list no longer matches the query; re-create the view"
+                )));
+            }
+            return Ok(Some(plan));
+        }
         let mut fields = schema.fields().to_vec();
         for (f, n) in fields.iter_mut().zip(aliases) {
             f.name = n;
@@ -616,9 +619,13 @@ impl SessionContext {
         &mut self,
         statement: SqlStatement,
     ) -> exn::Result<String, DataFrameError> {
+        let mut properties = std::collections::BTreeMap::new();
         let (name, temp, conditional, replace, create) = match statement {
             SqlStatement::CreateView {
-                view, query_sql, ..
+                view,
+                query_sql,
+                properties: options,
+                ..
             } => {
                 let name = view
                     .name
@@ -649,7 +656,7 @@ impl SessionContext {
                     view.temporary,
                     view.if_not_exists,
                     view.or_replace,
-                    Some((query_sql, cols)),
+                    Some((query_sql, cols, options)),
                 )
             }
             SqlStatement::DropView {
@@ -737,11 +744,8 @@ impl SessionContext {
             if let Some((md, _)) = &current
                 && (create.is_none() || replace)
             {
-                self.check_owner(
-                    &name,
-                    md.properties.get("goose.managed_by").map(String::as_str),
-                )
-                .map_err(DataFrameError::from_io)?;
+                self.check_owner(&name, md.properties.get(MANAGED_BY).map(String::as_str))
+                    .map_err(DataFrameError::from_io)?;
             }
             if create.is_none() {
                 if current.is_some() {
@@ -762,7 +766,8 @@ impl SessionContext {
                 }
                 exn::bail!(missing());
             }
-            if let Some((_, tag)) = current {
+            if let Some((md, tag)) = current {
+                properties = md.properties;
                 if conditional {
                     return Ok(unchanged);
                 }
@@ -777,9 +782,26 @@ impl SessionContext {
             key = format!("{}.{}.{leaf}", m.alias, id.namespace.join("\x1f"));
             target = Some((store, id, m.alias.clone()));
         }
-        let Some((sql, cols)) = create else {
+        let Some((sql, cols, options)) = create else {
             exn::bail!(missing())
         };
+        let pinned = cols.is_some();
+        properties.extend(options);
+        // Recompute the marker from the replacement definition, even for an inherited key.
+        properties.remove(PINNED_COLUMNS);
+        if pinned {
+            properties.insert(PINNED_COLUMNS.into(), "pinned".into());
+        }
+        if !temp && let goose_ir::WriteOriginWire::Managed(owner) = &self.write_origin {
+            let stored = properties
+                .entry(MANAGED_BY.into())
+                .or_insert_with(|| owner.clone());
+            if stored != owner {
+                exn::bail!(DataFrameError::access_denied(
+                    "View owner does not match write origin"
+                ));
+            }
+        }
         let child = self.view_scope(&key, db.clone(), ns.clone(), !temp)?;
         let mut plan = child.checked_view_plan(&name, &sql)?;
         child.expand_dynamic_views(&mut plan)?;
@@ -817,7 +839,8 @@ impl SessionContext {
                 id.namespace.clone(),
                 now,
             )
-            .with_default_catalog(alias);
+            .with_default_catalog(alias)
+            .with_properties(properties);
             store
                 .publish(id, req, expected)
                 .map_err(DataFrameError::from_io)?;
@@ -825,6 +848,7 @@ impl SessionContext {
             Arc::make_mut(&mut self.runtime).temp_views.insert(
                 name.clone(),
                 TempView {
+                    pinned,
                     sql,
                     schema: schema.with_qualifier(&name),
                     database: db,

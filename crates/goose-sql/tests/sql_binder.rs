@@ -1636,7 +1636,15 @@ fn view_statements_and_dependencies() {
         assert!(goose_sql::statement_sources(sql).unwrap().read_only);
         sql_to_plan(sql, &catalog).unwrap();
     }
-    let create = "CREATE VIEW IF NOT EXISTS v (a) AS SELECT 1";
+    for sql in [
+        "CREATE TEMP VIEW v WITH ('comment'='lost') AS SELECT 1",
+        "CREATE VIEW v WITH (flag) AS SELECT 1",
+        "CREATE VIEW v WITH ('a'=1,'a'=2) AS SELECT 1",
+        "CREATE VIEW v WITH (a=(1,2)) AS SELECT 1",
+    ] {
+        assert!(sql_to_plan(sql, &catalog).is_err(), "{sql}");
+    }
+    let create = "CREATE VIEW IF NOT EXISTS v (a) WITH ('comment'='note') AS SELECT 1";
     assert!(matches!(
         sql_to_plan(create, &catalog).unwrap(),
         SqlStatement::CreateView { .. }

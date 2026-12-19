@@ -85,10 +85,11 @@ fn statement_body(i: Grammar<'_>) -> Parsed<'_, Statement> {
 
 fn create_view(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let aliases = rule! {"(" ~ ^#comma1(ident,false) ~ ^")"}.map(|(_, v, _)| v);
+    let options = storage::options;
     let body = spanned(query);
-    let (rest, (_, replace, temp, _, absent, name, columns, _, (q, query_sql_span))) = rule! {
+    let (rest, (_, replace, temp, _, absent, name, columns, props, _, (q, query_sql_span))) = rule! {
         "CREATE" ~ ("OR" ~ "REPLACE")? ~ ("TEMP" | "TEMPORARY")? ~ "VIEW"
-        ~ ("IF" ~ ^"NOT" ~ ^"EXISTS")? ~ ^#name ~ #aliases? ~ ^"AS" ~ ^#body
+        ~ ("IF" ~ ^"NOT" ~ ^"EXISTS")? ~ ^#name ~ #aliases? ~ ("WITH" ~ ^#options)? ~ ^"AS" ~ ^#body
     }
     .parse(i)?;
     if replace.is_some()
@@ -102,6 +103,7 @@ fn create_view(i: Grammar<'_>) -> Parsed<'_, Statement> {
     Ok((
         rest,
         Statement::CreateView(Box::new(crate::ddl::ParsedCreateView {
+            options: props.map(|(_, opts)| opts).unwrap_or_default(),
             name,
             columns,
             query: Box::new(q),
