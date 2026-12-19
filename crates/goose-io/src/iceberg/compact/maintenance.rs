@@ -334,7 +334,7 @@ fn expire_snapshots_with_backend(
 
             let mut files_deleted = 0usize;
             let mut bytes_freed = 0u64;
-            let canonical = crate::canonicalize_remote_uri(&metadata.location)?;
+            let canonical = object_key(&metadata.location)?;
             let prefix = format!("{}/", canonical.trim_end_matches('/'));
             for key in expired_keys {
                 if kept_keys.contains(&key) || !key.starts_with(&prefix) {
@@ -364,7 +364,8 @@ fn expire_snapshots_with_backend(
 }
 
 /// Identifies (and unless `dry_run` is true, deletes) unreferenced orphan files under
-/// `table_dir/data` and `table_dir/metadata` older than `older_than_ms`.
+/// `table_dir/data` and `table_dir/metadata` older than the age `older_than_ms` (default 72 hours,
+/// minimum 24 hours).
 ///
 /// Runs as an ad-hoc writer, so a table owned by a manager rejects it.
 pub fn remove_orphan_files(
@@ -375,12 +376,23 @@ pub fn remove_orphan_files(
     remove_orphan_files_local(table_dir, older_than_ms, dry_run, &WriteOriginWire::Adhoc)
 }
 
+pub fn orphan_cutoff_ms(age: Option<i64>, origin: &WriteOriginWire) -> exn::Result<i64, IoError> {
+    let age = age.unwrap_or(259_200_000);
+    if age < 86_400_000 && origin != &WriteOriginWire::Override {
+        exn::bail!(IoError::invalid_sql(
+            "Orphan retention requires at least 24 hours"
+        ))
+    }
+    Ok(current_timestamp_ms().saturating_sub(age))
+}
+
 fn remove_orphan_files_local(
     table_dir: &Path,
     older_than_ms: Option<i64>,
     dry_run: bool,
     origin: &WriteOriginWire,
 ) -> exn::Result<OrphanFilesReport, IoError> {
+    let cutoff_ms = orphan_cutoff_ms(older_than_ms, origin)?;
     let t0 = Instant::now();
     let _lock = lock_sink_target(table_dir)?;
     validate_maintenance_layout(table_dir)?;
@@ -446,7 +458,7 @@ fn remove_orphan_files_local(
                 ))));
             }
         };
-        if let Some(cutoff_ms) = older_than_ms {
+        {
             let mtime_ms = md
                 .modified()
                 .ok()
@@ -526,6 +538,7 @@ fn remove_orphan_files_remote(
     dry_run: bool,
     origin: &WriteOriginWire,
 ) -> exn::Result<OrphanFilesReport, IoError> {
+    let cutoff = orphan_cutoff_ms(older_than_ms, origin)?;
     let t0 = Instant::now();
     let mut head = backend.load_for_write("No Iceberg table found", origin)?;
     let CompactBackend::Remote {
@@ -539,12 +552,6 @@ fn remove_orphan_files_remote(
     let mut live_keys = referenced_keys(&head)?;
     // Staged files are invisible to the head. Writers taking longer than the retention window
     // need a longer cutoff to protect their earliest uploads until commit.
-    const MIN_ORPHAN_AGE_MS: i64 = 3_600_000;
-    let now = current_timestamp_ms();
-    let cutoff = older_than_ms
-        .unwrap_or_else(|| now.saturating_sub(86_400_000))
-        .min(now.saturating_sub(MIN_ORPHAN_AGE_MS));
-
     let mut all_entries = Vec::new();
     for sub in ["data", "metadata"] {
         let sub_uri = child_uri(&head.metadata.location, sub);
@@ -561,6 +568,15 @@ fn remove_orphan_files_remote(
     let mut bytes_reclaimed = 0u64;
     let mut last_head_refresh: Option<Instant> = None;
     for entry in all_entries {
+        if !crate::is_remote_uri(&entry.uri)
+            && (Path::new(&entry.uri)
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                || !Path::new(&object_key(&entry.uri)?)
+                    .starts_with(object_key(&head.metadata.location)?))
+        {
+            continue;
+        }
         if entry.is_dir
             || live_keys.contains(&entry.uri)
             || entry
@@ -736,8 +752,8 @@ fn remote_live_files(
     let metadata = &head.metadata;
     let mut keys =
         collect_remote_snapshot_keys(obj_store, &metadata.location, &metadata.snapshots)?;
-    keys.insert(crate::canonicalize_remote_uri(&head.prev_meta_uri)?);
-    keys.insert(crate::canonicalize_remote_uri(&child_uri(
+    keys.insert(object_key(&head.prev_meta_uri)?);
+    keys.insert(object_key(&child_uri(
         &metadata.location,
         "metadata/version-hint.text",
     ))?);
@@ -802,7 +818,7 @@ fn protect_remote_metadata_files(
 ) -> exn::Result<(), IoError> {
     for (_, raw_uri) in protected_metadata_uris(metadata)? {
         let uri = resolve_iceberg_location(Path::new(""), Some(&metadata.location), &raw_uri);
-        keys.insert(crate::canonicalize_remote_uri(&uri)?);
+        keys.insert(object_key(&uri)?);
     }
     Ok(())
 }
@@ -891,9 +907,7 @@ fn collect_remote_snapshot_keys(
             }
         }
     }
-    keys.into_iter()
-        .map(|key| crate::canonicalize_remote_uri(&key))
-        .collect()
+    keys.into_iter().map(|key| object_key(&key)).collect()
 }
 
 fn collect_regular_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> exn::Result<(), IoError> {
@@ -916,4 +930,20 @@ fn collect_regular_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> exn::R
         }
     }
     Ok(())
+}
+
+/// Local listings return absolute paths even when manifests use file URIs.
+fn object_key(uri: &str) -> exn::Result<String, IoError> {
+    if crate::is_remote_uri(uri) {
+        crate::canonicalize_remote_uri(uri)
+    } else {
+        let path = crate::local_path_from_location(uri)?;
+        let resolved = crate::LocalPathPolicy::resolve_path(&path)?;
+        if path != resolved {
+            exn::bail!(IoError::invalid_sql(
+                "Expected a canonical local Iceberg object path"
+            ))
+        }
+        Ok(resolved.to_string_lossy().into_owned())
+    }
 }

@@ -80,6 +80,7 @@ pub(crate) fn catalog_error(err: &CatalogError) -> IoError {
         CatalogError::AlreadyExists(_) | CatalogError::CommitConflict { .. } => {
             IoError::cas_conflict(message)
         }
+        CatalogError::AmbiguousIdentifier(_) => IoError::invalid_sql(message),
         CatalogError::NotFound(_) => IoError::table_not_found(message),
         CatalogError::OwnershipConflict { .. } => IoError::access_denied(message),
     }

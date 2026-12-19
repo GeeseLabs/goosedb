@@ -47,7 +47,6 @@ use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
 use crate::sink::ensure_directories;
 use crate::sink::lock_sink_target;
-use crate::sink::new_run_id;
 
 impl IcebergTableWriter {
     /// Creates an empty Apache Iceberg v2 or v3 table at a local path or remote object-storage URI
@@ -90,12 +89,9 @@ impl IcebergTableWriter {
         let now_ms = current_timestamp_ms();
 
         if let Some(target) = &options.iceberg_catalog {
-            let catalog = crate::iceberg::directory_catalog::CatalogCommit::open(
-                target,
-                location,
-                credentials,
-            )?
-            .with_write_origin(&options.write_origin);
+            let catalog =
+                crate::iceberg::s3_cas_catalog::CatalogCommit::open(target, location, credentials)?
+                    .with_write_origin(&options.write_origin);
             let remote = is_remote_uri(location);
             let table_uri = if remote {
                 location.trim_end_matches('/').to_owned()
@@ -116,11 +112,10 @@ impl IcebergTableWriter {
                     conflict_label: &redact_uri(location),
                 },
             )?;
-            return catalog.publish(
-                &new_run_id(),
-                built.next_ver,
-                serialize_iceberg_metadata_json(&built.metadata, built.prior_log)?,
-            );
+            return catalog.publish(serialize_iceberg_metadata_json(
+                &built.metadata,
+                built.prior_log,
+            )?);
         }
 
         if !is_remote_uri(location) {

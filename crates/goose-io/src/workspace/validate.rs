@@ -347,7 +347,10 @@ impl WorkspaceSpec {
                         goose_sample::validate_scale_factor(*sf)?;
                     }
                 }
-                CatalogSpec::Remote { compute, .. } => {
+                CatalogSpec::Remote {
+                    connection: compute,
+                    ..
+                } => {
                     if posture == TrustPosture::RemoteUntrusted {
                         exn::bail!(IoError::access_denied(
                             "Remote compute bindings are client-only"
@@ -369,13 +372,6 @@ impl WorkspaceSpec {
                     reference(auth)?;
                 }
                 CatalogSpec::Iceberg {
-                    uri,
-                    auth,
-                    read_only,
-                    limits,
-                    ..
-                }
-                | CatalogSpec::IcebergS3 {
                     uri,
                     auth,
                     read_only,
@@ -407,7 +403,10 @@ impl WorkspaceSpec {
                             }
                         }
                     } else {
-                        if matches!(catalog, CatalogSpec::IcebergS3 { .. })
+                        if matches!(catalog, CatalogSpec::Iceberg { .. })
+                            && crate::is_remote_uri(uri)
+                            && !uri.starts_with("https://")
+                            && !uri.starts_with("http://")
                             && !crate::iceberg::s3_cas_catalog::is_s3_warehouse_uri(uri)
                         {
                             exn::bail!(IoError::invalid_sql(

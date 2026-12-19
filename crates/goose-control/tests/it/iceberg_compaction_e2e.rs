@@ -113,6 +113,14 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
     // Plant an unreferenced orphan file in `data/` to verify orphan GC
     let orphan_path = table_dir.join("data/stray-orphan.parquet");
     std::fs::write(&orphan_path, b"not-referenced-by-any-snapshot").unwrap();
+    // REMOVE_ORPHANS without an explicit retention uses the 72-hour default; backdate the
+    // planted orphan well past that window so it is eligible for deletion.
+    std::fs::File::options()
+        .write(true)
+        .open(&orphan_path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
 
     let token = "maintenance-test-token";
     let control = ControlPlane::new(ControlPlaneConfig {

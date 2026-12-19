@@ -636,7 +636,7 @@ impl SessionContext {
             ));
         }
         if let Some(location) = self
-            .catalog_mutation(name, mount, namespace, table, true, purge)
+            .catalog_mutation(name, mount, namespace, table, true)
             .map_err(DataFrameError::from_io)?
         {
             self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &location));
@@ -644,7 +644,7 @@ impl SessionContext {
             self.storage_committed(&location);
             return Ok(Some(format!("Dropped table '{name}'")));
         }
-        if mount.kind == goose_io::mounts::MountKind::IcebergS3 {
+        if mount.kind == goose_io::mounts::MountKind::Iceberg {
             let credentials = self
                 .mount_credentials(mount, &mount.source)
                 .map_err(DataFrameError::from_io)?;
@@ -827,11 +827,8 @@ impl SessionContext {
             TableStorageOwnership::Directory { location } => {
                 self.validate_sink_path(location, true)?;
                 for mount in self.runtime.mounts().iter() {
-                    if matches!(
-                        mount.kind,
-                        goose_io::mounts::MountKind::IcebergDirectory
-                            | goose_io::mounts::MountKind::IcebergS3
-                    ) && location_within_directory(location, &mount.source)
+                    if matches!(mount.kind, goose_io::mounts::MountKind::Iceberg)
+                        && location_within_directory(location, &mount.source)
                     {
                         exn::bail!(DataFrameError::invalid_sql(format!(
                             "Refusing to PURGE table '{name}' at a mount or namespace root"

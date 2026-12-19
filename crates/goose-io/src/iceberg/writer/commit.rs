@@ -116,12 +116,8 @@ impl IcebergTableWriter {
             .iceberg_catalog
             .as_deref()
             .map(|target| {
-                crate::iceberg::directory_catalog::CatalogCommit::open(
-                    target,
-                    &table_uri,
-                    credentials,
-                )
-                .map(|catalog| catalog.with_write_origin(&options.write_origin))
+                crate::iceberg::s3_cas_catalog::CatalogCommit::open(target, &table_uri, credentials)
+                    .map(|catalog| catalog.with_write_origin(&options.write_origin))
             })
             .transpose()?;
         validate_format_version(options.effective_iceberg_format_version())?;
@@ -257,7 +253,7 @@ impl IcebergTableWriter {
             let bytes = serialize_iceberg_metadata_json(&metadata, prior_log)?;
             // Publication may succeed before its response is lost.
             artifacts.paths.clear();
-            catalog.publish(&commit_id, next_ver, bytes)?;
+            catalog.publish(bytes)?;
         } else {
             write_metadata_and_hint(&meta_dir, next_ver, &metadata, prior_log)?;
             artifacts.paths.clear();

@@ -316,11 +316,7 @@ impl SessionContext {
         let catalog_destination =
             self.runtime_mount_for_table(name)
                 .is_some_and(|(mount, _, _)| {
-                    matches!(
-                        mount.kind,
-                        goose_io::mounts::MountKind::IcebergDirectory
-                            | goose_io::mounts::MountKind::IcebergS3
-                    )
+                    matches!(mount.kind, goose_io::mounts::MountKind::Iceberg)
                 });
         let (location, format) = if temporary {
             (format!("memory://{name}"), SinkFormat::Memory)

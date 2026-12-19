@@ -517,7 +517,7 @@ fn draft_schema_is_closed_and_all_references_resolve() {
             .as_array()
             .unwrap()
             .len(),
-        8
+        7
     );
     assert_eq!(
         schema["$defs"]["ProfileOverlay"]["additionalProperties"],
@@ -813,4 +813,15 @@ profiles:
         Some(true)
     );
     assert!(parse_str(&config.replace("read_only: false", "writable: true"), Yaml).is_err());
+}
+
+#[test]
+fn legacy_mount_spellings_serialize_to_the_canonical_names() {
+    for kind in ["iceberg-s3", "iceberg_s3", "iceberg"] {
+        let spec=parse_str(&format!("version: 1\ncatalogs:\n  lake: {{type: {kind}, uri: 's3://bucket/wh'}}\n  other: {{type: remote, compute: sg}}"),Yaml).unwrap();
+        let v = serde_json::to_value(spec.catalogs).unwrap();
+        assert_eq!(v["lake"]["type"], "iceberg");
+        assert_eq!(v["other"]["connection"], "sg");
+        assert!(v["other"].get("compute").is_none());
+    }
 }

@@ -432,7 +432,6 @@ fn spawn_auto_compact(
                             if !matches!(
                                 rec.kind,
                                 goose_control::TableKind::Iceberg
-                                    | goose_control::TableKind::IcebergS3
                             ) || rec.pinned_snapshot_id().is_some()
                             {
                                 continue;

@@ -54,7 +54,6 @@ pub enum TableKind {
     Parquet,
     Iceberg,
     IcebergRest,
-    IcebergS3,
     Csv,
     Tsv,
     Jsonl,
@@ -72,7 +71,6 @@ impl TableKind {
             TableKind::Parquet => "parquet",
             TableKind::Iceberg => "iceberg",
             TableKind::IcebergRest => "iceberg_rest",
-            TableKind::IcebergS3 => "iceberg-s3",
             TableKind::Csv => "csv",
             TableKind::Tsv => "tsv",
             TableKind::Jsonl => "jsonl",
@@ -277,8 +275,6 @@ impl TableRecord {
         record.namespace = Some(namespace);
         if mount.kind == MountKind::IcebergRest {
             record.kind = TableKind::IcebergRest;
-        } else if mount.kind == MountKind::IcebergS3 {
-            record.kind = TableKind::IcebergS3;
         }
         record
     }
@@ -1084,7 +1080,7 @@ fn mounted_table(
     namespace: Option<&str>,
     table: &str,
 ) -> exn::Result<Option<ResolvedCatalogTable>, ControlError> {
-    let namespace = if is_rest_mount(mount) || mount.kind == MountKind::IcebergS3 {
+    let namespace = if is_rest_mount(mount) || mount.kind == MountKind::Iceberg {
         Some(namespace.unwrap_or("default"))
     } else if mount.kind == MountKind::Sample {
         namespace.filter(|&ns| ns != "main" && ns != "default")
