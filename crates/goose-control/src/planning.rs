@@ -43,6 +43,20 @@ impl ControlSchemaProvider<'_> {
 }
 
 impl SchemaProvider for ControlSchemaProvider<'_> {
+    fn bind_catalog_definition(
+        &self,
+        name: &str,
+        sql: &str,
+    ) -> exn::Result<Option<goose_ir::LogicalPlan>, goose_sql::SqlError> {
+        self.validate_source_read()?;
+        let plan = self.session.bind_catalog_definition(name, sql)?;
+        if let Some(plan) = &plan {
+            for source in plan.referenced_tables() {
+                self.check_source(&source)?;
+            }
+        }
+        Ok(plan)
+    }
     fn candidate_table_names(&self, scope: &[String]) -> Vec<String> {
         if !self.query_read {
             return Vec::new();
@@ -392,17 +406,13 @@ impl QueryPreview {
                     }
                     ContextStatement::ShowDatabases => "ShowDatabases",
                     ContextStatement::ShowSchemas { .. } => "ShowSchemas",
-                    ContextStatement::ShowViewsFrom { .. } => exn::bail!(
-                        ControlError::invalid_sql("VIEW statements are not supported yet")
-                    ),
+                    ContextStatement::ShowViewsFrom { .. } => "ShowViews",
                     ContextStatement::ShowTablesFrom { .. } => "ShowTables",
                 }
             }
-            SqlStatement::ShowViews
-            | SqlStatement::CreateView { .. }
-            | SqlStatement::DropView { .. } => exn::bail!(ControlError::invalid_sql(
-                "VIEW statements are not supported yet"
-            )),
+            SqlStatement::ShowViews => "ShowViews",
+            SqlStatement::CreateView { .. } => "CreateView",
+            SqlStatement::DropView { .. } => "DropView",
             SqlStatement::ShowTables => "ShowTables",
             SqlStatement::DescribeTable { .. } => "DescribeTable",
             SqlStatement::CreateTable { .. } => "CreateTable",
@@ -706,10 +716,31 @@ impl ControlPlane {
             SqlStatement::DescribeTable { table_name } => {
                 self.check_table_location(state, table_name, TableAccess::Select)?
             }
-            SqlStatement::DropTable { name, .. } | SqlStatement::CreateTable { name, .. } => {
+            SqlStatement::CreateView { view, input, .. } => {
+                let name = view
+                    .name
+                    .0
+                    .iter()
+                    .map(|id| {
+                        if id.quote_style.is_none() {
+                            id.value.to_ascii_lowercase()
+                        } else {
+                            id.value.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(".");
+                self.check_table_location(state, &name, TableAccess::Write)?;
+                for source in input.referenced_tables() {
+                    self.check_table_location(state, &source, TableAccess::Select)?;
+                }
+            }
+            SqlStatement::DropView { name, .. }
+            | SqlStatement::DropTable { name, .. }
+            | SqlStatement::CreateTable { name, .. } => {
                 self.check_table_location(state, name, TableAccess::Write)?
             }
-            SqlStatement::ShowTables => {
+            SqlStatement::ShowViews | SqlStatement::ShowTables => {
                 let runtime = state.session.runtime_context();
                 if let Some(mount) = runtime
                     .database()
@@ -750,7 +781,8 @@ impl ControlPlane {
                     ContextStatement::ShowSchemas { database } => {
                         database.as_deref().or(runtime.database())
                     }
-                    ContextStatement::ShowTablesFrom { database, .. } => Some(database.as_str()),
+                    ContextStatement::ShowViewsFrom { database, .. }
+                    | ContextStatement::ShowTablesFrom { database, .. } => Some(database.as_str()),
                     _ => None,
                 };
                 if let Some(mount) = alias.and_then(|a| runtime.mounts().resolve(a)) {
@@ -823,6 +855,23 @@ impl ControlPlane {
                 result
                     .inspect(self, &preview, &statement)
                     .map_err(|e| ControlError::in_script(e, bound, offset))?;
+            }
+            // The preview has its own session. Only TEMP view DDL is safe here:
+            // subsequent statements can bind it without publishing catalog changes.
+            if matches!(&statement, SqlStatement::CreateView {view,..} if view.temporary)
+                || matches!(
+                    &statement,
+                    SqlStatement::DropView {
+                        temporary: true,
+                        ..
+                    }
+                )
+            {
+                preview
+                    .session
+                    .execute_direct_ddl_or_metadata(statement, |_| None)
+                    .map_err(ControlError::from_dataframe)?;
+                continue;
             }
             let created = match statement {
                 SqlStatement::CreateTable {
@@ -1010,12 +1059,10 @@ impl ControlPlane {
                     format,
                 }),
             ),
-            SqlStatement::ShowViews
+            direct @ (SqlStatement::ShowViews
             | SqlStatement::CreateView { .. }
-            | SqlStatement::DropView { .. } => exn::bail!(ControlError::invalid_sql(
-                "VIEW statements are not supported yet"
-            )),
-            direct @ (SqlStatement::Context(_)
+            | SqlStatement::DropView { .. }
+            | SqlStatement::Context(_)
             | SqlStatement::LoadSample(_)
             | SqlStatement::ShowTables
             | SqlStatement::DescribeTable { .. }

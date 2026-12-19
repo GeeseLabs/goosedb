@@ -66,6 +66,11 @@ pub use deletion_vector::decode_deletion_vector_v1;
 pub use deletion_vector::encode_deletion_vector_v1;
 pub use deletion_vector::read_puffin_deletion_vector;
 pub use deletion_vector::write_puffin_deletion_vectors;
+// Share the catalog's view request and metadata types with SQL execution.
+pub use goose_iceberg_catalog::CreateViewRequest;
+pub use goose_iceberg_catalog::ReplaceViewRequest;
+pub use goose_iceberg_spec::ViewMetadata;
+pub use goose_iceberg_spec::ViewRepresentation;
 pub use metadata::IcebergSnapshot;
 pub use metadata::IcebergSnapshotSelector;
 pub use metadata::IcebergTableMetadata;

@@ -259,6 +259,15 @@ impl SessionContext {
                 let Some(loaded) = catalog.load_table(&id.namespace, &id.name).map_err(io)? else {
                     return Ok(None);
                 };
+                self.check_owner(
+                    name,
+                    loaded
+                        .metadata
+                        .json()
+                        .pointer("/properties/goose.managed_by")
+                        .and_then(|o| o.as_str()),
+                )
+                .map_err(io)?;
                 let location = loaded
                     .metadata
                     .json()
@@ -284,6 +293,8 @@ impl SessionContext {
                 mount.kind,
                 MountKind::IcebergDirectory | MountKind::IcebergRest
             ) {
+                self.catalog_mutation(name, mount, namespace, table, false, false)
+                    .map_err(io)?;
                 exn::bail!(DataFrameError::invalid_sql(
                     "Maintenance for named Iceberg catalog tables requires a catalog commit"
                 ));
@@ -352,7 +363,8 @@ impl SessionContext {
         options: ContextOptions,
         schema: Schema,
     ) -> exn::Result<SqlOutput, DataFrameError> {
-        let options = OptimizeOptions::from_sql(options)?;
+        let mut options = OptimizeOptions::from_sql(options)?;
+        options.data_config.write_origin = self.write_origin.clone();
         let target = self.resolve_optimize_location(kind, target.as_ref())?;
         let result = execute_optimize_target(&target, &options, &[], self.config.num_drivers);
         if !options.dry_run {

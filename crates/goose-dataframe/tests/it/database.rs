@@ -1026,6 +1026,9 @@ read_only=false
 "#;
     session.apply_workspace_text(bindings).unwrap();
     for sql in [
+        "CREATE VIEW prod.v AS SELECT * FROM events.src",
+        "DROP VIEW prod.v",
+        "SHOW VIEWS FROM prod",
         "CREATE TABLE prod.t AS SELECT 1 AS id",
         "CREATE OR REPLACE TABLE prod.t AS SELECT * FROM events.src",
         "INSERT INTO prod.t SELECT * FROM events.src",
@@ -1038,6 +1041,11 @@ read_only=false
         assert_eq!(route.workspace.defaults.read_only, None);
     }
     for (sql, reason) in [
+        ("CREATE VIEW locked.v AS SELECT 1", "locked"),
+        (
+            "CREATE VIEW prod.v AS SELECT * FROM archive.src",
+            "multiple compute",
+        ),
         ("DROP TABLE locked.t", "locked"),
         ("INSERT INTO prod.t SELECT * FROM locked.src", "locked"),
         (

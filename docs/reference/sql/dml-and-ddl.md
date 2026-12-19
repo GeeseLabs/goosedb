@@ -67,7 +67,7 @@ COPY orders FROM './custom/batch.bcol' (FORMAT bcol);
 
 ## Storage & Sink Options
 
-A column declaration accepts at most one nullability constraint (`NULL` or `NOT NULL`). Pass table and sink options via `WITH (...)`, `OPTIONS (...)`, `TBLPROPERTIES (...)`, or `COPY ... (...)`:
+A column declaration accepts at most one nullability constraint (`NULL` or `NOT NULL`). Unrecognized keys in `TBLPROPERTIES` become Iceberg table properties on creation and require an Iceberg target. Pass table and sink options via `WITH (...)`, `OPTIONS (...)`, `TBLPROPERTIES (...)`, or `COPY ... (...)`:
 
 | Option | Aliases | Values / Scope |
 | --- | --- | --- |

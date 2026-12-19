@@ -361,6 +361,7 @@ async fn test_iceberg_rest_catalog_discovery_query_and_maintenance_e2e() {
             200,
             json!({"identifiers": [{"namespace": ["analytics", "events_db"], "name": "events"}]}).to_string(),
         ),
+        path if path.contains("/views") => (405, json!({"error":"unsupported"}).to_string()),
         "/v1/namespaces/analytics%1Fevents_db/tables/events" => (
             200,
             json!({"metadata-location":meta_uri_bg,"config":{"s3.access-key-id":"fixture-default-id","s3.secret-access-key":"fixture-default-key"},

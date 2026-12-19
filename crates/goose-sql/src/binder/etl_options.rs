@@ -543,6 +543,43 @@ impl EtlOptionBuilder {
         Ok(())
     }
 
+    pub(super) fn table_properties(
+        &mut self,
+        props: Vec<SqlOption>,
+        options: &mut Vec<SqlOption>,
+    ) -> exn::Result<(), SqlError> {
+        for prop in props {
+            let key = prop.key_text().into_owned();
+            if option_slot(&key).is_some()
+                || key.to_ascii_lowercase().starts_with("summary.")
+                || key
+                    .split_once('.')
+                    .is_some_and(|(prefix, _)| column_setting(prefix).is_some())
+            {
+                options.push(prop);
+                continue;
+            }
+            let OptionValue::Scalar(value) = prop.value else {
+                exn::bail!(
+                    SqlError::invalid_sql("Table property requires a scalar value")
+                        .with_span(prop.span)
+                )
+            };
+            if self
+                .options
+                .iceberg_table_properties
+                .insert(key.clone(), value.into_text())
+                .is_some()
+            {
+                exn::bail!(
+                    SqlError::invalid_sql(format!("Duplicate table property '{key}'"))
+                        .with_span(prop.span)
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn apply(
         &mut self,
         options: Vec<SqlOption>,

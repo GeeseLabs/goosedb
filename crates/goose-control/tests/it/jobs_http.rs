@@ -2906,3 +2906,54 @@ async fn notebook_describe_records_the_views_physical_sources() {
     }
     server.stop().await;
 }
+
+#[tokio::test]
+async fn sql_views_managed_origin() {
+    let anonymous = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    for path in ["/api/v1/query", "/api/v1/jobs"] {
+        for origin in [json!({"managed":"gooseflow"}), json!("override")] {
+            let (status, page) = call(
+                &anonymous.url(),
+                "POST",
+                path,
+                Some(json!({"sql":"SELECT 1","write_origin":origin})),
+            )
+            .await;
+            assert_eq!(status, 403, "{page}");
+        }
+    }
+    anonymous.stop().await;
+    for grant in [false, true] {
+        let mut principal = Principal::operator();
+        if grant {
+            principal.roles.push("managed-writer:gooseflow".into());
+        }
+        let mut tokens = StaticTokens::default();
+        tokens.add("test-only", principal).unwrap();
+        let options = JobOptions {
+            authenticator: Some(Authenticator::Static(tokens)),
+            ..Default::default()
+        };
+        let control = ControlPlane::new(Default::default())
+            .with_job_store(Arc::new(MemoryJobStore::new(8)), options)
+            .unwrap();
+        let server = TestHttpServer::start(control).await;
+        for path in ["/api/v1/query", "/api/v1/jobs"] {
+            for owner in ["gooseflow", "other"] {
+                let (status, page) = call(
+                    &server.url(),
+                    "POST",
+                    path,
+                    Some(json!({"sql":"SELECT 1","write_origin":{"managed":owner}})),
+                )
+                .await;
+                if grant && owner == "gooseflow" {
+                    assert!((200..300).contains(&status), "{page}");
+                } else {
+                    assert_eq!(status, 403, "{page}");
+                }
+            }
+        }
+        server.stop().await;
+    }
+}

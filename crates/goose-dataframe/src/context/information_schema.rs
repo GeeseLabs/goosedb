@@ -40,6 +40,7 @@ pub fn is_information_schema_table(name: &str) -> bool {
 pub(super) enum InformationView {
     Schemata,
     Tables,
+    Views,
     Columns,
 }
 
@@ -49,6 +50,7 @@ impl InformationView {
         match name.strip_prefix("information_schema.")? {
             "schemata" => Some(Self::Schemata),
             "tables" => Some(Self::Tables),
+            "views" => Some(Self::Views),
             "columns" => Some(Self::Columns),
             _ => None,
         }
@@ -57,7 +59,9 @@ impl InformationView {
     pub(super) fn schema(&self) -> Schema {
         let names: &[&str] = match self {
             Self::Schemata => &["catalog_name", "schema_name"],
-            Self::Tables => &["table_catalog", "table_schema", "table_name", "table_type"],
+            Self::Tables | Self::Views => {
+                &["table_catalog", "table_schema", "table_name", "table_type"]
+            }
             Self::Columns => &[
                 "table_catalog",
                 "table_schema",
@@ -99,6 +103,29 @@ impl InformationView {
             }
         } else {
             // Each mount is resolved under this caller's location and credential policy.
+            if matches!(self, Self::Tables | Self::Views) {
+                for m in ctx
+                    .runtime
+                    .mounts()
+                    .catalogs()
+                    .filter(|m| ctx.visible_mount(m))
+                {
+                    // Match catalog_metadata: one unavailable mount must not hide the rest.
+                    let Ok(entries) = ctx.catalog_views(&m.alias, None) else {
+                        continue;
+                    };
+                    for (n, ns) in entries {
+                        if !ns.is_empty() {
+                            rows.push(vec![
+                                text(m.alias.clone()),
+                                text(ns.replace('\x1f', ".")),
+                                text(n),
+                                text("VIEW".into()),
+                            ]);
+                        }
+                    }
+                }
+            }
             for (parts, schema) in ctx.catalog_metadata().tables {
                 let Some((table, path)) = parts.split_last() else {
                     continue;
@@ -115,7 +142,12 @@ impl InformationView {
                         text(table.to_owned()),
                     ]
                 };
-                if matches!(self, Self::Tables) {
+                if matches!(self, Self::Views)
+                    && !(path.is_empty() && ctx.view_schema(table).is_some())
+                {
+                    continue;
+                }
+                if matches!(self, Self::Tables | Self::Views) {
                     let mut row = identifier();
                     let temporary = path.is_empty()
                         && ctx

@@ -188,6 +188,7 @@ fn column(i: Grammar<'_>) -> Parsed<'_, Column> {
 }
 enum StorageClause {
     OrderBy(Vec<crate::ast::OrderByExpr>),
+    TableProperties(Vec<SqlOption>),
     Options(Vec<SqlOption>),
     Named(SqlOption),
     Partition(Vec<PartitionExpr>, Vec<Column>, SourceSpan),
@@ -265,8 +266,10 @@ fn partition_field(i: Grammar<'_>) -> Parsed<'_, (PartitionExpr, Option<Column>)
     rule! {#transform | #single | #typed}.parse(i)
 }
 fn clause(i: Grammar<'_>) -> Parsed<'_, StorageClause> {
-    let opts = rule! {("OPTIONS" | "WITH" | "TBLPROPERTIES") ~ ^#options}
-        .map(|(_, opts)| StorageClause::Options(opts));
+    let props =
+        rule! {"TBLPROPERTIES" ~ ^#options}.map(|(_, opts)| StorageClause::TableProperties(opts));
+    let opts =
+        rule! {("OPTIONS" | "WITH") ~ ^#options}.map(|(_, opts)| StorageClause::Options(opts));
     let location = rule! {"LOCATION" ~ ^#string_atom}.map(|(_, s)| ("location", s));
     let using = rule! {"USING" ~ ^#atom}.map(|(_, v)| ("format", v));
     let stored = rule! {"STORED" ~ ^"AS" ~ ^#atom}.map(|(_, _, v)| ("format", v));
@@ -305,7 +308,7 @@ fn clause(i: Grammar<'_>) -> Parsed<'_, StorageClause> {
         .map(|(_, _, clause)| clause);
     let order = rule! {"ORDER" ~ ^"BY" ~ ^#comma1(query::order,false)}
         .map(|(_, _, v)| StorageClause::OrderBy(v));
-    rule! {#order | #opts | #named | #partition}.parse(i)
+    rule! {#order | #props | #opts | #named | #partition}.parse(i)
 }
 
 pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
@@ -337,6 +340,7 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
         col
     };
     let columns = declared.map(|cols| cols.into_iter().map(&mut take_column).collect());
+    let mut table_properties = Vec::new();
     let mut order_by = Vec::new();
     for clause in clauses {
         match clause {
@@ -349,6 +353,7 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
                 }
                 order_by = v;
             }
+            StorageClause::TableProperties(opts) => table_properties.extend(opts),
             StorageClause::Options(opts) => options.extend(opts),
             StorageClause::Named(opt) => options.push(opt),
             StorageClause::Partition(fields, cols, span) => {
@@ -375,6 +380,7 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
     Ok((
         rest,
         Statement::Create(Box::new(ParsedCreate {
+            table_properties,
             order_by,
             temporary: temp.is_some(),
             table_name,

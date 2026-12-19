@@ -233,7 +233,7 @@ async fn s3_cas_adapter_namespace_table_crud_and_rename_over_mock_s3() {
         );
 
         catalog
-            .drop_table(&ns_root, "orders_archived", true)
+            .drop_table_with_origin(&ns_root, "orders_archived", true, &WriteOriginWire::Adhoc)
             .unwrap();
         assert_eq!(state_check.keys_with_prefix(&meta_prefix).len(), 0);
         catalog.drop_namespace(&ns_nested).unwrap();
@@ -578,6 +578,20 @@ async fn s3_cas_managed_tables_reject_foreign_writers_over_mock_s3() {
             goose_iceberg_catalog::table_properties(&current.metadata)[MANAGED_BY_PROPERTY],
             "postberg"
         );
+        let err = catalog
+            .drop_table_with_origin(&ns, "events", false, &WriteOriginWire::Adhoc)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AccessDenied);
+        assert!(err.message.contains("postberg"));
+        catalog
+            .drop_table_with_origin(
+                &ns,
+                "events",
+                false,
+                &WriteOriginWire::Managed("postberg".into()),
+            )
+            .unwrap();
+        assert!(catalog.load_table(&ns, "events").unwrap().is_none());
     })
     .await
     .unwrap();

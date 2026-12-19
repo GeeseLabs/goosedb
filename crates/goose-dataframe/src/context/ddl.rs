@@ -59,7 +59,10 @@ impl SessionContext {
         if self.is_read_only()
             && matches!(
                 &statement,
-                SqlStatement::CreateTable { .. } | SqlStatement::DropTable { .. }
+                SqlStatement::CreateView { .. }
+                    | SqlStatement::DropView { .. }
+                    | SqlStatement::CreateTable { .. }
+                    | SqlStatement::DropTable { .. }
             )
         {
             exn::bail!(DataFrameError::access_denied(
@@ -67,7 +70,9 @@ impl SessionContext {
             ));
         }
         match statement {
-            metadata @ (SqlStatement::ShowTables | SqlStatement::DescribeTable { .. }) => {
+            metadata @ (SqlStatement::ShowViews
+            | SqlStatement::ShowTables
+            | SqlStatement::DescribeTable { .. }) => {
                 let (batches, schema) = self.metadata_batches(metadata, virtual_table_schema)?;
                 Ok(rows_output(batches, schema))
             }
@@ -192,11 +197,9 @@ impl SessionContext {
                 let msg = self.execute_drop_table_ddl(&name, if_exists, purge, temporary)?;
                 ddl_status_output(&msg)
             }
-            SqlStatement::ShowViews
-            | SqlStatement::CreateView { .. }
-            | SqlStatement::DropView { .. } => exn::bail!(DataFrameError::invalid_sql(
-                "VIEW statements are not supported yet"
-            )),
+            view @ (SqlStatement::CreateView { .. } | SqlStatement::DropView { .. }) => {
+                ddl_status_output(&self.execute_view(view)?)
+            }
             SqlStatement::NoOp { message } => ddl_status_output(&message),
             _ => exn::bail!(DataFrameError::invalid_sql(
                 "Expected a metadata or DDL statement"
@@ -632,6 +635,15 @@ impl SessionContext {
                 "Cannot modify a read-only mounted table"
             ));
         }
+        if let Some(location) = self
+            .catalog_mutation(name, mount, namespace, table, true, purge)
+            .map_err(DataFrameError::from_io)?
+        {
+            self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &location));
+            self.clear_adhoc_sources();
+            self.storage_committed(&location);
+            return Ok(Some(format!("Dropped table '{name}'")));
+        }
         if mount.kind == goose_io::mounts::MountKind::IcebergS3 {
             let credentials = self
                 .mount_credentials(mount, &mount.source)
@@ -648,6 +660,15 @@ impl SessionContext {
             else {
                 return Ok(None);
             };
+            self.check_owner(
+                name,
+                loaded
+                    .metadata
+                    .json()
+                    .pointer("/properties/goose.managed_by")
+                    .and_then(|o| o.as_str()),
+            )
+            .map_err(DataFrameError::from_io)?;
             let table_loc = loaded
                 .metadata
                 .json()
@@ -656,7 +677,7 @@ impl SessionContext {
                 .unwrap_or(&mount.source)
                 .to_owned();
             catalog
-                .drop_table(&id.namespace, &id.name, purge)
+                .drop_table_with_origin(&id.namespace, &id.name, purge, &self.write_origin)
                 .map_err(DataFrameError::from_io)?;
             self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &table_loc));
             self.clear_adhoc_sources();
@@ -699,6 +720,11 @@ impl SessionContext {
         temporary: bool,
     ) -> exn::Result<String, DataFrameError> {
         self.flush_pending_tables();
+        if self.view_schema(name).is_some() {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "'{name}' is a view, use DROP VIEW"
+            )));
+        }
         if !temporary && let Some(message) = self.drop_mounted_table(name, if_exists, purge)? {
             return Ok(message);
         }

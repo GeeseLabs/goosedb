@@ -202,6 +202,7 @@ impl JobState {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(try_from = "JobEnvelope")]
 pub struct JobRequest {
+    pub write_origin: goose_ir::WriteOriginWire,
     pub tenant: goose_ir::TenantTag,
     pub sql: String,
     pub params: BTreeMap<String, Value>,
@@ -217,7 +218,17 @@ pub struct JobRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(remote = "goose_ir::WriteOriginWire", rename_all = "snake_case")]
+pub(crate) enum OriginDef {
+    Adhoc,
+    Managed(String),
+    Override,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct JobEnvelope {
+    #[serde(default, with = "OriginDef")]
+    write_origin: goose_ir::WriteOriginWire,
     sql: String,
     #[serde(default)]
     params: BTreeMap<String, Value>,
@@ -240,6 +251,7 @@ impl TryFrom<JobEnvelope> for JobRequest {
     fn try_from(wire: JobEnvelope) -> Result<Self, Self::Error> {
         Self {
             sql: wire.sql,
+            write_origin: wire.write_origin,
             params: wire.params,
             idempotency_key: wire.idempotency_key,
             wait_ms: wire.wait_ms,
@@ -1147,6 +1159,11 @@ impl JobManager {
                 ),
             )
             .map_err(|e| ControlError::internal(e.to_string()))?;
+            if let goose_ir::WriteOriginWire::Managed(owner) = &req.write_origin {
+                h.update(b"managed_writer");
+                h.update(&(owner.len() as u64).to_le_bytes());
+                h.update(owner.as_bytes());
+            }
             if let Some(mode) = req.stage_execution_mode {
                 h.update(mode.as_str().as_bytes());
             }
@@ -1783,6 +1800,22 @@ impl JobManager {
         control: &ControlPlane,
         req: &'a JobRequest,
     ) -> exn::Result<(goose_sql::BoundSql<'a>, Vec<bool>), ControlError> {
+        // Anonymous coordinators also use the operator principal. Require a
+        // server-issued role for exactly one owner, never a client-supplied override.
+        match &req.write_origin {
+            goose_ir::WriteOriginWire::Adhoc => {}
+            goose_ir::WriteOriginWire::Managed(owner)
+                if !owner.trim().is_empty()
+                    && control.auth_state().requires_auth()
+                    && control.principal.scopes.contains("query:write")
+                    && control
+                        .principal
+                        .roles
+                        .contains(&format!("managed-writer:{owner}")) => {}
+            _ => exn::bail!(ControlError::access_denied(
+                "write_origin requires an authenticated managed-writer role for this owner"
+            )),
+        }
         let bound = bind_params_mapped(&req.sql, &req.params)?;
         let statements = bound.statements();
         if statements.is_empty() {
@@ -1870,6 +1903,11 @@ impl JobManager {
         if let Some(spec) = &req.workspace {
             control.apply_remote_workspace(spec)?;
         }
+        control
+            .catalog
+            .write_state()
+            .session
+            .set_write_origin(req.write_origin.clone());
         if let Some(mode) = req.stage_execution_mode {
             control
                 .catalog

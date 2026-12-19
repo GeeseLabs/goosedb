@@ -1094,6 +1094,18 @@ impl DirectoryCatalog {
         self.unlink_view(id)
     }
 
+    /// All view identifiers, including namespaces with no tables.
+    pub fn list_all_views(&self) -> exn::Result<Vec<(Vec<String>, String)>, IoError> {
+        let mut entries: Vec<_> = self
+            .index()?
+            .views
+            .into_iter()
+            .map(|id| (id.namespace, id.name))
+            .collect();
+        entries.sort();
+        Ok(entries)
+    }
+
     /// Names of the views directly in `namespace`, sorted.
     pub fn list_views(&self, namespace: &[String]) -> exn::Result<Vec<String>, IoError> {
         let mut views: Vec<String> = self
