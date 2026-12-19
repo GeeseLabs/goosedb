@@ -67,7 +67,11 @@ COPY orders FROM './custom/batch.bcol' (FORMAT bcol);
 
 ## Storage & Sink Options
 
-A column declaration accepts at most one nullability constraint (`NULL` or `NOT NULL`). Unrecognized keys in `TBLPROPERTIES` become Iceberg table properties on creation and require an Iceberg target. Pass table and sink options via `WITH (...)`, `OPTIONS (...)`, `TBLPROPERTIES (...)`, or `COPY ... (...)`:
+A column declaration accepts at most one nullability constraint (`NULL` or `NOT NULL`). Unrecognized keys in `TBLPROPERTIES` become Iceberg table properties on creation and require an Iceberg target. When replacing an existing Iceberg table, omitted properties survive, including the managed owner. Supply new values in `TBLPROPERTIES` or `WITH` to override them. Use an unquoted SQL `NULL` to remove a property, for example `WITH ('retired.key' = NULL)`. Removal fails if the table does not exist. Compatible columns with the same name retain their field IDs. New and incompatible columns receive IDs above the previous high-water mark.
+
+Iceberg inserts accept only snapshot summaries and an expected snapshot ID after the optional column list. For example, `INSERT INTO events (id) WITH ('summary.batch'='a', 'expected_snapshot_id'='0') SELECT 1` requires a table without a current snapshot. Use `NULL` or zero for that condition, or supply an existing snapshot ID. A mismatch or competing commit returns `cas_conflict` without retry. A query starting with `WITH name AS (...)` still introduces a CTE.
+
+Pass table and sink options via `WITH (...)`, `OPTIONS (...)`, `TBLPROPERTIES (...)`, or `COPY ... (...)`:
 
 | Option | Aliases | Values / Scope |
 | --- | --- | --- |

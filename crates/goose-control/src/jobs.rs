@@ -194,6 +194,10 @@ pub enum JobState {
     Cancelled,
 }
 impl JobState {
+    fn retryable(self) -> bool {
+        matches!(self, Self::Failed | Self::Cancelled)
+    }
+
     pub fn terminal(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
@@ -218,16 +222,9 @@ pub struct JobRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(remote = "goose_ir::WriteOriginWire", rename_all = "snake_case")]
-pub(crate) enum OriginDef {
-    Adhoc,
-    Managed(String),
-    Override,
-}
-
-#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct JobEnvelope {
-    #[serde(default, with = "OriginDef")]
+    #[serde(default, with = "goose_io::iceberg::ownership::WriteOriginDef")]
     write_origin: goose_ir::WriteOriginWire,
     sql: String,
     #[serde(default)]
@@ -1159,11 +1156,16 @@ impl JobManager {
                 ),
             )
             .map_err(|e| ControlError::internal(e.to_string()))?;
-            if let goose_ir::WriteOriginWire::Managed(owner) = &req.write_origin {
-                h.update(b"managed_writer");
-                h.update(&(owner.len() as u64).to_le_bytes());
-                h.update(owner.as_bytes());
-            }
+            // The label alone cannot distinguish a managed owner named "adhoc".
+            let kind = match &req.write_origin {
+                goose_ir::WriteOriginWire::Adhoc => 0,
+                goose_ir::WriteOriginWire::Managed(_) => 1,
+                goose_ir::WriteOriginWire::Override => 2,
+            };
+            let label = req.write_origin.label();
+            h.update(&[kind]);
+            h.update(&(label.len() as u64).to_le_bytes());
+            h.update(label.as_bytes());
             if let Some(mode) = req.stage_execution_mode {
                 h.update(mode.as_str().as_bytes());
             }
@@ -1202,6 +1204,7 @@ impl JobManager {
             if let Some(existing) =
                 self.hot
                     .find_for_owner(req.tenant.id(), &control.principal.subject, key)
+                && (!existing.state.retryable() || existing.payload_hash != hash)
             {
                 return replay(existing);
             }
@@ -1280,6 +1283,7 @@ impl JobManager {
             && let Some(existing) =
                 self.store
                     .find_for_owner(req.tenant.id(), &job.owner_subject, key)
+            && (!existing.state.retryable() || existing.payload_hash != hash)
         {
             return replay(existing);
         }
@@ -1800,22 +1804,7 @@ impl JobManager {
         control: &ControlPlane,
         req: &'a JobRequest,
     ) -> exn::Result<(goose_sql::BoundSql<'a>, Vec<bool>), ControlError> {
-        // Anonymous coordinators also use the operator principal. Require a
-        // server-issued role for exactly one owner, never a client-supplied override.
-        match &req.write_origin {
-            goose_ir::WriteOriginWire::Adhoc => {}
-            goose_ir::WriteOriginWire::Managed(owner)
-                if !owner.trim().is_empty()
-                    && control.auth_state().requires_auth()
-                    && control.principal.scopes.contains("query:write")
-                    && control
-                        .principal
-                        .roles
-                        .contains(&format!("managed-writer:{owner}")) => {}
-            _ => exn::bail!(ControlError::access_denied(
-                "write_origin requires an authenticated managed-writer role for this owner"
-            )),
-        }
+        control.authorize_write_origin(&req.write_origin)?;
         let bound = bind_params_mapped(&req.sql, &req.params)?;
         let statements = bound.statements();
         if statements.is_empty() {

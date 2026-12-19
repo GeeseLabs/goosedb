@@ -172,3 +172,41 @@ fn sql_rejects_invalid_cas_and_summary_options() {
         assert_eq!(err.code, ErrorCode::InvalidSql, "SQL should fail: {sql}");
     }
 }
+
+#[test]
+fn insert_snapshot_guard_and_replace_properties() {
+    let dir = TestDir::new("insert_guard");
+    let path = dir.path().join("events");
+    let loc = path.display();
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql(&format!("CREATE TABLE events (id BIGINT, v BIGINT) USING ICEBERG LOCATION '{loc}' TBLPROPERTIES ('keep'='a','change'='b','gone'='c')")).unwrap();
+    let insert = "INSERT INTO events (id,v) WITH ('expected_snapshot_id'='0','summary.run'='ok') SELECT 1::BIGINT, 2::BIGINT";
+    ctx.execute_etl_sql(insert).unwrap();
+    let old = load_local_metadata(&path);
+    assert_eq!(
+        old.resolve_snapshot(None).unwrap().unwrap().summary["run"],
+        "ok"
+    );
+    assert_eq!(
+        ctx.execute_etl_sql(insert).unwrap_err().code,
+        ErrorCode::CasConflict
+    );
+    assert_eq!(
+        old.current_snapshot_id,
+        load_local_metadata(&path).current_snapshot_id
+    );
+    ctx.execute_etl_sql(&format!("CREATE OR REPLACE TABLE events (v VARCHAR, id BIGINT, added BIGINT) USING ICEBERG LOCATION '{loc}' WITH ('change'='new','gone'=NULL)")).unwrap();
+    let new = load_local_metadata(&path);
+    assert_eq!(new.properties["keep"], "a");
+    assert_eq!(new.properties["change"], "new");
+    assert!(!new.properties.contains_key("gone"));
+    let fields = &new.current_schema().unwrap().fields;
+    assert_eq!(fields[1].id, old.current_schema().unwrap().fields[0].id);
+    assert!(fields[0].id > old.last_column_id);
+    assert!(fields[2].id > fields[0].id);
+    ctx.execute_etl_sql(&format!("CREATE OR REPLACE TABLE events USING ICEBERG LOCATION '{loc}' TBLPROPERTIES ('keep'='updated','change'=NULL) AS SELECT 4::BIGINT AS id")).unwrap();
+    let replaced = load_local_metadata(&path);
+    assert_eq!(replaced.properties["keep"], "updated");
+    assert!(!replaced.properties.contains_key("change"));
+    assert_eq!(ctx.execute_etl_sql(&format!("CREATE OR REPLACE TABLE absent (id BIGINT) USING ICEBERG LOCATION '{loc}_missing' WITH ('key'=NULL)")).unwrap_err().code,ErrorCode::InvalidSql);
+}

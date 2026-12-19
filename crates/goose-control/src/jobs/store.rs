@@ -81,11 +81,13 @@ fn list(index: &Index, state: Option<JobState>, limit: usize) -> Vec<JobRecord> 
 fn keyed(index: &Index, tenant: &str, subject: Option<&str>, key: &str) -> Option<JobRecord> {
     index
         .values()
-        .find(|j| {
+        .filter(|j| {
             j.tenant_id == tenant
                 && subject.is_none_or(|s| s == j.owner_subject)
                 && j.idempotency_key.as_deref() == Some(key)
         })
+        // Old attempts remain addressable by ID. Prefer the live or successful binding.
+        .max_by_key(|j| (!j.state.retryable(), &j.job_id))
         .cloned()
 }
 fn check(index: &Index, job: &JobRecord, create: bool) -> exn::Result<(), ControlError> {
@@ -93,10 +95,11 @@ fn check(index: &Index, job: &JobRecord, create: bool) -> exn::Result<(), Contro
         return Err(exn::Exn::new(ControlError::cas_conflict("Job ID conflict")));
     }
     if create
-        && job
-            .idempotency_key
-            .as_deref()
-            .is_some_and(|k| keyed(index, &job.tenant_id, Some(&job.owner_subject), k).is_some())
+        && job.idempotency_key.as_deref().is_some_and(|k| {
+            keyed(index, &job.tenant_id, Some(&job.owner_subject), k).is_some_and(|prior| {
+                !prior.state.retryable() || prior.payload_hash != job.payload_hash
+            })
+        })
     {
         return Err(exn::Exn::new(ControlError::cas_conflict(
             "Job idempotency key already exists",
@@ -235,6 +238,57 @@ impl ObjectStoreJobStore {
         }
     }
 
+    fn claim_binding(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        job: &JobRecord,
+    ) -> exn::Result<(), ControlError> {
+        for _ in 0..2 {
+            let store = self.remote.clone();
+            let key = path.to_owned();
+            let previous = goose_io::run_io(async move { store.read_with_etag(&key).await })
+                .map_err(ControlError::from_io)?;
+            let expected = if let Some((etag, data)) = previous {
+                let binding: Binding = serde_json::from_slice(&data)
+                    .map_err(|e| ControlError::internal(format!("Invalid job binding: {e}")))?;
+                if !super::is_valid_job_id(&binding.job_id) {
+                    exn::bail!(ControlError::internal("Invalid bound job ID"));
+                }
+                let prior = self.read::<JobRecord>(self.job_path(&binding.job_id))?;
+                if !prior.is_some_and(|prior| {
+                    prior.job_id == binding.job_id
+                        && prior.tenant_id == job.tenant_id
+                        && prior.owner_subject == job.owner_subject
+                        && prior.idempotency_key == job.idempotency_key
+                        && prior.payload_hash == binding.payload_hash
+                        && binding.payload_hash == job.payload_hash
+                        && prior.state.retryable()
+                }) {
+                    break;
+                }
+                Some(etag)
+            } else {
+                None
+            };
+            self.lease.ensure_held()?;
+            let store = self.remote.clone();
+            let key = path.to_owned();
+            let body = bytes.clone();
+            let claimed = goose_io::run_io(async move {
+                match expected {
+                    Some(etag) => store.write_if_match_returning_etag(&key, &etag, body).await,
+                    None => store.write_if_not_exists_returning_etag(&key, body).await,
+                }
+            })
+            .map_err(ControlError::from_io)?;
+            if claimed.is_some() {
+                return Ok(());
+            }
+        }
+        Err(ControlError::cas_conflict("Job idempotency key already exists").into())
+    }
+
     fn persist(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
         self.lease.ensure_held()?;
         let path = self.job_path(&job.job_id);
@@ -317,13 +371,9 @@ impl JobStore for ObjectStoreJobStore {
         .map_err(|e| ControlError::internal(e.to_string()))?;
         // Every visible claim must point to a recoverable record before dispatch.
         self.persist(job)?;
-        let store = self.remote.clone();
-        let claim = path.clone();
-        if let Err(e) =
-            goose_io::run_io(async move { store.write_if_not_exists(&claim, bytes).await })
-        {
+        if let Err(e) = self.claim_binding(&path, bytes, job) {
             self.discard(self.job_path(&job.job_id));
-            return Err(ControlError::from_io(e));
+            return Err(e);
         }
         if let Err(e) = self.hot.create(job) {
             self.discard(path);
@@ -358,30 +408,34 @@ impl JobStore for ObjectStoreJobStore {
     }
 
     fn find_for_owner(&self, tenant: &str, subject: &str, key: &str) -> Option<JobRecord> {
-        self.hot.find_for_owner(tenant, subject, key).or_else(|| {
-            let entry: Binding = self
-                .read(self.binding(tenant, subject, key))
-                .inspect_err(|e| log::warn!("Cannot read idempotency binding: {e}"))
-                .ok()??;
-            self.load(&entry.job_id, || {
-                // Older claims can outlive their record. Preserve the original ID
-                // and hash so a retry cannot execute the same SQL a second time.
-                let mut job = JobRecord::new(entry.job_id.clone(), &super::JobRequest::default());
-                job.coordinator_id = self.coordinator_id.clone();
-                job.state_id = Some(self.lease.state_id().to_owned());
-                job.tenant_id = tenant.into();
-                job.owner_subject = subject.into();
-                job.idempotency_key = Some(key.into());
-                job.payload_hash = entry.payload_hash.clone();
-                Some(job)
+        self.hot
+            .find_for_owner(tenant, subject, key)
+            .filter(|j| !j.state.retryable())
+            .or_else(|| {
+                let entry: Binding = self
+                    .read(self.binding(tenant, subject, key))
+                    .inspect_err(|e| log::warn!("Cannot read idempotency binding: {e}"))
+                    .ok()??;
+                self.load(&entry.job_id, || {
+                    // Older claims can outlive their record. Preserve the original ID
+                    // and hash for history and conflict checks before rebinding.
+                    let mut job =
+                        JobRecord::new(entry.job_id.clone(), &super::JobRequest::default());
+                    job.coordinator_id = self.coordinator_id.clone();
+                    job.state_id = Some(self.lease.state_id().to_owned());
+                    job.tenant_id = tenant.into();
+                    job.owner_subject = subject.into();
+                    job.idempotency_key = Some(key.into());
+                    job.payload_hash = entry.payload_hash.clone();
+                    Some(job)
+                })
+                .filter(|j| {
+                    j.tenant_id == tenant
+                        && j.owner_subject == subject
+                        && j.idempotency_key.as_deref() == Some(key)
+                        && j.payload_hash == entry.payload_hash
+                })
             })
-            .filter(|j| {
-                j.tenant_id == tenant
-                    && j.owner_subject == subject
-                    && j.idempotency_key.as_deref() == Some(key)
-                    && j.payload_hash == entry.payload_hash
-            })
-        })
     }
 
     fn list(&self, state: Option<JobState>, limit: usize) -> Vec<JobRecord> {

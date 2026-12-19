@@ -124,10 +124,25 @@ pub fn new_empty_metadata(
 pub(super) fn apply_new_table_properties(
     metadata: &mut IcebergTableMetadata,
     options: &SinkOptions,
-) {
-    metadata
-        .properties
-        .extend(options.iceberg_table_properties.clone());
+) -> exn::Result<(), IoError> {
+    for (key, value) in &options.iceberg_table_properties {
+        let value = value
+            .as_ref()
+            .ok_or_else(|| IoError::invalid_sql("Cannot remove properties from a new table"))?;
+        metadata.properties.insert(key.clone(), value.clone());
+    }
+    Ok(())
+}
+
+pub(super) fn replace_properties(metadata: &mut IcebergTableMetadata, options: &SinkOptions) {
+    metadata.set_write_options(options);
+    for (key, value) in &options.iceberg_table_properties {
+        if let Some(value) = value {
+            metadata.properties.insert(key.clone(), value.clone());
+        } else {
+            metadata.properties.remove(key);
+        }
+    }
 }
 
 /// Rejects a write that would replace `existing` metadata of a table owned by another
@@ -480,7 +495,7 @@ pub(super) fn prepare_commit_state(
             part_spec.clone(),
             schema.len() as i32,
         );
-        apply_new_table_properties(&mut metadata, options);
+        apply_new_table_properties(&mut metadata, options)?;
         super::publish::set_new_sort_order(&mut metadata, &options.sort_order)?;
         metadata.set_write_options(options);
         metadata.apply_requested_data_format(options)?;
@@ -568,7 +583,7 @@ pub(super) fn prepare_commit_state(
     updated.apply_requested_data_format(options)?;
 
     let (active_schema, active_part_spec) = if mode == IcebergCommitMode::Overwrite && !bound {
-        updated.set_write_options(options);
+        replace_properties(&mut updated, options);
         let active_schema = evolve_overwrite_schema(&mut updated, schema, options, true)?;
         let active_part_spec = evolve_overwrite_partition_spec(
             &mut updated,

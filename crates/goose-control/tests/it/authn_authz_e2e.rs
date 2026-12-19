@@ -962,6 +962,7 @@ read_only=false"#,
         );
     }
     for sql in [
+        "SELECT * FROM 's3://unmounted/data.parquet'".to_owned(),
         "SELECT * FROM finance.ledger".to_owned(),
         "DESCRIBE finance.ledger".to_owned(),
         format!("SELECT * FROM '{}'", input.display()),
@@ -1104,4 +1105,38 @@ read_only=false
     .await;
     assert_eq!(status, 200, "{page}");
     server.stop().await;
+}
+
+#[test]
+fn remote_mount_matches_aliases_and_globs() {
+    use goose_control::MountRoleAuthorizer;
+    use goose_control::TableAccess;
+    use goose_control::TableAuthorizer;
+    use goose_control::TableResource;
+    let plane = ControlPlane::new(Default::default());
+    let spec = goose_io::workspace::WorkspaceSpec::parse(
+        r#"[catalogs.remote]
+type="directory"
+uri="s3://bucket/private"
+allow_roles=["analyst"]"#,
+    )
+    .unwrap();
+    plane.reload_workspace(None, Some(&spec)).unwrap();
+    let auth = MountRoleAuthorizer::new(plane.operator_runtime_for_test());
+    let mut p = Principal::operator();
+    p.scopes.remove("cluster:admin");
+    for path in [
+        "s3a://Bucket/private/file.parquet",
+        "s3n://BUCKET/private/*.parquet",
+    ] {
+        let resource = TableResource {
+            table_name: "",
+            mount_alias: None,
+            location: Some(path),
+        };
+        assert!(auth.authorize(&p, TableAccess::Select, &resource).is_err());
+        p.roles.push("analyst".into());
+        auth.authorize(&p, TableAccess::Select, &resource).unwrap();
+        p.roles.clear();
+    }
 }

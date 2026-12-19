@@ -481,11 +481,12 @@ impl<'a> SqlBinder<'a> {
             Statement::Create(create) => self.bind_create_table(*create, explaining),
             Statement::Query(q) => Ok(SqlStatement::Query(self.bind_query(&q)?)),
             Statement::Insert {
+                options,
                 table,
                 columns,
                 source,
                 overwrite,
-            } => self.bind_insert(&table, &columns, &source, overwrite),
+            } => self.bind_insert(&table, &columns, &source, overwrite, options),
             Statement::ShowViews => Ok(SqlStatement::ShowViews),
             Statement::DropView {
                 name,

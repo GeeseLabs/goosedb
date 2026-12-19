@@ -137,13 +137,15 @@ fn insert(i: Grammar<'_>) -> Parsed<'_, Statement> {
     // A parenthesized query starts the source, whereas a name starts the optional column list.
     let query_start = rule! { "WITH" | "SELECT" | "VALUES" | "(" };
     let columns = rule! { "(" ~ !#query_start ~ #names ~ ^")" }.map(|(_, _, names, _)| names);
-    let (rest, (_, mode, _, table, columns, source)) = rule! {
-        "INSERT" ~ ^("INTO" | "OVERWRITE") ~ "TABLE"? ~ ^#name ~ #columns? ~ ^#query : "INSERT"
+    let options = storage::options;
+    let (rest, (_, mode, _, table, columns, props, source)) = rule! {
+        "INSERT" ~ ^("INTO" | "OVERWRITE") ~ "TABLE"? ~ ^#name ~ #columns? ~ ("WITH" ~ #options)? ~ ^#query : "INSERT"
     }
     .parse(i)?;
     Ok((
         rest,
         Statement::Insert {
+            options: props.map(|(_, opts)| opts).unwrap_or_default(),
             table,
             columns: columns.unwrap_or_default(),
             source: Box::new(source),

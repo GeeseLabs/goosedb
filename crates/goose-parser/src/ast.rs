@@ -47,6 +47,7 @@ pub enum Statement {
         options: ExplainOptions,
     },
     Insert {
+        options: Vec<super::ddl::SqlOption>,
         table: ObjectName,
         columns: Vec<ObjectName>,
         source: Box<Query>,

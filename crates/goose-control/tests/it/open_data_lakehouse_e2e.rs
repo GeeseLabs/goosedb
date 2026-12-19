@@ -262,7 +262,7 @@ async fn mock_s3_remote_warehouse_full_lifecycle_cas_retry_compaction_and_purge(
         // 4. First INSERT writes v2.metadata.json to Mock S3.
         control
             .execute_sql(
-                "INSERT INTO events VALUES (1, 'us', DATE '2026-11-24'), (2, 'eu', DATE '2026-11-25')",
+                "INSERT INTO events WITH ('expected_snapshot_id'='0') VALUES (1, 'us', DATE '2026-11-24'), (2, 'eu', DATE '2026-11-25')",
                 Some(10),
             )
             .unwrap();
@@ -284,8 +284,17 @@ async fn mock_s3_remote_warehouse_full_lifecycle_cas_retry_compaction_and_purge(
             .expect("v2.metadata.json should exist on Mock S3");
         *s3_bg.cas_inject_once.write().unwrap() = Some((
             "lake/events/metadata/v3.metadata.json".to_string(),
-            v2_bytes,
+            v2_bytes.clone(),
         ));
+        let expected=serde_json::from_slice::<serde_json::Value>(&v2_bytes).unwrap()["current-snapshot-id"].as_i64().unwrap();
+        let conflict=control.execute_sql(&format!("INSERT INTO events WITH ('expected_snapshot_id'='{expected}') VALUES (3, 'ap', DATE '2026-11-25')"),Some(10)).unwrap_err();
+        assert_eq!(conflict.code,ErrorCode::CasConflict);
+        assert_eq!(s3_bg.cas_conflicts_injected.load(Ordering::Relaxed),1);
+        assert!(!s3_bg.objects.read().unwrap().contains_key("lake/events/metadata/v4.metadata.json"));
+        // Reset the one-shot competing commit for the unguarded retry below.
+        s3_bg.objects.write().unwrap().remove("lake/events/metadata/v3.metadata.json");
+        *s3_bg.cas_inject_once.write().unwrap()=Some(("lake/events/metadata/v3.metadata.json".into(),v2_bytes));
+
         let keys_before_cas = s3_bg.keys_with_prefix("lake/events/data/").len();
         control
             .execute_sql(
@@ -293,7 +302,7 @@ async fn mock_s3_remote_warehouse_full_lifecycle_cas_retry_compaction_and_purge(
                 Some(10),
             )
             .unwrap();
-        assert_eq!(s3_bg.cas_conflicts_injected.load(Ordering::Relaxed), 1);
+        assert_eq!(s3_bg.cas_conflicts_injected.load(Ordering::Relaxed), 2);
         assert!(s3_bg
             .objects
             .read()

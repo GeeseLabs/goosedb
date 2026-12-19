@@ -623,9 +623,25 @@ impl ControlPlane {
                 ));
             }
         }
+        let host = self.operator_runtime();
+        let local = session.runtime_context();
+        // Unlike the denial checks, glob overlap alone never grants access.
+        if alias.is_none()
+            && goose_io::is_remote_uri(location)
+            && self.has_table_policy()
+            && !host
+                .mounts()
+                .iter()
+                .chain(local.mounts().iter())
+                .any(|mount| {
+                    goose_dataframe::context::location_within_directory(&mount.source, location)
+                })
+        {
+            exn::bail!(ControlError::access_denied(
+                "Remote URI outside configured mounts"
+            ));
+        }
         if access == TableAccess::Write {
-            let host = self.operator_runtime();
-            let local = session.runtime_context();
             for mount in host.mounts().iter().chain(local.mounts().iter()) {
                 if mount.read_only && authz::matches_location(&mount.source, location) {
                     exn::bail!(ControlError::access_denied(format!(

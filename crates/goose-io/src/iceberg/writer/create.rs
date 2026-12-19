@@ -226,13 +226,13 @@ fn build_empty_table_metadata(
             .checked_add(1)
             .ok_or_else(|| IoError::overflow("Iceberg metadata version overflow"))?;
         let mut updated = prev_meta;
-        updated.set_write_options(spec.options);
+        super::prepare::replace_properties(&mut updated, spec.options);
         updated.apply_requested_data_format(spec.options)?;
         upgrade_table_format(&mut updated, spec.format_version);
         if spec.force_file_uri_location && !updated.location.starts_with("file://") {
             updated.location = spec.table_uri;
         }
-        let new_schema = evolve_overwrite_schema(&mut updated, spec.schema, spec.options, false)?;
+        let new_schema = evolve_overwrite_schema(&mut updated, spec.schema, spec.options, true)?;
         let _ = evolve_overwrite_partition_spec(
             &mut updated,
             &new_schema,
@@ -263,7 +263,7 @@ fn build_empty_table_metadata(
             Some(part_spec),
             spec.schema.len() as i32,
         );
-        apply_new_table_properties(&mut metadata, spec.options);
+        apply_new_table_properties(&mut metadata, spec.options)?;
         super::publish::set_new_sort_order(&mut metadata, &spec.options.sort_order)?;
         metadata.set_write_options(spec.options);
         metadata.apply_requested_data_format(spec.options)?;

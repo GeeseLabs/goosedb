@@ -269,9 +269,9 @@ pub struct SinkConfig {
         with = "crate::iceberg::ownership::WriteOriginDef"
     )]
     pub write_origin: goose_ir::WriteOriginWire,
-    /// Properties recorded on the Iceberg table when this write creates it.
+    /// Properties applied when creating or replacing an Iceberg table.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub iceberg_table_properties: BTreeMap<String, String>,
+    pub iceberg_table_properties: BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sort_order: Vec<SortFieldWire>,
     pub max_file_size_bytes: u64,

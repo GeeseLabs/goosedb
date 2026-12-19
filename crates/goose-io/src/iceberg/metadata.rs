@@ -521,12 +521,14 @@ impl IcebergTableMetadata {
     }
 
     pub(super) fn set_write_options(&mut self, options: &SinkOptions) {
-        self.properties
-            .retain(|key, _| !key.starts_with("goose.write."));
+        let keep_profile = self.properties.contains_key("goose.write.profile")
+            && options.profile == Default::default();
         let mut put = |key: &str, value: String| {
             self.properties.insert(format!("goose.write.{key}"), value);
         };
-        put("profile", options.profile.as_str().into());
+        if !keep_profile {
+            put("profile", options.profile.as_str().into());
+        }
         if let Some(value) = &options.compression {
             put("compression", value.clone());
         }

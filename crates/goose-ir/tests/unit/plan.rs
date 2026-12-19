@@ -84,11 +84,14 @@ mod sink_options_tests {
         ] {
             let mut options = SinkOptions::new()
                 .with_write_origin(origin.clone())
-                .with_iceberg_table_property("goose.managed_by", "postberg")
+                .with_iceberg_table_property("goose.managed_by", "team")
                 .with_iceberg_table_properties(BTreeMap::from([(
                     "owner".to_owned(),
                     "ops".to_owned(),
                 )]));
+            options
+                .iceberg_table_properties
+                .insert("retired".into(), None);
             options.sort_order.push(goose_ir::SinkSortField {
                 name: "id".into(),
                 asc: false,
@@ -97,11 +100,13 @@ mod sink_options_tests {
             let decoded = round_trip(&options);
             assert_eq!(decoded.sort_order, options.sort_order);
             assert_eq!(decoded.write_origin, origin);
+
             assert_eq!(
                 decoded.iceberg_table_properties,
                 BTreeMap::from([
-                    ("goose.managed_by".to_owned(), "postberg".to_owned()),
-                    ("owner".to_owned(), "ops".to_owned()),
+                    ("goose.managed_by".to_owned(), Some("team".to_owned())),
+                    ("owner".to_owned(), Some("ops".to_owned())),
+                    ("retired".to_owned(), None),
                 ])
             );
             assert_eq!(decoded, options);

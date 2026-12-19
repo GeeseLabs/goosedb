@@ -1446,7 +1446,7 @@ async fn terminal_results_and_idempotency_survive_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interrupted_and_dangling_claims_replay_as_transport_failures() {
+async fn interrupted_and_dangling_claims_can_be_retried() {
     let data = Arc::new(mock_s3::MockS3Server::default());
     let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
     let first = durable_server(addr).await;
@@ -1472,7 +1472,7 @@ async fn interrupted_and_dangling_claims_replay_as_transport_failures() {
     let key = data.keys_with_prefix("state/idempotency/").pop().unwrap();
     let binding = data.objects.write().unwrap().remove(&key).unwrap();
     // A competing claimant wins between the lookup and conditional write.
-    *data.cas_inject_once.write().unwrap() = Some((key, binding));
+    *data.cas_inject_once.write().unwrap() = Some((key.clone(), binding.clone()));
     let loser = durable_server(addr).await;
     assert_eq!(
         call(&loser.url(), "POST", "/api/v1/jobs", Some(body.clone()))
@@ -1491,6 +1491,7 @@ async fn interrupted_and_dangling_claims_replay_as_transport_failures() {
     for missing in [false, true] {
         if missing {
             data.objects.write().unwrap().remove(&path);
+            data.insert(&key, binding.clone());
         }
         let replacement = durable_server(addr).await;
         let url = replacement.url();
@@ -1501,22 +1502,23 @@ async fn interrupted_and_dangling_claims_replay_as_transport_failures() {
             call(&url, "POST", "/api/v1/jobs", Some(changed)).await.0,
             409
         );
-        let (status, failed) = call(&url, "POST", "/api/v1/jobs", Some(body.clone())).await;
-        assert_eq!(status, 200);
-        assert_eq!(failed["job_id"], queued["job_id"]);
-        assert_eq!(failed["state"], "FAILED");
-        assert_eq!(failed["error_code"], "transport");
+        let (status, retry) = call(&url, "POST", "/api/v1/jobs", Some(body.clone())).await;
+        assert_eq!(status, 200, "{retry}");
+        assert_ne!(retry["job_id"], queued["job_id"]);
+        assert_eq!(retry["state"], "SUCCEEDED", "{retry}");
         assert_eq!(
-            failed["error"],
-            "Coordinator restarted before job completed"
+            call(&url, "POST", "/api/v1/jobs", Some(body.clone()))
+                .await
+                .1["job_id"],
+            retry["job_id"]
         );
-        if !missing {
-            assert_eq!(failed["coordinator_id"], "coord-dead");
-        }
         let saved: Value = serde_json::from_slice(&data.objects.read().unwrap()[&path]).unwrap();
         assert_eq!(saved["state"], "FAILED");
         assert_eq!(saved["payload_hash"], queued["payload_hash"]);
-        assert_eq!(data.count_puts_with_prefix("state/idempotency/"), 1);
+        assert_eq!(saved["error_code"], "transport");
+        if !missing {
+            assert_eq!(saved["coordinator_id"], "coord-dead");
+        }
         replacement.stop().await;
     }
     shutdown.request_shutdown();
@@ -2911,7 +2913,7 @@ async fn notebook_describe_records_the_views_physical_sources() {
 async fn sql_views_managed_origin() {
     let anonymous = TestHttpServer::start(ControlPlane::new(Default::default())).await;
     for path in ["/api/v1/query", "/api/v1/jobs"] {
-        for origin in [json!({"managed":"gooseflow"}), json!("override")] {
+        for origin in [json!({"managed":"team"}), json!("override")] {
             let (status, page) = call(
                 &anonymous.url(),
                 "POST",
@@ -2919,14 +2921,40 @@ async fn sql_views_managed_origin() {
                 Some(json!({"sql":"SELECT 1","write_origin":origin})),
             )
             .await;
-            assert_eq!(status, 403, "{page}");
+            assert_eq!(
+                status,
+                if path.ends_with("query") { 400 } else { 403 },
+                "{page}"
+            );
         }
     }
+    assert_eq!(
+        call(
+            &anonymous.url(),
+            "POST",
+            "/api/v1/jobs",
+            Some(json!({"sql":"SELECT 1","write_originn":"override"}))
+        )
+        .await
+        .0,
+        400
+    );
     anonymous.stop().await;
-    for grant in [false, true] {
+    for (admin, grant, write) in [
+        (false, false, true),
+        (false, true, false),
+        (false, true, true),
+        (true, false, true),
+    ] {
         let mut principal = Principal::operator();
+        if !admin {
+            principal.scopes.remove("cluster:admin");
+        }
+        if !write {
+            principal.scopes.remove("query:write");
+        }
         if grant {
-            principal.roles.push("managed-writer:gooseflow".into());
+            principal.roles.push("managed-writer:team".into());
         }
         let mut tokens = StaticTokens::default();
         tokens.add("test-only", principal).unwrap();
@@ -2938,22 +2966,98 @@ async fn sql_views_managed_origin() {
             .with_job_store(Arc::new(MemoryJobStore::new(8)), options)
             .unwrap();
         let server = TestHttpServer::start(control).await;
-        for path in ["/api/v1/query", "/api/v1/jobs"] {
-            for owner in ["gooseflow", "other"] {
-                let (status, page) = call(
-                    &server.url(),
-                    "POST",
-                    path,
-                    Some(json!({"sql":"SELECT 1","write_origin":{"managed":owner}})),
-                )
-                .await;
-                if grant && owner == "gooseflow" {
-                    assert!((200..300).contains(&status), "{page}");
-                } else {
-                    assert_eq!(status, 403, "{page}");
-                }
-            }
+        for (origin, ok) in [
+            (json!({"managed":"team"}), admin || grant && write),
+            (json!({"managed":"other"}), admin),
+            (json!("override"), admin),
+        ] {
+            let (status, page) = call(
+                &server.url(),
+                "POST",
+                "/api/v1/jobs",
+                Some(json!({"sql":"SELECT 1","write_origin":origin})),
+            )
+            .await;
+            assert_eq!(status, if ok { 200 } else { 403 }, "{page}");
+        }
+        for owner in [" ".to_string(), "bad\n".to_string(), "x".repeat(129)] {
+            let (status, page) = call(
+                &server.url(),
+                "POST",
+                "/api/v1/jobs",
+                Some(json!({"sql":"SELECT 1","write_origin":{"managed":owner}})),
+            )
+            .await;
+            assert_eq!(status, 400, "{page}");
         }
         server.stop().await;
     }
+}
+
+#[tokio::test]
+async fn failed_key_can_be_rebound_without_losing_history() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let url = server.url();
+    let submit = |sql: &str| {
+        call(
+            &url,
+            "POST",
+            "/api/v1/jobs",
+            Some(json!({"sql":sql,"idempotency_key":"retry"})),
+        )
+    };
+    let sql = "SELECT 1; SELECT * FROM nonexistent_relation";
+    let (_, first) = submit(sql).await;
+    let (_, second) = submit(sql).await;
+    assert_eq!(first["state"], "FAILED", "{first}");
+    assert_eq!(second["state"], "FAILED", "{second}");
+    assert_ne!(first["job_id"], second["job_id"]);
+    assert_eq!(submit("SELECT 2").await.0, 409);
+    let (_, old) = call(
+        &url,
+        "GET",
+        &format!("/api/v1/jobs/{}", first["job_id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(old["state"], "FAILED", "{old}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stale_insert_guard_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let plane = ControlPlane::new(goose_control::ControlPlaneConfig {
+        allowed_local_roots: vec![dir.path().to_owned()],
+        ..Default::default()
+    });
+    let spec = goose_io::workspace::WorkspaceSpec::parse(&format!(
+        r#"[defaults]
+use="lake.sales"
+[catalogs.lake]
+type="iceberg"
+uri={}
+read_only=false
+"#,
+        json!(dir.path().join("lake"))
+    ))
+    .unwrap();
+    plane.reload_workspace(None, Some(&spec)).unwrap();
+    let server = TestHttpServer::start(plane).await;
+    let insert = "INSERT INTO items WITH ('expected_snapshot_id'='0') VALUES (1)";
+    for (sql, expected) in [
+        ("CREATE TABLE items (id BIGINT) USING ICEBERG", 200),
+        (insert, 200),
+        (insert, 409),
+    ] {
+        let (status, page) = call(
+            &server.url(),
+            "POST",
+            "/api/v1/query",
+            Some(json!({"sql":sql})),
+        )
+        .await;
+        assert_eq!(status, expected, "{page}");
+    }
+    server.stop().await;
 }

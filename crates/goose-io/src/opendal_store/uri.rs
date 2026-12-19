@@ -299,8 +299,13 @@ pub fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> {
         if let Some(rest) = strip_any_scheme(key, aliases) {
             reject_cloud_uri_special_chars(key)?;
             let (bucket, rel) = split_bucket_and_key(rest, key)?;
+            let bucket = if base_prefix == "s3" {
+                bucket.to_ascii_lowercase()
+            } else {
+                bucket.to_owned()
+            };
             return Ok(ParsedLocation {
-                scheme: make_scheme(bucket.to_owned()),
+                scheme: make_scheme(bucket.clone()),
                 rel_key: decode_cloud_rel_key(rel, key)?,
                 base_uri: format!("{base_prefix}://{bucket}"),
             });
