@@ -101,6 +101,51 @@ Configure S3 or R2 bucket lifecycle rules to expire objects under these three pr
 
 Use the key prefix relative to the bucket in each rule. Choose a retention period longer than the longest job plus the time clients need to retry or fetch results. Objects have different creation times. Once a binding expires, a retry on a fresh coordinator can execute the SQL again.
 
+#### Test a restart with local S3
+
+Use HTTP and unauthenticated access only on loopback. Start a local S3 endpoint,
+prepare `Goosefile.toml`, and set the local service's `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` in both terminals. Run the exports below in both.
+Run the AWS CLI bucket creation command once, skipping it if the bucket exists.
+Start with an empty `state/` prefix.
+
+```bash
+export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1
+export AWS_ENDPOINT_URL=http://127.0.0.1:9000
+export AWS_ENDPOINT_URL_S3="$AWS_ENDPOINT_URL" AWS_ALLOW_HTTP=true
+aws --endpoint-url "$AWS_ENDPOINT_URL" s3 mb s3://warehouse
+```
+
+Start the coordinator in terminal one.
+
+```bash
+goose serve -w Goosefile.toml --http 127.0.0.1:8080 --insecure-no-auth --no-config \
+  --job-store-tier object-store --state-uri s3://warehouse/state
+```
+
+In terminal two, read the lease epoch with Python 3. Expect 1. Submit a job,
+wait for `SUCCEEDED`, and keep this terminal open.
+
+```bash
+read_epoch() {
+  aws --endpoint-url "$AWS_ENDPOINT_URL" s3 cp s3://warehouse/state/lease.json - |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["epoch"])'
+}
+read_epoch
+url=http://127.0.0.1:8080
+job_id=$(goose sql --no-config --endpoint "$url" --detach -c 'SELECT 155 AS total')
+goose job --no-config --endpoint "$url" wait "$job_id"
+```
+
+Press Ctrl+C in terminal one. Wait for the process to exit and rerun the same
+serve command. In terminal two, verify epoch 2 and retrieve `{"total":155}`
+by the original job ID without resubmitting the SQL.
+
+```bash
+read_epoch
+goose job --no-config --endpoint "$url" result "$job_id" --format jsonl
+```
+
 ## 3. Zero-Downtime Upgrades & Worker Protocol Compatibility
 
 The worker protocol is **v1**. Handshake and job admission check the layout marker for exchange hashes and CTE profile identifiers.

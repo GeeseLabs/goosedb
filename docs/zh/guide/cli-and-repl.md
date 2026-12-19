@@ -52,6 +52,10 @@ goose job sql @daily "SELECT count(*) FROM prior"
 goose sql -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
 ```
 
+### 非交互式 SQL 的耗时摘要
+
+若未显式配置代理模式，非交互式 SQL 会检测 `CODEX_CI` 等环境变量。非空且值不是 `0`、`false`、`off` 或 `no`（忽略大小写）时会启用代理模式，可能在标准错误流输出 `[goose] elapsed=…` 摘要。`--no-timing` 只控制常规计时。脚本可用 `goose sql --no-agent --format jsonl -c 'SELECT 1 AS n' > rows.jsonl` 关闭代理模式，只保存标准输出，并保留错误提示。
+
 ## 管道输入、输出格式与退出码
 
 `goose sql` 在交互式终端默认输出带列类型副标题的 Unicode 表格（`box`），在管道或文件重定向时自动切换为无宽度截断的 `table`，并可通过 `--format` 显式指定 `box`、`table`、`markdown`、`json`、`jsonl`（别名 `ndjson`）、`csv`、`tsv` 或 `line`：

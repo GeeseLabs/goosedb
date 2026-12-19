@@ -109,6 +109,15 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--cache-disk <SIZE>` | — | `GOOSE_CACHE_DISK` | `M / 8`, at most `8GiB` (`1GiB` if `M` is unknown) | L2 disk object cache capacity (`256 KiB` blocks). `M` is the cgroup limit, otherwise host memory. |
 | `--cache-memory <SIZE>` | — | `GOOSE_CACHE_MEMORY` | `M / 16` clamped to `256MiB`–`2GiB`; `M / 4` if `M` ≤ `1GiB` (`256MiB` if `M` is unknown) | In-RAM object cache capacity. |
 
+#### Elapsed time in scripts
+
+Unless you override agent mode, non-interactive SQL detects environment
+variables including `CODEX_CI`. A nonempty value other than `0`, `false`, `off`
+or `no` (case insensitive) enables agent mode, which can emit a
+`[goose] elapsed=…` summary on stderr. `--no-timing` controls regular timing
+only. Use `goose sql --no-agent --format jsonl -c 'SELECT 1 AS n' > rows.jsonl`
+to disable agent mode and save only stdout while keeping errors visible.
+
 ### `goose flock profiles`
 
 List recommended physical Flock profiles (`dev`, `small`, `medium`, `large`) along with local host capacity and optional request validation. Clients (`goose`, `goose sql`, `goose job`) never specify sizing; physical limits and elasticity belong exclusively to Flock management.
