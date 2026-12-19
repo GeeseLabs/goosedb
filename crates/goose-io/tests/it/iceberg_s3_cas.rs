@@ -128,13 +128,13 @@ async fn s3_cas_adapter_namespace_table_crud_and_rename_over_mock_s3() {
         let creds = s3_credentials(addr);
         let warehouse = format!("s3://{BUCKET}/warehouse");
 
-        // Rejects non-S3 warehouse locations fail-closed.
-        assert_eq!(
-            S3CasCatalogAdapter::open("/tmp/not-s3", creds.clone())
-                .err()
+        // Local warehouses use the same catalog. HTTP requires the REST adapter.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            S3CasCatalogAdapter::open(dir.path().to_str().unwrap(), creds.clone())
                 .unwrap()
-                .code,
-            ErrorCode::InvalidSql
+                .warehouse()
+                .starts_with("file://")
         );
         assert_eq!(
             S3CasCatalogAdapter::open("http://127.0.0.1:8080/wh", creds.clone())

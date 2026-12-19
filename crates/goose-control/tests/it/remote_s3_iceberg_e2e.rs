@@ -135,37 +135,41 @@ async fn orphan_removal_preserves_canonical_version_hint_and_checks_age() {
         )
         .unwrap();
         bg.insert("retention/metadata/unreferenced.txt", b"extra".to_vec());
-        let protected = goose_io::iceberg::remove_orphan_files_location(
+        // Ad-hoc orphan retention enforces a 24-hour floor.
+        let too_short = goose_io::iceberg::remove_orphan_files_location(
             &location,
             Some(0),
             false,
             &credentials,
             &goose_ir::WriteOriginWire::Adhoc,
         )
-        .unwrap();
-        assert_eq!(protected.orphan_files_deleted, 0);
+        .unwrap_err();
+        assert_eq!(too_short.code, goose_ir::ErrorCode::InvalidSql);
+        assert!(
+            too_short.message.contains("at least 24 hours"),
+            "{too_short}"
+        );
         // The mock lists objects with a modification time of 2026-01-01 00:00:00 UTC.
-        let cleanup = |age_secs: u64, dry_run| {
-            let now_secs = 1_767_225_600 + age_secs;
+        let cleanup = |elapsed_secs: u64, dry_run| {
+            let now_secs = 1_767_225_600 + elapsed_secs;
             let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now_secs);
             let _clock = goose_ir::GlobalContext::builder_from_host()
                 .fixed_time(now)
                 .build()
                 .enter();
-            let cutoff = goose_ir::GlobalContext::current().now_unix_millis() - 1000;
             goose_io::iceberg::remove_orphan_files_location(
                 &location,
-                Some(cutoff),
+                Some(86_400_000),
                 dry_run,
                 &credentials,
                 &goose_ir::WriteOriginWire::Adhoc,
             )
             .unwrap()
         };
-        assert_eq!(cleanup(2, true).orphan_files_found, 0);
-        assert_eq!(cleanup(3600, true).orphan_files_found, 0);
+        assert_eq!(cleanup(86_399, true).orphan_files_found, 0);
+        assert_eq!(cleanup(86_400, true).orphan_files_found, 0);
         bg.clear_counts();
-        let removed = cleanup(3601, false);
+        let removed = cleanup(86_401, false);
         assert!(
             bg.snapshot_get_counts()
                 .iter()

@@ -40,6 +40,7 @@ use goose_ir::WriteOriginWire;
 pub use maintenance::expire_snapshots;
 pub use maintenance::expire_snapshots_location;
 pub use maintenance::expire_snapshots_s3_cas;
+pub use maintenance::orphan_cutoff_ms;
 pub(crate) use maintenance::purge_files;
 pub use maintenance::remove_orphan_files;
 pub use maintenance::remove_orphan_files_location;

@@ -2693,7 +2693,20 @@ fn assert_published_customer(ctx: &mut SessionContext, fresh: &mut SessionContex
     );
     assert_eq!(first(fresh, count), ScalarValue::Int64(1500));
     let mut physical = SessionContext::new();
-    physical.register_iceberg("customer", path, None).unwrap();
+    // A mounted reader follows the CAS pointer, independent of the standalone version hint.
+    let cat = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+        path.parent().unwrap().to_str().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let ptr = cat
+        .load_table(&["sales".into()], "customer")
+        .unwrap()
+        .unwrap()
+        .pointer;
+    let meta = goose_io::local_path_from_location(&ptr.metadata_location).unwrap();
+    assert!(meta.starts_with(path.join("metadata")));
+    physical.register_iceberg("customer", meta, None).unwrap();
     assert_eq!(first(&mut physical, count), ScalarValue::Int64(1500));
 }
 
@@ -3031,7 +3044,7 @@ fn explicit_sample_catalog_retains_active_namespace() {
 }
 
 #[test]
-fn sample_publication_advances_past_newer_physical_metadata() {
+fn sample_publication_is_independent_of_newer_physical_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("physical");
     SessionContext::new()
@@ -3056,10 +3069,7 @@ fn sample_publication_advances_past_newer_physical_metadata() {
     ctx.execute_etl_sql("CALL dbgen(0.01, table='customer', format='iceberg', overwrite=true)")
         .unwrap();
     let hint = fs::read_to_string(metadata.join("version-hint.text")).unwrap();
-    assert!(
-        hint.starts_with("catalog-v4-") && metadata.join(hint.trim()).is_file(),
-        "{hint}"
-    );
+    assert_eq!(hint.trim(), "3");
     assert_published_customer(&mut ctx, &mut sales_catalog(dir.path()), &path);
 }
 
@@ -3648,4 +3658,54 @@ fn assert_child_purge_rejected(root: &Path) {
         first(&mut writable_directory(root).0, count),
         ScalarValue::Int64(2)
     );
+}
+
+#[test]
+fn legacy_warehouse_tables_are_discovered_only_for_reads() {
+    let root = tempfile::tempdir().unwrap();
+    for ns in ["sales", "_postberg_state", ".internal"] {
+        let path = root.path().join(ns).join("orders");
+        SessionContext::new()
+            .execute_etl_sql(&format!(
+                "CREATE TABLE staging USING ICEBERG LOCATION '{}' AS SELECT 42 AS id",
+                path.display()
+            ))
+            .unwrap();
+    }
+    let cat = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+        root.path().to_str().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        cat.list_all_tables().unwrap(),
+        vec![(vec!["sales".to_owned()], "orders".to_owned())]
+    );
+    let mut ctx = sales_catalog(root.path());
+    assert_eq!(
+        first(&mut ctx, "SELECT id FROM lake.sales.orders"),
+        ScalarValue::Int64(42)
+    );
+    assert!(
+        ctx.execute_etl_sql("INSERT INTO lake.sales.orders VALUES (2)")
+            .is_err()
+    );
+    assert!(
+        !root
+            .path()
+            .join("_catalog/tables/sales/orders.json")
+            .exists()
+    );
+    ctx.execute_etl_sql(&format!(
+        "REGISTER TABLE lake.sales.orders USING ICEBERG LOCATION '{}'",
+        root.path().join("sales/orders").display()
+    ))
+    .unwrap();
+    assert!(
+        root.path()
+            .join("_catalog/tables/sales/orders.json")
+            .is_file()
+    );
+    cat.drop_table(&["sales".into()], "orders", false).unwrap();
+    assert!(cat.list_all_tables().unwrap().is_empty());
 }

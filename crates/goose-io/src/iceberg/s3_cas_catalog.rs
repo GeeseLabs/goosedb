@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Serverless S3-CAS Iceberg catalog integration backed by `goose_iceberg_catalog::S3CasCatalog`
-//! and [`OpenDalObjectStore`].
+//! Iceberg catalog pointers on local filesystems and S3, shared through `S3CasCatalog`.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -49,7 +48,7 @@ use crate::OpenDalObjectStore;
 use crate::credentials::StorageCredentials;
 use crate::run_io;
 
-/// Identifies a table inside an `iceberg-s3` catalog for maintenance commits.
+/// Identifies a table inside an `iceberg` catalog for maintenance commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct S3CasTableTarget {
     pub warehouse: String,
@@ -80,9 +79,13 @@ pub fn is_s3_warehouse_uri(uri: &str) -> bool {
 }
 
 pub(crate) fn canonical_s3_warehouse(uri: &str) -> exn::Result<String, IoError> {
+    if !crate::is_remote_uri(uri) {
+        let p = crate::LocalPathPolicy::resolve_path(&crate::local_path_from_location(uri)?)?;
+        return super::metadata::path_to_file_uri(&p);
+    }
     if !is_s3_warehouse_uri(uri) {
         exn::bail!(IoError::invalid_sql(
-            "Iceberg S3 catalog requires an s3:// warehouse URI"
+            "Iceberg catalog requires an s3:// warehouse URI"
         ));
     }
     Ok(crate::canonicalize_remote_uri(uri)?
@@ -104,7 +107,7 @@ impl fmt::Display for IoErrBridge {
 
 impl std::error::Error for IoErrBridge {}
 
-fn io_to_anyhow(err: exn::Exn<IoError>) -> anyhow::Error {
+pub(super) fn io_to_anyhow(err: exn::Exn<IoError>) -> anyhow::Error {
     anyhow::Error::new(IoErrBridge {
         code: err.code,
         message: err.message.clone(),
@@ -112,6 +115,9 @@ fn io_to_anyhow(err: exn::Exn<IoError>) -> anyhow::Error {
 }
 
 fn map_cas_error(err: anyhow::Error) -> exn::Exn<IoError> {
+    if err.is::<DurabilityUncertain>() {
+        return IoError::transport(format!("{err:#}")).into();
+    }
     if let Some(bridge) = err.downcast_ref::<IoErrBridge>() {
         return IoError::new(bridge.code, bridge.message.clone()).into();
     }
@@ -134,9 +140,7 @@ fn map_cas_error(err: anyhow::Error) -> exn::Exn<IoError> {
         };
         return io.into();
     }
-    if err.is::<DurabilityUncertain>() {
-        return IoError::internal(format!("{err:#}")).into();
-    }
+
     IoError::internal(format!("{err:#}")).into()
 }
 
@@ -294,7 +298,14 @@ impl S3CasCatalogAdapter {
     pub fn open(warehouse: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
         let warehouse = canonical_s3_warehouse(warehouse)?;
         credentials.location_policy().check_read_path(&warehouse)?;
-        let store = Arc::new(OpenDalCasStore::new(credentials.clone()));
+        let store: Arc<dyn CasObjectStore> = if is_s3_warehouse_uri(&warehouse) {
+            Arc::new(OpenDalCasStore::new(credentials.clone()))
+        } else {
+            Arc::new(super::local_fs_cas_store::LocalFsCasStore::new(
+                &warehouse,
+                credentials.clone(),
+            )?)
+        };
         let inner = S3CasCatalog::new(&warehouse, store).map_err(map_cas_error)?;
         Ok(Self {
             warehouse,
@@ -391,6 +402,13 @@ impl S3CasCatalogAdapter {
 
     /// Lists all namespaces recursively (depth-first) across the warehouse.
     pub fn list_all_namespaces(&self) -> exn::Result<Vec<Vec<String>>, IoError> {
+        let mut out = self.registered_namespaces()?;
+        for (ns, _) in self.local_tables()? {
+            out.insert(ns);
+        }
+        Ok(out.into_iter().collect())
+    }
+    fn registered_namespaces(&self) -> exn::Result<BTreeSet<Vec<String>>, IoError> {
         let mut out = BTreeSet::new();
         let mut stack = self.inner.list_namespaces(None).map_err(map_cas_error)?;
         while let Some(ns) = stack.pop() {
@@ -401,9 +419,49 @@ impl S3CasCatalogAdapter {
             out.insert(ns.levels().to_vec());
             stack.extend(children);
         }
-        Ok(out.into_iter().collect())
+        Ok(out
+            .into_iter()
+            .filter(|ns| !ns[0].starts_with(['.', '_']))
+            .collect())
     }
 
+    fn local_tables(&self) -> exn::Result<Vec<(Vec<String>, String)>, IoError> {
+        let mut out = Vec::new();
+        if crate::is_remote_uri(&self.warehouse) {
+            return Ok(out);
+        }
+        let root = crate::local_path_from_location(&self.warehouse)?;
+        if !root.is_dir() {
+            return Ok(out);
+        }
+        let dirs = |p: &std::path::Path| -> exn::Result<Vec<String>, IoError> {
+            let mut names = Vec::new();
+            for e in std::fs::read_dir(p).map_err(|e| crate::local_access_error(p, e))? {
+                let e = e.map_err(|e| crate::local_access_error(p, e))?;
+                if e.file_type()
+                    .map_err(|e| crate::local_access_error(p, e))?
+                    .is_dir()
+                    && let Ok(n) = e.file_name().into_string()
+                    && !n.starts_with(['.', '_'])
+                {
+                    names.push(n)
+                }
+            }
+            Ok(names)
+        };
+        for n in dirs(&root)? {
+            let ns = vec![n];
+            for t in dirs(&root.join(&ns[0]))? {
+                if !self.table_exists(&ns, &t)?
+                    && !self.view_exists(&ns, &t)?
+                    && self.discover(&ns, &t)?.is_some()
+                {
+                    out.push((ns.clone(), t))
+                }
+            }
+        }
+        Ok(out)
+    }
     pub fn drop_namespace(&self, namespace: &[String]) -> exn::Result<(), IoError> {
         let ns = build_namespace(namespace)?;
         self.inner.drop_namespace(&ns).map_err(map_cas_error)
@@ -427,6 +485,10 @@ impl S3CasCatalogAdapter {
         name: &str,
     ) -> exn::Result<Option<LoadedTable>, IoError> {
         let ident = build_ident(namespace, name)?;
+        if self.inner.view_exists(&ident).map_err(map_cas_error)? {
+            self.inner.resolve_object(&ident).map_err(map_cas_error)?;
+            return Ok(None);
+        }
         match self.inner.load_table(&ident) {
             Ok(loaded) => Ok(Some(loaded)),
             Err(err)
@@ -441,6 +503,59 @@ impl S3CasCatalogAdapter {
         }
     }
 
+    /// Discover a legacy local table for reads only. A pointer lock survives
+    /// a drop or rename and prevents its old data from being rediscovered.
+    pub fn discover(&self, ns: &[String], name: &str) -> exn::Result<Option<String>, IoError> {
+        if crate::is_remote_uri(&self.warehouse)
+            || ns.len() != 1
+            || ns[0].starts_with(['.', '_'])
+            || name.starts_with(['.', '_'])
+        {
+            return Ok(None);
+        }
+        let ident = build_ident(ns, name)?;
+        let location = self
+            .inner
+            .default_table_location(&ident)
+            .map_err(map_cas_error)?;
+        let root = crate::local_path_from_location(&self.warehouse)?;
+        let dir = crate::local_path_from_location(&location)?.join("metadata");
+        let relative = location
+            .strip_prefix(&self.warehouse)
+            .and_then(|p| p.strip_prefix('/'))
+            .ok_or_else(|| IoError::access_denied("Invalid table location"))?;
+        let (ns_key, table_key) = relative
+            .split_once('/')
+            .ok_or_else(|| IoError::invalid_sql("Missing namespace"))?;
+        if !dir.is_dir()
+            || root
+                .join("_catalog/tables")
+                .join(ns_key)
+                .join(format!(".{table_key}.json.lock"))
+                .exists()
+        {
+            return Ok(None);
+        }
+        self.credentials
+            .location_policy()
+            .check_read_path(&location)?;
+        let resolved = crate::LocalPathPolicy::resolve_path(&dir)?;
+        if resolved != dir || !resolved.starts_with(root) {
+            exn::bail!(IoError::access_denied("Table outside warehouse"))
+        }
+        if let Some((_, path)) = super::metadata::discover_local_metadata(&dir)? {
+            if path.is_symlink()
+                || !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('v') && n.ends_with(".metadata.json"))
+            {
+                return Ok(None);
+            }
+            return super::metadata::path_to_file_uri(&path).map(Some);
+        }
+        Ok(None)
+    }
     pub fn table_exists(&self, namespace: &[String], name: &str) -> exn::Result<bool, IoError> {
         let ident = build_ident(namespace, name)?;
         self.inner.table_exists(&ident).map_err(map_cas_error)
@@ -454,8 +569,8 @@ impl S3CasCatalogAdapter {
 
     /// Lists `(namespace_levels, table_name)` across all namespaces in the warehouse.
     pub fn list_all_tables(&self) -> exn::Result<Vec<(Vec<String>, String)>, IoError> {
-        let mut out = Vec::new();
-        for ns in self.list_all_namespaces()? {
+        let mut out = self.local_tables()?;
+        for ns in self.registered_namespaces()? {
             for table in self.list_tables(&ns)? {
                 out.push((ns.clone(), table));
             }
@@ -558,7 +673,10 @@ impl S3CasCatalogAdapter {
     ) -> exn::Result<Option<LoadedView>, IoError> {
         let ident = build_ident(namespace, name)?;
         match self.inner.load_view(&ident) {
-            Ok(loaded) => Ok(Some(loaded)),
+            Ok(loaded) => {
+                self.inner.resolve_object(&ident).map_err(map_cas_error)?;
+                Ok(Some(loaded))
+            }
             Err(err)
                 if matches!(
                     err.downcast_ref::<CatalogError>(),
@@ -578,15 +696,52 @@ impl S3CasCatalogAdapter {
         name: &str,
         request: ReplaceViewRequest,
     ) -> exn::Result<LoadedView, IoError> {
+        self.replace_view_with_origin(namespace, name, request, &WriteOriginWire::Adhoc)
+    }
+    pub fn replace_view_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        request: ReplaceViewRequest,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<LoadedView, IoError> {
         let ident = build_ident(namespace, name)?;
         self.inner
-            .replace_view(&ident, request)
+            .replace_view_with_origin(&ident, request, &super::ownership::write_origin(origin))
             .map_err(map_cas_error)
     }
 
     pub fn drop_view(&self, namespace: &[String], name: &str) -> exn::Result<(), IoError> {
-        let ident = build_ident(namespace, name)?;
-        self.inner.drop_view(&ident).map_err(map_cas_error)
+        self.drop_view_with_origin(namespace, name, &WriteOriginWire::Adhoc)
+    }
+
+    pub fn drop_view_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<(), IoError> {
+        self.inner
+            .drop_view_with_origin(
+                &build_ident(namespace, name)?,
+                &super::ownership::write_origin(origin),
+            )
+            .map_err(map_cas_error)
+    }
+    pub fn drop_view_if_match_with_origin(
+        &self,
+        namespace: &[String],
+        name: &str,
+        tag: &str,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<(), IoError> {
+        self.inner
+            .drop_view_if_match_with_origin(
+                &build_ident(namespace, name)?,
+                tag,
+                &super::ownership::write_origin(origin),
+            )
+            .map_err(map_cas_error)
     }
 
     pub fn view_exists(&self, namespace: &[String], name: &str) -> exn::Result<bool, IoError> {
@@ -596,6 +751,9 @@ impl S3CasCatalogAdapter {
 
     pub fn list_views(&self, namespace: &[String]) -> exn::Result<Vec<String>, IoError> {
         let ns = build_namespace(namespace)?;
+        if !self.namespace_exists(namespace)? {
+            return Ok(Vec::new());
+        }
         let views = self.inner.list_views(&ns).map_err(map_cas_error)?;
         Ok(views.into_iter().map(|v| v.name).collect())
     }
@@ -603,7 +761,7 @@ impl S3CasCatalogAdapter {
     /// Lists `(namespace_levels, view_name)` across all namespaces in the warehouse.
     pub fn list_all_views(&self) -> exn::Result<Vec<(Vec<String>, String)>, IoError> {
         let mut out = Vec::new();
-        for ns in self.list_all_namespaces()? {
+        for ns in self.registered_namespaces()? {
             for view in self.list_views(&ns)? {
                 out.push((ns.clone(), view));
             }
@@ -632,6 +790,52 @@ impl S3CasCatalogAdapter {
         let key = meta_path.clone();
         let bytes = run_io(async move { store.read_all(&key).await })?;
         let parsed = TableMetadata::parse(&bytes).map_err(map_cas_error)?;
+        let loc = parsed
+            .json()
+            .get("location")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| IoError::invalid_sql("Missing table location"))?;
+        let root = canonical_s3_warehouse(loc)?;
+        self.check_warehouse_child(&root)?;
+        check_metadata_location(&root, &canonical_s3_warehouse(&meta_path)?)?;
+        // Local imports must not give an existing data directory a second owner.
+        // The pointer CAS below still decides races for the same identifier.
+        if !crate::is_remote_uri(&root) {
+            let path = crate::local_path_from_location(&root)?;
+            for ns in self.registered_namespaces()? {
+                for table in self.list_tables(&ns)? {
+                    let Some(current) = self.load_table(&ns, &table)? else {
+                        continue;
+                    };
+                    if ns == namespace && table == name && current.metadata.json() == parsed.json()
+                    {
+                        return Ok(CommittedTable {
+                            ident: current.ident,
+                            etag: current.etag,
+                            pointer: current.pointer,
+                            metadata: current.metadata,
+                        });
+                    }
+                    let other = current
+                        .metadata
+                        .json()
+                        .get("location")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            IoError::data_corruption("Missing registered table location")
+                        })?;
+                    let other = crate::local_path_from_location(other)?;
+                    if path.starts_with(&other)
+                        || other.starts_with(&path)
+                        || current.metadata.json()["table-uuid"] == parsed.json()["table-uuid"]
+                    {
+                        exn::bail!(IoError::cas_conflict(
+                            "Table already registered or location overlaps a registered table"
+                        ))
+                    }
+                }
+            }
+        }
         self.ensure_namespace_path(namespace)?;
         self.create_table(namespace, name, &parsed)
     }
@@ -647,11 +851,19 @@ impl S3CasCatalogAdapter {
         let canonical = canonical_s3_warehouse(location)?;
         self.check_warehouse_child(&canonical)?;
         let existing = self.load_table(namespace, name)?;
+        if self.view_exists(namespace, name)? {
+            exn::bail!(IoError::cas_conflict("View already exists"))
+        }
+        if existing.is_none() && self.discover(namespace, name)?.is_some() {
+            exn::bail!(IoError::invalid_sql(
+                "REGISTER TABLE before writing a discovered Iceberg table"
+            ))
+        }
         let base = match existing {
             Some(loaded) => {
                 if !replace {
                     exn::bail!(IoError::cas_conflict(format!(
-                        "Table '{}.{name}' already exists in Iceberg S3 catalog",
+                        "Table '{}.{name}' already exists in Iceberg catalog",
                         namespace.join(".")
                     )));
                 }
@@ -684,7 +896,7 @@ impl S3CasCatalogAdapter {
         let prefix = format!("{}/", self.warehouse);
         if !location.starts_with(&prefix) || location.starts_with(&format!("{prefix}_catalog")) {
             exn::bail!(IoError::access_denied(
-                "Iceberg S3 table location must reside inside the mounted warehouse"
+                "Iceberg table location must reside inside the mounted warehouse"
             ));
         }
         Ok(())
@@ -701,14 +913,15 @@ impl S3CasCatalogAdapter {
     }
 }
 
-pub(crate) struct S3CasCatalogCommit {
+pub(crate) struct CatalogCommit {
     catalog: S3CasCatalogAdapter,
     namespace: Vec<String>,
     name: String,
     previous: Option<LoadedTable>,
+    write_origin: WriteOriginWire,
 }
 
-impl S3CasCatalogCommit {
+impl CatalogCommit {
     pub(crate) fn open(
         target: &IcebergCatalogWrite,
         location: &str,
@@ -736,7 +949,7 @@ impl S3CasCatalogCommit {
         };
         if !matches {
             exn::bail!(IoError::cas_conflict(
-                "Iceberg S3 catalog table changed since binding"
+                "Iceberg catalog table changed since binding"
             ));
         }
         Ok(Self {
@@ -744,9 +957,14 @@ impl S3CasCatalogCommit {
             namespace: target.namespace.clone(),
             name: target.name.clone(),
             previous,
+            write_origin: WriteOriginWire::Adhoc,
         })
     }
 
+    pub(crate) fn with_write_origin(mut self, origin: &WriteOriginWire) -> Self {
+        self.write_origin = origin.clone();
+        self
+    }
     pub(crate) fn existing(
         &self,
     ) -> exn::Result<Option<(u64, String, IcebergTableMetadata)>, IoError> {
@@ -765,11 +983,7 @@ impl S3CasCatalogCommit {
             .transpose()
     }
 
-    pub(crate) fn publish(
-        &self,
-        bytes: Vec<u8>,
-        origin: &WriteOriginWire,
-    ) -> exn::Result<String, IoError> {
+    pub(crate) fn publish(&self, bytes: Vec<u8>) -> exn::Result<String, IoError> {
         let next = TableMetadata::parse(&bytes).map_err(map_cas_error)?;
         let committed = match &self.previous {
             Some(loaded) => self.catalog.commit_table_with_origin(
@@ -777,7 +991,7 @@ impl S3CasCatalogCommit {
                 &self.name,
                 &loaded.etag,
                 &next,
-                origin,
+                &self.write_origin,
             )?,
             None => {
                 self.catalog.ensure_namespace_path(&self.namespace)?;
@@ -796,4 +1010,48 @@ fn build_namespace(levels: &[String]) -> exn::Result<Namespace, IoError> {
 fn build_ident(namespace: &[String], name: &str) -> exn::Result<TableIdent, IoError> {
     let ns = build_namespace(namespace)?;
     TableIdent::new(ns, name).map_err(map_cas_error)
+}
+
+pub(super) fn pinned_write_metadata(
+    root: &str,
+    metadata: &str,
+    credentials: &StorageCredentials,
+) -> exn::Result<super::metadata::IcebergTableMetadata, IoError> {
+    let root = canonical_s3_warehouse(root)?;
+    let path = canonical_s3_warehouse(metadata)?;
+    check_metadata_location(&root, &path)?;
+    credentials.location_policy().check_read_path(&path)?;
+    if crate::is_remote_uri(&path) {
+        let store: std::sync::Arc<dyn crate::ObjectStore> = std::sync::Arc::new(
+            crate::OpenDalObjectStore::with_credentials(credentials.clone()),
+        );
+        super::metadata::IcebergTableMetadata::load_from_store(&store, &path)
+    } else {
+        super::metadata::IcebergTableMetadata::load_from_file(&crate::local_path_from_location(
+            &path,
+        )?)
+    }
+}
+fn check_metadata_location(root: &str, location: &str) -> exn::Result<(), IoError> {
+    let inside_metadata = if crate::is_remote_uri(root) {
+        location
+            .strip_prefix(root)
+            .and_then(|s| s.strip_prefix("/metadata/"))
+            .is_some_and(|rel| !rel.is_empty())
+    } else {
+        std::path::Path::new(location)
+            .strip_prefix(std::path::Path::new(root))
+            .ok()
+            .is_some_and(|rel| {
+                let mut parts = rel.components();
+                matches!(parts.next(), Some(std::path::Component::Normal(dir)) if dir == "metadata")
+                    && parts.next().is_some()
+            })
+    };
+    if !inside_metadata || !location.ends_with(".metadata.json") {
+        exn::bail!(IoError::invalid_sql(
+            "Iceberg metadata file is outside the table metadata directory"
+        ));
+    }
+    Ok(())
 }

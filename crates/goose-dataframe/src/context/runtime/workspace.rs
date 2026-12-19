@@ -64,7 +64,6 @@ pub fn workspace_limits(spec: &WorkspaceSpec) -> WorkspaceLimits {
     let mut limits = spec.limits.clone();
     let catalogs = spec.catalogs.values().filter_map(|catalog| match catalog {
         CatalogSpec::Iceberg { limits, .. }
-        | CatalogSpec::IcebergS3 { limits, .. }
         | CatalogSpec::Directory { limits, .. }
         | CatalogSpec::IcebergRest { limits, .. } => limits.as_ref(),
         _ => None,
@@ -227,12 +226,6 @@ impl Binding<'_> {
                 read_only,
                 ..
             } => self.mount(name, "iceberg", uri, auth.as_deref(), *read_only),
-            CatalogSpec::IcebergS3 {
-                uri,
-                auth,
-                read_only,
-                ..
-            } => self.mount(name, "iceberg-s3", uri, auth.as_deref(), *read_only),
             CatalogSpec::Directory {
                 uri,
                 auth,

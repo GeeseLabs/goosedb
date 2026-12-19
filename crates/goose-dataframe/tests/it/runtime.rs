@@ -79,8 +79,8 @@ stage_execution_mode = "stream""#
 
 #[test]
 fn directory_catalog_scans_the_registered_iceberg_revision() {
-    use goose_io::iceberg::directory_catalog::DirectoryCatalog;
     use goose_io::iceberg::metadata::find_latest_metadata_file_with_version;
+    use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 
     let root = std::env::temp_dir().join(format!("goose-directory-{}", goose_io::new_run_id()));
     let table_dir = root.join("physical-table");
@@ -93,7 +93,7 @@ fn directory_catalog_scans_the_registered_iceberg_revision() {
         .unwrap();
     let meta_dir = table_dir.join("metadata");
     let (_, first) = find_latest_metadata_file_with_version(&meta_dir).unwrap();
-    let catalog = DirectoryCatalog::open(root.to_str().unwrap(), Default::default()).unwrap();
+    let catalog = S3CasCatalogAdapter::open(root.to_str().unwrap(), Default::default()).unwrap();
     let id = TableIdentifier {
         namespace: vec!["sales".into()],
         name: "events".into(),
@@ -123,9 +123,17 @@ read_only=false"#,
             .execute_etl_sql(&register(&table_dir))
             .is_err()
     );
-    assert!(catalog.lookup(&id).unwrap().is_none());
+    assert!(
+        catalog
+            .load_table(&id.namespace, &id.name)
+            .unwrap()
+            .is_none()
+    );
     let result = reader.execute_etl_sql(&register(&table_dir)).unwrap();
-    let (entry, base) = catalog.lookup(&id).unwrap().unwrap();
+    let base = catalog
+        .load_table(&id.namespace, &id.name)
+        .unwrap()
+        .unwrap();
     let SqlOutput::Rows { batches, .. } = result else {
         panic!("expected registration receipt")
     };
@@ -135,15 +143,18 @@ read_only=false"#,
     );
     assert_eq!(
         batches[0].column(1).get_scalar(0),
-        ScalarValue::Utf8(entry.table_uuid.clone())
+        ScalarValue::Utf8(base.pointer.table_uuid.clone())
     );
+    assert!(first.exists());
+    assert!(root.join("_catalog/tables/sales/events.json").is_file());
     assert_eq!(
-        std::path::Path::new(&base.metadata_location),
-        first.canonicalize().unwrap()
+        catalog
+            .load_table(&id.namespace, &id.name)
+            .unwrap()
+            .unwrap()
+            .etag,
+        base.etag
     );
-    reader.execute_etl_sql(&register(&first)).unwrap();
-    assert_eq!(catalog.lookup(&id).unwrap().unwrap().1, base);
-
     // An independent writer cannot advance the revision pinned by registration.
     writer
         .execute_etl_sql("INSERT INTO staging VALUES (7)")
@@ -162,21 +173,16 @@ read_only=false"#,
         ),
         ScalarValue::Int64(5)
     );
-    catalog
-        .commit(&entry, &base, later.to_str().unwrap(), "publish-next")
-        .unwrap();
-    assert_eq!(
-        scalar(reader.fixture_output("SELECT SUM(id) FROM events").unwrap()),
-        ScalarValue::Int64(12)
-    );
     reader
         .execute_etl_sql("INSERT INTO events VALUES (9)")
         .unwrap();
-    let err = reader
+    assert_eq!(
+        scalar(reader.fixture_output("SELECT SUM(id) FROM events").unwrap()),
+        ScalarValue::Int64(14)
+    );
+    reader
         .fixture_output("OPTIMIZE TABLE events (REMOVE_ORPHANS, DRY_RUN)")
-        .unwrap_err();
-    assert!(err.to_string().contains("catalog commit"), "{err}");
-
+        .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -689,7 +695,7 @@ read_only=false"#,
         assert_eq!(scalar(ctx.fixture_output(&format!("SELECT COUNT(*) FROM information_schema.{source} WHERE table_type='VIEW' AND table_schema='sales'")).unwrap()),ScalarValue::Int64(2));
     }
 
-    let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
+    let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         root.to_str().unwrap(),
         Default::default(),
     )
@@ -698,7 +704,7 @@ read_only=false"#,
         namespace: vec!["sales".into()],
         name: "v".into(),
     };
-    let old = catalog.load_view(&id).unwrap().unwrap();
+    let old = catalog.load_view(&id.namespace, &id.name).unwrap().unwrap();
     let mut writer = ctx.fork();
     assert!(
         writer
@@ -721,7 +727,11 @@ read_only=false"#,
         old.metadata.current_version().unwrap().timestamp_ms + 1,
     )
     .with_expected_etag(old.etag.unwrap());
-    assert!(catalog.replace_view(&id, stale).is_err());
+    assert!(
+        catalog
+            .replace_view(&id.namespace, &id.name, stale)
+            .is_err()
+    );
     writer
         .execute_etl_sql("CREATE VIEW lake.other.v AS SELECT 99 AS n")
         .unwrap();
@@ -886,7 +896,7 @@ read_only=false"#,
         };
         assert!(format!("{err:?}").contains("re-create the view"), "{err:?}");
     }
-    let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
+    let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
         root.to_str().unwrap(),
         Default::default(),
     )
@@ -895,7 +905,11 @@ read_only=false"#,
         namespace: vec!["sales".into()],
         name: "stable".into(),
     };
-    let md = catalog.load_view(&id).unwrap().unwrap().metadata;
+    let md = catalog
+        .load_view(&id.namespace, &id.name)
+        .unwrap()
+        .unwrap()
+        .metadata;
     let mut req = goose_io::iceberg::CreateViewRequest::new(
         md.current_schema().unwrap().clone(),
         vec![goose_io::iceberg::ViewRepresentation::goose_sql(
@@ -907,7 +921,7 @@ read_only=false"#,
     req.properties
         .insert("goose.managed_by".into(), "writer_a".into());
     id.name = "owned".into();
-    catalog.create_view(&id, req).unwrap();
+    catalog.create_view(&id.namespace, &id.name, req).unwrap();
     for sql in [
         "DROP VIEW owned",
         "CREATE OR REPLACE VIEW owned AS SELECT 3 AS n",
@@ -925,7 +939,12 @@ read_only=false"#,
     ctx.execute_etl_sql("CREATE OR REPLACE VIEW tagged WITH ('comment'='new') AS SELECT 2 AS n")
         .unwrap();
     id.name = "tagged".into();
-    let props = catalog.load_view(&id).unwrap().unwrap().metadata.properties;
+    let props = catalog
+        .load_view(&id.namespace, &id.name)
+        .unwrap()
+        .unwrap()
+        .metadata
+        .properties;
     assert_eq!(props["goose.managed_by"], "writer_a");
     assert_eq!(props["custom.key"], "42");
     assert_eq!(props["comment"], "new");
@@ -935,6 +954,20 @@ read_only=false"#,
     ] {
         assert!(ctx.execute_etl_sql(sql).is_err());
     }
+    for origin in [
+        goose_ir::WriteOriginWire::Adhoc,
+        goose_ir::WriteOriginWire::Managed("other".into()),
+    ] {
+        let mut other = ctx.fork();
+        other.set_write_origin(origin);
+        for stmt in [
+            "CREATE OR REPLACE VIEW tagged AS SELECT 0 AS n",
+            "DROP VIEW tagged",
+        ] {
+            assert!(other.execute_etl_sql(stmt).is_err());
+        }
+    }
+    ctx.execute_etl_sql("DROP VIEW tagged").unwrap();
     ctx.execute_etl_sql("DROP VIEW owned").unwrap();
     ctx.execute_etl_sql("DROP TABLE t").unwrap();
     assert!(ctx.fixture_output("SELECT * FROM t").is_err());

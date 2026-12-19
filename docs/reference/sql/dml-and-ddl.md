@@ -136,7 +136,7 @@ OPTIMIZE TABLE './warehouse/events' (ALL, TARGET_FILE_SIZE_MB 128, SORT_BY (even
 | `target_file_size_mb` / `min_file_size_mb` | — | Compaction target and minimum file size thresholds (MiB) |
 | `profile` | `balanced` | `fast_query`, `balanced`, or `compact_archive` |
 | `sort_by` | none | Clustering sort columns (`(c1, c2)` or `'c1,c2'`) |
-| `retain_last` / `older_than_secs` | `5` / none | Snapshot and orphan retention. Remote orphan cleanup defaults to 24 hours and enforces a 1-hour minimum. |
+| `retain_last` / `older_than_secs` | `5` / none | Snapshot and orphan retention. Orphan cleanup defaults to 72 hours and enforces a 24-hour minimum except for cluster-admin overrides. |
 
 For Iceberg `OPTIMIZE TABLE ... (DATA)`, the file counts include live data and delete files. Both byte totals cover all live data files, including untouched partitions. A dry run or a rewrite with no eligible files reports the current totals on both sides. Compaction applies deletes to rewritten rows and retains delete files still needed by untouched data files.
 

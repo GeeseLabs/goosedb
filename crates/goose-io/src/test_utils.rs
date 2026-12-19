@@ -625,41 +625,6 @@ pub mod iceberg {
 
     pub mod compact {}
 
-    pub mod directory_catalog {
-        use super::*;
-        pub use crate::iceberg::directory_catalog::storage::CatalogStorage;
-        pub use crate::iceberg::directory_catalog::test_internal::CatalogCommit;
-
-        pub trait DirectoryCatalogTestExt {
-            fn store_ref(&self) -> &CatalogStorage;
-            fn advance(
-                &self,
-                table: &crate::iceberg::directory_catalog::NamedTable,
-                base: &crate::iceberg::directory_catalog::TableRevision,
-                location: String,
-                commit_id: &str,
-                dropped: bool,
-            ) -> exn::Result<crate::iceberg::directory_catalog::TableRevision, IoError>;
-        }
-
-        impl DirectoryCatalogTestExt for crate::iceberg::directory_catalog::DirectoryCatalog {
-            fn store_ref(&self) -> &CatalogStorage {
-                &self.store
-            }
-            fn advance(
-                &self,
-                table: &crate::iceberg::directory_catalog::NamedTable,
-                base: &crate::iceberg::directory_catalog::TableRevision,
-                location: String,
-                commit_id: &str,
-                dropped: bool,
-            ) -> exn::Result<crate::iceberg::directory_catalog::TableRevision, IoError>
-            {
-                self.advance(table, base, location, commit_id, dropped)
-            }
-        }
-    }
-
     pub mod manifest {
         use super::*;
         use crate::iceberg::manifest::ManifestEntry;

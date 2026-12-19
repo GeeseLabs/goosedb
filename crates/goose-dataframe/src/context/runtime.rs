@@ -25,7 +25,6 @@ use goose_io::IcebergTableSource;
 use goose_io::IoError;
 use goose_io::child_uri;
 use goose_io::credentials::StorageCredentials;
-use goose_io::iceberg::directory_catalog::DirectoryCatalog;
 use goose_io::iceberg::rest_client::TableIdentifier;
 use goose_io::mounts::MountKind;
 use goose_io::mounts::MountRegistry;
@@ -175,7 +174,6 @@ pub struct MountedTable {
 /// Resolved target for `REGISTER TABLE ... USING ICEBERG LOCATION '...'`.
 #[doc(hidden)]
 pub enum CatalogRegistrationPlan {
-    Directory(DirectoryCatalog, TableIdentifier),
     S3Cas(
         goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter,
         Vec<String>,
@@ -251,10 +249,7 @@ impl SessionContext {
     ) -> exn::Result<StorageCredentials, IoError> {
         let _context = self.enter_context();
         if let Some((mount, _, _)) = table.and_then(|name| self.runtime.name_parts(name)) {
-            if matches!(
-                mount.kind,
-                MountKind::IcebergDirectory | MountKind::IcebergS3
-            ) {
+            if matches!(mount.kind, MountKind::Iceberg) {
                 if !location_within_directory(&mount.source, location) {
                     exn::bail!(IoError::access_denied(
                         "Table location is outside its Iceberg mount"
@@ -375,34 +370,24 @@ impl SessionContext {
             MountKind::Directory => {
                 return self.open_directory_table(mount, namespace, table, name, check);
             }
-            MountKind::IcebergDirectory => {
-                let credentials = self.mount_credentials(mount, &mount.source)?;
-                let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
-                    &mount.source,
-                    credentials.clone(),
-                )?;
-                let identifier = directory_table_id(namespace, table);
-                let Some((_, revision)) = catalog.lookup(&identifier)? else {
-                    return Ok(None);
-                };
-                let location = revision.metadata_location;
-                check(&location)?;
-                let source =
-                    IcebergTableSource::open_location(name, &location, None, credentials.clone())?;
-                (Arc::new(source), location, credentials)
-            }
-            MountKind::IcebergS3 => {
+            MountKind::Iceberg => {
                 let credentials = self.mount_credentials(mount, &mount.source)?;
                 let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                     &mount.source,
                     credentials.clone(),
                 )?;
                 let identifier = directory_table_id(namespace, table);
-                let Some(loaded) = catalog.load_table(&identifier.namespace, &identifier.name)?
-                else {
+                let location = if let Some(loaded) =
+                    catalog.load_table(&identifier.namespace, &identifier.name)?
+                {
+                    loaded.pointer.metadata_location
+                } else if let Some(path) =
+                    catalog.discover(&identifier.namespace, &identifier.name)?
+                {
+                    path
+                } else {
                     return Ok(None);
                 };
-                let location = loaded.pointer.metadata_location;
                 check(&location)?;
                 let source =
                     IcebergTableSource::open_location(name, &location, None, credentials.clone())?;
@@ -643,12 +628,11 @@ impl SessionContext {
                     continue;
                 };
                 for (table, namespace) in tables {
-                    let namespace = (matches!(
-                        mount.kind,
-                        MountKind::IcebergRest | MountKind::IcebergDirectory | MountKind::IcebergS3
-                    ) || active.is_some()
-                        || namespace != "main")
-                        .then_some(namespace.as_str());
+                    let namespace =
+                        (matches!(mount.kind, MountKind::IcebergRest | MountKind::Iceberg)
+                            || active.is_some()
+                            || namespace != "main")
+                            .then_some(namespace.as_str());
                     let mut parts = vec![mount.alias.clone()];
                     if let Some(ns) = namespace {
                         let separator = if mount.kind == MountKind::Directory {
@@ -802,19 +786,7 @@ impl SessionContext {
                     }
                 }
             }
-            MountKind::IcebergDirectory => {
-                let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
-                    &mount.source,
-                    self.mount_credentials(mount, &mount.source)?,
-                )?;
-                for entry in catalog.tables()? {
-                    let ns = entry.identifier.namespace.join("\x1f");
-                    if namespace.is_none_or(|want| want == ns) {
-                        names.insert((entry.identifier.name, ns));
-                    }
-                }
-            }
-            MountKind::IcebergS3 => {
+            MountKind::Iceberg => {
                 let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                     &mount.source,
                     self.mount_credentials(mount, &mount.source)?,
@@ -849,7 +821,7 @@ impl SessionContext {
         if let Some(filter) = &self.catalog_filter {
             names.retain(|(table, ns)| {
                 let name = if ns == "main"
-                    && !matches!(mount.kind, MountKind::IcebergRest | MountKind::IcebergS3)
+                    && !matches!(mount.kind, MountKind::IcebergRest | MountKind::Iceberg)
                 {
                     format!("{database}.{table}")
                 } else {
@@ -936,12 +908,9 @@ impl SessionContext {
             .ok_or_else(|| {
                 DataFrameError::invalid_sql("REGISTER TABLE requires a mounted Iceberg catalog")
             })?;
-        if !matches!(
-            mount.kind,
-            MountKind::IcebergDirectory | MountKind::IcebergS3
-        ) {
+        if !matches!(mount.kind, MountKind::Iceberg) {
             exn::bail!(DataFrameError::invalid_sql(
-                "REGISTER TABLE requires a directory or iceberg-s3 Iceberg catalog"
+                "REGISTER TABLE requires an Iceberg catalog"
             ));
         }
         if mount.read_only {
@@ -954,21 +923,16 @@ impl SessionContext {
             .map_err(DataFrameError::from_io)?;
         self.validate_write_location(&mount.source)?;
         let id = directory_table_id(namespace, table);
-        if mount.kind == MountKind::IcebergS3 {
-            let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                &mount.source,
-                credentials,
-            )
-            .map_err(DataFrameError::from_io)?;
-            return Ok(CatalogRegistrationPlan::S3Cas(
-                catalog,
-                id.namespace,
-                id.name,
-            ));
-        }
-        let catalog =
-            DirectoryCatalog::open(&mount.source, credentials).map_err(DataFrameError::from_io)?;
-        Ok(CatalogRegistrationPlan::Directory(catalog, id))
+        let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+            &mount.source,
+            credentials,
+        )
+        .map_err(DataFrameError::from_io)?;
+        Ok(CatalogRegistrationPlan::S3Cas(
+            catalog,
+            id.namespace,
+            id.name,
+        ))
     }
 
     pub fn execute_context_statement(
@@ -983,12 +947,6 @@ impl SessionContext {
         match statement {
             ContextStatement::RegisterTable { name, location } => {
                 let (table_name, table_uuid) = match self.plan_registration(&name)? {
-                    CatalogRegistrationPlan::Directory(catalog, id) => {
-                        let entry = catalog
-                            .register(id, &location)
-                            .map_err(DataFrameError::from_io)?;
-                        (entry.identifier.name, entry.table_uuid)
-                    }
                     CatalogRegistrationPlan::S3Cas(catalog, ns, tbl) => {
                         let committed = catalog
                             .register_table(&ns, &tbl, &location)

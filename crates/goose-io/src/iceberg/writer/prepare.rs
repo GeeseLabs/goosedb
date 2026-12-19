@@ -313,7 +313,7 @@ pub(crate) fn preflight_existing_overwrite(
 ) -> exn::Result<bool, IoError> {
     let remote = crate::is_remote_uri(location);
     let existing = if let Some(target) = options.iceberg_catalog.as_deref() {
-        crate::iceberg::directory_catalog::CatalogCommit::open(target, location, credentials)?
+        crate::iceberg::s3_cas_catalog::CatalogCommit::open(target, location, credentials)?
             .existing()?
     } else if remote {
         let store = crate::OpenDalObjectStore::from_uri(location, credentials.clone())?;
@@ -424,7 +424,7 @@ pub(crate) fn preflight_expected_snapshot_id(
     }
     let existing = match options.iceberg_catalog.as_deref() {
         Some(target) => {
-            crate::iceberg::directory_catalog::CatalogCommit::open(target, location, credentials)?
+            crate::iceberg::s3_cas_catalog::CatalogCommit::open(target, location, credentials)?
                 .existing()?
         }
         None => find_latest_metadata_location_in_store(store, location)?,

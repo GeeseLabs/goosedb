@@ -124,7 +124,7 @@ impl ControlCatalog {
                     CompactionMeta::default(),
                 ))
             }
-            TableKind::Iceberg | TableKind::IcebergRest | TableKind::IcebergS3 => {
+            TableKind::Iceberg | TableKind::IcebergRest => {
                 let ice = source
                     .as_deref()
                     .and_then(|s| s.as_any().downcast_ref::<IcebergTableSource>())
