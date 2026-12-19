@@ -39,6 +39,10 @@ pub enum CatalogStatement<Options, Name = String> {
         database: Name,
         namespace: Option<Name>,
     },
+    ShowViewsFrom {
+        database: Name,
+        namespace: Option<Name>,
+    },
     RegisterTable {
         name: Vec<Name>,
         location: String,

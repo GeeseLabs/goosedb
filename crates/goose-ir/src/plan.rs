@@ -330,7 +330,18 @@ impl WriteOriginWire {
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]
+pub struct SinkSortField {
+    pub name: String,
+    pub asc: bool,
+    pub nulls_first: bool,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct SinkOptions {
+    /// Identity sort keys for newly created Iceberg tables.
+    pub sort_order: Vec<SinkSortField>,
     /// A named SQL table bound to an explicit LOCATION follows that path across writes.
     pub explicit_location: bool,
     pub iceberg_catalog: Option<Box<IcebergCatalogWrite>>,

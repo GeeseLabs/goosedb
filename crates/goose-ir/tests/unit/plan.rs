@@ -82,14 +82,20 @@ mod sink_options_tests {
             WriteOriginWire::Managed("postberg".into()),
             WriteOriginWire::Override,
         ] {
-            let options = SinkOptions::new()
+            let mut options = SinkOptions::new()
                 .with_write_origin(origin.clone())
                 .with_iceberg_table_property("goose.managed_by", "postberg")
                 .with_iceberg_table_properties(BTreeMap::from([(
                     "owner".to_owned(),
                     "ops".to_owned(),
                 )]));
+            options.sort_order.push(goose_ir::SinkSortField {
+                name: "id".into(),
+                asc: false,
+                nulls_first: true,
+            });
             let decoded = round_trip(&options);
+            assert_eq!(decoded.sort_order, options.sort_order);
             assert_eq!(decoded.write_origin, origin);
             assert_eq!(
                 decoded.iceberg_table_properties,

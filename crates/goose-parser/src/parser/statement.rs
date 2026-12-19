@@ -80,7 +80,51 @@ fn statement_body(i: Grammar<'_>) -> Parsed<'_, Statement> {
         rule! {&(#query_start | "(") ~ ^#query}.map(|(_, q)| Statement::Query(Box::new(q)));
     let catalog = catalog::command.map(|cmd| Statement::Catalog(Box::new(cmd)));
     let (create, copy, call) = (storage::create, storage::copy, storage::call);
-    rule! { #exploratory | #select | #catalog | #create | #copy | #call | #insert | #drop_table | #describe | #show | #unsupported }.parse(i)
+    rule! { #exploratory | #select | #catalog | #create_view | #drop_view | #create | #copy | #call | #insert | #drop_table | #describe | #show | #unsupported }.parse(i)
+}
+
+fn create_view(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let aliases = rule! {"(" ~ ^#comma1(ident,false) ~ ^")"}.map(|(_, v, _)| v);
+    let body = spanned(query);
+    let (rest, (_, replace, temp, _, absent, name, columns, _, (q, query_sql_span))) = rule! {
+        "CREATE" ~ ("OR" ~ "REPLACE")? ~ ("TEMP" | "TEMPORARY")? ~ "VIEW"
+        ~ ("IF" ~ ^"NOT" ~ ^"EXISTS")? ~ ^#name ~ #aliases? ~ ^"AS" ~ ^#body
+    }
+    .parse(i)?;
+    if replace.is_some()
+        && let Some((token, _, _)) = absent.as_ref()
+    {
+        return Err(nom::Err::Failure(SyntaxError::at_span(
+            token.span,
+            "CREATE VIEW cannot combine OR REPLACE and IF NOT EXISTS",
+        )));
+    }
+    Ok((
+        rest,
+        Statement::CreateView(Box::new(crate::ddl::ParsedCreateView {
+            name,
+            columns,
+            query: Box::new(q),
+            query_sql_span,
+            or_replace: replace.is_some(),
+            temporary: temp.is_some(),
+            if_not_exists: absent.is_some(),
+        })),
+    ))
+}
+
+fn drop_view(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let (rest, (_, temp, _, exists, name)) =
+        rule! {"DROP" ~ ("TEMP" | "TEMPORARY")? ~ "VIEW" ~ ("IF" ~ ^"EXISTS")? ~ ^#name}
+            .parse(i)?;
+    Ok((
+        rest,
+        Statement::DropView {
+            name,
+            temporary: temp.is_some(),
+            if_exists: exists.is_some(),
+        },
+    ))
 }
 
 fn names(i: Grammar<'_>) -> Parsed<'_, Vec<ObjectName>> {
@@ -138,12 +182,13 @@ fn describe(i: Grammar<'_>) -> Parsed<'_, Statement> {
 }
 
 fn show(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let views = rule! {"VIEWS"}.map(|_| Statement::ShowViews);
     let tables = rule! { "TABLES" }.map(|_| Statement::ShowTables);
     let columns = rule! { ("COLUMNS" | "FIELDS") ~ ^("FROM" | "IN") ~ ^#name }
         .map(|(_, _, n)| Statement::Describe(n));
     let other =
         rule! { #name ~ #word* }.map(|_| Statement::Unsupported("Unsupported SQL statement: SHOW"));
-    rule! { "SHOW" ~ ^(#tables | #columns | #other) }
+    rule! { "SHOW" ~ ^(#views | #tables | #columns | #other) }
         .map(|(_, s)| s)
         .parse(i)
 }
@@ -168,8 +213,6 @@ fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
             "Unsupported SQL statement: CREATE SCHEMA",
         )))
     }
-    let create = rule! { "CREATE" ~ ("OR" ~ "REPLACE")? ~ ("TEMP" | "TEMPORARY")? ~ "VIEW" ~ ^#name ~ ^"AS" ~ ^#query }
-        .map(|_| "Unsupported SQL statement: CREATE");
     let ty = expression::ty;
     let alter = rule! { "ALTER" ~ ^"TABLE" ~ ^#name ~ ^"ADD" ~ "COLUMN"? ~ ^#ident ~ ^#ty }
         .map(|_| "ALTER DDL is not supported; recreate the table with CREATE OR REPLACE TABLE");
@@ -180,6 +223,6 @@ fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let start = rule! { "START" ~ ^"TRANSACTION" }.map(|_| TRANSACTION);
     let savepoint = rule! { "SAVEPOINT" ~ ^#ident }.map(|_| TRANSACTION);
     let release = rule! { "RELEASE" ~ "SAVEPOINT"? ~ ^#ident }.map(|_| TRANSACTION);
-    rule! { #delete | #update | #merge | #unsupported_schema | #create | #alter | #truncate | #simple | #start | #savepoint | #release }
+    rule! { #delete | #update | #merge | #unsupported_schema | #alter | #truncate | #simple | #start | #savepoint | #release }
         .map(Statement::Unsupported).parse(i)
 }

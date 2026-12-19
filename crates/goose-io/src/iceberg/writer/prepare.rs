@@ -481,6 +481,7 @@ pub(super) fn prepare_commit_state(
             schema.len() as i32,
         );
         apply_new_table_properties(&mut metadata, options);
+        super::publish::set_new_sort_order(&mut metadata, &options.sort_order)?;
         metadata.set_write_options(options);
         metadata.apply_requested_data_format(options)?;
         return Ok(PreparedCommitState {

@@ -720,3 +720,45 @@ fn parses_for_version_and_for_timestamp_as_of_time_travel() {
         );
     }
 }
+
+#[test]
+fn view_ddl_and_storage_order() {
+    let sql = "CREATE OR REPLACE TEMP VIEW db.v (a,b) AS SELECT 1, 2";
+    let Statement::CreateView(v) = parse(sql).unwrap() else {
+        panic!()
+    };
+    assert!(v.temporary && v.or_replace);
+    assert_eq!(v.columns.unwrap().len(), 2);
+    assert_eq!(
+        &sql[v.query_sql_span.start..v.query_sql_span.end],
+        "SELECT 1, 2"
+    );
+    assert!(matches!(
+        parse("DROP TEMPORARY VIEW IF EXISTS v").unwrap(),
+        Statement::DropView {
+            temporary: true,
+            if_exists: true,
+            ..
+        }
+    ));
+    assert!(matches!(parse("SHOW VIEWS").unwrap(), Statement::ShowViews));
+    for sql in ["SHOW VIEWS FROM db", "SHOW VIEWS IN db.ns"] {
+        assert!(matches!(parse(sql).unwrap(), Statement::Catalog(_)));
+    }
+    let Statement::Create(c) =
+        parse("CREATE TABLE t ORDER BY a DESC AS SELECT 1 AS a ORDER BY a ASC").unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(c.order_by.len(), 1);
+    for sql in [
+        "CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1",
+        "CREATE VIEW v () AS SELECT 1",
+        "CREATE VIEW v AS DROP TABLE t",
+        "DROP VIEW",
+        "SHOW VIEWS FROM",
+        "CREATE TABLE t ORDER BY a ORDER BY a AS SELECT 1 AS a",
+    ] {
+        assert!(parse(sql).is_err(), "{sql}");
+    }
+}

@@ -37,6 +37,10 @@ pub enum ContextStatement {
         database: String,
         namespace: Option<String>,
     },
+    ShowViewsFrom {
+        database: String,
+        namespace: Option<String>,
+    },
     RegisterTable {
         name: Vec<String>,
         location: String,
@@ -52,7 +56,10 @@ impl ContextStatement {
     pub fn allowed_read_only(&self) -> bool {
         matches!(
             self,
-            Self::ShowDatabases | Self::ShowSchemas { .. } | Self::ShowTablesFrom { .. }
+            Self::ShowDatabases
+                | Self::ShowSchemas { .. }
+                | Self::ShowTablesFrom { .. }
+                | Self::ShowViewsFrom { .. }
         )
     }
 
@@ -69,6 +76,7 @@ impl ContextStatement {
                 flag("is_default"),
             ],
             Self::ShowSchemas { .. } => vec![text("schema_name"), text("catalog_name")],
+            Self::ShowViewsFrom { .. } => vec![text("view_name"), text("namespace")],
             Self::ShowTablesFrom { .. } => vec![text("table_name"), text("namespace")],
             Self::RegisterTable { .. } => vec![text("table_name"), text("table_uuid")],
             Self::Optimize { .. } => vec![
@@ -104,6 +112,13 @@ pub(crate) fn bind_catalog_command(
         CatalogCommand::ShowDatabases => ContextStatement::ShowDatabases,
         CatalogCommand::ShowSchemas { database } => ContextStatement::ShowSchemas {
             database: database.map(catalog_name).transpose()?,
+        },
+        CatalogCommand::ShowViewsFrom {
+            database,
+            namespace,
+        } => ContextStatement::ShowViewsFrom {
+            database: catalog_name(database)?,
+            namespace: namespace.map(catalog_name).transpose()?,
         },
         CatalogCommand::ShowTablesFrom {
             database,

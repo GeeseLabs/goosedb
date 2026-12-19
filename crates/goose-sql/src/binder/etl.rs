@@ -431,7 +431,13 @@ impl SqlBinder<'_> {
             column_overrides,
             or_replace,
             if_not_exists,
+            order_by,
         } = create;
+        if !order_by.is_empty() && (temporary || matches!(source, CreateSource::Columns(_))) {
+            exn::bail!(SqlError::invalid_sql(
+                "Storage ORDER BY requires persistent CREATE TABLE AS SELECT"
+            ));
+        }
         let span = table_name.0.first().and_then(|id| id.span);
         let table_name = super::scope::fold_unquoted_parts(&table_name);
         if table_name.is_empty() {
@@ -548,7 +554,7 @@ impl SqlBinder<'_> {
         } else {
             input
         };
-        let spec = if temporary {
+        let mut spec = if temporary {
             let mut spec = SinkSpec::new(
                 self.provider.temporary_table_location(&table_name),
                 SinkFormat::Memory,
@@ -559,6 +565,31 @@ impl SqlBinder<'_> {
         } else {
             self.resolve_create_table_sink(table_name, &input.schema(), or_replace, options, true)?
         };
+        let mut input = input;
+        if !order_by.is_empty() {
+            let scope = super::scope::BindScope::from_schema(None, &input.schema());
+            let order = crate::syntax::ast::OrderBy {
+                kind: crate::syntax::ast::OrderByKind::Expressions(order_by),
+            };
+            input = self.bind_order_by(input, &scope, &order)?;
+            if spec.format == SinkFormat::Iceberg {
+                let LogicalPlan::Sort { exprs, .. } = &input else {
+                    unreachable!()
+                };
+                for key in exprs {
+                    let goose_ir::Expr::Column { name, .. } = &key.expr else {
+                        exn::bail!(SqlError::invalid_sql(
+                            "Iceberg storage ORDER BY supports output columns only (name, alias or ordinal)"
+                        ));
+                    };
+                    spec.options.sort_order.push(goose_ir::SinkSortField {
+                        name: name.clone(),
+                        asc: key.asc,
+                        nulls_first: key.nulls_first,
+                    });
+                }
+            }
+        }
         Ok(SqlStatement::Sink {
             input,
             spec: Box::new(spec),

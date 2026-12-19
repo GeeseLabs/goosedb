@@ -47,6 +47,11 @@ impl SessionContext {
             SqlStatement::DynamicPivot(_) => exn::bail!(DataFrameError::invalid_sql(
                 "The output columns of a dynamic PIVOT require execution"
             )),
+            SqlStatement::ShowViews
+            | SqlStatement::CreateView { .. }
+            | SqlStatement::DropView { .. } => exn::bail!(DataFrameError::invalid_sql(
+                "VIEW statements are not supported yet"
+            )),
             SqlStatement::ShowTables => self
                 .current_mount_tables()
                 .map(|statement| statement.result_schema())

@@ -475,10 +475,6 @@ fn unsupported_statements_report_the_operation_without_echoing_values() {
         ("COMMIT", "Multi-statement transactions"),
         ("ROLLBACK", "Multi-statement transactions"),
         ("SAVEPOINT private", "Multi-statement transactions"),
-        (
-            "CREATE VIEW private AS SELECT 'private'",
-            "Unsupported SQL statement: CREATE",
-        ),
     ] {
         let err = sql_to_plan(sql, &catalog).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidSql);
@@ -733,12 +729,14 @@ fn syntax_is_independent_of_catalogs_and_option_support() {
     for sql in [
         "CREATE TEMP VIEW v AS SELECT 1",
         "CREATE OR REPLACE VIEW v AS SELECT 1",
-        "EXPLAIN CREATE TABLE t (a INT)",
     ] {
         validate_sql_syntax(sql).unwrap();
-        let error = sql_to_plan(sql, &test_catalog()).unwrap_err();
-        assert!(error.message.contains("CREATE"), "{error}");
+        sql_to_plan(sql, &test_catalog()).unwrap();
     }
+    let sql = "EXPLAIN CREATE TABLE t (a INT)";
+    validate_sql_syntax(sql).unwrap();
+    let error = sql_to_plan(sql, &test_catalog()).unwrap_err();
+    assert!(error.message.contains("CREATE"), "{error}");
     let sql = r#"COPY (SELECT 1 AS n) TO 't.bcol' ("a"."b" = 'v', format bcol)"#;
     let stmt = sql_to_plan(sql, &custom_catalog()).unwrap();
     assert_eq!(sink(&stmt).1.options.format_options["a.b"], "v");
@@ -1609,4 +1607,66 @@ fn sql_error_formats_source_snippets_and_suggestions() {
     .unwrap();
 
     insta::assert_snapshot!("sql_error_diagnostics", out);
+}
+
+#[test]
+fn view_statements_and_dependencies() {
+    use goose_sql::StatementSource;
+    let catalog = test_catalog();
+    for sql in ["SHOW VIEWS", "SHOW VIEWS IN db.ns"] {
+        goose_sql::validate_read_only_sql(sql).unwrap();
+        assert!(goose_sql::statement_sources(sql).unwrap().read_only);
+        sql_to_plan(sql, &catalog).unwrap();
+    }
+    let create = "CREATE VIEW IF NOT EXISTS v (a) AS SELECT 1";
+    assert!(matches!(
+        sql_to_plan(create, &catalog).unwrap(),
+        SqlStatement::CreateView { .. }
+    ));
+    assert!(goose_sql::validate_read_only_sql(create).is_err());
+    let deps = goose_sql::statement_sources(
+        "CREATE VIEW db.v AS SELECT * FROM db.a WHERE id IN (SELECT id FROM db.b)",
+    )
+    .unwrap();
+    assert!(!deps.read_only);
+    assert_eq!(deps.sources.len(), 3);
+    assert!(matches!(&deps.sources[0],StatementSource::Table(n) if n==&["db","v"]));
+    for sql in ["CREATE TEMP VIEW v AS SELECT 1", "DROP TEMP VIEW v"] {
+        let deps = goose_sql::statement_sources(sql).unwrap();
+        assert!(!deps.read_only);
+        assert!(matches!(deps.sources.as_slice(), [StatementSource::Local]));
+    }
+    for sql in [
+        "CREATE VIEW v AS CALL foo()",
+        "CREATE VIEW v AS SELECT * FROM 'private.parquet'",
+        "CREATE VIEW v (a,b) AS SELECT 1",
+        "CREATE VIEW v AS SELECT 1; DROP TABLE t",
+    ] {
+        assert!(sql_to_plan(sql, &catalog).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn storage_order_binds_output_keys() {
+    let catalog = test_catalog();
+    let stmt=sql_to_plan("CREATE TABLE t USING ICEBERG ORDER BY 2 DESC NULLS FIRST, a ASC NULLS LAST AS SELECT 1 AS a, 2 AS b",&catalog).unwrap();
+    let (plan, spec) = sink(&stmt);
+    assert!(matches!(plan,LogicalPlan::Sort {exprs,..} if exprs.len()==2));
+    let keys = &spec.options.sort_order;
+    assert_eq!(keys.len(), 2);
+    assert_eq!(
+        (&*keys[0].name, keys[0].asc, keys[0].nulls_first),
+        ("b", false, true)
+    );
+    assert_eq!(
+        (&*keys[1].name, keys[1].asc, keys[1].nulls_first),
+        ("a", true, false)
+    );
+    for sql in [
+        "CREATE TEMP TABLE t ORDER BY a AS SELECT 1 AS a",
+        "CREATE TABLE t USING ICEBERG ORDER BY missing AS SELECT 1 AS a",
+        "CREATE TABLE t USING ICEBERG ORDER BY a+1 AS SELECT 1 AS a",
+    ] {
+        assert!(sql_to_plan(sql, &catalog).is_err(), "{sql}");
+    }
 }

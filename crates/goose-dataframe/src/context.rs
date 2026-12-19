@@ -1705,6 +1705,11 @@ impl SessionContext {
             SqlStatement::Explain { .. } => exn::bail!(DataFrameError::invalid_sql(
                 "EXPLAIN requires statement execution"
             )),
+            SqlStatement::ShowViews
+            | SqlStatement::CreateView { .. }
+            | SqlStatement::DropView { .. } => exn::bail!(DataFrameError::invalid_sql(
+                "VIEW statements are not supported yet"
+            )),
             metadata @ (SqlStatement::ShowTables | SqlStatement::DescribeTable { .. }) => {
                 let (batches, schema) = self.metadata_batches(metadata, |_| None)?;
                 let rows = batches

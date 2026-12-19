@@ -392,9 +392,17 @@ impl QueryPreview {
                     }
                     ContextStatement::ShowDatabases => "ShowDatabases",
                     ContextStatement::ShowSchemas { .. } => "ShowSchemas",
+                    ContextStatement::ShowViewsFrom { .. } => exn::bail!(
+                        ControlError::invalid_sql("VIEW statements are not supported yet")
+                    ),
                     ContextStatement::ShowTablesFrom { .. } => "ShowTables",
                 }
             }
+            SqlStatement::ShowViews
+            | SqlStatement::CreateView { .. }
+            | SqlStatement::DropView { .. } => exn::bail!(ControlError::invalid_sql(
+                "VIEW statements are not supported yet"
+            )),
             SqlStatement::ShowTables => "ShowTables",
             SqlStatement::DescribeTable { .. } => "DescribeTable",
             SqlStatement::CreateTable { .. } => "CreateTable",
@@ -1002,6 +1010,11 @@ impl ControlPlane {
                     format,
                 }),
             ),
+            SqlStatement::ShowViews
+            | SqlStatement::CreateView { .. }
+            | SqlStatement::DropView { .. } => exn::bail!(ControlError::invalid_sql(
+                "VIEW statements are not supported yet"
+            )),
             direct @ (SqlStatement::Context(_)
             | SqlStatement::LoadSample(_)
             | SqlStatement::ShowTables

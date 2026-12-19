@@ -80,6 +80,31 @@ impl StatementSources {
     }
 }
 
+pub(super) fn validate_view_query(query: &Query) -> exn::Result<(), SqlError> {
+    if !is_read_only_query(query) {
+        exn::bail!(SqlError::invalid_sql(
+            "CREATE VIEW requires a single read-only query"
+        ));
+    }
+    let mut collector = SourceCollector {
+        sources: Vec::new(),
+        ctes: Vec::new(),
+        dynamic_pivot: false,
+        has_relation: &|_| false,
+    };
+    collector.query(query);
+    if collector
+        .sources
+        .iter()
+        .any(|s| matches!(s, StatementSource::Local))
+    {
+        exn::bail!(SqlError::invalid_sql(
+            "CREATE VIEW cannot access local paths or table functions"
+        ));
+    }
+    Ok(())
+}
+
 fn collect_sources(statement: &Statement, has_relation: &dyn Fn(&str) -> bool) -> StatementSources {
     let mut sources = SourceCollector {
         sources: Vec::new(),
@@ -95,11 +120,14 @@ fn collect_sources(statement: &Statement, has_relation: &dyn Fn(&str) -> bool) -
     match inner {
         Statement::Query(q) => sources.query(q),
         Statement::Describe(name) => sources.table(name),
-        Statement::ShowTables => sources.sources.push(StatementSource::Catalog(None)),
+        Statement::ShowViews | Statement::ShowTables => {
+            sources.sources.push(StatementSource::Catalog(None))
+        }
         Statement::Catalog(cmd) => match cmd.as_ref() {
             CatalogStatement::ShowSchemas {
                 database: Some(name),
             }
+            | CatalogStatement::ShowViewsFrom { database: name, .. }
             | CatalogStatement::ShowTablesFrom { database: name, .. } => {
                 sources
                     .sources
@@ -166,7 +194,27 @@ fn collect_sources(statement: &Statement, has_relation: &dyn Fn(&str) -> bool) -
                     sources.sources.push(StatementSource::Local);
                     sources.table(&c.name);
                 }
+                Statement::CreateView(v) => {
+                    if v.temporary {
+                        sources.sources.push(StatementSource::Local);
+                    } else {
+                        sources.table(&v.name);
+                    }
+                    sources.query(&v.query);
+                }
+                Statement::DropView {
+                    name, temporary, ..
+                } => {
+                    if *temporary {
+                        sources.sources.push(StatementSource::Local);
+                    } else {
+                        sources.table(name);
+                    }
+                }
                 Statement::Create(c) => {
+                    for key in &c.order_by {
+                        sources.expr(&key.expr);
+                    }
                     if c.temporary {
                         sources.sources.push(StatementSource::Local);
                     } else {

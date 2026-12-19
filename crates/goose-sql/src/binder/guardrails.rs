@@ -26,7 +26,10 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
     };
     let statement = crate::syntax::parser::parse(sql).map_err(diagnostic)?;
     let allowed = match statement {
-        Statement::ShowTables | Statement::Describe(_) | Statement::DescribeLocation(_) => true,
+        Statement::ShowViews
+        | Statement::ShowTables
+        | Statement::Describe(_)
+        | Statement::DescribeLocation(_) => true,
         Statement::Sample(call) if call.procedure.writes_tables() => exn::bail!(
             SqlError::invalid_sql("Read-only guardrail: sample loads write tables")
         ),

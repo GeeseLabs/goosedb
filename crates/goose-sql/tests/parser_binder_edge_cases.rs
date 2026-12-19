@@ -1341,10 +1341,9 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
         ),
         ("CREATE TEMP TABLE t (a INT)", "Table 't' already exists"),
         ("CREATE TEMP TABLE x", "expects columns or AS query"),
-        ("CREATE VIEW x AS SELECT 1", "Unsupported SQL statement"),
         (
             "CREATE TEMP VIEW x AS SELECT * FROM nonexistent",
-            "Unsupported SQL statement",
+            "Table 'nonexistent' not found",
         ),
         (
             "ALTER TABLE t ADD COLUMN z INT",

@@ -214,6 +214,18 @@ mod expected_snapshot {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "goose_ir::SinkSortField")]
+struct SortFieldDef {
+    name: String,
+    asc: bool,
+    nulls_first: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SortFieldWire(#[serde(with = "SortFieldDef")] pub goose_ir::SinkSortField);
+
 /// Configuration for sharded streaming writes and atomic commit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SinkConfig {
@@ -260,6 +272,8 @@ pub struct SinkConfig {
     /// Properties recorded on the Iceberg table when this write creates it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub iceberg_table_properties: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sort_order: Vec<SortFieldWire>,
     pub max_file_size_bytes: u64,
     pub encoder: AdaptiveEncoderConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +311,7 @@ impl SinkConfig {
             iceberg_summary_properties: BTreeMap::new(),
             write_origin: goose_ir::WriteOriginWire::Adhoc,
             iceberg_table_properties: BTreeMap::new(),
+            sort_order: Vec::new(),
             max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
             encoder: AdaptiveEncoderConfig::default(),
             goose_options: None,
@@ -330,6 +345,7 @@ impl SinkConfig {
         options
             .iceberg_summary_properties
             .clone_from(&self.iceberg_summary_properties);
+        options.sort_order = self.sort_order.iter().map(|k| k.0.clone()).collect();
         options.write_origin.clone_from(&self.write_origin);
         options
             .iceberg_table_properties
@@ -649,6 +665,13 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
             cfg.iceberg_summary_properties
                 .clone_from(&spec.options.iceberg_summary_properties);
             cfg.write_origin.clone_from(&spec.options.write_origin);
+            cfg.sort_order = spec
+                .options
+                .sort_order
+                .iter()
+                .cloned()
+                .map(SortFieldWire)
+                .collect();
             cfg.iceberg_table_properties
                 .clone_from(&spec.options.iceberg_table_properties);
             cfg.custom_options.clone_from(&spec.options.format_options);
