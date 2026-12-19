@@ -82,9 +82,11 @@ fn plan_with_backend(
     table_location: Option<String>,
     config: &DataCompactionConfig,
 ) -> exn::Result<DataCompactionPlan, IoError> {
-    let loaded_table = backend.load_metadata("No Iceberg table found")?;
+    // Reject a compaction the commit would refuse before any worker rewrites data.
+    let loaded_table = backend.load_for_write("No Iceberg table found", &config.write_origin)?;
     let meta = &loaded_table.metadata;
-    let write_options = crate::iceberg::metadata::read_write_options(&meta.properties)?;
+    let mut write_options = crate::iceberg::metadata::read_write_options(&meta.properties)?;
+    write_options.write_origin = config.write_origin.clone();
     let Some(snapshot) = meta.resolve_snapshot(None)? else {
         return Ok(DataCompactionPlan {
             write_options,

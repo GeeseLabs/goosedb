@@ -119,7 +119,35 @@ pub fn new_empty_metadata(
     }
 }
 
-fn new_table_uuid() -> String {
+/// Records the caller's properties on a table this write creates. Explicit write options
+/// applied afterwards take precedence over properties with the same key.
+pub(super) fn apply_new_table_properties(
+    metadata: &mut IcebergTableMetadata,
+    options: &SinkOptions,
+) {
+    metadata
+        .properties
+        .extend(options.iceberg_table_properties.clone());
+}
+
+/// Rejects a write that would replace `existing` metadata of a table owned by another
+/// writer. A new table has no owner yet.
+pub(super) fn check_write_origin(
+    existing: Option<&IcebergTableMetadata>,
+    location: &str,
+    options: &SinkOptions,
+) -> exn::Result<(), IoError> {
+    match existing {
+        Some(meta) => crate::iceberg::ownership::check_table_write(
+            &crate::iceberg::ownership::table_label(location, options),
+            &meta.properties,
+            &options.write_origin,
+        ),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn new_table_uuid() -> String {
     use std::hash::BuildHasher;
     use std::hash::RandomState;
     let random = RandomState::new();
@@ -424,6 +452,11 @@ pub(super) fn prepare_commit_state(
     options: &SinkOptions,
     now_ms: i64,
 ) -> exn::Result<PreparedCommitState, IoError> {
+    check_write_origin(
+        existing.as_ref().map(|(_, _, meta)| meta),
+        table_uri,
+        options,
+    )?;
     validate_bound_table(existing.as_ref().map(|(_, _, meta)| meta), options)?;
     validate_expected_snapshot_id(
         existing.as_ref().map(|(_, _, meta)| meta),
@@ -447,6 +480,7 @@ pub(super) fn prepare_commit_state(
             part_spec.clone(),
             schema.len() as i32,
         );
+        apply_new_table_properties(&mut metadata, options);
         metadata.set_write_options(options);
         metadata.apply_requested_data_format(options)?;
         return Ok(PreparedCommitState {

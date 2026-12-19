@@ -1,0 +1,245 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The `goose.managed_by` fence on local Iceberg writes and maintenance.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use goose_io::IoError;
+use goose_io::credentials::StorageCredentials;
+use goose_io::iceberg::DataCompactionConfig;
+use goose_io::iceberg::IcebergCommitResult;
+use goose_io::iceberg::IcebergStagedFile;
+use goose_io::iceberg::IcebergTableMetadata;
+use goose_io::iceberg::IcebergTableWriter;
+use goose_io::iceberg::expire_snapshots;
+use goose_io::iceberg::expire_snapshots_location;
+use goose_io::iceberg::plan_data_compaction;
+use goose_io::iceberg::remove_orphan_files;
+use goose_io::iceberg::remove_orphan_files_location;
+use goose_io::iceberg::rewrite_manifests;
+use goose_io::iceberg::rewrite_manifests_location;
+use goose_io::parquet_writer::write_parquet_file_with_field_ids;
+use goose_io::sink::SinkWriteMode;
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::Field;
+use goose_ir::Schema;
+use goose_ir::SinkOptions;
+use goose_ir::WriteOriginWire;
+
+const MANAGED_BY: &str = "goose.managed_by";
+const OWNER: &str = "postberg";
+
+fn schema() -> Schema {
+    Schema::new(vec![Field::new("id", DataType::Int64, false)])
+}
+
+fn metadata_versions(table: &Path) -> usize {
+    std::fs::read_dir(table.join("metadata"))
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".metadata.json")
+        })
+        .count()
+}
+
+struct ManagedTable {
+    _root: tempfile::TempDir,
+    stage: tempfile::TempDir,
+    table: std::path::PathBuf,
+}
+
+impl ManagedTable {
+    /// Creates an empty table owned by [`OWNER`] as an ad-hoc writer.
+    fn create() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let table = root.path().join("orders");
+        IcebergTableWriter::create_empty_table_with_options(
+            table.to_str().unwrap(),
+            &schema(),
+            &[],
+            &SinkOptions::default().with_iceberg_table_property(MANAGED_BY, OWNER),
+            false,
+            &StorageCredentials::default(),
+        )
+        .unwrap();
+        Self {
+            _root: root,
+            stage: tempfile::tempdir().unwrap(),
+            table,
+        }
+    }
+
+    fn location(&self) -> &str {
+        self.table.to_str().unwrap()
+    }
+
+    fn write(
+        &self,
+        name: &str,
+        mode: SinkWriteMode,
+        origin: WriteOriginWire,
+    ) -> exn::Result<IcebergCommitResult, IoError> {
+        let staged_path = self.stage.path().join(name);
+        write_parquet_file_with_field_ids(&staged_path, &schema(), &[1], &[], 1024).unwrap();
+        let staged = IcebergStagedFile {
+            staged_path,
+            relative_name: name.into(),
+            partition_values: HashMap::new(),
+            rows_written: 0,
+            bytes_written: 0,
+            remote_uri: None,
+            precomputed_stats: None,
+        };
+        IcebergTableWriter::commit_parquet_files_location_with_options(
+            self.location(),
+            &schema(),
+            &[],
+            &[staged],
+            mode,
+            &SinkOptions::default().with_write_origin(origin),
+            &StorageCredentials::default(),
+        )
+    }
+}
+
+fn assert_ownership_conflict(error: &IoError, writer: &str) {
+    assert_eq!(error.code, ErrorCode::AccessDenied, "{}", error.message);
+    for part in ["orders", "'postberg'", writer] {
+        assert!(error.message.contains(part), "{}", error.message);
+    }
+}
+
+#[test]
+fn managed_tables_reject_writes_from_other_writers() {
+    let managed = ManagedTable::create();
+    let created = IcebergTableMetadata::load_from_table_dir(&managed.table).unwrap();
+    assert_eq!(
+        created.properties.get(MANAGED_BY).map(String::as_str),
+        Some(OWNER)
+    );
+
+    for (name, mode, origin) in [
+        (
+            "append.parquet",
+            SinkWriteMode::Append,
+            WriteOriginWire::Adhoc,
+        ),
+        (
+            "overwrite.parquet",
+            SinkWriteMode::Overwrite,
+            WriteOriginWire::Adhoc,
+        ),
+        (
+            "other.parquet",
+            SinkWriteMode::Append,
+            WriteOriginWire::Managed("gooseflow".into()),
+        ),
+    ] {
+        let error = managed.write(name, mode, origin.clone()).unwrap_err();
+        assert_ownership_conflict(&error, origin.label());
+    }
+    let replace = IcebergTableWriter::create_empty_table_with_options(
+        managed.location(),
+        &schema(),
+        &[],
+        &SinkOptions::default(),
+        true,
+        &StorageCredentials::default(),
+    )
+    .unwrap_err();
+    assert_ownership_conflict(&replace, "adhoc");
+    assert_eq!(metadata_versions(&managed.table), 1);
+
+    let owned = managed
+        .write(
+            "owner.parquet",
+            SinkWriteMode::Append,
+            WriteOriginWire::Managed(OWNER.into()),
+        )
+        .unwrap();
+    let overridden = managed
+        .write(
+            "override.parquet",
+            SinkWriteMode::Overwrite,
+            WriteOriginWire::Override,
+        )
+        .unwrap();
+    assert_eq!(metadata_versions(&managed.table), 3);
+    let current = IcebergTableMetadata::load_from_table_dir(&managed.table).unwrap();
+    assert_eq!(current.current_snapshot_id, Some(overridden.snapshot_id));
+    assert!(
+        current
+            .snapshots
+            .iter()
+            .any(|s| s.snapshot_id == owned.snapshot_id)
+    );
+    // Writes never change the recorded owner.
+    assert_eq!(
+        current.properties.get(MANAGED_BY).map(String::as_str),
+        Some(OWNER)
+    );
+}
+
+#[test]
+fn managed_tables_reject_maintenance_from_other_writers() {
+    let managed = ManagedTable::create();
+    let owner = WriteOriginWire::Managed(OWNER.into());
+    for name in ["a.parquet", "b.parquet"] {
+        managed
+            .write(name, SinkWriteMode::Append, owner.clone())
+            .unwrap();
+    }
+    let versions = metadata_versions(&managed.table);
+
+    let rejected = [
+        expire_snapshots(&managed.table, 1, None).map(drop),
+        rewrite_manifests(&managed.table, 1 << 20).map(drop),
+        remove_orphan_files(&managed.table, None, true).map(drop),
+        plan_data_compaction(&managed.table, &DataCompactionConfig::default()).map(drop),
+    ];
+    for result in rejected {
+        assert_ownership_conflict(&result.unwrap_err(), "adhoc");
+    }
+    let other = DataCompactionConfig {
+        write_origin: WriteOriginWire::Managed("gooseflow".into()),
+        ..DataCompactionConfig::default()
+    };
+    assert_ownership_conflict(
+        &plan_data_compaction(&managed.table, &other).unwrap_err(),
+        "gooseflow",
+    );
+    assert_eq!(metadata_versions(&managed.table), versions);
+
+    let credentials = StorageCredentials::default();
+    let config = DataCompactionConfig {
+        write_origin: owner.clone(),
+        ..DataCompactionConfig::default()
+    };
+    let plan = plan_data_compaction(&managed.table, &config).unwrap();
+    assert_eq!(plan.write_options.write_origin, owner);
+    rewrite_manifests_location(managed.location(), 1 << 20, &credentials, &owner).unwrap();
+    remove_orphan_files_location(managed.location(), None, true, &credentials, &owner).unwrap();
+    let expired =
+        expire_snapshots_location(managed.location(), 1, None, &credentials, &owner).unwrap();
+    assert!(expired.snapshots_expired > 0);
+    assert!(metadata_versions(&managed.table) > versions);
+}

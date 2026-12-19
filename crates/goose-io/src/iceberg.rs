@@ -18,6 +18,7 @@ pub mod directory_catalog;
 pub mod manifest;
 pub mod metadata;
 pub mod metadata_tables;
+pub mod ownership;
 pub(crate) mod partition;
 pub mod reader;
 pub mod rest_client;

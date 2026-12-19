@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use fastant::Instant;
+use goose_ir::WriteOriginWire;
 
 use super::CompactBackend;
 use super::ExpireSnapshotsReport;
@@ -126,51 +127,70 @@ fn protected_metadata_uris(
 /// Expires old Iceberg snapshots while always preserving the current snapshot, all branch/tag
 /// `refs`, the most recent `retain_last.max(1)` snapshots, and any snapshot newer than
 /// `older_than_ms`. Unreferenced files belonging only to expired snapshots are safely deleted.
+///
+/// Runs as an ad-hoc writer, so a table owned by a manager rejects it.
 pub fn expire_snapshots(
     table_dir: &Path,
     retain_last: usize,
     older_than_ms: Option<i64>,
 ) -> exn::Result<ExpireSnapshotsReport, IoError> {
-    let _lock = lock_sink_target(table_dir)?;
-    let backend = CompactBackend::Local(table_dir.to_path_buf());
-    expire_snapshots_with_backend(&backend, retain_last, older_than_ms)
+    expire_snapshots_local(
+        table_dir,
+        retain_last,
+        older_than_ms,
+        &WriteOriginWire::Adhoc,
+    )
 }
 
-/// Expires old snapshots for either a local path or a remote Iceberg location.
+fn expire_snapshots_local(
+    table_dir: &Path,
+    retain_last: usize,
+    older_than_ms: Option<i64>,
+    origin: &WriteOriginWire,
+) -> exn::Result<ExpireSnapshotsReport, IoError> {
+    let _lock = lock_sink_target(table_dir)?;
+    let backend = CompactBackend::Local(table_dir.to_path_buf());
+    expire_snapshots_with_backend(&backend, retain_last, older_than_ms, origin)
+}
+
+/// Expires old snapshots for either a local path or a remote Iceberg location as `origin`.
 pub fn expire_snapshots_location(
     location: &str,
     retain_last: usize,
     older_than_ms: Option<i64>,
     credentials: &StorageCredentials,
+    origin: &WriteOriginWire,
 ) -> exn::Result<ExpireSnapshotsReport, IoError> {
     if !is_remote_uri(location) {
         let local = local_path_from_location(location)?;
-        return expire_snapshots(&local, retain_last, older_than_ms);
+        return expire_snapshots_local(&local, retain_last, older_than_ms, origin);
     }
 
     let backend = CompactBackend::from_location(location, credentials)?;
-    expire_snapshots_with_backend(&backend, retain_last, older_than_ms)
+    expire_snapshots_with_backend(&backend, retain_last, older_than_ms, origin)
 }
 
-/// Expires old snapshots for a table managed by an `iceberg-s3` catalog.
+/// Expires old snapshots for a table managed by an `iceberg-s3` catalog as `origin`.
 pub fn expire_snapshots_s3_cas(
     location: &str,
     target: &crate::iceberg::s3_cas_catalog::S3CasTableTarget,
     retain_last: usize,
     older_than_ms: Option<i64>,
     credentials: &StorageCredentials,
+    origin: &WriteOriginWire,
 ) -> exn::Result<ExpireSnapshotsReport, IoError> {
     let backend = CompactBackend::from_s3_cas(location, target, credentials)?;
-    expire_snapshots_with_backend(&backend, retain_last, older_than_ms)
+    expire_snapshots_with_backend(&backend, retain_last, older_than_ms, origin)
 }
 
 fn expire_snapshots_with_backend(
     backend: &CompactBackend,
     retain_last: usize,
     older_than_ms: Option<i64>,
+    origin: &WriteOriginWire,
 ) -> exn::Result<ExpireSnapshotsReport, IoError> {
     let t0 = Instant::now();
-    let mut loaded_table = backend.load_metadata("No Iceberg table found")?;
+    let mut loaded_table = backend.load_for_write("No Iceberg table found", origin)?;
     let metadata = &mut loaded_table.metadata;
     let snapshots_before = metadata.snapshots.len();
     let retain_count = retain_last.max(1);
@@ -299,6 +319,7 @@ fn expire_snapshots_with_backend(
                     etag,
                     metadata,
                     Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
+                    origin,
                 )?;
             } else {
                 write_remote_metadata_and_hint(
@@ -344,10 +365,21 @@ fn expire_snapshots_with_backend(
 
 /// Identifies (and unless `dry_run` is true, deletes) unreferenced orphan files under
 /// `table_dir/data` and `table_dir/metadata` older than `older_than_ms`.
+///
+/// Runs as an ad-hoc writer, so a table owned by a manager rejects it.
 pub fn remove_orphan_files(
     table_dir: &Path,
     older_than_ms: Option<i64>,
     dry_run: bool,
+) -> exn::Result<OrphanFilesReport, IoError> {
+    remove_orphan_files_local(table_dir, older_than_ms, dry_run, &WriteOriginWire::Adhoc)
+}
+
+fn remove_orphan_files_local(
+    table_dir: &Path,
+    older_than_ms: Option<i64>,
+    dry_run: bool,
+    origin: &WriteOriginWire,
 ) -> exn::Result<OrphanFilesReport, IoError> {
     let t0 = Instant::now();
     let _lock = lock_sink_target(table_dir)?;
@@ -362,6 +394,12 @@ pub fn remove_orphan_files(
     };
 
     validate_maintenance_version(&metadata)?;
+    // A manager may stage files that only its next commit references.
+    crate::iceberg::ownership::check_table_write(
+        &table_dir.display().to_string(),
+        &metadata.properties,
+        origin,
+    )?;
     let canon_root = table_dir.canonicalize().map_err(|e| {
         IoError::internal(format!(
             "Failed to canonicalize {}: {e}",
@@ -450,41 +488,46 @@ pub fn remove_orphan_files(
     })
 }
 
-/// Removes unreferenced orphan files for either a local path or a remote Iceberg location.
+/// Removes unreferenced orphan files for either a local path or a remote Iceberg location as
+/// `origin`.
 pub fn remove_orphan_files_location(
     location: &str,
     older_than_ms: Option<i64>,
     dry_run: bool,
     credentials: &StorageCredentials,
+    origin: &WriteOriginWire,
 ) -> exn::Result<OrphanFilesReport, IoError> {
     if !is_remote_uri(location) {
         let local = local_path_from_location(location)?;
-        return remove_orphan_files(&local, older_than_ms, dry_run);
+        return remove_orphan_files_local(&local, older_than_ms, dry_run, origin);
     }
 
     let backend = CompactBackend::from_location(location, credentials)?;
-    remove_orphan_files_remote(&backend, older_than_ms, dry_run)
+    remove_orphan_files_remote(&backend, older_than_ms, dry_run, origin)
 }
 
-/// Removes unreferenced orphan files for a table managed by an `iceberg-s3` catalog.
+/// Removes unreferenced orphan files for a table managed by an `iceberg-s3` catalog as
+/// `origin`.
 pub fn remove_orphan_files_s3_cas(
     location: &str,
     target: &crate::iceberg::s3_cas_catalog::S3CasTableTarget,
     older_than_ms: Option<i64>,
     dry_run: bool,
     credentials: &StorageCredentials,
+    origin: &WriteOriginWire,
 ) -> exn::Result<OrphanFilesReport, IoError> {
     let backend = CompactBackend::from_s3_cas(location, target, credentials)?;
-    remove_orphan_files_remote(&backend, older_than_ms, dry_run)
+    remove_orphan_files_remote(&backend, older_than_ms, dry_run, origin)
 }
 
 fn remove_orphan_files_remote(
     backend: &CompactBackend,
     older_than_ms: Option<i64>,
     dry_run: bool,
+    origin: &WriteOriginWire,
 ) -> exn::Result<OrphanFilesReport, IoError> {
     let t0 = Instant::now();
-    let mut head = backend.load_metadata("No Iceberg table found")?;
+    let mut head = backend.load_for_write("No Iceberg table found", origin)?;
     let CompactBackend::Remote {
         store, obj_store, ..
     } = backend

@@ -50,6 +50,7 @@ pub(crate) use self::publish::move_file;
 pub(crate) use self::publish::serialize_iceberg_metadata_json;
 pub(crate) use self::publish::write_metadata_and_hint;
 pub(crate) use self::publish::write_remote_metadata_and_hint;
+pub use self::schema::ir_schema_to_iceberg_spec_schema;
 pub use self::schema::resolve_existing_iceberg_write_format;
 pub(crate) use self::schema::resolve_iceberg_write_layout_location;
 pub(crate) use self::snapshot::compute_partition_summaries;

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -20,10 +22,16 @@ use std::time::Duration;
 
 use asyncband::mutex::Mutex as AsyncMutex;
 use fastant::Instant;
+use goose_iceberg_catalog::CreateViewRequest;
+use goose_iceberg_catalog::ReplaceViewRequest;
+use goose_iceberg_spec::Schema;
+use goose_iceberg_spec::ViewMetadata;
+use goose_iceberg_spec::ViewVersion;
 use goose_ir::ErrorCode;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::IoError;
 use crate::http_client::catalog_request;
@@ -86,6 +94,26 @@ impl std::fmt::Debug for LoadTableResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LoadTableResponse([redacted])")
     }
+}
+
+/// A view returned by the REST view endpoints. The metadata location identifies the
+/// version a replacement is based on.
+#[derive(Clone, Debug, Deserialize)]
+pub struct LoadViewResponse {
+    #[serde(rename = "metadata-location")]
+    pub metadata_location: String,
+    pub metadata: ViewMetadata,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct CreateViewPayload<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<&'a str>,
+    schema: &'a Schema,
+    view_version: &'a ViewVersion,
+    properties: &'a BTreeMap<String, String>,
 }
 
 /// OAuth2 `client_credentials` configuration for Iceberg REST token acquisition & refresh.
@@ -354,11 +382,27 @@ impl IcebergRestClient {
         path: &str,
         delegate: bool,
     ) -> exn::Result<T, IoError> {
+        let body = self.send("GET", path, None, delegate).await?;
+        parse_response(&body)
+    }
+
+    /// Sends one catalog request and returns the body of a successful response. Only reads
+    /// are retried by the transport: a mutation may take effect before its response is lost.
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        delegate: bool,
+    ) -> exn::Result<Vec<u8>, IoError> {
         self.validate_endpoint()?;
         let url = format!("{}{path}", self.base_url);
         let (mut token, has_oauth) = self.resolve_bearer_token(None).await?;
         for attempt in 0..2 {
             let mut headers = vec![("Accept", "application/json")];
+            if body.is_some() {
+                headers.push(("Content-Type", "application/json"));
+            }
             if delegate {
                 headers.push(("X-Iceberg-Access-Delegation", "vended-credentials"));
             }
@@ -366,8 +410,16 @@ impl IcebergRestClient {
             if let Some(ref auth) = auth_val {
                 headers.push(("Authorization", auth.as_str()));
             }
-            let resp =
-                catalog_request("GET", &url, None, &headers, None, self.http_policy, true).await?;
+            let resp = catalog_request(
+                method,
+                &url,
+                body,
+                &headers,
+                None,
+                self.http_policy,
+                method == "GET",
+            )
+            .await?;
             if resp.status == 401 && has_oauth && attempt == 0 {
                 let (fresh, _) = self.resolve_bearer_token(token.as_deref()).await?;
                 token = fresh;
@@ -393,8 +445,7 @@ impl IcebergRestClient {
                 }
                 exn::bail!(IoError::new(code, message));
             }
-            return serde_json::from_slice(&resp.body)
-                .map_err(|_| IoError::data_corruption("Invalid Iceberg REST response").into());
+            return Ok(resp.body);
         }
         Err(exn::Exn::new(IoError::auth_required(
             "Iceberg REST authentication failed after token refresh",
@@ -502,6 +553,161 @@ impl IcebergRestClient {
         let enc_tbl = encode_uri_segment(table.as_bytes());
         self.get_json(&format!("{path}/{enc_ns}/tables/{enc_tbl}"), true)
             .await
+    }
+
+    pub async fn list_views(&self, namespace: &str) -> exn::Result<Vec<TableIdentifier>, IoError> {
+        let path = self.namespaces_path().await?;
+        let enc_ns = encode_uri_segment(namespace.as_bytes());
+        self.list_pages(
+            &format!("{path}/{enc_ns}/views"),
+            |page: ListTablesResponse| page.identifiers,
+        )
+        .await
+    }
+
+    pub async fn load_view(
+        &self,
+        namespace: &str,
+        view: &str,
+    ) -> exn::Result<LoadViewResponse, IoError> {
+        let path = self.view_path(namespace, view).await?;
+        let body = self.send("GET", &path, None, false).await?;
+        parse_view_response(&body)
+    }
+
+    /// Creates a view. The definition is validated locally before it is sent; the catalog
+    /// assigns the view UUID and, unless the request names one, its location.
+    pub async fn create_view(
+        &self,
+        namespace: &str,
+        view: &str,
+        request: CreateViewRequest,
+    ) -> exn::Result<LoadViewResponse, IoError> {
+        let path = self.namespaces_path().await?;
+        let enc_ns = encode_uri_segment(namespace.as_bytes());
+        let draft = ViewMetadata::create(
+            super::writer::prepare::new_table_uuid(),
+            request
+                .location
+                .clone()
+                .unwrap_or_else(|| self.base_url.clone()),
+            request.schema.clone(),
+            request.representations,
+            request.default_catalog,
+            request.default_namespace,
+            request.properties.clone(),
+            request.timestamp_ms,
+        )
+        .map_err(invalid_view)?;
+        let payload = CreateViewPayload {
+            name: view,
+            location: request.location.as_deref(),
+            schema: &request.schema,
+            view_version: draft.current_version().map_err(invalid_view)?,
+            properties: &request.properties,
+        };
+        let body = encode_payload(&payload)?;
+        let response = self
+            .send(
+                "POST",
+                &format!("{path}/{enc_ns}/views"),
+                Some(&body),
+                false,
+            )
+            .await?;
+        parse_view_response(&response)
+    }
+
+    /// Appends a new version to a view with an `assert-view-uuid` requirement. An
+    /// `expected_etag` is compared with the current metadata location.
+    pub async fn replace_view(
+        &self,
+        namespace: &str,
+        view: &str,
+        request: ReplaceViewRequest,
+    ) -> exn::Result<LoadViewResponse, IoError> {
+        let current = self.load_view(namespace, view).await?;
+        if let Some(expected) = request.expected_etag.as_deref()
+            && expected != current.metadata_location
+        {
+            exn::bail!(IoError::cas_conflict(format!(
+                "Iceberg REST view '{namespace}.{view}' changed since it was loaded"
+            )));
+        }
+        let prior = &current.metadata;
+        let next = prior
+            .replace(
+                request.schema,
+                request.representations,
+                request.default_catalog,
+                request.default_namespace,
+                request.properties,
+                request.timestamp_ms,
+            )
+            .map_err(invalid_view)?;
+        next.validate_transition(prior).map_err(invalid_view)?;
+
+        // `-1` refers to the schema or version added earlier in the same request.
+        const LAST_ADDED: i32 = -1;
+        let prior_schemas: BTreeSet<i32> = prior.schemas.iter().map(|s| s.schema_id).collect();
+        let mut updates = Vec::new();
+        let mut added_schema = None;
+        for schema in next
+            .schemas
+            .iter()
+            .filter(|s| !prior_schemas.contains(&s.schema_id))
+        {
+            added_schema = Some(schema.schema_id);
+            updates.push(json!({"action": "add-schema", "schema": schema}));
+        }
+        let mut version = next.current_version().map_err(invalid_view)?.clone();
+        if added_schema == Some(version.schema_id) {
+            version.schema_id = LAST_ADDED;
+        }
+        updates.push(json!({"action": "add-view-version", "view-version": version}));
+        updates.push(json!({
+            "action": "set-current-view-version",
+            "view-version-id": LAST_ADDED,
+        }));
+        let changed: BTreeMap<&String, &String> = next
+            .properties
+            .iter()
+            .filter(|(key, value)| prior.properties.get(*key) != Some(*value))
+            .collect();
+        if !changed.is_empty() {
+            updates.push(json!({"action": "set-properties", "updates": changed}));
+        }
+        let removed: Vec<&String> = prior
+            .properties
+            .keys()
+            .filter(|key| !next.properties.contains_key(*key))
+            .collect();
+        if !removed.is_empty() {
+            updates.push(json!({"action": "remove-properties", "removals": removed}));
+        }
+        let levels: Vec<&str> = namespace.split('\u{1f}').collect();
+        let payload = json!({
+            "identifier": {"namespace": levels, "name": view},
+            "requirements": [{"type": "assert-view-uuid", "uuid": prior.view_uuid}],
+            "updates": updates,
+        });
+        let body = encode_payload(&payload)?;
+        let path = self.view_path(namespace, view).await?;
+        let response = self.send("POST", &path, Some(&body), false).await?;
+        parse_view_response(&response)
+    }
+
+    pub async fn drop_view(&self, namespace: &str, view: &str) -> exn::Result<(), IoError> {
+        let path = self.view_path(namespace, view).await?;
+        self.send("DELETE", &path, None, false).await?;
+        Ok(())
+    }
+
+    async fn view_path(&self, namespace: &str, view: &str) -> exn::Result<String, IoError> {
+        let path = self.namespaces_path().await?;
+        let enc_ns = encode_uri_segment(namespace.as_bytes());
+        let enc_view = encode_uri_segment(view.as_bytes());
+        Ok(format!("{path}/{enc_ns}/views/{enc_view}"))
     }
 
     pub async fn load_registration(
@@ -619,6 +825,28 @@ pub(crate) fn normalize_metadata_location(location: &str) -> exn::Result<String,
         ));
     }
     Ok(path.to_string_lossy().into_owned())
+}
+
+fn parse_response<T: for<'de> Deserialize<'de>>(body: &[u8]) -> exn::Result<T, IoError> {
+    serde_json::from_slice(body)
+        .map_err(|_| IoError::data_corruption("Invalid Iceberg REST response").into())
+}
+
+fn parse_view_response(body: &[u8]) -> exn::Result<LoadViewResponse, IoError> {
+    let response: LoadViewResponse = parse_response(body)?;
+    response.metadata.validate().map_err(|e| {
+        IoError::data_corruption(format!("Invalid Iceberg REST view metadata: {e:#}"))
+    })?;
+    Ok(response)
+}
+
+fn encode_payload<T: Serialize>(payload: &T) -> exn::Result<Vec<u8>, IoError> {
+    serde_json::to_vec(payload)
+        .map_err(|e| IoError::internal(format!("Cannot encode Iceberg REST request: {e}")).into())
+}
+
+fn invalid_view(error: anyhow::Error) -> IoError {
+    IoError::invalid_sql(format!("Invalid Iceberg view: {error:#}"))
 }
 
 fn encode_uri_segment(bytes: &[u8]) -> String {

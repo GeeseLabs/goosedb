@@ -129,6 +129,7 @@ pub use plan::SinkSpec;
 pub use plan::SinkWriteMode;
 pub use plan::SortExpr;
 pub use plan::TableScanSpec;
+pub use plan::WriteOriginWire;
 pub use plan::join_condition;
 pub use plan::split_join_condition;
 pub use plan::split_join_condition_with;

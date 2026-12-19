@@ -22,6 +22,7 @@ mod iceberg_cas_summary;
 mod iceberg_compaction;
 mod iceberg_diff;
 mod iceberg_interop;
+mod iceberg_ownership;
 mod iceberg_rest;
 mod iceberg_s3_cas;
 // This suite drives the simulated object store, which only `test-utils` builds export.

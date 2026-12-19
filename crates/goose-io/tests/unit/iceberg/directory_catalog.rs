@@ -441,3 +441,192 @@ async fn object_store_publishes_one_winner_per_generation() {
     .unwrap();
     server.abort();
 }
+
+fn view_schema() -> goose_iceberg_spec::Schema {
+    goose_iceberg_spec::Schema::new(
+        0,
+        vec![goose_iceberg_spec::Field::new(1, "id", "long", true)],
+    )
+}
+
+fn create_view(sql: &str) -> goose_iceberg_catalog::CreateViewRequest {
+    goose_iceberg_catalog::CreateViewRequest::new(
+        view_schema(),
+        vec![goose_iceberg_spec::ViewRepresentation::goose_sql(sql)],
+        vec!["sales".into()],
+        1_700_000_000_000,
+    )
+}
+
+fn replace_view(sql: &str, expected_etag: &str) -> goose_iceberg_catalog::ReplaceViewRequest {
+    goose_iceberg_catalog::ReplaceViewRequest::new(
+        view_schema(),
+        vec![goose_iceberg_spec::ViewRepresentation::goose_sql(sql)],
+        vec!["sales".into()],
+        1_700_000_000_001,
+    )
+    .with_expected_etag(expected_etag)
+}
+
+#[test]
+fn views_are_stored_under_the_catalog_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog =
+        DirectoryCatalog::open(temp.path().to_str().unwrap(), StorageCredentials::default())
+            .unwrap();
+    let id = name("recent");
+    let created = catalog
+        .create_view(&id, create_view("SELECT 1 AS id"))
+        .unwrap();
+    let etag = created.etag.clone().unwrap();
+    let stored = temp.path().join("_goose_catalog/views/sales/recent.json");
+    assert_eq!(
+        goose_iceberg_spec::ViewMetadata::parse(&std::fs::read(&stored).unwrap()).unwrap(),
+        created.metadata
+    );
+    assert!(
+        Path::new(created.metadata_location.as_deref().unwrap())
+            .ends_with("_goose_catalog/views/sales/recent.json")
+    );
+
+    let loaded = catalog.load_view(&id).unwrap().unwrap();
+    assert_eq!(loaded.metadata, created.metadata);
+    assert_eq!(loaded.etag.as_deref(), Some(etag.as_str()));
+    assert_eq!(
+        catalog.list_views(&["sales".to_owned()]).unwrap(),
+        ["recent"]
+    );
+    assert!(
+        catalog
+            .list_views(&["other".to_owned()])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        catalog
+            .create_view(&id, create_view("SELECT 2 AS id"))
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::CasConflict
+    );
+
+    let replaced = catalog
+        .replace_view(&id, replace_view("SELECT 2 AS id", &etag))
+        .unwrap();
+    assert_eq!(replaced.metadata.current_version_id, 2);
+    assert_eq!(replaced.metadata.versions.len(), 2);
+    assert_eq!(
+        replaced.metadata.sql_for_dialect("goose"),
+        Some("SELECT 2 AS id")
+    );
+    assert_ne!(replaced.etag.as_deref(), Some(etag.as_str()));
+    assert_eq!(
+        catalog
+            .replace_view(&id, replace_view("SELECT 3 AS id", &etag))
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::CasConflict
+    );
+    assert_eq!(
+        catalog.load_view(&id).unwrap().unwrap().metadata,
+        replaced.metadata
+    );
+
+    catalog.drop_view(&id).unwrap();
+    assert!(!stored.exists());
+    assert!(catalog.load_view(&id).unwrap().is_none());
+    assert!(
+        catalog
+            .list_views(&["sales".to_owned()])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        catalog.drop_view(&id).unwrap_err().code,
+        goose_ir::ErrorCode::TableNotFound
+    );
+    // A dropped name can be reused.
+    catalog
+        .create_view(&id, create_view("SELECT 4 AS id"))
+        .unwrap();
+}
+
+#[test]
+fn tables_and_views_never_share_a_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog =
+        DirectoryCatalog::open(temp.path().to_str().unwrap(), StorageCredentials::default())
+            .unwrap();
+    let orders = create(temp.path(), "orders");
+    catalog
+        .register(name("orders"), orders.to_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        catalog
+            .create_view(&name("orders"), create_view("SELECT 1 AS id"))
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::CasConflict
+    );
+    assert!(catalog.load_view(&name("orders")).unwrap().is_none());
+
+    catalog
+        .create_view(&name("recent"), create_view("SELECT 1 AS id"))
+        .unwrap();
+    let fresh = temp.path().join("fresh");
+    assert_eq!(
+        catalog
+            .bind_write(&name("recent"), fresh.to_str().unwrap(), false)
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::CasConflict
+    );
+    let invoices = create(temp.path(), "invoices");
+    assert_eq!(
+        catalog
+            .register(name("recent"), invoices.to_str().unwrap())
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::CasConflict
+    );
+    let (table, _) = catalog.lookup(&name("orders")).unwrap().unwrap();
+    assert_eq!(
+        catalog.rename(&table, name("recent")).unwrap_err().code,
+        goose_ir::ErrorCode::CasConflict
+    );
+    assert_eq!(catalog.tables().unwrap().len(), 1);
+}
+
+#[test]
+fn concurrent_view_replacements_publish_one_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let open = || {
+        DirectoryCatalog::open(temp.path().to_str().unwrap(), StorageCredentials::default())
+            .unwrap()
+    };
+    let id = name("recent");
+    let etag = open()
+        .create_view(&id, create_view("SELECT 1 AS id"))
+        .unwrap()
+        .etag
+        .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let replace = |sql: &str| {
+        let catalog = open();
+        barrier.wait();
+        catalog.replace_view(&id, replace_view(sql, &etag))
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| replace("SELECT 2 AS id"));
+        let b = s.spawn(|| replace("SELECT 3 AS id"));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let (winner, loser) = match (a, b) {
+        (Ok(winner), Err(loser)) | (Err(loser), Ok(winner)) => (winner, loser),
+        _ => panic!("exactly one replacement must win"),
+    };
+    assert_eq!(loser.code, goose_ir::ErrorCode::CasConflict);
+    let current = open().load_view(&id).unwrap().unwrap();
+    assert_eq!(current.metadata, winner.metadata);
+    assert_eq!(current.metadata.versions.len(), 2);
+}
