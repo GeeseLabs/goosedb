@@ -828,21 +828,63 @@ read_only=false"#,
         ),
         ScalarValue::Int64(2)
     );
-    ctx.execute_etl_sql("CREATE VIEW evolving AS SELECT 1 AS n")
+    ctx.execute_etl_sql("CREATE VIEW evolving AS SELECT CAST(1 AS INTEGER) AS n")
         .unwrap();
     ctx.execute_etl_sql("CREATE VIEW projection AS SELECT * FROM evolving")
         .unwrap();
     ctx.execute_etl_sql("CREATE TEMP VIEW temp_projection AS SELECT * FROM evolving")
         .unwrap();
-    for new_sql in ["SELECT 1 AS n, 2 AS m", "SELECT 'text' AS n"] {
-        ctx.execute_etl_sql(&format!("CREATE OR REPLACE VIEW evolving AS {new_sql}"))
-            .unwrap();
-        for name in ["projection", "temp_projection"] {
-            let Err(err) = ctx.fixture_output(&format!("SELECT * FROM {name}")) else {
-                panic!("expected schema mismatch")
-            };
-            assert!(format!("{err:?}").contains("re-create the view"), "{err:?}");
-        }
+    for sql in [
+        "CREATE VIEW named (x) AS SELECT * FROM evolving",
+        "CREATE TEMP VIEW temp_named (x) AS SELECT * FROM evolving",
+        "CREATE VIEW reset_names (x) AS SELECT * FROM evolving",
+        "CREATE OR REPLACE VIEW reset_names AS SELECT * FROM evolving",
+        "CREATE OR REPLACE VIEW evolving AS SELECT CAST(5000000000 AS BIGINT) AS changed",
+    ] {
+        ctx.execute_etl_sql(sql).unwrap();
+    }
+    for name in ["projection", "temp_projection"] {
+        assert_eq!(
+            scalar(
+                ctx.fixture_output(&format!("SELECT n FROM {name}"))
+                    .unwrap()
+            ),
+            ScalarValue::Int64(5000000000)
+        );
+    }
+    ctx.execute_etl_sql("CREATE OR REPLACE VIEW evolving AS SELECT 'text' AS changed")
+        .unwrap();
+
+    for (name, col) in [
+        ("projection", "n"),
+        ("temp_projection", "n"),
+        ("named", "x"),
+        ("temp_named", "x"),
+    ] {
+        assert_eq!(
+            scalar(
+                ctx.fixture_output(&format!("SELECT {col} FROM {name}"))
+                    .unwrap()
+            ),
+            ScalarValue::Utf8("text".into())
+        );
+    }
+    ctx.execute_etl_sql("CREATE OR REPLACE VIEW evolving AS SELECT 1 AS n, 2 AS m")
+        .unwrap();
+    for name in ["projection", "temp_projection", "reset_names"] {
+        assert_eq!(
+            scalar(
+                ctx.fixture_output(&format!("SELECT m FROM {name}"))
+                    .unwrap()
+            ),
+            ScalarValue::Int64(2)
+        );
+    }
+    for name in ["named", "temp_named"] {
+        let Err(err) = ctx.fixture_output(&format!("SELECT * FROM {name}")) else {
+            panic!("expected schema mismatch")
+        };
+        assert!(format!("{err:?}").contains("re-create the view"), "{err:?}");
     }
     let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
         root.to_str().unwrap(),
@@ -863,7 +905,7 @@ read_only=false"#,
         md.current_version().unwrap().timestamp_ms,
     );
     req.properties
-        .insert("goose.managed_by".into(), "gooseflow".into());
+        .insert("goose.managed_by".into(), "writer_a".into());
     id.name = "owned".into();
     catalog.create_view(&id, req).unwrap();
     for sql in [
@@ -871,11 +913,28 @@ read_only=false"#,
         "CREATE OR REPLACE VIEW owned AS SELECT 3 AS n",
     ] {
         let err = ctx.execute_etl_sql(sql).unwrap_err();
-        assert!(format!("{err:?}").contains("gooseflow"), "{err:?}");
+        assert!(format!("{err:?}").contains("writer_a"), "{err:?}");
     }
-    ctx.set_write_origin(goose_ir::WriteOriginWire::Managed("gooseflow".into()));
+    ctx.set_write_origin(goose_ir::WriteOriginWire::Managed("writer_a".into()));
     ctx.execute_etl_sql("CREATE OR REPLACE VIEW owned AS SELECT 3 AS n")
         .unwrap();
+    ctx.execute_etl_sql(
+        "CREATE VIEW tagged WITH ('comment'='old', 'custom.key'=42) AS SELECT 1 AS n",
+    )
+    .unwrap();
+    ctx.execute_etl_sql("CREATE OR REPLACE VIEW tagged WITH ('comment'='new') AS SELECT 2 AS n")
+        .unwrap();
+    id.name = "tagged".into();
+    let props = catalog.load_view(&id).unwrap().unwrap().metadata.properties;
+    assert_eq!(props["goose.managed_by"], "writer_a");
+    assert_eq!(props["custom.key"], "42");
+    assert_eq!(props["comment"], "new");
+    for sql in [
+        "CREATE VIEW rejected WITH ('goose.managed_by'='other') AS SELECT 1 AS n",
+        "CREATE OR REPLACE VIEW tagged WITH ('goose.managed_by'='other') AS SELECT 1 AS n",
+    ] {
+        assert!(ctx.execute_etl_sql(sql).is_err());
+    }
     ctx.execute_etl_sql("DROP VIEW owned").unwrap();
     ctx.execute_etl_sql("DROP TABLE t").unwrap();
     assert!(ctx.fixture_output("SELECT * FROM t").is_err());

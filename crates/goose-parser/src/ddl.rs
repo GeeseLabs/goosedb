@@ -71,7 +71,7 @@ impl fmt::Display for PartitionTransform {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SqlOption {
     pub key: String,
     pub member: Option<Ident>,
@@ -88,14 +88,14 @@ impl SqlOption {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum OptionValue {
     Flag,
     Scalar(OptionAtom),
     List(Vec<OptionAtom>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum OptionAtom {
     Identifier(Ident),
     String(String, StringSource),
@@ -104,7 +104,7 @@ pub enum OptionAtom {
 
 /// Byte positions in a decoded option can diverge from the submitted SQL at
 /// doubled quotes and escape sequences. Store only the changes in that offset.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StringSource {
     pub span: SourceSpan,
     shifts: Vec<(usize, usize)>,
@@ -220,6 +220,7 @@ impl From<Ident> for PartitionExpr {
 
 #[derive(Debug, Clone)]
 pub struct ParsedCreateView {
+    pub options: Vec<SqlOption>,
     pub name: super::ast::ObjectName,
     pub columns: Option<Vec<Ident>>,
     pub query: Box<Query>,

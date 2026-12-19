@@ -289,6 +289,14 @@ impl SessionContext {
         if let Some(view) = self.runtime.temp_views.get(name) {
             return Some(&view.schema);
         }
+        self.workspace_view_schema(name)
+    }
+
+    // SQL views must be rebound before planning a scan, including temporary views.
+    pub(in crate::context) fn workspace_view_schema(&self, name: &str) -> Option<&Schema> {
+        if self.registered_source(name).is_some() || self.runtime.temp_views.contains_key(name) {
+            return None;
+        }
         Some(&self.runtime.bound.as_ref()?.views.get(name)?.schema)
     }
 

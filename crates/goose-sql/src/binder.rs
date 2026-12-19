@@ -306,6 +306,7 @@ pub enum SqlStatement {
     },
     ShowViews,
     CreateView {
+        properties: std::collections::BTreeMap<String, String>,
         query_sql: String,
         view: Box<crate::syntax::ddl::ParsedCreateView>,
         input: LogicalPlan,
@@ -495,7 +496,29 @@ impl<'a> SqlBinder<'a> {
                 if_exists,
                 temporary,
             }),
-            Statement::CreateView(view) => {
+            Statement::CreateView(mut view) => {
+                let mut properties = std::collections::BTreeMap::new();
+                for opt in std::mem::take(&mut view.options) {
+                    if view.temporary {
+                        exn::bail!(
+                            SqlError::invalid_sql("TEMP VIEW cannot persist properties")
+                                .with_span(opt.span)
+                        );
+                    }
+                    let key = opt.key_text().into_owned();
+                    let crate::syntax::ddl::OptionValue::Scalar(value) = opt.value else {
+                        exn::bail!(
+                            SqlError::invalid_sql("View property requires a scalar value")
+                                .with_span(opt.span)
+                        );
+                    };
+                    if properties.insert(key.clone(), value.into_text()).is_some() {
+                        exn::bail!(
+                            SqlError::invalid_sql(format!("Duplicate view property '{key}'"))
+                                .with_span(opt.span)
+                        );
+                    }
+                }
                 sources::validate_view_query(&view.query)?;
                 let span = view.query_sql_span;
                 let query_sql = sql[span.start..span.end].trim().to_owned();
@@ -523,6 +546,7 @@ impl<'a> SqlBinder<'a> {
                     ));
                 }
                 Ok(SqlStatement::CreateView {
+                    properties,
                     view,
                     input,
                     query_sql,

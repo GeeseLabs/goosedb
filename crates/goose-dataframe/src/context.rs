@@ -638,7 +638,7 @@ impl SchemaProvider for SessionContext {
         if is_information_schema_table(name) {
             return Ok(InformationView::named(name).map(|view| view.schema()));
         }
-        if let Some(schema) = self.view_schema(name) {
+        if let Some(schema) = self.workspace_view_schema(name) {
             return Ok(Some(schema.clone()));
         }
         if let Some(ts) = self.registered_source(name) {
@@ -659,7 +659,7 @@ impl SchemaProvider for SessionContext {
         if is_information_schema_table(name) {
             return Ok(InformationView::named(name).map(|view| view.schema()));
         }
-        if let Some(schema) = self.view_schema(name) {
+        if let Some(schema) = self.workspace_view_schema(name) {
             return Ok(Some(schema.clone()));
         }
         if let Some(source) = self.registered_source(name) {

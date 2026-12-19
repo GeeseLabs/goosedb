@@ -1001,3 +1001,107 @@ read_only=false"#,
     assert_eq!(job["state"], "SUCCEEDED", "{job}");
     http_server.stop().await;
 }
+
+#[tokio::test]
+async fn sql_views_hide_definitions_and_require_invoker_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = format!(
+        r#"[defaults]
+use="lake.sales"
+[catalogs.lake]
+type="iceberg"
+uri={}
+read_only=false
+[catalogs.hidden]
+type="iceberg"
+uri={}
+read_only=false
+"#,
+        json!(dir.path().join("lake")),
+        json!(dir.path().join("hidden"))
+    );
+    {
+        let mut ctx = goose_dataframe::SessionContext::new();
+        ctx.apply_workspace_text(&workspace, goose_io::workspace::TrustPosture::TrustedHost)
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TABLE hidden.sales.orders AS SELECT 1 AS id")
+            .unwrap();
+        ctx.execute_etl_sql(
+            "CREATE VIEW summary_v AS SELECT id FROM hidden.sales.orders WHERE id <> 817263",
+        )
+        .unwrap();
+    }
+    let spec =
+        goose_io::workspace::WorkspaceSpec::parse(&format!("{workspace}allow_roles=[\"owner\"]\n"))
+            .unwrap();
+    let mut tokens = StaticTokens::default();
+    let mut reader = Principal::operator();
+    reader.roles = vec!["reader".into()];
+    reader.scopes = ["query:read".into()].into();
+    let mut owner = reader.clone();
+    owner.roles = vec!["owner".into()];
+    tokens.add("owner-key", owner).unwrap();
+    tokens.add("reader-key", reader).unwrap();
+    let plane = ControlPlane::new(goose_control::ControlPlaneConfig {
+        allowed_local_roots: vec![dir.path().to_owned()],
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(8)),
+        JobOptions {
+            authenticator: Some(Authenticator::Static(tokens)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    plane.reload_workspace(None, Some(&spec)).unwrap();
+    let server = crate::common::TestHttpServer::start(plane).await;
+    let base = server.url();
+    for sql in [
+        None,
+        Some("SHOW VIEWS"),
+        Some("SELECT * FROM information_schema.views"),
+        Some("SELECT * FROM summary_v"),
+    ] {
+        let (status, page) = if let Some(sql) = sql {
+            request(
+                &base,
+                "POST",
+                "/api/v1/query",
+                "reader-key",
+                None,
+                Some(json!({"sql":sql})),
+            )
+            .await
+        } else {
+            request(&base, "GET", "/api/v1/tables", "reader-key", None, None).await
+        };
+        if sql == Some("SELECT * FROM summary_v") {
+            assert_eq!(status, 403, "{page}");
+        } else {
+            assert_eq!(status, 200, "{sql:?} {page}");
+            let text = page.to_string();
+            if sql.is_some() {
+                assert!(text.contains("summary_v"), "{page}");
+            } else {
+                assert!(page["catalogs"]["lake"].is_array());
+                assert!(page["catalogs"].get("hidden").is_none());
+            }
+            assert!(
+                !text.contains("817263") && !text.contains("hidden.sales.orders"),
+                "{page}"
+            );
+        }
+    }
+    let (status, page) = request(
+        &base,
+        "POST",
+        "/api/v1/query",
+        "owner-key",
+        None,
+        Some(json!({"sql":"SELECT * FROM summary_v"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    server.stop().await;
+}
