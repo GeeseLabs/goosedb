@@ -34,6 +34,14 @@ fn locations_use_key_paths_and_hide_values() {
             "[repl]\nedit_mod='sensitive value'",
             "settings.toml:2: repl.edit_mod: unknown field; did you mean 'edit_mode'?",
         ),
+        (
+            "[[access.tokens]]\ntoken='sensitive value'",
+            "define client tokens under [[auth.tokens]], not [access]",
+        ),
+        (
+            "[auth.catalogs.raw]\npublic=true",
+            "define catalog permissions under [access.catalogs], not [auth]",
+        ),
     ] {
         let err = parse(text, path).unwrap_err().to_string();
         assert!(err.contains(want), "{err}");

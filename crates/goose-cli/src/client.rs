@@ -280,7 +280,7 @@ impl Remote {
         let mut response = req
             .send()
             .await
-            .map_err(|error| CliError::transport(error.without_url().to_string()))?;
+            .map_err(|error| request_error(&self.base, error))?;
         let status = response.status();
         if status != reqwest::StatusCode::OK || (status_id.is_none() && !results) {
             check_affinity(&response, coordinator)?;
@@ -306,7 +306,7 @@ impl Remote {
                 Ok(None) => break,
                 Err(_) if !status.is_success() => break,
                 Err(error) => {
-                    return Err(CliError::transport(error.without_url().to_string()).into());
+                    return Err(request_error(&self.base, error).into());
                 }
             }
         }
@@ -930,6 +930,32 @@ impl io::Read for BodyReader {
             };
             self.chunk = std::io::Cursor::new(chunk);
         }
+    }
+}
+
+fn request_error(base: &str, error: reqwest::Error) -> CliError {
+    use std::error::Error as _;
+
+    let endpoint = goose_io::redact_uri(base);
+    let is_connect = error.is_connect();
+    let is_timeout = error.is_timeout();
+    let mut cause = None;
+    let mut current = error.source();
+    while let Some(source) = current {
+        cause = Some(source.to_string());
+        current = source.source();
+    }
+    let summary = error.without_url().to_string();
+    let detail = match cause {
+        Some(root) if !root.is_empty() => format!("{summary}: {root}"),
+        _ => summary,
+    };
+    if is_connect {
+        CliError::transport(format!("Cannot connect to {endpoint}: {detail}"))
+    } else if is_timeout {
+        CliError::transport(format!("Request to {endpoint} timed out: {detail}"))
+    } else {
+        CliError::transport(format!("Request to {endpoint} failed: {detail}"))
     }
 }
 

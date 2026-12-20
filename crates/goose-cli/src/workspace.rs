@@ -104,7 +104,9 @@ pub async fn load_with_profile(
     let explicit_profile = selected_profile.map(str::trim).filter(|s| !s.is_empty());
     let Some(location) = location else {
         if explicit_profile.is_some() {
-            exn::bail!(CliError::invalid_arg("A profile requires a Goosefile"));
+            exn::bail!(CliError::invalid_arg(
+                "A profile requires a Goosefile; pass -w <file> or run in a directory containing one"
+            ));
         }
         return Ok(WorkspaceSpec::default());
     };

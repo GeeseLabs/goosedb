@@ -63,7 +63,18 @@ pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigF
             .and_then(|s| s.split_once('`'))
         {
             reason = "unknown field".to_owned();
-            if let Some((_, suggestion)) = expected
+            if unknown == "tokens"
+                && (key == "access" || key == "access.tokens" || key.starts_with("access.tokens."))
+            {
+                reason = "unknown field; define client tokens under [[auth.tokens]], not [access]"
+                    .to_owned();
+            } else if unknown == "catalogs"
+                && (key == "auth" || key == "auth.catalogs" || key.starts_with("auth.catalogs."))
+            {
+                reason =
+                    "unknown field; define catalog permissions under [access.catalogs], not [auth]"
+                        .to_owned();
+            } else if let Some((_, suggestion)) = expected
                 .split('`')
                 .skip(1)
                 .step_by(2)

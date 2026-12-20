@@ -1054,3 +1054,125 @@ fn repl_expanded_cards_backslash_g_and_render_settings_work() {
     assert!(out.contains("null_value = NULL"), "{out}");
     assert!(out.contains("│ 3.14 │      NULL │"), "{out}");
 }
+
+#[test]
+fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
+    let home = CliFixture::new();
+
+    // 1. DROP VIEW IF EXISTS removes a session view and subsequent SELECT fails.
+    let drop_out = command(&home.0)
+        .args([
+            "sql",
+            "-c",
+            "CREATE VIEW v AS SELECT 1 AS x; DROP VIEW IF EXISTS v; SELECT * FROM v;",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !drop_out.status.success(),
+        "SELECT after DROP VIEW IF EXISTS must fail: {}",
+        String::from_utf8_lossy(&drop_out.stdout)
+    );
+    let drop_err = String::from_utf8_lossy(&drop_out.stderr);
+    assert!(drop_err.contains("not found"), "{drop_err}");
+
+    // 2. REPL `.q` exits cleanly and unknown `\format` suggests `.format`.
+    let q_out = pipe(command(&home.0), &["sql"], "SELECT 7 AS n;\n.q\n");
+    assert!(q_out.contains("7"), "{q_out}");
+
+    let typo = command(&home.0)
+        .args(["sql"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    typo.stdin
+        .as_ref()
+        .unwrap()
+        .write_all(b"\\format json\n.q\n")
+        .unwrap();
+    let typo_out = typo.wait_with_output().unwrap();
+    let typo_err = String::from_utf8_lossy(&typo_out.stderr);
+    assert!(typo_err.contains("did you mean '.format'?"), "{typo_err}");
+
+    // 3. `goose config show` includes repl.expanded and repl.pager.
+    let cfg_show = command(&home.0).args(["config", "show"]).output().unwrap();
+    assert!(cfg_show.status.success());
+    let cfg_stdout = String::from_utf8_lossy(&cfg_show.stdout);
+    assert!(cfg_stdout.contains("repl.expanded ="), "{cfg_stdout}");
+    assert!(cfg_stdout.contains("repl.pager ="), "{cfg_stdout}");
+
+    // 4. `--profile` without Goosefile gives an actionable hint.
+    let no_gf = command(&home.0)
+        .args(["sql", "--profile", "prod", "-c", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(!no_gf.status.success());
+    let no_gf_err = String::from_utf8_lossy(&no_gf.stderr);
+    assert!(
+        no_gf_err.contains("A profile requires a Goosefile") && no_gf_err.contains("-w"),
+        "{no_gf_err}"
+    );
+
+    // 5. `workspace check --online` skips dormant profile auth and probes remote endpoint first.
+    let data = home.0.join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("orders.csv"), "id,country\n1,US\n").unwrap();
+    let gf = home.0.join("Goosefile.toml");
+    std::fs::write(
+        &gf,
+        r#"version = 1
+
+[defaults]
+use = "raw"
+
+[auth.prod_token]
+type = "bearer"
+token.env = "GOOSE_EVAL_MISSING_PROD_TOKEN"
+
+[catalogs.raw]
+type = "directory"
+uri = "./data"
+read_only = true
+
+[views.us_orders]
+sql = "SELECT * FROM raw.orders WHERE country = 'US'"
+
+[profiles.prod.catalogs.raw]
+type = "remote"
+endpoint = "http://127.0.0.1:1"
+auth = "prod_token"
+"#,
+    )
+    .unwrap();
+    let default_check = command(&home.0)
+        .args(["workspace", "check", "--online", gf.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        default_check.status.success(),
+        "default profile check should skip dormant prod_token: {}",
+        String::from_utf8_lossy(&default_check.stderr)
+    );
+
+    let prod_check = command(&home.0)
+        .env("GOOSE_EVAL_MISSING_PROD_TOKEN", "test-tok")
+        .args([
+            "workspace",
+            "check",
+            "--online",
+            "--profile",
+            "prod",
+            gf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!prod_check.status.success());
+    let prod_err = String::from_utf8_lossy(&prod_check.stderr);
+    assert!(
+        prod_err.contains("http://127.0.0.1:1"),
+        "expected unreachable endpoint diagnostic before view binding, got: {prod_err}"
+    );
+}

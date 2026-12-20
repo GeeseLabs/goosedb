@@ -932,7 +932,15 @@ impl Session {
                 }
             }
             ".read" | ".once" => return Err(missing().into()),
-            _ => return Err(CliError::invalid_arg(format!("Unknown command '{command}'")).into()),
+            _ => {
+                let message = match commands::suggest_dot(&command) {
+                    Some(dotted) => {
+                        format!("Unknown command '{command}'; did you mean '{dotted}'?")
+                    }
+                    None => format!("Unknown command '{command}'"),
+                };
+                return Err(CliError::invalid_arg(message).into());
+            }
         }
         Ok(false)
     }

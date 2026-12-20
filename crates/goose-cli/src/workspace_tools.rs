@@ -97,18 +97,10 @@ fn online(
 ) -> exn::Result<(), CliError> {
     spec.validate_all_auth(posture.clone())
         .map_err(CliError::from_io)?;
-    let mut context = goose_dataframe::SessionContext::new();
-    context
-        .apply_workspace(spec, posture.clone())
-        .map_err(CliError::from_dataframe)?;
     let mut remote_targets = std::collections::BTreeSet::new();
-    for (name, catalog) in &spec.catalogs {
+    for catalog in spec.catalogs.values() {
         if let Some((endpoint, auth)) = catalog.remote_target() {
             remote_targets.insert((endpoint.to_owned(), auth.map(str::to_owned)));
-        } else {
-            context.list_mounted_tables(name, None).map_err(|e| {
-                CliError::invalid_arg(format!("Cannot read catalog {name}: {}", e.message))
-            })?;
         }
     }
     if !remote_targets.is_empty() {
@@ -135,6 +127,17 @@ fn online(
             })?;
         }
     }
+    let mut context = goose_dataframe::SessionContext::new();
+    context
+        .apply_workspace(spec, posture.clone())
+        .map_err(CliError::from_dataframe)?;
+    for (name, catalog) in &spec.catalogs {
+        if catalog.remote_target().is_none() {
+            context.list_mounted_tables(name, None).map_err(|e| {
+                CliError::invalid_arg(format!("Cannot read catalog {name}: {}", e.message))
+            })?;
+        }
+    }
     Ok(())
 }
 
@@ -155,7 +158,9 @@ fn export(
                 .spec
         }
         None if profile.is_some() => {
-            exn::bail!(CliError::invalid_arg("A profile requires a Goosefile"))
+            exn::bail!(CliError::invalid_arg(
+                "A profile requires a Goosefile; pass -w <file> or run in a directory containing one"
+            ))
         }
         None => WorkspaceSpec::default(),
     };

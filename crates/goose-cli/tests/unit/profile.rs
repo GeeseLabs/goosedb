@@ -43,3 +43,23 @@ fn successful_capture_keeps_raw_paths_and_attempts_svg_when_html_fails() {
     }
     assert!(out.join("profile.svg").is_file());
 }
+
+#[test]
+fn finish_reports_mentions_raw_perf_data_when_cpu_json_was_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    fs::write(
+        out.join("profile.json"),
+        r#"{"pid":1,"query_id":"1-test","query_wall_ns":0,"groups":[]}"#,
+    )
+    .unwrap();
+    fs::write(out.join("trace.json"), r#"{"traceEvents":[],"dropped":0}"#).unwrap();
+    fs::write(out.join("cpu.data"), b"perfdata").unwrap();
+    let mut log = Vec::new();
+    finish_reports(out, true, false, &mut log).unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert!(log.contains("Raw perf data:"), "{log}");
+    assert!(log.contains("cpu.data"), "{log}");
+    assert!(!log.contains("samply load"), "{log}");
+    assert!(out.join("profile.html").is_file());
+}
