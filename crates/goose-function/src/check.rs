@@ -374,6 +374,31 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
         UntypedExpr::TryCast { expr, data_type } => {
             check_cast_node(expr.take(), data_type, schema, true)
         }
+        UntypedExpr::JsonCast { expr, try_cast } => {
+            let inner = type_check(expr.take(), schema)?;
+            if inner.get_type() == DataType::Utf8 {
+                Ok(goose_ir::scalar_fn(
+                    if *try_cast {
+                        ScalarFunc::TryParseJson
+                    } else {
+                        ScalarFunc::ParseJson
+                    },
+                    vec![inner],
+                ))
+            } else if inner.get_type() == DataType::Variant {
+                Ok(inner)
+            } else if *try_cast {
+                Ok(Expr::TryCast {
+                    expr: Box::new(inner),
+                    data_type: DataType::Variant,
+                })
+            } else {
+                Ok(Expr::Cast {
+                    expr: Box::new(inner),
+                    data_type: DataType::Variant,
+                })
+            }
+        }
         UntypedExpr::Try(expr) => {
             validate_try_operand(expr)?;
             Ok(Expr::Try(Box::new(type_check(expr.take(), schema)?)))
@@ -722,11 +747,11 @@ fn check_binary(
 
     if op.is_arithmetic() || op.is_bitwise() {
         // Date arithmetic rewrites (shared by SQL & DataFrame):
-        // - DATE +/- INT -> DATEADD('day', +/-n, date)
-        // - INT + DATE   -> DATEADD('day', n, date)
-        // - DATE - DATE  -> CAST(l AS BIGINT) - CAST(r AS BIGINT)
+        // - DATE +/- (INT | NULL) -> DATEADD('day', +/-n, date)
+        // - (INT | NULL) + DATE   -> DATEADD('day', n, date)
+        // - (DATE | NULL) - DATE  -> CAST(l AS BIGINT) - CAST(r AS BIGINT)
         if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
-            if lt == DataType::Date32 && rt.is_integer() {
+            if lt == DataType::Date32 && (rt.is_integer() || rt == DataType::Null) {
                 let count_i64 = coerce_to(r, &DataType::Int64);
                 let n = if op == BinaryOp::Sub {
                     Expr::UnaryExpr {
@@ -743,7 +768,10 @@ fn check_binary(
                     data_type: DataType::Date32,
                 });
             }
-            if op == BinaryOp::Add && lt.is_integer() && rt == DataType::Date32 {
+            if op == BinaryOp::Add
+                && (lt.is_integer() || lt == DataType::Null)
+                && rt == DataType::Date32
+            {
                 let count_i64 = coerce_to(l, &DataType::Int64);
                 return Ok(Expr::ScalarFunction {
                     func: ScalarFunc::DateAdd,
@@ -751,7 +779,10 @@ fn check_binary(
                     data_type: DataType::Date32,
                 });
             }
-            if lt == DataType::Date32 && rt == DataType::Date32 && op == BinaryOp::Sub {
+            if matches!(lt, DataType::Date32 | DataType::Null)
+                && rt == DataType::Date32
+                && op == BinaryOp::Sub
+            {
                 return Ok(Expr::BinaryExpr {
                     left: Box::new(coerce_to(l, &DataType::Int64)),
                     op: BinaryOp::Sub,
@@ -787,22 +818,25 @@ fn check_binary(
                 Some(Box::new([types[exact].clone(), types[1 - exact].clone()]));
             exn::bail!(error);
         }
+        let binary_type_error = || {
+            let bad = usize::from(lt.is_numeric() || lt == DataType::Null);
+            let mut error = FunctionError::type_mismatch(format!(
+                "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
+            ));
+            error.span = sites[bad].span.or(sites[1 - bad].span);
+            error.related_span = sites[1 - bad].span;
+            error.conflicting_types = Some(Box::new([lt.clone(), rt.clone()]));
+            error
+        };
         if lt == DataType::Null || rt == DataType::Null {
             let non_null = if lt == DataType::Null { &rt } else { &lt };
-            let valid = *non_null == DataType::Null
-                || non_null.is_numeric()
-                || (*non_null == DataType::Date32 && matches!(op, BinaryOp::Add | BinaryOp::Sub));
+            let valid = *non_null == DataType::Null || non_null.is_numeric();
             if !valid {
-                exn::bail!(FunctionError::type_mismatch(format!(
-                    "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
-                )));
+                exn::bail!(binary_type_error());
             }
         }
-        let result_type = goose_ir::decimal::arithmetic_type(&lt, op, &rt).ok_or_else(|| {
-            FunctionError::type_mismatch(format!(
-                "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
-            ))
-        })?;
+        let result_type =
+            goose_ir::decimal::arithmetic_type(&lt, op, &rt).ok_or_else(binary_type_error)?;
         // Keep the integer input types for division. The kernel distinguishes
         // integer zero from IEEE floating-point zero even when the output is DOUBLE.
         if lt == DataType::Null

@@ -245,3 +245,136 @@ fn masking_composes_validity_without_decoding_dictionary_payloads() {
         assert!(v.with_active_rows(Some(&Bitmap::new_all_set(4))).is_err());
     }
 }
+
+#[test]
+fn decimal_to_float_single_exact_rounding_across_scales_and_halfway_ties() {
+    // 1. Classic double-rounding trap: 0.4999999999999999900000000 (scale=25) must round to 0.5 in
+    //    a single IEEE-754 rounding step rather than 0.4999999999999999.
+    let v = 4_999_999_999_999_999_900_000_000i128;
+    let d = ScalarValue::Decimal128(v, 38, 25);
+    assert_eq!(
+        d.cast_to(&DataType::Float64).unwrap(),
+        ScalarValue::Float64(0.5)
+    );
+    let vec = Vector::from_scalars(
+        &DataType::Decimal(38, 25),
+        &[d.clone(), ScalarValue::Decimal128(-v, 38, 25)],
+    )
+    .unwrap();
+    let out64 = cast_vector(&vec, &DataType::Float64).unwrap();
+    assert_eq!(out64.get_scalar(0), ScalarValue::Float64(0.5));
+    assert_eq!(out64.get_scalar(1), ScalarValue::Float64(-0.5));
+
+    // 2. Float32 must not double-round through Float64. 16_777_217.5 is 2^24 + 1 + 0.5 -> rounds to
+    //    even 2^24 + 2 = 16_777_218.0f32, while 16_777_217.0000001 (> 2^24 + 1) rounds to
+    //    16_777_218.0f32 and 0.49999998509883880615234375 (exact midpoint between 0.5 - 1 ULP_f32
+    //    and 0.5) rounds to even 0.5f32.
+    let f32_cases: &[(i128, u8, i8, f32)] = &[
+        (167_772_175, 10, 1, 16_777_218.0f32),
+        (167_772_185, 10, 1, 16_777_218.0f32),
+        (167_772_195, 10, 1, 16_777_220.0f32),
+        (49_999_998_509_883_880_615_234_375_i128, 38, 26, 0.5f32),
+        // Below midpoint by 1e-26 -> rounds down to 0.5 - 2^-25
+        (
+            49_999_998_509_883_880_615_234_374_i128,
+            38,
+            26,
+            f32::from_bits(0.5f32.to_bits() - 1),
+        ),
+    ];
+    for &(coeff, p, s, expected) in f32_cases {
+        let dec = ScalarValue::Decimal128(coeff, p, s);
+        let ScalarValue::Float32(got_scalar) = dec.cast_to(&DataType::Float32).unwrap() else {
+            panic!("expected Float32");
+        };
+        assert_eq!(
+            got_scalar.to_bits(),
+            expected.to_bits(),
+            "scalar f32 coeff={coeff} s={s}"
+        );
+        let v = Vector::from_scalars(&DataType::Decimal(p, s), &[dec]).unwrap();
+        let ScalarValue::Float32(got_vec) =
+            cast_vector(&v, &DataType::Float32).unwrap().get_scalar(0)
+        else {
+            panic!("expected Float32");
+        };
+        assert_eq!(
+            got_vec.to_bits(),
+            expected.to_bits(),
+            "vector f32 coeff={coeff} s={s}"
+        );
+    }
+
+    // 3. Exact agreement with decimal string parsing across every scale 0..=38, including trailing
+    //    zeros, large coefficients (> 2^53), negative values, and zero.
+    for scale in 0..=38i8 {
+        let max_digits = 38 - scale as u32;
+        let samples: Vec<i128> = [
+            0,
+            1,
+            -1,
+            5,
+            10i128.pow((scale as u32).min(18)),
+            // 17+ significant digits with trailing zeros up to scale
+            if scale >= 17 {
+                49_999_999_999_999_999_i128 * 10i128.pow((scale - 17) as u32)
+            } else {
+                9_007_199_254_740_993i128 // 2^53 + 1
+            },
+            if max_digits >= 2 {
+                -12_345_678_901_234_567i128
+            } else {
+                -9_007_199_254_740_995i128
+            },
+        ]
+        .into_iter()
+        .filter(|c| c.unsigned_abs() < 10u128.pow(38))
+        .collect();
+        let scalars: Vec<ScalarValue> = samples
+            .iter()
+            .map(|&c| ScalarValue::Decimal128(c, 38, scale))
+            .collect();
+        let vec = Vector::from_scalars(&DataType::Decimal(38, scale), &scalars).unwrap();
+        let out64 = cast_vector(&vec, &DataType::Float64).unwrap();
+        let out32 = cast_vector(&vec, &DataType::Float32).unwrap();
+        for (idx, &coeff) in samples.iter().enumerate() {
+            let text = goose_ir::decimal::format(coeff, scale);
+            let exp64: f64 = text.parse().unwrap();
+            let exp32: f32 = text.parse().unwrap();
+            let ScalarValue::Float64(got64) = out64.get_scalar(idx) else {
+                panic!("expected Float64");
+            };
+            let ScalarValue::Float32(got32) = out32.get_scalar(idx) else {
+                panic!("expected Float32");
+            };
+            assert_eq!(
+                got64.to_bits(),
+                exp64.to_bits(),
+                "f64 scale={scale} text={text}"
+            );
+            assert_eq!(
+                got32.to_bits(),
+                exp32.to_bits(),
+                "f32 scale={scale} text={text}"
+            );
+            let ScalarValue::Float64(sc64) = scalars[idx].cast_to(&DataType::Float64).unwrap()
+            else {
+                panic!("expected Float64");
+            };
+            let ScalarValue::Float32(sc32) = scalars[idx].cast_to(&DataType::Float32).unwrap()
+            else {
+                panic!("expected Float32");
+            };
+            assert_eq!(
+                sc64.to_bits(),
+                exp64.to_bits(),
+                "scalar f64 scale={scale} text={text}"
+            );
+            assert_eq!(
+                sc32.to_bits(),
+                exp32.to_bits(),
+                "scalar f32 scale={scale} text={text}"
+            );
+        }
+    }
+}

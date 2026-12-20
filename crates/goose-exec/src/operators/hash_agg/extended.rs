@@ -302,9 +302,7 @@ impl ExtendedAgg {
                     #[cfg(feature = "test-utils")]
                     super::filtered::arg_stats::record(|s| s.scalar_at += 1);
                     let value = value.scalar_at(row);
-                    if !value.is_null() {
-                        *slot = Some((value, order));
-                    }
+                    *slot = Some((value, order));
                 }
             }
             State::String(slot) => {
@@ -352,9 +350,10 @@ impl ExtendedAgg {
     }
 
     /// Replaces the ARG_MIN / ARG_MAX winner. The caller has checked that the
-    /// payload and key are non-NULL and that the key strictly beats the current one.
+    /// ordering key is non-NULL and strictly beats the current one; the payload
+    /// may be NULL and is retained as the winner's value.
     pub(super) fn set_arg_winner(&mut self, value: ScalarValue, order: ScalarValue) {
-        debug_assert!(!value.is_null() && !order.is_null());
+        debug_assert!(!order.is_null());
         let State::Ordered(slot) = &mut self.state else {
             unreachable!("ARG_MIN and ARG_MAX keep an ordered state")
         };
@@ -362,7 +361,13 @@ impl ExtendedAgg {
     }
 
     pub fn add(&mut self, value: &ScalarValue, extra: Option<&ScalarValue>) {
-        if self.overflow || (value.is_null() && self.func != AggFunc::ArrayAgg) {
+        if self.overflow
+            || (value.is_null()
+                && !matches!(
+                    self.func,
+                    AggFunc::ArrayAgg | AggFunc::ArgMin | AggFunc::ArgMax
+                ))
+        {
             return;
         }
         match &mut self.state {
@@ -613,7 +618,7 @@ impl ExtendedAgg {
             self.overflow |= d.allocated() > MAX_VALUE_BYTES;
             return Ok(());
         }
-        if first.is_null() {
+        if first.is_null() && !matches!(self.func, AggFunc::ArgMin | AggFunc::ArgMax) {
             return Ok(());
         }
         match self.func {

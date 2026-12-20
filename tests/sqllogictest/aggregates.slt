@@ -122,7 +122,7 @@ SELECT BOOL_AND(b), BOOL_OR(b), ARG_MIN(s,k), MAX_BY(s,k), ANY_VALUE(n)
 FROM (VALUES (1,'one',NULL,true),(3,'three',7,false),(2,'two',NULL,NULL),
              (4,NULL,NULL,true),(NULL,'ignored',NULL,true)) t(k,s,n,b)
 ----
-false true one three 7
+false true one NULL 7
 
 query TTTT nosort
 SELECT BOOL_AND(b), BOOL_OR(b), BOOL_AND(b) FILTER (WHERE b IS NULL),
@@ -665,10 +665,17 @@ SELECT ARG_MAX(s,k),MIN_BY(s,k),EVERY(b),LISTAGG(s,',') FROM q WHERE k<0
 ----
 NULL NULL NULL NULL
 
-# Both ARG_MAX and ARG_MIN skip a row when either argument is NULL.
+# ARG_MAX and ARG_MIN skip rows only when the ordering key is NULL;
+# a NULL payload on an extreme ordering key wins and returns NULL.
 query TTTT nosort
 SELECT ARG_MAX(v,k),MAX_BY(v,k),ARG_MIN(v,k),MIN_BY(v,k)
 FROM (VALUES ('bad',NULL),(NULL,90),('high',8),('low',3),(NULL,-8)) t(v,k)
+----
+NULL NULL NULL NULL
+
+query TTTT nosort
+SELECT ARG_MAX(v,k),MAX_BY(v,k),ARG_MIN(v,k),MIN_BY(v,k)
+FROM (VALUES ('bad',NULL),('high',8),(NULL,5),('low',3)) t(v,k)
 ----
 high high low low
 
@@ -683,22 +690,23 @@ SELECT ARG_MAX(42, i), ARG_MIN(CAST(NULL AS VARCHAR), i) FROM range(100) t(i)
 42 NULL
 
 # Increasing keys replace the current winner on every valid row of each group.
+# Group 0 has a NULL payload at its minimum key i=0, so ARG_MIN returns NULL.
 query III nosort
 SELECT i % 3 AS g, ARG_MIN(v,i), ARG_MAX(v,i)
 FROM (SELECT i, CASE WHEN i % 3 <> 2 AND i > 0 THEN i END AS v FROM range(20000) t(i)) t
 GROUP BY g ORDER BY g
 ----
-0 3 19998
+0 NULL 19998
 1 1 19999
 2 NULL NULL
 
-# Winners come from different batches. The outermost keys have NULL payloads.
+# Winners come from different batches. The outermost keys (0 and 19999) have NULL payloads.
 query II nosort
 SELECT ARG_MIN(v,k), ARG_MAX(v,k)
 FROM (SELECT CASE WHEN i BETWEEN 1 AND 19998 THEN i END AS v,
              CASE WHEN i NOT IN (1,19998) THEN i END AS k FROM range(20000) t(i)) t
 ----
-2 19997
+NULL NULL
 
 query TTT nosort
 SELECT LISTAGG(v,'/' ORDER BY i),EVERY(b),BOOL_AND(b)

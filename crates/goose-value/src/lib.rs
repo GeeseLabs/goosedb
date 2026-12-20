@@ -255,10 +255,10 @@ impl ScalarValue {
                 }
             }
             (Self::Decimal128(v, _, s), DataType::Float64) => {
-                Ok(Self::Float64(*v as f64 / 10f64.powi((*s).into())))
+                Ok(Self::Float64(goose_types::decimal::to_f64(*v, *s)))
             }
             (Self::Decimal128(v, _, s), DataType::Float32) => {
-                Ok(Self::Float32((*v as f64 / 10f64.powi((*s).into())) as f32))
+                Ok(Self::Float32(goose_types::decimal::to_f32(*v, *s)))
             }
             (Self::Binary(bytes), DataType::Utf8) => std::str::from_utf8(bytes)
                 .map(|s| Self::Utf8(s.to_owned()))
@@ -724,9 +724,9 @@ pub fn cast_variant_ref(
             VariantRef::Int(i) => Ok(ScalarValue::Float32(i as f32)),
             VariantRef::UInt(u) => Ok(ScalarValue::Float32(u as f32)),
             VariantRef::Float(f) => Ok(ScalarValue::Float32(f as f32)),
-            VariantRef::Decimal(d, s) => Ok(ScalarValue::Float32(
-                (d as f64 / 10f64.powi(i32::from(s))) as f32,
-            )),
+            VariantRef::Decimal(d, s) => {
+                Ok(ScalarValue::Float32(goose_types::decimal::to_f32(d, s)))
+            }
             VariantRef::String(s) => {
                 parse_float_str::<f32>(s, "Variant string", "Float32", ScalarValue::Float32)
             }
@@ -737,7 +737,7 @@ pub fn cast_variant_ref(
             VariantRef::UInt(u) => Ok(ScalarValue::Float64(u as f64)),
             VariantRef::Float(f) => Ok(ScalarValue::Float64(f)),
             VariantRef::Decimal(d, s) => {
-                Ok(ScalarValue::Float64(d as f64 / 10f64.powi(i32::from(s))))
+                Ok(ScalarValue::Float64(goose_types::decimal::to_f64(d, s)))
             }
             VariantRef::String(s) => {
                 parse_float_str::<f64>(s, "Variant string", "Float64", ScalarValue::Float64)

@@ -223,6 +223,15 @@ fn arithmetic_types_follow_operand_families_and_date_rewrites() {
             Ok(DataType::Date32),
         ),
         (
+            binary(col("d"), BinaryOp::Sub, null()),
+            Ok(DataType::Date32),
+        ),
+        (
+            binary(null(), BinaryOp::Add, col("d")),
+            Ok(DataType::Date32),
+        ),
+        (binary(null(), BinaryOp::Sub, col("d")), Ok(DataType::Int64)),
+        (
             binary(col("d"), BinaryOp::Sub, col("d")),
             Ok(DataType::Int64),
         ),
@@ -273,6 +282,16 @@ fn arithmetic_types_follow_operand_families_and_date_rewrites() {
     }
 
     // Mixing exact and approximate operands outside + - * / names the lossy conversion.
+    let s = schema();
+    for (expr, expected) in [
+        (binary(col("d"), BinaryOp::Add, null()), DataType::Date32),
+        (binary(col("d"), BinaryOp::Sub, null()), DataType::Date32),
+        (binary(null(), BinaryOp::Add, col("d")), DataType::Date32),
+        (binary(null(), BinaryOp::Sub, col("d")), DataType::Int64),
+    ] {
+        let checked = check(expr).unwrap();
+        assert_eq!(checked.data_type(&s).unwrap(), expected);
+    }
     for (left, right) in [("i64", "f64"), ("f64", "i64")] {
         let err = type_check(binary(col(left), BinaryOp::Mod, col(right)), &schema()).unwrap_err();
         assert_eq!(err.diagnostic, Some(TypeDiagnostic::LossyCastRequired));

@@ -129,3 +129,64 @@ fn lenient_paths_require_a_separator_after_a_bracket() {
         ]
     );
 }
+
+#[test]
+fn double_quoted_dot_segments_match_bracket_semantics() {
+    for (dot_path, bracket_path, expected) in [
+        (
+            r#"$."a.b""#,
+            r#"$["a.b"]"#,
+            vec![PathSegment::Field("a.b".into())],
+        ),
+        (
+            r#"$.x."a.b".c"#,
+            r#"$.x["a.b"].c"#,
+            vec![
+                PathSegment::Field("x".into()),
+                PathSegment::Field("a.b".into()),
+                PathSegment::Field("c".into()),
+            ],
+        ),
+        (
+            r#"$."a\"b"."c\\d"[0]"#,
+            r#"$["a\"b"]["c\\d"][0]"#,
+            vec![
+                PathSegment::Field("a\"b".into()),
+                PathSegment::Field("c\\d".into()),
+                PathSegment::Index(0),
+            ],
+        ),
+        (
+            r#"$."""#,
+            r#"$[""]"#,
+            vec![PathSegment::Field(String::new())],
+        ),
+    ] {
+        let lenient_dot = VariantPath::parse(dot_path).unwrap();
+        let lenient_bracket = VariantPath::parse(bracket_path).unwrap();
+        assert_eq!(lenient_dot.segments(), expected.as_slice(), "{dot_path}");
+        assert_eq!(lenient_dot, lenient_bracket, "{dot_path}");
+
+        let strict_dot = VariantPath::parse_strict_json_path(dot_path).unwrap();
+        let strict_bracket = VariantPath::parse_strict_json_path(bracket_path).unwrap();
+        assert_eq!(
+            strict_dot.segments(),
+            expected.as_slice(),
+            "strict {dot_path}"
+        );
+        assert_eq!(strict_dot, strict_bracket, "strict {dot_path}");
+    }
+
+    for invalid in [
+        r#"$."unterminated"#,
+        r#"$."a.b"c"#,
+        r#"$."a\"#,
+        r#"$."\uD800""#,
+    ] {
+        assert!(VariantPath::parse(invalid).is_err(), "{invalid}");
+        assert!(
+            VariantPath::parse_strict_json_path(invalid).is_err(),
+            "strict {invalid}"
+        );
+    }
+}

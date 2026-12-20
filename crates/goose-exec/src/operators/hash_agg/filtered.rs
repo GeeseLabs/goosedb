@@ -1396,14 +1396,13 @@ impl BatchGroups {
     }
 }
 
-/// The rows of one window whose payload and ordering key are both non-NULL.
+/// The rows of one window whose ordering key is non-NULL.
 pub struct Candidates<'a> {
     batch: BatchRows<'a>,
     window: std::ops::Range<usize>,
     selected: Option<&'a SelectivityVector>,
-    /// A NULL literal payload or ordering key admits no row.
+    /// A NULL literal ordering key admits no row.
     none: bool,
-    payload_nulls: Option<(&'a Vector, Option<&'a [usize]>)>,
     /// None for a literal key; otherwise the key vector and compacted offsets.
     order: Option<(&'a Vector, Option<&'a [usize]>)>,
     flat_valid: Option<Option<&'a Bitmap>>,
@@ -1422,8 +1421,7 @@ impl<'a> Candidates<'a> {
             batch,
             window,
             selected: input.selected,
-            none: literal_null(input.value) || literal_null(input.order),
-            payload_nulls: source(input.value).filter(|(v, _)| v.may_have_nulls()),
+            none: literal_null(input.order),
             order,
             flat_valid: match order {
                 Some((Vector::Flat(flat), _)) => Some(flat.nulls()),
@@ -1437,11 +1435,7 @@ impl<'a> Candidates<'a> {
     #[inline]
     fn index(&self, position: usize) -> Option<usize> {
         let row = self.batch.row(position);
-        if self.selected.is_some_and(|mask| !mask.is_selected(row))
-            || self
-                .payload_nulls
-                .is_some_and(|(v, at)| v.is_null(at.map_or(row, |at| at[row])))
-        {
+        if self.selected.is_some_and(|mask| !mask.is_selected(row)) {
             return None;
         }
         let Some((order, offsets)) = self.order else {
@@ -1689,16 +1683,11 @@ impl<'a> ArgInput<'a> {
         selected: Option<&'a SelectivityVector>,
     ) -> Self {
         let min = spec.func == AggFunc::ArgMin;
-        // Accumulators share one ranking when their payloads have no NULLs in
-        // the batch and no filter, because their winners then depend only on
-        // the ordering key vector and the direction.
-        let payload_valid = match value {
-            Value::Column(v) => !v.may_have_nulls(),
-            Value::Literal(v) => !v.is_null(),
-            Value::Compact { .. } => false,
-        };
+        // Accumulators without a filter share one ranking whenever they use
+        // the same ordering key vector and direction, because NULL payloads
+        // do not disqualify a row.
         let share = match order {
-            Value::Column(order) if payload_valid && selected.is_none() => {
+            Value::Column(order) if selected.is_none() => {
                 order.storage_identity().map(|id| (id, min))
             }
             _ => None,

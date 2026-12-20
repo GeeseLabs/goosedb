@@ -1150,3 +1150,76 @@ ORDER BY id
 1 12 雪#
 2 NULL NULL
 3 3 a<3>b<4>
+
+# Decimal -> DOUBLE/REAL performs single exact IEEE-754 rounding without double rounding.
+query RRR nosort
+SELECT CAST(0.4999999999999999900000000 AS DOUBLE),
+       CAST(-0.4999999999999999900000000 AS DOUBLE),
+       CAST(CAST(0.49999998509883880615234375 AS DECIMAL(38,26)) AS REAL)
+----
+0.5 -0.5 0.5
+
+# Binder rejects non-numeric binary arithmetic with TypeMismatch instead of leaking to planner.
+statement error TypeMismatch
+SELECT 'a' + 'b'
+
+statement error TypeMismatch
+SELECT 'a' - 'b'
+
+statement error TypeMismatch
+SELECT 'a' * 'b'
+
+statement error TypeMismatch
+SELECT 'a' / 'b'
+
+statement error TypeMismatch
+SELECT 'a' % 'b'
+
+statement error TypeMismatch
+SELECT TIMESTAMP '2026-01-01 00:00:00' - TIMESTAMP '2026-01-01 00:00:00'
+
+statement error TypeMismatch
+SELECT TIMESTAMP '2026-01-01 00:00:00' + TIMESTAMP '2026-01-01 00:00:00'
+
+statement error TypeMismatch
+SELECT PARSE_JSON('1') + 2
+
+statement error TypeMismatch
+SELECT TRUE + FALSE
+
+statement error TypeMismatch
+SELECT X'01' + X'02'
+
+statement error TypeMismatch
+SELECT DATE '2026-01-01' + DATE '2026-01-02'
+
+# Date32 +/- NULL and NULL +/- Date32 lower to DateAdd / Int64 subtraction and work in GROUP BY / WINDOW / JOIN.
+query TTTT nosort
+SELECT DATE '2026-01-01' + NULL,
+       DATE '2026-01-01' - NULL,
+       NULL + DATE '2026-01-01',
+       NULL - DATE '2026-01-01'
+----
+NULL NULL NULL NULL
+
+query TI nosort
+SELECT d + NULL AS k, COUNT(*)
+FROM (VALUES (DATE '2026-01-01'), (DATE '2026-01-02')) t(d)
+GROUP BY d + NULL
+----
+NULL 2
+
+query II nosort
+SELECT COUNT(*) OVER (PARTITION BY d + NULL),
+       COUNT(*) OVER (PARTITION BY NULL - d)
+FROM (VALUES (DATE '2026-01-01'), (DATE '2026-01-02')) t(d)
+----
+2 2
+2 2
+
+query I nosort
+SELECT COUNT(*)
+FROM (VALUES (DATE '2026-01-01')) a(d)
+LEFT JOIN (VALUES (DATE '2026-01-01')) b(d) ON a.d + NULL = b.d
+----
+1

@@ -525,7 +525,7 @@ mod tests {
                 let group = groups.as_ref().map_or(0, |g| g.group(local));
                 let expected = (0..5)
                     .filter(|&i| gids.map_or(0, |g| g[i] as usize) == group)
-                    .filter(|&i| !values[i].is_null() && !order.is_null(i))
+                    .filter(|&i| !order.is_null(i))
                     .min_by(|&a, &b| {
                         let cmp = order.get_scalar(a).cmp(&order.get_scalar(b));
                         if min { cmp } else { cmp.reverse() }

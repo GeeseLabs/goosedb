@@ -199,11 +199,11 @@ macro_rules! impl_node_clone {
 
 // Bound expressions cache the result type of operators. Untyped expressions share their shape.
 macro_rules! impl_ir_clone {
-    ($ty:ident $(, $result_type:ident)? $(; $located:ident)?) => {
+    ($ty:ident $(, $result_type:ident)? $(; $located:ident, $json_cast:ident)?) => {
         $crate::expr::impl_node_clone! {
             $ty;
             ScalarSubquery, Literal, Try, IsNull, IsNotNull;
-            $($located { expr, span },)?
+            $($located { expr, span }, $json_cast { expr, try_cast },)?
             OuterColumn { id, qualifier, name, data_type, nullable, depth },
             Exists { subquery, negated },
             InSubquery { expr, subquery, negated, comparison },
@@ -719,15 +719,26 @@ impl Expr {
                         func,
                         ScalarFunc::ArrayElement
                             | ScalarFunc::ArraySlice
-                            | ScalarFunc::VariantGet
-                            | ScalarFunc::VariantGetStr
                             | ScalarFunc::VariantGetField
                             | ScalarFunc::VariantGetFieldStr
+                    ) && args
+                        .first()
+                        .is_some_and(|arg| matches!(ty(arg), DataType::Variant | DataType::Null)))
+                    || (matches!(
+                        func,
+                        ScalarFunc::VariantGet
+                            | ScalarFunc::VariantGetStr
                             | ScalarFunc::JsonExtract
                             | ScalarFunc::JsonExtractString
                     ) && args
                         .first()
-                        .is_some_and(|arg| matches!(ty(arg), DataType::Variant | DataType::Null))))
+                        .is_some_and(|arg| matches!(ty(arg), DataType::Variant | DataType::Null))
+                        && args.get(1).is_some_and(|key| match key {
+                            Self::Literal(ScalarValue::Utf8(path)) => {
+                                crate::VariantPath::parse(path).is_ok()
+                            }
+                            _ => ty(key).is_integer() || ty(key) == DataType::Null,
+                        })))
                     && args.iter().all(safe)
             }
             Self::Aggregate {

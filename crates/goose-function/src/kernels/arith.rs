@@ -932,17 +932,23 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                 }
                 // Fused single-pass Decimal128 / constant -> Float64 (avoids intermediate
                 // Float64 cast buffer, Constant expansion, and software i128->f64).
+                // Restricted to exact-in-f64 operands (`scale == 0` or `|v| <= 2^53` with
+                // `0 <= scale <= 22`) so the decimal->f64 conversion stays single-rounded and
+                // bit-identical to `cast_vector(lhs, Float64) / y`.
                 if op == BinaryOp::Div
                     && let Vector::Flat(FlatVector::Decimal128 { values, scale, .. }) = lhs
                 {
                     let slice = values.as_slice();
-                    if decimal_magnitude_bound(slice) <= i64::MAX as u128 {
+                    let mag = decimal_magnitude_bound(slice);
+                    if (*scale == 0 && mag <= i64::MAX as u128)
+                        || ((0..=22).contains(scale) && mag <= (1u128 << 53))
+                    {
                         let _phase = goose_ir::timeline::phase("decimal fused div const");
                         let d = 10f64.powi(i32::from(*scale));
                         let exact_pow2 = y.is_finite()
                                 && y != 0.0
                                 && (y.to_bits() & ((1u64 << 52) - 1)) == 0
-                                && (-18..=18).contains(scale)
+                                && (0..=18).contains(scale)
                                 && y.abs() >= f64::from_bits(0x39B0_0000_0000_0000) // 2^-100
                                 && y.abs() <= f64::from_bits(0x4630_0000_0000_0000); // 2^100
                         let out = if exact_pow2 {

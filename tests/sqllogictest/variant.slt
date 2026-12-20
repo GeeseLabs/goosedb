@@ -558,3 +558,59 @@ SELECT TRY(JSON_EXTRACT_STRING('{bad', '$.a')),
 FROM (VALUES (false, '{bad')) t(ok, s)
 ----
 NULL NULL skipped
+
+# CAST(utf8 AS JSON/JSONB) parses JSON text (rather than boxing as a string scalar),
+# TRY_CAST returns NULL on invalid JSON, and Utf8 -> / ->> supports JSONPath expressions.
+query TTTTTT nosort
+SELECT VARIANT_TYPEOF(CAST('{"a":1}' AS JSON)),
+       CAST('{"a":1}' AS JSON) ->> 'a',
+       CAST('{"a":1}' AS JSONB) ->> '$.a',
+       '{"a":1}'::JSON ->> '$.a',
+       '{"a":{"b":2}}' ->> '$.a.b',
+       TRY_CAST('{not json' AS JSON)
+----
+object 1 1 1 2 NULL
+
+statement error InvalidSql
+SELECT CAST('{not json' AS JSON)
+
+statement error InvalidSql
+SELECT CAST('{not json' AS JSONB)
+
+statement error InvalidSql
+SELECT '{not json' ->> '$.a'
+
+# Double-quoted JSONPath segments ($."a.b", escapes) match bracket notation ($["a.b"]),
+# and invalid JSONPath expressions raise InvalidSql instead of returning NULL silently.
+query TTTTT nosort
+SELECT JSON_EXTRACT_STRING('{"a.b":1,"x":{"a\"b":2,"c\\d":3}}', '$."a.b"'),
+       VARIANT_GET_STR(PARSE_JSON('{"a.b":1,"x":{"a\"b":2,"c\\d":3}}'), '$.x."a\"b"'),
+       JSON_EXTRACT_STRING('{"a.b":1,"x":{"a\"b":2,"c\\d":3}}', '$.x."c\\d"'),
+       JSON_EXTRACT_SCALAR('{"a.b":1}', '$."a.b"'),
+       '{"a.b":1}' ->> '$."a.b"'
+----
+1 2 3 1 1
+
+statement error InvalidSql
+SELECT JSON_EXTRACT('{"a":1}', '$.')
+
+statement error InvalidSql
+SELECT JSON_EXTRACT_STRING('{"a":1}', '$."unterminated')
+
+statement error InvalidSql
+SELECT VARIANT_GET(PARSE_JSON('{"a":1}'), '$."a"b')
+
+statement error InvalidSql
+SELECT '{"a":1}' ->> '$.'
+
+# Non-Utf8 CAST/TRY_CAST AS JSON/JSONB boxes into Variant without stringifying or failing UTF-8.
+query TTTTTTT nosort
+SELECT VARIANT_TYPEOF(CAST(DATE '2026-01-01' AS JSON)),
+       CAST(TRY_CAST(DATE '2026-01-01' AS JSON) AS DATE),
+       VARIANT_TYPEOF(CAST(TIMESTAMP '2026-01-01 12:34:56' AS JSON)),
+       VARIANT_TYPEOF(CAST(X'deadbeef' AS JSON)),
+       VARIANT_TYPEOF(TRY_CAST(X'ff' AS JSON)),
+       VARIANT_TYPEOF(CAST(CAST('NaN' AS DOUBLE) AS JSON)),
+       CAST(CAST(CAST('12345678901234567890.1234567890' AS DECIMAL(30,10)) AS JSON) AS DECIMAL(30,10))
+----
+date 2026-01-01 timestamp binary binary float 12345678901234567890.1234567890

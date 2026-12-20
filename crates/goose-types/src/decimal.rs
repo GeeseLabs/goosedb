@@ -220,3 +220,81 @@ pub fn minimal_be_bytes(v: i128) -> Vec<u8> {
     }
     b[i..].to_vec()
 }
+
+/// Exact powers of ten representable without rounding in IEEE-754 `f64` (`5^22 < 2^53`).
+const EXACT_POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// Exact powers of ten representable without rounding in IEEE-754 `f32` (`5^10 < 2^24`).
+const EXACT_POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10];
+
+struct DecimalFloatBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl DecimalFloatBuf {
+    fn format_sci(value: i128, scale: i8) -> Self {
+        let mut out = Self {
+            buf: [0; 64],
+            len: 0,
+        };
+        let exp = -i32::from(scale);
+        std::fmt::Write::write_fmt(&mut out, format_args!("{value}e{exp}"))
+            .expect("i128 scientific notation fits in 64 bytes");
+        out
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).expect("ASCII decimal notation")
+    }
+}
+
+impl std::fmt::Write for DecimalFloatBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let next = self.len + bytes.len();
+        if next > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..next].copy_from_slice(bytes);
+        self.len = next;
+        Ok(())
+    }
+}
+
+/// Converts a fixed-point base-10 value `value * 10^(-scale)` to `f64` with a single
+/// exact IEEE-754 round-to-nearest-even rounding (avoiding double rounding).
+#[inline]
+pub fn to_f64(value: i128, scale: i8) -> f64 {
+    if value == 0 {
+        return 0.0;
+    }
+    if scale == 0 {
+        return value as f64;
+    }
+    if (1..=22).contains(&scale) && value.unsigned_abs() <= (1u128 << 53) {
+        return (value as i64) as f64 / EXACT_POW10_F64[scale as usize];
+    }
+    let buf = DecimalFloatBuf::format_sci(value, scale);
+    buf.as_str().parse::<f64>().expect("valid decimal float")
+}
+
+/// Converts a fixed-point base-10 value `value * 10^(-scale)` to `f32` with a single
+/// exact IEEE-754 round-to-nearest-even rounding (avoiding intermediate `f64` rounding).
+#[inline]
+pub fn to_f32(value: i128, scale: i8) -> f32 {
+    if value == 0 {
+        return 0.0;
+    }
+    if scale == 0 {
+        return value as f32;
+    }
+    if (1..=10).contains(&scale) && value.unsigned_abs() <= (1u128 << 24) {
+        return (value as i32) as f32 / EXACT_POW10_F32[scale as usize];
+    }
+    let buf = DecimalFloatBuf::format_sci(value, scale);
+    buf.as_str().parse::<f32>().expect("valid decimal float")
+}

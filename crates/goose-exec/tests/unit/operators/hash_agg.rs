@@ -255,7 +255,7 @@ fn high_cardinality_arg_extrema_skip_losing_rows_and_share_one_key_scan() {
 }
 
 #[test]
-fn arg_extrema_on_one_key_skip_null_payloads_independently() {
+fn arg_extrema_on_one_key_retain_null_payloads() {
     use ScalarValue::Int64;
     use ScalarValue::Null;
 
@@ -315,8 +315,8 @@ fn arg_extrema_on_one_key_skip_null_payloads_independently() {
         arg_stats::take()
     };
     let stats = run(&mut accs, &rows);
-    // A payload with NULLs ranks its own candidates.
-    assert_eq!((stats.scans, stats.shared_scans), (4, 0));
+    // NULL payloads do not disqualify a row, so accumulators on the same key share one scan.
+    assert_eq!((stats.scans, stats.shared_scans), (2, 2));
     assert_eq!(stats.scalar_at, stats.updates);
     let out = |accs: &ColumnarAccs| {
         let cols = accs.emit_columns(0, 4, HashAggMode::Single).unwrap();
@@ -327,7 +327,7 @@ fn arg_extrema_on_one_key_skip_null_payloads_independently() {
     assert_eq!(
         out(&accs),
         [
-            vec![text("d"), Int64(50), text("c"), Int64(30)],
+            vec![no_text.clone(), Int64(50), text("c"), Int64(30)],
             vec![
                 no_text.clone(),
                 no_int.clone(),
@@ -342,6 +342,36 @@ fn arg_extrema_on_one_key_skip_null_payloads_independently() {
             ],
             vec![text("first"), Int64(1), text("low"), Int64(3)],
         ]
+    );
+
+    // Partial/Final merge must preserve a NULL winner carried by a strictly more extreme key.
+    let mut partial_null_winner = ColumnarAccs::new(Arc::clone(&specs));
+    partial_null_winner.push_group();
+    run(
+        &mut partial_null_winner,
+        &[(0, no_text.clone(), Int64(50), Int64(10))],
+    );
+    let mut partial_non_null = ColumnarAccs::new(Arc::clone(&specs));
+    partial_non_null.push_group();
+    run(
+        &mut partial_non_null,
+        &[(0, text("fallback"), Int64(10), Int64(5))],
+    );
+    let mut merged = ColumnarAccs::new(Arc::clone(&specs));
+    merged.push_group();
+    for p in [&partial_non_null, &partial_null_winner] {
+        let cols = p.emit_columns(0, 1, HashAggMode::Partial).unwrap();
+        merged.merge_partials(&[0], &[], &cols).unwrap();
+    }
+    let merged_out = merged.emit_columns(0, 1, HashAggMode::Single).unwrap();
+    assert_eq!(
+        [
+            merged_out[0].get_scalar(0),
+            merged_out[1].get_scalar(0),
+            merged_out[2].get_scalar(0),
+            merged_out[3].get_scalar(0),
+        ],
+        [no_text.clone(), Int64(50), text("fallback"), Int64(10)]
     );
 
     // Without NULL payloads, each direction scans the key once. A tie keeps
@@ -1309,8 +1339,8 @@ fn global_constant_keys_stop_at_the_first_candidate() {
         .map(|e| AggSpec::from_expr(e, &schema).unwrap())
         .collect::<Vec<_>>(),
     );
-    // Two NULL payloads lead, and the filter rejects the third row. The
-    // ordering column is a constant vector; the filtered key is a literal.
+    // Two NULL payloads lead, and the filter rejects the first three rows.
+    // The ordering column is a constant vector; the filtered key is a literal.
     let payloads = [None, None, Some("a"), Some("b"), Some("c"), Some("d")];
     let batch = RowVector::new(
         Arc::clone(&schema),
@@ -1326,7 +1356,7 @@ fn global_constant_keys_stop_at_the_first_candidate() {
             .unwrap(),
             Vector::from_scalars(
                 &DataType::Boolean,
-                &[true, true, false, true, true, true].map(ScalarValue::Boolean),
+                &[false, false, false, true, true, true].map(ScalarValue::Boolean),
             )
             .unwrap(),
             Vector::new_constant(ScalarValue::Int64(5), payloads.len()),
@@ -1352,7 +1382,7 @@ fn global_constant_keys_stop_at_the_first_candidate() {
             assert_eq!(stats.updates, if pass == 0 { 2 } else { 0 });
         }
         let out = accs.emit_columns(0, 1, HashAggMode::Single).unwrap();
-        assert_eq!(out[0].get_scalar(0), ScalarValue::Utf8("a".into()));
+        assert_eq!(out[0].get_scalar(0), ScalarValue::Null(DataType::Utf8));
         assert_eq!(out[1].get_scalar(0), ScalarValue::Utf8("b".into()));
     }
 }
@@ -1414,18 +1444,15 @@ impl ArgQuery {
             })
             .collect();
 
-        // Each user independently keeps the latest event with a region and with cents.
+        // Each user keeps the latest event with a non-NULL eid, retaining NULL payloads.
         let mut best: BTreeMap<i64, [Option<(i64, usize)>; 2]> = BTreeMap::new();
         for r in 0..rows {
             let entry = best.entry(uid(r)).or_default();
             let Some(e) = eid(r) else {
                 continue;
             };
-            for (slot, valid) in entry
-                .iter_mut()
-                .zip([region(r).is_some(), cents(r).is_some()])
-            {
-                if valid && slot.is_none_or(|(k, _)| e > k) {
+            for slot in entry.iter_mut() {
+                if slot.is_none_or(|(k, _)| e > k) {
                     *slot = Some((e, r));
                 }
             }
@@ -1436,12 +1463,12 @@ impl ArgQuery {
             for (c, (by, value)) in best[&uid(r)]
                 .iter()
                 .zip([
-                    region(r).map(ScalarValue::Utf8),
-                    cents(r).map(ScalarValue::Int64),
+                    region(r).map_or(ScalarValue::Null(DataType::Utf8), ScalarValue::Utf8),
+                    cents(r).map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64),
                 ])
                 .enumerate()
             {
-                if let (Some((e, _)), Some(value)) = (by, value)
+                if let Some((e, _)) = by
                     && eid(r) == Some(*e)
                 {
                     entry[c].push(value);

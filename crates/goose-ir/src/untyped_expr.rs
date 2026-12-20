@@ -98,6 +98,12 @@ pub enum UntypedExpr {
         expr: Box<UntypedExpr>,
         data_type: DataType,
     },
+    /// `CAST(expr AS JSON/JSONB)` or `TRY_CAST(expr AS JSON/JSONB)`: parses JSON text when
+    /// `expr` has type `Utf8`, and otherwise casts/boxes into `DataType::Variant`.
+    JsonCast {
+        expr: Box<UntypedExpr>,
+        try_cast: bool,
+    },
     Try(Box<UntypedExpr>),
     Aggregate {
         func: AggFunc,
@@ -164,8 +170,8 @@ impl Drop for UntypedExpr {
     }
 }
 
-crate::expr::impl_ir_clone!(UntypedExpr; Located);
-crate::expr::impl_expr_walk!(UntypedExpr; Located);
+crate::expr::impl_ir_clone!(UntypedExpr; Located, JsonCast);
+crate::expr::impl_expr_walk!(UntypedExpr; Located, JsonCast);
 
 impl From<SortExpr> for UntypedSortExpr {
     fn from(s: SortExpr) -> Self {

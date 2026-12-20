@@ -354,23 +354,25 @@ pub fn cast_vector_with_active(
             DataType::Float64,
         ) => {
             let slice = values.as_slice();
-            let decimal_divisor = 10f64.powi(i32::from(*scale));
-            let narrow = super::arith::decimal_magnitude_bound(slice) <= i64::MAX as u128;
-            let out = match (narrow, *scale == 0) {
-                (true, true) => {
+            let mag = super::arith::decimal_magnitude_bound(slice);
+            let out = if *scale == 0 {
+                if mag <= i64::MAX as u128 {
                     let _phase = goose_ir::timeline::phase("decimal cast i64->f64");
                     goose_vector::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64)
+                } else {
+                    goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] as f64)
                 }
-                (true, false) => {
-                    let _phase = goose_ir::timeline::phase("decimal cast i64->f64");
-                    goose_vector::AlignedBuffer::from_fn(len, |i| {
-                        (slice[i] as i64) as f64 / decimal_divisor
-                    })
-                }
-                (false, true) => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] as f64),
-                (false, false) => {
-                    goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] as f64 / decimal_divisor)
-                }
+            } else if (1..=22).contains(scale) && mag <= (1u128 << 53) {
+                let _phase = goose_ir::timeline::phase("decimal cast i64->f64");
+                let decimal_divisor = 10f64.powi(i32::from(*scale));
+                goose_vector::AlignedBuffer::from_fn(len, |i| {
+                    (slice[i] as i64) as f64 / decimal_divisor
+                })
+            } else {
+                let scale = *scale;
+                goose_vector::AlignedBuffer::from_fn(len, |i| {
+                    goose_ir::decimal::to_f64(slice[i], scale)
+                })
             };
             return Ok(Vector::Flat(FlatVector::Float64 {
                 values: out,
@@ -406,11 +408,7 @@ pub fn cast_vector_with_active(
         }};
     }
     macro_rules! cast_float {
-        ($variant:ident, $ty:ty) => {{
-            let decimal_divisor = match source {
-                DataType::Decimal(_, scale) => 10f64.powi(i32::from(scale)),
-                _ => 1.0,
-            };
+        ($variant:ident, $ty:ty, $dec_fn:path) => {{
             let (values, nulls) = cast_primitives(&flat, try_mode, |value| {
                 let result = match value {
                     CastValue::Variant(value) => return cast_variant!(value, $variant),
@@ -418,7 +416,7 @@ pub fn cast_vector_with_active(
                     CastValue::Boolean(value) => u8::from(value) as $ty,
                     CastValue::Float32(value) => value as $ty,
                     CastValue::Float64(value) => value as $ty,
-                    CastValue::Decimal(value, _) => (value as f64 / decimal_divisor) as $ty,
+                    CastValue::Decimal(value, scale) => $dec_fn(value, scale),
                     CastValue::Utf8(value) => value.trim().parse().map_err(|e| {
                         VectorError::type_mismatch(format!(
                             "Cannot cast Utf8 '{value}' to {target}: {e}"
@@ -453,8 +451,8 @@ pub fn cast_vector_with_active(
         DataType::UInt16 => cast_int!(UInt16),
         DataType::UInt32 => cast_int!(UInt32),
         DataType::UInt64 => cast_int!(UInt64),
-        DataType::Float32 => cast_float!(Float32, f32),
-        DataType::Float64 => cast_float!(Float64, f64),
+        DataType::Float32 => cast_float!(Float32, f32, goose_ir::decimal::to_f32),
+        DataType::Float64 => cast_float!(Float64, f64, goose_ir::decimal::to_f64),
         DataType::Boolean => {
             let mut values = MutableBitmap::with_capacity(len);
             let mut validity = MutableBitmap::with_capacity(len);

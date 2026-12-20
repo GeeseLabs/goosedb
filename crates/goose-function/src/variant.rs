@@ -594,7 +594,6 @@ enum LookupKey<'a> {
     ExactField(&'a str),
     Index(i64),
     ParsedPath(&'a VariantPath),
-    DynamicPath(&'a str),
 }
 
 fn eval_path<'a>(mut cur: VariantRef<'a>, path: &VariantPath) -> Option<VariantRef<'a>> {
@@ -785,10 +784,6 @@ fn eval_lookup<'a>(v: VariantRef<'a>, key: LookupKey<'_>) -> Option<VariantRef<'
         LookupKey::ExactField(k) => v.get_field(k),
         LookupKey::Index(idx) => v.get_index(idx),
         LookupKey::ParsedPath(path) => eval_path(v, path),
-        LookupKey::DynamicPath(s) => {
-            let path = VariantPath::parse(s).ok()?;
-            eval_path(v, &path)
-        }
     }
 }
 
@@ -822,15 +817,15 @@ pub fn eval_variant_get(
         return Ok(Vector::new_null(out_dt, len));
     }
 
-    // Pre-parse constant key/path once per batch.
+    // Classify constant key once per batch; parse JSONPath lazily on the first active
+    // non-null source row so NULL/masked inputs stay layout-invariant with dynamic keys.
     enum ConstKey<'a> {
         Null,
         ExactField(&'a str),
         Index(i64),
-        Path(Option<VariantPath>),
+        Path(&'a str),
     }
 
-    let _path_charge;
     let const_key = if let Some(key) = key_vec.broadcast_value() {
         Some(if key.is_null() {
             ConstKey::Null
@@ -840,8 +835,7 @@ pub fn eval_variant_get(
                     if exact_field {
                         ConstKey::ExactField(s)
                     } else {
-                        _path_charge = path_workspace(s)?;
-                        ConstKey::Path(VariantPath::parse(s).ok())
+                        ConstKey::Path(s)
                     }
                 }
                 ScalarValue::Int32(i) => ConstKey::Index(i64::from(*i)),
@@ -859,9 +853,6 @@ pub fn eval_variant_get(
     if matches!(const_key, Some(ConstKey::Null)) {
         return Ok(Vector::new_null(out_dt, len));
     }
-    if matches!(const_key, Some(ConstKey::Path(None))) {
-        return Ok(Vector::new_null(out_dt, len));
-    }
 
     // Constant-source + constant-key fast path.
     if let (Some(value), Some(ck)) = (src.broadcast_value(), &const_key) {
@@ -872,14 +863,19 @@ pub fn eval_variant_get(
             unreachable!()
         };
         let found = match ck {
-            ConstKey::Null | ConstKey::Path(None) => None,
+            ConstKey::Null => None,
             ConstKey::ExactField(k) => eval_lookup(vv.as_ref(), LookupKey::ExactField(k)),
             ConstKey::Index(i) => eval_lookup(vv.as_ref(), LookupKey::Index(*i)),
-            ConstKey::Path(Some(p)) => eval_lookup(vv.as_ref(), LookupKey::ParsedPath(p)),
+            ConstKey::Path(s) => {
+                let _path_charge = path_workspace(s)?;
+                let parsed = VariantPath::parse(s).map_err(FunctionError::from_ir)?;
+                eval_lookup(vv.as_ref(), LookupKey::ParsedPath(&parsed))
+            }
         };
         return constant_lookup(found, as_str, len);
     }
 
+    let mut parsed_const_path: Option<(VariantPath, EvalScratchGuard)> = None;
     let lookup = |i: usize| {
         if active.is_some_and(|s| !s.is_selected(i)) {
             return Ok(None);
@@ -890,8 +886,16 @@ pub fn eval_variant_get(
         Ok(match &const_key {
             Some(ConstKey::ExactField(k)) => eval_lookup(value, LookupKey::ExactField(k)),
             Some(ConstKey::Index(idx)) => eval_lookup(value, LookupKey::Index(*idx)),
-            Some(ConstKey::Path(Some(p))) => eval_lookup(value, LookupKey::ParsedPath(p)),
-            Some(ConstKey::Null | ConstKey::Path(None)) => None,
+            Some(ConstKey::Path(s)) => {
+                if parsed_const_path.is_none() {
+                    let charge = path_workspace(s)?;
+                    let parsed = VariantPath::parse(s).map_err(FunctionError::from_ir)?;
+                    parsed_const_path = Some((parsed, charge));
+                }
+                let (parsed, _) = parsed_const_path.as_ref().expect("parsed path");
+                eval_lookup(value, LookupKey::ParsedPath(parsed))
+            }
+            Some(ConstKey::Null) => None,
             None => return lookup_dynamic(value, key_vec, i, exact_field),
         })
     };
@@ -981,7 +985,7 @@ pub fn eval_variant_field_path(
 fn collect_lookup<'a>(
     len: usize,
     as_str: bool,
-    lookup: impl Fn(usize) -> exn::Result<Option<VariantRef<'a>>, FunctionError>,
+    mut lookup: impl FnMut(usize) -> exn::Result<Option<VariantRef<'a>>, FunctionError>,
 ) -> exn::Result<Vector, FunctionError> {
     if as_str {
         let mut out =
@@ -1042,7 +1046,8 @@ fn lookup_dynamic<'a>(
                 Ok(eval_lookup(vref, LookupKey::ExactField(s)))
             } else {
                 let _charge = path_workspace(s)?;
-                Ok(eval_lookup(vref, LookupKey::DynamicPath(s)))
+                let path = VariantPath::parse(s).map_err(FunctionError::from_ir)?;
+                Ok(eval_lookup(vref, LookupKey::ParsedPath(&path)))
             }
         }
         DataType::Int32 | DataType::Int64 => Ok(match key.get_scalar(row) {
