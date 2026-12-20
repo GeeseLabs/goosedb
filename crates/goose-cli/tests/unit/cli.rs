@@ -187,3 +187,27 @@ fn no_header_flag_and_alias_parse_across_sql_forms() {
         assert!(sql.options.no_header, "{args:?}");
     }
 }
+
+#[test]
+fn serve_parses_workspace_profile_flag() {
+    let parsed = parse_cli_from([
+        "goose",
+        "serve",
+        "--dev-token",
+        "-w",
+        "Goosefile.toml",
+        "--profile",
+        "prod",
+        "--http",
+        "127.0.0.1:0",
+        "--idle-exit-secs",
+        "300",
+    ])
+    .unwrap();
+    let Command::Serve(args) = parsed.command else {
+        panic!("expected Serve command");
+    };
+    assert_eq!(args.workspace.as_deref(), Some("Goosefile.toml"));
+    assert_eq!(args.profile.as_deref(), Some("prod"));
+    assert_eq!(args.idle_exit_secs, Some(300));
+}
