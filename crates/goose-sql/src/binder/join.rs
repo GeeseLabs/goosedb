@@ -61,7 +61,7 @@ impl SqlBinder<'_> {
         joins: &[ast::Join],
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
         for join in joins {
-            if is_unnest(&join.relation) {
+            if is_unnest(&join.relation) || is_flatten(&join.relation) {
                 let lateral = match &join.join_operator {
                     JoinOperator::CrossJoin(c) | JoinOperator::Join(c) | JoinOperator::Inner(c) => {
                         Some((false, c))
@@ -77,9 +77,17 @@ impl SqlBinder<'_> {
                     } else {
                         None
                     };
-                    (left_plan, left_scope) =
-                        self.bind_unnest_join(left_plan, left_scope, &join.relation, outer, on)?;
+                    (left_plan, left_scope) = if is_flatten(&join.relation) {
+                        self.bind_flatten_join(left_plan, left_scope, &join.relation, outer, on)?
+                    } else {
+                        self.bind_unnest_join(left_plan, left_scope, &join.relation, outer, on)?
+                    };
                     continue;
+                }
+                if matches!(join.relation, TableFactor::Flatten { lateral: true, .. }) {
+                    exn::bail!(SqlError::invalid_sql(
+                        "LATERAL requires a CROSS, INNER, or LEFT join"
+                    ));
                 }
             }
             if let JoinOperator::AsOf {
@@ -508,6 +516,13 @@ pub(super) fn is_unnest(factor: &TableFactor) -> bool {
     matches!(factor, TableFactor::Unnest { .. })
 }
 
+pub(super) fn is_flatten(factor: &TableFactor) -> bool {
+    matches!(factor, TableFactor::Flatten { .. })
+}
+
 pub(super) fn is_lateral(factor: &TableFactor) -> bool {
-    matches!(factor, TableFactor::Derived { lateral: true, .. })
+    matches!(
+        factor,
+        TableFactor::Derived { lateral: true, .. } | TableFactor::Flatten { lateral: true, .. }
+    )
 }

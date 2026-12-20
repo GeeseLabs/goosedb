@@ -57,6 +57,7 @@ use crate::regex;
 use crate::string;
 use crate::temporal;
 use crate::variant;
+use crate::variant_ops;
 
 /// Signature metadata for a registered function or operator.
 #[derive(Debug, Clone)]
@@ -132,6 +133,13 @@ pub(crate) enum ScalarArguments {
     Priority,
     ConvertTimezone,
     ToTimestamp,
+    JsonObject,
+    JsonSet,
+    JsonRemove,
+    StrictVariant,
+    ArrayLookup,
+    ArraySort,
+    ArrayToString,
 }
 
 pub struct ScalarFuncEntry {
@@ -232,6 +240,16 @@ impl ScalarFuncEntry {
                     | ArraySlice
                     | ArrayLength
                     | ObjectKeys
+                    | JsonRemove
+                    | StripNullValues
+                    | JsonValid
+                    | ArrayContains
+                    | ArrayPosition
+                    | ArrayCompact
+                    | ArrayDistinct
+                    | ArraySort
+                    | ArrayToString
+                    | ArraysOverlap
                     | Strftime
                     | Strptime
                     | TryStrptime
@@ -1064,6 +1082,96 @@ impl FuncRegistry {
                 (1, Some(1)),
                 false,
                 |args, active, _, _| { variant::eval_is_null_value(args[0], active) }
+            ),
+            scalar_entry!(
+                JsonObject,
+                JsonObject,
+                (0, None),
+                true,
+                |args, active, _, len| variant_ops::eval_json_object(args, active, len)
+            ),
+            scalar_entry!(JsonSet, JsonSet, (3, None), true, |args, active, _, len| {
+                variant_ops::eval_json_set(args, active, len)
+            }),
+            scalar_entry!(
+                JsonRemove,
+                JsonRemove,
+                (2, None),
+                true,
+                |args, active, _, len| variant_ops::eval_json_remove(args, active, len)
+            ),
+            scalar_entry!(
+                StripNullValues,
+                StrictVariant,
+                (1, Some(1)),
+                true,
+                |args, active, _, len| variant_ops::eval_strip_null_values(args[0], active, len)
+            ),
+            scalar_entry!(
+                JsonValid,
+                Overloads {
+                    signatures: &[&[Utf8], &[Variant]],
+                    null_defaults: &[Utf8],
+                },
+                (1, Some(1)),
+                false,
+                |args, active, _, len| variant_ops::eval_json_valid(args[0], active, len)
+            ),
+            scalar_entry!(
+                ArrayContains,
+                ArrayLookup,
+                (2, Some(2)),
+                true,
+                |args, active, _, len| variant_ops::eval_array_contains(args, active, len)
+            ),
+            scalar_entry!(
+                ArrayPosition,
+                ArrayLookup,
+                (2, Some(2)),
+                true,
+                |args, active, _, len| variant_ops::eval_array_position(args, active, len)
+            ),
+            scalar_entry!(
+                ArrayConcat,
+                StrictVariant,
+                (2, None),
+                true,
+                |args, active, _, len| variant_ops::eval_array_concat(args, active, len)
+            ),
+            scalar_entry!(
+                ArrayCompact,
+                StrictVariant,
+                (1, Some(1)),
+                true,
+                |args, active, _, len| variant_ops::eval_array_compact(args[0], active, len)
+            ),
+            scalar_entry!(
+                ArrayDistinct,
+                StrictVariant,
+                (1, Some(1)),
+                true,
+                |args, active, _, len| variant_ops::eval_array_distinct(args[0], active, len)
+            ),
+            scalar_entry!(
+                ArraySort,
+                ArraySort,
+                (1, Some(2)),
+                true,
+                |args, active, _, len| variant_ops::eval_array_sort(args, active, len)
+            ),
+            scalar_entry!(
+                ArrayToString,
+                ArrayToString,
+                (2, Some(2)),
+                true,
+                |args, active, _, len| variant_ops::eval_array_to_string(args, active, len)
+            ),
+            scalar_entry!(
+                ArraysOverlap,
+                StrictVariant,
+                (2, Some(2)),
+                true,
+                |args, active, _, len| variant_ops::eval_arrays_overlap(args, active, len)
             ),
         ];
 

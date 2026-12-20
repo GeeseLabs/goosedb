@@ -298,6 +298,159 @@ impl SqlBinder<'_> {
         Ok((plan, scope))
     }
 
+    #[inline(never)]
+    pub(super) fn bind_table_flatten(
+        &mut self,
+        plan: LogicalPlan,
+        scope: BindScope,
+        factor: &TableFactor,
+    ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
+        self.bind_flatten_join(plan, scope, factor, false, None)
+    }
+
+    #[inline(never)]
+    pub(super) fn bind_flatten_join(
+        &mut self,
+        plan: LogicalPlan,
+        mut scope: BindScope,
+        factor: &TableFactor,
+        outer: bool,
+        on: Option<&SqlExpr>,
+    ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
+        let (raw_args, alias) = match factor {
+            TableFactor::Flatten { args, alias, .. } => (args.as_slice(), alias),
+            _ => exn::bail!(SqlError::internal("Expected FLATTEN table factor")),
+        };
+        if !(1..=2).contains(&raw_args.len()) {
+            exn::bail!(SqlError::invalid_sql(
+                "FLATTEN expects 1 or 2 arguments: FLATTEN(value[, path])"
+            ));
+        }
+        let columns = alias.as_ref().map_or(&[][..], |a| a.columns.as_slice());
+        validate_column_aliases(columns, 3)?;
+        let qualifier = alias
+            .as_ref()
+            .map_or_else(|| "flatten".into(), |a| declared_name(&a.name));
+        let schema = plan.schema();
+
+        let bind_arg = |this: &mut Self, raw: &SqlExpr| -> exn::Result<goose_ir::Expr, SqlError> {
+            let expr = this.bind_expr(raw, &scope)?;
+            reject_unnest(&expr, "FLATTEN arguments")?;
+            if this.contains_aggregate(&expr)
+                || this.contains_window(&expr)
+                || this.contains_grouping(&expr)
+            {
+                exn::bail!(SqlError::invalid_sql(
+                    "FLATTEN arguments cannot use aggregate, window or grouping functions"
+                ));
+            }
+            Ok(expr)
+        };
+
+        let input_expr = bind_arg(self, &raw_args[0])?;
+        if !matches!(input_expr.get_type(), DataType::Variant | DataType::Null) {
+            exn::bail!(SqlError::type_mismatch(format!(
+                "FLATTEN expects a VARIANT input, got {}",
+                input_expr.get_type()
+            )));
+        }
+
+        let target_expr = if let Some(raw_path) = raw_args.get(1) {
+            let path_expr = bind_arg(self, raw_path)?;
+            if !matches!(path_expr.get_type(), DataType::Utf8 | DataType::Null) {
+                exn::bail!(SqlError::type_mismatch(format!(
+                    "FLATTEN path must be VARCHAR, got {}",
+                    path_expr.get_type()
+                )));
+            }
+            if let Some(ScalarValue::Utf8(raw)) =
+                goose_function::FuncRegistry::get().eval_constant_expr(&path_expr)
+            {
+                goose_ir::variant::VariantPath::parse(&raw).map_err(SqlError::from)?;
+            }
+            goose_ir::scalar_fn(
+                goose_ir::ScalarFunc::VariantGet,
+                vec![input_expr, path_expr],
+            )
+        } else {
+            input_expr
+        };
+
+        let mut fields = Vec::with_capacity(3);
+        for (i, (default_name, data_type)) in [
+            ("key", DataType::Utf8),
+            ("index", DataType::Int64),
+            ("value", DataType::Variant),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ir_name = loop {
+                let candidate = self.next_unique_col(default_name);
+                if schema.index_of(&candidate).is_none()
+                    && fields.iter().all(|f: &Field| f.name != candidate)
+                {
+                    break candidate;
+                }
+            };
+            let f = Field::new(ir_name.clone(), data_type, true).with_id(next_column_id());
+            let orig_name = columns
+                .get(i)
+                .map(|c| declared_name(&c.name))
+                .unwrap_or_else(|| default_name.into());
+            scope.cols.push(ScopeCol {
+                id: f.column_id(),
+                qualified_only: false,
+                hidden: false,
+                qualifier_parts: vec![qualifier.clone()],
+                qualifier_suffixes: false,
+                orig_name,
+                ir_name,
+                data_type: f.data_type.clone(),
+                nullable: f.nullable,
+            });
+            fields.push(f);
+        }
+
+        let predicate = on.map(|on| self.bind_expr(on, &scope)).transpose()?;
+        if let Some(on) = &predicate {
+            reject_unnest(on, "JOIN ON")?;
+            if !matches!(on.get_type(), DataType::Boolean | DataType::Null)
+                || self.contains_window(on)
+                || self.contains_grouping(on)
+                || self.contains_aggregate(on)
+            {
+                exn::bail!(SqlError::invalid_sql(
+                    "FLATTEN join condition requires a scalar boolean"
+                ));
+            }
+        }
+        let mut filter = predicate;
+        let outer_on = outer.then(|| {
+            filter
+                .take()
+                .unwrap_or(goose_ir::Expr::Literal(ScalarValue::Boolean(true)))
+        });
+        let exprs = vec![target_expr];
+        goose_ir::plan::validate_unnest(&schema, &exprs, &fields, outer_on.as_ref())
+            .map_err(SqlError::from)?;
+        let plan = LogicalPlan::Unnest {
+            input: Box::new(plan),
+            exprs,
+            fields,
+            outer_on,
+        };
+        let plan = if let Some(predicate) = filter {
+            LogicalPlan::Filter {
+                input: Box::new(plan),
+                predicate,
+            }
+        } else {
+            plan
+        };
+        Ok((plan, scope))
+    }
+
     fn bind_resolved_source_scan(
         &self,
         resolved: ResolvedTableSource,
@@ -728,6 +881,9 @@ impl SqlBinder<'_> {
         match factor {
             factor if super::join::is_unnest(factor) => {
                 self.bind_table_unnest(LogicalPlan::one_row(), BindScope::default(), factor)
+            }
+            factor if super::join::is_flatten(factor) => {
+                self.bind_table_flatten(LogicalPlan::one_row(), BindScope::default(), factor)
             }
             TableFactor::Table {
                 name,

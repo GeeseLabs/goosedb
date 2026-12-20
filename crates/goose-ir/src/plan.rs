@@ -1808,7 +1808,17 @@ pub fn expand_schema(
 }
 pub const DEFAULT_UNNEST_FANOUT: f64 = 4.0;
 
-/// Validate the append-only schema and array types used by UNNEST.
+/// Returns `true` when an `Unnest` node represents a `FLATTEN(v[, path])` table
+/// expansion producing `(key VARCHAR, index BIGINT, value VARIANT)`.
+pub fn is_flatten_unnest(exprs: &[Expr], fields: &[Field]) -> bool {
+    exprs.len() == 1
+        && fields.len() == 3
+        && fields[0].data_type == DataType::Utf8
+        && fields[1].data_type == DataType::Int64
+        && fields[2].data_type == DataType::Variant
+}
+
+/// Validate the append-only schema and array types used by UNNEST and FLATTEN.
 pub fn validate_unnest_fields(
     input: &Schema,
     exprs: &[Expr],
@@ -1832,17 +1842,34 @@ pub fn validate_unnest(
             ));
         }
     }
-    if exprs.is_empty() || !(exprs.len()..=exprs.len() + 1).contains(&fields.len()) {
-        return Err(IrError::invalid_plan(
-            "UNNEST requires one output per array expression",
-        ));
-    }
     let mut keys = input
         .fields
         .iter()
         .map(Field::column_id)
         .filter(|id| id.is_bound())
         .collect::<std::collections::HashSet<_>>();
+    if is_flatten_unnest(exprs, fields) {
+        if !matches!(
+            exprs[0].data_type(input)?,
+            DataType::Variant | DataType::Null
+        ) {
+            return Err(IrError::type_mismatch("FLATTEN expects a VARIANT input"));
+        }
+        for field in fields {
+            let id = field.column_id();
+            if !field.nullable || (id.is_bound() && !keys.insert(id)) {
+                return Err(IrError::invalid_plan(
+                    "Invalid or duplicate FLATTEN output field",
+                ));
+            }
+        }
+        return Ok(());
+    }
+    if exprs.is_empty() || !(exprs.len()..=exprs.len() + 1).contains(&fields.len()) {
+        return Err(IrError::invalid_plan(
+            "UNNEST requires one output per array expression",
+        ));
+    }
     for (expr, field) in exprs.iter().zip(fields) {
         if !matches!(expr.data_type(input)?, DataType::Variant | DataType::Null) {
             return Err(IrError::type_mismatch("UNNEST expects a VARIANT array"));

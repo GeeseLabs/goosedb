@@ -277,6 +277,11 @@ pub enum TableFactor {
         array_exprs: Vec<Expr>,
         with_ordinality: bool,
     },
+    Flatten {
+        lateral: bool,
+        args: Vec<Expr>,
+        alias: Option<TableAlias>,
+    },
     Pivot {
         table: Box<TableFactor>,
         aggregate_functions: Vec<ExprWithAlias>,

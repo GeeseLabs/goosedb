@@ -1,0 +1,357 @@
+# Function Batch 3: Variant object/array functions and FLATTEN / LATERAL FLATTEN.
+
+# --- 1. JSON_OBJECT ---
+
+query TTTT
+SELECT TO_JSON(JSON_OBJECT()),
+       TO_JSON(JSON_OBJECT('b', 2, 'a', 'hi', 'n', NULL)),
+       TO_JSON(JSON_OBJECT('a', 1, 'a', 99)),
+       TO_JSON(JSON_OBJECT('arr', [1, 2], 'obj', JSON_OBJECT('k', TRUE)))
+----
+{} {"a":"hi","b":2,"n":null} {"a":99} {"arr":[1,2],"obj":{"k":true}}
+
+# JSON_OBJECT errors on odd arity, non-string key, or SQL NULL key on active row
+statement error
+SELECT JSON_OBJECT('a')
+
+statement error
+SELECT JSON_OBJECT('a', 1, 'b')
+
+statement error
+SELECT JSON_OBJECT(1, 'a')
+
+statement error
+SELECT JSON_OBJECT(NULL, 1)
+
+# Inactive CASE arm with NULL key must NOT error
+query T
+SELECT CASE WHEN FALSE THEN TO_JSON(JSON_OBJECT(NULL, 1)) ELSE 'safe' END
+----
+safe
+
+# --- 2. JSON_SET ---
+
+query TTTT
+SELECT TO_JSON(JSON_SET(PARSE_JSON('{"a":1,"b":[10,20]}'), '$.a', 2, '$.c', 'new', '$.b[1]', 99)),
+       TO_JSON(JSON_SET(PARSE_JSON('{"a":1}'), '$.a', NULL)),
+       TO_JSON(JSON_SET(PARSE_JSON('{"a":{"b":[1]}}'), '$.a.b[5]', 9, '$.a.b[5].x', 9, '$.missing.x', 9)),
+       TO_JSON(JSON_SET(PARSE_JSON('{"a":1}'), '$', [1, 2]))
+----
+{"a":2,"b":[10,99],"c":"new"} {"a":null} {"a":{"b":[1]}} [1,2]
+
+query TT
+SELECT JSON_SET(CAST(NULL AS VARIANT), '$.a', 1),
+       JSON_SET(PARSE_JSON('{"a":1}'), CAST(NULL AS VARCHAR), 2)
+----
+NULL NULL
+
+statement error
+SELECT JSON_SET(PARSE_JSON('{}'), '$.a')
+
+statement error
+SELECT JSON_SET(PARSE_JSON('{}'), 'invalid_path', 1)
+
+statement error
+SELECT JSON_SET(PARSE_JSON('{}'), '$.a[-1]', 1)
+
+# --- 3. JSON_REMOVE ---
+
+query TTTT
+SELECT TO_JSON(JSON_REMOVE(PARSE_JSON('{"a":1,"b":2,"c":{"d":3,"e":4}}'), '$.b', '$.c.d')),
+       TO_JSON(JSON_REMOVE(PARSE_JSON('[10,20,30]'), '$[0]', '$[0]')),
+       TO_JSON(JSON_REMOVE(PARSE_JSON('{"a":[1,2]}'), '$.missing', '$.a[99]', '$.a[99].x')),
+       JSON_REMOVE(CAST(NULL AS VARIANT), '$.a')
+----
+{"a":1,"c":{"e":4}} [30] {"a":[1,2]} NULL
+
+statement error
+SELECT JSON_REMOVE(PARSE_JSON('{"a":1}'), '$')
+
+statement error
+SELECT JSON_REMOVE(PARSE_JSON('{"a":1}'), 'bad')
+
+# --- 4. STRIP_NULL_VALUES ---
+
+query TTTT
+SELECT TO_JSON(STRIP_NULL_VALUES(PARSE_JSON('{"a":1,"b":null,"c":{"d":null,"e":2,"f":[null,{"g":null,"h":3}]}}'))),
+       TO_JSON(STRIP_NULL_VALUES(PARSE_JSON('{"x":null}'))),
+       TO_JSON(STRIP_NULL_VALUES(PARSE_JSON('null'))),
+       STRIP_NULL_VALUES(CAST(NULL AS VARIANT))
+----
+{"a":1,"c":{"e":2,"f":[null,{"h":3}]}} {} null NULL
+
+# --- 5. JSON_VALID ---
+
+query TTTTTTT
+SELECT JSON_VALID('{"a":1}'),
+       JSON_VALID('[1, "x", null, true]'),
+       JSON_VALID('null'),
+       JSON_VALID('{bad'),
+       JSON_VALID(''),
+       JSON_VALID(CAST(NULL AS VARCHAR)),
+       JSON_VALID(PARSE_JSON('null'))
+----
+true true true false false NULL true
+
+query TT
+SELECT JSON_VALID(CAST(NULL AS VARIANT)),
+       JSON_VALID(JSON_OBJECT('k', 1))
+----
+NULL true
+
+statement error
+SELECT JSON_VALID(123)
+
+# --- 6. Variant Array Functions ---
+
+query TTTTT
+SELECT ARRAY_CONTAINS([1, 2, 3], 2),
+       ARRAY_CONTAINS([1, 2, 3], 2.0),
+       ARRAY_CONTAINS([1, 2, 3], 9),
+       ARRAY_CONTAINS([1, NULL], NULL),
+       ARRAY_CONTAINS([1, NULL], PARSE_JSON('null'))
+----
+true true false NULL true
+
+query IIIII
+SELECT ARRAY_POSITION(['x', 'y', 'x'], 'x'),
+       ARRAY_POSITION([10, 20, 30], 20.0),
+       ARRAY_POSITION([10, 20], 99),
+       ARRAY_POSITION([10, NULL], NULL),
+       ARRAY_POSITION([10, NULL], PARSE_JSON('null'))
+----
+1 2 NULL NULL 2
+
+query TTT
+SELECT TO_JSON(ARRAY_CONCAT([1, 2], [3], [NULL, 4])),
+       TO_JSON(ARRAY_CONCAT([], [1])),
+       ARRAY_CONCAT([1], CAST(NULL AS VARIANT))
+----
+[1,2,3,null,4] [1] NULL
+
+query TTT
+SELECT TO_JSON(ARRAY_COMPACT([1, NULL, 'a', NULL, [NULL], JSON_OBJECT('k', NULL)])),
+       TO_JSON(ARRAY_COMPACT([NULL, NULL])),
+       ARRAY_COMPACT(CAST(NULL AS VARIANT))
+----
+[1,"a",[null],{"k":null}] [] NULL
+
+query TTT
+SELECT TO_JSON(ARRAY_DISTINCT([3, 1, 1.0, 2, NULL, 3, NULL, 'a', 'a'])),
+       TO_JSON(ARRAY_DISTINCT([])),
+       ARRAY_DISTINCT(CAST(NULL AS VARIANT))
+----
+[3,1,2,null,"a"] [] NULL
+
+query TTTT
+SELECT TO_JSON(ARRAY_SORT([3, 1, 2])),
+       TO_JSON(ARRAY_SORT([3, 1, 2], 'DESC')),
+       TO_JSON(ARRAY_SORT([2, NULL, 'b', 'a', TRUE, 1], 'asc')),
+       ARRAY_SORT([1, 2], CAST(NULL AS VARCHAR))
+----
+[1,2,3] [3,2,1] [null,true,1,2,"a","b"] NULL
+
+query TTTT
+SELECT ARRAY_TO_STRING(['a', NULL, 'b', 3], ','),
+       ARRAY_TO_STRING([NULL, NULL], '-') = '',
+       ARRAY_TO_STRING([], ',') = '',
+       ARRAY_TO_STRING([1, 2], CAST(NULL AS VARCHAR))
+----
+a,b,3 true true NULL
+
+query TTTTT
+SELECT ARRAYS_OVERLAP([1, 2], [2.0, 3]),
+       ARRAYS_OVERLAP([1, NULL], [NULL, 2]),
+       ARRAYS_OVERLAP([NULL], [NULL]),
+       ARRAYS_OVERLAP([], [1]),
+       ARRAYS_OVERLAP([1], CAST(NULL AS VARIANT))
+----
+true false false false NULL
+
+# Non-array Variant inputs must error explicitly on all 8 array functions
+statement error
+SELECT ARRAY_CONTAINS(PARSE_JSON('{"a":1}'), 1)
+
+statement error
+SELECT ARRAY_POSITION(PARSE_JSON('null'), 1)
+
+statement error
+SELECT ARRAY_CONCAT([1], PARSE_JSON('123'))
+
+statement error
+SELECT ARRAY_COMPACT(PARSE_JSON('{"a":1}'))
+
+statement error
+SELECT ARRAY_DISTINCT(PARSE_JSON('"str"'))
+
+statement error
+SELECT ARRAY_SORT(PARSE_JSON('123'))
+
+statement error
+SELECT ARRAY_SORT([1, 2], 'UP')
+
+statement error
+SELECT ARRAY_TO_STRING(PARSE_JSON('{"a":1}'), ',')
+
+statement error
+SELECT ARRAYS_OVERLAP([1], PARSE_JSON('123'))
+
+# --- 7. FLATTEN(v[, path]) and LATERAL FLATTEN ---
+
+# Standalone FROM FLATTEN on array
+query TIT
+SELECT key, index, TO_JSON(value)
+FROM FLATTEN(PARSE_JSON('[10, null, "hi"]'))
+ORDER BY index
+----
+NULL 0 10
+NULL 1 null
+NULL 2 "hi"
+
+# Standalone FROM FLATTEN on object (keys sorted deterministically)
+query TIT
+SELECT key, index, TO_JSON(value)
+FROM FLATTEN(PARSE_JSON('{"b":2,"a":[1,2],"c":null}'))
+ORDER BY key
+----
+a NULL [1,2]
+b NULL 2
+c NULL null
+
+# FLATTEN with path argument and custom column aliases
+query TIT
+SELECT k, idx, TO_JSON(val)
+FROM FLATTEN(PARSE_JSON('{"items":[{"name":"x"},{"name":"y"}]}'), '$.items') AS f(k, idx, val)
+ORDER BY idx
+----
+NULL 0 {"name":"x"}
+NULL 1 {"name":"y"}
+
+# Empty array, empty object, scalar, JSON null, SQL NULL, and missing path produce 0 rows
+query I
+SELECT COUNT(*) FROM FLATTEN(PARSE_JSON('[]'))
+----
+0
+
+query I
+SELECT COUNT(*) FROM FLATTEN(PARSE_JSON('{}'))
+----
+0
+
+query I
+SELECT COUNT(*) FROM FLATTEN(PARSE_JSON('42'))
+----
+0
+
+query I
+SELECT COUNT(*) FROM FLATTEN(PARSE_JSON('null'))
+----
+0
+
+query I
+SELECT COUNT(*) FROM FLATTEN(CAST(NULL AS VARIANT))
+----
+0
+
+query I
+SELECT COUNT(*) FROM FLATTEN(PARSE_JSON('{"a":1}'), '$.missing')
+----
+0
+
+# Table-driven LATERAL FLATTEN (comma join, CROSS JOIN, INNER JOIN, LEFT JOIN)
+statement ok
+CREATE TEMP TABLE docs (id BIGINT, payload VARIANT)
+
+statement ok
+INSERT INTO docs VALUES
+  (1, PARSE_JSON('{"tags":["rust","sql"],"meta":{"k1":10,"k2":20}}')),
+  (2, PARSE_JSON('{"tags":[],"meta":{}}')),
+  (3, PARSE_JSON('{"tags":null,"meta":42}')),
+  (4, NULL)
+
+query ITIT
+SELECT d.id, f.key, f.index, f.value->>'$' AS v
+FROM docs d, LATERAL FLATTEN(d.payload, '$.tags') AS f
+ORDER BY d.id, f.index
+----
+1 NULL 0 rust
+1 NULL 1 sql
+
+query ITIT
+SELECT d.id, f.key, f.index, TO_JSON(f.value)
+FROM docs d
+CROSS JOIN LATERAL FLATTEN(d.payload, '$.meta') AS f
+ORDER BY d.id, f.key
+----
+1 k1 NULL 10
+1 k2 NULL 20
+
+# LEFT JOIN LATERAL FLATTEN preserves unmatched rows with (NULL, NULL, NULL)
+query ITIT
+SELECT d.id, f.key, f.index, TO_JSON(f.value)
+FROM docs d
+LEFT JOIN LATERAL FLATTEN(d.payload, '$.tags') AS f ON TRUE
+ORDER BY d.id, f.index
+----
+1 NULL 0 "rust"
+1 NULL 1 "sql"
+2 NULL NULL NULL
+3 NULL NULL NULL
+4 NULL NULL NULL
+
+# LEFT JOIN LATERAL FLATTEN with ON predicate filtering expanded rows
+query ITIT
+SELECT d.id, f.key, f.index, TO_JSON(f.value)
+FROM docs d
+LEFT JOIN LATERAL FLATTEN(d.payload, '$.tags') AS f ON f.index = 1
+ORDER BY d.id, f.index
+----
+1 NULL 1 "sql"
+2 NULL NULL NULL
+3 NULL NULL NULL
+4 NULL NULL NULL
+
+# FLATTEN inside a LATERAL subquery and EXISTS subquery
+query IT
+SELECT d.id, s.tag
+FROM docs d
+JOIN LATERAL (
+  SELECT f.value->>'$' AS tag
+  FROM FLATTEN(d.payload, '$.tags') AS f
+) AS s ON TRUE
+ORDER BY d.id, s.tag
+----
+1 rust
+1 sql
+
+query I
+SELECT d.id
+FROM docs d
+WHERE EXISTS (
+  SELECT 1 FROM FLATTEN(d.payload, '$.meta') AS f WHERE f.key = 'k2'
+)
+ORDER BY d.id
+----
+1
+
+# FLATTEN errors on invalid arity, non-Variant input, invalid path, or unsupported RIGHT JOIN LATERAL
+statement error
+SELECT * FROM FLATTEN()
+
+statement error
+SELECT * FROM FLATTEN(PARSE_JSON('[]'), '$', 'extra')
+
+statement error
+SELECT * FROM FLATTEN(123)
+
+statement error
+SELECT * FROM FLATTEN(PARSE_JSON('{"a":1}'), '$.a[')
+
+statement error
+SELECT * FROM docs d RIGHT JOIN LATERAL FLATTEN(d.payload) AS f ON TRUE
+
+# Bare identifier `flatten` remains usable as a table and column name
+query I
+SELECT flatten FROM (VALUES (7)) AS flatten(flatten)
+----
+7

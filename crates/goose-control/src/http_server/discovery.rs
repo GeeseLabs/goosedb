@@ -497,6 +497,15 @@ fn functions(search: &str, offset: usize, limit: usize) -> HttpOut {
             ScalarFunc::DateBin | ScalarFunc::TimeBucket => {
                 add(sig.name, "scalar", "(interval, timestamp[, origin])")
             }
+            ScalarFunc::JsonObject => add(sig.name, "scalar", "([key, value, ...])"),
+            ScalarFunc::JsonSet => add(
+                sig.name,
+                "scalar",
+                "(value, path, new_value[, path, new_value, ...])",
+            ),
+            ScalarFunc::JsonRemove => add(sig.name, "scalar", "(value, path[, ...])"),
+            ScalarFunc::ArrayConcat => add(sig.name, "scalar", "(array1, array2[, ...])"),
+            ScalarFunc::ArraySort => add(sig.name, "scalar", "(array[, direction])"),
             _ => {
                 for count in sig.min_args..=sig.max_args.unwrap_or(sig.min_args) {
                     let mut args = (1..=count).map(|i| format!("arg{i}")).collect::<Vec<_>>();
@@ -539,6 +548,7 @@ fn functions(search: &str, offset: usize, limit: usize) -> HttpOut {
         };
         add(entry.name, "window", call);
     }
+    add("flatten", "table", "(value[, path])");
     let total = matches.len();
     let functions: Vec<_> = matches
         .into_iter()

@@ -1464,6 +1464,108 @@ fn check_scalar_function(
                 coerce_in_place(&mut args[1], &DataType::Utf8);
             }
         }
+        ScalarArguments::JsonObject => {
+            if !args.len().is_multiple_of(2) {
+                exn::bail!(FunctionError::invalid_sql(
+                    "JSON_OBJECT requires an even number of arguments (key, value pairs)"
+                ));
+            }
+            for [key, _] in args.as_chunks::<2>().0 {
+                let kt = key.get_type();
+                if !matches!(kt, DataType::Utf8 | DataType::Null) {
+                    exn::bail!(FunctionError::type_mismatch(format!(
+                        "JSON_OBJECT keys must be VARCHAR, got {kt}"
+                    )));
+                }
+            }
+        }
+        ScalarArguments::JsonSet => {
+            if args.len() < 3 || args.len().is_multiple_of(2) {
+                exn::bail!(FunctionError::invalid_sql(
+                    "JSON_SET requires a target Variant followed by (path, value) pairs"
+                ));
+            }
+            let vt = args[0].get_type();
+            if !matches!(vt, DataType::Variant | DataType::Null) {
+                exn::bail!(FunctionError::type_mismatch(format!(
+                    "JSON_SET expects a Variant target, got {vt}"
+                )));
+            }
+            for [path, _] in args[1..].as_chunks::<2>().0 {
+                let pt = path.get_type();
+                if !matches!(pt, DataType::Utf8 | DataType::Null) {
+                    exn::bail!(FunctionError::type_mismatch(format!(
+                        "JSON_SET path must be VARCHAR, got {pt}"
+                    )));
+                }
+            }
+        }
+        ScalarArguments::JsonRemove => {
+            let vt = args[0].get_type();
+            if !matches!(vt, DataType::Variant | DataType::Null) {
+                exn::bail!(FunctionError::type_mismatch(format!(
+                    "JSON_REMOVE expects a Variant target, got {vt}"
+                )));
+            }
+            for path in &args[1..] {
+                let pt = path.get_type();
+                if !matches!(pt, DataType::Utf8 | DataType::Null) {
+                    exn::bail!(FunctionError::type_mismatch(format!(
+                        "JSON_REMOVE path must be VARCHAR, got {pt}"
+                    )));
+                }
+            }
+        }
+        ScalarArguments::StrictVariant => {
+            for arg in &args {
+                let dt = arg.get_type();
+                if !matches!(dt, DataType::Variant | DataType::Null) {
+                    exn::bail!(FunctionError::type_mismatch(format!(
+                        "{} expects Variant arguments, got {dt}",
+                        entry.sig.name
+                    )));
+                }
+            }
+        }
+        ScalarArguments::ArrayLookup => {
+            let at = args[0].get_type();
+            if !matches!(at, DataType::Variant | DataType::Null) {
+                exn::bail!(FunctionError::type_mismatch(format!(
+                    "{} expects a Variant array, got {at}",
+                    entry.sig.name
+                )));
+            }
+        }
+        ScalarArguments::ArraySort => {
+            let at = args[0].get_type();
+            if !matches!(at, DataType::Variant | DataType::Null) {
+                exn::bail!(FunctionError::type_mismatch(format!(
+                    "ARRAY_SORT expects a Variant array, got {at}"
+                )));
+            }
+            if let Some(dir) = args.get(1) {
+                let dt = dir.get_type();
+                if !matches!(dt, DataType::Utf8 | DataType::Null) {
+                    exn::bail!(FunctionError::type_mismatch(format!(
+                        "ARRAY_SORT direction must be VARCHAR, got {dt}"
+                    )));
+                }
+            }
+        }
+        ScalarArguments::ArrayToString => {
+            let at = args[0].get_type();
+            if !matches!(at, DataType::Variant | DataType::Null) {
+                exn::bail!(FunctionError::type_mismatch(format!(
+                    "ARRAY_TO_STRING expects a Variant array, got {at}"
+                )));
+            }
+            let st = args[1].get_type();
+            if !matches!(st, DataType::Utf8 | DataType::Null) {
+                exn::bail!(FunctionError::type_mismatch(format!(
+                    "ARRAY_TO_STRING separator must be VARCHAR, got {st}"
+                )));
+            }
+        }
     }
     Ok(goose_ir::scalar_fn(func, args))
 }

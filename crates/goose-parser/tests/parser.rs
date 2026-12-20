@@ -773,3 +773,58 @@ fn view_ddl_and_storage_order() {
         "{ext_err}"
     );
 }
+
+#[test]
+fn flatten_table_factor_and_non_reserved_name() {
+    let Statement::Query(q) = parse("SELECT * FROM FLATTEN(doc, '$.items') AS f(k, i, v)").unwrap()
+    else {
+        panic!("expected query")
+    };
+    let SetExpr::Select(sel) = &*q.body else {
+        panic!("expected select")
+    };
+    let TableFactor::Flatten {
+        lateral,
+        args,
+        alias,
+    } = &sel.from[0].relation
+    else {
+        panic!("expected TableFactor::Flatten")
+    };
+    assert!(!lateral);
+    assert_eq!(args.len(), 2);
+    let alias = alias.as_ref().unwrap();
+    assert_eq!(alias.name.value, "f");
+    assert_eq!(alias.columns.len(), 3);
+
+    let Statement::Query(q) = parse("SELECT * FROM t, LATERAL FLATTEN(t.v) AS f").unwrap() else {
+        panic!("expected query")
+    };
+    let SetExpr::Select(sel) = &*q.body else {
+        panic!("expected select")
+    };
+    assert!(matches!(
+        &sel.from[1].relation,
+        TableFactor::Flatten {
+            lateral: true,
+            args,
+            ..
+        } if args.len() == 1
+    ));
+
+    // Bare `flatten` remains a regular table or column identifier when not followed by `(`.
+    let Statement::Query(q) = parse("SELECT flatten FROM flatten AS f").unwrap() else {
+        panic!("expected query")
+    };
+    let SetExpr::Select(sel) = &*q.body else {
+        panic!("expected select")
+    };
+    assert!(matches!(
+        &sel.from[0].relation,
+        TableFactor::Table {
+            args: None,
+            alias: Some(_),
+            ..
+        }
+    ));
+}

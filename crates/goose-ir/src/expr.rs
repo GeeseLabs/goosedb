@@ -1020,8 +1020,10 @@ impl Expr {
                 | ScalarFunc::ArrayElement
                 | ScalarFunc::ArraySlice
                 | ScalarFunc::ArrayLength
+                | ScalarFunc::ArrayPosition
                 | ScalarFunc::ObjectKeys => true,
                 ScalarFunc::MakeArray
+                | ScalarFunc::JsonObject
                 | ScalarFunc::Concat
                 | ScalarFunc::TypeOf
                 | ScalarFunc::Xxhash64

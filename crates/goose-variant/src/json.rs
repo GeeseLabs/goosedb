@@ -36,6 +36,18 @@ pub fn parse_json_into(input: &str, builder: &mut VariantBuilder) -> Result<(), 
     parse_json_paths_into(input, builder, None)
 }
 
+/// Validates RFC 8259 JSON text without materializing a [`VariantValue`].
+pub fn validate_json(input: &str) -> bool {
+    validate_json_with_scratch(input, &mut String::new())
+}
+
+/// Validates RFC 8259 JSON text reusing a caller-owned escape scratch buffer.
+pub fn validate_json_with_scratch(input: &str, scratch: &mut String) -> bool {
+    let mut parser = JsonParser::new(input, scratch);
+    let mut unused = VariantBuilder::new();
+    parser.parse_value::<false>(&mut unused).is_ok() && parser.end().is_ok()
+}
+
 /// Parses and validates every value, retaining only the requested immediate keys of a
 /// root object. Selected values (including containers) retain their complete contents.
 pub fn parse_json_fields_into(

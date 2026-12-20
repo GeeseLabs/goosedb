@@ -359,7 +359,20 @@ impl ScalarFunc {
             | Self::Radians
             | Self::IsNan
             | Self::IsInf
-            | Self::WidthBucket => true,
+            | Self::WidthBucket
+            | Self::JsonObject
+            | Self::JsonSet
+            | Self::JsonRemove
+            | Self::StripNullValues
+            | Self::JsonValid
+            | Self::ArrayContains
+            | Self::ArrayPosition
+            | Self::ArrayConcat
+            | Self::ArrayCompact
+            | Self::ArrayDistinct
+            | Self::ArraySort
+            | Self::ArrayToString
+            | Self::ArraysOverlap => true,
         }
     }
 }
@@ -483,6 +496,19 @@ scalar_functions! {
     IsNan => "IS_NAN",
     IsInf => "IS_INF",
     WidthBucket => "WIDTH_BUCKET",
+    JsonObject => "JSON_OBJECT",
+    JsonSet => "JSON_SET",
+    JsonRemove => "JSON_REMOVE",
+    StripNullValues => "STRIP_NULL_VALUES",
+    JsonValid => "JSON_VALID",
+    ArrayContains => "ARRAY_CONTAINS",
+    ArrayPosition => "ARRAY_POSITION",
+    ArrayConcat => "ARRAY_CONCAT",
+    ArrayCompact => "ARRAY_COMPACT",
+    ArrayDistinct => "ARRAY_DISTINCT",
+    ArraySort => "ARRAY_SORT",
+    ArrayToString => "ARRAY_TO_STRING",
+    ArraysOverlap => "ARRAYS_OVERLAP",
 }
 
 macro_rules! expr_bin_methods {
@@ -754,7 +780,8 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         | ScalarFunc::Sha256
         | ScalarFunc::Base64Encode
         | ScalarFunc::Uuid
-        | ScalarFunc::UuidV7 => DataType::Utf8,
+        | ScalarFunc::UuidV7
+        | ScalarFunc::ArrayToString => DataType::Utf8,
         ScalarFunc::Unhex | ScalarFunc::Base64Decode | ScalarFunc::TryBase64Decode => {
             DataType::Binary
         }
@@ -771,9 +798,18 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         | ScalarFunc::Range
         | ScalarFunc::MakeMap
         | ScalarFunc::MakeArray
-        | ScalarFunc::ObjectKeys => DataType::Variant,
+        | ScalarFunc::ObjectKeys
+        | ScalarFunc::JsonObject
+        | ScalarFunc::JsonSet
+        | ScalarFunc::JsonRemove
+        | ScalarFunc::StripNullValues
+        | ScalarFunc::ArrayConcat
+        | ScalarFunc::ArrayCompact
+        | ScalarFunc::ArrayDistinct
+        | ScalarFunc::ArraySort => DataType::Variant,
         ScalarFunc::SamplePriority
         | ScalarFunc::ArrayLength
+        | ScalarFunc::ArrayPosition
         | ScalarFunc::DateDiff
         | ScalarFunc::DatePart
         | ScalarFunc::Strpos
@@ -793,7 +829,10 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         | ScalarFunc::Contains
         | ScalarFunc::RegexpMatches
         | ScalarFunc::IsNan
-        | ScalarFunc::IsInf => DataType::Boolean,
+        | ScalarFunc::IsInf
+        | ScalarFunc::JsonValid
+        | ScalarFunc::ArrayContains
+        | ScalarFunc::ArraysOverlap => DataType::Boolean,
         ScalarFunc::ExtractEpoch
         | ScalarFunc::Power
         | ScalarFunc::Sqrt

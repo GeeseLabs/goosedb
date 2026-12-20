@@ -595,6 +595,7 @@ impl SourceCollector<'_> {
                 table_with_joins, ..
             } => self.join(table_with_joins),
             TableFactor::Unnest { array_exprs, .. } => self.exprs(array_exprs),
+            TableFactor::Flatten { args, .. } => self.exprs(args),
             TableFactor::Pivot {
                 table,
                 aggregate_functions,
