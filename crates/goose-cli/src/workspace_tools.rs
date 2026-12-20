@@ -95,6 +95,8 @@ fn online(
     path: Option<&Path>,
     posture: TrustPosture,
 ) -> exn::Result<(), CliError> {
+    spec.validate_all_auth(posture.clone())
+        .map_err(CliError::from_io)?;
     let mut context = goose_dataframe::SessionContext::new();
     context
         .apply_workspace(spec, posture)
