@@ -121,6 +121,7 @@ impl Settings {
             let (mut table, parsed) = super::diagnostic::parse(&text, &path)?;
             if layer == Layer::Project {
                 if table.contains_key("auth")
+                    || table.contains_key("access")
                     || table.contains_key("pool")
                     || table.contains_key("server")
                     || parsed.connection.values().any(|c| c.token_file.is_some())
@@ -165,6 +166,7 @@ impl Settings {
                             name.as_str(),
                             "token_file" | "cluster_token_file" | "hmac_secret_file"
                         ))
+                        || (section == "access" && name == "policies_dir")
                         || (section == "repl" && name == "history_file")
                     {
                         qualify(value, base)?;
@@ -188,8 +190,24 @@ impl Settings {
                     {
                         *value = Value::String(base.join(workspace).to_string_lossy().into_owned());
                     }
-                    // A named connection is a single value, including its credential path.
-                    target.insert(name.clone(), value.clone());
+                    if section == "access"
+                        && name == "catalogs"
+                        && let Some(incoming) = value.as_table()
+                    {
+                        let existing = target
+                            .entry(name.clone())
+                            .or_insert_with(|| Value::Table(Table::new()));
+                        if let Some(dest) = existing.as_table_mut() {
+                            for (catalog, rule) in incoming {
+                                dest.insert(catalog.clone(), rule.clone());
+                            }
+                        } else {
+                            *existing = value.clone();
+                        }
+                    } else {
+                        // A named connection is a single value, including its credential path.
+                        target.insert(name.clone(), value.clone());
+                    }
                     sources.insert((section.clone(), name.clone()), layer);
                 }
             }

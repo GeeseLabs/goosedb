@@ -190,20 +190,9 @@ impl Binding<'_> {
         } else {
             self.policy
         };
-        let mut mount = MountSpec::new(resolved_uri, Some(name.to_owned()), props, policy)?
+        let mount = MountSpec::new(resolved_uri, Some(name.to_owned()), props, policy)?
             .with_restricted(remote);
-        if let Some(catalog) = catalog {
-            mount.allow_roles = catalog
-                .allow_roles()
-                .iter()
-                .map(|r| r.trim().to_owned())
-                .collect();
-            mount.write_roles = catalog
-                .write_roles()
-                .iter()
-                .map(|r| r.trim().to_owned())
-                .collect();
-        }
+        let _ = catalog;
         match delegated_auth {
             Some(mode) => mount.with_delegation(mode, delegation),
             None => Ok(mount),

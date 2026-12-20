@@ -77,6 +77,7 @@ pub struct ResolvedServeConfig {
     pub idle_exit_secs: Option<u64>,
     pub bearer: Option<String>,
     cluster_tokens: ClusterTokens,
+    access_policy: Option<goose_control::CatalogAccessPolicy>,
     pub common_threads: Option<usize>,
     pub memory_limit_bytes: Option<usize>,
     cache: goose_io::caching::CacheSettings,
@@ -342,6 +343,7 @@ pub fn resolve_serve_config(
         drain_timeout,
         idle_exit_secs,
         cluster_tokens: cluster_tokens(args, &file.auth)?,
+        access_policy: config::load_access_policy(&file.access)?,
         bearer,
         common_threads,
         memory_limit_bytes,
@@ -683,20 +685,21 @@ fn attach_reloader(
                 authenticator: server.authenticator,
                 cluster_auth: cluster_tokens(&args, &file.auth)?,
             };
+            let access = config::load_access_policy(&file.access)?;
             let path = workspace::location(args.workspace.clone(), file.server.workspace, false)?;
             let spec = runtime.block_on(workspace::load_with_profile(
                 path.as_deref(),
                 args.profile.as_deref(),
                 WorkspacePosture::TrustedHost,
             ))?;
-            Ok((spec, auth))
+            Ok((spec, auth, access))
         };
-        let (spec, auth) = load().map_err(|error| {
+        let (spec, auth, access) = load().map_err(|error| {
             log::warn!("Server configuration rejected ({})", error.code);
             ControlError::invalid_sql("Cannot reload server configuration or credentials")
         })?;
         target
-            .reload_server(warehouse.as_deref(), &spec, auth)
+            .reload_server(warehouse.as_deref(), &spec, auth, access)
             .map_err(|_| {
                 ControlError::invalid_sql("Server workspace or authentication change rejected")
                     .into()
@@ -832,6 +835,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     }
     jobs.cluster_auth = std::mem::take(&mut resolved.cluster_tokens);
     reload_workspace_blocking(control.clone(), warehouse_location.clone(), spec).await?;
+    control.set_access_policy(resolved.access_policy.clone());
     let store = std::sync::Arc::new(goose_control::MemoryJobStore::new(200));
     let control = control
         .with_job_store(store, jobs)

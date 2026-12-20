@@ -671,22 +671,17 @@ tables:
 }
 
 #[test]
-fn catalog_roles_and_remote_compute_enforce_trust_posture() {
-    let roles_spec = parse(
-        r#"
-version: 1
-catalogs:
-  finance:
-    type: directory
-    uri: s3://bucket/finance
-    allow_roles: [analyst]
-    write_roles: [accountant]
-"#,
-    );
-    roles_spec.validate(TrustedHost).unwrap();
-    assert_eq!(roles_spec.catalogs["finance"].allow_roles(), ["analyst"]);
-    assert_eq!(roles_spec.catalogs["finance"].write_roles(), ["accountant"]);
-    assert!(roles_spec.validate(RemoteUntrusted).is_err());
+fn catalog_roles_are_rejected_in_goosefile_and_remote_enforces_trust_posture() {
+    for field in ["allow_roles: [analyst]", "write_roles: [accountant]"] {
+        let err = parse_str(
+            &format!(
+                "version: 1\ncatalogs:\n  finance:\n    type: directory\n    uri: s3://bucket/finance\n    {field}\n"
+            ),
+            Yaml,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
 
     let remote_spec = parse(
         r#"
@@ -831,7 +826,6 @@ profiles:
     let writer = spec.resolve_profile(Some("writer")).unwrap();
     writer.validate(TrustedHost).unwrap();
     assert!(!writer.catalogs["prod"].is_read_only());
-    assert!(writer.catalogs["prod"].write_roles().is_empty());
     assert_eq!(
         writer
             .remote_route("https://sg.example.com", None)
@@ -862,8 +856,8 @@ fn legacy_mount_spellings_serialize_to_the_canonical_names() {
 }
 
 #[test]
-fn profile_catalog_patch_accepts_allow_and_write_roles() {
-    let spec = parse_str(
+fn profile_catalog_patch_rejects_server_role_fields() {
+    let err = parse_str(
         r#"
 version = 1
 
@@ -876,16 +870,15 @@ read_only = false
 type = "iceberg"
 uri = "s3://corp/mart"
 allow_roles = ["analyst", "etl"]
-write_roles = ["etl"]
 read_only = false
 "#,
         Toml,
     )
-    .unwrap();
-    let prod = spec.resolve_profile(Some("prod")).unwrap();
-    prod.validate(TrustedHost).unwrap();
-    assert_eq!(prod.catalogs["mart"].allow_roles(), ["analyst", "etl"]);
-    assert_eq!(prod.catalogs["mart"].write_roles(), ["etl"]);
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("allow_roles") || err.to_string().contains("unknown field"),
+        "{err}"
+    );
 }
 
 #[test]

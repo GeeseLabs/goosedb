@@ -94,22 +94,36 @@ quota = { max_memory_bytes = 1073741824, max_timeout_ms = 30000, max_scan_bytes 
 - **租户资源配额**：单次作业的 `limits`（`memory_limit`、`timeout_ms`、`max_scan_bytes`）取 `min(服务端上限, 调用方配额, 请求参数)`；超出 `max_concurrency` 时返回 HTTP `429`（附 `Retry-After: 1`）。
 - **HTTP、Worker TCP 与 TLS 边界**：服务端拒绝缺失或重复的 `Host`、`Origin`、`Authorization`、`Content-Type`、`Content-Length` 与 `X-Goose-Tenant` 头（`400`），拦截非法 `Origin` / `Origin: null` 与跨站回环请求（`403`），强制 JSON 请求体声明 `Content-Type: application/json`（`415`），限制 Worker 认证前握手帧不超过 `64 KiB`（最大 `256` 并发连接），并要求 `--cors-allow-origin` 指定精确来源（拒绝通配符 `*`）。生产环境建议在 Ingress 或反向代理层终止 HTTPS。
 
-## 服务端挂载策略与作业归属
+## 服务端目录访问策略与作业归属
 
-仅服务端 Goosefile 可以设置以下角色字段，远程工作区禁止声明这些字段。
+目录可见性与角色权限统一配置在服务端配置（`server.toml` 的 `[access]` 及可选 `policies_dir`，例如 `policies.d/*.toml`），不再写在 `Goosefile.toml` 中。
 
-```text
-[catalogs.finance]
-type = "directory"
-uri = "s3://corp/finance"
+```toml
+# server.toml
+[access]
+default_deny = true            # 启用 [access] 后的默认值
+policies_dir = "./policies.d"  # 可选；按字典序加载 *.toml，跨文件重复定义同一目录会被拒绝
+
+[access.catalogs.finance]
 allow_roles = ["analyst", "auditor"]
 write_roles = ["accountant", "manager"]
-read_only = false
+
+[access.catalogs.sample]
+public = true
 ```
 
-`allow_roles` 为空时允许读取，否则调用方至少要匹配任一列表中的一个角色才能查看和读取挂载。写入优先匹配 `write_roles`，该列表为空时沿用读取角色列表。两个列表均为空时不限制角色。角色名称区分大小写。管理员可跳过角色检查，但只读挂载仍禁止写入。
+`policies.d/*.toml` 中的每个分片文件可按团队或业务域独立声明 `[catalogs.<name>]`，并随 `POST /api/v1/cluster/reload` 或 `SIGHUP` 原子热加载：
 
-服务端按挂载别名及所有匹配的存储路径前缀检查权限，直接使用路径或覆盖别名同样受限。嵌入方可通过 `ControlPlane::with_table_authorizer` 注册自定义 `TableAuthorizer`。委派目录会收到已验证的调用方身份。
+```toml
+# policies.d/marketing.toml
+[catalogs.marketing]
+allow_roles = ["marketer", "analyst"]
+write_roles = ["marketing-etl"]
+```
+
+未配置 `[access]` 时，本地/开发服务端默认开放。启用 `[access]` 后，目录在 `SHOW CATALOGS`、`SHOW TABLES`、`GET /api/v1/tables`、`SELECT` 与写入上默认**全量拒绝（deny-by-default）**：仅当规则显式授权时才可见/可读/可写（`public = true` 允许已认证调用方查看与读取但不授予写入；`allow_roles` 授予查看与读取；`write_roles` 授予写入与读取，未设置 `write_roles` 时沿用 `allow_roles`）。角色名称区分大小写。`cluster:admin` 可跳过角色检查，但只读挂载仍禁止写入。
+
+服务端按挂载别名及所有匹配的存储路径前缀检查权限，直接使用路径或覆盖别名同样受限。嵌入方可通过 `ControlPlane::with_table_authorizer` 注册自定义 `TableAuthorizer`。委派目录（如 Iceberg REST `passthrough`）会收到已验证的调用方身份，以支持更细粒度的表级/行级治理。
 
 `tenant` 是调度和可观测性标签，其权重影响资源公平分配。标签本身不提供数据隔离。数据权限由挂载策略和下游目录控制。同一标签下的作业也按 `owner_subject` 区分归属。
 

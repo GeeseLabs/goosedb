@@ -980,7 +980,7 @@ dataset="market""#
             ),
             ..Default::default()
         };
-        control.reload_server(None, &spec, auth).unwrap();
+        control.reload_server(None, &spec, auth, None).unwrap();
     };
     reload("first-client", &["first-worker"], "original");
     let request = control.request_snapshot_for_test();

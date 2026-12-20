@@ -90,7 +90,7 @@ During rotation, `--cluster-token-file` accepts one key per line, with the prima
 
 SQL admission checks `query:read` and `query:write` per statement. Non-empty client overlays require `workspace:override`. Notebook routes check `notebook:read` or `notebook:write`. Cluster operations, cross-caller job access and scheduling overrides require `cluster:admin`.
 
-The default `TableAuthorizer` checks the operator snapshot for each alias and storage prefix. It applies `allow_roles` and `write_roles` to metadata, scans and sinks. Embedders can supply a replacement through `ControlPlane::with_table_authorizer`. Catalog delegation forwards the verified identity independently of the scheduling tag.
+The default `TableAuthorizer` (`CatalogPolicyAuthorizer`) enforces server-configured `[access]` and `policies.d/*.toml` rules across the operator snapshot for each catalog alias and matching storage prefix, applying `default_deny`, `public`, `allow_roles`, and `write_roles` to metadata, scans and sinks. Embedders can supply a replacement through `ControlPlane::with_table_authorizer`. Catalog delegation forwards the verified identity independently of the scheduling tag.
 
 Job ownership follows `owner_subject`. The `tenant` label and weight drive scheduling and metrics without granting data access.
 

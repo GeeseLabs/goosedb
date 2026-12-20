@@ -327,20 +327,6 @@ impl WorkspaceSpec {
             Ok(())
         };
         for catalog in self.catalogs.values() {
-            let allow_roles = catalog.allow_roles();
-            let write_roles = catalog.write_roles();
-            if (!allow_roles.is_empty() || !write_roles.is_empty())
-                && posture == TrustPosture::RemoteUntrusted
-            {
-                exn::bail!(IoError::access_denied("Mount roles are server policy"));
-            }
-            if allow_roles
-                .iter()
-                .chain(write_roles)
-                .any(|role| role.trim().is_empty())
-            {
-                exn::bail!(IoError::invalid_sql("Empty catalog role name"));
-            }
             match catalog {
                 CatalogSpec::Sample { sf, .. } => {
                     if let Some(sf) = sf {

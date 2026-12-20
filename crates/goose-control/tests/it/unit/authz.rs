@@ -65,22 +65,48 @@ fn role_checks_apply_to_every_matching_root_and_respect_component_boundaries() {
         r#"[catalogs.finance]
 type="directory"
 uri="s3://corp/finance"
-allow_roles=["analyst"]
-write_roles=["writer"]
 read_only=false
 [catalogs.audits]
 type="directory"
 uri="s3://corp/finance/audits"
-allow_roles=["auditor"]
 read_only=false
 [catalogs.exports]
 type="directory"
 uri="s3://corp/exports"
-write_roles=["writer"]
 read_only=false"#,
     )
     .unwrap();
     control.reload_workspace(None, Some(&spec)).unwrap();
+    control.set_access_policy(Some(CatalogAccessPolicy::deny_by_default(
+        [
+            (
+                "finance".into(),
+                CatalogAccessRule {
+                    public: false,
+                    allow_roles: vec!["analyst".into()],
+                    write_roles: vec!["writer".into()],
+                },
+            ),
+            (
+                "audits".into(),
+                CatalogAccessRule {
+                    public: false,
+                    allow_roles: vec!["auditor".into()],
+                    write_roles: Vec::new(),
+                },
+            ),
+            (
+                "exports".into(),
+                CatalogAccessRule {
+                    public: true,
+                    allow_roles: Vec::new(),
+                    write_roles: vec!["writer".into()],
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    )));
     let policy = control.table_policy_for_test();
     let permits = |roles: &[&str], access, path: &str| {
         let mut principal = Principal::operator();
@@ -130,6 +156,83 @@ read_only=false"#,
                     mount_alias: Some("finance"),
                     location: None
                 }
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn deny_by_default_hides_unlisted_catalogs_including_sample() {
+    let control = ControlPlane::new(Default::default());
+    let spec = WorkspaceSpec::parse(
+        r#"[catalogs.finance]
+type="directory"
+uri="s3://corp/finance"
+[catalogs.hr]
+type="directory"
+uri="s3://corp/hr""#,
+    )
+    .unwrap();
+    control.reload_workspace(None, Some(&spec)).unwrap();
+    control.set_access_policy(Some(CatalogAccessPolicy::deny_by_default(
+        [(
+            "finance".into(),
+            CatalogAccessRule {
+                public: false,
+                allow_roles: vec!["analyst".into()],
+                write_roles: Vec::new(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+    )));
+    let policy = control.table_policy_for_test();
+    let mut analyst = Principal::operator();
+    analyst.scopes.remove("cluster:admin");
+    analyst.roles = vec!["analyst".into()];
+
+    // Granted catalog is visible and readable.
+    assert!(
+        policy
+            .authorize(
+                &analyst,
+                TableAccess::Show,
+                &TableResource {
+                    table_name: "finance",
+                    mount_alias: Some("finance"),
+                    location: Some("s3://corp/finance"),
+                },
+            )
+            .is_ok()
+    );
+    // Unlisted mounted catalog and built-in `sample` catalog are denied by default.
+    for (alias, loc) in [("hr", "s3://corp/hr"), ("sample", "sample://*")] {
+        assert!(
+            policy
+                .authorize(
+                    &analyst,
+                    TableAccess::Show,
+                    &TableResource {
+                        table_name: alias,
+                        mount_alias: Some(alias),
+                        location: Some(loc),
+                    },
+                )
+                .is_err(),
+            "{alias} must be denied by default"
+        );
+    }
+    // Admin scope bypasses catalog role checks.
+    assert!(
+        policy
+            .authorize(
+                &Principal::operator(),
+                TableAccess::Show,
+                &TableResource {
+                    table_name: "hr",
+                    mount_alias: Some("hr"),
+                    location: Some("s3://corp/hr"),
+                },
             )
             .is_ok()
     );

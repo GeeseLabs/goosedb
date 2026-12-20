@@ -15,7 +15,9 @@
 //! Stateless SQL coordination, session overlays, worker routing, and protocol gateways.
 
 pub mod authz;
-pub use authz::MountRoleAuthorizer;
+pub use authz::CatalogAccessPolicy;
+pub use authz::CatalogAccessRule;
+pub use authz::CatalogPolicyAuthorizer;
 pub use authz::TableAccess;
 pub use authz::TableAuthorizer;
 pub use authz::TableResource;
@@ -353,6 +355,7 @@ struct InstanceBaseline {
 struct ServerGeneration {
     baseline: Arc<InstanceBaseline>,
     auth: Arc<AuthState>,
+    access: Option<Arc<CatalogAccessPolicy>>,
     rpc_auth: Option<goose_exec::distributed::transport::RpcAuthToken>,
 }
 
@@ -568,6 +571,18 @@ impl ControlPlane {
             .unwrap_or_else(|| self.cluster.generation.read().auth.clone())
     }
 
+    pub(crate) fn access_policy(&self) -> Option<Arc<CatalogAccessPolicy>> {
+        self.request_generation
+            .as_ref()
+            .map(|g| g.access.clone())
+            .unwrap_or_else(|| self.cluster.generation.read().access.clone())
+    }
+
+    /// Installs or clears the server-owned catalog access policy on the current generation.
+    pub fn set_access_policy(&self, policy: Option<CatalogAccessPolicy>) {
+        self.cluster.generation.write().access = policy.map(Arc::new);
+    }
+
     /// Pin credentials and workspace together before verifying a request, including
     /// when a JWT key lookup suspends the request across a reload.
     fn request_snapshot(&self) -> Self {
@@ -597,6 +612,7 @@ impl ControlPlane {
         warehouse: Option<&str>,
         spec: &goose_io::workspace::WorkspaceSpec,
         auth: AuthState,
+        access: Option<CatalogAccessPolicy>,
     ) -> exn::Result<ReloadSummary, ControlError> {
         let baseline = self.prepare_baseline(warehouse, Some(spec))?;
         let summary = ReloadSummary {
@@ -605,7 +621,7 @@ impl ControlPlane {
             static_tokens: auth.static_count(),
             cluster_tokens: auth.cluster_auth.count(),
         };
-        self.publish_auth(auth, Some(baseline))?;
+        self.publish_auth(auth, Some(baseline), Some(access))?;
         self.invalidate_adhoc_epoch();
         Ok(summary)
     }
@@ -614,6 +630,7 @@ impl ControlPlane {
         &self,
         auth: AuthState,
         baseline: Option<InstanceBaseline>,
+        access: Option<Option<CatalogAccessPolicy>>,
     ) -> exn::Result<(), ControlError> {
         let mut generation = self.cluster.generation.write();
         if baseline.is_some()
@@ -622,6 +639,14 @@ impl ControlPlane {
         {
             exn::bail!(ControlError::invalid_sql(
                 "Reload cannot disable client or cluster authentication"
+            ));
+        }
+        if let Some(ref next_access) = access
+            && generation.access.is_some()
+            && next_access.is_none()
+        {
+            exn::bail!(ControlError::invalid_sql(
+                "Reload cannot disable catalog access control"
             ));
         }
         let mut rpc_auth = auth.cluster_auth.rpc_auth();
@@ -637,6 +662,9 @@ impl ControlPlane {
         generation.auth = Arc::new(auth);
         if let Some(baseline) = baseline {
             generation.baseline = Arc::new(baseline);
+        }
+        if let Some(access) = access {
+            generation.access = access.map(Arc::new);
         }
         Ok(())
     }
@@ -974,7 +1002,7 @@ impl ControlPlane {
         }
         let auth = options.take_auth();
         self.jobs = Arc::new(JobManager::new(store, options)?);
-        self.publish_auth(auth, None)?;
+        self.publish_auth(auth, None, None)?;
         self.cluster
             .set_coordinator_id(self.jobs.coordinator_id().to_owned());
         Ok(self)
