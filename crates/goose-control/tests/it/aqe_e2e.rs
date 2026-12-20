@@ -1399,10 +1399,11 @@ fn aqe_tight_memory_spill_across_stage_modes_and_transports() {
     std::fs::create_dir_all(&shuffle_dir).unwrap();
     let tables = vec![("fact", fact_path), ("dim", dim_path)];
 
-    // Co-partitioned HashJoin + HashAgg(Single) over 24,000 wide string groups under a 2 MiB
+    // Co-partitioned HashJoin + HashAgg(Single) over 24,000 wide string groups under a 3 MiB
     // per-worker memory cap, referencing both sides in the aggregate so the scan stages stay
     // streaming while the co-partitioned join+agg stage forces real disk spill across all stage
-    // modes and shuffle transports.
+    // modes and shuffle transports. Keep enough headroom over one exchange scatter batch
+    // that a transient reservation cannot fail before the stage spills.
     let sql = "SELECT f.k, f.g_str, d.d_tag, COUNT(*) AS cnt, SUM(f.v_i64 + d.k) AS total \
                FROM fact f JOIN dim d ON f.k = d.k \
                GROUP BY f.k, f.g_str, d.d_tag";
@@ -1417,7 +1418,7 @@ fn aqe_tight_memory_spill_across_stage_modes_and_transports() {
         num_drivers: 2,
         batch_size: 2_048,
         morsel_size: 4_096,
-        memory_limit_bytes: Some(2 * 1024 * 1024),
+        memory_limit_bytes: Some(3 * 1024 * 1024),
         ..ExecutionConfig::default()
     };
     let workers: Vec<WorkerNode> = worker_spills
@@ -1444,7 +1445,7 @@ fn aqe_tight_memory_spill_across_stage_modes_and_transports() {
                 num_drivers: 2,
                 batch_size: 2_048,
                 morsel_size: 4_096,
-                memory_limit_bytes: Some(2 * 1024 * 1024),
+                memory_limit_bytes: Some(3 * 1024 * 1024),
                 execution_mode: ExecutionMode::DistributedTcp {
                     worker_addrs: addrs.clone(),
                 },
