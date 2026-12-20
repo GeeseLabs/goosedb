@@ -191,7 +191,7 @@ const ptr = plotPointer(pick)
                   : 'Q01 (6B-row lineitem scan + aggregation) wall time across cluster sizes (seconds)'
                 : isZh
                   ? 'S3 对象存储 Shuffle 全 22 题累计 PUT / GET 请求数（千次，总读取字节恒为 ~129 GiB）'
-                  : 'S3 Object-Store Shuffle 22-query PUT / GET request count (thousands; total read flat at ~129 GiB)'
+                  : 'S3 Shuffle 22-query PUT / GET requests (thousands; total read flat at ~129 GiB)'
           }}
         </text>
 

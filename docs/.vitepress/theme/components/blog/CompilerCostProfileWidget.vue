@@ -126,6 +126,7 @@ const maxX = 26
   width: 100%;
   height: auto;
   display: block;
+  font-family: var(--font-sans);
 }
 .cs-mono {
   font-family: var(--vp-font-family-mono);

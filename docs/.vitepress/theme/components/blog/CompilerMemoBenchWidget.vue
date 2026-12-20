@@ -132,6 +132,7 @@ const maxRuleMs = 200
   width: 100%;
   height: auto;
   display: block;
+  font-family: var(--font-sans);
 }
 .cs-mono {
   font-family: var(--vp-font-family-mono);

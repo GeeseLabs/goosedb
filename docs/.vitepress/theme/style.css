@@ -55,8 +55,13 @@ html:not(.dark) {
   --blog-fig-fg: var(--ink);
   --blog-fig-muted: var(--ink-muted);
   --blog-fig-rule: var(--border-soft);
+  --blog-fig-line: var(--blog-fig-rule);
   --blog-fig-blue: #3C6399;
+  --blog-fig-green: var(--flow-s3);
   --blog-fig-orange: #D95326;
+  --blog-fig-red: var(--err);
+  --blog-fig-slate: #646B7A;
+  --blog-fig-on-fill: #FFFFFF;
   --blog-fig-neutral: rgba(17, 19, 24, 0.09);
   --blog-fig-die: rgba(17, 19, 24, 0.05);
   --blog-fig-band: rgba(60, 99, 153, 0.15);
@@ -123,8 +128,13 @@ html.dark {
   --blog-fig-fg: var(--ink);
   --blog-fig-muted: var(--ink-muted);
   --blog-fig-rule: #2A303E;
+  --blog-fig-line: var(--blog-fig-rule);
   --blog-fig-blue: #6C98D9;
+  --blog-fig-green: var(--flow-s3);
   --blog-fig-orange: #E26234;
+  --blog-fig-red: var(--err);
+  --blog-fig-slate: #8E95A5;
+  --blog-fig-on-fill: #0E0F12;
   --blog-fig-neutral: rgba(242, 243, 245, 0.13);
   --blog-fig-die: rgba(242, 243, 245, 0.06);
   --blog-fig-band: rgba(108, 152, 217, 0.2);
@@ -3428,9 +3438,15 @@ html.dark .blog-widget {
   color: var(--blog-fig-muted);
 }
 
-/* Shared SVG primitives inside .blog-widget */
-.blog-widget svg text {
+/* Shared SVG primitives inside .blog-widget.
+   Use zero-specificity :where(...) + :not([...]) so explicit SVG presentation
+   attributes (fill="...", font-size="...") and utility classes (.bf-t-*) are
+   never clobbered by the muted fallback. */
+:where(.blog-widget svg text:not([font-size])) {
   font-size: 11px;
+}
+
+:where(.blog-widget svg text:not([fill])) {
   fill: var(--blog-fig-muted);
 }
 
