@@ -14,7 +14,7 @@ The single `goose` binary runs local in-process SQL, connects to remote coordina
 | `goose sql` | Run SQL non-interactively or open an interactive local or remote REPL |
 | `goose serve` | Start a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and the Web Console |
 | `goose worker` | Join a coordinator as a stateless direct-TCP execution worker |
-| `goose profile` | Capture thread timelines, operator metrics, and CPU stack samples in an offline HTML report |
+| `goose perf` | Capture thread timelines, operator metrics, and CPU stack samples in an offline HTML report |
 | `goose workspace` | Manage a `Goosefile` with `init`, `check`, `plan`, `diff`, `schema` and `save` |
 | `goose job` | List (`ls`), inspect (`show`), wait for (`wait`), fetch (`result`), or cancel (`cancel`) remote jobs |
 | `goose config show` | Print effective client settings and their TOML, environment, or flag sources |
@@ -43,7 +43,7 @@ Select an output mode with `--format <MODE>` (default `box` on a TTY, `table` wh
 
 ## Interactive REPL
 
-Run `goose sql` in a terminal to open the interactive REPL with multiline editing, live scan/CPU progress bars after two seconds, and credential-scrubbed history (`~/.goose_history`, mode `0600`):
+Run `goose` (or `goose sql`) in a terminal to open the interactive REPL with multiline editing, live scan/CPU progress bars after two seconds, and credential-scrubbed history (`~/.goose_history`, mode `0600`):
 
 ```sql
 goose (local:memory/default)> SHOW CATALOGS;

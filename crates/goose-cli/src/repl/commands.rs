@@ -54,8 +54,8 @@ const HELP: &[(&str, &str)] = &[
     ),
     (".timer [on|off]", "Set or show statement timing"),
     (
-        ".profile [on|off|--export [--no-sql] FILE]",
-        "Set or show execution profiles",
+        ".perf [on|off|--export [--no-sql] FILE]",
+        "Set or show operator performance profiles (.profile is an alias)",
     ),
     (".explain [on|off]", "Set or show query plans"),
     (".echo [on|off]", "Set or show SQL echo"),

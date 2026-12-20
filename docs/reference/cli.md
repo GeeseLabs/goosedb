@@ -7,10 +7,10 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 | Subcommand | Purpose |
 | --- | --- |
 | `goose inspect` | Inspect local data or a workspace relation. |
-| `goose sql` (default) | Interactive SQL REPL and non-interactive local or remote query runner. |
+| `goose sql` (default) | Interactive SQL REPL (invoked directly by bare `goose`) and non-interactive local or remote query runner. |
 | `goose serve` | Starts the HTTP/1.1 Jobs API coordinator, Prometheus `/metrics`, and embedded Web Console. |
 | `goose worker` | Starts a stateless distributed execution worker and registers it with a coordinator. |
-| `goose profile` | Captures an offline HTML/SVG execution, CPU, and memory timeline for one query, or re-exports a saved capture. |
+| `goose perf` | Captures an offline HTML/SVG execution, CPU, and memory timeline for one query, or re-exports a saved capture. |
 | `goose config` | Displays effective client settings and their configuration sources (`goose config show`). |
 | `goose job` | Lists, inspects, waits on, previews, cancels, or downloads results for remote coordinator jobs. |
 | `goose flock` | Manages shared local Flocks (`up`, `ls`, `status`, `down`) that clients join via `--flock <NAME>`. |
@@ -88,6 +88,7 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | --- | --- | --- | --- | --- |
 | `--warehouse <DIR_OR_URI>` | `--database`, `<WAREHOUSE>` | `GOOSE_WAREHOUSE` | `:memory:` | `.goose` file, local directory, object-store URI, or `sample://...` URI. |
 | `--workspace <FILE>` | `-w` | `GOOSE_WORKSPACE` | Auto-discovered locally | `Goosefile` path or URI (`./Goosefile` or a single TOML, YAML or JSON variant locally; never auto-discovered with `--endpoint`). |
+| `--profile <NAME>` | — | `GOOSE_PROFILE` | none | Select a named workspace profile overlay from the active `Goosefile`. |
 | `--no-workspace` | — | — | `false` | Disable automatic local `Goosefile` discovery. |
 | `--command <SQL>` | `-c`, `<SQL>` | — | Interactive REPL | Execute SQL string and exit. |
 | `--file <FILE>` | `-f` | — | none | Execute SQL statements from `FILE` (`-f -` reads `stdin`). |
@@ -100,9 +101,9 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--no-header` | `--no-headers` | — | `false` | Omit column headers in tabular output (`table`, `box`, `markdown`, `csv`, `tsv`, `line`). |
 | `--timing` / `--no-timing` | — | `GOOSE_TIMING=1` | `false` | Enable or suppress elapsed `Time: <ms> ms` output on `stderr`. |
 | `--explain` | — | — | `false` | Print logical and physical plans to `stderr`. |
-| `--profile` | — | — | `false` | Print operator execution profile to `stderr` (embedded under `profile` in `--format json`). |
+| `--perf` | — | — | `false` | Print operator execution performance profile to `stderr` (embedded under `profile` in `--format json`). |
 | `--evidence-out <DIR>` | — | — | none | Publish SQL, metadata and the complete result to a new directory. |
-| `--export <FILE>` | — | — | none | Export captured profile report (requires `--profile`; add `--no-sql` to redact query text). |
+| `--export <FILE>` | — | — | none | Export captured performance report (requires `--perf`; add `--no-sql` to redact query text). |
 | `--threads <N>` | — | `GOOSE_THREADS` | Host CPUs | Morsel execution thread count (`>= 1`). |
 | `--memory-limit <SIZE>` | — | `GOOSE_MEMORY_LIMIT` | Unbounded (`L / 2` in cgroup) | Per-query execution memory pool cap. |
 | `--scratch-dir <DIR>` | — | `GOOSE_SCRATCH_DIR` | none (zero disk writes) | The explicit SQL flag also retains result files. Enables `<DIR>/spill` and defaults `<DIR>/cache` (except on Linux `tmpfs`/`ramfs`). |
@@ -179,18 +180,18 @@ goose --flock analytics "SELECT 42"
 | `--drain-timeout-secs <N>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `25` | Maximum seconds to drain active stages on `SIGTERM`. |
 | `--idle-exit-secs <N>` | `GOOSE_IDLE_EXIT_SECS` | none | Self-exit after `N` seconds with zero active stages. |
 
-### `goose profile`
+### `goose perf`
 
 ```sh
-goose profile "<SQL>" --out ./capture-dir [--svg] [--memory] [--no-sql]
-goose profile -f query.sql --out ./capture-dir --endpoint https://goose.example.com
-goose profile export ./capture-dir --out report.html [--no-sql]
+goose perf "<SQL>" --out ./capture-dir [--svg] [--memory] [--no-sql]
+goose perf -f query.sql --out ./capture-dir --endpoint https://goose.example.com
+goose perf export ./capture-dir --out report.html [--no-sql]
 ```
 
 | Flag / Subcommand | Description |
 | --- | --- |
 | `<SQL>` / `-f, --file <FILE>` | Single SQL statement or query file to execute and profile. |
-| `--out <PATH>` | Output capture directory (or `.html` / `.svg` file for `goose profile export`). |
+| `--out <PATH>` | Output capture directory (or `.html` / `.svg` file for `goose perf export`). |
 | `--svg` | Write a static vector timeline and sampled CPU flamegraph alongside the capture (local only). |
 | `--memory` / `--memory-interval-ms <MS>` | Sample process RSS and allocator statistics every `MS` ms (default `15`, clamped `5..=1000`; local only). |
 | `--no-sql` | Redact SQL query text and operator expression labels from the exported report. |

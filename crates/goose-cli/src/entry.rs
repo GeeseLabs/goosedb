@@ -156,7 +156,7 @@ pub fn main() {
         }
         return;
     }
-    if let Command::Profile(args) = &cli.command {
+    if let Command::Perf(args) = &cli.command {
         if let Err(error) = profile::run(args) {
             eprintln!("error: {error}");
             std::process::exit(1);
@@ -178,7 +178,7 @@ pub fn main() {
 
     let exit_code = rt.block_on(async {
         let res = match cli.command {
-            Command::Workspace(_) | Command::Profile(_) | Command::Inspect(_) => {
+            Command::Workspace(_) | Command::Perf(_) | Command::Inspect(_) => {
                 unreachable!("handled before runtime startup")
             }
             Command::Job(args) => job::run(args).await,

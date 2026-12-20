@@ -1,11 +1,11 @@
 ---
 title: Profiling & Observability
-description: Inspect query plans and diagnose bottlenecks with EXPLAIN ANALYZE, offline HTML operator reports, goose profile CPU flame graphs, and goose-flow-v0 timeline traces.
+description: Inspect query plans and diagnose bottlenecks with EXPLAIN ANALYZE, offline HTML operator reports, goose perf CPU flame graphs, and goose-flow-v0 timeline traces.
 ---
 
 # Profiling & Observability
 
-GooseDB provides four complementary ways to inspect query plans and execution bottlenecks without external APM agents: `EXPLAIN` plan trees, per-query HTML operator profiles, `goose profile` thread and CPU stack captures, and `goose-flow-v0` live dataflow traces.
+GooseDB provides four complementary ways to inspect query plans and execution bottlenecks without external APM agents: `EXPLAIN` plan trees, per-query HTML operator profiles, `goose perf` thread and CPU stack captures, and `goose-flow-v0` live dataflow traces.
 
 ## 1. `EXPLAIN` & `EXPLAIN ANALYZE`
 
@@ -32,32 +32,32 @@ EXPLAIN ANALYZE FORMAT JSON SELECT 1;
 
 The `Explain` root groups the optimized logical and physical plans. With `ANALYZE`, the `Execution Profile` root reports query totals and contains the observed operators. Each node has an `operator` name, an ordered `attributes` object and a `children` array. Measured nodes also have a `metrics` object. Attribute and metric values are strings.
 
-## 2. Offline HTML Operator Profiles (`goose sql --profile`)
+## 2. Offline HTML Operator Profiles (`goose sql --perf`)
 
 Export a self-contained offline HTML operator tree from any local or remote `goose sql` execution:
 
 ```sh
-goose sql --profile --export operators.html "CALL tpch(9)"
+goose sql --perf --export operators.html "CALL tpch(9)"
 ```
 
-In the interactive REPL, enable continuous profile export with `.profile --export operators.html` (or `.profile --export --no-sql operators.html` to omit SQL text and literals) and disable it with `.profile off`.
+In the interactive REPL, enable continuous profile export with `.perf --export operators.html` (or `.perf --export --no-sql operators.html` to omit SQL text and literals) and disable it with `.perf off`.
 
 For distributed queries executed on workers, open the **Critical path** panel in `operators.html`:
 - **Saved at 2×** estimates how much earlier the final result would arrive if a given stage group ran twice as fast.
 - **Show all groups** highlights parallel stage branches that bound the overall speedup.
 
-Machine-readable operator trees are also embedded under the `profile` key when running `goose sql --profile --format json` or inspecting `job.profile` in `pygoose`.
+Machine-readable operator trees are also embedded under the `profile` key when running `goose sql --perf --format json` or inspecting `job.profile` in `pygoose`.
 
-## 3. Thread Timelines & CPU Flame Graphs (`goose profile`)
+## 3. Thread Timelines & CPU Flame Graphs (`goose perf`)
 
-When operator counters point to a CPU-bound or stalled stage, run `goose profile` to execute one local SQL statement in a dedicated process and capture exclusive thread intervals alongside `199 Hz` CPU stack samples:
+When operator counters point to a CPU-bound or stalled stage, run `goose perf` to execute one local SQL statement in a dedicated process and capture exclusive thread intervals alongside `199 Hz` CPU stack samples:
 
 ```sh
 # Build goose with debug symbols preserved so stack frames resolve cleanly
 cargo rustc --release --locked -p goose-cli --bin goose -- -C strip=none
 
 # Capture operator intervals, Perfetto trace, and CPU samples into ./capture/
-target/release/goose profile --file query.sql --threads 4 --out capture
+target/release/goose perf --file query.sql --threads 4 --out capture
 ```
 
 Each capture writes a fresh output directory containing:
@@ -69,9 +69,9 @@ Each capture writes a fresh output directory containing:
 Re-export a saved capture directory to HTML or static SVG (`<= 16 MiB`) without re-running the query:
 
 ```sh
-goose profile export capture --out report.html
-goose profile export capture --out shared.html --no-sql
-goose profile export capture --out preview.svg
+goose perf export capture --out report.html
+goose perf export capture --out shared.html --no-sql
+goose perf export capture --out preview.svg
 ```
 
 ## 4. Recording `goose-flow-v0` Execution Timelines

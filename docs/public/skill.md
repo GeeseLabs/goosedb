@@ -189,8 +189,8 @@ goose workspace plan
 
 ```sh
 goose sql "EXPLAIN ANALYZE SELECT o_orderstatus, COUNT(*) FROM sample.tpch.orders GROUP BY 1"
-goose profile --out ./prof "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1"
-goose profile export ./prof --out report.html --no-sql
+goose perf --out ./prof "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1"
+goose perf export ./prof --out report.html --no-sql
 ```
 
 ## 4. Guardrails & Common Pitfalls

@@ -464,7 +464,7 @@ impl GooseReplHelper<'_> {
                             matches(OutputFormat::names().iter().copied(), value, false),
                         );
                     }
-                    ".timer" | ".profile" | ".explain" | ".headers" | ".echo" => {
+                    ".timer" | ".perf" | ".profile" | ".explain" | ".headers" | ".echo" => {
                         return (offset, matches(["on", "off"], value, false));
                     }
                     ".maxrows" => return (offset, matches(["off", "unlimited"], value, false)),

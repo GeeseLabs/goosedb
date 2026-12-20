@@ -670,7 +670,7 @@ impl Session {
                 }
             }
             ".timer" => toggle(value, &mut self.settings.timer, output)?,
-            ".profile" if value.split_whitespace().next() == Some("--export") => {
+            ".perf" | ".profile" if value.split_whitespace().next() == Some("--export") => {
                 let args = value.trim_start()["--export".len()..].trim();
                 let (path, no_sql) = if args.split_whitespace().next() == Some("--no-sql") {
                     (args["--no-sql".len()..].trim_start(), true)
@@ -680,9 +680,7 @@ impl Session {
                     (args, false)
                 };
                 if commands::unquote(path).is_empty() {
-                    exn::bail!(CliError::invalid_arg(
-                        ".profile --export requires a file path"
-                    ));
+                    exn::bail!(CliError::invalid_arg(".perf --export requires a file path"));
                 }
                 let path = commands::expand_path(path);
                 crate::profile::export::validate_html_path(&path).map_err(CliError::invalid_arg)?;
@@ -690,7 +688,7 @@ impl Session {
                 self.settings.render.profile_export = Some(path);
                 self.settings.profile = true;
             }
-            ".profile" => {
+            ".perf" | ".profile" => {
                 toggle(value, &mut self.settings.profile, output)?;
                 if !self.settings.profile {
                     self.settings.render.profile_export = None;

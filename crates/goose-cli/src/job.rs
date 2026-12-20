@@ -40,23 +40,35 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
         tag,
         operation,
     } = args;
-    let (reference, format) = match &operation {
-        JobCommand::Ls => (None, None),
+    let (reference, sql_override, format) = match &operation {
+        JobCommand::Ls => (None, None, None),
         JobCommand::Show { reference }
         | JobCommand::Wait { reference }
         | JobCommand::Cancel { reference }
-        | JobCommand::Fetch { reference, .. } => (Some(reference), None),
+        | JobCommand::Fetch { reference, .. } => (Some(reference.as_deref()), None, None),
         JobCommand::Result { reference, format }
         | JobCommand::Preview {
             reference, format, ..
-        }
-        | JobCommand::Sql {
-            reference, format, ..
-        } => (Some(reference), *format),
+        } => (Some(reference.as_deref()), None, *format),
+        JobCommand::Sql {
+            first,
+            second,
+            format,
+            ..
+        } => match second {
+            Some(sql) => {
+                crate::cli::parse_job_reference(first).map_err(CliError::invalid_arg)?;
+                (Some(Some(first.as_str())), Some(sql.clone()), *format)
+            }
+            None if tag.is_some() => (Some(None), Some(first.clone()), *format),
+            None => exn::bail!(CliError::invalid_arg(
+                "Expected <REF> <SQL>, or pass --tag <NAME> <SQL>"
+            )),
+        },
     };
     let job = match reference {
         Some(reference) => {
-            let job = resolve_reference(reference.as_deref(), tag.as_deref())?;
+            let job = resolve_reference(reference, tag.as_deref())?;
             select_compute(&mut remote, job.compute.as_deref())?;
             Some(job)
         }
@@ -134,7 +146,8 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
             out.flush().map_err(CliError::from_output)?;
             return settings.report_time(elapsed);
         }
-        JobCommand::Sql { sql, alias, .. } => {
+        JobCommand::Sql { alias, .. } => {
+            let sql = sql_override.expect("validated SQL argument for job sql");
             if !crate::drilldown::identifier(&alias) {
                 exn::bail!(CliError::invalid_arg(
                     "Expected an SQL identifier for --alias"

@@ -16,6 +16,7 @@ pub mod cli {
     pub use crate::cli::Cli;
     pub use crate::cli::Command;
     pub use crate::cli::ConfigFiles;
+    pub use crate::cli::JobCommand;
     pub use crate::cli::OutputFormat;
     pub use crate::cli::ProvisionerKind;
     pub use crate::cli::ShuffleCompressionArg;

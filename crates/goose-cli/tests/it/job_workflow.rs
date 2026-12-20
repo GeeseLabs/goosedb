@@ -72,7 +72,7 @@ fn local_scan_samples_reach_sql_and_cli_profiles() {
     let output = run(&[
         "sql",
         "--no-workspace",
-        "--profile",
+        "--perf",
         "--export",
         exported.to_str().unwrap(),
         "--format",

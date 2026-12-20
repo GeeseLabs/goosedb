@@ -565,11 +565,12 @@ fn bare_command_and_timing_work_without_a_terminal() {
     let fixture = CliFixture::new();
     let bare = command(&fixture.0).output().unwrap();
     assert!(bare.status.success());
-    assert!(
-        String::from_utf8(bare.stdout)
-            .unwrap()
-            .contains("goose sql")
-    );
+    let piped = pipe(command(&fixture.0), &[], "SELECT 42 AS n;\n");
+    assert!(piped.contains("42"), "{piped}");
+    let help = command(&fixture.0).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(help_text.contains("goose sql") && help_text.contains("perf"));
     std::fs::create_dir(fixture.0.join("events")).unwrap();
     let directory = command(&fixture.0).arg("./events").output().unwrap();
     assert!(!directory.status.success());

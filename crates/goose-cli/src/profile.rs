@@ -117,7 +117,7 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
     fs::create_dir(out)?;
     let out = out.canonicalize()?;
     let exe = std::env::current_exe()?;
-    let mut sql_args: Vec<OsString> = ["sql", "--no-config", "--format", "json", "--profile"]
+    let mut sql_args: Vec<OsString> = ["sql", "--no-config", "--format", "json", "--perf"]
         .map(Into::into)
         .into();
     match &args.workspace {
