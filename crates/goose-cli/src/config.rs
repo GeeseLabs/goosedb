@@ -159,10 +159,110 @@ pub struct ClientSection {
 pub struct ReplSection {
     pub history_hints: Option<bool>,
     pub edit_mode: Option<EditMode>,
+    pub completion: Option<CompletionStyle>,
     pub history_file: Option<PathBuf>,
     pub history_size: Option<usize>,
     pub format: Option<crate::cli::OutputFormat>,
     pub color: Option<bool>,
+    pub expanded: Option<ExpandedMode>,
+    pub show_types: Option<bool>,
+    pub max_col_width: Option<usize>,
+    pub float_digits: Option<usize>,
+    pub pager: Option<PagerMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum CompletionStyle {
+    #[default]
+    List,
+    Circular,
+}
+
+impl<'de> Deserialize<'de> for CompletionStyle {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::parse(&text).map_err(|_| serde::de::Error::custom("invalid completion style"))
+    }
+}
+
+impl CompletionStyle {
+    pub fn parse(value: &str) -> exn::Result<Self, CliError> {
+        <Self as clap::ValueEnum>::from_str(value, true)
+            .map_err(|_| CliError::invalid_arg("completion expects list or circular").into())
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Circular => "circular",
+        }
+    }
+    pub fn completion_type(self) -> rustyline::CompletionType {
+        match self {
+            Self::List => rustyline::CompletionType::List,
+            Self::Circular => rustyline::CompletionType::Circular,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum ExpandedMode {
+    #[default]
+    Off,
+    On,
+    Auto,
+}
+
+impl<'de> Deserialize<'de> for ExpandedMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::parse(&text).map_err(|_| serde::de::Error::custom("invalid expanded mode"))
+    }
+}
+
+impl ExpandedMode {
+    pub fn parse(value: &str) -> exn::Result<Self, CliError> {
+        <Self as clap::ValueEnum>::from_str(value, true)
+            .map_err(|_| CliError::invalid_arg("expanded expects off, on, or auto").into())
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum PagerMode {
+    #[default]
+    Off,
+    Auto,
+    On,
+}
+
+impl<'de> Deserialize<'de> for PagerMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::parse(&text).map_err(|_| serde::de::Error::custom("invalid pager mode"))
+    }
+}
+
+impl PagerMode {
+    pub fn parse(value: &str) -> exn::Result<Self, CliError> {
+        <Self as clap::ValueEnum>::from_str(value, true)
+            .map_err(|_| CliError::invalid_arg("pager expects off, auto, or on").into())
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::On => "on",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, clap::ValueEnum)]

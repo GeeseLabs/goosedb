@@ -207,3 +207,107 @@ fn line_format_honors_headers_and_the_row_limit() {
     });
     assert_eq!(plain, "first\n\nsecond\n\n·\n\nempty\n");
 }
+
+#[test]
+fn water_filling_protects_short_column_headers_from_wide_outlier_values() {
+    let columns = [
+        OutputColumn::new("id", "INT64"),
+        OutputColumn::new("status", "UTF8"),
+        OutputColumn::new("payload", "UTF8"),
+        OutputColumn::new("region", "UTF8"),
+        OutputColumn::new("amount", "DOUBLE"),
+    ];
+    let mut rows = HumanRows::new(0);
+    rows.push(|| {
+        vec![
+            Some("1042".to_owned()),
+            Some("paid".to_owned()),
+            Some(
+                "{\"items\":[{\"sku\":\"abc-123\",\"qty\":2}],\"note\":\"very long payload\"}"
+                    .repeat(4),
+            ),
+            Some("us-east".to_owned()),
+            Some("129.50".to_owned()),
+        ]
+    });
+    let grid = render(OutputFormat::Box, &columns, &rows, |opts| {
+        opts.max_width = 76;
+    });
+    for header in ["id", "status", "payload", "region", "amount"] {
+        assert!(
+            grid.contains(header),
+            "expected short column header '{header}' to stay readable:\n{grid}"
+        );
+    }
+    assert!(
+        grid.lines()
+            .filter(|line| line.starts_with(['┌', '│', '├', '└']))
+            .all(|line| line.width() <= 76),
+        "{grid}"
+    );
+
+    // A 16-column schema on 100 cols with one tiny `a` column must still elide middle
+    // columns cleanly rather than crushing every remaining header down to `l…`.
+    let wide_cols: Vec<OutputColumn> = std::iter::once(OutputColumn::new("a", "INT64"))
+        .chain((1..16).map(|i| OutputColumn::new(&format!("metric_col_{i:02}"), "INT64")))
+        .collect();
+    let mut wide_rows = HumanRows::new(0);
+    wide_rows.push(|| (0..16).map(|i| Some((i * 1000).to_string())).collect());
+    let wide_grid = render(OutputFormat::Box, &wide_cols, &wide_rows, |opts| {
+        opts.max_width = 100;
+    });
+    assert!(wide_grid.contains("16 columns (8 shown)"), "{wide_grid}");
+    assert!(wide_grid.contains("metric_co"), "{wide_grid}");
+    assert!(
+        wide_grid
+            .lines()
+            .filter(|line| line.starts_with(['┌', '│', '├', '└']))
+            .all(|line| line.width() <= 100),
+        "{wide_grid}"
+    );
+}
+
+#[test]
+fn show_types_and_max_col_width_and_expanded_cards_work() {
+    let columns = [
+        OutputColumn::new("id", "INT64"),
+        OutputColumn::new("payload", "VARIANT"),
+        OutputColumn::new("note", "UTF8"),
+    ];
+    let mut rows = HumanRows::new(0);
+    rows.push(|| {
+        vec![
+            Some("1".to_owned()),
+            Some(r#"{"order":42,"items":["a","b"]}"#.to_owned()),
+            Some("line one\nline two".to_owned()),
+        ]
+    });
+
+    let no_types = render(OutputFormat::Box, &columns, &rows, |opts| {
+        opts.show_types = false;
+        opts.max_col_width = Some(14);
+        opts.max_width = 100;
+    });
+    assert!(!no_types.contains("int64"), "{no_types}");
+    assert!(!no_types.contains("variant"), "{no_types}");
+    assert!(no_types.contains("…"), "{no_types}");
+
+    let expanded = render(OutputFormat::Expanded, &columns, &rows, |opts| {
+        opts.max_width = 80;
+    });
+    assert!(expanded.contains("──[ Row 1 ]"), "{expanded}");
+    assert!(expanded.contains("     id (int64)   │ 1"), "{expanded}");
+    assert!(expanded.contains("payload (variant) │ {"), "{expanded}");
+    assert!(expanded.contains("  \"order\": 42"), "{expanded}");
+    assert!(
+        expanded.contains("   note (varchar) │ line one\n                  │ line two"),
+        "{expanded}"
+    );
+
+    let auto_expanded = render(OutputFormat::Box, &columns, &rows, |opts| {
+        opts.expanded = api::config::ExpandedMode::Auto;
+        opts.max_width = 24;
+    });
+    assert!(auto_expanded.contains("──[ Row 1 ]"), "{auto_expanded}");
+    assert!(auto_expanded.contains("expanded (auto)"), "{auto_expanded}");
+}

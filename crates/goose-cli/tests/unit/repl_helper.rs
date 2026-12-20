@@ -204,3 +204,62 @@ fn highlighting_respects_unicode_identifiers_and_disabled_color() {
     assert!(painted.contains("\x1b[32m'🐕'\x1b[0m"));
     assert!(painted.contains("\x1b[2m-- comment\x1b[0m"));
 }
+
+#[test]
+fn expanded_terminator_and_context_aware_completion_work() {
+    assert!(is_complete("SELECT 1\\G"));
+    assert!(is_complete("SELECT 1\\G  "));
+    assert!(ends_with_expanded_terminator("SELECT 1\\G"));
+    assert!(!ends_with_expanded_terminator("SELECT '\\G'"));
+
+    let pending = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let helper = GooseReplHelper::with_pending(
+        || {
+            CatalogSnapshot::new(
+                vec!["lake".to_owned()],
+                [
+                    (
+                        "lake.orders".to_owned(),
+                        vec!["order_id".to_owned(), "total_price".to_owned()],
+                    ),
+                    (
+                        "lake.customers".to_owned(),
+                        vec!["customer_id".to_owned(), "email".to_owned()],
+                    ),
+                ],
+            )
+        },
+        false,
+        pending.clone(),
+    );
+
+    assert_eq!(
+        replacements(&helper, "SELECT * FROM lake.orders o WHERE o.tot"),
+        ["o.total_price"]
+    );
+    assert_eq!(
+        replacements(&helper, "SELECT * FROM lake.orders AS o WHERE o.ord"),
+        ["o.order_id"]
+    );
+    assert_eq!(
+        replacements(&helper, "SELECT * FROM lake.orders WHERE price"),
+        ["total_price"]
+    );
+    let from_cands = replacements(&helper, "SELECT * FROM ord");
+    assert_eq!(from_cands, ["orders"]);
+
+    *pending.borrow_mut() = "SELECT *\nFROM lake.orders o\n".to_owned();
+    let (start, items) = helper.complete_line("WHERE o.tot");
+    assert_eq!(&"WHERE o.tot"[start..], "o.tot");
+    assert_eq!(
+        items.into_iter().map(|p| p.replacement).collect::<Vec<_>>(),
+        ["o.total_price"]
+    );
+    pending.borrow_mut().clear();
+
+    assert_eq!(replacements(&helper, ".expanded a"), ["auto"]);
+    assert_eq!(replacements(&helper, ".pager a"), ["auto"]);
+    assert_eq!(replacements(&helper, ".set max_col"), ["max_col_width"]);
+    assert_eq!(replacements(&helper, ".set pager "), ["off", "auto", "on"]);
+    assert_eq!(replacements(&helper, ".workspace sh"), ["show"]);
+}

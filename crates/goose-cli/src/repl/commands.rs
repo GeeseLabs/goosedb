@@ -45,9 +45,28 @@ const HELP: &[(&str, &str)] = &[
     ),
     (
         ".width [columns|auto]",
-        "Set or show the maximum display width",
+        "Set or show the maximum display width (.maxwidth is an alias)",
     ),
-    (".nullvalue [text]", "Set or show the display text for NULL"),
+    (
+        ".maxcolwidth [columns|auto]",
+        "Set or show the maximum width per column",
+    ),
+    (
+        ".expanded [on|off|auto]",
+        "Set or show expanded single-row card display (\\x toggles)",
+    ),
+    (
+        ".types [on|off]",
+        "Show or hide column type subtitles in box and expanded views",
+    ),
+    (
+        ".pager [off|auto|on]",
+        "Set or show terminal pager mode (GOOSE_PAGER / PAGER / less)",
+    ),
+    (
+        ".nullvalue [text|default]",
+        "Set or show the display text for NULL",
+    ),
     (
         ".headers [on|off]",
         "Set or show column headers (.header is an alias)",
@@ -79,7 +98,10 @@ const HELP: &[(&str, &str)] = &[
         ".settings [key]",
         "Show SQL session values and their sources",
     ),
-    (".set key value", "Change a REPL setting for this session"),
+    (
+        ".set [key value]",
+        "Show or change a REPL setting for this session",
+    ),
     (".quit", "Exit the session (.exit is an alias)"),
 ];
 
@@ -91,12 +113,13 @@ const ALIASES: &[(&str, &str)] = &[
     ("\\i", ".read"),
     ("\\q", ".quit"),
     ("\\timing", ".timer"),
+    ("\\x", ".expanded"),
 ];
 
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
     HELP.iter()
         .map(|(usage, _)| usage.split_whitespace().next().unwrap())
-        .chain([".format", ".header", ".exit"])
+        .chain([".format", ".header", ".maxwidth", ".exit"])
         .chain(ALIASES.iter().map(|(name, _)| *name))
 }
 
@@ -107,6 +130,7 @@ pub(super) fn canonical(command: &str) -> &str {
         "clear" => ".clear",
         ".format" => ".mode",
         ".header" => ".headers",
+        ".maxwidth" => ".width",
         value => ALIASES
             .iter()
             .find(|(alias, _)| *alias == value)
@@ -165,15 +189,15 @@ pub fn help(value: &str) -> exn::Result<String, CliError> {
     use std::fmt::Write as _;
     for (heading, range) in [
         ("Catalog", 1..7),
-        ("Display", 7..16),
-        ("Session", 16..HELP.len()),
+        ("Display", 7..20),
+        ("Session", 20..HELP.len()),
     ] {
         writeln!(text, "{heading}").expect("write to String");
         for &(usage, description) in &HELP[range] {
             writeln!(text, "  {usage:<24} {description}").expect("write to String");
         }
     }
-    text.push_str("\nBackslash aliases\n  \\dt .tables   \\d .schema   \\l .databases   \\i .read   \\q .quit   \\timing .timer\n\n.help [command] shows help for one command.\n");
+    text.push_str("\nBackslash aliases\n  \\dt .tables   \\d .schema   \\l .databases   \\i .read   \\q .quit   \\timing .timer   \\x .expanded\n\n.help [command] shows help for one command.\n");
     text.push_str(concat!(
         "\nSamples\n",
         "  SELECT * FROM sample_datasets()\n",

@@ -218,6 +218,11 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     mode.timer = settings.timing;
     mode.editor = settings.editor.clone();
     mode.render.color = mode.editor.color;
+    mode.render.expanded = settings.expanded;
+    mode.render.show_types = settings.show_types;
+    mode.render.max_col_width = settings.max_col_width;
+    mode.render.float_digits = settings.float_digits;
+    mode.render.pager = settings.pager;
     if let Some(target) = target {
         if crate::profile::capture_path().is_some()
             && script
