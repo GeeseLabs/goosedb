@@ -1724,3 +1724,33 @@ fn insert_with_options_and_cte() {
         );
     }
 }
+
+#[test]
+fn binder_rejects_non_numeric_binary_arithmetic_with_type_mismatch_and_span() {
+    let catalog = test_catalog();
+    for sql in [
+        "SELECT 'a' + 'b'",
+        "SELECT 'a' - 'b'",
+        "SELECT 'a' * 'b'",
+        "SELECT 'a' / 'b'",
+        "SELECT 'a' % 'b'",
+        "SELECT TIMESTAMP '2026-01-01 00:00:00' - TIMESTAMP '2026-01-01 00:00:00'",
+        "SELECT TIMESTAMP '2026-01-01 00:00:00' + TIMESTAMP '2026-01-01 00:00:00'",
+        "SELECT PARSE_JSON('1') + 2",
+        "SELECT 2 + PARSE_JSON('1')",
+        "SELECT TRUE + FALSE",
+        "SELECT X'01' + X'02'",
+        "SELECT DATE '2026-01-01' + DATE '2026-01-02'",
+    ] {
+        let err = sql_to_plan(sql, &catalog).unwrap_err();
+        assert_eq!(
+            err.code,
+            goose_ir::ErrorCode::TypeMismatch,
+            "expected TypeMismatch for `{sql}`, got {err:?}"
+        );
+        assert!(
+            err.span.is_some(),
+            "expected source span for `{sql}`, got {err:?}"
+        );
+    }
+}

@@ -391,19 +391,41 @@ impl SqlBinder<'_> {
                 data_type,
                 kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
                 ..
-            } => Ok(UntypedExpr::Cast {
-                expr: Box::new(self.lower_expr(inner, scope, aliases)?),
-                data_type: bind_data_type(data_type)?,
-            }),
+            } => {
+                let bound_type = bind_data_type(data_type)?;
+                let bound_expr = self.lower_expr(inner, scope, aliases)?;
+                if matches!(data_type.name.as_str(), "JSON" | "JSONB") {
+                    Ok(UntypedExpr::ScalarFunction {
+                        func: ScalarFunc::ParseJson,
+                        args: vec![bound_expr],
+                    })
+                } else {
+                    Ok(UntypedExpr::Cast {
+                        expr: Box::new(bound_expr),
+                        data_type: bound_type,
+                    })
+                }
+            }
             ExprKind::Cast {
                 expr: inner,
                 data_type,
                 kind: ast::CastKind::TryCast,
                 ..
-            } => Ok(UntypedExpr::TryCast {
-                expr: Box::new(self.lower_expr(inner, scope, aliases)?),
-                data_type: bind_data_type(data_type)?,
-            }),
+            } => {
+                let bound_type = bind_data_type(data_type)?;
+                let bound_expr = self.lower_expr(inner, scope, aliases)?;
+                if matches!(data_type.name.as_str(), "JSON" | "JSONB") {
+                    Ok(UntypedExpr::ScalarFunction {
+                        func: ScalarFunc::TryParseJson,
+                        args: vec![bound_expr],
+                    })
+                } else {
+                    Ok(UntypedExpr::TryCast {
+                        expr: Box::new(bound_expr),
+                        data_type: bound_type,
+                    })
+                }
+            }
             ExprKind::IsNull(inner) => Ok(UntypedExpr::IsNull(Box::new(
                 self.lower_expr(inner, scope, aliases)?,
             ))),
@@ -555,11 +577,15 @@ impl SqlBinder<'_> {
                 let l = self.lower_expr(left, scope, aliases)?;
                 let r = self.lower_expr(right, scope, aliases)?;
                 let is_str = matches!(op, BinaryOperator::LongArrow);
-                let is_int_lit = matches!(
+                let is_path_or_index = matches!(
                     &r,
                     UntypedExpr::Literal(ScalarValue::Int32(_) | ScalarValue::Int64(_))
+                ) || matches!(
+                    &r,
+                    UntypedExpr::Literal(ScalarValue::Utf8(s))
+                        if s == "$" || s.starts_with("$.") || s.starts_with("$[")
                 );
-                let func = match (is_str, is_int_lit) {
+                let func = match (is_str, is_path_or_index) {
                     (false, false) => ScalarFunc::VariantGetField,
                     (false, true) => ScalarFunc::VariantGet,
                     (true, false) => ScalarFunc::VariantGetFieldStr,

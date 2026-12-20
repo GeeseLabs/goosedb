@@ -45,14 +45,7 @@ impl VariantPath {
         let mut i = 0usize;
         if bytes[0] == b'$' {
             i = 1;
-            if i < bytes.len() && bytes[i] == b'.' {
-                i += 1;
-                if i == bytes.len() {
-                    return Err(IrError::invalid_sql(format!(
-                        "Trailing '.' in variant path '{input}'"
-                    )));
-                }
-            } else if i < bytes.len() && bytes[i] != b'[' {
+            if i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
                 return Err(IrError::invalid_sql(format!(
                     "Expected '.' or '[' after '$' in variant path '{input}'"
                 )));
@@ -70,6 +63,17 @@ impl VariantPath {
                         )));
                     }
                     if bytes[i] == b'[' {
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        let (field, next_i) = parse_lenient_quoted(trimmed, i, b'"', input)?;
+                        if next_i < bytes.len() && bytes[next_i] != b'.' && bytes[next_i] != b'[' {
+                            return Err(IrError::invalid_sql(format!(
+                                "Expected '.' or '[' after quoted key in variant path '{input}'"
+                            )));
+                        }
+                        i = next_i;
+                        segments.push(PathSegment::Field(field));
                         continue;
                     }
                     let start = i;
@@ -92,36 +96,13 @@ impl VariantPath {
                     }
                     if bytes[i] == b'\'' || bytes[i] == b'"' {
                         let quote = bytes[i];
-                        i += 1;
-                        let mut field = String::new();
-                        let mut closed = false;
-                        while i < bytes.len() {
-                            let b = bytes[i];
-                            if b == b'\\' && i + 1 < bytes.len() {
-                                let mut rest = &trimmed[i + 1..];
-                                field.push(lenient_escape(&mut rest).ok_or_else(|| {
-                                    IrError::invalid_sql(format!(
-                                        "Invalid escape in variant path '{input}'"
-                                    ))
-                                })?);
-                                i = trimmed.len() - rest.len();
-                                continue;
-                            }
-                            if b == quote {
-                                i += 1;
-                                closed = true;
-                                break;
-                            }
-                            let ch = trimmed[i..].chars().next().unwrap();
-                            field.push(ch);
-                            i += ch.len_utf8();
-                        }
-                        if !closed || i >= bytes.len() || bytes[i] != b']' {
+                        let (field, next_i) = parse_lenient_quoted(trimmed, i, quote, input)?;
+                        if next_i >= bytes.len() || bytes[next_i] != b']' {
                             return Err(IrError::invalid_sql(format!(
                                 "Unterminated quoted key in variant path '{input}'"
                             )));
                         }
-                        i += 1;
+                        i = next_i + 1;
                         segments.push(PathSegment::Field(field));
                     } else {
                         let start = i;
@@ -169,16 +150,25 @@ impl VariantPath {
         let mut segments = Vec::new();
         while !remaining.is_empty() {
             if let Some(field) = remaining.strip_prefix('.') {
-                let mut chars = field.char_indices();
-                let (_, first) = chars.next().ok_or_else(invalid)?;
-                if !first.is_alphabetic() && first != '_' {
-                    return Err(invalid());
+                if let Some(quoted) = field.strip_prefix('"') {
+                    let (key, rest) = strict_quoted_chars(quoted, '"').ok_or_else(invalid)?;
+                    if !rest.is_empty() && !rest.starts_with(['.', '[']) {
+                        return Err(invalid());
+                    }
+                    segments.push(PathSegment::Field(key));
+                    remaining = rest;
+                } else {
+                    let mut chars = field.char_indices();
+                    let (_, first) = chars.next().ok_or_else(invalid)?;
+                    if !first.is_alphabetic() && first != '_' {
+                        return Err(invalid());
+                    }
+                    let end = chars
+                        .find(|(_, ch)| !ch.is_alphanumeric() && *ch != '_')
+                        .map_or(field.len(), |(offset, _)| offset);
+                    segments.push(PathSegment::Field(field[..end].to_owned()));
+                    remaining = &field[end..];
                 }
-                let end = chars
-                    .find(|(_, ch)| !ch.is_alphanumeric() && *ch != '_')
-                    .map_or(field.len(), |(offset, _)| offset);
-                segments.push(PathSegment::Field(field[..end].to_owned()));
-                remaining = &field[end..];
             } else if let Some(bracket) = remaining.strip_prefix('[') {
                 if let Some(quote @ ('\'' | '"')) = bracket.chars().next() {
                     let (field, rest) =
@@ -203,12 +193,48 @@ impl VariantPath {
     }
 }
 
-fn strict_quoted_field(mut remaining: &str, quote: char) -> Option<(String, &str)> {
+fn parse_lenient_quoted(
+    trimmed: &str,
+    quote_pos: usize,
+    quote: u8,
+    input: &str,
+) -> Result<(String, usize), IrError> {
+    let bytes = trimmed.as_bytes();
+    let mut i = quote_pos + 1;
+    let mut field = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let mut rest = &trimmed[i + 1..];
+            field.push(lenient_escape(&mut rest).ok_or_else(|| {
+                IrError::invalid_sql(format!("Invalid escape in variant path '{input}'"))
+            })?);
+            i = trimmed.len() - rest.len();
+            continue;
+        }
+        if b == quote {
+            return Ok((field, i + 1));
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        field.push(ch);
+        i += ch.len_utf8();
+    }
+    Err(IrError::invalid_sql(format!(
+        "Unterminated quoted key in variant path '{input}'"
+    )))
+}
+
+fn strict_quoted_field(remaining: &str, quote: char) -> Option<(String, &str)> {
+    let (field, rest) = strict_quoted_chars(remaining, quote)?;
+    Some((field, rest.strip_prefix(']')?))
+}
+
+fn strict_quoted_chars(mut remaining: &str, quote: char) -> Option<(String, &str)> {
     let mut field = String::new();
     while let Some(ch) = remaining.chars().next() {
         remaining = &remaining[ch.len_utf8()..];
         match ch {
-            ch if ch == quote => return Some((field, remaining.strip_prefix(']')?)),
+            ch if ch == quote => return Some((field, remaining)),
             '\\' => {
                 let escaped = remaining.chars().next()?;
                 remaining = &remaining[escaped.len_utf8()..];

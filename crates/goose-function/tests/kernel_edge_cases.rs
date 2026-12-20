@@ -1076,7 +1076,7 @@ fn parse_json(text: &str) -> Vector {
         .expect("TRY_PARSE_JSON")
 }
 
-fn variant_get(doc: &Vector, path: &str) -> ScalarValue {
+fn try_variant_get(doc: &Vector, path: &str) -> Result<ScalarValue, ErrorCode> {
     let result = reg()
         .eval_scalar(
             ScalarFunc::VariantGetStr,
@@ -1085,8 +1085,8 @@ fn variant_get(doc: &Vector, path: &str) -> ScalarValue {
             &DataType::Utf8,
             1,
         )
-        .expect("VARIANT_GET_STR is total")
-        .get_scalar(0);
+        .map(|v| v.get_scalar(0))
+        .map_err(|e| e.code);
     // The per-row path and the broadcast path must agree.
     let constant = reg()
         .eval_scalar(
@@ -1096,15 +1096,19 @@ fn variant_get(doc: &Vector, path: &str) -> ScalarValue {
             &DataType::Utf8,
             1,
         )
-        .expect("VARIANT_GET_STR is total")
-        .get_scalar(0);
+        .map(|v| v.get_scalar(0))
+        .map_err(|e| e.code);
     assert_eq!(result, constant, "{path}");
     result
 }
 
+fn variant_get(doc: &Vector, path: &str) -> ScalarValue {
+    try_variant_get(doc, path).expect("valid VARIANT_GET_STR path")
+}
+
 #[test]
 fn variant_paths_decode_escaped_quoted_keys() {
-    let doc = parse_json(r#"{"é":1,"a\nb":2,"\t":3,"":4,"a.b":5,"a\"b":6,"a":7,"🦀":8}"#);
+    let doc = parse_json(r#"{"é":1,"a\nb":2,"\t":3,"":4,"a.b":5,"a\"b":6,"a":7,"🦀":8,"c\\d":9}"#);
     // The last column records whether the strict JSON path grammar accepts the path.
     for (path, expected, strict_ok) in [
         (r#"$["é"]"#, "1", true),
@@ -1114,12 +1118,15 @@ fn variant_paths_decode_escaped_quoted_keys() {
         (r#"$["\t"]"#, "3", true),
         (r#"$[""]"#, "4", true),
         (r#"$['a.b']"#, "5", true),
+        (r#"$."a.b""#, "5", true),
         (r#"$["a\"b"]"#, "6", true),
+        (r#"$."a\"b""#, "6", true),
         (r#"$['a"b']"#, "6", true),
         ("$.a", "7", true),
         ("a", "7", false),
         (r#"$["\uD83E\uDD80"]"#, "8", true),
         ("$.🦀", "8", false),
+        (r#"$."c\\d""#, "9", true),
     ] {
         assert_eq!(variant_get(&doc, path), utf8(expected), "{path}");
         let strict = reg()
@@ -1141,9 +1148,18 @@ fn variant_paths_decode_escaped_quoted_keys() {
         VariantPath::parse(r#"$["a\u0062\/"]"#).unwrap().segments(),
         &[PathSegment::Field("ab/".into())]
     );
-    for invalid in [r#"$["\uD800"]"#, r#"$["\u12"]"#, r#"$["\uZZZZ"]"#] {
+    for invalid in [
+        r#"$["\uD800"]"#,
+        r#"$["\u12"]"#,
+        r#"$["\uZZZZ"]"#,
+        r#"$."unterminated"#,
+    ] {
         assert!(VariantPath::parse(invalid).is_err(), "{invalid}");
-        assert!(variant_get(&doc, invalid).is_null(), "{invalid}");
+        assert_eq!(
+            try_variant_get(&doc, invalid),
+            Err(ErrorCode::InvalidSql),
+            "{invalid}"
+        );
     }
 }
 
@@ -1158,17 +1174,21 @@ fn variant_paths_reject_a_bare_key_after_a_bracket() {
         "$[",
         "$[]",
         "",
+        r#"$."a.b"x"#,
     ] {
         assert!(VariantPath::parse(invalid).is_err(), "{invalid:?}");
     }
     let doc = parse_json(r#"{"a":{"b":[10,{"c":"x"}]},"b":"wrong"}"#);
-    assert!(variant_get(&doc, "$['a']b").is_null());
+    assert_eq!(try_variant_get(&doc, "$['a']b"), Err(ErrorCode::InvalidSql));
     assert_eq!(variant_get(&doc, "$['a'].b[1].c"), utf8("x"));
     assert_eq!(variant_get(&doc, "a.b[-1]['c']"), utf8("x"));
     assert_eq!(variant_get(&doc, "$.a.b[0]"), utf8("10"));
     assert!(variant_get(&doc, "$.a.b[9223372036854775807]").is_null());
     assert!(variant_get(&doc, "$.a.b[-9223372036854775808]").is_null());
-    assert!(variant_get(&doc, "$.a.b[99999999999999999999]").is_null());
+    assert_eq!(
+        try_variant_get(&doc, "$.a.b[99999999999999999999]"),
+        Err(ErrorCode::InvalidSql)
+    );
 }
 
 #[test]

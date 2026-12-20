@@ -275,7 +275,10 @@ fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
         values.sort_unstable();
         assert_eq!(values, [r#""a""#, r#""b""#, r#""c""#, "null"]);
         assert_eq!(row.column(4).get_scalar(0), ScalarValue::Utf8("a".into()));
-        assert_eq!(row.column(5).get_scalar(0), ScalarValue::Utf8("c".into()));
+        assert_eq!(
+            row.column(5).get_scalar(0),
+            ScalarValue::Null(DataType::Utf8)
+        );
         let ScalarValue::Float64(got) = row.column(6).get_scalar(0) else {
             panic!("DISTINCT CORR must not be NULL");
         };

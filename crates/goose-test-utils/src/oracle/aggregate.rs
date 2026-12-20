@@ -83,13 +83,14 @@ pub(super) fn eval_oracle_agg(
         selected += 1;
         if let Some(arg) = args.first() {
             let v = eval_expr(Some(ctx), arg, schema, r)?;
+            let keep_null = matches!(func, AggFunc::ArrayAgg | AggFunc::ArgMax | AggFunc::ArgMin);
             if let Some(extra) = args.get(1) {
                 let value = eval_expr(Some(ctx), extra, schema, r)?;
-                if !v.is_null() {
+                if !v.is_null() || keep_null {
                     extras.push(value);
                 }
             }
-            if !v.is_null() || *func == AggFunc::ArrayAgg {
+            if !v.is_null() || keep_null {
                 vals.push(v);
             }
         }

@@ -759,6 +759,16 @@ fn check_binary(
                     data_type: DataType::Int64,
                 });
             }
+            if (lt == DataType::Date32 && rt == DataType::Null)
+                || (lt == DataType::Null && rt == DataType::Date32 && op == BinaryOp::Add)
+            {
+                return Ok(Expr::BinaryExpr {
+                    left: Box::new(l),
+                    op,
+                    right: Box::new(r),
+                    data_type: DataType::Date32,
+                });
+            }
         }
         if lt.is_numeric() && rt.is_numeric() && lt.is_float() != rt.is_float() {
             if matches!(
@@ -787,22 +797,25 @@ fn check_binary(
                 Some(Box::new([types[exact].clone(), types[1 - exact].clone()]));
             exn::bail!(error);
         }
+        let binary_type_error = || {
+            let bad = usize::from(lt.is_numeric() || lt == DataType::Null);
+            let mut error = FunctionError::type_mismatch(format!(
+                "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
+            ));
+            error.span = sites[bad].span.or(sites[1 - bad].span);
+            error.related_span = sites[1 - bad].span;
+            error.conflicting_types = Some(Box::new([lt.clone(), rt.clone()]));
+            error
+        };
         if lt == DataType::Null || rt == DataType::Null {
             let non_null = if lt == DataType::Null { &rt } else { &lt };
-            let valid = *non_null == DataType::Null
-                || non_null.is_numeric()
-                || (*non_null == DataType::Date32 && matches!(op, BinaryOp::Add | BinaryOp::Sub));
+            let valid = *non_null == DataType::Null || non_null.is_numeric();
             if !valid {
-                exn::bail!(FunctionError::type_mismatch(format!(
-                    "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
-                )));
+                exn::bail!(binary_type_error());
             }
         }
-        let result_type = goose_ir::decimal::arithmetic_type(&lt, op, &rt).ok_or_else(|| {
-            FunctionError::type_mismatch(format!(
-                "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
-            ))
-        })?;
+        let result_type =
+            goose_ir::decimal::arithmetic_type(&lt, op, &rt).ok_or_else(binary_type_error)?;
         // Keep the integer input types for division. The kernel distinguishes
         // integer zero from IEEE floating-point zero even when the output is DOUBLE.
         if lt == DataType::Null

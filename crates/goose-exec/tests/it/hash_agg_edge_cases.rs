@@ -330,6 +330,7 @@ impl Lcg {
 struct Agg {
     func: AggFunc,
     arg: Option<&'static str>,
+    arg2: Option<&'static str>,
     /// A constant argument instead of a column.
     constant: Option<ScalarValue>,
     separator: Option<&'static str>,
@@ -344,11 +345,18 @@ impl Agg {
         Self {
             func,
             arg: Some(arg),
+            arg2: None,
             constant: None,
             separator: None,
             distinct: false,
             filter: None,
             order: Vec::new(),
+        }
+    }
+    fn pair(func: AggFunc, arg: &'static str, arg2: &'static str) -> Self {
+        Self {
+            arg2: Some(arg2),
+            ..Self::new(func, arg)
         }
     }
     fn count_star() -> Self {
@@ -385,6 +393,7 @@ impl Agg {
 
     fn expr(&self, schema: &Schema, _name: &str) -> Expr {
         let mut args: Vec<Expr> = self.arg.iter().map(|a| c(schema, a)).collect();
+        args.extend(self.arg2.iter().map(|a| c(schema, a)));
         args.extend(self.constant.clone().map(lit));
         args.extend(self.separator.map(|sep| lit(ScalarValue::Utf8(sep.into()))));
         let aggregate = Expr::Aggregate {
@@ -418,6 +427,29 @@ impl Agg {
         for &(column, asc) in self.order.iter().rev() {
             let key = index(schema, column);
             ordered.sort_by(|a, b| sql_order(&a[key], &b[key], asc));
+        }
+        if matches!(self.func, AggFunc::ArgMax | AggFunc::ArgMin) {
+            let val_at = index(schema, self.arg.expect("arg_extrema value column"));
+            let ord_at = index(schema, self.arg2.expect("arg_extrema order column"));
+            let out_dt = schema.fields()[val_at].data_type.clone();
+            let mut best: Option<(&ScalarValue, &ScalarValue)> = None;
+            for row in &ordered {
+                let ord = &row[ord_at];
+                if ord.is_null() {
+                    continue;
+                }
+                let wins = best.is_none_or(|(_, cur)| {
+                    if self.func == AggFunc::ArgMin {
+                        sql_cmp(ord, cur) == Ordering::Less
+                    } else {
+                        sql_cmp(ord, cur) == Ordering::Greater
+                    }
+                });
+                if wins {
+                    best = Some((&row[val_at], ord));
+                }
+            }
+            return Ok(best.map_or_else(|| null(out_dt), |(v, _)| v.clone()));
         }
         let (arg_type, mut values): (DataType, Vec<ScalarValue>) = match (self.arg, &self.constant)
         {
@@ -1773,4 +1805,50 @@ fn cancellation_while_replaying_a_spill_releases_every_reservation() {
         assert_eq!(pool.reserved_bytes(), 0);
         assert!(pool.peak_bytes() <= 512 << 10);
     }
+}
+
+#[test]
+fn arg_extrema_retain_null_payloads_across_parallel_and_spill() {
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, true),
+        Field::new("o", DataType::Int64, true),
+    ]);
+    // Ensure both global and per-group extreme ordering keys frequently carry NULL payloads
+    // and some rows carry NULL ordering keys (which must be skipped).
+    let rows: Vec<Row> = (0..18_000i64)
+        .map(|n| {
+            let group = n % 3_000;
+            let key = s(&format!("arg-group-{group:05}-padding-text"));
+            let ord = if n % 17 == 0 { ni() } else { i(n) };
+            let val = if !(3_000..15_000).contains(&n) || n % 5 == 0 {
+                ni()
+            } else {
+                i(n * 3 + 1)
+            };
+            vec![key, val, ord]
+        })
+        .collect();
+    let mut data = Data::default();
+    data.table("t", &schema, rows, 256);
+
+    let aggs = || {
+        vec![
+            Agg::pair(AggFunc::ArgMax, "v", "o"),
+            Agg::pair(AggFunc::ArgMin, "v", "o"),
+        ]
+    };
+    // Ungrouped (Serial + Parallel partial/final combine)
+    check(
+        &Query::new("t", &schema, &[], aggs()),
+        &data,
+        &[Mode::Serial, Mode::Parallel],
+    );
+    // Grouped (Serial + Parallel + Tight spill)
+    let spilled = check(
+        &Query::new("t", &schema, &["k"], aggs()),
+        &data,
+        &[Mode::Serial, Mode::Parallel, Mode::Tight(512 << 10)],
+    );
+    assert!(spilled > 0, "expected grouped ARG_MAX/ARG_MIN to spill");
 }

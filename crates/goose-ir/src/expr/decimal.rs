@@ -51,14 +51,14 @@ pub fn arithmetic_type(a: &DataType, op: BinaryOp, b: &DataType) -> Option<DataT
     if op.is_bitwise() {
         return DataType::coerce(a, b).filter(|dt| dt.is_integer() || *dt == DataType::Null);
     }
-    if !matches!(a, DataType::Decimal(..)) && !matches!(b, DataType::Decimal(..)) {
-        return DataType::coerce(a, b);
-    }
     if [a, b]
         .iter()
         .any(|dt| !dt.is_numeric() && **dt != DataType::Null)
     {
         return None;
+    }
+    if !matches!(a, DataType::Decimal(..)) && !matches!(b, DataType::Decimal(..)) {
+        return DataType::coerce(a, b);
     }
     if a.is_float() || b.is_float() {
         return Some(DataType::Float64);

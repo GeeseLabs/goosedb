@@ -433,12 +433,11 @@ fn decimal_fast_paths_match_slow_paths_on_overflow_halfway_above_2p53_and_null_z
             scale,
             nulls: nulls.clone(),
         });
-        // 3. Cast Decimal128 -> Float64 (including |v| > 2^53) vs i128->f64 reference.
+        // 3. Cast Decimal128 -> Float64 (including |v| > 2^53) vs exact single-rounded reference.
         let cast_out = cast_vector(&lhs, &DataType::Float64).unwrap();
         assert!(cast_out.is_null(test_vals.len() - 1));
-        let d = 10f64.powi(i32::from(scale));
         for (i, &v) in test_vals.iter().enumerate().take(test_vals.len() - 1) {
-            let slow_f = (v as f64) / d;
+            let slow_f = goose_ir::decimal::to_f64(v, scale);
             let ScalarValue::Float64(fast_f) = cast_out.get_scalar(i) else {
                 panic!("expected Float64");
             };

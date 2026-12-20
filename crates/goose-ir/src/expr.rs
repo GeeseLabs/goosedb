@@ -719,15 +719,26 @@ impl Expr {
                         func,
                         ScalarFunc::ArrayElement
                             | ScalarFunc::ArraySlice
-                            | ScalarFunc::VariantGet
-                            | ScalarFunc::VariantGetStr
                             | ScalarFunc::VariantGetField
                             | ScalarFunc::VariantGetFieldStr
+                    ) && args
+                        .first()
+                        .is_some_and(|arg| matches!(ty(arg), DataType::Variant | DataType::Null)))
+                    || (matches!(
+                        func,
+                        ScalarFunc::VariantGet
+                            | ScalarFunc::VariantGetStr
                             | ScalarFunc::JsonExtract
                             | ScalarFunc::JsonExtractString
                     ) && args
                         .first()
-                        .is_some_and(|arg| matches!(ty(arg), DataType::Variant | DataType::Null))))
+                        .is_some_and(|arg| matches!(ty(arg), DataType::Variant | DataType::Null))
+                        && args.get(1).is_some_and(|key| match key {
+                            Self::Literal(ScalarValue::Utf8(path)) => {
+                                crate::VariantPath::parse(path).is_ok()
+                            }
+                            _ => ty(key).is_integer() || ty(key) == DataType::Null,
+                        })))
                     && args.iter().all(safe)
             }
             Self::Aggregate {
