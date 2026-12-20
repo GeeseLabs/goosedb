@@ -124,6 +124,8 @@ fn shares_repeated_aggregates_over_ssa_cte_refs() {
             filter: None,
             order_by: vec![],
             data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         };
         let out_schema = Schema::new(vec![
             Field::new("k", DataType::Int64, true).with_id(next_column_id()),
@@ -222,6 +224,8 @@ fn skips_non_deterministic_scalar_functions_over_cte_refs() {
             filter: None,
             order_by: vec![],
             data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         };
         let out_schema = Schema::new(vec![
             Field::new("k", DataType::Int64, false).with_id(next_column_id()),

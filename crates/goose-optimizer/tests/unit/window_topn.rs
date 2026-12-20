@@ -81,6 +81,7 @@ fn narrowing_rank_cast_needs_a_proven_bound() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }];
         let schema = WindowExpr::stage_schema(&window_exprs, &["r"], None, &input.schema())
             .unwrap()

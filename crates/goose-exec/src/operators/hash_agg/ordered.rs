@@ -584,17 +584,30 @@ pub struct OrderedCollection {
     entries: Vec<Entry>,
     heap_bytes: usize,
     quantile: Option<f64>,
+    ignore_nulls: bool,
+    limit: Option<usize>,
 }
 
 impl OrderedCollection {
-    pub fn new(order: Arc<[SortExpr]>, quantile: Option<f64>) -> Self {
+    pub fn new(
+        order: Arc<[SortExpr]>,
+        quantile: Option<f64>,
+        ignore_nulls: bool,
+        limit: Option<usize>,
+    ) -> Self {
         Self {
             order,
             quantile,
+            ignore_nulls,
+            limit,
             keys: Vec::new(),
             entries: Vec::new(),
             heap_bytes: 0,
         }
+    }
+
+    pub fn ignore_nulls(&self) -> bool {
+        self.ignore_nulls
     }
 
     pub fn allocated(&self) -> usize {
@@ -648,10 +661,41 @@ impl OrderedCollection {
         }
     }
 
+    fn sorted_indices(&self) -> Vec<usize> {
+        let stride = self.order.len();
+        let mut sorted: Vec<usize> = (0..self.entries.len()).collect();
+        sorted.sort_unstable_by(|&ai, &bi| {
+            let ak = &self.keys[ai * stride..(ai + 1) * stride];
+            let bk = &self.keys[bi * stride..(bi + 1) * stride];
+            for ((left, right), sort) in ak.iter().zip(bk).zip(self.order.iter()) {
+                let cmp = compare_scalars_with_sort(left, right, sort);
+                if !cmp.is_eq() {
+                    return cmp;
+                }
+            }
+            let a = &self.entries[ai];
+            let b = &self.entries[bi];
+            // Equal SQL keys have unspecified relative order. Canonicalize observable ties
+            // before using the local sequence so parallel merge order cannot change a result.
+            compare_canonical_tie(&a.value, &b.value)
+                .then_with(|| a.separator.cmp(&b.separator))
+                .then(a.sequence.cmp(&b.sequence))
+        });
+        sorted
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let stride = self.order.len();
         let mut w = BufWriter::new();
-        for (i, e) in self.entries.iter().enumerate() {
+        let indices: Vec<usize> = if let Some(limit) = self.limit
+            && self.entries.len() > limit
+        {
+            self.sorted_indices().into_iter().take(limit).collect()
+        } else {
+            (0..self.entries.len()).collect()
+        };
+        for i in indices {
+            let e = &self.entries[i];
             w.u64(e.sequence);
             for k in &self.keys[i * stride..(i + 1) * stride] {
                 encode_scalar(&mut w, k);
@@ -696,25 +740,7 @@ impl OrderedCollection {
         if self.entries.is_empty() || (func == AggFunc::PercentileDisc && self.quantile.is_none()) {
             return Ok(ScalarValue::Null(ty.clone()));
         }
-        let stride = self.order.len();
-        let mut sorted: Vec<usize> = (0..self.entries.len()).collect();
-        sorted.sort_unstable_by(|&ai, &bi| {
-            let ak = &self.keys[ai * stride..(ai + 1) * stride];
-            let bk = &self.keys[bi * stride..(bi + 1) * stride];
-            for ((left, right), sort) in ak.iter().zip(bk).zip(self.order.iter()) {
-                let cmp = compare_scalars_with_sort(left, right, sort);
-                if !cmp.is_eq() {
-                    return cmp;
-                }
-            }
-            let a = &self.entries[ai];
-            let b = &self.entries[bi];
-            // Equal SQL keys have unspecified relative order. Canonicalize observable ties
-            // before using the local sequence so parallel merge order cannot change a result.
-            compare_canonical_tie(&a.value, &b.value)
-                .then_with(|| a.separator.cmp(&b.separator))
-                .then(a.sequence.cmp(&b.sequence))
-        });
+        let sorted = self.sorted_indices();
         if func == AggFunc::PercentileDisc {
             let quantile = self.quantile.expect("non-null discrete quantile");
             let idx = sorted[discrete_index(sorted.len(), quantile)];
@@ -751,7 +777,8 @@ impl OrderedCollection {
         } else {
             let mut arr = VariantBuilder::new();
             arr.begin_array();
-            for idx in sorted {
+            let take = self.limit.unwrap_or(usize::MAX);
+            for idx in sorted.into_iter().take(take) {
                 arr.add_scalar(&self.entries[idx].value)
                     .map_err(ExecError::from)?;
             }

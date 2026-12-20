@@ -179,6 +179,38 @@ impl Width {
                 component.date_add(value, subtract)
             })
     }
+
+    pub(in crate::binder) fn eval_range_offset(
+        self,
+    ) -> exn::Result<goose_ir::RangeOffset, SqlError> {
+        let empty = goose_ir::Schema::new(Vec::new());
+        let eval_part = |component: Option<Component>| -> exn::Result<i64, SqlError> {
+            let Some(component) = component else {
+                return Ok(0);
+            };
+            let (_, factor) = component.scale();
+            let typed = goose_function::type_check(component.count, &empty)
+                .map_err(SqlError::from_function)?;
+            let Some(val) = goose_function::FuncRegistry::get().eval_constant_expr(&typed) else {
+                exn::bail!(SqlError::invalid_sql(
+                    "Interval RANGE offset must be a constant"
+                ));
+            };
+            let Some(count) = val.as_integer() else {
+                exn::bail!(SqlError::invalid_sql(
+                    "Interval RANGE offset must be an integer duration"
+                ));
+            };
+            let total = count
+                .checked_mul(i128::from(factor))
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| SqlError::overflow("Interval RANGE offset overflow"))?;
+            Ok(total)
+        };
+        let months = eval_part(self.calendar)?;
+        let micros = eval_part(self.fixed)?;
+        goose_ir::RangeOffset::interval(months, micros).map_err(|e| SqlError::from(e).into())
+    }
 }
 
 fn negate(count: UntypedExpr) -> UntypedExpr {

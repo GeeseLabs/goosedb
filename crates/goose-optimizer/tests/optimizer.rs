@@ -433,6 +433,7 @@ fn test_join_reorder_seeds_by_estimated_rows_not_raw_base_rows() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let windowed = LogicalPlan::Window {
         schema: goose_ir::WindowExpr::stage_schema(

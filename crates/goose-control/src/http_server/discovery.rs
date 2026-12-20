@@ -515,7 +515,11 @@ fn functions(search: &str, offset: usize, limit: usize) -> HttpOut {
             AggFunc::Corr | AggFunc::CovarPop | AggFunc::CovarSamp => "(x, y)",
             AggFunc::ArgMin | AggFunc::ArgMax => "(value, key)",
             AggFunc::StringAgg => "(value[, separator])",
+            AggFunc::ArrayAgg => "(value [IGNORE NULLS] [ORDER BY ...] [LIMIT n])",
+            AggFunc::JsonObjectAgg => "(key, value [IGNORE NULLS])",
             AggFunc::ApproxCountDistinct => "(value[, error])",
+            AggFunc::ApproxPercentile => "(value, quantile)",
+            AggFunc::ApproxQuantiles => "(value, quantiles)",
             AggFunc::Count => "(* | value)",
             _ => "(value)",
         };
@@ -523,9 +527,12 @@ fn functions(search: &str, offset: usize, limit: usize) -> HttpOut {
     }
     for entry in registry.windows() {
         let call = match entry.func {
-            WindowFunc::Lag | WindowFunc::Lead => "(value[, offset[, default]])",
+            WindowFunc::Lag | WindowFunc::Lead => "(value[, offset[, default]]) [IGNORE NULLS]",
+            WindowFunc::FirstValue | WindowFunc::LastValue => "(value) [IGNORE NULLS]",
+            WindowFunc::NthValue => "(value, n) [IGNORE NULLS]",
+            WindowFunc::Ntile => "(buckets)",
             WindowFunc::Count => "(* | value)",
-            func if func.is_rank() => "()",
+            func if func.is_rank() || func.is_distribution() => "()",
             _ => "(value)",
         };
         add(entry.name, "window", call);

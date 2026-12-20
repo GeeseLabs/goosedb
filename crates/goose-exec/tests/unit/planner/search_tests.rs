@@ -216,6 +216,7 @@ fn order_req_elides_redundant_sort_over_unpartitioned_window_and_project_filter(
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
 
     // Window(ORDER BY a ASC) -> Filter(b > 1) -> Project(a AS x, rn) -> Sort(x ASC)
@@ -358,6 +359,7 @@ fn union_branch_coordination_compares_aligned_branches_vs_post_union_exchange() 
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }],
         partition_limit: None,
         schema: win_schema.clone(),
@@ -400,6 +402,7 @@ fn union_branch_coordination_compares_aligned_branches_vs_post_union_exchange() 
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }],
         partition_limit: None,
         schema: win_schema,
@@ -455,6 +458,7 @@ fn plan_with_memo_reuses_caller_memo_and_never_stacks_hash_exchanges() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }],
         partition_limit: None,
         schema: win_schema,
@@ -659,6 +663,7 @@ fn distributed_ordering_parity_across_union_partitioned_window_agg_and_cte() {
                 frame: None,
                 filter: None,
                 data_type: DataType::Int64,
+                ignore_nulls: false,
             }],
             partition_limit: None,
             schema: win_schema,

@@ -185,29 +185,39 @@ async fn empty_table_sample_retains_columns_and_types() {
 async fn functions_filter_before_limiting() {
     let control = ControlPlane::new(Default::default());
     let body = get(&control, "functions?search=PeRcEnTiLe&limit=1", 200).await;
-    assert_eq!(body["total"], 2);
+    assert_eq!(body["total"], 3);
     assert_eq!(body["offset"], 0);
     assert_eq!(body["has_more"], true);
     let results = body["functions"].as_array().unwrap();
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["name"], "percentile_cont");
+    assert_eq!(results[0]["name"], "approx_percentile");
     assert_eq!(results[0]["kind"], "aggregate");
-    assert!(
-        results[0]["signatures"][0]
-            .as_str()
-            .unwrap()
-            .contains("WITHIN GROUP")
-    );
     let page2 = get(
         &control,
         "functions?search=percentile&offset=1&limit=1",
         200,
     )
     .await;
-    assert_eq!(page2["total"], 2);
+    assert_eq!(page2["total"], 3);
     assert_eq!(page2["offset"], 1);
-    assert_eq!(page2["has_more"], false);
-    assert_eq!(page2["functions"][0]["name"], "percentile_disc");
+    assert_eq!(page2["has_more"], true);
+    assert_eq!(page2["functions"][0]["name"], "percentile_cont");
+    assert!(
+        page2["functions"][0]["signatures"][0]
+            .as_str()
+            .unwrap()
+            .contains("WITHIN GROUP")
+    );
+    let page3 = get(
+        &control,
+        "functions?search=percentile&offset=2&limit=1",
+        200,
+    )
+    .await;
+    assert_eq!(page3["total"], 3);
+    assert_eq!(page3["offset"], 2);
+    assert_eq!(page3["has_more"], false);
+    assert_eq!(page3["functions"][0]["name"], "percentile_disc");
     get(&control, "functions?offset=abc", 400).await;
     get(&control, "functions?limit=abc", 400).await;
     let body = get(&control, "functions?search=", 200).await;
@@ -215,6 +225,25 @@ async fn functions_filter_before_limiting() {
     let all = get(&control, "functions?limit=999", 200).await;
     let results = all["functions"].as_array().unwrap();
     assert_eq!(all["total"], results.len());
+    for (name, kind) in [
+        ("ntile", "window"),
+        ("nth_value", "window"),
+        ("percent_rank", "window"),
+        ("cume_dist", "window"),
+        ("approx_percentile", "aggregate"),
+        ("approx_quantiles", "aggregate"),
+        ("json_object_agg", "aggregate"),
+        ("bit_and_agg", "aggregate"),
+        ("bit_or_agg", "aggregate"),
+        ("bit_xor_agg", "aggregate"),
+    ] {
+        assert!(
+            results
+                .iter()
+                .any(|entry| entry["name"] == name && entry["kind"] == kind),
+            "missing discovered {kind} function {name}"
+        );
+    }
     assert!(
         results
             .iter()

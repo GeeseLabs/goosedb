@@ -217,6 +217,7 @@ fn float_sum_to_unbounded_following_is_linear_and_exact() {
         }),
         filter: None,
         data_type: DataType::Float64,
+        ignore_nulls: false,
     }];
     let config = goose_exec::config::ExecutionConfig::default().with_num_drivers(2);
     let started = fastant::Instant::now();
@@ -313,4 +314,184 @@ fn resolve_offset_target_accepts_every_integer_width() {
     let error =
         resolve_offset_target(WindowFunc::Lag, Some(ScalarValue::Float64(1.0)), 0, 5).unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::TypeMismatch);
+}
+
+#[test]
+fn interval_range_offsets_handle_calendar_months_and_extremes() {
+    use goose_ir::ScalarValue::*;
+    let day = |y: i32, m: u32, d: u32| {
+        Date32(i32::try_from(goose_ir::types::days_from_civil_wide(y, m, d)).unwrap())
+    };
+    let one_month = RangeOffset::interval(1, 0).unwrap();
+    // Leap year 2024: Jan 31 + 1 month clamps to Feb 29.
+    assert_eq!(
+        compare_offset(&day(2024, 2, 29), &day(2024, 1, 31), one_month, false),
+        Ordering::Equal
+    );
+    assert_eq!(
+        compare_offset(&day(2024, 2, 28), &day(2024, 1, 31), one_month, false),
+        Ordering::Less
+    );
+    assert_eq!(
+        compare_offset(&day(2024, 3, 1), &day(2024, 1, 31), one_month, false),
+        Ordering::Greater
+    );
+    // Non-leap year 2023: Jan 31 + 1 month clamps to Feb 28.
+    assert_eq!(
+        compare_offset(&day(2023, 2, 28), &day(2023, 1, 31), one_month, false),
+        Ordering::Equal
+    );
+    // Timestamp fixed offset + extreme saturation without overflow.
+    let one_hour = RangeOffset::interval(0, 3_600_000_000).unwrap();
+    assert_eq!(
+        compare_offset(
+            &TimestampMicros(3_600_000_000),
+            &TimestampMicros(0),
+            one_hour,
+            false
+        ),
+        Ordering::Equal
+    );
+    assert_eq!(
+        compare_offset(
+            &TimestampMicros(i64::MIN),
+            &TimestampMicros(i64::MIN),
+            RangeOffset::interval(i64::MAX, 0).unwrap(),
+            true
+        ),
+        Ordering::Greater
+    );
+    assert!(RangeOffset::interval(-1, 0).is_err());
+    assert!(RangeOffset::interval(0, -1).is_err());
+}
+
+#[test]
+fn sliding_ignore_nulls_and_new_window_funcs_linear_on_large_partition() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::test_utils::operators::window::execute_batches;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_ir::SortExpr;
+    use goose_ir::col_typed;
+    use goose_ir::lit;
+
+    let n = 20_000usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("seq", DataType::Int64, false),
+        Field::new("val", DataType::Int64, true),
+    ]));
+    let seq_vals: Vec<ScalarValue> = (0..n as i64).map(ScalarValue::Int64).collect();
+    // Sparse non-nulls every 25 rows.
+    let val_vals: Vec<ScalarValue> = (0..n as i64)
+        .map(|i| {
+            if i % 25 == 0 {
+                ScalarValue::Int64(i * 10)
+            } else {
+                ScalarValue::Null(DataType::Int64)
+            }
+        })
+        .collect();
+    let batch = RowVector::new_with_rows(
+        schema.clone(),
+        vec![
+            Vector::from_scalars(&DataType::Int64, &seq_vals).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &val_vals).unwrap(),
+        ],
+        n,
+    )
+    .unwrap();
+
+    let order = vec![SortExpr::new(
+        col_typed(None, "seq", DataType::Int64),
+        true,
+        false,
+    )];
+    let wide_frame = Some(goose_ir::WindowFrame {
+        units: WindowFrameUnits::Rows,
+        start: Bound::Preceding(2_500),
+        end: Bound::Following(2_500),
+    });
+    let mk = |func: WindowFunc, args, frame, ignore_nulls, dt| WindowExpr {
+        func,
+        args,
+        partition_by: Vec::new(),
+        order_by: order.clone(),
+        frame,
+        filter: None,
+        ignore_nulls,
+        data_type: dt,
+    };
+    let exprs = vec![
+        mk(
+            WindowFunc::FirstValue,
+            vec![col_typed(None, "val", DataType::Int64)],
+            wide_frame,
+            true,
+            DataType::Int64,
+        ),
+        mk(
+            WindowFunc::LastValue,
+            vec![col_typed(None, "val", DataType::Int64)],
+            wide_frame,
+            true,
+            DataType::Int64,
+        ),
+        mk(
+            WindowFunc::NthValue,
+            vec![col_typed(None, "val", DataType::Int64), lit(3i64)],
+            wide_frame,
+            true,
+            DataType::Int64,
+        ),
+        mk(
+            WindowFunc::Lag,
+            vec![col_typed(None, "val", DataType::Int64), lit(1i64)],
+            None,
+            true,
+            DataType::Int64,
+        ),
+        mk(
+            WindowFunc::Lead,
+            vec![col_typed(None, "val", DataType::Int64), lit(1i64)],
+            None,
+            true,
+            DataType::Int64,
+        ),
+    ];
+    let names = ["fv", "lv", "nv3", "lag1", "lead1"];
+    let out_schema = Arc::new(WindowExpr::stage_schema(&exprs, &names, None, &schema).unwrap());
+    let out = execute_batches(
+        &[batch],
+        &schema,
+        &exprs,
+        None,
+        &out_schema,
+        &ExecutionConfig::default().with_num_drivers(1),
+    )
+    .unwrap();
+    let merged = RowVector::concat(out_schema, &out).unwrap();
+    assert_eq!(merged.num_rows, n);
+    // Spot-check row 5000: frame is [2500, 7500], first non-null = 2500 -> 25000,
+    // last = 7500 -> 75000, 3rd non-null = 2550 -> 25500, lag1 = 4975 -> 49750, lead1 = 5025 ->
+    // 50250.
+    assert_eq!(
+        merged.column(2).get_scalar(5000),
+        ScalarValue::Int64(25_000)
+    );
+    assert_eq!(
+        merged.column(3).get_scalar(5000),
+        ScalarValue::Int64(75_000)
+    );
+    assert_eq!(
+        merged.column(4).get_scalar(5000),
+        ScalarValue::Int64(25_500)
+    );
+    assert_eq!(
+        merged.column(5).get_scalar(5000),
+        ScalarValue::Int64(49_750)
+    );
+    assert_eq!(
+        merged.column(6).get_scalar(5000),
+        ScalarValue::Int64(50_250)
+    );
 }

@@ -43,6 +43,7 @@ fn window_distinct_and_set_require_colocated_rows() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }],
         schema: schema.clone(),
     };
@@ -159,6 +160,7 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let mut partial_win = P::Window {
         input: Box::new(source.clone()),
@@ -206,6 +208,8 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         filter: None,
         order_by: vec![],
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     };
     let mut lower_rollup = P::HashAgg {
         input: Box::new(lower_expand),
@@ -308,6 +312,8 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
             filter: None,
             order_by: vec![],
             data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         }],
         mode: HashAggMode::RollupPrunedPartial(Box::new(
             crate::operators::hash_agg::RollupPruneSpec {
@@ -321,6 +327,7 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
                     frame: None,
                     filter: None,
                     data_type: DataType::Int64,
+                    ignore_nulls: false,
                 }],
                 partition_limit: 5,
             },

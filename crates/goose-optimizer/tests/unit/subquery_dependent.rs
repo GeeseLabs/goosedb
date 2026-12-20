@@ -150,6 +150,8 @@ fn dependent_count_restore_preserves_non_null_schema_invariant() {
             order_by: vec![],
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         }],
         schema: Schema::new(vec![count_field]),
     };
@@ -339,6 +341,7 @@ fn dependent_grouping_sets_with_default_groups_rebinds_empty_groups_schema() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }],
         partition_limit: None,
         schema: Schema::new(vec![agg_c0, gsid, win_field.clone()]),

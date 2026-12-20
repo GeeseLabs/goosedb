@@ -118,6 +118,14 @@ impl Column {
         };
         self.present(valid);
     }
+    pub(super) fn float(&mut self, v: f64, valid: bool) {
+        if let Output::Double(b) = &mut self.values {
+            b.push(v)
+        } else {
+            unreachable!()
+        };
+        self.present(valid);
+    }
     pub(super) fn scalar(&mut self, v: ScalarValue) -> exn::Result<(), ExecError> {
         let valid = !v.is_null();
         match (&mut self.values, v) {
@@ -204,6 +212,15 @@ pub enum OffsetTarget {
     InBounds(usize),
     OutOfBounds,
     Null,
+}
+
+impl OffsetTarget {
+    pub fn map_in_bounds(self, f: impl FnOnce(usize) -> usize) -> Self {
+        match self {
+            Self::InBounds(i) => Self::InBounds(f(i)),
+            other => other,
+        }
+    }
 }
 
 pub fn resolve_offset_target(
@@ -453,29 +470,54 @@ impl FrameBounds {
             return Ok(self.interval());
         }
         let order = &expr.order_by[0];
+        let is_timestamp = matches!(current, ScalarValue::TimestampMicros(_));
         for (i, bound) in [lo, hi].into_iter().enumerate() {
             let pos = &mut self.positions[i];
             if bound == Bound::CurrentRow {
                 *pos = if i == 0 { peer.start } else { peer.end };
                 continue;
             }
-            *pos = (*pos).max(base);
-            while *pos < partition.end {
-                let candidate = key(i, *pos)?;
-                let before = if candidate.is_null() {
+            let is_before = |candidate: &ScalarValue| -> bool {
+                if candidate.is_null() {
                     order.nulls_first
                 } else if let Some(offset) = bound.offset() {
                     let subtract = bound.is_preceding() == order.asc;
-                    let cmp = compare_offset(&candidate, &current, offset, subtract);
+                    let cmp = compare_offset(candidate, &current, offset, subtract);
                     let cmp = if order.asc { cmp } else { cmp.reverse() };
                     cmp.is_lt() || (i == 1 && cmp.is_eq())
                 } else {
                     bound == Bound::UnboundedFollowing
-                };
-                if !before {
-                    break;
                 }
-                *pos += 1;
+            };
+            // Calendar-month clamping on TimestampMicros preserves time-of-day, so
+            // `current +/- months` is not monotonic across consecutive peers.
+            let non_monotonic = is_timestamp
+                && matches!(
+                    bound.offset(),
+                    Some(RangeOffset::Interval { months, .. }) if months != 0
+                );
+            if non_monotonic {
+                let mut left = base;
+                let mut right = partition.end;
+                while left < right {
+                    let mid = left + (right - left) / 2;
+                    let candidate = key(i, mid)?;
+                    if is_before(&candidate) {
+                        left = mid + 1;
+                    } else {
+                        right = mid;
+                    }
+                }
+                *pos = left;
+            } else {
+                *pos = (*pos).max(base);
+                while *pos < partition.end {
+                    let candidate = key(i, *pos)?;
+                    if !is_before(&candidate) {
+                        break;
+                    }
+                    *pos += 1;
+                }
             }
         }
         Ok(self.interval())
@@ -544,6 +586,36 @@ fn compare_float_sum(terms: [f64; 3], n: u128, scale: i8) -> Ordering {
     carry.cmp(&0).then(remainder.cmp(&0))
 }
 
+pub(super) fn ntile_bucket(index: usize, total: usize, n: i64) -> exn::Result<i64, ExecError> {
+    if n <= 0 {
+        exn::bail!(ExecError::invalid_sql(
+            "NTILE bucket count must be positive"
+        ));
+    }
+    let buckets = n as u128;
+    let total = total as u128;
+    let idx = index as u128;
+    let base = total / buckets;
+    let rem = total % buckets;
+    let split = rem * (base + 1);
+    let bucket = if idx < split {
+        idx / (base + 1) + 1
+    } else {
+        rem + (idx - split) / base + 1
+    };
+    Ok(bucket as i64)
+}
+
+fn temporal_micros(value: &ScalarValue) -> Option<i128> {
+    match value {
+        ScalarValue::Date32(days) => {
+            Some(i128::from(*days) * i128::from(goose_function::temporal::MICROS_PER_DAY))
+        }
+        ScalarValue::TimestampMicros(micros) => Some(i128::from(*micros)),
+        _ => None,
+    }
+}
+
 /// Compare a key to current +/- offset. Decimal differences can span 39
 /// digits, so compare unsigned magnitudes and only scale the coarser side.
 pub fn compare_offset(
@@ -552,6 +624,35 @@ pub fn compare_offset(
     offset: RangeOffset,
     subtract: bool,
 ) -> Ordering {
+    if let RangeOffset::Interval { months, micros } = offset {
+        let cur = temporal_micros(current).expect("temporal ORDER BY key");
+        let cand = temporal_micros(candidate).expect("same temporal ORDER BY type");
+        let shifted = if months != 0 {
+            let signed_months = if subtract { -months } else { months };
+            match goose_function::temporal::date_add(
+                goose_ir::types::TemporalUnit::Month,
+                signed_months,
+                cur,
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    return if subtract {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    };
+                }
+            }
+        } else {
+            cur
+        };
+        let target = if subtract {
+            shifted - i128::from(micros)
+        } else {
+            shifted + i128::from(micros)
+        };
+        return cand.cmp(&target);
+    }
     let float = |v: &ScalarValue| match v {
         ScalarValue::Float32(x) => f64::from(*x),
         ScalarValue::Float64(x) => *x,
@@ -566,6 +667,7 @@ pub fn compare_offset(
             RangeOffset::Exact(n, s) => compare_float_difference(y, x, n as u128, s),
             RangeOffset::Float(f) if subtract => compare_float_offset(x, y, f.0).reverse(),
             RangeOffset::Float(f) => compare_float_offset(y, x, f.0),
+            RangeOffset::Interval { .. } => unreachable!(),
         };
     };
     let (y, _) = decimal::coefficient(candidate).expect("same ORDER BY type");
@@ -584,6 +686,7 @@ pub fn compare_offset(
                 }
             }
             RangeOffset::Float(f) => compare_float_difference(f.0, 0.0, distance, scale).reverse(),
+            RangeOffset::Interval { .. } => unreachable!(),
         }
     };
     if subtract { cmp.reverse() } else { cmp }
@@ -619,25 +722,142 @@ pub fn compute(
         }
         return Ok(());
     }
+    if func == WindowFunc::Ntile {
+        let buckets = w.values.as_ref().unwrap();
+        let total = rows.len();
+        for (i, &r) in rows.iter().enumerate() {
+            match buckets.get_scalar(r as usize) {
+                ScalarValue::Null(_) => out.integer(0, false),
+                ScalarValue::Int64(n) => out.integer(ntile_bucket(i, total, n)?, true),
+                other => {
+                    let Some(n) = other.as_integer().and_then(|v| i64::try_from(v).ok()) else {
+                        exn::bail!(ExecError::type_mismatch(
+                            "NTILE requires an integer bucket count"
+                        ));
+                    };
+                    out.integer(ntile_bucket(i, total, n)?, true);
+                }
+            }
+        }
+        return Ok(());
+    }
+    if func.is_distribution() {
+        let total = rows.len();
+        for peer in peers {
+            let val = match func {
+                WindowFunc::PercentRank => {
+                    if total <= 1 {
+                        0.0
+                    } else {
+                        (peer.start as f64) / ((total - 1) as f64)
+                    }
+                }
+                WindowFunc::CumeDist => (peer.end as f64) / (total as f64),
+                _ => unreachable!(),
+            };
+            for _ in peer.clone() {
+                out.float(val, true);
+            }
+        }
+        return Ok(());
+    }
     let mut bounds = FrameBounds::default();
     let mut frame = |i, peer: &std::ops::Range<usize>| {
         bounds.get(w.expr, i, peer, &(0..rows.len()), |_, at| {
             Ok(ordering[0].get_scalar(rows[at] as usize))
         })
     };
-    if matches!(func, WindowFunc::FirstValue | WindowFunc::LastValue) {
+    if matches!(
+        func,
+        WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue
+    ) {
         let values = w.values.as_ref().unwrap();
-        for peer in peers {
-            for i in peer.clone() {
-                let (a, b) = frame(i, peer)?;
-                let row = (a < b).then(|| {
-                    rows[if func == WindowFunc::FirstValue {
-                        a
+        let nth_arg = w.offsets.as_ref();
+        let resolve_nth = |row_idx: usize| -> exn::Result<Option<usize>, ExecError> {
+            match nth_arg.unwrap().get_scalar(row_idx) {
+                ScalarValue::Null(_) => Ok(None),
+                ScalarValue::Int64(n) if n <= 0 => {
+                    exn::bail!(ExecError::invalid_sql("NTH_VALUE index must be positive"))
+                }
+                ScalarValue::Int64(n) => Ok(usize::try_from(n - 1).ok()),
+                other => match other.as_integer() {
+                    Some(n) if n <= 0 => {
+                        exn::bail!(ExecError::invalid_sql("NTH_VALUE index must be positive"))
+                    }
+                    Some(n) => Ok(usize::try_from(n - 1).ok()),
+                    None => exn::bail!(ExecError::type_mismatch(
+                        "NTH_VALUE index must be an integer"
+                    )),
+                },
+            }
+        };
+        if w.expr.ignore_nulls {
+            let non_nulls: Vec<usize> = (0..rows.len())
+                .filter(|&j| !values.is_null(rows[j] as usize))
+                .collect();
+            let mut nn_lo = 0usize;
+            let mut nn_hi = 0usize;
+            let mut prev_a = 0usize;
+            let mut prev_b = 0usize;
+            for peer in peers {
+                for i in peer.clone() {
+                    let (a, b) = frame(i, peer)?;
+                    if a < prev_a {
+                        nn_lo = non_nulls.partition_point(|&p| p < a);
                     } else {
-                        b - 1
-                    }] as usize
-                });
-                out.gather(values, row);
+                        while nn_lo < non_nulls.len() && non_nulls[nn_lo] < a {
+                            nn_lo += 1;
+                        }
+                    }
+                    if b < prev_b {
+                        nn_hi = non_nulls.partition_point(|&p| p < b).max(nn_lo);
+                    } else {
+                        if nn_hi < nn_lo {
+                            nn_hi = nn_lo;
+                        }
+                        while nn_hi < non_nulls.len() && non_nulls[nn_hi] < b {
+                            nn_hi += 1;
+                        }
+                    }
+                    prev_a = a;
+                    prev_b = b;
+                    let row = match func {
+                        WindowFunc::FirstValue => {
+                            (nn_lo < nn_hi).then(|| rows[non_nulls[nn_lo]] as usize)
+                        }
+                        WindowFunc::LastValue => {
+                            (nn_lo < nn_hi).then(|| rows[non_nulls[nn_hi - 1]] as usize)
+                        }
+                        WindowFunc::NthValue => match resolve_nth(rows[i] as usize)? {
+                            Some(off) => nn_lo
+                                .checked_add(off)
+                                .filter(|&idx| idx < nn_hi)
+                                .map(|idx| rows[non_nulls[idx]] as usize),
+                            None => None,
+                        },
+                        _ => unreachable!(),
+                    };
+                    out.gather(values, row);
+                }
+            }
+        } else {
+            for peer in peers {
+                for i in peer.clone() {
+                    let (a, b) = frame(i, peer)?;
+                    let row = match func {
+                        WindowFunc::FirstValue => (a < b).then(|| rows[a] as usize),
+                        WindowFunc::LastValue => (a < b).then(|| rows[b - 1] as usize),
+                        WindowFunc::NthValue => match resolve_nth(rows[i] as usize)? {
+                            Some(off) => a
+                                .checked_add(off)
+                                .filter(|&pos| pos < b)
+                                .map(|pos| rows[pos] as usize),
+                            None => None,
+                        },
+                        _ => unreachable!(),
+                    };
+                    out.gather(values, row);
+                }
             }
         }
         return Ok(());
@@ -670,7 +890,12 @@ pub fn compute(
     for peer in peers {
         for i in peer.clone() {
             let (a, b) = frame(i, peer)?;
+            let regressed = a < start || b < end;
             if let Some(compare) = &compare_extremum {
+                if regressed {
+                    extremum.clear();
+                    end = a;
+                }
                 while extremum.front().is_some_and(|p| *p < a) {
                     extremum.pop_front();
                 }
@@ -696,6 +921,11 @@ pub fn compute(
             } else if func == WindowFunc::Count
                 || numeric && matches!(func, WindowFunc::Sum | WindowFunc::Avg)
             {
+                if regressed {
+                    acc = SlidingNumericAcc::default();
+                    start = a;
+                    end = a;
+                }
                 for &r in &rows[start..a.min(end)] {
                     let r = r as usize;
                     if valid(r) {
@@ -710,7 +940,7 @@ pub fn compute(
                 }
                 out.scalar(acc.finalize_scalar(func, &spec.input_type, &spec.output_type)?)?;
             } else {
-                if start != a {
+                if start != a || b < end {
                     slot = AggSlot::new(spec);
                     end = a;
                 }
@@ -736,13 +966,54 @@ fn offset_values(
     out: &mut Column,
 ) -> exn::Result<(), ExecError> {
     let source = w.values.as_ref().unwrap();
-    let target = |i, row| {
-        resolve_offset_target(
-            w.expr.func,
-            w.offsets.as_ref().map(|v| v.get_scalar(row)),
-            i,
-            rows.len(),
-        )
+    let (non_nulls, prefix_non_null) = if w.expr.ignore_nulls {
+        let mut nn = Vec::new();
+        let mut prefix = Vec::with_capacity(rows.len() + 1);
+        prefix.push(0usize);
+        for (i, &r) in rows.iter().enumerate() {
+            if !source.is_null(r as usize) {
+                nn.push(i);
+            }
+            prefix.push(nn.len());
+        }
+        (Some(nn), Some(prefix))
+    } else {
+        (None, None)
+    };
+    let target = |i, row| -> exn::Result<OffsetTarget, ExecError> {
+        let raw_offset = w.offsets.as_ref().map(|v| v.get_scalar(row));
+        if !w.expr.ignore_nulls {
+            return resolve_offset_target(w.expr.func, raw_offset, i, rows.len());
+        }
+        let step = match raw_offset {
+            None => 1usize,
+            Some(ScalarValue::Null(_)) => return Ok(OffsetTarget::Null),
+            Some(v) => {
+                let Some(n) = v.as_integer() else {
+                    exn::bail!(ExecError::type_mismatch("Window offset must be an integer"));
+                };
+                if n < 0 {
+                    exn::bail!(ExecError::invalid_sql("Window offset must be non-negative"));
+                }
+                match usize::try_from(n) {
+                    Ok(k) => k,
+                    Err(_) => return Ok(OffsetTarget::OutOfBounds),
+                }
+            }
+        };
+        if step == 0 {
+            return Ok(OffsetTarget::InBounds(i));
+        }
+        let nn = non_nulls.as_ref().unwrap();
+        let prefix = prefix_non_null.as_ref().unwrap();
+        let found = if w.expr.func == WindowFunc::Lag {
+            prefix[i].checked_sub(step).map(|idx| nn[idx])
+        } else {
+            prefix[i + 1]
+                .checked_add(step - 1)
+                .and_then(|idx| nn.get(idx).copied())
+        };
+        Ok(found.map_or(OffsetTarget::OutOfBounds, OffsetTarget::InBounds))
     };
     if let Some(default) = w.expr.args.get(2) {
         let mut misses = Vec::new();

@@ -110,6 +110,8 @@ impl Rewrite {
             func,
             args,
             distinct: false,
+            ignore_nulls: false,
+            limit: None,
             filter: None,
             order_by,
             data_type,
@@ -258,6 +260,7 @@ fn row_window(
         order_by: Vec::new(),
         frame: None,
         filter: None,
+        ignore_nulls: false,
     }
 }
 
@@ -284,6 +287,8 @@ impl Rewrite {
             func,
             args,
             distinct: false,
+            ignore_nulls: false,
+            limit: None,
             order_by,
             filter,
             data_type,

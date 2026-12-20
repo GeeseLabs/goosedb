@@ -147,6 +147,44 @@ pub fn type_check_window(
             .validate_order(&order_by, schema)
             .map_err(FunctionError::from_ir)?;
     }
+    if w.ignore_nulls && !w.func.supports_null_treatment() {
+        exn::bail!(FunctionError::invalid_sql(format!(
+            "IGNORE NULLS is not supported for {:?}",
+            w.func
+        )));
+    }
+    if w.func == goose_ir::WindowFunc::Ntile
+        && let Some(buckets) = args.get_mut(0)
+    {
+        let ty = buckets.get_type();
+        if !ty.is_integer() && ty != DataType::Null {
+            exn::bail!(FunctionError::type_mismatch(format!(
+                "NTILE requires an integer bucket count, got {ty}"
+            )));
+        }
+        *buckets = coerce_to(buckets.clone(), &DataType::Int64);
+        if matches!(reg.eval_constant_expr(buckets), Some(ScalarValue::Int64(n)) if n <= 0) {
+            exn::bail!(FunctionError::invalid_sql(
+                "NTILE bucket count must be positive"
+            ));
+        }
+    }
+    if w.func == goose_ir::WindowFunc::NthValue
+        && let Some(nth) = args.get_mut(1)
+    {
+        let ty = nth.get_type();
+        if !ty.is_integer() && ty != DataType::Null {
+            exn::bail!(FunctionError::type_mismatch(format!(
+                "NTH_VALUE index must be an integer, got {ty}"
+            )));
+        }
+        *nth = coerce_to(nth.clone(), &DataType::Int64);
+        if matches!(reg.eval_constant_expr(nth), Some(ScalarValue::Int64(n)) if n <= 0) {
+            exn::bail!(FunctionError::invalid_sql(
+                "NTH_VALUE index must be positive"
+            ));
+        }
+    }
     if w.func.is_offset() {
         if let Some(offset) = args.get_mut(1) {
             *offset = coerce_to(offset.clone(), &DataType::Int64);
@@ -189,6 +227,7 @@ pub fn type_check_window(
         order_by,
         frame: w.frame,
         filter,
+        ignore_nulls: w.ignore_nulls,
         data_type,
     })
 }
@@ -408,11 +447,28 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             func,
             args,
             distinct,
+            ignore_nulls,
+            limit,
             filter,
         } => {
             let mut typed = Vec::with_capacity(args.len());
             for a in std::mem::take(args) {
                 typed.push(type_check(a, schema)?);
+            }
+            if *ignore_nulls && !func.supports_ignore_nulls() {
+                exn::bail!(FunctionError::invalid_sql(format!(
+                    "IGNORE NULLS is not supported for {func}"
+                )));
+            }
+            if limit.is_some() && !func.supports_limit() {
+                exn::bail!(FunctionError::invalid_sql(format!(
+                    "LIMIT is not supported for {func}"
+                )));
+            }
+            if *limit == Some(0) {
+                exn::bail!(FunctionError::invalid_sql(
+                    "ARRAY_AGG LIMIT must be positive"
+                ));
             }
             if *distinct && func.is_extended() && *func != goose_ir::AggFunc::StddevSampCentered {
                 exn::bail!(FunctionError::invalid_sql(format!(
@@ -428,9 +484,14 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                     .map(|arg| coerce_to(arg, &DataType::Utf8))
                     .collect();
             }
+            if *func == goose_ir::AggFunc::JsonObjectAgg && typed.len() == 2 {
+                typed[0] = coerce_to(typed[0].clone(), &DataType::Utf8);
+            }
             if matches!(
                 func,
-                goose_ir::AggFunc::PercentileCont | goose_ir::AggFunc::PercentileDisc
+                goose_ir::AggFunc::PercentileCont
+                    | goose_ir::AggFunc::PercentileDisc
+                    | goose_ir::AggFunc::ApproxPercentile
             ) && typed.len() == 2
             {
                 let ty = typed[1].get_type();
@@ -442,7 +503,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                 let quantile = coerce_to(typed[1].clone(), &DataType::Float64);
                 typed[1] = Expr::Literal(match reg.eval_constant_expr(&quantile) {
                     Some(ScalarValue::Null(_)) => ScalarValue::Null(DataType::Float64),
-                    Some(ScalarValue::Float64(q)) if (0.0..=1.0).contains(&q) => {
+                    Some(ScalarValue::Float64(q)) if q.is_finite() && (0.0..=1.0).contains(&q) => {
                         ScalarValue::Float64(q)
                     }
                     Some(ScalarValue::Float64(_)) => exn::bail!(FunctionError::invalid_sql(
@@ -450,6 +511,50 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                     )),
                     _ => exn::bail!(FunctionError::invalid_sql(
                         "The quantile must be a numeric constant"
+                    )),
+                });
+            }
+            if *func == goose_ir::AggFunc::ApproxQuantiles && typed.len() == 2 {
+                let ty = typed[1].get_type();
+                if !matches!(ty, DataType::Variant | DataType::Null) {
+                    exn::bail!(FunctionError::invalid_sql(
+                        "APPROX_QUANTILES requires a constant array of quantiles between zero and one"
+                    ));
+                }
+                typed[1] = Expr::Literal(match reg.eval_constant_expr(&typed[1]) {
+                    Some(ScalarValue::Null(_)) => ScalarValue::Null(DataType::Variant),
+                    Some(ScalarValue::Variant(v)) => {
+                        let goose_ir::VariantRef::Array(items) = v.as_ref() else {
+                            exn::bail!(FunctionError::invalid_sql(
+                                "APPROX_QUANTILES requires a constant array of quantiles between zero and one"
+                            ));
+                        };
+                        let mut builder = goose_ir::VariantBuilder::new();
+                        builder.begin_array();
+                        for elem in items.iter() {
+                            let q = match elem {
+                                goose_ir::VariantRef::Int(n) => n as f64,
+                                goose_ir::VariantRef::UInt(n) => n as f64,
+                                goose_ir::VariantRef::Float(f) => f,
+                                goose_ir::VariantRef::Decimal(v, s) => {
+                                    (v as f64) / 10f64.powi(i32::from(s))
+                                }
+                                _ => exn::bail!(FunctionError::invalid_sql(
+                                    "APPROX_QUANTILES elements must be finite numbers between zero and one"
+                                )),
+                            };
+                            if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+                                exn::bail!(FunctionError::invalid_sql(
+                                    "APPROX_QUANTILES elements must be finite numbers between zero and one"
+                                ));
+                            }
+                            builder.add_f64(q);
+                        }
+                        builder.end_array().map_err(FunctionError::from_ir)?;
+                        ScalarValue::Variant(builder.finish().map_err(FunctionError::from_ir)?)
+                    }
+                    _ => exn::bail!(FunctionError::invalid_sql(
+                        "APPROX_QUANTILES requires a constant array of quantiles between zero and one"
                     )),
                 });
             }
@@ -517,6 +622,8 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                 args: typed,
                 order_by,
                 distinct: *distinct,
+                ignore_nulls: *ignore_nulls,
+                limit: *limit,
                 filter,
                 data_type,
             })

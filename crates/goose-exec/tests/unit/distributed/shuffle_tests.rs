@@ -395,6 +395,8 @@ fn partial_passthrough_shuffle_preserves_reproducible_bucket_digests_across_atte
         filter: None,
         order_by: vec![],
         data_type: DataType::Decimal(38, 2),
+        ignore_nulls: false,
+        limit: None,
     };
     let spec = crate::operators::hash_agg::AggSpec::from_expr(&aggr_expr, &schema).unwrap();
     let mut partial_fields = vec![Field::new("k", DataType::Int64, false)];

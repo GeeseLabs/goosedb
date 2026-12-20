@@ -320,6 +320,7 @@ fn window_expr(
             frame,
             filter: None,
             data_type,
+            ignore_nulls: false,
         },
     )
 }
@@ -1782,6 +1783,7 @@ fn combine_set_plans(
                         frame: None,
                         filter: None,
                         data_type: DataType::Int64,
+                        ignore_nulls: false,
                     }],
                     partition_limit: None,
                     schema: ws.clone(),

@@ -743,6 +743,8 @@ pub(super) fn try_match_stacked_witness(
             func,
             args: vec![col_ref(val_field)],
             distinct: false,
+            ignore_nulls: false,
+            limit: None,
             filter: None,
             order_by: vec![],
             data_type: val_field.data_type.clone(),

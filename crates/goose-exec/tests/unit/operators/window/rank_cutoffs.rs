@@ -82,6 +82,7 @@ fn previous_batches_keep_ties_new_partitions_nulls_and_selected_rows() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let pool = MemoryPool::new(1 << 20);
     let mut state = None;
@@ -185,6 +186,7 @@ fn dictionary_and_constant_partition_columns_filter_rows_identically_to_flat() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let pool = MemoryPool::new(1 << 20);
     let mut dict_state = None;

@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+
 use datasketches::hll::HllSketch;
 use datasketches::hll::HllType;
 use datasketches::hll::HllUnion;
+use datasketches::tdigest::TDigestMut;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -34,6 +37,7 @@ use crate::error::ExecError;
 
 // The vector format uses 32-bit offsets for variable-width values.
 const MAX_VALUE_BYTES: usize = i32::MAX as usize;
+const TDIGEST_K: u16 = 200;
 
 #[derive(Clone)]
 struct Sketch(HllUnion, u8);
@@ -41,6 +45,17 @@ struct Sketch(HllUnion, u8);
 impl std::fmt::Debug for Sketch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Hll").field(&self.0.estimate()).finish()
+    }
+}
+
+#[derive(Clone)]
+struct Digest(TDigestMut);
+
+impl std::fmt::Debug for Digest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TDigest")
+            .field(&self.0.total_weight())
+            .finish()
     }
 }
 
@@ -57,8 +72,20 @@ enum State {
         builder: VariantBuilder,
         count: usize,
         encoded: usize,
+        ignore_nulls: bool,
+        limit: Option<usize>,
     },
+    JsonObject {
+        entries: BTreeMap<String, VariantValue>,
+        heap_bytes: usize,
+        ignore_nulls: bool,
+    },
+    Bitwise(Option<u64>),
     Sketch(Sketch),
+    TDigest {
+        digest: Digest,
+        quantiles: Option<Vec<f64>>,
+    },
     Samples {
         samples: Vec<f64>,
         quantile: Option<f64>,
@@ -88,9 +115,14 @@ impl ExtendedAgg {
                     spec.quantile(),
                 ))
             }
-            func if func.accepts_order_by() && !spec.order_by.is_empty() => State::Collection(
-                OrderedCollection::new(spec.order_by.clone(), spec.quantile()),
-            ),
+            func if func.accepts_order_by() && !spec.order_by.is_empty() => {
+                State::Collection(OrderedCollection::new(
+                    spec.order_by.clone(),
+                    spec.quantile(),
+                    spec.ignore_nulls,
+                    spec.limit,
+                ))
+            }
             AggFunc::StringAgg => State::String(None),
             AggFunc::ArrayAgg => {
                 let mut builder = VariantBuilder::new();
@@ -99,8 +131,16 @@ impl ExtendedAgg {
                     builder,
                     count: 0,
                     encoded: 12,
+                    ignore_nulls: spec.ignore_nulls,
+                    limit: spec.limit,
                 }
             }
+            AggFunc::JsonObjectAgg => State::JsonObject {
+                entries: BTreeMap::new(),
+                heap_bytes: 0,
+                ignore_nulls: spec.ignore_nulls,
+            },
+            AggFunc::BitAndAgg | AggFunc::BitOrAgg | AggFunc::BitXorAgg => State::Bitwise(None),
             AggFunc::ApproxCountDistinct => {
                 let precision = spec.hll_precision();
                 State::Sketch(Sketch(
@@ -108,6 +148,10 @@ impl ExtendedAgg {
                     precision,
                 ))
             }
+            AggFunc::ApproxPercentile | AggFunc::ApproxQuantiles => State::TDigest {
+                digest: Digest(TDigestMut::new(TDIGEST_K).expect("valid TDigest k")),
+                quantiles: spec.quantiles(),
+            },
             AggFunc::Median | AggFunc::PercentileCont => State::Samples {
                 samples: Vec::new(),
                 quantile: spec.quantile(),
@@ -137,7 +181,24 @@ impl ExtendedAgg {
             State::Array {
                 builder, encoded, ..
             } => builder.allocated_bytes().max(*encoded),
+            State::JsonObject {
+                entries,
+                heap_bytes,
+                ..
+            } => entries
+                .len()
+                .saturating_mul(std::mem::size_of::<(String, VariantValue)>().saturating_add(32))
+                .saturating_add(*heap_bytes),
+            State::Bitwise(_) => 0,
             State::Sketch(sketch) => sketch.0.estimated_size(),
+            State::TDigest { digest, quantiles } => {
+                digest
+                    .0
+                    .estimated_size()
+                    .saturating_add(quantiles.as_ref().map_or(0, |q| {
+                        q.capacity().saturating_mul(std::mem::size_of::<f64>())
+                    }))
+            }
             State::Samples { samples, .. } => samples
                 .capacity()
                 .saturating_mul(std::mem::size_of::<f64>()),
@@ -166,7 +227,9 @@ impl ExtendedAgg {
         {
             return;
         }
-        if !self.overflow && (self.func == AggFunc::ArrayAgg || !value.is_null()) {
+        if !self.overflow
+            && ((self.func == AggFunc::ArrayAgg && !state.ignore_nulls()) || !value.is_null())
+        {
             state.push(
                 value,
                 if self.func == AggFunc::StringAgg {
@@ -315,8 +378,16 @@ impl ExtendedAgg {
                 builder,
                 count,
                 encoded,
+                ignore_nulls,
+                limit,
             } if *input_type == DataType::Utf8 => {
+                if limit.is_some_and(|k| *count >= k) {
+                    return;
+                }
                 let text = value.text_at(row);
+                if text.is_none() && *ignore_nulls {
+                    return;
+                }
                 let bytes = text.map_or(0, str::len).saturating_add(24);
                 if encoded.saturating_add(bytes) > MAX_VALUE_BYTES {
                     self.overflow = true;
@@ -332,6 +403,34 @@ impl ExtendedAgg {
                 }
                 *count += 1;
                 *encoded += bytes;
+            }
+            State::TDigest { digest, quantiles } => {
+                if quantiles.is_none() {
+                    return;
+                }
+                match value.numeric_f64_at(row) {
+                    Some(None) => {}
+                    Some(Some(x)) => digest.0.update(x),
+                    None => self.add(&value.scalar_at(row), None),
+                }
+            }
+            State::JsonObject {
+                entries,
+                heap_bytes,
+                ignore_nulls,
+            } => {
+                let Some(key) = value.text_at(row) else {
+                    return;
+                };
+                let val = extra
+                    .map(|v| v.scalar_at(row))
+                    .unwrap_or(ScalarValue::Null(DataType::Null));
+                if *ignore_nulls && val.is_null() {
+                    return;
+                }
+                if !insert_json_entry(entries, heap_bytes, key, &val) {
+                    self.overflow = true;
+                }
             }
             _ => self.add(
                 &value.scalar_at(row),
@@ -430,7 +529,12 @@ impl ExtendedAgg {
                 builder,
                 count,
                 encoded,
+                ignore_nulls,
+                limit,
             } => {
+                if (*ignore_nulls && value.is_null()) || limit.is_some_and(|k| *count >= k) {
+                    return;
+                }
                 let bytes = value_bytes(value).saturating_add(24);
                 if encoded.saturating_add(bytes) > MAX_VALUE_BYTES {
                     self.overflow = true;
@@ -443,7 +547,40 @@ impl ExtendedAgg {
                 *count += 1;
                 *encoded += bytes;
             }
+            State::JsonObject {
+                entries,
+                heap_bytes,
+                ignore_nulls,
+            } => {
+                let ScalarValue::Utf8(key) = value else {
+                    return;
+                };
+                let val = extra.cloned().unwrap_or(ScalarValue::Null(DataType::Null));
+                if *ignore_nulls && val.is_null() {
+                    return;
+                }
+                if !insert_json_entry(entries, heap_bytes, key, &val) {
+                    self.overflow = true;
+                }
+            }
+            State::Bitwise(slot) => {
+                let Some(bits) = scalar_as_bits(value) else {
+                    return;
+                };
+                *slot = Some(match *slot {
+                    Some(prev) => combine_bits(self.func, prev, bits),
+                    None => bits,
+                });
+            }
             State::Sketch(sketch) => sketch.0.update_value(value),
+            State::TDigest { digest, quantiles } => {
+                if quantiles.is_none() {
+                    return;
+                }
+                if let Some(x) = scalar_as_f64(value) {
+                    digest.0.update(x);
+                }
+            }
             State::Samples { samples, quantile } => {
                 if quantile.is_none() {
                     return;
@@ -500,28 +637,50 @@ impl ExtendedAgg {
                 };
                 self.overflow |= !add_string(slot, value, sep);
             }
-            State::Array { count, encoded, .. } if *count > 0 => {
-                let State::Array {
-                    encoded: own_bytes, ..
-                } = &self.state
+            State::Array { count, .. } if *count > 0 => match other.array_value() {
+                Ok(Some(array)) => self.merge_array(&array),
+                Ok(None) => {}
+                Err(_) => self.overflow = true,
+            },
+            State::JsonObject {
+                entries: src_entries,
+                ..
+            } if !src_entries.is_empty() => {
+                let State::JsonObject {
+                    entries,
+                    heap_bytes,
+                    ..
+                } = &mut self.state
                 else {
                     unreachable!()
                 };
-                if own_bytes.saturating_add(*encoded) > MAX_VALUE_BYTES {
-                    self.overflow = true;
-                } else {
-                    match other.array_value() {
-                        Ok(Some(array)) => self.merge_array(&array),
-                        Ok(None) => {}
-                        Err(_) => self.overflow = true,
+                for (k, v) in src_entries {
+                    if !insert_json_variant(entries, heap_bytes, k, v.clone()) {
+                        self.overflow = true;
+                        break;
                     }
                 }
+            }
+            State::Bitwise(Some(bits)) => {
+                let State::Bitwise(slot) = &mut self.state else {
+                    unreachable!()
+                };
+                *slot = Some(match *slot {
+                    Some(prev) => combine_bits(self.func, prev, *bits),
+                    None => *bits,
+                });
             }
             State::Sketch(other) => {
                 let State::Sketch(sketch) = &mut self.state else {
                     unreachable!()
                 };
                 sketch.0.update(&other.0.to_sketch(HllType::Hll8));
+            }
+            State::TDigest { digest: src, .. } => {
+                let State::TDigest { digest, .. } = &mut self.state else {
+                    unreachable!()
+                };
+                digest.0.merge(&src.0);
             }
             State::Samples { samples: src, .. } => {
                 let State::Samples { samples, .. } = &mut self.state else {
@@ -555,6 +714,8 @@ impl ExtendedAgg {
             builder,
             count,
             encoded,
+            limit,
+            ..
         } = &mut self.state
         else {
             unreachable!()
@@ -562,22 +723,46 @@ impl ExtendedAgg {
         let VariantRef::Array(array) = value.as_ref() else {
             return;
         };
+        let take = match *limit {
+            Some(k) => k.saturating_sub(*count).min(array.len()),
+            None => array.len(),
+        };
+        if take == 0 {
+            return;
+        }
         let incoming = value
             .as_bytes()
             .len()
-            .saturating_add(array.len().saturating_mul(8));
+            .saturating_add(take.saturating_mul(8));
         if encoded.saturating_add(incoming) > MAX_VALUE_BYTES {
             self.overflow = true;
         } else {
-            for element in array.iter() {
+            for element in array.iter().take(take) {
                 if builder.add_value(element).is_err() {
                     self.overflow = true;
                     return;
                 }
             }
-            *count += array.len();
+            *count += take;
             *encoded += incoming;
         }
+    }
+
+    fn json_object_value(&self) -> Result<Option<VariantValue>, goose_ir::IrError> {
+        let State::JsonObject { entries, .. } = &self.state else {
+            return Ok(None);
+        };
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mut builder = VariantBuilder::new();
+        builder.begin_object();
+        for (k, v) in entries {
+            builder.add_string(k)?;
+            builder.add_value(v.as_ref())?;
+        }
+        builder.end_object()?;
+        builder.finish().map(Some)
     }
 
     pub(super) fn merge_partial(
@@ -628,6 +813,46 @@ impl ExtendedAgg {
                 }
                 _ => exn::bail!(ExecError::invalid_sql("Invalid ARRAY_AGG partial state")),
             },
+            AggFunc::JsonObjectAgg => match first {
+                ScalarValue::Variant(v) => {
+                    let VariantRef::Object(obj) = v.as_ref() else {
+                        exn::bail!(ExecError::invalid_sql(
+                            "Invalid JSON_OBJECT_AGG partial state"
+                        ));
+                    };
+                    let State::JsonObject {
+                        entries,
+                        heap_bytes,
+                        ..
+                    } = &mut self.state
+                    else {
+                        unreachable!()
+                    };
+                    for (key, val_ref) in obj.iter() {
+                        let mut b = VariantBuilder::new();
+                        b.add_value(val_ref).map_err(ExecError::from)?;
+                        let owned = b.finish().map_err(ExecError::from)?;
+                        if !insert_json_variant(entries, heap_bytes, key, owned) {
+                            self.overflow = true;
+                            break;
+                        }
+                    }
+                }
+                _ => exn::bail!(ExecError::invalid_sql(
+                    "Invalid JSON_OBJECT_AGG partial state"
+                )),
+            },
+            AggFunc::ApproxPercentile | AggFunc::ApproxQuantiles => {
+                let ScalarValue::Binary(bytes) = first else {
+                    exn::bail!(ExecError::invalid_sql("Invalid TDigest partial state"));
+                };
+                let incoming = TDigestMut::deserialize(&bytes)
+                    .map_err(|_| ExecError::invalid_sql("Invalid TDigest partial state"))?;
+                let State::TDigest { digest, .. } = &mut self.state else {
+                    unreachable!()
+                };
+                digest.0.merge(&incoming);
+            }
             AggFunc::ApproxCountDistinct => {
                 let ScalarValue::Variant(v) = first else {
                     exn::bail!(ExecError::invalid_sql("Invalid HLL partial state"));
@@ -676,6 +901,10 @@ impl ExtendedAgg {
                 VariantValue::binary(&sketch.0.serialize(HllType::Hll8))
                     .map_err(ExecError::from)?,
             )],
+            State::TDigest { digest, .. } => {
+                let mut clone = digest.0.clone();
+                vec![ScalarValue::Binary(clone.serialize())]
+            }
             State::Samples { .. } => {
                 exn::bail!(ExecError::internal("Quantile has no decomposable state"))
             }
@@ -714,7 +943,47 @@ impl ExtendedAgg {
                 .map_err(ExecError::from)?
                 .map(ScalarValue::Variant)
                 .unwrap_or_else(null),
+            State::JsonObject { .. } => self
+                .json_object_value()
+                .map_err(ExecError::from)?
+                .map(ScalarValue::Variant)
+                .unwrap_or_else(null),
+            State::Bitwise(slot) => match slot {
+                Some(bits) => bits_to_scalar(*bits, dt),
+                None => null(),
+            },
             State::Sketch(sketch) => ScalarValue::Int64(sketch.0.estimate().round() as i64),
+            State::TDigest {
+                digest,
+                quantiles: Some(qs),
+            } if !digest.0.is_empty() => {
+                let mut d = digest.0.clone();
+                if self.func == AggFunc::ApproxPercentile {
+                    let q = qs[0];
+                    match d
+                        .quantile(q)
+                        .map_err(|_| ExecError::invalid_sql("Invalid quantile"))?
+                    {
+                        Some(v) => ScalarValue::Float64(v),
+                        None => null(),
+                    }
+                } else {
+                    let mut arr = VariantBuilder::new();
+                    arr.begin_array();
+                    for &q in qs {
+                        let Some(v) = d
+                            .quantile(q)
+                            .map_err(|_| ExecError::invalid_sql("Invalid quantile"))?
+                        else {
+                            return Ok(null());
+                        };
+                        arr.add_f64(v);
+                    }
+                    arr.end_array().map_err(ExecError::from)?;
+                    ScalarValue::Variant(arr.finish().map_err(ExecError::from)?)
+                }
+            }
+            State::TDigest { .. } => null(),
             State::Samples {
                 samples,
                 quantile: Some(quantile),
@@ -783,6 +1052,91 @@ pub fn wins(func: AggFunc, slot: &Option<(ScalarValue, ScalarValue)>, order: &Sc
             order > current
         }
     })
+}
+
+fn insert_json_entry(
+    entries: &mut BTreeMap<String, VariantValue>,
+    heap_bytes: &mut usize,
+    key: &str,
+    val: &ScalarValue,
+) -> bool {
+    let mut b = VariantBuilder::new();
+    if b.add_scalar(val).is_err() {
+        return false;
+    }
+    let Ok(owned) = b.finish() else {
+        return false;
+    };
+    insert_json_variant(entries, heap_bytes, key, owned)
+}
+
+fn insert_json_variant(
+    entries: &mut BTreeMap<String, VariantValue>,
+    heap_bytes: &mut usize,
+    key: &str,
+    val: VariantValue,
+) -> bool {
+    let val_bytes = val.as_bytes().len();
+    if let Some(existing) = entries.get_mut(key) {
+        let old_bytes = existing.as_bytes().len();
+        let next_bytes = heap_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(val_bytes);
+        if next_bytes > MAX_VALUE_BYTES {
+            return false;
+        }
+        *existing = val;
+        *heap_bytes = next_bytes;
+        return true;
+    }
+    let key_owned = key.to_owned();
+    let added = key_owned
+        .capacity()
+        .saturating_add(val_bytes)
+        .saturating_add(32);
+    if heap_bytes.saturating_add(added) > MAX_VALUE_BYTES {
+        return false;
+    }
+    entries.insert(key_owned, val);
+    *heap_bytes += added;
+    true
+}
+
+fn scalar_as_bits(value: &ScalarValue) -> Option<u64> {
+    Some(match value {
+        ScalarValue::Int8(v) => *v as u64,
+        ScalarValue::Int16(v) => *v as u64,
+        ScalarValue::Int32(v) => *v as u64,
+        ScalarValue::Int64(v) => *v as u64,
+        ScalarValue::UInt8(v) => u64::from(*v),
+        ScalarValue::UInt16(v) => u64::from(*v),
+        ScalarValue::UInt32(v) => u64::from(*v),
+        ScalarValue::UInt64(v) => *v,
+        _ => return None,
+    })
+}
+
+fn combine_bits(func: AggFunc, a: u64, b: u64) -> u64 {
+    match func {
+        AggFunc::BitAndAgg => a & b,
+        AggFunc::BitOrAgg => a | b,
+        AggFunc::BitXorAgg => a ^ b,
+        _ => unreachable!(),
+    }
+}
+
+fn bits_to_scalar(bits: u64, dt: &DataType) -> ScalarValue {
+    match dt {
+        DataType::Int8 => ScalarValue::Int8(bits as i8),
+        DataType::Int16 => ScalarValue::Int16(bits as i16),
+        DataType::Int32 => ScalarValue::Int32(bits as i32),
+        DataType::Int64 => ScalarValue::Int64(bits as i64),
+        DataType::UInt8 => ScalarValue::UInt8(bits as u8),
+        DataType::UInt16 => ScalarValue::UInt16(bits as u16),
+        DataType::UInt32 => ScalarValue::UInt32(bits as u32),
+        DataType::UInt64 => ScalarValue::UInt64(bits),
+        _ => ScalarValue::Null(dt.clone()),
+    }
 }
 
 fn add_string(slot: &mut Option<(String, String)>, value: &str, sep: &str) -> bool {

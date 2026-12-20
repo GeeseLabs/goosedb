@@ -1908,6 +1908,8 @@ fn scalar_agg_subquery_for_trace(
         filter: None,
         order_by: vec![],
         data_type: out_ty.clone(),
+        ignore_nulls: false,
+        limit: None,
     };
     let agg_field = Field::new("agg_out", out_ty, func != AggFunc::Count).with_id(ColumnId(agg_id));
     let agg_plan = LogicalPlan::Aggregate {

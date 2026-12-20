@@ -555,6 +555,8 @@ fn summary_agg(func: AggFunc, args: Vec<Expr>, data_type: DataType, label: &str)
             args,
             order_by: Vec::new(),
             distinct: false,
+            ignore_nulls: false,
+            limit: None,
             filter: None,
             data_type,
         },

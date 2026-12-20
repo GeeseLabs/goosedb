@@ -89,8 +89,26 @@ impl AggregateDescriptor {
                 Ok(DataType::Utf8)
             }
             AggFunc::ArrayAgg if arg_types.len() == 1 => Ok(DataType::Variant),
+            AggFunc::JsonObjectAgg if matches!(arg_types, [DataType::Utf8 | DataType::Null, _]) => {
+                Ok(DataType::Variant)
+            }
             AggFunc::ApproxCountDistinct if matches!(arg_types, [_] | [_, DataType::Float64]) => {
                 Ok(DataType::Int64)
+            }
+            AggFunc::ApproxPercentile if matches!(arg_types, [t, DataType::Float64] if t.is_numeric() || *t == DataType::Null) => {
+                Ok(DataType::Float64)
+            }
+            AggFunc::ApproxQuantiles
+                if matches!(
+                    arg_types,
+                    [t, DataType::Variant | DataType::Null]
+                        if t.is_numeric() || *t == DataType::Null
+                ) =>
+            {
+                Ok(DataType::Variant)
+            }
+            AggFunc::BitAndAgg | AggFunc::BitOrAgg | AggFunc::BitXorAgg if matches!(arg_types, [t] if t.is_integer() || *t == DataType::Null) => {
+                Ok(arg_types[0].clone())
             }
             AggFunc::Median if matches!(arg_types, [t] if t.is_numeric() || *t == DataType::Null) => {
                 Ok(DataType::Float64)
@@ -176,6 +194,15 @@ impl AggregateDescriptor {
             AggFunc::ApproxCountDistinct => {
                 Schema::new(vec![Field::new("hll", DataType::Variant, true)])
             }
+            AggFunc::ApproxPercentile | AggFunc::ApproxQuantiles => {
+                Schema::new(vec![Field::new("tdigest", DataType::Binary, false)])
+            }
+            AggFunc::JsonObjectAgg => {
+                Schema::new(vec![Field::new("object", DataType::Variant, true)])
+            }
+            AggFunc::BitAndAgg | AggFunc::BitOrAgg | AggFunc::BitXorAgg => {
+                Schema::new(vec![Field::new("value", ret, true)])
+            }
             AggFunc::Median | AggFunc::PercentileCont => exn::bail!(FunctionError::invalid_sql(
                 "Holistic aggregates have no partial state"
             )),
@@ -203,11 +230,38 @@ impl WindowDescriptor {
             WindowFunc::FirstValue | WindowFunc::LastValue if arg_types.len() == 1 => {
                 Ok(arg_types[0].clone())
             }
-            WindowFunc::Lag | WindowFunc::Lead | WindowFunc::FirstValue | WindowFunc::LastValue => {
+            WindowFunc::NthValue if matches!(arg_types, [_, DataType::Int64 | DataType::Null]) => {
+                Ok(arg_types[0].clone())
+            }
+            WindowFunc::Lag
+            | WindowFunc::Lead
+            | WindowFunc::FirstValue
+            | WindowFunc::LastValue
+            | WindowFunc::NthValue => {
                 exn::bail!(FunctionError::invalid_sql(format!(
                     "Invalid number of arguments to {}",
                     self.name
                 )))
+            }
+            WindowFunc::Ntile => {
+                let [arg] = arg_types else {
+                    exn::bail!(FunctionError::invalid_sql("NTILE requires 1 argument"));
+                };
+                if !arg.is_integer() && *arg != DataType::Null {
+                    exn::bail!(FunctionError::type_mismatch(format!(
+                        "NTILE requires an integer bucket count, got {arg}"
+                    )));
+                }
+                Ok(DataType::Int64)
+            }
+            WindowFunc::PercentRank | WindowFunc::CumeDist => {
+                if !arg_types.is_empty() {
+                    exn::bail!(FunctionError::invalid_sql(format!(
+                        "{} expects 0 arguments",
+                        self.name
+                    )));
+                }
+                Ok(DataType::Float64)
             }
             WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => {
                 if !arg_types.is_empty() {

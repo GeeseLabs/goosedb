@@ -427,6 +427,16 @@ fn physical_range_offset_eq(a: RangeOffset, b: RangeOffset) -> bool {
     match (a, b) {
         (RangeOffset::Exact(n1, s1), RangeOffset::Exact(n2, s2)) => (n1, s1) == (n2, s2),
         (RangeOffset::Float(f1), RangeOffset::Float(f2)) => f1.0.to_bits() == f2.0.to_bits(),
+        (
+            RangeOffset::Interval {
+                months: m1,
+                micros: u1,
+            },
+            RangeOffset::Interval {
+                months: m2,
+                micros: u2,
+            },
+        ) => (m1, u1) == (m2, u2),
         _ => false,
     }
 }
@@ -439,6 +449,10 @@ fn physical_range_offset_hash<H: Hasher>(r: RangeOffset, state: &mut H) {
             s.hash(state);
         }
         RangeOffset::Float(f) => f.0.to_bits().hash(state),
+        RangeOffset::Interval { months, micros } => {
+            months.hash(state);
+            micros.hash(state);
+        }
     }
 }
 
@@ -490,6 +504,7 @@ fn physical_sort_expr_hash<H: Hasher>(s: &SortExpr, state: &mut H) {
 
 fn physical_window_expr_eq(a: &WindowExpr, b: &WindowExpr) -> bool {
     a.func == b.func
+        && a.ignore_nulls == b.ignore_nulls
         && a.data_type == b.data_type
         && match (&a.frame, &b.frame) {
             (Some(fa), Some(fb)) => physical_window_frame_eq(fa, fb),
@@ -520,6 +535,7 @@ fn physical_window_expr_eq(a: &WindowExpr, b: &WindowExpr) -> bool {
 
 fn physical_window_expr_hash<H: Hasher>(w: &WindowExpr, state: &mut H) {
     w.func.hash(state);
+    w.ignore_nulls.hash(state);
     w.data_type.hash(state);
     if let Some(frame) = &w.frame {
         1u8.hash(state);
@@ -639,6 +655,8 @@ pub fn physical_expr_eq(a: &Expr, b: &Expr) -> bool {
                 args: aa,
                 order_by: oa,
                 distinct: da,
+                ignore_nulls: ia,
+                limit: la,
                 filter: fla,
                 data_type: ta,
             },
@@ -647,12 +665,16 @@ pub fn physical_expr_eq(a: &Expr, b: &Expr) -> bool {
                 args: ab,
                 order_by: ob,
                 distinct: db,
+                ignore_nulls: ib,
+                limit: lb,
                 filter: flb,
                 data_type: tb,
             },
         ) => {
             fa == fb
                 && da == db
+                && ia == ib
+                && la == lb
                 && ta == tb
                 && aa.len() == ab.len()
                 && aa.iter().zip(ab).all(|(x, y)| physical_expr_eq(x, y))
@@ -846,11 +868,15 @@ pub fn physical_expr_hash<H: Hasher>(e: &Expr, state: &mut H) {
             args,
             order_by,
             distinct,
+            ignore_nulls,
+            limit,
             filter,
             data_type,
         } => {
             func.hash(state);
             distinct.hash(state);
+            ignore_nulls.hash(state);
+            limit.hash(state);
             data_type.hash(state);
             args.len().hash(state);
             for a in args {

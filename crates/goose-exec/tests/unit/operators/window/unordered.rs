@@ -166,6 +166,7 @@ fn parallel_unordered_decimal_matches_sequential_with_nulls_and_extremes() {
                 frame: None,
                 filter: None,
                 data_type: out_ty.clone(),
+                ignore_nulls: false,
             };
             let mut r_seq = MemoryReservation::new(None, "seq");
             let mut r_par = MemoryReservation::new(None, "par");
@@ -228,6 +229,7 @@ fn parallel_unordered_decimal_falls_back_cleanly_under_tight_memory() {
         frame: None,
         filter: None,
         data_type: DataType::Float64,
+        ignore_nulls: false,
     };
     // Tight pool: 1 MiB is below parallel scatter (~1.5 MiB) but enough for sequential
     // fallback.
@@ -292,6 +294,7 @@ fn parallel_ungrouped_falls_back_on_tight_budget_without_leaking_descriptors() {
         frame: None,
         filter: None,
         data_type: DataType::Float64,
+        ignore_nulls: false,
     };
     let pool = goose_exec::memory_pool::MemoryPool::new(900 * 1024);
     let mut r_tight = MemoryReservation::new(Some(pool.clone()), "tight-ungrouped");
@@ -353,6 +356,7 @@ fn parallel_skewed_single_hot_key_stays_within_exact_budget() {
         frame: None,
         filter: None,
         data_type: DataType::Float64,
+        ignore_nulls: false,
     };
     let mut r_ref = MemoryReservation::new(None, "ref");
     let expected = decimal_window(
@@ -426,6 +430,7 @@ fn parallel_output_reservation_oom_falls_back_to_sequential_dictionary() {
         frame: None,
         filter: None,
         data_type: DataType::Decimal(38, 2),
+        ignore_nulls: false,
     };
     let mut r_ref = MemoryReservation::new(None, "ref");
     let expected = decimal_window(

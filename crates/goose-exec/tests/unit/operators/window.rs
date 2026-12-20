@@ -90,6 +90,7 @@ fn independent_window_keys_use_driver_pool_and_report_errors_in_key_order() {
         filter: None,
         frame: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let keys = WindowKeys::default();
@@ -136,6 +137,7 @@ fn bounded_window_keys_evaluate_sequentially_and_admit_incrementally() {
         filter: None,
         frame: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let mem = MemoryPool::new(8 << 20);
     let mut charge = MemoryReservation::new(Some(mem.clone()), "Window keys");
@@ -179,6 +181,7 @@ fn bounded_window_keys_evaluate_sequentially_and_admit_incrementally() {
         filter: None,
         frame: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let oom_programs = WindowKeys::default();
     let err = oom_programs
@@ -287,6 +290,7 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
         filter: None,
         frame: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     }];
     let schema = WindowExpr::stage_schema(&exprs, &["rn"], None, &input).unwrap();
     let config = ExecutionConfig {
@@ -381,6 +385,7 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
         filter: Some(Box::new(col("keep"))),
         frame: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     }];
     let filt_schema = WindowExpr::stage_schema(&filt_exprs, &["cnt"], None, &filt_input).unwrap();
     let filt_unbounded = execute_batches(
@@ -436,6 +441,7 @@ fn computed_window_masks_division_before_ordered_sum() {
         filter: Some(Box::new(binary(col("x"), BinaryOp::NotEq, lit(0_i64)))),
         frame: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let partition = eval_expr(&expr.partition_by[0], &batch).unwrap();
     let order = eval_expr(&expr.order_by[0].expr, &batch).unwrap();
@@ -500,6 +506,7 @@ fn bounded_rank_evaluates_only_selected_rows_and_charges_candidates() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     }];
     let batches: Vec<_> = (0..2)
         .map(|i| {
@@ -635,6 +642,7 @@ fn streaming_bounded_rank_prefilter_matches_exact_window_with_ties_and_nulls() {
             frame: None,
             data_type: DataType::Int64,
             filter: None,
+            ignore_nulls: false,
         };
         let exprs = [win];
         let k = 5;
@@ -802,6 +810,7 @@ fn window_partition_groups_handles_single_int_nulls_and_multi_key_without_global
         frame,
         data_type: DataType::Int64,
         filter: None,
+        ignore_nulls: false,
     };
     let exprs = vec![
         make_win(WindowFunc::Rank, vec![], None),
@@ -1037,6 +1046,7 @@ fn skewed_giant_partition_window_matches_single_threaded_reference() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         },
         WindowExpr {
             func: WindowFunc::Rank,
@@ -1046,6 +1056,7 @@ fn skewed_giant_partition_window_matches_single_threaded_reference() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         },
         WindowExpr {
             func: WindowFunc::Sum,
@@ -1059,6 +1070,7 @@ fn skewed_giant_partition_window_matches_single_threaded_reference() {
             }),
             filter: None,
             data_type: DataType::Float64,
+            ignore_nulls: false,
         },
     ];
     let mut out_fields = input_schema.fields.clone();
@@ -1159,6 +1171,7 @@ fn bounded_window_checks_cancellation_before_retrying_values_and_filters() {
             order_by: vec![],
             frame: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }];
         let schema = WindowExpr::stage_schema(&exprs, &["cnt"], None, &input).unwrap();
         let pool = MemoryPool::new(8 << 20);
@@ -1218,6 +1231,7 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     }];
     let out_schema = Schema::new(vec![
         Field::new("s", DataType::Utf8, false),
@@ -1257,6 +1271,7 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     }];
     let const_pool = MemoryPool::new(32 << 20);
     let const_out = execute_batches_with_pool(
@@ -1308,6 +1323,7 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     }];
     let wide_pool = MemoryPool::new(32 << 20);
     let wide_out = execute_batches_with_pool(
@@ -1353,6 +1369,7 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         frame: None,
         filter: Some(Box::new(col("keep"))),
         data_type: DataType::Int64,
+        ignore_nulls: false,
     }];
     let filt_out_schema = Schema::new(vec![
         Field::new("s", DataType::Utf8, false),
@@ -1433,6 +1450,7 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         frame: None,
         filter: Some(Box::new(wf_pred)),
         data_type: DataType::Int64,
+        ignore_nulls: false,
     }];
     let wf_out_schema = Schema::new(vec![
         Field::new("s", DataType::Utf8, false),

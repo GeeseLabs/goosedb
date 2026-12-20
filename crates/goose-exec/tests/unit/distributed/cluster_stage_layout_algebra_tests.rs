@@ -137,6 +137,7 @@ fn fragment(case: &Case, mut inputs: Vec<P>) -> P {
                 frame: None,
                 filter: None,
                 data_type: DataType::Int64,
+                ignore_nulls: false,
             };
             P::Window {
                 input,

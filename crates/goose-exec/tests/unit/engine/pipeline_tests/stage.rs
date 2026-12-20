@@ -447,6 +447,8 @@ fn cross_join_parallel_fanout_matches_single_driver_across_sinks_and_boundaries(
                     filter: None,
                     order_by: vec![],
                     data_type: DataType::Int64,
+                    ignore_nulls: false,
+                    limit: None,
                 },
                 Expr::Aggregate {
                     func: AggFunc::Sum,
@@ -455,6 +457,8 @@ fn cross_join_parallel_fanout_matches_single_driver_across_sinks_and_boundaries(
                     filter: None,
                     order_by: vec![],
                     data_type: DataType::Int64,
+                    ignore_nulls: false,
+                    limit: None,
                 },
             ],
             schema: agg_schema,

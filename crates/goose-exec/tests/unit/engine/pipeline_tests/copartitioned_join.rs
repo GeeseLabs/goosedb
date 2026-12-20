@@ -585,6 +585,8 @@ fn copartitioned_distinct_reordered_keys_and_unsupported_agg_fallback_without_re
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Int64,
+                ignore_nulls: false,
+                limit: None,
             }],
             mode: HashAggMode::Single,
             default_groups: vec![],

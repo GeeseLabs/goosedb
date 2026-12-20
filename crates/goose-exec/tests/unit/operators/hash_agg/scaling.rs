@@ -1226,6 +1226,8 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
         distinct: false,
         filter: None,
         order_by: vec![],
+        ignore_nulls: false,
+        limit: None,
     };
     for (mode, radix) in [
         (HashAggMode::Single, false),
@@ -2708,6 +2710,8 @@ fn adaptive_partitioned_fanout_keeps_full_partitions_for_distinct_agg() {
         distinct: true,
         filter: None,
         order_by: vec![],
+        ignore_nulls: false,
+        limit: None,
     };
     let agg = HashAggExec::new(
         vec![col("k")],

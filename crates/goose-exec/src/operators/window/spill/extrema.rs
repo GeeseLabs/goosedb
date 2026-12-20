@@ -93,6 +93,15 @@ impl<'a> Stack<'a> {
         self.entries.is_empty() && self.decoded.is_none() && self.blocks.is_empty()
     }
 
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.top_beneath = None;
+        self.entries.clear();
+        self.decoded = None;
+        self.memory.clear();
+        self.metadata.clear();
+    }
+
     fn winner(&self) -> Option<&ScalarValue> {
         self.entries
             .last()
@@ -262,6 +271,11 @@ impl<'a> ExtremaQueue<'a> {
             }
         }
         Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        self.front.clear();
+        self.back.clear();
     }
 
     pub fn discard_before(&mut self, position: usize) -> exn::Result<(), ExecError> {

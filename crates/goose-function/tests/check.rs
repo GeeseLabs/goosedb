@@ -86,6 +86,8 @@ fn aggregate(func: AggFunc, args: Vec<UntypedExpr>) -> UntypedExpr {
         order_by: Vec::new(),
         distinct: false,
         filter: None,
+        ignore_nulls: false,
+        limit: None,
     }
 }
 
@@ -97,6 +99,7 @@ fn window(func: WindowFunc, args: Vec<UntypedExpr>) -> UntypedWindowExpr {
         order_by: Vec::new(),
         frame: None,
         filter: None,
+        ignore_nulls: false,
     }
 }
 
@@ -590,6 +593,8 @@ fn aggregates_windows_and_functions_validate_arguments() {
             order_by,
             distinct,
             filter: filter.map(Box::new),
+            ignore_nulls: false,
+            limit: None,
         }
     };
     let order_by = || {
@@ -1008,6 +1013,8 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
             order_by: vec![],
             distinct: false,
             filter: None,
+            ignore_nulls: false,
+            limit: None,
         },
         UntypedExpr::ScalarFunction {
             func: ScalarFunc::Unnest,
@@ -1174,6 +1181,8 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
             order_by: vec![],
             distinct: false,
             filter: Some(Box::new(UntypedExpr::Literal(ScalarValue::Boolean(true)))),
+            ignore_nulls: false,
+            limit: None,
         },
         &s,
     )
@@ -1191,6 +1200,8 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
             }],
             distinct: false,
             filter: None,
+            ignore_nulls: false,
+            limit: None,
         },
         &s,
     )
@@ -1211,6 +1222,8 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
                     order_by: vec![],
                     distinct: false,
                     filter: None,
+                    ignore_nulls: false,
+                    limit: None,
                 },
                 &s
             )
@@ -1227,6 +1240,8 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
                 order_by: vec![],
                 distinct: false,
                 filter: None,
+                ignore_nulls: false,
+                limit: None,
             },
             &s
         )
@@ -1244,6 +1259,8 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
                 order_by: vec![],
                 distinct: false,
                 filter: None,
+                ignore_nulls: false,
+                limit: None,
             },
             &s
         )
@@ -1262,6 +1279,8 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
                     order_by: vec![],
                     distinct: false,
                     filter: None,
+                    ignore_nulls: false,
+                    limit: None,
                 },
                 &s
             )
@@ -1313,6 +1332,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
             order_by: vec![],
             frame: None,
             filter: Some(Box::new(UntypedExpr::Literal(ScalarValue::Boolean(true)))),
+            ignore_nulls: false,
         },
         &s,
     );
@@ -1326,6 +1346,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
             order_by: vec![],
             frame: None,
             filter: None,
+            ignore_nulls: false,
         },
         &s,
     );
@@ -1347,6 +1368,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
             }],
             frame: None,
             filter: None,
+            ignore_nulls: false,
         },
         &s,
     )

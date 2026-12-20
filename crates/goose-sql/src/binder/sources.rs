@@ -791,8 +791,12 @@ impl SourceCollector<'_> {
             Function(f) => {
                 if let FunctionArguments::List(list) = &f.args {
                     self.args(&list.args);
-                    for FunctionArgumentClause::OrderBy(order) in &list.clauses {
-                        self.order(order);
+                    for clause in &list.clauses {
+                        match clause {
+                            FunctionArgumentClause::OrderBy(order) => self.order(order),
+                            FunctionArgumentClause::Limit(expr) => self.expr(expr),
+                            FunctionArgumentClause::NullTreatment(_) => {}
+                        }
                     }
                 }
                 self.order(&f.within_group);

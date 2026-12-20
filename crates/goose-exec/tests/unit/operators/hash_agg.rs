@@ -69,6 +69,8 @@ fn arg(func: AggFunc, payload: Expr, order: Expr, data_type: DataType) -> Expr {
         distinct: false,
         filter: None,
         data_type,
+        ignore_nulls: false,
+        limit: None,
     }
 }
 
@@ -86,6 +88,8 @@ fn filtered_arg(
         distinct: false,
         filter: Some(Box::new(col(filter))),
         data_type,
+        ignore_nulls: false,
+        limit: None,
     }
 }
 

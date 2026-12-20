@@ -165,8 +165,12 @@ Every aggregate function accepts a `FILTER (WHERE predicate)` suffix. Standard s
 | `ARG_MAX(val, ord)` / `MAX_BY(val, ord)` | Type of `val` | Value of `val` at the row with the maximum non-`NULL` `ord`. |
 | `ARG_MIN(val, ord)` / `MIN_BY(val, ord)` | Type of `val` | Value of `val` at the row with the minimum non-`NULL` `ord`. |
 | `STRING_AGG(x[, sep])` / `LISTAGG(x[, sep])` | `Utf8` | Concatenates non-`NULL` strings (supports `ORDER BY` inside the call). |
-| `ARRAY_AGG(x)` / `LIST(x)` | `Variant` | Collects group values into a `Variant` array (supports `ORDER BY` inside the call). |
+| `ARRAY_AGG(x [IGNORE NULLS \| RESPECT NULLS] [ORDER BY ...] [LIMIT k])` / `LIST(x)` | `Variant` | Collects group values into a `Variant` array (empty group returns `NULL`; `LIMIT k` requires `k > 0`). |
+| `JSON_OBJECT_AGG(k, v [IGNORE NULLS \| RESPECT NULLS])` | `Variant` | Collects `(k, v)` pairs into a `Variant` object (`k IS NULL` rows are skipped; `IGNORE NULLS` skips `v IS NULL`; empty group returns `NULL`). |
 | `APPROX_COUNT_DISTINCT(x[, rse])` | `Int64` | HyperLogLog cardinality estimate (alias: `APPROX_DISTINCT`; default `lg_k = 12`, or `rse` in `[0.0040625, 0.26]` selecting `lg_k` `4..=16`). |
+| `APPROX_PERCENTILE(x, q)` | `Float64` | Approximate quantile for `q` in `[0.0, 1.0]` using a mergeable t-digest sketch (`NULL` ignored; empty group returns `NULL`). |
+| `APPROX_QUANTILES(x, quantiles)` | `Variant` | Evaluates an array of quantiles `[q1, q2, ...]` in `[0.0, 1.0]` in one pass over a shared t-digest sketch, returning a `Variant` array (`NULL` on empty group). |
+| `BIT_AND_AGG(x)` / `BIT_OR_AGG(x)` / `BIT_XOR_AGG(x)` | Same integer type as `x` | Bitwise AND, OR, or XOR across non-`NULL` signed or unsigned integer values (empty group returns `NULL`). |
 | `MEDIAN(x)` | `Float64` / temporal | 50th-percentile interpolated value. |
 | `QUANTILE_CONT(x, q)` | `Float64` | Continuous interpolated quantile for `q` in `[0.0, 1.0]`. |
 | `PERCENTILE_CONT(q) WITHIN GROUP (ORDER BY x [ASC\|DESC])` | `Float64` | Ordered-set continuous interpolated percentile. |
@@ -188,16 +192,20 @@ Window functions evaluate with `OVER ([window_name] [PARTITION BY ...] [ORDER BY
 | `ROW_NUMBER()` | `Int64` | Sequential 1-based row index within the partition. |
 | `RANK()` | `Int64` | 1-based rank with gaps on `ORDER BY` ties. |
 | `DENSE_RANK()` | `Int64` | 1-based rank without gaps on `ORDER BY` ties. |
-| `LAG(x[, offset[, default]])` | Type of `x` | Value of `x` `offset` rows earlier in the partition (default `offset = 1`, `default = NULL`). |
-| `LEAD(x[, offset[, default]])` | Type of `x` | Value of `x` `offset` rows later in the partition (default `offset = 1`, `default = NULL`). |
-| `FIRST_VALUE(x)` | Type of `x` | Value of `x` at the first row of the current window frame. |
-| `LAST_VALUE(x)` | Type of `x` | Value of `x` at the last row of the current window frame. |
+| `NTILE(n)` | `Int64` | Divides each partition into `n` (`n > 0`) balanced 1-based buckets, distributing any remainder across the first `total % n` buckets. |
+| `PERCENT_RANK()` | `Float64` | Relative rank `(rank - 1) / (total - 1)`, or `0.0` for single-row partitions. |
+| `CUME_DIST()` | `Float64` | Cumulative distribution `peer_group_end / total` in `(0.0, 1.0]`. |
+| `LAG(x[, offset[, default]]) [IGNORE NULLS \| RESPECT NULLS]` | Type of `x` | Value of `x` `offset` rows earlier in the partition (default `offset = 1`, `default = NULL`; `IGNORE NULLS` skips `NULL` rows; modifier accepted inside or after parentheses). |
+| `LEAD(x[, offset[, default]]) [IGNORE NULLS \| RESPECT NULLS]` | Type of `x` | Value of `x` `offset` rows later in the partition (default `offset = 1`, `default = NULL`; `IGNORE NULLS` skips `NULL` rows; modifier accepted inside or after parentheses). |
+| `FIRST_VALUE(x) [IGNORE NULLS \| RESPECT NULLS]` | Type of `x` | First value of `x` in the current window frame (`IGNORE NULLS` skips `NULL` values; modifier accepted inside or after parentheses). |
+| `LAST_VALUE(x) [IGNORE NULLS \| RESPECT NULLS]` | Type of `x` | Last value of `x` in the current window frame (`IGNORE NULLS` skips `NULL` values; modifier accepted inside or after parentheses). |
+| `NTH_VALUE(x, n) [IGNORE NULLS \| RESPECT NULLS]` | Type of `x` | 1-based `n`-th (`n > 0`) value of `x` in the current window frame (`IGNORE NULLS` counts only non-`NULL` values; modifier accepted inside or after parentheses). |
 | `COUNT(*)` / `COUNT(x)` / `COUNT_IF(cond)` | `Int64` | Windowed row or value count over the active frame. |
 | `SUM(x)` / `AVG(x)` / `MIN(x)` / `MAX(x)` | Aggregate return type | Windowed aggregate over the active frame. |
 
 Supported frame clauses:
 - `ROWS BETWEEN <start> AND <end>` with `UNBOUNDED PRECEDING`, `<n> PRECEDING`, `CURRENT ROW`, `<n> FOLLOWING`, and `UNBOUNDED FOLLOWING`.
-- `RANGE BETWEEN <start> AND <end>` with `UNBOUNDED PRECEDING`, `CURRENT ROW`, and `UNBOUNDED FOLLOWING`.
+- `RANGE BETWEEN <start> AND <end>` with `UNBOUNDED PRECEDING`, `<offset> PRECEDING`, `CURRENT ROW`, `<offset> FOLLOWING`, and `UNBOUNDED FOLLOWING`, supporting numeric offsets on single numeric `ORDER BY` keys and `INTERVAL` offsets on single `DATE` or `TIMESTAMP` `ORDER BY` keys (`ASC`/`DESC`, `NULLS FIRST`/`LAST`).
 
 ## Table Functions
 

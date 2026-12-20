@@ -259,6 +259,8 @@ fn aggregate(func: AggFunc, field: &Field, distinct: bool, filter: Option<Expr>)
         filter: filter.map(Box::new),
         order_by: vec![],
         data_type: field.data_type.clone(),
+        ignore_nulls: false,
+        limit: None,
     }
 }
 

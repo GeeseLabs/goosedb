@@ -1,0 +1,431 @@
+# Window functions (IGNORE NULLS, NTILE, NTH_VALUE, PERCENT_RANK, CUME_DIST, INTERVAL RANGE)
+# and distributed aggregates (APPROX_PERCENTILE, APPROX_QUANTILES, ARRAY_AGG modifiers,
+# JSON_OBJECT_AGG, BIT_AND_AGG, BIT_OR_AGG, BIT_XOR_AGG).
+
+# ---------------------------------------------------------------------------
+# 1. Window IGNORE NULLS / RESPECT NULLS (inside and after parens)
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TEMP TABLE win_nulls (grp VARCHAR, seq INT, val INT);
+
+statement ok
+INSERT INTO win_nulls VALUES
+  ('a', 1, NULL),
+  ('a', 2, 10),
+  ('a', 3, NULL),
+  ('a', 4, 20),
+  ('a', 5, NULL),
+  ('a', 6, 30),
+  ('b', 1, NULL),
+  ('b', 2, NULL);
+
+query TIIIIIIII rowsort
+SELECT
+  grp,
+  seq,
+  FIRST_VALUE(val) OVER (PARTITION BY grp ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+  FIRST_VALUE(val IGNORE NULLS) OVER (PARTITION BY grp ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+  FIRST_VALUE(val) IGNORE NULLS OVER (PARTITION BY grp ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+  LAST_VALUE(val RESPECT NULLS) OVER (PARTITION BY grp ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+  LAST_VALUE(val) IGNORE NULLS OVER (PARTITION BY grp ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+  NTH_VALUE(val, 2) RESPECT NULLS OVER (PARTITION BY grp ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),
+  NTH_VALUE(val, 2 IGNORE NULLS) OVER (PARTITION BY grp ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM win_nulls;
+----
+a 1 NULL NULL NULL NULL NULL 10 20
+a 2 NULL 10 10 10 10 10 20
+a 3 NULL 10 10 NULL 10 10 20
+a 4 NULL 10 10 20 20 10 20
+a 5 NULL 10 10 NULL 20 10 20
+a 6 NULL 10 10 30 30 10 20
+b 1 NULL NULL NULL NULL NULL NULL NULL
+b 2 NULL NULL NULL NULL NULL NULL NULL
+
+# Sliding ROWS window with IGNORE NULLS
+query IIIII rowsort
+SELECT
+  seq,
+  FIRST_VALUE(val IGNORE NULLS) OVER (ORDER BY seq ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+  LAST_VALUE(val IGNORE NULLS) OVER (ORDER BY seq ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+  NTH_VALUE(val, 2) IGNORE NULLS OVER (ORDER BY seq ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING),
+  NTH_VALUE(val, 3) IGNORE NULLS OVER (ORDER BY seq ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING)
+FROM win_nulls
+WHERE grp = 'a';
+----
+1 10 10 NULL NULL
+2 10 10 20 NULL
+3 10 20 20 NULL
+4 20 20 20 30
+5 20 30 30 NULL
+6 30 30 30 NULL
+
+# LAG and LEAD with IGNORE NULLS (offset 0, 1, 2 and default)
+query IIIIIII rowsort
+SELECT
+  seq,
+  LAG(val, 1) IGNORE NULLS OVER (ORDER BY seq),
+  LAG(val, 2, -1) IGNORE NULLS OVER (ORDER BY seq),
+  LAG(val, 0 IGNORE NULLS) OVER (ORDER BY seq),
+  LEAD(val, 1 IGNORE NULLS) OVER (ORDER BY seq),
+  LEAD(val, 2, -9) IGNORE NULLS OVER (ORDER BY seq),
+  LEAD(val, 0) IGNORE NULLS OVER (ORDER BY seq)
+FROM win_nulls
+WHERE grp = 'a';
+----
+1 NULL -1 NULL 10 20 NULL
+2 NULL -1 10 20 30 10
+3 10 -1 NULL 20 30 NULL
+4 10 -1 20 30 -9 20
+5 20 10 NULL 30 -9 NULL
+6 20 10 30 NULL -9 30
+
+# Conflicting / unsupported NULLS treatment must fail
+statement error
+SELECT FIRST_VALUE(val IGNORE NULLS) RESPECT NULLS OVER (ORDER BY seq) FROM win_nulls;
+
+statement error
+SELECT SUM(val) IGNORE NULLS OVER (ORDER BY seq) FROM win_nulls;
+
+statement error
+SELECT ROW_NUMBER() IGNORE NULLS OVER (ORDER BY seq) FROM win_nulls;
+
+# ---------------------------------------------------------------------------
+# 2. NTILE, NTH_VALUE, PERCENT_RANK, CUME_DIST
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TEMP TABLE win_ranks (grp VARCHAR, score INT);
+
+statement ok
+INSERT INTO win_ranks VALUES
+  ('x', 10),
+  ('x', 20),
+  ('x', 20),
+  ('x', 30),
+  ('x', 40),
+  ('y', 99);
+
+query TIIIIRR rowsort
+SELECT
+  grp,
+  score,
+  NTILE(3) OVER (PARTITION BY grp ORDER BY score),
+  NTILE(10) OVER (PARTITION BY grp ORDER BY score),
+  NTILE(1) OVER (PARTITION BY grp ORDER BY score),
+  ROUND(PERCENT_RANK() OVER (PARTITION BY grp ORDER BY score), 6),
+  ROUND(CUME_DIST() OVER (PARTITION BY grp ORDER BY score), 6)
+FROM win_ranks;
+----
+x 10 1 1 1 0 0.2
+x 20 1 2 1 0.25 0.6
+x 20 2 3 1 0.25 0.6
+x 30 2 4 1 0.75 0.8
+x 40 3 5 1 1 1
+y 99 1 1 1 0 1
+
+# NTILE(NULL) and NTH_VALUE(x, NULL) return NULL
+query II
+SELECT
+  NTILE(CAST(NULL AS BIGINT)) OVER (ORDER BY score),
+  NTH_VALUE(score, CAST(NULL AS BIGINT)) OVER (ORDER BY score)
+FROM win_ranks
+WHERE grp = 'y';
+----
+NULL NULL
+
+# NTILE(n <= 0) and NTH_VALUE(x, n <= 0) must fail
+statement error
+SELECT NTILE(0) OVER (ORDER BY score) FROM win_ranks;
+
+statement error
+SELECT NTILE(-3) OVER (ORDER BY score) FROM win_ranks;
+
+statement error
+SELECT NTH_VALUE(score, 0) OVER (ORDER BY score) FROM win_ranks;
+
+statement error
+SELECT NTH_VALUE(score, -1) OVER (ORDER BY score) FROM win_ranks;
+
+# ---------------------------------------------------------------------------
+# 3. Temporal RANGE BETWEEN INTERVAL ... frames (DATE & TIMESTAMP, ASC/DESC, NULLS)
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TEMP TABLE ts_events (id INT, d DATE, ts TIMESTAMP, amt INT);
+
+statement ok
+INSERT INTO ts_events VALUES
+  (1, DATE '2024-01-31', TIMESTAMP '2024-01-31 10:00:00', 10),
+  (2, DATE '2024-02-28', TIMESTAMP '2024-01-31 10:20:00', 20),
+  (3, DATE '2024-02-29', TIMESTAMP '2024-01-31 10:45:00', 30),
+  (4, DATE '2024-03-31', TIMESTAMP '2024-01-31 12:00:00', 40),
+  (5, NULL, NULL, 100);
+
+# TIMESTAMP ASC NULLS LAST and DESC NULLS FIRST
+query IIIII rowsort
+SELECT
+  id,
+  SUM(amt) OVER (ORDER BY ts ASC NULLS LAST RANGE BETWEEN INTERVAL '30 minutes' PRECEDING AND CURRENT ROW),
+  SUM(amt) OVER (ORDER BY ts ASC NULLS LAST RANGE BETWEEN INTERVAL '30 minutes' PRECEDING AND INTERVAL '30 minutes' FOLLOWING),
+  SUM(amt) OVER (ORDER BY ts DESC NULLS FIRST RANGE BETWEEN INTERVAL '30 minutes' PRECEDING AND CURRENT ROW),
+  SUM(amt) OVER (ORDER BY ts DESC NULLS LAST RANGE BETWEEN CURRENT ROW AND INTERVAL '30 minutes' FOLLOWING)
+FROM ts_events;
+----
+1 10 30 30 10
+2 30 60 50 30
+3 50 50 30 50
+4 40 40 40 40
+5 100 100 100 100
+
+# Calendar month INTERVAL on DATE (Jan 31 + 1 month = Feb 29 in leap year 2024)
+query III rowsort
+SELECT
+  id,
+  SUM(amt) OVER (ORDER BY d ASC NULLS LAST RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW),
+  SUM(amt) OVER (ORDER BY d ASC NULLS LAST RANGE BETWEEN CURRENT ROW AND INTERVAL '1 month' FOLLOWING)
+FROM ts_events;
+----
+1 10 60
+2 30 50
+3 60 30
+4 70 40
+5 100 100
+
+# Calendar month INTERVAL on TIMESTAMP where month-end clamping makes (cur - 1 month) non-monotonic
+statement ok
+CREATE TEMP TABLE ts_month_clamp (id INT, ts TIMESTAMP, val INT);
+
+statement ok
+INSERT INTO ts_month_clamp VALUES
+  (1, TIMESTAMP '2025-02-28 12:00:00', 100),
+  (2, TIMESTAMP '2025-03-29 23:00:00', 10),
+  (3, TIMESTAMP '2025-03-30 01:00:00', 1);
+
+query IIIII rowsort
+SELECT
+  id,
+  SUM(val) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW),
+  MIN(val) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW),
+  SUM(val) OVER (ORDER BY ts DESC RANGE BETWEEN CURRENT ROW AND INTERVAL '1 month' FOLLOWING),
+  FIRST_VALUE(val) IGNORE NULLS OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW)
+FROM ts_month_clamp;
+----
+1 100 100 100 100
+2 10 10 10 10
+3 111 1 111 100
+
+# WindowTopNPushdown with ROW_NUMBER() <= 1 and FIRST_VALUE(x) IGNORE NULLS under default RANGE frame
+# must retain all ties of the first peer group so NULL leading peers still see non-NULL peers.
+query III
+SELECT k, rn, fv
+FROM (
+  SELECT
+    k,
+    ROW_NUMBER() OVER (ORDER BY k) AS rn,
+    FIRST_VALUE(x) IGNORE NULLS OVER (ORDER BY k) AS fv
+  FROM (VALUES (1, CAST(NULL AS INT)), (1, 42), (2, 99)) AS t(k, x)
+) s
+WHERE rn <= 1;
+----
+1 1 42
+
+# Invalid interval RANGE offsets must fail
+statement error
+SELECT SUM(amt) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '-1 hour' PRECEDING AND CURRENT ROW) FROM ts_events;
+
+statement error
+SELECT SUM(amt) OVER (ORDER BY id RANGE BETWEEN INTERVAL '1 day' PRECEDING AND CURRENT ROW) FROM ts_events;
+
+statement error
+SELECT SUM(amt) OVER (ORDER BY ts, id RANGE BETWEEN INTERVAL '1 hour' PRECEDING AND CURRENT ROW) FROM ts_events;
+
+statement error
+SELECT SUM(amt) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '1 hour' PRECEDING AND 10 FOLLOWING) FROM ts_events;
+
+# ---------------------------------------------------------------------------
+# 4. APPROX_PERCENTILE & APPROX_QUANTILES
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TEMP TABLE quant_t (grp VARCHAR, x DOUBLE);
+
+statement ok
+INSERT INTO quant_t
+SELECT 'u', CAST(i AS DOUBLE) FROM generate_series(1, 1000) AS t(i);
+
+statement ok
+INSERT INTO quant_t VALUES ('u', NULL), ('s', 42.0), ('n', NULL);
+
+query TTTTTT rowsort
+SELECT
+  grp,
+  APPROX_PERCENTILE(x, 0.0) = MIN(x),
+  APPROX_PERCENTILE(x, 1.0) = MAX(x),
+  APPROX_PERCENTILE(x, 0.5) BETWEEN 480.0 AND 520.0 OR grp != 'u',
+  APPROX_PERCENTILE(x, 0.95) BETWEEN 930.0 AND 970.0 OR grp != 'u',
+  APPROX_PERCENTILE(x, 0.5) IS NULL
+FROM quant_t
+GROUP BY grp;
+----
+n NULL NULL true true true
+s true true true true false
+u true true true true false
+
+# APPROX_QUANTILES returns Variant array preserving requested order; empty group -> NULL
+query TTTTT rowsort
+SELECT
+  grp,
+  ARRAY_LENGTH(APPROX_QUANTILES(x, [1.0, 0.5, 0.0])) = 3,
+  CAST(APPROX_QUANTILES(x, [1.0, 0.5, 0.0])[1] AS DOUBLE) = MAX(x),
+  CAST(APPROX_QUANTILES(x, [1.0, 0.5, 0.0])[3] AS DOUBLE) = MIN(x),
+  APPROX_QUANTILES(x, [0.5]) IS NULL
+FROM quant_t
+GROUP BY grp;
+----
+n NULL NULL NULL true
+s true true true false
+u true true true false
+
+# Empty table -> NULL, empty quantiles array -> [] on non-empty group / NULL on empty group
+query RTTT
+SELECT
+  APPROX_PERCENTILE(x, 0.5),
+  TO_JSON(APPROX_QUANTILES(x, [0.5])),
+  TO_JSON(APPROX_QUANTILES(x, [])),
+  TO_JSON(APPROX_PERCENTILE(x, CAST(NULL AS DOUBLE)))
+FROM quant_t
+WHERE grp = 'missing';
+----
+NULL NULL NULL NULL
+
+query T
+SELECT TO_JSON(APPROX_QUANTILES(x, [])) FROM quant_t WHERE grp = 's';
+----
+[]
+
+# Out-of-bounds quantiles must fail
+statement error
+SELECT APPROX_PERCENTILE(x, -0.01) FROM quant_t;
+
+statement error
+SELECT APPROX_PERCENTILE(x, 1.01) FROM quant_t;
+
+statement error
+SELECT APPROX_QUANTILES(x, [0.5, 1.5]) FROM quant_t;
+
+statement error
+SELECT APPROX_QUANTILES(x, [-0.1, 0.5]) FROM quant_t;
+
+# ---------------------------------------------------------------------------
+# 5. ARRAY_AGG (IGNORE NULLS / RESPECT NULLS / ORDER BY / LIMIT)
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TEMP TABLE arr_t (grp VARCHAR, ord INT, val INT);
+
+statement ok
+INSERT INTO arr_t VALUES
+  ('g1', 3, 30),
+  ('g1', 1, NULL),
+  ('g1', 2, 20),
+  ('g1', 4, 40),
+  ('g1', 5, NULL),
+  ('g2', 1, NULL),
+  ('g2', 2, NULL);
+
+query TTTTTI rowsort
+SELECT
+  grp,
+  TO_JSON(ARRAY_AGG(val ORDER BY ord)),
+  TO_JSON(ARRAY_AGG(val IGNORE NULLS ORDER BY ord)),
+  TO_JSON(ARRAY_AGG(val IGNORE NULLS ORDER BY ord DESC LIMIT 2)),
+  TO_JSON(ARRAY_AGG(val RESPECT NULLS ORDER BY ord LIMIT 3)),
+  ARRAY_LENGTH(ARRAY_AGG(val LIMIT 2))
+FROM arr_t
+GROUP BY grp;
+----
+g1 [null,20,30,40,null] [20,30,40] [40,30] [null,20,30] 2
+g2 [null,null] NULL NULL [null,null] 2
+
+# Empty group -> NULL
+query T
+SELECT TO_JSON(ARRAY_AGG(val IGNORE NULLS ORDER BY ord LIMIT 2)) FROM arr_t WHERE grp = 'missing';
+----
+NULL
+
+# Invalid ARRAY_AGG LIMIT must fail
+statement error
+SELECT ARRAY_AGG(val LIMIT 0) FROM arr_t;
+
+statement error
+SELECT ARRAY_AGG(val LIMIT -2) FROM arr_t;
+
+# ---------------------------------------------------------------------------
+# 6. JSON_OBJECT_AGG (IGNORE NULLS / RESPECT NULLS, NULL keys skipped)
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TEMP TABLE obj_t (grp VARCHAR, k VARCHAR, v INT);
+
+statement ok
+INSERT INTO obj_t VALUES
+  ('g1', 'b', 2),
+  ('g1', 'a', NULL),
+  ('g1', NULL, 99),
+  ('g1', 'c', 3),
+  ('g2', 'x', NULL),
+  ('g2', NULL, 1);
+
+query TTT rowsort
+SELECT
+  grp,
+  TO_JSON(JSON_OBJECT_AGG(k, v)),
+  TO_JSON(JSON_OBJECT_AGG(k, v IGNORE NULLS))
+FROM obj_t
+GROUP BY grp;
+----
+g1 {"a":null,"b":2,"c":3} {"b":2,"c":3}
+g2 {"x":null} NULL
+
+query T
+SELECT TO_JSON(JSON_OBJECT_AGG(k, v)) FROM obj_t WHERE grp = 'missing';
+----
+NULL
+
+# ---------------------------------------------------------------------------
+# 7. BIT_AND_AGG, BIT_OR_AGG, BIT_XOR_AGG
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TEMP TABLE bit_t (grp VARCHAR, s BIGINT, u BIGINT);
+
+statement ok
+INSERT INTO bit_t VALUES
+  ('g1', 6, 12),
+  ('g1', 3, 10),
+  ('g1', NULL, NULL),
+  ('g2', -1, 7),
+  ('g2', 5, 3),
+  ('g3', NULL, NULL);
+
+query TIIIUUU rowsort
+SELECT
+  grp,
+  BIT_AND_AGG(s),
+  BIT_OR_AGG(s),
+  BIT_XOR_AGG(s),
+  BIT_AND_AGG(CAST(u AS UBIGINT)),
+  BIT_OR_AGG(CAST(u AS UBIGINT)),
+  BIT_XOR_AGG(CAST(u AS UBIGINT))
+FROM bit_t
+GROUP BY grp;
+----
+g1 2 7 5 8 14 6
+g2 5 -1 -6 3 7 4
+g3 NULL NULL NULL NULL NULL NULL
+
+query III
+SELECT BIT_AND_AGG(s), BIT_OR_AGG(s), BIT_XOR_AGG(s) FROM bit_t WHERE grp = 'missing';
+----
+NULL NULL NULL

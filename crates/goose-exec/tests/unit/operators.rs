@@ -331,6 +331,7 @@ fn window_shards_keep_selected_deferred_payloads_aligned() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         };
         let sum = WindowExpr {
             func: WindowFunc::Sum,
@@ -758,6 +759,8 @@ fn unique_final_agg_passthrough_bypasses_when_unique_and_falls_back_on_duplicate
             distinct: false,
             filter: None,
             data_type: DataType::Float64,
+            ignore_nulls: false,
+            limit: None,
         };
         let partial_schema = Schema::new(vec![
             Field::new("fk", DataType::Int64, true),

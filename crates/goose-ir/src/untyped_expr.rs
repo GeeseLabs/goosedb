@@ -45,6 +45,7 @@ pub struct UntypedWindowExpr {
     pub order_by: Vec<UntypedSortExpr>,
     pub frame: Option<WindowFrame>,
     pub filter: Option<Box<UntypedExpr>>,
+    pub ignore_nulls: bool,
 }
 
 /// Phase-1 untyped expression AST lowered by `SqlBinder` and `DataFrame` builders,
@@ -110,6 +111,8 @@ pub enum UntypedExpr {
         args: Vec<UntypedExpr>,
         order_by: Vec<UntypedSortExpr>,
         distinct: bool,
+        ignore_nulls: bool,
+        limit: Option<u64>,
         filter: Option<Box<UntypedExpr>>,
     },
     ScalarFunction {
@@ -192,6 +195,7 @@ impl From<WindowExpr> for UntypedWindowExpr {
             order_by: w.order_by.into_iter().map(UntypedSortExpr::from).collect(),
             frame: w.frame,
             filter: w.filter.map(|f| Box::new(UntypedExpr::from(*f))),
+            ignore_nulls: w.ignore_nulls,
         }
     }
 }
@@ -269,6 +273,8 @@ impl From<Expr> for UntypedExpr {
                 args,
                 order_by,
                 distinct,
+                ignore_nulls,
+                limit,
                 filter,
                 ..
             } => UntypedExpr::Aggregate {
@@ -287,6 +293,8 @@ impl From<Expr> for UntypedExpr {
                     })
                     .collect(),
                 distinct: *distinct,
+                ignore_nulls: *ignore_nulls,
+                limit: *limit,
                 filter: filter.take().map(|e| Box::new(UntypedExpr::from(*e))),
             },
             Expr::ScalarFunction { func, args, .. } => UntypedExpr::ScalarFunction {

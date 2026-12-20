@@ -110,6 +110,8 @@ pub enum Expr {
         #[rkyv(omit_bounds)]
         order_by: Vec<crate::SortExpr>,
         distinct: bool,
+        ignore_nulls: bool,
+        limit: Option<u64>,
         #[rkyv(omit_bounds)]
         filter: Option<Box<Expr>>,
         data_type: DataType,
@@ -212,7 +214,7 @@ macro_rules! impl_ir_clone {
             UnaryExpr { op, expr $(, $result_type)? },
             Cast { expr, data_type },
             TryCast { expr, data_type },
-            Aggregate { func, args, order_by, distinct, filter $(, $result_type)? },
+            Aggregate { func, args, order_by, distinct, ignore_nulls, limit, filter $(, $result_type)? },
             ScalarFunction { func, args $(, $result_type)? },
             Case { operand, when_then, else_expr $(, $result_type)? },
             Between { expr, negated, low, high },
@@ -287,7 +289,7 @@ impl_expr_identity! {
     UnaryExpr { op, expr } ignoring data_type,
     Cast { expr, data_type },
     TryCast { expr, data_type },
-    Aggregate { order_by, func, filter, args, distinct } ignoring data_type,
+    Aggregate { order_by, func, filter, args, distinct, ignore_nulls, limit } ignoring data_type,
     ScalarFunction { func, args } ignoring data_type,
     Case { operand, when_then, else_expr } ignoring data_type,
     Between { expr, negated, low, high },
@@ -1060,11 +1062,13 @@ impl Expr {
                 func,
                 args,
                 distinct,
+                ignore_nulls,
+                limit,
                 order_by,
                 filter,
                 ..
             } => {
-                if !order_by.is_empty() {
+                if !order_by.is_empty() || *ignore_nulls || limit.is_some() {
                     return self.to_string();
                 }
                 let inputs = if args.is_empty() {

@@ -986,6 +986,8 @@ fn ordered_set_without_sort_key_is_rejected_before_execution() {
             order_by: vec![],
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         };
         let mut writer = BufWriter::new();
         encode_expr(&mut writer, &expr);
@@ -1584,6 +1586,7 @@ fn partial_window_decode_rejects_unordered_or_filtered_ranking() {
                 frame: None,
                 filter,
                 data_type: DataType::Int64,
+                ignore_nulls: false,
             }],
             partition_limit: Some(5),
             partial: true,
@@ -1670,6 +1673,7 @@ fn pruned_partial_rollup_roundtrips_and_rejects_invalid_specs() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let agg_expr = Expr::Aggregate {
         func: AggFunc::Sum,
@@ -1678,6 +1682,8 @@ fn pruned_partial_rollup_roundtrips_and_rejects_invalid_specs() {
         filter: None,
         order_by: vec![],
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     };
     let roundtrip = |spec: RollupPruneSpec, default_groups: Vec<Vec<ScalarValue>>| {
         let plan = PhysicalPlan::HashAgg {
@@ -2083,6 +2089,7 @@ fn numeric_range_window_roundtrip() {
         }),
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let plan = PhysicalPlan::Window {
         input: Box::new(PhysicalPlan::EmptyRelation {

@@ -36,6 +36,8 @@ fn global_aggregate_admission_tracks_growing_state() {
             order_by: vec![],
             filter: None,
             data_type: goose_ir::DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         }],
         schema: goose_ir::Schema::empty(),
     };

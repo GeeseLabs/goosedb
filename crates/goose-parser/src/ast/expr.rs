@@ -453,6 +453,8 @@ pub enum DuplicateTreatment {
 #[derive(Clone, Debug, PartialEq)]
 pub enum FunctionArgumentClause {
     OrderBy(Vec<OrderByExpr>),
+    Limit(Expr),
+    NullTreatment(NullTreatment),
 }
 #[derive(Clone, Debug)]
 pub struct Function {
