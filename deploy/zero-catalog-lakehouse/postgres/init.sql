@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS orders (
     order_id BIGINT PRIMARY KEY,
     customer_id BIGINT NOT NULL REFERENCES customers(customer_id),
     status TEXT NOT NULL,
-    amount_cents BIGINT NOT NULL
+    amount_cents INTEGER NOT NULL
 );
 
 -- Seed initial dimension & fact rows before Postberg starts its consistent backfill.

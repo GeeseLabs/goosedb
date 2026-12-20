@@ -1,7 +1,0 @@
-{
-  "sources": {
-    "raw.customers": "/warehouse/raw/customers/table",
-    "raw.orders": "/warehouse/raw/orders/table"
-  },
-  "tables": []
-}

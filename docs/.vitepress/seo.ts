@@ -51,13 +51,6 @@ export function isDraft(pageData: Pick<PageData, 'frontmatter'>): boolean {
   return pageData.frontmatter?.draft === true
 }
 
-function postOgImage(relativePath: string, draft: boolean): string {
-  if (draft || !isBlogPost(relativePath)) return OG_IMAGE
-  const zh = isZhPath(relativePath)
-  const slug = path.basename(relativePath, '.md')
-  return `${SITE}/og/blog/${zh ? 'zh' : 'en'}-${slug}.png`
-}
-
 function jsonLd(data: unknown): HeadConfig {
   // `<` is escaped so a title can never close the script element.
   return ['script', { type: 'application/ld+json' }, JSON.stringify(data).replace(/</g, '\\u003c')]
@@ -99,21 +92,14 @@ export function seoHead(ctx: TransformContext): HeadConfig[] {
     )
   }
 
-  const ogImage = postOgImage(rel, isDraft(pageData))
-  const ogAlt = post && ogImage !== OG_IMAGE ? title : 'GooseDB — Fast SQL for open data'
   head.push(
     ['meta', { property: 'og:type', content: post ? 'article' : 'website' }],
     ['meta', { property: 'og:url', content: url }],
     ['meta', { property: 'og:title', content: title }],
     ['meta', { property: 'og:description', content: description }],
     ['meta', { property: 'og:locale', content: zh ? 'zh_CN' : 'en_US' }],
-    ['meta', { property: 'og:image', content: ogImage }],
-    ['meta', { property: 'og:image:width', content: '1200' }],
-    ['meta', { property: 'og:image:height', content: '630' }],
-    ['meta', { property: 'og:image:alt', content: ogAlt }],
     ['meta', { name: 'twitter:title', content: title }],
     ['meta', { name: 'twitter:description', content: description }],
-    ['meta', { name: 'twitter:image', content: ogImage }],
   )
   if (other) {
     head.push(['meta', { property: 'og:locale:alternate', content: zh ? 'en_US' : 'zh_CN' }])
@@ -152,7 +138,7 @@ export function seoHead(ctx: TransformContext): HeadConfig[] {
         url,
         mainEntityOfPage: url,
         inLanguage: zh ? 'zh-CN' : 'en',
-        image: ogImage,
+        image: OG_IMAGE,
         datePublished: date || undefined,
         dateModified: updated || undefined,
         keywords: normalizeList(fm.tags).join(', ') || undefined,

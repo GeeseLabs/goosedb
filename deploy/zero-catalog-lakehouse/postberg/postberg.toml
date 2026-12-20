@@ -12,9 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Declarative Postberg CDC config: replicates PostgreSQL 16 directly into
-# zero-catalog Apache Iceberg v3 tables (no Kafka, no Debezium, no catalog server).
-
 [source]
 database = "shop"
 host = "postgres"
@@ -27,12 +24,13 @@ tables = ["customers", "orders"]
 user = "postgres"
 
 [destination]
-directory = "/warehouse/raw"
-iceberg_version = 3
-kind = "local"
+catalog = "raw"
+namespace = "public"
+workspace = "/etc/goose/Goosefile.toml"
 
-[sync]
+[scratch]
+directory = "/var/lib/postberg"
 flush_interval_ms = 500
 flush_max_events = 1000
 metrics_addr = "0.0.0.0:9108"
-spool_dir = "/warehouse/spool"
+spool_dir = "/var/lib/postberg/spool"
