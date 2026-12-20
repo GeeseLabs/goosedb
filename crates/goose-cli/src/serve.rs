@@ -705,7 +705,7 @@ fn attach_reloader(
                 "Server configuration reload rejected ({}): {detail}",
                 error.code
             );
-            ControlError::invalid_sql(format!("Cannot reload server configuration: {detail}"))
+            ControlError::invalid_request(format!("Cannot reload server configuration: {detail}"))
         })?;
         target
             .reload_server(warehouse.as_deref(), &spec, auth, access)
@@ -720,7 +720,7 @@ fn attach_reloader(
             .map_err(|error| {
                 let detail = goose_io::redact_uri_in_text(&error.message);
                 log::warn!("Server reload rejected ({}): {detail}", error.code);
-                ControlError::invalid_sql(format!("Server reload rejected: {detail}")).into()
+                ControlError::invalid_request(format!("Server reload rejected: {detail}")).into()
             })
     }))
 }

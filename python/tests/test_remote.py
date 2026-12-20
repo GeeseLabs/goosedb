@@ -72,8 +72,12 @@ class RemoteStreamTest(unittest.TestCase):
 
     def test_only_retry_preflight_mode_rejection(self):
         record = {"job_id": "job_17", "state": "SUCCEEDED"}
-        for reason in ("Invalid result_mode", "stream_arrow requires a single read-only statement"):
-            with self.subTest(reason=reason), goose.connect("http://localhost") as db:
+        for reason, code in (
+            ("Invalid result_mode", "invalid_request"),
+            ("Invalid result_mode", "invalid_sql"),
+            ("stream_arrow requires a single read-only statement", "invalid_sql"),
+        ):
+            with self.subTest(reason=reason, code=code), goose.connect("http://localhost") as db:
                 attempts = []
                 def request(method, path, payload=None, **kwargs):
                     if method == "GET":
@@ -81,7 +85,7 @@ class RemoteStreamTest(unittest.TestCase):
                         return io.BytesIO()
                     attempts.append(payload.copy())
                     if len(attempts) == 1:
-                        raise _HttpError(400, {"error": reason, "error_code": "invalid_sql"})
+                        raise _HttpError(400, {"error": reason, "error_code": code})
                     return record
                 with patch.object(db, "_request", request), patch("pygoose._remote.Reader"):
                     db.sql("SELECT 17")
@@ -92,6 +96,54 @@ class RemoteStreamTest(unittest.TestCase):
             with self.assertRaisesRegex(goose.GooseError, "bad SQL"):
                 db.sql("SELECT 17")
             request.assert_called_once()
+
+    def test_mount_remote_uses_endpoint_field(self):
+        with goose.connect("http://localhost") as db:
+            db.mount("prod", "remote", "https://coord.example", auth="bearer_prod", read_only=True)
+            db.mount("demo", "sample", "sample://tpch")
+            db.mount("lake", "iceberg_rest", "https://catalog.example")
+            self.assertEqual(
+                db._workspace["catalogs"]["prod"],
+                {
+                    "type": "remote",
+                    "endpoint": "https://coord.example",
+                    "auth": "bearer_prod",
+                    "read_only": True,
+                },
+            )
+            self.assertNotIn("uri", db._workspace["catalogs"]["prod"])
+            self.assertEqual(db._workspace["catalogs"]["demo"], {"type": "sample", "dataset": "tpch"})
+            self.assertEqual(
+                db._workspace["catalogs"]["lake"],
+                {"type": "iceberg_rest", "uri": "https://catalog.example"},
+            )
+
+    def test_submit_forwards_limits_and_write_origin(self):
+        record = {"job_id": "job_19", "state": "SUCCEEDED"}
+        with goose.connect("http://localhost") as db, patch.object(db, "_request", return_value=record) as request:
+            db.submit(
+                "INSERT INTO t VALUES (1)",
+                limits={"timeout_ms": 5000, "max_scan_bytes": 1048576},
+                write_origin={"managed": "etl"},
+            )
+            payload = request.call_args.args[2]
+            self.assertEqual(payload["limits"], {"timeout_ms": 5000, "max_scan_bytes": 1048576})
+            self.assertEqual(payload["write_origin"], {"managed": "etl"})
+
+            db.submit("SELECT 1", write_origin="override")
+            payload = request.call_args.args[2]
+            self.assertNotIn("limits", payload)
+            self.assertEqual(payload["write_origin"], "override")
+
+            db.submit("SELECT 1")
+            payload = request.call_args.args[2]
+            self.assertNotIn("limits", payload)
+            self.assertNotIn("write_origin", payload)
+
+            with self.assertRaises(TypeError):
+                db.submit("SELECT 1", limits="bad")
+            with self.assertRaises(TypeError):
+                db.submit("SELECT 1", write_origin=123)
 
 
 def _goose_binary():

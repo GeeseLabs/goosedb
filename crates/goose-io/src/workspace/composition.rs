@@ -205,7 +205,6 @@ fn validate_section_patches(
                     &["type", "uri", "auth", "read_only", "limits"]
                 }
                 Some("sample") => &["type", "dataset", "sf", "seed"],
-                Some("plugin") => &["type", "driver", "uri", "auth", "read_only", "options"],
                 Some(_) => {
                     return Err(IoError::invalid_sql(
                         "unknown field in catalog profile patch",
@@ -222,8 +221,6 @@ fn validate_section_patches(
                     "dataset",
                     "sf",
                     "seed",
-                    "driver",
-                    "options",
                 ],
             },
             "tables" => &[

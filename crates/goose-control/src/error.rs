@@ -201,6 +201,10 @@ impl ControlError {
         Self::new(ErrorCode::InvalidSql, message)
     }
 
+    pub fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidRequest, message)
+    }
+
     pub fn table_not_found(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::TableNotFound, message)
     }

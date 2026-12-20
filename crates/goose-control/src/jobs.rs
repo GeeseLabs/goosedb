@@ -1213,7 +1213,7 @@ impl JobManager {
             req.result_mode.as_deref(),
             None | Some("auto" | "spill_parquet" | "stream_arrow")
         ) {
-            return Err(exn::Exn::new(ControlError::invalid_sql(
+            return Err(exn::Exn::new(ControlError::invalid_request(
                 "Invalid result_mode",
             )));
         }

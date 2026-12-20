@@ -414,6 +414,7 @@ pub enum ErrorCode {
     AccessDenied = 15,
     QuotaExceeded = 16,
     Timeout = 17,
+    InvalidRequest = 18,
 }
 
 impl ErrorCode {
@@ -442,6 +443,7 @@ impl ErrorCode {
             15 => Some(Self::AccessDenied),
             16 => Some(Self::QuotaExceeded),
             17 => Some(Self::Timeout),
+            18 => Some(Self::InvalidRequest),
             _ => None,
         }
     }
@@ -450,6 +452,7 @@ impl ErrorCode {
     pub const fn category(self) -> ErrorCategory {
         match self {
             Self::InvalidSql
+            | Self::InvalidRequest
             | Self::TableNotFound
             | Self::AmbiguousColumn
             | Self::TypeMismatch
@@ -486,6 +489,7 @@ impl ErrorCode {
     pub const fn http_status(self) -> u16 {
         match self {
             Self::InvalidSql
+            | Self::InvalidRequest
             | Self::AmbiguousColumn
             | Self::TypeMismatch
             | Self::Overflow
@@ -496,9 +500,10 @@ impl ErrorCode {
             Self::TableNotFound => 404,
             Self::CasConflict | Self::Cancelled => 409,
             Self::Expired => 410,
+            Self::Transport => 503,
             Self::Timeout => 504,
             Self::MemoryLimitExceeded => 507,
-            Self::Transport | Self::DataCorruption | Self::Internal => 500,
+            Self::DataCorruption | Self::Internal => 500,
         }
     }
 }
@@ -507,6 +512,7 @@ impl ErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InvalidSql => "invalid_sql",
+            Self::InvalidRequest => "invalid_request",
             Self::TableNotFound => "table_not_found",
             Self::AmbiguousColumn => "ambiguous_column",
             Self::TypeMismatch => "type_mismatch",
@@ -527,7 +533,7 @@ impl ErrorCode {
     }
 
     pub fn from_str_name(name: &str) -> Option<Self> {
-        (1..=Self::Timeout.as_u8())
+        (1..=Self::InvalidRequest.as_u8())
             .filter_map(Self::from_u8)
             .find(|code| code.as_str() == name)
     }

@@ -365,10 +365,6 @@ impl WorkspaceSpec {
                         )));
                     }
                 }
-                CatalogSpec::Plugin { driver, auth, .. } => {
-                    plugin(driver)?;
-                    reference(auth)?;
-                }
                 CatalogSpec::Iceberg {
                     uri,
                     auth,

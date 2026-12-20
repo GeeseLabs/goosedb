@@ -109,10 +109,8 @@ pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigF
             } else {
                 reason = format!("missing required field '{missing}'");
             }
-        } else if key == "repl.expanded" {
+        } else if key == "repl.expanded" || key == "repl.pager" {
             reason = "invalid value; expected \"auto\", \"on\", or \"off\"".to_owned();
-        } else if key == "repl.pager" {
-            reason = "invalid value; expected \"auto\", \"always\", or \"never\"".to_owned();
         }
         diagnostic(text, path, offset, &key, &reason)
     };

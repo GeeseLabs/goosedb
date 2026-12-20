@@ -266,20 +266,41 @@ class FlockSession:
         self._check_open()
         return FlockSession(self.name, {self.name: self._target})
 
-    def _submit(self, sql, params, mode, *, stream):
+    def _submit(self, sql, params, mode, *, stream, limits=None, write_origin=None):
         self._check_open()
         if not isinstance(sql, str) or not sql.strip():
             raise ValueError("Expected a SQL statement")
         sql, params = prepare(sql, params, remote=True)
         remote = _connection(self._target, self.name)
-        self._last_job = remote._submit_prepared(sql, params, mode, stream=stream)
+        self._last_job = remote._submit_prepared(
+            sql,
+            params,
+            mode,
+            stream=stream,
+            limits=limits,
+            write_origin=write_origin,
+        )
         return self._last_job
 
-    def submit(self, sql, params=None, *, stage_execution_mode=None):
-        return self._submit(sql, params, stage_execution_mode, stream=False)
+    def submit(self, sql, params=None, *, stage_execution_mode=None, limits=None, write_origin=None):
+        return self._submit(
+            sql,
+            params,
+            stage_execution_mode,
+            stream=False,
+            limits=limits,
+            write_origin=write_origin,
+        )
 
-    def sql(self, sql, params=None, *, stage_execution_mode=None):
-        return self._submit(sql, params, stage_execution_mode, stream=True).result()
+    def sql(self, sql, params=None, *, stage_execution_mode=None, limits=None, write_origin=None):
+        return self._submit(
+            sql,
+            params,
+            stage_execution_mode,
+            stream=True,
+            limits=limits,
+            write_origin=write_origin,
+        ).result()
 
     execute = sql
 

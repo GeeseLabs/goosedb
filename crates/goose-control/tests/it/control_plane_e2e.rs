@@ -255,7 +255,7 @@ async fn test_coordinator_workers_adaptive_routing_and_autoscaler_e2e() {
         assert_eq!(bad.status, 400);
         assert_eq!(
             serde_json::from_slice::<Value>(&bad.body).unwrap()["error_code"],
-            "invalid_sql"
+            "invalid_request"
         );
     }
     let drain = http_request("PATCH", &url, Some(br#"{"state":"draining"}"#), &[])

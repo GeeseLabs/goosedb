@@ -105,7 +105,9 @@ impl Route {
                 workspace: &'a serde_json::value::RawValue,
             }
             let Ok(value) = serde_json::from_slice::<&serde_json::value::RawValue>(raw) else {
-                return HttpOut::error(&ControlError::invalid_sql("Invalid discovery workspace"));
+                return HttpOut::error(&ControlError::invalid_request(
+                    "Invalid discovery workspace",
+                ));
             };
             let value = serde_json::from_slice::<Envelope>(raw).map_or(value, |e| e.workspace);
             if matches!(value.get(), "null" | "{}") {

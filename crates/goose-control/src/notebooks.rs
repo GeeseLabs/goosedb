@@ -804,7 +804,7 @@ pub(crate) async fn route(
         let body: CheckVersionsBody = match serde_json::from_slice(&req.body) {
             Ok(v) => v,
             Err(e) => {
-                return HttpOut::error(&ControlError::invalid_sql(format!(
+                return HttpOut::error(&ControlError::invalid_request(format!(
                     "Invalid check-versions payload: {e}"
                 )));
             }
@@ -902,7 +902,10 @@ pub(crate) async fn route(
         };
     }
     if !matches!(req.method.as_str(), "PUT" | "DELETE") {
-        return HttpOut::json(405, &json!({ "error": "Method not allowed" }));
+        return HttpOut::error_with_status(
+            405,
+            &ControlError::invalid_request("Method not allowed"),
+        );
     }
     if !control.auth_state().requires_auth()
         && let Err(e) = verify_same_origin_write(req, local)
@@ -919,13 +922,13 @@ pub(crate) async fn route(
         }) {
             return HttpOut::error_with_status(
                 415,
-                &ControlError::invalid_sql("Expected Content-Type application/json"),
+                &ControlError::invalid_request("Expected Content-Type application/json"),
             );
         }
         let body: PutNotebookBody = match serde_json::from_slice(&req.body) {
             Ok(v) => v,
             Err(e) => {
-                return HttpOut::error(&ControlError::invalid_sql(format!(
+                return HttpOut::error(&ControlError::invalid_request(format!(
                     "Invalid notebook save payload: {e}"
                 )));
             }

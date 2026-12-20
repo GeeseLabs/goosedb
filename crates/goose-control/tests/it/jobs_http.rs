@@ -1143,7 +1143,7 @@ async fn job_and_query_cursors_walk_newest_first() {
     }
     let (status, error) = call(&base, "GET", &format!("{path}&cursor=a%2Fb"), None).await;
     assert_eq!(status, 400);
-    assert_eq!(error["error_code"], "invalid_sql");
+    assert_eq!(error["error_code"], "invalid_request");
     let (status, _) = call(&base, "GET", "/api/v1/queries?limit=2", None).await;
     assert_eq!(status, 404);
     server.stop().await;
@@ -2261,7 +2261,7 @@ async fn query_reports_submission_and_execution_errors() {
     assert_eq!(body["error"]["location"], json!({"start":0,"end":6}));
     let (status, body) = post(json!({"sql":"SELECT 1","include":["other"]})).await;
     assert_eq!(status, 400);
-    assert_eq!(body["error"]["code"], "invalid_sql");
+    assert_eq!(body["error"]["code"], "invalid_request");
     control.begin_drain();
     let (status, body) = post(json!({"sql":"SELECT 1"})).await;
     assert_eq!(status, 503);
@@ -2343,7 +2343,7 @@ async fn query_enforces_job_headers() {
         (
             vec![auth, ("Content-Type", "text/plain")],
             415,
-            "invalid_sql",
+            "invalid_request",
         ),
         (vec![auth, ("X-Goose-Timeout-Ms", "0")], 504, "timeout"),
     ] {

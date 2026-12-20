@@ -101,7 +101,7 @@ After dispatch, `progress.routing_reason` describes the decision.
 | `GET /api/v1/cluster/autoscaler` | Worker pool | `cluster:admin` | Absolute target and per-registration release decisions for an [external controller](../../guide/cluster/provisioning.md) |
 | `/api/v1/internal/worker/*` | Internal | Cluster token (`--cluster-token-file`) | Worker bootstrap, registration, WebSocket control channel (`/channel`), heartbeat, internal drain |
 
-Send JSON request bodies with `Content-Type: application/json`. Browser writes require a matching or explicitly allowed origin. Worker updates accept a generation as an unsigned integer or the decimal string from the cluster snapshot. A stale generation returns HTTP 404. Unsupported states return HTTP 400 with `invalid_sql`.
+Send JSON request bodies with `Content-Type: application/json`. Browser writes require a matching or explicitly allowed origin. Worker updates accept a generation as an unsigned integer or the decimal string from the cluster snapshot. A stale generation returns HTTP 404. Unsupported states return HTTP 400 with `invalid_request`.
 
 The cluster response groups coordinator and worker cache statistics under `cache`. The `autoscaler` object reports worker demand, active and queued queries, readiness to scale to zero and workers to drain.
 

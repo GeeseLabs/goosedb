@@ -195,9 +195,10 @@ class RemoteSession:
             self._workspace = {}
         if not isinstance(self._workspace, dict):
             raise ValueError("Use a workspace mapping for incremental catalog edits")
-        field = "dataset" if kind.lower() == "sample" else "uri"
+        kind_lower = kind.lower()
+        field = "dataset" if kind_lower == "sample" else "endpoint" if kind_lower == "remote" else "uri"
         self._workspace.setdefault("catalogs", {})[name.lower()] = {
-            **options, "type": kind.lower(), field: uri.removeprefix("sample://") if field == "dataset" else uri,
+            **options, "type": kind_lower, field: uri.removeprefix("sample://") if field == "dataset" else uri,
         }
 
     def unmount(self, name):
@@ -292,8 +293,15 @@ class RemoteSession:
             raise GooseError("Worker pool belongs to another coordinator")
         return plan
 
-    def submit(self, sql, params=None, *, stage_execution_mode=None):
-        return self._submit(sql, params, stage_execution_mode, stream=False)
+    def submit(self, sql, params=None, *, stage_execution_mode=None, limits=None, write_origin=None):
+        return self._submit(
+            sql,
+            params,
+            stage_execution_mode,
+            stream=False,
+            limits=limits,
+            write_origin=write_origin,
+        )
 
     def resume(self, job_id, *, coordinator_id):
         """Read the original job without resubmitting SQL or fetching rows."""
@@ -306,13 +314,31 @@ class RemoteSession:
         self._last_job = RemoteJob(self, record)
         return self._last_job
 
-    def _submit(self, sql, params, stage_execution_mode, *, stream, inputs=None):
+    def _submit(self, sql, params, stage_execution_mode, *, stream, inputs=None, limits=None, write_origin=None):
         if self._closed:
             raise GooseError("Remote session is closed")
         sql, params = prepare(sql, params, remote=True)
-        return self._submit_prepared(sql, params, stage_execution_mode, stream=stream, inputs=inputs)
+        return self._submit_prepared(
+            sql,
+            params,
+            stage_execution_mode,
+            stream=stream,
+            inputs=inputs,
+            limits=limits,
+            write_origin=write_origin,
+        )
 
-    def _submit_prepared(self, sql, params, stage_execution_mode=None, *, stream, inputs=None):
+    def _submit_prepared(
+        self,
+        sql,
+        params,
+        stage_execution_mode=None,
+        *,
+        stream,
+        inputs=None,
+        limits=None,
+        write_origin=None,
+    ):
         payload = {"sql": sql, "wait_ms": 0, "idempotency_key": str(uuid.uuid4())}
         if inputs:
             if not self._coordinator:
@@ -320,6 +346,14 @@ class RemoteSession:
             payload["inputs"] = inputs
         if stage_execution_mode is not None:
             payload["stage_execution_mode"] = stage_execution_mode
+        if limits is not None:
+            if not isinstance(limits, dict):
+                raise TypeError("Expected limits to be a dict")
+            payload["limits"] = dict(limits)
+        if write_origin is not None:
+            if not isinstance(write_origin, (str, dict)):
+                raise TypeError("Expected write_origin to be a str or dict")
+            payload["write_origin"] = write_origin
         if params is not None:
             payload["params"] = params
         if self._workspace is not None:
@@ -332,7 +366,8 @@ class RemoteSession:
                 record = self._request("POST", "", payload, **affinity)
             except _HttpError as exc:
                 # These two preflight failures occur before a job can be enqueued.
-                if (inputs or not stream or exc.status != 400 or exc.code != "invalid_sql" or
+                if (inputs or not stream or exc.status != 400
+                        or exc.code not in ("invalid_sql", "invalid_request") or
                         exc.reason not in ("Invalid result_mode", "stream_arrow requires a single read-only statement")):
                     raise
                 del payload["result_mode"]
@@ -347,8 +382,15 @@ class RemoteSession:
         self._last_job = RemoteJob(self, record, stream="result_mode" in payload)
         return self._last_job
 
-    def sql(self, sql, params=None, *, stage_execution_mode=None):
-        return self._submit(sql, params, stage_execution_mode, stream=True).result()
+    def sql(self, sql, params=None, *, stage_execution_mode=None, limits=None, write_origin=None):
+        return self._submit(
+            sql,
+            params,
+            stage_execution_mode,
+            stream=True,
+            limits=limits,
+            write_origin=write_origin,
+        ).result()
 
     execute = sql
 
