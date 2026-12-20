@@ -24,7 +24,11 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::types::cmp_i64_f64;
+use goose_vector::ColumnBuilder;
+use goose_vector::FlatVector;
 use goose_vector::RowVector;
+use goose_vector::StringView;
+use goose_vector::VariantSlice;
 use goose_vector::Vector;
 
 use crate::error::ExecError;
@@ -114,13 +118,6 @@ pub struct Key {
 }
 
 impl Key {
-    fn is_valid(&self) -> bool {
-        self.group
-            .iter()
-            .chain(std::iter::once(&self.time))
-            .all(|v| !v.is_null())
-    }
-
     pub fn bytes(&self) -> usize {
         scalar_slice_bytes(&self.group)
             .saturating_add(scalar_slice_bytes(std::slice::from_ref(&self.time)))
@@ -137,9 +134,171 @@ pub fn cmp_value(l: &ScalarValue, r: &ScalarValue) -> Option<Ordering> {
     }
 }
 
-fn cmp_group(left: &[ScalarValue], right: &[ScalarValue]) -> exn::Result<Ordering, ExecError> {
-    for (l, r) in left.iter().zip(right) {
-        let order = cmp_value(l, r).ok_or_else(|| ExecError::internal("Incomparable ASOF keys"))?;
+/// Zero-allocation cell comparison across two vectors matching [`cmp_value`] semantics.
+/// Assumes callers have already verified both cells are non-null.
+#[inline]
+fn cmp_vector_cell(a: &Vector, ra: usize, b: &Vector, rb: usize) -> Option<Ordering> {
+    if let (Vector::Flat(fa), Vector::Flat(fb)) = (a, b) {
+        match (fa, fb) {
+            (FlatVector::Boolean { values: va, .. }, FlatVector::Boolean { values: vb, .. }) => {
+                return Some(va.is_set(ra).cmp(&vb.is_set(rb)));
+            }
+            (FlatVector::Int8 { values: va, .. }, FlatVector::Int8 { values: vb, .. }) => {
+                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
+            }
+            (FlatVector::Int16 { values: va, .. }, FlatVector::Int16 { values: vb, .. }) => {
+                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
+            }
+            (FlatVector::Int32 { values: va, .. }, FlatVector::Int32 { values: vb, .. })
+            | (FlatVector::Date32 { values: va, .. }, FlatVector::Date32 { values: vb, .. }) => {
+                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
+            }
+            (FlatVector::Int64 { values: va, .. }, FlatVector::Int64 { values: vb, .. })
+            | (
+                FlatVector::TimestampMicros { values: va, .. },
+                FlatVector::TimestampMicros { values: vb, .. },
+            ) => {
+                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
+            }
+            (FlatVector::UInt8 { values: va, .. }, FlatVector::UInt8 { values: vb, .. }) => {
+                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
+            }
+            (FlatVector::UInt16 { values: va, .. }, FlatVector::UInt16 { values: vb, .. }) => {
+                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
+            }
+            (FlatVector::UInt32 { values: va, .. }, FlatVector::UInt32 { values: vb, .. }) => {
+                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
+            }
+            (FlatVector::UInt64 { values: va, .. }, FlatVector::UInt64 { values: vb, .. }) => {
+                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
+            }
+            (FlatVector::Float32 { values: va, .. }, FlatVector::Float32 { values: vb, .. }) => {
+                return ScalarValue::Float32(va.as_slice()[ra])
+                    .sql_partial_cmp(&ScalarValue::Float32(vb.as_slice()[rb]));
+            }
+            (FlatVector::Float64 { values: va, .. }, FlatVector::Float64 { values: vb, .. }) => {
+                return ScalarValue::Float64(va.as_slice()[ra])
+                    .sql_partial_cmp(&ScalarValue::Float64(vb.as_slice()[rb]));
+            }
+            (
+                FlatVector::Decimal128 {
+                    values: va,
+                    scale: sa,
+                    ..
+                },
+                FlatVector::Decimal128 {
+                    values: vb,
+                    scale: sb,
+                    ..
+                },
+            ) if sa == sb => {
+                return Some(va.as_slice()[ra].cmp(&vb.as_slice()[rb]));
+            }
+            (
+                FlatVector::Utf8 {
+                    views: va,
+                    buffers: bufs_a,
+                    ..
+                },
+                FlatVector::Utf8 {
+                    views: vb,
+                    buffers: bufs_b,
+                    ..
+                },
+            ) => {
+                return Some(
+                    va.as_slice()[ra]
+                        .as_str(bufs_a)
+                        .cmp(vb.as_slice()[rb].as_str(bufs_b)),
+                );
+            }
+            (
+                FlatVector::Binary {
+                    views: va,
+                    buffers: bufs_a,
+                    ..
+                },
+                FlatVector::Binary {
+                    views: vb,
+                    buffers: bufs_b,
+                    ..
+                },
+            ) => {
+                return Some(
+                    va.as_slice()[ra]
+                        .0
+                        .as_bytes(bufs_a)
+                        .cmp(vb.as_slice()[rb].0.as_bytes(bufs_b)),
+                );
+            }
+            _ => {}
+        }
+    }
+    cmp_value(&a.get_scalar(ra), &b.get_scalar(rb))
+}
+
+#[inline]
+fn cmp_vector_to_scalar(vec: &Vector, row: usize, scalar: &ScalarValue) -> Option<Ordering> {
+    if let Vector::Flat(flat) = vec {
+        match (flat, scalar) {
+            (FlatVector::Int32 { values, .. }, ScalarValue::Int32(s))
+            | (FlatVector::Date32 { values, .. }, ScalarValue::Date32(s)) => {
+                return Some(values.as_slice()[row].cmp(s));
+            }
+            (FlatVector::Int64 { values, .. }, ScalarValue::Int64(s))
+            | (FlatVector::TimestampMicros { values, .. }, ScalarValue::TimestampMicros(s)) => {
+                return Some(values.as_slice()[row].cmp(s));
+            }
+            (FlatVector::UInt32 { values, .. }, ScalarValue::UInt32(s)) => {
+                return Some(values.as_slice()[row].cmp(s));
+            }
+            (FlatVector::UInt64 { values, .. }, ScalarValue::UInt64(s)) => {
+                return Some(values.as_slice()[row].cmp(s));
+            }
+            (FlatVector::Float64 { values, .. }, ScalarValue::Float64(s)) => {
+                return ScalarValue::Float64(values.as_slice()[row])
+                    .sql_partial_cmp(&ScalarValue::Float64(*s));
+            }
+            (FlatVector::Utf8 { views, buffers, .. }, ScalarValue::Utf8(s)) => {
+                return Some(views.as_slice()[row].as_str(buffers).cmp(s.as_str()));
+            }
+            _ => {}
+        }
+    }
+    cmp_value(&vec.get_scalar(row), scalar)
+}
+
+#[inline]
+fn is_row_valid(group: &[Vector], time: &Vector, row: usize) -> bool {
+    !time.is_null(row) && group.iter().all(|v| !v.is_null(row))
+}
+
+#[inline]
+fn cmp_group_vectors(
+    a_group: &[Vector],
+    ra: usize,
+    b_group: &[Vector],
+    rb: usize,
+) -> exn::Result<Ordering, ExecError> {
+    for (a, b) in a_group.iter().zip(b_group) {
+        let order = cmp_vector_cell(a, ra, b, rb)
+            .ok_or_else(|| ExecError::internal("Incomparable ASOF keys"))?;
+        if !order.is_eq() {
+            return Ok(order);
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+#[inline]
+fn cmp_group_to_scalars(
+    group: &[Vector],
+    row: usize,
+    scalars: &[ScalarValue],
+) -> exn::Result<Ordering, ExecError> {
+    for (v, s) in group.iter().zip(scalars) {
+        let order = cmp_vector_to_scalar(v, row, s)
+            .ok_or_else(|| ExecError::internal("Incomparable ASOF keys"))?;
         if !order.is_eq() {
             return Ok(order);
         }
@@ -225,27 +384,30 @@ impl Cursor {
         Ok(false)
     }
 
-    pub fn key(&self) -> Key {
+    fn key_at(&self, row: usize) -> Key {
         let current = self
             .current
             .as_ref()
             .expect("ASOF cursor has a current batch");
         Key {
-            group: current
-                .group
-                .iter()
-                .map(|v| v.get_scalar(self.row))
-                .collect(),
-            time: current.time.get_scalar(self.row),
+            group: current.group.iter().map(|v| v.get_scalar(row)).collect(),
+            time: current.time.get_scalar(row),
         }
     }
 }
 
-pub struct Best {
-    key: Key,
-    payload: Vec<ScalarValue>,
-    _charge: MemoryReservation,
+enum BestSource {
+    /// Winning row still lives inside `AsofMerge::right.current` at `row` (zero-copy).
+    Current(usize),
+    /// Winning row came from a previous right batch that has since been replaced.
+    Saved {
+        key: Key,
+        payload: Vec<ScalarValue>,
+        _charge: MemoryReservation,
+    },
 }
+
+pub struct Best(BestSource);
 
 pub struct AsofMerge {
     pub left: Cursor,
@@ -261,28 +423,251 @@ pub struct AsofMerge {
     pub match_op: AsofMatchOp,
 }
 
+fn estimate_builder_init_bytes(dt: &DataType, cap: usize) -> usize {
+    let bitmap = cap.div_ceil(64).saturating_mul(8);
+    match dt {
+        DataType::Null => 0,
+        DataType::Boolean => bitmap,
+        DataType::Int8 | DataType::UInt8 => cap,
+        DataType::Int16 | DataType::UInt16 => cap.saturating_mul(2),
+        DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => {
+            cap.saturating_mul(4)
+        }
+        DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::TimestampMicros => {
+            cap.saturating_mul(8)
+        }
+        DataType::Decimal(_, _) => cap.saturating_mul(16),
+        DataType::Utf8 | DataType::Binary => cap
+            .saturating_mul(size_of::<StringView>().saturating_add(16))
+            .saturating_add(bitmap),
+        DataType::Variant => cap
+            .saturating_mul(size_of::<VariantSlice>().saturating_add(16))
+            .saturating_add(bitmap),
+    }
+}
+
+fn scalar_variable_bytes(value: &ScalarValue) -> usize {
+    match value {
+        ScalarValue::Utf8(s) if s.len() > StringView::INLINE_MAX => s.len(),
+        ScalarValue::Binary(b) if b.len() > StringView::INLINE_MAX => b.len(),
+        ScalarValue::Variant(v) => v.as_bytes().len(),
+        _ => 0,
+    }
+}
+
+fn flat_row_variable_bytes(flat: &FlatVector, row: usize) -> usize {
+    match flat {
+        FlatVector::Utf8 { views, nulls, .. } => {
+            if nulls.as_ref().is_some_and(|m| !m.is_set(row)) {
+                return 0;
+            }
+            let len = views[row].len as usize;
+            if len > StringView::INLINE_MAX { len } else { 0 }
+        }
+        FlatVector::Binary { views, nulls, .. } => {
+            if nulls.as_ref().is_some_and(|m| !m.is_set(row)) {
+                return 0;
+            }
+            let len = views[row].0.len as usize;
+            if len > StringView::INLINE_MAX { len } else { 0 }
+        }
+        FlatVector::Variant { slices, nulls, .. } => {
+            if nulls.as_ref().is_some_and(|m| !m.is_set(row)) {
+                return 0;
+            }
+            slices[row].len as usize
+        }
+        _ => 0,
+    }
+}
+
+fn pending_variable_bytes(batch: &RowVector, right_columns: &[usize], pending: &[usize]) -> usize {
+    let mut total = 0usize;
+    for &col_idx in right_columns {
+        let col_bytes = match &batch.columns[col_idx] {
+            Vector::Flat(flat) => match flat {
+                FlatVector::Utf8 { .. }
+                | FlatVector::Binary { .. }
+                | FlatVector::Variant { .. } => pending.iter().fold(0usize, |acc, &r| {
+                    acc.saturating_add(flat_row_variable_bytes(flat, r))
+                }),
+                _ => 0,
+            },
+            Vector::Constant(c) => scalar_variable_bytes(c.value()).saturating_mul(pending.len()),
+            Vector::Dictionary(dict) => match dict.values.as_ref() {
+                FlatVector::Utf8 { .. }
+                | FlatVector::Binary { .. }
+                | FlatVector::Variant { .. } => {
+                    let indices = dict.indices.as_slice();
+                    pending.iter().fold(0usize, |acc, &r| {
+                        if dict.nulls.as_ref().is_some_and(|m| !m.is_set(r)) {
+                            acc
+                        } else {
+                            acc.saturating_add(flat_row_variable_bytes(
+                                dict.values.as_ref(),
+                                indices[r] as usize,
+                            ))
+                        }
+                    })
+                }
+                _ => 0,
+            },
+        };
+        total = total.saturating_add(col_bytes);
+    }
+    total
+}
+
+fn flush_pending_right(
+    right: &Cursor,
+    right_columns: &[usize],
+    builders: &mut [ColumnBuilder],
+    pending: &mut Vec<usize>,
+    charge: &mut MemoryReservation,
+    has_pool: bool,
+) -> exn::Result<(), ExecError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch = &right
+        .current
+        .as_ref()
+        .expect("pending ASOF right rows require active right batch")
+        .data;
+    if has_pool {
+        let extra = pending_variable_bytes(batch, right_columns, pending);
+        if extra > 0 {
+            charge.try_grow(extra)?;
+        }
+    }
+    for (&col_idx, builder) in right_columns.iter().zip(builders.iter_mut()) {
+        match &batch.columns[col_idx] {
+            Vector::Flat(flat) => {
+                builder
+                    .append_rows(flat, pending.iter().copied())
+                    .map_err(ExecError::from_vector)?;
+            }
+            Vector::Constant(c) => {
+                let value = c.value();
+                for _ in 0..pending.len() {
+                    builder
+                        .append_scalar(value)
+                        .map_err(ExecError::from_vector)?;
+                }
+            }
+            vec @ Vector::Dictionary(_) => {
+                for &r in pending.iter() {
+                    builder
+                        .append_scalar(&vec.get_scalar(r))
+                        .map_err(ExecError::from_vector)?;
+                }
+            }
+        }
+    }
+    pending.clear();
+    Ok(())
+}
+
 impl AsofMerge {
+    fn snapshot_current_best(&mut self) -> exn::Result<(), ExecError> {
+        let Some(Best(BestSource::Current(best_row))) = self.best else {
+            return Ok(());
+        };
+        let key = self.right.key_at(best_row);
+        let current = self.right.current.as_ref().expect("ASOF right batch");
+        let payload = self
+            .right_columns
+            .iter()
+            .map(|&i| current.data.columns[i].get_scalar(best_row))
+            .collect::<Vec<_>>();
+        let mut charge = MemoryReservation::new(self.pool.clone(), MERGE_LABEL);
+        charge.try_grow(key.bytes().saturating_add(scalar_slice_bytes(&payload)))?;
+        self.best = Some(Best(BestSource::Saved {
+            key,
+            payload,
+            _charge: charge,
+        }));
+        Ok(())
+    }
+
+    fn update_charge(
+        &self,
+        charge: &mut MemoryReservation,
+        selected_cap: usize,
+        pending_cap: usize,
+        builders: &[ColumnBuilder],
+    ) -> exn::Result<(), ExecError> {
+        if self.pool.is_none() {
+            return Ok(());
+        }
+        let builders_bytes: usize = builders.iter().map(ColumnBuilder::allocated_bytes).sum();
+        let bytes = selected_cap
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(pending_cap.saturating_mul(size_of::<usize>()))
+            .saturating_add(builders_bytes);
+        charge.try_resize(bytes)
+    }
+
     fn match_left(
         &mut self,
-        left: &Key,
+        left_row: usize,
+        builders: &mut [ColumnBuilder],
+        pending: &mut Vec<usize>,
+        charge: &mut MemoryReservation,
+        selected_cap: usize,
         check: CheckCancelled<'_>,
     ) -> exn::Result<bool, ExecError> {
-        if !left.is_valid() {
+        let left_batch = self.left.current.as_ref().expect("ASOF left batch");
+        if !is_row_valid(&left_batch.group, &left_batch.time, left_row) {
             return Ok(false);
         }
-        if let Some(best) = &self.best
-            && !cmp_group(&left.group, &best.key.group)?.is_eq()
-        {
-            self.best = None;
+        if let Some(best) = &self.best {
+            let same_group = match &best.0 {
+                BestSource::Current(best_row) => {
+                    let right_batch = self.right.current.as_ref().expect("ASOF right batch");
+                    cmp_group_vectors(&left_batch.group, left_row, &right_batch.group, *best_row)?
+                        .is_eq()
+                }
+                BestSource::Saved { key, .. } => {
+                    cmp_group_to_scalars(&left_batch.group, left_row, &key.group)?.is_eq()
+                }
+            };
+            if !same_group {
+                self.best = None;
+            }
         }
-        while self.right.ensure_batch(self.pool.clone(), check)? {
+        loop {
+            let need_next_right = self
+                .right
+                .current
+                .as_ref()
+                .is_none_or(|b| self.right.row >= b.data.num_rows);
+            if need_next_right {
+                if !pending.is_empty() {
+                    flush_pending_right(
+                        &self.right,
+                        &self.right_columns,
+                        builders,
+                        pending,
+                        charge,
+                        self.pool.is_some(),
+                    )?;
+                    self.update_charge(charge, selected_cap, pending.capacity(), builders)?;
+                }
+                self.snapshot_current_best()?;
+                if !self.right.ensure_batch(self.pool.clone(), check)? {
+                    break;
+                }
+            }
             check()?;
-            let right = self.right.key();
-            if !right.is_valid() {
+            let left_batch = self.left.current.as_ref().expect("ASOF left batch");
+            let right_batch = self.right.current.as_ref().expect("ASOF right batch");
+            let r_row = self.right.row;
+            if !is_row_valid(&right_batch.group, &right_batch.time, r_row) {
                 self.right.row += 1;
                 continue;
             }
-            match cmp_group(&right.group, &left.group)? {
+            match cmp_group_vectors(&right_batch.group, r_row, &left_batch.group, left_row)? {
                 Ordering::Less => {
                     self.right.row += 1;
                     continue;
@@ -290,7 +675,8 @@ impl AsofMerge {
                 Ordering::Greater => break,
                 Ordering::Equal => {}
             }
-            let Some(order) = cmp_value(&left.time, &right.time) else {
+            let Some(order) = cmp_vector_cell(&left_batch.time, left_row, &right_batch.time, r_row)
+            else {
                 exn::bail!(ExecError::internal("Incomparable ASOF times"));
             };
             if !self.match_op.matches(order) {
@@ -298,25 +684,19 @@ impl AsofMerge {
             }
             // Repeated right times still yield one match per left row. Keep the first
             // candidate among equal times in the sorted input.
-            if self
-                .best
-                .as_ref()
-                .is_none_or(|best| cmp_value(&best.key.time, &right.time) != Some(Ordering::Equal))
-            {
-                self.best = None;
-                let current = self.right.current.as_ref().expect("ASOF right batch");
-                let payload = self
-                    .right_columns
-                    .iter()
-                    .map(|&i| current.data.columns[i].get_scalar(self.right.row))
-                    .collect::<Vec<_>>();
-                let mut charge = MemoryReservation::new(self.pool.clone(), MERGE_LABEL);
-                charge.try_grow(right.bytes().saturating_add(scalar_slice_bytes(&payload)))?;
-                self.best = Some(Best {
-                    key: right,
-                    payload,
-                    _charge: charge,
-                });
+            let same_time_as_best = match self.best.as_ref().map(|b| &b.0) {
+                None => false,
+                Some(BestSource::Current(best_row)) => {
+                    cmp_vector_cell(&right_batch.time, *best_row, &right_batch.time, r_row)
+                        == Some(Ordering::Equal)
+                }
+                Some(BestSource::Saved { key, .. }) => {
+                    cmp_vector_to_scalar(&right_batch.time, r_row, &key.time)
+                        == Some(Ordering::Equal)
+                }
+            };
+            if !same_time_as_best {
+                self.best = Some(Best(BestSource::Current(r_row)));
             }
             self.right.row += 1;
         }
@@ -325,46 +705,126 @@ impl AsofMerge {
 
     pub fn next(&mut self, check: CheckCancelled<'_>) -> exn::Result<Option<RowVector>, ExecError> {
         while self.left.ensure_batch(self.pool.clone(), check)? {
-            let left = &self.left.current.as_ref().expect("ASOF left batch").data;
+            let left_num_rows = self
+                .left
+                .current
+                .as_ref()
+                .expect("ASOF left batch")
+                .data
+                .num_rows;
             let start = self.left.row;
-            let remaining = (left.num_rows - start).min(self.batch_size);
-            let mut charge = MemoryReservation::new(self.pool.clone(), MERGE_LABEL);
-            charge.try_grow(
-                remaining.saturating_mul(
-                    size_of::<u32>().saturating_add(
-                        self.right_types
-                            .len()
-                            .saturating_mul(size_of::<ScalarValue>()),
-                    ),
-                ),
-            )?;
-            let mut selected = Vec::with_capacity(remaining);
-            let mut right_columns = self
+            let remaining = (left_num_rows - start).min(self.batch_size);
+            let init_builders_bytes: usize = self
                 .right_types
                 .iter()
-                .map(|_| Vec::with_capacity(remaining))
-                .collect::<Vec<_>>();
+                .map(|ty| estimate_builder_init_bytes(ty, remaining))
+                .sum();
+            let mut charge = MemoryReservation::new(self.pool.clone(), MERGE_LABEL);
+            charge.try_grow(
+                remaining
+                    .saturating_mul(size_of::<u32>())
+                    .saturating_add(init_builders_bytes),
+            )?;
+            let mut selected = Vec::with_capacity(remaining);
+            let mut pending = Vec::new();
+            let mut right_builders: Vec<ColumnBuilder> = self
+                .right_types
+                .iter()
+                .map(|ty| ColumnBuilder::with_capacity(ty, remaining))
+                .collect();
+            self.update_charge(
+                &mut charge,
+                selected.capacity(),
+                pending.capacity(),
+                &right_builders,
+            )?;
             let end = start + remaining;
             while self.left.row < end {
                 check()?;
-                let key = self.left.key();
-                let matched = self.match_left(&key, check)?;
+                let left_row = self.left.row;
+                let matched = self.match_left(
+                    left_row,
+                    &mut right_builders,
+                    &mut pending,
+                    &mut charge,
+                    selected.capacity(),
+                    check,
+                )?;
                 if matched {
-                    let best = self.best.as_ref().expect("ASOF matched payload");
-                    charge.try_grow(scalar_slice_bytes(&best.payload).saturating_sub(
-                        best.payload.len().saturating_mul(size_of::<ScalarValue>()),
-                    ))?;
-                    for (column, value) in right_columns.iter_mut().zip(&best.payload) {
-                        column.push(value.clone());
+                    match &self.best.as_ref().expect("ASOF matched payload").0 {
+                        BestSource::Current(best_row) => {
+                            pending.push(*best_row);
+                        }
+                        BestSource::Saved { payload, .. } => {
+                            if !pending.is_empty() {
+                                flush_pending_right(
+                                    &self.right,
+                                    &self.right_columns,
+                                    &mut right_builders,
+                                    &mut pending,
+                                    &mut charge,
+                                    self.pool.is_some(),
+                                )?;
+                            }
+                            if self.pool.is_some() {
+                                let extra: usize = payload.iter().map(scalar_variable_bytes).sum();
+                                if extra > 0 {
+                                    charge.try_grow(extra)?;
+                                }
+                            }
+                            for (builder, value) in right_builders.iter_mut().zip(payload) {
+                                builder
+                                    .append_scalar(value)
+                                    .map_err(ExecError::from_vector)?;
+                            }
+                            self.update_charge(
+                                &mut charge,
+                                selected.capacity(),
+                                pending.capacity(),
+                                &right_builders,
+                            )?;
+                        }
                     }
-                    selected.push(self.left.row as u32);
+                    selected.push(left_row as u32);
                 } else if self.join_type == AsofJoinType::Left {
-                    for (column, ty) in right_columns.iter_mut().zip(&self.right_types) {
-                        column.push(ScalarValue::Null(ty.clone()));
+                    if !pending.is_empty() {
+                        flush_pending_right(
+                            &self.right,
+                            &self.right_columns,
+                            &mut right_builders,
+                            &mut pending,
+                            &mut charge,
+                            self.pool.is_some(),
+                        )?;
+                        self.update_charge(
+                            &mut charge,
+                            selected.capacity(),
+                            pending.capacity(),
+                            &right_builders,
+                        )?;
                     }
-                    selected.push(self.left.row as u32);
+                    for builder in right_builders.iter_mut() {
+                        builder.append_null();
+                    }
+                    selected.push(left_row as u32);
                 }
                 self.left.row += 1;
+            }
+            if !pending.is_empty() {
+                flush_pending_right(
+                    &self.right,
+                    &self.right_columns,
+                    &mut right_builders,
+                    &mut pending,
+                    &mut charge,
+                    self.pool.is_some(),
+                )?;
+                self.update_charge(
+                    &mut charge,
+                    selected.capacity(),
+                    pending.capacity(),
+                    &right_builders,
+                )?;
             }
             if selected.is_empty() {
                 continue;
@@ -382,13 +842,13 @@ impl AsofMerge {
                     }
                 })
                 .collect::<Vec<_>>();
-            for (ty, vals) in self.right_types.iter().zip(right_columns) {
-                columns.push(Vector::from_scalars(ty, &vals).map_err(ExecError::from_vector)?);
+            for builder in right_builders {
+                columns.push(builder.finish());
             }
             let batch =
                 RowVector::new_with_rows(self.output_schema.clone(), columns, selected.len())
                     .map_err(ExecError::from_vector)?;
-            let _output = charge_batch(&batch, self.pool.clone(), MERGE_LABEL, None)?;
+            let _output = charge_batch(&batch, self.pool.clone(), MERGE_LABEL, Some(&mut charge))?;
             return Ok(Some(batch));
         }
         Ok(None)
