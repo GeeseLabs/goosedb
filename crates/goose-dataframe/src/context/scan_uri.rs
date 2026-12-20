@@ -218,6 +218,46 @@ impl SessionContext {
         self.adhoc_sources.write().clear();
     }
 
+    /// Drops the cached reader of the mounted Iceberg catalog table `name` when the table's
+    /// catalog pointer no longer names the metadata the reader was opened from, so the next
+    /// bind reopens it at the committed snapshot. One read of the pointer decides: table
+    /// metadata is never listed, so a metadata file no commit published is never picked up.
+    /// A name that is both a table and a view fails closed.
+    pub fn revalidate_mounted_source(&self, name: &str) -> exn::Result<(), goose_io::IoError> {
+        let _context = self.enter_context();
+        let Some(cached) = self.adhoc_sources.read().get(name).cloned() else {
+            return Ok(());
+        };
+        let Some((mount, namespace, table)) = self.runtime.name_parts(name) else {
+            return Ok(());
+        };
+        if mount.kind != goose_io::mounts::MountKind::Iceberg {
+            return Ok(());
+        }
+        let opened = cached
+            .as_any()
+            .downcast_ref::<IcebergTableSource>()
+            .and_then(IcebergTableSource::metadata_location);
+        let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+            &mount.source,
+            self.mount_credentials(mount, &mount.source)?,
+        )?;
+        let id = super::runtime::directory_table_id(namespace, table);
+        let committed = catalog.load_table(&id.namespace, &id.name)?;
+        let current = matches!(
+            (opened, &committed),
+            (Some(opened), Some(loaded))
+                if goose_io::same_storage_location(opened, &loaded.pointer.metadata_location)
+        );
+        if !current {
+            let mut guard = self.adhoc_sources.write();
+            if guard.get(name).is_some_and(|src| Arc::ptr_eq(src, &cached)) {
+                guard.remove(name);
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the canonical `goose_scan://` source key used to cache and execute a
     /// structured SQL table function inside this session.
     pub fn table_function_source_key(

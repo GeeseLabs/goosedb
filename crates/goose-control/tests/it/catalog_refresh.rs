@@ -213,3 +213,227 @@ fn registered_directories_and_globs_observe_new_files_and_subquery_dependencies(
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+fn lake_workspace(warehouse: &Path) -> String {
+    format!(
+        "[catalogs.lake]\ntype=\"iceberg\"\nuri={}\nread_only=false\n",
+        json!(warehouse)
+    )
+}
+
+fn lake_session(workspace: &str) -> SessionContext {
+    let mut ctx = SessionContext::new();
+    ctx.apply_workspace_text(workspace, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+    ctx
+}
+
+fn lake_control(workspace: &str) -> ControlPlane {
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    control
+        .apply_workspace(
+            &goose_io::workspace::WorkspaceSpec::parse(workspace).unwrap(),
+            goose_io::workspace::TrustPosture::TrustedHost,
+        )
+        .unwrap();
+    control
+}
+
+fn count(control: &ControlPlane, table: &str) -> serde_json::Value {
+    control
+        .execute_sql(&format!("SELECT COUNT(*) FROM {table}"), Some(1))
+        .unwrap()
+        .rows[0][0]
+        .clone()
+}
+
+/// The catalog pointer is the only source of truth for a mounted table: reads and writes
+/// observe commits from another writer, and an uncommitted metadata file is never picked up.
+#[test]
+fn mounted_tables_follow_external_pointer_commits_on_reads_and_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("lake");
+    let workspace = lake_workspace(&warehouse);
+    let control = lake_control(&workspace);
+    control
+        .execute_sql(
+            "CREATE TABLE lake.raw.orders AS SELECT CAST(1 AS BIGINT) AS id",
+            None,
+        )
+        .unwrap();
+    control
+        .execute_sql("CREATE TABLE lake.curated.t (id BIGINT)", None)
+        .unwrap();
+    assert_eq!(count(&control, "lake.raw.orders"), json!(1));
+
+    // An uncommitted metadata file from a failed writer sorts after every committed one.
+    let metadata = warehouse.join("raw/orders/metadata");
+    let committed = fs::read_dir(&metadata)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with(".metadata.json"))
+        .unwrap();
+    let mut orphan: serde_json::Value =
+        serde_json::from_slice(&fs::read(&committed).unwrap()).unwrap();
+    orphan["current-snapshot-id"] = json!(-1);
+    orphan["snapshots"] = json!([]);
+    orphan["snapshot-log"] = json!([]);
+    orphan["refs"] = json!({});
+    fs::write(
+        metadata.join("v999.metadata.json"),
+        serde_json::to_vec(&orphan).unwrap(),
+    )
+    .unwrap();
+
+    // A second coordinator that already opened the table follows the same commits.
+    let reader = lake_control(&workspace);
+    assert_eq!(count(&reader, "lake.raw.orders"), json!(1));
+    let mut external = lake_session(&workspace);
+    external
+        .execute_etl_sql("INSERT INTO lake.raw.orders VALUES (2), (3)")
+        .unwrap();
+
+    assert_eq!(count(&control, "lake.raw.orders"), json!(3));
+    assert_eq!(count(&reader, "lake.raw.orders"), json!(3));
+    control
+        .execute_sql(
+            "INSERT INTO lake.curated.t SELECT id FROM lake.raw.orders",
+            None,
+        )
+        .unwrap();
+    assert_eq!(count(&control, "lake.curated.t"), json!(3));
+    external
+        .execute_etl_sql("INSERT INTO lake.raw.orders VALUES (4)")
+        .unwrap();
+    control
+        .execute_sql(
+            "CREATE TABLE lake.curated.copy AS SELECT * FROM lake.raw.orders",
+            None,
+        )
+        .unwrap();
+    assert_eq!(count(&control, "lake.curated.copy"), json!(4));
+
+    external
+        .execute_etl_sql("DROP TABLE lake.raw.orders")
+        .unwrap();
+    assert!(
+        control
+            .execute_sql("SELECT COUNT(*) FROM lake.raw.orders", None)
+            .is_err()
+    );
+}
+
+/// Tables and views another writer creates after startup are visible on first use, and a
+/// name with both a table and a view pointer fails closed.
+#[test]
+fn mounted_catalogs_discover_new_objects_and_reject_ambiguous_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("lake");
+    let workspace = lake_workspace(&warehouse);
+    let control = lake_control(&workspace);
+    control
+        .execute_sql("CREATE TABLE lake.raw.seed AS SELECT 1 AS id", None)
+        .unwrap();
+    assert_eq!(count(&control, "lake.raw.seed"), json!(1));
+
+    let mut external = lake_session(&workspace);
+    external
+        .execute_etl_sql("CREATE TABLE lake.raw.fresh AS SELECT 5 AS id UNION ALL SELECT 6")
+        .unwrap();
+    external
+        .execute_etl_sql(
+            "CREATE VIEW lake.raw.fresh_v AS SELECT id FROM lake.raw.fresh WHERE id > 5",
+        )
+        .unwrap();
+    assert_eq!(count(&control, "lake.raw.fresh"), json!(2));
+    assert_eq!(count(&control, "lake.raw.fresh_v"), json!(1));
+    control
+        .execute_sql(
+            "CREATE TABLE lake.raw.derived AS SELECT * FROM lake.raw.fresh_v",
+            None,
+        )
+        .unwrap();
+    assert_eq!(count(&control, "lake.raw.derived"), json!(1));
+
+    // Another writer races a view pointer onto an existing table name.
+    let views = warehouse.join("_catalog/views/raw");
+    let view_pointer = fs::read(views.join("fresh_v.json")).unwrap();
+    fs::write(views.join("fresh.json"), view_pointer).unwrap();
+    for sql in [
+        "SELECT COUNT(*) FROM lake.raw.fresh",
+        "INSERT INTO lake.raw.seed SELECT id FROM lake.raw.fresh",
+        "CREATE TABLE lake.raw.other AS SELECT * FROM lake.raw.fresh",
+    ] {
+        let error = control.execute_sql(sql, None).unwrap_err();
+        assert_eq!(
+            error.code,
+            goose_ir::ErrorCode::InvalidSql,
+            "{sql}: {error}"
+        );
+        assert!(
+            error.message.contains("both a table and a view"),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(count(&control, "lake.raw.seed"), json!(1));
+}
+
+/// A write reads the latest commit of a registered source table, as a query does.
+#[test]
+fn writes_refresh_registered_sources_but_not_their_own_target() {
+    let root = tempfile::tempdir().unwrap();
+    let config = || ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    };
+    let ice = root.path().join("src");
+    let plane = ControlPlane::new(config());
+    plane
+        .execute_sql(
+            &format!(
+                "CREATE TABLE src LOCATION '{}' USING ICEBERG AS SELECT CAST(1 AS BIGINT) AS v",
+                ice.display()
+            ),
+            None,
+        )
+        .unwrap();
+    let other = ControlPlane::new(config());
+    other.catalog.register_iceberg("src", &ice, None).unwrap();
+    other
+        .execute_sql("INSERT INTO src SELECT CAST(2 AS BIGINT) AS v", None)
+        .unwrap();
+
+    let dst = root.path().join("dst");
+    plane
+        .execute_sql(
+            &format!(
+                "CREATE TABLE dst LOCATION '{}' USING ICEBERG AS SELECT v FROM src",
+                dst.display()
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        plane
+            .execute_sql("SELECT SUM(v) FROM dst", Some(1))
+            .unwrap()
+            .rows,
+        vec![vec![json!(3)]]
+    );
+    other
+        .execute_sql("INSERT INTO src SELECT CAST(4 AS BIGINT) AS v", None)
+        .unwrap();
+    plane
+        .execute_sql("INSERT INTO dst SELECT v FROM src WHERE v > 1", None)
+        .unwrap();
+    assert_eq!(
+        plane
+            .execute_sql("SELECT SUM(v) FROM dst", Some(1))
+            .unwrap()
+            .rows,
+        vec![vec![json!(9)]]
+    );
+}

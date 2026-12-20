@@ -37,6 +37,12 @@ impl ControlPlane {
         let mut changed: Vec<(String, String, crate::catalog::TableRecord)> = Vec::new();
         for n in names {
             let Some(previous) = self.catalog.get_table(&n) else {
+                // A mounted catalog table is opened on first use and follows its catalog
+                // pointer from then on.
+                self.catalog
+                    .read_session()
+                    .revalidate_mounted_source(&n)
+                    .map_err(ControlError::from_io)?;
                 continue;
             };
             let fresh = staged.refresh_source(&previous)?;

@@ -274,3 +274,55 @@ fn create_records_identity_order_by_schema_id() {
         serde_json::json!([{"order-id":0,"fields":[]},{"order-id":1,"fields":[{"source-id":2,"transform":"identity","direction":"desc","null-order":"nulls-first"}]}])
     );
 }
+
+#[test]
+fn managed_writers_own_the_tables_they_create() {
+    let root = tempfile::tempdir().unwrap();
+    let create = |name: &str, options: &SinkOptions| {
+        IcebergTableWriter::create_empty_table_with_options(
+            root.path().join(name).to_str().unwrap(),
+            &schema(),
+            &[],
+            options,
+            false,
+            &StorageCredentials::default(),
+        )
+    };
+    let managed = SinkOptions::default().with_write_origin(WriteOriginWire::Managed(OWNER.into()));
+
+    create("implicit", &managed).unwrap();
+    let implicit =
+        IcebergTableMetadata::load_from_table_dir(&root.path().join("implicit")).unwrap();
+    assert_eq!(
+        implicit.properties.get(MANAGED_BY).map(String::as_str),
+        Some(OWNER)
+    );
+
+    create(
+        "explicit",
+        &managed
+            .clone()
+            .with_iceberg_table_property(MANAGED_BY, OWNER),
+    )
+    .unwrap();
+
+    let error = create(
+        "foreign",
+        &managed
+            .clone()
+            .with_iceberg_table_property(MANAGED_BY, "gooseflow"),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::AccessDenied, "{}", error.message);
+    assert!(!root.path().join("foreign/metadata").exists());
+
+    // Ad-hoc and override writers keep creating tables without an implicit owner.
+    for (name, origin) in [
+        ("adhoc", WriteOriginWire::Adhoc),
+        ("override", WriteOriginWire::Override),
+    ] {
+        create(name, &SinkOptions::default().with_write_origin(origin)).unwrap();
+        let metadata = IcebergTableMetadata::load_from_table_dir(&root.path().join(name)).unwrap();
+        assert!(!metadata.properties.contains_key(MANAGED_BY));
+    }
+}

@@ -506,3 +506,99 @@ async fn sql_views_s3() {
     shutdown.request_shutdown();
     let _ = handle.await;
 }
+
+/// A coordinator that already read a table follows another writer's commits to its catalog
+/// pointer, on reads and on writes that read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iceberg_s3_mounted_tables_follow_external_pointer_commits() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = common::mock_s3::start(state, BUCKET, None).await;
+    tokio::task::spawn_blocking(move || {
+        let ws = workspace_toml(addr, "iceberg", false);
+        let control = ControlPlane::new(ControlPlaneConfig::default());
+        control
+            .apply_workspace(
+                &goose_io::workspace::WorkspaceSpec::parse(&ws).unwrap(),
+                TrustPosture::TrustedHost,
+            )
+            .unwrap();
+        let count = |table: &str| {
+            control
+                .execute_sql(&format!("SELECT COUNT(*) FROM {table}"), Some(1))
+                .unwrap()
+                .rows[0][0]
+                .clone()
+        };
+        control
+            .execute_sql(
+                "CREATE TABLE lake.raw.orders AS SELECT CAST(1 AS BIGINT) AS id",
+                None,
+            )
+            .unwrap();
+        assert_eq!(count("lake.raw.orders"), serde_json::json!(1));
+
+        let mut external = SessionContext::new();
+        external
+            .apply_workspace_text(&ws, TrustPosture::TrustedHost)
+            .unwrap();
+        external
+            .execute_etl_sql("INSERT INTO lake.raw.orders VALUES (2), (3)")
+            .unwrap();
+        assert_eq!(count("lake.raw.orders"), serde_json::json!(3));
+        external
+            .execute_etl_sql("INSERT INTO lake.raw.orders VALUES (4)")
+            .unwrap();
+        control
+            .execute_sql(
+                "CREATE TABLE lake.curated.copy AS SELECT * FROM lake.raw.orders",
+                None,
+            )
+            .unwrap();
+        assert_eq!(count("lake.curated.copy"), serde_json::json!(4));
+    })
+    .await
+    .unwrap();
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}
+
+/// A managed writer owns the physical tables it creates through SQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iceberg_s3_managed_creates_record_their_owner() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = common::mock_s3::start(state, BUCKET, None).await;
+    tokio::task::spawn_blocking(move || {
+        let mut ctx = SessionContext::new();
+        ctx.apply_workspace_text(&workspace_toml(addr, "iceberg", false), TrustPosture::TrustedHost)
+            .unwrap();
+        ctx.set_write_origin(goose_ir::WriteOriginWire::Managed("gooseflow".into()));
+        ctx.execute_etl_sql("CREATE TABLE lake.flow.empty (n BIGINT)")
+            .unwrap();
+        ctx.execute_etl_sql("CREATE TABLE lake.flow.ctas AS SELECT CAST(1 AS BIGINT) AS n")
+            .unwrap();
+        let err = ctx
+            .execute_etl_sql(
+                "CREATE TABLE lake.flow.foreign (n BIGINT) TBLPROPERTIES ('goose.managed_by' = 'postberg')",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::AccessDenied, "{err:?}");
+
+        // Other writers now hit the recorded owner.
+        ctx.set_write_origin(goose_ir::WriteOriginWire::Adhoc);
+        for sql in [
+            "INSERT INTO lake.flow.empty VALUES (2)",
+            "INSERT INTO lake.flow.ctas VALUES (2)",
+        ] {
+            let err = ctx.execute_etl_sql(sql).unwrap_err();
+            assert!(format!("{err:?}").contains("gooseflow"), "{sql}: {err:?}");
+        }
+        assert!(
+            ctx.execute_etl_sql("SELECT * FROM lake.flow.foreign")
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}

@@ -533,10 +533,10 @@ impl ControlPlane {
         let deadline = goose_vector::QueryDeadline::current();
         let res = if deadline.remaining_ms() == Some(0) {
             Err(ControlError::timeout("Query timed out").into())
-        } else if read_only {
-            self.refresh_query_sources(sql).and_then(|()| run())
         } else {
-            run()
+            // Writes read their inputs too: an `INSERT ... SELECT` or CTAS must see the
+            // latest commit of every source table, as a query does.
+            self.refresh_query_sources(sql).and_then(|()| run())
         };
         // The engine also uses cancellation to interrupt work at the deadline.
         let res = res.map_err(|error| {

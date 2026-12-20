@@ -18,8 +18,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use goose_iceberg_catalog::MANAGED_BY_PROPERTY;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
+use goose_ir::WriteOriginWire;
 
 use super::IcebergCommitMode;
 use super::allocate_snapshot_id;
@@ -121,6 +123,9 @@ pub fn new_empty_metadata(
 
 /// Records the caller's properties on a table this write creates. Explicit write options
 /// applied afterwards take precedence over properties with the same key.
+///
+/// A managed writer owns the tables it creates: the new table records the writer as its
+/// `goose.managed_by` owner, and naming a different owner is rejected.
 pub(super) fn apply_new_table_properties(
     metadata: &mut IcebergTableMetadata,
     options: &SinkOptions,
@@ -130,6 +135,17 @@ pub(super) fn apply_new_table_properties(
             .as_ref()
             .ok_or_else(|| IoError::invalid_sql("Cannot remove properties from a new table"))?;
         metadata.properties.insert(key.clone(), value.clone());
+    }
+    if let WriteOriginWire::Managed(owner) = &options.write_origin {
+        let stored = metadata
+            .properties
+            .entry(MANAGED_BY_PROPERTY.to_owned())
+            .or_insert_with(|| owner.clone());
+        if stored != owner {
+            exn::bail!(IoError::access_denied(format!(
+                "Table owner '{stored}' does not match write origin '{owner}'"
+            )));
+        }
     }
     Ok(())
 }
