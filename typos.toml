@@ -39,8 +39,11 @@ ignore-hidden = false
 
 [default.extend-identifiers]
 flate2 = "flate2"
+# Canonical ClickBench `hits` column names kept byte-identical to upstream queries.sql.
+IsArtifical = "IsArtifical"
 # Plural of NDV (number of distinct values) in cardinality estimation docs.
 NDVs = "NDVs"
+TraficSourceID = "TraficSourceID"
 
 [default.extend-words]
 # SQL logic test signature: two integer columns and one text column.
