@@ -1,0 +1,163 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Project: [CASE WHEN (scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+   └─ Filter: (qty <= 20)
+      └─ TableScan: sales projection=[*]) > 10) THEN scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+   └─ Filter: (qty <= 20)
+      └─ TableScan: sales projection=[*]) ELSE scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[AVG(net) AS agg_out]]
+   └─ Filter: (qty <= 20)
+      └─ TableScan: sales projection=[*]) END AS bucket, COALESCE(scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+   └─ Filter: (qty > 20)
+      └─ TableScan: sales projection=[*]), scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[AVG(net) AS agg_out]]
+   └─ Filter: (qty > 20)
+      └─ TableScan: sales projection=[*])) AS fallback]
+│ facts: fallible
+└─ TableScan: outer_tbl projection=[*]
+
+== Optimization Passes ==
+[normalize iter 0] SubqueryDecorrelation (APPLIED) [verify: ok]
+Project: [CASE WHEN (__subquery_0 > 10) THEN __subquery_1 ELSE __subquery_2 END AS bucket, COALESCE(__subquery_3, __subquery_4) AS fallback]
+│ facts: fallible
+└─ Join (Single): on=[]
+   │ facts: fallible, not_null=[__subquery_0]
+   ├─ Join (Single): on=[]
+   │  │ facts: fallible, not_null=[__subquery_0]
+   │  ├─ Join (Single): on=[]
+   │  │  │ facts: fallible, not_null=[__subquery_0]
+   │  │  ├─ Join (Single): on=[]
+   │  │  │  │ facts: fallible, not_null=[__subquery_0]
+   │  │  │  ├─ Join (Single): on=[]
+   │  │  │  │  │ facts: fallible, not_null=[__subquery_0]
+   │  │  │  │  ├─ TableScan: outer_tbl projection=[*]
+   │  │  │  │  └─ Project: [agg_out AS __subquery_0]
+   │  │  │  │     │ facts: rows=1..=1, not_null=[__subquery_0]
+   │  │  │  │     └─ Project: [agg_out]
+   │  │  │  │        │ facts: rows=1..=1, not_null=[agg_out]
+   │  │  │  │        └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+   │  │  │  │           │ facts: rows=1..=1, not_null=[agg_out]
+   │  │  │  │           └─ Filter: (qty <= 20)
+   │  │  │  │              │ facts: not_null=[qty], bounds={qty: [-9223372036854775808, 20]}
+   │  │  │  │              └─ TableScan: sales projection=[*]
+   │  │  │  └─ Project: [agg_out AS __subquery_1]
+   │  │  │     │ facts: rows=1..=1, fallible
+   │  │  │     └─ Project: [agg_out]
+   │  │  │        │ facts: rows=1..=1, fallible
+   │  │  │        └─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+   │  │  │           │ facts: rows=1..=1, fallible
+   │  │  │           └─ Filter: (qty <= 20)
+   │  │  │              │ facts: not_null=[qty], bounds={qty: [-9223372036854775808, 20]}
+   │  │  │              └─ TableScan: sales projection=[*]
+   │  │  └─ Project: [agg_out AS __subquery_2]
+   │  │     │ facts: rows=1..=1, fallible
+   │  │     └─ Project: [agg_out]
+   │  │        │ facts: rows=1..=1, fallible
+   │  │        └─ Aggregate: groupBy=[[]], aggr=[[AVG(net) AS agg_out]]
+   │  │           │ facts: rows=1..=1, fallible
+   │  │           └─ Filter: (qty <= 20)
+   │  │              │ facts: not_null=[qty], bounds={qty: [-9223372036854775808, 20]}
+   │  │              └─ TableScan: sales projection=[*]
+   │  └─ Project: [agg_out AS __subquery_3]
+   │     │ facts: rows=1..=1, fallible
+   │     └─ Project: [agg_out]
+   │        │ facts: rows=1..=1, fallible
+   │        └─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+   │           │ facts: rows=1..=1, fallible
+   │           └─ Filter: (qty > 20)
+   │              │ facts: not_null=[qty], bounds={qty: [21, 9223372036854775807]}
+   │              └─ TableScan: sales projection=[*]
+   └─ Project: [agg_out AS __subquery_4]
+      │ facts: rows=1..=1, fallible
+      └─ Project: [agg_out]
+         │ facts: rows=1..=1, fallible
+         └─ Aggregate: groupBy=[[]], aggr=[[AVG(net) AS agg_out]]
+            │ facts: rows=1..=1, fallible
+            └─ Filter: (qty > 20)
+               │ facts: not_null=[qty], bounds={qty: [21, 9223372036854775807]}
+               └─ TableScan: sales projection=[*]
+[main iter 0] MergeSameTableAggregates (APPLIED) [verify: ok]
+Project: [CASE WHEN (__subquery_0 > 10) THEN __subquery_1 ELSE __subquery_2 END AS bucket, COALESCE(__subquery_3, __subquery_4) AS fallback]
+│ facts: fallible
+└─ Join (Cross): on=[]
+   │ facts: fallible, not_null=[__subquery_0]
+   ├─ TableScan: outer_tbl projection=[*]
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0) AS __subquery_0, AVG(__fused_arg_1) AS __subquery_1, AVG(__fused_arg_2) AS __subquery_2, AVG(__fused_arg_3) AS __subquery_3, AVG(__fused_arg_4) AS __subquery_4]]
+      │ facts: rows=1..=1, fallible, not_null=[__subquery_0]
+      └─ Project: [CASE WHEN __fused_pred_0 THEN 1 END AS __fused_arg_0, CASE WHEN __fused_pred_0 THEN amt END AS __fused_arg_1, CASE WHEN __fused_pred_0 THEN net END AS __fused_arg_2, CASE WHEN __fused_pred_1 THEN amt END AS __fused_arg_3, CASE WHEN __fused_pred_1 THEN net END AS __fused_arg_4]
+         │ facts: bounds={__fused_arg_0: [1, 1] | NULL}
+         └─ Project: [qty, amt, net, CASE WHEN (qty <= 20) THEN true END AS __fused_pred_0, CASE WHEN (qty > 20) THEN true END AS __fused_pred_1]
+            │ facts: not_null=[qty], bounds={__fused_pred_0: [true, true] | NULL, __fused_pred_1: [true, true] | NULL}
+            └─ Filter: ((qty <= 20) OR (qty > 20))
+               │ facts: not_null=[qty]
+               └─ TableScan: sales projection=[*]
+[main iter 0] Canonicalize (APPLIED) [verify: ok]
+Project: [CASE WHEN (__subquery_0 > 10) THEN __subquery_1 ELSE __subquery_2 END AS bucket, COALESCE(__subquery_3, __subquery_4) AS fallback]
+│ facts: fallible
+└─ Join (Cross): on=[]
+   │ facts: fallible, not_null=[__subquery_0]
+   ├─ TableScan: outer_tbl projection=[*]
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0) AS __subquery_0, AVG(__fused_arg_1) AS __subquery_1, AVG(__fused_arg_2) AS __subquery_2, AVG(__fused_arg_3) AS __subquery_3, AVG(__fused_arg_4) AS __subquery_4]]
+      │ facts: rows=1..=1, fallible, not_null=[__subquery_0]
+      └─ Project: [CASE WHEN __fused_pred_0 THEN 1 END AS __fused_arg_0, CASE WHEN __fused_pred_0 THEN amt END AS __fused_arg_1, CASE WHEN __fused_pred_0 THEN net END AS __fused_arg_2, CASE WHEN __fused_pred_1 THEN amt END AS __fused_arg_3, CASE WHEN __fused_pred_1 THEN net END AS __fused_arg_4]
+         │ facts: bounds={__fused_arg_0: [1, 1] | NULL}
+         └─ Project: [qty, amt, net, CASE WHEN (qty <= 20) THEN true END AS __fused_pred_0, CASE WHEN (qty > 20) THEN true END AS __fused_pred_1]
+            │ facts: not_null=[qty], bounds={__fused_pred_0: [true, true] | NULL, __fused_pred_1: [true, true] | NULL}
+            └─ Filter: ((qty > 20) OR (qty <= 20))
+               │ facts: not_null=[qty]
+               └─ TableScan: sales projection=[*]
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Project: [CASE WHEN (__subquery_0 > 10) THEN __subquery_1 ELSE __subquery_2 END AS bucket, COALESCE(__subquery_3, __subquery_4) AS fallback]
+│ facts: fallible
+└─ Join (Cross): on=[]
+   │ facts: fallible, not_null=[__subquery_0]
+   ├─ TableScan: outer_tbl projection=[*]
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0) AS __subquery_0, AVG(__fused_arg_1) AS __subquery_1, AVG(__fused_arg_2) AS __subquery_2, AVG(__fused_arg_3) AS __subquery_3, AVG(__fused_arg_4) AS __subquery_4]]
+      │ facts: rows=1..=1, fallible, not_null=[__subquery_0]
+      └─ Project: [CASE WHEN __fused_pred_0 THEN 1 END AS __fused_arg_0, CASE WHEN __fused_pred_0 THEN amt END AS __fused_arg_1, CASE WHEN __fused_pred_0 THEN net END AS __fused_arg_2, CASE WHEN __fused_pred_1 THEN amt END AS __fused_arg_3, CASE WHEN __fused_pred_1 THEN net END AS __fused_arg_4]
+         │ facts: bounds={__fused_arg_0: [1, 1] | NULL}
+         └─ Project: [qty, amt, net, CASE WHEN (qty <= 20) THEN true END AS __fused_pred_0, CASE WHEN (qty > 20) THEN true END AS __fused_pred_1]
+            │ facts: not_null=[qty], bounds={__fused_pred_0: [true, true] | NULL, __fused_pred_1: [true, true] | NULL}
+            └─ Filter: ((qty > 20) OR (qty <= 20))
+               │ facts: not_null=[qty]
+               └─ TableScan: sales projection=[*], filters=[((qty > 20) OR (qty <= 20))]
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+Project: [CASE WHEN (__subquery_0 > 10) THEN __subquery_1 ELSE __subquery_2 END AS bucket, COALESCE(__subquery_3, __subquery_4) AS fallback]
+│ facts: fallible
+└─ Join (Cross): on=[]
+   │ facts: fallible, not_null=[__subquery_0]
+   ├─ TableScan: outer_tbl projection=[]
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0) AS __subquery_0, AVG(__fused_arg_1) AS __subquery_1, AVG(__fused_arg_2) AS __subquery_2, AVG(__fused_arg_3) AS __subquery_3, AVG(__fused_arg_4) AS __subquery_4]]
+      │ facts: rows=1..=1, fallible, not_null=[__subquery_0]
+      └─ Project: [CASE WHEN __fused_pred_0 THEN 1 END AS __fused_arg_0, CASE WHEN __fused_pred_0 THEN amt END AS __fused_arg_1, CASE WHEN __fused_pred_0 THEN net END AS __fused_arg_2, CASE WHEN __fused_pred_1 THEN amt END AS __fused_arg_3, CASE WHEN __fused_pred_1 THEN net END AS __fused_arg_4]
+         │ facts: bounds={__fused_arg_0: [1, 1] | NULL}
+         └─ Project: [amt, net, CASE WHEN (qty <= 20) THEN true END AS __fused_pred_0, CASE WHEN (qty > 20) THEN true END AS __fused_pred_1]
+            │ facts: bounds={__fused_pred_0: [true, true] | NULL, __fused_pred_1: [true, true] | NULL}
+            └─ Filter: ((qty > 20) OR (qty <= 20))
+               │ facts: not_null=[qty]
+               └─ TableScan: sales projection=[*], filters=[((qty > 20) OR (qty <= 20))]
+
+== Join Search Trace ==
+join path=abandoned reason=disconnected equijoin graph
+
+== Final Logical Plan == [verify: ok]
+Project: [CASE WHEN (__subquery_0 > 10) THEN __subquery_1 ELSE __subquery_2 END AS bucket, COALESCE(__subquery_3, __subquery_4) AS fallback]
+│ facts: fallible
+└─ Join (Cross): on=[]
+   │ facts: fallible, not_null=[__subquery_0]
+   ├─ TableScan: outer_tbl projection=[]
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0) AS __subquery_0, AVG(__fused_arg_1) AS __subquery_1, AVG(__fused_arg_2) AS __subquery_2, AVG(__fused_arg_3) AS __subquery_3, AVG(__fused_arg_4) AS __subquery_4]]
+      │ facts: rows=1..=1, fallible, not_null=[__subquery_0]
+      └─ Project: [CASE WHEN __fused_pred_0 THEN 1 END AS __fused_arg_0, CASE WHEN __fused_pred_0 THEN amt END AS __fused_arg_1, CASE WHEN __fused_pred_0 THEN net END AS __fused_arg_2, CASE WHEN __fused_pred_1 THEN amt END AS __fused_arg_3, CASE WHEN __fused_pred_1 THEN net END AS __fused_arg_4]
+         │ facts: bounds={__fused_arg_0: [1, 1] | NULL}
+         └─ Project: [amt, net, CASE WHEN (qty <= 20) THEN true END AS __fused_pred_0, CASE WHEN (qty > 20) THEN true END AS __fused_pred_1]
+            │ facts: bounds={__fused_pred_0: [true, true] | NULL, __fused_pred_1: [true, true] | NULL}
+            └─ Filter: ((qty > 20) OR (qty <= 20))
+               │ facts: not_null=[qty]
+               └─ TableScan: sales projection=[*], filters=[((qty > 20) OR (qty <= 20))]

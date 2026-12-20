@@ -140,11 +140,13 @@ fn fusible_infallible_scalar_agg_source(mut plan: &LogicalPlan) -> Option<Logica
     let LogicalPlan::TableScan(scan) = source else {
         return None;
     };
+    let full_schema = crate::rules::bindings::scan_schema(scan);
     if scan.limit.is_none()
+        && scan.key_sets.is_empty()
         && scan
             .filters
             .iter()
-            .all(|f| !has_nested_query_or_agg(f) && crate::rules::bindings::total(f, &scan.schema))
+            .all(|f| !has_nested_query_or_agg(f) && crate::rules::bindings::total(f, &full_schema))
     {
         crate::rules::bindings::canonical(&LogicalPlan::TableScan(TableScanSpec::new(
             &scan.table_name,
@@ -952,7 +954,10 @@ impl Rewrite {
         } else {
             (inner, None)
         };
-        let inner = self.plan(inner)?;
+        let saved_shared = std::mem::take(&mut self.shared_scalar_agg_sources);
+        let inner = self.plan(inner);
+        self.shared_scalar_agg_sources = saved_shared;
+        let inner = inner?;
         let inner = self.lift_subquery_ctes(inner, &mut left, guard)?;
         if kind != Kind::Exists && original.len() != 1 {
             return Err(IrError::invalid_sql(
