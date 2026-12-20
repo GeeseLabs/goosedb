@@ -1084,56 +1084,24 @@ async fn cached_goose_reads_probe_the_origin_once_after_the_first_read() {
     // The first read has no prior observation: a probe on each side of the fill.
     assert_eq!(read(0).await.as_ref(), &[1; 4]);
     assert_eq!(counts(), (2, 1));
-    // A cached block needs one confirming probe and no range read. Cache admission is
-    // best-effort (a busy append shard can transiently reject a foreground fill), so retry
-    // a read that misses; each attempt must still perform exactly one version probe.
-    let mut attempts = 0;
-    loop {
-        let before = counts();
-        assert_eq!(read(0).await.as_ref(), &[1; 4]);
-        let after = counts();
-        assert_eq!(after.0, before.0 + 1, "cached read must probe once");
-        attempts += 1;
-        if after.1 == before.1 {
-            break;
-        }
-        assert_eq!(after.1, before.1 + 1, "a cache miss reads the origin once");
-        assert!(attempts < 64, "cache never served a hit");
-    }
+    // Flush the asynchronous append shard so the fill is visible as a cache hit.
+    cache.hot_ref().open().await.unwrap().drain().await.unwrap();
+    // A cached block needs one confirming probe and no range read.
+    assert_eq!(read(0).await.as_ref(), &[1; 4]);
+    assert_eq!(counts(), (3, 1));
     // A missing block needs one range read and one probe after it.
-    let before = counts();
     assert_eq!(read(512 << 10).await.as_ref(), &[1; 4]);
-    let after = counts();
-    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
+    assert_eq!(counts(), (4, 2));
+    cache.hot_ref().open().await.unwrap().drain().await.unwrap();
     // A changed object is read from the origin, and its new version is cached next time.
     inner.version.store(2, Ordering::Relaxed);
-    let before = counts();
     assert_eq!(read(0).await.as_ref(), &[2; 4]);
-    let after = counts();
-    assert_eq!(after.0, before.0 + 1, "changed version must probe once");
-    let origin_reads = after.1 - before.1;
-    assert!(
-        (1..=2).contains(&origin_reads),
-        "unexpected origin reads after version change: {origin_reads}"
-    );
-    let before = counts();
+    assert_eq!(counts(), (5, 3));
+    cache.hot_ref().open().await.unwrap().drain().await.unwrap();
     assert_eq!(read(0).await.as_ref(), &[2; 4]);
-    let after = counts();
-    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
-    // The second read of the new version confirms the probe and finds the cached block.
-    let mut attempts = 0;
-    loop {
-        let before = counts();
-        assert_eq!(read(0).await.as_ref(), &[2; 4]);
-        let after = counts();
-        assert_eq!(after.0, before.0 + 1, "cached read must probe once");
-        attempts += 1;
-        if after.1 == before.1 {
-            break;
-        }
-        assert_eq!(after.1, before.1 + 1, "a cache miss reads the origin once");
-        assert!(attempts < 64, "cache never served a hit");
-    }
+    assert_eq!(counts(), (6, 4));
+    assert_eq!(read(0).await.as_ref(), &[2; 4]);
+    assert_eq!(counts(), (7, 4));
     cache.close_warm().await.unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }

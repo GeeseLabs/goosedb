@@ -535,16 +535,27 @@ impl DriverShuffleWriter<'_> {
                     continue;
                 }
                 // At one row there is nothing left to flush or split. Other drivers
-                // may be growing an encoder or compressing its frame. Retry once
-                // after those temporary reservations settle to retained capacity.
+                // may be growing an encoder or compressing its frame, and sibling
+                // operators on this worker may hold reclaimable memory, so admit the
+                // reservation through the spill arbiter before failing.
                 let Some(lock) = &s.codec_workspace else {
                     return Err(DistributedError::from_exec_value(&error));
                 };
-                let exclusive = lock.write();
-                if let Err(err) = self.charge.try_grow(workspace) {
-                    drop(exclusive);
-                    return Err(DistributedError::from_exec_value(&err));
-                }
+                let exclusive = s
+                    .pool
+                    .spill_arbiter
+                    .retry(
+                        || {
+                            let exclusive = lock.write();
+                            self.charge.try_grow(workspace)?;
+                            Ok(exclusive)
+                        },
+                        || {
+                            check_shuffle(s.cancelled, s.failed)
+                                .map_err(|e| ExecError::from(e).into())
+                        },
+                    )
+                    .map_err(|err| DistributedError::from_exec_value(&err))?;
                 encoding = Some(RwLockWriteGuard::downgrade(exclusive));
             }
             let chunk = &mut self.chunks[bucket];

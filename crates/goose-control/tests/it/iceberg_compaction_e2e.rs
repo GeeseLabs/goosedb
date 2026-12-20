@@ -200,7 +200,8 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
     let job_id = report["job_id"].as_str().unwrap().to_owned();
     let mut job = report;
     if resp.status == 202 {
-        loop {
+        let mut terminal = false;
+        for _ in 0..120 {
             let status = http_request(
                 "GET",
                 &format!("{base}/api/v1/jobs/{job_id}?wait_ms=5000"),
@@ -220,9 +221,14 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
                 job["state"].as_str(),
                 Some("SUCCEEDED" | "FAILED" | "CANCELLED")
             ) {
+                terminal = true;
                 break;
             }
         }
+        assert!(
+            terminal,
+            "job {job_id} did not reach a terminal state: {job}"
+        );
     }
     assert_eq!(job["state"], "SUCCEEDED", "{job}");
     assert_eq!(job["routing_mode"], "DistributedCluster");
