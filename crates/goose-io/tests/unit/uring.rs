@@ -706,3 +706,63 @@ fn lookahead_covers_alignment_and_merged_gaps_without_wrapping() {
     assert_eq!(local_read_budget(0, 4), 0);
     assert_eq!(local_read_budget(u64::MAX - 1, 2), u64::MAX);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn auto_mode_promotes_repeated_cold_scan_to_buffered_when_file_fits_in_ram() {
+    let f_fits = tempfile::NamedTempFile::new().unwrap();
+    let file_len = DIRECT_MIN_FILE_BYTES + 4096;
+    f_fits.as_file().set_len(file_len).unwrap();
+    let pread_fits = PreadFile::open(f_fits.path()).unwrap();
+
+    // Host memory 128 MiB -> cache budget 32 MiB >= ~8 MiB file.
+    let fits_ctx = goose_ir::GlobalContext::builder_from_host()
+        .cgroup_memory_limit_bytes(Some(128 * 1024 * 1024))
+        .build();
+    {
+        let _guard = fits_ctx.enter();
+        let scan1 = ScanStrategyCache::new();
+        let s1 = scan1.probe_and_record_with(&pread_fits, file_len / 2, |_f, _off| true);
+        if s1 != imp::FileIoStrategy::DirectUring {
+            // Temp filesystem does not support O_DIRECT (e.g. tmpfs); nothing to promote.
+            return;
+        }
+        // Within the same scan, concurrent/later probes keep DirectUring.
+        let s1_same = scan1.probe_and_record_with(&pread_fits, 4, |_f, _off| true);
+        assert_eq!(s1_same, imp::FileIoStrategy::DirectUring);
+
+        // A later scan in the same process that still finds the file cold promotes to
+        // BufferedUring so repeated interactive queries warm the OS page cache.
+        let scan2 = ScanStrategyCache::new();
+        let s2 = scan2.probe_and_record_with(&pread_fits, file_len / 2, |_f, _off| true);
+        assert_eq!(s2, imp::FileIoStrategy::BufferedUring);
+
+        // Once warm in page cache, Auto bypasses io_uring and resets direct-seen tracking.
+        let scan3 = ScanStrategyCache::new();
+        let s3 = scan3.probe_and_record_with(&pread_fits, file_len / 2, |_f, _off| false);
+        assert_eq!(s3, imp::FileIoStrategy::BypassToPread);
+
+        // If later evicted cold again, the next cold scan gets a fresh DirectUring pass.
+        let scan4 = ScanStrategyCache::new();
+        let s4 = scan4.probe_and_record_with(&pread_fits, file_len / 2, |_f, _off| true);
+        assert_eq!(s4, imp::FileIoStrategy::DirectUring);
+    }
+
+    // A file larger than host_ram / 4 stays DirectUring across repeated cold scans
+    // so oversized scans never thrash the OS page cache.
+    let f_huge = tempfile::NamedTempFile::new().unwrap();
+    f_huge.as_file().set_len(file_len).unwrap();
+    let pread_huge = PreadFile::open(f_huge.path()).unwrap();
+    let tight_ctx = goose_ir::GlobalContext::builder_from_host()
+        .cgroup_memory_limit_bytes(Some(16 * 1024 * 1024))
+        .build();
+    {
+        let _guard = tight_ctx.enter();
+        let s1 =
+            ScanStrategyCache::new().probe_and_record_with(&pread_huge, file_len / 2, |_, _| true);
+        assert_eq!(s1, imp::FileIoStrategy::DirectUring);
+        let s2 =
+            ScanStrategyCache::new().probe_and_record_with(&pread_huge, file_len / 2, |_, _| true);
+        assert_eq!(s2, imp::FileIoStrategy::DirectUring);
+    }
+}

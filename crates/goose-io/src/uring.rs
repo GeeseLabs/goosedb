@@ -171,6 +171,8 @@ pub mod imp {
     use std::alloc::handle_alloc_error;
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::collections::HashSet;
+    use std::collections::VecDeque;
     use std::fs::File;
     use std::io;
     use std::os::fd::AsRawFd;
@@ -205,12 +207,88 @@ pub mod imp {
     const MAX_SPECULATIVE_SLOTS: usize = 24;
     const MAX_POOLED_ALIGNED_BUFS_PER_THREAD: usize = 16;
     const MAX_POOLED_ALIGNED_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_DIRECT_SEEN_ENTRIES: usize = 1024;
     const CANCEL_USER_DATA: u64 = u64::MAX;
 
     /// Set once `io_uring` is known to be permanently unusable in this process, so later
     /// checkouts return `None` without issuing another failing `io_uring_setup`.
     static URING_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
     static RING_POOL: OnceLock<Mutex<Vec<LocalUring>>> = OnceLock::new();
+    static DIRECT_SEEN: OnceLock<Mutex<DirectSeenTracker>> = OnceLock::new();
+
+    #[derive(Default)]
+    struct DirectSeenTracker {
+        set: HashSet<(u64, u64)>,
+        order: VecDeque<(u64, u64)>,
+    }
+
+    impl DirectSeenTracker {
+        fn contains(&self, fid: (u64, u64)) -> bool {
+            self.set.contains(&fid)
+        }
+
+        fn insert(&mut self, fid: (u64, u64)) {
+            if self.set.insert(fid) {
+                self.order.push_back(fid);
+                while self.set.len() > MAX_DIRECT_SEEN_ENTRIES {
+                    if let Some(evicted) = self.order.pop_front() {
+                        self.set.remove(&evicted);
+                    }
+                }
+            }
+        }
+
+        fn remove(&mut self, fid: (u64, u64)) {
+            if self.set.remove(&fid) {
+                self.order.retain(|&x| x != fid);
+            }
+        }
+    }
+
+    fn direct_seen() -> &'static Mutex<DirectSeenTracker> {
+        DIRECT_SEEN.get_or_init(|| Mutex::new(DirectSeenTracker::default()))
+    }
+
+    fn direct_cache_warm_budget_bytes() -> u64 {
+        goose_ir::GlobalContext::current()
+            .memory_capacity_bytes()
+            .map_or(0, |bytes| (bytes as u64) / 4)
+    }
+
+    /// Resolves the final automatic I/O strategy for a probed file.
+    ///
+    /// First-time cold scans use `O_DIRECT` so single-shot cold-cache scans avoid
+    /// page-cache churn and double copies. If a later scan in the same process sees
+    /// the same file still cold and the file fits within one quarter of host RAM,
+    /// promote it to buffered `io_uring` so repeated interactive queries populate
+    /// the OS page cache instead of re-reading from disk on every run.
+    fn resolve_auto_strategy(
+        fid: (u64, u64),
+        file_len: u64,
+        probed: FileIoStrategy,
+    ) -> FileIoStrategy {
+        match probed {
+            FileIoStrategy::BypassToPread => {
+                direct_seen().lock().remove(fid);
+                FileIoStrategy::BypassToPread
+            }
+            FileIoStrategy::DirectUring => {
+                let budget = direct_cache_warm_budget_bytes();
+                let mut seen = direct_seen().lock();
+                if seen.contains(fid) {
+                    if file_len <= budget {
+                        FileIoStrategy::BufferedUring
+                    } else {
+                        FileIoStrategy::DirectUring
+                    }
+                } else {
+                    seen.insert(fid);
+                    FileIoStrategy::DirectUring
+                }
+            }
+            FileIoStrategy::BufferedUring => FileIoStrategy::BufferedUring,
+        }
+    }
 
     /// Whether an earlier `io_uring_setup` or opcode probe proved `io_uring` unusable for the
     /// rest of the process. Local scans then read through `PreadFile`.
@@ -526,7 +604,9 @@ pub mod imp {
             };
             if cacheable {
                 let mut entries = self.entries.lock();
-                let final_strategy = *entries.entry(fid).or_insert(strategy);
+                let final_strategy = *entries
+                    .entry(fid)
+                    .or_insert_with(|| resolve_auto_strategy(fid, len, strategy));
                 return (final_strategy, true);
             }
             (strategy, false)
@@ -731,15 +811,25 @@ pub mod imp {
             let (strategy, cacheable) = if let Some(shared) = &self.shared_strategy_cache {
                 shared.probe_and_record_cacheable(file, first_offset)
             } else {
-                let probe_offset =
-                    select_probe_offset(parquet::file::reader::Length::len(file), first_offset);
+                let file_len = parquet::file::reader::Length::len(file);
+                let probe_offset = select_probe_offset(file_len, first_offset);
                 match file.buffered_file() {
                     Ok(buffered) => {
                         if !probe_page_cold(&buffered, probe_offset) {
-                            (FileIoStrategy::BypassToPread, true)
+                            (
+                                resolve_auto_strategy(fid, file_len, FileIoStrategy::BypassToPread),
+                                true,
+                            )
                         } else {
                             match file.direct_file() {
-                                Ok(_) => (FileIoStrategy::DirectUring, true),
+                                Ok(_) => (
+                                    resolve_auto_strategy(
+                                        fid,
+                                        file_len,
+                                        FileIoStrategy::DirectUring,
+                                    ),
+                                    true,
+                                ),
                                 Err(crate::pread::DirectOpenError::Rejected) => {
                                     (FileIoStrategy::BufferedUring, true)
                                 }
@@ -1608,6 +1698,8 @@ pub mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use std::collections::HashMap;
+    use std::collections::HashSet;
+    use std::collections::VecDeque;
 
     use super::ColumnRangeReq;
     use super::LocalIoMode;
