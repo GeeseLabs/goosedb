@@ -1,0 +1,1701 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Project: [CASE WHEN (scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+   └─ TableScan: sales projection=[*]) < 0) THEN scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[AVG((1 / qty)) AS agg_out]]
+   └─ TableScan: sales projection=[*]) ELSE scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+   └─ TableScan: sales projection=[*]) END AS fallible_out, CASE WHEN (scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+   └─ TableScan: sales projection=[*]) < 0) THEN scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[SUM(qty) AS agg_out]]
+   └─ TableScan: sales projection=[*]) ELSE scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+   └─ TableScan: sales projection=[*]) END AS sum_out, CASE WHEN (flag > 0) THEN scalar(Project: [agg_out]
+└─ Aggregate: groupBy=[[]], aggr=[[AVG(v) AS agg_out]]
+   └─ TableScan: other_tbl projection=[*]) ELSE 0 END AS unshared_out]
+│ facts: fallible
+└─ TableScan: outer_tbl projection=[*]
+
+== Optimization Passes ==
+[normalize iter 0] SubqueryDecorrelation (APPLIED) [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: outer_tbl projection=[*]
+├─ CTE 2:
+│  └─ Project: [flag, __subquery_0, CASE WHEN true THEN CASE WHEN (__subquery_0 < 0) THEN true ELSE false END ELSE false END AS __subquery_1]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible
+│        ├─ CteRef 1
+│        └─ Project: [agg_out AS __subquery_0]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_0]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │     │ facts: rows=1..=1, not_null=[agg_out]
+│              │     └─ TableScan: sales projection=[*]
+│              └─ Filter: true
+│                 └─ CteRef 1
+├─ CTE 3:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, (true AND NOT __subquery_1) AS __subquery_4]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=__subquery_1
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 2
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_3]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[AVG((1 / qty)) AS agg_out]]
+│              │     │ facts: rows=1..=1, fallible
+│              │     └─ Join (LeftSemi): on=[]
+│              │        │ facts: fallible
+│              │        ├─ Join (LeftSemi): on=[]
+│              │        │  │ facts: fallible
+│              │        │  ├─ TableScan: sales projection=[*]
+│              │        │  └─ Limit: skip=0, fetch=Some(1)
+│              │        │     │ facts: rows=0..=1, not_null=[__subquery_2]
+│              │        │     └─ Project: [__subquery_1 AS __subquery_2]
+│              │        │        │ facts: fallible, not_null=[__subquery_2]
+│              │        │        └─ Filter: __subquery_1
+│              │        │           │ facts: fallible, not_null=[__subquery_1]
+│              │        │           └─ CteRef 2
+│              │        │                facts: not_null=[__subquery_1]
+│              │        └─ Limit: skip=0, fetch=Some(1)
+│              │           │ facts: rows=0..=1, not_null=[__subquery_2]
+│              │           └─ Project: [__subquery_1 AS __subquery_2]
+│              │              │ facts: fallible, not_null=[__subquery_2]
+│              │              └─ Filter: __subquery_1
+│              │                 │ facts: fallible, not_null=[__subquery_1]
+│              │                 └─ CteRef 2
+│              │                      facts: not_null=[__subquery_1]
+│              └─ Filter: __subquery_1
+│                 │ facts: fallible, not_null=[__subquery_1]
+│                 └─ CteRef 2
+│                      facts: not_null=[__subquery_1]
+├─ CTE 4:
+│  └─ Join (Single): on=[], filter=__subquery_4
+│     │ facts: fallible, not_null=[__subquery_1]
+│     ├─ CteRef 3
+│     │    facts: not_null=[__subquery_1]
+│     └─ Project: [agg_out AS __subquery_6]
+│        │ facts: rows=0..=1, fallible
+│        └─ Join (LeftSemi): on=[]
+│           │ facts: rows=0..=1, fallible
+│           ├─ Project: [agg_out]
+│           │  │ facts: rows=1..=1, fallible
+│           │  └─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+│           │     │ facts: rows=1..=1, fallible
+│           │     └─ Join (LeftSemi): on=[]
+│           │        │ facts: fallible
+│           │        ├─ Join (LeftSemi): on=[]
+│           │        │  │ facts: fallible
+│           │        │  ├─ TableScan: sales projection=[*]
+│           │        │  └─ Limit: skip=0, fetch=Some(1)
+│           │        │     │ facts: rows=0..=1
+│           │        │     └─ Project: [__subquery_4 AS __subquery_5]
+│           │        │        │ facts: fallible
+│           │        │        └─ Filter: __subquery_4
+│           │        │           │ facts: fallible, not_null=[__subquery_1]
+│           │        │           └─ CteRef 3
+│           │        │                facts: not_null=[__subquery_1]
+│           │        └─ Limit: skip=0, fetch=Some(1)
+│           │           │ facts: rows=0..=1
+│           │           └─ Project: [__subquery_4 AS __subquery_5]
+│           │              │ facts: fallible
+│           │              └─ Filter: __subquery_4
+│           │                 │ facts: fallible, not_null=[__subquery_1]
+│           │                 └─ CteRef 3
+│           │                      facts: not_null=[__subquery_1]
+│           └─ Filter: __subquery_4
+│              │ facts: fallible, not_null=[__subquery_1]
+│              └─ CteRef 3
+│                   facts: not_null=[__subquery_1]
+├─ CTE 5:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, CASE WHEN true THEN CASE WHEN (__subquery_7 < 0) THEN true ELSE false END ELSE false END AS __subquery_8]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 4
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_7]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_7]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │     │ facts: rows=1..=1, not_null=[agg_out]
+│              │     └─ TableScan: sales projection=[*]
+│              └─ Filter: true
+│                 │ facts: fallible, not_null=[__subquery_1]
+│                 └─ CteRef 4
+│                      facts: not_null=[__subquery_1]
+├─ CTE 6:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, (true AND NOT __subquery_8) AS __subquery_11]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=__subquery_8
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 5
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_10]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[SUM(qty) AS agg_out]]
+│              │     │ facts: rows=1..=1, fallible
+│              │     └─ Join (LeftSemi): on=[]
+│              │        │ facts: fallible
+│              │        ├─ Join (LeftSemi): on=[]
+│              │        │  │ facts: fallible
+│              │        │  ├─ TableScan: sales projection=[*]
+│              │        │  └─ Limit: skip=0, fetch=Some(1)
+│              │        │     │ facts: rows=0..=1, not_null=[__subquery_9]
+│              │        │     └─ Project: [__subquery_8 AS __subquery_9]
+│              │        │        │ facts: fallible, not_null=[__subquery_9]
+│              │        │        └─ Filter: __subquery_8
+│              │        │           │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │        │           └─ CteRef 5
+│              │        │                facts: not_null=[__subquery_1, __subquery_8]
+│              │        └─ Limit: skip=0, fetch=Some(1)
+│              │           │ facts: rows=0..=1, not_null=[__subquery_9]
+│              │           └─ Project: [__subquery_8 AS __subquery_9]
+│              │              │ facts: fallible, not_null=[__subquery_9]
+│              │              └─ Filter: __subquery_8
+│              │                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │                 └─ CteRef 5
+│              │                      facts: not_null=[__subquery_1, __subquery_8]
+│              └─ Filter: __subquery_8
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 5
+│                      facts: not_null=[__subquery_1, __subquery_8]
+├─ CTE 7:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, __subquery_11, __subquery_12, CASE WHEN true THEN CASE WHEN (flag > 0) THEN true ELSE false END ELSE false END AS __subquery_13]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+│     └─ Join (Single): on=[], filter=__subquery_11
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 6
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_12]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_12]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │     │ facts: rows=1..=1, not_null=[agg_out]
+│              │     └─ TableScan: sales projection=[*]
+│              └─ Filter: __subquery_11
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 6
+│                      facts: not_null=[__subquery_1, __subquery_8]
+└─ Body:
+   └─ Project: [CASE WHEN __subquery_1 THEN __subquery_3 ELSE __subquery_6 END AS fallible_out, CASE WHEN __subquery_8 THEN __subquery_10 ELSE __subquery_12 END AS sum_out, CASE WHEN __subquery_13 THEN __subquery_15 ELSE 0 END AS unshared_out]
+      │ facts: fallible
+      └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, __subquery_11, __subquery_12, __subquery_13, __subquery_15, (true AND NOT __subquery_13) AS __subquery_16]
+         │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+         └─ Join (Single): on=[], filter=__subquery_13
+            │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+            ├─ CteRef 7
+            │    facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+            └─ Project: [agg_out AS __subquery_15]
+               │ facts: rows=0..=1, fallible
+               └─ Join (LeftSemi): on=[]
+                  │ facts: rows=0..=1, fallible
+                  ├─ Project: [agg_out]
+                  │  │ facts: rows=1..=1, fallible
+                  │  └─ Aggregate: groupBy=[[]], aggr=[[AVG(v) AS agg_out]]
+                  │     │ facts: rows=1..=1, fallible
+                  │     └─ Join (LeftSemi): on=[]
+                  │        │ facts: fallible
+                  │        ├─ Join (LeftSemi): on=[]
+                  │        │  │ facts: fallible
+                  │        │  ├─ TableScan: other_tbl projection=[*]
+                  │        │  └─ Limit: skip=0, fetch=Some(1)
+                  │        │     │ facts: rows=0..=1, not_null=[__subquery_14]
+                  │        │     └─ Project: [__subquery_13 AS __subquery_14]
+                  │        │        │ facts: fallible, not_null=[__subquery_14]
+                  │        │        └─ Filter: __subquery_13
+                  │        │           │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │        │           └─ CteRef 7
+                  │        │                facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │        └─ Limit: skip=0, fetch=Some(1)
+                  │           │ facts: rows=0..=1, not_null=[__subquery_14]
+                  │           └─ Project: [__subquery_13 AS __subquery_14]
+                  │              │ facts: fallible, not_null=[__subquery_14]
+                  │              └─ Filter: __subquery_13
+                  │                 │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │                 └─ CteRef 7
+                  │                      facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  └─ Filter: __subquery_13
+                     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                     └─ CteRef 7
+                          facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+[main iter 0] ConstantFolding (APPLIED) [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: outer_tbl projection=[*]
+├─ CTE 2:
+│  └─ Project: [flag, __subquery_0, CASE WHEN (__subquery_0 < 0) THEN true ELSE false END AS __subquery_1]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible
+│        ├─ CteRef 1
+│        └─ Project: [agg_out AS __subquery_0]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_0]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │     │ facts: rows=1..=1, not_null=[agg_out]
+│              │     └─ TableScan: sales projection=[*]
+│              └─ Filter: true
+│                 └─ CteRef 1
+├─ CTE 3:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, NOT __subquery_1 AS __subquery_4]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=__subquery_1
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 2
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_3]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[AVG((1 / qty)) AS agg_out]]
+│              │     │ facts: rows=1..=1, fallible
+│              │     └─ Join (LeftSemi): on=[]
+│              │        │ facts: fallible
+│              │        ├─ Join (LeftSemi): on=[]
+│              │        │  │ facts: fallible
+│              │        │  ├─ TableScan: sales projection=[*]
+│              │        │  └─ Limit: skip=0, fetch=Some(1)
+│              │        │     │ facts: rows=0..=1, not_null=[__subquery_2]
+│              │        │     └─ Project: [__subquery_1 AS __subquery_2]
+│              │        │        │ facts: fallible, not_null=[__subquery_2]
+│              │        │        └─ Filter: __subquery_1
+│              │        │           │ facts: fallible, not_null=[__subquery_1]
+│              │        │           └─ CteRef 2
+│              │        │                facts: not_null=[__subquery_1]
+│              │        └─ Limit: skip=0, fetch=Some(1)
+│              │           │ facts: rows=0..=1, not_null=[__subquery_2]
+│              │           └─ Project: [__subquery_1 AS __subquery_2]
+│              │              │ facts: fallible, not_null=[__subquery_2]
+│              │              └─ Filter: __subquery_1
+│              │                 │ facts: fallible, not_null=[__subquery_1]
+│              │                 └─ CteRef 2
+│              │                      facts: not_null=[__subquery_1]
+│              └─ Filter: __subquery_1
+│                 │ facts: fallible, not_null=[__subquery_1]
+│                 └─ CteRef 2
+│                      facts: not_null=[__subquery_1]
+├─ CTE 4:
+│  └─ Join (Single): on=[], filter=__subquery_4
+│     │ facts: fallible, not_null=[__subquery_1]
+│     ├─ CteRef 3
+│     │    facts: not_null=[__subquery_1]
+│     └─ Project: [agg_out AS __subquery_6]
+│        │ facts: rows=0..=1, fallible
+│        └─ Join (LeftSemi): on=[]
+│           │ facts: rows=0..=1, fallible
+│           ├─ Project: [agg_out]
+│           │  │ facts: rows=1..=1, fallible
+│           │  └─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+│           │     │ facts: rows=1..=1, fallible
+│           │     └─ Join (LeftSemi): on=[]
+│           │        │ facts: fallible
+│           │        ├─ Join (LeftSemi): on=[]
+│           │        │  │ facts: fallible
+│           │        │  ├─ TableScan: sales projection=[*]
+│           │        │  └─ Limit: skip=0, fetch=Some(1)
+│           │        │     │ facts: rows=0..=1
+│           │        │     └─ Project: [__subquery_4 AS __subquery_5]
+│           │        │        │ facts: fallible
+│           │        │        └─ Filter: __subquery_4
+│           │        │           │ facts: fallible, not_null=[__subquery_1]
+│           │        │           └─ CteRef 3
+│           │        │                facts: not_null=[__subquery_1]
+│           │        └─ Limit: skip=0, fetch=Some(1)
+│           │           │ facts: rows=0..=1
+│           │           └─ Project: [__subquery_4 AS __subquery_5]
+│           │              │ facts: fallible
+│           │              └─ Filter: __subquery_4
+│           │                 │ facts: fallible, not_null=[__subquery_1]
+│           │                 └─ CteRef 3
+│           │                      facts: not_null=[__subquery_1]
+│           └─ Filter: __subquery_4
+│              │ facts: fallible, not_null=[__subquery_1]
+│              └─ CteRef 3
+│                   facts: not_null=[__subquery_1]
+├─ CTE 5:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, CASE WHEN (__subquery_7 < 0) THEN true ELSE false END AS __subquery_8]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 4
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_7]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_7]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │     │ facts: rows=1..=1, not_null=[agg_out]
+│              │     └─ TableScan: sales projection=[*]
+│              └─ Filter: true
+│                 │ facts: fallible, not_null=[__subquery_1]
+│                 └─ CteRef 4
+│                      facts: not_null=[__subquery_1]
+├─ CTE 6:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, NOT __subquery_8 AS __subquery_11]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=__subquery_8
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 5
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_10]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[SUM(qty) AS agg_out]]
+│              │     │ facts: rows=1..=1, fallible
+│              │     └─ Join (LeftSemi): on=[]
+│              │        │ facts: fallible
+│              │        ├─ Join (LeftSemi): on=[]
+│              │        │  │ facts: fallible
+│              │        │  ├─ TableScan: sales projection=[*]
+│              │        │  └─ Limit: skip=0, fetch=Some(1)
+│              │        │     │ facts: rows=0..=1, not_null=[__subquery_9]
+│              │        │     └─ Project: [__subquery_8 AS __subquery_9]
+│              │        │        │ facts: fallible, not_null=[__subquery_9]
+│              │        │        └─ Filter: __subquery_8
+│              │        │           │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │        │           └─ CteRef 5
+│              │        │                facts: not_null=[__subquery_1, __subquery_8]
+│              │        └─ Limit: skip=0, fetch=Some(1)
+│              │           │ facts: rows=0..=1, not_null=[__subquery_9]
+│              │           └─ Project: [__subquery_8 AS __subquery_9]
+│              │              │ facts: fallible, not_null=[__subquery_9]
+│              │              └─ Filter: __subquery_8
+│              │                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │                 └─ CteRef 5
+│              │                      facts: not_null=[__subquery_1, __subquery_8]
+│              └─ Filter: __subquery_8
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 5
+│                      facts: not_null=[__subquery_1, __subquery_8]
+├─ CTE 7:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, __subquery_11, __subquery_12, CASE WHEN (flag > 0) THEN true ELSE false END AS __subquery_13]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+│     └─ Join (Single): on=[], filter=__subquery_11
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 6
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_12]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_12]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │     │ facts: rows=1..=1, not_null=[agg_out]
+│              │     └─ TableScan: sales projection=[*]
+│              └─ Filter: __subquery_11
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 6
+│                      facts: not_null=[__subquery_1, __subquery_8]
+└─ Body:
+   └─ Project: [CASE WHEN __subquery_1 THEN __subquery_3 ELSE __subquery_6 END AS fallible_out, CASE WHEN __subquery_8 THEN __subquery_10 ELSE __subquery_12 END AS sum_out, CASE WHEN __subquery_13 THEN __subquery_15 ELSE 0 END AS unshared_out]
+      │ facts: fallible
+      └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, __subquery_11, __subquery_12, __subquery_13, __subquery_15, NOT __subquery_13 AS __subquery_16]
+         │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+         └─ Join (Single): on=[], filter=__subquery_13
+            │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+            ├─ CteRef 7
+            │    facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+            └─ Project: [agg_out AS __subquery_15]
+               │ facts: rows=0..=1, fallible
+               └─ Join (LeftSemi): on=[]
+                  │ facts: rows=0..=1, fallible
+                  ├─ Project: [agg_out]
+                  │  │ facts: rows=1..=1, fallible
+                  │  └─ Aggregate: groupBy=[[]], aggr=[[AVG(v) AS agg_out]]
+                  │     │ facts: rows=1..=1, fallible
+                  │     └─ Join (LeftSemi): on=[]
+                  │        │ facts: fallible
+                  │        ├─ Join (LeftSemi): on=[]
+                  │        │  │ facts: fallible
+                  │        │  ├─ TableScan: other_tbl projection=[*]
+                  │        │  └─ Limit: skip=0, fetch=Some(1)
+                  │        │     │ facts: rows=0..=1, not_null=[__subquery_14]
+                  │        │     └─ Project: [__subquery_13 AS __subquery_14]
+                  │        │        │ facts: fallible, not_null=[__subquery_14]
+                  │        │        └─ Filter: __subquery_13
+                  │        │           │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │        │           └─ CteRef 7
+                  │        │                facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │        └─ Limit: skip=0, fetch=Some(1)
+                  │           │ facts: rows=0..=1, not_null=[__subquery_14]
+                  │           └─ Project: [__subquery_13 AS __subquery_14]
+                  │              │ facts: fallible, not_null=[__subquery_14]
+                  │              └─ Filter: __subquery_13
+                  │                 │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │                 └─ CteRef 7
+                  │                      facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  └─ Filter: __subquery_13
+                     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                     └─ CteRef 7
+                          facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+[main iter 0] FilterMerge (APPLIED) [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: outer_tbl projection=[*]
+├─ CTE 2:
+│  └─ Project: [flag, __subquery_0, CASE WHEN (__subquery_0 < 0) THEN true ELSE false END AS __subquery_1]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible
+│        ├─ CteRef 1
+│        └─ Project: [agg_out AS __subquery_0]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_0]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │     │ facts: rows=1..=1, not_null=[agg_out]
+│              │     └─ TableScan: sales projection=[*]
+│              └─ CteRef 1
+├─ CTE 3:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, NOT __subquery_1 AS __subquery_4]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=__subquery_1
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 2
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_3]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[AVG((1 / qty)) AS agg_out]]
+│              │     │ facts: rows=1..=1, fallible
+│              │     └─ Join (LeftSemi): on=[]
+│              │        │ facts: fallible
+│              │        ├─ Join (LeftSemi): on=[]
+│              │        │  │ facts: fallible
+│              │        │  ├─ TableScan: sales projection=[*]
+│              │        │  └─ Limit: skip=0, fetch=Some(1)
+│              │        │     │ facts: rows=0..=1, not_null=[__subquery_2]
+│              │        │     └─ Project: [__subquery_1 AS __subquery_2]
+│              │        │        │ facts: fallible, not_null=[__subquery_2]
+│              │        │        └─ Filter: __subquery_1
+│              │        │           │ facts: fallible, not_null=[__subquery_1]
+│              │        │           └─ CteRef 2
+│              │        │                facts: not_null=[__subquery_1]
+│              │        └─ Limit: skip=0, fetch=Some(1)
+│              │           │ facts: rows=0..=1, not_null=[__subquery_2]
+│              │           └─ Project: [__subquery_1 AS __subquery_2]
+│              │              │ facts: fallible, not_null=[__subquery_2]
+│              │              └─ Filter: __subquery_1
+│              │                 │ facts: fallible, not_null=[__subquery_1]
+│              │                 └─ CteRef 2
+│              │                      facts: not_null=[__subquery_1]
+│              └─ Filter: __subquery_1
+│                 │ facts: fallible, not_null=[__subquery_1]
+│                 └─ CteRef 2
+│                      facts: not_null=[__subquery_1]
+├─ CTE 4:
+│  └─ Join (Single): on=[], filter=__subquery_4
+│     │ facts: fallible, not_null=[__subquery_1]
+│     ├─ CteRef 3
+│     │    facts: not_null=[__subquery_1]
+│     └─ Project: [agg_out AS __subquery_6]
+│        │ facts: rows=0..=1, fallible
+│        └─ Join (LeftSemi): on=[]
+│           │ facts: rows=0..=1, fallible
+│           ├─ Project: [agg_out]
+│           │  │ facts: rows=1..=1, fallible
+│           │  └─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+│           │     │ facts: rows=1..=1, fallible
+│           │     └─ Join (LeftSemi): on=[]
+│           │        │ facts: fallible
+│           │        ├─ Join (LeftSemi): on=[]
+│           │        │  │ facts: fallible
+│           │        │  ├─ TableScan: sales projection=[*]
+│           │        │  └─ Limit: skip=0, fetch=Some(1)
+│           │        │     │ facts: rows=0..=1
+│           │        │     └─ Project: [__subquery_4 AS __subquery_5]
+│           │        │        │ facts: fallible
+│           │        │        └─ Filter: __subquery_4
+│           │        │           │ facts: fallible, not_null=[__subquery_1]
+│           │        │           └─ CteRef 3
+│           │        │                facts: not_null=[__subquery_1]
+│           │        └─ Limit: skip=0, fetch=Some(1)
+│           │           │ facts: rows=0..=1
+│           │           └─ Project: [__subquery_4 AS __subquery_5]
+│           │              │ facts: fallible
+│           │              └─ Filter: __subquery_4
+│           │                 │ facts: fallible, not_null=[__subquery_1]
+│           │                 └─ CteRef 3
+│           │                      facts: not_null=[__subquery_1]
+│           └─ Filter: __subquery_4
+│              │ facts: fallible, not_null=[__subquery_1]
+│              └─ CteRef 3
+│                   facts: not_null=[__subquery_1]
+├─ CTE 5:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, CASE WHEN (__subquery_7 < 0) THEN true ELSE false END AS __subquery_8]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 4
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_7]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_7]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │     │ facts: rows=1..=1, not_null=[agg_out]
+│              │     └─ TableScan: sales projection=[*]
+│              └─ CteRef 4
+│                   facts: not_null=[__subquery_1]
+├─ CTE 6:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, NOT __subquery_8 AS __subquery_11]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=__subquery_8
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 5
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_10]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[SUM(qty) AS agg_out]]
+│              │     │ facts: rows=1..=1, fallible
+│              │     └─ Join (LeftSemi): on=[]
+│              │        │ facts: fallible
+│              │        ├─ Join (LeftSemi): on=[]
+│              │        │  │ facts: fallible
+│              │        │  ├─ TableScan: sales projection=[*]
+│              │        │  └─ Limit: skip=0, fetch=Some(1)
+│              │        │     │ facts: rows=0..=1, not_null=[__subquery_9]
+│              │        │     └─ Project: [__subquery_8 AS __subquery_9]
+│              │        │        │ facts: fallible, not_null=[__subquery_9]
+│              │        │        └─ Filter: __subquery_8
+│              │        │           │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │        │           └─ CteRef 5
+│              │        │                facts: not_null=[__subquery_1, __subquery_8]
+│              │        └─ Limit: skip=0, fetch=Some(1)
+│              │           │ facts: rows=0..=1, not_null=[__subquery_9]
+│              │           └─ Project: [__subquery_8 AS __subquery_9]
+│              │              │ facts: fallible, not_null=[__subquery_9]
+│              │              └─ Filter: __subquery_8
+│              │                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │                 └─ CteRef 5
+│              │                      facts: not_null=[__subquery_1, __subquery_8]
+│              └─ Filter: __subquery_8
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 5
+│                      facts: not_null=[__subquery_1, __subquery_8]
+├─ CTE 7:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, __subquery_11, __subquery_12, CASE WHEN (flag > 0) THEN true ELSE false END AS __subquery_13]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+│     └─ Join (Single): on=[], filter=__subquery_11
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 6
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_12]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_12]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Project: [agg_out]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │     │ facts: rows=1..=1, not_null=[agg_out]
+│              │     └─ TableScan: sales projection=[*]
+│              └─ Filter: __subquery_11
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 6
+│                      facts: not_null=[__subquery_1, __subquery_8]
+└─ Body:
+   └─ Project: [CASE WHEN __subquery_1 THEN __subquery_3 ELSE __subquery_6 END AS fallible_out, CASE WHEN __subquery_8 THEN __subquery_10 ELSE __subquery_12 END AS sum_out, CASE WHEN __subquery_13 THEN __subquery_15 ELSE 0 END AS unshared_out]
+      │ facts: fallible
+      └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, __subquery_11, __subquery_12, __subquery_13, __subquery_15, NOT __subquery_13 AS __subquery_16]
+         │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+         └─ Join (Single): on=[], filter=__subquery_13
+            │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+            ├─ CteRef 7
+            │    facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+            └─ Project: [agg_out AS __subquery_15]
+               │ facts: rows=0..=1, fallible
+               └─ Join (LeftSemi): on=[]
+                  │ facts: rows=0..=1, fallible
+                  ├─ Project: [agg_out]
+                  │  │ facts: rows=1..=1, fallible
+                  │  └─ Aggregate: groupBy=[[]], aggr=[[AVG(v) AS agg_out]]
+                  │     │ facts: rows=1..=1, fallible
+                  │     └─ Join (LeftSemi): on=[]
+                  │        │ facts: fallible
+                  │        ├─ Join (LeftSemi): on=[]
+                  │        │  │ facts: fallible
+                  │        │  ├─ TableScan: other_tbl projection=[*]
+                  │        │  └─ Limit: skip=0, fetch=Some(1)
+                  │        │     │ facts: rows=0..=1, not_null=[__subquery_14]
+                  │        │     └─ Project: [__subquery_13 AS __subquery_14]
+                  │        │        │ facts: fallible, not_null=[__subquery_14]
+                  │        │        └─ Filter: __subquery_13
+                  │        │           │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │        │           └─ CteRef 7
+                  │        │                facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │        └─ Limit: skip=0, fetch=Some(1)
+                  │           │ facts: rows=0..=1, not_null=[__subquery_14]
+                  │           └─ Project: [__subquery_13 AS __subquery_14]
+                  │              │ facts: fallible, not_null=[__subquery_14]
+                  │              └─ Filter: __subquery_13
+                  │                 │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │                 └─ CteRef 7
+                  │                      facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  └─ Filter: __subquery_13
+                     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                     └─ CteRef 7
+                          facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+[main iter 0] Canonicalize (APPLIED) [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: outer_tbl projection=[*]
+├─ CTE 2:
+│  └─ Project: [flag, __subquery_0, CASE WHEN (__subquery_0 < 0) THEN true ELSE false END AS __subquery_1]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible
+│        ├─ CteRef 1
+│        └─ Project: [agg_out AS __subquery_0]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_0]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ TableScan: sales projection=[*]
+│              └─ CteRef 1
+├─ CTE 3:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, NOT __subquery_1 AS __subquery_4]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=__subquery_1
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 2
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_3]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Aggregate: groupBy=[[]], aggr=[[AVG((1 / qty)) AS agg_out]]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Join (LeftSemi): on=[]
+│              │     │ facts: fallible
+│              │     ├─ Join (LeftSemi): on=[]
+│              │     │  │ facts: fallible
+│              │     │  ├─ TableScan: sales projection=[*]
+│              │     │  └─ Limit: skip=0, fetch=Some(1)
+│              │     │     │ facts: rows=0..=1, not_null=[__subquery_2]
+│              │     │     └─ Project: [__subquery_1 AS __subquery_2]
+│              │     │        │ facts: fallible, not_null=[__subquery_2]
+│              │     │        └─ Filter: __subquery_1
+│              │     │           │ facts: fallible, not_null=[__subquery_1]
+│              │     │           └─ CteRef 2
+│              │     │                facts: not_null=[__subquery_1]
+│              │     └─ Limit: skip=0, fetch=Some(1)
+│              │        │ facts: rows=0..=1, not_null=[__subquery_2]
+│              │        └─ Project: [__subquery_1 AS __subquery_2]
+│              │           │ facts: fallible, not_null=[__subquery_2]
+│              │           └─ Filter: __subquery_1
+│              │              │ facts: fallible, not_null=[__subquery_1]
+│              │              └─ CteRef 2
+│              │                   facts: not_null=[__subquery_1]
+│              └─ Filter: __subquery_1
+│                 │ facts: fallible, not_null=[__subquery_1]
+│                 └─ CteRef 2
+│                      facts: not_null=[__subquery_1]
+├─ CTE 4:
+│  └─ Join (Single): on=[], filter=__subquery_4
+│     │ facts: fallible, not_null=[__subquery_1]
+│     ├─ CteRef 3
+│     │    facts: not_null=[__subquery_1]
+│     └─ Project: [agg_out AS __subquery_6]
+│        │ facts: rows=0..=1, fallible
+│        └─ Join (LeftSemi): on=[]
+│           │ facts: rows=0..=1, fallible
+│           ├─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+│           │  │ facts: rows=1..=1, fallible
+│           │  └─ Join (LeftSemi): on=[]
+│           │     │ facts: fallible
+│           │     ├─ Join (LeftSemi): on=[]
+│           │     │  │ facts: fallible
+│           │     │  ├─ TableScan: sales projection=[*]
+│           │     │  └─ Limit: skip=0, fetch=Some(1)
+│           │     │     │ facts: rows=0..=1
+│           │     │     └─ Project: [__subquery_4 AS __subquery_5]
+│           │     │        │ facts: fallible
+│           │     │        └─ Filter: __subquery_4
+│           │     │           │ facts: fallible, not_null=[__subquery_1]
+│           │     │           └─ CteRef 3
+│           │     │                facts: not_null=[__subquery_1]
+│           │     └─ Limit: skip=0, fetch=Some(1)
+│           │        │ facts: rows=0..=1
+│           │        └─ Project: [__subquery_4 AS __subquery_5]
+│           │           │ facts: fallible
+│           │           └─ Filter: __subquery_4
+│           │              │ facts: fallible, not_null=[__subquery_1]
+│           │              └─ CteRef 3
+│           │                   facts: not_null=[__subquery_1]
+│           └─ Filter: __subquery_4
+│              │ facts: fallible, not_null=[__subquery_1]
+│              └─ CteRef 3
+│                   facts: not_null=[__subquery_1]
+├─ CTE 5:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, CASE WHEN (__subquery_7 < 0) THEN true ELSE false END AS __subquery_8]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 4
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_7]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_7]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ TableScan: sales projection=[*]
+│              └─ CteRef 4
+│                   facts: not_null=[__subquery_1]
+├─ CTE 6:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, NOT __subquery_8 AS __subquery_11]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=__subquery_8
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 5
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_10]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Aggregate: groupBy=[[]], aggr=[[SUM(qty) AS agg_out]]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Join (LeftSemi): on=[]
+│              │     │ facts: fallible
+│              │     ├─ Join (LeftSemi): on=[]
+│              │     │  │ facts: fallible
+│              │     │  ├─ TableScan: sales projection=[*]
+│              │     │  └─ Limit: skip=0, fetch=Some(1)
+│              │     │     │ facts: rows=0..=1, not_null=[__subquery_9]
+│              │     │     └─ Project: [__subquery_8 AS __subquery_9]
+│              │     │        │ facts: fallible, not_null=[__subquery_9]
+│              │     │        └─ Filter: __subquery_8
+│              │     │           │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │     │           └─ CteRef 5
+│              │     │                facts: not_null=[__subquery_1, __subquery_8]
+│              │     └─ Limit: skip=0, fetch=Some(1)
+│              │        │ facts: rows=0..=1, not_null=[__subquery_9]
+│              │        └─ Project: [__subquery_8 AS __subquery_9]
+│              │           │ facts: fallible, not_null=[__subquery_9]
+│              │           └─ Filter: __subquery_8
+│              │              │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │              └─ CteRef 5
+│              │                   facts: not_null=[__subquery_1, __subquery_8]
+│              └─ Filter: __subquery_8
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 5
+│                      facts: not_null=[__subquery_1, __subquery_8]
+├─ CTE 7:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, __subquery_11, __subquery_12, CASE WHEN (flag > 0) THEN true ELSE false END AS __subquery_13]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+│     └─ Join (Single): on=[], filter=__subquery_11
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 6
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_12]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_12]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ TableScan: sales projection=[*]
+│              └─ Filter: __subquery_11
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 6
+│                      facts: not_null=[__subquery_1, __subquery_8]
+└─ Body:
+   └─ Project: [CASE WHEN __subquery_1 THEN __subquery_3 ELSE __subquery_6 END AS fallible_out, CASE WHEN __subquery_8 THEN __subquery_10 ELSE __subquery_12 END AS sum_out, CASE WHEN __subquery_13 THEN __subquery_15 ELSE 0 END AS unshared_out]
+      │ facts: fallible
+      └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_4, __subquery_6, __subquery_7, __subquery_8, __subquery_10, __subquery_11, __subquery_12, __subquery_13, __subquery_15, NOT __subquery_13 AS __subquery_16]
+         │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+         └─ Join (Single): on=[], filter=__subquery_13
+            │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+            ├─ CteRef 7
+            │    facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+            └─ Project: [agg_out AS __subquery_15]
+               │ facts: rows=0..=1, fallible
+               └─ Join (LeftSemi): on=[]
+                  │ facts: rows=0..=1, fallible
+                  ├─ Aggregate: groupBy=[[]], aggr=[[AVG(v) AS agg_out]]
+                  │  │ facts: rows=1..=1, fallible
+                  │  └─ Join (LeftSemi): on=[]
+                  │     │ facts: fallible
+                  │     ├─ Join (LeftSemi): on=[]
+                  │     │  │ facts: fallible
+                  │     │  ├─ TableScan: other_tbl projection=[*]
+                  │     │  └─ Limit: skip=0, fetch=Some(1)
+                  │     │     │ facts: rows=0..=1, not_null=[__subquery_14]
+                  │     │     └─ Project: [__subquery_13 AS __subquery_14]
+                  │     │        │ facts: fallible, not_null=[__subquery_14]
+                  │     │        └─ Filter: __subquery_13
+                  │     │           │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │     │           └─ CteRef 7
+                  │     │                facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │     └─ Limit: skip=0, fetch=Some(1)
+                  │        │ facts: rows=0..=1, not_null=[__subquery_14]
+                  │        └─ Project: [__subquery_13 AS __subquery_14]
+                  │           │ facts: fallible, not_null=[__subquery_14]
+                  │           └─ Filter: __subquery_13
+                  │              │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │              └─ CteRef 7
+                  │                   facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  └─ Filter: __subquery_13
+                     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                     └─ CteRef 7
+                          facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: outer_tbl projection=[*]
+├─ CTE 2:
+│  └─ Project: [flag, __subquery_0, CASE WHEN (__subquery_0 < 0) THEN true ELSE false END AS __subquery_1]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible
+│        ├─ CteRef 1
+│        └─ Project: [agg_out AS __subquery_0]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_0]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ TableScan: sales projection=[]
+│              └─ CteRef 1
+├─ CTE 3:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, NOT __subquery_1 AS __subquery_4]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=__subquery_1
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 2
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_3]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Aggregate: groupBy=[[]], aggr=[[AVG((1 / qty)) AS agg_out]]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Join (LeftSemi): on=[]
+│              │     │ facts: fallible
+│              │     ├─ Join (LeftSemi): on=[]
+│              │     │  │ facts: fallible
+│              │     │  ├─ TableScan: sales projection=[qty]
+│              │     │  └─ Limit: skip=0, fetch=Some(1)
+│              │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │     │     └─ Project: [true AS __const]
+│              │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │     │        └─ Filter: __subquery_1
+│              │     │           │ facts: fallible, not_null=[__subquery_1]
+│              │     │           └─ CteRef 2
+│              │     │                facts: not_null=[__subquery_1]
+│              │     └─ Limit: skip=0, fetch=Some(1)
+│              │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │        └─ Project: [true AS __const]
+│              │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │           └─ Filter: __subquery_1
+│              │              │ facts: fallible, not_null=[__subquery_1]
+│              │              └─ CteRef 2
+│              │                   facts: not_null=[__subquery_1]
+│              └─ Filter: __subquery_1
+│                 │ facts: fallible, not_null=[__subquery_1]
+│                 └─ CteRef 2
+│                      facts: not_null=[__subquery_1]
+├─ CTE 4:
+│  └─ Join (Single): on=[], filter=__subquery_4
+│     │ facts: fallible, not_null=[__subquery_1]
+│     ├─ CteRef 3
+│     │    facts: not_null=[__subquery_1]
+│     └─ Project: [agg_out AS __subquery_6]
+│        │ facts: rows=0..=1, fallible
+│        └─ Join (LeftSemi): on=[]
+│           │ facts: rows=0..=1, fallible
+│           ├─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+│           │  │ facts: rows=1..=1, fallible
+│           │  └─ Join (LeftSemi): on=[]
+│           │     │ facts: fallible
+│           │     ├─ Join (LeftSemi): on=[]
+│           │     │  │ facts: fallible
+│           │     │  ├─ TableScan: sales projection=[amt]
+│           │     │  └─ Limit: skip=0, fetch=Some(1)
+│           │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│           │     │     └─ Project: [true AS __const]
+│           │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│           │     │        └─ Filter: __subquery_4
+│           │     │           │ facts: fallible, not_null=[__subquery_1]
+│           │     │           └─ CteRef 3
+│           │     │                facts: not_null=[__subquery_1]
+│           │     └─ Limit: skip=0, fetch=Some(1)
+│           │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│           │        └─ Project: [true AS __const]
+│           │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│           │           └─ Filter: __subquery_4
+│           │              │ facts: fallible, not_null=[__subquery_1]
+│           │              └─ CteRef 3
+│           │                   facts: not_null=[__subquery_1]
+│           └─ Filter: __subquery_4
+│              │ facts: fallible, not_null=[__subquery_1]
+│              └─ CteRef 3
+│                   facts: not_null=[__subquery_1]
+├─ CTE 5:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_6, CASE WHEN (__subquery_7 < 0) THEN true ELSE false END AS __subquery_8]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 4
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_7]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_7]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ TableScan: sales projection=[]
+│              └─ CteRef 4
+│                   facts: not_null=[__subquery_1]
+├─ CTE 6:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_6, __subquery_8, __subquery_10, NOT __subquery_8 AS __subquery_11]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=__subquery_8
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 5
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_10]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Aggregate: groupBy=[[]], aggr=[[SUM(qty) AS agg_out]]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Join (LeftSemi): on=[]
+│              │     │ facts: fallible
+│              │     ├─ Join (LeftSemi): on=[]
+│              │     │  │ facts: fallible
+│              │     │  ├─ TableScan: sales projection=[qty]
+│              │     │  └─ Limit: skip=0, fetch=Some(1)
+│              │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │     │     └─ Project: [true AS __const]
+│              │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │     │        └─ Filter: __subquery_8
+│              │     │           │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │     │           └─ CteRef 5
+│              │     │                facts: not_null=[__subquery_1, __subquery_8]
+│              │     └─ Limit: skip=0, fetch=Some(1)
+│              │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │        └─ Project: [true AS __const]
+│              │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │           └─ Filter: __subquery_8
+│              │              │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │              └─ CteRef 5
+│              │                   facts: not_null=[__subquery_1, __subquery_8]
+│              └─ Filter: __subquery_8
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 5
+│                      facts: not_null=[__subquery_1, __subquery_8]
+├─ CTE 7:
+│  └─ Project: [__subquery_1, __subquery_3, __subquery_6, __subquery_8, __subquery_10, __subquery_12, CASE WHEN (flag > 0) THEN true ELSE false END AS __subquery_13]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+│     └─ Join (Single): on=[], filter=__subquery_11
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 6
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_12]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_12]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ TableScan: sales projection=[]
+│              └─ Filter: __subquery_11
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 6
+│                      facts: not_null=[__subquery_1, __subquery_8]
+└─ Body:
+   └─ Project: [CASE WHEN __subquery_1 THEN __subquery_3 ELSE __subquery_6 END AS fallible_out, CASE WHEN __subquery_8 THEN __subquery_10 ELSE __subquery_12 END AS sum_out, CASE WHEN __subquery_13 THEN __subquery_15 ELSE 0 END AS unshared_out]
+      │ facts: fallible
+      └─ Project: [__subquery_1, __subquery_3, __subquery_6, __subquery_8, __subquery_10, __subquery_12, __subquery_13, __subquery_15]
+         │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+         └─ Join (Single): on=[], filter=__subquery_13
+            │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+            ├─ CteRef 7
+            │    facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+            └─ Project: [agg_out AS __subquery_15]
+               │ facts: rows=0..=1, fallible
+               └─ Join (LeftSemi): on=[]
+                  │ facts: rows=0..=1, fallible
+                  ├─ Aggregate: groupBy=[[]], aggr=[[AVG(v) AS agg_out]]
+                  │  │ facts: rows=1..=1, fallible
+                  │  └─ Join (LeftSemi): on=[]
+                  │     │ facts: fallible
+                  │     ├─ Join (LeftSemi): on=[]
+                  │     │  │ facts: fallible
+                  │     │  ├─ TableScan: other_tbl projection=[*]
+                  │     │  └─ Limit: skip=0, fetch=Some(1)
+                  │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+                  │     │     └─ Project: [true AS __const]
+                  │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+                  │     │        └─ Filter: __subquery_13
+                  │     │           │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │     │           └─ CteRef 7
+                  │     │                facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │     └─ Limit: skip=0, fetch=Some(1)
+                  │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+                  │        └─ Project: [true AS __const]
+                  │           │ facts: fallible, const={__const=true}, not_null=[__const]
+                  │           └─ Filter: __subquery_13
+                  │              │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  │              └─ CteRef 7
+                  │                   facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  └─ Filter: __subquery_13
+                     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                     └─ CteRef 7
+                          facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+[main iter 0] RedundantElimination (APPLIED) [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: outer_tbl projection=[*]
+├─ CTE 2:
+│  └─ Project: [flag, __subquery_0, CASE WHEN (__subquery_0 < 0) THEN true ELSE false END AS __subquery_1]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible
+│        ├─ CteRef 1
+│        └─ Project: [agg_out AS __subquery_0]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_0]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ TableScan: sales projection=[]
+│              └─ CteRef 1
+├─ CTE 3:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, NOT __subquery_1 AS __subquery_4]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=__subquery_1
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 2
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_3]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Aggregate: groupBy=[[]], aggr=[[AVG((1 / qty)) AS agg_out]]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Join (LeftSemi): on=[]
+│              │     │ facts: fallible
+│              │     ├─ Join (LeftSemi): on=[]
+│              │     │  │ facts: fallible
+│              │     │  ├─ TableScan: sales projection=[qty]
+│              │     │  └─ Limit: skip=0, fetch=Some(1)
+│              │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │     │     └─ Project: [true AS __const]
+│              │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │     │        └─ Filter: __subquery_1
+│              │     │           │ facts: fallible, not_null=[__subquery_1]
+│              │     │           └─ CteRef 2
+│              │     │                facts: not_null=[__subquery_1]
+│              │     └─ Limit: skip=0, fetch=Some(1)
+│              │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │        └─ Project: [true AS __const]
+│              │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │           └─ Filter: __subquery_1
+│              │              │ facts: fallible, not_null=[__subquery_1]
+│              │              └─ CteRef 2
+│              │                   facts: not_null=[__subquery_1]
+│              └─ Filter: __subquery_1
+│                 │ facts: fallible, not_null=[__subquery_1]
+│                 └─ CteRef 2
+│                      facts: not_null=[__subquery_1]
+├─ CTE 4:
+│  └─ Join (Single): on=[], filter=__subquery_4
+│     │ facts: fallible, not_null=[__subquery_1]
+│     ├─ CteRef 3
+│     │    facts: not_null=[__subquery_1]
+│     └─ Project: [agg_out AS __subquery_6]
+│        │ facts: rows=0..=1, fallible
+│        └─ Join (LeftSemi): on=[]
+│           │ facts: rows=0..=1, fallible
+│           ├─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+│           │  │ facts: rows=1..=1, fallible
+│           │  └─ Join (LeftSemi): on=[]
+│           │     │ facts: fallible
+│           │     ├─ Join (LeftSemi): on=[]
+│           │     │  │ facts: fallible
+│           │     │  ├─ TableScan: sales projection=[amt]
+│           │     │  └─ Limit: skip=0, fetch=Some(1)
+│           │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│           │     │     └─ Project: [true AS __const]
+│           │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│           │     │        └─ Filter: __subquery_4
+│           │     │           │ facts: fallible, not_null=[__subquery_1]
+│           │     │           └─ CteRef 3
+│           │     │                facts: not_null=[__subquery_1]
+│           │     └─ Limit: skip=0, fetch=Some(1)
+│           │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│           │        └─ Project: [true AS __const]
+│           │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│           │           └─ Filter: __subquery_4
+│           │              │ facts: fallible, not_null=[__subquery_1]
+│           │              └─ CteRef 3
+│           │                   facts: not_null=[__subquery_1]
+│           └─ Filter: __subquery_4
+│              │ facts: fallible, not_null=[__subquery_1]
+│              └─ CteRef 3
+│                   facts: not_null=[__subquery_1]
+├─ CTE 5:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_6, CASE WHEN (__subquery_7 < 0) THEN true ELSE false END AS __subquery_8]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 4
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_7]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_7]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ TableScan: sales projection=[]
+│              └─ CteRef 4
+│                   facts: not_null=[__subquery_1]
+├─ CTE 6:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_6, __subquery_8, __subquery_10, NOT __subquery_8 AS __subquery_11]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=__subquery_8
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 5
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_10]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Aggregate: groupBy=[[]], aggr=[[SUM(qty) AS agg_out]]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Join (LeftSemi): on=[]
+│              │     │ facts: fallible
+│              │     ├─ Join (LeftSemi): on=[]
+│              │     │  │ facts: fallible
+│              │     │  ├─ TableScan: sales projection=[qty]
+│              │     │  └─ Limit: skip=0, fetch=Some(1)
+│              │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │     │     └─ Project: [true AS __const]
+│              │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │     │        └─ Filter: __subquery_8
+│              │     │           │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │     │           └─ CteRef 5
+│              │     │                facts: not_null=[__subquery_1, __subquery_8]
+│              │     └─ Limit: skip=0, fetch=Some(1)
+│              │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │        └─ Project: [true AS __const]
+│              │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │           └─ Filter: __subquery_8
+│              │              │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │              └─ CteRef 5
+│              │                   facts: not_null=[__subquery_1, __subquery_8]
+│              └─ Filter: __subquery_8
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 5
+│                      facts: not_null=[__subquery_1, __subquery_8]
+├─ CTE 7:
+│  └─ Project: [__subquery_1, __subquery_3, __subquery_6, __subquery_8, __subquery_10, __subquery_12, CASE WHEN (flag > 0) THEN true ELSE false END AS __subquery_13]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+│     └─ Join (Single): on=[], filter=__subquery_11
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 6
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_12]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_12]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│              │  │ facts: rows=1..=1, not_null=[agg_out]
+│              │  └─ TableScan: sales projection=[]
+│              └─ Filter: __subquery_11
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 6
+│                      facts: not_null=[__subquery_1, __subquery_8]
+└─ Body:
+   └─ Project: [CASE WHEN __subquery_1 THEN __subquery_3 ELSE __subquery_6 END AS fallible_out, CASE WHEN __subquery_8 THEN __subquery_10 ELSE __subquery_12 END AS sum_out, CASE WHEN __subquery_13 THEN __subquery_15 ELSE 0 END AS unshared_out]
+      │ facts: fallible
+      └─ Join (Single): on=[], filter=__subquery_13
+         │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+         ├─ CteRef 7
+         │    facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+         └─ Project: [agg_out AS __subquery_15]
+            │ facts: rows=0..=1, fallible
+            └─ Join (LeftSemi): on=[]
+               │ facts: rows=0..=1, fallible
+               ├─ Aggregate: groupBy=[[]], aggr=[[AVG(v) AS agg_out]]
+               │  │ facts: rows=1..=1, fallible
+               │  └─ Join (LeftSemi): on=[]
+               │     │ facts: fallible
+               │     ├─ Join (LeftSemi): on=[]
+               │     │  │ facts: fallible
+               │     │  ├─ TableScan: other_tbl projection=[*]
+               │     │  └─ Limit: skip=0, fetch=Some(1)
+               │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+               │     │     └─ Project: [true AS __const]
+               │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+               │     │        └─ Filter: __subquery_13
+               │     │           │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+               │     │           └─ CteRef 7
+               │     │                facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+               │     └─ Limit: skip=0, fetch=Some(1)
+               │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+               │        └─ Project: [true AS __const]
+               │           │ facts: fallible, const={__const=true}, not_null=[__const]
+               │           └─ Filter: __subquery_13
+               │              │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+               │              └─ CteRef 7
+               │                   facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+               └─ Filter: __subquery_13
+                  │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  └─ CteRef 7
+                       facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+[pre-reorder iter 2] CommonSubplans (APPLIED) [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: outer_tbl projection=[*]
+├─ CTE 2:
+│  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│     │ facts: rows=1..=1, not_null=[agg_out]
+│     └─ TableScan: sales projection=[]
+├─ CTE 3:
+│  └─ Project: [flag, __subquery_0, CASE WHEN (__subquery_0 < 0) THEN true ELSE false END AS __subquery_1]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible
+│        ├─ CteRef 1
+│        └─ Project: [agg_out AS __subquery_0]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_0]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ CteRef 2
+│              │    facts: rows=1..=1, not_null=[agg_out]
+│              └─ CteRef 1
+├─ CTE 4:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, NOT __subquery_1 AS __subquery_4]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=__subquery_1
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 3
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_3]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Aggregate: groupBy=[[]], aggr=[[AVG((1 / qty)) AS agg_out]]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Join (LeftSemi): on=[]
+│              │     │ facts: fallible
+│              │     ├─ Join (LeftSemi): on=[]
+│              │     │  │ facts: fallible
+│              │     │  ├─ TableScan: sales projection=[qty]
+│              │     │  └─ Limit: skip=0, fetch=Some(1)
+│              │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │     │     └─ Project: [true AS __const]
+│              │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │     │        └─ Filter: __subquery_1
+│              │     │           │ facts: fallible, not_null=[__subquery_1]
+│              │     │           └─ CteRef 3
+│              │     │                facts: not_null=[__subquery_1]
+│              │     └─ Limit: skip=0, fetch=Some(1)
+│              │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │        └─ Project: [true AS __const]
+│              │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │           └─ Filter: __subquery_1
+│              │              │ facts: fallible, not_null=[__subquery_1]
+│              │              └─ CteRef 3
+│              │                   facts: not_null=[__subquery_1]
+│              └─ Filter: __subquery_1
+│                 │ facts: fallible, not_null=[__subquery_1]
+│                 └─ CteRef 3
+│                      facts: not_null=[__subquery_1]
+├─ CTE 5:
+│  └─ Join (Single): on=[], filter=__subquery_4
+│     │ facts: fallible, not_null=[__subquery_1]
+│     ├─ CteRef 4
+│     │    facts: not_null=[__subquery_1]
+│     └─ Project: [agg_out AS __subquery_6]
+│        │ facts: rows=0..=1, fallible
+│        └─ Join (LeftSemi): on=[]
+│           │ facts: rows=0..=1, fallible
+│           ├─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+│           │  │ facts: rows=1..=1, fallible
+│           │  └─ Join (LeftSemi): on=[]
+│           │     │ facts: fallible
+│           │     ├─ Join (LeftSemi): on=[]
+│           │     │  │ facts: fallible
+│           │     │  ├─ TableScan: sales projection=[amt]
+│           │     │  └─ Limit: skip=0, fetch=Some(1)
+│           │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│           │     │     └─ Project: [true AS __const]
+│           │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│           │     │        └─ Filter: __subquery_4
+│           │     │           │ facts: fallible, not_null=[__subquery_1]
+│           │     │           └─ CteRef 4
+│           │     │                facts: not_null=[__subquery_1]
+│           │     └─ Limit: skip=0, fetch=Some(1)
+│           │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│           │        └─ Project: [true AS __const]
+│           │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│           │           └─ Filter: __subquery_4
+│           │              │ facts: fallible, not_null=[__subquery_1]
+│           │              └─ CteRef 4
+│           │                   facts: not_null=[__subquery_1]
+│           └─ Filter: __subquery_4
+│              │ facts: fallible, not_null=[__subquery_1]
+│              └─ CteRef 4
+│                   facts: not_null=[__subquery_1]
+├─ CTE 6:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_6, CASE WHEN (__subquery_7 < 0) THEN true ELSE false END AS __subquery_8]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 5
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_7]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_7]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ CteRef 2
+│              │    facts: rows=1..=1, not_null=[agg_out]
+│              └─ CteRef 5
+│                   facts: not_null=[__subquery_1]
+├─ CTE 7:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_6, __subquery_8, __subquery_10, NOT __subquery_8 AS __subquery_11]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=__subquery_8
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 6
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_10]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Aggregate: groupBy=[[]], aggr=[[SUM(qty) AS agg_out]]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Join (LeftSemi): on=[]
+│              │     │ facts: fallible
+│              │     ├─ Join (LeftSemi): on=[]
+│              │     │  │ facts: fallible
+│              │     │  ├─ TableScan: sales projection=[qty]
+│              │     │  └─ Limit: skip=0, fetch=Some(1)
+│              │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │     │     └─ Project: [true AS __const]
+│              │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │     │        └─ Filter: __subquery_8
+│              │     │           │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │     │           └─ CteRef 6
+│              │     │                facts: not_null=[__subquery_1, __subquery_8]
+│              │     └─ Limit: skip=0, fetch=Some(1)
+│              │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │        └─ Project: [true AS __const]
+│              │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │           └─ Filter: __subquery_8
+│              │              │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │              └─ CteRef 6
+│              │                   facts: not_null=[__subquery_1, __subquery_8]
+│              └─ Filter: __subquery_8
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 6
+│                      facts: not_null=[__subquery_1, __subquery_8]
+├─ CTE 8:
+│  └─ Project: [__subquery_1, __subquery_3, __subquery_6, __subquery_8, __subquery_10, __subquery_12, CASE WHEN (flag > 0) THEN true ELSE false END AS __subquery_13]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+│     └─ Join (Single): on=[], filter=__subquery_11
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 7
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_12]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_12]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ CteRef 2
+│              │    facts: rows=1..=1, not_null=[agg_out]
+│              └─ Filter: __subquery_11
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 7
+│                      facts: not_null=[__subquery_1, __subquery_8]
+└─ Body:
+   └─ Project: [CASE WHEN __subquery_1 THEN __subquery_3 ELSE __subquery_6 END AS fallible_out, CASE WHEN __subquery_8 THEN __subquery_10 ELSE __subquery_12 END AS sum_out, CASE WHEN __subquery_13 THEN __subquery_15 ELSE 0 END AS unshared_out]
+      │ facts: fallible
+      └─ Join (Single): on=[], filter=__subquery_13
+         │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+         ├─ CteRef 8
+         │    facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+         └─ Project: [agg_out AS __subquery_15]
+            │ facts: rows=0..=1, fallible
+            └─ Join (LeftSemi): on=[]
+               │ facts: rows=0..=1, fallible
+               ├─ Aggregate: groupBy=[[]], aggr=[[AVG(v) AS agg_out]]
+               │  │ facts: rows=1..=1, fallible
+               │  └─ Join (LeftSemi): on=[]
+               │     │ facts: fallible
+               │     ├─ Join (LeftSemi): on=[]
+               │     │  │ facts: fallible
+               │     │  ├─ TableScan: other_tbl projection=[*]
+               │     │  └─ Limit: skip=0, fetch=Some(1)
+               │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+               │     │     └─ Project: [true AS __const]
+               │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+               │     │        └─ Filter: __subquery_13
+               │     │           │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+               │     │           └─ CteRef 8
+               │     │                facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+               │     └─ Limit: skip=0, fetch=Some(1)
+               │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+               │        └─ Project: [true AS __const]
+               │           │ facts: fallible, const={__const=true}, not_null=[__const]
+               │           └─ Filter: __subquery_13
+               │              │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+               │              └─ CteRef 8
+               │                   facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+               └─ Filter: __subquery_13
+                  │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  └─ CteRef 8
+                       facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+
+== Final Logical Plan == [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: outer_tbl projection=[*]
+├─ CTE 2:
+│  └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS agg_out]]
+│     │ facts: rows=1..=1, not_null=[agg_out]
+│     └─ TableScan: sales projection=[]
+├─ CTE 3:
+│  └─ Project: [flag, __subquery_0, CASE WHEN (__subquery_0 < 0) THEN true ELSE false END AS __subquery_1]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible
+│        ├─ CteRef 1
+│        └─ Project: [agg_out AS __subquery_0]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_0]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ CteRef 2
+│              │    facts: rows=1..=1, not_null=[agg_out]
+│              └─ CteRef 1
+├─ CTE 4:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, NOT __subquery_1 AS __subquery_4]
+│     │ facts: fallible, not_null=[__subquery_1]
+│     └─ Join (Single): on=[], filter=__subquery_1
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 3
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_3]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Aggregate: groupBy=[[]], aggr=[[AVG((1 / qty)) AS agg_out]]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Join (LeftSemi): on=[]
+│              │     │ facts: fallible
+│              │     ├─ Join (LeftSemi): on=[]
+│              │     │  │ facts: fallible
+│              │     │  ├─ TableScan: sales projection=[qty]
+│              │     │  └─ Limit: skip=0, fetch=Some(1)
+│              │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │     │     └─ Project: [true AS __const]
+│              │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │     │        └─ Filter: __subquery_1
+│              │     │           │ facts: fallible, not_null=[__subquery_1]
+│              │     │           └─ CteRef 3
+│              │     │                facts: not_null=[__subquery_1]
+│              │     └─ Limit: skip=0, fetch=Some(1)
+│              │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │        └─ Project: [true AS __const]
+│              │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │           └─ Filter: __subquery_1
+│              │              │ facts: fallible, not_null=[__subquery_1]
+│              │              └─ CteRef 3
+│              │                   facts: not_null=[__subquery_1]
+│              └─ Filter: __subquery_1
+│                 │ facts: fallible, not_null=[__subquery_1]
+│                 └─ CteRef 3
+│                      facts: not_null=[__subquery_1]
+├─ CTE 5:
+│  └─ Join (Single): on=[], filter=__subquery_4
+│     │ facts: fallible, not_null=[__subquery_1]
+│     ├─ CteRef 4
+│     │    facts: not_null=[__subquery_1]
+│     └─ Project: [agg_out AS __subquery_6]
+│        │ facts: rows=0..=1, fallible
+│        └─ Join (LeftSemi): on=[]
+│           │ facts: rows=0..=1, fallible
+│           ├─ Aggregate: groupBy=[[]], aggr=[[AVG(amt) AS agg_out]]
+│           │  │ facts: rows=1..=1, fallible
+│           │  └─ Join (LeftSemi): on=[]
+│           │     │ facts: fallible
+│           │     ├─ Join (LeftSemi): on=[]
+│           │     │  │ facts: fallible
+│           │     │  ├─ TableScan: sales projection=[amt]
+│           │     │  └─ Limit: skip=0, fetch=Some(1)
+│           │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│           │     │     └─ Project: [true AS __const]
+│           │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│           │     │        └─ Filter: __subquery_4
+│           │     │           │ facts: fallible, not_null=[__subquery_1]
+│           │     │           └─ CteRef 4
+│           │     │                facts: not_null=[__subquery_1]
+│           │     └─ Limit: skip=0, fetch=Some(1)
+│           │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│           │        └─ Project: [true AS __const]
+│           │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│           │           └─ Filter: __subquery_4
+│           │              │ facts: fallible, not_null=[__subquery_1]
+│           │              └─ CteRef 4
+│           │                   facts: not_null=[__subquery_1]
+│           └─ Filter: __subquery_4
+│              │ facts: fallible, not_null=[__subquery_1]
+│              └─ CteRef 4
+│                   facts: not_null=[__subquery_1]
+├─ CTE 6:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_6, CASE WHEN (__subquery_7 < 0) THEN true ELSE false END AS __subquery_8]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=true
+│        │ facts: fallible, not_null=[__subquery_1]
+│        ├─ CteRef 5
+│        │    facts: not_null=[__subquery_1]
+│        └─ Project: [agg_out AS __subquery_7]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_7]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ CteRef 2
+│              │    facts: rows=1..=1, not_null=[agg_out]
+│              └─ CteRef 5
+│                   facts: not_null=[__subquery_1]
+├─ CTE 7:
+│  └─ Project: [flag, __subquery_0, __subquery_1, __subquery_3, __subquery_6, __subquery_8, __subquery_10, NOT __subquery_8 AS __subquery_11]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│     └─ Join (Single): on=[], filter=__subquery_8
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 6
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_10]
+│           │ facts: rows=0..=1, fallible
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible
+│              ├─ Aggregate: groupBy=[[]], aggr=[[SUM(qty) AS agg_out]]
+│              │  │ facts: rows=1..=1, fallible
+│              │  └─ Join (LeftSemi): on=[]
+│              │     │ facts: fallible
+│              │     ├─ Join (LeftSemi): on=[]
+│              │     │  │ facts: fallible
+│              │     │  ├─ TableScan: sales projection=[qty]
+│              │     │  └─ Limit: skip=0, fetch=Some(1)
+│              │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │     │     └─ Project: [true AS __const]
+│              │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │     │        └─ Filter: __subquery_8
+│              │     │           │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │     │           └─ CteRef 6
+│              │     │                facts: not_null=[__subquery_1, __subquery_8]
+│              │     └─ Limit: skip=0, fetch=Some(1)
+│              │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+│              │        └─ Project: [true AS __const]
+│              │           │ facts: fallible, const={__const=true}, not_null=[__const]
+│              │           └─ Filter: __subquery_8
+│              │              │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│              │              └─ CteRef 6
+│              │                   facts: not_null=[__subquery_1, __subquery_8]
+│              └─ Filter: __subquery_8
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 6
+│                      facts: not_null=[__subquery_1, __subquery_8]
+├─ CTE 8:
+│  └─ Project: [__subquery_1, __subquery_3, __subquery_6, __subquery_8, __subquery_10, __subquery_12, CASE WHEN (flag > 0) THEN true ELSE false END AS __subquery_13]
+│     │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+│     └─ Join (Single): on=[], filter=__subquery_11
+│        │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│        ├─ CteRef 7
+│        │    facts: not_null=[__subquery_1, __subquery_8]
+│        └─ Project: [agg_out AS __subquery_12]
+│           │ facts: rows=0..=1, fallible, not_null=[__subquery_12]
+│           └─ Join (LeftSemi): on=[]
+│              │ facts: rows=0..=1, fallible, not_null=[agg_out]
+│              ├─ CteRef 2
+│              │    facts: rows=1..=1, not_null=[agg_out]
+│              └─ Filter: __subquery_11
+│                 │ facts: fallible, not_null=[__subquery_1, __subquery_8]
+│                 └─ CteRef 7
+│                      facts: not_null=[__subquery_1, __subquery_8]
+└─ Body:
+   └─ Project: [CASE WHEN __subquery_1 THEN __subquery_3 ELSE __subquery_6 END AS fallible_out, CASE WHEN __subquery_8 THEN __subquery_10 ELSE __subquery_12 END AS sum_out, CASE WHEN __subquery_13 THEN __subquery_15 ELSE 0 END AS unshared_out]
+      │ facts: fallible
+      └─ Join (Single): on=[], filter=__subquery_13
+         │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+         ├─ CteRef 8
+         │    facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+         └─ Project: [agg_out AS __subquery_15]
+            │ facts: rows=0..=1, fallible
+            └─ Join (LeftSemi): on=[]
+               │ facts: rows=0..=1, fallible
+               ├─ Aggregate: groupBy=[[]], aggr=[[AVG(v) AS agg_out]]
+               │  │ facts: rows=1..=1, fallible
+               │  └─ Join (LeftSemi): on=[]
+               │     │ facts: fallible
+               │     ├─ Join (LeftSemi): on=[]
+               │     │  │ facts: fallible
+               │     │  ├─ TableScan: other_tbl projection=[*]
+               │     │  └─ Limit: skip=0, fetch=Some(1)
+               │     │     │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+               │     │     └─ Project: [true AS __const]
+               │     │        │ facts: fallible, const={__const=true}, not_null=[__const]
+               │     │        └─ Filter: __subquery_13
+               │     │           │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+               │     │           └─ CteRef 8
+               │     │                facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+               │     └─ Limit: skip=0, fetch=Some(1)
+               │        │ facts: rows=0..=1, const={__const=true}, not_null=[__const]
+               │        └─ Project: [true AS __const]
+               │           │ facts: fallible, const={__const=true}, not_null=[__const]
+               │           └─ Filter: __subquery_13
+               │              │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+               │              └─ CteRef 8
+               │                   facts: not_null=[__subquery_1, __subquery_8, __subquery_13]
+               └─ Filter: __subquery_13
+                  │ facts: fallible, not_null=[__subquery_1, __subquery_8, __subquery_13]
+                  └─ CteRef 8
+                       facts: not_null=[__subquery_1, __subquery_8, __subquery_13]

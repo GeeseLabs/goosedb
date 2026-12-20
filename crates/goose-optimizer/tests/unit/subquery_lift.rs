@@ -12,14 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::AggFunc;
+use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::JoinKind;
+use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::TableScanSpec;
+use goose_ir::binary;
 use goose_ir::col_ref;
 use goose_ir::lit;
+use goose_ir::next_column_id;
+use goose_optimizer::Optimizer;
 use goose_optimizer::test_utils::subquery::*;
 
 #[test]
@@ -76,4 +85,294 @@ fn scalar_key_records_each_schema_and_literal_once() {
     assert!(original == key(-0.0, ScalarValue::Decimal128(10, 5, 1)));
     assert!(original != key(0.0, ScalarValue::Decimal128(10, 5, 1)));
     assert!(original != key(-0.0, ScalarValue::Decimal128(1, 5, 0)));
+}
+
+fn sales_scan() -> LogicalPlan {
+    LogicalPlan::TableScan(TableScanSpec::new(
+        "sales",
+        Schema::new(vec![
+            Field::new("qty", DataType::Int64, true).with_id(next_column_id()),
+            Field::new("amt", DataType::Decimal(7, 2), true).with_id(next_column_id()),
+            Field::new("net", DataType::Decimal(7, 2), true).with_id(next_column_id()),
+        ]),
+    ))
+}
+
+fn outer_scan() -> LogicalPlan {
+    LogicalPlan::TableScan(TableScanSpec::new(
+        "outer_tbl",
+        Schema::new(vec![
+            Field::new("flag", DataType::Int64, false).with_id(next_column_id()),
+        ]),
+    ))
+}
+
+fn scalar_agg_subquery(
+    scan: LogicalPlan,
+    filter: Option<Expr>,
+    func: AggFunc,
+    arg: Option<Expr>,
+    out_ty: DataType,
+) -> Expr {
+    let input = match filter {
+        Some(predicate) => LogicalPlan::Filter {
+            input: Box::new(scan),
+            predicate,
+        },
+        None => scan,
+    };
+    let aggr = Expr::Aggregate {
+        func,
+        args: arg.into_iter().collect(),
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+        data_type: out_ty.clone(),
+    };
+    let agg_field = Field::new("agg_out", out_ty, func != AggFunc::Count).with_id(next_column_id());
+    let agg_plan = LogicalPlan::Aggregate {
+        input: Box::new(input),
+        group_exprs: vec![],
+        grouping_sets: vec![],
+        aggr_exprs: vec![aggr],
+        default_groups: vec![],
+        schema: Schema::new(vec![agg_field.clone()]),
+    };
+    let proj_field = agg_field.clone();
+    Expr::ScalarSubquery(Box::new(LogicalPlan::Project {
+        input: Box::new(agg_plan),
+        exprs: vec![col_ref(&agg_field)],
+        schema: Schema::new(vec![proj_field]),
+    }))
+}
+
+fn count_table_scans(plan: &LogicalPlan, name: &str) -> usize {
+    let mut n = usize::from(matches!(
+        plan,
+        LogicalPlan::TableScan(s) if s.table_name == name
+    ));
+    for child in plan.children() {
+        n += count_table_scans(child, name);
+    }
+    n
+}
+
+fn has_left_semi(plan: &LogicalPlan) -> bool {
+    matches!(
+        plan,
+        LogicalPlan::Join {
+            kind: JoinKind::Regular(JoinType::LeftSemi),
+            ..
+        }
+    ) || plan.children().into_iter().any(has_left_semi)
+}
+
+#[test]
+fn case_shared_infallible_scalar_aggregates_fuse_into_one_scan() {
+    let s1 = sales_scan();
+    let q1 = col_ref(s1.schema().field(0));
+    let cnt = scalar_agg_subquery(
+        s1,
+        Some(binary(q1, BinaryOp::LtEq, lit(20i64))),
+        AggFunc::Count,
+        None,
+        DataType::Int64,
+    );
+
+    let s2 = sales_scan();
+    let q2 = col_ref(s2.schema().field(0));
+    let amt = col_ref(s2.schema().field(1));
+    let avg_amt = scalar_agg_subquery(
+        s2,
+        Some(binary(q2, BinaryOp::LtEq, lit(20i64))),
+        AggFunc::Avg,
+        Some(amt),
+        DataType::Float64,
+    );
+
+    let s3 = sales_scan();
+    let q3 = col_ref(s3.schema().field(0));
+    let net = col_ref(s3.schema().field(2));
+    let avg_net = scalar_agg_subquery(
+        s3,
+        Some(binary(q3, BinaryOp::LtEq, lit(20i64))),
+        AggFunc::Avg,
+        Some(net),
+        DataType::Float64,
+    );
+
+    let case_expr = Expr::Case {
+        operand: None,
+        when_then: vec![(cnt.gt(lit(10i64)), avg_amt)],
+        else_expr: Some(Box::new(avg_net)),
+        data_type: DataType::Float64,
+    };
+    let root = LogicalPlan::Project {
+        input: Box::new(outer_scan()),
+        exprs: vec![case_expr],
+        schema: Schema::new(vec![
+            Field::new("bucket", DataType::Float64, true).with_id(next_column_id()),
+        ]),
+    };
+
+    let optimized = Optimizer::new().optimize(root).unwrap();
+    assert_eq!(
+        count_table_scans(&optimized, "sales"),
+        1,
+        "shared infallible CASE scalar aggs should fuse into one scan:\n{}",
+        optimized.display_tree()
+    );
+    assert!(
+        !has_left_semi(&optimized),
+        "shared infallible CASE scalar aggs should not retain LeftSemi guards:\n{}",
+        optimized.display_tree()
+    );
+}
+
+#[test]
+fn coalesce_shared_infallible_scalar_aggregates_fuse_into_one_scan() {
+    let s1 = sales_scan();
+    let q1 = col_ref(s1.schema().field(0));
+    let amt = col_ref(s1.schema().field(1));
+    let a1 = scalar_agg_subquery(
+        s1,
+        Some(binary(q1, BinaryOp::LtEq, lit(20i64))),
+        AggFunc::Avg,
+        Some(amt),
+        DataType::Float64,
+    );
+
+    let s2 = sales_scan();
+    let q2 = col_ref(s2.schema().field(0));
+    let net = col_ref(s2.schema().field(2));
+    let a2 = scalar_agg_subquery(
+        s2,
+        Some(q2.gt(lit(20i64))),
+        AggFunc::Avg,
+        Some(net),
+        DataType::Float64,
+    );
+
+    let coalesce = Expr::ScalarFunction {
+        func: ScalarFunc::Coalesce,
+        args: vec![a1, a2],
+        data_type: DataType::Float64,
+    };
+    let root = LogicalPlan::Project {
+        input: Box::new(outer_scan()),
+        exprs: vec![coalesce],
+        schema: Schema::new(vec![
+            Field::new("val", DataType::Float64, true).with_id(next_column_id()),
+        ]),
+    };
+
+    let optimized = Optimizer::new().optimize(root).unwrap();
+    assert_eq!(
+        count_table_scans(&optimized, "sales"),
+        1,
+        "shared infallible COALESCE scalar aggs should fuse into one scan:\n{}",
+        optimized.display_tree()
+    );
+}
+
+#[test]
+fn case_fallible_scalar_aggregate_keeps_left_semi_guard() {
+    let s1 = sales_scan();
+    let cnt = scalar_agg_subquery(s1, None, AggFunc::Count, None, DataType::Int64);
+
+    let s2 = sales_scan();
+    let q2 = col_ref(s2.schema().field(0));
+    let div_expr = binary(lit(1i64), BinaryOp::Div, q2);
+    let fallible_avg =
+        scalar_agg_subquery(s2, None, AggFunc::Avg, Some(div_expr), DataType::Float64);
+
+    let s3 = sales_scan();
+    let net = col_ref(s3.schema().field(2));
+    let safe_avg = scalar_agg_subquery(s3, None, AggFunc::Avg, Some(net), DataType::Float64);
+
+    let case_expr = Expr::Case {
+        operand: None,
+        when_then: vec![(cnt.lt(lit(0i64)), fallible_avg)],
+        else_expr: Some(Box::new(safe_avg)),
+        data_type: DataType::Float64,
+    };
+    let root = LogicalPlan::Project {
+        input: Box::new(outer_scan()),
+        exprs: vec![case_expr],
+        schema: Schema::new(vec![
+            Field::new("bucket", DataType::Float64, true).with_id(next_column_id()),
+        ]),
+    };
+
+    let optimized = Optimizer::new().optimize(root).unwrap();
+    assert!(
+        has_left_semi(&optimized),
+        "CASE containing a fallible scalar aggregate must retain its LeftSemi guard:\n{}",
+        optimized.display_tree()
+    );
+}
+
+#[test]
+fn case_overflow_prone_int_sum_keeps_left_semi_guard() {
+    let s1 = sales_scan();
+    let cnt = scalar_agg_subquery(s1, None, AggFunc::Count, None, DataType::Int64);
+
+    let s2 = sales_scan();
+    let q2 = col_ref(s2.schema().field(0));
+    let int_sum = scalar_agg_subquery(s2, None, AggFunc::Sum, Some(q2), DataType::Int64);
+
+    let s3 = sales_scan();
+    let cnt2 = scalar_agg_subquery(s3, None, AggFunc::Count, None, DataType::Int64);
+
+    let case_expr = Expr::Case {
+        operand: None,
+        when_then: vec![(cnt.lt(lit(0i64)), int_sum)],
+        else_expr: Some(Box::new(cnt2)),
+        data_type: DataType::Int64,
+    };
+    let root = LogicalPlan::Project {
+        input: Box::new(outer_scan()),
+        exprs: vec![case_expr],
+        schema: Schema::new(vec![
+            Field::new("bucket", DataType::Int64, true).with_id(next_column_id()),
+        ]),
+    };
+
+    let optimized = Optimizer::new().optimize(root).unwrap();
+    assert!(
+        has_left_semi(&optimized),
+        "CASE containing an overflow-prone integer SUM must retain its LeftSemi guard:\n{}",
+        optimized.display_tree()
+    );
+}
+
+#[test]
+fn case_unshared_single_table_branch_keeps_left_semi_guard() {
+    let outer = outer_scan();
+    let flag = col_ref(outer.schema().field(0));
+
+    let s1 = sales_scan();
+    let amt = col_ref(s1.schema().field(1));
+    let avg_amt = scalar_agg_subquery(s1, None, AggFunc::Avg, Some(amt), DataType::Float64);
+
+    let case_expr = Expr::Case {
+        operand: None,
+        when_then: vec![(flag.gt(lit(0i64)), avg_amt)],
+        else_expr: Some(Box::new(lit(0.0f64))),
+        data_type: DataType::Float64,
+    };
+    let root = LogicalPlan::Project {
+        input: Box::new(outer),
+        exprs: vec![case_expr],
+        schema: Schema::new(vec![
+            Field::new("bucket", DataType::Float64, true).with_id(next_column_id()),
+        ]),
+    };
+
+    let optimized = Optimizer::new().optimize(root).unwrap();
+    assert!(
+        has_left_semi(&optimized),
+        "unshared single-table CASE arm should keep LeftSemi short-circuit guard:\n{}",
+        optimized.display_tree()
+    );
 }

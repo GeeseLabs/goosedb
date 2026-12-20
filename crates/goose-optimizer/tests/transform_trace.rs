@@ -15,6 +15,7 @@
 //! Positive and negative transform-trace snapshot tests, `why-not` diagnostics,
 //! per-pass verification linkage, and `WithCtes` algebraic facts rendering.
 
+use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_ir::CteDef;
@@ -24,11 +25,13 @@ use goose_ir::Field;
 use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::binary;
+use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::lit;
 use goose_optimizer::Optimizer;
@@ -1879,6 +1882,248 @@ fn negative_guard_canonicalize_preserves_float_unbounded_arith_and_fallible_barr
     );
     insta::assert_snapshot!(
         "negative_guard_canonicalize_preserves_float_unbounded_arith_and_fallible_barrier",
+        rendered
+    );
+}
+
+fn scalar_agg_subquery_for_trace(
+    scan: LogicalPlan,
+    filter: Option<Expr>,
+    func: AggFunc,
+    arg: Option<Expr>,
+    out_ty: DataType,
+    agg_id: u32,
+) -> Expr {
+    let input = match filter {
+        Some(predicate) => LogicalPlan::Filter {
+            input: Box::new(scan),
+            predicate,
+        },
+        None => scan,
+    };
+    let aggr = Expr::Aggregate {
+        func,
+        args: arg.into_iter().collect(),
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+        data_type: out_ty.clone(),
+    };
+    let agg_field = Field::new("agg_out", out_ty, func != AggFunc::Count).with_id(ColumnId(agg_id));
+    let agg_plan = LogicalPlan::Aggregate {
+        input: Box::new(input),
+        group_exprs: vec![],
+        grouping_sets: vec![],
+        aggr_exprs: vec![aggr],
+        default_groups: vec![],
+        schema: Schema::new(vec![agg_field.clone()]),
+    };
+    Expr::ScalarSubquery(Box::new(LogicalPlan::Project {
+        input: Box::new(agg_plan),
+        exprs: vec![col_ref(&agg_field)],
+        schema: Schema::new(vec![agg_field]),
+    }))
+}
+
+#[test]
+fn positive_case_coalesce_shared_scalar_aggregates_fuse_into_single_scan() {
+    let outer = bound_scan("outer_tbl", &[(1, "flag", DataType::Int64, false)]);
+    let sales = |base: u32| {
+        bound_scan(
+            "sales",
+            &[
+                (base, "qty", DataType::Int64, true),
+                (base + 1, "amt", DataType::Decimal(7, 2), true),
+                (base + 2, "net", DataType::Decimal(7, 2), true),
+            ],
+        )
+    };
+
+    let s1 = sales(10);
+    let q1 = col_ref(s1.schema().field(0));
+    let cnt = scalar_agg_subquery_for_trace(
+        s1,
+        Some(binary(q1, BinaryOp::LtEq, lit(20i64))),
+        AggFunc::Count,
+        None,
+        DataType::Int64,
+        13,
+    );
+    let s2 = sales(20);
+    let q2 = col_ref(s2.schema().field(0));
+    let amt2 = col_ref(s2.schema().field(1));
+    let avg_amt = scalar_agg_subquery_for_trace(
+        s2,
+        Some(binary(q2, BinaryOp::LtEq, lit(20i64))),
+        AggFunc::Avg,
+        Some(amt2),
+        DataType::Float64,
+        23,
+    );
+    let s3 = sales(30);
+    let q3 = col_ref(s3.schema().field(0));
+    let net3 = col_ref(s3.schema().field(2));
+    let avg_net = scalar_agg_subquery_for_trace(
+        s3,
+        Some(binary(q3, BinaryOp::LtEq, lit(20i64))),
+        AggFunc::Avg,
+        Some(net3),
+        DataType::Float64,
+        33,
+    );
+    let s4 = sales(40);
+    let q4 = col_ref(s4.schema().field(0));
+    let amt4 = col_ref(s4.schema().field(1));
+    let coal_a = scalar_agg_subquery_for_trace(
+        s4,
+        Some(q4.gt(lit(20i64))),
+        AggFunc::Avg,
+        Some(amt4),
+        DataType::Float64,
+        43,
+    );
+    let s5 = sales(50);
+    let q5 = col_ref(s5.schema().field(0));
+    let net5 = col_ref(s5.schema().field(2));
+    let coal_b = scalar_agg_subquery_for_trace(
+        s5,
+        Some(q5.gt(lit(20i64))),
+        AggFunc::Avg,
+        Some(net5),
+        DataType::Float64,
+        53,
+    );
+
+    let case_expr = Expr::Case {
+        operand: None,
+        when_then: vec![(cnt.gt(lit(10i64)), avg_amt)],
+        else_expr: Some(Box::new(avg_net)),
+        data_type: DataType::Float64,
+    };
+    let coalesce_expr = Expr::ScalarFunction {
+        func: ScalarFunc::Coalesce,
+        args: vec![coal_a, coal_b],
+        data_type: DataType::Float64,
+    };
+    let plan = LogicalPlan::Project {
+        input: Box::new(outer),
+        exprs: vec![case_expr, coalesce_expr],
+        schema: Schema::new(vec![
+            Field::new("bucket", DataType::Float64, true).with_id(ColumnId(60)),
+            Field::new("fallback", DataType::Float64, true).with_id(ColumnId(61)),
+        ]),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let rendered = result.render_trace(&options);
+    assert!(
+        rendered.contains("MergeSameTableAggregates (APPLIED) [verify: ok]"),
+        "expected MergeSameTableAggregates to fuse CASE/COALESCE scalar aggs:\n{rendered}"
+    );
+    assert!(
+        !result.plan.display_tree().contains("LeftSemi"),
+        "fused CASE/COALESCE scalar aggs should not leave LeftSemi guards:\n{}",
+        result.plan.display_tree()
+    );
+    insta::assert_snapshot!(
+        "positive_case_coalesce_shared_scalar_aggregates_fuse_into_single_scan",
+        rendered
+    );
+}
+
+#[test]
+fn negative_guard_case_fallible_int_sum_and_unshared_scalar_agg_keep_left_semi() {
+    let outer = bound_scan("outer_tbl", &[(1, "flag", DataType::Int64, false)]);
+    let flag = col_ref(outer.schema().field(0));
+    let sales = |base: u32| {
+        bound_scan(
+            "sales",
+            &[
+                (base, "qty", DataType::Int64, true),
+                (base + 1, "amt", DataType::Decimal(7, 2), true),
+            ],
+        )
+    };
+    let other = bound_scan("other_tbl", &[(70, "v", DataType::Decimal(7, 2), true)]);
+
+    // 1. Fallible division inside THEN arm.
+    let s1 = sales(10);
+    let cnt1 = scalar_agg_subquery_for_trace(s1, None, AggFunc::Count, None, DataType::Int64, 12);
+    let s2 = sales(20);
+    let q2 = col_ref(s2.schema().field(0));
+    let div_avg = scalar_agg_subquery_for_trace(
+        s2,
+        None,
+        AggFunc::Avg,
+        Some(binary(lit(1i64), BinaryOp::Div, q2)),
+        DataType::Float64,
+        22,
+    );
+    let s3 = sales(30);
+    let amt3 = col_ref(s3.schema().field(1));
+    let safe_avg =
+        scalar_agg_subquery_for_trace(s3, None, AggFunc::Avg, Some(amt3), DataType::Float64, 32);
+    let fallible_case = Expr::Case {
+        operand: None,
+        when_then: vec![(cnt1.lt(lit(0i64)), div_avg)],
+        else_expr: Some(Box::new(safe_avg)),
+        data_type: DataType::Float64,
+    };
+
+    // 2. Overflow-prone integer SUM inside THEN arm.
+    let s4 = sales(40);
+    let cnt4 = scalar_agg_subquery_for_trace(s4, None, AggFunc::Count, None, DataType::Int64, 42);
+    let s5 = sales(50);
+    let q5 = col_ref(s5.schema().field(0));
+    let int_sum =
+        scalar_agg_subquery_for_trace(s5, None, AggFunc::Sum, Some(q5), DataType::Int64, 52);
+    let s6 = sales(60);
+    let cnt6 = scalar_agg_subquery_for_trace(s6, None, AggFunc::Count, None, DataType::Int64, 62);
+    let sum_case = Expr::Case {
+        operand: None,
+        when_then: vec![(cnt4.lt(lit(0i64)), int_sum)],
+        else_expr: Some(Box::new(cnt6)),
+        data_type: DataType::Int64,
+    };
+
+    // 3. Unshared single-table scalar agg arm (other_tbl appears once).
+    let ov = col_ref(other.schema().field(0));
+    let unshared_avg =
+        scalar_agg_subquery_for_trace(other, None, AggFunc::Avg, Some(ov), DataType::Float64, 71);
+    let unshared_case = Expr::Case {
+        operand: None,
+        when_then: vec![(flag.gt(lit(0i64)), unshared_avg)],
+        else_expr: Some(Box::new(lit(0.0f64))),
+        data_type: DataType::Float64,
+    };
+
+    let plan = LogicalPlan::Project {
+        input: Box::new(outer),
+        exprs: vec![fallible_case, sum_case, unshared_case],
+        schema: Schema::new(vec![
+            Field::new("fallible_out", DataType::Float64, true).with_id(ColumnId(80)),
+            Field::new("sum_out", DataType::Int64, true).with_id(ColumnId(81)),
+            Field::new("unshared_out", DataType::Float64, true).with_id(ColumnId(82)),
+        ]),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let rendered = result.render_trace(&options);
+    assert!(
+        result.plan.display_tree().contains("LeftSemi"),
+        "guarded CASE branches must retain LeftSemi short-circuit guards:\n{}",
+        result.plan.display_tree()
+    );
+    insta::assert_snapshot!(
+        "negative_guard_case_fallible_int_sum_and_unshared_scalar_agg_keep_left_semi",
         rendered
     );
 }

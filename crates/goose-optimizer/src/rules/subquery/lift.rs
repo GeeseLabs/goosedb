@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use goose_ir::AggFunc;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -25,6 +26,7 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::TableScanSpec;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
 use goose_ir::WindowExpr;
@@ -56,6 +58,134 @@ use crate::rules::bindings::wrap_filter;
 // Structural equality omits qualifiers, bound spellings and some literal
 // encodings. A lifted expression can use all of them across several scopes.
 type FieldIdentity = (Option<ColumnId>, Option<String>, String, DataType);
+
+fn has_nested_query_or_agg(expr: &Expr) -> bool {
+    expr.any_expr(&mut |node| {
+        matches!(node, Expr::OuterColumn { .. } | Expr::Aggregate { .. }) || is_subquery(node)
+    })
+}
+
+/// Returns the canonical base scan of an uncorrelated, guaranteed-single-row,
+/// infallible scalar aggregate subquery that `MergeSameTableAggregates` can fuse
+/// with sibling scalar aggregates over the same scan.
+fn fusible_infallible_scalar_agg_source(mut plan: &LogicalPlan) -> Option<LogicalPlan> {
+    if has_parent_reference(plan) {
+        return None;
+    }
+    while let LogicalPlan::Project { input, exprs, .. } = plan {
+        let schema = input.schema();
+        if exprs
+            .iter()
+            .any(|e| crate::rules::bindings::slot(e, &schema).is_none())
+        {
+            return None;
+        }
+        plan = input;
+    }
+    let LogicalPlan::Aggregate {
+        input,
+        group_exprs,
+        grouping_sets,
+        aggr_exprs,
+        default_groups,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    if !group_exprs.is_empty() || !grouping_sets.is_empty() || !default_groups.is_empty() {
+        return None;
+    }
+    let input_schema = input.schema();
+    for aggr in aggr_exprs {
+        let Expr::Aggregate {
+            func,
+            args,
+            filter: None,
+            order_by,
+            ..
+        } = aggr
+        else {
+            return None;
+        };
+        if func.is_extended() || !order_by.is_empty() {
+            return None;
+        }
+        let infallible_agg = match (func, args.as_slice()) {
+            (AggFunc::Count, [] | [_]) => true,
+            (AggFunc::Avg | AggFunc::Min | AggFunc::Max, [_]) => true,
+            (AggFunc::Sum, [arg]) => {
+                matches!(arg.get_type(), DataType::Float32 | DataType::Float64)
+            }
+            _ => false,
+        };
+        if !infallible_agg {
+            return None;
+        }
+        for arg in args {
+            if has_nested_query_or_agg(arg) || !crate::rules::bindings::total(arg, &input_schema) {
+                return None;
+            }
+        }
+    }
+    let mut source = input.as_ref();
+    while let LogicalPlan::Filter { input, predicate } = source {
+        let schema = input.schema();
+        if has_nested_query_or_agg(predicate) || !crate::rules::bindings::total(predicate, &schema)
+        {
+            return None;
+        }
+        source = input;
+    }
+    let LogicalPlan::TableScan(scan) = source else {
+        return None;
+    };
+    let full_schema = crate::rules::bindings::scan_schema(scan);
+    if scan.limit.is_none()
+        && scan.key_sets.is_empty()
+        && scan
+            .filters
+            .iter()
+            .all(|f| !has_nested_query_or_agg(f) && crate::rules::bindings::total(f, &full_schema))
+    {
+        crate::rules::bindings::canonical(&LogicalPlan::TableScan(TableScanSpec::new(
+            &scan.table_name,
+            scan.schema.clone(),
+        )))
+    } else {
+        None
+    }
+}
+
+fn collect_shared_scalar_agg_sources<'a>(
+    exprs: impl IntoIterator<Item = &'a Expr>,
+) -> HashSet<LogicalPlan> {
+    let mut counts = HashMap::<LogicalPlan, usize>::new();
+    for expr in exprs {
+        expr.any_expr(&mut |node| {
+            if let Expr::ScalarSubquery(sub) = node
+                && let Some(source) = fusible_infallible_scalar_agg_source(sub)
+            {
+                *counts.entry(source).or_default() += 1;
+            }
+            false
+        });
+    }
+    counts
+        .into_iter()
+        .filter_map(|(source, count)| (count >= 2).then_some(source))
+        .collect()
+}
+
+fn expr_needs_guard(expr: &Expr, shared_sources: &HashSet<LogicalPlan>) -> bool {
+    expr.any_expr(&mut |node| match node {
+        Expr::ScalarSubquery(sub) => {
+            fusible_infallible_scalar_agg_source(sub).is_none_or(|s| !shared_sources.contains(&s))
+        }
+        Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+        _ => false,
+    })
+}
 
 #[derive(PartialEq, Eq, Hash)]
 enum LiteralEncoding {
@@ -310,49 +440,72 @@ impl Rewrite {
                 self.lateral(node)?
             }
             LogicalPlan::Filter { input, predicate } if predicate.any_expr(&mut is_subquery) => {
-                let (with, plain): (Vec<_>, _) = split_conjunction(predicate.take())
-                    .into_iter()
-                    .partition(|e| e.any_expr(&mut is_subquery));
-                let mut base = wrap_filter(input.take(), plain);
-                for mut expr in with {
-                    match &mut expr {
-                        Expr::Exists { subquery, negated } => {
-                            base = self
-                                .attach(base, subquery.take(), Kind::Exists, *negated, None, true)?
-                                .0;
-                        }
-                        Expr::InSubquery {
-                            comparison: goose_ir::BinaryOp::Eq,
-                            expr,
-                            subquery,
-                            negated: false,
-                        } => {
-                            let probe = self.expr(expr.take(), &mut base)?;
-                            base = self
-                                .attach(base, subquery.take(), Kind::In, false, Some(probe), true)?
-                                .0;
-                        }
-                        _ => {
-                            let rewritten = self.expr(expr, &mut base)?;
-                            base = wrap_filter(base, vec![rewritten]);
+                let shared = collect_shared_scalar_agg_sources(std::iter::once(&*predicate));
+                let saved = std::mem::replace(&mut self.shared_scalar_agg_sources, shared);
+                let result = (|| {
+                    let (with, plain): (Vec<_>, _) = split_conjunction(predicate.take())
+                        .into_iter()
+                        .partition(|e| e.any_expr(&mut is_subquery));
+                    let mut base = wrap_filter(input.take(), plain);
+                    for mut expr in with {
+                        match &mut expr {
+                            Expr::Exists { subquery, negated } => {
+                                base = self
+                                    .attach(
+                                        base,
+                                        subquery.take(),
+                                        Kind::Exists,
+                                        *negated,
+                                        None,
+                                        true,
+                                    )?
+                                    .0;
+                            }
+                            Expr::InSubquery {
+                                comparison: goose_ir::BinaryOp::Eq,
+                                expr,
+                                subquery,
+                                negated: false,
+                            } => {
+                                let probe = self.expr(expr.take(), &mut base)?;
+                                base = self
+                                    .attach(
+                                        base,
+                                        subquery.take(),
+                                        Kind::In,
+                                        false,
+                                        Some(probe),
+                                        true,
+                                    )?
+                                    .0;
+                            }
+                            _ => {
+                                let rewritten = self.expr(expr, &mut base)?;
+                                base = wrap_filter(base, vec![rewritten]);
+                            }
                         }
                     }
-                }
-                restore(base, original)
+                    Ok(restore(base, original))
+                })();
+                self.shared_scalar_agg_sources = saved;
+                result?
             }
             LogicalPlan::Project {
                 input,
                 exprs,
                 schema,
             } if exprs.iter().any(|e| e.any_expr(&mut is_subquery)) => {
+                let shared = collect_shared_scalar_agg_sources(exprs.iter());
+                let saved = std::mem::replace(&mut self.shared_scalar_agg_sources, shared);
                 let mut base = input.take();
                 let out = std::mem::take(exprs)
                     .into_iter()
                     .map(|e| self.expr(e, &mut base))
-                    .collect::<Result<_, _>>()?;
+                    .collect::<Result<_, _>>();
+                self.shared_scalar_agg_sources = saved;
                 LogicalPlan::Project {
                     input: Box::new(base),
-                    exprs: out,
+                    exprs: out?,
                     schema: std::mem::replace(schema, Schema::empty()),
                 }
             }
@@ -575,6 +728,43 @@ impl Rewrite {
             data_type,
         } = &mut node
         {
+            // When every subquery in an unguarded CASE is an infallible single-row scalar
+            // aggregate sharing a base scan with a sibling subquery, lift directly without
+            // guard projects or LeftSemi barriers so MergeSameTableAggregates can fuse them
+            // into one scan.
+            let can_lift_unguarded = guard.is_none()
+                && !operand
+                    .as_deref()
+                    .is_some_and(|e| expr_needs_guard(e, &self.shared_scalar_agg_sources))
+                && !when_then.iter().any(|(w, t)| {
+                    expr_needs_guard(w, &self.shared_scalar_agg_sources)
+                        || expr_needs_guard(t, &self.shared_scalar_agg_sources)
+                })
+                && !else_expr
+                    .as_deref()
+                    .is_some_and(|e| expr_needs_guard(e, &self.shared_scalar_agg_sources));
+            if can_lift_unguarded {
+                let operand = operand
+                    .take()
+                    .map(|e| self.guarded_expr(*e, input, None).map(Box::new))
+                    .transpose()?;
+                let mut arms = Vec::with_capacity(when_then.len());
+                for (when, then) in std::mem::take(when_then) {
+                    let when = self.guarded_expr(when, input, None)?;
+                    let then = self.guarded_expr(then, input, None)?;
+                    arms.push((when, then));
+                }
+                let fallback = else_expr
+                    .take()
+                    .map(|e| self.guarded_expr(*e, input, None).map(Box::new))
+                    .transpose()?;
+                return Ok(Expr::Case {
+                    operand,
+                    when_then: arms,
+                    else_expr: fallback,
+                    data_type: data_type.clone(),
+                });
+            }
             // Each mask is always TRUE or FALSE, including a NULL WHEN result.
             // Materializing it once preserves evaluation order across successive joins.
             let base = if let Some(base) = operand.take() {
@@ -624,6 +814,11 @@ impl Rewrite {
             ..
         } = &mut node
             && args.iter().skip(1).any(|a| a.any_expr(&mut is_subquery))
+            && (guard.is_some()
+                || args
+                    .iter()
+                    .skip(1)
+                    .any(|a| expr_needs_guard(a, &self.shared_scalar_agg_sources)))
         {
             // COALESCE reads an argument only where every earlier one is NULL.
             let mut remaining = guard.cloned().unwrap_or_else(|| lit(true));
@@ -759,7 +954,10 @@ impl Rewrite {
         } else {
             (inner, None)
         };
-        let inner = self.plan(inner)?;
+        let saved_shared = std::mem::take(&mut self.shared_scalar_agg_sources);
+        let inner = self.plan(inner);
+        self.shared_scalar_agg_sources = saved_shared;
+        let inner = inner?;
         let inner = self.lift_subquery_ctes(inner, &mut left, guard)?;
         if kind != Kind::Exists && original.len() != 1 {
             return Err(IrError::invalid_sql(
