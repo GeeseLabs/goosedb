@@ -6,6 +6,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Breaking Changes
 
+- Job requests reject unknown fields and bind idempotency keys to the write origin. Only the jobs endpoint accepts a write origin. With table policies enabled, remote paths must belong to a configured mount.
+- Iceberg table property maps now carry optional values for removal during replacement. Upgrade coordinators and workers together. Iceberg inserts support conditional commits and custom snapshot summaries.
+
 - **Python package renamed to `pygoose`**: Renamed the Python distribution and import module from `goose` to `pygoose` (`goose` is taken on PyPI). The CLI binary, C11 ABI, and Rust crate names remain `goose`.
 - **Embedded Rust & C11 ABI v2**: Replaced `SessionContext` / fluent `DataFrame` with `Database` and concurrent Copy-on-Write `Session` handles (`Database::query` / `Session::query` → pull-based `QueryStream`, pure SQL + `$name` parameter binding). Replaced the C ABI with the 12-symbol C11 `goose.h` interface (`goose_db_*`, `goose_session_*`, `goose_session_last_error_json`, borrowed one-row `"+s"` Arrow `Struct` parameter binding, lock-free `cancel`/`progress`, and prefix-compatible `struct_size` negotiation).
 - **HTTP `/api/v1` routes & opaque IDs**: Standardized job history, progress polling (`GET /api/v1/jobs/{id}?wait_ms=1000`), cancellation (`DELETE /api/v1/jobs/{id}`), column stats (`POST /api/v1/jobs/{id}/column-stats`), table maintenance (`GET /api/v1/tables/{name}`), workspace validation (`POST /api/v1/workspaces/validate`), worker inspection and draining (`GET /api/v1/workers/{id}`, `PATCH` with `{"state":"draining"}`), and cluster/cache/autoscaler metrics (`GET /api/v1/cluster`). Retired legacy routes return `404`. Treat `job_id` and `query_id` as opaque strings; job listings now use cursor pagination. Per-job limits live under `limits` (`memory_limit`, `timeout_ms`, `max_scan_bytes`, `max_inflight_reads`).

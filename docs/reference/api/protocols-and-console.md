@@ -134,11 +134,13 @@ Treat `job_id` as an opaque string. The coordinator generates a `job_` prefix fo
 
 - **Multi-statement scripts vs. live Arrow streaming**: `POST /api/v1/jobs` executes semicolon-separated pure SQL scripts sequentially and returns the final statement's result. The coordinator verifies write scopes across the entire script before executing any statement. Setting `"result_mode": "stream_arrow"` requires a single read-only SQL statement. Empty inputs, imperative session commands (`ATTACH`, `DETACH`, `USE`, `SET`), and `TEMP TABLE` DDL are rejected.
 - **Request fields & quotas**:
-  - Top-level fields: `sql`, optional `params`, `idempotency_key`, `wait_ms`, `stage_execution_mode`, `result_mode`, `workspace`, and `limits` (`timeout_ms`, `memory_limit`, `max_scan_bytes`, `max_inflight_reads`).
+  - Unknown job fields are rejected. Only jobs accept `write_origin`. Omit it for an ad hoc job. A managed origin such as `{"managed":"team"}` requires an authenticated principal with both `query:write` and the matching `managed-writer:team` role, or an authenticated cluster administrator. Only an authenticated cluster administrator may request `"override"`. SQL scopes and read-only restrictions still apply. The query endpoint always uses ad hoc writes.
+  - With table policies enabled, direct remote URIs must lie under a configured mount.
+  - Top-level fields: `sql`, optional `params`, `write_origin`, `idempotency_key`, `wait_ms`, `stage_execution_mode`, `result_mode`, `workspace`, and `limits` (`timeout_ms`, `memory_limit`, `max_scan_bytes`, `max_inflight_reads`).
   - Supplying a non-empty `workspace` overlay requires `workspace:override`, applies ephemerally in memory for that single job, and never persists credentials. Oversized materialized results require scratch or object storage. Attach to live results within 30 seconds of submission to avoid cancellation.
   - Resource limits clamp to `min(server_default, principal_cap, request_limit)`; exceeding `max_concurrency` returns `429` (`quota_exceeded`, `Retry-After: 1`).
 - **Idempotency & response envelope**:
-  - `idempotency_key` binds to the caller's tenant, subject, SQL, parameters, workspace digest, limits, and result mode, returning `409 cas_conflict` on mismatched reuse.
+  - `idempotency_key` binds to the caller's tenant, subject, SQL, parameters, workspace digest, write origin, limits, and result mode, returning `409 cas_conflict` on mismatched reuse. Retrying the same payload after failure or cancellation creates a new job ID. The previous attempt remains available by ID subject to retention. In-flight and successful requests replay the original job.
   - Responses set `X-Goose-Coordinator-Id` and include `owner_subject`, `tenant_id`, output `schema`, live `progress` counters (`phase`, stages, splits, `rows_scanned`, `bytes_scanned`, `estimated_scan_bytes`, `spilled_bytes`, `active_workers`), and terminal `result` metadata (`total_rows`, `total_bytes`, `chunk_count`, `preferred_chunk_rows: 65536`, `expires_at_ms`).
 
 ### Deadlines and cancellation

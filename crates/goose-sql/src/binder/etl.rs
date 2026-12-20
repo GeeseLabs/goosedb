@@ -254,9 +254,42 @@ impl SqlBinder<'_> {
         columns: &[ObjectName],
         source: &crate::syntax::ast::Query,
         overwrite: bool,
+        options: Vec<syntax::SqlOption>,
     ) -> exn::Result<SqlStatement, SqlError> {
         let table_name = self.resolve_table_reference(name)?;
-        let target = self.resolve_insert_target(&table_name)?;
+        let mut target = self.resolve_insert_target(&table_name)?;
+        if !options.is_empty() {
+            if target.format != SinkFormat::Iceberg {
+                exn::bail!(SqlError::invalid_sql(
+                    "INSERT options require an Iceberg table"
+                ));
+            }
+            for option in &options {
+                let key = option.key_text().to_ascii_lowercase();
+                if key != "expected_snapshot_id"
+                    && !(key.starts_with("summary.")
+                        && matches!(
+                            option.value,
+                            OptionValue::Scalar(syntax::OptionAtom::String(..))
+                        ))
+                {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "Invalid INSERT option '{key}'"
+                    )));
+                }
+            }
+            let mut parsed =
+                EtlOptionBuilder::new(SinkFormat::Iceberg, true, SinkWriteMode::Append);
+            parsed.apply(options, "INSERT")?;
+            parsed.finish_format_options("INSERT")?;
+            if let Some(expected) = parsed.options.iceberg_expected_snapshot_id {
+                target.options.iceberg_expected_snapshot_id = Some(expected.filter(|id| *id != 0));
+            }
+            target
+                .options
+                .iceberg_summary_properties
+                .extend(parsed.options.iceberg_summary_properties);
+        }
         let input_plan = self.bind_query(source)?;
         let write_mode = if overwrite {
             SinkWriteMode::Overwrite
@@ -458,7 +491,29 @@ impl SqlBinder<'_> {
             SinkWriteMode::ErrorIfExists
         };
         let mut options = EtlOptionBuilder::new(format, iceberg, mode);
-        options.table_properties(table_properties, &mut raw_options)?;
+        let (settings, properties): (Vec<_>, Vec<_>) = table_properties
+            .into_iter()
+            .partition(EtlOptionBuilder::is_sink_option);
+        raw_options.extend(settings);
+        options.table_properties(properties)?;
+        let mut deferred = Vec::new();
+        if or_replace {
+            // Resolve the target format before interpreting driver-specific options.
+            (raw_options, deferred) = raw_options
+                .into_iter()
+                .partition(EtlOptionBuilder::is_sink_option);
+        }
+        if !or_replace
+            && options
+                .options
+                .iceberg_table_properties
+                .values()
+                .any(Option::is_none)
+        {
+            exn::bail!(SqlError::invalid_sql(
+                "Removing properties requires CREATE OR REPLACE TABLE"
+            ));
+        }
         if temporary && !options.options.iceberg_table_properties.is_empty() {
             exn::bail!(SqlError::invalid_sql(
                 "TBLPROPERTIES requires an Iceberg table"
@@ -483,6 +538,12 @@ impl SqlBinder<'_> {
         options.partition_by = partition_fields;
         options.partition_span = partition_span;
         options.column_overrides = column_overrides;
+        let explicit_profile = raw_options.iter().any(|o| {
+            matches!(
+                o.key_text().to_ascii_lowercase().as_str(),
+                "profile" | "encoder_profile"
+            )
+        });
         options.apply(raw_options, "CREATE TABLE")?;
         if temporary {
             options.format = SinkFormat::Memory;
@@ -501,6 +562,18 @@ impl SqlBinder<'_> {
             && self.provider.default_table_format_for(&table_name) == Some(SinkFormat::Iceberg)
         {
             options.format = SinkFormat::Iceberg;
+        }
+        if options.format == SinkFormat::Iceberg {
+            // Deferred entries were partitioned away from every sink option.
+            options.table_properties(deferred)?;
+            if or_replace && explicit_profile {
+                options.options.iceberg_table_properties.insert(
+                    "goose.write.profile".into(),
+                    Some(options.options.profile.as_str().into()),
+                );
+            }
+        } else if !deferred.is_empty() {
+            options.apply(deferred, "CREATE TABLE")?;
         }
         if options.format != SinkFormat::Iceberg
             && !options.options.iceberg_table_properties.is_empty()

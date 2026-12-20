@@ -359,6 +359,13 @@ pub(super) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
             "Iceberg options require an Iceberg sink"
         ));
     }
+    if spec.write_mode != goose_ir::SinkWriteMode::Overwrite
+        && opts.iceberg_table_properties.values().any(Option::is_none)
+    {
+        exn::bail!(DistributedError::data_corruption(
+            "Property removal requires overwrite"
+        ));
+    }
     opts.validate_iceberg_expected_snapshot_id()
         .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
     opts.validate_iceberg_summary_properties()

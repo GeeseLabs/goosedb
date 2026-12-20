@@ -287,7 +287,12 @@ async fn trusted_headers_bind_job_records_and_live_telemetry() {
     assert!(metrics.contains(r#"goose_tenant_queries_total{tenant="acme"} 1"#));
     assert!(metrics.contains(r#"goose_tenant_active_queries{tenant="acme"} 0"#));
     for id in ["acme", "second"] {
-        let body = json!({"sql":"SELECT 19","tenant":{"id":"forged","weight":9900},"tenant_id":"forged","idempotency_key":"same"});
+        let forged = json!({"sql":"SELECT 19","tenant":{"id":"forged","weight":9900},"tenant_id":"forged","idempotency_key":"same"});
+        let resp = test_request(request("/api/v1/jobs", id, forged), &secured).await;
+        assert_eq!(resp.status, 400, "{}", String::from_utf8_lossy(&resp.body));
+    }
+    for id in ["acme", "second"] {
+        let body = json!({"sql":"SELECT 19","idempotency_key":"same"});
         let resp = test_request(request("/api/v1/jobs", id, body), &secured).await;
         assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
     }

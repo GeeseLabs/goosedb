@@ -207,9 +207,22 @@ fn failed_jobs_publish_the_original_error_code() {
     let record = control.jobs.store.get(&record.job_id).unwrap();
     assert_eq!(record.state, JobState::Failed);
     assert_eq!(record.error_code.as_deref(), Some("type_mismatch"));
-    let replay = control.jobs.submit(control.clone(), request).unwrap();
-    assert_eq!(replay.job_id, record.job_id);
-    assert_eq!(replay.error_code, record.error_code);
+    let (retry, new) = control
+        .jobs
+        .reserve_for_test(&control, &request, |_| Ok(()))
+        .unwrap();
+    assert!(new.is_some());
+    assert_ne!(retry.job_id, record.job_id);
+    control
+        .jobs
+        .run_for_test(&control, &retry.job_id, request.clone(), None, true)
+        .unwrap_err();
+    let retry = control.jobs.store.get(&retry.job_id).unwrap();
+    assert_eq!(retry.state, JobState::Failed);
+    assert_eq!(retry.error_code, record.error_code);
+    let original = control.jobs.store.get(&record.job_id).unwrap();
+    assert_eq!(original.state, JobState::Failed);
+    assert_eq!(original.error_code, record.error_code);
 }
 
 #[test]

@@ -120,12 +120,9 @@ async fn test_http_api_and_embedded_console_e2e() {
     assert_eq!(exp_json["routing_mode"], "LocalScaleUp");
 
     // 6. Execute join + agg query as a job
-    let q_resp = crate::common::run_job(
-        &format!("{base}/api/v1/jobs"),
-        &json!({ "sql": sql, "max_rows": 100 }),
-    )
-    .await
-    .unwrap();
+    let q_resp = crate::common::run_job(&format!("{base}/api/v1/jobs"), &json!({ "sql": sql }))
+        .await
+        .unwrap();
     assert_eq!(q_resp.status, 200);
     let q_json: Value = serde_json::from_slice(&q_resp.body).unwrap();
     assert_eq!(q_json["routing_mode"], "LocalScaleUp");

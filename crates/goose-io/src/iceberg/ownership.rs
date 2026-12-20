@@ -89,7 +89,7 @@ pub(crate) fn catalog_error(err: &CatalogError) -> IoError {
 /// JSON form of [`WriteOriginWire`]: `"adhoc"`, `{"managed": "<owner>"}` or `"override"`.
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "WriteOriginWire", rename_all = "snake_case")]
-pub(crate) enum WriteOriginDef {
+pub enum WriteOriginDef {
     Adhoc,
     Managed(String),
     Override,

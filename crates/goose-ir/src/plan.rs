@@ -383,9 +383,9 @@ pub struct SinkOptions {
     pub format_options: BTreeMap<String, String>,
     /// Writer identity checked against the ownership of an existing Iceberg table.
     pub write_origin: WriteOriginWire,
-    /// Properties recorded on a newly created Iceberg table. Existing tables keep theirs.
+    /// Iceberg property updates. A missing value removes the key on replacement.
     #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
-    pub iceberg_table_properties: BTreeMap<String, String>,
+    pub iceberg_table_properties: BTreeMap<String, Option<String>>,
 }
 
 impl SinkOptions {
@@ -489,23 +489,27 @@ impl SinkOptions {
         self
     }
 
-    /// Adds a property recorded on the Iceberg table when this write creates it.
+    /// Adds a property applied when creating or replacing an Iceberg table.
     pub fn with_iceberg_table_property(
         mut self,
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Self {
         self.iceberg_table_properties
-            .insert(key.into(), value.into());
+            .insert(key.into(), Some(value.into()));
         self
     }
 
-    /// Adds properties recorded on the Iceberg table when this write creates it.
+    /// Adds properties applied when creating or replacing an Iceberg table.
     pub fn with_iceberg_table_properties(
         mut self,
         properties: impl IntoIterator<Item = (String, String)>,
     ) -> Self {
-        self.iceberg_table_properties.extend(properties);
+        self.iceberg_table_properties.extend(
+            properties
+                .into_iter()
+                .map(|(key, value)| (key, Some(value))),
+        );
         self
     }
 

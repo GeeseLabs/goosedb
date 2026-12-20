@@ -763,6 +763,15 @@ read_only=false"#,
         assert!(format!("{err:?}").contains("gooseflow"), "{sql}: {err:?}");
     }
     ctx.set_write_origin(goose_ir::WriteOriginWire::Managed("gooseflow".into()));
+    ctx.execute_etl_sql("CREATE OR REPLACE TABLE managed_t (id BIGINT) WITH ('owner.note'='new')")
+        .unwrap();
+    let mut other = ctx.fork();
+    other.set_write_origin(goose_ir::WriteOriginWire::Managed("other".into()));
+    assert!(
+        other
+            .execute_etl_sql("CREATE OR REPLACE TABLE managed_t (id BIGINT)")
+            .is_err()
+    );
     ctx.execute_etl_sql("DROP TABLE managed_t").unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

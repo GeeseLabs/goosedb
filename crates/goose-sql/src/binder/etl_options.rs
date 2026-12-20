@@ -273,6 +273,11 @@ impl EtlOptionBuilder {
     }
 }
 
+fn is_null(value: &OptionValue) -> bool {
+    matches!(value, OptionValue::Scalar(OptionAtom::Identifier(id))
+        if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("null"))
+}
+
 fn column_setting(name: &str) -> Option<ColumnSetting> {
     if name.eq_ignore_ascii_case("encoding") {
         Some(ColumnSetting::Encoding)
@@ -491,7 +496,7 @@ impl EtlOptionBuilder {
             "expected_snapshot_id" => {
                 let trimmed = raw.trim();
                 let expected = if trimmed.eq_ignore_ascii_case("null")
-                    || trimmed.eq_ignore_ascii_case("none")
+                    || (ctx_name != "INSERT" && trimmed.eq_ignore_ascii_case("none"))
                 {
                     None
                 } else {
@@ -543,20 +548,29 @@ impl EtlOptionBuilder {
         Ok(())
     }
 
-    pub(super) fn table_properties(
-        &mut self,
-        props: Vec<SqlOption>,
-        options: &mut Vec<SqlOption>,
-    ) -> exn::Result<(), SqlError> {
+    pub(super) fn is_sink_option(prop: &SqlOption) -> bool {
+        let key = prop.key_text();
+        if key == "write.format.default" && is_null(&prop.value) {
+            return false;
+        }
+        option_slot(&key).is_some()
+            || key.to_ascii_lowercase().starts_with("summary.")
+            || key
+                .split_once('.')
+                .is_some_and(|(prefix, _)| column_setting(prefix).is_some())
+    }
+
+    pub(super) fn table_properties(&mut self, props: Vec<SqlOption>) -> exn::Result<(), SqlError> {
         for prop in props {
             let key = prop.key_text().into_owned();
-            if option_slot(&key).is_some()
-                || key.to_ascii_lowercase().starts_with("summary.")
-                || key
-                    .split_once('.')
-                    .is_some_and(|(prefix, _)| column_setting(prefix).is_some())
-            {
-                options.push(prop);
+            if self.options.iceberg_table_properties.contains_key(&key) {
+                exn::bail!(
+                    SqlError::invalid_sql(format!("Duplicate table property '{key}'"))
+                        .with_span(prop.span)
+                );
+            }
+            if is_null(&prop.value) {
+                self.options.iceberg_table_properties.insert(key, None);
                 continue;
             }
             let OptionValue::Scalar(value) = prop.value else {
@@ -565,17 +579,9 @@ impl EtlOptionBuilder {
                         .with_span(prop.span)
                 )
             };
-            if self
-                .options
+            self.options
                 .iceberg_table_properties
-                .insert(key.clone(), value.into_text())
-                .is_some()
-            {
-                exn::bail!(
-                    SqlError::invalid_sql(format!("Duplicate table property '{key}'"))
-                        .with_span(prop.span)
-                );
-            }
+                .insert(key, Some(value.into_text()));
         }
         Ok(())
     }

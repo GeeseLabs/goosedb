@@ -200,8 +200,6 @@ enum Include {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueryRequest {
-    #[serde(default, with = "crate::jobs::OriginDef")]
-    write_origin: goose_ir::WriteOriginWire,
     sql: String,
     #[serde(default)]
     dry_run: bool,
@@ -236,7 +234,6 @@ async fn execute(
     let limit = page_limit(options.max_rows);
     let mut request = JobRequest {
         sql: options.sql,
-        write_origin: options.write_origin,
         params: options.params,
         limits: options.limits,
         ..Default::default()

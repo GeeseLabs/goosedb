@@ -600,11 +600,11 @@ fn test_catalog() -> TestCatalog {
 #[test]
 fn iceberg_properties_survive_ctas_and_reject_duplicates() {
     let catalog = test_catalog();
-    let stmt=sql_to_plan("CREATE TABLE out USING ICEBERG TBLPROPERTIES ('goose.managed_by' = 'gooseflow') AS SELECT 1 AS id",&catalog).unwrap();
+    let stmt=sql_to_plan("CREATE TABLE out USING ICEBERG TBLPROPERTIES ('goose.managed_by' = 'team') AS SELECT 1 AS id",&catalog).unwrap();
     let (_, spec) = sink(&stmt);
     assert_eq!(
-        spec.options.iceberg_table_properties["goose.managed_by"],
-        "gooseflow"
+        spec.options.iceberg_table_properties["goose.managed_by"].as_deref(),
+        Some("team")
     );
     for sql in [
         "CREATE TABLE out USING ICEBERG TBLPROPERTIES ('x'='1','x'='2') AS SELECT 1 AS id",
@@ -1694,5 +1694,33 @@ fn storage_order_binds_output_keys() {
         "CREATE TABLE t USING ICEBERG ORDER BY a+1 AS SELECT 1 AS a",
     ] {
         assert!(sql_to_plan(sql, &catalog).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn insert_with_options_and_cte() {
+    let catalog = test_catalog();
+    let stmt=sql_to_plan("INSERT INTO customer WITH ('expected_snapshot_id'='0','summary.run'='ok') SELECT 1::BIGINT,'x'",&catalog).unwrap();
+    let (_, spec) = sink(&stmt);
+    assert_eq!(spec.options.iceberg_expected_snapshot_id, Some(None));
+    assert_eq!(spec.options.iceberg_summary_properties["run"], "ok");
+    sql_to_plan(
+        "INSERT INTO customer WITH src AS (SELECT * FROM customer) SELECT * FROM src",
+        &catalog,
+    )
+    .unwrap();
+    for option in [
+        "'summary.run'=NULL",
+        "'format'='parquet'",
+        "'expected_snapshot_id'='bad'",
+        "'location'='other'",
+    ] {
+        assert!(
+            sql_to_plan(
+                &format!("INSERT INTO customer WITH ({option}) SELECT * FROM customer"),
+                &catalog
+            )
+            .is_err()
+        );
     }
 }

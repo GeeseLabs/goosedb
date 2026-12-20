@@ -106,6 +106,46 @@ impl TableAuthorizer for MountRoleAuthorizer {
 }
 
 impl ControlPlane {
+    pub(super) fn authorize_write_origin(
+        &self,
+        origin: &goose_ir::WriteOriginWire,
+    ) -> exn::Result<(), ControlError> {
+        use goose_ir::WriteOriginWire;
+        // Anonymous deployments also use the operator principal.
+        let authenticated = self.auth_state().requires_auth();
+        let admin = authenticated && self.principal.scopes.contains("cluster:admin");
+        match origin {
+            WriteOriginWire::Adhoc => Ok(()),
+            WriteOriginWire::Managed(owner) => {
+                if owner.trim().is_empty()
+                    || owner.chars().count() > 128
+                    || owner.chars().any(char::is_control)
+                {
+                    exn::bail!(ControlError::invalid_sql(
+                        "Managed owner must be nonblank, at most 128 characters and contain no control characters"
+                    ));
+                }
+                if admin
+                    || (authenticated
+                        && self.principal.scopes.contains("query:write")
+                        && self
+                            .principal
+                            .roles
+                            .contains(&format!("managed-writer:{owner}")))
+                {
+                    return Ok(());
+                }
+                exn::bail!(ControlError::access_denied(
+                    "Managed writes require query:write and the matching managed-writer role"
+                ))
+            }
+            WriteOriginWire::Override if admin => Ok(()),
+            WriteOriginWire::Override => exn::bail!(ControlError::access_denied(
+                "Override requires an authenticated cluster:admin"
+            )),
+        }
+    }
+
     /// Replaces the default mount role policy. Server and mount read-only checks still apply.
     pub fn with_table_authorizer(mut self, authorizer: Arc<dyn TableAuthorizer>) -> Self {
         self.table_authorizer = Some(authorizer);
