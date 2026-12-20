@@ -428,9 +428,6 @@ pub(super) async fn route(
                 .await
                 {
                     Ok(j) => j,
-                    Err(e) if e.code == goose_ir::ErrorCode::QuotaExceeded => {
-                        return HttpOut::error(&e).with_header("Retry-After", "1");
-                    }
                     Err(e) => return HttpOut::error(&e),
                 };
                 if wait > 0 {
@@ -528,7 +525,8 @@ pub(super) async fn route(
         let Some(j) = record.filter(|record| {
             explicit_tenant.is_none_or(|tid| tid == record.tenant_id)
                 && (control.principal.scopes.contains("cluster:admin")
-                    || record.owner_subject == control.principal.subject)
+                    || (!control.principal.subject.is_empty()
+                        && record.owner_subject == control.principal.subject))
         }) else {
             return error(404, "Unknown job");
         };

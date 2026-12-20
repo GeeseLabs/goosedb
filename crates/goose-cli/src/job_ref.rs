@@ -96,8 +96,8 @@ impl JobSpec {
         if let Some(tag) = raw.strip_prefix('@') {
             return Ok(Self::Tag(tag_name(tag)?.to_owned()));
         }
-        if let Some((compute, id)) = raw.split_once(':') {
-            if !is_compute_name(compute) || !goose_control::jobs::is_valid_job_id(id) {
+        if let Some((compute, id)) = raw.rsplit_once(':') {
+            if !is_compute_target(compute) || !goose_control::jobs::is_valid_job_id(id) {
                 exn::bail!(invalid_reference(raw));
             }
             return Ok(Self::Qualified {
@@ -141,6 +141,10 @@ fn is_compute_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn is_compute_target(name: &str) -> bool {
+    is_compute_name(name) || name.strip_prefix("flock://").is_some_and(is_compute_name)
 }
 
 /// Identifiers that are safe as a single cache path component.
