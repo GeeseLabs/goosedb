@@ -17,7 +17,7 @@ import { writeRssFeed } from './rss'
 import { navEn, sidebarEn } from './sidebar/en'
 import { navZh, sidebarZh } from './sidebar/zh'
 import { defaultPalette, paletteInitScript, themeColors } from './theme/palette'
-import { SITE, applySummaryDescription, seoHead, sitemapItems, writeLlmsTxt } from './seo'
+import { SITE, applySummaryDescription, seoHead, sitemapItems, writeBlogMarkdownMirrors, writeLlmsTxt } from './seo'
 
 const DESCRIPTION_EN =
   'Open-source analytical SQL engine in Rust — query Parquet, Iceberg, CSV, and JSON in-process, from the CLI, or across stateless workers'
@@ -159,6 +159,7 @@ export default defineConfig({
     return seoHead(ctx)
   },
   async buildEnd(config) {
+    writeBlogMarkdownMirrors(config)
     writeLlmsTxt(config, DESCRIPTION_EN)
     await writeRssFeed(config, SITE, 'blog/2*/**/*.md', 'feed.xml', 'en-US')
     await writeRssFeed(config, SITE, 'zh/blog/2*/**/*.md', 'zh/feed.xml', 'zh-CN')

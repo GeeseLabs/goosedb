@@ -2224,6 +2224,40 @@ html.dark {
   text-decoration: none;
 }
 
+.blog-topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.blog-copy-md-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.55rem;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm, 4px);
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: border-color 0.16s ease, color 0.16s ease, background-color 0.16s ease;
+}
+
+.blog-copy-md-btn:hover {
+  border-color: var(--brand-text);
+  color: var(--brand-text);
+  background: var(--accent-soft);
+}
+
+.blog-copy-md-btn.is-copied {
+  border-color: var(--gl-teal, var(--brand-text));
+  color: var(--gl-teal, var(--brand-text));
+}
+
+.blog-copy-md-btn:focus-visible,
 .blog-lang-link:focus-visible,
 .blog-back-link:focus-visible {
   outline: 2px solid var(--gl-accent, var(--brand-text));
