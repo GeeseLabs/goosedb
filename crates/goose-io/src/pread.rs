@@ -874,7 +874,7 @@ impl Read for PreadStream {
         #[cfg(unix)]
         let n = read_at_some(&self.file, self.pos, slice)?;
         #[cfg(windows)]
-        let n = std::os::windows::fs::FileExt::seek_read(&self.file, slice, self.pos)?;
+        let n = std::os::windows::fs::FileExt::seek_read(self.file.as_ref(), slice, self.pos)?;
         #[cfg(all(not(unix), not(windows)))]
         let n = {
             use std::io::Seek;

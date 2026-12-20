@@ -17,7 +17,9 @@ use goose_io::pread::PreadFile;
 #[cfg(target_os = "linux")]
 use goose_io::test_utils::pread::PreadFileTestExt;
 use goose_io::test_utils::uring::*;
+#[cfg(target_os = "linux")]
 use imp::PooledUring;
+#[cfg(target_os = "linux")]
 use imp::ScanStrategyCache;
 
 #[test]

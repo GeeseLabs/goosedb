@@ -59,13 +59,15 @@ pub fn bind(script: &str, params: &[String]) -> exn::Result<String, CliError> {
 pub fn prepare(dir: &Path) -> io::Result<PathBuf> {
     let dir = evidence::local_path(dir)?;
     if !dir.try_exists()? {
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
+            builder.create(&dir)?;
         }
-        builder.create(&dir)?;
+        #[cfg(not(unix))]
+        fs::DirBuilder::new().create(&dir)?;
     }
     if !dir.is_dir() {
         return Err(io::Error::other("Expected a local scratch directory"));

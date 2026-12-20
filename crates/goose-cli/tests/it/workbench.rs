@@ -407,6 +407,63 @@ fn draft_paths_and_sensitive_results_are_rejected() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinks_escaping_the_working_directory_are_rejected() {
+    let home = CliFixture::new();
+    let root = &home.0;
+    std::os::unix::fs::symlink("/", root.join("evil")).unwrap();
+    fs::write(root.join("input.csv"), "id\n1\n2\n").unwrap();
+    let scratch = goose(root)
+        .args([
+            "sql",
+            "--scratch-dir",
+            "evil/tmp/goose-evil-drafts",
+            "-c",
+            "SELECT 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!scratch.status.success());
+    assert!(
+        String::from_utf8_lossy(&scratch.stderr).contains("Symlink in local path"),
+        "{}",
+        String::from_utf8_lossy(&scratch.stderr)
+    );
+    let evidence = goose(root)
+        .args([
+            "sql",
+            "--evidence-out",
+            "evil/tmp/goose-evil-proof",
+            "-c",
+            "SELECT 1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!evidence.status.success());
+    assert!(
+        String::from_utf8_lossy(&evidence.stderr).contains("Symlink in local path"),
+        "{}",
+        String::from_utf8_lossy(&evidence.stderr)
+    );
+    let input = goose(root)
+        .args([
+            "sql",
+            "--input",
+            "t=evil/etc/hostname",
+            "-c",
+            "SELECT * FROM t",
+        ])
+        .output()
+        .unwrap();
+    assert!(!input.status.success());
+    assert!(
+        String::from_utf8_lossy(&input.stderr).contains("Invalid local input path"),
+        "{}",
+        String::from_utf8_lossy(&input.stderr)
+    );
+}
+
 #[test]
 fn remote_job_can_feed_multiple_parameterized_queries() {
     let home = CliFixture::new();

@@ -87,7 +87,10 @@ pub(crate) fn local_path(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     for ancestor in parent.ancestors() {
-        if fs::symlink_metadata(ancestor)?.is_symlink() {
+        if !fs::symlink_metadata(ancestor)?.is_symlink() {
+            continue;
+        }
+        if !system_alias(ancestor) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Symlink in local path",
@@ -98,6 +101,33 @@ pub(crate) fn local_path(path: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::other("Symlink in local path"));
     }
     Ok(dest)
+}
+
+/// macOS ships root-level aliases that resolve into `/private`; ordinary temp-dir
+/// paths pass through them. Only those exact root-owned links are tolerated.
+#[cfg(target_os = "macos")]
+fn system_alias(link: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(target) = [
+        ("/var", "private/var"),
+        ("/tmp", "private/tmp"),
+        ("/etc", "private/etc"),
+    ]
+    .iter()
+    .find_map(|(alias, target)| (Path::new(alias) == link).then_some(*target)) else {
+        return false;
+    };
+    let Ok(metadata) = fs::symlink_metadata(link) else {
+        return false;
+    };
+    metadata.is_symlink()
+        && metadata.uid() == 0
+        && fs::read_link(link).is_ok_and(|destination| destination == Path::new(target))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_alias(_link: &Path) -> bool {
+    false
 }
 
 pub(crate) fn validate(path: &Path, sql: &str) -> io::Result<PathBuf> {
@@ -181,12 +211,15 @@ fn publish(stage: &Path, dest: &Path) -> io::Result<()> {
     let rc = unsafe {
         #[cfg(target_os = "linux")]
         {
-            libc::renameat2(
-                libc::AT_FDCWD,
+            // musl does not export `renameat2`; invoke the syscall directly so both
+            // glibc and static-musl builds link against the same kernel entry.
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD as libc::c_long,
                 from.as_ptr(),
-                libc::AT_FDCWD,
+                libc::AT_FDCWD as libc::c_long,
                 to.as_ptr(),
-                libc::RENAME_NOREPLACE,
+                libc::RENAME_NOREPLACE as libc::c_long,
             )
         }
         #[cfg(target_os = "macos")]
