@@ -161,3 +161,111 @@ fn cli_remote_format_jsonl_and_ndjson_stream_clean_objects() {
     assert_eq!(r1["id"], 20);
     assert_eq!(r1["payload"]["tags"][0], "retry");
 }
+
+#[test]
+fn cli_format_jsonl_disambiguates_duplicate_columns_without_dropping_data() {
+    let bin = env!("CARGO_BIN_EXE_goose");
+    let fixture = CliFixture::new();
+    let dir = &fixture.0;
+
+    // Simple duplicate aliases and collision with an existing suffixed column name.
+    let queries = [
+        ("SELECT 1 AS a, 2 AS a", r#"{"a":1,"a_1":2}"#),
+        (
+            "SELECT 1 AS a, 2 AS a_1, 3 AS a",
+            r#"{"a":1,"a_1":2,"a_2":3}"#,
+        ),
+        (
+            "SELECT 1 AS a, 2 AS a, 3 AS a_1",
+            r#"{"a":1,"a_2":2,"a_1":3}"#,
+        ),
+        (
+            "SELECT * FROM (SELECT 10 AS id, 'left' AS tag) l JOIN (SELECT 10 AS id, 'right' AS tag) r ON l.id = r.id",
+            r#"{"id":10,"tag":"left","id_1":10,"tag_1":"right"}"#,
+        ),
+    ];
+
+    for (sql, expected) in queries {
+        let out = Command::new(bin)
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir)
+            .args(["sql", "--no-workspace", "--format", "jsonl", "-c", sql])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "query `{sql}` failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let line = stdout.trim();
+        assert_eq!(line, expected, "unexpected JSONL for `{sql}`");
+        let parsed: Value = serde_json::from_str(line).unwrap();
+        assert!(parsed.is_object(), "line must parse as JSON object: {line}");
+    }
+}
+
+#[test]
+fn cli_drop_view_if_exists_handles_missing_workspace_and_temp_views() {
+    let bin = env!("CARGO_BIN_EXE_goose");
+    let fixture = CliFixture::new();
+    let dir = &fixture.0;
+
+    // Dropping a nonexistent view with IF EXISTS must succeed cleanly.
+    let missing = Command::new(bin)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .args([
+            "sql",
+            "--no-workspace",
+            "-c",
+            "DROP VIEW IF EXISTS nonexistent_v",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        missing.status.success(),
+        "DROP VIEW IF EXISTS failed: stderr={}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    // Dropping a workspace view with IF EXISTS twice is idempotent.
+    let ws_view = Command::new(bin)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .args([
+            "sql",
+            "--no-workspace",
+            "-c",
+            "CREATE VIEW v AS SELECT 42 AS x; DROP VIEW IF EXISTS v; DROP VIEW IF EXISTS v",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ws_view.status.success(),
+        "workspace DROP VIEW IF EXISTS failed: stderr={}",
+        String::from_utf8_lossy(&ws_view.stderr)
+    );
+
+    // Dropping a TEMP VIEW via DROP VIEW IF EXISTS must actually remove it.
+    let temp_view = Command::new(bin)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .args([
+            "sql",
+            "--no-workspace",
+            "-c",
+            "CREATE TEMP VIEW tv AS SELECT 7 AS x; DROP VIEW IF EXISTS tv; SELECT * FROM tv",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !temp_view.status.success(),
+        "selecting dropped TEMP VIEW must fail"
+    );
+    let stderr = String::from_utf8_lossy(&temp_view.stderr);
+    assert!(
+        !stderr.contains("Unknown view"),
+        "must not treat IF EXISTS as view name: {stderr}"
+    );
+}

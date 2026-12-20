@@ -14,7 +14,7 @@
 
 //! Buffered result formatting for local and remote SQL commands.
 
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io;
@@ -500,24 +500,41 @@ fn write_json_cell(out: &mut dyn Write, value: Cell<'_>, scratch: &mut String) -
     Ok(())
 }
 
+fn jsonl_column_names(schema: &Schema) -> Vec<String> {
+    let mut reserved: HashSet<String> = schema.fields.iter().map(|f| f.name.clone()).collect();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(schema.fields.len());
+    let mut names = Vec::with_capacity(schema.fields.len());
+    for field in &schema.fields {
+        if seen.insert(field.name.as_str()) {
+            names.push(field.name.clone());
+            continue;
+        }
+        let mut suffix = 1usize;
+        let unique = loop {
+            let candidate = format!("{}_{suffix}", field.name);
+            if reserved.insert(candidate.clone()) {
+                break candidate;
+            }
+            suffix += 1;
+        };
+        names.push(unique);
+    }
+    names
+}
+
 pub(crate) fn print_jsonl(
     out: &mut dyn Write,
     schema: &Schema,
     batches: &[RowVector],
 ) -> io::Result<()> {
     validate_batch_widths(schema, batches)?;
-    let fields: BTreeMap<_, _> = schema
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.name.as_str(), i))
-        .collect();
+    let names = jsonl_column_names(schema);
     let mut scratch = String::new();
     for batch in batches {
         for row in rows(batch) {
             out.write_all(b"{")?;
-            for (pos, (name, &col)) in fields.iter().enumerate() {
-                if pos > 0 {
+            for (col, name) in names.iter().enumerate() {
+                if col > 0 {
                     out.write_all(b",")?;
                 }
                 serde_json::to_writer(&mut *out, name)?;

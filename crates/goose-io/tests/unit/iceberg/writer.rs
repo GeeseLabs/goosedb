@@ -630,6 +630,15 @@ fn check_promoted_truncate_rewrite(width: u32, id: i32, wrapped: i32, other: i64
         )
         .unwrap();
         mlist[0].manifest_length = std::fs::metadata(&mf_path).unwrap().len() as i64;
+        if let Some(summary) = mlist[0]
+            .partitions
+            .as_mut()
+            .and_then(|parts| parts.first_mut())
+        {
+            let bound = wrapped.to_le_bytes().to_vec();
+            summary.lower_bound = Some(bound.clone());
+            summary.upper_bound = Some(bound);
+        }
         let ml_bytes = goose_io::iceberg::manifest::write_manifest_list_to_bytes(
             &mlist,
             2,

@@ -1180,6 +1180,15 @@ pub mod opendal_store {
         crate::opendal_store::service_detail(text)
     }
 
+    pub fn finish_version_hash(
+        content_len: u64,
+        etag: Option<&str>,
+        version: Option<&str>,
+        mtime: Option<&str>,
+    ) -> Option<u64> {
+        crate::opendal_store::finish_version_hash(content_len, etag, version, mtime)
+    }
+
     pub fn gcs_config(
         bucket: &str,
         grant: Option<&crate::credentials::ScopedGrant>,

@@ -405,12 +405,23 @@ async fn read_direct_body(
     Ok(Bytes::from(body))
 }
 
-fn finish_version_hash(
+fn normalize_etag(etag: &str) -> Option<&str> {
+    let trimmed = etag.trim();
+    let strong = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+    let unquoted = strong
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(strong);
+    (!unquoted.is_empty()).then_some(unquoted)
+}
+
+pub(crate) fn finish_version_hash(
     content_len: u64,
     etag: Option<&str>,
     version: Option<&str>,
     mtime: Option<&str>,
 ) -> Option<u64> {
+    let etag = etag.and_then(normalize_etag);
     if etag.is_none() && version.is_none() && mtime.is_none() {
         return None;
     }

@@ -156,6 +156,7 @@ pub enum ScalarEncoding {
     TimestampNanos,
     Int96,
     TimeMillis,
+    TimeMicros,
     TimeNanos,
     Uuid,
     Float16,
@@ -182,7 +183,7 @@ fn annotated_scalar_layout(
     let time = |unit| {
         let (encoding, physical) = match unit {
             TimeUnit::MILLIS => (Some(TimeMillis), PhysicalType::INT32),
-            TimeUnit::MICROS => (None, PhysicalType::INT64),
+            TimeUnit::MICROS => (Some(TimeMicros), PhysicalType::INT64),
             TimeUnit::NANOS => (Some(TimeNanos), PhysicalType::INT64),
         };
         (DataType::Int64, encoding, physical, None)
@@ -302,10 +303,51 @@ pub fn float16_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | magnitude)
 }
 
+pub const MICROS_PER_DAY: i64 = 86_400_000_000;
+const SECS_PER_DAY: i64 = 86_400;
+const MILLIS_PER_DAY: i64 = 86_400_000;
+const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+
+pub fn checked_time_secs(value: i64) -> exn::Result<i64, IoError> {
+    if !(0..SECS_PER_DAY).contains(&value) {
+        exn::bail!(IoError::data_corruption(format!(
+            "Parquet TIME value ({value} s) out of range [0, {SECS_PER_DAY})"
+        )));
+    }
+    Ok(value * 1_000_000)
+}
+
+pub fn checked_time_millis(value: i64) -> exn::Result<i64, IoError> {
+    if !(0..MILLIS_PER_DAY).contains(&value) {
+        exn::bail!(IoError::data_corruption(format!(
+            "Parquet TIME_MILLIS value ({value} ms) out of range [0, {MILLIS_PER_DAY})"
+        )));
+    }
+    Ok(value * 1_000)
+}
+
+pub fn checked_time_micros(value: i64) -> exn::Result<i64, IoError> {
+    if !(0..MICROS_PER_DAY).contains(&value) {
+        exn::bail!(IoError::data_corruption(format!(
+            "Parquet TIME_MICROS value ({value} us) out of range [0, {MICROS_PER_DAY})"
+        )));
+    }
+    Ok(value)
+}
+
+pub fn checked_time_nanos(value: i64) -> exn::Result<i64, IoError> {
+    if !(0..NANOS_PER_DAY).contains(&value) {
+        exn::bail!(IoError::data_corruption(format!(
+            "Parquet TIME_NANOS value ({value} ns) out of range [0, {NANOS_PER_DAY})"
+        )));
+    }
+    Ok(value / 1_000)
+}
+
 impl ScalarEncoding {
     pub fn width(self) -> usize {
         match self {
-            Self::TimestampMillis | Self::TimestampNanos | Self::TimeNanos => 8,
+            Self::TimestampMillis | Self::TimestampNanos | Self::TimeMicros | Self::TimeNanos => 8,
             Self::Int96 => 12,
             Self::TimeMillis => 4,
             Self::Uuid => 16,
@@ -317,8 +359,9 @@ impl ScalarEncoding {
         Ok(match self {
             Self::TimestampMillis => ScalarValue::TimestampMicros(checked_timestamp_millis(value)?),
             Self::TimestampNanos => ScalarValue::TimestampMicros(value.div_euclid(1_000)),
-            Self::TimeMillis => ScalarValue::Int64(value * 1_000),
-            Self::TimeNanos => ScalarValue::Int64(value.div_euclid(1_000)),
+            Self::TimeMillis => ScalarValue::Int64(checked_time_millis(value)?),
+            Self::TimeMicros => ScalarValue::Int64(checked_time_micros(value)?),
+            Self::TimeNanos => ScalarValue::Int64(checked_time_nanos(value)?),
             _ => exn::bail!(IoError::data_corruption(
                 "Unexpected Parquet temporal encoding"
             )),
@@ -332,7 +375,7 @@ impl ScalarEncoding {
             ));
         }
         Ok(match self {
-            Self::TimestampMillis | Self::TimestampNanos | Self::TimeNanos => {
+            Self::TimestampMillis | Self::TimestampNanos | Self::TimeMicros | Self::TimeNanos => {
                 self.decode_i64(i64::from_le_bytes(bytes.try_into().unwrap()))?
             }
             Self::TimeMillis => {

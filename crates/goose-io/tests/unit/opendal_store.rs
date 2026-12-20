@@ -1255,3 +1255,38 @@ mod uri_tests {
         assert!(split_fs_root_and_rel("C:relative", "C:relative").is_err());
     }
 }
+
+#[test]
+fn finish_version_hash_normalizes_quoted_and_weak_etags() {
+    use goose_io::test_utils::opendal_store::finish_version_hash;
+
+    let unquoted = finish_version_hash(1024, Some("abc123-1"), None, None).unwrap();
+    assert_eq!(
+        finish_version_hash(1024, Some("\"abc123-1\""), None, None),
+        Some(unquoted),
+        "quoted ETag must match unquoted ETag"
+    );
+    assert_eq!(
+        finish_version_hash(1024, Some("W/\"abc123-1\""), None, None),
+        Some(unquoted),
+        "weak quoted ETag must match strong ETag"
+    );
+    assert_eq!(
+        finish_version_hash(1024, Some("W/abc123-1"), None, None),
+        Some(unquoted),
+        "weak unquoted ETag must match strong ETag"
+    );
+    assert_eq!(
+        finish_version_hash(1024, Some("  \"abc123-1\"  "), None, None),
+        Some(unquoted),
+        "surrounding whitespace must be normalized"
+    );
+    assert_ne!(
+        finish_version_hash(1024, Some("\"different\""), None, None),
+        Some(unquoted),
+        "distinct ETags must produce distinct hashes"
+    );
+    assert_eq!(finish_version_hash(1024, Some(""), None, None), None);
+    assert_eq!(finish_version_hash(1024, Some("\"\""), None, None), None);
+    assert_eq!(finish_version_hash(1024, Some("W/\"\""), None, None), None);
+}

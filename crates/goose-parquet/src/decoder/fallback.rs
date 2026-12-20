@@ -137,12 +137,18 @@ fn validate_fallback_chunk(
     chunk: &ColumnChunkSlice,
 ) -> exn::Result<(), IoError> {
     let mut scanner = FastPageScanner::new(chunk.data());
+    let max_rep = column.column_descr().max_rep_level();
     let mut has_dict = false;
     let mut has_delta_bytes = false;
+    let mut total_values = 0usize;
+    let mut scanned_all = false;
     loop {
         let page = match scanner.next_page() {
             Ok(Some(page)) => page,
-            Ok(None) => break,
+            Ok(None) => {
+                scanned_all = true;
+                break;
+            }
             Err(FastPageError::Invalid(msg)) => exn::bail!(IoError::data_corruption(msg)),
             Err(FastPageError::Fallback) => break,
         };
@@ -155,7 +161,26 @@ fn validate_fallback_chunk(
             RawPageKind::Dictionary { .. } => {
                 has_dict = true;
             }
-            RawPageKind::DataV1 { encoding, .. } | RawPageKind::DataV2 { encoding, .. } => {
+            RawPageKind::DataV1 {
+                num_values,
+                encoding,
+                ..
+            }
+            | RawPageKind::DataV2 {
+                num_values,
+                encoding,
+                ..
+            } => {
+                if max_rep == 0 {
+                    total_values = total_values.checked_add(num_values).ok_or_else(|| {
+                        IoError::data_corruption("Parquet page value count overflow")
+                    })?;
+                    if total_values > rg_rows {
+                        exn::bail!(IoError::data_corruption(
+                            "Parquet page rows exceed the row group size"
+                        ));
+                    }
+                }
                 if matches!(
                     encoding,
                     Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
@@ -174,6 +199,11 @@ fn validate_fallback_chunk(
             }
             RawPageKind::Index => {}
         }
+    }
+    if scanned_all && max_rep == 0 && chunk.indexed_rows().is_none() && total_values != rg_rows {
+        exn::bail!(IoError::data_corruption(
+            "Parquet page rows do not match the row group size"
+        ));
     }
     if has_delta_bytes {
         let max_def = column.column_descr().max_def_level();
@@ -486,6 +516,7 @@ pub fn decode_column_chunk(
                 ColumnReader::Int64ColumnReader(reader),
                 ScalarEncoding::TimestampMillis
                 | ScalarEncoding::TimestampNanos
+                | ScalarEncoding::TimeMicros
                 | ScalarEncoding::TimeNanos,
             ) => read_converted(
                 reader,
