@@ -25,13 +25,13 @@ target/debug/goose serve -w "$server_dir/Goosefile" --http 127.0.0.1:8080
 
 ## 2. 在客户端切换目录
 
-在**终端二**加载这份源码的 Python 包，进入空目录。客户端把 `prod` 指向名为 `sg` 的连接。这个名字由你指定，连接地址决定请求发往哪里。
+在**终端二**加载这份源码的 Python 包，进入空目录。客户端 `Goosefile` 直接把 `prod` 指向 Coordinator 的 `endpoint`。
 
 ```sh
 export PATH="$PWD/target/debug:$PATH"
 export PYTHONPATH="$PWD/python/src"
 cd "$(mktemp -d)"
-printf '[catalogs.prod]\ntype="remote"\ncompute="sg"\n' > Goosefile
+printf '[catalogs.prod]\ntype="remote"\nendpoint="http://127.0.0.1:8080"\n' > Goosefile
 ```
 
 在同一终端运行下面的命令。第一次连接直接挂载样例，第二次连接读取客户端的 `Goosefile`。两次查询使用同一个 `query` 变量。
@@ -46,7 +46,7 @@ query = "SELECT r_regionkey AS k FROM prod.region ORDER BY k"
 with pygoose.connect(workspace='[catalogs.prod]\ntype="sample"\ndataset="tpch"') as db:
     print(db.sql(query).fetchall())
 
-with pygoose.connect(workspace="Goosefile", compute={"sg": "http://127.0.0.1:8080"}) as db:
+with pygoose.connect(workspace="Goosefile", compute={"http://127.0.0.1:8080": "http://127.0.0.1:8080"}) as db:
     for sql in ["SELECT 1", query]:
         print(db.sql("EXPLAIN PLACEMENT " + sql).fetchone()[0])
     job = db.submit(query)
@@ -58,8 +58,8 @@ PY
 
 | 语句 | `EXPLAIN PLACEMENT` 的结果 | 执行位置 |
 | --- | --- | --- |
-| `SELECT 1` | `{"compute":null}` | 当前 Python 进程 |
-| 读取 `prod.region` | `{"compute":"sg","workspace":{}}` | 名为 `sg` 的 Coordinator |
+| `SELECT 1` | `{"endpoint":null}` | 当前 Python 进程 |
+| 读取 `prod.region` | `{"endpoint":"http://127.0.0.1:8080","workspace":{...}}` | 位于 `http://127.0.0.1:8080` 的 Coordinator |
 
 `sql()` 适合直接读取结果。`submit()` 提交后台作业，让 Coordinator 保留结果。上面的 Python 进程已经退出，`job.json` 只保存作业和 Coordinator 的标识。
 
@@ -74,8 +74,8 @@ from pathlib import Path
 import pygoose
 
 ref = json.loads(Path("job.json").read_text())
-with pygoose.connect(workspace="Goosefile", compute={"sg": "http://127.0.0.1:8080"}) as db:
-    job = db.resume("sg", **ref)
+with pygoose.connect(workspace="Goosefile", compute={"http://127.0.0.1:8080": "http://127.0.0.1:8080"}) as db:
+    job = db.resume("http://127.0.0.1:8080", **ref)
     job.wait(timeout=30)
     print(job.routing_mode, job.routing_reason, job.needed_workers)
     db.register("page", job.preview(2, offset=1))
@@ -94,19 +94,15 @@ PY
 
 ## 4. 用命令行提交同一条查询
 
-继续使用终端二的客户端 `Goosefile`。这次用配置文件显式指定连接地址。`--detach` 输出作业 ID，后续命令要指定同一个连接。
+继续使用终端二的客户端 `Goosefile`。由于远端目录已经自带 `endpoint`，`goose sql` 不需要额外的客户端配置文件。`--detach` 输出作业 ID，后续命令直接传同一个 `--endpoint`（或个人 CLI 配置里的 `[connection.<name>]` 别名）即可查看作业并拉取结果。
 
 ```sh
-cat > client.toml <<'TOML'
-[connection.sg]
-endpoint = "http://127.0.0.1:8080"
-TOML
 query='SELECT r_regionkey AS k FROM prod.region ORDER BY k'
-goose sql --config client.toml -w Goosefile -c "EXPLAIN PLACEMENT $query"
-job_id=$(goose sql --config client.toml -w Goosefile --detach -c "$query")
-goose job --config client.toml --connection sg wait "$job_id" |
+goose sql -w Goosefile -c "EXPLAIN PLACEMENT $query"
+job_id=$(goose sql -w Goosefile --detach -c "$query")
+goose job --endpoint http://127.0.0.1:8080 wait "$job_id" |
   python3 -c 'import json, sys; j = json.load(sys.stdin); print(j["progress"]["routing_reason"], j["needed_workers"])'
-goose job --config client.toml --connection sg result "$job_id" --format jsonl
+goose job --endpoint http://127.0.0.1:8080 result "$job_id" --format jsonl
 ```
 
 最后会输出五行 JSON。完成后在终端一按 Ctrl+C 停止服务。关闭终端二即可结束这次临时环境。
@@ -114,6 +110,6 @@ goose job --config client.toml --connection sg result "$job_id" --format jsonl
 ## 换成自己的数据
 
 - 在服务端 [Goosefile](../reference/workspace-dsl.md) 挂载实际的 Iceberg 或对象存储目录，并授权读取。只有当表名和列名匹配时，示例 SQL 才能原样复用。客户端的本地文件不会自动上传。
-- 在客户端配置 [HTTPS 和访问令牌](./cluster/security-and-deployment.md)。Python 可将已认证的远端连接传给 [`compute`](./embed/python.md)。CLI 可在 `[connection.sg]` 下配置 `token_file`。
+- 在客户端配置 [HTTPS 和访问令牌](./cluster/security-and-deployment.md)。`Goosefile` 中可为远端目录绑定 `[auth.<name>]`（`type = "bearer"` 或 `type = "oauth2"`）；Python 可将已认证的远端连接传给 [`compute`](./embed/python.md)；个人 CLI 别名可在 `[connection.<name>]` 下配置 `token_file`。
 - 一条远端只读语句只能使用同一个计算目标。混用本地表、不同远端或向远端挂载写入时，客户端会拒绝请求。要与本地数据关联，先像上面一样明确取回所需的行。
 - 要验证 Worker 是否真的启动，回到仓库根目录运行 `python3 scripts/verify-provisioning.py`。这个[本机扩缩容测试](./cluster/coordinator-and-workers.md)使用独立的临时服务，验证 Worker 从零增加到两个，再回到零。

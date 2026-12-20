@@ -202,7 +202,7 @@ fn validate_section_patches(
                     "allow_roles",
                     "write_roles",
                 ],
-                Some("remote") => &["type", "compute", "connection", "read_only"],
+                Some("remote") => &["type", "endpoint", "auth", "read_only"],
                 Some("iceberg" | "iceberg-s3" | "iceberg_s3" | "directory") => &[
                     "type",
                     "uri",
@@ -229,8 +229,7 @@ fn validate_section_patches(
                     ));
                 }
                 None => &[
-                    "compute",
-                    "connection",
+                    "endpoint",
                     "uri",
                     "warehouse",
                     "prefix",
@@ -299,18 +298,13 @@ fn patch<T: Serialize + DeserializeOwned>(
     allow_auth_clear: fn(&Map<String, Value>) -> bool,
 ) -> exn::Result<(), IoError> {
     for (name, ResourcePatch(mut fields)) in changes {
-        if section == "catalogs" {
-            if let Some(value) = fields.remove("compute")
-                && fields.insert("connection".into(), value).is_some()
-            {
-                exn::bail!(IoError::invalid_sql("Duplicate remote connection"))
-            }
-            if matches!(
+        if section == "catalogs"
+            && matches!(
                 fields.get("type").and_then(Value::as_str),
                 Some("iceberg_s3" | "iceberg-s3")
-            ) {
-                fields.insert("type".into(), Value::String("iceberg".into()));
-            }
+            )
+        {
+            fields.insert("type".into(), Value::String("iceberg".into()));
         }
         if name.trim().is_empty() {
             exn::bail!(IoError::invalid_sql("Empty profile resource name"));

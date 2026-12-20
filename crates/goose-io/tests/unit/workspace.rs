@@ -691,18 +691,42 @@ catalogs:
     let remote_spec = parse(
         r#"
 version: 1
+auth:
+  sg_token: {type: bearer, token: {env: SG_TOKEN}}
 catalogs:
-  prod: {type: remote, compute: sg-1}
+  prod: {type: remote, endpoint: 'https://sg.example.com/', auth: sg_token}
 defaults:
   use: prod.sales
 "#,
     );
     remote_spec.validate(TrustedHost).unwrap();
-    assert_eq!(remote_spec.catalogs["prod"].compute(), Some("sg-1"));
+    assert_eq!(
+        remote_spec.catalogs["prod"].remote_target(),
+        Some(("https://sg.example.com", Some("sg_token")))
+    );
     assert!(remote_spec.validate(RemoteUntrusted).is_err());
+    assert!(
+        remote_spec
+            .validate(TrustPosture::UntrustedProject {
+                root: std::path::PathBuf::from("."),
+            })
+            .is_err()
+    );
 
-    let bad_remote = parse("version: 1\ncatalogs:\n  prod: {type: remote, compute: 'bad name'}\n");
+    let bad_remote =
+        parse("version: 1\ncatalogs:\n  prod: {type: remote, endpoint: 'not-a-url'}\n");
     assert!(bad_remote.validate(TrustedHost).is_err());
+
+    let bad_auth_type = parse(
+        r#"
+version: 1
+auth:
+  s3_only: {type: aws_chain}
+catalogs:
+  prod: {type: remote, endpoint: 'https://sg.example.com', auth: s3_only}
+"#,
+    );
+    assert!(bad_auth_type.validate(TrustedHost).is_err());
 }
 
 #[test]
@@ -796,11 +820,11 @@ fn remote_catalog_writes_require_explicit_opt_in() {
     let config = r#"version: 1
 defaults: {read_only: true}
 catalogs:
-  prod: {type: remote, compute: sg}
+  prod: {type: remote, endpoint: 'https://sg.example.com'}
 profiles:
   writer:
     catalogs:
-      prod: {type: remote, compute: sg, read_only: false}
+      prod: {type: remote, endpoint: 'https://sg.example.com', read_only: false}
 "#;
     let spec = parse(config);
     assert!(spec.catalogs["prod"].is_read_only());
@@ -809,7 +833,11 @@ profiles:
     assert!(!writer.catalogs["prod"].is_read_only());
     assert!(writer.catalogs["prod"].write_roles().is_empty());
     assert_eq!(
-        writer.remote_route("sg").workspace.defaults.read_only,
+        writer
+            .remote_route("https://sg.example.com", None)
+            .workspace
+            .defaults
+            .read_only,
         Some(true)
     );
     assert!(parse_str(&config.replace("read_only: false", "writable: true"), Yaml).is_err());
@@ -818,11 +846,18 @@ profiles:
 #[test]
 fn legacy_mount_spellings_serialize_to_the_canonical_names() {
     for kind in ["iceberg-s3", "iceberg_s3", "iceberg"] {
-        let spec=parse_str(&format!("version: 1\ncatalogs:\n  lake: {{type: {kind}, uri: 's3://bucket/wh'}}\n  other: {{type: remote, compute: sg}}"),Yaml).unwrap();
+        let spec = parse_str(
+            &format!(
+                "version: 1\ncatalogs:\n  lake: {{type: {kind}, uri: 's3://bucket/wh'}}\n  other: {{type: remote, endpoint: 'https://sg.example.com'}}"
+            ),
+            Yaml,
+        )
+        .unwrap();
         let v = serde_json::to_value(spec.catalogs).unwrap();
         assert_eq!(v["lake"]["type"], "iceberg");
-        assert_eq!(v["other"]["connection"], "sg");
+        assert_eq!(v["other"]["endpoint"], "https://sg.example.com");
         assert!(v["other"].get("compute").is_none());
+        assert!(v["other"].get("connection").is_none());
     }
 }
 

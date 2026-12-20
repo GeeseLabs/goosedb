@@ -66,7 +66,7 @@ print(pool.describe().state)  # Closed
 
 ## 按需获取 Coordinator
 
-在 Python 中，把提供方绑定到客户端 Goosefile 中的连接名。下面的例子在首次远端查询时连接已有服务。把服务的 HTTPS 地址放在 `GOOSE_ENDPOINT`，只读令牌文件的路径放在 `GOOSE_TOKEN_FILE`。服务端需提供含有 `region` 表的 `prod` 目录，可用 `[catalogs.prod]\ntype="sample"\ndataset="tpch"` 试跑。
+在 Python 中，将提供方绑定到客户端 Goosefile 中远端目录的 `endpoint` URL。下面的例子在首次远端查询时连接已有服务。把服务的 HTTPS 地址放在 `GOOSE_ENDPOINT`，只读令牌文件的路径放在 `GOOSE_TOKEN_FILE`。服务端需提供含有 `region` 表的 `prod` 目录，可用 `[catalogs.prod]\ntype="sample"\ndataset="tpch"` 试跑。
 
 ```python
 import os
@@ -74,17 +74,22 @@ from pathlib import Path
 import pygoose
 from pygoose.compute import OnDemandCompute
 
+endpoint = os.environ["GOOSE_ENDPOINT"]
+
 def open_reader():
     path = Path(os.environ["GOOSE_TOKEN_FILE"])
-    return pygoose.connect(os.environ["GOOSE_ENDPOINT"], token=lambda: path.read_text().strip())
+    return pygoose.connect(endpoint, token=lambda: path.read_text().strip())
 
 with OnDemandCompute(open_reader) as pool:
-    options = dict(workspace='[catalogs.prod]\ntype="remote"\ncompute="lake"', compute={"lake": pool})
+    options = dict(
+        workspace=f'[catalogs.prod]\ntype="remote"\nendpoint="{endpoint}"',
+        compute={endpoint: pool},
+    )
     with pygoose.connect(**options) as db:
         print(db.sql("SELECT 1").fetchone())  # 本地执行，不读取凭据
         ref = db.submit("SELECT count(*) FROM prod.region").reference
     with pygoose.connect(**options) as db:
-        print(db.resume("lake", **ref).result().fetchone())  # 示例数据返回 (5,)
+        print(db.resume(endpoint, **ref).result().fetchone())  # 示例数据返回 (5,)
 ```
 
 如果需要临时算力，可以将 `open_reader` 换成一个上下文管理器，负责启动进程、等待就绪、交付查询会话，在退出时回收进程。多个会话并发发起首次查询时只启动一次。关闭嵌入式数据库不会关闭提供方，读取结果之前请保留外层上下文。

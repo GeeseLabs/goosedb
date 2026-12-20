@@ -326,8 +326,9 @@ pub enum CatalogSpec {
     Remote {
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
-        #[serde(alias = "compute")]
-        connection: String,
+        endpoint: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
         #[serde(default = "read_only_default")]
         read_only: bool,
     },
@@ -366,16 +367,6 @@ impl AuthSpec {
 }
 
 impl CatalogSpec {
-    pub fn auth(&self) -> Option<&str> {
-        match self {
-            Self::IcebergRest { auth, .. }
-            | Self::Iceberg { auth, .. }
-            | Self::Directory { auth, .. }
-            | Self::Plugin { auth, .. } => auth.as_deref(),
-            Self::Sample { .. } | Self::Remote { .. } => None,
-        }
-    }
-
     pub fn is_read_only(&self) -> bool {
         match self {
             Self::IcebergRest { read_only, .. }
@@ -387,12 +378,23 @@ impl CatalogSpec {
         }
     }
 
-    pub fn compute(&self) -> Option<&str> {
+    pub fn auth(&self) -> Option<&str> {
         match self {
-            Self::Remote {
-                connection: compute,
-                ..
-            } => Some(compute.as_str()),
+            Self::IcebergRest { auth, .. }
+            | Self::Iceberg { auth, .. }
+            | Self::Directory { auth, .. }
+            | Self::Remote { auth, .. }
+            | Self::Plugin { auth, .. } => auth.as_deref().filter(|name| *name != "none"),
+            Self::Sample { .. } => None,
+        }
+    }
+
+    pub fn remote_target(&self) -> Option<(&str, Option<&str>)> {
+        match self {
+            Self::Remote { endpoint, auth, .. } => Some((
+                endpoint.trim_end_matches('/'),
+                auth.as_deref().filter(|name| *name != "none"),
+            )),
             _ => None,
         }
     }
@@ -499,16 +501,20 @@ pub struct ViewSpec {
     pub description: Option<String>,
 }
 
-/// Client-side projection forwarded to a remote compute connection.
+/// Client-side projection forwarded to a remote coordinator.
 /// Host credentials, local mounts, and unrelated catalogs are never forwarded.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemoteRoute {
-    pub compute: String,
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
     pub workspace: WorkspaceSpec,
 }
 
 impl WorkspaceSpec {
-    pub fn remote_route(&self, compute: &str) -> RemoteRoute {
+    pub fn remote_route(&self, endpoint: &str, auth: Option<&str>) -> RemoteRoute {
+        let endpoint = endpoint.trim_end_matches('/');
+        let auth = auth.filter(|name| *name != "none");
         let mut workspace = WorkspaceSpec {
             limits: self.limits.clone(),
             ..WorkspaceSpec::default()
@@ -517,8 +523,8 @@ impl WorkspaceSpec {
             && self
                 .catalogs
                 .get(db.split('.').next().unwrap_or_default())
-                .and_then(CatalogSpec::compute)
-                == Some(compute)
+                .and_then(CatalogSpec::remote_target)
+                == Some((endpoint, auth))
         {
             workspace.defaults.database = Some(db.clone());
         }
@@ -526,7 +532,8 @@ impl WorkspaceSpec {
         workspace.defaults.stage_execution_mode = self.defaults.stage_execution_mode.clone();
         workspace.defaults.read_only = self.defaults.read_only;
         RemoteRoute {
-            compute: compute.to_owned(),
+            endpoint: endpoint.to_owned(),
+            auth: auth.map(str::to_owned),
             workspace,
         }
     }
@@ -534,7 +541,7 @@ impl WorkspaceSpec {
     /// Machine-readable EXPLAIN PLACEMENT output, also available through Arrow.
     pub fn placement_json(route: Option<&RemoteRoute>) -> String {
         route.map_or_else(
-            || r#"{"compute":null}"#.to_owned(),
+            || r#"{"endpoint":null}"#.to_owned(),
             |r| serde_json::to_string(r).expect("route fields are JSON values"),
         )
     }

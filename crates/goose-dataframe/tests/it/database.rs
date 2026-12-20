@@ -436,15 +436,27 @@ fn remote_placement_resolves_sources_without_opening_catalogs() {
         .apply_workspace_text(
             r#"[defaults]
 stage_execution_mode = "batch"
+[auth.sg_ro]
+type="bearer"
+token.literal="ro-token"
+[auth.sg_alt]
+type="bearer"
+token.literal="alt-token"
 [catalogs.prod]
 type="remote"
-compute="sg"
+endpoint="https://sg.example.com"
+auth="sg_ro"
 [catalogs.events]
 type="remote"
-compute="sg"
+endpoint="https://sg.example.com/"
+auth="sg_ro"
+[catalogs.alt_principal]
+type="remote"
+endpoint="https://sg.example.com"
+auth="sg_alt"
 [catalogs.archive]
 type="remote"
-compute="uk"
+endpoint="https://uk.example.com"
 [catalogs.localdata]
 type="directory"
 uri="./private-files"
@@ -461,10 +473,11 @@ read_only=false"#,
         "FROM prod.orders WHERE id = :id",
     ] {
         let route = session.remote_route(sql).unwrap().unwrap();
-        assert_eq!(route.compute, "sg", "{sql}");
+        assert_eq!(route.endpoint, "https://sg.example.com", "{sql}");
+        assert_eq!(route.auth.as_deref(), Some("sg_ro"), "{sql}");
         assert_eq!(
             WorkspaceSpec::placement_json(Some(&route)),
-            r#"{"compute":"sg","workspace":{"version":1,"defaults":{"stage_execution_mode":"batch"},"limits":{}}}"#
+            r#"{"endpoint":"https://sg.example.com","auth":"sg_ro","workspace":{"version":1,"defaults":{"stage_execution_mode":"batch"},"limits":{}}}"#
         );
     }
     for sql in [
@@ -478,7 +491,11 @@ read_only=false"#,
     for (sql, reason) in [
         (
             "SELECT * FROM prod.orders JOIN archive.x ON true",
-            "multiple compute",
+            "multiple remote",
+        ),
+        (
+            "SELECT * FROM prod.orders JOIN alt_principal.x ON true",
+            "multiple remote",
         ),
         (
             "SELECT * FROM prod.x UNION ALL SELECT * FROM localdata.x",
@@ -516,7 +533,7 @@ read_only=false"#,
             .err()
             .unwrap()
             .message
-            .contains("compute 'sg'")
+            .contains("coordinator 'https://sg.example.com'")
     );
 }
 
@@ -531,7 +548,7 @@ fn remote_placement_preserves_session_tables_namespace_and_previous_stream() {
 use="prod.sales"
 [catalogs.prod]
 type="remote"
-compute="sg""#,
+endpoint="https://sg.example.com""#,
         )
         .unwrap();
     assert!(
@@ -553,7 +570,7 @@ compute="sg""#,
     assert_eq!(
         placement,
         [vec![ScalarValue::Utf8(
-            r#"{"compute":"sg","workspace":{"version":1,"defaults":{"use":"prod.sales"},"limits":{}}}"#.into()
+            r#"{"endpoint":"https://sg.example.com","workspace":{"version":1,"defaults":{"use":"prod.sales"},"limits":{}}}"#.into()
         )]]
     );
     assert_eq!(
@@ -579,7 +596,7 @@ fn remote_placement_handles_recursive_ctes_and_generator_table_functions() {
 use="prod.sales"
 [catalogs.prod]
 type="remote"
-compute="sg""#,
+endpoint="https://sg.example.com""#,
         )
         .unwrap();
     // Recursive CTEs are self-contained and must not resolve their own name to the default remote
@@ -599,7 +616,7 @@ compute="sg""#,
         "SELECT * FROM prod.orders JOIN generate_series(1, 5) g(x) ON true",
     ] {
         let route = session.remote_route(sql).unwrap().unwrap();
-        assert_eq!(route.compute, "sg", "{sql}");
+        assert_eq!(route.endpoint, "https://sg.example.com", "{sql}");
     }
     // File-reading table functions remain strictly local and cannot mix with remote catalogs.
     assert!(
@@ -1010,18 +1027,18 @@ fn remote_placement_requires_one_writable_compute_for_the_entire_statement() {
     let bindings = r#"
 [catalogs.prod]
 type="remote"
-compute="sg"
+endpoint="https://sg.example.com"
 read_only=false
 [catalogs.events]
 type="remote"
-compute="sg"
+endpoint="https://sg.example.com"
 read_only=false
 [catalogs.locked]
 type="remote"
-compute="sg"
+endpoint="https://sg.example.com"
 [catalogs.archive]
 type="remote"
-compute="uk"
+endpoint="https://uk.example.com"
 read_only=false
 "#;
     session.apply_workspace_text(bindings).unwrap();
@@ -1037,20 +1054,20 @@ read_only=false
         "SELECT * FROM locked.src",
     ] {
         let route = session.remote_route(sql).unwrap().unwrap();
-        assert_eq!(route.compute, "sg", "{sql}");
+        assert_eq!(route.endpoint, "https://sg.example.com", "{sql}");
         assert_eq!(route.workspace.defaults.read_only, None);
     }
     for (sql, reason) in [
         ("CREATE VIEW locked.v AS SELECT 1", "locked"),
         (
             "CREATE VIEW prod.v AS SELECT * FROM archive.src",
-            "multiple compute",
+            "multiple remote",
         ),
         ("DROP TABLE locked.t", "locked"),
         ("INSERT INTO prod.t SELECT * FROM locked.src", "locked"),
         (
             "CREATE TABLE prod.t AS SELECT * FROM archive.src",
-            "multiple compute",
+            "multiple remote",
         ),
         (
             "INSERT INTO prod.t SELECT * FROM sample.tpch.region",

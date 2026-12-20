@@ -973,13 +973,14 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
         "EXPLAIN PLACEMENT SELECT 1",
     ])))
     .unwrap();
-    assert_eq!(explain["compute"], "analytics-pool");
+    let flock_endpoint = explain["endpoint"].as_str().unwrap().to_owned();
+    assert!(flock_endpoint.starts_with("http://"), "{explain}");
 
-    // Goosefile remote mount accepts hyphenated names and resolves live local Flocks.
+    // Self-contained Goosefile remote catalog routes directly via endpoint without config.toml.
     let client_ws = home.0.join("client.toml");
     std::fs::write(
         &client_ws,
-        "[catalogs.lake]\ntype='remote'\ncompute='analytics-pool'\n",
+        format!("[catalogs.lake]\ntype='remote'\nendpoint='{flock_endpoint}'\n"),
     )
     .unwrap();
     let ws_out = checked_output(run(&[
@@ -987,11 +988,11 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
         client_ws.to_str().unwrap(),
         "EXPLAIN PLACEMENT SELECT * FROM lake.items",
     ]));
-    assert!(ws_out.contains("analytics-pool"), "{ws_out}");
+    assert!(ws_out.contains(&flock_endpoint), "{ws_out}");
 
     std::fs::write(
         &client_ws,
-        "[catalogs.lake]\ntype='remote'\ncompute='analytics-pool'\nread_only=false\n",
+        format!("[catalogs.lake]\ntype='remote'\nendpoint='{flock_endpoint}'\nread_only=false\n"),
     )
     .unwrap();
     let placement = checked_output(run(&[
@@ -999,7 +1000,7 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
         client_ws.to_str().unwrap(),
         "EXPLAIN PLACEMENT CREATE TABLE lake.items AS SELECT 1 AS id",
     ]));
-    assert!(placement.contains("analytics-pool"), "{placement}");
+    assert!(placement.contains(&flock_endpoint), "{placement}");
 
     // Join the Flock with --flock, detach with --format json, preview a bounded page,
     // verify compact job show, coordinator affinity rejection, and remote chaining via --input.

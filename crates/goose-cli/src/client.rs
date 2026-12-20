@@ -178,6 +178,40 @@ impl Remote {
         Self::from_endpoint_and_token(&target.endpoint, target.token.clone())
     }
 
+    pub async fn from_workspace_route(
+        endpoint: &str,
+        auth_name: Option<&str>,
+        spec: &WorkspaceSpec,
+        posture: &WorkspacePosture,
+    ) -> exn::Result<Self, CliError> {
+        let Some(name) = auth_name.filter(|name| *name != "none") else {
+            return Self::from_endpoint_and_token(endpoint, None);
+        };
+        let auth_spec = spec
+            .auth
+            .get(name)
+            .ok_or_else(|| CliError::invalid_arg(format!("Undefined auth reference '{name}'")))?;
+        let Some(secret) = goose_io::workspace::compile_auth(name, auth_spec, posture)
+            .map_err(CliError::from_io)?
+        else {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Remote catalog auth '{name}' must use type 'bearer' or 'oauth2'"
+            )));
+        };
+        let auth = secret.rest_auth(endpoint).map_err(CliError::from_io)?;
+        let token = match auth {
+            goose_io::iceberg::rest_client::RestCatalogAuth::None => None,
+            goose_io::iceberg::rest_client::RestCatalogAuth::Bearer(token) => Some(token),
+            goose_io::iceberg::rest_client::RestCatalogAuth::BearerFile(path) => {
+                Some(crate::config::read_token(&path)?)
+            }
+            goose_io::iceberg::rest_client::RestCatalogAuth::OAuth2(creds) => {
+                Some(fetch_oauth2_token(&creds).await?)
+            }
+        };
+        Self::from_endpoint_and_token(endpoint, token)
+    }
+
     pub fn from_endpoint_and_token(
         endpoint: &str,
         token: Option<String>,
@@ -930,4 +964,78 @@ pub fn parse_http_error(
         err = err.with_remote_location(body).with_remote_detail(body);
     }
     err
+}
+
+fn percent_encode_form(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+async fn fetch_oauth2_token(
+    creds: &goose_io::iceberg::rest_client::OAuthClientCredentials,
+) -> exn::Result<String, CliError> {
+    let token_url = creds
+        .token_endpoint
+        .as_deref()
+        .ok_or_else(|| CliError::invalid_arg("OAuth2 auth requires token_url"))?;
+    let mut form = format!(
+        "grant_type=client_credentials&client_id={}&client_secret={}",
+        percent_encode_form(&creds.client_id),
+        percent_encode_form(&creds.client_secret)
+    );
+    if let Some(scope) = creds.scope.as_deref() {
+        form.push_str("&scope=");
+        form.push_str(&percent_encode_form(scope));
+    }
+    if let Some(audience) = creds.audience.as_deref() {
+        form.push_str("&audience=");
+        form.push_str(&percent_encode_form(audience));
+    }
+    let http = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| CliError::transport(format!("Could not create HTTP client: {e}")))?;
+    let response = http
+        .post(token_url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(form)
+        .send()
+        .await
+        .map_err(|e| CliError::transport(format!("OAuth2 token request failed: {e}")))?;
+    let status = response.status();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| CliError::transport(format!("Could not read OAuth2 response: {e}")))?;
+    if !status.is_success() {
+        exn::bail!(parse_http_error(
+            status,
+            &body,
+            Some("OAuth2 token request failed")
+        ));
+    }
+    let parsed: Value = serde_json::from_slice(&body)
+        .map_err(|e| CliError::transport(format!("Invalid OAuth2 token response: {e}")))?;
+    parsed
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| CliError::transport("OAuth2 token response missing access_token").into())
 }

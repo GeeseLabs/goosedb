@@ -78,12 +78,16 @@ def open_reader():
     return pygoose.connect(os.environ["GOOSE_ENDPOINT"], token=lambda: path.read_text().strip())
 
 with OnDemandCompute(open_reader) as pool:
-    options = dict(workspace='[catalogs.prod]\ntype="remote"\ncompute="lake"', compute={"lake": pool})
+    endpoint = os.environ["GOOSE_ENDPOINT"]
+    options = dict(
+        workspace=f'[catalogs.prod]\ntype="remote"\nendpoint="{endpoint}"',
+        compute={endpoint: pool},
+    )
     with pygoose.connect(**options) as db:
         print(db.sql("SELECT 1").fetchone())  # Local, no credential read
         ref = db.submit("SELECT count(*) FROM prod.region").reference
     with pygoose.connect(**options) as db:
-        print(db.resume("lake", **ref).result().fetchone())  # (5,) with the sample
+        print(db.resume(endpoint, **ref).result().fetchone())  # (5,) with the sample
 ```
 
 To run a temporary coordinator, replace `open_reader` with a context manager that starts the process, waits for readiness, yields a query session and stops the process on exit. Concurrent first reads share one startup. Closing an embedded database leaves the provider open. Keep its context alive until you finish reading results.

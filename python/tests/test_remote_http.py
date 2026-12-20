@@ -113,16 +113,17 @@ class RemoteHttpTest(unittest.TestCase):
                 calls.append(("attach", coordinator_id))
                 return goose.connect(old.url, token="original-reader")
 
-        with goose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="pool"', compute={"pool": Provider()}) as db:
+        pool_url = "https://pool.example.com"
+        with goose.connect(workspace=f'[catalogs.prod]\ntype="remote"\nendpoint="{pool_url}"', compute={pool_url: Provider()}) as db:
             for bad_id, owner in [(False, "old"), (7, "old"), ("job_7", None), ("job_7", "invalid\n")]:
                 with self.assertRaises(ValueError):
-                    db.resume("pool", bad_id, coordinator_id=owner)
+                    db.resume(pool_url, bad_id, coordinator_id=owner)
             self.assertEqual(calls, [])
-            original = db.resume("pool", "job_7", coordinator_id="old")
+            original = db.resume(pool_url, "job_7", coordinator_id="old")
             self.assertEqual(original.reference, {"job_id": "job_7", "coordinator_id": "old"})
             self.assertEqual(db.submit("SELECT * FROM prod.x").reference["coordinator_id"], "new")
             with self.assertRaisesRegex(goose.GooseError, "coordinator"):
-                db.resume("pool", "job_7", coordinator_id="gone")
+                db.resume(pool_url, "job_7", coordinator_id="gone")
         self.assertEqual(calls, [("attach", "old"), "acquire", ("attach", "gone")])
         self.assertEqual([r[0] for r in old.requests], ["GET", "GET"])
         self.assertEqual(old.requests[0][2]["Authorization"], "Bearer original-reader")
@@ -144,12 +145,13 @@ class RemoteHttpTest(unittest.TestCase):
                 events.append("stop")
 
         ready = threading.Barrier(2, timeout=10)
+        pool_url = "https://pool.example.com"
         with OnDemandCompute(start) as pool:
-            with goose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="pool"', compute={"pool": pool}) as db:
+            with goose.connect(workspace=f'[catalogs.prod]\ntype="remote"\nendpoint="{pool_url}"', compute={pool_url: pool}) as db:
                 def read(default):
                     with db.session() as child:
                         if default:
-                            child.apply_workspace('[defaults]\nuse="prod"\n[catalogs.prod]\ntype="remote"\ncompute="pool"')
+                            child.apply_workspace(f'[defaults]\nuse="prod"\n[catalogs.prod]\ntype="remote"\nendpoint="{pool_url}"')
                         ready.wait()
                         child.submit("SELECT * FROM prod.x")
 
@@ -175,8 +177,9 @@ class RemoteHttpTest(unittest.TestCase):
             finally:
                 events.append("cleanup")
 
+        pool_url = "https://pool.example.com"
         with OnDemandCompute(start) as pool:
-            with goose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="pool"', compute={"pool": pool}) as db:
+            with goose.connect(workspace=f'[catalogs.prod]\ntype="remote"\nendpoint="{pool_url}"', compute={pool_url: pool}) as db:
                 with self.assertRaisesRegex(TimeoutError, "cold start"):
                     db.submit("SELECT * FROM prod.x")
                 with self.assertRaisesRegex(TypeError, "RemoteSession"):
@@ -194,7 +197,7 @@ class RemoteHttpTest(unittest.TestCase):
         api = self.serve(reply)
         credentials = iter(["first", "second", "expired"])
         remote = goose.connect(api.url, token=lambda: next(credentials))
-        with remote, goose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="east"', compute={"east": remote}) as db:
+        with remote, goose.connect(workspace=f'[catalogs.prod]\ntype="remote"\nendpoint="{api.url}"', compute={api.url: remote}) as db:
             self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
             job = db.submit("SELECT * FROM prod.x")
             job.cancel()
@@ -238,8 +241,10 @@ class RemoteHttpTest(unittest.TestCase):
     def test_routed_submission_projects_the_workspace_and_parameters(self):
         coordinator = self.serve(lambda h, _: send(h, 200, {
             "job_id": "job_7", "state": "SUCCEEDED", "coordinator_id": "sg-1"}))
-        workspace = """
-            [catalogs.prod]\ntype="remote"\ncompute="sg"
+        workspace = f"""
+            [catalogs.prod]
+            type="remote"
+            endpoint="{coordinator.url}"
             [catalogs.raw]
             type = "directory"
             uri = "./local-files"
@@ -250,7 +255,7 @@ class RemoteHttpTest(unittest.TestCase):
             stage_execution_mode = "batch"
             use = "prod"
         """
-        with goose.connect(workspace=workspace, compute={"sg": coordinator.url}) as db:
+        with goose.connect(workspace=workspace, compute={coordinator.url: coordinator.url}) as db:
             self.assertEqual(db.sql("SELECT 3").fetchone(), (3,))
             with self.assertRaisesRegex(goose.GooseError, "mixes local"):
                 db.submit("SELECT * FROM prod.x JOIN raw.picks ON true")

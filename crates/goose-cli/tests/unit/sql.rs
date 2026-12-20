@@ -23,7 +23,7 @@ use goose_dataframe::DatabaseOptions;
 
 fn local(warehouse: &str) -> LocalSql {
     let db = Database::open(warehouse, DatabaseOptions::default()).unwrap();
-    Arc::into_inner(LocalSql::new(&db, Default::default()).unwrap()).unwrap()
+    Arc::into_inner(LocalSql::new(&db).unwrap()).unwrap()
 }
 
 #[test]

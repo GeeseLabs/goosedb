@@ -348,7 +348,10 @@ class PlacementTest(unittest.TestCase):
     def connect(self):
         remote = goose.connect(self.endpoint, token=self.token)
         self.addCleanup(remote.close)
-        return goose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="sg"', compute={"sg": remote})
+        return goose.connect(
+            workspace=f'[catalogs.prod]\ntype="remote"\nendpoint="{self.endpoint}"',
+            compute={self.endpoint: remote},
+        )
 
     def test_on_demand_coordinator_lifecycle_with_read_only_identity(self):
         config = """
@@ -383,13 +386,14 @@ class PlacementTest(unittest.TestCase):
                 events.append("stop")
 
         query = "SELECT count(*) FROM prod.region"
-        workspace = '[catalogs.prod]\ntype="remote"\ncompute="lake"'
+        pool_url = "https://lake.example.com"
+        workspace = f'[catalogs.prod]\ntype="remote"\nendpoint="{pool_url}"'
         with OnDemandCompute(start) as pool:
-            with goose.connect(workspace=workspace, compute={"lake": pool}) as db:
+            with goose.connect(workspace=workspace, compute={pool_url: pool}) as db:
                 self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
-                self.assertEqual(json.loads(db.sql("EXPLAIN PLACEMENT " + query).fetchone()[0])["compute"], "lake")
+                self.assertEqual(json.loads(db.sql("EXPLAIN PLACEMENT " + query).fetchone()[0])["endpoint"], pool_url)
                 with self.assertRaisesRegex(goose.GooseError, "No running coordinator"):
-                    db.resume("lake", "job_1", coordinator_id="expired")
+                    db.resume(pool_url, "job_1", coordinator_id="expired")
                 with self.assertRaisesRegex(goose.GooseError, "read-only"):
                     db.submit("DROP TABLE prod.region")
                 with self.assertRaisesRegex(ValueError, "positional parameter count"):
@@ -403,13 +407,13 @@ class PlacementTest(unittest.TestCase):
             self.assertEqual(events, ["start"])
             token = "reader-rotated"
             self.assertEqual(job.wait(5).result().fetchall(), [(5,)])
-            with goose.connect(workspace=workspace, compute={"lake": pool}) as db:
-                self.assertEqual(db.resume("lake", **reference).preview().fetchall(), [(5,)])
+            with goose.connect(workspace=workspace, compute={pool_url: pool}) as db:
+                self.assertEqual(db.resume(pool_url, **reference).preview().fetchall(), [(5,)])
                 with self.assertRaisesRegex(goose.GooseError, "403"):
                     pool.acquire().provisioning_plan()
                 token = "other-reader"
                 with self.assertRaisesRegex(goose.GooseError, "404"):
-                    db.resume("lake", **reference)
+                    db.resume(pool_url, **reference)
                 token = "expired-token"
                 with self.assertRaisesRegex(goose.GooseError, "401"):
                     db.submit(query)
@@ -426,32 +430,35 @@ class PlacementTest(unittest.TestCase):
             with self.assertRaisesRegex(goose.GooseError, "mixes local"):
                 db.sql("SELECT * FROM prod.region, picks")
             with db.session() as child:
-                child.apply_workspace('[defaults]\nuse="prod"\n[catalogs.prod]\ntype="remote"\ncompute="sg"')
+                child.apply_workspace(
+                    f'[defaults]\nuse="prod"\n[catalogs.prod]\ntype="remote"\nendpoint="{self.endpoint}"'
+                )
                 job = child.submit("SELECT r_regionkey AS k FROM region WHERE r_regionkey < ? ORDER BY k", [4])
                 reference = json.loads(json.dumps(job.reference))
             self.assertEqual(set(reference), {"job_id", "coordinator_id"})
         with self.connect() as db:
-            job = db.resume("sg", **reference)
+            job = db.resume(self.endpoint, **reference)
             self.assertEqual(job.preview(2, offset=1).fetchall(), [(1,), (2,)])
             db.register("page", job.preview(2, offset=1))
             self.assertEqual(db.sql("SELECT sum(k) FROM page").fetchall(), [(3,)])
             self.assertEqual(job.sql("SELECT count(*) FROM picked", alias="picked").fetchone(), (4,))
             self.assertEqual(job.result().fetchall(), [(0,), (1,), (2,), (3,)])
             with self.assertRaisesRegex(goose.GooseError, "coordinator|Coordinator"):
-                db.resume("sg", reference["job_id"], coordinator_id="another-coordinator")
+                db.resume(self.endpoint, reference["job_id"], coordinator_id="another-coordinator")
             self.assertEqual(db.submit("SELECT 123").result().fetchall(), [(123,)])
 
     def test_cli_script_detach_and_trust_boundary(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
-            (root / "Goosefile").write_text('[catalogs.prod]\ntype="remote"\ncompute="sg"')
             (root / "token").write_text(self.token)
-            (root / "client.toml").write_text(
-                f'[connection.sg]\nendpoint = "{self.endpoint}"\ntoken_file = "token"\n')
+            (root / "Goosefile").write_text(
+                f'[auth.sg]\ntype="bearer"\ntoken.file="token"\n'
+                f'[catalogs.prod]\ntype="remote"\nendpoint="{self.endpoint}"\nauth="sg"\n'
+            )
             env = {k: v for k, v in os.environ.items() if not k.startswith("GOOSE_")}
 
             def cli(*args):
-                return subprocess.run([self.binary, "--no-config", "--config", "client.toml", *args],
+                return subprocess.run([self.binary, "--no-config", *args],
                                       env=env, cwd=root, text=True, capture_output=True, timeout=20)
 
             query = "SELECT COUNT(*) AS n FROM prod.region"
@@ -460,9 +467,9 @@ class PlacementTest(unittest.TestCase):
             self.assertEqual(result.stdout.split(), ["a", "21", "n", "5", "b", "22"])
             refused = cli("sql", "-c", query)
             self.assertNotEqual(refused.returncode, 0)
-            self.assertIn("explicit workspace", refused.stderr)
+            self.assertIn("-w", refused.stderr)
             detached = cli("sql", "-w", "Goosefile", "--detach", "-c", query)
             self.assertEqual(detached.returncode, 0, detached.stderr)
-            result = cli("job", "--connection", "sg", "result", detached.stdout.strip(), "--format", "csv")
+            result = cli("job", "--endpoint", self.endpoint, "--token", self.token, "result", detached.stdout.strip(), "--format", "csv")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.split(), ["n", "5"])

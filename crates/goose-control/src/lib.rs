@@ -669,7 +669,7 @@ impl ControlPlane {
         use goose_io::workspace::CatalogSpec;
         use goose_io::workspace::TrustPosture;
         let mut full = spec.cloned().unwrap_or_default();
-        if full.catalogs.values().any(|m| m.compute().is_some()) {
+        if full.catalogs.values().any(|m| m.remote_target().is_some()) {
             exn::bail!(ControlError::invalid_sql(
                 "Remote catalog bindings are client-only. Configure the storage mount on the coordinator"
             ));
