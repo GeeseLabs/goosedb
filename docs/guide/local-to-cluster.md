@@ -99,9 +99,9 @@ Keep the client `Goosefile` in terminal two. Because the remote catalog carries 
 query='SELECT r_regionkey AS k FROM prod.region ORDER BY k'
 goose sql -w Goosefile -c "EXPLAIN PLACEMENT $query"
 job_id=$(goose sql -w Goosefile --detach -c "$query")
-goose job --endpoint http://127.0.0.1:8080 wait "$job_id" |
+goose job --connect http://127.0.0.1:8080 wait "$job_id" |
   python3 -c 'import json, sys; j = json.load(sys.stdin); print(j["progress"]["routing_reason"], j["needed_workers"])'
-goose job --endpoint http://127.0.0.1:8080 result "$job_id" --format jsonl
+goose job --connect http://127.0.0.1:8080 result "$job_id" --format jsonl
 ```
 
 The last command prints five JSON lines. Press Ctrl+C in terminal one to stop the server. Close terminal two to leave the temporary environment.
@@ -109,6 +109,6 @@ The last command prints five JSON lines. Press Ctrl+C in terminal one to stop th
 ## Use your own data
 
 - Mount your Iceberg catalog or object storage in the server [Goosefile](../reference/workspace-dsl.md) and grant it read access. Reuse the SQL when table and column names match. Files on the client stay on the client.
-- Configure [HTTPS and authentication](./cluster/security-and-deployment.md). In `Goosefile`, attach a `[auth.<name>]` (`type = "bearer"` or `type = "oauth2"`) entry to the remote catalog; in Python, pass an authenticated connection to [`compute`](./embed/python.md); for personal CLI `goose job --connection <name>` aliases, add `token_file` under `[connection.<name>]`.
+- Configure [HTTPS and authentication](./cluster/security-and-deployment.md). In `Goosefile`, attach a `[auth.<name>]` (`type = "bearer"` or `type = "oauth2"`) entry to the remote catalog; in Python, pass an authenticated connection to [`compute`](./embed/python.md); for personal CLI `goose job --connect <name>` aliases, add `token_file` under `[connection.<name>]`.
 - A remote statement must use a single compute target (same `endpoint` and `auth`). The client rejects statements that mix local and remote tables or span targets. Remote catalogs default to `read_only = true` as a client safety rail; set `read_only = false` on the remote catalog entry to forward writes to the coordinator (subject to server `query:write` and `write_roles`). To join with local data, fetch the rows you need explicitly as in step 3.
 - To see workers start, run `python3 scripts/verify-provisioning.py` from the repository root. This [local scaling test](./cluster/coordinator-and-workers.md) starts its own services and checks that the worker count goes from zero to two and back to zero.

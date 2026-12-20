@@ -43,7 +43,7 @@ File formats and units of the capture are in the [CLI guide](../guide/cli-and-re
 ## Distributed shuffle
 
 Run a query on a coordinator and save its worker measurements with
-`goose profile --endpoint http://localhost:8080 --out capture 'SELECT …'`.
+`goose perf --connect http://localhost:8080 --out capture 'SELECT …'`.
 The capture contains the answer in `result.json`, the operator tree in
 `profile.json`, and an offline operator report. The distributed capture uses
 process-local counters and does not require a stack sampler.

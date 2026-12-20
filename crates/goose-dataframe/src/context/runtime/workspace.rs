@@ -64,7 +64,7 @@ pub(super) struct BoundWorkspace {
 
 impl BoundWorkspace {
     pub(super) fn set_default_database(&mut self, value: Option<String>) {
-        self.spec.defaults.database = value;
+        self.spec.defaults.catalog = value;
     }
 }
 
@@ -349,7 +349,7 @@ impl SessionContext {
         views::dependency_order(self, spec, posture, |candidate| {
             // Sample names are known offline. For storage-backed mounts defer
             // an ambiguous exact/folded edge until the mount can be inspected.
-            let Some(selected) = &spec.defaults.database else {
+            let Some(selected) = &spec.defaults.catalog else {
                 return baseline.is_some_and(|runtime| runtime.database().is_some());
             };
             let (db, ns) = selected.split_once('.').unwrap_or((selected, "main"));
@@ -544,7 +544,7 @@ impl SessionContext {
             }
             runtime.mounts.insert(binding.catalog(name, catalog)?);
         }
-        if let Some(selected) = &spec.defaults.database {
+        if let Some(selected) = &spec.defaults.catalog {
             let (db, ns) = selected
                 .split_once('.')
                 .map_or((selected.as_str(), None), |(db, ns)| (db, Some(ns)));

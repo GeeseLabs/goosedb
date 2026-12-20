@@ -142,7 +142,7 @@ echo "  cluster ready: 2 healthy workers attached (worker-1, worker-2)"
 
 echo
 echo "[4/4] Running the exact same SQL on the 2-worker cluster and verifying equality..."
-"$GOOSE" sql --no-workspace --endpoint "http://127.0.0.1:${PORT}" --format csv --profile --timing -c "$SQL" \
+"$GOOSE" sql --no-workspace --connect "http://127.0.0.1:${PORT}" --format csv --profile --timing -c "$SQL" \
   > "$WORK_DIR/cluster.csv" 2> "$WORK_DIR/cluster.err"
 grep -E "White-Box Profile|Time:" "$WORK_DIR/cluster.err" | sed 's/^/  /'
 

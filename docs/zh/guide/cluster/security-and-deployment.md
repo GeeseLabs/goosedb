@@ -112,11 +112,11 @@ write_roles = ["accountant", "manager"]
 public = true
 ```
 
-`policies.d/*.toml` 中的每个分片文件可按团队或业务域独立声明 `[catalogs.<name>]`，并随 `POST /api/v1/cluster/reload` 或 `SIGHUP` 原子热加载：
+`policies.d/*.toml` 中的每个分片文件可按团队或业务域独立声明 `[access.catalogs.<name>]`，并随 `POST /api/v1/cluster/reload` 或 `SIGHUP` 原子热加载：
 
 ```toml
 # policies.d/marketing.toml
-[catalogs.marketing]
+[access.catalogs.marketing]
 allow_roles = ["marketer", "analyst"]
 write_roles = ["marketing-etl"]
 ```

@@ -69,8 +69,8 @@ pub fn edit_workspace(control: &ControlPlane, dsl: &str) {
         spec = patch;
     } else {
         spec.catalogs.extend(patch.catalogs);
-        if patch.defaults.database.is_some() {
-            spec.defaults.database = patch.defaults.database;
+        if patch.defaults.catalog.is_some() {
+            spec.defaults.catalog = patch.defaults.catalog;
         }
     }
     control

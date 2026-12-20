@@ -362,7 +362,7 @@ CREATE TEMP TABLE column_info (n BIGINT NOT NULL)
 query TTTT
 SHOW COLUMNS FROM column_info
 ----
-n INT64 false false
+n BIGINT false false
 
 query II
 SELECT "end", end FROM (VALUES (7)) AS t("end")

@@ -12,7 +12,7 @@ source: /reference/stability
 
 所有 `1.x` 版本严格遵守以下五项核心不变量：
 
-1. **一套引擎，零客户端 Sizing**：客户端只连接逻辑端点或 Flock（`--endpoint`、`--flock` 或 `pygoose.connect(...)`），绝不在查询侧传 `XS`/`S`/`M`/`L` 或节点数。
+1. **一套引擎，零客户端 Sizing**：客户端只连接逻辑端点或 Flock（`--connect` 或 `pygoose.connect(...)`），绝不在查询侧传 `XS`/`S`/`M`/`L` 或节点数。
 2. **双轴物理运维模型**：运维只在启动/编排层声明两个正交轴——单节点物理规格（`--threads`、`--memory-limit` 或推荐预设 `--profile`）× 弹性池边界（`--min-workers`..`--max-workers`、`--idle-ttl-secs`、`--idle-exit-secs`）。
 3. **单 Flock 轻控制面**：GooseDB 核心严格止步于“1 个无外部数据库依赖的轻量 Coordinator + 弹性 Worker 池”；多 Flock 舰队编排、计费与控制面留在外部平台层。
 4. **本地暂存与远端对象存储严格解耦**：`--scratch-dir` 仅用于单节点本地易失状态（对象缓存、算子溢写、本地模式结果）；远端 Shuffle 走 `--shuffle-uri`，跨重启作业状态与结果持久化走 `--state-uri`（`--job-store-tier object-store`）。
@@ -41,7 +41,7 @@ source: /reference/stability
 
 | 分组 | 稳定公开环境变量 |
 | --- | --- |
-| **配置与连接** | `GOOSE_CONFIG`（客户端 TOML）、`GOOSE_NO_CONFIG`、`GOOSE_SERVER_CONFIG`（服务端/Worker TOML，与客户端配置隔离）、`GOOSE_CONNECTION`、`GOOSE_ENDPOINT`、`GOOSE_TOKEN`、`GOOSE_TOKEN_FILE`、`GOOSE_WAREHOUSE`、`GOOSE_WORKSPACE`、`GOOSE_PROFILE`、`GOOSE_FLOCK_DIR` |
+| **配置与连接** | `GOOSE_CONFIG`（客户端 TOML）、`GOOSE_NO_CONFIG`、`GOOSE_SERVER_CONFIG`（服务端/Worker TOML，与客户端配置隔离）、`GOOSE_CONNECT`、`GOOSE_TOKEN`、`GOOSE_TOKEN_FILE`、`GOOSE_CATALOG`、`GOOSE_WORKSPACE`、`GOOSE_PROFILE`、`GOOSE_FLOCK_DIR` |
 | **输出与诊断** | `GOOSE_FORMAT`、`GOOSE_TIMING`、`GOOSE_HISTORY`、`GOOSE_ERROR_TRACE`、`GOOSE_AGENT_MODE` |
 | **执行与存储** | `GOOSE_THREADS`、`GOOSE_MEMORY_LIMIT`、`GOOSE_SCRATCH_DIR`、`GOOSE_CACHE_DIR`、`GOOSE_CACHE_DISK`、`GOOSE_CACHE_MEMORY`、`GOOSE_NOTEBOOKS_DIR`、`GOOSE_STATE_URI`、`GOOSE_JOB_STORE_TIER` |
 | **服务端与安全** | `GOOSE_HTTP_ADDR`、`GOOSE_READ_ONLY`、`GOOSE_ALLOW_LOCAL_PATHS`、`GOOSE_INSECURE_NO_AUTH`、`GOOSE_CORS_ALLOW_ORIGIN`、`GOOSE_CLUSTER_TOKEN_FILE`、`GOOSE_HMAC_SECRET`、`GOOSE_HMAC_SECRET_FILE`、`GOOSE_HMAC_ISSUER`、`GOOSE_HMAC_AUDIENCE`、`GOOSE_OIDC_ISSUER`、`GOOSE_OIDC_AUDIENCE`、`GOOSE_OIDC_JWKS_URI`、`GOOSE_TENANT_CLAIM`、`GOOSE_DEFAULT_MAX_SCAN`、`GOOSE_MAX_CELL_INPUT_ROWS`、`GOOSE_MAX_CELL_INPUT_BYTES`、`GOOSE_DRAIN_TIMEOUT_SECS`、`GOOSE_IDLE_EXIT_SECS` |

@@ -41,7 +41,7 @@ fn output_format(path: &Path) -> exn::Result<WorkspaceFormat, CliError> {
 pub fn init(path: &Path) -> exn::Result<(), CliError> {
     const STARTER: &str = r#"# Goose workspace
 [defaults]
-use = "lake"
+catalog = "lake"
 
 [catalogs.lake]
 uri = "./data"
@@ -141,7 +141,7 @@ fn parse_local_file(
     {
         let name = spec
             .defaults
-            .database
+            .catalog
             .as_deref()
             .or_else(|| spec.catalogs.keys().next().map(String::as_str))
             .unwrap_or("no catalog");
@@ -269,11 +269,11 @@ fn change_catalog(text: &str, next: &mut WorkspaceSpec) -> exn::Result<bool, Cli
         }
         if next
             .defaults
-            .database
+            .catalog
             .as_ref()
             .is_some_and(|db| db.split('.').next() == Some(name))
         {
-            next.defaults.database = None;
+            next.defaults.catalog = None;
         }
     } else if let Some(args) = keyword(text, "create").and_then(|rest| keyword(rest, "view")) {
         // Only intercept simple unqualified workspace views (`CREATE VIEW v AS <query>`).
@@ -392,7 +392,7 @@ pub fn edit(
                     Some(ns) => format!("{cat}.{ns}"),
                     None => cat,
                 };
-                next.defaults.database = Some(target);
+                next.defaults.catalog = Some(target);
             } else {
                 // Delegate non-workspace catalogs (mounted/server-side catalogs or unknown
                 // names) to the SQL engine / remote catalog validator.

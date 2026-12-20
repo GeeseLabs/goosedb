@@ -1478,7 +1478,7 @@ impl WorkbenchApp {
                 return;
             }
             CommandId::Catalogs => {
-                self.dispatch_sql_with_echo(text, "SHOW DATABASES", None, false, now_ns);
+                self.dispatch_sql_with_echo(text, "SHOW CATALOGS", None, false, now_ns);
                 return;
             }
             CommandId::Use => {

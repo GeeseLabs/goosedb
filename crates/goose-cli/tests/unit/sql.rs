@@ -171,7 +171,7 @@ fn file_warehouse_use_memory_clears_baseline_main_catalog() {
     // Switching to a workspace catalog and back to `memory` clears both workspace default and
     // baseline `main`.
     let spec: goose_io::workspace::WorkspaceSpec = toml::from_str(
-        "version = 1\n[defaults]\nuse = \"demo\"\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = 0.01\n",
+        "version = 1\n[defaults]\ncatalog = \"demo\"\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = 0.01\n",
     )
     .unwrap();
     sql.session.set_workspace(&spec).unwrap();
@@ -179,5 +179,5 @@ fn file_warehouse_use_memory_clears_baseline_main_catalog() {
     assert!(!sql.edit_workspace("USE memory", &mut out).unwrap());
     sql.execute("USE memory", false, &cancel).unwrap();
     assert_eq!(sql.session.current_catalog(), None);
-    assert_eq!(sql.session.workspace().defaults.database, None);
+    assert_eq!(sql.session.workspace().defaults.catalog, None);
 }

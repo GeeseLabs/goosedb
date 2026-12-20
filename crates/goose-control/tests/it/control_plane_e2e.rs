@@ -254,7 +254,7 @@ async fn test_coordinator_workers_adaptive_routing_and_autoscaler_e2e() {
             .unwrap();
         assert_eq!(bad.status, 400);
         assert_eq!(
-            serde_json::from_slice::<Value>(&bad.body).unwrap()["error_code"],
+            serde_json::from_slice::<Value>(&bad.body).unwrap()["error"]["code"],
             "invalid_request"
         );
     }
@@ -391,7 +391,7 @@ async fn test_iceberg_rest_catalog_discovery_query_and_maintenance_e2e() {
             None,
             Some(&crate::common::workspace(&format!(
                 r#"[defaults]
-use="remote"
+catalog="remote"
 [catalogs.remote]
 type="iceberg_rest"
 uri="{rest_url}"
@@ -1639,7 +1639,9 @@ async fn query_http_surfaces_redact_locations_without_altering_execution() {
         .await
         .unwrap();
     let body = assert_response(response, 404);
-    assert_eq!(body, json!({"error": "Unknown job"}));
+    assert_eq!(body["error"]["code"], "not_found");
+    assert_eq!(body["error"]["message"], "Unknown job");
+    assert_eq!(body["error"]["retryable"], false);
 
     shutdown.request_shutdown();
     source_shutdown.request_shutdown();

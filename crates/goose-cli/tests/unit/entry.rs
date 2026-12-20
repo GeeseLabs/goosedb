@@ -385,12 +385,7 @@ fn rejects_removed_subcommands_and_legacy_flags() {
 
 #[test]
 fn rejects_conflicting_flags() {
-    assert!(
-        Cli::try_parse_from([
-            "goose", "sql", "--detach", "--export", "job.html", "SELECT 1"
-        ])
-        .is_err()
-    );
+    assert!(Cli::try_parse_from(["goose", "sql", "--detach", "--perf", "SELECT 1"]).is_err());
     assert!(
         Cli::try_parse_from(["goose", "serve", "--token", "a", "--token-file", "/tmp/tok",])
             .is_err()
@@ -795,7 +790,7 @@ fn retired_server_worker_and_cache_options_are_rejected() {
 fn token_flags_accept_leading_hyphen_values() {
     let Command::Sql(sql_bare) = api::cli::parse_cli_from([
         "goose",
-        "--endpoint",
+        "--connect",
         "http://127.0.0.1:8080",
         "--token",
         "-I_secret",

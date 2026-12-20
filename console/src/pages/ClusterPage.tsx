@@ -89,8 +89,8 @@ export function ClusterPage({
   const authRequired = Boolean(sb?.auth_required);
   const connectSnippets: Record<typeof qcTab, string> = {
     cli: authRequired
-      ? `goose sql --endpoint ${origin} --token "$GOOSE_TOKEN" -c "CALL tpch(6)"`
-      : `goose sql --endpoint ${origin} -c "CALL tpch(6)"`,
+      ? `goose sql --connect ${origin} --token "$GOOSE_TOKEN" -c "CALL tpch(6)"`
+      : `goose sql --connect ${origin} -c "CALL tpch(6)"`,
     python: authRequired
       ? `import goose, os\ncon = goose.connect("${origin}", token=os.environ["GOOSE_TOKEN"])\ndf = con.sql("CALL tpch(6)").to_polars()`
       : `import goose\ncon = goose.connect("${origin}")\ndf = con.sql("CALL tpch(6)").to_polars()`,

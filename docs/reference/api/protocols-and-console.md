@@ -11,7 +11,7 @@ description: Discover tables and functions, preview SQL with dry_run, and follow
 Use a running coordinator. If it requires authentication, add `-H "Authorization: Bearer $GOOSE_TOKEN"` to each request.
 
 ```sh
-base=${GOOSE_ENDPOINT:-http://127.0.0.1:8080}
+base=${GOOSE_CONNECT:-http://127.0.0.1:8080}
 curl -sS "$base/api/v1"
 curl -sS "$base/api/v1/tables"
 curl -sS "$base/api/v1/query" -H 'Content-Type: application/json' \
@@ -75,22 +75,22 @@ After dispatch, `progress.routing_reason` describes the decision.
 | Method & Route | Plane | Scope / Auth | Purpose |
 | --- | --- | --- | --- |
 | `GET /`, `GET /index.html` | Ops | Unauthenticated | Embedded Web Console single-file HTML bundle |
-| `GET /api/v1`, `GET /` with JSON preferred | Introspection | Unauthenticated | Discovery manifest |
-| `POST /api/v1/query` | Control and data | `query:read` / `query:write` | Preview SQL, return rows inline or hand off to a job |
+| `GET /api/v1`, `GET /` with JSON preferred | Introspection | `query:read` / `query:write` / `cluster:admin` | Discovery manifest |
+| `POST /api/v1/query` | Control and data | `query:read` / `query:write` | Preview SQL, return rows inline or hand off to a job (supports `Idempotency-Key` header) |
 | `GET /healthz` | Ops | Unauthenticated | Liveness probe (`{"status":"ok","draining":bool}`) |
 | `GET /readyz` | Ops | Unauthenticated | Readiness probe (`200` ready, `503` draining) |
 | `GET /metrics` | Ops | `cluster:admin` | Prometheus text exposition (`0.0.4`) |
-| `POST /api/v1/jobs` | Control | `query:read` / `query:write` | Submit semicolon-separated pure SQL statements (or a single read-only statement when `result_mode` is `"stream_arrow"`) with optional `workspace`, `limits`, and `wait_ms` (`0..=5000`, default `1000`); returns `200`/`202` job metadata JSON (never inline rows) |
-| `GET /api/v1/jobs` | Control | `query:read` / `cluster:admin` | List job history and profiles (`?state=...&limit=50`). Administrators can list jobs across callers |
-| `GET /api/v1/jobs/{id}` | Control | `query:read` / `cluster:admin` | Long-poll job state, progress, schema, and chunk manifest (`?wait_ms=0..5000`; `404` across callers) |
-| `GET /api/v1/jobs/{id}/results` | Data | `query:read` / `cluster:admin` | Read a live cursor or page a completed result using zero-based `offset` or `chunk` and optional `limit`; select format via `Accept` |
+| `POST /api/v1/jobs` | Control | `query:read` / `query:write` | Submit semicolon-separated pure SQL statements (or a single read-only statement when `result_mode` is `"stream_arrow"`) with optional `workspace`, `limits`, `wait_ms` (`0..=5000`, default `1000`), and `Idempotency-Key` header (or `idempotency_key` body field); returns `200`/`202` job metadata JSON (never inline rows) |
+| `GET /api/v1/jobs` | Control | `query:read` / `query:write` / `cluster:admin` | List caller's own job history and profiles (`?state=...&limit=50`). Administrators can list jobs across callers |
+| `GET /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Long-poll caller's own job state, progress, schema, and chunk manifest (`?wait_ms=0..5000`; `404` across callers) |
+| `GET /api/v1/jobs/{id}/results` | Data | `query:read` / `query:write` / `cluster:admin` | Read a live cursor or page a completed result for caller's own job using zero-based `offset` or `chunk` and optional `limit`; select format via `Accept` |
 | `POST /api/v1/jobs/{id}/results` | Data | Same as GET | Filter, sort and page a materialized result |
 | `POST /api/v1/jobs/{id}/column-stats` | Data | Same as results | Send `{}` for all rows or supply `filters`. An optional `sort` does not affect statistics |
-| `DELETE /api/v1/jobs/{id}` | Control | `query:read` / `cluster:admin` | Idempotently cancel a job |
+| `DELETE /api/v1/jobs/{id}` | Control | `query:read` / `query:write` / `cluster:admin` | Idempotently cancel caller's own job |
 | `POST /api/v1/workspaces/validate` | Control | `workspace:override` for non-empty input | Check workspace text or an object without applying it. Text also returns a plan and formatted source |
-| `GET /api/v1/tables` | Introspection | `query:read` | Baseline catalog and mount listing |
+| `GET /api/v1/tables` | Introspection | `query:read` | Baseline catalog and mount listing (`"default"` root schema, optional `?workspace=` query parameter; GET bodies are rejected) |
 | `GET /api/v1/tables/{name}` | Introspection | `query:read` | Catalog details in `table` plus file counts, small files (`< 16 MiB`), deletes, snapshots, compaction check |
-| `GET /api/v1/tables/{name}/sample`, `GET /api/v1/functions` | Introspection | `query:read` | Sample rows or search function signatures |
+| `GET /api/v1/tables/{name}/sample`, `GET /api/v1/functions` | Introspection | `query:read` | Sample rows (`?limit=1..50`, optional `?workspace=` query parameter; GET bodies are rejected) or search function signatures |
 | `GET /api/v1/notebooks`, `GET /api/v1/notebooks/{name}` | Console | `notebook:read` | List or read saved SQL Studio notebooks |
 | `PUT /api/v1/notebooks/{name}`, `DELETE /api/v1/notebooks/{name}` | Console | `notebook:write` (or same-origin local browser) | Save or delete a SQL Studio notebook; see local `Origin` policy below |
 | `POST /api/v1/notebooks/check-versions` | Console | `notebook:read` | Check notebook source versions against the current catalog |
@@ -101,7 +101,7 @@ After dispatch, `progress.routing_reason` describes the decision.
 | `GET /api/v1/cluster/autoscaler` | Worker pool | `cluster:admin` | Absolute target and per-registration release decisions for an [external controller](../../guide/cluster/provisioning.md) |
 | `/api/v1/internal/worker/*` | Internal | Cluster token (`--cluster-token-file`) | Worker bootstrap, registration, WebSocket control channel (`/channel`), heartbeat, internal drain |
 
-Send JSON request bodies with `Content-Type: application/json`. Browser writes require a matching or explicitly allowed origin. Worker updates accept a generation as an unsigned integer or the decimal string from the cluster snapshot. A stale generation returns HTTP 404. Unsupported states return HTTP 400 with `invalid_request`.
+All non-2xx HTTP responses across `/api/v1/*` return the single nested JSON error envelope `{"error": {"code": "...", "message": "...", "retryable": bool, ...}}` (including `404` with `code: "not_found"`). Send JSON request bodies with `Content-Type: application/json`. Browser writes require a matching or explicitly allowed origin. Worker updates accept a generation as an unsigned integer or the decimal string from the cluster snapshot. A stale generation returns HTTP 404. Unsupported states return HTTP 400 with `invalid_request`.
 
 The cluster response groups coordinator and worker cache statistics under `cache`. The `autoscaler` object reports worker demand, active and queued queries, readiness to scale to zero and workers to drain.
 

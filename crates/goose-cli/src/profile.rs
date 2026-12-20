@@ -54,22 +54,23 @@ pub struct Args {
     svg: bool,
     /// Sample process RSS and jemalloc statistics on a background thread aligned with the query
     /// timeline.
-    #[arg(long, conflicts_with = "endpoint")]
+    #[arg(long, conflicts_with = "connect")]
     memory: bool,
     /// Memory sampling interval in milliseconds (default 15, clamped to 5..=1000).
     #[arg(
         long,
         value_name = "MS",
         requires = "memory",
-        conflicts_with = "endpoint"
+        conflicts_with = "connect"
     )]
     memory_interval_ms: Option<u64>,
     /// Omit SQL text and SQL details in operator labels from the report.
     #[arg(long)]
     no_sql: bool,
-    /// Collect the remote coordinator's operator tree and per-worker shuffle measurements.
-    #[arg(long, value_name = "URL", conflicts_with_all = ["threads", "memory_limit", "scratch_dir", "svg"])]
-    endpoint: Option<String>,
+    /// Collect a remote coordinator's operator tree and per-worker shuffle measurements
+    /// (http(s)://URL, flock://<name>, or [connection.<name>]).
+    #[arg(long, value_name = "TARGET", conflicts_with_all = ["threads", "memory_limit", "scratch_dir", "svg"])]
+    connect: Option<String>,
     #[arg(long)]
     workspace: Option<PathBuf>,
     #[arg(long)]
@@ -129,9 +130,15 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
     })?;
     let out = out.canonicalize()?;
     let exe = std::env::current_exe()?;
-    let mut sql_args: Vec<OsString> = ["sql", "--no-config", "--format", "json", "--perf"]
-        .map(Into::into)
-        .into();
+    let mut sql_args: Vec<OsString> = ["sql", "--format", "json", "--perf"].map(Into::into).into();
+    if args.connect.is_none()
+        || args
+            .connect
+            .as_deref()
+            .is_some_and(|t| t.starts_with("http://") || t.starts_with("https://"))
+    {
+        sql_args.insert(1, "--no-config".into());
+    }
     match &args.workspace {
         Some(path) => sql_args.extend(["--workspace".into(), path.into()]),
         None => sql_args.push("--no-workspace".into()),
@@ -150,8 +157,8 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
     } else if let Some(sql) = &args.sql {
         sql_args.extend(["--command".into(), sql.into()]);
     }
-    if let Some(endpoint) = &args.endpoint {
-        sql_args.extend(["--endpoint".into(), endpoint.into()]);
+    if let Some(target) = &args.connect {
+        sql_args.extend(["--connect".into(), target.into()]);
         let status = Command::new(exe)
             .args(sql_args)
             .env(CAPTURE_DIR, &out)
@@ -236,8 +243,7 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
             "GOOSE_PROFILE_SAVE_SQL",
             if args.no_sql { "0" } else { "1" },
         )
-        .env_remove("GOOSE_ENDPOINT")
-        .env_remove("GOOSE_CONNECTION")
+        .env_remove("GOOSE_CONNECT")
         .env_remove("GOOSE_CONFIG")
         .env_remove(memory::ENABLE_ENV)
         .env_remove(memory::INTERVAL_MS_ENV);

@@ -251,7 +251,7 @@ async fn zero_manifest_get_worker_iceberg_v3_vended_sts_and_hive_csv_jsonl_e2e()
             None,
             Some(&crate::common::workspace(&format!(
                 r#"[defaults]
-use="remote.lake"
+catalog="remote.lake"
 [catalogs.remote]
 type="iceberg_rest"
 uri="{rest_url}"
@@ -1615,7 +1615,7 @@ fn native_directory(work: &Path) -> ControlPlane {
     let control = common::local_coordinator(2, u64::MAX);
     let workspace = common::workspace(&format!(
         r#"[defaults]
-use="files"
+catalog="files"
 [catalogs.files]
 type="directory"
 uri="{}"
@@ -1672,7 +1672,7 @@ fn native_copy_invalidates_another_sessions_registered_reader() {
     let control = common::local_coordinator(2, u64::MAX);
     let workspace = common::workspace(&format!(
         r#"[defaults]
-use="files"
+catalog="files"
 [catalogs.files]
 type="directory"
 uri="{}"

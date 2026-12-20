@@ -33,5 +33,5 @@ What it proves in ~3 seconds:
 
 - Generates a 4-partition, 2,000,000-row Parquet dataset and declares it once in a `Goosefile`.
 - Executes an analytical aggregation locally in-process (`routing=LocalScaleUp`).
-- Spins up 1 local coordinator (`goose serve`) + 2 local `goose worker` processes on loopback and executes the **exact same SQL** via `--endpoint` (`routing=DistributedCluster`).
+- Spins up 1 local coordinator (`goose serve`) + 2 local `goose worker` processes on loopback and executes the **exact same SQL** via `--connect` (`routing=DistributedCluster`).
 - Verifies **100% byte-for-byte identical CSV results** via `diff -u` and cleanly terminates every background process with zero leftovers.

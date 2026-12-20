@@ -32,7 +32,7 @@ use crate::common::start_local_worker;
 use crate::common::test_dir::TestDir;
 
 const MOUNT_TPCH: &str = r#"[defaults]
-use="tpch"
+catalog="tpch"
 [catalogs.tpch]
 type="sample"
 dataset="tpch"
@@ -44,7 +44,7 @@ type QuerySignature = (Vec<FieldDto>, Vec<String>);
 fn attach_warehouse(path: &Path) -> String {
     let kind = if path.is_dir() { "directory" } else { "goose" };
     format!(
-        "[defaults]\nuse='warehouse'\n[catalogs.warehouse]\ntype='{kind}'\nuri={}\nread_only=false",
+        "[defaults]\ncatalog='warehouse'\n[catalogs.warehouse]\ntype='{kind}'\nuri={}\nread_only=false",
         serde_json::to_string(path).unwrap()
     )
 }

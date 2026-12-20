@@ -220,24 +220,27 @@ async fn remote_submissions_snapshot_settings_and_rejected_edits_leave_no_trace(
 fn parse_http_error_preserves_long_messages_and_error_detail() {
     let long_msg = format!("Division by zero in expression: {}", "x".repeat(600));
     let payload = serde_json::to_vec(&json!({
-        "error": long_msg,
-        "error_code": "division_by_zero",
-        "error_detail": {
-            "category": "user",
+        "error": {
+            "code": "division_by_zero",
+            "message": long_msg,
             "retryable": false,
-            "context": {
-                "query_id": "42",
-                "stage_id": 1,
-                "worker_id": "worker-0"
-            },
-            "causes": [
-                {
-                    "code": "division_by_zero",
-                    "message": "Division by zero",
-                    "location": "crates/goose-vector/src/kernels/arith.rs:445"
-                }
-            ],
-            "truncated": false
+            "detail": {
+                "category": "user",
+                "retryable": false,
+                "context": {
+                    "query_id": "42",
+                    "stage_id": 1,
+                    "worker_id": "worker-0"
+                },
+                "causes": [
+                    {
+                        "code": "division_by_zero",
+                        "message": "Division by zero",
+                        "location": "crates/goose-vector/src/kernels/arith.rs:445"
+                    }
+                ],
+                "truncated": false
+            }
         }
     }))
     .unwrap();

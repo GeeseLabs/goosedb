@@ -86,8 +86,8 @@ async fn local_sql_reopens_warm_object_caches_with_clean_stdio() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
         cmd.args([mode, "--threads", "2"])
             .current_dir(&fixture.0)
-            .env_remove("GOOSE_ENDPOINT")
-            .env_remove("GOOSE_WAREHOUSE")
+            .env_remove("GOOSE_CONNECT")
+            .env_remove("GOOSE_CATALOG")
             .env_remove("GOOSE_WORKSPACE")
             .env_remove("GOOSE_CACHE_DIR")
             .env_remove("GOOSE_SCRATCH_DIR");

@@ -102,7 +102,7 @@ fn directory_catalog_scans_the_registered_iceberg_revision() {
     reader
         .edit_workspace(&format!(
             r#"[defaults]
-use="lake.sales"
+catalog="lake.sales"
 [catalogs.lake]
 type="iceberg"
 uri="{}"
@@ -196,7 +196,7 @@ fn mounted_directory_goose_names_and_writes_survive_use() {
     session
         .edit_workspace(&format!(
             r#"[defaults]
-use="report"
+catalog="report"
 [catalogs.report]
 type="directory"
 uri="{}"
@@ -336,7 +336,7 @@ token.file='/tmp/some-file'"#,
 type='bearer'
 token.literal="sample-client-value"
 [defaults]
-use="lake.events"
+catalog="lake.events"
 timezone="UTC""#,
         )
         .unwrap();
@@ -615,7 +615,7 @@ fn workspace_credentials_defaults_and_mount_authority() {
     let source = format!(
         r#"
 version: 1
-defaults: {{use: demo, stage_execution_mode: batch, timezone: UTC, read_only: true}}
+defaults: {{catalog: demo, stage_execution_mode: batch, timezone: UTC, read_only: true}}
 auth:
   store: {{type: s3, access_key_id: {{env: WORKSPACE_KEY}}, secret_access_key: {{file: '{}'}}, scope: 's3://bucket/root'}}
   api: {{type: bearer, token: {{literal: fixture-token}}}}
@@ -671,7 +671,7 @@ fn sql_views_directory() {
     let mut ctx = SessionContext::new();
     let workspace = format!(
         r#"[defaults]
-use="lake.sales"
+catalog="lake.sales"
 [catalogs.lake]
 type="iceberg"
 uri="{}"
@@ -782,7 +782,7 @@ fn sql_views_scope_and_schema() {
     let mut ctx = SessionContext::new();
     let workspace = format!(
         r#"[defaults]
-use="lake.sales"
+catalog="lake.sales"
 [catalogs.lake]
 type="iceberg"
 uri="{}"

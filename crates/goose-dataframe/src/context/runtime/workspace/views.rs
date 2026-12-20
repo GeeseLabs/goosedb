@@ -225,7 +225,7 @@ impl SessionContext {
 
         let default_catalog = spec
             .defaults
-            .database
+            .catalog
             .as_deref()
             .and_then(|db| db.split('.').next());
         let mut local = false;
@@ -307,7 +307,7 @@ impl SessionContext {
             )));
         }
 
-        let default_db = spec.defaults.database.as_deref().filter(|db| {
+        let default_db = spec.defaults.catalog.as_deref().filter(|db| {
             let cat = db.split('.').next().unwrap_or_default();
             spec.catalogs
                 .get(cat)

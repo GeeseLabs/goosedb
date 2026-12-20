@@ -172,7 +172,7 @@ dataset="market""#,
         a.control
             .reload_workspace(
                 None,
-                Some(&crate::common::workspace("[defaults]\nuse='missing'"))
+                Some(&crate::common::workspace("[defaults]\ncatalog='missing'"))
             )
             .is_err()
     );
@@ -352,7 +352,7 @@ async fn mounted_catalog_is_visible_to_http() {
             None,
             Some(&crate::common::workspace(&format!(
                 r#"[defaults]
-use="ledger"
+catalog="ledger"
 [catalogs.ledger]
 type="directory"
 uri="{}"
@@ -525,13 +525,17 @@ read_only=true"#,
     .unwrap();
     assert_eq!(refused.status, 403);
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&refused.body).unwrap()["error_code"],
+        serde_json::from_slice::<serde_json::Value>(&refused.body).unwrap()["error"]["code"],
         "access_denied"
     );
     let retired = http_post_json(&get("/api/v1/tables/lake.events/compact"), &json!({}))
         .await
         .unwrap();
     assert_eq!(retired.status, 404);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&retired.body).unwrap()["error"]["code"],
+        "not_found"
+    );
     coordinator.stop().await;
     std::fs::remove_dir_all(root).unwrap();
 }

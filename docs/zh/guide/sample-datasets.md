@@ -76,7 +76,7 @@ sf = 1.0
 seed = 42
 
 [defaults]
-use = "bench"
+catalog = "bench"
 ```
 
 ## 物化到本地存储（`CALL dbgen` 与 `CALL load_sample`）

@@ -158,7 +158,7 @@ fn missing_tables_suggest_visible_neighbors() {
     );
     let err = s.query("DROP TABLE nonexistent", &[]).err().unwrap();
     assert_eq!(err.message, "Table 'nonexistent' not found");
-    s.apply_workspace_text("[defaults]\nuse='sample.tpch'")
+    s.apply_workspace_text("[defaults]\ncatalog='sample.tpch'")
         .unwrap();
     let err = s.query("SELECT * FROM lineite", &[]).err().unwrap();
     assert_eq!(
@@ -227,7 +227,7 @@ fn catalog_discovery_across_mounts_and_private_session_tables() {
         &[
             ScalarValue::Utf8("amount".into()),
             ScalarValue::Int64(1),
-            ScalarValue::Utf8("INT64".into())
+            ScalarValue::Utf8("BIGINT".into())
         ]
     );
     assert!(matches!(&columns[0][3], ScalarValue::Utf8(flag) if flag == "YES" || flag == "NO"));
@@ -247,7 +247,7 @@ fn catalog_discovery_across_mounts_and_private_session_tables() {
         };
         assert!(err.message.contains("read-only"), "{sql}: {err}");
     }
-    s.apply_workspace_text("[defaults]\nuse='sample.tpch'")
+    s.apply_workspace_text("[defaults]\ncatalog='sample.tpch'")
         .unwrap();
     let Err(error) = s.query("SELECT * FROM information_schema.missing", &[]) else {
         panic!("Unknown metadata view succeeded")
@@ -545,7 +545,7 @@ fn remote_placement_preserves_session_tables_namespace_and_previous_stream() {
     session
         .apply_workspace_text(
             r#"[defaults]
-use="prod.sales"
+catalog="prod.sales"
 [catalogs.prod]
 type="remote"
 endpoint="https://sg.example.com""#,
@@ -570,7 +570,7 @@ endpoint="https://sg.example.com""#,
     assert_eq!(
         placement,
         [vec![ScalarValue::Utf8(
-            r#"{"endpoint":"https://sg.example.com","workspace":{"version":1,"defaults":{"use":"prod.sales"},"limits":{}}}"#.into()
+            r#"{"endpoint":"https://sg.example.com","workspace":{"version":1,"defaults":{"catalog":"prod.sales"},"limits":{}}}"#.into()
         )]]
     );
     assert_eq!(
@@ -593,7 +593,7 @@ fn remote_placement_handles_recursive_ctes_and_generator_table_functions() {
     session
         .apply_workspace_text(
             r#"[defaults]
-use="prod.sales"
+catalog="prod.sales"
 [catalogs.prod]
 type="remote"
 endpoint="https://sg.example.com""#,
@@ -1011,7 +1011,7 @@ fn explicit_directory_mount_survives_restricted_workspace_updates() {
         TrustPosture::RemoteUntrusted
     ));
     session
-        .apply_workspace_text("[defaults]\nuse='main'")
+        .apply_workspace_text("[defaults]\ncatalog='main'")
         .unwrap();
     assert_eq!(
         rows(&session, "SELECT id FROM orders"),

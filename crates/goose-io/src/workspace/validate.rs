@@ -245,12 +245,12 @@ impl WorkspaceSpec {
     ) -> exn::Result<Vec<LintWarning>, IoError> {
         let isolated = matches!(posture, TrustPosture::UntrustedProject { .. });
         let warnings = self.validate_resources(posture)?;
-        if let Some(selected) = &self.defaults.database {
+        if let Some(selected) = &self.defaults.catalog {
             let (db, _) = selected.split_once('.').unwrap_or((selected, ""));
             let empty = MountRegistry::default();
             let mounts = baseline.filter(|_| !isolated).unwrap_or(&empty);
             if !self.catalogs.contains_key(db) && mounts.resolve(db).is_none() {
-                exn::bail!(IoError::table_not_found("Database is not mounted"));
+                exn::bail!(IoError::table_not_found("Catalog is not mounted"));
             }
         }
         Ok(warnings)
@@ -276,7 +276,7 @@ impl WorkspaceSpec {
             .chain(self.tables.keys())
             .chain(self.views.keys())
             .chain(self.profiles.keys())
-            .chain(&self.defaults.database)
+            .chain(&self.defaults.catalog)
             .any(|name| name.trim().is_empty())
         {
             exn::bail!(IoError::invalid_sql("Empty workspace name"));

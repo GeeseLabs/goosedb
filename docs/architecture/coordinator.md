@@ -24,7 +24,7 @@ The coordinator is the HTTP service that accepts SQL jobs, plans them, runs them
 
 **Output.** Local and remote modes share one output module (`output.rs`). On an interactive terminal, a progress bar appears once a query has run for more than 2 seconds (`Duration::from_secs(2)`); once active, remote polling uses a 150 ms HTTP long-poll interval (`wait_ms=150`).
 
-**Remote mode.** With `--endpoint`, the CLI sends the workspace as JSON with each request, so the coordinator needs no session state. Results come back as Arrow IPC.
+**Remote mode.** With `--connect`, the CLI sends the workspace as JSON with each request, so the coordinator needs no session state. Results come back as Arrow IPC.
 
 ## Jobs
 

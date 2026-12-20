@@ -135,7 +135,11 @@ impl CliError {
     }
 
     pub fn with_remote_location(mut self, body: &serde_json::Value) -> Self {
-        if let Some(site) = body.get("sql_location")
+        let site = body
+            .get("error")
+            .and_then(|err| err.get("sql_location"))
+            .or_else(|| body.get("sql_location"));
+        if let Some(site) = site
             && let Ok(location) = serde::Deserialize::deserialize(site)
         {
             self.sql = Some(Box::new(crate::diagnostic::SqlDiagnostic {
@@ -147,7 +151,11 @@ impl CliError {
     }
 
     pub fn with_remote_detail(mut self, body: &serde_json::Value) -> Self {
-        if let Some(raw) = body.get("error_detail")
+        let raw = body
+            .get("error")
+            .and_then(|err| err.get("detail"))
+            .or_else(|| body.get("error_detail"));
+        if let Some(raw) = raw
             && let Ok(detail) = serde::Deserialize::deserialize(raw)
         {
             self.detail = Some(Box::new(detail));

@@ -236,7 +236,7 @@ async fn handle_http_connection(
     let options = &control.jobs.options;
     let refuses_credential = |path: &str, authorization: Option<&str>| {
         let internal = path.starts_with(WORKER_PREFIX);
-        (path.starts_with("/api/v1/") || path == "/metrics")
+        (path == "/api/v1" || path.starts_with("/api/v1/") || path == "/metrics")
             && !control
                 .auth_state()
                 .may_authenticate(internal, authorization)
@@ -473,7 +473,7 @@ async fn route_with_cors(
             .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             .with_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Timeout-Ms, X-Goose-Coordinator-Id, If-Match",
+                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Timeout-Ms, X-Goose-Coordinator-Id, If-Match, Idempotency-Key",
             )
     } else {
         response
@@ -493,7 +493,11 @@ async fn route_authorized_request(
     let principal = if internal {
         auth.may_authenticate(true, header)
             .then(|| (goose_io::auth::Principal::operator(), None))
-    } else if req.path.starts_with("/api/v1/") || req.path == "/metrics" {
+    } else if req.path == "/api/v1"
+        || req.path.starts_with("/api/v1/")
+        || req.path == "/metrics"
+        || (req.path == "/" && query::prefers_json(&req))
+    {
         auth.caller(header).await
     } else {
         Some((goose_io::auth::Principal::operator(), None))
@@ -545,7 +549,7 @@ async fn route_authorized_request(
     }
     let mut tenant = control.tenant();
     let explicit_tenant = req.headers.get("x-goose-tenant").map(String::as_str);
-    if req.path.starts_with("/api/v1/") {
+    if req.path == "/api/v1" || req.path.starts_with("/api/v1/") {
         let id = explicit_tenant;
         if auth.requires_auth()
             && !principal.scopes.contains("cluster:admin")
@@ -581,17 +585,23 @@ async fn route_authorized_request(
     } else if job_route || query_route {
         let submit = query_route || (req.method == "POST" && req.path == "/api/v1/jobs");
         let allowed = principal.scopes.contains("query:read")
-            || if submit {
-                principal.scopes.contains("query:write")
-            } else {
-                admin
-            };
+            || principal.scopes.contains("query:write")
+            || (!submit && admin);
         if !allowed {
             return req.api_error(&ControlError::access_denied(if submit {
                 "Job submission requires a query scope"
             } else {
-                "Job access requires query:read or cluster:admin"
+                "Job access requires a query scope or cluster:admin"
             }));
+        }
+    } else if req.path == "/api/v1" || (req.path == "/" && query::prefers_json(&req)) {
+        if !principal.scopes.contains("query:read")
+            && !principal.scopes.contains("query:write")
+            && !admin
+        {
+            return req.api_error(&ControlError::access_denied(
+                "API manifest requires a query scope or cluster:admin",
+            ));
         }
     } else if !internal && (req.path.starts_with("/api/v1/") || req.path == "/metrics") {
         let scope = if notebook_route {
@@ -978,10 +988,7 @@ fn drain_worker(id: &str, generation: Option<u64>, control: &ControlPlane) -> Ht
 }
 
 fn unknown_route(req: &ParsedHttpRequest) -> HttpOut {
-    HttpOut::json(
-        404,
-        &json!({ "error": format!("Route not found: {} {}", req.method, req.path) }),
-    )
+    HttpOut::not_found(format!("Route not found: {} {}", req.method, req.path))
 }
 
 #[cfg(feature = "test-utils")]

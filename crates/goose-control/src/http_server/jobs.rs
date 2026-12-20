@@ -36,7 +36,7 @@ use crate::jobs::view::ResultQueryRequest;
 fn error(code: u16, message: impl ToString) -> HttpOut {
     let message = goose_io::redact_uri_in_text(&message.to_string());
     if code == 404 {
-        return HttpOut::json(404, &json!({"error": message}));
+        return HttpOut::not_found(message);
     }
     let error_code = match code {
         400 | 405 | 406 => goose_ir::ErrorCode::InvalidRequest,
@@ -45,10 +45,7 @@ fn error(code: u16, message: impl ToString) -> HttpOut {
         410 => goose_ir::ErrorCode::Expired,
         _ => goose_ir::ErrorCode::Internal,
     };
-    HttpOut::json(
-        code,
-        &json!({"error":message, "error_code":error_code.as_str()}),
-    )
+    HttpOut::error_with_status(code, &ControlError::new(error_code, message))
 }
 fn number(req: &ParsedHttpRequest, key: &str, default: usize) -> exn::Result<usize, ControlError> {
     req.query
@@ -367,7 +364,7 @@ pub(super) fn validate_workspace(req: &ParsedHttpRequest, control: &ControlPlane
                 })
                 .collect::<Vec<_>>();
             body["plan"] =
-                json!({"database":plan.defaults.database,"mounts":mounts,"secrets":secrets});
+                json!({"catalog":plan.defaults.catalog,"mounts":mounts,"secrets":secrets});
             HttpOut::json(200, &body)
         }
         Err(e) => HttpOut::error(&e),
@@ -395,6 +392,21 @@ pub(super) async fn route(
                     Ok(q) => q,
                     Err(e) => return HttpOut::error(&e),
                 };
+                if let Some(raw_key) = req.headers.get("idempotency-key") {
+                    let key = raw_key.trim();
+                    if key.is_empty() {
+                        return error(400, "Idempotency-Key header must not be empty");
+                    }
+                    if let Some(body_key) = &q.idempotency_key
+                        && body_key != key
+                    {
+                        return error(
+                            400,
+                            "Conflicting Idempotency-Key header and body idempotency_key",
+                        );
+                    }
+                    q.idempotency_key = Some(key.to_owned());
+                }
                 if wrong_coordinator && !q.inputs.is_empty() {
                     return error(409, "Job inputs belong to another coordinator");
                 }

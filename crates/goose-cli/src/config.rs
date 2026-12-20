@@ -270,16 +270,22 @@ pub struct CatalogAccessSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct AccessPolicyFile {
+    pub access: AccessPolicyFragment,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccessPolicyFragment {
     pub catalogs: BTreeMap<String, CatalogAccessSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientSection {
-    pub warehouse: Option<String>,
+    pub catalog: Option<String>,
     pub workspace: Option<String>,
     pub scratch_dir: Option<PathBuf>,
-    pub connection: Option<String>,
+    pub connect: Option<String>,
     pub format: Option<crate::cli::OutputFormat>,
 }
 
@@ -444,7 +450,7 @@ pub struct ServerSection {
     pub allow_local_paths: Option<bool>,
     pub read_only: Option<bool>,
     pub cors_allow_origins: Vec<String>,
-    pub warehouse: Option<String>,
+    pub catalog: Option<String>,
     pub workspace: Option<String>,
     pub http: Option<String>,
     pub scratch_dir: Option<PathBuf>,
@@ -561,8 +567,8 @@ impl std::fmt::Debug for ServerSection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerSection")
             .field(
-                "warehouse",
-                &(self.warehouse.as_deref().map(goose_io::redact_uri)),
+                "catalog",
+                &(self.catalog.as_deref().map(goose_io::redact_uri)),
             )
             .field("http", &(self.http))
             .field("allow_local_paths", &(self.allow_local_paths))
@@ -886,7 +892,7 @@ pub fn load_access_policy(
                 ))
             })?;
             let label = path.display().to_string();
-            insert_catalog_rules(&mut catalogs, &mut origins, &parsed.catalogs, &label)?;
+            insert_catalog_rules(&mut catalogs, &mut origins, &parsed.access.catalogs, &label)?;
         }
     }
 

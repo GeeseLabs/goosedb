@@ -865,7 +865,7 @@ pub(crate) async fn route(
     }
 
     let Some(raw_name) = sub.strip_prefix('/').filter(|s| !s.is_empty()) else {
-        return HttpOut::json(404, &json!({ "error": "Not found" }));
+        return HttpOut::not_found("Not found");
     };
     let name = raw_name.to_owned();
 

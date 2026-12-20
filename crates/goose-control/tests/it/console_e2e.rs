@@ -1030,7 +1030,7 @@ async fn job_results_server_view_enforces_max_input_rows_and_bytes_guardrails() 
     .unwrap();
     assert_eq!(over_rows.status, 400);
     let err_body: Value = serde_json::from_slice(&over_rows.body).unwrap();
-    let msg = err_body["error"].as_str().unwrap_or("");
+    let msg = err_body["error"]["message"].as_str().unwrap_or("");
     assert!(
         msg.contains("100 rows") && msg.contains("50 rows"),
         "expected row count and limit in error: {msg}"
@@ -1077,7 +1077,7 @@ async fn job_results_server_view_enforces_max_input_rows_and_bytes_guardrails() 
     .unwrap();
     assert_eq!(over_bytes.status, 400);
     let err_b: Value = serde_json::from_slice(&over_bytes.body).unwrap();
-    let msg_b = err_b["error"].as_str().unwrap_or("");
+    let msg_b = err_b["error"]["message"].as_str().unwrap_or("");
     assert!(
         msg_b.contains("byte limit (64 bytes)"),
         "expected byte limit in error: {msg_b}"

@@ -25,10 +25,10 @@ fn command(home: &Path) -> Command {
         .env("HOME", home)
         .env("COLUMNS", "120")
         .env_remove("GOOSE_WORKSPACE")
-        .env_remove("GOOSE_ENDPOINT")
+        .env_remove("GOOSE_CONNECT")
         .env_remove("GOOSE_TOKEN")
         .env_remove("GOOSE_TOKEN_FILE")
-        .env_remove("GOOSE_WAREHOUSE")
+        .env_remove("GOOSE_CATALOG")
         .env_remove("GOOSE_SERVER_CONFIG")
         .env_remove("GOOSE_ALLOW_LOCAL_PATHS");
     crate::common::clear_agent_env(&mut cmd);
@@ -88,7 +88,7 @@ fn local_workspace_reset_restores_the_startup_mount_and_warehouse() {
     let startup = home.0.join("startup.toml");
     std::fs::write(
         &startup,
-        "[defaults]\nuse='fixture'\n[catalogs.fixture]\ntype='sample'\ndataset='tpch'",
+        "[defaults]\ncatalog='fixture'\n[catalogs.fixture]\ntype='sample'\ndataset='tpch'",
     )
     .unwrap();
     let db = home.0.join("test_warehouse");
@@ -192,7 +192,7 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
         ".headers on;\n.mode box;\n.set max_width 25;\n.perf export 'last profile.html' --no-sql;\n",
         "SELECT sum(v) AS value FROM (VALUES (38),(39)) t(v);\n.perf off;\n.perf on;\nSELECT 88;\n\\q;\n"
     );
-    for args in [&["sql"][..], &["sql", "--endpoint", &endpoint][..]] {
+    for args in [&["sql"][..], &["sql", "--connect", &endpoint][..]] {
         let result = pipe(command(&home.0), args, input);
         let report = home.0.join("last profile.html");
         let html = std::fs::read_to_string(&report).unwrap();
@@ -368,13 +368,13 @@ fn real_terminal_switches_backend_continues_blocks_and_erases_progress() {
         .args([env!("CARGO_BIN_EXE_goose"), &endpoint])
         .current_dir(&home.0)
         .env("HOME", &home.0)
-        .env_remove("GOOSE_ENDPOINT")
+        .env_remove("GOOSE_CONNECT")
         .env_remove("GOOSE_TOKEN")
         .env_remove("GOOSE_TOKEN_FILE")
         .env_remove("GOOSE_SERVER_CONFIG")
         .env_remove("GOOSE_ALLOW_LOCAL_PATHS")
         .env_remove("GOOSE_WORKSPACE")
-        .env_remove("GOOSE_WAREHOUSE")
+        .env_remove("GOOSE_CATALOG")
         .output()
         .unwrap();
     assert!(
@@ -430,7 +430,7 @@ fn local_and_remote_sql_errors_point_to_the_submitted_source() {
             let mut cli = command(&home.0);
             cli.args(["sql", "--no-workspace", "-f", "bad.sql"]);
             if let Some(endpoint) = remote {
-                cli.args(["--endpoint", endpoint]);
+                cli.args(["--connect", endpoint]);
             }
             let output = cli.output().unwrap();
             assert_eq!(output.status.code(), Some(1));
@@ -508,12 +508,12 @@ fn settings_keep_credentials_with_the_named_coordinator() {
     let user_dir = fixture.0.join("config/goose");
     std::fs::create_dir_all(&user_dir).unwrap();
     std::fs::write(user_dir.join("config.toml"),
-        "[client]\nconnection='private'\n[connection.private]\nendpoint='https://a.invalid'\ntoken_file='a.token'\n[connection.public]\nendpoint='https://b.invalid'").unwrap();
+        "[client]\nconnect='private'\n[connection.private]\nendpoint='https://a.invalid'\ntoken_file='a.token'\n[connection.public]\nendpoint='https://b.invalid'").unwrap();
     let project = fixture.0.join("goose.toml");
     let run = |args: &[&str]| {
         command(&fixture.0)
             .env("XDG_CONFIG_HOME", fixture.0.join("config"))
-            .env_remove("GOOSE_CONNECTION")
+            .env_remove("GOOSE_CONNECT")
             .env_remove("GOOSE_NO_CONFIG")
             .env_remove("GOOSE_CONFIG")
             .args(args)
@@ -524,13 +524,13 @@ fn settings_keep_credentials_with_the_named_coordinator() {
     assert!(report.status.success());
     let text = String::from_utf8(report.stdout).unwrap();
     assert!(text.contains("a.token") && text.contains("(user)"));
-    let report = run(&["config", "show", "--connection", "public"]);
+    let report = run(&["config", "show", "--connect", "public"]);
     assert!(report.status.success());
     let text = String::from_utf8(report.stdout).unwrap();
     assert!(text.contains("https://b.invalid") && !text.contains("a.token"));
     for (invalid, reason) in [
         (
-            "[client]\nconnection='private'",
+            "[client]\nconnect='private'",
             "Select the authenticated connection",
         ),
         (
@@ -554,7 +554,7 @@ fn settings_keep_credentials_with_the_named_coordinator() {
         assert!(!error.contains("forbidden-value"));
         assert!(run(&["--no-config", "config", "show"]).status.success());
     }
-    std::fs::write(&project, "[client]\nconnection='public'").unwrap();
+    std::fs::write(&project, "[client]\nconnect='public'").unwrap();
     let report = run(&["sql", "--token", "forbidden-value", "SELECT 1"]);
     let error = String::from_utf8(report.stderr).unwrap();
     assert!(!report.status.success());
@@ -937,7 +937,7 @@ fn workspace_online_contacts_remote_catalogs_only_for_explicit_files() {
             .env("GOOSE_FIXTURE_TOKEN", "fixture-token")
             .env_remove("GOOSE_NO_CONFIG")
             .env_remove("GOOSE_CONFIG")
-            .env_remove("GOOSE_CONNECTION")
+            .env_remove("GOOSE_CONNECT")
             .args(["workspace", "check", "--online"])
             .args(args)
             .output()
@@ -1128,7 +1128,7 @@ fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
         r#"version = 1
 
 [defaults]
-use = "raw"
+catalog = "raw"
 
 [auth.prod_token]
 type = "bearer"
@@ -1242,7 +1242,7 @@ scopes = ["query:read"]
             r#"version = 1
 
 [defaults]
-use = "raw"
+catalog = "raw"
 
 [auth.prod_token]
 type = "bearer"
@@ -1482,15 +1482,12 @@ scopes = ["bad:scope"]
         assert!(scope_err.contains(expected), "{scope_err}");
     }
 
-    // 4. `goose sql --perf --export <file>` confirms the exported path on stderr.
-    let out_html = home.0.join("report.html");
-    let exported = command(&home.0)
+    // 4. `goose sql --perf` runs cleanly and `--export` is removed in favor of `goose perf`.
+    let perf_ok = command(&home.0)
         .args([
             "sql",
             "--no-workspace",
             "--perf",
-            "--export",
-            out_html.to_str().unwrap(),
             "--format",
             "json",
             "-c",
@@ -1498,11 +1495,20 @@ scopes = ["bad:scope"]
         ])
         .output()
         .unwrap();
-    assert!(exported.status.success(), "{exported:?}");
-    let export_stderr = String::from_utf8_lossy(&exported.stderr);
-    assert!(
-        export_stderr.contains("report.html"),
-        "expected export confirmation path on stderr, got: {export_stderr}"
-    );
-    assert!(out_html.is_file());
+    assert!(perf_ok.status.success(), "{perf_ok:?}");
+    let out_html = home.0.join("report.html");
+    let removed_export = command(&home.0)
+        .args([
+            "sql",
+            "--no-workspace",
+            "--perf",
+            "--export",
+            out_html.to_str().unwrap(),
+            "-c",
+            "SELECT 1 AS n",
+        ])
+        .output()
+        .unwrap();
+    assert!(!removed_export.status.success());
+    assert!(!out_html.exists());
 }

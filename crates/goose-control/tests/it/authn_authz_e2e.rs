@@ -61,7 +61,7 @@ async fn request(
     if response.status == 429 {
         assert_eq!(response.headers["retry-after"], "1");
         assert_eq!(
-            serde_json::from_slice::<Value>(&response.body).unwrap()["error_code"],
+            serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"],
             "quota_exceeded"
         );
     }
@@ -130,13 +130,39 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
     let plane = control(Authenticator::Static(table));
     let http_server = crate::common::TestHttpServer::start(plane).await;
     let base = http_server.url();
-    for path in ["/", "/healthz", "/readyz"] {
+    assert_eq!(
+        http_request("GET", &format!("{base}/"), None, &[("Accept", "text/html")])
+            .await
+            .unwrap()
+            .status,
+        200
+    );
+    assert_eq!(request(&base, "GET", "/", "", None, None).await.0, 401);
+    for path in ["/healthz", "/readyz"] {
         assert_eq!(request(&base, "GET", path, "", None, None).await.0, 200);
     }
-    for path in ["/metrics", "/api/v1/jobs", "/api/v1/cluster/autoscaler"] {
+    for path in [
+        "/api/v1",
+        "/metrics",
+        "/api/v1/jobs",
+        "/api/v1/cluster/autoscaler",
+    ] {
         for token in ["", "unknown"] {
             assert_eq!(request(&base, "GET", path, token, None, None).await.0, 401);
         }
+    }
+    assert_eq!(
+        request(&base, "GET", "/api/v1", "inactive-fixture", None, None)
+            .await
+            .0,
+        403
+    );
+    for token in ["first", "writer-fixture", "operator"] {
+        assert_eq!(
+            request(&base, "GET", "/api/v1", token, None, None).await.0,
+            200,
+            "{token}"
+        );
     }
     for path in [
         "/metrics",
@@ -324,12 +350,45 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
         ("GET", format!("{owned}/results")),
         ("DELETE", owned.clone()),
     ] {
-        for token in ["inactive-fixture", "writer-fixture"] {
-            assert_eq!(
-                request(&base, method, &path, token, None, None).await.0,
-                403
-            );
-        }
+        assert_eq!(
+            request(&base, method, &path, "inactive-fixture", None, None)
+                .await
+                .0,
+            403
+        );
+    }
+    // `writer-fixture` holds only `query:write` for the same subject/tenant (`first`/`blue`), so
+    // it can list, inspect, read results, and cancel its own subject's jobs, while remaining
+    // isolated from other subjects' jobs (`404`) and blocked from submitting read queries (`403`).
+    for (method, path) in [
+        ("GET", jobs.to_owned()),
+        ("GET", owned.clone()),
+        ("GET", format!("{owned}/results")),
+        ("DELETE", owned.clone()),
+    ] {
+        assert_eq!(
+            request(&base, method, &path, "writer-fixture", None, None)
+                .await
+                .0,
+            200,
+            "{method} {path}"
+        );
+    }
+    let other_job = format!("{jobs}/{}", ids[1]);
+    for (method, op) in [("GET", ""), ("GET", "/results"), ("DELETE", "")] {
+        assert_eq!(
+            request(
+                &base,
+                method,
+                &format!("{other_job}{op}"),
+                "writer-fixture",
+                None,
+                None
+            )
+            .await
+            .0,
+            404
+        );
     }
     for sql in [
         "SELECT 1",
@@ -1018,7 +1077,7 @@ async fn sql_views_hide_definitions_and_require_invoker_access() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = format!(
         r#"[defaults]
-use="lake.sales"
+catalog="lake.sales"
 [catalogs.lake]
 type="iceberg"
 uri={}

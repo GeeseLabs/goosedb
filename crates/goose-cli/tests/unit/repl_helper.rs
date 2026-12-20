@@ -128,7 +128,7 @@ fn local_completion_supplies_the_catalog_when_matching_a_table_leaf() {
     let db = goose_dataframe::Database::open(":memory:", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();
     session
-        .apply_workspace_text("[defaults]\nuse='sample'")
+        .apply_workspace_text("[defaults]\ncatalog='sample'")
         .unwrap();
     let snapshot = CatalogSnapshot::local(&session);
     let helper = GooseReplHelper::new(|| snapshot.clone(), false);

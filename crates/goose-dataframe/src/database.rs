@@ -182,7 +182,7 @@ impl Database {
             }
             workspace
                 .defaults
-                .database
+                .catalog
                 .get_or_insert_with(|| "main".into());
         }
         ctx = ctx.with_restricted_runtime(restricted);
@@ -1042,7 +1042,7 @@ mod placement {
 
         /// Prepare SQL and the wire `WorkspaceSpec` for a resolved remote route:
         /// expands deferred remote workspace views and qualifies unqualified references
-        /// using `defaults.use` so standard queries do not require `workspace:override`.
+        /// using `defaults.catalog` so standard queries do not require `workspace:override`.
         pub fn prepare_remote_sql(
             &self,
             sql: &str,
@@ -1063,7 +1063,7 @@ mod placement {
             let prepared = goose_sql::prepare_remote_sql(
                 sql,
                 &goose_sql::RemoteRewriteContext {
-                    default_db: route.workspace.defaults.database.as_deref(),
+                    default_db: route.workspace.defaults.catalog.as_deref(),
                     known_catalogs: &known_catalogs,
                     session_tables: &session_tables,
                     remote_views: &remote_views,
@@ -1072,7 +1072,7 @@ mod placement {
             .map_err(DataFrameError::from_sql)?;
             let mut wire_workspace = route.workspace.clone();
             if prepared.default_db_applied {
-                wire_workspace.defaults.database = None;
+                wire_workspace.defaults.catalog = None;
             }
             Ok((prepared.sql, wire_workspace))
         }
@@ -1127,7 +1127,7 @@ mod placement {
         let sources = goose_sql::statement_sources(sql).map_err(DataFrameError::from_sql)?;
         let default = spec
             .defaults
-            .database
+            .catalog
             .as_deref()
             .and_then(|n| n.split('.').next());
         let mut local = false;

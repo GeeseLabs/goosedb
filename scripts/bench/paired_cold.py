@@ -130,7 +130,7 @@ def run_worker(args: argparse.Namespace) -> None:
         import pygoose
 
         db = pygoose.connect(
-            workspace="[catalogs.data]\ntype='directory'\nuri=" + json.dumps(str(parquet_dir)) + "\n[defaults]\nuse='data'",
+            workspace="[catalogs.data]\ntype='directory'\nuri=" + json.dumps(str(parquet_dir)) + "\n[defaults]\ncatalog='data'",
             num_threads=args.threads,
             memory_limit_bytes=budget_bytes,
         )

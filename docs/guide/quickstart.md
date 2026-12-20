@@ -160,7 +160,7 @@ with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluste
 ```
 
 ```sh
-goose sql --endpoint http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
+goose sql --connect http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
 ```
 
 The coordinator may handle a small query itself. Compose starts two workers up front. [Check whether a query used both](./cluster/operations-runbook.md). For a cold start and idle drain, try the [local scaling test](./cluster/coordinator-and-workers.md).

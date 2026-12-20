@@ -125,7 +125,7 @@ impl Settings {
                     || table.contains_key("pool")
                     || table.contains_key("server")
                     || parsed.connection.values().any(|c| c.token_file.is_some())
-                    || parsed.client.warehouse.is_some()
+                    || parsed.client.catalog.is_some()
                     || parsed.client.workspace.is_some()
                     || parsed.client.scratch_dir.is_some()
                     || parsed.cache.cache_dir.is_some()

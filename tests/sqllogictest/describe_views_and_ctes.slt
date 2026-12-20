@@ -6,17 +6,17 @@ CREATE TEMP TABLE describe_types (id BIGINT NOT NULL, tiny TINYINT, small SMALLI
 query TTTT
 DESCRIBE describe_types
 ----
-id INT64 false false
-tiny INT8 true false
-small INT16 true false
+id BIGINT false false
+tiny TINYINT true false
+small SMALLINT true false
 utiny UINT8 true false
 usmall UINT16 true false
 uint UINT32 false false
 ubig UINT64 true false
-r FLOAT32 true false
-f FLOAT64 true false
+r REAL true false
+f DOUBLE true false
 price DECIMAL(10,2) false false
-label UTF8 true false
+label VARCHAR true false
 flag BOOLEAN true false
 d DATE true false
 ts TIMESTAMP true false
@@ -40,26 +40,26 @@ CREATE TEMP TABLE "DescribeCase" ("Mixed" INT, plain VARCHAR NOT NULL)
 query TTTT
 DESCRIBE "DescribeCase"
 ----
-Mixed INT32 true false
-plain UTF8 false false
+Mixed INTEGER true false
+plain VARCHAR false false
 
 query TTTT
 DESC TABLE "DescribeCase"
 ----
-Mixed INT32 true false
-plain UTF8 false false
+Mixed INTEGER true false
+plain VARCHAR false false
 
 query TTTT
 SHOW COLUMNS FROM "DescribeCase"
 ----
-Mixed INT32 true false
-plain UTF8 false false
+Mixed INTEGER true false
+plain VARCHAR false false
 
 query TTTT
 SHOW FIELDS IN "DescribeCase"
 ----
-Mixed INT32 true false
-plain UTF8 false false
+Mixed INTEGER true false
+plain VARCHAR false false
 
 statement ok
 CREATE TEMP TABLE Describe_Folded (Value BIGINT)
@@ -67,12 +67,12 @@ CREATE TEMP TABLE Describe_Folded (Value BIGINT)
 query TTTT
 DESCRIBE DESCRIBE_FOLDED
 ----
-value INT64 true false
+value BIGINT true false
 
 query TTTT
 DESCRIBE "describe_folded"
 ----
-value INT64 true false
+value BIGINT true false
 
 statement error TableNotFound
 DESCRIBE "Describe_Folded"
@@ -88,12 +88,12 @@ CREATE TEMP TABLE describe_derived AS SELECT id, id + 1 AS next_id, CAST(NULL AS
 query TTTT
 DESCRIBE describe_derived
 ----
-id INT64 false false
-next_id INT64 false false
+id BIGINT false false
+next_id BIGINT false false
 no_day DATE true false
-widened INT32 true false
+widened INTEGER true false
 unsigned_sum UINT16 true false
-shout UTF8 true false
+shout VARCHAR true false
 
 # DESCRIBE accepts a table name or a quoted location, not a query. The result shape of a query
 # is available without creating a table.
@@ -128,7 +128,7 @@ describe_view view  NULL NULL
 query TTTT
 DESCRIBE describe_view
 ----
-key_id INT64 false false
+key_id BIGINT false false
 
 query I
 SELECT COUNT(key_id) FROM describe_view

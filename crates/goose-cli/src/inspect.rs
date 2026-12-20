@@ -18,7 +18,6 @@ use std::io::Write;
 use std::path::Path;
 
 use clap::Args;
-use clap::ValueEnum;
 use goose_control::FieldDto;
 use goose_control::catalog::schema_to_field_dtos;
 use goose_control::scalar_to_json;
@@ -28,6 +27,8 @@ use goose_ir::ScalarValue;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::cli::ConfigFiles;
+use crate::cli::OutputFormat;
 use crate::error::CliError;
 use crate::output::AGENT_MAX_PAYLOAD_BYTES;
 use crate::output::bound_agent_rows;
@@ -37,26 +38,25 @@ const DEFAULT_MAX_SCAN_ROWS: usize = 100_000;
 
 #[derive(Debug, Args)]
 pub struct Inspect {
-    /// Local file, directory or qualified workspace relation
+    /// Local path, remote URI, or workspace table/view/catalog relation
     target: String,
-    #[arg(long, value_enum, default_value = "text")]
-    format: Format,
+    /// Output format (json/jsonl/agent emit structured JSON; tabular formats emit text summary)
+    #[arg(long, value_enum)]
+    format: Option<OutputFormat>,
     /// Maximum preview rows across the whole target (zero omits row data)
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=1000))]
     sample: u32,
     /// Maximum rows scanned per relation for column statistics (zero scans all rows)
     #[arg(long, default_value_t = DEFAULT_MAX_SCAN_ROWS)]
     max_scan_rows: usize,
-    /// Choose a Goosefile for a named relation
+    /// Choose a Goosefile for a workspace relation or remote URI auth
     #[arg(short = 'w', long)]
     workspace: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Format {
-    Text,
-    Json,
-    Agent,
+    /// Select a named workspace profile overlay (env: GOOSE_PROFILE)
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
+    #[command(flatten)]
+    files: ConfigFiles,
 }
 
 #[derive(Default)]
@@ -278,21 +278,38 @@ fn files(root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
     Ok(paths)
 }
 
-pub fn run(args: Inspect) -> exn::Result<(), CliError> {
-    // A quoted relation can also resolve to an implicit file scan.
-    if args.target.contains("://") || args.target.contains(['*', '?', '[']) {
+fn uri_reader(uri: &str) -> Option<&'static str> {
+    let without_fragment = uri.split('#').next().unwrap_or(uri);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    reader(Path::new(without_query))
+}
+
+pub async fn run(args: Inspect) -> exn::Result<(), CliError> {
+    let is_remote =
+        goose_io::is_remote_uri(&args.target) || goose_sample::is_sample_uri(&args.target);
+    let glob_target = if is_remote {
+        args.target.split('?').next().unwrap_or(&args.target)
+    } else {
+        args.target.as_str()
+    };
+    if glob_target.contains(['*', '?', '[']) {
         exn::bail!(CliError::invalid_arg(
-            "Expected a local path or workspace relation without glob characters"
+            "Expected a local path, remote URI, or workspace relation without glob characters"
         ));
     }
     let mut remaining = args.sample as usize;
     let max_scan_rows = args.max_scan_rows;
-    let agent_bounds = matches!(args.format, Format::Agent);
+    let format = args.format.unwrap_or(OutputFormat::Table);
+    let agent_bounds = matches!(format, OutputFormat::Agent);
     let target = Path::new(&args.target);
     let mut relations = Vec::new();
-    if target
-        .try_exists()
-        .map_err(|e| CliError::invalid_arg(format!("Cannot inspect target: {e}")))?
+    if !is_remote
+        && target
+            .try_exists()
+            .map_err(|e| CliError::invalid_arg(format!("Cannot inspect target: {e}")))?
     {
         let db = Database::open(":memory:", DatabaseOptions::default())
             .map_err(CliError::from_dataframe)?;
@@ -322,26 +339,29 @@ pub fn run(args: Inspect) -> exn::Result<(), CliError> {
     } else {
         let settings = crate::config::client::ClientSettings::resolve(
             &crate::cli::SqlOptions {
+                remote: crate::cli::ConnectionArgs {
+                    files: args.files,
+                    ..Default::default()
+                },
                 workspace: args.workspace,
+                profile: args.profile.clone(),
                 ..Default::default()
             },
             false,
             false,
         )?;
-        let selected_profile = crate::workspace::profile(None);
-        let spec = settings
-            .workspace
-            .as_deref()
-            .map(|path| {
-                goose_io::workspace::load_from_path(
-                    path,
-                    selected_profile.as_deref(),
+        let spec = if settings.workspace.is_some() {
+            Some(
+                crate::workspace::load_with_profile(
+                    settings.workspace.as_deref(),
+                    args.profile.as_deref(),
                     goose_io::workspace::TrustPosture::TrustedHost,
                 )
-                .map(|loaded| loaded.spec)
-                .map_err(CliError::from_io)
-            })
-            .transpose()?;
+                .await?,
+            )
+        } else {
+            None
+        };
         let db = Database::open(
             ":memory:",
             DatabaseOptions {
@@ -350,30 +370,48 @@ pub fn run(args: Inspect) -> exn::Result<(), CliError> {
             },
         )
         .map_err(CliError::from_dataframe)?;
-        let relation = crate::repl::quote_table(&args.target)?;
+        let source = if is_remote {
+            let quoted = args.target.replace('\'', "''");
+            match uri_reader(&args.target) {
+                Some(function) => format!("{function}('{quoted}')"),
+                None => format!("'{quoted}'"),
+            }
+        } else {
+            crate::repl::quote_table(&args.target)?
+        };
+        let display_target = if is_remote {
+            goose_io::redact_uri(&args.target)
+        } else {
+            args.target.clone()
+        };
         relations.push(scan(
             &db,
-            args.target.clone(),
-            &relation,
+            display_target,
+            &source,
             &mut remaining,
             max_scan_rows,
             agent_bounds,
         )?);
     }
+    let report_target = if is_remote {
+        goose_io::redact_uri(&args.target)
+    } else {
+        args.target
+    };
     let report = Report {
         version: 1,
-        target: args.target,
+        target: report_target,
         row_count: relations.iter().map(|r| r.row_count).sum(),
         relations,
     };
     let mut out = io::stdout().lock();
-    match args.format {
-        Format::Text => report.text(&mut out),
-        Format::Json | Format::Agent => {
+    match format {
+        OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Agent => {
             serde_json::to_writer(&mut out, &report)
                 .map_err(|_| CliError::internal("Cannot serialize inspection"))?;
             writeln!(out)
         }
+        _ => report.text(&mut out),
     }
     .map_err(CliError::from_output)?;
     Ok(())

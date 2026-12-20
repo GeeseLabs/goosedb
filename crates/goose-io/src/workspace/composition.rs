@@ -250,7 +250,7 @@ fn validate_section_patches(
 
 impl WorkspaceDefaults {
     fn overlay(&mut self, other: Self) {
-        self.database = other.database.or(self.database.take());
+        self.catalog = other.catalog.or(self.catalog.take());
         self.timezone = other.timezone.or(self.timezone.take());
         self.stage_execution_mode = other
             .stage_execution_mode
@@ -461,11 +461,7 @@ fn visit_fields(value: &Value, prefix: &str, visit: &mut impl FnMut(&str)) {
             if prefix.is_empty() && matches!(key.as_str(), "profiles" | "include") {
                 continue;
             }
-            let key = if prefix == "/defaults" && key == "database" {
-                "use".to_owned()
-            } else {
-                key.replace('~', "~0").replace('/', "~1")
-            };
+            let key = key.replace('~', "~0").replace('/', "~1");
             visit_fields(child, &format!("{prefix}/{key}"), visit);
         }
     } else if !value.is_null() {

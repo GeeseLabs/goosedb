@@ -101,7 +101,7 @@ secret_access_key={literal="fixture-key"}"#,
 #[tokio::test]
 async fn load_with_profile_applies_flag_and_env_overlay() {
     let content = r#"[defaults]
-use = "curated"
+catalog = "curated"
 
 [catalogs.curated]
 type = "iceberg"

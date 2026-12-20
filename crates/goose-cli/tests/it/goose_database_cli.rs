@@ -22,8 +22,8 @@ use crate::common::CliFixture;
 
 fn goose() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
-    cmd.env_remove("GOOSE_ENDPOINT")
-        .env_remove("GOOSE_WAREHOUSE")
+    cmd.env_remove("GOOSE_CONNECT")
+        .env_remove("GOOSE_CATALOG")
         .env_remove("GOOSE_SERVER_CONFIG")
         .env_remove("GOOSE_ALLOW_LOCAL_PATHS");
     crate::common::clear_agent_env(&mut cmd);
@@ -88,7 +88,7 @@ fn directory_warehouse_goose_tables_repl_commands_and_scripts_share_storage() {
     assert_eq!(file.write_options().compression.as_deref(), Some("lz4"));
     let result = stdout(
         goose()
-            .env("GOOSE_WAREHOUSE", path)
+            .env("GOOSE_CATALOG", path)
             .args([
                 "sql",
                 "-c",
@@ -127,7 +127,7 @@ fn directory_warehouse_and_startup_sql_are_available_to_local_queries() {
     std::fs::write(
         &setup,
         format!(
-            "[defaults]\nuse='data'\n[catalogs.data]\ntype='directory'\nuri={}\nread_only=false",
+            "[defaults]\ncatalog='data'\n[catalogs.data]\ntype='directory'\nuri={}\nread_only=false",
             serde_json::to_string(&warehouse).unwrap()
         ),
     )
@@ -155,7 +155,7 @@ fn named_iceberg_writes_survive_independent_cli_processes() {
     std::fs::write(
         &workspace,
         format!(
-            "[defaults]\nuse='lake.sales'\n[catalogs.lake]\ntype='iceberg'\nuri={}\nread_only=false",
+            "[defaults]\ncatalog='lake.sales'\n[catalogs.lake]\ntype='iceberg'\nuri={}\nread_only=false",
             serde_json::to_string(&root).unwrap()
         ),
     )
@@ -395,7 +395,7 @@ type="directory"
 uri="./store"
 read_only=false
 [defaults]
-use="db""#,
+catalog="db""#,
     )
     .unwrap();
 

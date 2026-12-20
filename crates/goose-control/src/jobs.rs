@@ -1614,7 +1614,7 @@ impl JobManager {
         let active_db = req
             .workspace
             .as_ref()
-            .and_then(|w| w.defaults.database.as_deref())
+            .and_then(|w| w.defaults.catalog.as_deref())
             .map(str::to_ascii_lowercase);
 
         {

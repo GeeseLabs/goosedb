@@ -240,28 +240,12 @@ fn job_commands_accept_references_and_tags() {
     for args in [
         &["goose", "job", "wait", "@last"][..],
         &["goose", "job", "result", "sg:job_1", "--format", "jsonl"],
-        &["goose", "job", "--tag", "daily", "preview"],
+        &["goose", "job", "preview", "@daily"],
         &[
             "goose",
             "job",
             "sql",
             "@daily",
-            "SELECT count(*) FROM prior",
-        ],
-        &[
-            "goose",
-            "job",
-            "sql",
-            "--tag",
-            "daily",
-            "SELECT count(*) FROM prior",
-        ],
-        &[
-            "goose",
-            "job",
-            "--tag",
-            "daily",
-            "sql",
             "SELECT count(*) FROM prior",
         ],
         &["goose", "job", "fetch", "job_1", "--cache-disk", "1GiB"],
@@ -273,6 +257,7 @@ fn job_commands_accept_references_and_tags() {
     for args in [
         &["goose", "job", "wait", "SG:job_1"][..],
         &["goose", "job", "sql", "SELECT 1"],
+        &["goose", "job", "--tag", "daily", "preview"],
         &["goose", "sql", "--tag", "daily", "SELECT 1"],
     ] {
         assert!(parse_cli_from(args.iter().copied()).is_err(), "{args:?}");

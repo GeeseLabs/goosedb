@@ -30,8 +30,8 @@ fn goose(root: &Path) -> Command {
         .env("HOME", root)
         .env("GOOSE_NO_CONFIG", "true")
         .env_remove("GOOSE_WORKSPACE")
-        .env_remove("GOOSE_WAREHOUSE")
-        .env_remove("GOOSE_ENDPOINT")
+        .env_remove("GOOSE_CATALOG")
+        .env_remove("GOOSE_CONNECT")
         .env_remove("GOOSE_TOKEN");
     crate::common::clear_agent_env(&mut command);
     command
@@ -139,22 +139,11 @@ fn inspect_workspace_measures_all_rows_independently_of_preview() {
 }
 
 #[test]
-fn agent_preview_is_bounded_and_evidence_contains_the_full_result() {
+fn agent_preview_is_bounded_and_rejects_removed_evidence_flag() {
     let home = CliFixture::new();
     let root = &home.0;
     let sql = "SELECT i AS n FROM generate_series(1, 105) s(i) ORDER BY i";
-    let output = run(
-        root,
-        &[
-            "sql",
-            "--format",
-            "agent",
-            "--evidence-out",
-            "proof",
-            "-c",
-            sql,
-        ],
-    );
+    let output = run(root, &["sql", "--format", "agent", "-c", sql]);
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(text.lines().count(), 1);
     let object: Value = serde_json::from_str(&text).unwrap();
@@ -165,19 +154,6 @@ fn agent_preview_is_bounded_and_evidence_contains_the_full_result() {
     assert_eq!(object["truncated"], true);
     assert_eq!(object["rows"][99], json!([100]));
     assert!(object["summary"]["wall_ms"].is_number());
-    let proof = root.join("proof");
-    assert_eq!(
-        fs::read_to_string(proof.join("query.sql")).unwrap().trim(),
-        sql
-    );
-    let meta: Value =
-        serde_json::from_slice(&fs::read(proof.join("metadata.json")).unwrap()).unwrap();
-    assert_eq!(meta["schema"], object["schema"]);
-    assert_eq!(meta["returned_rows"], 105);
-    assert_eq!(meta["truncated"], false);
-    let rows = fs::read_to_string(proof.join("rows.jsonl")).unwrap();
-    assert_eq!(rows.lines().count(), 105);
-    assert_eq!(rows.lines().last(), Some("[105]"));
     assert!(
         !goose(root)
             .args(["sql", "--evidence-out", "proof", "-c", "SELECT 77"])
@@ -186,58 +162,12 @@ fn agent_preview_is_bounded_and_evidence_contains_the_full_result() {
             .status
             .success()
     );
-    assert_eq!(fs::read_to_string(proof.join("rows.jsonl")).unwrap(), rows);
     let empty = report(
         root,
         &["--format", "agent", "-c", "SELECT 1 AS n WHERE false"],
     );
     assert_eq!(empty["rows"], json!([]));
     assert_eq!(empty["truncated"], false);
-}
-
-#[test]
-fn evidence_rejects_sensitive_or_invalid_input_without_partial_files() {
-    let home = CliFixture::new();
-    let root = &home.0;
-    fs::write(
-        root.join("input.csv"),
-        "label\nordinary\nBearer example-canary\n",
-    )
-    .unwrap();
-    for sql in [
-        "SELECT 1; SELECT 2",
-        "CREATE VIEW temp_view AS SELECT 1",
-        "SELECT * FROM absent_source",
-        "SELECT 'example-canary' AS password",
-        "SELECT * FROM read_csv('./input.csv')",
-    ] {
-        let out = goose(root)
-            .args(["sql", "--evidence-out", "proof", "-c", sql])
-            .output()
-            .unwrap();
-        assert!(!out.status.success(), "{sql}");
-        assert!(!String::from_utf8_lossy(&out.stderr).contains("example-canary"));
-        assert!(out.stdout.is_empty());
-        assert!(!root.join("proof").exists());
-        assert!(!fs::read_dir(root).unwrap().flatten().any(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with(".goose-evidence-")
-        }));
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(root, root.join("alias")).unwrap();
-        assert!(
-            !goose(root)
-                .args(["sql", "--evidence-out", "alias/proof", "-c", "SELECT 1"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        assert!(!root.join("proof").exists());
-    }
 }
 
 #[test]
@@ -430,22 +360,6 @@ fn symlinks_escaping_the_working_directory_are_rejected() {
         "{}",
         String::from_utf8_lossy(&scratch.stderr)
     );
-    let evidence = goose(root)
-        .args([
-            "sql",
-            "--evidence-out",
-            "evil/tmp/goose-evil-proof",
-            "-c",
-            "SELECT 1",
-        ])
-        .output()
-        .unwrap();
-    assert!(!evidence.status.success());
-    assert!(
-        String::from_utf8_lossy(&evidence.stderr).contains("Symlink in local path"),
-        "{}",
-        String::from_utf8_lossy(&evidence.stderr)
-    );
     let input = goose(root)
         .args([
             "sql",
@@ -473,7 +387,7 @@ fn remote_job_can_feed_multiple_parameterized_queries() {
         root,
         &[
             "sql",
-            "--endpoint",
+            "--connect",
             &endpoint,
             "--format",
             "agent",
@@ -486,7 +400,7 @@ fn remote_job_can_feed_multiple_parameterized_queries() {
         root,
         &[
             "sql",
-            "--endpoint",
+            "--connect",
             &endpoint,
             "--input",
             &format!("prior={id}"),
@@ -517,24 +431,20 @@ fn remote_agent_evidence_omits_connection_configuration() {
         root,
         &[
             "sql",
-            "--endpoint",
+            "--connect",
             &endpoint,
             "--token",
             "fixture-only",
             "--format",
             "agent",
-            "--evidence-out",
-            "proof",
             "-c",
             "SELECT 42 AS answer",
         ],
     );
     assert_eq!(result["rows"], json!([[42]]));
-    for entry in fs::read_dir(root.join("proof")).unwrap() {
-        let text = fs::read_to_string(entry.unwrap().path()).unwrap();
-        assert!(!text.contains("fixture-only"));
-        assert!(!text.contains(&endpoint));
-    }
+    let text = serde_json::to_string(&result).unwrap();
+    assert!(!text.contains("fixture-only"));
+    assert!(!text.contains(&endpoint));
 }
 
 #[test]
@@ -592,7 +502,7 @@ fn agent_bounds_long_values_scan_rows_and_escapes_special_paths() {
     assert_eq!(capped_rel["stats_truncated"], true);
     assert_eq!(capped_rel["truncated"], true);
 
-    // SQL --format agent truncates long values while --evidence-out preserves full untruncated
+    // SQL --format agent truncates long values while --format jsonl preserves full untruncated
     // rows.
     let sql_out = report(
         root,
@@ -600,8 +510,6 @@ fn agent_bounds_long_values_scan_rows_and_escapes_special_paths() {
             "sql",
             "--format",
             "agent",
-            "--evidence-out",
-            "long_proof",
             "-c",
             "SELECT repeat('a', 2048) AS blob",
         ],
@@ -612,8 +520,18 @@ fn agent_bounds_long_values_scan_rows_and_escapes_special_paths() {
         blob_preview.contains("...[truncated, 2048 chars]"),
         "{blob_preview}"
     );
-    let evidence_rows = fs::read_to_string(root.join("long_proof/rows.jsonl")).unwrap();
-    assert!(evidence_rows.contains(&"a".repeat(2048)));
+    let full_out = run(
+        root,
+        &[
+            "sql",
+            "--format",
+            "jsonl",
+            "-c",
+            "SELECT repeat('a', 2048) AS blob",
+        ],
+    );
+    let full_rows = String::from_utf8(full_out.stdout).unwrap();
+    assert!(full_rows.contains(&"a".repeat(2048)));
 }
 
 #[test]
@@ -645,7 +563,7 @@ sf = 0.01
         r#"
 version = 1
 [defaults]
-use = "cli_cat"
+catalog = "cli_cat"
 [catalogs.cli_cat]
 type = "sample"
 dataset = "market"
@@ -657,7 +575,7 @@ sf = 0.01
         root,
         &[
             "sql",
-            "--endpoint",
+            "--connect",
             &endpoint,
             "--token",
             "fixture-only",

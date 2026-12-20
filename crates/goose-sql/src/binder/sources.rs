@@ -45,7 +45,7 @@ pub struct RemoteRewriteContext<'a> {
 pub struct PreparedRemoteSql {
     pub sql: String,
     /// True when `default_db` was absorbed into the rewritten SQL (or not needed),
-    /// so the client does not need to send `workspace.defaults.database` on the wire.
+    /// so the client does not need to send `workspace.defaults.catalog` on the wire.
     pub default_db_applied: bool,
 }
 

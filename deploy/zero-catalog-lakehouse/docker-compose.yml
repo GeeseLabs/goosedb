@@ -123,7 +123,7 @@ services:
     environment:
       <<: *env
       GOOSE_TOKEN: "${GOOSE_CLIENT_TOKEN:-goose-lakehouse-token}"
-      GOOSE_ENDPOINT: http://goose:8080
+      GOOSE_CONNECT: http://goose:8080
     command: ["up", "/etc/gooseflow/models.sql", "--watch", "-w", "/etc/goose/Goosefile.toml", "--token-env", "GOOSE_TOKEN", "--poll-interval-ms", "5000"]
     volumes:
       - *config
@@ -138,7 +138,7 @@ services:
     environment:
       <<: *env
       GOOSE_TOKEN: "${GOOSE_CLIENT_TOKEN:-goose-lakehouse-token}"
-      GOOSE_ENDPOINT: http://goose:8080
+      GOOSE_CONNECT: http://goose:8080
     command: ["up", "/etc/gooseflow/views.sql", "--watch", "-w", "/etc/goose/Goosefile.toml", "--token-env", "GOOSE_TOKEN", "--poll-interval-ms", "5000"]
     volumes:
       - *config

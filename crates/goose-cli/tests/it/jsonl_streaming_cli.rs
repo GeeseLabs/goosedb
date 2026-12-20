@@ -140,7 +140,7 @@ fn cli_remote_format_jsonl_and_ndjson_stream_clean_objects() {
     let submit = Command::new(bin)
         .env("XDG_CONFIG_HOME", &cfg_home)
         .env("HOME", &cfg_home)
-        .args(["sql", "--endpoint", &url, "-c", &sql, "--format", "jsonl"])
+        .args(["sql", "--connect", &url, "-c", &sql, "--format", "jsonl"])
         .output()
         .unwrap();
     drop(srv);

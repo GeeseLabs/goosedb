@@ -105,7 +105,7 @@ fn sample_queries_use_session_tables_and_explicit_mounts_first() {
     ctx.execute_etl_sql("DROP TABLE lineitem").unwrap();
     ctx.edit_workspace(
         r#"[defaults]
-use="tiny"
+catalog="tiny"
 [catalogs.tiny]
 type="sample"
 dataset="tpch"
@@ -132,9 +132,10 @@ dataset="market""#,
 #[test]
 fn workspace_preserves_implicit_sample_and_requires_delegated_credentials() {
     let mut ctx = SessionContext::new();
-    ctx.edit_workspace("[defaults]\nuse='sample.tpch'").unwrap();
+    ctx.edit_workspace("[defaults]\ncatalog='sample.tpch'")
+        .unwrap();
     assert_eq!(
-        ctx.workspace().defaults.database.as_deref(),
+        ctx.workspace().defaults.catalog.as_deref(),
         Some("sample.tpch")
     );
     assert_eq!(
@@ -226,7 +227,7 @@ fn sample_import_preflights_conflicts_and_respects_target_options() {
     );
     ctx.edit_workspace(
         r#"[defaults]
-use="tpch"
+catalog="tpch"
 [catalogs.tpch]
 type="sample"
 dataset="tpch"
@@ -351,7 +352,7 @@ fn sample_load_rejects_invalid_destinations_and_qualifies_active_database() {
     std::fs::create_dir_all(&root).unwrap();
     ctx.edit_workspace(&format!(
         r#"[defaults]
-use="lake"
+catalog="lake"
 [catalogs.lake]
 type="directory"
 uri="{}"

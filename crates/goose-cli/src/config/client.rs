@@ -24,6 +24,7 @@ use crate::cli::SqlOptions;
 use crate::error::CliError;
 use crate::platform;
 
+#[derive(Clone)]
 struct Value<T> {
     value: T,
     source: String,
@@ -45,7 +46,7 @@ enum Credential {
 
 pub struct ClientSettings {
     pub workspace_explicit: bool,
-    pub warehouse: Option<String>,
+    pub catalog: Option<String>,
     pub workspace: Option<String>,
     pub format: OutputFormat,
     pub no_header: bool,
@@ -57,7 +58,7 @@ pub struct ClientSettings {
     pub scratch: Option<PathBuf>,
     pub cache: goose_io::CacheSettings,
     pub connection_label: String,
-    /// Named connection or Flock selected for remote execution, if any.
+    /// Named connection or Flock target selected for remote execution, if any.
     pub connection: Option<String>,
     pub editor: crate::repl::EditorSettings,
     pub expanded: crate::config::ExpandedMode,
@@ -69,6 +70,53 @@ pub struct ClientSettings {
     endpoint: Option<String>,
     credential: Option<Credential>,
     rows: Vec<(&'static str, String, String)>,
+}
+
+fn is_http_target(target: &str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
+}
+
+/// Resolve a remote `--connect` / `.connect` target (`http(s)://...`, `flock://<name>`, or
+/// `[connection.<name>]`) into a `CoordinatorTarget`.
+pub(crate) fn resolve_remote_target(
+    target: &str,
+    explicit_token: Option<String>,
+    files: &crate::cli::ConfigFiles,
+) -> exn::Result<Option<crate::config::CoordinatorTarget>, CliError> {
+    if is_http_target(target) {
+        return Ok(Some(crate::config::CoordinatorTarget {
+            endpoint: target.to_owned(),
+            token: explicit_token,
+        }));
+    }
+    if let Some(flock_name) = target.strip_prefix("flock://") {
+        let Some((endpoint, token_file)) = crate::flock::lookup_live(flock_name) else {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Unknown Flock '{flock_name}'"
+            )));
+        };
+        let token = match explicit_token {
+            Some(t) => Some(t),
+            None => Some(super::read_token(&token_file)?),
+        };
+        return Ok(Some(crate::config::CoordinatorTarget { endpoint, token }));
+    }
+    let settings = Settings::load(files, false)?;
+    if let Some(conn) = settings.file.connection.get(target) {
+        let token = match explicit_token {
+            Some(t) => Some(t),
+            None => conn
+                .token_file
+                .as_deref()
+                .map(super::read_token)
+                .transpose()?,
+        };
+        return Ok(Some(crate::config::CoordinatorTarget {
+            endpoint: conn.endpoint.clone(),
+            token,
+        }));
+    }
+    Ok(None)
 }
 
 impl ClientSettings {
@@ -90,65 +138,79 @@ impl ClientSettings {
                 configured(section, key)
             }
         };
-        let env_endpoint = non_empty_env("GOOSE_ENDPOINT");
-        let env_connection = non_empty_env("GOOSE_CONNECTION");
-        let env_warehouse = non_empty_env("GOOSE_WAREHOUSE");
-        let warehouse = opts
-            .warehouse
+        let env_connect = non_empty_env("GOOSE_CONNECT");
+        let env_catalog = non_empty_env("GOOSE_CATALOG");
+        let catalog = opts
+            .catalog
             .clone()
-            .or(env_warehouse.clone())
-            .or_else(|| file.client.warehouse.clone());
-        // Choose local warehouse, URL or named connection at each precedence level.
-        let (direct, named) = if let Some(url) = &opts.remote.endpoint {
-            (Some(Value::new(url.clone(), "command line")), None)
-        } else if let Some(name) = &opts.remote.connection {
-            (None, Some(Value::new(name.clone(), "command line")))
-        } else if opts.warehouse.is_some() || env_warehouse.is_some() {
-            (None, None)
-        } else if let Some(url) = &env_endpoint {
-            (Some(Value::new(url.clone(), "environment")), None)
-        } else if let Some(name) = env_connection {
-            (None, Some(Value::new(name, "environment")))
+            .or(env_catalog.clone())
+            .or_else(|| file.client.catalog.clone());
+        // Choose local catalog or remote target (`http(s)://...`, `flock://<name>`, or
+        // `[connection.<name>]`) at each precedence level.
+        let connect_target = if let Some(target) = &opts.remote.connect {
+            Some(Value::new(target.clone(), "command line"))
+        } else if opts.catalog.is_some() || env_catalog.is_some() {
+            None
+        } else if let Some(target) = &env_connect {
+            Some(Value::new(target.clone(), "environment"))
         } else {
-            (
-                None,
-                file.client
-                    .connection
-                    .as_ref()
-                    .map(|n| Value::new(n.clone(), configured("client", "connection"))),
-            )
+            file.client
+                .connect
+                .as_ref()
+                .map(|target| Value::new(target.clone(), configured("client", "connect")))
         };
-        let mut endpoint = direct;
+        let mut endpoint: Option<Value<String>> = None;
+        let mut named: Option<Value<String>> = None;
         let mut selected_token = None;
-        if let Some(name) = &named {
-            if let Some(conn) = file.connection.get(&name.value) {
-                if name.source == "project" && conn.token_file.is_some() {
+        if let Some(target) = &connect_target {
+            if is_http_target(&target.value) {
+                endpoint = Some(target.clone());
+            } else if let Some(flock_name) = target.value.strip_prefix("flock://") {
+                if target.source == "project" {
                     exn::bail!(CliError::invalid_arg(
-                        "Select the authenticated connection with --connection, GOOSE_CONNECTION or a trusted default"
+                        "Select a local Flock with --connect, GOOSE_CONNECT or a trusted default"
                     ));
                 }
-                let origin = configured("connection", &name.value);
+                let Some((flock_endpoint, token_file)) = crate::flock::lookup_live(flock_name)
+                else {
+                    exn::bail!(CliError::invalid_arg(format!(
+                        "Unknown Flock '{flock_name}'"
+                    )));
+                };
+                named = Some(target.clone());
+                endpoint = Some(Value::new(flock_endpoint, "local flock"));
+                selected_token = Some(Value::new(Credential::File(token_file), "local flock"));
+            } else if let Some(conn) = file.connection.get(&target.value) {
+                if target.source == "project" && conn.token_file.is_some() {
+                    exn::bail!(CliError::invalid_arg(
+                        "Select the authenticated connection with --connect, GOOSE_CONNECT or a trusted default"
+                    ));
+                }
+                let origin = configured("connection", &target.value);
+                named = Some(target.clone());
                 endpoint = Some(Value::new(conn.endpoint.clone(), origin));
                 selected_token = conn
                     .token_file
                     .clone()
                     .map(|p| Value::new(Credential::File(p), origin));
-            } else if name.source != "project"
-                && let Some((flock_endpoint, token_file)) = crate::flock::lookup_live(&name.value)
-            {
-                endpoint = Some(Value::new(flock_endpoint, "local flock"));
-                selected_token = Some(Value::new(Credential::File(token_file), "local flock"));
+            } else if crate::flock::lookup_live(&target.value).is_some() {
+                exn::bail!(CliError::invalid_arg(format!(
+                    "Unknown connection '{}' (use flock://{} to connect to the running local Flock)",
+                    target.value, target.value
+                )));
             } else {
                 exn::bail!(CliError::invalid_arg(format!(
-                    "Unknown connection or Flock '{}'",
-                    name.value
+                    "Unknown connection '{}' (expected http(s)://URL, flock://<name>, or [connection.<name>])",
+                    target.value
                 )));
             }
         }
         // A project can select an anonymous URL, but cannot supply the destination
         // for an ambient or command-line credential. A different explicit URL also
         // cannot pick up a token belonging to the environment's coordinator.
-        let project_target = named.as_ref().is_some_and(|v| v.source == "project")
+        let project_target = connect_target
+            .as_ref()
+            .is_some_and(|v| v.source == "project")
             || endpoint.as_ref().is_some_and(|v| v.source == "project");
         if project_target {
             if opts.remote.token.is_some() || opts.remote.token_file.is_some() {
@@ -174,11 +236,14 @@ impl ClientSettings {
                 .clone()
                 .map(Credential::Inline)
                 .or_else(|| opts.remote.token_file.clone().map(Credential::File));
-            let same_env_endpoint = env_endpoint.as_ref().map_or(named.is_none(), |url| {
-                endpoint
-                    .as_ref()
-                    .is_some_and(|v| v.value.trim_end_matches('/') == url.trim_end_matches('/'))
-            });
+            let same_env_endpoint = env_connect
+                .as_deref()
+                .filter(|url| is_http_target(url))
+                .map_or(named.is_none(), |url| {
+                    endpoint
+                        .as_ref()
+                        .is_some_and(|v| v.value.trim_end_matches('/') == url.trim_end_matches('/'))
+                });
             explicit
                 .map(|cred| Value::new(cred, "command line"))
                 .or_else(|| {
@@ -277,7 +342,15 @@ impl ClientSettings {
         if describe {
             let mut add =
                 |key, value: String, origin: &str| rows.push((key, value, origin.to_owned()));
-            add("connection", name.to_owned(), name_source);
+            add(
+                "connect",
+                connect_target
+                    .as_ref()
+                    .map_or_else(|| "local".into(), |v| goose_io::redact_uri(&v.value)),
+                connect_target
+                    .as_ref()
+                    .map_or("default", |v| v.source.as_str()),
+            );
             add(
                 "endpoint",
                 endpoint
@@ -298,16 +371,11 @@ impl ClientSettings {
                 credential.as_ref().map_or("default", |v| v.source.as_str()),
             );
             add(
-                "warehouse",
-                warehouse
+                "catalog",
+                catalog
                     .as_deref()
                     .map_or_else(|| ":memory:".into(), goose_io::redact_uri),
-                source(
-                    opts.warehouse.is_some(),
-                    "GOOSE_WAREHOUSE",
-                    "client",
-                    "warehouse",
-                ),
+                source(opts.catalog.is_some(), "GOOSE_CATALOG", "client", "catalog"),
             );
             add(
                 "workspace",
@@ -500,7 +568,7 @@ impl ClientSettings {
             || file.client.workspace.is_some();
         Ok(Self {
             workspace_explicit,
-            warehouse,
+            catalog,
             workspace,
             format,
             no_header: opts.no_header,

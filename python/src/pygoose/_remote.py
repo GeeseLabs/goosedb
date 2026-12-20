@@ -114,8 +114,13 @@ def _job_record(data):
 class _HttpError(GooseError):
     def __init__(self, status, detail):
         self.status = status
-        self.code = detail.get("error_code") if isinstance(detail, dict) else None
-        self.reason = detail.get("error") if isinstance(detail, dict) else None
+        nested = detail.get("error") if isinstance(detail, dict) and isinstance(detail.get("error"), dict) else None
+        if nested is not None:
+            self.code = nested.get("code")
+            self.reason = nested.get("message")
+        else:
+            self.code = detail.get("error_code") if isinstance(detail, dict) else None
+            self.reason = detail.get("error") if isinstance(detail, dict) else None
         message = f"Goose returned HTTP {status}"
         if isinstance(self.reason, str):
             if isinstance(self.code, str):

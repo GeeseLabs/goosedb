@@ -380,7 +380,7 @@ export interface WorkspacePlanSecret {
 }
 
 export interface WorkspacePlan {
-  database: string | null;
+  catalog: string | null;
   mounts: WorkspacePlanMount[];
   secrets: WorkspacePlanSecret[];
 }

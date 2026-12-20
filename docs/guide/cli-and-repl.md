@@ -25,10 +25,10 @@ When the first argument is not a subcommand, `goose` defaults to `goose sql`:
 goose "SELECT o_orderstatus, COUNT(*) FROM './orders.parquet' GROUP BY 1"
 goose sql -f report.sql --format markdown
 printf 'id,amount\n1,125\n2,340\n' | goose sql -c "SELECT * FROM read_csv('-')" --format jsonl
-goose --endpoint http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
+goose --connect http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
 ```
 
-Local `goose sql` auto-discovers `./Goosefile` or a single TOML, YAML or JSON variant unless `--no-workspace` is passed. Remote runs (`--endpoint` or `GOOSE_ENDPOINT`) skip auto-discovery and send `-w` / `GOOSE_WORKSPACE` as a job overlay.
+Local `goose sql` auto-discovers `./Goosefile` or a single TOML, YAML or JSON variant unless `--no-workspace` is passed. Remote runs (`--connect` or `GOOSE_CONNECT`) skip auto-discovery and send `-w` / `GOOSE_WORKSPACE` as a job overlay.
 
 When syntax or type errors occur, `goose` prints the offending SQL line on `stderr` with 1-based column underlines while redacting statements that contain credentials.
 
@@ -78,7 +78,7 @@ goose workspace schema
 Submit long-running statements to a coordinator without holding the terminal open using `--detach` and `goose job`:
 
 ```sh
-export GOOSE_ENDPOINT=http://127.0.0.1:8080 GOOSE_TOKEN=goose-dev-token
+export GOOSE_CONNECT=http://127.0.0.1:8080 GOOSE_TOKEN=goose-dev-token
 id=$(goose sql --detach "CALL tpch(1)")
 goose job wait "$id"
 goose job result "$id" --format jsonl > result.jsonl
@@ -87,7 +87,7 @@ goose job result "$id" --format jsonl > result.jsonl
 Through a named connection or Flock, `--detach` prints `<connection>:<job_id>`, so later commands need no connection flags. `@last` names the latest submission and `--tag` gives one a name. Query the retained result on the coordinator with `goose job sql`, or join it with local data through `job('<ref>')`, which reads a cached `.goose` copy:
 
 ```sh
-goose sql --flock analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
+goose sql --connect flock://analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
 goose job wait @daily
 goose job sql @daily "SELECT count(*) FROM prior"
 goose sql -c "SELECT * FROM job('@daily') JOIN targets USING (region)"

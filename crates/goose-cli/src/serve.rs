@@ -171,9 +171,9 @@ pub fn resolve_serve_config(
     )?;
     let cors_allow_origins = parse_cors_origins(args, file)?;
     let warehouse = resolve_string(
-        args.warehouse.as_deref(),
-        "GOOSE_WAREHOUSE",
-        file.server.warehouse.as_deref(),
+        args.catalog.as_deref(),
+        "GOOSE_CATALOG",
+        file.server.catalog.as_deref(),
     );
     let http_addr = resolve_string(
         args.http.as_deref(),

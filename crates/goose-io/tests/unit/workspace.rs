@@ -23,7 +23,7 @@ use serde_json::json;
 use tempfile::tempdir;
 
 const WORKSPACE: &str = r#"version: 1
-defaults: {database: lake, timezone: UTC, stage_execution_mode: auto, read_only: true}
+defaults: {catalog: lake, timezone: UTC, stage_execution_mode: auto, read_only: true}
 limits: {max_scan_bytes: 50 GiB, timeout_ms: 1000, max_inflight_reads: 3}
 auth:
   store:
@@ -89,7 +89,7 @@ fn all_codecs_preserve_resources_and_scalar_types() {
     );
     assert!(spec.tables["events"].read_only);
     assert_eq!(spec.tables["events"].description.as_deref(), Some("true"));
-    assert_eq!(spec.defaults.database.as_deref(), Some("lake"));
+    assert_eq!(spec.defaults.catalog.as_deref(), Some("lake"));
     spec.validate(TrustedHost).unwrap();
     for format in [Toml, Yaml, Json] {
         let text = to_string(&spec, format).unwrap();
@@ -144,7 +144,8 @@ fn rejects_unknown_keys_versions_and_invalid_values() {
     }
     for body in [
         "limits: {max_scan_bytes: 18446744073709551615 GiB}",
-        "defaults: {use: x, database: y}",
+        "defaults: {use: x}",
+        "defaults: {database: y}",
         "auth: {k: {type: aws_chain, sources: []}}",
         "auth: {k: {type: bearer, token: {file: x, env: X}}}",
         "catalogs: {s: {type: sample, dataset: imaginary}}",
@@ -213,7 +214,7 @@ fn mixed_includes_anchor_declared_paths_before_overlay() {
     fs::write(
         sub.join("base.yaml"),
         r#"version: 1
-defaults: {use: b, timezone: UTC}
+defaults: {catalog: b, timezone: UTC}
 auth:
   api: {type: bearer, token: {file: api.key}}
   g: {type: gcs, credential_file: account.json}
@@ -237,7 +238,7 @@ profiles:
         &file,
         r#"version = 1
 include = ["config/base.yaml"]
-defaults = {use = "a"}
+defaults = {catalog = "a"}
 catalogs.a = {type = "sample", dataset = "tpch"}
 limits = {max_inflight_reads = 3}
 tables.main = {uri = "data.csv", auth = "g"}
@@ -278,7 +279,7 @@ profiles.prod.auth.api.token = {file = "override"}
     assert_eq!(dev.limits.timeout_ms, Some(10));
     assert_eq!(dev.limits.max_inflight_reads, Some(3));
     assert_eq!(dev.defaults.timezone.as_deref(), Some("UTC"));
-    assert_eq!(dev.defaults.database.as_deref(), Some("a"));
+    assert_eq!(dev.defaults.catalog.as_deref(), Some("a"));
     assert!(load_from_path(&file, Some("missing"), TrustedHost).is_err());
 }
 
@@ -701,7 +702,7 @@ auth:
 catalogs:
   prod: {type: remote, endpoint: 'https://sg.example.com/', auth: sg_token}
 defaults:
-  use: prod.sales
+  catalog: prod.sales
 "#,
     );
     remote_spec.validate(TrustedHost).unwrap();
@@ -779,7 +780,7 @@ fn origins_follow_include_order_and_only_the_active_profile() {
         dir.path().join("base.toml"),
         r#"
 [defaults]
-database="lake"
+catalog="lake"
 timezone="UTC"
 [catalogs.lake]
 uri="./lake"
@@ -806,7 +807,7 @@ remove=true
     .unwrap();
     let (loaded, sources) = load_with_sources(&file, Some("dev"), TrustedHost).unwrap();
     assert_eq!(sources["/version"], "default");
-    assert!(sources["/defaults/use"].ends_with("base.toml"));
+    assert!(sources["/defaults/catalog"].ends_with("base.toml"));
     assert!(sources["/defaults/timezone"].ends_with("main.toml"));
     assert_eq!(sources["/catalogs/lake/type"], "inferred from uri");
     assert!(sources["/catalogs/lake/description"].ends_with("base.toml (profile dev)"));

@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use fastant::Instant;
-use goose_ir::ErrorCode;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -141,14 +140,7 @@ pub fn error(err: &ControlError) -> HttpOut {
 
 fn compact_error(status: u16, err: &ControlError) -> HttpOut {
     let code = err.code;
-    let action = match code {
-        ErrorCode::AuthRequired => "Supply a bearer token.",
-        ErrorCode::AccessDenied => "Check permissions and tenant.",
-        ErrorCode::MemoryLimitExceeded | ErrorCode::Timeout => "Reduce the query workload.",
-        ErrorCode::Internal | ErrorCode::DataCorruption => "Contact the server operator.",
-        _ if code.is_retryable() => "Retry after a delay.",
-        _ => "Check the request and SQL before resubmitting.",
-    };
+    let action = crate::http_protocol::error_next_action(code);
     // Keep the diagnostic only. Cause frames contain internal source locations.
     let message = goose_io::redact_uri_in_text(&err.message);
     let line = message
@@ -235,6 +227,15 @@ async fn execute(
         ..Default::default()
     }
     .with_remote_workspace(options.workspace)?;
+    if let Some(raw_key) = req.headers.get("idempotency-key") {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            exn::bail!(ControlError::invalid_request(
+                "Idempotency-Key header must not be empty"
+            ));
+        }
+        request.idempotency_key = Some(key.to_owned());
+    }
     request.limits.timeout_ms = request_timeout_ms(req, request.limits.timeout_ms);
     let ctrl = control.clone();
     if options.dry_run {

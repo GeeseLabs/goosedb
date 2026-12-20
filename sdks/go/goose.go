@@ -175,14 +175,24 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 	}
 	if res.StatusCode/100 != 2 {
 		defer res.Body.Close()
-		var detail struct {
-			Error string
+		var nested struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		var flat struct {
+			Error string `json:"error"`
 			Code  string `json:"error_code"`
 		}
 		e := &Error{StatusCode: res.StatusCode}
 		data, err := io.ReadAll(io.LimitReader(res.Body, maxErrorBodyBytes+1))
-		if err == nil && len(data) <= maxErrorBodyBytes && json.Unmarshal(data, &detail) == nil && detail.Error != "" {
-			e.Code, e.Message = detail.Code, detail.Error
+		if err == nil && len(data) <= maxErrorBodyBytes {
+			if json.Unmarshal(data, &nested) == nil && nested.Error.Message != "" {
+				e.Code, e.Message = nested.Error.Code, nested.Error.Message
+			} else if json.Unmarshal(data, &flat) == nil && flat.Error != "" {
+				e.Code, e.Message = flat.Code, flat.Error
+			}
 		}
 		return nil, e
 	}
@@ -429,13 +439,13 @@ func (r *Rows) Next() bool {
 				continue
 			}
 			switch t := r.types[k]; {
-			case t == "INT64":
+			case t == "BIGINT" || t == "INT64":
 				row[k], r.err = strconv.ParseInt(raw, 10, 64)
 			case t == "UINT64":
 				row[k], r.err = strconv.ParseUint(raw, 10, 64)
 			case strings.HasPrefix(t, "DECIMAL("):
 				row[k] = raw
-			case t == "FLOAT64" || t == "FLOAT32":
+			case t == "DOUBLE" || t == "REAL" || t == "FLOAT64" || t == "FLOAT32":
 				// The coordinator sends non-finite floats as "NaN", "Infinity" and "-Infinity";
 				// as json.Number they decode with Float64 like every other value in the column.
 				row[k] = json.Number(raw)

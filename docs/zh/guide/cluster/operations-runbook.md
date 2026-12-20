@@ -131,15 +131,15 @@ read_epoch() {
 }
 read_epoch
 url=http://127.0.0.1:8080
-job_id=$(goose sql --no-config --endpoint "$url" --detach -c 'SELECT 155 AS total')
-goose job --no-config --endpoint "$url" wait "$job_id"
+job_id=$(goose sql --no-config --connect "$url" --detach -c 'SELECT 155 AS total')
+goose job --no-config --connect "$url" wait "$job_id"
 ```
 
 在终端一按 Ctrl+C，等旧进程退出后，原样重跑启动命令。在终端二确认 epoch 变为 2，并用原作业 ID 读回 `{"total":155}`，无需重新提交 SQL。
 
 ```bash
 read_epoch
-goose job --no-config --endpoint "$url" result "$job_id" --format jsonl
+goose job --no-config --connect "$url" result "$job_id" --format jsonl
 ```
 
 ## 3. 零停机升级与协议兼容性
