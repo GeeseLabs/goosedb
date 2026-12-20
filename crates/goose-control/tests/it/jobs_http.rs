@@ -2016,7 +2016,8 @@ async fn dry_run_binds_parameters_without_reading_rows_or_submitting_a_job() {
     assert!(page.get("job_id").is_none() && page.get("rows").is_none());
     let limited = json!({"sql":"SELECT n FROM paced","dry_run":true,"limits":{"max_scan_bytes":0}});
     let (status, error) = call(&base, "POST", "/api/v1/query", Some(limited)).await;
-    assert_eq!(status, 400, "{error}");
+    assert_eq!(status, 429, "{error}");
+    assert_eq!(error["error"]["code"], "quota_exceeded", "{error}");
     assert_eq!(source.reads.load(Ordering::Relaxed), 0);
     assert!(control.jobs.store.list(None, 1).is_empty());
     server.stop().await;

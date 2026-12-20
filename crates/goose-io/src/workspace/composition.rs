@@ -388,6 +388,29 @@ impl WorkspaceSpec {
             patch(name, "tables", &mut self.tables, overlay.tables, |_| true)?;
             patch(name, "views", &mut self.views, overlay.views, |_| false)?;
         }
+        let mut inactive_refs = BTreeSet::new();
+        for overlay in profiles.values() {
+            for patch in overlay.catalogs.values().chain(overlay.tables.values()) {
+                if let Some(auth_name) = patch.0.get("auth").and_then(Value::as_str)
+                    && !auth_name.eq_ignore_ascii_case("none")
+                {
+                    inactive_refs.insert(auth_name.to_owned());
+                }
+            }
+        }
+        self.dormant_auth = self
+            .auth
+            .iter()
+            .filter_map(|(name, auth)| {
+                let active_ref = auth.has_scope()
+                    || self.catalogs.values().any(|c| c.auth() == Some(name))
+                    || self
+                        .tables
+                        .values()
+                        .any(|t| t.auth.as_deref() == Some(name));
+                (!active_ref && inactive_refs.contains(name)).then(|| name.clone())
+            })
+            .collect();
         Ok(self)
     }
 }

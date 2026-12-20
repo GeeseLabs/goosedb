@@ -865,6 +865,12 @@ region = "us-east-1"
 access_key_id.env = "MISSING_UX_TEST_KEY"
 secret_access_key.env = "MISSING_UX_TEST_SECRET"
 
+[auth.ambient_default]
+type = "s3"
+region = "us-east-1"
+access_key_id.env = "AMBIENT_KEY"
+secret_access_key.env = "AMBIENT_SECRET"
+
 [auth.ambient_scoped]
 type = "s3"
 region = "us-east-1"
@@ -886,6 +892,7 @@ auth = "s3_prod"
     .unwrap();
     let local = spec.clone().resolve_profile(None).unwrap();
     assert!(!local.is_auth_active("s3_prod", &local.auth["s3_prod"]));
+    assert!(local.is_auth_active("ambient_default", &local.auth["ambient_default"]));
     assert!(local.is_auth_active("ambient_scoped", &local.auth["ambient_scoped"]));
 
     let prod = spec.resolve_profile(Some("prod")).unwrap();
