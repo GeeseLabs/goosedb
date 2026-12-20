@@ -499,7 +499,10 @@ impl Remote {
         inputs: &std::collections::BTreeMap<String, String>,
         coordinator_id: Option<&str>,
     ) -> exn::Result<(JobRef, Option<String>), CliError> {
-        let mut body = json!({"sql": sql, "workspace": self.workspace, "wait_ms": 0});
+        let mut body = json!({"sql": sql, "wait_ms": 0});
+        if self.workspace != WorkspaceSpec::default() {
+            body["workspace"] = json!(self.workspace);
+        }
         if !inputs.is_empty() {
             body["inputs"] = json!(inputs);
         }
@@ -847,6 +850,12 @@ impl Remote {
 
     pub(crate) async fn check_connection(&self) -> exn::Result<(), CliError> {
         self.call(Method::GET, "/api/v1/jobs?limit=1", None).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn check_sql(&self, sql: &str) -> exn::Result<(), CliError> {
+        let reference = self.submit(sql).await?;
+        self.wait(&reference, false).await?;
         Ok(())
     }
 }

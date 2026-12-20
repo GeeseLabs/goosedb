@@ -111,6 +111,13 @@ impl RenderOptions {
         }
         if let Some(path) = self.profile_export.as_deref().filter(|_| enabled) {
             crate::profile::export::operator_report(path, result, sql, self.no_sql)?;
+            if self.format != OutputFormat::Agent {
+                writeln!(
+                    io::stderr().lock(),
+                    "Exported profile report: {}",
+                    path.display()
+                )?;
+            }
         }
         Ok(())
     }

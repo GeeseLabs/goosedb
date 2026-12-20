@@ -102,6 +102,22 @@ pub(super) fn read_jsonl_aligned_stripe(
     }
 }
 
+pub(super) fn format_jsonl_error(
+    prefix: &str,
+    line_number: Option<usize>,
+    err: &serde_json::Error,
+) -> String {
+    let msg = err.to_string();
+    let detail = msg
+        .rsplit_once(" at line ")
+        .map(|(head, _)| head)
+        .unwrap_or(&msg);
+    match line_number {
+        Some(line) => format!("{prefix} at line {line}, column {}: {detail}", err.column()),
+        None => format!("{prefix} at column {}: {detail}", err.column()),
+    }
+}
+
 pub(super) fn json_objects(
     data: &[u8],
     ignore_errors: bool,
@@ -113,20 +129,22 @@ pub(super) fn json_objects(
         data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data),
         truncated,
     )
-    .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-    .filter_map(move |line| {
+    .enumerate()
+    .filter(|(_, line)| !line.iter().all(u8::is_ascii_whitespace))
+    .filter_map(move |(idx, line)| {
+        let line_number = idx + 1;
         if line.len() > MAX_TEXT_RECORD_BYTES {
-            return Some(Err(IoError::data_corruption(
-                "JSONL record exceeds the size limit",
-            )
+            return Some(Err(IoError::data_corruption(format!(
+                "JSONL record at line {line_number} exceeds the size limit"
+            ))
             .into()));
         }
         match serde_json::from_slice(line) {
             Ok(obj) => Some(Ok(obj)),
             Err(_) if ignore_errors => None,
-            Err(e) => Some(Err(exn::Exn::new(IoError::data_corruption(format!(
-                "Invalid JSONL object: {e}"
-            ))))),
+            Err(e) => Some(Err(exn::Exn::new(IoError::data_corruption(
+                format_jsonl_error("Invalid JSONL object", Some(line_number), &e),
+            )))),
         }
     })
 }
@@ -201,9 +219,20 @@ impl Projection {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn read<'a>(
         &self,
         line: &'a str,
+        cells: &mut [Cell<'a>],
+        lower: &mut String,
+    ) -> exn::Result<(), IoError> {
+        self.read_at(line, None, cells, lower)
+    }
+
+    pub(super) fn read_at<'a>(
+        &self,
+        line: &'a str,
+        line_number: Option<usize>,
         cells: &mut [Cell<'a>],
         lower: &mut String,
     ) -> exn::Result<(), IoError> {
@@ -217,7 +246,10 @@ impl Projection {
         }
         .deserialize(&mut de)
         .and_then(|()| de.end())
-        .map_err(|e| IoError::data_corruption(format!("Invalid JSONL object: {e}")).into())
+        .map_err(|e| {
+            IoError::data_corruption(format_jsonl_error("Invalid JSONL object", line_number, &e))
+                .into()
+        })
     }
 }
 

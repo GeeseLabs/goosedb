@@ -21,8 +21,11 @@ mod expr;
 mod grouping;
 mod guardrails;
 mod sources;
+pub use sources::PreparedRemoteSql;
+pub use sources::RemoteRewriteContext;
 pub use sources::StatementSource;
 pub use sources::StatementSources;
+pub use sources::prepare_remote_sql;
 pub use sources::statement_sources;
 mod join;
 mod query;
@@ -283,6 +286,10 @@ pub trait SchemaProvider {
     }
 
     fn default_table_location(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    fn read_only_catalog_for_table(&self, _name: &str) -> Option<String> {
         None
     }
 }

@@ -103,7 +103,7 @@ fn online(
             remote_targets.insert((endpoint.to_owned(), auth.map(str::to_owned)));
         }
     }
-    if !remote_targets.is_empty() {
+    let runtime = if !remote_targets.is_empty() {
         if path.is_none() {
             exn::bail!(CliError::invalid_arg(
                 "Specify a Goosefile explicitly to check remote catalogs"
@@ -113,10 +113,10 @@ fn online(
             .enable_all()
             .build()
             .map_err(|e| CliError::internal(e.to_string()))?;
-        for (endpoint, auth) in remote_targets {
+        for (endpoint, auth) in &remote_targets {
             runtime.block_on(async {
                 crate::client::Remote::from_workspace_route(
-                    &endpoint,
+                    endpoint,
                     auth.as_deref(),
                     spec,
                     &posture,
@@ -126,15 +126,61 @@ fn online(
                 .await
             })?;
         }
-    }
+        Some(runtime)
+    } else {
+        None
+    };
     let mut context = goose_dataframe::SessionContext::new();
     context
         .apply_workspace(spec, posture.clone())
         .map_err(CliError::from_dataframe)?;
     for (name, catalog) in &spec.catalogs {
-        if catalog.remote_target().is_none() {
+        if let Some((endpoint, auth)) = catalog.remote_target() {
+            let rt = runtime
+                .as_ref()
+                .expect("runtime initialized when remote catalogs exist");
+            let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+            let probe_sql = format!("SHOW TABLES FROM {quoted}");
+            rt.block_on(async {
+                crate::client::Remote::from_workspace_route(endpoint, auth, spec, &posture)
+                    .await?
+                    .check_sql(&probe_sql)
+                    .await
+            })?;
+        } else {
             context.list_mounted_tables(name, None).map_err(|e| {
                 CliError::invalid_arg(format!("Cannot read catalog {name}: {}", e.message))
+            })?;
+        }
+    }
+    if let Some(rt) = &runtime {
+        for view in context.remote_views() {
+            let body = view.sql.trim().trim_end_matches(';').trim();
+            let probe_sql = format!("EXPLAIN {body}");
+            rt.block_on(async {
+                crate::client::Remote::from_workspace_route(
+                    &view.endpoint,
+                    view.auth.as_deref(),
+                    spec,
+                    &posture,
+                )
+                .await?
+                .check_sql(&probe_sql)
+                .await
+            })
+            .map_err(|err| {
+                if matches!(
+                    err.code,
+                    goose_ir::ErrorCode::AuthRequired
+                        | goose_ir::ErrorCode::AccessDenied
+                        | goose_ir::ErrorCode::Transport
+                ) {
+                    err
+                } else {
+                    let code = err.code;
+                    let msg = format!("views.{}.sql: {}", view.name, err.message);
+                    err.raise(CliError::new(code, msg))
+                }
             })?;
         }
     }

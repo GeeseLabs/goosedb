@@ -13,6 +13,9 @@
 // limitations under the License.
 
 //! Collect relation dependencies before binding. No catalog, credentials or file access.
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
 use super::declared_name;
 use super::guardrails::is_read_only_query;
 use super::scope::IdentRef;
@@ -24,6 +27,27 @@ use crate::syntax::catalog::ContextTarget;
 use crate::syntax::ddl::CopySource;
 use crate::syntax::ddl::CreateSource;
 use crate::syntax::exploratory::Exploratory;
+
+/// Inputs for rewriting a SQL statement before sending it to a remote coordinator.
+pub struct RemoteRewriteContext<'a> {
+    /// Default catalog or `catalog.namespace` (for example `"raw"` or `"raw.sales"`).
+    pub default_db: Option<&'a str>,
+    /// Catalog names declared in the client workspace.
+    pub known_catalogs: &'a BTreeSet<String>,
+    /// Local session tables that shadow the default catalog.
+    pub session_tables: &'a BTreeSet<String>,
+    /// Deferred remote workspace views mapped to their already-prepared SQL bodies.
+    pub remote_views: &'a BTreeMap<String, String>,
+}
+
+/// Result of client-side SQL preparation for remote execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedRemoteSql {
+    pub sql: String,
+    /// True when `default_db` was absorbed into the rewritten SQL (or not needed),
+    /// so the client does not need to send `workspace.defaults.database` on the wire.
+    pub default_db_applied: bool,
+}
 
 /// Identifier components remain separate so quoted names cannot introduce
 /// a catalog qualifier. Paths and table functions require local resolution.
@@ -40,17 +64,82 @@ pub struct StatementSources {
     dynamic_pivot: bool,
 }
 
+struct RewriteState<'a> {
+    ctx: &'a RemoteRewriteContext<'a>,
+    edits: Vec<(usize, usize, String)>,
+    default_db_applied: bool,
+}
+
 struct SourceCollector<'a> {
     sources: Vec<StatementSource>,
     ctes: Vec<String>,
     dynamic_pivot: bool,
     has_relation: &'a dyn Fn(&str) -> bool,
+    rewrite: Option<RewriteState<'a>>,
 }
 
 /// Resolve CTE scopes without looking up any schemas, including in subqueries.
 pub fn statement_sources(sql: &str) -> exn::Result<StatementSources, SqlError> {
     let statement = crate::syntax::parser::parse(sql)?;
     Ok(collect_sources(&statement, &|_| false))
+}
+
+/// Expand deferred remote workspace views and qualify unqualified references using `default_db`
+/// so standard remote queries do not require `workspace:override` on the coordinator.
+pub fn prepare_remote_sql(
+    sql: &str,
+    ctx: &RemoteRewriteContext<'_>,
+) -> exn::Result<PreparedRemoteSql, SqlError> {
+    let statement = crate::syntax::parser::parse(sql)?;
+    let mut collector = SourceCollector {
+        sources: Vec::new(),
+        ctes: Vec::new(),
+        dynamic_pivot: false,
+        has_relation: &|_| false,
+        rewrite: Some(RewriteState {
+            ctx,
+            edits: Vec::new(),
+            default_db_applied: true,
+        }),
+    };
+    collector.statement(&statement, sql);
+    let rw = collector.rewrite.expect("rewrite state installed");
+    if rw.edits.is_empty() {
+        return Ok(PreparedRemoteSql {
+            sql: sql.to_owned(),
+            default_db_applied: rw.default_db_applied,
+        });
+    }
+    let mut edits = rw.edits;
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+    let mut out = sql.to_owned();
+    for (start, end, replacement) in edits {
+        out.replace_range(start..end, &replacement);
+    }
+    Ok(PreparedRemoteSql {
+        sql: out,
+        default_db_applied: rw.default_db_applied,
+    })
+}
+
+fn quote_sql_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn quote_dotted_ident(dotted: &str) -> String {
+    dotted
+        .split('.')
+        .map(quote_sql_ident)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn trim_trailing_semicolon_end(sql: &str) -> usize {
+    let mut trimmed = sql.trim_end();
+    while let Some(stripped) = trimmed.strip_suffix(';') {
+        trimmed = stripped.trim_end();
+    }
+    trimmed.len()
 }
 
 impl StatementSources {
@@ -91,6 +180,7 @@ pub(super) fn validate_view_query(query: &Query) -> exn::Result<(), SqlError> {
         ctes: Vec::new(),
         dynamic_pivot: false,
         has_relation: &|_| false,
+        rewrite: None,
     };
     collector.query(query);
     if collector
@@ -111,136 +201,9 @@ fn collect_sources(statement: &Statement, has_relation: &dyn Fn(&str) -> bool) -
         ctes: Vec::new(),
         dynamic_pivot: false,
         has_relation,
+        rewrite: None,
     };
-    let inner = match statement {
-        Statement::Explain { statement, .. } => statement.as_ref(),
-        other => other,
-    };
-    let mut read_only = true;
-    match inner {
-        Statement::Query(q) => sources.query(q),
-        Statement::Describe(name) => sources.table(name),
-        Statement::ShowViews | Statement::ShowTables => {
-            sources.sources.push(StatementSource::Catalog(None))
-        }
-        Statement::Catalog(cmd) => match cmd.as_ref() {
-            CatalogStatement::ShowSchemas {
-                database: Some(name),
-            }
-            | CatalogStatement::ShowViewsFrom { database: name, .. }
-            | CatalogStatement::ShowTablesFrom { database: name, .. } => {
-                sources
-                    .sources
-                    .push(StatementSource::Catalog(Some(declared_name(name))));
-            }
-            CatalogStatement::ShowSchemas { database: None } => {
-                sources.sources.push(StatementSource::Catalog(None))
-            }
-            CatalogStatement::RegisterTable { name, .. }
-            | CatalogStatement::Optimize {
-                target: Some(ContextTarget::Name(name)),
-                ..
-            } => {
-                read_only = false;
-                sources.sources.push(StatementSource::Table(
-                    name.iter().map(declared_name).collect(),
-                ));
-            }
-            _ => read_only = false,
-        },
-        Statement::Exploratory(p) => {
-            sources.query(p.0.input());
-            match &p.0 {
-                Exploratory::Summary(_) => (),
-                Exploratory::Pivot {
-                    on,
-                    values,
-                    aggregate,
-                    groups,
-                    ..
-                } => {
-                    sources.dynamic_pivot |= values.is_none();
-                    sources.expr(on);
-                    for v in values.iter().flatten() {
-                        sources.expr(&v.expr);
-                    }
-                    sources.expr(aggregate);
-                    for g in groups.iter().flatten() {
-                        sources.expr(g);
-                    }
-                }
-                Exploratory::Unpivot { columns, .. } => {
-                    for c in columns {
-                        sources.expr(&c.expr);
-                    }
-                }
-            }
-            if let Some(m) = &p.1 {
-                sources.modifiers(m);
-            }
-        }
-        other => {
-            read_only = false;
-            match other {
-                Statement::Copy(c) => {
-                    // File paths belong to the client, even when the table is remote.
-                    sources.sources.push(StatementSource::Local);
-                    match &c.source {
-                        CopySource::Query(q) => sources.query(q),
-                        CopySource::Table(t) => sources.table(t),
-                    }
-                }
-                Statement::CopyFrom(c) => {
-                    sources.sources.push(StatementSource::Local);
-                    sources.table(&c.name);
-                }
-                Statement::CreateView(v) => {
-                    if v.temporary {
-                        sources.sources.push(StatementSource::Local);
-                    } else {
-                        sources.table(&v.name);
-                    }
-                    sources.query(&v.query);
-                }
-                Statement::DropView {
-                    name, temporary, ..
-                } => {
-                    if *temporary {
-                        sources.sources.push(StatementSource::Local);
-                    } else {
-                        sources.table(name);
-                    }
-                }
-                Statement::Create(c) => {
-                    for key in &c.order_by {
-                        sources.expr(&key.expr);
-                    }
-                    if c.temporary {
-                        sources.sources.push(StatementSource::Local);
-                    } else {
-                        sources.table(&c.table_name);
-                    }
-                    if let CreateSource::Query(q, _) = &c.source {
-                        sources.query(q);
-                    }
-                }
-                Statement::Insert { table, source, .. } => {
-                    sources.table(table);
-                    sources.query(source);
-                }
-                Statement::Drop {
-                    names,
-                    temporary: false,
-                    ..
-                } => {
-                    for t in names {
-                        sources.table(t);
-                    }
-                }
-                _ => (),
-            }
-        }
-    }
+    let read_only = sources.statement(statement, "");
     StatementSources {
         sources: sources.sources,
         dynamic_pivot: sources.dynamic_pivot,
@@ -249,8 +212,169 @@ fn collect_sources(statement: &Statement, has_relation: &dyn Fn(&str) -> bool) -
 }
 
 impl SourceCollector<'_> {
+    fn statement(&mut self, statement: &Statement, raw_sql: &str) -> bool {
+        let inner = match statement {
+            Statement::Explain { statement, .. } => statement.as_ref(),
+            other => other,
+        };
+        let mut read_only = true;
+        match inner {
+            Statement::Query(q) => self.query(q),
+            Statement::Describe(name) => self.table(name),
+            Statement::ShowViews | Statement::ShowTables => {
+                self.sources.push(StatementSource::Catalog(None));
+                if let Some(rw) = &mut self.rewrite
+                    && let Some(default_db) = rw.ctx.default_db
+                {
+                    let pos = trim_trailing_semicolon_end(raw_sql);
+                    rw.edits.push((
+                        pos,
+                        pos,
+                        format!(" FROM {}", quote_dotted_ident(default_db)),
+                    ));
+                }
+            }
+            Statement::Catalog(cmd) => match cmd.as_ref() {
+                CatalogStatement::ShowSchemas {
+                    database: Some(name),
+                }
+                | CatalogStatement::ShowViewsFrom { database: name, .. }
+                | CatalogStatement::ShowTablesFrom { database: name, .. } => {
+                    self.sources
+                        .push(StatementSource::Catalog(Some(declared_name(name))));
+                }
+                CatalogStatement::ShowSchemas { database: None } => {
+                    self.sources.push(StatementSource::Catalog(None));
+                    if let Some(rw) = &mut self.rewrite
+                        && let Some(default_db) = rw.ctx.default_db
+                    {
+                        let default_cat = default_db.split('.').next().unwrap_or(default_db);
+                        let pos = trim_trailing_semicolon_end(raw_sql);
+                        rw.edits.push((
+                            pos,
+                            pos,
+                            format!(" FROM {}", quote_sql_ident(default_cat)),
+                        ));
+                    }
+                }
+                CatalogStatement::RegisterTable { name, .. }
+                | CatalogStatement::Optimize {
+                    target: Some(ContextTarget::Name(name)),
+                    ..
+                } => {
+                    read_only = false;
+                    self.table_parts(name, false, false);
+                }
+                CatalogStatement::Optimize { target: None, .. } => {
+                    read_only = false;
+                    if let Some(rw) = &mut self.rewrite {
+                        rw.default_db_applied = false;
+                    }
+                }
+                _ => read_only = false,
+            },
+            Statement::Exploratory(p) => {
+                self.query(p.0.input());
+                match &p.0 {
+                    Exploratory::Summary(_) => (),
+                    Exploratory::Pivot {
+                        on,
+                        values,
+                        aggregate,
+                        groups,
+                        ..
+                    } => {
+                        self.dynamic_pivot |= values.is_none();
+                        self.expr(on);
+                        for v in values.iter().flatten() {
+                            self.expr(&v.expr);
+                        }
+                        self.expr(aggregate);
+                        for g in groups.iter().flatten() {
+                            self.expr(g);
+                        }
+                    }
+                    Exploratory::Unpivot { columns, .. } => {
+                        for c in columns {
+                            self.expr(&c.expr);
+                        }
+                    }
+                }
+                if let Some(m) = &p.1 {
+                    self.modifiers(m);
+                }
+            }
+            other => {
+                read_only = false;
+                match other {
+                    Statement::Copy(c) => {
+                        // File paths belong to the client, even when the table is remote.
+                        self.sources.push(StatementSource::Local);
+                        match &c.source {
+                            CopySource::Query(q) => self.query(q),
+                            CopySource::Table(t) => self.table(t),
+                        }
+                    }
+                    Statement::CopyFrom(c) => {
+                        self.sources.push(StatementSource::Local);
+                        self.table(&c.name);
+                    }
+                    Statement::CreateView(v) => {
+                        if v.temporary {
+                            self.sources.push(StatementSource::Local);
+                        } else {
+                            self.table(&v.name);
+                        }
+                        self.query(&v.query);
+                    }
+                    Statement::DropView {
+                        name, temporary, ..
+                    } => {
+                        if *temporary {
+                            self.sources.push(StatementSource::Local);
+                        } else {
+                            self.table(name);
+                        }
+                    }
+                    Statement::Create(c) => {
+                        for key in &c.order_by {
+                            self.expr(&key.expr);
+                        }
+                        if c.temporary {
+                            self.sources.push(StatementSource::Local);
+                        } else {
+                            self.table(&c.table_name);
+                        }
+                        if let CreateSource::Query(q, _) = &c.source {
+                            self.query(q);
+                        }
+                    }
+                    Statement::Insert { table, source, .. } => {
+                        self.table(table);
+                        self.query(source);
+                    }
+                    Statement::Drop {
+                        names,
+                        temporary: false,
+                        ..
+                    } => {
+                        for t in names {
+                            self.table(t);
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        read_only
+    }
+
     fn table(&mut self, name: &ObjectName) {
-        if let [id] = name.0.as_slice() {
+        self.table_parts(&name.0, false, false);
+    }
+
+    fn table_parts(&mut self, parts: &[Ident], allow_view_expand: bool, has_alias: bool) {
+        if let [id] = parts {
             if id.quote_style == Some('\'') {
                 self.sources.push(StatementSource::Local);
                 return;
@@ -269,11 +393,68 @@ impl SourceCollector<'_> {
                 .unwrap_or(&folded);
             self.sources
                 .push(StatementSource::Table(vec![resolved.to_owned()]));
+            if let Some(rw) = &mut self.rewrite {
+                if id.value.contains(['/', '\\', ':'])
+                    || rw.ctx.session_tables.contains(&id.value)
+                    || rw.ctx.session_tables.contains(&folded)
+                {
+                    return;
+                }
+                if allow_view_expand
+                    && let Some(view_sql) = relation_candidates(&id.value, &folded)
+                        .find_map(|candidate| rw.ctx.remote_views.get(candidate))
+                {
+                    let view_body = view_sql.trim().trim_end_matches(';').trim();
+                    if let Some(span) = id.span {
+                        let replacement = if has_alias {
+                            format!("({view_body})")
+                        } else {
+                            format!("({view_body}) AS {}", quote_sql_ident(&folded))
+                        };
+                        rw.edits.push((span.start, span.end, replacement));
+                    } else {
+                        rw.default_db_applied = false;
+                    }
+                    return;
+                }
+                if let Some(default_db) = rw.ctx.default_db {
+                    if let Some(span) = id.span {
+                        rw.edits.push((
+                            span.start,
+                            span.start,
+                            format!("{}.", quote_dotted_ident(default_db)),
+                        ));
+                    } else {
+                        rw.default_db_applied = false;
+                    }
+                }
+            }
             return;
         }
         self.sources.push(StatementSource::Table(
-            name.0.iter().map(declared_name).collect(),
+            parts.iter().map(declared_name).collect(),
         ));
+        if let [first, _] = parts
+            && let Some(rw) = &mut self.rewrite
+            && let Some(default_db) = rw.ctx.default_db
+        {
+            let first_name = declared_name(first);
+            if first_name != "information_schema"
+                && first_name != "sample"
+                && !rw.ctx.known_catalogs.contains(&first_name)
+            {
+                let default_cat = default_db.split('.').next().unwrap_or(default_db);
+                if let Some(span) = first.span {
+                    rw.edits.push((
+                        span.start,
+                        span.start,
+                        format!("{}.", quote_sql_ident(default_cat)),
+                    ));
+                } else {
+                    rw.default_db_applied = false;
+                }
+            }
+        }
     }
 
     #[stacksafe::stacksafe]
@@ -377,6 +558,7 @@ impl SourceCollector<'_> {
         match t {
             TableFactor::Table {
                 name,
+                alias,
                 args,
                 version,
                 sample,
@@ -392,7 +574,7 @@ impl SourceCollector<'_> {
                     }
                     self.args(&args.args);
                 } else {
-                    self.table(name);
+                    self.table_parts(&name.0, true, alias.is_some());
                 }
                 if let Some(v) = version {
                     self.expr(v.expr());

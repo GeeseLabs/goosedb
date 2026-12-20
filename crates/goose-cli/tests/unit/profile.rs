@@ -62,4 +62,23 @@ fn finish_reports_mentions_raw_perf_data_when_cpu_json_was_skipped() {
     assert!(log.contains("cpu.data"), "{log}");
     assert!(!log.contains("samply load"), "{log}");
     assert!(out.join("profile.html").is_file());
+    assert!(log.contains("HTML report:"), "{log}");
+}
+
+#[test]
+fn finish_reports_distinguishes_html_and_svg_report_labels() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    fs::write(
+        out.join("profile.json"),
+        r#"{"pid":1,"query_id":"1-test","query_wall_ns":0,"groups":[]}"#,
+    )
+    .unwrap();
+    fs::write(out.join("trace.json"), r#"{"traceEvents":[],"dropped":0}"#).unwrap();
+    let mut log = Vec::new();
+    finish_reports(out, true, true, &mut log).unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert!(log.contains("HTML report:"), "{log}");
+    assert!(log.contains("SVG report:"), "{log}");
+    assert!(!log.contains("Offline report:"), "{log}");
 }

@@ -1024,6 +1024,43 @@ mod placement {
             resolve(&self.ctx.lock(), sql)
         }
 
+        /// Prepare SQL and the wire `WorkspaceSpec` for a resolved remote route:
+        /// expands deferred remote workspace views and qualifies unqualified references
+        /// using `defaults.use` so standard queries do not require `workspace:override`.
+        pub fn prepare_remote_sql(
+            &self,
+            sql: &str,
+            route: &RemoteRoute,
+        ) -> exn::Result<(String, WorkspaceSpec), DataFrameError> {
+            let ctx = self.ctx.lock();
+            let spec = ctx.workspace();
+            let known_catalogs: std::collections::BTreeSet<String> =
+                spec.catalogs.keys().cloned().collect();
+            let session_tables: std::collections::BTreeSet<String> =
+                ctx.catalog().keys().cloned().collect();
+            let remote_views: std::collections::BTreeMap<String, String> = ctx
+                .remote_views()
+                .iter()
+                .filter(|v| v.endpoint == route.endpoint && v.auth == route.auth)
+                .map(|v| (v.name.clone(), v.sql.clone()))
+                .collect();
+            let prepared = goose_sql::prepare_remote_sql(
+                sql,
+                &goose_sql::RemoteRewriteContext {
+                    default_db: route.workspace.defaults.database.as_deref(),
+                    known_catalogs: &known_catalogs,
+                    session_tables: &session_tables,
+                    remote_views: &remote_views,
+                },
+            )
+            .map_err(DataFrameError::from_sql)?;
+            let mut wire_workspace = route.workspace.clone();
+            if prepared.default_db_applied {
+                wire_workspace.defaults.database = None;
+            }
+            Ok((prepared.sql, wire_workspace))
+        }
+
         pub(super) fn explain_placement(
             &self,
             target: &str,
@@ -1078,9 +1115,32 @@ mod placement {
             .as_deref()
             .and_then(|n| n.split('.').next());
         let mut local = false;
-        let mut target_route = None;
-        let mut read_only_catalog = None;
+        let mut target_route: Option<(String, Option<String>)> = None;
+        let mut read_only_catalog: Option<String> = None;
         for source in &sources.sources {
+            // Deferred remote views route to their backing remote catalog.
+            if let StatementSource::Table(parts) = source
+                && let [name] = parts.as_slice()
+                && !ctx.catalog().contains_key(name)
+                && let Some(rv) = ctx
+                    .remote_views()
+                    .iter()
+                    .find(|v| v.name == *name || v.name.eq_ignore_ascii_case(name))
+            {
+                if let Some(ro) = &rv.read_only_catalog {
+                    read_only_catalog = Some(ro.clone());
+                }
+                let target = (rv.endpoint.clone(), rv.auth.clone());
+                if target_route
+                    .replace(target.clone())
+                    .is_some_and(|other| other != target)
+                {
+                    exn::bail!(DataFrameError::invalid_sql(
+                        "Query spans multiple remote catalog targets. Run each part separately"
+                    ));
+                }
+                continue;
+            }
             // Session tables shadow the default catalog. Explicit mount names
             // take precedence over namespaces of the default catalog.
             let catalog = match source {
@@ -1099,7 +1159,7 @@ mod placement {
                     _ => None,
                 },
             };
-            let Some((name, binding, target)) = catalog.and_then(|name| {
+            let Some((name, binding, (endpoint, auth))) = catalog.and_then(|name| {
                 let binding = spec.catalogs.get(name)?;
                 Some((name, binding, binding.remote_target()?))
             }) else {
@@ -1107,10 +1167,14 @@ mod placement {
                 continue;
             };
             if binding.is_read_only() {
-                read_only_catalog = Some(name);
+                read_only_catalog = Some(name.to_owned());
             }
+            let target = (
+                endpoint.trim_end_matches('/').to_owned(),
+                auth.filter(|a| *a != "none").map(str::to_owned),
+            );
             if target_route
-                .replace(target)
+                .replace(target.clone())
                 .is_some_and(|other| other != target)
             {
                 exn::bail!(DataFrameError::invalid_sql(
@@ -1135,7 +1199,7 @@ mod placement {
                 )));
             }
         }
-        Ok(target_route.map(|(endpoint, auth)| spec.remote_route(endpoint, auth)))
+        Ok(target_route.map(|(endpoint, auth)| spec.remote_route(&endpoint, auth.as_deref())))
     }
 }
 

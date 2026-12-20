@@ -600,7 +600,12 @@ fn server_auth(
         for entry in &auth.tokens {
             let scopes = match &entry.scopes {
                 Some(scopes) if scopes.is_subset(&supported) => scopes.clone(),
-                Some(_) => return Err(CliError::invalid_arg("Unknown static token scope").into()),
+                Some(_) => {
+                    return Err(CliError::invalid_arg(
+                        "Unknown static token scope; valid scopes are: query:read, query:write, cluster:admin, workspace:override, notebook:read, notebook:write",
+                    )
+                    .into());
+                }
                 None if entry.roles.is_empty() => supported.clone(),
                 None => entry
                     .roles
@@ -700,17 +705,22 @@ fn attach_reloader(
                 "Server configuration reload rejected ({}): {detail}",
                 error.code
             );
-            ControlError::new(
-                error.code,
-                format!("Cannot reload server configuration: {detail}"),
-            )
+            ControlError::invalid_sql(format!("Cannot reload server configuration: {detail}"))
         })?;
         target
             .reload_server(warehouse.as_deref(), &spec, auth, access)
+            .inspect(|summary| {
+                log::info!(
+                    "Server configuration reloaded: mounts={}, static_tokens={}, cluster_tokens={}",
+                    summary.mounts,
+                    summary.static_tokens,
+                    summary.cluster_tokens
+                );
+            })
             .map_err(|error| {
                 let detail = goose_io::redact_uri_in_text(&error.message);
                 log::warn!("Server reload rejected ({}): {detail}", error.code);
-                ControlError::new(error.code, format!("Server reload rejected: {detail}")).into()
+                ControlError::invalid_sql(format!("Server reload rejected: {detail}")).into()
             })
     }))
 }

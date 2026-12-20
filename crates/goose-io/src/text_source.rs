@@ -1563,6 +1563,7 @@ struct TextOutput<'a> {
     csv_validate: Vec<(usize, String)>,
     json_validate: Vec<usize>,
     json_projection: jsonl::Projection,
+    json_line: usize,
     variant_fields: Vec<Option<&'a goose_ir::variant::json::FieldProjection>>,
     builders: Vec<column::Column>,
     buffered_rows: usize,
@@ -1697,6 +1698,7 @@ impl<'a> TextOutput<'a> {
             csv_validate,
             json_validate,
             json_projection,
+            json_line: 0,
             variant_fields,
             builders,
 
@@ -1850,21 +1852,35 @@ impl<'a> TextOutput<'a> {
             .collect();
         let mut lower = String::new();
         let ignore = self.morsel.options.ignore_errors;
+        let track_lines = self.morsel.stripe_idx == 0 && self.morsel.byte_start == 0;
         'records: for (len, line) in lines {
+            self.json_line += 1;
+            let line_number = track_lines.then_some(self.json_line);
             if line.is_ok_and(|s| s.as_bytes().iter().all(u8::is_ascii_whitespace)) {
                 continue;
             }
             if len > MAX_TEXT_RECORD_BYTES {
-                exn::bail!(IoError::data_corruption(
-                    "JSONL record exceeds the size limit"
-                ));
+                let msg = match line_number {
+                    Some(n) => format!("JSONL record at line {n} exceeds the size limit"),
+                    None => "JSONL record exceeds the size limit".to_owned(),
+                };
+                exn::bail!(IoError::data_corruption(msg));
             }
             let line = match line {
                 Ok(line) => line,
                 Err(_) if ignore => continue,
-                Err(e) => exn::bail!(IoError::data_corruption(format!("Invalid JSONL text: {e}"))),
+                Err(e) => {
+                    let msg = match line_number {
+                        Some(n) => format!("Invalid JSONL text at line {n}: {e}"),
+                        None => format!("Invalid JSONL text: {e}"),
+                    };
+                    exn::bail!(IoError::data_corruption(msg));
+                }
             };
-            match self.json_projection.read(line, &mut cells, &mut lower) {
+            match self
+                .json_projection
+                .read_at(line, line_number, &mut cells, &mut lower)
+            {
                 Err(_) if ignore => continue,
                 result => result?,
             }

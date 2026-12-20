@@ -39,6 +39,15 @@ use super::RuntimeContext;
 use super::SessionContext;
 use crate::DataFrameError;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteView {
+    pub name: String,
+    pub sql: String,
+    pub endpoint: String,
+    pub auth: Option<String>,
+    pub read_only_catalog: Option<String>,
+}
+
 #[derive(Clone)]
 pub(super) struct BoundWorkspace {
     spec: WorkspaceSpec,
@@ -50,6 +59,7 @@ pub(super) struct BoundWorkspace {
     read_only: bool,
     tables: BTreeMap<String, ExternalTable>,
     views: BTreeMap<String, views::View>,
+    remote_views: Vec<RemoteView>,
 }
 
 #[derive(Clone)]
@@ -566,6 +576,7 @@ impl SessionContext {
             posture: posture.clone(),
             tables: BTreeMap::new(),
             views: BTreeMap::new(),
+            remote_views: Vec::new(),
         }));
         Ok(runtime)
     }

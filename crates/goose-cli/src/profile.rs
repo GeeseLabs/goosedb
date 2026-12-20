@@ -332,13 +332,16 @@ pub fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) 
     if heap_path.is_file() {
         writeln!(log, "Peak heap dump: {}", heap_path.display())?;
     }
-    for name in ["profile.html", "profile.svg"] {
+    for (name, label) in [
+        ("profile.html", "HTML report"),
+        ("profile.svg", "SVG report"),
+    ] {
         if name == "profile.svg" && !svg {
             continue;
         }
         let path = out.join(name);
         match export::from_capture(out, &path, no_sql) {
-            Ok(()) => writeln!(log, "Offline report: {}", path.display())?,
+            Ok(()) => writeln!(log, "{label}: {}", path.display())?,
             Err(error) => writeln!(log, "warning: could not export {}: {error}", path.display())?,
         }
     }

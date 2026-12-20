@@ -62,7 +62,6 @@ pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigF
             .strip_prefix("unknown field `")
             .and_then(|s| s.split_once('`'))
         {
-            reason = "unknown field".to_owned();
             if unknown == "tokens"
                 && (key == "access" || key == "access.tokens" || key.starts_with("access.tokens."))
             {
@@ -74,6 +73,10 @@ pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigF
                 reason =
                     "unknown field; define catalog permissions under [access.catalogs], not [auth]"
                         .to_owned();
+            } else if unknown == "token_env" && key.starts_with("connection.") {
+                reason =
+                    "unknown field 'token_env'; use 'token_file' (or the GOOSE_TOKEN environment variable)"
+                        .to_owned();
             } else if let Some((_, suggestion)) = expected
                 .split('`')
                 .skip(1)
@@ -83,7 +86,33 @@ pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigF
                 .min()
             {
                 reason = format!("unknown field; did you mean '{suggestion}'?");
+            } else {
+                let allowed: Vec<&str> = expected.split('`').skip(1).step_by(2).collect();
+                if allowed.is_empty() {
+                    reason = format!("unknown field '{unknown}'");
+                } else {
+                    reason = format!(
+                        "unknown field '{unknown}'; expected one of: {}",
+                        allowed.join(", ")
+                    );
+                }
             }
+        } else if let Some((missing, _)) = error
+            .message()
+            .strip_prefix("missing field `")
+            .and_then(|s| s.split_once('`'))
+        {
+            if key == "auth.tokens" || key.starts_with("auth.tokens.") {
+                reason = format!(
+                    "missing required field '{missing}' (expected fields: subject, tenant, token or sha256, scopes, roles, quota)"
+                );
+            } else {
+                reason = format!("missing required field '{missing}'");
+            }
+        } else if key == "repl.expanded" {
+            reason = "invalid value; expected \"auto\", \"on\", or \"off\"".to_owned();
+        } else if key == "repl.pager" {
+            reason = "invalid value; expected \"auto\", \"always\", or \"never\"".to_owned();
         }
         diagnostic(text, path, offset, &key, &reason)
     };
@@ -109,13 +138,23 @@ fn levenshtein(a: &str, b: &str) -> usize {
 
 fn key_at(table: &DeTable<'_>, offset: usize) -> String {
     for (key, value) in table {
-        let child = value
-            .get_ref()
-            .as_table()
-            .map(|t| key_at(t, offset))
-            .unwrap_or_default();
-        if !child.is_empty() {
-            return format!("{}.{child}", key.get_ref());
+        if let Some(child_table) = value.get_ref().as_table() {
+            let child = key_at(child_table, offset);
+            if !child.is_empty() {
+                return format!("{}.{child}", key.get_ref());
+            }
+        } else if let Some(items) = value.get_ref().as_array() {
+            for item in items {
+                if let Some(child_table) = item.get_ref().as_table() {
+                    let child = key_at(child_table, offset);
+                    if !child.is_empty() {
+                        return format!("{}.{child}", key.get_ref());
+                    }
+                }
+                if item.span().contains(&offset) {
+                    return key.get_ref().to_string();
+                }
+            }
         }
         if key.span().contains(&offset) || value.span().contains(&offset) {
             return key.get_ref().to_string();
