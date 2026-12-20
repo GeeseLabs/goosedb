@@ -101,17 +101,20 @@ impl CpuWindow {
     }
 
     pub fn reading(&self) -> Option<String> {
-        let latest = self
-            .edges
-            .len()
-            .checked_sub(2)
-            .and_then(|i| self.interval(i));
+        let latest = self.latest_utilization();
         let reading = match (latest, self.last) {
             (Some((used, cores)), Some((_, Some(_)))) => format!("{used:.1}/{cores}"),
             _ if self.edges.iter().any(Option::is_some) => "—".to_owned(),
             _ => return None,
         };
         Some(reading)
+    }
+
+    pub fn latest_utilization(&self) -> Option<(f64, u64)> {
+        self.edges
+            .len()
+            .checked_sub(2)
+            .and_then(|i| self.interval(i))
     }
 }
 

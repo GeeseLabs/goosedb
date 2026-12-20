@@ -408,6 +408,18 @@ fn is_explain_placement_only(script: &str) -> bool {
     !rest.trim().is_empty()
 }
 
+fn spawn_blocking_in_context<F, T>(f: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let global = goose_ir::GlobalContext::current();
+    tokio::task::spawn_blocking(move || {
+        let _context = global.enter();
+        f()
+    })
+}
+
 pub(crate) async fn run_remote_sql(
     target: &config::CoordinatorTarget,
     spec: WorkspaceSpec,
@@ -426,9 +438,7 @@ pub(crate) async fn run_remote_sql(
         }
         return Ok(());
     }
-    let global = goose_ir::GlobalContext::current();
-    tokio::task::spawn_blocking(move || {
-        let _context = global.enter();
+    spawn_blocking_in_context(move || {
         run_interactive_repl(Connection::remote(remote), &connection_label, mode)
     })
     .await
@@ -463,9 +473,8 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
         exn::bail!(CliError::invalid_arg("cache_dir must be a directory"));
     }
     cache.cache_dir = cache.cache_dir.map(|path| path.join("sql"));
-    let global = goose_ir::GlobalContext::current();
-    tokio::task::spawn_blocking(move || {
-        let _context = global.enter();
+    spawn_blocking_in_context(move || {
+        let global = goose_ir::GlobalContext::current();
         let db = Database::open(
             cfg.warehouse.as_deref().unwrap_or(":memory:"),
             DatabaseOptions {
@@ -718,12 +727,8 @@ impl LocalSql {
         let sql = sql.to_owned();
         let interrupted = Arc::new(AtomicBool::new(false));
         let signal = interrupted.clone();
-        let global = goose_ir::GlobalContext::current();
         let explain = mode.explain;
-        let mut query = tokio::task::spawn_blocking(move || {
-            let _scope = global.enter();
-            local.execute(&sql, explain, &signal)
-        });
+        let mut query = spawn_blocking_in_context(move || local.execute(&sql, explain, &signal));
         let mut progress = repl::ProgressLine::new(mode.editor.color);
         tokio::runtime::Handle::current().block_on(async {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_millis(151), Duration::from_millis(105));
@@ -825,11 +830,20 @@ impl Connection {
     fn label(&self) -> String {
         let (label, db) = match self {
             Self::Local { sql, label } => {
-                (label.clone(), sql.session.workspace().defaults.database)
+                let active = sql.session.current_catalog().map(|cat| {
+                    match sql.session.current_namespace() {
+                        Some(ns) => format!("{cat}.{ns}"),
+                        None => cat,
+                    }
+                });
+                (
+                    label.clone(),
+                    active.or_else(|| sql.session.workspace().defaults.database),
+                )
             }
             Self::Remote(cache) => (
                 format!("remote:{}", cache.remote.label()),
-                cache.remote.workspace().defaults.database.clone(),
+                cache.remote.active_catalog_display(),
             ),
         };
         format!("{label}/{}", db.as_deref().unwrap_or("default"))
@@ -875,10 +889,15 @@ impl Connection {
             || target.is_empty()
         {
             exn::bail!(CliError::invalid_arg(
-                "Expected a local path, :memory:, or HTTP(S) coordinator"
+                "Expected a local path, local, :memory:, or HTTP(S) coordinator"
             ));
         }
-        let path = repl::expand_path(target);
+        let target_raw = if target.eq_ignore_ascii_case("local") {
+            ":memory:"
+        } else {
+            target.as_str()
+        };
+        let path = repl::expand_path(target_raw);
         let target = path
             .to_str()
             .ok_or_else(|| CliError::invalid_arg("Expected a UTF-8 database path"))?;
@@ -1005,6 +1024,445 @@ pub(crate) fn connection_words(input: &str) -> exn::Result<Vec<String>, CliError
     Ok(words)
 }
 
+fn connection_catalog_names(connection: &Connection) -> Vec<String> {
+    let workspace = match connection {
+        Connection::Local { sql, .. } => sql.session.workspace(),
+        Connection::Remote(cache) => cache.remote.workspace().clone(),
+    };
+    let mut names = workspace.catalogs.keys().cloned().collect::<Vec<_>>();
+    if !workspace.catalogs.contains_key("sample") {
+        names.push("sample".to_owned());
+    }
+    names
+}
+
+fn open_connection_cancellable(
+    args: &str,
+    cancel: &AtomicBool,
+) -> exn::Result<Connection, CliError> {
+    let words = connection_words(args)?;
+    let (target, flags) = words
+        .split_first()
+        .ok_or_else(|| CliError::invalid_arg(".connect requires a target"))?;
+    let token = match flags {
+        [] => None,
+        [flag, value] if flag == "--token" => Some(value.clone()),
+        [flag, value] if flag == "--token-file" => {
+            Some(config::read_token(&repl::expand_path(value))?)
+        }
+        _ => exn::bail!(CliError::invalid_arg(
+            "Expected .connect <target> [--token <token> | --token-file <path>]"
+        )),
+    };
+    if cancel.load(Ordering::Acquire) {
+        exn::bail!(CliError::interrupted());
+    }
+    if target.starts_with("http://") || target.starts_with("https://") {
+        let remote = client::Remote::from_endpoint_and_token(target, token)?;
+        tokio::runtime::Handle::current().block_on(remote.check_connection())?;
+        return Ok(Connection::remote(remote));
+    }
+    if token.is_some()
+        || (target.contains("://") && !goose_sample::is_sample_uri(target))
+        || target.is_empty()
+    {
+        exn::bail!(CliError::invalid_arg(
+            "Expected a local path, local, :memory:, or HTTP(S) coordinator"
+        ));
+    }
+    let target_raw = if target.eq_ignore_ascii_case("local") {
+        ":memory:"
+    } else {
+        target.as_str()
+    };
+    let path = repl::expand_path(target_raw);
+    let target = path
+        .to_str()
+        .ok_or_else(|| CliError::invalid_arg("Expected a UTF-8 database path"))?;
+    if target != ":memory:" {
+        prepare_local_warehouse(Some(target), true)?;
+    }
+    let db = Database::open(target, Default::default()).map_err(CliError::from_dataframe)?;
+    Ok(Connection::local(LocalSql::new(&db)?, Some(target)))
+}
+
+fn execute_workbench_sql(
+    connection: &mut Connection,
+    sql: &str,
+    explain: bool,
+    table_pattern: Option<String>,
+    plan_only: bool,
+    cancel: &AtomicBool,
+    progress_tx: &std::sync::mpsc::Sender<(goose_dataframe::ExecutionProgressSnapshot, u64)>,
+) -> crate::tui::app::BackendEvent {
+    let run_single = |conn: &mut Connection,
+                      stmt: &str,
+                      stmt_explain: bool|
+     -> exn::Result<Option<(Option<QueryOutput>, String)>, CliError> {
+        if cancel.load(Ordering::Acquire) {
+            exn::bail!(CliError::interrupted());
+        }
+        let effective_sql = if plan_only
+            && !repl::first_sql_word(stmt).is_some_and(|w| w.eq_ignore_ascii_case("EXPLAIN"))
+        {
+            format!("EXPLAIN VERBOSE {stmt}")
+        } else {
+            stmt.to_owned()
+        };
+        match conn {
+            Connection::Local { sql: local, .. } => {
+                let mut msg_buf = Vec::new();
+                if !plan_only && local.edit_workspace(&effective_sql, &mut msg_buf)? {
+                    return Ok(Some((None, String::from_utf8_lossy(&msg_buf).into_owned())));
+                }
+                if let Some((mut remote, remote_sql)) = local.remote(&effective_sql)? {
+                    let tx = progress_tx.clone();
+                    let outcome = tokio::runtime::Handle::current().block_on(
+                        remote.execute_structured(&remote_sql, cancel, &mut |snap, w, _| {
+                            let _ = tx.send((snap.clone(), w));
+                        }),
+                    )?;
+                    local.invalidate_catalog();
+                    return match outcome {
+                        client::RemoteStructuredOutcome::Output(out) => {
+                            Ok(Some((Some(*out), String::new())))
+                        }
+                        client::RemoteStructuredOutcome::Message(msg) => Ok(Some((None, msg))),
+                    };
+                }
+                let output = local.execute(&effective_sql, stmt_explain, cancel)?;
+                Ok(Some((Some(output), String::new())))
+            }
+            Connection::Remote(cache) => {
+                let tx = progress_tx.clone();
+                let outcome = tokio::runtime::Handle::current().block_on(
+                    cache
+                        .remote
+                        .execute_structured(&effective_sql, cancel, &mut |snap, w, _| {
+                            let _ = tx.send((snap.clone(), w));
+                        }),
+                )?;
+                if matches!(outcome, client::RemoteStructuredOutcome::Message(_))
+                    || repl::first_sql_word(&effective_sql).is_some_and(|w| {
+                        ["CREATE", "DROP", "ALTER", "CALL"]
+                            .iter()
+                            .any(|verb| w.eq_ignore_ascii_case(verb))
+                    })
+                {
+                    cache.reset();
+                }
+                match outcome {
+                    client::RemoteStructuredOutcome::Output(out) => {
+                        Ok(Some((Some(*out), String::new())))
+                    }
+                    client::RemoteStructuredOutcome::Message(msg) => Ok(Some((None, msg))),
+                }
+            }
+        }
+    };
+
+    let mut messages = Vec::new();
+    let mut last_output: Option<QueryOutput> = None;
+    let mut catalog_dirty = false;
+
+    let offset = if crate::workspace::is_declaration(sql) {
+        repl::helper::declaration_prefix(sql, true)
+    } else {
+        0
+    };
+    if offset > 0 {
+        let decl = sql[..offset].trim();
+        match run_single(connection, decl, false) {
+            Ok(Some((Some(out), _))) => {
+                catalog_dirty = true;
+                last_output = Some(out);
+            }
+            Ok(Some((None, msg))) => {
+                catalog_dirty = true;
+                if !msg.trim().is_empty() {
+                    messages.push(msg);
+                }
+            }
+            Ok(None) => {
+                catalog_dirty = true;
+            }
+            Err(err) => {
+                return crate::tui::app::BackendEvent::Error {
+                    interrupted: err.is_interrupted(),
+                    message: err.to_string(),
+                };
+            }
+        }
+    }
+
+    let tail = &sql[offset..];
+    if !tail.trim().is_empty() {
+        let ranges = split_sql_statement_ranges(tail);
+        let stmts: Vec<(std::ops::Range<usize>, &str)> = if ranges.is_empty() {
+            let trimmed = tail.trim();
+            let cleaned = if repl::helper::ends_with_expanded_terminator(trimmed) {
+                trimmed[..trimmed.len() - 2].trim_end()
+            } else {
+                trimmed
+            };
+            vec![(offset..sql.len(), cleaned)]
+        } else {
+            ranges
+                .into_iter()
+                .map(|r| {
+                    let abs = r.start + offset..r.end + offset;
+                    let raw = sql[abs.clone()].trim();
+                    let cleaned = if repl::helper::ends_with_expanded_terminator(raw) {
+                        raw[..raw.len() - 2].trim_end()
+                    } else {
+                        raw
+                    };
+                    (abs, cleaned)
+                })
+                .collect()
+        };
+
+        for (range, stmt) in stmts {
+            if stmt.is_empty() {
+                continue;
+            }
+            let maybe_ddl = repl::first_sql_word(stmt).is_some_and(|w| {
+                !["SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "SUMMARIZE"]
+                    .iter()
+                    .any(|ro| w.eq_ignore_ascii_case(ro))
+            });
+            match run_single(connection, stmt, explain) {
+                Ok(Some((Some(out), _))) => {
+                    if maybe_ddl || out.sink_summary.is_some() {
+                        catalog_dirty = true;
+                    }
+                    last_output = Some(out);
+                }
+                Ok(Some((None, msg))) => {
+                    catalog_dirty = true;
+                    if !msg.trim().is_empty() {
+                        messages.push(msg);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let located = CliError::at_source(err, sql, range, "SQL");
+                    return crate::tui::app::BackendEvent::Error {
+                        interrupted: located.is_interrupted(),
+                        message: located.to_string(),
+                    };
+                }
+            }
+        }
+    }
+
+    if catalog_dirty {
+        match connection {
+            Connection::Local { sql, .. } => sql.invalidate_catalog(),
+            Connection::Remote(cache) => cache.reset(),
+        }
+    }
+    let snapshot = catalog_dirty.then(|| connection.catalog());
+    let connection_label = connection.label();
+    let catalogs = connection_catalog_names(connection);
+
+    if let Some(output) = last_output {
+        crate::tui::app::BackendEvent::QueryFinished {
+            sql: sql.to_owned(),
+            output: Arc::new(output),
+            table_pattern,
+            plan_only,
+            catalog: snapshot,
+            connection_label,
+            catalogs,
+        }
+    } else {
+        crate::tui::app::BackendEvent::Message {
+            text: messages.join("\n"),
+            catalog: snapshot,
+            connection_label,
+            catalogs,
+        }
+    }
+}
+
+struct ConnectionWorkbenchDriver {
+    connection: Option<Connection>,
+    last_label: String,
+    last_catalogs: Vec<String>,
+    last_snapshot: repl::CatalogSnapshot,
+    active_local: Option<Arc<LocalSql>>,
+    cancel_flag: Arc<AtomicBool>,
+    done_rx: Option<std::sync::mpsc::Receiver<(Connection, crate::tui::app::BackendEvent)>>,
+    progress_rx:
+        Option<std::sync::mpsc::Receiver<(goose_dataframe::ExecutionProgressSnapshot, u64)>>,
+    pending: std::collections::VecDeque<crate::tui::app::BackendRequest>,
+}
+
+impl ConnectionWorkbenchDriver {
+    fn new(connection: Connection) -> Self {
+        let last_label = connection.label();
+        let last_catalogs = connection_catalog_names(&connection);
+        let last_snapshot = connection.catalog();
+        Self {
+            connection: Some(connection),
+            last_label,
+            last_catalogs,
+            last_snapshot,
+            active_local: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            done_rx: None,
+            progress_rx: None,
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
+    fn label(&self) -> String {
+        self.connection
+            .as_ref()
+            .map_or_else(|| self.last_label.clone(), Connection::label)
+    }
+
+    fn catalogs(&self) -> Vec<String> {
+        self.connection
+            .as_ref()
+            .map_or_else(|| self.last_catalogs.clone(), connection_catalog_names)
+    }
+
+    fn catalog_snapshot(&self) -> repl::CatalogSnapshot {
+        self.connection
+            .as_ref()
+            .map_or_else(|| self.last_snapshot.clone(), Connection::catalog)
+    }
+
+    fn dispatch(&mut self, request: crate::tui::app::BackendRequest) {
+        let Some(mut conn) = self.connection.take() else {
+            self.pending.push_back(request);
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = cancel.clone();
+        self.active_local = match &conn {
+            Connection::Local { sql, .. } => Some(sql.clone()),
+            Connection::Remote(_) => None,
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (prog_tx, prog_rx) = std::sync::mpsc::channel();
+        self.done_rx = Some(done_rx);
+        self.progress_rx = Some(prog_rx);
+
+        drop(spawn_blocking_in_context(move || {
+            let event = match request {
+                crate::tui::app::BackendRequest::Execute {
+                    sql,
+                    explain,
+                    table_pattern,
+                    plan_only,
+                } => execute_workbench_sql(
+                    &mut conn,
+                    &sql,
+                    explain,
+                    table_pattern,
+                    plan_only,
+                    &cancel,
+                    &prog_tx,
+                ),
+                crate::tui::app::BackendRequest::Connect { args } => {
+                    match open_connection_cancellable(&args, &cancel) {
+                        Ok(next) => {
+                            conn = next;
+                            let label = conn.label();
+                            let catalogs = connection_catalog_names(&conn);
+                            let snap = conn.catalog();
+                            crate::tui::app::BackendEvent::Message {
+                                text: format!("Connected to {label}"),
+                                catalog: Some(snap),
+                                connection_label: label,
+                                catalogs,
+                            }
+                        }
+                        Err(err) => crate::tui::app::BackendEvent::Error {
+                            interrupted: err.is_interrupted(),
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                crate::tui::app::BackendRequest::RefreshCatalog => {
+                    match &mut conn {
+                        Connection::Local { sql, .. } => sql.invalidate_catalog(),
+                        Connection::Remote(cache) => cache.reset(),
+                    }
+                    let snap = conn.catalog();
+                    let label = conn.label();
+                    let catalogs = connection_catalog_names(&conn);
+                    crate::tui::app::BackendEvent::CatalogRefreshed {
+                        snapshot: snap,
+                        connection_label: label,
+                        catalogs,
+                    }
+                }
+            };
+            let _ = done_tx.send((conn, event));
+        }));
+    }
+
+    fn cancel(&mut self) {
+        self.cancel_flag.store(true, Ordering::Release);
+        if let Some(local) = &self.active_local {
+            local.session.cancel();
+        }
+    }
+
+    fn poll_events(&mut self) -> Vec<crate::tui::app::BackendEvent> {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.progress_rx {
+            while let Ok((snapshot, requested_workers)) = rx.try_recv() {
+                events.push(crate::tui::app::BackendEvent::Progress {
+                    snapshot,
+                    requested_workers,
+                });
+            }
+        }
+        if let Some(rx) = &self.done_rx
+            && let Ok((conn, ev)) = rx.try_recv()
+        {
+            self.last_label = conn.label();
+            self.last_catalogs = connection_catalog_names(&conn);
+            if let crate::tui::app::BackendEvent::QueryFinished {
+                catalog: Some(ref s),
+                ..
+            }
+            | crate::tui::app::BackendEvent::Message {
+                catalog: Some(ref s),
+                ..
+            }
+            | crate::tui::app::BackendEvent::CatalogRefreshed {
+                snapshot: ref s, ..
+            } = ev
+            {
+                self.last_snapshot = s.clone();
+            }
+            self.connection = Some(conn);
+            self.active_local = None;
+            self.done_rx = None;
+            self.progress_rx = None;
+            events.push(ev);
+            if let Some(next) = self.pending.pop_front() {
+                self.dispatch(next);
+            }
+        }
+        events
+    }
+
+    fn poll_live_progress(&self) -> Option<(goose_dataframe::ExecutionProgressSnapshot, u64)> {
+        self.active_local
+            .as_ref()
+            .map(|local| (local.session.progress(), 0))
+    }
+}
+
 fn run_interactive_repl(
     connection: Connection,
     connection_label: &str,
@@ -1012,36 +1470,14 @@ fn run_interactive_repl(
 ) -> exn::Result<(), CliError> {
     let stdin = io::stdin();
     let tty = stdin.is_terminal() && io::stdout().is_terminal();
-    if tty {
-        let workspace = match &connection {
-            Connection::Local { sql, .. } => sql.session.workspace(),
-            Connection::Remote(cache) => cache.remote.workspace().clone(),
-        };
-        let mut names = workspace
-            .catalogs
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        if !workspace.catalogs.contains_key("sample") {
-            names.push("sample");
-        }
-        crate::output::stderr_line(format_args!(
-            "{} [{connection_label}]  catalogs: {}  .help for commands, .quit to exit",
-            connection.label(),
-            names.join(", ")
-        ))?;
-    }
-    let connection = std::cell::RefCell::new(connection);
-    if tty {
-        repl::run_tty(
-            settings,
-            || connection.borrow().catalog(),
-            || format!("goose ({})> ", connection.borrow().label()),
-            |text, mode, out, interrupt| {
-                connection.borrow_mut().execute(text, mode, out, interrupt)
-            },
-        )
+    let dumb_term = goose_ir::GlobalContext::current()
+        .env_var("TERM")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("dumb"));
+    if tty && !dumb_term {
+        let mut driver = ConnectionWorkbenchDriver::new(connection);
+        crate::tui::run(&mut driver, connection_label, settings)
     } else {
+        let connection = std::cell::RefCell::new(connection);
         let mut interrupt = repl::Interrupt::new()?;
         repl::run(stdin.lock(), io::stdout(), settings, |text, mode, out| {
             connection

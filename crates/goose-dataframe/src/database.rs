@@ -450,6 +450,22 @@ impl Session {
         self.ctx.lock().workspace().clone()
     }
 
+    pub fn current_catalog(&self) -> Option<String> {
+        self.ctx
+            .lock()
+            .runtime_context()
+            .database()
+            .map(str::to_owned)
+    }
+
+    pub fn current_namespace(&self) -> Option<String> {
+        self.ctx
+            .lock()
+            .runtime_context()
+            .namespace()
+            .map(str::to_owned)
+    }
+
     /// Captures the session catalog before inspecting external mounts without holding session
     /// locks.
     #[doc(hidden)]

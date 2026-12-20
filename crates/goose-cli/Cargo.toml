@@ -40,6 +40,7 @@ annotate-snippets = { workspace = true }
 asyncband = { workspace = true }
 bsize = { workspace = true }
 clap = { workspace = true }
+crossterm = { workspace = true }
 exn = { workspace = true }
 fastant = { workspace = true }
 goose-control = { workspace = true }
@@ -53,8 +54,8 @@ goose-vector = { workspace = true }
 log = { workspace = true }
 logforth = { workspace = true }
 parking_lot = { workspace = true }
+ratatui = { workspace = true }
 reqwest = { workspace = true }
-rustyline = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 tempfile = { workspace = true }

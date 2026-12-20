@@ -407,6 +407,7 @@ impl QueryPreview {
                             .map_err(ControlError::from_dataframe)?;
                         "RegisterTable"
                     }
+                    ContextStatement::Use { .. } => "Use",
                     ContextStatement::ShowDatabases => "ShowDatabases",
                     ContextStatement::ShowSchemas { .. } => "ShowSchemas",
                     ContextStatement::ShowViewsFrom { .. } => "ShowViews",
@@ -800,7 +801,8 @@ impl ControlPlane {
                     ContextStatement::ShowSchemas { database } => {
                         database.as_deref().or(runtime.database())
                     }
-                    ContextStatement::ShowViewsFrom { database, .. }
+                    ContextStatement::Use { database, .. }
+                    | ContextStatement::ShowViewsFrom { database, .. }
                     | ContextStatement::ShowTablesFrom { database, .. } => Some(database.as_str()),
                     _ => None,
                 };

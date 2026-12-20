@@ -42,6 +42,7 @@ mod unit {
     mod repl_progress;
     mod serve;
     mod sql;
+    mod tui;
     mod worker;
     mod workspace;
     mod workspace_edits;

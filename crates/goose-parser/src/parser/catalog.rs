@@ -18,6 +18,11 @@ use crate::catalog::ContextTarget;
 use crate::catalog::OptimizeKind;
 
 pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
+    let use_stmt =
+        rule! { "USE" ~ ^#ident ~ ("." ~ ^#ident)? }.map(|(_, database, ns)| CatalogCommand::Use {
+            database,
+            namespace: ns.map(|(_, n)| n),
+        });
     let dbs = rule! { "SHOW" ~ ("DATABASES" | "CATALOGS") }.map(|_| CatalogCommand::ShowDatabases);
     let schemas = rule! { "SHOW" ~ ("SCHEMAS" | "NAMESPACES") ~ (("FROM" | "IN") ~ ^#ident)? }.map(
         |(_, _, db)| CatalogCommand::ShowSchemas {
@@ -62,7 +67,8 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
                 options: options.unwrap_or_default(),
             },
         );
-    rule! { #restricted | #dbs | #schemas | #views | #tables | #register | #optimize }.parse(i)
+    rule! { #restricted | #use_stmt | #dbs | #schemas | #views | #tables | #register | #optimize }
+        .parse(i)
 }
 
 fn restricted(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
@@ -70,8 +76,8 @@ fn restricted(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
         rule! { ("CREATE" | "DROP") ~ ("OR" ~ "REPLACE"?)? ~ ("TEMP" | "TEMPORARY")? ~ "SECRET" }
             .map(|_| "Declare secrets in a workspace");
     let inspect = rule! { "SHOW" ~ "SECRETS" }.map(|_| "Inspect redacted secrets in the workspace");
-    let settings = rule! { "ATTACH" | "DETACH" | "SET" | "USE" }
-        .map(|_| "Configure mounts, settings and the current catalog in a workspace");
+    let settings = rule! { "ATTACH" | "DETACH" | "SET" }
+        .map(|_| "Configure mounts, settings and defaults in a workspace");
     let (_, message) = rule! { #secret | #inspect | #settings }.parse(i)?;
     Err(nom::Err::Failure(i.error(message)))
 }

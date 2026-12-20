@@ -53,6 +53,34 @@ fn register_table_preserves_identifier_components_and_requires_write_access() {
 }
 
 #[test]
+fn use_catalog_and_namespace_bind_as_read_only_context() {
+    let Some(ContextStatement::Use {
+        database,
+        namespace,
+    }) = parse_context_sql("USE Lake").unwrap()
+    else {
+        panic!("expected USE")
+    };
+    assert_eq!(database, "lake");
+    assert_eq!(namespace, None);
+    validate_read_only_sql("USE Lake").unwrap();
+
+    let Some(ContextStatement::Use {
+        database,
+        namespace,
+    }) = parse_context_sql(r#"USE Lake."Analytics""#).unwrap()
+    else {
+        panic!("expected USE with namespace")
+    };
+    assert_eq!(database, "lake");
+    assert_eq!(namespace.as_deref(), Some("Analytics"));
+    validate_read_only_sql(r#"USE Lake."Analytics""#).unwrap();
+
+    assert!(parse_context_sql("USE").is_err());
+    assert!(parse_context_sql("USE a.b.c").is_err());
+}
+
+#[test]
 fn workspace_changes_are_rejected_as_sql() {
     for sql in [
         "CREATE SECRET token (TYPE bearer)",
@@ -61,7 +89,6 @@ fn workspace_changes_are_rejected_as_sql() {
         "SHOW SECRETS",
         "ATTACH 'db.goose' AS work",
         "DETACH x",
-        "USE sample",
         "SET timezone='UTC'",
     ] {
         assert!(parse_context_sql(sql).is_err(), "{sql}");

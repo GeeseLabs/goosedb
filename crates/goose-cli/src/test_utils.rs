@@ -160,11 +160,28 @@ pub mod repl {
     pub use crate::repl::output_error;
     pub use crate::repl::run;
     pub mod commands {
-        pub use crate::repl::commands::help;
-        pub use crate::repl::commands::table_matches;
+        pub use crate::repl::registry::COMMANDS;
+        pub use crate::repl::registry::CommandId;
+        pub use crate::repl::registry::SETTINGS;
+        pub use crate::repl::registry::canonical;
+        pub use crate::repl::registry::help;
+        pub use crate::repl::registry::lookup_command;
+        pub use crate::repl::registry::lookup_setting;
+        pub use crate::repl::registry::suggest_command;
+        pub use crate::repl::registry::table_matches;
+    }
+    pub mod lexer {
+        pub use crate::repl::lexer::StatementSlice;
+        pub use crate::repl::lexer::declaration_prefix;
+        pub use crate::repl::lexer::ends_with_expanded_terminator;
+        pub use crate::repl::lexer::is_complete;
+        pub use crate::repl::lexer::split_statements;
+        pub use crate::repl::lexer::strip_expanded_terminator;
     }
     pub mod helper {
         pub use crate::repl::helper::CatalogSnapshot;
+        pub use crate::repl::helper::Completion;
+        pub use crate::repl::helper::CompletionKind;
         pub use crate::repl::helper::GooseReplHelper;
         pub use crate::repl::helper::declaration_prefix;
         pub use crate::repl::helper::ends_with_expanded_terminator;
@@ -174,7 +191,6 @@ pub mod repl {
     pub mod history {
         pub use crate::repl::history::ReplHistory;
         pub use crate::repl::history::clear;
-        pub use crate::repl::history::config;
         pub use crate::repl::history::load;
         pub use crate::repl::history::path;
         pub use crate::repl::history::save;
@@ -193,6 +209,22 @@ pub mod serve {
 }
 pub mod sql {
     pub use crate::sql::LocalSql;
+}
+pub mod tui {
+    pub use crate::tui::app::BackendEvent;
+    pub use crate::tui::app::BackendRequest;
+    pub use crate::tui::app::FocusPane;
+    pub use crate::tui::app::InspectorTab;
+    pub use crate::tui::app::Modal;
+    pub use crate::tui::app::StatusKind;
+    pub use crate::tui::app::WorkbenchApp;
+    pub use crate::tui::catalog::CatalogExplorer;
+    pub use crate::tui::editor::SqlEditor;
+    pub use crate::tui::grid::ResultGrid;
+    pub use crate::tui::theme::ThemeKind;
+    pub use crate::tui::theme::has_dsr_cursor_reply;
+    pub use crate::tui::theme::parse_colorfgbg;
+    pub use crate::tui::theme::parse_osc11_response;
 }
 pub mod ui {
     pub use crate::ui::resolve_ui_config;

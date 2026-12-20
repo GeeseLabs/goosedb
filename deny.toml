@@ -47,15 +47,6 @@ crate = "colored@3"
 allow = ["CC0-1.0"]
 crate = "tiny-keccak@2"
 
-# Rustyline uses these dependencies for clipboard support on Windows.
-[[licenses.exceptions]]
-allow = ["BSL-1.0"]
-crate = "clipboard-win@5"
-
-[[licenses.exceptions]]
-allow = ["BSL-1.0"]
-crate = "error-code@3"
-
 [bans]
 wildcards = "deny"
 # Existing incompatible dependency lines. Keep duplicate diagnostics for new versions.

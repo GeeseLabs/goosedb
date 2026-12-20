@@ -88,13 +88,19 @@ token_file = "prod.token"
 
 默认情况下，`goose sql` 不向本地磁盘写入任何缓存或落盘文件。启用 `--cache-dir <DIR>`（或通过 `--scratch-dir <DIR>` 自动派生 `<DIR>/cache`）后，`goose sql` 默认使用 **`sql` 作用域**，将元数据缓存与列块缓存隔离存放在 `<DIR>/sql/` 子目录（包含 `metadata.cache` 与 `blocks.cache`）下，避免与同机运行的 Worker 或嵌入式数据库实例互相驱逐缓存。内存配额与双层缓存细节详见 [缓存、内存预算与外部落盘](./caching-and-spill.md)。
 
-## 交互式 REPL
+## 交互式 TUI REPL
 
-在终端直接运行 `goose`（或 `goose sql`）进入交互式会话。耗时超过 2 秒的查询会在 `stderr` 实时刷新计划扫描完成百分比（`scan`）与最近 8 秒执行器核心繁忙度点阵（`cpu`）；输入 `.help` 或 `?` 可查看命令分组与示例查询。
+在交互式终端直接运行 `goose`（或 `goose sql`）即可进入默认 **Inline（非全屏）** TUI REPL；当 `stdin` 为管道或脚本重定向时，CLI 仍按纯文本流式执行并兼容全部点命令。
+
+- **终端原生滚动流与精致内联展示**：默认不进入 Alternate Screen、不劫持鼠标，终端自带滚轮翻页和鼠标拖选复制完全自然可用，退出后结果依然保留在终端历史中。每条查询将语法高亮 SQL、细线表格、列类型副标题、耗时与扫描字节写入原生滚动流；执行中在提示符上方实时刷新扫描进度条与 CPU 波形（`Ctrl+C` 立即取消而不退出）。
+- **自然 REPL 提示符与逐级展开补全**：完整 SQL（`;` / `\G` 结尾）或点命令按 `Enter` 直接执行，未写完自动续行（`Shift+Enter` / `Alt+Enter` 强制换行）。输入 `.`、`表名.` 或按 `Tab` 唤出浮动补全菜单，按层级逐步展开（`catalog.` → `schema.` → `table` → `column`、目录路径与 `.set` 键值；按 `→` / `Enter` 展开下一级，按 `←` 返回上一级）；行尾自动展示历史灰色提示（`Right` / `End` 采纳），`Up` / `Down` 翻历史，`Ctrl+R` 模糊搜索 `~/.goose_history`（`0600` 权限）。
+- **按需展开的内联面板与明暗主题自适应**：启动时自动检测终端背景明暗（OSC 11 / `COLORFGBG`）以匹配 **Paper Light** 或 **Studio Dark** 主题（默认保留终端原生背景，随时可按 `Ctrl+T` / `F8` 手动切换，`NO_COLOR` 自动回退无色模式）。按 `Ctrl+O`（`F2`）在底部内联展开二维结果网格 / 执行计划 / 白盒算子剖析面板（网格内 `Enter` 查看 JSON/Variant 单元格详情），`Ctrl+B` 展开 Catalog & Schema 浏览器（`/` 过滤、`Enter` 预览、`i` 插入），`Ctrl+S` 无损导出完整结果（CSV、TSV、JSONL、JSON、Markdown），`F1` 查看快捷键（全程不进 Alternate Screen、不清空原有滚动历史，按 `Esc` 收回提示符），`Ctrl+Q` 退出。
+
+全部点命令均可在提示符直接输入执行：
 
 | 类别 | 常用点命令 | 行为说明 |
 | --- | --- | --- |
-| **Catalog 探索** | `.databases`（`\l`）/ `.tables [pattern]`（`\dt`） | 列出已挂载的 `Catalog` 或按通配符筛选 `Catalog` 表 |
+| **Catalog 探索** | `.catalogs`（`\l`）/ `.use <catalog[.ns]>` / `.tables [pattern]`（`\dt`） | 列出已挂载的 `Catalog`、切换默认 Catalog/Namespace（亦支持 SQL `USE <catalog>[.<ns>]`）或按通配符筛选表 |
 | **表结构与摘要** | `.schema [table]`（`\d`）/ `.describe <table>` / `.summarize <table>` | 查看表列定义或快速计算各列统计摘要 |
 | **工作区与会话** | `.workspace [show\|init\|load <file>\|save [path]\|reset]` / `.settings [key]` | 查看脱敏工作区、加载或保存 `Goosefile`、检查会话参数（用 `set k = v;` 修改） |
 | **连接与脚本** | `.connect <target> [--token ...]` / `.read <path>`（`\i`） | 在线切换 `:memory:`、本地 `.goose` 或远程 Coordinator；执行 SQL 文件 |
