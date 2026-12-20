@@ -1,0 +1,23 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Filter: (((qty BETWEEN 1 AND 20) OR (qty BETWEEN 21 AND 40)) OR (qty BETWEEN 41 AND 60))
+│ facts: not_null=[qty], bounds={qty: [1, 60]}
+└─ TableScan: events projection=[*]
+
+== Optimization Passes ==
+[main iter 0] Canonicalize (APPLIED) [verify: ok]
+Filter: (qty BETWEEN 1 AND 60)
+│ facts: not_null=[qty], bounds={qty: [1, 60]}
+└─ TableScan: events projection=[*]
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Filter: (qty BETWEEN 1 AND 60)
+│ facts: not_null=[qty], bounds={qty: [1, 60]}
+└─ TableScan: events projection=[*], filters=[(qty BETWEEN 1 AND 60)]
+
+== Final Logical Plan == [verify: ok]
+Filter: (qty BETWEEN 1 AND 60)
+│ facts: not_null=[qty], bounds={qty: [1, 60]}
+└─ TableScan: events projection=[*], filters=[(qty BETWEEN 1 AND 60)]

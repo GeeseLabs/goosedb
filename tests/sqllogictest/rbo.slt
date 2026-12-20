@@ -148,3 +148,11 @@ SELECT o_custkey, SUM(o_orderkey) FROM orders GROUP BY GROUPING SETS ((o_custkey
 HAVING SUM(o_orderkey) > (SELECT SUM(o_orderkey) FROM orders)
 ----
 ! Window:
+
+# Contiguous integer interval disjunctions fold into a single BETWEEN without residual OR.
+plan_optimized
+SELECT o_orderkey FROM orders
+WHERE (o_orderkey BETWEEN 1 AND 20) OR (o_orderkey BETWEEN 21 AND 40) OR (o_orderkey BETWEEN 41 AND 60)
+----
+! OR
+TableScan: orders

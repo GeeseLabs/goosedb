@@ -458,3 +458,31 @@ GROUP BY t.level ORDER BY level
 10 -10
 7 -7
 2 -2
+
+# Contiguous and overlapping integer interval disjunctions preserve SQL 3VL semantics (including NULL).
+query IT nosort
+SELECT x,
+       ((x BETWEEN 1 AND 20) OR (x BETWEEN 21 AND 40) OR (x BETWEEN 41 AND 60)) AS in_range
+FROM (VALUES (0),(1),(20),(21),(40),(41),(60),(61),(NULL)) t(x)
+ORDER BY x NULLS LAST
+----
+0 false
+1 true
+20 true
+21 true
+40 true
+41 true
+60 true
+61 false
+NULL NULL
+
+query I nosort
+SELECT x
+FROM (VALUES (0),(1),(10),(15),(20),(25),(NULL)) t(x)
+WHERE (x BETWEEN 1 AND 10) OR (x BETWEEN 20 AND 25)
+ORDER BY x
+----
+1
+10
+20
+25

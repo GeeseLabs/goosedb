@@ -230,3 +230,44 @@ fn fold_separated_equalities_once_without_crossing_errors() {
         Some(list)
     );
 }
+
+#[test]
+fn contiguous_and_overlapping_integer_intervals_fold_into_single_between() {
+    let schema = Schema::new(vec![Field::new("qty", DataType::Int64, true)]).with_global_ids();
+    let q = goose_ir::col_ref(schema.field(0));
+    let between = |lo: i64, hi: i64| Expr::Between {
+        expr: Box::new(q.clone()),
+        negated: false,
+        low: Box::new(lit(lo)),
+        high: Box::new(lit(hi)),
+    };
+
+    let buckets = between(1, 20)
+        .or(between(21, 40))
+        .or(between(41, 60))
+        .or(between(61, 80))
+        .or(between(81, 100));
+    let folded = fold_equalities(buckets, &schema);
+    assert!(folded.transformed);
+    assert_eq!(folded.data, between(1, 100));
+
+    // Comparison conjunctions with strict/non-strict bounds and an adjacent equality.
+    let cmp_range = goose_ir::binary(q.clone(), BinaryOp::GtEq, lit(1i64))
+        .and(goose_ir::binary(q.clone(), BinaryOp::LtEq, lit(10i64)))
+        .or(
+            goose_ir::binary(q.clone(), BinaryOp::Gt, lit(5i64)).and(goose_ir::binary(
+                q.clone(),
+                BinaryOp::Lt,
+                lit(21i64),
+            )),
+        )
+        .or(q.clone().eq(lit(21i64)));
+    let folded_cmp = fold_equalities(cmp_range, &schema);
+    assert!(folded_cmp.transformed);
+    assert_eq!(folded_cmp.data, between(1, 21));
+
+    // Disjoint intervals must not be spuriously merged.
+    let disjoint = between(1, 10).or(between(20, 30));
+    let folded_disjoint = fold_equalities(disjoint, &schema);
+    assert!(!folded_disjoint.transformed);
+}
