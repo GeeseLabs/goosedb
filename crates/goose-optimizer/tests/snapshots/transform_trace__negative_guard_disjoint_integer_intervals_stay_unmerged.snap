@@ -1,0 +1,23 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Filter: ((qty BETWEEN 1 AND 10) OR (qty BETWEEN 20 AND 30))
+│ facts: not_null=[qty], bounds={qty: [1, 10] | [20, 30]}
+└─ TableScan: events projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Filter: ((qty BETWEEN 1 AND 10) OR (qty BETWEEN 20 AND 30))
+│ facts: not_null=[qty], bounds={qty: [1, 10] | [20, 30]}
+└─ TableScan: events projection=[*], filters=[((qty BETWEEN 1 AND 10) OR (qty BETWEEN 20 AND 30)), (qty >= 1), (qty <= 30)]
+[main iter 1] Canonicalize (APPLIED) [verify: ok]
+Filter: ((qty BETWEEN 1 AND 10) OR (qty BETWEEN 20 AND 30))
+│ facts: not_null=[qty], bounds={qty: [1, 10] | [20, 30]}
+└─ TableScan: events projection=[*], filters=[(qty >= 1), (qty <= 30), ((qty BETWEEN 1 AND 10) OR (qty BETWEEN 20 AND 30))]
+
+== Final Logical Plan == [verify: ok]
+Filter: ((qty BETWEEN 1 AND 10) OR (qty BETWEEN 20 AND 30))
+│ facts: not_null=[qty], bounds={qty: [1, 10] | [20, 30]}
+└─ TableScan: events projection=[*], filters=[(qty >= 1), (qty <= 30), ((qty BETWEEN 1 AND 10) OR (qty BETWEEN 20 AND 30))]

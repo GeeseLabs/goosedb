@@ -19,9 +19,11 @@ use std::collections::HashSet;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::combine_conjunction;
+use goose_ir::lit;
 use goose_ir::split_conjunction;
 use goose_ir::stats::disjunction_arms;
 pub(crate) use goose_ir::stats::scan_bounds;
@@ -257,6 +259,203 @@ fn operator_total(expr: &mut Expr, schema: &Schema) -> bool {
     safe
 }
 
+fn int_scalar_to_i128(v: &ScalarValue) -> Option<i128> {
+    match v {
+        ScalarValue::Int8(x) => Some(i128::from(*x)),
+        ScalarValue::Int16(x) => Some(i128::from(*x)),
+        ScalarValue::Int32(x) => Some(i128::from(*x)),
+        ScalarValue::Int64(x) => Some(i128::from(*x)),
+        ScalarValue::UInt8(x) => Some(i128::from(*x)),
+        ScalarValue::UInt16(x) => Some(i128::from(*x)),
+        ScalarValue::UInt32(x) => Some(i128::from(*x)),
+        ScalarValue::UInt64(x) => Some(i128::from(*x)),
+        _ => None,
+    }
+}
+
+fn i128_to_int_scalar(v: i128, dt: &DataType) -> Option<ScalarValue> {
+    Some(match dt {
+        DataType::Int8 => ScalarValue::Int8(i8::try_from(v).ok()?),
+        DataType::Int16 => ScalarValue::Int16(i16::try_from(v).ok()?),
+        DataType::Int32 => ScalarValue::Int32(i32::try_from(v).ok()?),
+        DataType::Int64 => ScalarValue::Int64(i64::try_from(v).ok()?),
+        DataType::UInt8 => ScalarValue::UInt8(u8::try_from(v).ok()?),
+        DataType::UInt16 => ScalarValue::UInt16(u16::try_from(v).ok()?),
+        DataType::UInt32 => ScalarValue::UInt32(u32::try_from(v).ok()?),
+        DataType::UInt64 => ScalarValue::UInt64(u64::try_from(v).ok()?),
+        _ => return None,
+    })
+}
+
+/// Extracts a non-empty closed integer interval `[lo, hi]` over a single integer column
+/// from `BETWEEN` or a conjunction of integer comparisons (`>=`, `>`, `<=`, `<`, `=`).
+fn integer_interval_term<'a>(
+    arm: &'a Expr,
+    schema: &Schema,
+) -> Option<(&'a Expr, DataType, i128, i128)> {
+    if let Expr::Between {
+        expr,
+        negated: false,
+        low,
+        high,
+    } = arm
+        && matches!(expr.as_ref(), Expr::Column { .. })
+        && let (Expr::Literal(lo_v), Expr::Literal(hi_v)) = (low.as_ref(), high.as_ref())
+    {
+        let dt = expr.data_type(schema).ok()?;
+        if !dt.is_integer() {
+            return None;
+        }
+        let lo = int_scalar_to_i128(lo_v)?;
+        let hi = int_scalar_to_i128(hi_v)?;
+        if lo <= hi
+            && i128_to_int_scalar(lo, &dt).is_some()
+            && i128_to_int_scalar(hi, &dt).is_some()
+        {
+            return Some((expr.as_ref(), dt, lo, hi));
+        }
+        return None;
+    }
+
+    fn collect_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+        if let Expr::BinaryExpr {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } = expr
+        {
+            collect_and(left, out);
+            collect_and(right, out);
+        } else {
+            out.push(expr);
+        }
+    }
+    let mut parts = Vec::new();
+    collect_and(arm, &mut parts);
+    let mut key: Option<(&'a Expr, usize, goose_ir::ColumnId, DataType)> = None;
+    let mut lo: Option<i128> = None;
+    let mut hi: Option<i128> = None;
+    for part in parts {
+        let Expr::BinaryExpr {
+            left, op, right, ..
+        } = part
+        else {
+            return None;
+        };
+        let (col_expr, norm_op, val) = match (left.as_ref(), right.as_ref()) {
+            (c @ Expr::Column { .. }, Expr::Literal(v)) => (c, *op, int_scalar_to_i128(v)?),
+            (Expr::Literal(v), c @ Expr::Column { .. }) => {
+                (c, op.flip_comparison()?, int_scalar_to_i128(v)?)
+            }
+            _ => return None,
+        };
+        let col_slot = slot(col_expr, schema)?;
+        let col_id = column_id(col_expr)?;
+        match &key {
+            None => {
+                let dt = col_expr.data_type(schema).ok()?;
+                if !dt.is_integer() {
+                    return None;
+                }
+                key = Some((col_expr, col_slot, col_id, dt));
+            }
+            Some((_, s, id, _)) if *s == col_slot && *id == col_id => {}
+            Some(_) => return None,
+        }
+        match norm_op {
+            BinaryOp::GtEq => lo = Some(lo.map_or(val, |cur| cur.max(val))),
+            BinaryOp::Gt => {
+                let adj = val.checked_add(1)?;
+                lo = Some(lo.map_or(adj, |cur| cur.max(adj)));
+            }
+            BinaryOp::LtEq => hi = Some(hi.map_or(val, |cur| cur.min(val))),
+            BinaryOp::Lt => {
+                let adj = val.checked_sub(1)?;
+                hi = Some(hi.map_or(adj, |cur| cur.min(adj)));
+            }
+            BinaryOp::Eq => {
+                lo = Some(lo.map_or(val, |cur| cur.max(val)));
+                hi = Some(hi.map_or(val, |cur| cur.min(val)));
+            }
+            _ => return None,
+        }
+    }
+    let (col_expr, _, _, dt) = key?;
+    let (lo, hi) = (lo?, hi?);
+    if lo <= hi && i128_to_int_scalar(lo, &dt).is_some() && i128_to_int_scalar(hi, &dt).is_some() {
+        Some((col_expr, dt, lo, hi))
+    } else {
+        None
+    }
+}
+
+fn fold_integer_intervals(arms: &mut [&mut Expr], schema: &Schema) -> Option<Expr> {
+    type IntervalGroup = (usize, Expr, DataType, Vec<(i128, i128)>, Vec<usize>);
+    let mut groups: HashMap<(usize, goose_ir::ColumnId), IntervalGroup> = HashMap::new();
+    for (position, arm) in arms.iter().enumerate() {
+        if let Some((key, dt, lo, hi)) = integer_interval_term(arm, schema) {
+            let group_key = (slot(key, schema)?, column_id(key)?);
+            let entry = groups
+                .entry(group_key)
+                .or_insert_with(|| (position, key.clone(), dt, Vec::new(), Vec::new()));
+            entry.3.push((lo, hi));
+            entry.4.push(position);
+        }
+    }
+    let mut replacements: HashMap<usize, Expr> = HashMap::new();
+    let mut consumed = HashSet::new();
+    for (first_pos, key, dt, mut intervals, positions) in groups.into_values() {
+        if intervals.len() < 2 || !intervals.iter().any(|(lo, hi)| lo < hi) {
+            continue;
+        }
+        intervals.sort_unstable();
+        let mut merged: Vec<(i128, i128)> = Vec::with_capacity(intervals.len());
+        for (lo, hi) in intervals {
+            if let Some((_, cur_hi)) = merged.last_mut()
+                && *cur_hi < i128::MAX
+                && lo <= *cur_hi + 1
+            {
+                *cur_hi = (*cur_hi).max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        if merged.len() >= positions.len() {
+            continue;
+        }
+        let mut rebuilt = Vec::with_capacity(merged.len());
+        for (lo, hi) in merged {
+            let lo_lit = lit(i128_to_int_scalar(lo, &dt)?);
+            let candidate = if lo == hi {
+                key.clone().eq(lo_lit)
+            } else {
+                let hi_lit = lit(i128_to_int_scalar(hi, &dt)?);
+                Expr::Between {
+                    expr: Box::new(key.clone()),
+                    negated: false,
+                    low: Box::new(lo_lit),
+                    high: Box::new(hi_lit),
+                }
+            };
+            goose_function::type_check_expr(candidate.clone(), schema).ok()?;
+            rebuilt.push(candidate);
+        }
+        let combined = rebuilt.into_iter().reduce(Expr::or)?;
+        replacements.insert(first_pos, combined);
+        for pos in positions.into_iter().skip(1) {
+            consumed.insert(pos);
+        }
+    }
+    if replacements.is_empty() {
+        return None;
+    }
+    (0..arms.len())
+        .filter(|i| !consumed.contains(i))
+        .map(|i| replacements.remove(&i).unwrap_or_else(|| arms[i].take()))
+        .reduce(Expr::or)
+}
+
 pub fn fold_chain(expr: &mut Expr, schema: &Schema) -> Option<Expr> {
     // Borrow each arm until every candidate passes type checking. On success
     // move the untouched arms, which may own arbitrarily deep subtrees.
@@ -279,6 +478,9 @@ pub fn fold_chain(expr: &mut Expr, schema: &Schema) -> Option<Expr> {
     collect(expr, &mut arms);
     #[cfg(feature = "test-utils")]
     TEST_FOLD_EXPR_NODES.set(TEST_FOLD_EXPR_NODES.get() + 2 * arms.len() - 1);
+    if let Some(folded) = fold_integer_intervals(&mut arms, schema) {
+        return Some(folded);
+    }
     let mut first = HashMap::new();
     let mut lists = HashMap::new();
     let mut output = Vec::with_capacity(arms.len());

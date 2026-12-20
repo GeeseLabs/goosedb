@@ -2127,3 +2127,78 @@ fn negative_guard_case_fallible_int_sum_and_unshared_scalar_agg_keep_left_semi()
         rendered
     );
 }
+
+#[test]
+fn positive_canonicalize_folds_contiguous_integer_interval_disjunction() {
+    let scan = bound_scan(
+        "events",
+        &[
+            (1, "qty", DataType::Int64, true),
+            (2, "val", DataType::Int64, true),
+        ],
+    );
+    let qty = col_with_id(ColumnId(1), None, "qty", DataType::Int64);
+    let between = |lo: i64, hi: i64| Expr::Between {
+        expr: Box::new(qty.clone()),
+        negated: false,
+        low: Box::new(lit(lo)),
+        high: Box::new(lit(hi)),
+    };
+    let pred = between(1, 20).or(between(21, 40)).or(between(41, 60));
+    let plan = LogicalPlan::Filter {
+        input: Box::new(scan),
+        predicate: pred,
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let rendered = result.render_trace(&options);
+    assert!(
+        rendered.contains("Canonicalize (APPLIED) [verify: ok]"),
+        "expected Canonicalize to fold contiguous integer intervals:\n{rendered}"
+    );
+    assert!(
+        !result.plan.display_tree().contains(" OR "),
+        "contiguous integer intervals should collapse without OR:\n{}",
+        result.plan.display_tree()
+    );
+    insta::assert_snapshot!(
+        "positive_canonicalize_folds_contiguous_integer_interval_disjunction",
+        rendered
+    );
+}
+
+#[test]
+fn negative_guard_disjoint_integer_intervals_stay_unmerged() {
+    let scan = bound_scan("events", &[(1, "qty", DataType::Int64, true)]);
+    let qty = col_with_id(ColumnId(1), None, "qty", DataType::Int64);
+    let between = |lo: i64, hi: i64| Expr::Between {
+        expr: Box::new(qty.clone()),
+        negated: false,
+        low: Box::new(lit(lo)),
+        high: Box::new(lit(hi)),
+    };
+    let plan = LogicalPlan::Filter {
+        input: Box::new(scan),
+        predicate: between(1, 10).or(between(20, 30)),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let rendered = result.render_trace(&options);
+    assert!(
+        result.plan.display_tree().contains(" OR "),
+        "disjoint integer intervals must not merge:\n{}",
+        result.plan.display_tree()
+    );
+    insta::assert_snapshot!(
+        "negative_guard_disjoint_integer_intervals_stay_unmerged",
+        rendered
+    );
+}

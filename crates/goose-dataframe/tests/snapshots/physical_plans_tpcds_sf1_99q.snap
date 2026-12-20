@@ -1774,8 +1774,7 @@ ProjectExec
    └─ HashAggExec (Single): keys=[], aggs=[COUNT(__fused_arg_0), AVG(__fused_arg_1), AVG(__fused_arg_2), COUNT(__fused_arg_3), AVG(__fused_arg_4), AVG(__fused_arg_5), COUNT(__fused_arg_6), AVG(__fused_arg_7), AVG(__fused_arg_8), COUNT(__fused_arg_9), AVG(__fused_arg_10), AVG(__fused_arg_11), COUNT(__fused_arg_12), AVG(__fused_arg_13), AVG(__fused_arg_14)]
       └─ ProjectExec
          └─ ProjectExec
-            └─ FilterExec
-               └─ MorselScanExec: store_sales projection=[ss_quantity, ss_ext_discount_amt, ss_net_paid], filters=[(ss_quantity >= 1), (ss_quantity <= 100), (((((ss_quantity BETWEEN 1 AND 20) OR (ss_quantity BETWEEN 21 AND 40)) OR (ss_quantity BETWEEN 41 AND 60)) OR (ss_quantity BETWEEN 61 AND 80)) OR (ss_quantity BETWEEN 81 AND 100))]
+            └─ MorselScanExec: store_sales projection=[ss_quantity, ss_ext_discount_amt, ss_net_paid], filters=[(ss_quantity BETWEEN 1 AND 100)]
 ---- physical plan, workers=4
 ProjectExec
 └─ HashJoinExec (Cross): on=[], build=right
@@ -1786,8 +1785,7 @@ ProjectExec
             └─ HashAggExec (Partial): keys=[], aggs=[COUNT(__fused_arg_0), AVG(__fused_arg_1), AVG(__fused_arg_2), COUNT(__fused_arg_3), AVG(__fused_arg_4), AVG(__fused_arg_5), COUNT(__fused_arg_6), AVG(__fused_arg_7), AVG(__fused_arg_8), COUNT(__fused_arg_9), AVG(__fused_arg_10), AVG(__fused_arg_11), COUNT(__fused_arg_12), AVG(__fused_arg_13), AVG(__fused_arg_14)]
                └─ ProjectExec
                   └─ ProjectExec
-                     └─ FilterExec
-                        └─ MorselScanExec: store_sales projection=[ss_quantity, ss_ext_discount_amt, ss_net_paid], filters=[(ss_quantity >= 1), (ss_quantity <= 100), (((((ss_quantity BETWEEN 1 AND 20) OR (ss_quantity BETWEEN 21 AND 40)) OR (ss_quantity BETWEEN 41 AND 60)) OR (ss_quantity BETWEEN 61 AND 80)) OR (ss_quantity BETWEEN 81 AND 100))]
+                     └─ MorselScanExec: store_sales projection=[ss_quantity, ss_ext_discount_amt, ss_net_paid], filters=[(ss_quantity BETWEEN 1 AND 100)]
 ---- physical plan, workers=16
 ProjectExec
 └─ HashJoinExec (Cross): on=[], build=right
@@ -1798,8 +1796,7 @@ ProjectExec
             └─ HashAggExec (Partial): keys=[], aggs=[COUNT(__fused_arg_0), AVG(__fused_arg_1), AVG(__fused_arg_2), COUNT(__fused_arg_3), AVG(__fused_arg_4), AVG(__fused_arg_5), COUNT(__fused_arg_6), AVG(__fused_arg_7), AVG(__fused_arg_8), COUNT(__fused_arg_9), AVG(__fused_arg_10), AVG(__fused_arg_11), COUNT(__fused_arg_12), AVG(__fused_arg_13), AVG(__fused_arg_14)]
                └─ ProjectExec
                   └─ ProjectExec
-                     └─ FilterExec
-                        └─ MorselScanExec: store_sales projection=[ss_quantity, ss_ext_discount_amt, ss_net_paid], filters=[(ss_quantity >= 1), (ss_quantity <= 100), (((((ss_quantity BETWEEN 1 AND 20) OR (ss_quantity BETWEEN 21 AND 40)) OR (ss_quantity BETWEEN 41 AND 60)) OR (ss_quantity BETWEEN 61 AND 80)) OR (ss_quantity BETWEEN 81 AND 100))]
+                     └─ MorselScanExec: store_sales projection=[ss_quantity, ss_ext_discount_amt, ss_net_paid], filters=[(ss_quantity BETWEEN 1 AND 100)]
 
 == DS10
 SELECT cd_gender,
