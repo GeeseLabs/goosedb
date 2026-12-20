@@ -29,6 +29,10 @@ pub type ContextOptions = BTreeMap<String, String>;
 
 #[derive(Clone)]
 pub enum ContextStatement {
+    Use {
+        database: String,
+        namespace: Option<String>,
+    },
     ShowDatabases,
     ShowSchemas {
         database: Option<String>,
@@ -56,7 +60,8 @@ impl ContextStatement {
     pub fn allowed_read_only(&self) -> bool {
         matches!(
             self,
-            Self::ShowDatabases
+            Self::Use { .. }
+                | Self::ShowDatabases
                 | Self::ShowSchemas { .. }
                 | Self::ShowTablesFrom { .. }
                 | Self::ShowViewsFrom { .. }
@@ -68,6 +73,7 @@ impl ContextStatement {
         let flag = |name| Field::new(name, DataType::Boolean, false);
         let size = |name| Field::new(name, DataType::Int64, false);
         Schema::new(match self {
+            Self::Use { .. } => vec![text("catalog"), text("namespace")],
             Self::ShowDatabases => vec![
                 text("name"),
                 text("kind"),
@@ -109,6 +115,13 @@ pub(crate) fn bind_catalog_command(
     command: CatalogCommand,
 ) -> exn::Result<ContextStatement, SqlError> {
     Ok(match command {
+        CatalogCommand::Use {
+            database,
+            namespace,
+        } => ContextStatement::Use {
+            database: catalog_name(database)?,
+            namespace: namespace.map(catalog_name).transpose()?,
+        },
         CatalogCommand::ShowDatabases => ContextStatement::ShowDatabases,
         CatalogCommand::ShowSchemas { database } => ContextStatement::ShowSchemas {
             database: database.map(catalog_name).transpose()?,

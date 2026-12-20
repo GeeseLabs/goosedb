@@ -1,0 +1,897 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use api::cli::OutputFormat;
+use api::repl::ReplSettings;
+use api::repl::helper::CatalogSnapshot;
+use api::sql::LocalSql;
+use api::tui::*;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use goose_cli::test_utils as api;
+use goose_dataframe::Database;
+use goose_dataframe::ExecutionProgressSnapshot;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn ctrl(ch: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+}
+
+fn shift(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::SHIFT)
+}
+
+fn render_text(app: &mut WorkbenchApp, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..height {
+        for x in 0..width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn sample_app() -> (WorkbenchApp, Arc<LocalSql>) {
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let local = LocalSql::new(&db).unwrap();
+    let snapshot = local.catalog_snapshot();
+    let mut settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    settings.editor.history_file = None;
+    let app = WorkbenchApp::new(
+        "local:memory/default".to_owned(),
+        "local".to_owned(),
+        vec!["sample".to_owned()],
+        snapshot,
+        settings,
+        None,
+    );
+    (app, local)
+}
+
+#[test]
+fn repl_renders_clean_stream_layout_and_toggles_catalog_and_theme() {
+    let (mut app, _) = sample_app();
+    // Default layout is spacious REPL stream (Catalog sidebar hidden by default).
+    assert!(!app.catalog.visible);
+    assert_eq!(app.focus, FocusPane::Prompt);
+    let screen = render_text(&mut app, 120, 34);
+    assert!(screen.contains("GooseDB"), "{screen}");
+    assert!(screen.contains("local:memory/default"), "{screen}");
+    assert!(screen.contains("goose>"), "{screen}");
+    assert!(!screen.contains("CATALOG"), "{screen}");
+
+    // Toggle Catalog drawer on with Ctrl+B.
+    app.handle_key(ctrl('b'), 10);
+    assert!(app.catalog.visible);
+    assert_eq!(app.focus, FocusPane::Catalog);
+    let with_side = render_text(&mut app, 120, 34);
+    assert!(with_side.contains("CATALOG"), "{with_side}");
+
+    // Cycle theme with Ctrl+T.
+    assert_eq!(app.theme_kind, ThemeKind::StudioDark);
+    app.handle_key(ctrl('t'), 20);
+    assert_eq!(app.theme_kind, ThemeKind::PaperLight);
+    app.handle_key(ctrl('t'), 30);
+    assert_eq!(app.theme_kind, ThemeKind::StudioDark);
+}
+
+#[test]
+fn repl_enter_auto_continues_incomplete_sql_and_runs_complete_sql_with_completions() {
+    let (mut app, _) = sample_app();
+
+    // Typing `.` auto-opens the dot-command completion menu with descriptions.
+    app.handle_key(key(KeyCode::Char('.')), 10);
+    assert!(app.editor.completion.is_some());
+    let menu_screen = render_text(&mut app, 120, 34);
+    assert!(menu_screen.contains("Completions"), "{menu_screen}");
+    assert!(menu_screen.contains(".catalogs"), "{menu_screen}");
+    assert!(menu_screen.contains(".tables"), "{menu_screen}");
+    app.handle_key(key(KeyCode::Esc), 20);
+    app.editor.clear();
+
+    // Incomplete SQL + Enter auto-continues on next line with aligned `-> ` prompt.
+    app.handle_paste("SELECT *");
+    app.handle_key(key(KeyCode::Enter), 30);
+    assert_eq!(app.editor.line_count(), 2);
+    assert!(app.drain_requests().is_empty());
+    let cont_screen = render_text(&mut app, 120, 34);
+    assert!(cont_screen.contains("-> "), "{cont_screen}");
+
+    // Shift+Enter also inserts newline.
+    app.handle_paste("FROM sample.tpch.nat");
+    app.handle_key(key(KeyCode::Tab), 40);
+    assert_eq!(app.editor.text(), "SELECT *\nFROM sample.tpch.nation");
+    app.handle_key(shift(KeyCode::Enter), 50);
+    assert_eq!(app.editor.line_count(), 3);
+    app.handle_paste("LIMIT 5;");
+
+    // Complete SQL ending with `;` + Enter executes immediately and clears prompt.
+    app.handle_key(key(KeyCode::Enter), 60);
+    assert!(app.editor.is_empty());
+    let reqs = app.drain_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(matches!(
+        &reqs[0],
+        BackendRequest::Execute { sql, plan_only: false, .. }
+            if sql == "SELECT *\nFROM sample.tpch.nation\nLIMIT 5;"
+    ));
+    assert_eq!(app.status, StatusKind::Running);
+
+    // Cancel running query with Ctrl+C.
+    app.handle_key(ctrl('c'), 70);
+    assert!(app.take_cancel_request());
+    app.handle_backend_event(
+        BackendEvent::Error {
+            message: "cancelled".to_owned(),
+            interrupted: true,
+        },
+        80,
+    );
+    assert_eq!(app.status, StatusKind::Cancelled);
+
+    // Up arrow on empty prompt recalls previous query from history.
+    app.handle_key(key(KeyCode::Up), 90);
+    assert_eq!(
+        app.editor.text(),
+        "SELECT *\nFROM sample.tpch.nation\nLIMIT 5;"
+    );
+
+    // Ctrl+R opens fuzzy history search modal.
+    app.editor.clear();
+    app.handle_key(ctrl('r'), 100);
+    assert!(matches!(app.modal, Some(Modal::HistorySearch { .. })));
+    for ch in "nation".chars() {
+        app.handle_key(key(KeyCode::Char(ch)), 110);
+    }
+    let modal_screen = render_text(&mut app, 100, 30);
+    assert!(modal_screen.contains("HISTORY SEARCH"), "{modal_screen}");
+    app.handle_key(key(KeyCode::Enter), 120);
+    assert!(app.modal.is_none());
+    assert_eq!(
+        app.editor.text(),
+        "SELECT *\nFROM sample.tpch.nation\nLIMIT 5;"
+    );
+}
+
+#[test]
+fn inline_transcript_result_and_ctrl_o_inspector_cell_and_export_work() {
+    let (mut app, local) = sample_app();
+    let cancel = AtomicBool::new(false);
+    let sql = "SELECT i AS id, CASE WHEN i = 2 THEN NULL ELSE 'item_' || CAST(i AS VARCHAR) END AS label, PARSE_JSON('{\"k\":' || CAST(i AS VARCHAR) || '}') AS meta FROM generate_series(1, 5) s(i) ORDER BY i;";
+    let output = Arc::new(
+        local
+            .execute(sql.trim_end_matches(';'), true, &cancel)
+            .unwrap(),
+    );
+
+    app.editor.set_text(sql);
+    app.handle_key(key(KeyCode::Enter), 1_000_000_000);
+    let _ = app.drain_requests();
+
+    // Live 2-line telemetry instrument renders determinate bar, ETA, splits, CPU %, MB/s, rows/s,
+    // and spill.
+    app.handle_backend_event(
+        BackendEvent::Progress {
+            snapshot: ExecutionProgressSnapshot {
+                cpu: Some((500_000_000, 4)),
+                phase: "running".into(),
+                current_stage: 1,
+                total_stages: 1,
+                splits_done: 1,
+                splits_total: 2,
+                rows_scanned: 50_000,
+                bytes_scanned: 2_000_000,
+                completed_scan_bytes: 400,
+                planned_scan_bytes: Some(1_000),
+                spilled_bytes: 0,
+            },
+            requested_workers: 0,
+        },
+        2_000_000_000,
+    );
+    app.handle_backend_event(
+        BackendEvent::Progress {
+            snapshot: ExecutionProgressSnapshot {
+                cpu: Some((2_500_000_000, 4)),
+                phase: "running".into(),
+                current_stage: 1,
+                total_stages: 1,
+                splits_done: 1,
+                splits_total: 2,
+                rows_scanned: 150_000,
+                bytes_scanned: 12_000_000,
+                completed_scan_bytes: 500,
+                planned_scan_bytes: Some(1_000),
+                spilled_bytes: 8 * 1024 * 1024,
+            },
+            requested_workers: 0,
+        },
+        3_000_000_000,
+    );
+    let running_screen = render_text(&mut app, 120, 34);
+    assert!(running_screen.contains("scan 50%"), "{running_screen}");
+    assert!(running_screen.contains("eta 2s"), "{running_screen}");
+    assert!(running_screen.contains("1/2 splits"), "{running_screen}");
+    assert!(running_screen.contains("cpu "), "{running_screen}");
+    assert!(running_screen.contains("MB/s"), "{running_screen}");
+    assert!(running_screen.contains("rows/s"), "{running_screen}");
+    assert!(running_screen.contains("spill "), "{running_screen}");
+    assert!(
+        running_screen.contains("Ctrl+C to cancel"),
+        "{running_screen}"
+    );
+
+    // Deliver completed QueryOutput -> renders inline Swiss-hairline table in transcript!
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: sql.to_owned(),
+            output,
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        2_500_000_000,
+    );
+    assert_eq!(app.status, StatusKind::Ready);
+    let inline_screen = render_text(&mut app, 120, 34);
+    assert!(inline_screen.contains("5 rows"), "{inline_screen}");
+    assert!(inline_screen.contains("item_1"), "{inline_screen}");
+    assert!(inline_screen.contains("NULL"), "{inline_screen}");
+
+    // Press Ctrl+O to open the interactive Result / Plan / Profile Inspector overlay.
+    app.handle_key(ctrl('o'), 2_600_000_000);
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Inspector {
+            tab: InspectorTab::Results
+        })
+    ));
+    app.handle_key(key(KeyCode::Down), 2_610_000_000);
+    app.handle_key(key(KeyCode::Right), 2_620_000_000);
+    app.handle_key(key(KeyCode::Right), 2_630_000_000);
+    assert_eq!(app.grid.selected_row, 1);
+    assert_eq!(app.grid.selected_col, 2);
+
+    // Press Enter on the Variant cell -> opens Cell Inspector with pretty JSON.
+    app.handle_key(key(KeyCode::Enter), 2_640_000_000);
+    assert!(matches!(app.modal, Some(Modal::CellInspector { .. })));
+    let cell_screen = render_text(&mut app, 120, 34);
+    assert!(cell_screen.contains("CELL INSPECTOR"), "{cell_screen}");
+    assert!(cell_screen.contains("\"k\": 2"), "{cell_screen}");
+    app.handle_key(key(KeyCode::Esc), 2_650_000_000);
+    assert!(matches!(app.modal, Some(Modal::Inspector { .. })));
+
+    // Switch to Plan & Profile tabs inside Inspector.
+    app.handle_key(key(KeyCode::Char('2')), 2_660_000_000);
+    let plan_screen = render_text(&mut app, 120, 34);
+    assert!(plan_screen.contains("Plan"), "{plan_screen}");
+
+    app.handle_key(key(KeyCode::Char('3')), 2_670_000_000);
+    let prof_screen = render_text(&mut app, 120, 34);
+    assert!(prof_screen.contains("SUMMARY"), "{prof_screen}");
+
+    // Export full result to JSONL via 'e' inside Inspector.
+    let tmp =
+        std::env::temp_dir().join(format!("goose-tui-export-{}.jsonl", goose_io::new_run_id()));
+    app.handle_key(key(KeyCode::Char('e')), 2_680_000_000);
+    assert!(matches!(app.modal, Some(Modal::Export { .. })));
+    app.handle_key(key(KeyCode::Tab), 2_690_000_000);
+    app.handle_key(key(KeyCode::Tab), 2_700_000_000);
+    if let Some(Modal::Export { path, .. }) = &mut app.modal {
+        *path = tmp.display().to_string();
+    }
+    app.handle_key(key(KeyCode::Enter), 2_710_000_000);
+    assert!(app.modal.is_none());
+    let exported = std::fs::read_to_string(&tmp).unwrap();
+    assert_eq!(exported.lines().count(), 5, "{exported}");
+    assert!(exported.contains("\"item_1\""), "{exported}");
+    std::fs::remove_file(tmp).unwrap();
+}
+
+#[test]
+fn catalog_drawer_filters_and_previews_into_repl_stream() {
+    let snapshot = CatalogSnapshot::new(
+        vec!["lake".to_owned()],
+        [(
+            "lake.sales.orders".to_owned(),
+            vec!["order_id".to_owned(), "amount".to_owned()],
+        )],
+    );
+    let mut settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    settings.editor.history_file = None;
+    let mut app = WorkbenchApp::new(
+        "local:memory/default".to_owned(),
+        "local".to_owned(),
+        vec!["lake".to_owned()],
+        snapshot,
+        settings,
+        None,
+    );
+
+    // Open Catalog with Ctrl+B, filter for "orders".
+    app.handle_key(ctrl('b'), 10);
+    assert_eq!(app.focus, FocusPane::Catalog);
+    app.handle_key(key(KeyCode::Char('/')), 20);
+    for ch in "orders".chars() {
+        app.handle_key(key(KeyCode::Char(ch)), 30);
+    }
+    app.handle_key(key(KeyCode::Enter), 40);
+
+    while app
+        .catalog
+        .selected_row()
+        .is_some_and(|r| r.label != "orders")
+    {
+        app.handle_key(key(KeyCode::Down), 50);
+    }
+    app.handle_key(key(KeyCode::Char('i')), 60);
+    assert_eq!(app.focus, FocusPane::Prompt);
+    assert_eq!(app.editor.text(), "lake.sales.orders");
+
+    // BackTab switches focus back to open Catalog, Enter previews directly into REPL.
+    app.handle_key(key(KeyCode::BackTab), 70);
+    assert_eq!(app.focus, FocusPane::Catalog);
+    app.handle_key(key(KeyCode::Enter), 80);
+    assert_eq!(app.focus, FocusPane::Prompt);
+    let reqs = app.drain_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(matches!(
+        &reqs[0],
+        BackendRequest::Execute { sql, .. } if sql == "SELECT * FROM lake.sales.orders LIMIT 100;"
+    ));
+}
+
+#[test]
+fn ghost_history_hint_dot_commands_and_exit_shortcuts_work() {
+    let (mut app, _) = sample_app();
+
+    // Seed history and verify dimmed ghost hint + Right arrow acceptance.
+    app.history.add("SELECT count(*) FROM sample.tpch.nation;");
+    app.handle_paste("SELECT cou");
+    assert_eq!(
+        app.editor.ghost_hint(&app.history, true).as_deref(),
+        Some("nt(*) FROM sample.tpch.nation;")
+    );
+    app.handle_key(key(KeyCode::Right), 5);
+    assert_eq!(
+        app.editor.text(),
+        "SELECT count(*) FROM sample.tpch.nation;"
+    );
+    app.editor.clear();
+
+    // `.set color off` switches theme to Mono.
+    app.editor.set_text(".set color off");
+    app.handle_key(key(KeyCode::Enter), 10);
+    assert_eq!(app.theme_kind, ThemeKind::Mono);
+
+    // Double Ctrl+C on empty prompt exits cleanly.
+    assert!(app.editor.is_empty());
+    app.handle_key(ctrl('c'), 40);
+    assert!(!app.should_quit);
+    app.handle_key(ctrl('c'), 50);
+    assert!(app.should_quit);
+
+    // `.quit` also exits cleanly.
+    let (mut app2, _) = sample_app();
+    app2.editor.set_text(".quit");
+    app2.handle_key(key(KeyCode::Enter), 60);
+    assert!(app2.should_quit);
+}
+
+#[test]
+fn terminal_theme_auto_detection_parses_osc11_and_colorfgbg() {
+    assert_eq!(
+        parse_osc11_response(b"\x1b]11;rgb:ffff/ffff/ffff\x07"),
+        Some(ThemeKind::PaperLight)
+    );
+    assert_eq!(
+        parse_osc11_response(b"\x1b]11;rgb:faf9/f9f8/f6f5\x1b\\"),
+        Some(ThemeKind::PaperLight)
+    );
+    assert_eq!(
+        parse_osc11_response(b"\x1b]11;rgb:0e0e/0f0f/1212\x1b\\"),
+        Some(ThemeKind::StudioDark)
+    );
+    assert_eq!(
+        parse_osc11_response(b"\x1b]11;rgb:10/10/14\x07"),
+        Some(ThemeKind::StudioDark)
+    );
+    assert_eq!(parse_osc11_response(b"not an osc reply"), None);
+
+    assert_eq!(parse_colorfgbg("0;15"), Some(ThemeKind::PaperLight));
+    assert_eq!(parse_colorfgbg("0;default;7"), Some(ThemeKind::PaperLight));
+    assert_eq!(parse_colorfgbg("15;0"), Some(ThemeKind::StudioDark));
+    assert_eq!(parse_colorfgbg("15;default;0"), Some(ThemeKind::StudioDark));
+    assert_eq!(parse_colorfgbg("invalid"), None);
+
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let local = LocalSql::new(&db).unwrap();
+    let mut settings = ReplSettings::new(OutputFormat::Box, false, false, true);
+    settings.editor.history_file = None;
+    let mut light_app = WorkbenchApp::with_theme(
+        "local:memory/default".to_owned(),
+        "local".to_owned(),
+        vec!["sample".to_owned()],
+        local.catalog_snapshot(),
+        settings,
+        None,
+        ThemeKind::PaperLight,
+    );
+    assert_eq!(light_app.theme_kind, ThemeKind::PaperLight);
+    let screen = render_text(&mut light_app, 100, 28);
+    assert!(screen.contains("GooseDB"), "{screen}");
+}
+
+#[test]
+fn hierarchical_completion_drills_down_and_steps_back_in_popup() {
+    let (mut app, _) = sample_app();
+
+    // Level 1: `SELECT * FROM ` + Tab shows top-level `sample.` namespace instead of flattened
+    // tables.
+    app.handle_paste("SELECT * FROM ");
+    app.handle_key(key(KeyCode::Tab), 10);
+    let popup = app.editor.completion.as_ref().expect("popup should open");
+    assert_eq!(popup.scope, "");
+    assert_eq!(popup.items[0].replacement, "sample.");
+    assert!(popup.items[0].expandable);
+    assert!(
+        !popup
+            .items
+            .iter()
+            .any(|item| item.replacement.contains(".tpch.")),
+        "must not flatten nested tables at top level"
+    );
+
+    // Accepting `sample.` immediately expands level 2 (`sample.tpch.`).
+    app.handle_key(key(KeyCode::Right), 20);
+    assert_eq!(app.editor.text(), "SELECT * FROM sample.");
+    let popup2 = app
+        .editor
+        .completion
+        .as_ref()
+        .expect("level 2 should auto-expand");
+    assert_eq!(popup2.scope, "sample.");
+    assert!(
+        popup2
+            .items
+            .iter()
+            .any(|item| item.display == "tpch." && item.expandable)
+    );
+    let screen2 = render_text(&mut app, 120, 34);
+    assert!(screen2.contains("Completions · sample."), "{screen2}");
+    assert!(screen2.contains("▸"), "{screen2}");
+
+    // Expanding `tpch.` with Enter immediately opens level 3 tables under `sample.tpch.`.
+    while app
+        .editor
+        .completion
+        .as_ref()
+        .and_then(|p| p.current())
+        .is_some_and(|c| c.display != "tpch.")
+    {
+        app.handle_key(key(KeyCode::Down), 25);
+    }
+    app.handle_key(key(KeyCode::Enter), 30);
+    assert_eq!(app.editor.text(), "SELECT * FROM sample.tpch.");
+    let popup3 = app
+        .editor
+        .completion
+        .as_ref()
+        .expect("level 3 should auto-expand");
+    assert_eq!(popup3.scope, "sample.tpch.");
+    assert!(popup3.items.iter().any(|item| item.display == "nation"));
+
+    // Pressing Left steps back up from `sample.tpch.` to `sample.`.
+    app.handle_key(key(KeyCode::Left), 40);
+    assert_eq!(app.editor.text(), "SELECT * FROM sample.");
+    let popup_back = app
+        .editor
+        .completion
+        .as_ref()
+        .expect("should remain open at parent level");
+    assert_eq!(popup_back.scope, "sample.");
+
+    // Hierarchical dot-command drill-down: `.set` -> Right -> keys -> `format` -> values -> Left
+    // back.
+    app.editor.clear();
+    app.handle_paste(".set");
+    app.handle_key(key(KeyCode::Tab), 50);
+    // `.set` and `.settings` both match, with `.set` selected first; Right drills into `.set `.
+    app.handle_key(key(KeyCode::Right), 55);
+    assert_eq!(app.editor.text(), ".set ");
+    let set_popup = app
+        .editor
+        .completion
+        .as_ref()
+        .expect(".set should expand keys");
+    assert_eq!(set_popup.scope, ".set");
+    app.handle_key(key(KeyCode::Enter), 60);
+    assert_eq!(app.editor.text(), ".set format ");
+    let fmt_popup = app
+        .editor
+        .completion
+        .as_ref()
+        .expect(".set format should expand values");
+    assert_eq!(fmt_popup.scope, ".set format");
+    assert!(
+        fmt_popup
+            .items
+            .iter()
+            .any(|item| item.replacement == "markdown")
+    );
+    app.handle_key(key(KeyCode::Left), 70);
+    assert_eq!(app.editor.text(), ".set ");
+    assert_eq!(
+        app.editor.completion.as_ref().map(|p| p.scope.as_str()),
+        Some(".set")
+    );
+}
+
+#[test]
+fn inline_mode_flushes_scrollback_incrementally_and_tracks_overlay_height() {
+    assert!(has_dsr_cursor_reply(b"\x1b[12;1R"));
+    assert!(has_dsr_cursor_reply(
+        b"\x1b]11;rgb:ffff/ffff/ffff\x07\x1b[24;1R"
+    ));
+    assert!(!has_dsr_cursor_reply(b"plain text"));
+
+    let (mut app, local) = sample_app();
+
+    // Default inline theme lets the terminal's own background show through until manually toggled.
+    assert_eq!(app.inline_theme().bg, ratatui::style::Color::Reset);
+    app.handle_key(ctrl('t'), 5);
+    assert_ne!(app.inline_theme().bg, ratatui::style::Color::Reset);
+    app.handle_key(ctrl('t'), 6);
+    assert_eq!(app.inline_theme().bg, ratatui::style::Color::Reset);
+
+    // First scrollback drain emits the banner once; subsequent drain is empty.
+    let banner = app.take_pending_scrollback(100);
+    let banner_text: String = banner
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(banner_text.contains("GooseDB"), "{banner_text}");
+    assert!(app.take_pending_scrollback(100).is_empty());
+
+    // Normal prompt needs compact 4-row inline viewport.
+    assert_eq!(app.inline_viewport_height(30), 4);
+
+    // Opening completion menu expands the inline viewport.
+    app.handle_key(key(KeyCode::Char('.')), 10);
+    let expanded_h = app.inline_viewport_height(30);
+    assert!(
+        expanded_h > 4,
+        "expected expanded inline height, got {expanded_h}"
+    );
+
+    // Render inline viewport into a TestBackend sized to `expanded_h`.
+    let backend = TestBackend::new(100, expanded_h);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.render_inline(frame)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut inline_screen = String::new();
+    for y in 0..expanded_h {
+        for x in 0..100 {
+            inline_screen.push_str(buf[(x, y)].symbol());
+        }
+        inline_screen.push('\n');
+    }
+    assert!(inline_screen.contains("Completions"), "{inline_screen}");
+    assert!(inline_screen.contains("GOOSE"), "{inline_screen}");
+    app.handle_key(key(KeyCode::Esc), 15);
+    app.editor.clear();
+    assert_eq!(app.inline_viewport_height(30), 4);
+
+    // Running query flushes only its SQL echo first, shows progress inline, then flushes the table
+    // once.
+    let cancel = AtomicBool::new(false);
+    let sql = "SELECT 42 AS answer;";
+    let output = Arc::new(local.execute("SELECT 42 AS answer", true, &cancel).unwrap());
+    app.editor.set_text(sql);
+    app.handle_key(key(KeyCode::Enter), 20);
+    let _ = app.drain_requests();
+    assert_eq!(app.inline_viewport_height(30), 6); // 2 running rows + 4 composer/chrome rows
+    let echo_lines = app.take_pending_scrollback(100);
+    let echo_text: String = echo_lines
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(echo_text.contains("SELECT 42 AS answer;"), "{echo_text}");
+    assert!(!echo_text.contains("1 row"), "{echo_text}");
+    assert!(app.take_pending_scrollback(100).is_empty());
+
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: sql.to_owned(),
+            output,
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        30,
+    );
+    let result_lines = app.take_pending_scrollback(100);
+    let result_text: String = result_lines
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !result_text.contains("❯"),
+        "SQL echo must not duplicate: {result_text}"
+    );
+    assert!(result_text.contains("answer"), "{result_text}");
+    assert!(result_text.contains("42"), "{result_text}");
+    assert_eq!(app.inline_viewport_height(30), 4);
+
+    // Ctrl+O Inspector and Ctrl+B Catalog expand inline viewport cleanly without alt-screen.
+    app.handle_key(ctrl('o'), 40);
+    let inspector_h = app.inline_viewport_height(30);
+    assert!(inspector_h >= 12, "inspector_h={inspector_h}");
+    let insp_backend = TestBackend::new(100, inspector_h);
+    let mut insp_term = Terminal::new(insp_backend).unwrap();
+    insp_term.draw(|frame| app.render_inline(frame)).unwrap();
+    let insp_buf = insp_term.backend().buffer();
+    let mut insp_screen = String::new();
+    for y in 0..inspector_h {
+        for x in 0..100 {
+            insp_screen.push_str(insp_buf[(x, y)].symbol());
+        }
+        insp_screen.push('\n');
+    }
+    assert!(insp_screen.contains("RESULT INSPECTOR"), "{insp_screen}");
+    assert!(
+        insp_screen.contains("❯ SELECT 42 AS answer;"),
+        "{insp_screen}"
+    );
+    assert!(insp_screen.contains("42"), "{insp_screen}");
+    app.handle_key(key(KeyCode::Esc), 50);
+    assert_eq!(app.inline_viewport_height(30), 4);
+
+    app.handle_key(ctrl('b'), 60);
+    assert!(app.inline_viewport_height(30) >= 12);
+    app.handle_key(ctrl('b'), 70);
+    assert_eq!(app.inline_viewport_height(30), 4);
+}
+
+#[test]
+fn inline_table_renders_rounded_box_waterfill_head_tail_elision_and_empty_state() {
+    let (mut app, local) = sample_app();
+    let _ = app.take_pending_scrollback(100);
+    let cancel = AtomicBool::new(false);
+
+    // 1. 30-row result uses head + `·` elision + tail preview inside rounded box borders.
+    let sql = "SELECT i AS id, 'row_value_with_extra_description_beyond_32_chars_' || CAST(i AS VARCHAR) AS note FROM generate_series(1, 30) s(i) ORDER BY i;";
+    let output = Arc::new(
+        local
+            .execute(sql.trim_end_matches(';'), true, &cancel)
+            .unwrap(),
+    );
+    app.editor.set_text(sql);
+    app.handle_key(key(KeyCode::Enter), 10);
+    let _ = app.drain_requests();
+    let _ = app.take_pending_scrollback(110);
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: sql.to_owned(),
+            output,
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        20,
+    );
+    let rendered: String = app
+        .take_pending_scrollback(110)
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("╭"), "{rendered}");
+    assert!(rendered.contains("╰"), "{rendered}");
+    assert!(
+        rendered.contains("row_value_with_extra_description_beyond_32_chars_1"),
+        "water-filling should not artificially cap wide column at 32 chars:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("row_value_with_extra_description_beyond_32_chars_30"),
+        "tail preview should include last row:\n{rendered}"
+    );
+    assert!(rendered.contains("30 rows (showing 20)"), "{rendered}");
+    assert!(rendered.contains("·"), "{rendered}");
+
+    // 2. 0-row result renders centered `(0 rows)` cleanly inside rounded frame.
+    let empty_sql = "SELECT 1 AS id, 'x' AS label WHERE false;";
+    let empty_out = Arc::new(
+        local
+            .execute(empty_sql.trim_end_matches(';'), true, &cancel)
+            .unwrap(),
+    );
+    app.editor.set_text(empty_sql);
+    app.handle_key(key(KeyCode::Enter), 30);
+    let _ = app.drain_requests();
+    let _ = app.take_pending_scrollback(80);
+    app.handle_backend_event(
+        BackendEvent::QueryFinished {
+            sql: empty_sql.to_owned(),
+            output: empty_out,
+            table_pattern: None,
+            plan_only: false,
+            catalog: None,
+            connection_label: app.connection_label.clone(),
+            catalogs: app.catalogs.clone(),
+        },
+        40,
+    );
+    let empty_rendered: String = app
+        .take_pending_scrollback(80)
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(empty_rendered.contains("(0 rows)"), "{empty_rendered}");
+    assert!(empty_rendered.contains("✓ 0 rows"), "{empty_rendered}");
+
+    // 3. Typing `.history` char-by-char (with completion open) + single Enter runs `.history`
+    //    immediately and prints the previous SQL entries.
+    for ch in ".history".chars() {
+        app.handle_key(key(KeyCode::Char(ch)), 50);
+    }
+    assert!(app.editor.completion.is_some());
+    app.handle_key(key(KeyCode::Enter), 60);
+    assert!(app.editor.is_empty());
+    let hist_out: String = app
+        .take_pending_scrollback(100)
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(hist_out.contains("❯ .history"), "{hist_out}");
+    assert!(hist_out.contains("   1  SELECT i AS id"), "{hist_out}");
+    assert!(
+        hist_out.contains("   2  SELECT 1 AS id, 'x' AS label WHERE false;"),
+        "{hist_out}"
+    );
+}
+
+#[test]
+fn inline_explain_renders_rounded_sections_wrapping_profile_and_pretty_json() {
+    let (mut app, local) = sample_app();
+    let cancel = AtomicBool::new(false);
+    let _ = app.take_pending_scrollback(88);
+
+    let run_plan = |app: &mut WorkbenchApp, sql: &str, w: u16| -> String {
+        let out = Arc::new(
+            local
+                .execute(sql.trim_end_matches(';'), false, &cancel)
+                .unwrap(),
+        );
+        app.editor.set_text(sql);
+        app.handle_key(key(KeyCode::Enter), 10);
+        let _ = app.drain_requests();
+        let _ = app.take_pending_scrollback(w);
+        app.handle_backend_event(
+            BackendEvent::QueryFinished {
+                sql: sql.to_owned(),
+                output: out,
+                table_pattern: None,
+                plan_only: false,
+                catalog: None,
+                connection_label: app.connection_label.clone(),
+                catalogs: app.catalogs.clone(),
+            },
+            20,
+        );
+        app.take_pending_scrollback(w)
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 1. Standard EXPLAIN renders rounded section cards, left rails, arrows, and wraps long lines
+    //    without truncating expressions.
+    let explain_sql = "EXPLAIN SELECT a, COUNT(*) AS cnt, SUM(b) FROM (VALUES (1, 10), (2, 20)) AS t(a, b) WHERE b > 5 GROUP BY a ORDER BY cnt DESC LIMIT 10;";
+    let standard = run_plan(&mut app, explain_sql, 72);
+    assert!(standard.contains("╭─ Optimized Logical Plan"), "{standard}");
+    assert!(standard.contains("╭─ Physical Plan"), "{standard}");
+    assert!(standard.contains("╭─ Physical alternatives"), "{standard}");
+    assert!(standard.contains("╰─"), "{standard}");
+    assert!(
+        standard.contains("\n\n  ╭─ Physical Plan"),
+        "expected blank spacing between EXPLAIN cards:\n{standard}"
+    );
+    assert!(standard.contains("→ BoundedHeap"), "{standard}");
+    assert!(standard.contains("✓ Plan ·"), "{standard}");
+    assert!(!standard.contains("== Physical Plan =="), "{standard}");
+    assert!(
+        !standard.contains('…'),
+        "plan lines should wrap, not clip:\n{standard}"
+    );
+
+    // 2. EXPLAIN ANALYZE renders Execution Profile card + spaced Summary card.
+    let analyze_sql = "EXPLAIN ANALYZE SELECT a, COUNT(*) AS cnt FROM (VALUES (1, 10), (1, 20)) AS t(a, b) GROUP BY a;";
+    let analyze = run_plan(&mut app, analyze_sql, 88);
+    assert!(analyze.contains("╭─ Execution Profile"), "{analyze}");
+    assert!(analyze.contains("\n\n  ╭─ Summary"), "{analyze}");
+    assert!(analyze.contains("Output rows:"), "{analyze}");
+    assert!(analyze.contains("✓ Execution Profile ·"), "{analyze}");
+
+    // 3. EXPLAIN FORMAT JSON pretty-prints inside a rounded JSON card.
+    let json_sql = "EXPLAIN FORMAT JSON SELECT 1;";
+    let json_out = run_plan(&mut app, json_sql, 88);
+    assert!(json_out.contains("╭─ Explain · JSON"), "{json_out}");
+    assert!(json_out.contains("\"operator\": \"Explain\""), "{json_out}");
+    assert!(json_out.contains("✓ Plan (JSON) ·"), "{json_out}");
+    assert!(
+        json_out.lines().count() > 8,
+        "JSON should be pretty-printed:\n{json_out}"
+    );
+}
+
+#[test]
+fn prompt_reflects_embedded_and_remote_catalog_and_namespace_and_dot_use() {
+    let (mut app, _) = sample_app();
+
+    // Default embedded prompt is `goose>`.
+    assert!(render_text(&mut app, 100, 20).contains(" goose> "));
+
+    // Non-default embedded catalog and namespace show `goose (lake)>` / `goose (lake.analytics)>`.
+    app.connection_label = "local:memory/lake".to_owned();
+    assert!(render_text(&mut app, 100, 20).contains(" goose (lake)> "));
+
+    app.connection_label = "local:memory/lake.analytics".to_owned();
+    assert!(render_text(&mut app, 100, 20).contains(" goose (lake.analytics)> "));
+
+    // Connected remote coordinator shows `goose [prod:8080]>` or `goose [prod:8080:lake]>`.
+    app.connection_label = "remote:prod:8080/default".to_owned();
+    assert!(render_text(&mut app, 100, 20).contains(" goose [prod:8080]> "));
+
+    app.connection_label = "remote:prod:8080/lake".to_owned();
+    assert!(render_text(&mut app, 100, 20).contains(" goose [prod:8080:lake]> "));
+
+    // `.use lake.analytics` dispatches SQL `USE "lake"."analytics"`.
+    app.editor.set_text(".use lake.analytics");
+    app.handle_key(key(KeyCode::Enter), 10);
+    let reqs = app.drain_requests();
+    assert_eq!(reqs.len(), 1);
+    match &reqs[0] {
+        BackendRequest::Execute { sql, .. } => {
+            assert_eq!(sql, "USE \"lake\".\"analytics\"");
+        }
+        other => panic!("expected Execute request, got {other:?}"),
+    }
+}

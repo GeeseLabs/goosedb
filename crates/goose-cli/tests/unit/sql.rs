@@ -82,3 +82,69 @@ fn embedded_warehouse_kind_and_explain_display() {
         assert!(!text.contains("view=fixture"), "{text}");
     }
 }
+
+#[test]
+fn sql_use_switches_session_catalog_and_namespace_and_rejects_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let analytics = dir.path().join("analytics");
+    std::fs::create_dir_all(&analytics).unwrap();
+    std::fs::write(dir.path().join("root_items.csv"), "id\n10\n20\n").unwrap();
+    std::fs::write(analytics.join("events.csv"), "id\n1\n2\n3\n").unwrap();
+
+    let sql = local(":memory:");
+    let mut spec = sql.session.workspace();
+    spec.catalogs.insert(
+        "lake".to_owned(),
+        goose_io::workspace::CatalogSpec::Directory {
+            uri: dir.path().to_string_lossy().into_owned(),
+            auth: None,
+            read_only: true,
+            limits: None,
+            description: None,
+        },
+    );
+    sql.session.set_workspace(&spec).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    // Initially no non-default catalog is active.
+    assert_eq!(sql.session.current_catalog(), None);
+    assert_eq!(sql.session.current_namespace(), None);
+
+    // `USE lake` switches default catalog so `root_items` resolves unqualified.
+    sql.execute("USE lake", false, &cancel).unwrap();
+    assert_eq!(sql.session.current_catalog().as_deref(), Some("lake"));
+    assert_eq!(sql.session.current_namespace(), None);
+    let out = sql
+        .execute("SELECT COUNT(*) FROM root_items", false, &cancel)
+        .unwrap();
+    assert_eq!(out.total_rows, 1);
+
+    // `USE lake.analytics` switches both catalog and namespace so `events` resolves unqualified.
+    sql.execute("USE lake.analytics", false, &cancel).unwrap();
+    assert_eq!(sql.session.current_catalog().as_deref(), Some("lake"));
+    assert_eq!(
+        sql.session.current_namespace().as_deref(),
+        Some("analytics")
+    );
+    let out = sql
+        .execute("SELECT COUNT(*) FROM events", false, &cancel)
+        .unwrap();
+    assert_eq!(out.total_rows, 1);
+
+    // `USE memory` returns to the default in-memory catalog.
+    sql.execute("USE memory", false, &cancel).unwrap();
+    assert_eq!(sql.session.current_catalog(), None);
+    assert_eq!(sql.session.current_namespace(), None);
+
+    // Unknown catalog returns a clear diagnostic listing available catalogs.
+    let err = sql
+        .execute("USE nonexistent", false, &cancel)
+        .err()
+        .expect("unknown catalog should fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Catalog 'nonexistent' does not exist"),
+        "{msg}"
+    );
+    assert!(msg.contains("lake"), "{msg}");
+}

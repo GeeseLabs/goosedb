@@ -147,6 +147,11 @@ fn check_affinity(
     Ok(())
 }
 
+pub(crate) enum RemoteStructuredOutcome {
+    Output(Box<crate::output::QueryOutput>),
+    Message(String),
+}
+
 #[derive(Clone)]
 pub struct Remote {
     http: Client,
@@ -155,6 +160,8 @@ pub struct Remote {
     workspace: WorkspaceSpec,
     baseline: WorkspaceSpec,
     layers: crate::workspace::SessionSettings,
+    active_catalog: Option<String>,
+    active_namespace: Option<String>,
 }
 
 pub(crate) fn coordinator_url(endpoint: &str) -> exn::Result<Url, CliError> {
@@ -230,6 +237,8 @@ impl Remote {
             workspace: WorkspaceSpec::default(),
             baseline: Default::default(),
             layers: Default::default(),
+            active_catalog: None,
+            active_namespace: None,
         })
     }
 
@@ -238,8 +247,96 @@ impl Remote {
             .map_err(CliError::from_io)?;
         self.layers.baseline = spec.defaults.clone();
         self.baseline = spec.clone();
+        self.sync_active_catalog_from_workspace(&spec);
         self.workspace = spec;
         Ok(self)
+    }
+
+    fn sync_active_catalog_from_workspace(&mut self, spec: &WorkspaceSpec) {
+        if let Some(selected) = spec.defaults.database.as_deref() {
+            let (cat, ns) = selected
+                .split_once('.')
+                .map_or((selected, None), |(c, n)| (c, Some(n)));
+            self.active_catalog = Some(cat.to_owned());
+            self.active_namespace = ns.map(str::to_owned);
+        } else {
+            self.active_catalog = None;
+            self.active_namespace = None;
+        }
+    }
+
+    pub(crate) fn active_catalog_display(&self) -> Option<String> {
+        let cat = self.active_catalog.as_deref()?;
+        Some(match self.active_namespace.as_deref() {
+            Some(ns) => format!("{cat}.{ns}"),
+            None => cat.to_owned(),
+        })
+    }
+
+    async fn try_handle_use(&mut self, sql: &str) -> exn::Result<Option<String>, CliError> {
+        let Ok(Some(goose_control::ContextStatement::Use {
+            database,
+            namespace,
+        })) = goose_control::parse_context_sql(sql)
+        else {
+            return Ok(None);
+        };
+        if database.eq_ignore_ascii_case("memory") {
+            let ns = namespace.filter(|n| !n.eq_ignore_ascii_case("default"));
+            self.workspace.defaults.database = None;
+            self.active_catalog = None;
+            self.active_namespace = ns.clone();
+            let display = match ns {
+                Some(ns) => format!("memory.{ns}"),
+                None => "memory".to_owned(),
+            };
+            return Ok(Some(format!("Active catalog: {display}\n")));
+        }
+        let target = match &namespace {
+            Some(ns) => format!("{database}.{ns}"),
+            None => database.clone(),
+        };
+        if self.workspace.catalogs.contains_key(&database) {
+            let mut next = self.workspace.clone();
+            next.defaults.database = Some(target.clone());
+            self.call(
+                Method::POST,
+                "/api/v1/workspaces/validate",
+                Some(&json!(&next)),
+            )
+            .await?;
+            self.workspace = next;
+            self.active_catalog = Some(database);
+            self.active_namespace = namespace;
+            return Ok(Some(format!("Active catalog: {target}\n")));
+        }
+        // Validate against remote catalogs exposed by `/api/v1/tables`.
+        let tables = self.call(Method::GET, "/api/v1/tables", None).await?;
+        let snapshot = repl::CatalogSnapshot::remote(&tables);
+        let matched = snapshot
+            .catalogs()
+            .iter()
+            .find(|cat| cat.eq_ignore_ascii_case(&database))
+            .cloned();
+        let Some(canonical_cat) = matched else {
+            let avail: Vec<&str> = snapshot.catalogs().iter().map(String::as_str).collect();
+            let hint = if avail.is_empty() {
+                String::new()
+            } else {
+                format!(" (available: {})", avail.join(", "))
+            };
+            exn::bail!(CliError::invalid_arg(format!(
+                "Catalog '{database}' does not exist on {}{hint}",
+                self.label()
+            )));
+        };
+        let display = match &namespace {
+            Some(ns) => format!("{canonical_cat}.{ns}"),
+            None => canonical_cat.clone(),
+        };
+        self.active_catalog = Some(canonical_cat);
+        self.active_namespace = namespace;
+        Ok(Some(format!("Active catalog: {display}\n")))
     }
 
     pub(crate) async fn call(
@@ -346,10 +443,18 @@ impl Remote {
         }
     }
 
-    pub async fn wait(&self, reference: &JobRef, color: bool) -> exn::Result<Value, CliError> {
-        let mut progress = repl::ProgressLine::new(color);
-        let wait_ms = if progress.enabled() { 150 } else { 1000 };
+    async fn wait_with_progress(
+        &self,
+        reference: &JobRef,
+        wait_ms: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_progress: &mut dyn FnMut(&goose_dataframe::ExecutionProgressSnapshot, u64, bool),
+    ) -> exn::Result<Value, CliError> {
         loop {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                self.cancel_interrupted_job(reference).await;
+                exn::bail!(CliError::interrupted());
+            }
             let j = self
                 .call_on(
                     Method::GET,
@@ -360,9 +465,7 @@ impl Remote {
                 .await?;
             match j["state"].as_str() {
                 Some("SUCCEEDED") => {
-                    if progress.enabled() {
-                        progress.finish(&Self::scan_progress(&j["progress"]));
-                    }
+                    on_progress(&Self::scan_progress(&j["progress"]), 0, true);
                     return Ok(j);
                 }
                 Some(state @ ("FAILED" | "CANCELLED")) => {
@@ -383,17 +486,32 @@ impl Remote {
                     );
                 }
                 Some("QUEUED" | "RUNNING" | "PROVISIONING") => {
-                    if progress.enabled() {
-                        progress.update_remote(
-                            &Self::scan_progress(&j["progress"]),
-                            j["needed_workers"].as_u64().unwrap_or(0),
-                        );
-                    }
+                    on_progress(
+                        &Self::scan_progress(&j["progress"]),
+                        j["needed_workers"].as_u64().unwrap_or(0),
+                        false,
+                    );
                 }
                 _ => return Err(CliError::internal("Unknown job state").into()),
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+    }
+
+    pub async fn wait(&self, reference: &JobRef, color: bool) -> exn::Result<Value, CliError> {
+        let mut progress = repl::ProgressLine::new(color);
+        let wait_ms = if progress.enabled() { 150 } else { 1000 };
+        self.wait_with_progress(reference, wait_ms, None, &mut |snap, workers, done| {
+            if !progress.enabled() {
+                return;
+            }
+            if done {
+                progress.finish(snap);
+            } else {
+                progress.update_remote(snap, workers);
+            }
+        })
+        .await
     }
 
     pub async fn query(
@@ -463,9 +581,13 @@ impl Remote {
                     Some(&json!(&spec)),
                 )
                 .await?;
+                self.sync_active_catalog_from_workspace(&spec);
                 self.workspace = spec;
                 self.layers = layers;
             }
+            return Ok(None);
+        }
+        if self.try_handle_use(sql).await?.is_some() {
             return Ok(None);
         }
         self.run_query(sql, settings, out, interrupt).await
@@ -735,15 +857,12 @@ impl Remote {
         Ok(response)
     }
 
-    async fn render_job_results(
+    async fn decode_job_output(
         &self,
         reference: &JobRef,
         page: Option<(usize, usize)>,
-        submitted_sql: Option<&str>,
-        settings: &repl::ReplSettings,
-        out: &mut dyn Write,
-    ) -> exn::Result<Option<f64>, CliError> {
-        let waited = self.wait(reference, settings.editor.color).await?;
+        waited: Value,
+    ) -> exn::Result<(crate::output::QueryOutput, usize, String, String), CliError> {
         let waited_state = waited["state_id"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -790,6 +909,92 @@ impl Remote {
         let job_coordinator = job.coordinator_id.clone();
         let stored_sql = std::mem::take(&mut job.sql);
         let result = crate::output::QueryOutput::from(job.into_query_response(schema, batches));
+        Ok((result, total_job_rows, job_coordinator, stored_sql))
+    }
+
+    pub(crate) async fn execute_structured(
+        &mut self,
+        sql: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut dyn FnMut(&goose_dataframe::ExecutionProgressSnapshot, u64, bool),
+    ) -> exn::Result<RemoteStructuredOutcome, CliError> {
+        let mut buf = Vec::new();
+        let current = self.workspace.clone();
+        let mut layers = self.layers.clone();
+        let mut proposed = None;
+        if crate::workspace::edit(
+            sql,
+            &current,
+            &self.baseline,
+            &mut layers,
+            WorkspacePosture::RemoteUntrusted,
+            &mut buf,
+            |spec| {
+                proposed = Some(spec);
+                Ok(())
+            },
+        )? {
+            if let Some(key) = sql
+                .trim()
+                .trim_end_matches(';')
+                .trim_end()
+                .strip_prefix(".settings")
+                && matches!(key.trim(), "" | "stage_execution_mode")
+                && current.defaults.stage_execution_mode.is_none()
+            {
+                let validated = self
+                    .call(
+                        Method::POST,
+                        "/api/v1/workspaces/validate",
+                        Some(&json!(&current)),
+                    )
+                    .await?;
+                let mode = validated["default_stage_execution_mode"]
+                    .as_str()
+                    .unwrap_or("(unspecified)");
+                writeln!(buf, "stage_execution_mode = {mode} (coordinator)")
+                    .map_err(crate::repl::output_error)?;
+            }
+            if let Some(spec) = proposed {
+                self.call(
+                    Method::POST,
+                    "/api/v1/workspaces/validate",
+                    Some(&json!(&spec)),
+                )
+                .await?;
+                self.sync_active_catalog_from_workspace(&spec);
+                self.workspace = spec;
+                self.layers = layers;
+            }
+            return Ok(RemoteStructuredOutcome::Message(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+        if let Some(msg) = self.try_handle_use(sql).await? {
+            return Ok(RemoteStructuredOutcome::Message(msg));
+        }
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            exn::bail!(CliError::interrupted());
+        }
+        let reference = self.submit(sql).await?;
+        let waited = self
+            .wait_with_progress(&reference, 150, Some(cancel), on_progress)
+            .await?;
+        let (result, _, _, _) = self.decode_job_output(&reference, None, waited).await?;
+        Ok(RemoteStructuredOutcome::Output(Box::new(result)))
+    }
+
+    async fn render_job_results(
+        &self,
+        reference: &JobRef,
+        page: Option<(usize, usize)>,
+        submitted_sql: Option<&str>,
+        settings: &repl::ReplSettings,
+        out: &mut dyn Write,
+    ) -> exn::Result<Option<f64>, CliError> {
+        let waited = self.wait(reference, settings.editor.color).await?;
+        let (result, total_job_rows, job_coordinator, stored_sql) =
+            self.decode_job_output(reference, page, waited).await?;
         if let Some((offset, limit)) = page
             && settings.render.format == crate::cli::OutputFormat::Json
         {

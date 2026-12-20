@@ -32,6 +32,7 @@ mod profile;
 mod repl;
 mod serve;
 mod sql;
+mod tui;
 mod ui;
 mod worker;
 mod workspace;

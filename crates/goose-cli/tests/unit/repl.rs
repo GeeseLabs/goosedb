@@ -207,10 +207,17 @@ fn piped_errors_are_reported_after_reading_remaining_input() {
 #[test]
 fn workspace_input_and_help_groups() {
     let help = commands::help("").unwrap();
-    let (catalog, rest) = help.split_once("\nDisplay\n").unwrap();
-    let (display, session) = rest.split_once("\nSession\n").unwrap();
+    assert!(help.contains("Catalog & Exploration"), "{help}");
+    assert!(help.contains("Workspace & Connection"), "{help}");
+    assert!(help.contains("Execution & I/O"), "{help}");
+    assert!(help.contains("Display"), "{help}");
+    assert!(help.contains("Session"), "{help}");
     assert!(
-        catalog.contains(".summarize") && display.contains(".echo") && session.contains(".quit")
+        help.contains(".catalogs")
+            && help.contains(".use <catalog[.ns]>")
+            && help.contains(".summarize")
+            && help.contains(".quit"),
+        "{help}"
     );
     let dsl = r#"set timezone = "UTC""#;
     assert!(!helper::is_complete(dsl.trim_end_matches('"')));
@@ -265,11 +272,11 @@ fn echo_flushes_sql_before_execution_writes_to_stderr() {
 }
 
 #[test]
-fn header_alias_toggles_headers_and_shows_help() {
+fn headers_toggle_and_registry_typo_suggestions() {
     let mut out = Vec::new();
     let mut header_states = Vec::new();
     run(
-        b".header\n.header off\n.header\nSELECT 1;\n.header on\nSELECT 2;\n"[..].as_ref(),
+        b".headers\n.headers off\n.headers\nSELECT 1;\n.set headers on\nSELECT 2;\n"[..].as_ref(),
         &mut out,
         ReplSettings::new(OutputFormat::Tsv, false, false, false),
         |_, mode, _| {
@@ -280,9 +287,10 @@ fn header_alias_toggles_headers_and_shows_help() {
     .unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), "on\noff\n");
     assert_eq!(header_states, [false, true]);
-    for topic in [".header", "header", ".headers"] {
+    for topic in [".headers", "headers"] {
         let text = commands::help(topic).unwrap();
         assert!(text.contains(".headers [on|off]"), "{topic}: {text}");
-        assert!(text.contains(".header"), "{topic}: {text}");
     }
+    let err = commands::help(".header").unwrap_err().to_string();
+    assert!(err.contains("Did you mean '.headers'?"), "{err}");
 }

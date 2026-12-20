@@ -14,7 +14,6 @@
 
 use api::repl::history::*;
 use goose_cli::test_utils as api;
-use rustyline::history::History;
 
 #[test]
 fn history_filters_credentials_and_leading_space() {
@@ -71,12 +70,11 @@ fn history_persists_multiline_entries_with_private_permissions() {
     let _context = global.enter();
     assert_eq!(path(), Some(explicit.clone()));
 
-    let config = config(false, api::repl::DEFAULT_HISTORY_SIZE).unwrap();
-    let mut history = ReplHistory::with_config(&config);
+    let mut history = ReplHistory::with_limit(api::repl::DEFAULT_HISTORY_SIZE);
     load(&mut history, &explicit).unwrap();
     let entry = "SELECT\n  1; -- one entry";
-    assert!(history.add(entry).unwrap());
-    assert!(!history.add(entry).unwrap());
+    assert!(history.add(entry));
+    assert!(!history.add(entry));
     save(&mut history, &explicit).unwrap();
     #[cfg(unix)]
     {
@@ -86,16 +84,16 @@ fn history_persists_multiline_entries_with_private_permissions() {
             0o600
         );
     }
-    let mut reopened = ReplHistory::with_config(&config);
+    let mut reopened = ReplHistory::with_limit(api::repl::DEFAULT_HISTORY_SIZE);
     load(&mut reopened, &explicit).unwrap();
     assert_eq!(reopened.iter().collect::<Vec<_>>(), [entry]);
     clear(&mut reopened, Some(&explicit)).unwrap();
     assert!(reopened.is_empty());
     assert_eq!(std::fs::read(&explicit).unwrap(), b"#GOOSE_HISTORY_1\n");
     let after_clear = "SELECT\n  'back\\slash';";
-    assert!(reopened.add(after_clear).unwrap());
+    assert!(reopened.add(after_clear));
     save(&mut reopened, &explicit).unwrap();
-    let mut reopened = ReplHistory::with_config(&config);
+    let mut reopened = ReplHistory::with_limit(api::repl::DEFAULT_HISTORY_SIZE);
     load(&mut reopened, &explicit).unwrap();
     assert_eq!(reopened.iter().collect::<Vec<_>>(), [after_clear]);
 
@@ -113,11 +111,10 @@ fn concurrent_history_saves_preserve_sibling_directory_permissions() {
         for worker in 0..8 {
             let dir = root.join(format!("worker_{worker}"));
             scope.spawn(move || {
-                let config = config(false, api::repl::DEFAULT_HISTORY_SIZE).unwrap();
                 let hist_path = dir.join("history");
                 for iter in 0..15 {
-                    let mut hist = ReplHistory::with_config(&config);
-                    hist.add(&format!("SELECT {iter};")).unwrap();
+                    let mut hist = ReplHistory::with_limit(api::repl::DEFAULT_HISTORY_SIZE);
+                    hist.add(&format!("SELECT {iter};"));
                     save(&mut hist, &hist_path).unwrap();
                     let sub = dir.join(format!("sub_{iter}"));
                     std::fs::create_dir_all(&sub).unwrap();

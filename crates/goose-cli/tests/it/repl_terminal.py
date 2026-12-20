@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exercise the terminal driver with a real controlling PTY on macOS and Linux."""
+"""Exercise the TUI REPL and non-interactive progress line on a real PTY."""
 
 import errno
 import fcntl
@@ -30,13 +30,28 @@ import time
 from pathlib import Path
 from urllib.request import urlopen
 
+ANSI_CSI_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ANSI_OSC_RE = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
-def wait_for(fd, marker, transcript, start, dsr_state=None):
-    deadline = time.monotonic() + 20
+
+def strip_ansi(raw: bytes) -> bytes:
+    return ANSI_OSC_RE.sub(b"", ANSI_CSI_RE.sub(b"", raw))
+
+
+def respond_terminal_queries(fd, chunk):
+    # Answer OSC 11 background query and DSR cursor-position query like a real terminal,
+    # exercising default inline viewport mode and automatic light/dark detection.
+    for _ in range(chunk.count(b"\x1b]11;?")):
+        os.write(fd, b"\x1b]11;rgb:faf9/f9f8/f6f5\x07")
+    for _ in range(chunk.count(b"\x1b[6n")):
+        os.write(fd, b"\x1b[1;1R")
+
+
+def drain(fd, transcript, duration):
+    deadline = time.monotonic() + duration
     while time.monotonic() < deadline:
-        if marker in transcript[start:]:
-            return
-        if select.select([fd], [], [], 0.1)[0]:
+        remaining = max(0.0, deadline - time.monotonic())
+        if select.select([fd], [], [], min(0.02, remaining))[0]:
             try:
                 chunk = os.read(fd, 65536)
             except OSError as err:
@@ -45,16 +60,29 @@ def wait_for(fd, marker, transcript, start, dsr_state=None):
                 break
             if not chunk:
                 break
-            prev_len = len(transcript)
+            respond_terminal_queries(fd, chunk)
             transcript.extend(chunk)
-            search_from = dsr_state[0] if dsr_state is not None else max(0, prev_len - 3)
-            dsr_pos = transcript.rfind(b"\x1b[6n", search_from)
-            if dsr_pos != -1:
-                if dsr_state is not None:
-                    dsr_state[0] = dsr_pos + 4
-                if b"\x1b[?2026h" not in transcript[dsr_pos + 4 :]:
-                    os.write(fd, b"\x1b[1;1R")
-    raise AssertionError(f"Missing {marker!r} in {transcript[start:][-600:]!r}")
+
+
+def wait_for(fd, marker, transcript, start, plain=False, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        haystack = strip_ansi(bytes(transcript[start:])) if plain else bytes(transcript[start:])
+        if marker in haystack:
+            return
+        if select.select([fd], [], [], 0.05)[0]:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError as err:
+                if err.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            respond_terminal_queries(fd, chunk)
+            transcript.extend(chunk)
+    tail = strip_ansi(bytes(transcript[start:]))[-800:]
+    raise AssertionError(f"Missing {marker!r} in {tail!r}")
 
 
 def repl(binary, endpoint):
@@ -74,95 +102,78 @@ def repl(binary, endpoint):
     if child == 0:
         try:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 180, 0, 0))
-            os.execv(binary, [binary, "sql", "--no-workspace", "--threads", "2", "--format", "jsonl"])
+            os.execv(binary, [binary, "sql", "--no-workspace", "--threads", "2"])
         finally:
             os._exit(127)
     data = bytearray()
-    dsr_state = [0]
-    local = b"goose (local:memory/default)> "
-    remote = f"goose (remote:{endpoint.split('://')[1]}/default)> ".encode()
+    remote_label = f"remote:{endpoint.split('://')[1]}/default".encode()
     try:
-        def wait_prompt(expected, start):
-            wait_for(fd, expected, data, start, dsr_state)
-            pos = data.index(expected, start)
-            wait_for(fd, b"\x1b[?2026l", data, pos, dsr_state)
+        # 1. Verify default inline REPL mode renders without entering alternate screen.
+        wait_for(fd, b"F1 Help", data, 0, plain=True)
+        assert b"\x1b[?1049h" not in data, "default inline mode must not enter alternate screen on startup"
+        screen = strip_ansi(bytes(data))
+        for item in [b"GooseDB", b"local:memory/default", b"catalogs: sample", b"GOOSE"]:
+            assert item in screen, f"Missing {item!r} in initial TUI frame"
 
-        wait_prompt(local, 0)
-        for item in [b"catalogs: sample", b".help", b".quit"]:
-            assert item in data
-        assert b"CALL tpch(6)" not in data
+        # 2. Open Help panel with F1 and dismiss with Esc, staying inline without entering alt screen.
+        start = len(data)
+        os.write(fd, b"\x1bOP")
+        wait_for(fd, b"CALL tpch(6)", data, start, plain=True)
+        os.write(fd, b"\x1b")
+        drain(fd, data, 0.1)
 
-        def enter(statement, expected):
-            start = len(data)
-            os.write(fd, statement + b"\r")
-            if expected in (local, remote, b"   ..> "):
-                wait_prompt(expected, start)
-            else:
-                wait_for(fd, expected, data, start, dsr_state)
-            return start
+        # 3. Multiline REPL Enter: incomplete SQL continues, `;` + Enter runs immediately!
+        start = len(data)
+        os.write(fd, b"SELECT\r")
+        drain(fd, data, 0.1)
+        os.write(fd, b"42 AS answer;\r")
+        wait_for(fd, b"answer", data, start, plain=True)
+        wait_for(fd, b"42", data, start, plain=True)
+        wait_for(fd, b"1 row", data, start, plain=True)
 
-        for alias in [b"?", b"help", b"\\?"]:
-            example = b"CALL tpch(6)"
-            start = enter(alias, example)
-            wait_prompt(local, data.index(example, start) + len(example))
-        enter(b"set timezone = 'UTC';", local)
-        enter(b"SELECT", b"   ..> ")
-        start = enter(b"42 AS answer;", b'{"answer":42}')
-        wait_prompt(local, start)
-        enter(f".connect {endpoint}".encode(), remote)
-        start = enter(
-            (f"SELECT SUM((a.v + b.v) % 7) AS unfinished "
-             f"FROM read_json('{fixture}') a JOIN read_json('{fixture}') b ON a.k = b.k;").encode(),
-            b"cpu",
-        )
-        # Read until a live worker has accumulated CPU during the unfinished join.
-        with urlopen(endpoint + "/api/v1/jobs?state=running", timeout=5) as response:
-            job = next(j for j in json.load(response)["jobs"] if "AS unfinished" in j["sql"])
+        # 4. Switch to remote coordinator via .connect + Enter.
+        start = len(data)
+        os.write(fd, f".connect {endpoint}\r".encode())
+        wait_for(fd, remote_label, data, start, plain=True)
+
+        # 5. Execute distributed join query with `;` + Enter, verify live workers, cancel via Ctrl+C.
+        start = len(data)
+        query = (
+            f"SELECT SUM((a.v + b.v) % 7) AS unfinished "
+            f"FROM read_json('{fixture}') a JOIN read_json('{fixture}') b ON a.k = b.k;\r"
+        ).encode()
+        os.write(fd, query)
+        wait_for(fd, b"Ctrl+C to cancel", data, start, plain=True)
+
+        poll_deadline = time.monotonic() + 15
+        job = None
+        while time.monotonic() < poll_deadline:
+            with urlopen(endpoint + "/api/v1/jobs?state=running", timeout=5) as response:
+                jobs = json.load(response)["jobs"]
+                job = next((j for j in jobs if "AS unfinished" in j["sql"]), None)
+                if job is not None and job["progress"].get("active_workers", 0) >= 1:
+                    break
+            time.sleep(0.05)
+        assert job is not None, "expected distributed job to be running"
         assert job["routing_mode"] == "DistributedCluster", job
-        workers = job["progress"]["active_workers"]
-        assert 1 <= workers <= 2, job
-        assert job["progress"]["cpu_capacity"] == 2 * workers, job
-        end = re.compile(rb"cpu .{8,24} ([0-9]+\.[0-9])/" + str(2 * workers).encode() + rb"\b")
-        offset = start
-        for _ in range(80):
-            wait_for(fd, b"cpu", data, offset, dsr_state)
-            readings = end.findall(re.sub(rb"\x1b\[[0-9;]*m", b"", data[start:]))
-            if any(float(value) > 0 for value in readings):
-                break
-            offset = len(data)
-        else:
-            raise AssertionError(f"Missing active worker CPU in {data[start:][-1000:]!r}")
-        assert re.search(rb"(scan +[0-9]+%|finishing)", re.sub(rb"\x1b\[[0-9;]*m", b"", data[start:]))
-        offset = len(data)
+
+        cancel_start = len(data)
         os.write(fd, b"\x03")
-        wait_prompt(remote, offset)
-        assert b"\r\x1b[2K" in data[offset:]
-        enter(b".set color off", remote)
-        start = enter(
-            (f"SELECT SUM((a.v + b.v) % 7) FROM read_json('{fixture}') a "
-             f"JOIN read_json('{fixture}') b ON a.k = b.k;").encode(),
-            b"cpu",
-        )
-        frame = data[data.rindex(b"\r\x1b[2K", start):]
-        assert b"\x1b[36m" not in frame and "•".encode() not in frame
-        offset = len(data)
-        os.write(fd, b"\x03")
-        wait_prompt(remote, offset)
-        enter(b".connect :memory:", local)
-        start = enter(b"SELECT 7 AS restored;", b'{"restored":7}')
-        wait_prompt(local, data.index(b'{"restored":7}', start))
+        wait_for(fd, b"Cancelled", data, cancel_start, plain=True)
+
+        # 6. Reconnect to :memory: and run a query with Enter.
         start = len(data)
-        os.write(fd, b"unfinished")
-        wait_for(fd, b"unfinished", data, start, dsr_state)
+        os.write(fd, b".connect :memory:\r")
+        wait_for(fd, b"local:memory/default", data, start, plain=True)
+
         start = len(data)
-        os.write(fd, b"\x03")
-        wait_for(fd, b"\x1b[?2004l", data, start, dsr_state)
-        wait_prompt(local, data.index(b"\x1b[?2004l", start))
-        start = len(data)
-        os.write(fd, b"\x03")
-        wait_for(fd, b"\x1b[?2004l", data, start, dsr_state)
-        wait_prompt(local, data.index(b"\x1b[?2004l", start))
-        os.write(fd, b"\x03")
+        os.write(fd, b"SELECT 7 AS restored;\r")
+        wait_for(fd, b"restored", data, start, plain=True)
+        wait_for(fd, b"7", data, start, plain=True)
+
+        # 7. Exit cleanly with Ctrl+Q, leaving scrollback intact and restoring terminal modes.
+        exit_start = len(data)
+        os.write(fd, b"\x11")
         deadline = time.monotonic() + 20
         eof = False
         while time.monotonic() < deadline:
@@ -174,6 +185,7 @@ def repl(binary, endpoint):
                         raise
                     chunk = b""
                 if chunk:
+                    respond_terminal_queries(fd, chunk)
                     data.extend(chunk)
                 else:
                     eof = True
@@ -184,7 +196,10 @@ def repl(binary, endpoint):
                 break
             if eof:
                 time.sleep(0.01)
-        assert child is None, f"two empty interrupts must exit the editor: {data[-1000:]!r}"
+        assert child is None, f"Ctrl+Q must exit cleanly: {strip_ansi(bytes(data[-1000:]))!r}"
+        assert b"\x1b[?1049h" not in data, "inline REPL must never enter alternate screen"
+        assert b"\x1b[?2004l" in data[exit_start:], "TUI must disable bracketed paste on exit"
+        assert b"\x1b[?25h" in data[exit_start:], "TUI must show cursor on exit"
     finally:
         os.close(fd)
         if child is not None:
@@ -242,7 +257,7 @@ def slow_stdin(binary, terminal, no_color=False):
 
 if __name__ == "__main__":
     binary, endpoint = sys.argv[1:]
-    os.environ.update(TERM="xterm", GOOSE_HISTORY="off")
+    os.environ.update(TERM="xterm-256color", GOOSE_HISTORY="off")
     os.environ.pop("NO_COLOR", None)
     repl(binary, endpoint)
     slow_stdin(binary, True)

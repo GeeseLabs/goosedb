@@ -14,7 +14,6 @@
 
 use api::repl::helper::*;
 use goose_cli::test_utils as api;
-use rustyline::highlight::Highlighter;
 
 #[test]
 fn validator_keeps_multiline_sql_until_all_statements_are_complete() {
@@ -101,9 +100,13 @@ fn completion_uses_context_case_and_the_live_catalog() {
         ["mixedtable.MixedColumn"]
     );
     assert_eq!(replacements(&helper, "SELECT MixedC"), ["MixedColumn"]);
-    assert_eq!(replacements(&helper, "\\d Cat"), ["Cat.MixedTable"]);
+    assert_eq!(replacements(&helper, "\\d Cat"), ["Cat."]);
+    assert_eq!(replacements(&helper, "\\d Cat."), ["Cat.MixedTable"]);
     assert_eq!(replacements(&helper, "SELECT * FROM Mix"), ["MixedTable"]);
-    assert_eq!(replacements(&helper, ".format ma"), ["markdown"]);
+    assert_eq!(replacements(&helper, ".mode ma"), ["markdown"]);
+    assert_eq!(replacements(&helper, ".set format ma"), ["markdown"]);
+    assert_eq!(replacements(&helper, ".use C"), ["Cat"]);
+    assert_eq!(replacements(&helper, "USE C"), ["Cat"]);
     assert_eq!(replacements(&helper, ".timer o"), ["on", "off"]);
     assert_eq!(replacements(&helper, ".history cl"), ["clear"]);
     assert!(replacements(&helper, "SELECT * FROM rece").is_empty());
@@ -262,4 +265,88 @@ fn expanded_terminator_and_context_aware_completion_work() {
     assert_eq!(replacements(&helper, ".set max_col"), ["max_col_width"]);
     assert_eq!(replacements(&helper, ".set pager "), ["off", "auto", "on"]);
     assert_eq!(replacements(&helper, ".workspace sh"), ["show"]);
+}
+
+#[test]
+fn hierarchical_completion_expands_level_by_level_instead_of_flattening() {
+    let helper = GooseReplHelper::new(
+        || {
+            CatalogSnapshot::new(
+                vec!["sample".to_owned(), "lake".to_owned()],
+                [
+                    (
+                        "sample.tpch.lineitem".to_owned(),
+                        vec!["l_orderkey".to_owned(), "l_partkey".to_owned()],
+                    ),
+                    (
+                        "sample.tpch.nation".to_owned(),
+                        vec!["n_nationkey".to_owned(), "n_name".to_owned()],
+                    ),
+                    ("sample.nyc.trips".to_owned(), vec!["trip_id".to_owned()]),
+                    ("local_events".to_owned(), vec!["event_id".to_owned()]),
+                ],
+            )
+        },
+        false,
+    );
+
+    // Level 1: FROM shows top-level namespaces (`sample.`) and unqualified tables, not flattened
+    // leaves.
+    let (_, top_items) = helper.candidates("SELECT * FROM ");
+    assert!(
+        top_items.iter().any(|c| c.replacement == "sample."
+            && c.kind == CompletionKind::Namespace
+            && c.expandable),
+        "{top_items:?}"
+    );
+    assert!(
+        top_items
+            .iter()
+            .any(|c| c.replacement == "local_events" && c.kind == CompletionKind::Table),
+        "{top_items:?}"
+    );
+    assert!(
+        !top_items.iter().any(|c| c.replacement.contains(".tpch.")),
+        "top level must not flatten nested schemas/tables: {top_items:?}"
+    );
+
+    // Level 2: `sample.` expands only direct child namespaces (`nyc.`, `tpch.`), not leaf tables.
+    let (_, level2) = helper.candidates("SELECT * FROM sample.");
+    let level2_reps: Vec<&str> = level2.iter().map(|c| c.replacement.as_str()).collect();
+    assert_eq!(level2_reps, ["sample.nyc.", "sample.tpch."]);
+    assert!(
+        level2
+            .iter()
+            .all(|c| c.kind == CompletionKind::Namespace && c.expandable)
+    );
+    assert_eq!(level2[0].display, "nyc.");
+    assert_eq!(level2[1].display, "tpch.");
+
+    // Level 3: `sample.tpch.` expands direct child tables with short display labels.
+    let (_, level3) = helper.candidates("SELECT * FROM sample.tpch.");
+    let level3_reps: Vec<&str> = level3.iter().map(|c| c.replacement.as_str()).collect();
+    assert_eq!(level3_reps, ["sample.tpch.lineitem", "sample.tpch.nation"]);
+    assert_eq!(level3[0].display, "lineitem");
+    assert_eq!(level3[1].display, "nation");
+
+    // Level 4: `sample.tpch.nation.` expands columns with short display labels.
+    let (_, level4) = helper.candidates("SELECT sample.tpch.nation.");
+    let level4_reps: Vec<&str> = level4.iter().map(|c| c.replacement.as_str()).collect();
+    assert_eq!(
+        level4_reps,
+        [
+            "sample.tpch.nation.n_name",
+            "sample.tpch.nation.n_nationkey"
+        ]
+    );
+    assert_eq!(level4[0].display, "n_name");
+
+    // Direct leaf shortcut still works when typing a known leaf prefix.
+    assert_eq!(replacements(&helper, "SELECT * FROM nat"), ["nation"]);
+
+    // `.set` marks setting keys with option lists as expandable.
+    let (_, set_keys) = helper.candidates(".set for");
+    assert_eq!(set_keys.len(), 1);
+    assert_eq!(set_keys[0].replacement, "format");
+    assert!(set_keys[0].expandable);
 }

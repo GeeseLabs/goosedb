@@ -41,32 +41,28 @@ Select an output mode with `--format <MODE>` (default `box` on a TTY, `table` wh
 
 `goose` exits with `0` on success (including broken pipes such as `| head`), `1` on SQL/auth/transport errors, `2` on CLI flag parse errors, and `130` on `Ctrl-C`.
 
-## Interactive REPL
+## Interactive TUI REPL
 
-Run `goose` (or `goose sql`) in a terminal to open the interactive REPL with multiline editing, live scan/CPU progress bars after two seconds, and credential-scrubbed history (`~/.goose_history`, mode `0600`):
+Run `goose` (or `goose sql`) in an interactive terminal to open the modern inline TUI REPL. Piped and redirected `stdin` continue to run non-interactively in plain text.
 
-```sql
-goose (local:memory/default)> SHOW CATALOGS;
-goose (local:memory/default)> .tables
-goose (local:memory/default)> .timer on
-goose (local:memory/default)> .mode markdown
-goose (local:memory/default)> SELECT * FROM sample.tpch.region;
-goose (local:memory/default)> .connect http://127.0.0.1:8080 --token goose-dev-token
-goose (remote:http://127.0.0.1:8080)> .quit
-```
+- **Native Scrollback & Inline Results**: Runs inline in your terminal without entering the alternate screen or capturing the mouse, so native scrollback, text selection, and copy-paste work naturally and completed output stays visible after exit. Every query commits syntax-highlighted SQL, crisp hairline tables with column type subtitles, execution timing, and bytes scanned to scrollback, while live scan/CPU progress renders above the prompt (`Ctrl+C` cancels without exiting).
+- **Auto-Growing Prompt & Hierarchical Completions**: Press `Enter` to run complete SQL (ending with `;` or `\G`) or dot-commands, or auto-continue incomplete multiline SQL (`Shift+Enter` / `Alt+Enter` forces a newline). Type `.` or `table.` or press `Tab` for a floating completion menu that expands level by level (`catalog.` → `schema.` → `table` → `column`, directory paths, and `.set` keys/values — press `Right`/`Enter` to drill down and `Left` to step back), accept dimmed history ghost hints with `Right` / `End`, browse history with `Up` / `Down`, or fuzzy-search `~/.goose_history` (mode `0600`) with `Ctrl+R`.
+- **Inline Drawers & Auto Light/Dark Theme**: Startup auto-detects light or dark terminal backgrounds (OSC 11 / `COLORFGBG`) and selects **Paper Light** or **Studio Dark** automatically (`Ctrl+T` / `F8` toggles anytime; `NO_COLOR` selects `Mono`). Press `Ctrl+O` (`F2`) to expand an inline 2D pannable result grid right below your scrollback (with `Enter` Cell Inspector for JSON/Variant, Plan, and White-Box Operator Profile bars), `Ctrl+B` for the inline Catalog & Schema Explorer (`/` filter, `Enter` preview, `i` insert), `Ctrl+S` to export (CSV, TSV, JSONL, JSON, Markdown), `F1` for shortcuts, and `Ctrl+Q` to exit (`Esc` collapses any panel back to the prompt without touching scrollback).
+
+All dot-commands work directly at the prompt (and in piped scripts):
 
 | Dot-Command | Aliases | Action |
 | --- | --- | --- |
-| `.help [cmd]` | `help`, `\?` | Show grouped REPL commands and sample queries |
-| `.tables [pattern]` / `.databases` | `\dt` / `\l` | List tables (with `*`/`%` wildcards) or mounted catalogs |
-| `.schema [table]` / `.summarize <table>` | `\d` | Run `DESCRIBE` or `SUMMARIZE` on a table |
+| `.help [cmd]` | `help`, `?`, `\?` | Show grouped REPL commands and sample queries |
+| `.catalogs` / `.use <catalog[.ns]>` / `.tables [pattern]` | `\l` / — / `\dt` | List mounted catalogs, switch active catalog/namespace (or run SQL `USE <catalog>[.<ns>]`), or list tables |
+| `.schema [table]` / `.describe <target>` / `.summarize <target>` | `\d` | Run `DESCRIBE` or `SUMMARIZE` on a table or file |
 | `.workspace [show\|init\|load <file>\|save [path]\|reset]` | — | Inspect, create, load or save a `Goosefile` |
-| `.settings [key]` | — | Inspect SQL session settings (`set key = val;` / `unset key;`) |
-| `.mode <fmt>` / `.maxrows <N\|off>` / `.timer [on\|off]` | `.format` / `\timing` | Switch output format, TTY row cap (default `40`), or elapsed timing |
-| `.explain [on\|off]` / `.profile [on\|off\|--export FILE]` | — | Toggle query plans or export per-query HTML operator profiles |
-| `.connect <target>` | — | Switch live between `:memory:`, a local `.goose`/directory, or an HTTP(S) coordinator |
+| `.set [key [value]]` / `.settings [key]` | — | Inspect or change unified REPL settings and SQL workspace settings |
+| `.mode <fmt>` / `.expanded [off\|on\|auto]` / `.maxrows <N\|off>` / `.timer [on\|off]` | `\x` / `\timing` | Quick-toggles for format, expanded cards (or trailing `\G`), row cap, or timing |
+| `.explain [on\|off]` / `.perf [on\|off\|export [--no-sql] FILE]` | — | Toggle query plans or export per-query HTML operator profiles |
+| `.connect [target\|local]` | — | Switch live between embedded `local`, a local `.goose`/directory, or an HTTP(S) coordinator |
 | `.read <path>` / `.output [path\|stdout]` / `.once <path>` | `\i` | Execute a SQL script or redirect results to a file |
-| `.quit` | `.exit`, `\q` | Exit the REPL |
+| `.quit` | `exit`, `quit`, `\q` | Exit the REPL |
 
 ## Workspace Validation & Remote Background Jobs
 

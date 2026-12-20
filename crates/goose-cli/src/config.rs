@@ -326,12 +326,6 @@ impl CompletionStyle {
             Self::Circular => "circular",
         }
     }
-    pub fn completion_type(self) -> rustyline::CompletionType {
-        match self {
-            Self::List => rustyline::CompletionType::List,
-            Self::Circular => rustyline::CompletionType::Circular,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, clap::ValueEnum)]
@@ -418,12 +412,6 @@ impl EditMode {
         match self {
             Self::Emacs => "emacs",
             Self::Vi => "vi",
-        }
-    }
-    pub fn editor(self) -> rustyline::EditMode {
-        match self {
-            Self::Emacs => rustyline::EditMode::Emacs,
-            Self::Vi => rustyline::EditMode::Vi,
         }
     }
 }

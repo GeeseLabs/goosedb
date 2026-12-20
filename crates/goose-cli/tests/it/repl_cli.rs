@@ -182,15 +182,15 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
     std::fs::create_dir(home.0.join("warehouse")).unwrap();
     let (_server, endpoint) = start_server(command(&home.0), &["warehouse"]);
     let input = concat!(
-        ".mode;\n.maxrows;\n.width;\n.nullvalue;\n.headers;\n.timer;\n",
-        ".profile;\n.explain;\n.echo;\n.output;\n",
-        ".format tsv;\n.maxrows 1;\n.headers off;\n.nullvalue 'empty';\n",
+        ".mode;\n.maxrows;\n.set max_width;\n.nullvalue;\n.headers;\n.timer;\n",
+        ".perf;\n.explain;\n.set echo;\n.output;\n",
+        ".mode tsv;\n.maxrows 1;\n.headers off;\n.nullvalue 'empty';\n",
         ".output results.tsv;\nSELECT NULL AS n, 11 AS v;\n",
-        ".once 'once file.tsv';\n.echo on;\n\\i 'it''s a file.sql';\n.echo off;\n",
+        ".once 'once file.tsv';\n.set echo on;\n\\i 'it''s a file.sql';\n.set echo off;\n",
         "SELECT v FROM (VALUES (33),(44),(55)) AS t(v) ORDER BY v;\n",
         ".output stdout;\n\\timing on;\nSELECT 66 AS answer;\n\\timing off;\n",
-        ".headers on;\n.mode box;\n.width 25;\n.profile    --export 'last profile.html' --no-sql;\n",
-        "SELECT sum(v) AS value FROM (VALUES (38),(39)) t(v);\n.profile off;\n.profile on;\nSELECT 88;\n\\q;\n"
+        ".headers on;\n.mode box;\n.set max_width 25;\n.perf export 'last profile.html' --no-sql;\n",
+        "SELECT sum(v) AS value FROM (VALUES (38),(39)) t(v);\n.perf off;\n.perf on;\nSELECT 88;\n\\q;\n"
     );
     for args in [&["sql"][..], &["sql", "--endpoint", &endpoint][..]] {
         let result = pipe(command(&home.0), args, input);
@@ -205,7 +205,9 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
         assert!(profile["profile"].to_string().contains("Agg"));
         std::fs::remove_file(report).unwrap();
         assert!(
-            result.starts_with("table\n0\nauto\nNULL\non\noff\noff\noff\noff\nstdout\n"),
+            result.starts_with(
+                "table\n0\nmax_width = auto\nNULL\non\noff\noff\noff\necho = off\nstdout\n"
+            ),
             "{result}"
         );
         assert!(result.contains("66\n"));
@@ -1019,11 +1021,11 @@ fn headerless_script_generation_via_dot_header_and_no_header_flag() {
         );
     }
 
-    // Piped REPL input supports `.header off` as an alias for `.headers off`.
+    // Piped REPL input supports `.headers off`.
     let piped = pipe(
         command(&home.0),
         &["sql", "--format", "tsv"],
-        &format!(".header off\n{sql}"),
+        &format!(".headers off\n{sql}"),
     );
     assert_eq!(piped, expected);
 }
@@ -1037,8 +1039,8 @@ fn repl_expanded_cards_backslash_g_and_render_settings_work() {
         "SELECT 2 AS id, CAST(3.14159 AS DOUBLE) AS pi;\n",
         "\\x off\n",
         ".set float_digits 2\n",
-        ".types off\n",
-        ".maxcolwidth 10\n",
+        ".set show_types off\n",
+        ".set max_col_width 10\n",
         ".nullvalue '-'\n",
         ".nullvalue default\n",
         ".set\n",
@@ -1076,7 +1078,7 @@ fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
     let drop_err = String::from_utf8_lossy(&drop_out.stderr);
     assert!(drop_err.contains("not found"), "{drop_err}");
 
-    // 2. REPL `.q` exits cleanly and unknown `\format` suggests `.format`.
+    // 2. REPL `.q` exits cleanly and unknown `\mode` suggests `.mode`.
     let q_out = pipe(command(&home.0), &["sql"], "SELECT 7 AS n;\n.q\n");
     assert!(q_out.contains("7"), "{q_out}");
 
@@ -1091,11 +1093,11 @@ fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
     typo.stdin
         .as_ref()
         .unwrap()
-        .write_all(b"\\format json\n.q\n")
+        .write_all(b"\\mode json\n.q\n")
         .unwrap();
     let typo_out = typo.wait_with_output().unwrap();
     let typo_err = String::from_utf8_lossy(&typo_out.stderr);
-    assert!(typo_err.contains("did you mean '.format'?"), "{typo_err}");
+    assert!(typo_err.contains("Did you mean '.mode'?"), "{typo_err}");
 
     // 3. `goose config show` includes repl.expanded and repl.pager.
     let cfg_show = command(&home.0).args(["config", "show"]).output().unwrap();

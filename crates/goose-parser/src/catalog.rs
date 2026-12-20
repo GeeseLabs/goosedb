@@ -31,6 +31,10 @@ pub enum ContextTarget<Name = String> {
 
 #[derive(Clone)]
 pub enum CatalogStatement<Options, Name = String> {
+    Use {
+        database: Name,
+        namespace: Option<Name>,
+    },
     ShowDatabases,
     ShowSchemas {
         database: Option<Name>,

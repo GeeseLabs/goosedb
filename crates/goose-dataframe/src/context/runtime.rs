@@ -946,6 +946,67 @@ impl SessionContext {
         }
         let schema = statement.result_schema();
         match statement {
+            ContextStatement::Use {
+                database,
+                namespace,
+            } => {
+                if let Some(mount) = self
+                    .runtime
+                    .mounts
+                    .resolve(&database)
+                    .filter(|mount| self.visible_mount(mount))
+                {
+                    let alias = mount.alias.clone();
+                    let selected = match &namespace {
+                        Some(ns) => format!("{alias}.{ns}"),
+                        None => alias.clone(),
+                    };
+                    let runtime = Arc::make_mut(&mut self.runtime);
+                    runtime.database = Some(alias.clone());
+                    runtime.namespace = namespace.clone();
+                    if let Some(bound) = runtime.bound.as_mut() {
+                        Arc::make_mut(bound).set_default_database(Some(selected));
+                    }
+                    return context_rows(
+                        schema,
+                        vec![vec![
+                            ScalarValue::Utf8(alias),
+                            ScalarValue::Utf8(namespace.unwrap_or_else(|| "default".to_owned())),
+                        ]],
+                    );
+                }
+                if database.eq_ignore_ascii_case("memory") {
+                    let ns = namespace.filter(|ns| !ns.eq_ignore_ascii_case("default"));
+                    let runtime = Arc::make_mut(&mut self.runtime);
+                    runtime.database = None;
+                    runtime.namespace = ns.clone();
+                    if let Some(bound) = runtime.bound.as_mut() {
+                        Arc::make_mut(bound).set_default_database(None);
+                    }
+                    return context_rows(
+                        schema,
+                        vec![vec![
+                            ScalarValue::Utf8("memory".to_owned()),
+                            ScalarValue::Utf8(ns.unwrap_or_else(|| "default".to_owned())),
+                        ]],
+                    );
+                }
+                let available: Vec<&str> = self
+                    .runtime
+                    .mounts
+                    .catalogs()
+                    .filter(|mount| self.visible_mount(mount))
+                    .map(|mount| mount.alias.as_str())
+                    .collect();
+                let hint = if available.is_empty() {
+                    " (only 'memory' is active)".to_owned()
+                } else {
+                    format!(" (available: memory, {})", available.join(", "))
+                };
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "Catalog '{database}' does not exist{hint}"
+                )));
+            }
             ContextStatement::RegisterTable { name, location } => {
                 let (table_name, table_uuid) = match self.plan_registration(&name)? {
                     CatalogRegistrationPlan::S3Cas(catalog, ns, tbl) => {

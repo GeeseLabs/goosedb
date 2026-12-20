@@ -39,6 +39,7 @@ ignore-hidden = false
 
 [default.extend-identifiers]
 flate2 = "flate2"
+ratatui = "ratatui"
 # Plural of NDV (number of distinct values) in cardinality estimation docs.
 NDVs = "NDVs"
 

@@ -62,6 +62,12 @@ pub(super) struct BoundWorkspace {
     remote_views: Vec<RemoteView>,
 }
 
+impl BoundWorkspace {
+    pub(super) fn set_default_database(&mut self, value: Option<String>) {
+        self.spec.defaults.database = value;
+    }
+}
+
 #[derive(Clone)]
 struct ExternalTable {
     source: Arc<dyn TableSource>,

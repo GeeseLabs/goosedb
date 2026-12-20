@@ -109,6 +109,7 @@ cache2 = "=0.6.2"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1.5"
 crossbeam-deque = "0.8"
+crossterm = "0.29"
 datasketches = { version = "0.7.0", default-features = false, features = [
   "hll",
 ] }
@@ -146,6 +147,10 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
 rand = { version = "0.10", default-features = false }
 rand_pcg = "0.10"
+ratatui = { version = "0.30", default-features = false, features = [
+  "crossterm_0_29",
+  "layout-cache",
+] }
 regex = "1"
 # Pin to the reqsign versions used by OpenDAL S3 and upgrade these together.
 reqsign-aliyun-oss = "=3.1.5"
@@ -158,9 +163,6 @@ reqwest = { version = "0.13", default-features = false, features = [
 rkyv = { version = "0.8", features = ["bytecheck"] }
 roaring = "0.11.5"
 rustix = { version = "1", features = ["thread"] }
-rustyline = { version = "19.0", default-features = false, features = [
-  "with-file-history",
-] }
 # Keep this tag in sync with scripts/verify-wheel.sh.
 s1 = { git = "https://github.com/leiysky/s1.git", tag = "v0.1.2", version = "0.1.0" }
 schemars = "1.2"
@@ -195,6 +197,7 @@ zstd = "0.14"
 
 [profile.dev]
 debug = "line-tables-only"
+opt-level = 1
 
 [profile.test]
 debug = "line-tables-only"

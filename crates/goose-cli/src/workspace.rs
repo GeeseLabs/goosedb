@@ -370,7 +370,17 @@ pub fn edit(
             .split_once(char::is_whitespace)
             .ok_or_else(|| CliError::invalid_arg("Missing session setting"))?;
         if verb.eq_ignore_ascii_case("use") {
-            next.defaults.database = Some(rest.trim().to_owned());
+            let target = rest.trim();
+            let root = target.split('.').next().unwrap_or(target);
+            if root.eq_ignore_ascii_case("memory") {
+                next.defaults.database = None;
+            } else if next.catalogs.contains_key(root) {
+                next.defaults.database = Some(target.to_owned());
+            } else {
+                // Delegate non-workspace catalogs (mounted/server-side catalogs or unknown
+                // names) to the SQL engine / remote catalog validator.
+                return Ok(false);
+            }
         } else {
             let (key, value) = if verb.eq_ignore_ascii_case("unset") {
                 (rest.trim(), None)
