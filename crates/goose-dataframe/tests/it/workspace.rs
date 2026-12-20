@@ -2705,7 +2705,14 @@ fn assert_published_customer(ctx: &mut SessionContext, fresh: &mut SessionContex
         .unwrap()
         .pointer;
     let meta = goose_io::local_path_from_location(&ptr.metadata_location).unwrap();
-    assert!(meta.starts_with(path.join("metadata")));
+    let meta = meta.canonicalize().unwrap_or(meta);
+    let expected = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    assert!(
+        meta.starts_with(expected.join("metadata")),
+        "{} is not under {}",
+        meta.display(),
+        expected.join("metadata").display()
+    );
     physical.register_iceberg("customer", meta, None).unwrap();
     assert_eq!(first(&mut physical, count), ScalarValue::Int64(1500));
 }

@@ -345,6 +345,7 @@ pub struct GooseReplHelper<'a> {
 }
 
 impl<'a> GooseReplHelper<'a> {
+    #[cfg(feature = "test-utils")]
     pub fn new(catalog: impl Fn() -> CatalogSnapshot + 'a, color: bool) -> Self {
         Self::with_pending(
             catalog,
