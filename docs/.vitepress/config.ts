@@ -16,7 +16,6 @@ import { defineConfig, type SiteConfig } from 'vitepress'
 import { writeRssFeed } from './rss'
 import { navEn, sidebarEn } from './sidebar/en'
 import { navZh, sidebarZh } from './sidebar/zh'
-import { blogFontInitScript } from './theme/blogFont'
 import { defaultPalette, paletteInitScript, themeColors } from './theme/palette'
 import { SITE, applySummaryDescription, seoHead, sitemapItems, writeLlmsTxt } from './seo'
 
@@ -41,7 +40,6 @@ export default defineConfig({
   head: [
     ['meta', { name: 'theme-color', content: themeColors[defaultPalette] }],
     ['script', { id: 'goose-docs-palette' }, paletteInitScript],
-    ['script', { id: 'goose-blog-font' }, blogFontInitScript],
     ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
     [

@@ -2224,91 +2224,6 @@ html.dark {
   text-decoration: none;
 }
 
-.blog-reader-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-  color: var(--ink-muted);
-}
-
-.blog-font-switch {
-  display: inline-flex;
-  align-items: center;
-  vertical-align: middle;
-}
-
-.blog-font-switch > button {
-  position: relative;
-  display: inline-grid;
-  place-items: center;
-  min-width: 34px;
-  min-height: 32px;
-  padding: 0 6px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: color 0.16s ease;
-}
-
-.blog-font-switch > button:first-child::after {
-  content: "";
-  position: absolute;
-  right: 0;
-  height: 0.9em;
-  border-right: 1px solid currentColor;
-  opacity: 0.4;
-  transform: skew(-16deg);
-}
-
-.blog-font-switch > button[data-font-choice="serif"] {
-  font-family: var(--blog-serif-en);
-  font-size: 15px;
-  line-height: 1;
-}
-
-.blog-font-switch > button[data-font-choice="sans"] {
-  font-family: var(--font-sans);
-  font-size: 13.5px;
-  line-height: 1;
-}
-
-.is-blog-post[data-blog-lang="zh"] .blog-font-switch > button[data-font-choice="serif"] {
-  font-family: var(--blog-serif-zh);
-  font-size: 14px;
-}
-
-.blog-font-switch > button[aria-pressed="true"] {
-  color: var(--ink);
-  font-weight: 700;
-}
-
-.blog-font-switch > button::before {
-  content: "";
-  position: absolute;
-  inset: auto 16% 3px;
-  height: 2.5px;
-  transform: rotate(-4deg);
-  pointer-events: none;
-  transition: background-color 0.16s ease;
-}
-
-.blog-font-switch > button[aria-pressed="true"]::before {
-  background: var(--gl-accent, var(--brand-text));
-}
-
-@media (hover: hover) {
-  .blog-font-switch > button:not([aria-pressed="true"]):hover {
-    color: var(--ink);
-  }
-
-  .blog-font-switch > button:not([aria-pressed="true"]):hover::before {
-    background: var(--border-strong, var(--border));
-  }
-}
-
-.blog-font-switch > button:focus-visible,
 .blog-lang-link:focus-visible,
 .blog-back-link:focus-visible {
   outline: 2px solid var(--gl-accent, var(--brand-text));
@@ -2316,37 +2231,23 @@ html.dark {
   border-radius: 4px;
 }
 
-@media (pointer: coarse) {
-  .blog-font-switch > button {
-    min-width: 40px;
-    min-height: 40px;
-  }
-}
-
 .blog-post-title {
   margin: 0.65rem 0 0.95rem;
   color: var(--ink);
   font-family: var(--blog-reader-font);
-  font-size: clamp(1.85rem, 3.8vw, 2.6rem);
-  font-weight: 400;
+  font-size: clamp(1.85rem, 3.8vw, 2.55rem);
+  font-weight: 700;
   line-height: 1.18;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.028em;
   text-wrap: balance;
   overflow-wrap: anywhere;
 }
 
-.is-blog-post[data-blog-font="sans"] .blog-post-title {
-  font-weight: 650;
-}
-
 .is-blog-post[data-blog-lang="zh"] .blog-post-title {
-  letter-spacing: -0.008em;
+  font-weight: 650;
+  letter-spacing: -0.01em;
   line-height: 1.26;
   text-wrap: pretty;
-}
-
-.is-blog-post[data-blog-lang="zh"][data-blog-font="sans"] .blog-post-title {
-  font-weight: 600;
 }
 
 .blog-post-dek {
@@ -2461,27 +2362,11 @@ html.dark {
   --blog-code-w: 744px;
   --blog-wide-w: 840px;
   /* Prefer Latin punctuation metrics for English text, even on systems with CJK fonts. */
-  --blog-serif-en: Charter, "Bitstream Charter", "Iowan Old Style", "Palatino Linotype", Georgia, "Noto Serif", serif;
-  --blog-sans-en: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
-  --blog-serif-zh: Charter, Georgia, "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", serif;
-  --blog-sans-zh: 'Inter', system-ui, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
-  --blog-reader-font: var(--blog-serif-en);
+  --blog-reader-font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
 }
 
-.is-blog-post[data-blog-lang="en"][data-blog-font="serif"] {
-  --blog-reader-font: var(--blog-serif-en);
-}
-
-.is-blog-post[data-blog-lang="en"][data-blog-font="sans"] {
-  --blog-reader-font: var(--blog-sans-en);
-}
-
-.is-blog-post[data-blog-lang="zh"][data-blog-font="sans"] {
-  --blog-reader-font: var(--blog-sans-zh);
-}
-
-.is-blog-post[data-blog-lang="zh"][data-blog-font="serif"] {
-  --blog-reader-font: var(--blog-serif-zh);
+.is-blog-post[data-blog-lang="zh"] {
+  --blog-reader-font: 'Inter', system-ui, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
 }
 
 .Layout.is-blog-post .VPDoc .content-container {

@@ -1,13 +1,11 @@
 <script setup lang="ts">
 import { useData, useRoute, withBase } from 'vitepress'
-import { computed, inject } from 'vue'
+import { computed } from 'vue'
 import { AUTHORS } from '../../../blog/authors'
 import { ALLOWED_TAGS } from '../../../blog/tags'
-import { blogFontSymbol, type BlogFont } from '../blogFont'
 
 const { frontmatter, lang } = useData()
 const route = useRoute()
-const fontCtx = inject(blogFontSymbol, null)
 
 const isBlogPost = computed(() => /^\/(zh\/)?blog\/2/.test(route.path))
 const isZh = computed(() => lang.value === 'zh-CN' || route.path.startsWith('/zh/'))
@@ -61,12 +59,6 @@ const backHref = computed(() => withBase(isZh.value ? '/zh/blog/' : '/blog/'))
 const translationHref = computed(() =>
   frontmatter.value.translation ? withBase(String(frontmatter.value.translation)) : null,
 )
-
-const activeFont = computed<BlogFont>(() => fontCtx?.font.value ?? (isZh.value ? 'sans' : 'serif'))
-
-function chooseFont(next: BlogFont) {
-  fontCtx?.setFont(next)
-}
 </script>
 
 <template>
@@ -77,42 +69,15 @@ function chooseFont(next: BlogFont) {
         <span>{{ isZh ? '博客' : 'Blog' }}</span>
       </a>
 
-      <div class="blog-reader-controls">
-        <span
-          class="blog-font-switch"
-          role="group"
-          :aria-label="isZh ? '正文字体' : 'Reading typeface'"
-        >
-          <button
-            type="button"
-            data-font-choice="serif"
-            :aria-pressed="activeFont === 'serif'"
-            :title="isZh ? '衬线体' : 'Serif'"
-            @click="chooseFont('serif')"
-          >
-            {{ isZh ? '衬' : 'Aa' }}
-          </button>
-          <button
-            type="button"
-            data-font-choice="sans"
-            :aria-pressed="activeFont === 'sans'"
-            :title="isZh ? '无衬线体' : 'Sans-serif'"
-            @click="chooseFont('sans')"
-          >
-            {{ isZh ? '黑' : 'Aa' }}
-          </button>
-        </span>
-
-        <a
-          v-if="translationHref"
-          :href="translationHref"
-          class="blog-lang-link"
-          :hreflang="isZh ? 'en' : 'zh-CN'"
-          :lang="isZh ? 'en' : 'zh-CN'"
-        >
-          {{ isZh ? 'English' : '中文' }}
-        </a>
-      </div>
+      <a
+        v-if="translationHref"
+        :href="translationHref"
+        class="blog-lang-link"
+        :hreflang="isZh ? 'en' : 'zh-CN'"
+        :lang="isZh ? 'en' : 'zh-CN'"
+      >
+        {{ isZh ? 'English' : '中文' }}
+      </a>
     </div>
 
     <div class="blog-post-meta">

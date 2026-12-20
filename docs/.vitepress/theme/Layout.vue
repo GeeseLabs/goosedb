@@ -1,14 +1,7 @@
 <script setup lang="ts">
 import { dataSymbol, useData, useRoute } from 'vitepress'
-import { computed, onMounted, provide, ref, watch } from 'vue'
+import { computed, provide, ref } from 'vue'
 import DefaultTheme from 'vitepress/theme-without-fonts'
-import {
-  blogFontSymbol,
-  defaultBlogFont,
-  readSavedBlogFont,
-  saveBlogFont,
-  type BlogFont,
-} from './blogFont'
 import BlogCitationPopover from './components/BlogCitationPopover.vue'
 import BlogImageLightbox from './components/BlogImageLightbox.vue'
 import BrandTitle from './components/BrandTitle.vue'
@@ -34,32 +27,6 @@ const isBlogIndex = computed(() => /^\/(zh\/)?blog\/?(index\.html|tags(\.html)?)
 const blogLang = computed(() =>
   lang.value === 'zh-CN' || route.path.startsWith('/zh/') ? 'zh' : 'en',
 )
-
-const blogFont = ref<BlogFont>(defaultBlogFont(blogLang.value))
-
-function syncBlogFont() {
-  const next = readSavedBlogFont() ?? defaultBlogFont(blogLang.value)
-  blogFont.value = next
-  if (typeof document !== 'undefined') {
-    document.documentElement.dataset.blogFont = next
-  }
-}
-
-function setBlogFont(next: BlogFont) {
-  blogFont.value = next
-  saveBlogFont(next)
-  if (typeof document !== 'undefined') {
-    document.documentElement.dataset.blogFont = next
-  }
-}
-
-onMounted(syncBlogFont)
-watch(blogLang, syncBlogFont)
-
-provide(blogFontSymbol, {
-  font: blogFont,
-  setFont: setBlogFont,
-})
 </script>
 
 <template>
@@ -71,7 +38,6 @@ provide(blogFontSymbol, {
     }"
     :data-blog-post="isBlogPost ? 'true' : undefined"
     :data-blog-lang="isBlogPost || isBlogIndex ? blogLang : undefined"
-    :data-blog-font="isBlogPost ? blogFont : undefined"
   >
     <template #nav-bar-title-before>
       <BrandTitle />
