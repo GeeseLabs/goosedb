@@ -740,7 +740,7 @@ pub fn render_human(
     columns: &[OutputColumn],
     result: &HumanRows<'_>,
     options: &RenderOptions,
-    wall_ms: Option<f64>,
+    timing: Option<(f64, &Placement)>,
 ) -> io::Result<()> {
     let format = options.format;
     let is_box = format == OutputFormat::Box;
@@ -873,8 +873,8 @@ pub fn render_human(
         if shown_columns < count {
             write!(out, " ({shown_columns} shown)")?;
         }
-        if let Some(ms) = wall_ms {
-            write!(out, " · {ms:.2} ms")?;
+        if let Some((ms, placement)) = timing {
+            write!(out, " · {ms:.2} ms · {placement}")?;
         }
         writeln!(out)
     } else if markdown {
@@ -908,7 +908,43 @@ fn filter_tables(schema: &Schema, batches: &[RowVector], pattern: &str) -> Vec<R
     }).collect()
 }
 
+/// Where a query ran, shown in human result footers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// In this process.
+    #[default]
+    Local,
+    /// On a coordinator, named after its local Flock or endpoint host.
+    Remote {
+        name: String,
+        distributed: bool,
+        workers: usize,
+    },
+}
+
+impl std::fmt::Display for Placement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local => f.write_str("local"),
+            Self::Remote {
+                name,
+                distributed: false,
+                ..
+            } => write!(f, "{name} (coordinator)"),
+            Self::Remote {
+                name, workers: 0, ..
+            } => write!(f, "{name} (workers)"),
+            Self::Remote { name, workers, .. } => write!(
+                f,
+                "{name} ({workers} worker{})",
+                if *workers == 1 { "" } else { "s" }
+            ),
+        }
+    }
+}
+
 pub struct QueryOutput {
+    pub placement: Placement,
     pub query_id: String,
     pub wall_ms: f64,
     pub schema: Schema,
@@ -1058,7 +1094,7 @@ fn write_agent_cost_summary(
     if spilled_bytes > 0 {
         write!(err, " spilled_bytes={}", bytes(spilled_bytes))?;
     }
-    writeln!(err)
+    writeln!(err, " placement={}", res.placement)
 }
 
 pub(crate) fn truncate_agent_value(value: serde_json::Value) -> (serde_json::Value, bool) {
@@ -1147,6 +1183,7 @@ impl From<goose_control::QueryExecutionResponse> for QueryOutput {
                 "== Logical Plan ==\n{}\n== Optimized Logical Plan ==\n{}\n== Physical Plan ({:?}) ==\n{}",
                 res.logical_plan, res.optimized_plan, res.routing_mode, res.physical_plan
             ),
+            placement: Placement::Local,
             query_id: res.query_id,
             wall_ms: res.wall_ms,
             schema: res.schema,
@@ -1218,7 +1255,13 @@ pub fn render_sql_output(
                         OutputColumn::new(&field.name, &data_type)
                     })
                     .collect();
-                render_human(out, &columns, &result, options, Some(res.wall_ms))?;
+                render_human(
+                    out,
+                    &columns,
+                    &result,
+                    options,
+                    Some((res.wall_ms, &res.placement)),
+                )?;
                 (result.shown(), result.total)
             }
             OutputFormat::Csv | OutputFormat::Tsv => {

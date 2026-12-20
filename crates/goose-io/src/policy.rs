@@ -27,6 +27,10 @@ use reqwest::dns::Resolving;
 
 use crate::IoError;
 
+/// Rejects a path outside this process's allowed roots. Compute that may run elsewhere reads
+/// data through catalogs, not the caller's file paths.
+const LOCAL_PATH_DENIED: &str = "Local path is outside the configured roots; declare the data as a catalog in the coordinator's Goosefile and query it by name";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum LocalPathPolicy {
     #[default]
@@ -41,7 +45,7 @@ impl LocalPathPolicy {
         let Self::Confined { roots } = self else {
             return Ok(());
         };
-        let denied = || IoError::access_denied("Local path is outside the configured roots");
+        let denied = || IoError::access_denied(LOCAL_PATH_DENIED);
         if roots.is_empty() {
             exn::bail!(denied());
         }
@@ -309,9 +313,7 @@ impl LocationPolicy {
                 return Ok(());
             }
         }
-        exn::bail!(IoError::access_denied(
-            "Local path or its parent is outside the configured roots"
-        ));
+        exn::bail!(IoError::access_denied(LOCAL_PATH_DENIED));
     }
 
     fn check_stdin_and_http(&self, location: &str) -> exn::Result<(), IoError> {

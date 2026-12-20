@@ -21,11 +21,11 @@ description: goose 命令行工具的 7 个子命令概览、管道与输出模�
 | `goose job` | 管理远程后台作业（`ls`、`show`、`wait`、`cancel`、`result`） |
 | `goose workspace` | 创建、检查、预览、比较和保存 `Goosefile` |
 
-当第一个参数不是子命令时，`goose` 会自动补入 `sql` 子命令并识别本地 `.goose` 数据库、文件目录、`sample://` 或远端对象存储 URI 简写：
+在交互式终端直接运行 `goose` 会打开 REPL。当第一个参数不是子命令时，`goose` 会自动补入 `sql` 子命令并识别本地仓库目录、`sample://` 或远端对象存储 URI 简写；输错的子命令（如 `goose serv`）会提示最接近的子命令：
 
 ```sh
 goose "CALL tpch(6)"                                                  # 进程内执行单条 SQL
-goose app.goose "SELECT COUNT(*) FROM daily_events"                   # 打开或创建 .goose 数据库后执行
+goose ./warehouse "CREATE TABLE t AS SELECT 42 AS n"                  # 打开或创建仓库目录后执行
 goose --endpoint http://127.0.0.1:8080 --token "$TOKEN" "CALL tpch(6)" # 提交至远程 Coordinator
 goose workspace check                  # CI 离线校验 Goosefile
 ```

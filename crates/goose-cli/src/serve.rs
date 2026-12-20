@@ -897,7 +897,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         ""
     };
     crate::output::stderr_line(format_args!(
-        "Goose {} ({}) listening:\n\
+        "GooseDB {} ({}) listening:\n\
          \x20 Console & HTTP API : http://{bound_http}/\n  Worker join        : goose worker --join {local_http_url}\n  Execution          : {threads} threads, {} memory{workspace_hint}",
         env!("CARGO_PKG_VERSION"),
         control.mode,

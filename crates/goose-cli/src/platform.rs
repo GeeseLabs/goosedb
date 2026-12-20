@@ -207,6 +207,12 @@ pub(crate) fn prepare_local_warehouse(
             .replace('"', "\\\"")
             .replace('$', "\\$")
             .replace('`', "\\`");
+        if !dir.exists() {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Warehouse '{}' must be a directory; a .goose file holds one table. Use a directory such as ./warehouse",
+                dir.display(),
+            )));
+        }
         exn::bail!(CliError::invalid_arg(format!(
             "Warehouse '{}' is a data file, not a directory; run: goose \"{example}\"",
             dir.display(),

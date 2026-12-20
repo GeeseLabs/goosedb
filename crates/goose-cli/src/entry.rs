@@ -69,7 +69,7 @@ pub fn clamp_nofile_target<T: Ord + Copy>(
 }
 
 #[cfg(unix)]
-fn raise_file_limit() {
+fn raise_file_limit(report: bool) {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -126,10 +126,12 @@ fn raise_file_limit() {
         }
         limit = requested;
     }
-    eprintln!(
-        "File descriptor limit: soft={}, hard={} (inherited soft={previous})",
-        limit.rlim_cur, limit.rlim_max
-    );
+    if report {
+        eprintln!(
+            "File descriptor limit: soft={}, hard={} (inherited soft={previous})",
+            limit.rlim_cur, limit.rlim_max
+        );
+    }
 }
 
 pub fn main() {
@@ -168,7 +170,8 @@ pub fn main() {
         cli.command,
         Command::Serve(_) | Command::Ui(_) | Command::Worker(_)
     ) {
-        raise_file_limit();
+        // The local workbench raises the limit quietly; servers log it for operators.
+        raise_file_limit(!matches!(cli.command, Command::Ui(_)));
     }
     let agent_mode = cli::effective_agent_mode(&cli.command);
     let rt = tokio::runtime::Builder::new_multi_thread()

@@ -54,6 +54,51 @@ fn positional_goose_and_local_directory_open_a_warehouse() {
 }
 
 #[test]
+fn new_warehouse_directories_typos_and_value_options_parse() {
+    let parse_sql = |args: &[&str]| {
+        let Command::Sql(sql) = parse_cli_from(args.iter().copied()).unwrap().command else {
+            panic!("Expected SQL command");
+        };
+        sql
+    };
+    let missing = std::env::temp_dir().join(goose_io::new_run_id());
+    let missing = missing.to_str().unwrap();
+    // SQL supplied by a second positional or -c leaves the first positional as the warehouse.
+    for args in [
+        vec!["goose", missing, "SELECT 1"],
+        vec!["goose", "sql", missing, "-c", "SELECT 1"],
+        vec!["goose", "sql", "-c", "SELECT 1", missing],
+    ] {
+        assert_eq!(
+            parse_sql(&args).options.warehouse.as_deref(),
+            Some(missing),
+            "{args:?}"
+        );
+    }
+    // A lone missing path stays SQL, and an option value is never a warehouse.
+    assert!(parse_sql(&["goose", missing]).options.warehouse.is_none());
+    let export = parse_sql(&[
+        "goose",
+        "sql",
+        "--profile",
+        "--export",
+        "report.html",
+        "SELECT 1",
+    ]);
+    assert!(export.options.warehouse.is_none());
+    assert_eq!(export.sql.as_deref(), Some("SELECT 1"));
+
+    let typo = parse_cli_from(["goose", "serv"]).unwrap_err().to_string();
+    assert!(typo.contains("'serve'"), "{typo}");
+    for keyword in ["select", "show"] {
+        assert!(matches!(
+            parse_cli_from(["goose", keyword]).unwrap().command,
+            Command::Sql(_)
+        ));
+    }
+}
+
+#[test]
 fn serve_listen_aliases() {
     for flag in ["--http", "--listen", "--bind"] {
         let Command::Serve(args) = parse_cli_from(["goose", "serve", flag, "localhost:0"])

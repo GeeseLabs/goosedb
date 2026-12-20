@@ -752,7 +752,13 @@ impl Remote {
         let total_job_rows = job.total_rows;
         let job_coordinator = job.coordinator_id.clone();
         let stored_sql = std::mem::take(&mut job.sql);
-        let result = crate::output::QueryOutput::from(job.into_query_response(schema, batches));
+        let placement = crate::output::Placement::Remote {
+            name: self.display_name(),
+            distributed: job.routing_mode == Some(goose_control::RoutingMode::DistributedCluster),
+            workers: job.needed_workers,
+        };
+        let mut result = crate::output::QueryOutput::from(job.into_query_response(schema, batches));
+        result.placement = placement;
         if let Some((offset, limit)) = page
             && settings.render.format == crate::cli::OutputFormat::Json
         {
@@ -799,6 +805,13 @@ impl Remote {
         )
         .map_err(repl::output_error)?;
         Ok(Some(result.wall_ms))
+    }
+
+    /// Names the coordinator in result footers: `flock <name>` for a live local Flock,
+    /// otherwise the endpoint host.
+    pub(crate) fn display_name(&self) -> String {
+        crate::flock::name_for_endpoint(&self.base)
+            .map_or_else(|| self.label().to_owned(), |name| format!("flock {name}"))
     }
 
     pub(crate) fn label(&self) -> &str {

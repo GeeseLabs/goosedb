@@ -652,6 +652,7 @@ impl LocalSql {
             self.invalidate_catalog();
         }
         Ok(QueryOutput {
+            placement: crate::output::Placement::Local,
             query_id: goose_control::jobs::new_job_id(),
             routing_mode: goose_control::RoutingMode::LocalScaleUp,
             wall_ms: started.elapsed().as_secs_f64() * 1000.0,

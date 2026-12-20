@@ -173,6 +173,22 @@ fn read_live_record(name: &str) -> Option<FlockRecord> {
     }
 }
 
+/// Returns the name of the local Flock whose recorded endpoint is `endpoint`, if any.
+pub(crate) fn name_for_endpoint(endpoint: &str) -> Option<String> {
+    let endpoint = endpoint.trim_end_matches('/');
+    fs::read_dir(flocks_root())
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .find(|name| {
+            validate_name(name).is_ok()
+                && fs::read_to_string(flock_dir(name).join("state.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<FlockRecord>(&raw).ok())
+                    .is_some_and(|record| record.endpoint.trim_end_matches('/') == endpoint)
+        })
+}
+
 /// Look up a running local managed Flock by name for `--flock <name>` and Goosefile mounts.
 pub(crate) fn lookup_live(name: &str) -> Option<(String, PathBuf)> {
     let record = read_live_record(name)?;
@@ -210,6 +226,8 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             max_workers,
             idle_secs,
             workspace,
+            scale_out_threshold,
+            max_local_scan,
             json,
             format,
         } => {
@@ -222,6 +240,8 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 max_workers,
                 idle_secs,
                 workspace,
+                scale_out_threshold,
+                max_local_scan,
                 json: wants_json(json, format),
             })
             .await
@@ -243,6 +263,8 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             idle_secs,
             state_dir,
             workspace,
+            scale_out_threshold_bytes,
+            max_local_scan_bytes,
         } => {
             serve_internal(ServeFlockArgs {
                 name,
@@ -254,6 +276,8 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 idle_secs,
                 state_dir,
                 workspace,
+                scale_out_threshold_bytes,
+                max_local_scan_bytes,
             })
             .await
         }
@@ -269,6 +293,8 @@ struct StartFlockArgs {
     max_workers: usize,
     idle_secs: u64,
     workspace: Option<String>,
+    scale_out_threshold: Option<ByteSize>,
+    max_local_scan: Option<ByteSize>,
     json: bool,
 }
 
@@ -282,6 +308,8 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
         max_workers,
         idle_secs,
         workspace,
+        scale_out_threshold,
+        max_local_scan,
         json,
     } = args;
     validate_name(&name)?;
@@ -327,6 +355,12 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
     }
     if let Some(ws) = workspace {
         cmd.args(["--workspace", &ws]);
+    }
+    if let Some(size) = scale_out_threshold {
+        cmd.args(["--scale-out-threshold-bytes", &size.as_u64().to_string()]);
+    }
+    if let Some(size) = max_local_scan {
+        cmd.args(["--max-local-scan-bytes", &size.as_u64().to_string()]);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -590,6 +624,8 @@ struct ServeFlockArgs {
     idle_secs: u64,
     state_dir: PathBuf,
     workspace: Option<String>,
+    scale_out_threshold_bytes: Option<u64>,
+    max_local_scan_bytes: Option<u64>,
 }
 
 async fn serve_internal(args: ServeFlockArgs) -> exn::Result<(), CliError> {
@@ -614,6 +650,8 @@ async fn serve_internal_inner(args: ServeFlockArgs) -> exn::Result<(), CliError>
         idle_secs,
         state_dir,
         workspace: workspace_path,
+        scale_out_threshold_bytes,
+        max_local_scan_bytes,
     } = args;
     let state_dir = state_dir.as_path();
     let limits = NodeLimits {
@@ -651,10 +689,14 @@ async fn serve_internal_inner(args: ServeFlockArgs) -> exn::Result<(), CliError>
     let spill_dir = scratch_dir.join("spill");
     create_private_dir(&spill_dir)?;
 
+    let pool_defaults = goose_control::PoolConfig::default();
+    let scale_out_threshold_bytes =
+        scale_out_threshold_bytes.unwrap_or(pool_defaults.scale_out_threshold_bytes);
     let control = ControlPlane::new(goose_control::ControlPlaneConfig {
         num_threads: limits.threads,
         memory_limit_bytes: limits.memory_bytes,
         spill_dir: Some(spill_dir.clone()),
+        scale_out_threshold_bytes,
         ..Default::default()
     })
     .with_job_store(
@@ -693,7 +735,9 @@ async fn serve_internal_inner(args: ServeFlockArgs) -> exn::Result<(), CliError>
                 max_workers,
                 idle_ttl_secs: if idle_secs == 0 { 60 } else { idle_secs },
                 prewarm_enabled: min_workers > 0,
-                ..Default::default()
+                scale_out_threshold_bytes,
+                max_local_scan_bytes,
+                ..pool_defaults
             },
             endpoint.clone(),
             Box::new(LocalProvisioner(Arc::new(workers))),

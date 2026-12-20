@@ -26,7 +26,14 @@ fn render(
     let mut out = Vec::new();
     let mut settings = RenderOptions::new(format);
     options(&mut settings);
-    render_human(&mut out, columns, rows, &settings, Some(1.84)).unwrap();
+    render_human(
+        &mut out,
+        columns,
+        rows,
+        &settings,
+        Some((1.84, &Placement::Local)),
+    )
+    .unwrap();
     String::from_utf8(out).unwrap()
 }
 

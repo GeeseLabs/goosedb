@@ -257,7 +257,7 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         register_worker_session(&reg_url, &reg_payload, coord_token.as_deref()).await?;
 
     crate::output::stdout_line(format_args!(
-        "Goose worker '{wid}' started (rpc={rpc_addr}, cores={}, memory={}), joined {coord_url}",
+        "GooseDB worker '{wid}' started (rpc={rpc_addr}, cores={}, memory={}), joined {coord_url}",
         cpu_cores,
         crate::output::memory_limit(resolved.memory_limit_bytes)
     ))?;
@@ -424,7 +424,7 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     .await?;
     let cpu_cores = worker.cpu_cores();
     crate::output::stdout_line(format_args!(
-        "Goose worker '{wid}' started (transport=tunnel, rpc={}, cores={}, memory={}), joined {coord_url}",
+        "GooseDB worker '{wid}' started (transport=tunnel, rpc={}, cores={}, memory={}), joined {coord_url}",
         channel.rpc_addr(),
         cpu_cores,
         crate::output::memory_limit(resolved.memory_limit_bytes)

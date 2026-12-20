@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -36,7 +37,7 @@ use crate::error::CliError;
   goose -c "SELECT * FROM 'data.parquet' LIMIT 10"
   goose --agent -c "SELECT * FROM 'data.parquet'"
   goose --flock dev "SELECT 1"
-  goose sql data.goose
+  goose ./warehouse "CREATE TABLE t AS SELECT 42 AS n"
   goose ui
   goose serve --http 127.0.0.1:8080"#
 )]
@@ -66,7 +67,9 @@ where
 {
     let mut raw: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
     if raw.len() == 1 {
-        raw.push("--help".into());
+        // A person at a terminal gets the REPL; scripts and pipes get usage.
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        raw.push(if interactive { "sql" } else { "--help" }.into());
     }
     let first = raw.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
     if first == "sql" {
@@ -140,6 +143,10 @@ where
             return Cli::try_parse_from(raw);
         }
     }
+    // A lone lowercase word is a mistyped subcommand, not SQL; let clap suggest the closest one.
+    if raw.len() == 2 && raw[1].to_str().is_some_and(is_subcommand_typo) {
+        return Cli::try_parse_from(raw);
+    }
     let shorthand_directory = raw.len() == 2 && std::path::Path::new(&raw[1]).is_dir();
     raw.insert(1, "sql".into());
     promote_sql_warehouse(&mut raw);
@@ -178,6 +185,8 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         "--command",
     ];
     let mut first_positional = None;
+    let mut positionals = 0;
+    let mut sql_option = false;
     let mut end_of_options = None;
     let mut index = 2;
     while let Some(arg) = args.get(index) {
@@ -191,6 +200,7 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
             if index + 1 < args.len() {
                 first_positional.get_or_insert(index + 1);
             }
+            positionals += args.len() - index - 1;
             break;
         }
         let (option, inline_value) = arg
@@ -201,15 +211,26 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         }
         if !arg.starts_with('-') || arg == "-" {
             first_positional.get_or_insert(index);
-        } else if !inline_value && VALUE_OPTIONS.contains(&option) {
-            index += 1;
+            positionals += 1;
+        } else {
+            sql_option |= matches!(option, "-c" | "--command" | "-f" | "--file");
+            if !inline_value
+                && (VALUE_OPTIONS.contains(&option) || sql_value_options().contains(option))
+            {
+                index += 1;
+            }
         }
         index += 1;
     }
     let Some(position) = first_positional else {
         return;
     };
-    if !args[position].to_str().is_some_and(is_warehouse_shorthand) {
+    // With SQL supplied elsewhere, the first positional can only name a warehouse, which
+    // need not exist yet.
+    let sql_elsewhere = sql_option || positionals > 1;
+    if !args[position].to_str().is_some_and(|arg| {
+        is_warehouse_shorthand(arg) || (sql_elsewhere && is_new_warehouse_path(arg))
+    }) {
         return;
     }
     if let Some(delimiter) = end_of_options.filter(|delimiter| *delimiter < position) {
@@ -231,8 +252,61 @@ fn is_warehouse_shorthand(arg: &str) -> bool {
     if path.is_file() {
         return true;
     }
+    !begins_sql(arg)
+        && !arg.starts_with('-')
+        && !arg.starts_with("/*")
+        && (goose_io::goose_db::is_goose_location(arg)
+            || (goose_io::is_remote_uri(arg) && !arg.chars().any(char::is_whitespace)))
+}
+
+/// Every `goose sql` option that consumes the next argument, read from its clap definition.
+fn sql_value_options() -> &'static std::collections::BTreeSet<String> {
+    static OPTIONS: std::sync::OnceLock<std::collections::BTreeSet<String>> =
+        std::sync::OnceLock::new();
+    OPTIONS.get_or_init(|| {
+        let mut command = <Cli as clap::CommandFactory>::command();
+        command.build();
+        let Some(sql) = command.find_subcommand("sql") else {
+            return Default::default();
+        };
+        sql.get_arguments()
+            .filter(|arg| !arg.is_positional() && arg.get_action().takes_values())
+            .flat_map(|arg| {
+                let longs = arg
+                    .get_long()
+                    .into_iter()
+                    .chain(arg.get_all_aliases().unwrap_or_default())
+                    .map(|name| format!("--{name}"));
+                let shorts = arg
+                    .get_short()
+                    .into_iter()
+                    .chain(arg.get_all_short_aliases().unwrap_or_default())
+                    .map(|name| format!("-{name}"));
+                longs.chain(shorts).collect::<Vec<_>>()
+            })
+            .collect()
+    })
+}
+
+fn is_new_warehouse_path(arg: &str) -> bool {
+    !arg.is_empty()
+        && !arg.starts_with('-')
+        && !arg.contains(char::is_whitespace)
+        && !begins_sql(arg)
+        && !goose_io::is_remote_uri(arg)
+}
+
+fn is_subcommand_typo(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+        && !arg.starts_with('-')
+        && !begins_sql(arg)
+        && !std::path::Path::new(arg).exists()
+}
+
+fn begins_sql(arg: &str) -> bool {
     let first = arg.split_ascii_whitespace().next().unwrap_or_default();
-    let begins_sql = [
+    [
         "SELECT",
         "WITH",
         "VALUES",
@@ -255,12 +329,7 @@ fn is_warehouse_shorthand(arg: &str) -> bool {
         "OPTIMIZE",
     ]
     .iter()
-    .any(|word| first.eq_ignore_ascii_case(word));
-    !begins_sql
-        && !arg.starts_with('-')
-        && !arg.starts_with("/*")
-        && (goose_io::goose_db::is_goose_location(arg)
-            || (goose_io::is_remote_uri(arg) && !arg.chars().any(char::is_whitespace)))
+    .any(|word| first.eq_ignore_ascii_case(word))
 }
 
 #[derive(Debug, Subcommand)]
@@ -349,6 +418,12 @@ pub enum FlockCommand {
         /// Optional server Goosefile loaded by the coordinator
         #[arg(short = 'w', long, value_name = "PATH_OR_URI")]
         workspace: Option<String>,
+        /// Scan size above which warm workers run a query (e.g. 64MiB; default 64MiB)
+        #[arg(long, value_name = "SIZE")]
+        scale_out_threshold: Option<ByteSize>,
+        /// Require workers above this estimated scan size, starting them if none are warm
+        #[arg(long, value_name = "SIZE")]
+        max_local_scan: Option<ByteSize>,
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -405,6 +480,10 @@ pub enum FlockCommand {
         state_dir: PathBuf,
         #[arg(long)]
         workspace: Option<String>,
+        #[arg(long)]
+        scale_out_threshold_bytes: Option<u64>,
+        #[arg(long)]
+        max_local_scan_bytes: Option<u64>,
     },
 }
 

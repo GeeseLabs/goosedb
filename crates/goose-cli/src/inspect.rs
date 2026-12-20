@@ -123,8 +123,12 @@ struct Report {
 impl Report {
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "{}  ({} rows)", self.target, self.row_count)?;
+        // A single file is its own relation; print its heading once.
+        let single = matches!(self.relations.as_slice(), [only] if only.name == self.target);
         for relation in &self.relations {
-            writeln!(out, "{}  ({} rows)", relation.name, relation.row_count)?;
+            if !single {
+                writeln!(out, "{}  ({} rows)", relation.name, relation.row_count)?;
+            }
             for col in &relation.schema {
                 let ratio = col
                     .null_fraction

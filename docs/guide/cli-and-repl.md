@@ -19,7 +19,7 @@ The single `goose` binary runs local in-process SQL, connects to remote coordina
 | `goose job` | List (`ls`), inspect (`show`), wait for (`wait`), fetch (`result`), or cancel (`cancel`) remote jobs |
 | `goose config show` | Print effective client settings and their TOML, environment, or flag sources |
 
-When the first argument is not a subcommand, `goose` defaults to `goose sql`:
+Run `goose` with no arguments at a terminal to open the REPL. When the first argument is not a subcommand, `goose` defaults to `goose sql`; a mistyped subcommand such as `goose serv` suggests the closest one:
 
 ```sh
 goose "SELECT o_orderstatus, COUNT(*) FROM './orders.parquet' GROUP BY 1"
