@@ -212,6 +212,8 @@ func TestHTTPErrors(t *testing.T) {
 		text    string
 	}{
 		{400, `{"error":"bad <sql>","error_code":"invalid_sql"}`, "invalid_sql", "bad <sql>", "Goose HTTP 400 [invalid_sql]: bad <sql>"},
+		{400, `{"error":"Invalid JSON","error_code":"invalid_request"}`, "invalid_request", "Invalid JSON", "Goose HTTP 400 [invalid_request]: Invalid JSON"},
+		{503, `{"error":"Coordinator is draining","error_code":"transport"}`, "transport", "Coordinator is draining", "Goose HTTP 503 [transport]: Coordinator is draining"},
 		{401, `{"error":"missing token"}`, "", "missing token", "Goose HTTP 401: missing token"},
 		{502, `<html>bad gateway</html>`, "", "", "Goose HTTP 502"},
 		{503, `{"error":`, "", "", "Goose HTTP 503"},

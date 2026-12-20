@@ -1219,21 +1219,23 @@ dataset="market""#,
     std::fs::write(&secondary, "worker-c").unwrap();
     let valid = settings("client-b", r#"["primary","secondary"]"#);
     std::fs::write(&config, valid.replace("query:read", "unknown:scope")).unwrap();
+    let bad_scope = http_request("POST", &reload, None, &client_a)
+        .await
+        .unwrap();
+    assert_eq!(bad_scope.status, 400);
     assert_eq!(
-        http_request("POST", &reload, None, &client_a)
-            .await
-            .unwrap()
-            .status,
-        400
+        serde_json::from_slice::<Value>(&bad_scope.body).unwrap()["error_code"],
+        "invalid_request"
     );
     std::fs::write(&config, valid).unwrap();
     std::fs::write(&workspace, "[defaults]\nuse='missing'").unwrap();
+    let bad_ws = http_request("POST", &reload, None, &client_a)
+        .await
+        .unwrap();
+    assert_eq!(bad_ws.status, 400);
     assert_eq!(
-        http_request("POST", &reload, None, &client_a)
-            .await
-            .unwrap()
-            .status,
-        400
+        serde_json::from_slice::<Value>(&bad_ws.body).unwrap()["error_code"],
+        "invalid_request"
     );
     let old = http_request("GET", &tables, None, &client_a).await.unwrap();
     assert!(serde_json::from_slice::<Value>(&old.body).unwrap()["catalogs"]["original"].is_array());
@@ -1259,12 +1261,13 @@ type="sample"
 dataset="market""#,
     )
     .unwrap();
+    let bad_body = http_request("POST", &reload, Some(br#"{"unexpected":true}"#), &client_a)
+        .await
+        .unwrap();
+    assert_eq!(bad_body.status, 400);
     assert_eq!(
-        http_request("POST", &reload, Some(br#"{"unexpected":true}"#), &client_a)
-            .await
-            .unwrap()
-            .status,
-        400
+        serde_json::from_slice::<Value>(&bad_body.body).unwrap()["error_code"],
+        "invalid_request"
     );
     let response = http_request("POST", &reload, Some(b"{}"), &client_a)
         .await

@@ -39,7 +39,7 @@ fn error(code: u16, message: impl ToString) -> HttpOut {
         return HttpOut::json(404, &json!({"error": message}));
     }
     let error_code = match code {
-        400 => goose_ir::ErrorCode::InvalidSql,
+        400 | 405 | 406 => goose_ir::ErrorCode::InvalidRequest,
         403 => goose_ir::ErrorCode::AccessDenied,
         409 => goose_ir::ErrorCode::CasConflict,
         410 => goose_ir::ErrorCode::Expired,
@@ -55,7 +55,7 @@ fn number(req: &ParsedHttpRequest, key: &str, default: usize) -> exn::Result<usi
         .get(key)
         .map(|s| {
             s.parse()
-                .map_err(|_| exn::Exn::new(ControlError::invalid_sql(format!("Invalid {key}"))))
+                .map_err(|_| exn::Exn::new(ControlError::invalid_request(format!("Invalid {key}"))))
         })
         .unwrap_or(Ok(default))
 }
@@ -452,7 +452,7 @@ pub(super) async fn route(
                 };
                 let cursor = req.query.get("cursor").map(String::as_str);
                 if cursor.is_some_and(|id| !crate::jobs::is_valid_job_id(id)) {
-                    return HttpOut::error(&ControlError::invalid_sql("Invalid cursor"));
+                    return HttpOut::error(&ControlError::invalid_request("Invalid cursor"));
                 }
                 let (mut jobs, total) = control.jobs.store.list_before(
                     state,

@@ -238,9 +238,6 @@ impl Binding<'_> {
                 ..
             } => self.mount(name, "iceberg_rest", uri, auth.as_deref(), *read_only),
             CatalogSpec::Remote { .. } => unreachable!("remote catalogs do not mount locally"),
-            CatalogSpec::Plugin { .. } => exn::bail!(IoError::invalid_sql(
-                "No catalog plugin driver is registered"
-            )),
         }
     }
 }

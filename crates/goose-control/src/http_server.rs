@@ -259,7 +259,7 @@ async fn handle_http_connection(
                         (&external, "Too many concurrent client connections")
                     };
                     let Some(permit) = Arc::clone(pool).try_acquire_owned(1) else {
-                        let response = HttpOut::json(503, &json!({ "error": error }));
+                        let response = HttpOut::error(&ControlError::transport(error));
                         return write_http_response(&mut stream, response, false, req.http_11)
                             .await;
                     };
@@ -318,19 +318,28 @@ async fn handle_http_connection(
             }
             Ok(Ok(None)) => return Ok(()),
             Ok(Err(e @ crate::http_protocol::HttpFrameError::Unauthorized)) => (
-                HttpOut::json(e.http_status(), &json!({ "error": e.to_string() }))
-                    .with_header("WWW-Authenticate", "Bearer"),
+                HttpOut::error_with_status(
+                    e.http_status(),
+                    &ControlError::auth_required(e.to_string()),
+                )
+                .with_header("WWW-Authenticate", "Bearer"),
                 false,
                 true,
             ),
             Ok(Err(e)) => (
-                HttpOut::json(e.http_status(), &json!({ "error": e.to_string() })),
+                HttpOut::error_with_status(
+                    e.http_status(),
+                    &ControlError::new(e.error_code(), e.to_string()),
+                ),
                 false,
                 true,
             ),
             Err(_) if connection.is_some() && leftover.is_empty() => return Ok(()),
             Err(_) => (
-                HttpOut::json(408, &json!({ "error": "HTTP request deadline expired" })),
+                HttpOut::error_with_status(
+                    408,
+                    &ControlError::timeout("HTTP request deadline expired"),
+                ),
                 false,
                 true,
             ),
@@ -504,7 +513,7 @@ async fn route_authorized_request(
     };
     if let Some(method) = allowed_method.filter(|method| req.method != *method) {
         return req
-            .api_error_with_status(405, &ControlError::invalid_sql("Unsupported method"))
+            .api_error_with_status(405, &ControlError::invalid_request("Unsupported method"))
             .with_header("Allow", method);
     }
 
@@ -531,7 +540,7 @@ async fn route_authorized_request(
     {
         return req.api_error_with_status(
             415,
-            &ControlError::invalid_sql("Expected Content-Type application/json"),
+            &ControlError::invalid_request("Expected Content-Type application/json"),
         );
     }
     let mut tenant = control.tenant();
@@ -654,21 +663,21 @@ async fn route_authorized_request(
             .get("x-goose-timeout-ms")
             .is_some_and(|raw| raw.parse::<u64>().is_err())
         {
-            return req.api_error(&ControlError::invalid_sql("Invalid X-Goose-Timeout-Ms"));
+            return req.api_error(&ControlError::invalid_request("Invalid X-Goose-Timeout-Ms"));
         }
         if req
             .query
             .get("limit")
             .is_some_and(|raw| raw.parse::<usize>().is_err())
         {
-            return req.api_error(&ControlError::invalid_sql("Invalid limit"));
+            return req.api_error(&ControlError::invalid_request("Invalid limit"));
         }
         if req
             .query
             .get("offset")
             .is_some_and(|raw| raw.parse::<usize>().is_err())
         {
-            return HttpOut::error(&ControlError::invalid_sql("Invalid offset"));
+            return HttpOut::error(&ControlError::invalid_request("Invalid offset"));
         }
     }
 
@@ -679,10 +688,11 @@ async fn route_authorized_request(
             "/api/v1/jobs" | query::PATH | "/api/v1/internal/worker/register"
         )
     {
+        let draining = ControlError::transport("Coordinator is draining");
         if query_route {
-            return query::error(&ControlError::transport("Coordinator is draining"));
+            return query::error(&draining);
         }
-        return HttpOut::json(503, &json!({"error": "Coordinator is draining"}));
+        return HttpOut::error(&draining);
     }
     // A controller polls even when demand is zero. Observing the pool must
     // not keep an otherwise idle coordinator alive indefinitely.
@@ -730,7 +740,7 @@ async fn route_authorized_request(
             if !req.body.is_empty()
                 && serde_json::from_slice::<serde_json::Value>(&req.body).ok() != Some(json!({}))
             {
-                return HttpOut::error(&ControlError::invalid_sql(
+                return HttpOut::error(&ControlError::invalid_request(
                     "Expected an empty body or empty JSON object",
                 ));
             }
@@ -881,7 +891,7 @@ async fn worker_slots(id: &str, req: &ParsedHttpRequest, control: &ControlPlane)
     let after = match req.query.get("after").map(|s| s.parse::<u64>()).transpose() {
         Ok(seq) => seq.unwrap_or(0),
         Err(_) => {
-            return HttpOut::error(&ControlError::invalid_sql("Invalid slot event cursor"));
+            return HttpOut::error(&ControlError::invalid_request("Invalid slot event cursor"));
         }
     };
     let auth = control.cluster.rpc_auth();
@@ -942,17 +952,17 @@ fn patch_worker(id: &str, body: &[u8], control: &ControlPlane) -> HttpOut {
     }
 
     let Ok(patch) = serde_json::from_slice::<WorkerPatch>(body) else {
-        return HttpOut::error(&ControlError::invalid_sql("Expected a worker state"));
+        return HttpOut::error(&ControlError::invalid_request("Expected a worker state"));
     };
     if patch.state != "draining" {
-        return HttpOut::error(&ControlError::invalid_sql("Only draining is supported"));
+        return HttpOut::error(&ControlError::invalid_request("Only draining is supported"));
     }
     // The cluster snapshot uses decimal strings so browsers can round-trip every u64.
     let generation = match patch.generation {
         None => None,
         Some(value) => {
             let Some(generation) = value.as_u64().or_else(|| value.as_str()?.parse().ok()) else {
-                return HttpOut::error(&ControlError::invalid_sql("Invalid worker generation"));
+                return HttpOut::error(&ControlError::invalid_request("Invalid worker generation"));
             };
             Some(generation)
         }

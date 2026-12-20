@@ -27,6 +27,10 @@ fn structured_http_codes_override_proxy_status_fallback() {
         ErrorCode::AccessDenied
     );
     assert_eq!(
+        CliError::from_code_or_status(Some("invalid_request"), 400, "bad body").code,
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(
         CliError::from_code_or_status(None, 502, "upstream").code,
         ErrorCode::Transport
     );

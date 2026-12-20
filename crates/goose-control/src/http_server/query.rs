@@ -136,11 +136,7 @@ impl ParsedHttpRequest {
 }
 
 pub fn error(err: &ControlError) -> HttpOut {
-    let status = match err.code {
-        ErrorCode::Transport => 503,
-        code => code.http_status(),
-    };
-    compact_error(status, err)
+    compact_error(err.code.http_status(), err)
 }
 
 fn compact_error(status: u16, err: &ControlError) -> HttpOut {
@@ -230,7 +226,7 @@ async fn execute(
     started: Instant,
 ) -> exn::Result<HttpOut, ControlError> {
     let options: QueryRequest = serde_json::from_slice(&req.body)
-        .map_err(|e| ControlError::invalid_sql(format!("Invalid query request: {e}")))?;
+        .map_err(|e| ControlError::invalid_request(format!("Invalid query request: {e}")))?;
     let limit = page_limit(options.max_rows);
     let mut request = JobRequest {
         sql: options.sql,

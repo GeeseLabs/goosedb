@@ -46,7 +46,6 @@ catalogs:
   lake: {type: iceberg_rest, uri: https://lake.example, auth: api, limits: {max_scan_bytes: 512 MiB}}
   local: {type: directory, uri: data}
   demo: {type: sample, dataset: market, sf: 0.5, seed: 22}
-  custom: {type: plugin, driver: ext, options: {modes: [1, 2], flag: true}}
 tables:
   events:
     uri:
@@ -512,12 +511,23 @@ fn draft_schema_is_closed_and_all_references_resolve() {
             .len(),
         8
     );
-    assert_eq!(
-        schema["$defs"]["CatalogSpec"]["oneOf"]
-            .as_array()
-            .unwrap()
-            .len(),
-        7
+    let catalog_variants = schema["$defs"]["CatalogSpec"]["oneOf"].as_array().unwrap();
+    assert_eq!(catalog_variants.len(), 6);
+    assert!(
+        catalog_variants
+            .iter()
+            .all(|v| v["properties"]["type"]["const"].as_str() != Some("plugin")),
+        "unimplemented plugin catalog variant must not be exported in schema"
+    );
+    let err = parse_str(
+        "version = 1\n[catalogs.ext]\ntype = \"plugin\"\ndriver = \"foo\"\n",
+        Toml,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("catalogs.ext.type") && err.contains("invalid field type or variant"),
+        "{err}"
     );
     assert_eq!(
         schema["$defs"]["ProfileOverlay"]["additionalProperties"],

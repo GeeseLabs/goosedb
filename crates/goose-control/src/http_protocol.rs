@@ -52,6 +52,16 @@ impl HttpFrameError {
             Self::BadRequest(_) | Self::Io(_) => 400,
         }
     }
+
+    pub const fn error_code(&self) -> goose_ir::ErrorCode {
+        match self {
+            Self::Unauthorized => goose_ir::ErrorCode::AuthRequired,
+            Self::HeadersTooLarge | Self::BodyTooLarge(_) | Self::BadRequest(_) => {
+                goose_ir::ErrorCode::InvalidRequest
+            }
+            Self::Io(_) => goose_ir::ErrorCode::Transport,
+        }
+    }
 }
 
 impl fmt::Display for HttpFrameError {
@@ -408,8 +418,9 @@ impl HttpOut {
     }
 
     pub(crate) fn json<T: Serialize>(status: u16, value: &T) -> Self {
-        let body = serde_json::to_vec(value)
-            .unwrap_or_else(|e| format!(r#"{{"error":"serialize error: {e}"}}"#).into_bytes());
+        let body = serde_json::to_vec(value).unwrap_or_else(|e| {
+            format!(r#"{{"error":"serialize error: {e}","error_code":"internal"}}"#).into_bytes()
+        });
         Self::bytes(status, "application/json; charset=utf-8", body)
     }
 
@@ -462,7 +473,9 @@ impl HttpOut {
     }
 
     pub(crate) fn bad_json(err: impl fmt::Display) -> Self {
-        Self::json(400, &json!({ "error": format!("Invalid JSON: {err}") }))
+        Self::error(&ControlError::invalid_request(format!(
+            "Invalid JSON: {err}"
+        )))
     }
 
     pub fn error(err: &ControlError) -> Self {

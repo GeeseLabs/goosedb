@@ -168,6 +168,10 @@ fn classify_agent_error(
                 )
             }
         }
+        ErrorCode::InvalidRequest => (
+            "invalid_request",
+            Some("Verify the request parameters, JSON payload, or server configuration."),
+        ),
         ErrorCode::TableNotFound => {
             if message.contains("No such file or directory")
                 || message.contains("Cannot access '")

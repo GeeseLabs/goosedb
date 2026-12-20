@@ -171,9 +171,25 @@ async fn api_validates_numeric_values() {
     let reply = test_request(r, &control).await;
     assert_eq!(reply.status, 400);
     let error: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
-    assert_eq!(error["error_code"], "invalid_sql");
+    assert_eq!(error["error_code"], "invalid_request");
     assert_eq!(error["error_detail"]["category"], "user");
     assert_eq!(error["error_detail"]["retryable"], false);
+
+    let mut bad_body = req("POST", "/api/v1/jobs");
+    bad_body.body = b"{not-json".to_vec();
+    let bad_reply = test_request(bad_body, &control).await;
+    assert_eq!(bad_reply.status, 400);
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad_reply.body).unwrap();
+    assert_eq!(bad_json["error_code"], "invalid_request");
+
+    control.begin_drain();
+    let mut drain_req = req("POST", "/api/v1/jobs");
+    drain_req.body = br#"{"sql":"SELECT 1"}"#.to_vec();
+    let drain_reply = test_request(drain_req, &control).await;
+    assert_eq!(drain_reply.status, 503);
+    let drain_body: serde_json::Value = serde_json::from_slice(&drain_reply.body).unwrap();
+    assert_eq!(drain_body["error_code"], "transport");
+    assert_eq!(drain_body["error_detail"]["retryable"], true);
 }
 
 #[tokio::test]
@@ -195,7 +211,7 @@ async fn http_error_and_failed_job_emit_redacted_error_detail() {
         }),
     );
     let out = HttpOut::error(&secret_err);
-    assert_eq!(out.status, 500);
+    assert_eq!(out.status, 503);
     let body: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
     assert_eq!(body["error_code"], "transport");
     assert_eq!(body["error_detail"]["category"], "transient");
@@ -646,10 +662,11 @@ async fn idle_clients_leave_room_for_worker_bootstrap_and_channel() {
         let (head, body) = request(&mut excess, "/healthz", "").await;
         assert!(head.starts_with("HTTP/1.1 503 Service Unavailable"));
         assert!(head.contains("Connection: close"));
-        assert_eq!(
-            body,
-            r#"{"error":"Too many concurrent client connections"}"#
-        );
+        let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(payload["error"], "Too many concurrent client connections");
+        assert_eq!(payload["error_code"], "transport");
+        assert_eq!(payload["error_detail"]["category"], "transient");
+        assert_eq!(payload["error_detail"]["retryable"], true);
         assert_eq!(excess.read(&mut [0]).await.unwrap(), 0);
 
         let mut worker = TcpStream::connect(addr).await.unwrap();

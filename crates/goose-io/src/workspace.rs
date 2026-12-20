@@ -320,19 +320,6 @@ pub enum CatalogSpec {
         #[serde(default = "read_only_default")]
         read_only: bool,
     },
-    Plugin {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        description: Option<String>,
-        driver: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        uri: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        auth: Option<String>,
-        #[serde(default = "read_only_default")]
-        read_only: bool,
-        #[serde(default)]
-        options: BTreeMap<String, Value>,
-    },
 }
 
 impl AuthSpec {
@@ -356,7 +343,6 @@ impl CatalogSpec {
             Self::IcebergRest { read_only, .. }
             | Self::Iceberg { read_only, .. }
             | Self::Directory { read_only, .. }
-            | Self::Plugin { read_only, .. }
             | Self::Remote { read_only, .. } => *read_only,
             Self::Sample { .. } => true,
         }
@@ -367,8 +353,7 @@ impl CatalogSpec {
             Self::IcebergRest { auth, .. }
             | Self::Iceberg { auth, .. }
             | Self::Directory { auth, .. }
-            | Self::Remote { auth, .. }
-            | Self::Plugin { auth, .. } => auth.as_deref().filter(|name| *name != "none"),
+            | Self::Remote { auth, .. } => auth.as_deref().filter(|name| *name != "none"),
             Self::Sample { .. } => None,
         }
     }

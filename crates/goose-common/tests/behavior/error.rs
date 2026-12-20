@@ -28,10 +28,11 @@ fn error_code_roundtrip_http() {
         (ErrorCode::AccessDenied, 15, 403),
         (ErrorCode::QuotaExceeded, 16, 429),
         (ErrorCode::Timeout, 17, 504),
+        (ErrorCode::InvalidRequest, 18, 400),
         (ErrorCode::CasConflict, 8, 409),
         (ErrorCode::Cancelled, 9, 409),
         (ErrorCode::MemoryLimitExceeded, 10, 507),
-        (ErrorCode::Transport, 11, 500),
+        (ErrorCode::Transport, 11, 503),
         (ErrorCode::DataCorruption, 12, 500),
         (ErrorCode::Expired, 13, 410),
         (ErrorCode::Internal, 14, 500),
@@ -43,7 +44,7 @@ fn error_code_roundtrip_http() {
         assert_eq!(ErrorCode::from_str_name(code.as_str()), Some(code));
     }
     assert_eq!(ErrorCode::from_u8(0), None);
-    assert_eq!(ErrorCode::from_u8(18), None);
+    assert_eq!(ErrorCode::from_u8(19), None);
     assert_eq!(
         IrError::ambiguous_column("x").code(),
         ErrorCode::AmbiguousColumn
@@ -65,6 +66,10 @@ fn error_category_and_retryability_cover_all_codes() {
 
     assert_eq!(ErrorCode::InvalidSql.category(), ErrorCategory::User);
     assert!(!ErrorCode::InvalidSql.is_retryable());
+    assert_eq!(ErrorCode::InvalidRequest.category(), ErrorCategory::User);
+    assert_eq!(ErrorCode::InvalidRequest.as_str(), "invalid_request");
+    assert!(!ErrorCode::InvalidRequest.is_retryable());
+    assert!(!ErrorCode::InvalidRequest.is_try_recoverable());
     assert_eq!(ErrorCode::AuthRequired.category(), ErrorCategory::User);
     assert_eq!(ErrorCode::AccessDenied.category(), ErrorCategory::User);
     assert_eq!(ErrorCode::QuotaExceeded.category(), ErrorCategory::Resource);
