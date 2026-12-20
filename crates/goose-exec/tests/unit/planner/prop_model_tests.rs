@@ -460,6 +460,7 @@ fn physical_cost_arithmetic_budget_and_human_display() {
     );
     assert!(a > b);
     assert!(sum.exceeds(sum));
+    assert!(!PhysicalCost::MAX.exceeds(PhysicalCost::MAX));
     assert_eq!(sum.remaining_budget(a), None);
     let rem = b.remaining_budget(a).unwrap();
     assert_eq!(rem.exchange_bytes, 512 * 1024);

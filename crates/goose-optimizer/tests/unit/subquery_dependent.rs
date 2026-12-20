@@ -425,4 +425,48 @@ fn limit_pushdown_bounds_uncorrelated_single_join_and_cross_join() {
     // A second pass must reach fixpoint immediately.
     let (_, changed_again) = LimitPushdown.optimize(optimized).unwrap();
     assert!(!changed_again);
+
+    // Full Optimizer::new() must also invoke LimitPushdown even when the input plan
+    // contains no pre-existing Limit node (only an uncorrelated Single join).
+    let full_left = scan("outer_t", &["a"]);
+    let mut full_right = scan("t", &["a"]);
+    for _ in 0..3 {
+        let rhs = scan("t", &["a"]);
+        let schema = full_right.schema().merge(&rhs.schema());
+        full_right = LogicalPlan::Join {
+            left: Box::new(full_right),
+            right: Box::new(rhs),
+            kind: JoinKind::Regular(JoinType::Cross),
+            condition: None,
+            schema,
+        };
+    }
+    let full_proj_field = Field::new("v", DataType::Null, true).with_id(next_column_id());
+    let full_right_proj = LogicalPlan::Project {
+        input: Box::new(full_right),
+        exprs: vec![lit(ScalarValue::Null(DataType::Null))],
+        schema: Schema::new(vec![full_proj_field.clone()]),
+    };
+    let mut full_out_fields = full_left.schema().fields;
+    full_out_fields.push(full_proj_field);
+    let full_plan = LogicalPlan::Join {
+        left: Box::new(full_left),
+        right: Box::new(full_right_proj),
+        kind: JoinKind::Regular(JoinType::Single),
+        condition: None,
+        schema: Schema::new(full_out_fields),
+    };
+    let full_optimized = goose_optimizer::Optimizer::new()
+        .optimize(full_plan)
+        .unwrap();
+    let LogicalPlan::Join {
+        right: full_right_opt,
+        ..
+    } = &full_optimized
+    else {
+        panic!("expected Single join");
+    };
+    let mut full_scan_limits = Vec::new();
+    collect_scan_limits(full_right_opt.as_ref(), &mut full_scan_limits);
+    assert_eq!(full_scan_limits, vec![Some(2); 4]);
 }

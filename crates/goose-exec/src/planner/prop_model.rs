@@ -1986,8 +1986,11 @@ impl PhysicalCost {
     }
 
     /// Returns `true` when `self >= upper_bound` (eligible for branch-and-bound pruning).
+    /// Returns `true` when `self` meets or exceeds a finite `upper_bound`.
+    /// `PhysicalCost::MAX` is the unbounded sentinel and never prunes a candidate,
+    /// even when an operator's estimated cost saturates `u64::MAX`.
     pub fn exceeds(self, upper_bound: Self) -> bool {
-        self >= upper_bound
+        upper_bound != Self::MAX && self >= upper_bound
     }
 
     /// Remaining budget for child subtrees given `self` already spent against `upper_bound`.
