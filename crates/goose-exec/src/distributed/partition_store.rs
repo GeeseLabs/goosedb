@@ -473,9 +473,16 @@ impl ExchangeDirectory {
     /// Plans full-partition and exact byte-range skew-split fetch slices for one consumer worker.
     ///
     /// Each `(partition_id, slice_idx, slice_count)` entry in `skew_splits` deterministically
-    /// slices each producer's non-empty partition byte range `[0, total)` into disjoint contiguous
-    /// intervals `[j * total / k, (j + 1) * total / k)` so every chunk belongs to exactly one
-    /// slice with zero duplicates and zero dropped rows.
+    /// partitions the partition's non-empty producer outputs across `k = slice_count` workers in
+    /// canonical `self.entries` order:
+    /// - Producers that already fit within a worker's fair share stay intact as whole-producer
+    ///   slices so slight size differences never create tiny leading slivers that steal another
+    ///   producer's chunks at `byte_offset = 0`.
+    /// - Only producers that exceed the per-worker split threshold (e.g. when `producers < k` or
+    ///   one producer holds a disproportionate share) are sub-sliced into equal byte intervals.
+    /// - All resulting pieces are assigned to `0..k` by deterministic LPT bin-packing so every byte
+    ///   `[0, bytes)` of every producer belongs to exactly one slice with zero duplicates and zero
+    ///   dropped rows.
     pub fn plan_worker_slices_with_skew(
         &self,
         assigned_partitions: &[u16],
@@ -489,33 +496,87 @@ impl ExchangeDirectory {
             return slices;
         }
         let shift = (worker_id as usize) % producer_count;
-        for offset in 0..producer_count {
-            let entry = &self.entries[(shift + offset) % producer_count];
-            let addr = &self.producer_addrs[entry.addr_idx as usize];
-            for &(partition_id, slice_idx, slice_count) in skew_splits {
-                let k = u128::from(slice_count.max(1));
-                let j = u128::from(slice_idx).min(k.saturating_sub(1));
-                let Some(&bytes) = entry.partition_bytes.get(usize::from(partition_id)) else {
-                    continue;
+        for &(partition_id, slice_idx, slice_count) in skew_splits {
+            let part_idx = usize::from(partition_id);
+            let k = usize::from(slice_count.max(1));
+            let target_slice = usize::from(slice_idx).min(k.saturating_sub(1));
+            let non_empty: Vec<(usize, &ProducerPartitionEntry, u64)> = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(entry_idx, entry)| {
+                    let bytes = entry.partition_bytes.get(part_idx).copied().unwrap_or(0);
+                    (bytes > 0).then_some((entry_idx, entry, bytes))
+                })
+                .collect();
+            if non_empty.is_empty() {
+                continue;
+            }
+            let total: u128 = non_empty.iter().map(|&(_, _, b)| u128::from(b)).sum();
+            let fair_share = total.div_ceil(k as u128).max(1);
+            // Keep roughly balanced producers whole when there are already at least `k`
+            // non-empty producers; split any oversized producer (or when fewer than `k`
+            // producers contributed) so all `k` workers receive balanced work.
+            let split_threshold = if non_empty.len() >= k {
+                fair_share.saturating_add(fair_share / 2)
+            } else {
+                fair_share
+            };
+
+            let mut pieces: Vec<(u64, usize, &ProducerPartitionEntry, u64, u64)> =
+                Vec::with_capacity(non_empty.len());
+            for (entry_idx, entry, bytes) in non_empty {
+                let b128 = u128::from(bytes);
+                let sub_count = if k > 1 && b128 > split_threshold {
+                    b128.div_ceil(fair_share).clamp(2, k as u128) as usize
+                } else {
+                    1
                 };
-                if bytes == 0 {
-                    continue;
-                }
-                let total = u128::from(bytes);
-                let start = (total * j / k) as u64;
-                let end = (total * (j + 1) / k) as u64;
-                if start < end {
-                    slices.push(PartitionByteSlice {
-                        exchange_id: self.exchange_id,
-                        attempt_id: entry.attempt_id,
-                        producer_id: entry.producer_id,
-                        producer_addr: addr.clone(),
-                        partition_id,
-                        start_offset: start,
-                        end_offset: end,
-                    });
+                for sub in 0..sub_count {
+                    let start = (b128 * (sub as u128) / (sub_count as u128)) as u64;
+                    let end = (b128 * ((sub + 1) as u128) / (sub_count as u128)) as u64;
+                    if start < end {
+                        pieces.push((end - start, entry_idx, entry, start, end));
+                    }
                 }
             }
+
+            // Deterministic LPT bin-packing across `0..k` so every consumer agrees on ownership.
+            pieces.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            let mut loads = vec![0u128; k];
+            let mut part_slices: Vec<(usize, PartitionByteSlice)> = Vec::new();
+            for (len, entry_idx, entry, start, end) in pieces {
+                let owner = (0..k).min_by_key(|&idx| (loads[idx], idx)).unwrap_or(0);
+                loads[owner] = loads[owner].saturating_add(u128::from(len));
+                if owner == target_slice {
+                    let addr = &self.producer_addrs[entry.addr_idx as usize];
+                    part_slices.push((
+                        entry_idx,
+                        PartitionByteSlice {
+                            exchange_id: self.exchange_id,
+                            attempt_id: entry.attempt_id,
+                            producer_id: entry.producer_id,
+                            producer_addr: addr.clone(),
+                            partition_id,
+                            start_offset: start,
+                            end_offset: end,
+                        },
+                    ));
+                }
+            }
+            if part_slices.len() > 1 {
+                part_slices.sort_by_key(|(entry_idx, slice)| {
+                    (
+                        (entry_idx + producer_count - shift) % producer_count,
+                        slice.start_offset,
+                    )
+                });
+            }
+            slices.extend(part_slices.into_iter().map(|(_, slice)| slice));
         }
         slices
     }
