@@ -5295,3 +5295,392 @@ fn ssa_cte_ref_prune_remaps_hash_partitioning_for_verify() {
     });
     crate::distributed::verify_plan_layouts(&plan, 4, &catalog).unwrap();
 }
+
+#[test]
+fn local_inner_join_flips_duplicate_column_names_with_bound_ids_and_residual() {
+    use goose_ir::ColumnId;
+    use goose_ir::col_with_id;
+
+    let a_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(ColumnId(1)),
+        Field::new("tag", DataType::Int64, false).with_id(ColumnId(2)),
+    ]);
+    let b_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(ColumnId(3)),
+        Field::new("tag", DataType::Int64, false).with_id(ColumnId(4)),
+    ]);
+    let r_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false).with_id(ColumnId(5)),
+        Field::new("tag", DataType::Int64, false).with_id(ColumnId(6)),
+        Field::new("pad1", DataType::Utf8, false).with_id(ColumnId(7)),
+        Field::new("pad2", DataType::Utf8, false).with_id(ColumnId(8)),
+    ]);
+
+    let a_rows = 24usize;
+    let r_rows = 600usize;
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert(
+        "small_a".into(),
+        memory_table(
+            "small_a",
+            &a_schema,
+            vec![
+                (0..a_rows as i64).map(ScalarValue::Int64).collect(),
+                (0..a_rows as i64)
+                    .map(|i| ScalarValue::Int64(i % 3))
+                    .collect(),
+            ],
+        ),
+    );
+    catalog.insert(
+        "small_b".into(),
+        memory_table(
+            "small_b",
+            &b_schema,
+            vec![
+                (0..a_rows as i64).map(ScalarValue::Int64).collect(),
+                (0..a_rows as i64)
+                    .map(|i| ScalarValue::Int64((i + 1) % 3))
+                    .collect(),
+            ],
+        ),
+    );
+    catalog.insert(
+        "wide_r".into(),
+        memory_table(
+            "wide_r",
+            &r_schema,
+            vec![
+                (0..r_rows as i64)
+                    .map(|i| ScalarValue::Int64(i % 40))
+                    .collect(),
+                (0..r_rows as i64)
+                    .map(|i| ScalarValue::Int64(i % 4))
+                    .collect(),
+                (0..r_rows)
+                    .map(|i| ScalarValue::Utf8(format!("payload_a_{i:04}_{}", "x".repeat(32))))
+                    .collect(),
+                (0..r_rows)
+                    .map(|i| ScalarValue::Utf8(format!("payload_b_{i:04}_{}", "y".repeat(32))))
+                    .collect(),
+            ],
+        ),
+    );
+
+    // Left subtree intentionally exposes duplicate column names ("k", "tag") with unique bound IDs.
+    let left_schema = a_schema.merge(&b_schema);
+    let left_sub = L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new(
+            "small_a",
+            a_schema.clone(),
+        ))),
+        right: Box::new(L::TableScan(TableScanSpec::new(
+            "small_b",
+            b_schema.clone(),
+        ))),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(
+            col_with_id(ColumnId(1), None, "k", DataType::Int64).eq(col_with_id(
+                ColumnId(3),
+                None,
+                "k",
+                DataType::Int64,
+            )),
+        ),
+        schema: left_schema.clone(),
+    };
+    let right_sub = L::TableScan(TableScanSpec::new("wide_r", r_schema.clone()));
+    let top_schema = left_schema.merge(&r_schema);
+    // Equi-key uses the *second* duplicate "k" column (renamed to "__build_2") plus a
+    // symmetric residual referencing colliding "tag" columns on both sides.
+    let eq_cond = col_with_id(ColumnId(3), None, "k", DataType::Int64).eq(col_with_id(
+        ColumnId(5),
+        None,
+        "rk",
+        DataType::Int64,
+    ));
+    let residual = col_with_id(ColumnId(2), None, "tag", DataType::Int64).neq(col_with_id(
+        ColumnId(6),
+        None,
+        "tag",
+        DataType::Int64,
+    ));
+    let logical = L::Join {
+        left: Box::new(left_sub),
+        right: Box::new(right_sub),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(eq_cond.and(residual)),
+        schema: top_schema,
+    };
+
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+    let flipped_plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+    flipped_plan.verify().unwrap();
+    assert_eq!(flipped_plan.schema(), logical.schema());
+    let PhysicalPlan::Project { input, .. } = &flipped_plan else {
+        panic!(
+            "expected flipped Project over HashJoin, got:\n{}",
+            flipped_plan.display_tree()
+        );
+    };
+    let PhysicalPlan::HashJoin { left, right, .. } = input.as_ref() else {
+        panic!("expected HashJoin, got:\n{}", flipped_plan.display_tree());
+    };
+    assert!(
+        left.display_tree().contains("wide_r") && right.display_tree().contains("small_a"),
+        "expected wide_r on probe and duplicate-name left subtree on build:\n{}",
+        flipped_plan.display_tree()
+    );
+
+    // Compare against the unflipped orientation (via plan override) for exact row parity.
+    let mut no_flip_cfg = cfg.clone();
+    no_flip_cfg.plan_overrides.flip_join_build = true;
+    let unflipped_plan = PhysicalPlanner::new(&no_flip_cfg, &catalog)
+        .plan(&logical)
+        .unwrap();
+    let expected = sorted_rows(&unflipped_plan, &no_flip_cfg, &catalog);
+    let actual = sorted_rows(&flipped_plan, &cfg, &catalog);
+    assert!(!expected.is_empty());
+    assert_eq!(actual, expected);
+
+    // Distributed co-partitioned hash join with renamed duplicate build key must verify
+    // strict layouts and match local execution row-for-row.
+    let mut dist_cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    dist_cfg.broadcast_threshold_bytes = 0;
+    let dist_plan = PhysicalPlanner::new(&dist_cfg, &catalog)
+        .plan_for_workers(&logical, 4)
+        .unwrap();
+    dist_plan.verify_for_workers(4).unwrap();
+    crate::distributed::verify_plan_layouts(&dist_plan, 4, &catalog).unwrap();
+    assert_eq!(sorted_rows(&dist_plan, &dist_cfg, &catalog), expected);
+}
+
+#[test]
+fn local_inner_join_skips_flip_when_duplicate_names_are_unbound() {
+    let a_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("tag", DataType::Int64, false),
+    ]);
+    let b_schema = Schema::new(vec![
+        Field::new("k2", DataType::Int64, false),
+        Field::new("tag", DataType::Int64, false),
+    ]);
+    let r_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false),
+        Field::new("pad1", DataType::Utf8, false),
+        Field::new("pad2", DataType::Utf8, false),
+    ]);
+
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert(
+        "small_a".into(),
+        Arc::new(MockTable {
+            name: "small_a",
+            schema: a_schema.clone(),
+            rows: 50,
+            bytes: 1_000,
+            ndvs: Vec::new(),
+            eq_rows: Vec::new(),
+        }),
+    );
+    catalog.insert(
+        "small_b".into(),
+        Arc::new(MockTable {
+            name: "small_b",
+            schema: b_schema.clone(),
+            rows: 50,
+            bytes: 1_000,
+            ndvs: Vec::new(),
+            eq_rows: Vec::new(),
+        }),
+    );
+    catalog.insert(
+        "wide_r".into(),
+        Arc::new(MockTable {
+            name: "wide_r",
+            schema: r_schema.clone(),
+            rows: 50_000,
+            bytes: 8_000_000,
+            ndvs: Vec::new(),
+            eq_rows: Vec::new(),
+        }),
+    );
+
+    let left_schema = a_schema.merge(&b_schema);
+    let left_sub = L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new("small_a", a_schema))),
+        right: Box::new(L::TableScan(TableScanSpec::new("small_b", b_schema))),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(col("k").eq(col("k2"))),
+        schema: left_schema.clone(),
+    };
+    let right_sub = L::TableScan(TableScanSpec::new("wide_r", r_schema.clone()));
+    let logical = L::Join {
+        left: Box::new(left_sub),
+        right: Box::new(right_sub),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(col("k").eq(col("rk"))),
+        schema: left_schema.merge(&r_schema),
+    };
+
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+    let PhysicalPlan::HashJoin { left, right, .. } = &plan else {
+        panic!("expected unflipped HashJoin, got:\n{}", plan.display_tree());
+    };
+    assert!(
+        left.display_tree().contains("small_a") && right.display_tree().contains("wide_r"),
+        "unbound duplicate column names must not flip:\n{}",
+        plan.display_tree()
+    );
+}
+
+#[test]
+fn bushy_inner_join_guards_tiny_right_join_and_allows_decisive_width_flip() {
+    let mk_narrow = |k: &str, v: &str| {
+        Schema::new(vec![
+            Field::new(k, DataType::Int64, false),
+            Field::new(v, DataType::Int64, false),
+        ])
+    };
+    let mk_wide = |k: &str| {
+        Schema::new(vec![
+            Field::new(k, DataType::Int64, false),
+            Field::new("p1", DataType::Utf8, false),
+            Field::new("p2", DataType::Utf8, false),
+            Field::new("p3", DataType::Utf8, false),
+            Field::new("p4", DataType::Utf8, false),
+        ])
+    };
+
+    let la = mk_narrow("la_k", "la_v");
+    let lb = mk_narrow("lb_k", "lb_v");
+    let ra_tiny = mk_narrow("ra_k", "ra_v");
+    let rb_tiny = mk_narrow("rb_k", "rb_v");
+    let ra_wide = mk_wide("wa_k");
+    let rb_wide = mk_narrow("wb_k", "wb_v");
+
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    for (name, schema, rows, bytes) in [
+        ("la", la.clone(), 20, 320),
+        ("lb", lb.clone(), 20, 320),
+        ("ra_tiny", ra_tiny.clone(), 50, 1_600),
+        ("rb_tiny", rb_tiny.clone(), 50, 1_600),
+        ("la_med", la.clone(), 5_000, 80_000),
+        ("lb_med", lb.clone(), 5_000, 80_000),
+        ("ra_wide", ra_wide.clone(), 20_000, 6_000_000),
+        ("rb_wide", rb_wide.clone(), 20_000, 320_000),
+    ] {
+        catalog.insert(
+            name.into(),
+            Arc::new(MockTable {
+                name,
+                schema,
+                rows,
+                bytes,
+                ndvs: Vec::new(),
+                eq_rows: Vec::new(),
+            }),
+        );
+    }
+
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+
+    // Case 1: tiny bushy right join (< 256 KiB) must NOT flip even if left estimates smaller.
+    let left_tiny = L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new("la", la.clone()))),
+        right: Box::new(L::TableScan(TableScanSpec::new("lb", lb.clone()))),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(col("la_v").eq(col("lb_v"))),
+        schema: la.merge(&lb),
+    };
+    let right_tiny = L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new("ra_tiny", ra_tiny.clone()))),
+        right: Box::new(L::TableScan(TableScanSpec::new("rb_tiny", rb_tiny.clone()))),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(col("ra_v").eq(col("rb_v"))),
+        schema: ra_tiny.merge(&rb_tiny),
+    };
+    let tiny_bushy = bind_test_plan(L::Join {
+        left: Box::new(left_tiny),
+        right: Box::new(right_tiny),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(col("la_k").eq(col("ra_k"))),
+        schema: la.merge(&lb).merge(&ra_tiny).merge(&rb_tiny),
+    });
+    let tiny_plan = PhysicalPlanner::new(&cfg, &catalog)
+        .plan(&tiny_bushy)
+        .unwrap();
+    let PhysicalPlan::HashJoin { left, right, .. } = &tiny_plan else {
+        panic!(
+            "tiny bushy right join should stay unflipped, got:\n{}",
+            tiny_plan.display_tree()
+        );
+    };
+    assert!(
+        left.display_tree().contains("la") && right.display_tree().contains("ra_tiny"),
+        "expected tiny right join to remain on build:\n{}",
+        tiny_plan.display_tree()
+    );
+
+    // Distributed mode must likewise keep the tiny bushy right join on BroadcastRight.
+    let cfg_4w = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let tiny_plan_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+        .plan_for_workers(&tiny_bushy, 4)
+        .unwrap();
+    let PhysicalPlan::HashJoin { left, right, .. } = &tiny_plan_4w else {
+        panic!(
+            "tiny bushy right join should stay BroadcastRight in distributed mode, got:\n{}",
+            tiny_plan_4w.display_tree()
+        );
+    };
+    assert!(
+        left.display_tree().contains("la") && right.display_tree().contains("ra_tiny"),
+        "expected tiny right join to remain BroadcastRight:\n{}",
+        tiny_plan_4w.display_tree()
+    );
+
+    // Case 2: large wide bushy right join (>= 256 KiB, > 3x cost win) SHOULD still flip.
+    let left_med = L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new("la_med", la.clone()))),
+        right: Box::new(L::TableScan(TableScanSpec::new("lb_med", lb.clone()))),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(col("la_v").eq(col("lb_v"))),
+        schema: la.merge(&lb),
+    };
+    let right_wide = L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new("ra_wide", ra_wide.clone()))),
+        right: Box::new(L::TableScan(TableScanSpec::new("rb_wide", rb_wide.clone()))),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(col("wa_k").eq(col("wb_k"))),
+        schema: ra_wide.merge(&rb_wide),
+    };
+    let wide_bushy = bind_test_plan(L::Join {
+        left: Box::new(left_med),
+        right: Box::new(right_wide),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(col("la_k").eq(col("wa_k"))),
+        schema: la.merge(&lb).merge(&ra_wide).merge(&rb_wide),
+    });
+    let wide_plan = PhysicalPlanner::new(&cfg, &catalog)
+        .plan(&wide_bushy)
+        .unwrap();
+    let PhysicalPlan::Project { input, .. } = &wide_plan else {
+        panic!(
+            "decisively wider bushy right join should flip, got:\n{}",
+            wide_plan.display_tree()
+        );
+    };
+    let PhysicalPlan::HashJoin { left, right, .. } = input.as_ref() else {
+        panic!("expected HashJoin, got:\n{}", wide_plan.display_tree());
+    };
+    assert!(
+        left.display_tree().contains("ra_wide") && right.display_tree().contains("la_med"),
+        "expected wide right join on probe and narrow left join on build:\n{}",
+        wide_plan.display_tree()
+    );
+}
