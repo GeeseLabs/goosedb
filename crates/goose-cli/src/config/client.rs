@@ -411,6 +411,16 @@ impl ClientSettings {
                 },
             );
             add(
+                "repl.expanded",
+                expanded.name().to_owned(),
+                configured("repl", "expanded"),
+            );
+            add(
+                "repl.pager",
+                pager.name().to_owned(),
+                source(false, "GOOSE_PAGER", "repl", "pager"),
+            );
+            add(
                 "threads",
                 threads.to_string(),
                 source(

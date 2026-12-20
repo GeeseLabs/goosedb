@@ -551,12 +551,15 @@ impl CatalogSpec {
 }
 
 impl WorkspaceSpec {
-    /// Validates that every declared `[auth.*]` profile resolves its credentials.
+    /// Validates that every active `[auth.*]` profile resolves its credentials.
     ///
-    /// Regular session compilation only resolves auth profiles referenced by active
-    /// catalogs or connections; `workspace check --online` validates every profile.
+    /// Auth blocks reserved exclusively for inactive `[profiles.*]` overlays stay dormant
+    /// unless that profile is selected; standalone and referenced auth blocks are validated.
     pub fn validate_all_auth(&self, posture: TrustPosture) -> exn::Result<(), crate::IoError> {
         for (name, auth) in &self.auth {
+            if !self.is_auth_active(name, auth) {
+                continue;
+            }
             auth::compile_auth(name, auth, &posture)?;
         }
         Ok(())

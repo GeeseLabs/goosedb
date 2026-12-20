@@ -375,6 +375,15 @@ pub(super) fn decode_at<T: serde::de::DeserializeOwned>(
         } else {
             "invalid field type or variant"
         };
+        let hint = message
+            .strip_prefix("unknown field `")
+            .and_then(|rest| rest.split_once('`'))
+            .and_then(|(field, _)| {
+                matches!(field, "allow_roles" | "write_roles" | "public" | "access").then_some(
+                    ". Catalog access control belongs in server.toml ([access] / policies_dir), not Goosefile.toml.",
+                )
+            })
+            .unwrap_or("");
         if message.starts_with("missing field")
             && let Some(field) = message.split('`').nth(1)
         {
@@ -385,7 +394,7 @@ pub(super) fn decode_at<T: serde::de::DeserializeOwned>(
         } else {
             format!(" at {}", path.join("."))
         };
-        IoError::invalid_sql(format!("Invalid Goosefile{location}: {reason}")).into()
+        IoError::invalid_sql(format!("Invalid Goosefile{location}: {reason}{hint}")).into()
     })
 }
 

@@ -38,6 +38,7 @@ use goose_sample::SampleDataset;
 use goose_sample::SampleMountSpec;
 use goose_sql::ContextStatement;
 use goose_vector::TableSource;
+pub use workspace::RemoteView;
 pub use workspace::workspace_limits;
 
 use super::SessionContext;

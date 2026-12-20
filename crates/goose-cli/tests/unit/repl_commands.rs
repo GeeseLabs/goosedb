@@ -25,3 +25,11 @@ fn table_patterns_keep_snake_case_searches_literal() {
     assert!(table_matches("userXevents_v2", "user_events%"));
     assert!(table_matches("user_events", "user?events"));
 }
+
+#[test]
+fn help_lists_backslash_question_and_expanded_terminator() {
+    let text = help("").unwrap();
+    assert!(text.contains("\\? .help"), "{text}");
+    assert!(text.contains("\\G"), "{text}");
+    assert!(text.contains(".q"), "{text}");
+}

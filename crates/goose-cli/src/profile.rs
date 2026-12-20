@@ -114,7 +114,19 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         .out
         .as_ref()
         .ok_or_else(|| io::Error::other("missing capture directory"))?;
-    fs::create_dir(out)?;
+    fs::create_dir(out).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("capture directory '{}' already exists", out.display()),
+            )
+        } else {
+            io::Error::new(
+                err.kind(),
+                format!("cannot create capture directory '{}': {err}", out.display()),
+            )
+        }
+    })?;
     let out = out.canonicalize()?;
     let exe = std::env::current_exe()?;
     let mut sql_args: Vec<OsString> = ["sql", "--no-config", "--format", "json", "--perf"]
@@ -235,37 +247,83 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
             cmd.env(memory::INTERVAL_MS_ENV, ms.to_string());
         }
     }
+    let sampler_name = if cfg!(target_os = "linux") {
+        "perf"
+    } else {
+        "samply"
+    };
     let status = cmd
         .stdout(Stdio::from(fs::File::create(out.join("result.json"))?))
-        .status()?;
+        .status()
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "CPU sampler '{sampler_name}' was not found in PATH; install '{sampler_name}' or use 'goose sql --perf' for operator-only profiles"
+                    ),
+                )
+            } else {
+                io::Error::new(
+                    err.kind(),
+                    format!("could not run CPU sampler '{sampler_name}': {err}"),
+                )
+            }
+        })?;
     if !status.success() || !out.join("trace.json").is_file() {
         return Err(io::Error::other(format!(
             "query capture did not complete (sampler {status})"
         )));
     }
+    let mut has_cpu_json = cpu.is_file();
     if cfg!(target_os = "linux") {
-        let status = Command::new("samply")
+        match Command::new("samply")
             .args(["import", "--save-only", "--unstable-presymbolicate", "-o"])
             .arg(&cpu)
             .arg(out.join("cpu.data"))
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "converting CPU samples failed ({status})"
-            )));
+            .status()
+        {
+            Ok(status) if status.success() => {
+                has_cpu_json = true;
+            }
+            Ok(status) => {
+                return Err(io::Error::other(format!(
+                    "converting CPU samples with 'samply' failed ({status})"
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                writeln!(
+                    io::stderr(),
+                    "warning: 'samply' was not found in PATH; skipping CPU flame graph conversion (raw perf data saved at {})",
+                    out.join("cpu.data").display()
+                )?;
+            }
+            Err(err) => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("could not run 'samply' to convert CPU samples: {err}"),
+                ));
+            }
         }
     }
-    samples::clip(&out)?;
+    if has_cpu_json {
+        samples::clip(&out)?;
+    }
     finish_reports(&out, args.no_sql, args.svg, io::stderr().lock())
 }
 
 pub fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) -> io::Result<()> {
-    writeln!(
-        log,
-        "Timeline: {}\nCPU flame graph: samply load {}",
-        out.join("trace.json").display(),
-        out.join("cpu.json").display()
-    )?;
+    writeln!(log, "Timeline: {}", out.join("trace.json").display())?;
+    let cpu_path = out.join("cpu.json");
+    if out.join("cpu.data").is_file() && !cpu_path.is_file() {
+        writeln!(
+            log,
+            "Raw perf data: {} (install samply to convert to cpu.json)",
+            out.join("cpu.data").display()
+        )?;
+    } else {
+        writeln!(log, "CPU flame graph: samply load {}", cpu_path.display())?;
+    }
     let mem_path = out.join("memory.json");
     if mem_path.is_file() {
         writeln!(log, "Memory timeline: {}", mem_path.display())?;
@@ -274,13 +332,16 @@ pub fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) 
     if heap_path.is_file() {
         writeln!(log, "Peak heap dump: {}", heap_path.display())?;
     }
-    for name in ["profile.html", "profile.svg"] {
+    for (name, label) in [
+        ("profile.html", "HTML report"),
+        ("profile.svg", "SVG report"),
+    ] {
         if name == "profile.svg" && !svg {
             continue;
         }
         let path = out.join(name);
         match export::from_capture(out, &path, no_sql) {
-            Ok(()) => writeln!(log, "Offline report: {}", path.display())?,
+            Ok(()) => writeln!(log, "{label}: {}", path.display())?,
             Err(error) => writeln!(log, "warning: could not export {}: {error}", path.display())?,
         }
     }

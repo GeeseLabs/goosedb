@@ -1054,3 +1054,453 @@ fn repl_expanded_cards_backslash_g_and_render_settings_work() {
     assert!(out.contains("null_value = NULL"), "{out}");
     assert!(out.contains("│ 3.14 │      NULL │"), "{out}");
 }
+
+#[test]
+fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
+    let home = CliFixture::new();
+
+    // 1. DROP VIEW IF EXISTS removes a session view and subsequent SELECT fails.
+    let drop_out = command(&home.0)
+        .args([
+            "sql",
+            "-c",
+            "CREATE VIEW v AS SELECT 1 AS x; DROP VIEW IF EXISTS v; SELECT * FROM v;",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !drop_out.status.success(),
+        "SELECT after DROP VIEW IF EXISTS must fail: {}",
+        String::from_utf8_lossy(&drop_out.stdout)
+    );
+    let drop_err = String::from_utf8_lossy(&drop_out.stderr);
+    assert!(drop_err.contains("not found"), "{drop_err}");
+
+    // 2. REPL `.q` exits cleanly and unknown `\format` suggests `.format`.
+    let q_out = pipe(command(&home.0), &["sql"], "SELECT 7 AS n;\n.q\n");
+    assert!(q_out.contains("7"), "{q_out}");
+
+    let typo = command(&home.0)
+        .args(["sql"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    typo.stdin
+        .as_ref()
+        .unwrap()
+        .write_all(b"\\format json\n.q\n")
+        .unwrap();
+    let typo_out = typo.wait_with_output().unwrap();
+    let typo_err = String::from_utf8_lossy(&typo_out.stderr);
+    assert!(typo_err.contains("did you mean '.format'?"), "{typo_err}");
+
+    // 3. `goose config show` includes repl.expanded and repl.pager.
+    let cfg_show = command(&home.0).args(["config", "show"]).output().unwrap();
+    assert!(cfg_show.status.success());
+    let cfg_stdout = String::from_utf8_lossy(&cfg_show.stdout);
+    assert!(cfg_stdout.contains("repl.expanded ="), "{cfg_stdout}");
+    assert!(cfg_stdout.contains("repl.pager ="), "{cfg_stdout}");
+
+    // 4. `--profile` without Goosefile gives an actionable hint.
+    let no_gf = command(&home.0)
+        .args(["sql", "--profile", "prod", "-c", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(!no_gf.status.success());
+    let no_gf_err = String::from_utf8_lossy(&no_gf.stderr);
+    assert!(
+        no_gf_err.contains("A profile requires a Goosefile") && no_gf_err.contains("-w"),
+        "{no_gf_err}"
+    );
+
+    // 5. `workspace check --online` skips dormant profile auth and probes remote endpoint first.
+    let data = home.0.join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("orders.csv"), "id,country\n1,US\n").unwrap();
+    let gf = home.0.join("Goosefile.toml");
+    std::fs::write(
+        &gf,
+        r#"version = 1
+
+[defaults]
+use = "raw"
+
+[auth.prod_token]
+type = "bearer"
+token.env = "GOOSE_EVAL_MISSING_PROD_TOKEN"
+
+[catalogs.raw]
+type = "directory"
+uri = "./data"
+read_only = true
+
+[views.us_orders]
+sql = "SELECT * FROM raw.orders WHERE country = 'US'"
+
+[profiles.prod.catalogs.raw]
+type = "remote"
+endpoint = "http://127.0.0.1:1"
+auth = "prod_token"
+"#,
+    )
+    .unwrap();
+    let default_check = command(&home.0)
+        .args(["workspace", "check", "--online", gf.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        default_check.status.success(),
+        "default profile check should skip dormant prod_token: {}",
+        String::from_utf8_lossy(&default_check.stderr)
+    );
+
+    let prod_check = command(&home.0)
+        .env("GOOSE_EVAL_MISSING_PROD_TOKEN", "test-tok")
+        .args([
+            "workspace",
+            "check",
+            "--online",
+            "--profile",
+            "prod",
+            gf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!prod_check.status.success());
+    let prod_err = String::from_utf8_lossy(&prod_check.stderr);
+    assert!(
+        prod_err.contains("http://127.0.0.1:1"),
+        "expected unreachable endpoint diagnostic before view binding, got: {prod_err}"
+    );
+}
+
+#[test]
+fn remote_catalog_queries_and_views_work_without_workspace_override_and_surface_authz() {
+    let home = CliFixture::new();
+    let data = home.0.join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(
+        data.join("orders.csv"),
+        "id,country,amount\n1,US,50\n2,US,150\n3,DE,200\n",
+    )
+    .unwrap();
+
+    let server_ws = home.0.join("server_goosefile.toml");
+    std::fs::write(
+        &server_ws,
+        format!(
+            "[catalogs.raw]\ntype = \"directory\"\nuri = {:?}\nread_only = true\n",
+            data.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let server_cfg = home.0.join("server.toml");
+    std::fs::write(
+        &server_cfg,
+        r#"
+[access]
+default_deny = true
+
+[access.catalogs.raw]
+allow_roles = ["analyst"]
+
+[[auth.tokens]]
+token = "analyst-token"
+subject = "alice"
+tenant = "team"
+roles = ["analyst"]
+scopes = ["query:read"]
+
+[[auth.tokens]]
+token = "guest-token"
+subject = "bob"
+tenant = "team"
+roles = ["guest"]
+scopes = ["query:read"]
+"#,
+    )
+    .unwrap();
+    let (_server, endpoint) = start_server(
+        command(&home.0),
+        &[
+            "--config",
+            server_cfg.to_str().unwrap(),
+            "-w",
+            server_ws.to_str().unwrap(),
+        ],
+    );
+
+    let client_gf = home.0.join("Goosefile.toml");
+    std::fs::write(
+        &client_gf,
+        format!(
+            r#"version = 1
+
+[defaults]
+use = "raw"
+
+[auth.prod_token]
+type = "bearer"
+token.env = "GOOSE_REMOTE_EVAL_TOKEN"
+
+[catalogs.raw]
+type = "directory"
+uri = {data_uri:?}
+read_only = true
+
+[views.us_orders]
+sql = "SELECT * FROM orders WHERE country = 'US'"
+
+[views.us_high]
+sql = "SELECT * FROM us_orders WHERE amount >= 100"
+
+[profiles.prod.catalogs.raw]
+type = "remote"
+endpoint = {endpoint:?}
+auth = "prod_token"
+"#,
+            data_uri = data.to_str().unwrap(),
+            endpoint = endpoint,
+        ),
+    )
+    .unwrap();
+
+    // 1. Standard query:read token (no workspace:override) can query unqualified tables & remote
+    //    views.
+    for (sql, expected) in [
+        ("SELECT count(*) AS n FROM orders", r#"{"n":3}"#),
+        ("SELECT count(*) AS n FROM raw.orders", r#"{"n":3}"#),
+        ("SELECT count(*) AS n FROM us_orders", r#"{"n":2}"#),
+        ("SELECT id, amount FROM us_high", r#"{"id":2,"amount":150}"#),
+    ] {
+        let out = command(&home.0)
+            .env("GOOSE_REMOTE_EVAL_TOKEN", "analyst-token")
+            .args([
+                "sql",
+                "-w",
+                client_gf.to_str().unwrap(),
+                "--profile",
+                "prod",
+                "--format",
+                "jsonl",
+                "-c",
+                sql,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "remote query '{sql}' failed without workspace:override: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    }
+
+    // 2. `workspace check --online --profile prod` passes for authorized analyst token.
+    let ok_check = command(&home.0)
+        .env("GOOSE_REMOTE_EVAL_TOKEN", "analyst-token")
+        .args([
+            "workspace",
+            "check",
+            "--online",
+            "--profile",
+            "prod",
+            client_gf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_check.status.success(),
+        "authorized online check should pass: {}",
+        String::from_utf8_lossy(&ok_check.stderr)
+    );
+
+    // 3. Denied role (guest) surfaces real 403/access denied — never swallowed as Table not found.
+    let denied_check = command(&home.0)
+        .env("GOOSE_REMOTE_EVAL_TOKEN", "guest-token")
+        .args([
+            "workspace",
+            "check",
+            "--online",
+            "--profile",
+            "prod",
+            client_gf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!denied_check.status.success());
+    let denied_err = String::from_utf8_lossy(&denied_check.stderr);
+    assert!(
+        !denied_err.contains("not found"),
+        "403 must not be masked as Table not found: {denied_err}"
+    );
+    assert!(
+        denied_err.contains("403")
+            || denied_err.to_ascii_lowercase().contains("denied")
+            || denied_err.to_ascii_lowercase().contains("forbidden"),
+        "expected access denied / 403, got: {denied_err}"
+    );
+
+    // 4. Invalid token surfaces 401 — never swallowed as Table not found.
+    let unauth_check = command(&home.0)
+        .env("GOOSE_REMOTE_EVAL_TOKEN", "wrong-token")
+        .args([
+            "workspace",
+            "check",
+            "--online",
+            "--profile",
+            "prod",
+            client_gf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!unauth_check.status.success());
+    let unauth_err = String::from_utf8_lossy(&unauth_check.stderr);
+    assert!(
+        !unauth_err.contains("not found"),
+        "401 must not be masked as Table not found: {unauth_err}"
+    );
+
+    // 5. Broken remote view referencing nonexistent remote table fails with views.<name>.sql
+    //    context.
+    let bad_gf = home.0.join("BadViewGoosefile.toml");
+    std::fs::write(
+        &bad_gf,
+        format!(
+            r#"version = 1
+
+[auth.prod_token]
+type = "bearer"
+token.env = "GOOSE_REMOTE_EVAL_TOKEN"
+
+[catalogs.raw]
+type = "remote"
+endpoint = {endpoint:?}
+auth = "prod_token"
+
+[views.broken]
+sql = "SELECT * FROM raw.does_not_exist"
+"#,
+            endpoint = endpoint,
+        ),
+    )
+    .unwrap();
+    let bad_view_check = command(&home.0)
+        .env("GOOSE_REMOTE_EVAL_TOKEN", "analyst-token")
+        .args(["workspace", "check", "--online", bad_gf.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_view_check.status.success());
+    let bad_view_err = String::from_utf8_lossy(&bad_view_check.stderr);
+    assert!(
+        bad_view_err.contains("views.broken.sql") && bad_view_err.contains("does_not_exist"),
+        "expected remote view table-not-found error, got: {bad_view_err}"
+    );
+}
+
+#[test]
+fn cli_ux_details_jsonl_line_readonly_create_scope_list_and_export_confirm() {
+    let home = CliFixture::new();
+
+    // 1. `goose inspect bad.jsonl` reports the actual file line number (line 3), not line 1.
+    let bad_jsonl = home.0.join("bad.jsonl");
+    std::fs::write(&bad_jsonl, "{\"id\": 1}\n{\"id\": 2}\n{not valid json}\n").unwrap();
+    let inspect = command(&home.0)
+        .args(["inspect", bad_jsonl.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!inspect.status.success());
+    let inspect_err = String::from_utf8_lossy(&inspect.stderr);
+    assert!(
+        inspect_err.contains("line 3"),
+        "expected real file line 3 in JSONL error, got: {inspect_err}"
+    );
+
+    // 2. Local `read_only = true` directory CREATE TABLE prioritizes read-only catalog error.
+    let data = home.0.join("ro_data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(data.join("orders.csv"), "id\n1\n").unwrap();
+    let gf = home.0.join("RoGoosefile.toml");
+    std::fs::write(
+        &gf,
+        format!(
+            "[catalogs.raw]\ntype = \"directory\"\nuri = {:?}\nread_only = true\n",
+            data.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let ro_create = command(&home.0)
+        .args([
+            "sql",
+            "-w",
+            gf.to_str().unwrap(),
+            "-c",
+            "CREATE TABLE raw.hack (id INT)",
+        ])
+        .output()
+        .unwrap();
+    assert!(!ro_create.status.success());
+    let ro_err = String::from_utf8_lossy(&ro_create.stderr);
+    assert!(
+        ro_err.to_ascii_lowercase().contains("read-only") && ro_err.contains("raw"),
+        "expected read-only catalog error, got: {ro_err}"
+    );
+    assert!(
+        !ro_err.contains("needs a storage target"),
+        "must not fall through to storage target error: {ro_err}"
+    );
+
+    // 3. Unknown static token scope lists valid scopes.
+    let bad_srv = home.0.join("bad_scope.toml");
+    std::fs::write(
+        &bad_srv,
+        r#"[[auth.tokens]]
+token = "tok"
+subject = "ops"
+tenant = "team"
+scopes = ["bad:scope"]
+"#,
+    )
+    .unwrap();
+    let bad_scope = command(&home.0)
+        .args(["serve", "--config", bad_srv.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_scope.status.success());
+    let scope_err = String::from_utf8_lossy(&bad_scope.stderr);
+    for expected in [
+        "query:read",
+        "query:write",
+        "cluster:admin",
+        "workspace:override",
+    ] {
+        assert!(scope_err.contains(expected), "{scope_err}");
+    }
+
+    // 4. `goose sql --perf --export <file>` confirms the exported path on stderr.
+    let out_html = home.0.join("report.html");
+    let exported = command(&home.0)
+        .args([
+            "sql",
+            "--no-workspace",
+            "--perf",
+            "--export",
+            out_html.to_str().unwrap(),
+            "--format",
+            "json",
+            "-c",
+            "SELECT 1 AS n",
+        ])
+        .output()
+        .unwrap();
+    assert!(exported.status.success(), "{exported:?}");
+    let export_stderr = String::from_utf8_lossy(&exported.stderr);
+    assert!(
+        export_stderr.contains("report.html"),
+        "expected export confirmation path on stderr, got: {export_stderr}"
+    );
+    assert!(out_html.is_file());
+}

@@ -102,7 +102,7 @@ const HELP: &[(&str, &str)] = &[
         ".set [key value]",
         "Show or change a REPL setting for this session",
     ),
-    (".quit", "Exit the session (.exit is an alias)"),
+    (".quit", "Exit the session (.exit and .q are aliases)"),
 ];
 
 const ALIASES: &[(&str, &str)] = &[
@@ -119,13 +119,13 @@ const ALIASES: &[(&str, &str)] = &[
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
     HELP.iter()
         .map(|(usage, _)| usage.split_whitespace().next().unwrap())
-        .chain([".format", ".header", ".maxwidth", ".exit"])
+        .chain([".format", ".header", ".maxwidth", ".exit", ".q", ".profile"])
         .chain(ALIASES.iter().map(|(name, _)| *name))
 }
 
 pub(super) fn canonical(command: &str) -> &str {
     match command {
-        "quit" | "exit" | ".exit" => ".quit",
+        "quit" | "exit" | ".exit" | ".q" => ".quit",
         "help" | "?" => ".help",
         "clear" => ".clear",
         ".format" => ".mode",
@@ -136,6 +136,15 @@ pub(super) fn canonical(command: &str) -> &str {
             .find(|(alias, _)| *alias == value)
             .map_or(value, |(_, name)| name),
     }
+}
+
+pub(super) fn suggest_dot(command: &str) -> Option<String> {
+    let rest = command.strip_prefix('\\')?;
+    if rest.is_empty() {
+        return None;
+    }
+    let dotted = format!(".{rest}");
+    names().any(|name| name == dotted).then_some(dotted)
 }
 
 pub(super) fn is_meta(line: &str) -> bool {
@@ -197,7 +206,7 @@ pub fn help(value: &str) -> exn::Result<String, CliError> {
             writeln!(text, "  {usage:<24} {description}").expect("write to String");
         }
     }
-    text.push_str("\nBackslash aliases\n  \\dt .tables   \\d .schema   \\l .databases   \\i .read   \\q .quit   \\timing .timer   \\x .expanded\n\n.help [command] shows help for one command.\n");
+    text.push_str("\nBackslash aliases\n  \\? .help   \\dt .tables   \\d .schema   \\l .databases   \\i .read   \\q .quit   \\timing .timer   \\x .expanded\n  End a query with \\G to display that result in expanded card view.\n\n.help [command] shows help for one command.\n");
     text.push_str(concat!(
         "\nSamples\n",
         "  SELECT * FROM sample_datasets()\n",

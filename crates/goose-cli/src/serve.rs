@@ -600,7 +600,12 @@ fn server_auth(
         for entry in &auth.tokens {
             let scopes = match &entry.scopes {
                 Some(scopes) if scopes.is_subset(&supported) => scopes.clone(),
-                Some(_) => return Err(CliError::invalid_arg("Unknown static token scope").into()),
+                Some(_) => {
+                    return Err(CliError::invalid_arg(
+                        "Unknown static token scope; valid scopes are: query:read, query:write, cluster:admin, workspace:override, notebook:read, notebook:write",
+                    )
+                    .into());
+                }
                 None if entry.roles.is_empty() => supported.clone(),
                 None => entry
                     .roles
@@ -695,14 +700,27 @@ fn attach_reloader(
             Ok((spec, auth, access))
         };
         let (spec, auth, access) = load().map_err(|error| {
-            log::warn!("Server configuration rejected ({})", error.code);
-            ControlError::invalid_sql("Cannot reload server configuration or credentials")
+            let detail = goose_io::redact_uri_in_text(&error.message);
+            log::warn!(
+                "Server configuration reload rejected ({}): {detail}",
+                error.code
+            );
+            ControlError::invalid_sql(format!("Cannot reload server configuration: {detail}"))
         })?;
         target
             .reload_server(warehouse.as_deref(), &spec, auth, access)
-            .map_err(|_| {
-                ControlError::invalid_sql("Server workspace or authentication change rejected")
-                    .into()
+            .inspect(|summary| {
+                log::info!(
+                    "Server configuration reloaded: mounts={}, static_tokens={}, cluster_tokens={}",
+                    summary.mounts,
+                    summary.static_tokens,
+                    summary.cluster_tokens
+                );
+            })
+            .map_err(|error| {
+                let detail = goose_io::redact_uri_in_text(&error.message);
+                log::warn!("Server reload rejected ({}): {detail}", error.code);
+                ControlError::invalid_sql(format!("Server reload rejected: {detail}")).into()
             })
     }))
 }
@@ -900,9 +918,22 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     } else {
         ""
     };
+    let access_summary = match &resolved.access_policy {
+        Some(policy) => {
+            let mode = if policy.default_deny {
+                "deny-by-default"
+            } else {
+                "allow-by-default"
+            };
+            let count = policy.catalogs.len();
+            let noun = if count == 1 { "rule" } else { "rules" };
+            format!("{mode} ({count} catalog {noun})")
+        }
+        None => "open (no [access] policy)".to_owned(),
+    };
     crate::output::stderr_line(format_args!(
         "Goose {} ({}) listening:\n\
-         \x20 Console & HTTP API : http://{bound_http}/\n  Worker join        : goose worker --join {local_http_url}\n  Execution          : {threads} threads, {} memory{workspace_hint}",
+         \x20 Console & HTTP API : http://{bound_http}/\n  Worker join        : goose worker --join {local_http_url}\n  Execution          : {threads} threads, {} memory\n  Catalog access     : {access_summary}{workspace_hint}",
         env!("CARGO_PKG_VERSION"),
         control.mode,
         crate::output::memory_limit(resolved.memory_limit_bytes),

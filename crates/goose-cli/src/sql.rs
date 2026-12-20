@@ -125,14 +125,17 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
                 "--detach requires exactly one SQL statement"
             ));
         };
-        let remote = if let Some(target) = target {
+        let (remote, submit_sql) = if let Some(target) = target {
             let spec = workspace::load_with_profile(
                 settings.workspace.as_deref(),
                 args.options.profile.as_deref(),
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?;
-            client::Remote::from_target(&target)?.with_workspace(spec)?
+            (
+                client::Remote::from_target(&target)?.with_workspace(spec)?,
+                sql[range.clone()].to_owned(),
+            )
         } else {
             let posture =
                 local_workspace_posture(settings.workspace.is_some(), settings.workspace_explicit)?;
@@ -158,11 +161,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             })?
         };
         let (reference, state_id) = remote
-            .submit_detached(
-                &sql[range.clone()],
-                &parsed_inputs,
-                coordinator_id.as_deref(),
-            )
+            .submit_detached(&submit_sql, &parsed_inputs, coordinator_id.as_deref())
             .await
             .map_err(|e| CliError::at_source(e, &sql, range.clone(), &source_name))?;
         let recent = crate::job_ref::RecentJob {
@@ -508,13 +507,13 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                     }
                     continue;
                 }
-                if let Some(mut remote) = local
+                if let Some((mut remote, remote_sql)) = local
                     .remote(sql)
                     .map_err(|e| CliError::at_source(e, &script, range.clone(), &cfg.source_name))?
                 {
                     let elapsed = tokio::runtime::Handle::current()
                         .block_on(remote.query_timed(
-                            sql,
+                            &remote_sql,
                             &cfg.mode,
                             &mut out,
                             Some(&mut interrupt),
@@ -608,7 +607,10 @@ impl LocalSql {
         }))
     }
 
-    async fn remote_async(&self, sql: &str) -> exn::Result<Option<client::Remote>, CliError> {
+    async fn remote_async(
+        &self,
+        sql: &str,
+    ) -> exn::Result<Option<(client::Remote, String)>, CliError> {
         let Some(route) = self
             .session
             .remote_route(sql)
@@ -616,6 +618,10 @@ impl LocalSql {
         else {
             return Ok(None);
         };
+        let (prepared_sql, wire_workspace) = self
+            .session
+            .prepare_remote_sql(sql, &route)
+            .map_err(CliError::from_dataframe)?;
         let spec = self.session.workspace();
         let remote = client::Remote::from_workspace_route(
             &route.endpoint,
@@ -624,11 +630,11 @@ impl LocalSql {
             &self.posture,
         )
         .await?
-        .with_workspace(route.workspace)?;
-        Ok(Some(remote))
+        .with_workspace(wire_workspace)?;
+        Ok(Some((remote, prepared_sql)))
     }
 
-    fn remote(&self, sql: &str) -> exn::Result<Option<client::Remote>, CliError> {
+    fn remote(&self, sql: &str) -> exn::Result<Option<(client::Remote, String)>, CliError> {
         tokio::runtime::Handle::current().block_on(self.remote_async(sql))
     }
 
@@ -911,9 +917,9 @@ impl Connection {
                 if sql.edit_workspace(text, out)? {
                     return Ok(None);
                 }
-                if let Some(mut remote) = sql.remote(text)? {
+                if let Some((mut remote, remote_sql)) = sql.remote(text)? {
                     let elapsed = tokio::runtime::Handle::current()
-                        .block_on(remote.query_timed(text, mode, out, Some(interrupt)))?;
+                        .block_on(remote.query_timed(&remote_sql, mode, out, Some(interrupt)))?;
                     sql.invalidate_catalog();
                     return Ok(elapsed);
                 }

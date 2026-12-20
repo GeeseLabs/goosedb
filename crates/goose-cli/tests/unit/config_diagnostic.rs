@@ -34,6 +34,30 @@ fn locations_use_key_paths_and_hide_values() {
             "[repl]\nedit_mod='sensitive value'",
             "settings.toml:2: repl.edit_mod: unknown field; did you mean 'edit_mode'?",
         ),
+        (
+            "[[access.tokens]]\ntoken='sensitive value'",
+            "define client tokens under [[auth.tokens]], not [access]",
+        ),
+        (
+            "[auth.catalogs.raw]\npublic=true",
+            "define catalog permissions under [access.catalogs], not [auth]",
+        ),
+        (
+            "[[auth.tokens]]\ntoken='sensitive value'\ntenant='acme'",
+            "missing required field 'subject'",
+        ),
+        (
+            "[[auth.tokens]]\ntoken='sensitive value'\nsubject='alice'\nsecret_extra='sensitive value'",
+            "unknown field 'secret_extra'; expected one of:",
+        ),
+        (
+            "[connection.prod]\nendpoint='http://127.0.0.1:8080'\ntoken_env='sensitive value'",
+            "use 'token_file' (or the GOOSE_TOKEN environment variable)",
+        ),
+        (
+            "[repl]\nexpanded=true",
+            "expected \"auto\", \"on\", or \"off\"",
+        ),
     ] {
         let err = parse(text, path).unwrap_err().to_string();
         assert!(err.contains(want), "{err}");

@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use goose_io::workspace::CatalogSpec;
 use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceSpec;
 use goose_ir::CteDef;
@@ -26,12 +27,14 @@ use goose_ir::Transformed;
 use goose_ir::transform_expr_up_infallible;
 use goose_ir::transform_plan_exprs_infallible;
 use goose_ir::transform_plan_up_infallible;
+use goose_sql::RemoteRewriteContext;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlBinder;
 use goose_sql::SqlStatement;
 use goose_sql::StatementSource;
 use goose_sql::StatementSources;
 
+use super::RemoteView;
 use super::SessionContext;
 use crate::DataFrameError;
 use crate::context::same_columns;
@@ -166,8 +169,20 @@ impl SessionContext {
         spec: &WorkspaceSpec,
         order: Vec<String>,
     ) -> exn::Result<(), DataFrameError> {
+        let has_remote_catalogs = spec
+            .catalogs
+            .values()
+            .any(|catalog| catalog.remote_target().is_some());
+        let known_catalogs: BTreeSet<String> = spec.catalogs.keys().cloned().collect();
         for (index, name) in order.into_iter().enumerate() {
             let sql = spec.views[&name].sql.clone();
+            if has_remote_catalogs
+                && let Some(remote_view) =
+                    self.classify_remote_view(spec, &name, &sql, &known_catalogs)?
+            {
+                self.bound_mut().remote_views.push(remote_view);
+                continue;
+            }
             let binder = SqlBinder::new(self);
             let plan = self.bind_view_query(&name, &sql, &binder)?;
             let cacheable = binder.view_plan_cacheable();
@@ -191,6 +206,152 @@ impl SessionContext {
             );
         }
         Ok(())
+    }
+
+    fn classify_remote_view(
+        &self,
+        spec: &WorkspaceSpec,
+        name: &str,
+        sql: &str,
+        known_catalogs: &BTreeSet<String>,
+    ) -> exn::Result<Option<RemoteView>, DataFrameError> {
+        let bound = self.runtime.bound.as_deref();
+        let sources = StatementSources::for_view(sql, |candidate| {
+            spec.views.contains_key(candidate)
+                || spec.tables.contains_key(candidate)
+                || self.independent_table(candidate)
+        })
+        .map_err(|error| view_error(name, error))?;
+
+        let default_catalog = spec
+            .defaults
+            .database
+            .as_deref()
+            .and_then(|db| db.split('.').next());
+        let mut local = false;
+        let mut target_route: Option<(String, Option<String>)> = None;
+        let mut read_only_catalog: Option<String> = None;
+
+        for source in &sources.sources {
+            let mut matched_remote: Option<(String, Option<String>, Option<String>)> = None;
+            if let StatementSource::Table(parts) = source
+                && let [single] = parts.as_slice()
+                && !self.catalog().contains_key(single)
+                && let Some(rv) = bound.and_then(|b| {
+                    b.remote_views
+                        .iter()
+                        .find(|v| v.name == *single || v.name.eq_ignore_ascii_case(single))
+                })
+            {
+                matched_remote = Some((
+                    rv.endpoint.clone(),
+                    rv.auth.clone(),
+                    rv.read_only_catalog.clone(),
+                ));
+            }
+            if matched_remote.is_none() {
+                let catalog = match source {
+                    StatementSource::Local => None,
+                    StatementSource::Catalog(cat) => cat.as_deref().or(default_catalog),
+                    StatementSource::Table(parts) => match parts.as_slice() {
+                        [single]
+                            if self.catalog().contains_key(single)
+                                || spec.tables.contains_key(single)
+                                || bound.is_some_and(|b| b.views.contains_key(single))
+                                || single.contains(['/', '\\', ':']) =>
+                        {
+                            None
+                        }
+                        [_] => default_catalog,
+                        [cat, _] if cat == "information_schema" || cat == "sample" => None,
+                        [cat, _] if !spec.catalogs.contains_key(cat) => default_catalog,
+                        [cat, _] | [cat, _, _] => Some(cat.as_str()),
+                        _ => None,
+                    },
+                };
+                if let Some((cat_name, binding, (endpoint, auth))) = catalog.and_then(|cat| {
+                    let binding = spec.catalogs.get(cat)?;
+                    Some((cat, binding, binding.remote_target()?))
+                }) {
+                    matched_remote = Some((
+                        endpoint.trim_end_matches('/').to_owned(),
+                        auth.filter(|a| *a != "none").map(str::to_owned),
+                        binding.is_read_only().then(|| cat_name.to_owned()),
+                    ));
+                }
+            }
+            let Some((endpoint, auth, ro_cat)) = matched_remote else {
+                local = true;
+                continue;
+            };
+            if let Some(ro) = ro_cat {
+                read_only_catalog = Some(ro);
+            }
+            let key = (endpoint, auth);
+            if let Some(existing) = &target_route
+                && existing != &key
+            {
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "views.{name}.sql: Query spans multiple remote catalog targets. Run each part separately"
+                )));
+            }
+            target_route = Some(key);
+        }
+
+        let Some((endpoint, auth)) = target_route else {
+            return Ok(None);
+        };
+        if local {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "views.{name}.sql: Query mixes local and remote sources. No data was transferred. Run each part separately"
+            )));
+        }
+
+        let default_db = spec.defaults.database.as_deref().filter(|db| {
+            let cat = db.split('.').next().unwrap_or_default();
+            spec.catalogs
+                .get(cat)
+                .and_then(CatalogSpec::remote_target)
+                .is_some_and(|(ep, a)| {
+                    ep.trim_end_matches('/') == endpoint
+                        && a.filter(|n| *n != "none") == auth.as_deref()
+                })
+        });
+        let session_tables: BTreeSet<String> = self.catalog().keys().cloned().collect();
+        let remote_views_map: BTreeMap<String, String> = bound
+            .map(|b| {
+                b.remote_views
+                    .iter()
+                    .filter(|v| v.endpoint == endpoint && v.auth == auth)
+                    .map(|v| (v.name.clone(), v.sql.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let prepared = goose_sql::prepare_remote_sql(
+            sql,
+            &RemoteRewriteContext {
+                default_db,
+                known_catalogs,
+                session_tables: &session_tables,
+                remote_views: &remote_views_map,
+            },
+        )
+        .map_err(|error| view_error(name, error))?;
+
+        Ok(Some(RemoteView {
+            name: name.to_owned(),
+            sql: prepared.sql,
+            endpoint,
+            auth,
+            read_only_catalog,
+        }))
+    }
+
+    pub fn remote_views(&self) -> &[RemoteView] {
+        self.runtime
+            .bound
+            .as_deref()
+            .map_or(&[], |bound| bound.remote_views.as_slice())
     }
 
     fn current_view_plan(

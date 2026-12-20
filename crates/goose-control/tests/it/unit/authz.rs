@@ -237,3 +237,70 @@ uri="s3://corp/hr""#,
             .is_ok()
     );
 }
+
+#[test]
+fn unauthorized_write_to_read_only_mount_does_not_leak_read_only_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let marketing = dir.path().join("marketing");
+    std::fs::create_dir_all(&marketing).unwrap();
+    let spec = goose_io::workspace::WorkspaceSpec::parse(&format!(
+        r#"version = 1
+[catalogs.marketing]
+type = "directory"
+uri = "{}"
+read_only = true"#,
+        marketing.display()
+    ))
+    .unwrap();
+    let control = ControlPlane::new(goose_control::ControlPlaneConfig {
+        allowed_local_roots: vec![dir.path().to_owned()],
+        ..Default::default()
+    });
+    control.reload_workspace(None, Some(&spec)).unwrap();
+    control.set_access_policy(Some(CatalogAccessPolicy::deny_by_default(
+        [(
+            "marketing".into(),
+            CatalogAccessRule {
+                public: false,
+                allow_roles: vec!["marketing_reader".into()],
+                write_roles: vec!["marketing_writer".into()],
+            },
+        )]
+        .into_iter()
+        .collect(),
+    )));
+
+    let mut outsider = Principal::operator();
+    outsider.scopes.remove("cluster:admin");
+    outsider.roles = vec!["analyst".into()];
+    let err = control
+        .authorize_table_for_test(
+            outsider,
+            TableAccess::Write,
+            "marketing.events",
+            Some("marketing"),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        err.message.contains("Catalog role required"),
+        "expected role denial before read-only check, got: {err}"
+    );
+
+    let mut writer = Principal::operator();
+    writer.scopes.remove("cluster:admin");
+    writer.roles = vec!["marketing_writer".into()];
+    let err = control
+        .authorize_table_for_test(
+            writer,
+            TableAccess::Write,
+            "marketing.events",
+            Some("marketing"),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        err.message.contains("read-only"),
+        "authorized writer should hit read-only mount error, got: {err}"
+    );
+}

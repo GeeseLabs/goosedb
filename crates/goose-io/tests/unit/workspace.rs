@@ -876,7 +876,49 @@ read_only = false
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("allow_roles") || err.to_string().contains("unknown field"),
+        err.to_string().contains("allow_roles")
+            && err
+                .to_string()
+                .contains("server.toml ([access] / policies_dir)"),
+        "{err}"
+    );
+    let access_err = parse_str("[access]\ndefault_deny = true\n", Toml).unwrap_err();
+    assert!(
+        access_err
+            .to_string()
+            .contains("server.toml ([access] / policies_dir)"),
+        "{access_err}"
+    );
+}
+
+#[test]
+fn validate_all_auth_skips_dormant_profile_auth_and_validates_standalone() {
+    let spec = parse_str(
+        r#"
+version = 1
+
+[auth.prod_token]
+type = "bearer"
+token.env = "MISSING_DORMANT_PROFILE_TOKEN"
+
+[catalogs.raw]
+uri = "./raw"
+
+[profiles.prod.catalogs.raw]
+type = "remote"
+endpoint = "http://127.0.0.1:8080"
+auth = "prod_token"
+"#,
+        Toml,
+    )
+    .unwrap();
+    let _guard = goose_ir::GlobalContext::isolated().build().enter();
+    let local = spec.clone().resolve_profile(None).unwrap();
+    local.validate_all_auth(TrustedHost).unwrap();
+    let prod = spec.resolve_profile(Some("prod")).unwrap();
+    let err = prod.validate_all_auth(TrustedHost).unwrap_err();
+    assert!(
+        err.message.contains("MISSING_DORMANT_PROFILE_TOKEN"),
         "{err}"
     );
 }

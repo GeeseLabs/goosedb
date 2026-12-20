@@ -239,6 +239,15 @@ impl ControlPlane {
         alias: Option<&str>,
         location: Option<&str>,
     ) -> exn::Result<(), ControlError> {
+        if self.has_table_policy() {
+            let resource = TableResource {
+                table_name: name,
+                mount_alias: alias,
+                location,
+            };
+            self.table_policy()
+                .authorize(&self.principal, access, &resource)?;
+        }
         if access == TableAccess::Write
             && alias.is_some_and(|a| {
                 self.operator_runtime()
@@ -251,16 +260,7 @@ impl ControlPlane {
                 "Cannot write into a read-only mount"
             ));
         }
-        if !self.has_table_policy() {
-            return Ok(());
-        }
-        let resource = TableResource {
-            table_name: name,
-            mount_alias: alias,
-            location,
-        };
-        self.table_policy()
-            .authorize(&self.principal, access, &resource)
+        Ok(())
     }
 
     pub(super) fn authorize_workspace(
@@ -297,5 +297,18 @@ impl ControlPlane {
 
     pub fn operator_runtime_for_test(&self) -> Arc<RuntimeContext> {
         self.operator_runtime()
+    }
+
+    pub fn authorize_table_for_test(
+        &self,
+        principal: Principal,
+        access: TableAccess,
+        name: &str,
+        alias: Option<&str>,
+        location: Option<&str>,
+    ) -> exn::Result<(), ControlError> {
+        let mut plane = self.clone();
+        plane.principal = Arc::new(principal);
+        plane.authorize_table(access, name, alias, location)
     }
 }

@@ -66,6 +66,7 @@ pub use optimize::optimize_output;
 #[doc(hidden)]
 pub use registration::StorageRevisions;
 pub use runtime::MountedTable;
+pub use runtime::RemoteView;
 pub use runtime::RuntimeContext;
 pub use runtime::location_within_directory;
 pub use runtime::workspace_limits;
@@ -796,6 +797,11 @@ impl SchemaProvider for SessionContext {
             }
             _ => None,
         }
+    }
+
+    fn read_only_catalog_for_table(&self, name: &str) -> Option<String> {
+        let (mount, _, _) = self.runtime_mount_for_table(name)?;
+        mount.read_only.then(|| mount.alias.clone())
     }
 }
 
