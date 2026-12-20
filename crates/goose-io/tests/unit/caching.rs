@@ -1097,9 +1097,10 @@ async fn cached_goose_reads_probe_the_origin_once_after_the_first_read() {
     inner.version.store(2, Ordering::Relaxed);
     assert_eq!(read(0).await.as_ref(), &[2; 4]);
     assert_eq!(counts(), (5, 3));
-    cache.hot_ref().open().await.unwrap().drain().await.unwrap();
     assert_eq!(read(0).await.as_ref(), &[2; 4]);
     assert_eq!(counts(), (6, 4));
+    // Flush the new version's fill before the confirming cached read.
+    cache.hot_ref().open().await.unwrap().drain().await.unwrap();
     assert_eq!(read(0).await.as_ref(), &[2; 4]);
     assert_eq!(counts(), (7, 4));
     cache.close_warm().await.unwrap();
