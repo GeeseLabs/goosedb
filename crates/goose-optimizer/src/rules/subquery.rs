@@ -81,6 +81,7 @@ pub(crate) struct Rewrite {
     pub(crate) cte_ids: HashSet<u64>,
     domain_source: Option<LogicalPlan>,
     guarded_domain: bool,
+    shared_scalar_agg_sources: HashSet<LogicalPlan>,
 }
 
 impl Rewrite {

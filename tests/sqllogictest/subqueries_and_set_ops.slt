@@ -1147,3 +1147,81 @@ SELECT 1 FROM sq_cartesian WHERE a < 0 GROUP BY NULL, (SELECT NULL FROM sq_carte
 
 statement ok
 DROP TABLE sq_cartesian
+
+# Shared-table infallible scalar aggregates inside CASE/COALESCE fuse safely while fallible branches keep short-circuit guards.
+statement ok
+CREATE TEMP TABLE case_agg_src(qty BIGINT, amt DOUBLE, net DOUBLE, big BIGINT, tag VARCHAR)
+
+statement ok
+INSERT INTO case_agg_src VALUES
+  (0, 10.0, 20.0, 9223372036854775807, 'bad'),
+  (5, 30.0, 40.0, 9223372036854775807, 'bad'),
+  (25, 50.0, 60.0, 1, '10')
+
+statement ok
+CREATE TEMP TABLE case_agg_outer(id BIGINT)
+
+statement ok
+INSERT INTO case_agg_outer VALUES (1)
+
+query RR nosort
+SELECT
+  CASE WHEN (SELECT count(*) FROM case_agg_src WHERE qty BETWEEN 0 AND 10) > 1
+       THEN (SELECT avg(amt) FROM case_agg_src WHERE qty BETWEEN 0 AND 10)
+       ELSE (SELECT avg(net) FROM case_agg_src WHERE qty BETWEEN 0 AND 10) END,
+  CASE WHEN (SELECT count(*) FROM case_agg_src WHERE qty BETWEEN 20 AND 30) > 5
+       THEN (SELECT avg(amt) FROM case_agg_src WHERE qty BETWEEN 20 AND 30)
+       ELSE (SELECT avg(net) FROM case_agg_src WHERE qty BETWEEN 20 AND 30) END
+FROM case_agg_outer
+----
+20 60
+
+query R nosort
+SELECT
+  CASE WHEN (SELECT count(*) FROM case_agg_src WHERE qty BETWEEN 0 AND 10) > 1
+       THEN (SELECT avg(amt) FROM case_agg_src WHERE qty BETWEEN 0 AND 10)
+       ELSE (SELECT avg(net) FROM case_agg_src WHERE qty BETWEEN 0 AND 10) END
+FROM case_agg_outer WHERE id < 0
+----
+
+query R nosort
+SELECT
+  CASE WHEN (SELECT count(*) FROM case_agg_src) < 0
+       THEN (SELECT avg(1 / qty) FROM case_agg_src)
+       ELSE (SELECT avg(amt) FROM case_agg_src) END
+FROM case_agg_outer
+----
+30
+
+query I nosort
+SELECT
+  CASE WHEN (SELECT count(*) FROM case_agg_src) < 0
+       THEN (SELECT sum(big) FROM case_agg_src)
+       ELSE (SELECT count(*) FROM case_agg_src) END
+FROM case_agg_outer
+----
+3
+
+query I nosort
+SELECT
+  CASE WHEN (SELECT count(*) FROM case_agg_src) < 0
+       THEN (SELECT count(*) FROM case_agg_src WHERE CAST(tag AS BIGINT) > 0)
+       ELSE (SELECT count(*) FROM case_agg_src) END
+FROM case_agg_outer
+----
+3
+
+query R nosort
+SELECT COALESCE(
+  (SELECT avg(amt) FROM case_agg_src WHERE qty > 100),
+  (SELECT avg(net) FROM case_agg_src WHERE qty BETWEEN 20 AND 30)
+)
+FROM case_agg_outer
+----
+60
+
+statement ok
+DROP TABLE case_agg_outer
+
+statement ok
+DROP TABLE case_agg_src
