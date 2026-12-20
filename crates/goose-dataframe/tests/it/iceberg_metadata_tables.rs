@@ -76,7 +76,7 @@ fn local_iceberg_all_five_metadata_tables_and_maintenance_receipts() {
     let mut ctx = fixed_ctx(BASE_TS_MS + 10_000);
     ctx.execute_etl_sql(&format!(
         "CREATE TABLE sales (id BIGINT, region VARCHAR, val BIGINT) \
-         USING ICEBERG PARTITIONED BY (region) LOCATION '{loc}'"
+         USING ICEBERG PARTITION BY (region) LOCATION '{loc}'"
     ))
     .unwrap();
 
@@ -109,28 +109,22 @@ fn local_iceberg_all_five_metadata_tables_and_maintenance_receipts() {
     for (ts, sql) in [
         (
             BASE_TS_MS + 10_000,
-            format!(
-                "COPY (SELECT 1::BIGINT AS id, 'us' AS region, 10::BIGINT AS val \
-                       UNION ALL SELECT 2::BIGINT, 'eu', 20::BIGINT) \
-                 TO '{loc}' (FORMAT ICEBERG, MODE 'append', PARTITION_BY (region))"
-            ),
+            "INSERT INTO sales \
+             SELECT 1::BIGINT AS id, 'us' AS region, 10::BIGINT AS val \
+             UNION ALL SELECT 2::BIGINT, 'eu', 20::BIGINT",
         ),
         (
             BASE_TS_MS + 20_000,
-            format!(
-                "COPY (SELECT 3::BIGINT AS id, 'us' AS region, 30::BIGINT AS val) \
-                 TO '{loc}' (FORMAT ICEBERG, MODE 'append', PARTITION_BY (region))"
-            ),
+            "INSERT INTO sales SELECT 3::BIGINT AS id, 'us' AS region, 30::BIGINT AS val",
         ),
         (
             BASE_TS_MS + 30_000,
-            format!(
-                "COPY (SELECT 4::BIGINT AS id, 'eu' AS region, 40::BIGINT AS val) \
-                 TO '{loc}' (FORMAT ICEBERG, MODE 'append', PARTITION_BY (region))"
-            ),
+            "INSERT INTO sales SELECT 4::BIGINT AS id, 'eu' AS region, 40::BIGINT AS val",
         ),
     ] {
-        fixed_ctx(ts).execute_etl_sql(&sql).unwrap();
+        let mut writer = fixed_ctx(ts);
+        writer.register_iceberg("sales", &tbl_dir, None).unwrap();
+        writer.execute_etl_sql(sql).unwrap();
     }
     ctx = fixed_ctx(BASE_TS_MS + 60_000);
     ctx.register_iceberg("sales", &tbl_dir, None).unwrap();
@@ -247,7 +241,7 @@ fn local_iceberg_all_five_metadata_tables_and_maintenance_receipts() {
     // 5. Cross-check EXPIRE_SNAPSHOTS receipt against `snapshots` & `history`.
     let expire_rows = query_rows(
         &mut ctx,
-        "OPTIMIZE TABLE sales (EXPIRE_SNAPSHOTS = TRUE, RETAIN_LAST = 1, OLDER_THAN_SECS = 0)",
+        "OPTIMIZE TABLE sales (EXPIRE_SNAPSHOTS = TRUE, RETAIN_LAST = 1, OLDER_THAN = '0s')",
     );
     assert_eq!(expire_rows.len(), 1);
     assert_eq!(
@@ -360,8 +354,8 @@ fn iceberg_metadata_resolution_precedence_columns_and_nested_namespaces() {
     let ns_child_loc = ns_child_dir.to_string_lossy().replace('\'', "''");
 
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 10::BIGINT AS parent_col) TO '{ns_parent_loc}' (FORMAT ICEBERG, MODE 'overwrite'); \
-         COPY (SELECT 42::BIGINT AS real_col UNION ALL SELECT 43::BIGINT) TO '{ns_child_loc}' (FORMAT ICEBERG, MODE 'overwrite')"
+        "COPY (SELECT 10::BIGINT AS parent_col) TO '{ns_parent_loc}' (FORMAT ICEBERG, OVERWRITE TRUE); \
+         COPY (SELECT 42::BIGINT AS real_col UNION ALL SELECT 43::BIGINT) TO '{ns_child_loc}' (FORMAT ICEBERG, OVERWRITE TRUE)"
     ))
     .unwrap();
     ctx.register_iceberg("ns", &ns_parent_dir, None).unwrap();

@@ -412,34 +412,227 @@ impl SqlBinder<'_> {
         &self,
         copy: ParsedCopyFrom,
     ) -> exn::Result<SqlStatement, SqlError> {
-        let mut options = std::collections::BTreeMap::new();
         let location = copy_location(copy.location)?;
+        let mut raw_options: Vec<(String, OptionValue, goose_parser::SourceSpan)> =
+            Vec::with_capacity(copy.options.len());
+        let mut seen = std::collections::HashSet::new();
+        let mut format_opt: Option<String> = None;
+        let mut write_mode = SinkWriteMode::Append;
+
         for opt in copy.options {
             let key = opt.key_text().to_ascii_lowercase();
-            let OptionValue::Scalar(value) = opt.value else {
-                exn::bail!(SqlError::invalid_sql(
-                    "COPY FROM options require a name and a scalar value"
-                ));
+            let span = opt.span;
+            if matches!(key.as_str(), "mode" | "write_mode") {
+                exn::bail!(
+                    SqlError::invalid_sql(format!(
+                        "Unsupported COPY FROM option '{key}'; use 'overwrite'"
+                    ))
+                    .with_span(span)
+                );
+            }
+            if matches!(key.as_str(), "delim" | "sep") {
+                exn::bail!(
+                    SqlError::invalid_sql(format!(
+                        "Unsupported COPY FROM option '{key}'; use 'delimiter'"
+                    ))
+                    .with_span(span)
+                );
+            }
+            let dedup_key = if key == "null" {
+                "nullstr".to_owned()
+            } else {
+                key.clone()
             };
-            if options.insert(key.clone(), value.into_text()).is_some() {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "Duplicate COPY FROM option '{}'",
-                    key
-                )));
+            if !seen.insert(dedup_key) {
+                exn::bail!(
+                    SqlError::invalid_sql(format!("Duplicate COPY FROM option '{key}'"))
+                        .with_span(span)
+                );
+            }
+            match key.as_str() {
+                "format" => {
+                    let OptionValue::Scalar(value) = opt.value else {
+                        exn::bail!(
+                            SqlError::invalid_sql("COPY FROM FORMAT requires a scalar value")
+                                .with_span(span)
+                        );
+                    };
+                    format_opt = Some(value.into_text());
+                }
+                "overwrite" => {
+                    write_mode = match opt.value {
+                        OptionValue::Flag => SinkWriteMode::Overwrite,
+                        OptionValue::Scalar(value) => {
+                            match value.into_text().trim().to_ascii_lowercase().as_str() {
+                                "true" | "1" => SinkWriteMode::Overwrite,
+                                "false" | "0" => SinkWriteMode::Append,
+                                _ => exn::bail!(
+                                    SqlError::invalid_sql("OVERWRITE expects true or false")
+                                        .with_span(span)
+                                ),
+                            }
+                        }
+                        OptionValue::List(_) => exn::bail!(
+                            SqlError::invalid_sql("OVERWRITE expects true or false")
+                                .with_span(span)
+                        ),
+                    };
+                }
+                _ => raw_options.push((key, opt.value, span)),
             }
         }
-        let format = options
-            .remove("format")
-            .ok_or_else(|| SqlError::invalid_sql("COPY FROM requires an explicit custom FORMAT"))?;
-        let format = SinkFormat::from_str_or_custom(&format).map_err(SqlError::from)?;
-        if format.custom_driver().is_none() {
-            exn::bail!(SqlError::invalid_sql("COPY FROM requires a custom FORMAT"));
-        }
-        self.validate_registered_format(&format)?;
+
+        let inferred = format_opt
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .or_else(|| infer_copy_from_format(&location))
+            .ok_or_else(|| {
+                SqlError::invalid_sql(
+                    "COPY FROM could not infer file format from path; specify FORMAT ('parquet', 'csv', 'tsv', 'jsonl', 'avro', 'goose', or a registered format)",
+                )
+            })?;
+
         let table_name = self.resolve_table_reference(&copy.name)?;
         let target = self.resolve_insert_target(&table_name)?;
         self.provider.validate_source_read()?;
-        let spec = custom_format_spec(format.as_str(), &location, options)?;
+
+        let spec = if self.provider.has_custom_format(&inferred) {
+            let mut custom_options = std::collections::BTreeMap::new();
+            for (key, value, span) in raw_options {
+                let OptionValue::Scalar(atom) = value else {
+                    exn::bail!(
+                        SqlError::invalid_sql(
+                            "COPY FROM options require a name and a scalar value"
+                        )
+                        .with_span(span)
+                    );
+                };
+                custom_options.insert(key, atom.into_text());
+            }
+            custom_format_spec(&inferred, &location, custom_options)?
+        } else {
+            let kind = match inferred.as_str() {
+                "parquet" => "parquet",
+                "csv" => "csv",
+                "tsv" => "tsv",
+                "jsonl" | "ndjson" | "json" => "jsonl",
+                "avro" => "avro",
+                "goose" => "goose",
+                other => {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "Unsupported COPY FROM format '{other}'"
+                    )));
+                }
+            };
+            let mut file_options = Vec::new();
+            for (key, value, span) in raw_options {
+                let canonical = if key == "null" {
+                    "nullstr"
+                } else {
+                    key.as_str()
+                };
+                match (kind, canonical) {
+                    ("csv" | "tsv", "delimiter" | "quote" | "escape") => {
+                        let OptionValue::Scalar(atom) = value else {
+                            exn::bail!(
+                                SqlError::invalid_sql(format!(
+                                    "'{canonical}' requires a single-byte string"
+                                ))
+                                .with_span(span)
+                            );
+                        };
+                        let raw = atom.into_text();
+                        let decoded = if raw == r"\\" {
+                            "\\".to_owned()
+                        } else if canonical == "delimiter" && raw == r"\t" {
+                            "\t".to_owned()
+                        } else {
+                            raw
+                        };
+                        if decoded.len() != 1 {
+                            exn::bail!(
+                                SqlError::invalid_sql(format!(
+                                    "'{canonical}' requires a single-byte string"
+                                ))
+                                .with_span(span)
+                            );
+                        }
+                        file_options.push((canonical.to_owned(), decoded));
+                    }
+                    ("csv" | "tsv", "sample_size") => {
+                        let OptionValue::Scalar(atom) = value else {
+                            exn::bail!(
+                                SqlError::invalid_sql("sample_size requires a positive integer")
+                                    .with_span(span)
+                            );
+                        };
+                        let count = atom.into_text().trim().parse::<i64>().map_err(|_| {
+                            SqlError::invalid_sql("sample_size requires a positive integer")
+                                .with_span(span)
+                        })?;
+                        if count <= 0 {
+                            exn::bail!(
+                                SqlError::invalid_sql("sample_size requires a positive integer")
+                                    .with_span(span)
+                            );
+                        }
+                        file_options.push((canonical.to_owned(), count.to_string()));
+                    }
+                    ("csv" | "tsv" | "jsonl", "ignore_errors")
+                    | ("csv" | "tsv", "header" | "all_varchar" | "null_padding")
+                    | ("parquet" | "avro" | "csv" | "tsv" | "jsonl", "filename") => {
+                        let flag = match value {
+                            OptionValue::Flag => true,
+                            OptionValue::Scalar(atom) => {
+                                match atom.into_text().trim().to_ascii_lowercase().as_str() {
+                                    "true" | "1" => true,
+                                    "false" | "0" => false,
+                                    _ => exn::bail!(
+                                        SqlError::invalid_sql(format!(
+                                            "'{canonical}' requires a boolean"
+                                        ))
+                                        .with_span(span)
+                                    ),
+                                }
+                            }
+                            OptionValue::List(_) => exn::bail!(
+                                SqlError::invalid_sql(format!("'{canonical}' requires a boolean"))
+                                    .with_span(span)
+                            ),
+                        };
+                        file_options.push((canonical.to_owned(), flag.to_string()));
+                    }
+                    ("csv" | "tsv", "nullstr") => match value {
+                        OptionValue::Scalar(atom) => {
+                            file_options.push((canonical.to_owned(), atom.into_text()));
+                        }
+                        OptionValue::List(atoms) => {
+                            for atom in atoms {
+                                file_options.push((canonical.to_owned(), atom.into_text()));
+                            }
+                        }
+                        OptionValue::Flag => exn::bail!(
+                            SqlError::invalid_sql("'nullstr' requires a string value")
+                                .with_span(span)
+                        ),
+                    },
+                    _ => exn::bail!(
+                        SqlError::invalid_sql(format!(
+                            "Unsupported COPY FROM ({kind}) option '{key}'"
+                        ))
+                        .with_span(span)
+                    ),
+                }
+            }
+            super::TableFunctionSpec::File {
+                format: kind.to_owned(),
+                location,
+                snapshot_id: None,
+                timestamp_ms: None,
+                options: file_options,
+            }
+        };
+
         let resolved = self
             .provider
             .resolve_table_function(&spec)?
@@ -448,7 +641,7 @@ impl SqlBinder<'_> {
             resolved.table_name,
             resolved.schema.with_global_ids(),
         ));
-        self.plan_insert_into(table_name, target, input, &[], SinkWriteMode::Append)
+        self.plan_insert_into(table_name, target, input, &[], write_mode)
     }
 
     pub(super) fn bind_create_table(
@@ -464,8 +657,7 @@ impl SqlBinder<'_> {
             partition_span,
             partition_columns,
             storage_span,
-            options: mut raw_options,
-            table_properties,
+            options: raw_options,
             iceberg,
             column_overrides,
             or_replace,
@@ -496,34 +688,11 @@ impl SqlBinder<'_> {
             SinkWriteMode::ErrorIfExists
         };
         let mut options = EtlOptionBuilder::new(format, iceberg, mode);
-        let (settings, properties): (Vec<_>, Vec<_>) = table_properties
+        // Resolve the target format before interpreting driver-specific options or Iceberg table
+        // properties.
+        let (raw_options, deferred): (Vec<_>, Vec<_>) = raw_options
             .into_iter()
             .partition(EtlOptionBuilder::is_sink_option);
-        raw_options.extend(settings);
-        options.table_properties(properties)?;
-        let mut deferred = Vec::new();
-        if or_replace {
-            // Resolve the target format before interpreting driver-specific options.
-            (raw_options, deferred) = raw_options
-                .into_iter()
-                .partition(EtlOptionBuilder::is_sink_option);
-        }
-        if !or_replace
-            && options
-                .options
-                .iceberg_table_properties
-                .values()
-                .any(Option::is_none)
-        {
-            exn::bail!(SqlError::invalid_sql(
-                "Removing properties requires CREATE OR REPLACE TABLE"
-            ));
-        }
-        if temporary && !options.options.iceberg_table_properties.is_empty() {
-            exn::bail!(SqlError::invalid_sql(
-                "TBLPROPERTIES requires an Iceberg table"
-            ));
-        }
         if temporary {
             if let Some(column) = column_overrides.first() {
                 exn::bail!(
@@ -569,8 +738,19 @@ impl SqlBinder<'_> {
             options.format = SinkFormat::Iceberg;
         }
         if options.format == SinkFormat::Iceberg {
-            // Deferred entries were partitioned away from every sink option.
+            // Deferred entries were partitioned away from every sink option and legacy alias.
             options.table_properties(deferred)?;
+            if !or_replace
+                && options
+                    .options
+                    .iceberg_table_properties
+                    .values()
+                    .any(Option::is_none)
+            {
+                exn::bail!(SqlError::invalid_sql(
+                    "Removing properties requires CREATE OR REPLACE TABLE"
+                ));
+            }
             if or_replace && explicit_profile {
                 options.options.iceberg_table_properties.insert(
                     "goose.write.profile".into(),
@@ -579,13 +759,6 @@ impl SqlBinder<'_> {
             }
         } else if !deferred.is_empty() {
             options.apply(deferred, "CREATE TABLE")?;
-        }
-        if options.format != SinkFormat::Iceberg
-            && !options.options.iceberg_table_properties.is_empty()
-        {
-            exn::bail!(SqlError::invalid_sql(
-                "TBLPROPERTIES requires an Iceberg table"
-            ));
         }
         let declared = bind_declared_schema(&source, &partition_columns, &mut options)?;
         options.finish_format_options("CREATE TABLE")?;
@@ -985,5 +1158,25 @@ fn align_expr_to_field(expr: Expr, src_type: &DataType, target: &Field) -> Expr 
         cast(expr, target.data_type.clone())
     } else {
         expr
+    }
+}
+
+fn infer_copy_from_format(location: &str) -> Option<String> {
+    let clean = location.trim().split(['?', '#']).next().unwrap_or(location);
+    let lower = clean.to_ascii_lowercase();
+    let stripped = lower
+        .strip_suffix(".gz")
+        .or_else(|| lower.strip_suffix(".zst"))
+        .or_else(|| lower.strip_suffix(".zstd"))
+        .unwrap_or(&lower);
+    let (_, ext) = stripped.rsplit_once('.')?;
+    match ext {
+        "parquet" => Some("parquet".to_owned()),
+        "csv" => Some("csv".to_owned()),
+        "tsv" => Some("tsv".to_owned()),
+        "jsonl" | "ndjson" => Some("jsonl".to_owned()),
+        "avro" => Some("avro".to_owned()),
+        "goose" => Some("goose".to_owned()),
+        _ => None,
     }
 }

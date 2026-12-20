@@ -971,7 +971,7 @@ async fn multihost_remote_s3_sinks_and_compaction_per_table_creds() {
             s3_state_ref.clear_counts();
             let rep = ctrl_cmp
                 .execute_sql(
-                    "OPTIMIZE TABLE orders_compact (MIN_FILE_SIZE_MB 1, TARGET_FILE_SIZE_MB 16)",
+                    "OPTIMIZE TABLE orders_compact (MIN_FILE_SIZE '1MiB', TARGET_FILE_SIZE '16MiB')",
                     Some(1),
                 )
                 .unwrap();
@@ -1231,7 +1231,7 @@ fn goose_write_options_survive_local_and_distributed_appends() {
         .execute_sql(
             "CREATE TABLE measurements(id BIGINT NOT NULL ENCODING 'delta', label VARCHAR NOT NULL ENCODING 'frame' COMPRESSION 'lz4') USING GOOSE WITH (
                 profile = 'compact_archive', compression = 'zstd(1)',
-                target_stripe_bytes = 65536, target_column_chunk_bytes = 32768, stripe_rows = 4096
+                row_group_size = 65536, target_column_chunk_bytes = 32768, row_group_rows = 4096
             )",
             None,
         )
@@ -1356,7 +1356,7 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
 
     for sql in [
         "CREATE TABLE invalid(id BIGINT) USING GOOSE WITH (encoding = 'unknown')".to_owned(),
-        "CREATE TABLE invalid USING GOOSE WITH (stripe_rows = 1048577) AS SELECT 1 AS id"
+        "CREATE TABLE invalid USING GOOSE WITH (row_group_rows = 1048577) AS SELECT 1 AS id"
             .to_owned(),
         "CREATE TABLE invalid USING GOOSE WITH (page_rows = 0) AS SELECT 1 AS id".to_owned(),
         "CREATE TABLE invalid USING GOOSE WITH (page_rows = 1048577) AS SELECT 1 AS id".to_owned(),
@@ -1377,7 +1377,7 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
 
     control
         .execute_sql(
-            "CREATE TABLE derived USING GOOSE WITH ('encoding.id' = 'for', compression = 'snappy', stripe_rows = 3, page_rows = 2)
+            "CREATE TABLE derived USING GOOSE WITH ('encoding.id' = 'for', compression = 'snappy', row_group_rows = 3, page_rows = 2)
         AS SELECT id FROM range(8) AS r(id)",
             None,
         )
@@ -1385,7 +1385,7 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT id FROM derived) TO '{}' ('encoding.id' = 'plain', COMPRESSION 'none', STRIPE_ROWS 3, PAGE_ROWS 4)",
+                "COPY (SELECT id FROM derived) TO '{}' ('encoding.id' = 'plain', COMPRESSION 'none', ROW_GROUP_ROWS 3, PAGE_ROWS 4)",
                 output.display()
             ),
             None,

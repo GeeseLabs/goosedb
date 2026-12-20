@@ -15,13 +15,20 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
+use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
+use goose_ir::WindowExpr;
+use goose_ir::WindowFunc;
+use goose_ir::binary;
+use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::next_column_id;
 use goose_ir::transform_expr_up_infallible;
@@ -45,10 +52,68 @@ pub(super) enum PlannedOrderKey {
     OutExpr(Expr),
 }
 
+pub(super) struct DistinctOnPlan {
+    pub(super) keys: Vec<PlannedOrderKey>,
+    pub(super) prospective_slot_by_id: HashMap<ColumnId, usize>,
+}
+
 pub(super) struct OrderPlan {
     pub(super) keys: Vec<(PlannedOrderKey, bool, bool)>,
     pub(super) prospective_slot_by_id: HashMap<ColumnId, usize>,
     pub(super) visible_len: usize,
+}
+
+impl PlannedOrderKey {
+    fn resolve_over_output(
+        &self,
+        out_scope: &BindScope,
+        prospective_slot_by_id: &HashMap<ColumnId, usize>,
+    ) -> Expr {
+        match self {
+            Self::Slot(idx) => {
+                let c = &out_scope.cols[*idx];
+                col_with_id(c.id, None, &c.ir_name, c.data_type.clone())
+            }
+            Self::OutExpr(expr) => {
+                transform_expr_up_infallible(expr.clone(), &mut |e| {
+                    if let Expr::Column { id, .. } = &e
+                        && let Some(&slot) = prospective_slot_by_id.get(id)
+                    {
+                        let c = &out_scope.cols[slot];
+                        return Transformed::yes(col_with_id(
+                            c.id,
+                            None,
+                            &c.ir_name,
+                            c.data_type.clone(),
+                        ));
+                    }
+                    Transformed::no(e)
+                })
+                .data
+            }
+        }
+    }
+
+    fn canonical_expr(
+        &self,
+        proj_exprs: &[NamedExpr],
+        prospective_slot_by_id: &HashMap<ColumnId, usize>,
+    ) -> Expr {
+        match self {
+            Self::Slot(idx) => proj_exprs[*idx].expr.clone(),
+            Self::OutExpr(expr) => {
+                transform_expr_up_infallible(expr.clone(), &mut |e| {
+                    if let Expr::Column { id, .. } = &e
+                        && let Some(&slot) = prospective_slot_by_id.get(id)
+                    {
+                        return Transformed::yes(proj_exprs[slot].expr.clone());
+                    }
+                    Transformed::no(e)
+                })
+                .data
+            }
+        }
+    }
 }
 
 impl SqlBinder<'_> {
@@ -173,51 +238,194 @@ impl SqlBinder<'_> {
         })
     }
 
+    pub(super) fn plan_distinct_on(
+        &mut self,
+        distinct_on: &[SqlExpr],
+        order: &OrderPlan,
+        projection_ast: &[SelectItem],
+        (from_scope, from_schema): (&BindScope, &Schema),
+        aliases: &SelectAliases,
+        proj_exprs: &mut Vec<NamedExpr>,
+    ) -> exn::Result<DistinctOnPlan, SqlError> {
+        let visible_len = order.visible_len;
+        let has_star = projection_ast.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+            )
+        });
+        let mut prospective_slot_by_id = HashMap::new();
+        let prospective_out_scope = build_prospective_scope(
+            &proj_exprs[..visible_len],
+            from_scope,
+            from_schema,
+            &mut prospective_slot_by_id,
+        );
+
+        let mut keys = Vec::with_capacity(distinct_on.len());
+        let mut canonical_distinct = Vec::with_capacity(distinct_on.len());
+
+        for expr in distinct_on {
+            let key = if let Some(pos) = parse_order_ordinal(expr, visible_len)? {
+                PlannedOrderKey::Slot(pos)
+            } else if matches!(&expr.kind, ExprKind::Identifier(_))
+                && let Some(bound) =
+                    self.bind_order_output(expr, (&prospective_out_scope, from_scope))?
+                && !self.contains_aggregate(&bound)
+                && !self.contains_window(&bound)
+                && !self.contains_grouping(&bound)
+            {
+                PlannedOrderKey::OutExpr(bound)
+            } else if let Some(idx) = if has_star || matches!(&expr.kind, ExprKind::Value(_)) {
+                None
+            } else {
+                projection_ast.iter().position(|item| match item {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                        *e == *expr
+                    }
+                    _ => false,
+                })
+            } {
+                PlannedOrderKey::Slot(idx)
+            } else if let Some(bound) =
+                self.bind_order_output(expr, (&prospective_out_scope, from_scope))?
+                && !self.contains_aggregate(&bound)
+                && !self.contains_window(&bound)
+                && !self.contains_grouping(&bound)
+                && !self.specials.borrow().contains_unnest(&bound)
+            {
+                PlannedOrderKey::OutExpr(bound)
+            } else {
+                let hidden = self.bind_expr_with_aliases(expr, from_scope, aliases)?;
+                reject_unnest(&hidden, "DISTINCT ON")?;
+                let alias = self.next_unique_col("distinct_on");
+                let slot = proj_exprs.len();
+                proj_exprs.push(NamedExpr::aliased(hidden, alias));
+                PlannedOrderKey::Slot(slot)
+            };
+            let canonical = key.canonical_expr(proj_exprs, &prospective_slot_by_id);
+            if !canonical_distinct.contains(&canonical) {
+                canonical_distinct.push(canonical);
+                keys.push(key);
+            }
+        }
+
+        if !order.keys.is_empty() {
+            let prefix_len = order.keys.len().min(canonical_distinct.len());
+            let mut matched = Vec::with_capacity(prefix_len);
+            for (order_key, _, _) in order.keys.iter().take(prefix_len) {
+                let canonical = order_key.canonical_expr(proj_exprs, &order.prospective_slot_by_id);
+                let Some(idx) = canonical_distinct.iter().position(|d| d == &canonical) else {
+                    exn::bail!(SqlError::invalid_sql(
+                        "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
+                    ));
+                };
+                if !matched.contains(&idx) {
+                    matched.push(idx);
+                }
+            }
+            if order.keys.len() >= canonical_distinct.len()
+                && matched.len() < canonical_distinct.len()
+            {
+                exn::bail!(SqlError::invalid_sql(
+                    "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
+                ));
+            }
+        }
+
+        Ok(DistinctOnPlan {
+            keys,
+            prospective_slot_by_id,
+        })
+    }
+
+    pub(super) fn apply_distinct_on(
+        &mut self,
+        plan: LogicalPlan,
+        out_scope: &BindScope,
+        distinct_on: DistinctOnPlan,
+        order: &OrderPlan,
+    ) -> exn::Result<LogicalPlan, SqlError> {
+        let base_schema = plan.schema();
+        let partition_by: Vec<Expr> = distinct_on
+            .keys
+            .iter()
+            .map(|key| {
+                check_order_expr(
+                    key.resolve_over_output(out_scope, &distinct_on.prospective_slot_by_id),
+                    &self.specials.borrow(),
+                )
+            })
+            .collect::<exn::Result<_, _>>()?;
+        let order_by: Vec<SortExpr> = order
+            .keys
+            .iter()
+            .map(|(key, asc, nulls_first)| {
+                let ir = check_order_expr(
+                    key.resolve_over_output(out_scope, &order.prospective_slot_by_id),
+                    &self.specials.borrow(),
+                )?;
+                Ok(SortExpr::new(ir, *asc, *nulls_first))
+            })
+            .collect::<exn::Result<_, _>>()?;
+
+        let rn_name = self.next_unique_col("__distinct_on_rn");
+        let rn_field = Field::new(rn_name, DataType::Int64, false).with_id(next_column_id());
+        let mut win_schema = base_schema.clone();
+        win_schema.fields.push(rn_field.clone());
+        let window = WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: Vec::new(),
+            partition_by,
+            order_by,
+            frame: None,
+            filter: None,
+            ignore_nulls: false,
+            data_type: DataType::Int64,
+        };
+        let windowed = LogicalPlan::Window {
+            input: Box::new(plan),
+            window_exprs: vec![window],
+            partition_limit: Some(1),
+            schema: win_schema,
+        };
+        let filtered = LogicalPlan::Filter {
+            input: Box::new(windowed),
+            predicate: binary(
+                col_ref(&rn_field),
+                BinaryOp::Eq,
+                Expr::Literal(ScalarValue::Int64(1)),
+            ),
+        };
+        let exprs = base_schema.fields.iter().map(col_ref).collect();
+        Ok(LogicalPlan::Project {
+            input: Box::new(filtered),
+            exprs,
+            schema: base_schema,
+        })
+    }
+
     pub(super) fn apply_planned_order(
         &self,
         mut plan: LogicalPlan,
         mut out_scope: BindScope,
         order: OrderPlan,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
-        if order.keys.is_empty() {
-            return Ok((plan, out_scope));
-        }
-
-        let mut sort_exprs = Vec::with_capacity(order.keys.len());
-        for (key, asc, nulls_first) in order.keys {
-            let ir = match key {
-                PlannedOrderKey::Slot(idx) => {
-                    let c = &out_scope.cols[idx];
-                    col_with_id(c.id, None, &c.ir_name, c.data_type.clone())
-                }
-                PlannedOrderKey::OutExpr(expr) => {
-                    transform_expr_up_infallible(expr, &mut |e| {
-                        if let Expr::Column { id, .. } = &e
-                            && let Some(&slot) = order.prospective_slot_by_id.get(id)
-                        {
-                            let c = &out_scope.cols[slot];
-                            return Transformed::yes(col_with_id(
-                                c.id,
-                                None,
-                                &c.ir_name,
-                                c.data_type.clone(),
-                            ));
-                        }
-                        Transformed::no(e)
-                    })
-                    .data
-                }
+        if !order.keys.is_empty() {
+            let mut sort_exprs = Vec::with_capacity(order.keys.len());
+            for (key, asc, nulls_first) in order.keys {
+                let ir = key.resolve_over_output(&out_scope, &order.prospective_slot_by_id);
+                sort_exprs.push(SortExpr::new(
+                    check_order_expr(ir, &self.specials.borrow())?,
+                    asc,
+                    nulls_first,
+                ));
+            }
+            plan = LogicalPlan::Sort {
+                input: Box::new(plan),
+                exprs: sort_exprs,
             };
-            sort_exprs.push(SortExpr::new(
-                check_order_expr(ir, &self.specials.borrow())?,
-                asc,
-                nulls_first,
-            ));
         }
-        plan = LogicalPlan::Sort {
-            input: Box::new(plan),
-            exprs: sort_exprs,
-        };
 
         if out_scope.cols.len() > order.visible_len {
             let full_schema = plan.schema();

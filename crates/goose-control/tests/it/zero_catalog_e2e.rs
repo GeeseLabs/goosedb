@@ -186,7 +186,10 @@ async fn builtin_sample_queries_run_on_workers_without_table_registration() {
         ..Default::default()
     });
     let workers = spawn_two_workers(&distributed, "sample");
-    for sql in ["SELECT COUNT(*) FROM sample.tpch.lineitem", "CALL tpch(6)"] {
+    for sql in [
+        "SELECT COUNT(*) FROM sample.tpch.lineitem",
+        "CALL sample_query('tpch', 6)",
+    ] {
         let result = run_sql(&distributed, sql).await;
         assert_eq!(result.routing_mode, RoutingMode::DistributedCluster);
         assert_eq!(result.rows, run_sql(&local, sql).await.rows);
@@ -414,7 +417,7 @@ async fn zero_catalog_distributed_uri_and_table_functions_e2e() {
     assert_eq!(resp.rows, vec![vec![json!(3), json!(50)]]);
 
     let csv = format!(
-        "read_csv('s3://{BUCKET}/options/rows.csv', delim=';', header=>false, nullstr=['NA','&=%'], ignore_errors=true)"
+        "read_csv('s3://{BUCKET}/options/rows.csv', delimiter=';', header=>false, nullstr=['NA','&=%'], ignore_errors=true)"
     );
     let sql = format!("SELECT column0, column1 FROM {csv} ORDER BY column0");
     for engine in [&local, &control] {

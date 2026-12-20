@@ -435,7 +435,7 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
     for sql in [
         "DROP TABLE sample.tpch.orders",
         "EXPLAIN ANALYZE INSERT INTO sample.tpch.orders VALUES (1)",
-        "CALL dbgen(0.01)",
+        "CALL load_sample('tpch', 0.01)",
         "OPTIMIZE TABLE sample.tpch.orders",
     ] {
         assert_eq!(

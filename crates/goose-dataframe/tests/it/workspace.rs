@@ -618,7 +618,7 @@ fn sample_procedure_cannot_bypass_workspace_view_dependencies() {
         r#"
 views:
   lineitem: {sql: 'SELECT * FROM sample.tpch.lineitem WHERE FALSE'}
-  report: {sql: 'CALL tpch(1)'}
+  report: {sql: "CALL sample_query('tpch', 1)"}
 "#,
     );
     let mut ctx = SessionContext::new();
@@ -679,7 +679,11 @@ fn registered_table_shadows_view_until_unregistered() {
             panic!("expected rows")
         };
         assert_eq!(batches[0].num_rows, 2);
-        assert_eq!(batches[0].get_row(1)[1], ScalarValue::Utf8("memory".into()));
+        assert_eq!(batches[0].get_row(1)[0], ScalarValue::Utf8("v".into()));
+        assert_eq!(
+            batches[0].get_row(1)[1],
+            ScalarValue::Utf8("default".into())
+        );
         let metadata = "SELECT table_type FROM information_schema.tables WHERE table_name='v'";
         assert_eq!(
             first(&mut session, metadata),
@@ -854,7 +858,7 @@ fn sample_overwrites_preflight_all_workspace_destinations() {
             ("tables = ('nation', 'region')", dir.path()),
         ] {
             let error = ctx.execute_etl_sql(&format!(
-                "CALL dbgen(0.01, {selection}, format = 'parquet', location = '{}', overwrite = true)", location.display()
+                "CALL load_sample('tpch', 0.01, {selection}, format = 'parquet', location = '{}', overwrite = true)", location.display()
             )).unwrap_err();
             assert!(
                 error.message.contains("Workspace relation is read-only"),
@@ -1191,7 +1195,7 @@ fn sample_overwrite_cannot_replace_external_storage_under_another_name() {
             ("tables = ('nation', 'region')", dir.path()),
         ] {
             let error = ctx.execute_etl_sql(&format!(
-                "CALL dbgen(0.01, {selection}, format = 'parquet', location = '{}', overwrite = true)", target.display()
+                "CALL load_sample('tpch', 0.01, {selection}, format = 'parquet', location = '{}', overwrite = true)", target.display()
             )).unwrap_err();
             assert!(
                 error.message.contains("Workspace relation is read-only"),
@@ -1847,8 +1851,10 @@ fn sample_overwrite_keeps_native_directory_identity() {
     let (mut ctx, _) = writable_directory(dir.path());
     ctx.execute_etl_sql("CREATE TABLE files.region USING GOOSE AS SELECT 1 AS id")
         .unwrap();
-    ctx.execute_etl_sql("CALL dbgen(0.01, table='region', format='goose', overwrite=true)")
-        .unwrap();
+    ctx.execute_etl_sql(
+        "CALL load_sample('tpch', 0.01, table='region', format='goose', overwrite=true)",
+    )
+    .unwrap();
     let path = dir.path().join("region");
     assert!(path.is_dir());
     let (mut reopened, _) = writable_directory(dir.path());
@@ -2119,11 +2125,7 @@ fn two_workers_scan_csv_at_the_exact_byte_ceiling() {
 
 #[test]
 fn prepared_anonymous_copy_uses_the_table_created_after_binding() {
-    for (mode, expected) in [
-        ("OVERWRITE true", &[7][..]),
-        ("MODE 'append'", &[7, 42]),
-        ("OVERWRITE false", &[42]),
-    ] {
+    for (mode, expected) in [("OVERWRITE true", &[7][..]), ("OVERWRITE false", &[42])] {
         for physical in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (mut ctx, _) = writable_directory(dir.path());
@@ -2567,7 +2569,7 @@ fn parquet_file_list_cannot_replace_its_parent_directory() {
     let sibling = root.join("unrelated.parquet");
     let original = fs::read(&sibling).unwrap();
     for sql in [
-        "CALL dbgen(0.01, table='customer', format='parquet', overwrite=true)",
+        "CALL load_sample('tpch', 0.01, table='customer', format='parquet', overwrite=true)",
         "CREATE OR REPLACE TABLE customer USING PARQUET AS SELECT 7 AS id",
         "INSERT OVERWRITE customer VALUES (7)",
     ] {
@@ -2597,8 +2599,10 @@ fn sample_overwrite_publishes_the_registered_iceberg_revision() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("physical");
     let (mut ctx, open) = registered_iceberg_customer(dir.path(), &path);
-    ctx.execute_etl_sql("CALL dbgen(0.01, table='customer', format='iceberg', overwrite=true)")
-        .unwrap();
+    ctx.execute_etl_sql(
+        "CALL load_sample('tpch', 0.01, table='customer', format='iceberg', overwrite=true)",
+    )
+    .unwrap();
     assert_published_customer(&mut ctx, &mut open(), &path);
 }
 
@@ -2610,7 +2614,7 @@ fn sample_explicit_location_publishes_the_registered_iceberg_revision() {
     let (mut ctx, open) = registered_iceberg_customer(root, &path);
     let load = |root: &Path| {
         format!(
-            "CALL dbgen(0.01, table='customer', format='iceberg', location='{}', overwrite=true)",
+            "CALL load_sample('tpch', 0.01, table='customer', format='iceberg', location='{}', overwrite=true)",
             root.display()
         )
     };
@@ -2631,7 +2635,7 @@ fn sample_publishes_existing_and_new_iceberg_catalog_tables() {
     let path = dir.path().join("customer");
     let (mut ctx, open) = registered_iceberg_customer(dir.path(), &path);
     ctx.execute_etl_sql(
-        "CALL dbgen(0.01, tables=('customer','nation'), format='iceberg', overwrite=true)",
+        "CALL load_sample('tpch', 0.01, tables=('customer','nation'), format='iceberg', overwrite=true)",
     )
     .unwrap();
     let mut fresh = open();
@@ -2933,7 +2937,7 @@ fn sample_if_not_exists_skips_relations_without_writable_sinks() {
             ctx.register_parquet("customer", paths.to_vec()).unwrap();
         }
         let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(
-            "CALL dbgen(0.01, tables=('customer','nation'), format='parquet', if_not_exists=true)"
+            "CALL load_sample('tpch', 0.01, tables=('customer','nation'), format='parquet', if_not_exists=true)"
         ).unwrap() else { panic!("missing sample summary") };
         assert_eq!(batches[0].get_row(0)[4].to_string(), "skipped");
         assert_eq!(batches[0].get_row(1)[4].to_string(), "loaded");
@@ -3032,7 +3036,7 @@ fn explicit_sample_catalog_retains_active_namespace() {
     ctx.execute_etl_sql(
         "CREATE TABLE lake.sales.nation USING ICEBERG AS SELECT 42 AS id;
         CREATE TABLE lake.default.nation USING ICEBERG AS SELECT 88 AS id;
-        CALL dbgen(0.01, table='nation', catalog='lake', format='iceberg', overwrite=true)",
+        CALL load_sample('tpch', 0.01, table='nation', catalog='lake', format='iceberg', overwrite=true)",
     )
     .unwrap();
     let mut fresh = sales_catalog(dir.path());
@@ -3073,8 +3077,10 @@ fn sample_publication_is_independent_of_newer_physical_metadata() {
         first(&mut ctx, "SELECT count(*) FROM customer"),
         ScalarValue::Int64(1)
     );
-    ctx.execute_etl_sql("CALL dbgen(0.01, table='customer', format='iceberg', overwrite=true)")
-        .unwrap();
+    ctx.execute_etl_sql(
+        "CALL load_sample('tpch', 0.01, table='customer', format='iceberg', overwrite=true)",
+    )
+    .unwrap();
     let hint = fs::read_to_string(metadata.join("version-hint.text")).unwrap();
     assert_eq!(hint.trim(), "3");
     assert_published_customer(&mut ctx, &mut sales_catalog(dir.path()), &path);
@@ -3102,7 +3108,7 @@ fn sample_directory_conflict_precedes_all_publication() {
         fs::write(&notes, "preserve").unwrap();
         for location in [String::new(), format!(", location='{}'", root.display())] {
             let sql = format!(
-                "CALL dbgen(0.01, tables=('nation','region'), format='{format}', overwrite=true{location})"
+                "CALL load_sample('tpch', 0.01, tables=('nation','region'), format='{format}', overwrite=true{location})"
             );
             let error = ctx.execute_etl_sql(&sql).unwrap_err();
             if !single_part {
@@ -3138,7 +3144,7 @@ fn skipped_sample_reports_rediscovered_storage_format() {
             .unwrap();
         let mut ctx = writable_directory(dir.path()).0;
         let SqlOutput::Rows { batches, .. } = ctx
-            .execute_etl_sql("CALL dbgen(0.01, table='nation', if_not_exists=true)")
+            .execute_etl_sql("CALL load_sample('tpch', 0.01, table='nation', if_not_exists=true)")
             .unwrap()
         else {
             panic!("missing sample summary")
@@ -3351,7 +3357,7 @@ fn empty_hive_partition_cannot_be_purged_or_overwritten() {
             events.display()
         ),
         format!(
-            "COPY (SELECT 99 AS id, '' AS bucket) TO '{}/bucket=' (FORMAT PARQUET, MODE APPEND)",
+            "COPY (SELECT 99 AS id, '' AS bucket) TO '{}/bucket=' (FORMAT PARQUET, OVERWRITE false)",
             events.display()
         ),
     ] {
@@ -3451,7 +3457,7 @@ fn assert_sample_rejected(
 ) {
     let before = fs::read(region).unwrap();
     let sql = format!(
-        "CALL dbgen(0.01, tables=('nation','region'), format='{format}', {mode}, location='{}')",
+        "CALL load_sample('tpch', 0.01, tables=('nation','region'), format='{format}', {mode}, location='{}')",
         root.display()
     );
     let error = SessionContext::new().execute_etl_sql(&sql).unwrap_err();
@@ -3512,7 +3518,7 @@ fn sample_overwrite_can_use_the_last_available_iceberg_row_ids() {
     fs::write(path, changed).unwrap();
     SessionContext::new()
         .execute_etl_sql(&format!(
-            "CALL dbgen(0.01, table='region', format='iceberg', overwrite=true, location='{}')",
+            "CALL load_sample('tpch', 0.01, table='region', format='iceberg', overwrite=true, location='{}')",
             root.display()
         ))
         .unwrap();

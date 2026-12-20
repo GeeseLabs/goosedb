@@ -194,13 +194,20 @@ pub fn is_text_data_extension(path: &str) -> bool {
     crate::text_source::TextFormat::from_location(path).is_some()
 }
 
-/// Returns `true` when `path` ends with `.parquet` or a supported text dataset extension.
-pub fn is_supported_data_extension(path: &str) -> bool {
+/// Returns `true` when `path` ends with `.avro`.
+pub fn is_avro_extension(path: &str) -> bool {
     let clean = path.split(['?', '#']).next().unwrap_or(path);
     clean
         .rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("parquet"))
-        || is_text_data_extension(clean)
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("avro"))
+}
+
+/// Returns `true` when `path` ends with `.parquet`, `.avro`, or a supported text dataset extension.
+pub fn is_supported_data_extension(path: &str) -> bool {
+    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    clean.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("parquet") || ext.eq_ignore_ascii_case("avro")
+    }) || is_text_data_extension(clean)
 }
 
 /// Splits a glob pattern into `(static_root_prefix, relative_glob_pattern)`.

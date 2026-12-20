@@ -296,7 +296,7 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
         "btn-cancel-sql",
         "export-jsonl",
         "export-csv",
-        "EXPLAIN ANALYZE CALL tpch(6)",
+        "EXPLAIN ANALYZE CALL sample_query('tpch', 6)",
         "data-job-prev",
         "data-job-next",
         "goose.connect(\"",

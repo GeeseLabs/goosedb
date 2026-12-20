@@ -46,6 +46,7 @@ mod test_dir;
 
 mod parquet_extrema;
 mod parquet_fixture;
+mod product_api_pr3;
 mod runtime;
 mod sample_load;
 mod session_metadata;

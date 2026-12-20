@@ -84,10 +84,7 @@ impl SqlBinder<'_> {
 }
 
 pub(super) fn is_sample_table_function(name: &str) -> bool {
-    matches!(
-        name,
-        "tpch" | "sample" | "tpch_queries" | "sample_datasets" | "sample_queries"
-    )
+    matches!(name, "sample" | "sample_datasets" | "sample_queries")
 }
 
 fn sample_string_arg(arg: &ast::FunctionArg, key: &str) -> exn::Result<String, SqlError> {
@@ -161,11 +158,6 @@ pub(super) fn bind_sample_table_function(
     args: &[ast::FunctionArg],
 ) -> exn::Result<TableFunctionSpec, SqlError> {
     let (dataset, table, options) = match (func, args) {
-        ("tpch_queries", []) => {
-            return Ok(TableFunctionSpec::SampleCatalog(
-                SampleCatalogKind::TpchQueries,
-            ));
-        }
         ("sample_datasets", []) => {
             return Ok(TableFunctionSpec::SampleCatalog(
                 SampleCatalogKind::SampleDatasets,
@@ -184,7 +176,6 @@ pub(super) fn bind_sample_table_function(
                 },
             ));
         }
-        ("tpch", [table, options @ ..]) => ("tpch".to_owned(), table, options),
         ("sample", [dataset, table, options @ ..]) => {
             (sample_string_arg(dataset, "dataset")?, table, options)
         }

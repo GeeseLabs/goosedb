@@ -231,7 +231,6 @@ pub struct ParsedCreateView {
 }
 #[derive(Debug)]
 pub struct ParsedCreate {
-    pub table_properties: Vec<SqlOption>,
     pub order_by: Vec<super::ast::OrderByExpr>,
     pub temporary: bool,
     pub table_name: super::ast::ObjectName,

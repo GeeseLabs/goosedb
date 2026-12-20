@@ -307,18 +307,29 @@ fn option_slot(key: &str) -> Option<&'static str> {
         "format" => "format",
         "table" => "table",
         "profile" | "encoder_profile" => "profile",
-        "mode" | "write_mode" | "overwrite" => "mode",
+        "overwrite" => "overwrite",
         "location" | "path" => "location",
-        "target_row_group_bytes" | "target_stripe_bytes" => "target_row_group_bytes",
+        "row_group_size" => "row_group_size",
         "target_column_chunk_bytes" => "target_column_chunk_bytes",
-        "max_file_bytes" | "max_file_size_bytes" => "max_file_bytes",
-        "row_group_rows" | "stripe_rows" => "row_group_rows",
+        "max_file_size" => "max_file_size",
+        "row_group_rows" => "row_group_rows",
         "page_rows" => "page_rows",
         "compression" => "compression",
-        "format_version" | "iceberg_format_version" | "iceberg_version" => "format_version",
+        "format_version" => "format_version",
         "write.format.default" | "data_format" | "iceberg_data_format" => "write.format.default",
         "expected_snapshot_id" => "expected_snapshot_id",
         "partition_by" | "partition" => "partition_by",
+        _ => return None,
+    })
+}
+
+fn removed_legacy_option_replacement(key: &str) -> Option<&'static str> {
+    Some(match key.to_ascii_lowercase().as_str() {
+        "iceberg_format_version" | "iceberg_version" => "format_version",
+        "max_file_bytes" | "max_file_size_bytes" => "max_file_size",
+        "target_row_group_bytes" | "target_stripe_bytes" => "row_group_size",
+        "stripe_rows" => "row_group_rows",
+        "mode" | "write_mode" => "overwrite",
         _ => return None,
     })
 }
@@ -328,6 +339,18 @@ fn parse_positive_u64_str(raw: &str, opt_name: &str) -> exn::Result<u64, SqlErro
         SqlError::invalid_sql(format!(
             "Invalid integer for option '{opt_name}': '{raw}' ({e})"
         ))
+    })?;
+    if val == 0 {
+        exn::bail!(SqlError::invalid_sql(format!(
+            "Option '{opt_name}' must be > 0"
+        )));
+    }
+    Ok(val)
+}
+
+fn parse_positive_byte_size_str(raw: &str, opt_name: &str) -> exn::Result<u64, SqlError> {
+    let val = goose_ir::parse_byte_size(raw).map_err(|e| {
+        SqlError::invalid_sql(format!("Invalid byte size for option '{opt_name}': {e}"))
     })?;
     if val == 0 {
         exn::bail!(SqlError::invalid_sql(format!(
@@ -407,6 +430,14 @@ impl EtlOptionBuilder {
             return Ok(());
         }
         let folded = key.to_ascii_lowercase();
+        if let Some(canonical) = removed_legacy_option_replacement(&folded) {
+            exn::bail!(
+                SqlError::invalid_sql(format!(
+                    "Unsupported {ctx_name} option '{folded}'; use '{canonical}'"
+                ))
+                .with_span(span)
+            );
+        }
         match folded.as_str() {
             "" => exn::bail!(SqlError::invalid_sql(format!(
                 "Empty {ctx_name} option name"
@@ -421,9 +452,6 @@ impl EtlOptionBuilder {
             "profile" | "encoder_profile" => {
                 self.options.profile =
                     ParquetEncoderProfile::from_str_name(raw).map_err(SqlError::from)?;
-            }
-            "mode" | "write_mode" => {
-                self.write_mode = SinkWriteMode::from_str_name(raw).map_err(SqlError::from)?;
             }
             "overwrite" => {
                 self.write_mode = match raw.trim().to_ascii_lowercase().as_str() {
@@ -440,17 +468,17 @@ impl EtlOptionBuilder {
                 }
                 self.location = Some(raw.to_string());
             }
-            "target_row_group_bytes" | "target_stripe_bytes" => {
-                self.options.target_row_group_bytes = Some(parse_positive_u64_str(raw, key)?);
+            "row_group_size" => {
+                self.options.target_row_group_bytes = Some(parse_positive_byte_size_str(raw, key)?);
             }
             "target_column_chunk_bytes" => {
                 self.options.target_column_chunk_bytes =
                     Some(parse_positive_u64_str(raw, "target_column_chunk_bytes")?);
             }
-            "max_file_bytes" | "max_file_size_bytes" => {
-                self.options.max_file_size_bytes = Some(parse_positive_u64_str(raw, key)?);
+            "max_file_size" => {
+                self.options.max_file_size_bytes = Some(parse_positive_byte_size_str(raw, key)?);
             }
-            "row_group_rows" | "stripe_rows" => {
+            "row_group_rows" => {
                 self.options.row_group_rows = Some(
                     usize::try_from(parse_positive_u64_str(raw, key)?).map_err(|_| {
                         SqlError::invalid_sql(format!(
@@ -482,7 +510,7 @@ impl EtlOptionBuilder {
                 }
                 self.options.compression = Some(trimmed.to_ascii_lowercase());
             }
-            "format_version" | "iceberg_format_version" | "iceberg_version" => {
+            "format_version" => {
                 let v = parse_positive_u64_str(raw, key)?;
                 self.options.format_version =
                     Some(SinkOptions::validate_iceberg_format_version(v).map_err(SqlError::from)?);
@@ -554,6 +582,7 @@ impl EtlOptionBuilder {
             return false;
         }
         option_slot(&key).is_some()
+            || removed_legacy_option_replacement(&key).is_some()
             || key.to_ascii_lowercase().starts_with("summary.")
             || key
                 .split_once('.')

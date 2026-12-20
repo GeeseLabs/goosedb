@@ -494,9 +494,9 @@ async fn remote_temp_mutations_fail_and_local_temp_tables_work() {
         "CREATE TEMP TABLE t AS SELECT 1",
         "CREATE OR REPLACE TEMPORARY TABLE t (n BIGINT)",
         "DROP TEMP TABLE IF EXISTS t",
-        "CALL dbgen()",
+        "CALL load_sample('tpch')",
         "EXPLAIN ANALYZE CREATE TEMP TABLE t AS SELECT 1",
-        "CALL dbgen(sf=0,temp=true)",
+        "CALL load_sample('tpch',sf=0,temp=true)",
         "CALL load_sample('telemetry',sf=0,format='memory')",
     ] {
         let output = command(&fixture.0)
@@ -651,7 +651,7 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
     let jobs = format!("{endpoint}/api/v1/jobs");
     for sql in [
         "COPY (SELECT 1 AS n) TO 'memory://out.parquet' (FORMAT PARQUET)",
-        "CALL dbgen(sf = 0.01, table = 'region', location = './dbgen.goose')",
+        "CALL load_sample('tpch', sf = 0.01, table = 'region', location = './dbgen.goose')",
         "CALL load_sample('telemetry', sf = 0.01, table = 'users', location = './sample.goose')",
         "OPTIMIZE TABLE './relative_iceberg'",
         "COPY (SELECT 1 AS id) TO './new-rel.goose' (FORMAT GOOSE)",

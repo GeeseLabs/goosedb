@@ -257,7 +257,7 @@ fn malformed_statements_stop_at_the_original_token() {
             "UNPIVOT t ON a,b EXCLUDE NULLS INTO NAME k VALUE v §EXCLUDE NULLS",
             "EXCLUDE",
         ),
-        ("CALL dbgen(tables = ['a', '雪'§))", ")"),
+        ("CALL load_sample('tpch', tables = ['a', '雪'§))", ")"),
         ("CREATE TABLE t (a INT NOT NULL §NULL)", "NULL"),
         ("CREATE TABLE t (a INT NULL §NOT NULL)", "NOT NULL"),
         ("CREATE §SCHEMA app", "SCHEMA"),
@@ -270,7 +270,10 @@ fn malformed_statements_stop_at_the_original_token() {
         ("SELECT '列' §)", ")"),
         ("EXPLAIN ANALYZE §ANALYZE SELECT 1", "ANALYZE"),
         ("EXPLAIN VERBOSE §VERBOSE SELECT (", "VERBOSE"),
-        ("EXPLAIN VERBOSE §VERBOSE CALL tpch(1)", "VERBOSE"),
+        (
+            "EXPLAIN VERBOSE §VERBOSE CALL sample_query('tpch', 1)",
+            "VERBOSE",
+        ),
         (
             "EXPLAIN ANALYZE COPY (SELECT '北',\r\n (1 + §)) TO 'out.parquet'",
             ")",
@@ -766,7 +769,7 @@ fn view_ddl_and_storage_order() {
         .to_string();
     assert!(!ext_err.contains("ATTACH"), "{ext_err}");
     assert!(
-        ext_err.contains("Goosefile.toml")
+        ext_err.contains("Goosefile.toml [tables]")
             && ext_err.contains("REGISTER TABLE ... USING ICEBERG LOCATION")
             && ext_err.contains("CREATE VIEW")
             && ext_err.contains("read_<format>(...)"),

@@ -28,7 +28,7 @@ fn case_expr(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
 }
 
 fn cast_expr(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
-    rule! { ("CAST" | "TRY_CAST" | "SAFE_CAST") ~ ^"(" ~ ^#expr ~ ^"AS" ~ ^#ty ~ ^")" : "cast" }
+    rule! { ("CAST" | "TRY_CAST") ~ ^"(" ~ ^#expr ~ ^"AS" ~ ^#ty ~ ^")" : "cast" }
         .map(|(op, _, expr, _, data_type, _)| ExprKind::Cast {
             kind: if op.word("CAST") {
                 CastKind::Cast
@@ -322,7 +322,7 @@ pub(super) fn prefix(i: Grammar<'_>) -> Parsed<'_, ExprKind> {
     let result = match t.kind {
         Kind::Word => word_choice! {i, t;
             "CASE" => case_expr,
-            "CAST" | "TRY_CAST" | "SAFE_CAST" => cast_expr,
+            "CAST" | "TRY_CAST" => cast_expr,
             "INTERVAL" => interval,
             "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMPTZ" => temporal,
             "NOT" | "EXISTS" => unary,
@@ -454,10 +454,6 @@ pub(super) fn literal(i: Grammar<'_>) -> Parsed<'_, ValueWithSpan> {
         value: Value::HexStringLiteral(s.value()),
         span: Some(x.span),
     });
-    let named = rule! {":" ~ #word}.map(|(colon, name)| ValueWithSpan {
-        value: Value::Placeholder(format!(":{}", name.text)),
-        span: Some(colon.span),
-    });
     let scalar = token_map(
         |t| {
             Some(match t.kind {
@@ -480,7 +476,7 @@ pub(super) fn literal(i: Grammar<'_>) -> Parsed<'_, ValueWithSpan> {
         },
         "Expected a literal",
     );
-    rule! {#hex | #named | #scalar}.parse(i)
+    rule! {#hex | #scalar}.parse(i)
 }
 
 pub(super) fn ty(i: Grammar<'_>) -> Parsed<'_, DataType> {

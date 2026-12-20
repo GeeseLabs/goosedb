@@ -394,7 +394,7 @@ impl SqlBinder<'_> {
             } => {
                 let bound_type = bind_data_type(data_type)?;
                 let bound_expr = self.lower_expr(inner, scope, aliases)?;
-                if matches!(data_type.name.as_str(), "JSON" | "JSONB") {
+                if data_type.name.as_str() == "JSON" {
                     Ok(UntypedExpr::JsonCast {
                         expr: Box::new(bound_expr),
                         try_cast: false,
@@ -414,7 +414,7 @@ impl SqlBinder<'_> {
             } => {
                 let bound_type = bind_data_type(data_type)?;
                 let bound_expr = self.lower_expr(inner, scope, aliases)?;
-                if matches!(data_type.name.as_str(), "JSON" | "JSONB") {
+                if data_type.name.as_str() == "JSON" {
                     Ok(UntypedExpr::JsonCast {
                         expr: Box::new(bound_expr),
                         try_cast: true,
@@ -1116,17 +1116,12 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
         "REAL" | "FLOAT4" | "FLOAT32" => D::Float32,
         "DOUBLE" | "DOUBLE PRECISION" | "FLOAT64" | "FLOAT8" => D::Float64,
         "DEC" | "DECIMAL" | "NUMERIC" => {
-            let precision = dt.precision.ok_or_else(|| {
-                let mut error = SqlError::invalid_sql(format!(
-                    "{name} requires precision. Specify {name}(p) or {name}(p,s)."
-                ))
-                .with_span(dt.span);
-                error.diagnostic = Some(goose_ir::TypeDiagnostic::DecimalPrecisionRequired);
-                error
-            })?;
-            let p = precision.try_into().map_err(|_| {
-                SqlError::invalid_sql("Invalid decimal precision").with_span(dt.span)
-            })?;
+            let p = match dt.precision {
+                Some(precision) => precision.try_into().map_err(|_| {
+                    SqlError::invalid_sql("Invalid decimal precision").with_span(dt.span)
+                })?,
+                None => 38,
+            };
             let s =
                 dt.scale.unwrap_or(0).try_into().map_err(|_| {
                     SqlError::invalid_sql("Invalid decimal scale").with_span(dt.span)
@@ -1137,7 +1132,7 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
         "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING" => D::Utf8,
         "DATE" => D::Date32,
         "TIMESTAMP" | "TIMESTAMPTZ" => bind_timestamp_type(dt)?,
-        "JSON" | "JSONB" | "VARIANT" => D::Variant,
+        "JSON" | "VARIANT" => D::Variant,
         _ => return Err(SqlError::invalid_sql(format!("Unsupported SQL type: {dt}")).into()),
     })
 }

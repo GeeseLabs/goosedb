@@ -118,7 +118,7 @@ def repl(binary, endpoint):
         # 2. Open Help panel with F1 and dismiss with Esc, staying inline without entering alt screen.
         start = len(data)
         os.write(fd, b"\x1bOP")
-        wait_for(fd, b"CALL tpch(6)", data, start, plain=True)
+        wait_for(fd, b"CALL sample_query('tpch', 6)", data, start, plain=True)
         os.write(fd, b"\x1b")
         drain(fd, data, 0.1)
 

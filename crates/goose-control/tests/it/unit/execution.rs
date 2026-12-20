@@ -48,7 +48,7 @@ fn native_registration_controls_both_sides_of_a_replacement() {
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT id + 1 AS id FROM customers) TO '{}' (FORMAT GOOSE, MODE OVERWRITE)",
+                "COPY (SELECT id + 1 AS id FROM customers) TO '{}' (FORMAT GOOSE, OVERWRITE TRUE)",
                 orders_path.display()
             ),
             None,
@@ -131,7 +131,7 @@ fn cancelled_ctas_waiting_for_a_reader_leaves_no_output() {
 
 #[test]
 fn sample_load_commit_and_deadline_cover_skipped_tables() {
-    const LOAD: &str = "CALL dbgen(table = 'region', if_not_exists = true)";
+    const LOAD: &str = "CALL load_sample('tpch', table = 'region', if_not_exists = true)";
     let control = ControlPlane::new(ControlPlaneConfig {
         mode: "sql".into(),
         ..Default::default()

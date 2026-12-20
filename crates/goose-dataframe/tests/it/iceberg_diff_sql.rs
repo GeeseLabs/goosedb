@@ -73,7 +73,7 @@ fn sql_iceberg_diff_end_to_end_and_pure_replace() {
     // S3: overwrite with 2 rows (sum = 120)
     ctx.execute_etl_sql(&format!(
         "COPY (SELECT 2::BIGINT AS id, 20::BIGINT AS val UNION ALL SELECT 5::BIGINT, 100::BIGINT) \
-         TO '{loc}' (FORMAT ICEBERG, MODE 'overwrite')"
+         TO '{loc}' (FORMAT ICEBERG, OVERWRITE TRUE)"
     ))
     .unwrap();
     let s3 = current_snapshot_id(&tbl_dir);
@@ -125,10 +125,8 @@ fn sql_iceberg_diff_end_to_end_and_pure_replace() {
     );
 
     // 5. Append one more file then run OPTIMIZE TABLE (creates a pure replace snapshot S5).
-    ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 6::BIGINT AS id, 50::BIGINT AS val) TO '{loc}' (FORMAT ICEBERG, MODE 'append')"
-    ))
-    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO events VALUES (6, 50)")
+        .unwrap();
     let s4 = current_snapshot_id(&tbl_dir);
     ctx.execute_etl_sql(&format!("OPTIMIZE TABLE '{loc}'"))
         .unwrap();

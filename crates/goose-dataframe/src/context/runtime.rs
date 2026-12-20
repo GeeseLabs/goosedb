@@ -859,7 +859,7 @@ impl SessionContext {
                 .catalog_schemas(database.as_deref())?
                 .into_iter()
                 .map(|(catalog, namespace)| {
-                    vec![ScalarValue::Utf8(namespace), ScalarValue::Utf8(catalog)]
+                    vec![ScalarValue::Utf8(catalog), ScalarValue::Utf8(namespace)]
                 })
                 .collect(),
             ContextStatement::ShowViewsFrom {

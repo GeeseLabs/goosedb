@@ -95,13 +95,13 @@ fn builtin_sample_catalog_lists_names_and_rejects_writes() {
 #[test]
 fn sample_queries_use_session_tables_and_explicit_mounts_first() {
     let mut ctx = SessionContext::new();
-    let builtin = rows_for(&mut ctx, "CALL tpch(6)");
+    let builtin = rows_for(&mut ctx, "CALL sample_query('tpch', 6)");
     assert!(!builtin[0][0].is_null());
     ctx.execute_etl_sql(
         "CREATE TEMP TABLE lineitem AS SELECT * FROM sample.tpch.lineitem WHERE FALSE",
     )
     .unwrap();
-    assert!(rows_for(&mut ctx, "CALL tpch(6)")[0][0].is_null());
+    assert!(rows_for(&mut ctx, "CALL sample_query('tpch', 6)")[0][0].is_null());
     ctx.execute_etl_sql("DROP TABLE lineitem").unwrap();
     ctx.edit_workspace(
         r#"[defaults]
@@ -112,7 +112,7 @@ dataset="tpch"
 sf=0"#,
     )
     .unwrap();
-    assert!(rows_for(&mut ctx, "CALL tpch(6)")[0][0].is_null());
+    assert!(rows_for(&mut ctx, "CALL sample_query('tpch', 6)")[0][0].is_null());
     ctx.edit_workspace(
         r#"[catalogs.sample]
 type="sample"
@@ -123,10 +123,10 @@ dataset="market""#,
         ctx.execute_etl_sql("SELECT * FROM sample.tpch.lineitem")
             .is_err()
     );
-    assert!(ctx.execute_etl_sql("CALL tpch(6)").is_err());
+    assert!(ctx.execute_etl_sql("CALL sample_query('tpch', 6)").is_err());
     assert!(!rows_for(&mut ctx, "SELECT * FROM sample.trades LIMIT 1").is_empty());
     ctx.edit_workspace("{}").unwrap();
-    assert_eq!(rows_for(&mut ctx, "CALL tpch(6)"), builtin);
+    assert_eq!(rows_for(&mut ctx, "CALL sample_query('tpch', 6)"), builtin);
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn sample_import_preflights_conflicts_and_respects_target_options() {
     let mut ctx = SessionContext::new();
     ctx.execute_etl_sql("CREATE TEMP TABLE a_nation_b AS SELECT 99 AS n")
         .unwrap();
-    let load = "CALL dbgen(0.01, tables = ('region', 'nation'), prefix = 'a_', suffix = '_b'";
+    let load = "CALL load_sample('tpch', 0.01, tables = ('region', 'nation'), prefix = 'a_', suffix = '_b'";
     let err = ctx.execute_etl_sql(&format!("{load})")).unwrap_err();
     assert!(err.message.contains("a_nation_b"));
     assert!(!ctx.catalog().contains_key("a_region_b"));
@@ -236,13 +236,13 @@ seed=42"#,
     )
     .unwrap();
     let err = ctx
-        .execute_etl_sql("CALL dbgen(0.01, prefix = 'missing_')")
+        .execute_etl_sql("CALL load_sample('tpch', 0.01, prefix = 'missing_')")
         .unwrap_err();
     assert!(err.message.contains("read-only mount"));
     assert!(ctx.table_schema("missing_region").is_none());
     let err = ctx
         .execute_etl_sql(
-            "CALL dbgen(0.01, table = 'region', prefix = 'other_', DATABASE = TPCH, temp = true)",
+            "CALL load_sample('tpch', 0.01, table = 'region', prefix = 'other_', DATABASE = TPCH, temp = true)",
         )
         .unwrap_err();
     assert!(err.message.contains("read-only mount"));
@@ -268,22 +268,22 @@ fn sample_scan_functions_and_zero_scale_work_under_confined_policy() {
             0,
         ),
         (
-            "SELECT count(*) FROM tpch('lineitem', scale_factor = 0.01, seed => 42)",
+            "SELECT count(*) FROM sample('tpch', 'lineitem', scale_factor = 0.01, seed => 42)",
             60_000,
         ),
         ("SELECT count(*) FROM sample_datasets()", 3),
-        ("SELECT count(*) FROM tpch_queries()", 22),
+        ("SELECT count(*) FROM sample_queries('tpch')", 22),
         ("SELECT count(*) FROM sample_queries()", 30),
         ("SELECT count(*) FROM sample_queries('market')", 4),
     ] {
         assert_eq!(rows_for(&mut ctx, sql)[0][0], ScalarValue::Int64(expected));
     }
     assert!(
-        ctx.execute_etl_sql("SELECT * FROM tpch('region', sf => 1001)")
+        ctx.execute_etl_sql("SELECT * FROM sample('tpch', 'region', sf => 1001)")
             .is_err()
     );
     assert!(
-        ctx.execute_etl_sql("CALL dbgen(0, location = '/tmp/sample-write-denied')")
+        ctx.execute_etl_sql("CALL load_sample('tpch', 0, location = '/tmp/sample-write-denied')")
             .is_err()
     );
     assert!(ctx.catalog().is_empty());
@@ -297,7 +297,7 @@ fn sample_load_writes_goose_directory_and_single_parquet_targets() {
     let results = rows_for(
         &mut ctx,
         &format!(
-            "CALL dbgen(0.01, tables = ('region', 'nation'), format = 'goose', location = '{}')",
+            "CALL load_sample('tpch', 0.01, tables = ('region', 'nation'), format = 'goose', location = '{}')",
             goose_dir.display()
         ),
     );
@@ -314,7 +314,7 @@ fn sample_load_writes_goose_directory_and_single_parquet_targets() {
     let results = rows_for(
         &mut ctx,
         &format!(
-            "CALL dbgen(0.01, table = 'region', prefix = 'pq_', location = '{}')",
+            "CALL load_sample('tpch', 0.01, table = 'region', prefix = 'pq_', location = '{}')",
             path.display()
         ),
     );
@@ -325,7 +325,7 @@ fn sample_load_writes_goose_directory_and_single_parquet_targets() {
     let results = rows_for(
         &mut ctx,
         &format!(
-            "CALL dbgen(0.01, table = 'region', prefix = 'lake_', location = '{}')",
+            "CALL load_sample('tpch', 0.01, table = 'region', prefix = 'lake_', location = '{}')",
             root.display()
         ),
     );
@@ -341,8 +341,8 @@ fn sample_load_writes_goose_directory_and_single_parquet_targets() {
 fn sample_load_rejects_invalid_destinations_and_qualifies_active_database() {
     let mut ctx = SessionContext::new();
     for sql in [
-        "CALL dbgen(0, table = 'region', format = 'parquet')",
-        "CALL dbgen(0, table = 'region', database = MISSING)",
+        "CALL load_sample('tpch', 0, table = 'region', format = 'parquet')",
+        "CALL load_sample('tpch', 0, table = 'region', database = MISSING)",
     ] {
         assert!(ctx.execute_etl_sql(sql).is_err(), "{sql}");
     }
@@ -363,7 +363,10 @@ dataset="tpch""#,
         root.to_string_lossy().replace('\\', "\\\\")
     ))
     .unwrap();
-    let rows = rows_for(&mut ctx, "CALL dbgen(0, table = 'region', schema = TPCH)");
+    let rows = rows_for(
+        &mut ctx,
+        "CALL load_sample('tpch', 0, table = 'region', schema = TPCH)",
+    );
     assert_eq!(rows[0][0].to_string(), "lake.tpch.region");
     assert!(root.join("tpch/region/metadata").is_dir());
     std::fs::remove_dir_all(root).unwrap();
@@ -375,7 +378,7 @@ fn sample_import_preflights_all_physical_target_conflicts() {
     let root = std::env::temp_dir().join(goose_io::new_run_id());
     std::fs::create_dir_all(&root).unwrap();
     let file = root.join("sample.parquet");
-    let start = "CALL dbgen(0, tables = ('region', 'nation')";
+    let start = "CALL load_sample('tpch', 0, tables = ('region', 'nation')";
     let sql = format!("{start}, location = '{}')", file.display());
     assert!(
         ctx.execute_etl_sql(&sql)

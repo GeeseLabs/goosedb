@@ -670,8 +670,8 @@ pub fn help(topic: &str) -> exn::Result<String, CliError> {
         "\nSamples\n",
         "  SELECT * FROM sample_datasets()\n",
         "  SELECT * FROM sample_queries('telemetry')\n",
-        "  CALL tpch(6); SELECT * FROM sample.market.trades LIMIT 5;\n",
-        "  CALL dbgen(sf = 0.01) materializes TPC-H tables in a writable warehouse or standalone session.\n",
+        "  CALL sample_query('tpch', 6); SELECT * FROM sample.market.trades LIMIT 5;\n",
+        "  CALL load_sample('tpch', sf = 0.01) materializes TPC-H tables in a writable warehouse or standalone session.\n",
     ));
     Ok(text)
 }

@@ -131,7 +131,7 @@ fn sample_load_parses_keyword_options_and_aliases() {
     assert!(!mutates_temp_tables(sql));
 
     let SqlStatement::LoadSample(spec) = sql_to_plan(
-        r#"CALL dbgen(scale_factor = -0.0, table = 'orders', temporary => true,
+        r#"CALL load_sample('tpch', scale_factor = -0.0, table = 'orders', temporary => true,
             if_not_exists = true, catalog = "Demo", schema = 'Reporting')"#,
         &catalog,
     )
@@ -145,53 +145,57 @@ fn sample_load_parses_keyword_options_and_aliases() {
     assert_eq!(spec.tables.unwrap(), ["orders"]);
     assert!(spec.if_not_exists);
     assert!(spec.temporary);
-    assert!(mutates_temp_tables("CALL dbgen(temp = true)"));
-    assert!(mutates_temp_tables("CALL dbgen(format = 'temp')"));
-    assert!(mutates_temp_tables("CALL dbgen(format => 'memory')"));
+    assert!(mutates_temp_tables("CALL load_sample('tpch', temp = true)"));
     assert!(mutates_temp_tables(
-        "CALL dbgen(temp = true, format = 'memory')"
+        "CALL load_sample('tpch', format = 'temp')"
+    ));
+    assert!(mutates_temp_tables(
+        "CALL load_sample('tpch', format => 'memory')"
+    ));
+    assert!(mutates_temp_tables(
+        "CALL load_sample('tpch', temp = true, format = 'memory')"
     ));
     assert!(!mutates_temp_tables(
-        "CALL dbgen(temporary = false, format = 'temp')"
+        "CALL load_sample('tpch', temporary = false, format = 'temp')"
     ));
-    assert!(!mutates_temp_tables("CALL dbgen()"));
+    assert!(!mutates_temp_tables("CALL load_sample('tpch')"));
 }
 
 #[test]
 fn sample_calls_enforce_syntax_and_read_only_routes() {
     let catalog = SampleCatalog::default();
     for sql in [
-        "CALL dbgen()",
-        "CALL DBGEN(sf = 1000)",
-        "CALL dbgen(temp = false, format = 'goose')",
+        "CALL load_sample('tpch')",
+        "CALL LOAD_SAMPLE('tpch', sf = 1000)",
+        "CALL load_sample('tpch', temp = false, format = 'goose')",
         "CALL load_sample('unknown', sf = 0.25)",
     ] {
         assert!(validate_sql_syntax(sql).is_ok(), "{sql}");
         assert!(validate_read_only_sql(sql).is_err(), "{sql}");
     }
     for sql in [
-        "EXPLAIN CALL dbgen()",
+        "EXPLAIN CALL load_sample('tpch')",
         "EXPLAIN ANALYZE CALL load_sample('market')",
-        "CALL dbgen(sf = -1)",
-        "CALL dbgen(sf = 1001)",
-        "CALL dbgen(sf = 1e1000)",
-        "CALL dbgen(sf = NaN)",
-        "CALL dbgen(seed = -1)",
-        "CALL dbgen(seed = 18446744073709551616)",
-        "CALL dbgen(overwrite = true, if_not_exists = true)",
-        "CALL dbgen(temp = true, format = 'goose')",
-        "CALL dbgen(temp = false, format = 'memory')",
-        "CALL dbgen(format = 'temp', temporary = false)",
-        "CALL dbgen(temp = true, location = 'test.goose')",
-        "CALL dbgen(format = 'memory', location = 'test.goose')",
-        "CALL dbgen(format = 'csv')",
-        "CALL dbgen(0.01, scale_factor = 0.02)",
-        "CALL dbgen(table = 'orders', tables = 'lineitem')",
-        "CALL dbgen(catalog = t, database = t)",
-        "CALL dbgen(sf = 0.01, trailing = true)",
-        "CALL dbgen(tables = [])",
-        "CALL tpch(0)",
-        "CALL tpch(1.2)",
+        "CALL load_sample('tpch', sf = -1)",
+        "CALL load_sample('tpch', sf = 1001)",
+        "CALL load_sample('tpch', sf = 1e1000)",
+        "CALL load_sample('tpch', sf = NaN)",
+        "CALL load_sample('tpch', seed = -1)",
+        "CALL load_sample('tpch', seed = 18446744073709551616)",
+        "CALL load_sample('tpch', overwrite = true, if_not_exists = true)",
+        "CALL load_sample('tpch', temp = true, format = 'goose')",
+        "CALL load_sample('tpch', temp = false, format = 'memory')",
+        "CALL load_sample('tpch', format = 'temp', temporary = false)",
+        "CALL load_sample('tpch', temp = true, location = 'test.goose')",
+        "CALL load_sample('tpch', format = 'memory', location = 'test.goose')",
+        "CALL load_sample('tpch', format = 'csv')",
+        "CALL load_sample('tpch', 0.01, scale_factor = 0.02)",
+        "CALL load_sample('tpch', table = 'orders', tables = 'lineitem')",
+        "CALL load_sample('tpch', catalog = t, database = t)",
+        "CALL load_sample('tpch', sf = 0.01, trailing = true)",
+        "CALL load_sample('tpch', tables = [])",
+        "CALL sample_query('tpch', 0)",
+        "CALL sample_query('tpch', 1.2)",
         "CALL load_sample('dataset?seed=3')",
     ] {
         validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -200,28 +204,30 @@ fn sample_calls_enforce_syntax_and_read_only_routes() {
     }
     for sql in [
         "CALL something_else(1)",
-        "CALL dbgen(sf = 0.01,)",
-        "CALL dbgen(tables = ['lineitem', 'orders'))",
-        "CALL dbgen(); SELECT 1",
-        "CALL dbgen() nonsense",
-        "EXPLAIN VERBOSE VERBOSE CALL tpch(6)",
+        "CALL dbgen(sf = 0.01)",
+        "CALL tpch(6)",
+        "CALL load_sample('tpch', sf = 0.01,)",
+        "CALL load_sample('tpch', tables = ['lineitem', 'orders'))",
+        "CALL load_sample('tpch'); SELECT 1",
+        "CALL load_sample('tpch') nonsense",
+        "EXPLAIN VERBOSE VERBOSE CALL sample_query('tpch', 6)",
     ] {
         assert!(validate_sql_syntax(sql).is_err(), "{sql}");
         assert!(validate_read_only_sql(sql).is_err(), "{sql}");
     }
     for sql in [
         "CALL load_sample('unknown')",
-        "CALL dbgen(table = 'not_tpch')",
-        "CALL dbgen(format = 'not_registered')",
-        "CALL tpch(99)",
+        "CALL load_sample('tpch', table = 'not_tpch')",
+        "CALL load_sample('tpch', format = 'not_registered')",
+        "CALL sample_query('tpch', 99)",
     ] {
         validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert!(sql_to_plan(sql, &catalog).is_err(), "{sql}");
     }
     for sql in [
-        "CALL tpch(6)",
+        "CALL sample_query('tpch', 6)",
         "CALL sample_query('Telemetry', 1)",
-        "EXPLAIN VERBOSE ANALYZE CALL tpch(6)",
+        "EXPLAIN VERBOSE ANALYZE CALL sample_query('tpch', 6)",
         "EXPLAIN ANALYZE VERBOSE CALL sample_query('telemetry', 1);",
     ] {
         validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -245,7 +251,9 @@ fn sample_calls_enforce_syntax_and_read_only_routes() {
         assert_eq!(plan.schema().field(0).name, "sample_value", "{sql}");
     }
     // Unqualified tables inside a built-in sample query resolve through provider fallback.
-    let SqlStatement::Query(fallback_plan) = sql_to_plan("CALL tpch(7)", &catalog).unwrap() else {
+    let SqlStatement::Query(fallback_plan) =
+        sql_to_plan("CALL sample_query('tpch', 7)", &catalog).unwrap()
+    else {
         panic!("Expected fallback sample query plan");
     };
     assert_eq!(fallback_plan.referenced_tables(), ["fallback:tpch.orders"]);
@@ -255,10 +263,6 @@ fn sample_calls_enforce_syntax_and_read_only_routes() {
 fn sample_table_functions_pass_structured_specs_to_provider() {
     let catalog = SampleCatalog::default();
     for (function, expected) in [
-        (
-            "tpch_queries()",
-            TableFunctionSpec::SampleCatalog(SampleCatalogKind::TpchQueries),
-        ),
         (
             "sample_datasets()",
             TableFunctionSpec::SampleCatalog(SampleCatalogKind::SampleDatasets),
@@ -274,7 +278,7 @@ fn sample_table_functions_pass_structured_specs_to_provider() {
             }),
         ),
         (
-            "tpch('Orders')",
+            "sample('tpch', 'Orders')",
             TableFunctionSpec::Sample {
                 dataset: "tpch".into(),
                 table: "orders".into(),
@@ -283,7 +287,7 @@ fn sample_table_functions_pass_structured_specs_to_provider() {
             },
         ),
         (
-            "tpch('orders', 0.02, 42)",
+            "sample('tpch', 'orders', 0.02, 42)",
             TableFunctionSpec::Sample {
                 dataset: "tpch".into(),
                 table: "orders".into(),
@@ -292,7 +296,7 @@ fn sample_table_functions_pass_structured_specs_to_provider() {
             },
         ),
         (
-            "tpch('orders', 0.02, seed => 42)",
+            "sample('tpch', 'orders', 0.02, seed => 42)",
             TableFunctionSpec::Sample {
                 dataset: "tpch".into(),
                 table: "orders".into(),
@@ -301,7 +305,7 @@ fn sample_table_functions_pass_structured_specs_to_provider() {
             },
         ),
         (
-            "tpch('lineitem', sf = 0.1, seed => 18446744073709551615)",
+            "sample('tpch', 'lineitem', sf = 0.1, seed => 18446744073709551615)",
             TableFunctionSpec::Sample {
                 dataset: "tpch".into(),
                 table: "lineitem".into(),
@@ -328,26 +332,34 @@ fn sample_table_functions_pass_structured_specs_to_provider() {
         };
         assert_eq!(catalog.seen_specs.borrow().as_slice(), &[expected], "{sql}");
     }
+    for removed in [
+        "SELECT * FROM tpch('orders')",
+        "SELECT * FROM tpch_queries()",
+    ] {
+        assert!(sql_to_plan(removed, &catalog).is_err(), "{removed}");
+    }
     for func in [
         "sample_datasets('telemetry')",
         "sample()",
         "sample('telemetry?/seed', 'users')",
-        "tpch('orders', sf => -1)",
-        "tpch('orders', sf = 1e1000)",
-        "tpch('orders', 0.2, sf = 0.1)",
-        "tpch('orders', sf => 0.2, scale_factor = 0.1)",
-        "tpch('orders', seed => -1)",
-        "tpch('orders', seed => 42, 0.02)",
+        "sample('tpch', 'orders', sf => -1)",
+        "sample('tpch', 'orders', sf = 1e1000)",
+        "sample('tpch', 'orders', 0.2, sf = 0.1)",
+        "sample('tpch', 'orders', sf => 0.2, scale_factor = 0.1)",
+        "sample('tpch', 'orders', seed => -1)",
+        "sample('tpch', 'orders', seed => 42, 0.02)",
         "sample('telemetry', 'events', seed = 7, 0.05)",
-        "tpch('orders', seed := 1)",
-        "tpch('orders', unknown => 1)",
+        "sample('tpch', 'orders', seed := 1)",
+        "sample('tpch', 'orders', unknown => 1)",
     ] {
         let sql = format!("SELECT * FROM {func}");
         assert!(sql_to_plan(&sql, &catalog).is_err(), "{sql}");
     }
-    let SqlStatement::Query(plan) =
-        sql_to_plan("SELECT sample_column FROM tpch('orders') AS s", &catalog).unwrap()
-    else {
+    let SqlStatement::Query(plan) = sql_to_plan(
+        "SELECT sample_column FROM sample('tpch', 'orders') AS s",
+        &catalog,
+    )
+    .unwrap() else {
         panic!("Expected a projected query plan");
     };
     assert_eq!(plan.schema().field(0).name, "sample_column");

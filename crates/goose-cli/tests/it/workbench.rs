@@ -188,7 +188,7 @@ fn scratch_results_are_reusable_by_id_and_file() {
             "--param",
             "min=2",
             "-c",
-            "SELECT id FROM sales WHERE id >= :min ORDER BY id",
+            "SELECT id FROM sales WHERE id >= $min ORDER BY id",
         ],
     );
     assert_eq!(first["rows"], json!([[2], [3]]));
@@ -250,7 +250,7 @@ fn scratch_results_are_reusable_by_id_and_file() {
 fn named_values_are_literal_and_reusable_across_script_statements() {
     let home = CliFixture::new();
     let root = &home.0;
-    let sql = "-- :ignored\nSELECT :n+1 AS x, $label AS label; SELECT $n*2 AS x, ':n' AS label, :flag AS flag, :absent AS absent";
+    let sql = "-- $ignored\nSELECT $n+1 AS x, $label AS label; SELECT $n*2 AS x, '$n' AS label, $flag AS flag, $absent AS absent";
     fs::write(root.join("batch.sql"), sql).unwrap();
     let label = "O'Brien; SELECT 999 --";
     for source in [["-f", "batch.sql"], ["-c", sql]] {
@@ -279,18 +279,18 @@ fn named_values_are_literal_and_reusable_across_script_statements() {
             .collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["rows"], json!([[8, label]]));
-        assert_eq!(rows[1]["rows"], json!([[14, ":n", true, null]]));
+        assert_eq!(rows[1]["rows"], json!([[14, "$n", true, null]]));
         assert!(rows.iter().all(|r| r["summary"]["wall_ms"].is_number()));
     }
     for arg in ["bad", "n=3", "n=[1]", "password=sample"] {
         let out = goose(root)
-            .args(["--param", "n=1", "--param", arg, "-c", "SELECT :n"])
+            .args(["--param", "n=1", "--param", arg, "-c", "SELECT $n"])
             .output()
             .unwrap();
         assert!(!out.status.success(), "{arg}");
     }
     let out = goose(root)
-        .args(["--param", "n=1", "-c", "SELECT :n; SELECT :missing"])
+        .args(["--param", "n=1", "-c", "SELECT $n; SELECT $missing"])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -409,7 +409,7 @@ fn remote_job_can_feed_multiple_parameterized_queries() {
             "--param",
             "x=2",
             "-c",
-            "SELECT n+:x AS v FROM prior; SELECT n*$x AS v FROM prior",
+            "SELECT n+$x AS v FROM prior; SELECT n*$x AS v FROM prior",
         ],
     );
     let rows: Vec<Value> = String::from_utf8(out.stdout)

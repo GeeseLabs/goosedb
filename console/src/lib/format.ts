@@ -78,14 +78,14 @@ export const SQL_SNIPPETS: SqlSnippet[] = [
     category: "Quick Start",
     label: "TPC-H Q6",
     description: "Built-in vectorized lineitem scan",
-    sql: "CALL tpch(6);",
+    sql: "CALL sample_query('tpch', 6);",
   },
   {
     id: "explain-q6",
     category: "Quick Start",
     label: "Explain Analyze Q6",
     description: "White-box operator profile & execution trace",
-    sql: "EXPLAIN ANALYZE CALL tpch(6);",
+    sql: "EXPLAIN ANALYZE CALL sample_query('tpch', 6);",
   },
   {
     id: "sample-query",

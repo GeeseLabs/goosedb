@@ -121,65 +121,12 @@ pub fn bind_named_literals_mapped(
     sql: &str,
     mut literal: impl FnMut(&str) -> exn::Result<String, SqlError>,
 ) -> exn::Result<BoundSql<'_>, SqlError> {
-    let mut brackets = Vec::new();
-    let mut may_subscript = false;
-    rewrite(sql, |t, rest| {
-        if t.kind == Kind::Trivia {
+    rewrite(sql, |t, _| {
+        if t.kind != Kind::Parameter {
             return Ok(None);
         }
-        match t.text {
-            "[" => brackets.push(may_subscript),
-            "(" => brackets.push(false),
-            "]" | ")" => {
-                brackets.pop();
-            }
-            _ => {}
-        }
-        may_subscript = match t.kind {
-            Kind::Identifier
-            | Kind::String
-            | Kind::NationalString
-            | Kind::Hex
-            | Kind::EscapedString
-            | Kind::Number
-            | Kind::Parameter => true,
-            Kind::Word => ![
-                "SELECT",
-                "ARRAY",
-                "WHERE",
-                "WHEN",
-                "THEN",
-                "ELSE",
-                "BY",
-                "AS",
-                "AND",
-                "OR",
-                "IN",
-                "RETURNING",
-                "DISTINCT",
-                "ALL",
-            ]
-            .iter()
-            .any(|k| t.text.eq_ignore_ascii_case(k)),
-            _ => matches!(t.text, "]" | ")"),
-        };
-        let (name, end) = if t.kind == Kind::Parameter {
-            (&t.text[1..], t.span.end)
-        } else if t.text == ":" && brackets.last() != Some(&true) {
-            let Some(next) = rest.peek().filter(|n| n.kind == Kind::Word) else {
-                return Ok(None);
-            };
-            let name = next.text;
-            let end = next.span.end;
-            if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                return Ok(None);
-            }
-            rest.next();
-            may_subscript = true;
-            (name, end)
-        } else {
-            return Ok(None);
-        };
+        let name = &t.text[1..];
+        let end = t.span.end;
         if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Ok(None);
         }

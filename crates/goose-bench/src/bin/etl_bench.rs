@@ -452,7 +452,7 @@ fn run_adaptive_copy(
     profile_name: &str,
 ) -> exn::Result<(f64, SinkCommitSummary), BenchError> {
     let sql = format!(
-        "COPY ({WORKLOAD_A_SELECT}) TO '{}' (FORMAT PARQUET, PROFILE '{profile_name}', MODE 'overwrite')",
+        "COPY ({WORKLOAD_A_SELECT}) TO '{}' (FORMAT PARQUET, PROFILE '{profile_name}', OVERWRITE TRUE)",
         out_dir.display()
     );
     let t0 = Instant::now();
@@ -834,7 +834,7 @@ fn run_workload_b(
 
     let ice_dir = base_out.join("workload_b_iceberg_v3");
     let ctas_sql = format!(
-        "CREATE OR REPLACE TABLE fact_iceberg LOCATION '{}' OPTIONS (FORMAT 'iceberg', PROFILE 'balanced') AS \
+        "CREATE OR REPLACE TABLE fact_iceberg LOCATION '{}' WITH (FORMAT 'iceberg', PROFILE 'balanced') AS \
          SELECT l.lo_orderkey, l.lo_orderdate, l.lo_partkey, l.lo_custkey, \
                 l.lo_revenue, l.lo_quantity, d.d_year, c.c_region \
          FROM lineorder l \
@@ -977,7 +977,7 @@ fn run_workload_b(
         "COPY (SELECT l.lo_orderkey, l.lo_revenue, d.d_year \
                FROM lineorder l JOIN ddate d ON l.lo_orderdate = d.d_datekey \
                WHERE d.d_year = 1995 LIMIT 50000) \
-         TO '{}' (FORMAT ICEBERG, FORMAT_VERSION 2, PROFILE 'balanced', MODE 'overwrite')",
+         TO '{}' (FORMAT ICEBERG, FORMAT_VERSION 2, PROFILE 'balanced', OVERWRITE TRUE)",
         ice_v2_dir.display()
     );
     let _ = ctx
@@ -1078,7 +1078,7 @@ fn run_workload_c(
                JOIN ddate d ON l.lo_orderdate = d.d_datekey \
                JOIN customer c ON l.lo_custkey = c.c_custkey \
                WHERE d.d_year IN (1993, 1994, 1995)) \
-         TO '{}' (FORMAT PARQUET, PROFILE 'balanced', MODE 'overwrite', PARTITION_BY (d_year))",
+         TO '{}' (FORMAT PARQUET, PROFILE 'balanced', OVERWRITE TRUE, PARTITION_BY (d_year))",
         part_dir.display()
     );
     let t0 = Instant::now();

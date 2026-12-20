@@ -61,7 +61,7 @@ with pygoose.Flock("analytics", threads=2, memory_limit="2GiB") as pool:
 ```python
 import pygoose
 print(pygoose.version())
-q6 = pygoose.sql("CALL tpch(6)").to_pylist()
+q6 = pygoose.sql("CALL sample_query('tpch', 6)").to_pylist()
 with pygoose.connect(":memory:", workspace='[defaults]\ntimezone = "UTC"', memory_limit_bytes=256 * 1024 * 1024,
                    num_threads=4, scratch_dir="/tmp/goose-cache", read_only=False,
                    tenant_id="analytics") as db:
@@ -76,7 +76,7 @@ with pygoose.connect(":memory:", workspace='[defaults]\ntimezone = "UTC"', memor
 
 - `params` binds mapping (`$name`) or positional (`$1`, `$2`, ...) parameters supporting `None`, `bool`, finite `int`/`float`, `bytes`, `Decimal`, `date`, `datetime`, `UUID`, and `list`; `sql(...)` runs semicolon-separated SQL scripts in order and returns the last statement's result (`RemoteSession` also exposes `.mount()` / `.unmount()`).
 - `workspace` accepts a `Goosefile` path or inline TOML, JSON or YAML; `scratch_dir` isolates spill and disk cache per `connect()` call; `.tenant_id` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`, default `"default"`) is immutable from SQL.
-- `read_only=True` blocks writes (`CREATE TABLE`, `INSERT`, `COPY`, `DROP`, `CALL dbgen`, `CALL load_sample`) while permitting `import_arrow_stream` and `sample.*` reads.
+- `read_only=True` blocks writes (`CREATE TABLE`, `INSERT`, `COPY`, `DROP`, `CALL load_sample`) while permitting `import_arrow_stream` and `sample.*` reads.
 
 ## Results & Arrow / Polars Interop
 

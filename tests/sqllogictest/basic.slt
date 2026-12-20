@@ -76,19 +76,27 @@ unknown
 statement error
 SELECT 1 HAVING FALSE
 
-statement error
-SELECT DISTINCT ON (column1) * FROM (VALUES (1),(2))
+query I rowsort
+SELECT DISTINCT ON (column1) * FROM (VALUES (1),(2),(1))
+----
+1
+2
 
 query I nosort
 SELECT * EXCLUDE (column1) FROM (VALUES (1,2))
 ----
 2
 
-statement error
-SELECT column1 FROM (VALUES (1),(2)) FETCH FIRST 1 ROW ONLY
+query I
+SELECT column1 FROM (VALUES (1),(2)) ORDER BY column1 FETCH FIRST 1 ROW ONLY
+----
+1
 
-statement error
+query II rowsort
 SELECT 1 AS a, 2 AS b UNION ALL BY NAME SELECT 3 AS b, 4 AS a
+----
+1 2
+4 3
 
 query TTTT nosort
 SELECT SUBSTRING('猫abc' FROM 2 FOR 2), SUBSTR('abcd',0,2), CONCAT('a', NULL, 'b'), 'a' || CAST(NULL AS VARCHAR)

@@ -17,14 +17,12 @@ use crate::SourceSpan;
 
 #[derive(Debug, Clone, Copy)]
 pub enum SampleProcedure {
-    Dbgen,
     LoadSample,
-    Tpch,
     SampleQuery,
 }
 impl SampleProcedure {
     pub fn writes_tables(self) -> bool {
-        matches!(self, Self::Dbgen | Self::LoadSample)
+        matches!(self, Self::LoadSample)
     }
 }
 

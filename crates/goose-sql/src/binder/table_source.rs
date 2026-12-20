@@ -19,7 +19,6 @@ use goose_ir::Schema;
 /// Built-in metadata table functions exposed by a sample dataset provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SampleCatalogKind {
-    TpchQueries,
     SampleDatasets,
     SampleQueries { dataset: Option<String> },
 }

@@ -190,7 +190,7 @@ async fn distributed_two_worker_variant_groupby_join_order_and_iceberg_v3_ctas_e
     let ctas_sql = format!(
         "CREATE TABLE variant_events \
          LOCATION '{table_loc}' \
-         OPTIONS (FORMAT = 'iceberg', FORMAT_VERSION = '3') \
+         WITH (FORMAT = 'iceberg', FORMAT_VERSION = '3') \
          AS SELECT id, doc, k, val FROM events"
     );
     let cp_q3 = cp.clone();

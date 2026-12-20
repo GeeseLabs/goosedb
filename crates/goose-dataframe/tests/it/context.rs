@@ -132,16 +132,16 @@ fn single_table_goose_files_and_directory_datasets_round_trip() {
     };
     assert_eq!(schema.field(0).name, "column_name");
     assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 2);
-    // Single `.goose` files are strictly immutable: APPEND fails, OVERWRITE succeeds.
+    // Single `.goose` files reject overwrite=false when existing, and overwrite=true replaces.
     assert!(
         ctx.execute_etl_sql(&format!(
-            "COPY (SELECT 9::BIGINT AS id, 'new' AS label) TO '{}' (FORMAT GOOSE, MODE 'append')",
+            "COPY (SELECT 9::BIGINT AS id, 'new' AS label) TO '{}' (FORMAT GOOSE, OVERWRITE FALSE)",
             path.display()
         ))
         .is_err()
     );
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 9::BIGINT AS id, 'new' AS label) TO '{}' (FORMAT GOOSE, MODE 'overwrite')",
+        "COPY (SELECT 9::BIGINT AS id, 'new' AS label) TO '{}' (FORMAT GOOSE, OVERWRITE TRUE)",
         path.display()
     ))
     .unwrap();
@@ -154,19 +154,16 @@ fn single_table_goose_files_and_directory_datasets_round_trip() {
         [ScalarValue::Int64(9)]
     );
 
-    // Multi-part `.goose` directory datasets support APPEND + direct directory scans.
+    // Multi-part `.goose` directory datasets support INSERT INTO append + direct directory scans.
     let ds_dir = dir.join("exported");
-    ctx.fixture_output(&format!(
-        "COPY (SELECT id FROM '{}') TO '{}' (FORMAT GOOSE)",
-        path.display(),
-        ds_dir.display()
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE exported USING GOOSE LOCATION '{}' AS SELECT id FROM '{}'",
+        ds_dir.display(),
+        path.display()
     ))
     .unwrap();
-    ctx.fixture_output(&format!(
-        "COPY (SELECT 10::BIGINT AS id) TO '{}' (FORMAT GOOSE, MODE 'append')",
-        ds_dir.display()
-    ))
-    .unwrap();
+    ctx.execute_etl_sql("INSERT INTO exported SELECT 10::BIGINT AS id")
+        .unwrap();
     assert_eq!(
         ctx.fixture_query(&format!("SELECT sum(id) FROM '{}'", ds_dir.display()))
             .unwrap()
@@ -307,7 +304,7 @@ fn temp_table_lifecycle_reorders_values_and_respects_memory_limit() {
             .is_err()
     );
     assert!(
-        ctx.execute_etl_sql("CREATE TEMP TABLE invalid(a INT) PARTITIONED BY (a)")
+        ctx.execute_etl_sql("CREATE TEMP TABLE invalid(a INT) PARTITION BY (a)")
             .is_err()
     );
     ctx.execute_etl_sql(
@@ -323,7 +320,11 @@ fn temp_table_lifecycle_reorders_values_and_respects_memory_limit() {
     let SqlOutput::Rows { batches, .. } = ctx.fixture_output("SHOW TABLES").unwrap() else {
         panic!()
     };
-    assert_eq!(batches[0].get_row(0)[1], ScalarValue::Utf8("temp".into()));
+    assert_eq!(batches[0].get_row(0)[0], ScalarValue::Utf8("t".into()));
+    assert_eq!(
+        batches[0].get_row(0)[1],
+        ScalarValue::Utf8("default".into())
+    );
     ctx.execute_etl_sql("DROP TEMP TABLE t; DROP TEMPORARY TABLE IF EXISTS t;")
         .unwrap();
     assert!(ctx.fixture_query("SELECT * FROM t").is_err());

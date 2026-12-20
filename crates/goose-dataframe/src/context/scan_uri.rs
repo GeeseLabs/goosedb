@@ -374,7 +374,6 @@ pub(super) fn encode_table_function_uri(
             Ok(uri)
         }
         TableFunctionSpec::SampleCatalog(kind) => Ok(match kind {
-            SampleCatalogKind::TpchQueries => "goose_scan://tpch_queries?".to_owned(),
             SampleCatalogKind::SampleDatasets => "goose_scan://sample_datasets?".to_owned(),
             SampleCatalogKind::SampleQueries { dataset: None } => {
                 "goose_scan://sample_queries?".to_owned()
@@ -620,7 +619,7 @@ fn parse_scan_uri_options(
                     ))
                 })?);
             }
-            "delim" | "quote" | "escape" if matches!(kind, "csv" | "tsv") => {
+            "delimiter" | "quote" | "escape" if matches!(kind, "csv" | "tsv") => {
                 let decoded = percent_decode_scan_param(v)?;
                 let [byte] = decoded.as_bytes() else {
                     exn::bail!(goose_io::IoError::invalid_sql(format!(
@@ -628,12 +627,17 @@ fn parse_scan_uri_options(
                     )));
                 };
                 match k {
-                    "delim" => text_options.delimiter = Some(*byte),
+                    "delimiter" => text_options.delimiter = Some(*byte),
                     "escape" => text_options.escape = Some(*byte),
                     _ => text_options.quote = *byte,
                 }
             }
-            "filename" if matches!(kind, "parquet" | "csv" | "tsv" | "jsonl" | "ndjson") => {
+            "filename"
+                if matches!(
+                    kind,
+                    "parquet" | "avro" | "csv" | "tsv" | "jsonl" | "ndjson"
+                ) =>
+            {
                 text_options.filename = v
                     .parse()
                     .map_err(|_| goose_io::IoError::invalid_sql("Invalid filename boolean"))?;
@@ -715,10 +719,8 @@ impl SessionContext {
                 query,
             )?));
         }
-        if matches!(
-            kind,
-            "sample" | "tpch_queries" | "sample_datasets" | "sample_queries"
-        ) && !query.split('&').any(|segment| segment.starts_with("uri="))
+        if matches!(kind, "sample" | "sample_datasets" | "sample_queries")
+            && !query.split('&').any(|segment| segment.starts_with("uri="))
         {
             return open_sample_scan(canonical_name, kind, query);
         }
@@ -911,7 +913,6 @@ fn open_sample_scan(
                 .unwrap_or(DEFAULT_SAMPLE_SEED);
             Arc::new(SampleTableSource::new(name, dataset, &table, sf, seed)?)
         }
-        "tpch_queries" if dataset.is_none() => Arc::new(SampleMetadataSource::tpch_queries(name)),
         "sample_datasets" if dataset.is_none() => Arc::new(SampleMetadataSource::datasets(name)),
         "sample_queries" => Arc::new(SampleMetadataSource::queries(name, dataset)),
         _ => exn::bail!(IoError::invalid_sql("Unexpected sample scan arguments")),

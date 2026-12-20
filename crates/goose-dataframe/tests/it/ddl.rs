@@ -75,7 +75,7 @@ fn iceberg_sql_create_insert_ctas_and_optimize_with_goose_data_files() {
     let mut session = SessionContext::new();
     session
         .execute_etl_sql(&format!(
-            "CREATE TABLE events(id BIGINT, label VARCHAR) USING ICEBERG LOCATION '{}' OPTIONS (\"write.format.default\" = 'goose', encoding.id = 'for', encoding.label = 'dictionary');
+            "CREATE TABLE events(id BIGINT, label VARCHAR) USING ICEBERG LOCATION '{}' WITH (\"write.format.default\" = 'goose', encoding.id = 'for', encoding.label = 'dictionary');
              INSERT INTO events VALUES (1, 'alpha'), (2, 'beta');
              INSERT INTO events VALUES (3, 'gamma');",
             empty_tbl.display()
@@ -117,7 +117,7 @@ fn iceberg_sql_create_insert_ctas_and_optimize_with_goose_data_files() {
 
     session
         .execute_etl_sql(&format!(
-            "CREATE TABLE events_ctas USING ICEBERG LOCATION '{}' OPTIONS (DATA_FORMAT = 'goose') AS SELECT id, label FROM events WHERE id >= 2",
+            "CREATE TABLE events_ctas USING ICEBERG LOCATION '{}' WITH (DATA_FORMAT = 'goose') AS SELECT id, label FROM events WHERE id >= 2",
             ctas_tbl.display()
         ))
         .unwrap();

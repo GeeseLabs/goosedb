@@ -449,16 +449,18 @@ read_only=false"#,
         seen,
         "schema inspection accessed the REST catalog"
     );
-    for (sql, expected) in [
-        ("SHOW CATALOGS", "sample"),
-        ("SHOW SCHEMAS IN sample", "tpch"),
-        ("SHOW NAMESPACES FROM reachable", "empty"),
+    for (sql, col, expected) in [
+        ("SHOW CATALOGS", 0, "sample"),
+        ("SHOW SCHEMAS IN sample", 1, "tpch"),
+        ("SHOW NAMESPACES FROM reachable", 1, "empty"),
         (
             "SELECT * FROM information_schema.tables WHERE table_catalog = 'sample' AND table_name = 'nation'",
+            0,
             "sample",
         ),
         (
             "SELECT column_name FROM information_schema.columns WHERE table_catalog = 'ledger' AND table_name = 'entries'",
+            0,
             "id",
         ),
     ] {
@@ -469,7 +471,7 @@ read_only=false"#,
         assert!(
             page["rows"]
                 .as_array()
-                .is_some_and(|rows| rows.iter().any(|r| r[0] == expected)),
+                .is_some_and(|rows| rows.iter().any(|r| r[col] == expected)),
             "{sql}: {page}"
         );
     }

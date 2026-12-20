@@ -71,7 +71,7 @@ fn serve_listen_aliases() {
 #[test]
 fn positional_sample_warehouses_and_calls_parse() {
     let warehouse = "sample://tpch?sf=0.01";
-    let call = "CALL tpch(6)";
+    let call = "CALL sample_query('tpch', 6)";
     let cli = parse_cli_from(["goose", warehouse, call]).unwrap();
     let Command::Sql(args) = cli.command else {
         panic!("Expected SQL command");

@@ -89,14 +89,14 @@ export function ClusterPage({
   const authRequired = Boolean(sb?.auth_required);
   const connectSnippets: Record<typeof qcTab, string> = {
     cli: authRequired
-      ? `goose sql --connect ${origin} --token "$GOOSE_TOKEN" -c "CALL tpch(6)"`
-      : `goose sql --connect ${origin} -c "CALL tpch(6)"`,
+      ? `goose sql --connect ${origin} --token "$GOOSE_TOKEN" -c "CALL sample_query('tpch', 6)"`
+      : `goose sql --connect ${origin} -c "CALL sample_query('tpch', 6)"`,
     python: authRequired
-      ? `import goose, os\ncon = goose.connect("${origin}", token=os.environ["GOOSE_TOKEN"])\ndf = con.sql("CALL tpch(6)").to_polars()`
-      : `import goose\ncon = goose.connect("${origin}")\ndf = con.sql("CALL tpch(6)").to_polars()`,
+      ? `import goose, os\ncon = goose.connect("${origin}", token=os.environ["GOOSE_TOKEN"])\ndf = con.sql("CALL sample_query('tpch', 6)").to_polars()`
+      : `import goose\ncon = goose.connect("${origin}")\ndf = con.sql("CALL sample_query('tpch', 6)").to_polars()`,
     http: authRequired
-      ? `curl -X POST ${origin}/api/v1/jobs -H "Authorization: Bearer $GOOSE_TOKEN" -H 'Content-Type: application/json' -d '{"sql":"CALL tpch(6)","wait_ms":5000}'`
-      : `curl -X POST ${origin}/api/v1/jobs -H 'Content-Type: application/json' -d '{"sql":"CALL tpch(6)","wait_ms":5000}'`,
+      ? `curl -X POST ${origin}/api/v1/jobs -H "Authorization: Bearer $GOOSE_TOKEN" -H 'Content-Type: application/json' -d "{\\"sql\\":\\"CALL sample_query('tpch', 6)\\",\\"wait_ms\\":5000}"`
+      : `curl -X POST ${origin}/api/v1/jobs -H 'Content-Type: application/json' -d "{\\"sql\\":\\"CALL sample_query('tpch', 6)\\",\\"wait_ms\\":5000}"`,
     worker: `goose worker --join ${origin} --cluster-token-file /etc/goose/cluster.token`,
   };
 

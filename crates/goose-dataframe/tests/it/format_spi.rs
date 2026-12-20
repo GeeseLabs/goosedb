@@ -89,7 +89,7 @@ impl crate::sql_fixture::FixtureQuery<'_> {
         self.copy_sql(
             format,
             &path.as_ref().to_string_lossy(),
-            "overwrite",
+            true,
             None,
             &options,
         )
@@ -98,15 +98,17 @@ impl crate::sql_fixture::FixtureQuery<'_> {
         &self,
         config: goose_io::SinkConfig,
     ) -> exn::Result<goose_io::SinkCommitSummary, goose_dataframe::DataFrameError> {
-        let mode = match config.write_mode {
-            goose_io::SinkWriteMode::Overwrite => "overwrite",
-            goose_io::SinkWriteMode::Append => "append",
-            goose_io::SinkWriteMode::ErrorIfExists => "error_if_exists",
+        let overwrite = match config.write_mode {
+            goose_io::SinkWriteMode::Overwrite => true,
+            goose_io::SinkWriteMode::ErrorIfExists => false,
+            goose_io::SinkWriteMode::Append => {
+                panic!("COPY TO does not support append; use INSERT INTO on a table")
+            }
         };
         self.copy_sql(
             config.custom_driver.as_deref().unwrap(),
             &config.target_location(),
-            mode,
+            overwrite,
             Some(config.max_file_size_bytes),
             &config.custom_options,
         )
@@ -115,13 +117,13 @@ impl crate::sql_fixture::FixtureQuery<'_> {
         &self,
         format: &str,
         path: &str,
-        mode: &str,
+        overwrite: bool,
         size: Option<u64>,
         options: &BTreeMap<String, String>,
     ) -> exn::Result<goose_io::SinkCommitSummary, goose_dataframe::DataFrameError> {
-        let mut opts = format!("FORMAT '{format}', MODE '{mode}'");
+        let mut opts = format!("FORMAT '{format}', OVERWRITE {overwrite}");
         if let Some(size) = size {
-            opts.push_str(&format!(", MAX_FILE_SIZE_BYTES {size}"));
+            opts.push_str(&format!(", MAX_FILE_SIZE {size}"));
         }
         for (k, v) in options {
             opts.push_str(&format!(
@@ -538,7 +540,6 @@ fn file_uri_custom_sinks_preserve_directory_modes() {
     ctx.register_format_driver(Arc::new(BcolDriver::default()))
         .unwrap();
     let first = ctx.fixture_query("SELECT CAST(1 AS BIGINT) AS id").unwrap();
-    let second = ctx.fixture_query("SELECT CAST(2 AS BIGINT) AS id").unwrap();
 
     let summary = first
         .copy_to("bcol", file_uri(&file), BTreeMap::new())
@@ -558,17 +559,28 @@ fn file_uri_custom_sinks_preserve_directory_modes() {
         config.write_mode = mode;
         config
     };
-    let first_outcome = first
-        .copy_with_config(config(SinkWriteMode::ErrorIfExists))
-        .unwrap();
-    let second_outcome = second
-        .copy_with_config(config(SinkWriteMode::Append))
-        .unwrap();
+    let first_outcome = ctx
+        .execute_etl_sql(&format!(
+            "CREATE TABLE bcol_dir USING bcol LOCATION '{}' AS SELECT CAST(1 AS BIGINT) AS id",
+            file_uri(&directory)
+        ))
+        .unwrap()
+        .sink_summary()
+        .unwrap()
+        .clone();
+    let second_outcome = ctx
+        .execute_etl_sql("INSERT INTO bcol_dir SELECT CAST(2 AS BIGINT) AS id")
+        .unwrap()
+        .sink_summary()
+        .unwrap()
+        .clone();
     assert_ne!(first_outcome.output_files, second_outcome.output_files);
     assert!(first_outcome.output_files[0].is_file());
     assert!(second_outcome.output_files[0].is_file());
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
 
+    let first = ctx.fixture_query("SELECT CAST(1 AS BIGINT) AS id").unwrap();
+    let second = ctx.fixture_query("SELECT CAST(2 AS BIGINT) AS id").unwrap();
     let error = first
         .copy_with_config(config(SinkWriteMode::ErrorIfExists))
         .unwrap_err();

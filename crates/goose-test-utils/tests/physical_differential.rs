@@ -97,7 +97,7 @@ fn run(workers: usize, overrides: PlanOverrides) -> Run {
         .stack_size(STACK_BYTES)
         .spawn(move || {
             let mut ctx = SessionContext::with_config(config(workers, overrides));
-            ctx.execute_etl_sql("CALL dbgen(sf = 0.01, temp = true)")
+            ctx.execute_etl_sql("CALL load_sample('tpch', sf = 0.01, temp = true)")
                 .unwrap();
             let mut shapes = Vec::new();
             let mut rows = Vec::new();

@@ -815,12 +815,11 @@ SELECT TYPEOF(CAST(v AS VARBINARY))=TYPEOF(c) AND CAST(v AS VARBINARY)=c FROM ty
 ----
 true
 
-query TT nosort
+query T nosort
 WITH q(v) AS (VALUES (PARSE_JSON('[7,null]'))), typed AS (SELECT v,CAST(v AS VARIANT) AS c FROM q)
-SELECT TYPEOF(CAST(v AS JSON))=TYPEOF(c) AND CAST(v AS JSON)=c,
-       TYPEOF(CAST(v AS JSONB))=TYPEOF(c) AND CAST(v AS JSONB)=c FROM typed
+SELECT TYPEOF(CAST(v AS JSON))=TYPEOF(c) AND CAST(v AS JSON)=c FROM typed
 ----
-true true
+true
 
 query TT nosort
 WITH q(v) AS (VALUES (1.25)), typed AS (SELECT v,CAST(v AS REAL) AS c FROM q)

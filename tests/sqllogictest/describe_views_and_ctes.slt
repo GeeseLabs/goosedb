@@ -120,10 +120,10 @@ CREATE VIEW describe_view AS SELECT id FROM describe_types
 statement ok
 CREATE TEMP VIEW describe_view (key_id) AS SELECT id FROM describe_types
 
-query TTTII
+query TT
 SHOW VIEWS
 ----
-describe_view view  NULL NULL
+describe_view default
 
 query TTTT
 DESCRIBE describe_view

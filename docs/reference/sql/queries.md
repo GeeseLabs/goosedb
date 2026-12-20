@@ -46,7 +46,8 @@ LEFT ASOF JOIN quotes q
 
 - **`GROUP BY`**: Accepts expressions, 1-based `SELECT` ordinals, output aliases, and `GROUP BY ALL` (automatically grouping by every non-aggregate, non-window projection expression).
 - **Multi-dimensional grouping**: `ROLLUP (...)`, `CUBE (...)`, and `GROUPING SETS (...)` expand up to `4,096` grouping sets per query. Use `GROUPING(c1, ...)` (1–63 columns) to distinguish super-aggregate `NULL` rows from stored `NULL` values.
-- **`ORDER BY` & `LIMIT`**: Supports `ASC` / `DESC`, `NULLS FIRST` / `NULLS LAST`, and `ORDER BY ALL` (sorting projected columns left-to-right with `NULLS LAST`). Row slicing accepts `LIMIT n [OFFSET m]` and `LIMIT offset, count`.
+- **`DISTINCT` & `DISTINCT ON`**: `SELECT DISTINCT` deduplicates output rows; `SELECT DISTINCT ON (k1, ...) ... ORDER BY k1, ...` keeps the first row for each unique key combination in the specified sort order (leading `ORDER BY` expressions must match the `DISTINCT ON` keys).
+- **`ORDER BY`, `LIMIT` & `FETCH`**: Supports `ASC` / `DESC`, `NULLS FIRST` / `NULLS LAST`, and `ORDER BY ALL` (sorting projected columns left-to-right with `NULLS LAST`). Row slicing accepts `LIMIT n [OFFSET m]`, `LIMIT offset, count`, and `[OFFSET m ROW[S]] FETCH {FIRST | NEXT} [n] ROW[S] ONLY`.
 - **Sampling**: `FROM tbl TABLESAMPLE SYSTEM (p) [REPEATABLE (seed)]` or `BERNOULLI (p)` samples block or row subsets deterministically when seeded.
 
 ## `WINDOW` & `QUALIFY`
@@ -77,5 +78,5 @@ UNPIVOT quarterly_sales ON q1, q2, q3, q4 INTO NAME quarter VALUE revenue;
 ## CTEs, Set Operations & Subqueries
 
 - **CTEs & inline tables**: Non-recursive `WITH name [(cols)] AS (...)` common table expressions and typed `VALUES (...), ...` relations (including `VERSION AS OF <snapshot_id>` time travel on Iceberg tables).
-- **Set operations**: `UNION`, `INTERSECT`, and `EXCEPT` with `DISTINCT` (default) or `ALL`, bound under variadic [SQL Type Rules](./type-rules.md).
+- **Set operations**: `UNION`, `INTERSECT`, and `EXCEPT` with `DISTINCT` (default) or `ALL`, plus `[ALL | DISTINCT] BY NAME` column matching (`UNION BY NAME` pads missing columns with `NULL`; `INTERSECT` and `EXCEPT BY NAME` align matching column sets), bound under variadic [SQL Type Rules](./type-rules.md).
 - **Subqueries**: Scalar subqueries, correlated predicates, `[NOT] EXISTS (...)`, and `expr [NOT] IN (SELECT ...)` with full three-valued `NULL` semantics.

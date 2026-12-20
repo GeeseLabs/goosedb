@@ -113,8 +113,8 @@ fn local_workspace_reset_restores_the_startup_mount_and_warehouse() {
 fn positional_sql_runs_samples_with_an_empty_workspace() {
     let home = CliFixture::new();
     for sql in [
-        "CALL tpch(6)",
-        "EXPLAIN CALL tpch(6)",
+        "CALL sample_query('tpch', 6)",
+        "EXPLAIN CALL sample_query('tpch', 6)",
         "CALL sample_query('telemetry', 1)",
         "CALL sample_query('market', 1)",
     ] {
@@ -235,8 +235,8 @@ fn repl_help_lists_sample_discovery_and_queries() {
     for example in [
         "SELECT * FROM sample_datasets()",
         "SELECT * FROM sample_queries('telemetry')",
-        "CALL tpch(6); SELECT * FROM sample.market.trades LIMIT 5;",
-        "CALL dbgen(sf = 0.01)",
+        "CALL sample_query('tpch', 6); SELECT * FROM sample.market.trades LIMIT 5;",
+        "CALL load_sample('tpch', sf = 0.01)",
     ] {
         assert!(help.contains(example), "Missing {example}:\n{help}");
     }
@@ -408,13 +408,8 @@ fn local_and_remote_sql_errors_point_to_the_submitted_source() {
                 ],
             ),
             (
-                "SELECT 1;\nSELECT '雪',\n  CAST(1 AS NUMERIC)",
-                &[
-                    "T0107",
-                    "bad.sql:3:13",
-                    "3 |   CAST(1 AS NUMERIC)",
-                    "^^^^^^^",
-                ],
+                "SELECT 1;\nSELECT '雪',\n  DATE 'bad'",
+                &["T0103", "bad.sql:3:8", "3 |   DATE 'bad'", "^^^^^"],
             ),
             (
                 "SELECT CASE\n WHEN TRUE THEN 1\n ELSE '错' END",
