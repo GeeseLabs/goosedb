@@ -14,6 +14,7 @@
 
 #[cfg(target_os = "linux")]
 use goose_io::pread::PreadFile;
+#[cfg(target_os = "linux")]
 use goose_io::test_utils::pread::PreadFileTestExt;
 use goose_io::test_utils::uring::*;
 use imp::PooledUring;

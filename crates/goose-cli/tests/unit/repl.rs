@@ -263,3 +263,26 @@ fn echo_flushes_sql_before_execution_writes_to_stderr() {
         "SELECT 42\nok:SELECT 42\n"
     );
 }
+
+#[test]
+fn header_alias_toggles_headers_and_shows_help() {
+    let mut out = Vec::new();
+    let mut header_states = Vec::new();
+    run(
+        b".header\n.header off\n.header\nSELECT 1;\n.header on\nSELECT 2;\n"[..].as_ref(),
+        &mut out,
+        ReplSettings::new(OutputFormat::Tsv, false, false, false),
+        |_, mode, _| {
+            header_states.push(mode.render.headers);
+            Ok(None)
+        },
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "on\noff\n");
+    assert_eq!(header_states, [false, true]);
+    for topic in [".header", "header", ".headers"] {
+        let text = commands::help(topic).unwrap();
+        assert!(text.contains(".headers [on|off]"), "{topic}: {text}");
+        assert!(text.contains(".header"), "{topic}: {text}");
+    }
+}

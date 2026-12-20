@@ -85,7 +85,10 @@ where
     // Accept connection and mode flags before an explicit sql subcommand.
     let mut index = 1;
     while let Some(arg) = raw.get(index).and_then(|arg| arg.to_str()) {
-        if matches!(arg, "--no-config" | "--agent" | "--no-agent") {
+        if matches!(
+            arg,
+            "--no-config" | "--agent" | "--no-agent" | "--no-header" | "--no-headers"
+        ) {
             index += 1;
         } else if matches!(
             arg,
@@ -723,6 +726,13 @@ pub struct SqlOptions {
     /// Output format (defaults to box in an interactive terminal and table otherwise)
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub format: Option<OutputFormat>,
+    /// Omit column headers in tabular output (table, box, markdown, csv, tsv, line)
+    #[arg(
+        help_heading = "Execution & Output",
+        long,
+        visible_alias = "no-headers"
+    )]
+    pub no_header: bool,
     /// Enable agent mode: compact typed-header Markdown, truncation footer, structured JSON
     /// errors, and stderr execution cost summary (env: GOOSE_AGENT_MODE)
     #[arg(help_heading = "Execution & Output", long, conflicts_with = "no_agent")]

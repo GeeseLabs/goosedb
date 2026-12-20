@@ -150,3 +150,40 @@ fn positional_sql_and_warehouse_flags_parse() {
         other => panic!("expected Serve command, got {other:?}"),
     }
 }
+
+#[test]
+fn no_header_flag_and_alias_parse_across_sql_forms() {
+    for args in [
+        &[
+            "goose",
+            "-f",
+            "script.sql",
+            "--format",
+            "tsv",
+            "--no-header",
+        ][..],
+        &[
+            "goose",
+            "-f",
+            "script.sql",
+            "--format",
+            "tsv",
+            "--no-headers",
+        ][..],
+        &[
+            "goose",
+            "--no-header",
+            "sql",
+            "-f",
+            "script.sql",
+            "--format",
+            "tsv",
+        ][..],
+        &["goose", "--no-headers", "sql", "-c", "SELECT 1"][..],
+    ] {
+        let Command::Sql(sql) = parse_cli_from(args.iter().copied()).unwrap().command else {
+            panic!("expected Sql command for {args:?}");
+        };
+        assert!(sql.options.no_header, "{args:?}");
+    }
+}

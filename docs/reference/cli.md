@@ -97,6 +97,7 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--param <NAME=VALUE>` | — | — | none | Bind a named scalar across SQL statements (repeatable). |
 | `--coordinator-id <ID>` | — | — | none | Pin remote SQL submission and `--input` references to a specific coordinator instance (HTTP 409 on mismatch). |
 | `--format <FMT>` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `agent`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, or `line`. |
+| `--no-header` | `--no-headers` | — | `false` | Omit column headers in tabular output (`table`, `box`, `markdown`, `csv`, `tsv`, `line`). |
 | `--timing` / `--no-timing` | — | `GOOSE_TIMING=1` | `false` | Enable or suppress elapsed `Time: <ms> ms` output on `stderr`. |
 | `--explain` | — | — | `false` | Print logical and physical plans to `stderr`. |
 | `--profile` | — | — | `false` | Print operator execution profile to `stderr` (embedded under `profile` in `--format json`). |
@@ -306,7 +307,7 @@ Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or position
 | **Display** | `.maxrows [N\|off]` | — | Cap displayed rows in human-formatted modes (default `40` on a TTY). |
 | **Display** | `.width [cols\|auto]` | — | Override terminal wrap width. |
 | **Display** | `.nullvalue [text]` | — | Set display text for SQL `NULL` (default `"NULL"` in tables, `""` in CSV/TSV). |
-| **Display** | `.headers [on\|off]` | — | Toggle column header rendering. |
+| **Display** | `.headers [on\|off]` | `.header` | Toggle column header rendering. |
 | **Display** | `.timer [on\|off]` | `\timing` | Toggle `Time: <ms> ms` timing lines. |
 | **Display** | `.profile [on\|off\|--export FILE]` | — | Toggle operator profile printing or export the next profile to `FILE`. |
 | **Display** | `.explain [on\|off]` | — | Toggle plan printing before query results. |
