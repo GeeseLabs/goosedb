@@ -1738,6 +1738,8 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
         filter: None,
         order_by: vec![],
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     };
     let spec = AggSpec::from_expr(&total, &input).unwrap();
     let mut partial_fields = vec![k.clone()];

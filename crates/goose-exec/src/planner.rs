@@ -898,6 +898,7 @@ impl PhysicalPlanner<'_> {
             order_by: order_exprs,
             frame: None,
             filter: None,
+            ignore_nulls: false,
             data_type: DataType::Int64,
         };
         let hint = aggregate::RollupWindowHint { local_win, limit };
@@ -975,6 +976,7 @@ fn push_local_window_prefix(
         order_by: first.order_by.clone(),
         frame: None,
         filter: None,
+        ignore_nulls: false,
         data_type: DataType::Int64,
     };
     let local_exprs = vec![local_win];

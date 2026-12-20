@@ -27,6 +27,7 @@ mod tests {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         };
         let prefix = |func, args, frame| {
             WindowExpr::prefix_function([

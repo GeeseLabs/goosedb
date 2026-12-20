@@ -35,6 +35,8 @@ pub(super) fn eval_oracle_agg(
         func,
         args,
         distinct,
+        ignore_nulls,
+        limit,
         order_by,
         filter,
         ..
@@ -83,7 +85,8 @@ pub(super) fn eval_oracle_agg(
         selected += 1;
         if let Some(arg) = args.first() {
             let v = eval_expr(Some(ctx), arg, schema, r)?;
-            let keep_null = matches!(func, AggFunc::ArrayAgg | AggFunc::ArgMax | AggFunc::ArgMin);
+            let keep_null = matches!(func, AggFunc::ArgMax | AggFunc::ArgMin)
+                || (*func == AggFunc::ArrayAgg && !*ignore_nulls);
             if let Some(extra) = args.get(1) {
                 let value = eval_expr(Some(ctx), extra, schema, r)?;
                 if !v.is_null() || keep_null {
@@ -150,8 +153,108 @@ pub(super) fn eval_oracle_agg(
         AggFunc::ArrayAgg => {
             let mut result = goose_ir::VariantBuilder::new();
             result.begin_array();
-            for val in vals {
+            let take = limit
+                .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                .unwrap_or(usize::MAX);
+            for val in vals.into_iter().take(take) {
                 result.add_scalar(&val).unwrap();
+            }
+            result.end_array().unwrap();
+            Ok(ScalarValue::Variant(result.finish().unwrap()))
+        }
+        AggFunc::JsonObjectAgg => {
+            let mut entries = std::collections::BTreeMap::new();
+            for (k, v) in vals.into_iter().zip(extras) {
+                if let ScalarValue::Utf8(key) = k {
+                    if *ignore_nulls && v.is_null() {
+                        continue;
+                    }
+                    entries.insert(key, v);
+                }
+            }
+            if entries.is_empty() {
+                return Ok(ScalarValue::Null(out_dt));
+            }
+            let mut result = goose_ir::VariantBuilder::new();
+            result.begin_object();
+            for (k, v) in entries {
+                result.add_string(&k).unwrap();
+                result.add_scalar(&v).unwrap();
+            }
+            result.end_object().unwrap();
+            Ok(ScalarValue::Variant(result.finish().unwrap()))
+        }
+        AggFunc::BitAndAgg | AggFunc::BitOrAgg | AggFunc::BitXorAgg => {
+            let mut acc: Option<u64> = None;
+            for v in vals {
+                let bits = match v {
+                    ScalarValue::Int8(x) => x as u64,
+                    ScalarValue::Int16(x) => x as u64,
+                    ScalarValue::Int32(x) => x as u64,
+                    ScalarValue::Int64(x) => x as u64,
+                    ScalarValue::UInt8(x) => u64::from(x),
+                    ScalarValue::UInt16(x) => u64::from(x),
+                    ScalarValue::UInt32(x) => u64::from(x),
+                    ScalarValue::UInt64(x) => x,
+                    _ => continue,
+                };
+                acc = Some(match acc {
+                    None => bits,
+                    Some(prev) => match func {
+                        AggFunc::BitAndAgg => prev & bits,
+                        AggFunc::BitOrAgg => prev | bits,
+                        AggFunc::BitXorAgg => prev ^ bits,
+                        _ => unreachable!(),
+                    },
+                });
+            }
+            let Some(bits) = acc else {
+                return Ok(ScalarValue::Null(out_dt));
+            };
+            Ok(match out_dt {
+                DataType::Int8 => ScalarValue::Int8(bits as i8),
+                DataType::Int16 => ScalarValue::Int16(bits as i16),
+                DataType::Int32 => ScalarValue::Int32(bits as i32),
+                DataType::Int64 => ScalarValue::Int64(bits as i64),
+                DataType::UInt8 => ScalarValue::UInt8(bits as u8),
+                DataType::UInt16 => ScalarValue::UInt16(bits as u16),
+                DataType::UInt32 => ScalarValue::UInt32(bits as u32),
+                DataType::UInt64 => ScalarValue::UInt64(bits),
+                _ => ScalarValue::Null(out_dt),
+            })
+        }
+        AggFunc::ApproxQuantiles => {
+            let Some(ScalarValue::Variant(qv)) = extras.first() else {
+                return Ok(ScalarValue::Null(out_dt));
+            };
+            let goose_ir::VariantRef::Array(qitems) = qv.as_ref() else {
+                return Ok(ScalarValue::Null(out_dt));
+            };
+            let mut values = vals
+                .iter()
+                .filter_map(|v| match v.cast_to(&DataType::Float64).ok()? {
+                    ScalarValue::Float64(f) if f.is_finite() => Some(f),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            values.sort_unstable_by(f64::total_cmp);
+            if values.is_empty() {
+                return Ok(ScalarValue::Null(out_dt));
+            }
+            let mut result = goose_ir::VariantBuilder::new();
+            result.begin_array();
+            for qref in qitems.iter() {
+                let q = match qref {
+                    goose_ir::VariantRef::Int(n) => n as f64,
+                    goose_ir::VariantRef::UInt(n) => n as f64,
+                    goose_ir::VariantRef::Float(f) => f,
+                    goose_ir::VariantRef::Decimal(v, s) => (v as f64) / 10f64.powi(i32::from(s)),
+                    _ => 0.5,
+                };
+                let rank = q * (values.len() - 1) as f64;
+                let lo = values[rank.floor() as usize];
+                let hi = values[rank.ceil() as usize];
+                result.add_f64(lo * (1.0 - rank.fract()) + hi * rank.fract());
             }
             result.end_array().unwrap();
             Ok(ScalarValue::Variant(result.finish().unwrap()))
@@ -185,7 +288,7 @@ pub(super) fn eval_oracle_agg(
             }
             Ok(winner)
         }
-        AggFunc::Median | AggFunc::PercentileCont => {
+        AggFunc::Median | AggFunc::PercentileCont | AggFunc::ApproxPercentile => {
             if extras.first().is_some_and(ScalarValue::is_null) {
                 return Ok(ScalarValue::Null(out_dt));
             }

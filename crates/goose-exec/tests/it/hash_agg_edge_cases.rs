@@ -407,6 +407,8 @@ impl Agg {
             distinct: self.distinct,
             filter: self.filter.map(|f| Box::new(c(schema, f))),
             data_type: DataType::Null,
+            ignore_nulls: false,
+            limit: None,
         };
         goose_function::type_check_expr(aggregate, schema).unwrap()
     }
@@ -1851,4 +1853,252 @@ fn arg_extrema_retain_null_payloads_across_parallel_and_spill() {
         &[Mode::Serial, Mode::Parallel, Mode::Tight(512 << 10)],
     );
     assert!(spilled > 0, "expected grouped ARG_MAX/ARG_MIN to spill");
+}
+
+#[test]
+fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
+    use goose_ir::VariantBuilder;
+    use goose_ir::VariantRef;
+
+    let schema = Schema::new(vec![
+        Field::new("grp", DataType::Utf8, false),
+        Field::new("ord", DataType::Int64, false),
+        Field::new("x", DataType::Int64, true),
+        Field::new("u", DataType::UInt32, true),
+        Field::new("jk", DataType::Utf8, true),
+    ]);
+    let mut rows: Vec<Row> = Vec::new();
+    for idx in 1..=200i64 {
+        let grp = if idx <= 100 { "g1" } else { "g2" };
+        let x = if idx % 10 == 0 {
+            ScalarValue::Null(DataType::Int64)
+        } else {
+            ScalarValue::Int64(idx)
+        };
+        let u = if idx % 10 == 0 {
+            ScalarValue::Null(DataType::UInt32)
+        } else {
+            ScalarValue::UInt32(idx as u32)
+        };
+        let jk = if idx % 15 == 0 {
+            ScalarValue::Null(DataType::Utf8)
+        } else {
+            ScalarValue::Utf8(format!("k{}", idx % 7))
+        };
+        rows.push(vec![
+            ScalarValue::Utf8(grp.into()),
+            ScalarValue::Int64(idx),
+            x,
+            u,
+            jk,
+        ]);
+    }
+    // Group with all NULL values.
+    rows.push(vec![
+        ScalarValue::Utf8("g_null".into()),
+        ScalarValue::Int64(999),
+        ScalarValue::Null(DataType::Int64),
+        ScalarValue::Null(DataType::UInt32),
+        ScalarValue::Null(DataType::Utf8),
+    ]);
+
+    let mut data = Data::default();
+    data.table("t", &schema, rows, 17);
+
+    let mut qb = VariantBuilder::new();
+    qb.begin_array();
+    qb.add_f64(0.0);
+    qb.add_f64(0.5);
+    qb.add_f64(1.0);
+    qb.end_array().unwrap();
+    let q_arr = ScalarValue::Variant(qb.finish().unwrap());
+
+    let aggr_exprs = vec![
+        Expr::Aggregate {
+            func: AggFunc::ApproxPercentile,
+            args: vec![
+                col_typed(None, "x", DataType::Int64),
+                Expr::Literal(ScalarValue::Float64(0.5)),
+            ],
+            order_by: vec![],
+            distinct: false,
+            ignore_nulls: false,
+            limit: None,
+            filter: None,
+            data_type: DataType::Float64,
+        },
+        Expr::Aggregate {
+            func: AggFunc::ApproxQuantiles,
+            args: vec![col_typed(None, "x", DataType::Int64), Expr::Literal(q_arr)],
+            order_by: vec![],
+            distinct: false,
+            ignore_nulls: false,
+            limit: None,
+            filter: None,
+            data_type: DataType::Variant,
+        },
+        Expr::Aggregate {
+            func: AggFunc::ArrayAgg,
+            args: vec![col_typed(None, "x", DataType::Int64)],
+            order_by: vec![SortExpr::new(
+                col_typed(None, "ord", DataType::Int64),
+                false,
+                false,
+            )],
+            distinct: false,
+            ignore_nulls: true,
+            limit: Some(3),
+            filter: None,
+            data_type: DataType::Variant,
+        },
+        Expr::Aggregate {
+            func: AggFunc::JsonObjectAgg,
+            args: vec![
+                col_typed(None, "jk", DataType::Utf8),
+                col_typed(None, "x", DataType::Int64),
+            ],
+            order_by: vec![],
+            distinct: false,
+            ignore_nulls: true,
+            limit: None,
+            filter: None,
+            data_type: DataType::Variant,
+        },
+        Expr::Aggregate {
+            func: AggFunc::BitAndAgg,
+            args: vec![col_typed(None, "x", DataType::Int64)],
+            order_by: vec![],
+            distinct: false,
+            ignore_nulls: false,
+            limit: None,
+            filter: None,
+            data_type: DataType::Int64,
+        },
+        Expr::Aggregate {
+            func: AggFunc::BitOrAgg,
+            args: vec![col_typed(None, "u", DataType::UInt32)],
+            order_by: vec![],
+            distinct: false,
+            ignore_nulls: false,
+            limit: None,
+            filter: None,
+            data_type: DataType::UInt32,
+        },
+        Expr::Aggregate {
+            func: AggFunc::BitXorAgg,
+            args: vec![col_typed(None, "x", DataType::Int64)],
+            order_by: vec![],
+            distinct: false,
+            ignore_nulls: false,
+            limit: None,
+            filter: None,
+            data_type: DataType::Int64,
+        },
+    ];
+    let group_exprs = vec![col_typed(None, "grp", DataType::Utf8)];
+    let out_schema = Schema::new(vec![
+        Field::new("grp", DataType::Utf8, false),
+        Field::new("ap50", DataType::Float64, true),
+        Field::new("aq", DataType::Variant, true),
+        Field::new("arr_top3", DataType::Variant, true),
+        Field::new("jobj", DataType::Variant, true),
+        Field::new("band", DataType::Int64, true),
+        Field::new("bor", DataType::UInt32, true),
+        Field::new("bxor", DataType::Int64, true),
+    ]);
+    let logical = LogicalPlan::Aggregate {
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "t",
+            schema.clone(),
+        ))),
+        group_exprs,
+        grouping_sets: vec![],
+        aggr_exprs,
+        default_groups: vec![],
+        schema: out_schema,
+    };
+
+    let mut serial_rows = execute(&logical, &data.catalog, Mode::Serial).rows.unwrap();
+    serial_rows.sort();
+    for mode in [Mode::Parallel, Mode::InProcess, Mode::Tight(2 << 20)] {
+        let mut got = execute(&logical, &data.catalog, mode).rows.unwrap();
+        got.sort();
+        assert_eq!(got.len(), 3, "mode {mode:?}");
+        for (row, base) in got.iter().zip(&serial_rows) {
+            // Group key, ordered ARRAY_AGG IGNORE NULLS LIMIT 3, BIT_*_AGG must match identically.
+            assert_eq!(row[0], base[0], "grp mismatch in {mode:?}");
+            assert_eq!(row[3], base[3], "array_agg mismatch in {mode:?}");
+            assert_eq!(row[5], base[5], "bit_and_agg mismatch in {mode:?}");
+            assert_eq!(row[6], base[6], "bit_or_agg mismatch in {mode:?}");
+            assert_eq!(row[7], base[7], "bit_xor_agg mismatch in {mode:?}");
+            // Check g_null produces NULL across every aggregate.
+            if row[0] == ScalarValue::Utf8("g_null".into()) {
+                for (c, val) in row.iter().enumerate().skip(1) {
+                    assert!(val.is_null(), "expected NULL at col {c} in {mode:?}");
+                }
+            } else {
+                let ScalarValue::Float64(p50) = row[1] else {
+                    panic!("expected float64 p50 in {mode:?}");
+                };
+                let expected_range = if row[0] == ScalarValue::Utf8("g1".into()) {
+                    40.0..=60.0
+                } else {
+                    140.0..=160.0
+                };
+                assert!(
+                    expected_range.contains(&p50),
+                    "p50={p50} outside {expected_range:?} in {mode:?}"
+                );
+                let ScalarValue::Variant(qv) = &row[2] else {
+                    panic!("expected variant quantiles in {mode:?}");
+                };
+                let VariantRef::Array(qitems) = qv.as_ref() else {
+                    panic!("expected variant array quantiles in {mode:?}");
+                };
+                assert_eq!(qitems.len(), 3);
+                let ScalarValue::Variant(jv) = &row[4] else {
+                    panic!("expected variant json object in {mode:?}");
+                };
+                let VariantRef::Object(obj) = jv.as_ref() else {
+                    panic!("expected variant object in {mode:?}");
+                };
+                assert_eq!(obj.len(), 7);
+            }
+        }
+    }
+
+    // Empty table across Serial + InProcess distributed workers -> all aggregates return NULL.
+    let mut empty_data = Data::default();
+    empty_data.table("t", &schema, vec![], 8);
+    let empty_logical = LogicalPlan::Aggregate {
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new("t", schema))),
+        group_exprs: vec![],
+        grouping_sets: vec![],
+        aggr_exprs: match &logical {
+            LogicalPlan::Aggregate { aggr_exprs, .. } => aggr_exprs.clone(),
+            _ => unreachable!(),
+        },
+        default_groups: vec![],
+        schema: Schema::new(vec![
+            Field::new("ap50", DataType::Float64, true),
+            Field::new("aq", DataType::Variant, true),
+            Field::new("arr_top3", DataType::Variant, true),
+            Field::new("jobj", DataType::Variant, true),
+            Field::new("band", DataType::Int64, true),
+            Field::new("bor", DataType::UInt32, true),
+            Field::new("bxor", DataType::Int64, true),
+        ]),
+    };
+    for mode in [Mode::Serial, Mode::InProcess] {
+        let got = execute(&empty_logical, &empty_data.catalog, mode)
+            .rows
+            .unwrap();
+        assert_eq!(got.len(), 1, "empty global agg should emit 1 row");
+        for (c, val) in got[0].iter().enumerate() {
+            assert!(
+                val.is_null(),
+                "expected NULL at col {c} on empty table in {mode:?}"
+            );
+        }
+    }
 }

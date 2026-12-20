@@ -116,6 +116,8 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
         filter: None,
         order_by: vec![],
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     }];
     let out_schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, true),
@@ -408,6 +410,8 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
         filter: None,
         order_by: vec![],
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     };
     let sum_distinct = Expr::Aggregate {
         func: AggFunc::Sum,
@@ -416,6 +420,8 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
         filter: None,
         order_by: vec![],
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     };
     let grouped_schema = Schema::new(vec![
         Field::new("g", DataType::Int32, true),
@@ -602,6 +608,8 @@ fn raw_spill_rebinds_compiled_group_exprs_when_column_names_collide() {
         filter: None,
         order_by: vec![],
         data_type: DataType::Float64,
+        ignore_nulls: false,
+        limit: None,
     };
     let out_schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),

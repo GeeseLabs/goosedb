@@ -407,6 +407,7 @@ fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
                     frame: None,
                     filter: None,
                     data_type: DataType::Int64,
+                    ignore_nulls: false,
                 }],
                 partition_limit: None,
                 schema: win_schema,
@@ -555,6 +556,8 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
         distinct: true,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     };
     let global_cd_plan = PhysicalPlanner::new(&cfg, &cat)
         .plan(&LogicalPlan::Aggregate {
@@ -1049,6 +1052,7 @@ fn unordered_window_preserves_its_sorted_input_across_batches() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }],
         partition_limit: None,
         schema: Schema::new(vec![
@@ -2308,6 +2312,8 @@ fn streaming_partial_hashagg_rejects_indivisible_state_and_releases_memory() {
         distinct: false,
         filter: None,
         data_type: DataType::Utf8,
+        ignore_nulls: false,
+        limit: None,
     };
     let large = global_partial_agg(
         vec![vec![ScalarValue::Utf8("y".repeat(12 * 1024))]],
@@ -2434,6 +2440,8 @@ fn streaming_partial_string_agg_retries_large_batches_and_merges_in_input_order(
         distinct: false,
         filter: None,
         data_type: DataType::Utf8,
+        ignore_nulls: false,
+        limit: None,
     };
     let agg_plan = |mode, name, schema, output| PhysicalPlan::HashAgg {
         input: Box::new(PhysicalPlan::Scan {
@@ -2515,6 +2523,8 @@ fn streaming_partial_approx_distinct_avoids_over_budget_dense_sketches() {
             distinct: false,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         }],
         default_groups: Vec::new(),
         default_key_positions: Vec::new(),
@@ -2770,6 +2780,8 @@ fn centered_int_stddev_partial_spills_under_tight_pool_and_matches_exact() {
         filter: None,
         order_by: vec![],
         data_type: DataType::Float64,
+        ignore_nulls: false,
+        limit: None,
     };
     let output = Schema::new(vec![
         input.field(0).clone(),

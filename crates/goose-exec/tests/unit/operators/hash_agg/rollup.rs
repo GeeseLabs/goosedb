@@ -65,6 +65,8 @@ fn finalizes_unique_centered_moments_and_rejects_invalid_states() {
         filter: None,
         order_by: vec![],
         data_type: DataType::Float64,
+        ignore_nulls: false,
+        limit: None,
     };
     // Decimal inputs use the Binary Moments wire path.
     let dec_schema = Schema::new(vec![Field::new("v", DataType::Decimal(20, 0), true)]);
@@ -441,6 +443,8 @@ fn cascading_rollup_merges_four_col_centered_int_stddev_partials() {
         filter: None,
         order_by: vec![],
         data_type: DataType::Float64,
+        ignore_nulls: false,
+        limit: None,
     };
     let raw_schema = Schema::new(vec![
         Field::new("a", DataType::Utf8, true),

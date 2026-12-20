@@ -361,6 +361,7 @@ impl SqlBinder<'_> {
                                 && other.args == w.args
                                 && other.frame == w.frame
                                 && other.filter == w.filter
+                                && other.ignore_nulls == w.ignore_nulls
                         })
                     }) {
                     col_with_id(

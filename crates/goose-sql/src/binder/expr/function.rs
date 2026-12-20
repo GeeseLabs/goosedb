@@ -60,12 +60,11 @@ impl SqlBinder<'_> {
                 "FILTER on {fname} is not supported"
             )));
         }
-        if (!func.within_group.is_empty()
+        if !func.within_group.is_empty()
             && !matches!(
                 fname.as_str(),
                 "PERCENTILE_CONT" | "MODE" | "PERCENTILE_DISC"
-            ))
-            || func.null_treatment.is_some()
+            )
         {
             exn::bail!(SqlError::invalid_sql(format!(
                 "Unsupported modifiers on {fname}"
@@ -73,6 +72,7 @@ impl SqlBinder<'_> {
         }
         if matches!(func.args, FunctionArguments::None)
             && func.over.is_none()
+            && func.null_treatment.is_none()
             && let [part] = func.name.0.as_slice()
             && part.quote_style.is_none()
         {
@@ -81,20 +81,54 @@ impl SqlBinder<'_> {
                 return Ok(expr);
             }
         }
+        let mut clause_order_by: Option<&[ast::OrderByExpr]> = None;
+        let mut clause_limit: Option<&SqlExpr> = None;
+        let mut clause_null_treatment: Option<ast::NullTreatment> = None;
         let (args_list, distinct) = match &func.args {
             FunctionArguments::None => (&[][..], false),
             FunctionArguments::List(al) => {
-                let ordered_collection =
-                    matches!(aggregate, Some(AggFunc::ArrayAgg | AggFunc::StringAgg))
-                        && func.over.is_none()
-                        && matches!(
-                            al.clauses.as_slice(),
-                            [ast::FunctionArgumentClause::OrderBy(_)]
-                        );
-                if !al.clauses.is_empty() && !ordered_collection {
-                    exn::bail!(SqlError::invalid_sql(format!(
-                        "Unsupported argument clause on {fname}"
-                    )));
+                for clause in &al.clauses {
+                    match clause {
+                        ast::FunctionArgumentClause::OrderBy(keys) => {
+                            if clause_order_by.is_some() {
+                                exn::bail!(SqlError::invalid_sql(format!(
+                                    "Duplicate ORDER BY clause on {fname}"
+                                )));
+                            }
+                            if func.over.is_some()
+                                || !matches!(
+                                    aggregate,
+                                    Some(AggFunc::ArrayAgg | AggFunc::StringAgg)
+                                )
+                            {
+                                exn::bail!(SqlError::invalid_sql(format!(
+                                    "Unsupported argument clause on {fname}"
+                                )));
+                            }
+                            clause_order_by = Some(keys.as_slice());
+                        }
+                        ast::FunctionArgumentClause::Limit(expr) => {
+                            if clause_limit.is_some() {
+                                exn::bail!(SqlError::invalid_sql(format!(
+                                    "Duplicate LIMIT clause on {fname}"
+                                )));
+                            }
+                            if func.over.is_some() || aggregate != Some(AggFunc::ArrayAgg) {
+                                exn::bail!(SqlError::invalid_sql(format!(
+                                    "Unsupported LIMIT clause on {fname}"
+                                )));
+                            }
+                            clause_limit = Some(expr);
+                        }
+                        ast::FunctionArgumentClause::NullTreatment(nt) => {
+                            if clause_null_treatment.is_some() {
+                                exn::bail!(SqlError::invalid_sql(format!(
+                                    "Duplicate NULLS treatment clause on {fname}"
+                                )));
+                            }
+                            clause_null_treatment = Some(nt.clone());
+                        }
+                    }
                 }
                 if al.duplicate_treatment.is_some() && aggregate.is_none() {
                     exn::bail!(SqlError::invalid_sql(format!(
@@ -106,6 +140,52 @@ impl SqlBinder<'_> {
                     al.duplicate_treatment == Some(DuplicateTreatment::Distinct),
                 )
             }
+        };
+        let null_treatment = match (clause_null_treatment, func.null_treatment.clone()) {
+            (Some(_), Some(_)) => {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "Duplicate IGNORE/RESPECT NULLS modifier on {fname}"
+                )));
+            }
+            (Some(nt), None) | (None, Some(nt)) => Some(nt),
+            (None, None) => None,
+        };
+        let ignore_nulls = matches!(null_treatment, Some(ast::NullTreatment::IgnoreNulls));
+        if null_treatment.is_some() {
+            let allowed = if func.over.is_some() {
+                window_func_kind(&fname).is_some_and(WindowFunc::supports_null_treatment)
+            } else {
+                aggregate.is_some_and(AggFunc::supports_ignore_nulls)
+            };
+            if !allowed {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "IGNORE/RESPECT NULLS is not supported on {fname}"
+                )));
+            }
+        }
+        let limit = match clause_limit {
+            Some(expr) => {
+                let bound = self.bind_expr(expr, &BindScope::default()).map_err(|_| {
+                    SqlError::invalid_sql("ARRAY_AGG LIMIT must be a positive integer constant")
+                })?;
+                let val = goose_function::FuncRegistry::get()
+                    .eval_constant_expr(&bound)
+                    .ok_or_else(|| {
+                        SqlError::invalid_sql("ARRAY_AGG LIMIT must be a positive integer constant")
+                    })?;
+                let Some(n) = val.as_integer() else {
+                    exn::bail!(SqlError::invalid_sql(
+                        "ARRAY_AGG LIMIT must be a positive integer constant"
+                    ));
+                };
+                if n <= 0 {
+                    exn::bail!(SqlError::invalid_sql("ARRAY_AGG LIMIT must be positive"));
+                }
+                let n = u64::try_from(n)
+                    .map_err(|_| SqlError::overflow("ARRAY_AGG LIMIT exceeds supported range"))?;
+                Some(n)
+            }
+            None => None,
         };
 
         let unquoted = matches!(func.name.0.as_slice(), [part] if part.quote_style.is_none());
@@ -148,6 +228,7 @@ impl SqlBinder<'_> {
                 (args_list, distinct),
                 over,
                 None,
+                ignore_nulls,
                 (scope, aliases),
             );
         }
@@ -157,6 +238,9 @@ impl SqlBinder<'_> {
                 &fname,
                 kind,
                 (args_list, distinct),
+                ignore_nulls,
+                limit,
+                clause_order_by,
                 (scope, aliases),
             );
         }
@@ -206,6 +290,7 @@ impl SqlBinder<'_> {
                 (&star, false),
                 over,
                 Some((predicate, checked.is_infallible())),
+                false,
                 (scope, aliases),
             );
         }
@@ -214,6 +299,9 @@ impl SqlBinder<'_> {
             "COUNT",
             AggFunc::Count,
             (&star, false),
+            false,
+            None,
+            None,
             (scope, aliases),
         )?;
         let UntypedExpr::Aggregate { filter, .. } = &mut count else {
@@ -227,6 +315,10 @@ impl SqlBinder<'_> {
         Ok(count)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Window lowering bundles AST node, parsed modifiers, optional COUNT_IF filter, and binding scope"
+    )]
     fn lower_window_function(
         &self,
         func: &Function,
@@ -234,6 +326,7 @@ impl SqlBinder<'_> {
         (args_list, distinct): (&[FunctionArg], bool),
         over: &ast::WindowType,
         extra_filter: Option<(UntypedExpr, bool)>,
+        ignore_nulls: bool,
         (scope, aliases): (&BindScope, &SelectAliases),
     ) -> exn::Result<UntypedExpr, SqlError> {
         if distinct {
@@ -258,7 +351,9 @@ impl SqlBinder<'_> {
             Vec::new()
         } else {
             let args = self.lower_fn_args(args_list, scope, aliases)?;
-            if !kind.is_value() {
+            if kind == WindowFunc::Ntile {
+                ensure_arity_untyped(fname, &args, 1)?;
+            } else if !kind.is_value() {
                 ensure_arity_untyped(fname, &args, usize::from(kind.aggregate().is_some()))?;
             }
             args
@@ -298,6 +393,7 @@ impl SqlBinder<'_> {
             order_by,
             frame,
             filter,
+            ignore_nulls,
         };
         {
             let specials = self.specials.borrow();
@@ -336,12 +432,19 @@ impl SqlBinder<'_> {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Aggregate lowering bundles AST node, parsed modifiers (ignore_nulls/limit/order_by), and binding scope"
+    )]
     fn lower_aggregate_function(
         &self,
         func: &Function,
         fname: &str,
         kind: AggFunc,
         (args_list, distinct): (&[FunctionArg], bool),
+        ignore_nulls: bool,
+        limit: Option<u64>,
+        clause_order_by: Option<&[ast::OrderByExpr]>,
         (scope, aliases): (&BindScope, &SelectAliases),
     ) -> exn::Result<UntypedExpr, SqlError> {
         if kind == AggFunc::Count && args_list.is_empty() {
@@ -395,11 +498,7 @@ impl SqlBinder<'_> {
             .as_ref()
             .map(|p| self.lower_expr(p, scope, aliases).map(Box::new))
             .transpose()?;
-        let clauses = match &func.args {
-            FunctionArguments::List(list) => list.clauses.as_slice(),
-            _ => &[],
-        };
-        if let [ast::FunctionArgumentClause::OrderBy(keys)] = clauses {
+        if let Some(keys) = clause_order_by {
             for key in keys {
                 order_by.push(UntypedSortExpr {
                     expr: self.lower_expr(&key.expr, scope, aliases)?,
@@ -432,6 +531,8 @@ impl SqlBinder<'_> {
             order_by,
             args,
             distinct,
+            ignore_nulls,
+            limit,
             filter,
         })
     }
@@ -656,7 +757,13 @@ fn aggregate_func_kind(name: &str) -> Option<AggFunc> {
         "ARG_MIN" | "MIN_BY" => AggFunc::ArgMin,
         "STRING_AGG" | "LISTAGG" => AggFunc::StringAgg,
         "ARRAY_AGG" | "LIST" => AggFunc::ArrayAgg,
+        "JSON_OBJECT_AGG" => AggFunc::JsonObjectAgg,
         "APPROX_COUNT_DISTINCT" | "APPROX_DISTINCT" => AggFunc::ApproxCountDistinct,
+        "APPROX_PERCENTILE" => AggFunc::ApproxPercentile,
+        "APPROX_QUANTILES" => AggFunc::ApproxQuantiles,
+        "BIT_AND_AGG" => AggFunc::BitAndAgg,
+        "BIT_OR_AGG" => AggFunc::BitOrAgg,
+        "BIT_XOR_AGG" => AggFunc::BitXorAgg,
         "MEDIAN" => AggFunc::Median,
         "MODE" => AggFunc::Mode,
         "PERCENTILE_DISC" => AggFunc::PercentileDisc,
@@ -670,10 +777,14 @@ fn window_func_kind(name: &str) -> Option<WindowFunc> {
         "RANK" => WindowFunc::Rank,
         "DENSE_RANK" => WindowFunc::DenseRank,
         "ROW_NUMBER" => WindowFunc::RowNumber,
+        "NTILE" => WindowFunc::Ntile,
+        "PERCENT_RANK" => WindowFunc::PercentRank,
+        "CUME_DIST" => WindowFunc::CumeDist,
         "LAG" => WindowFunc::Lag,
         "LEAD" => WindowFunc::Lead,
         "FIRST_VALUE" => WindowFunc::FirstValue,
         "LAST_VALUE" => WindowFunc::LastValue,
+        "NTH_VALUE" => WindowFunc::NthValue,
         "COUNT" => WindowFunc::Count,
         "SUM" => WindowFunc::Sum,
         "AVG" => WindowFunc::Avg,
@@ -744,7 +855,13 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
         "ARG_MIN",
         "STRING_AGG",
         "ARRAY_AGG",
+        "JSON_OBJECT_AGG",
         "APPROX_COUNT_DISTINCT",
+        "APPROX_PERCENTILE",
+        "APPROX_QUANTILES",
+        "BIT_AND_AGG",
+        "BIT_OR_AGG",
+        "BIT_XOR_AGG",
         "MEDIAN",
         "MODE",
         "PERCENTILE_DISC",
@@ -752,10 +869,14 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
         "RANK",
         "DENSE_RANK",
         "ROW_NUMBER",
+        "NTILE",
+        "PERCENT_RANK",
+        "CUME_DIST",
         "LAG",
         "LEAD",
         "FIRST_VALUE",
         "LAST_VALUE",
+        "NTH_VALUE",
         "SUBSTR",
         "IF",
         "MOD",
@@ -853,14 +974,24 @@ fn bind_window_frame(
             B::Preceding(None) => WindowFrameBound::UnboundedPreceding,
             B::Following(None) => WindowFrameBound::UnboundedFollowing,
             B::Preceding(Some(e)) | B::Following(Some(e)) if units == WindowFrameUnits::Range => {
-                let value = binder
-                    .bind_expr(e, &BindScope::default())
-                    .ok()
-                    .and_then(|expr| goose_function::FuncRegistry::get().eval_constant_expr(&expr))
-                    .ok_or_else(|| {
-                        SqlError::invalid_sql("RANGE offset must be a numeric constant")
-                    })?;
-                let n = goose_ir::RangeOffset::new(&value).map_err(SqlError::from)?;
+                let n = if let Ok(super::interval::Operand::Width(width)) =
+                    binder.additive_operand(e, &BindScope::default(), &SelectAliases::default())
+                {
+                    width.eval_range_offset()?
+                } else {
+                    let value = binder
+                        .bind_expr(e, &BindScope::default())
+                        .ok()
+                        .and_then(|expr| {
+                            goose_function::FuncRegistry::get().eval_constant_expr(&expr)
+                        })
+                        .ok_or_else(|| {
+                            SqlError::invalid_sql(
+                                "RANGE offset must be a numeric or interval constant",
+                            )
+                        })?;
+                    goose_ir::RangeOffset::new(&value).map_err(SqlError::from)?
+                };
                 if matches!(b, B::Preceding(_)) {
                     WindowFrameBound::RangePreceding(n)
                 } else {

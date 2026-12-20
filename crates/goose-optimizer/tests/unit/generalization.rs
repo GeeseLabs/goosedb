@@ -294,6 +294,7 @@ fn shared_windows_and_sets_bind_self_join_columns_by_position() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         };
         let schema = WindowExpr::stage_schema(
             std::slice::from_ref(&win),
@@ -496,6 +497,7 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     for (func, future, expected) in [
         (WindowFunc::Max, false, true),

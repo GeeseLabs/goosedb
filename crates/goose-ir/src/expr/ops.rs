@@ -133,7 +133,13 @@ pub enum AggFunc {
     ArgMin,
     StringAgg,
     ArrayAgg,
+    JsonObjectAgg,
     ApproxCountDistinct,
+    ApproxPercentile,
+    ApproxQuantiles,
+    BitAndAgg,
+    BitOrAgg,
+    BitXorAgg,
     Median,
     PercentileCont,
     PercentileDisc,
@@ -146,6 +152,14 @@ impl AggFunc {
             self,
             Self::ArrayAgg | Self::StringAgg | Self::Mode | Self::PercentileDisc
         )
+    }
+
+    pub fn supports_ignore_nulls(self) -> bool {
+        matches!(self, Self::ArrayAgg | Self::JsonObjectAgg)
+    }
+
+    pub fn supports_limit(self) -> bool {
+        matches!(self, Self::ArrayAgg)
     }
 
     pub fn uses_moments(self) -> bool {
@@ -630,6 +644,8 @@ fn agg_expr(func: AggFunc, args: Vec<Expr>, distinct: bool, data_type: DataType)
         args,
         order_by: Vec::new(),
         distinct,
+        ignore_nulls: false,
+        limit: None,
         filter: None,
         data_type,
     }

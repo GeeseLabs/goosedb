@@ -142,7 +142,13 @@ impl fmt::Display for AggFunc {
             AggFunc::ArgMin => "ARG_MIN",
             AggFunc::StringAgg => "STRING_AGG",
             AggFunc::ArrayAgg => "ARRAY_AGG",
+            AggFunc::JsonObjectAgg => "JSON_OBJECT_AGG",
             AggFunc::ApproxCountDistinct => "APPROX_COUNT_DISTINCT",
+            AggFunc::ApproxPercentile => "APPROX_PERCENTILE",
+            AggFunc::ApproxQuantiles => "APPROX_QUANTILES",
+            AggFunc::BitAndAgg => "BIT_AND_AGG",
+            AggFunc::BitOrAgg => "BIT_OR_AGG",
+            AggFunc::BitXorAgg => "BIT_XOR_AGG",
             AggFunc::Median => "MEDIAN",
             AggFunc::Mode => "MODE",
             AggFunc::PercentileDisc => "PERCENTILE_DISC",
@@ -259,6 +265,8 @@ impl Expr {
                 func,
                 args,
                 distinct,
+                ignore_nulls,
+                limit,
                 order_by,
                 filter,
                 ..
@@ -269,6 +277,9 @@ impl Expr {
                     let arg_s = labels.list(args);
                     let d = if *distinct { "DISTINCT " } else { "" };
                     write!(f, "{func}({d}{}", arg_s)?;
+                    if *ignore_nulls {
+                        write!(f, " IGNORE NULLS")?;
+                    }
                     if !order_by.is_empty() {
                         write!(f, " ORDER BY ")?;
                         for (i, key) in order_by.iter().enumerate() {
@@ -283,6 +294,9 @@ impl Expr {
                                 if key.nulls_first { "FIRST" } else { "LAST" }
                             )?;
                         }
+                    }
+                    if let Some(limit) = limit {
+                        write!(f, " LIMIT {limit}")?;
                     }
                     write!(f, ")")?
                 }

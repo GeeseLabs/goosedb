@@ -544,6 +544,8 @@ fn fused(
                     arg_dt,
                 )],
                 distinct,
+                ignore_nulls: false,
+                limit: None,
                 filter: None,
                 data_type: out_dt,
             });

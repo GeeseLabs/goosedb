@@ -14,11 +14,14 @@
 
 //! Ordered partition frame evaluation.
 
+use std::collections::VecDeque;
+
 use super::extrema::ExtremaQueue;
 use super::*;
 use crate::operators::window::frames::FrameBounds;
 use crate::operators::window::frames::OffsetTarget;
 use crate::operators::window::frames::SlidingNumericAcc;
+use crate::operators::window::frames::ntile_bucket;
 use crate::operators::window::frames::resolve_offset_target;
 
 pub(super) struct FrameState<'a> {
@@ -35,6 +38,7 @@ pub(super) struct FrameState<'a> {
     float_memory: MemoryReservation,
     extremum: Option<(usize, ScalarValue)>,
     extremum_memory: MemoryReservation,
+    non_null_positions: VecDeque<usize>,
     sliding: Option<ExtremaQueue<'a>>,
 }
 
@@ -54,7 +58,7 @@ impl<'a> FrameState<'a> {
             .map_err(ExecError::from)?
             .unwrap_or(DataType::Null);
         let arg = arg.map(|e| (e, &programs.argument));
-        let start_arg = if expr.func.is_offset() {
+        let start_arg = if expr.func.is_offset() || expr.func == WindowFunc::NthValue {
             expr.args.get(1).map(|e| (e, &programs.offset))
         } else {
             arg
@@ -98,6 +102,7 @@ impl<'a> FrameState<'a> {
             float_memory: stage.charge(),
             extremum: None,
             extremum_memory: stage.charge(),
+            non_null_positions: VecDeque::new(),
             sliding,
         })
     }
@@ -112,6 +117,7 @@ impl<'a> FrameState<'a> {
         dense_rank: usize,
     ) -> exn::Result<ScalarValue, ExecError> {
         let index = position - partition.start;
+        let total = partition.end - partition.start;
         match self.expr.func {
             WindowFunc::RowNumber => return Ok(ScalarValue::Int64((index + 1) as i64)),
             WindowFunc::Rank => {
@@ -120,6 +126,32 @@ impl<'a> FrameState<'a> {
                 ));
             }
             WindowFunc::DenseRank => return Ok(ScalarValue::Int64(dense_rank as i64)),
+            WindowFunc::Ntile => {
+                return match self.until.get(position)? {
+                    ScalarValue::Null(_) => Ok(self.null()),
+                    ScalarValue::Int64(n) => Ok(ScalarValue::Int64(ntile_bucket(index, total, n)?)),
+                    other => {
+                        let Some(n) = other.as_integer().and_then(|v| i64::try_from(v).ok()) else {
+                            exn::bail!(ExecError::type_mismatch(
+                                "NTILE requires an integer bucket count"
+                            ));
+                        };
+                        Ok(ScalarValue::Int64(ntile_bucket(index, total, n)?))
+                    }
+                };
+            }
+            WindowFunc::PercentRank => {
+                let val = if total <= 1 {
+                    0.0
+                } else {
+                    ((peer.start - partition.start) as f64) / ((total - 1) as f64)
+                };
+                return Ok(ScalarValue::Float64(val));
+            }
+            WindowFunc::CumeDist => {
+                let val = ((peer.end - partition.start) as f64) / (total as f64);
+                return Ok(ScalarValue::Float64(val));
+            }
             WindowFunc::Lag | WindowFunc::Lead => {
                 return self.offset(payload, local, index, partition);
             }
@@ -131,20 +163,122 @@ impl<'a> FrameState<'a> {
                 self.keys.as_mut().expect("numeric RANGE cursors")[cursor].get(at)
             })?;
         match self.expr.func {
-            WindowFunc::FirstValue | WindowFunc::LastValue => {
-                if lo == hi {
-                    Ok(self.null())
-                } else {
-                    let at = if self.expr.func == WindowFunc::FirstValue {
-                        lo
-                    } else {
-                        hi - 1
-                    };
-                    self.until.get(at)
-                }
+            WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => {
+                self.frame_value(position, lo, hi)
             }
             WindowFunc::Min | WindowFunc::Max => self.extremum(lo, hi),
             _ => self.aggregate(lo, hi),
+        }
+    }
+
+    fn frame_value(
+        &mut self,
+        position: usize,
+        lo: usize,
+        hi: usize,
+    ) -> exn::Result<ScalarValue, ExecError> {
+        let resolve_nth = |from: &mut ValueCursor<'a>| -> exn::Result<Option<usize>, ExecError> {
+            match from.get(position)? {
+                ScalarValue::Null(_) => Ok(None),
+                ScalarValue::Int64(n) if n <= 0 => {
+                    exn::bail!(ExecError::invalid_sql("NTH_VALUE index must be positive"))
+                }
+                ScalarValue::Int64(n) => Ok(usize::try_from(n - 1).ok()),
+                other => match other.as_integer() {
+                    Some(n) if n <= 0 => {
+                        exn::bail!(ExecError::invalid_sql("NTH_VALUE index must be positive"))
+                    }
+                    Some(n) => Ok(usize::try_from(n - 1).ok()),
+                    None => exn::bail!(ExecError::type_mismatch(
+                        "NTH_VALUE index must be an integer"
+                    )),
+                },
+            }
+        };
+        if !self.expr.ignore_nulls {
+            if lo == hi {
+                return Ok(self.null());
+            }
+            return match self.expr.func {
+                WindowFunc::FirstValue => self.until.get(lo),
+                WindowFunc::LastValue => self.until.get(hi - 1),
+                WindowFunc::NthValue => match resolve_nth(&mut self.from)? {
+                    Some(off) => match lo.checked_add(off).filter(|&pos| pos < hi) {
+                        Some(pos) => self.until.get(pos),
+                        None => Ok(self.null()),
+                    },
+                    None => Ok(self.null()),
+                },
+                _ => unreachable!(),
+            };
+        }
+        match self.expr.func {
+            WindowFunc::FirstValue => {
+                if self.extremum.as_ref().is_some_and(|(at, _)| *at < lo) {
+                    self.extremum = None;
+                    self.extremum_memory.clear();
+                }
+                if self.extremum.is_none() {
+                    let mut scan = self.end.max(lo);
+                    while scan < hi {
+                        let value = self.until.get(scan)?;
+                        scan += 1;
+                        if !value.is_null() {
+                            self.extremum_memory.try_resize(scalar_bytes(&value))?;
+                            self.extremum = Some((scan - 1, value));
+                            break;
+                        }
+                    }
+                    self.end = scan;
+                }
+                Ok(self
+                    .extremum
+                    .as_ref()
+                    .map_or_else(|| self.null(), |(_, value)| value.clone()))
+            }
+            WindowFunc::LastValue => {
+                if self.extremum.as_ref().is_some_and(|(at, _)| *at < lo) {
+                    self.extremum = None;
+                    self.extremum_memory.clear();
+                }
+                for at in self.end.max(lo)..hi {
+                    let value = self.until.get(at)?;
+                    if !value.is_null() {
+                        self.extremum_memory.try_resize(scalar_bytes(&value))?;
+                        self.extremum = Some((at, value));
+                    }
+                }
+                self.end = self.end.max(hi);
+                Ok(self
+                    .extremum
+                    .as_ref()
+                    .map_or_else(|| self.null(), |(_, value)| value.clone()))
+            }
+            WindowFunc::NthValue => {
+                while self.non_null_positions.front().is_some_and(|&p| p < lo) {
+                    self.non_null_positions.pop_front();
+                }
+                let scan = self.end.max(lo);
+                for at in scan..hi {
+                    if !self.until.get(at)?.is_null() {
+                        self.non_null_positions.push_back(at);
+                    }
+                }
+                self.end = self.end.max(hi);
+                self.extremum_memory.try_resize(
+                    self.non_null_positions
+                        .capacity()
+                        .saturating_mul(size_of::<usize>()),
+                )?;
+                match resolve_nth(&mut self.from)? {
+                    Some(off) => match self.non_null_positions.get(off).copied() {
+                        Some(pos) => self.until.get(pos),
+                        None => Ok(self.null()),
+                    },
+                    None => Ok(self.null()),
+                }
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -159,25 +293,101 @@ impl<'a> FrameState<'a> {
         index: usize,
         partition: &std::ops::Range<usize>,
     ) -> exn::Result<ScalarValue, ExecError> {
+        let position = partition.start + index;
         let offset = (self.expr.args.len() > 1)
-            .then(|| self.from.get(partition.start + index))
+            .then(|| self.from.get(position))
             .transpose()?;
-        match resolve_offset_target(
-            self.expr.func,
-            offset,
-            index,
-            partition.end - partition.start,
-        )? {
-            OffsetTarget::InBounds(target) => self.until.get(partition.start + target),
-            OffsetTarget::Null => Ok(self.null()),
-            OffsetTarget::OutOfBounds => {
-                if let Some(default) = self.expr.args.get(2) {
-                    crate::expr_eval::eval_on_rows(default, payload, &[local as u32])
-                        .map(|values| values.get_scalar(0))
-                } else {
-                    Ok(self.null())
+        let target = if !self.expr.ignore_nulls {
+            resolve_offset_target(
+                self.expr.func,
+                offset,
+                index,
+                partition.end - partition.start,
+            )?
+            .map_in_bounds(|t| partition.start + t)
+        } else {
+            let step = match offset {
+                None => 1usize,
+                Some(ScalarValue::Null(_)) => return Ok(self.null()),
+                Some(v) => {
+                    let Some(n) = v.as_integer() else {
+                        exn::bail!(ExecError::type_mismatch("Window offset must be an integer"));
+                    };
+                    if n < 0 {
+                        exn::bail!(ExecError::invalid_sql("Window offset must be non-negative"));
+                    }
+                    match usize::try_from(n) {
+                        Ok(k) => k,
+                        Err(_) => {
+                            return self.offset_default(payload, local);
+                        }
+                    }
                 }
+            };
+            if step == 0 {
+                OffsetTarget::InBounds(position)
+            } else if self.expr.func == WindowFunc::Lag {
+                let scan = self.end.max(partition.start);
+                for at in scan..position {
+                    if !self.until.get(at)?.is_null() {
+                        self.non_null_positions.push_back(at);
+                    }
+                }
+                self.end = position;
+                self.extremum_memory.try_resize(
+                    self.non_null_positions
+                        .capacity()
+                        .saturating_mul(size_of::<usize>()),
+                )?;
+                self.non_null_positions
+                    .len()
+                    .checked_sub(step)
+                    .and_then(|idx| self.non_null_positions.get(idx).copied())
+                    .map_or(OffsetTarget::OutOfBounds, OffsetTarget::InBounds)
+            } else {
+                while self
+                    .non_null_positions
+                    .front()
+                    .is_some_and(|&p| p <= position)
+                {
+                    self.non_null_positions.pop_front();
+                }
+                let mut scan = self.end.max(position + 1);
+                while self.non_null_positions.len() < step && scan < partition.end {
+                    if !self.until.get(scan)?.is_null() {
+                        self.non_null_positions.push_back(scan);
+                    }
+                    scan += 1;
+                }
+                self.end = scan;
+                self.extremum_memory.try_resize(
+                    self.non_null_positions
+                        .capacity()
+                        .saturating_mul(size_of::<usize>()),
+                )?;
+                self.non_null_positions
+                    .get(step - 1)
+                    .copied()
+                    .map_or(OffsetTarget::OutOfBounds, OffsetTarget::InBounds)
             }
+        };
+        match target {
+            OffsetTarget::InBounds(at) => self.until.get(at),
+            OffsetTarget::Null => Ok(self.null()),
+            OffsetTarget::OutOfBounds => self.offset_default(payload, local),
+        }
+    }
+
+    fn offset_default(
+        &self,
+        payload: &RowVector,
+        local: usize,
+    ) -> exn::Result<ScalarValue, ExecError> {
+        if let Some(default) = self.expr.args.get(2) {
+            crate::expr_eval::eval_on_rows(default, payload, &[local as u32])
+                .map(|values| values.get_scalar(0))
+        } else {
+            Ok(self.null())
         }
     }
 

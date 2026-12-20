@@ -625,9 +625,46 @@ fn range_cmp(
         B::UnboundedPreceding => return Ordering::Greater,
         B::UnboundedFollowing => return Ordering::Less,
         B::CurrentRow => return reverse(candidate.cmp(current)),
-        _ => bound.offset().unwrap().scalar(),
+        _ => bound.offset().unwrap(),
     };
     let subtract = bound.is_preceding() == asc;
+    if let goose_ir::RangeOffset::Interval { months, micros } = offset {
+        let to_micros = |v: &ScalarValue| match v {
+            ScalarValue::Date32(d) => {
+                i128::from(*d) * i128::from(goose_function::temporal::MICROS_PER_DAY)
+            }
+            ScalarValue::TimestampMicros(t) => i128::from(*t),
+            _ => unreachable!("temporal ORDER BY key"),
+        };
+        let cur = to_micros(current);
+        let cand = to_micros(candidate);
+        let shifted = if months != 0 {
+            let signed = if subtract { -months } else { months };
+            match goose_function::temporal::date_add(
+                goose_ir::types::TemporalUnit::Month,
+                signed,
+                cur,
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    return reverse(if subtract {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    });
+                }
+            }
+        } else {
+            cur
+        };
+        let target = if subtract {
+            shifted - i128::from(micros)
+        } else {
+            shifted + i128::from(micros)
+        };
+        return reverse(cand.cmp(&target));
+    }
+    let offset = offset.scalar();
     if let (Some((a, s)), Some((b, _))) = (
         decimal::coefficient(candidate),
         decimal::coefficient(current),
@@ -694,6 +731,7 @@ fn oracle_windows(
         }
         for sorted in groups.values_mut() {
             sorted.sort_by(|a, b| compare_order_keys(&a.0, &b.0, &w.order_by));
+            let total = sorted.len();
             let mut rank = 1;
             let mut dense = 1;
             for (i, (key, id)) in sorted.iter().enumerate() {
@@ -703,7 +741,50 @@ fn oracle_windows(
                     rank = i + 1;
                     dense += 1;
                 }
-                let value = if w.func.is_offset() {
+                let value = if w.func == WindowFunc::Ntile {
+                    match eval_expr(Some(ctx), &w.args[0], schema, &rows[*id])? {
+                        ScalarValue::Null(_) => ScalarValue::Null(DataType::Int64),
+                        v => {
+                            let Some(n) = v.as_integer().filter(|&n| n > 0) else {
+                                exn::bail!(TestUtilError::invalid_sql(
+                                    "NTILE bucket count must be positive"
+                                ));
+                            };
+                            let buckets = n as u128;
+                            let total_u = total as u128;
+                            let idx = i as u128;
+                            let base = total_u / buckets;
+                            let rem = total_u % buckets;
+                            let split = rem * (base + 1);
+                            let bucket = if idx < split {
+                                idx / (base + 1) + 1
+                            } else {
+                                rem + (idx - split) / base + 1
+                            };
+                            ScalarValue::Int64(bucket as i64)
+                        }
+                    }
+                } else if w.func.is_distribution() {
+                    let mut peer_end = i + 1;
+                    while peer_end < total
+                        && compare_order_keys(&sorted[peer_end].0, key, &w.order_by)
+                            == Ordering::Equal
+                    {
+                        peer_end += 1;
+                    }
+                    let val = match w.func {
+                        WindowFunc::PercentRank => {
+                            if total <= 1 {
+                                0.0
+                            } else {
+                                ((rank - 1) as f64) / ((total - 1) as f64)
+                            }
+                        }
+                        WindowFunc::CumeDist => (peer_end as f64) / (total as f64),
+                        _ => unreachable!(),
+                    };
+                    ScalarValue::Float64(val)
+                } else if w.func.is_offset() {
                     let offset = w
                         .args
                         .get(1)
@@ -712,13 +793,65 @@ fn oracle_windows(
                         .unwrap_or(ScalarValue::Int64(1));
                     match offset {
                         ScalarValue::Int64(n) if n >= 0 => {
-                            let out = if w.func == WindowFunc::Lag {
-                                i.checked_sub(n as usize)
+                            let step = n as usize;
+                            let found = if !w.ignore_nulls {
+                                let out = if w.func == WindowFunc::Lag {
+                                    i.checked_sub(step)
+                                } else {
+                                    i.checked_add(step)
+                                };
+                                match out.and_then(|pos| sorted.get(pos)) {
+                                    Some((_, source)) => Some(eval_expr(
+                                        Some(ctx),
+                                        &w.args[0],
+                                        schema,
+                                        &rows[*source],
+                                    )?),
+                                    None => None,
+                                }
+                            } else if step == 0 {
+                                Some(eval_expr(Some(ctx), &w.args[0], schema, &rows[*id])?)
+                            } else if w.func == WindowFunc::Lag {
+                                let mut remaining = step;
+                                let mut found_val = None;
+                                for pos in (0..i).rev() {
+                                    let cand = eval_expr(
+                                        Some(ctx),
+                                        &w.args[0],
+                                        schema,
+                                        &rows[sorted[pos].1],
+                                    )?;
+                                    if !cand.is_null() {
+                                        remaining -= 1;
+                                        if remaining == 0 {
+                                            found_val = Some(cand);
+                                            break;
+                                        }
+                                    }
+                                }
+                                found_val
                             } else {
-                                i.checked_add(n as usize)
+                                let mut remaining = step;
+                                let mut found_val = None;
+                                for pos in (i + 1)..sorted.len() {
+                                    let cand = eval_expr(
+                                        Some(ctx),
+                                        &w.args[0],
+                                        schema,
+                                        &rows[sorted[pos].1],
+                                    )?;
+                                    if !cand.is_null() {
+                                        remaining -= 1;
+                                        if remaining == 0 {
+                                            found_val = Some(cand);
+                                            break;
+                                        }
+                                    }
+                                }
+                                found_val
                             };
-                            if let Some((_, source)) = out.and_then(|i| sorted.get(i)) {
-                                eval_expr(Some(ctx), &w.args[0], schema, &rows[*source])?
+                            if let Some(val) = found {
+                                val
                             } else if let Some(default) = w.args.get(2) {
                                 eval_expr(Some(ctx), default, schema, &rows[*id])?
                             } else {
@@ -770,9 +903,10 @@ fn oracle_windows(
                             &Expr::Aggregate {
                                 func,
                                 args: w.args.clone(),
-
                                 order_by: Vec::new(),
                                 distinct: false,
+                                ignore_nulls: false,
+                                limit: None,
                                 filter: w.filter.clone(),
                                 data_type: w.get_type(),
                             },
@@ -780,15 +914,39 @@ fn oracle_windows(
                             &frame_rows,
                         )?
                     } else {
-                        let frame_row = if w.func == WindowFunc::FirstValue {
-                            frame_rows.first()
-                        } else {
-                            frame_rows.last()
-                        };
-                        if let Some(row) = frame_row {
-                            eval_expr(Some(ctx), &w.args[0], schema, row)?
-                        } else {
-                            ScalarValue::Null(w.get_type())
+                        let mut values = Vec::with_capacity(frame_rows.len());
+                        for row in &frame_rows {
+                            let v = eval_expr(Some(ctx), &w.args[0], schema, row)?;
+                            if !w.ignore_nulls || !v.is_null() {
+                                values.push(v);
+                            }
+                        }
+                        match w.func {
+                            WindowFunc::FirstValue => values
+                                .into_iter()
+                                .next()
+                                .unwrap_or_else(|| ScalarValue::Null(w.get_type())),
+                            WindowFunc::LastValue => values
+                                .into_iter()
+                                .next_back()
+                                .unwrap_or_else(|| ScalarValue::Null(w.get_type())),
+                            WindowFunc::NthValue => {
+                                match eval_expr(Some(ctx), &w.args[1], schema, &rows[*id])? {
+                                    ScalarValue::Null(_) => ScalarValue::Null(w.get_type()),
+                                    v => {
+                                        let Some(n) = v.as_integer().filter(|&n| n > 0) else {
+                                            exn::bail!(TestUtilError::invalid_sql(
+                                                "NTH_VALUE index must be positive"
+                                            ));
+                                        };
+                                        usize::try_from(n - 1)
+                                            .ok()
+                                            .and_then(|idx| values.into_iter().nth(idx))
+                                            .unwrap_or_else(|| ScalarValue::Null(w.get_type()))
+                                    }
+                                }
+                            }
+                            _ => unreachable!(),
                         }
                     }
                 } else {

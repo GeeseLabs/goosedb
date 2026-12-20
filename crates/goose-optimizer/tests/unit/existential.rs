@@ -229,6 +229,8 @@ fn rewrites_grouped_unprojected_inner_join_to_left_semi() {
             filter: None,
             order_by: vec![],
             data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         }],
         default_groups: vec![],
         schema: Schema::new(vec![

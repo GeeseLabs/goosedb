@@ -333,6 +333,7 @@ fn calibrate_cost_profile() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }],
         partition_limit: None,
         partial: false,

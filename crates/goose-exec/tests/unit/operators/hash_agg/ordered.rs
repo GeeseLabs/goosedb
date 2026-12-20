@@ -154,8 +154,8 @@ fn flattened_ordered_collection_preserves_multi_key_sort_and_wire_roundtrip() {
             nulls_first: true,
         },
     ]);
-    let mut a = OrderedCollection::new(order.clone(), None);
-    let mut b = OrderedCollection::new(order.clone(), None);
+    let mut a = OrderedCollection::new(order.clone(), None, false, None);
+    let mut b = OrderedCollection::new(order.clone(), None, false, None);
     a.push(
         ScalarValue::Utf8("k1_low".to_string()),
         Some(ScalarValue::Utf8("|".to_string())),
@@ -176,7 +176,7 @@ fn flattened_ordered_collection_preserves_multi_key_sort_and_wire_roundtrip() {
         Some(ScalarValue::Utf8("|".to_string())),
         vec![ScalarValue::Int64(2), ScalarValue::Int64(5)],
     );
-    let mut merged = OrderedCollection::new(order, None);
+    let mut merged = OrderedCollection::new(order, None, false, None);
     merged.merge_encoded(&a.encode()).unwrap();
     merged.merge_encoded(&b.encode()).unwrap();
     assert_eq!(

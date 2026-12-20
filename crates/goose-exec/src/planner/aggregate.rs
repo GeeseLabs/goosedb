@@ -817,6 +817,8 @@ fn plan_pair_distinct(
             func: *func,
             args: vec![key_col.clone()],
             distinct: false,
+            ignore_nulls: false,
+            limit: None,
             filter: None,
             order_by: vec![],
             data_type: data_type.clone(),
@@ -879,6 +881,8 @@ enum DistinctAggItem {
 struct NonDistinctAggSpec {
     func: AggFunc,
     args: Vec<PlainAggArg>,
+    ignore_nulls: bool,
+    limit: Option<u64>,
     filter_idx: Option<usize>,
     data_type: DataType,
 }
@@ -937,6 +941,8 @@ fn analyze_distributed_distinct(
             func,
             args,
             distinct,
+            ignore_nulls,
+            limit,
             filter,
             order_by,
             ..
@@ -1031,6 +1037,8 @@ fn analyze_distributed_distinct(
             non_distinct.push(NonDistinctAggSpec {
                 func: *func,
                 args: plain_args,
+                ignore_nulls: *ignore_nulls,
+                limit: *limit,
                 filter_idx,
                 data_type: out_dt.clone(),
             });
@@ -1225,6 +1233,8 @@ fn plan_distributed_distinct(
                 func: plain.func,
                 args,
                 distinct: false,
+                ignore_nulls: plain.ignore_nulls,
+                limit: plain.limit,
                 filter: Some(Box::new(filter_col)),
                 order_by: vec![],
                 data_type: plain.data_type.clone(),
@@ -1300,6 +1310,8 @@ fn plan_distributed_distinct(
                     func: *func,
                     args: vec![stage2_val_cols[slot].clone()],
                     distinct: false,
+                    ignore_nulls: false,
+                    limit: None,
                     filter,
                     order_by: vec![],
                     data_type: data_type.clone(),
@@ -1321,6 +1333,8 @@ fn plan_distributed_distinct(
                     func: AggFunc::AnyValue,
                     args: vec![col_ref(&stage2_plain_fields[*plain_idx])],
                     distinct: false,
+                    ignore_nulls: false,
+                    limit: None,
                     filter,
                     order_by: vec![],
                     data_type: data_type.clone(),

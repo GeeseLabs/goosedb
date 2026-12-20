@@ -195,12 +195,19 @@ fn function_arguments(i: Grammar<'_>) -> Parsed<'_, FunctionArguments> {
             DuplicateTreatment::Distinct
         }
     });
-    let args = rule! {!")" ~ ^#comma1(function_argument,true) ~ #orders?}.map(|(_, v, o)| {
-        (
-            v,
-            o.into_iter().map(FunctionArgumentClause::OrderBy).collect(),
-        )
-    });
+    let clause = {
+        let order = orders.map(FunctionArgumentClause::OrderBy);
+        let limit = rule! {"LIMIT" ~ ^#expr}.map(|(_, e)| FunctionArgumentClause::Limit(e));
+        let nulls = rule! {("IGNORE"|"RESPECT") ~ ^"NULLS"}.map(|(t, _)| {
+            FunctionArgumentClause::NullTreatment(if t.word("IGNORE") {
+                NullTreatment::IgnoreNulls
+            } else {
+                NullTreatment::RespectNulls
+            })
+        });
+        rule! {#order | #limit | #nulls}
+    };
+    let args = rule! {!")" ~ ^#comma1(function_argument,true) ~ (#clause*)}.map(|(_, v, c)| (v, c));
     rule! {"(" ~ #duplicate? ~ #args? ~ ^")"}
         .map(|(_, duplicate_treatment, args, _)| {
             let (args, clauses) = args.unwrap_or_default();

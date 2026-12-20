@@ -186,6 +186,7 @@ pub(super) fn operation(case: &Case, inputs: Vec<P>, distributed: bool) -> P {
                 frame: None,
                 filter: None,
                 data_type: DataType::Int64,
+                ignore_nulls: false,
             };
             P::Window {
                 input: Box::new(first),

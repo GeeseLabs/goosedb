@@ -75,6 +75,8 @@ fn grouping_metadata_roundtrip_validates_types_width_and_mode() {
         distinct: false,
         filter: None,
         order_by: vec![SortExpr::new(col("k"), false, true)],
+        ignore_nulls: false,
+        limit: None,
     };
     for valid in [true, false] {
         let mut writer = BufWriter::new();

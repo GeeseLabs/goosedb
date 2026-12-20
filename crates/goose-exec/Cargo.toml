@@ -33,7 +33,7 @@ test-utils = []
 
 [dependencies]
 crossbeam-deque = { workspace = true }
-datasketches = { workspace = true }
+datasketches = { workspace = true, features = ["tdigest"] }
 exn = { workspace = true }
 fastant = { workspace = true }
 goose-function = { workspace = true }

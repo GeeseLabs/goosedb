@@ -1166,6 +1166,7 @@ fn aggregate_window_reuses_hash_but_default_rows_need_the_full_key() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let input = L::Project {
         input: Box::new(L::Window {
@@ -1210,6 +1211,7 @@ fn aggregate_window_reuses_hash_but_default_rows_need_the_full_key() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         };
         let window = bind_test_plan(L::Window {
             schema: WindowExpr::stage_schema(std::slice::from_ref(&win), &["rn"], None, &schema)
@@ -1355,6 +1357,7 @@ fn window_preference_maps_aliases_and_assigns_explicit_default_owners_over_tcp()
                         frame: None,
                         filter: None,
                         data_type: DataType::Int64,
+                        ignore_nulls: false,
                     };
                     let logical = bind_test_plan(L::Window {
                         input: Box::new(proj),
@@ -2611,6 +2614,8 @@ fn multi_key_join_aligns_on_preferred_high_ndv_subset_and_elides_agg_exchange() 
             filter: None,
             order_by: vec![],
             data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         }],
         grouping_sets: vec![],
         default_groups: vec![],
@@ -2656,6 +2661,8 @@ fn multi_key_join_aligns_on_preferred_high_ndv_subset_and_elides_agg_exchange() 
             filter: None,
             order_by: vec![],
             data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         }],
         grouping_sets: vec![],
         default_groups: vec![],
@@ -2730,6 +2737,8 @@ fn shared_cte_union_infers_join_key_preference_and_colocates_self_join() {
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Int64,
+                ignore_nulls: false,
+                limit: None,
             }],
             grouping_sets: vec![],
             default_groups: vec![],
@@ -2837,6 +2846,7 @@ fn window_partition_limit_pushes_partial_prefix_before_exchange() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let out_schema = goose_ir::WindowExpr::stage_schema(
         std::slice::from_ref(&rank_expr),
@@ -2894,6 +2904,7 @@ fn window_partition_limit_pushes_partial_prefix_before_exchange() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let mixed_exprs = vec![rank_expr, sum_win];
     let mixed_schema =
@@ -2984,6 +2995,8 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
             filter: None,
             order_by: vec![],
             data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         }],
         default_groups: vec![vec![
             ScalarValue::Null(DataType::Int64),
@@ -3025,6 +3038,7 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }],
         partition_limit: Some(5),
         schema: win_schema,
@@ -3081,6 +3095,7 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }],
         partition_limit: Some(5),
         schema: proj_schema.merge(&Schema::new(vec![Field::new("rk", DataType::Int64, false)])),
@@ -3136,6 +3151,8 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Float64,
+                ignore_nulls: false,
+                limit: None,
             },
             Expr::Aggregate {
                 func: goose_ir::AggFunc::Count,
@@ -3144,6 +3161,8 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Int64,
+                ignore_nulls: false,
+                limit: None,
             },
             Expr::Aggregate {
                 func: goose_ir::AggFunc::Count,
@@ -3152,6 +3171,8 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Int64,
+                ignore_nulls: false,
+                limit: None,
             },
             Expr::Aggregate {
                 func: goose_ir::AggFunc::Count,
@@ -3160,6 +3181,8 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Int64,
+                ignore_nulls: false,
+                limit: None,
             },
             Expr::Aggregate {
                 func: goose_ir::AggFunc::Count,
@@ -3168,6 +3191,8 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Int64,
+                ignore_nulls: false,
+                limit: None,
             },
         ],
         grouping_sets: vec![],
@@ -3210,6 +3235,8 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Int64,
+                ignore_nulls: false,
+                limit: None,
             },
             Expr::Aggregate {
                 func: goose_ir::AggFunc::Count,
@@ -3218,6 +3245,8 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Int64,
+                ignore_nulls: false,
+                limit: None,
             },
         ],
         grouping_sets: vec![],
@@ -3993,6 +4022,8 @@ fn filtered_distinct_aggregates_plan_in_distributed_phases() {
         filter,
         order_by: vec![],
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     };
     let aggr_exprs = vec![
         aggregate(goose_ir::AggFunc::Count, positive()),

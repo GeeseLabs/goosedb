@@ -109,6 +109,8 @@ fn distinct_evaluate_into_deduplicates_shared_string_slabs() {
         filter: None,
         order_by: vec![],
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     };
     let exec = HashAggExec::new(
         vec![col("k")],
@@ -188,6 +190,8 @@ fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
         filter: None,
         order_by,
         data_type,
+        ignore_nulls: false,
+        limit: None,
     };
     let separator = goose_ir::lit(ScalarValue::Utf8(" | ".into()));
     let aggs = [
@@ -330,6 +334,8 @@ fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
         filter: None,
         order_by: vec![SortExpr::new(col("y"), true, false)],
         data_type: DataType::Variant,
+        ignore_nulls: false,
+        limit: None,
     };
     let err = goose_exec::test_utils::operators::hash_agg::AggSpec::from_expr(&ambiguous, &schema)
         .unwrap_err();

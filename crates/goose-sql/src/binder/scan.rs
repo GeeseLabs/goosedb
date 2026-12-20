@@ -442,6 +442,7 @@ impl SqlBinder<'_> {
             order_by: Vec::new(),
             filter: None,
             frame: None,
+            ignore_nulls: false,
             data_type: DataType::Int64,
         };
         let numbered = LogicalPlan::Window {

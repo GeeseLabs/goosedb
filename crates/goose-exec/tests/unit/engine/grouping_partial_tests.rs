@@ -164,6 +164,8 @@ fn project_raw_to_partial_matches_partial_hash_agg_through_final_for_all_support
         filter: None,
         order_by: vec![],
         data_type,
+        ignore_nulls: false,
+        limit: None,
     };
     let aggr_exprs = vec![
         agg(AggFunc::Count, None, DataType::Int64),
@@ -355,6 +357,8 @@ fn strided_probe_bypasses_date_sorted_shard_and_leaves_morsels_intact() {
         filter: None,
         order_by: vec![],
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     }];
     let mut partial_fields = vec![
         Field::new("month", DataType::Int64, false),
@@ -521,6 +525,8 @@ fn strided_probe_caps_raw_rows_on_low_selectivity_and_rejects_medium_cardinality
         filter: None,
         order_by: vec![],
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     }];
     let mut partial_fields = vec![Field::new("k", DataType::Int64, false)];
     let spec = crate::operators::hash_agg::AggSpec::from_expr(&aggr_exprs[0], &schema).unwrap();

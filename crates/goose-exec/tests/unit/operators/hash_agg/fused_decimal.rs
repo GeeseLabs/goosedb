@@ -110,6 +110,8 @@ fn q01_specs(schema: &Schema) -> Arc<Vec<AggSpec>> {
         filter: None,
         order_by: vec![],
         data_type: DataType::Null,
+        ignore_nulls: false,
+        limit: None,
     };
     let exprs = [
         agg(AggFunc::Sum, Some(col("q"))),
@@ -361,6 +363,8 @@ fn fused_plan_bails_atomically_on_nulls_wide_values_and_prefix_wrap() {
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Null,
+                ignore_nulls: false,
+                limit: None,
             },
             &schema,
         )
@@ -377,6 +381,8 @@ fn fused_plan_bails_atomically_on_nulls_wide_values_and_prefix_wrap() {
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Null,
+                ignore_nulls: false,
+                limit: None,
             },
             &schema,
         )
@@ -480,6 +486,8 @@ fn step1_specs(schema: &Schema) -> Arc<Vec<AggSpec>> {
         filter: None,
         order_by: vec![],
         data_type: DataType::Null,
+        ignore_nulls: false,
+        limit: None,
     };
     let exprs = [
         agg(AggFunc::Sum, Some(disc_price)),

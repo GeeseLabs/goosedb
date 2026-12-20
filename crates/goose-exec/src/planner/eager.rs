@@ -292,6 +292,8 @@ fn agg_expr(func: AggFunc, args: Vec<Expr>, data_type: DataType) -> Expr {
         args,
         data_type,
         distinct: false,
+        ignore_nulls: false,
+        limit: None,
         filter: None,
         order_by: vec![],
     }

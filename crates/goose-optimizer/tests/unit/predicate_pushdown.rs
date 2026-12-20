@@ -948,6 +948,7 @@ fn round4_guards_join_columns_single_join_budget_and_or_absorption() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }],
         partition_limit: None,
         schema: Schema::new(vec![
@@ -1541,6 +1542,7 @@ fn window_pushdown_moves_only_infallible_partition_filters() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
+        ignore_nulls: false,
     };
     let mut aliased = window.clone();
     aliased.partition_by = vec![a.clone()];
@@ -1700,6 +1702,7 @@ fn nested_window_non_partition_filters_skip_eager_child_property_walk() {
                 frame: None,
                 filter: None,
                 data_type: DataType::Int64,
+                ignore_nulls: false,
             }],
             partition_limit: None,
             schema: Schema::new(fields),
@@ -1739,6 +1742,7 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
                 frame: None,
                 filter: None,
                 data_type: DataType::Int64,
+                ignore_nulls: false,
             }],
             partition_limit: None,
             schema: Schema::new(vec![

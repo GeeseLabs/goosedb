@@ -22,7 +22,6 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::PartitionTransform;
 use goose_ir::Partitioning;
-use goose_ir::RangeOffset;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
@@ -183,6 +182,8 @@ pub(super) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), Distri
             args,
             order_by,
             distinct,
+            ignore_nulls,
+            limit,
             filter,
             data_type,
         } => {
@@ -190,6 +191,14 @@ pub(super) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), Distri
                 exn::bail!(DistributedError::data_corruption(
                     "Invalid ordered aggregate"
                 ));
+            }
+            if *ignore_nulls && !func.supports_ignore_nulls() {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid IGNORE NULLS aggregate"
+                ));
+            }
+            if limit.is_some() && !func.supports_limit() || *limit == Some(0) {
+                exn::bail!(DistributedError::data_corruption("Invalid aggregate LIMIT"));
             }
             if !func.valid_ordered_set(args, order_by) {
                 exn::bail!(DistributedError::data_corruption(
@@ -260,6 +269,11 @@ pub(super) fn validate_partitioning(p: &Partitioning) -> exn::Result<(), Distrib
 }
 
 fn validate_window(w: &WindowExpr, depth: usize) -> exn::Result<(), DistributedError> {
+    if w.ignore_nulls && !w.func.supports_null_treatment() {
+        exn::bail!(DistributedError::data_corruption(
+            "Invalid IGNORE NULLS window function"
+        ));
+    }
     for arg in &w.args {
         validate_expr(arg, depth)?;
     }
@@ -278,7 +292,7 @@ fn validate_window(w: &WindowExpr, depth: usize) -> exn::Result<(), DistributedE
                         "ROWS frame cannot carry a RANGE offset"
                     ));
                 }
-                RangeOffset::new(&n.scalar())
+                n.validate()
                     .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
             }
         }

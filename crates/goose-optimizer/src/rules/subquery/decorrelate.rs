@@ -523,6 +523,7 @@ impl Rewrite {
             order_by,
             frame: None,
             filter: None,
+            ignore_nulls: false,
             data_type: DataType::Int64,
         };
         let top = fetch

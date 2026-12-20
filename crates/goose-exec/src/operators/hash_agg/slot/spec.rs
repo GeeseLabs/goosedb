@@ -34,6 +34,8 @@ pub struct AggSpec {
     pub filter_expr: Option<Expr>,
     pub order_by: Arc<[goose_ir::SortExpr]>,
     pub distinct: bool,
+    pub ignore_nulls: bool,
+    pub limit: Option<usize>,
     pub wide_decimal_sum: bool,
     pub input_type: DataType,
     pub output_type: DataType,
@@ -75,7 +77,10 @@ impl AggSpec {
                 self.func,
                 AggFunc::StringAgg
                     | AggFunc::ArrayAgg
+                    | AggFunc::JsonObjectAgg
                     | AggFunc::ApproxCountDistinct
+                    | AggFunc::ApproxPercentile
+                    | AggFunc::ApproxQuantiles
                     | AggFunc::Mode
                     | AggFunc::PercentileDisc
             ),
@@ -89,10 +94,21 @@ impl AggSpec {
                     | AggFunc::BoolAnd
                     | AggFunc::BoolOr
                     | AggFunc::ApproxCountDistinct
+                    | AggFunc::ApproxPercentile
+                    | AggFunc::ApproxQuantiles
+                    | AggFunc::BitAndAgg
+                    | AggFunc::BitOrAgg
+                    | AggFunc::BitXorAgg
                     | AggFunc::Median
                     | AggFunc::PercentileCont
             ),
-            config_extra_arg: holistic || self.func == AggFunc::ApproxCountDistinct,
+            config_extra_arg: holistic
+                || matches!(
+                    self.func,
+                    AggFunc::ApproxCountDistinct
+                        | AggFunc::ApproxPercentile
+                        | AggFunc::ApproxQuantiles
+                ),
         }
     }
 
@@ -157,6 +173,8 @@ impl AggSpec {
             func,
             args,
             distinct,
+            ignore_nulls,
+            limit,
             order_by,
             filter,
             ..
@@ -173,18 +191,20 @@ impl AggSpec {
         if *func == AggFunc::ApproxCountDistinct {
             Self::validate_approx_error(extra_arg.as_ref())?;
         }
-        if matches!(func, AggFunc::PercentileCont | AggFunc::PercentileDisc)
-            && !matches!(
-                &extra_arg,
-                Some(Expr::Literal(ScalarValue::Null(DataType::Float64)))
-            )
-            && !matches!(&extra_arg, Some(Expr::Literal(ScalarValue::Float64(q)))
-                if q.is_finite() && (0.0..=1.0).contains(q))
-        {
-            exn::bail!(ExecError::invalid_sql(
-                "PERCENTILE_CONT requires a finite quantile between 0 and 1"
-            ));
+        if matches!(
+            func,
+            AggFunc::PercentileCont | AggFunc::PercentileDisc | AggFunc::ApproxPercentile
+        ) {
+            Self::validate_quantile(extra_arg.as_ref(), *func)?;
         }
+        if *func == AggFunc::ApproxQuantiles {
+            Self::validate_quantiles(extra_arg.as_ref())?;
+        }
+        let limit = match limit {
+            Some(0) => exn::bail!(ExecError::invalid_sql("ARRAY_AGG LIMIT must be positive")),
+            Some(n) => Some(usize::try_from(*n).unwrap_or(usize::MAX)),
+            None => None,
+        };
         let extra_type = extra_arg
             .as_ref()
             .map(|arg| arg.data_type(input_schema))
@@ -209,6 +229,8 @@ impl AggSpec {
             filter_expr: filter.as_deref().cloned(),
             order_by: order_by.clone().into(),
             distinct: *distinct,
+            ignore_nulls: *ignore_nulls,
+            limit,
             wide_decimal_sum: !*distinct && Self::needs_wide_sum(*func, &input_type),
             input_type,
             output_type,
@@ -227,6 +249,8 @@ impl AggSpec {
             func,
             args,
             distinct,
+            ignore_nulls,
+            limit,
             order_by,
             ..
         } = inner
@@ -258,7 +282,20 @@ impl AggSpec {
                 Self::validate_approx_error(args.get(1))?;
                 args.get(1).cloned()
             }
+            AggFunc::ApproxPercentile => {
+                Self::validate_quantile(args.get(1), *func)?;
+                args.get(1).cloned()
+            }
+            AggFunc::ApproxQuantiles => {
+                Self::validate_quantiles(args.get(1))?;
+                args.get(1).cloned()
+            }
             _ => None,
+        };
+        let limit = match limit {
+            Some(0) => exn::bail!(ExecError::invalid_sql("ARRAY_AGG LIMIT must be positive")),
+            Some(n) => Some(usize::try_from(*n).unwrap_or(usize::MAX)),
+            None => None,
         };
         let spec = Self {
             func: *func,
@@ -268,6 +305,8 @@ impl AggSpec {
             filter_expr: None,
             order_by: order_by.clone().into(),
             distinct: *distinct,
+            ignore_nulls: *ignore_nulls,
+            limit,
             wide_decimal_sum,
             input_type: if wide_decimal_sum {
                 output_type.clone()
@@ -327,10 +366,88 @@ impl AggSpec {
         }
     }
 
+    fn validate_quantile(expr: Option<&Expr>, func: AggFunc) -> exn::Result<(), ExecError> {
+        if !matches!(
+            expr,
+            Some(Expr::Literal(ScalarValue::Null(DataType::Float64)))
+        ) && !matches!(expr, Some(Expr::Literal(ScalarValue::Float64(q)))
+            if q.is_finite() && (0.0..=1.0).contains(q))
+        {
+            exn::bail!(ExecError::invalid_sql(format!(
+                "{func} requires a finite quantile between 0 and 1"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_quantiles(expr: Option<&Expr>) -> exn::Result<(), ExecError> {
+        match expr {
+            Some(Expr::Literal(ScalarValue::Null(_))) => Ok(()),
+            Some(Expr::Literal(ScalarValue::Variant(v))) => {
+                let goose_ir::VariantRef::Array(items) = v.as_ref() else {
+                    exn::bail!(ExecError::invalid_sql(
+                        "APPROX_QUANTILES requires a constant array of finite quantiles between 0 and 1"
+                    ));
+                };
+                for elem in items.iter() {
+                    let q = match elem {
+                        goose_ir::VariantRef::Int(n) => n as f64,
+                        goose_ir::VariantRef::UInt(n) => n as f64,
+                        goose_ir::VariantRef::Float(f) => f,
+                        goose_ir::VariantRef::Decimal(val, s) => {
+                            (val as f64) / 10f64.powi(i32::from(s))
+                        }
+                        _ => exn::bail!(ExecError::invalid_sql(
+                            "APPROX_QUANTILES requires a constant array of finite quantiles between 0 and 1"
+                        )),
+                    };
+                    if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+                        exn::bail!(ExecError::invalid_sql(
+                            "APPROX_QUANTILES requires a constant array of finite quantiles between 0 and 1"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            _ => exn::bail!(ExecError::invalid_sql(
+                "APPROX_QUANTILES requires a constant array of finite quantiles between 0 and 1"
+            )),
+        }
+    }
+
     pub(crate) fn quantile(&self) -> Option<f64> {
         match &self.extra_arg {
             Some(Expr::Literal(ScalarValue::Float64(q))) => Some(*q),
             _ if self.func == AggFunc::Median => Some(0.5),
+            _ => None,
+        }
+    }
+
+    pub(in crate::operators::hash_agg) fn quantiles(&self) -> Option<Vec<f64>> {
+        match self.func {
+            AggFunc::ApproxPercentile => self.quantile().map(|q| vec![q]),
+            AggFunc::ApproxQuantiles => match &self.extra_arg {
+                Some(Expr::Literal(ScalarValue::Variant(v))) => {
+                    let goose_ir::VariantRef::Array(items) = v.as_ref() else {
+                        return None;
+                    };
+                    let mut out = Vec::with_capacity(items.len());
+                    for elem in items.iter() {
+                        let q = match elem {
+                            goose_ir::VariantRef::Int(n) => n as f64,
+                            goose_ir::VariantRef::UInt(n) => n as f64,
+                            goose_ir::VariantRef::Float(f) => f,
+                            goose_ir::VariantRef::Decimal(val, s) => {
+                                (val as f64) / 10f64.powi(i32::from(s))
+                            }
+                            _ => return None,
+                        };
+                        out.push(q);
+                    }
+                    Some(out)
+                }
+                _ => None,
+            },
             _ => None,
         }
     }

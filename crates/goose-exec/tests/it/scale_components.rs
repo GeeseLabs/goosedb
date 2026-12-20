@@ -356,6 +356,7 @@ fn window_spills_256_partitions_with_a_hot_partition_exactly() {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }],
         partition_limit: None,
         schema: Schema::new(vec![int_field("p"), int_field("id"), int_field("rn")]),

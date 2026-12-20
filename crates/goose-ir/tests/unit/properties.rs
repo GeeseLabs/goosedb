@@ -479,6 +479,7 @@ mod tests {
                 frame: None,
                 filter: None,
                 data_type: DataType::Int64,
+                ignore_nulls: false,
             })
             .into();
         let p = LogicalProperties::derive(&LogicalPlan::Window {

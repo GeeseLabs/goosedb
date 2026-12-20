@@ -331,6 +331,8 @@ fn nullable_keys_and_numeric_partials_survive_partition_promotion() {
                 distinct: false,
                 filter: None,
                 data_type: DataType::Float64,
+                ignore_nulls: false,
+                limit: None,
             },
         ];
         let specs: Vec<_> = args
@@ -544,6 +546,8 @@ fn int_avg_preserves_exact_i128_sum_across_partial_merge_and_finalize() {
         order_by: vec![],
         filter: None,
         data_type: DataType::Float64,
+        ignore_nulls: false,
+        limit: None,
     };
     let spec = AggSpec::from_expr(&expr, &schema).unwrap();
     assert!(spec.has_int_avg_state());
@@ -677,6 +681,8 @@ fn stddev_centered_int_matches_moments_bit_exact_and_roundtrips_wire() {
         order_by: vec![],
         filter: None,
         data_type: DataType::Float64,
+        ignore_nulls: false,
+        limit: None,
     };
     let spec = AggSpec::from_expr(&expr, &schema).unwrap();
     assert!(spec.has_int_centered_stddev_state());
@@ -847,6 +853,8 @@ fn decimal_limbs_and_int_avg_partial_emit_constant_high_and_merge() {
         output_type: DataType::Decimal(38, 2),
         wide_decimal_sum: true,
         distinct: false,
+        ignore_nulls: false,
+        limit: None,
         name: "s".into(),
     };
     let mut small = NumericAcc::new(&sum_spec).unwrap();

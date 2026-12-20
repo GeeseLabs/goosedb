@@ -52,6 +52,8 @@ fn nullable(bencher: Bencher, func: AggFunc) {
         filter: None,
         order_by: vec![],
         data_type: DataType::Boolean,
+        ignore_nulls: false,
+        limit: None,
     };
     run(bencher, expr, batch, ScalarValue::Boolean(true));
 }
@@ -92,6 +94,8 @@ fn extrema(bencher: Bencher, func: AggFunc) {
         filter: None,
         order_by: vec![],
         data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
     };
     let expected = if func == AggFunc::ArgMin {
         1

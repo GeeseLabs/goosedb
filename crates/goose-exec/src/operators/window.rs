@@ -1381,9 +1381,10 @@ fn execute_charged(
                     &Expr::Aggregate {
                         func,
                         args: expr.args.clone(),
-
                         order_by: Vec::new(),
                         distinct: false,
+                        ignore_nulls: false,
+                        limit: None,
                         filter: None,
                         data_type: expr.get_type(),
                     },

@@ -851,6 +851,8 @@ mod tests {
                                     distinct: false,
                                     filter: None,
                                     data_type: DataType::Null,
+                                    ignore_nulls: false,
+                                    limit: None,
                                 },
                                 &schema,
                             )

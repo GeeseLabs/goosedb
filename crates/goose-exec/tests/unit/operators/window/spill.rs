@@ -206,6 +206,7 @@ mod spill_tests {
             frame,
             filter: filter.map(Box::new),
             data_type: kind,
+            ignore_nulls: false,
         }
     }
 
@@ -1551,6 +1552,7 @@ mod spill_tests {
                 frame: None,
                 filter: None,
                 data_type: DataType::Int64,
+                ignore_nulls: false,
             }],
             &input_schema,
         );
@@ -1699,6 +1701,7 @@ mod spill_tests {
                 frame: None,
                 filter: None,
                 data_type: DataType::Int64,
+                ignore_nulls: false,
             }],
             &input_schema,
         );
@@ -2010,6 +2013,7 @@ mod spill_tests {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
         }];
         let out_schema = Arc::new(stage_schema(&exprs, None, &input_schema));
         let config = ExecutionConfig::default().with_num_drivers(2);
@@ -2110,6 +2114,181 @@ mod spill_tests {
             saw_oom_or_fallback,
             "sweep must exercise MemoryLimitExceeded"
         );
+    }
+
+    #[test]
+    fn batch2_window_functions_and_interval_range_match_under_spill() {
+        let input = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Int64, false),
+            Field::new("ts", DataType::TimestampMicros, true),
+            Field::new("val", DataType::Int64, true),
+            Field::new("pad", DataType::Utf8, false),
+        ]));
+        let total = 320usize;
+        let pad = "p".repeat(120);
+        let mut source = Vec::new();
+        for start in (0..total).step_by(64) {
+            let len = 64.min(total - start);
+            let mut grp = Vec::with_capacity(len);
+            let mut ts = Vec::with_capacity(len);
+            let mut val = Vec::with_capacity(len);
+            let mut pads = Vec::with_capacity(len);
+            for i in start..start + len {
+                let g = (i % 4) as i64;
+                grp.push(ScalarValue::Int64(g));
+                let t = if i % 29 == 0 {
+                    ScalarValue::Null(DataType::TimestampMicros)
+                } else {
+                    ScalarValue::TimestampMicros(((i / 2) as i64) * 600_000_000)
+                };
+                ts.push(t);
+                val.push(if i % 3 == 0 {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    ScalarValue::Int64((i as i64) * 7)
+                });
+                pads.push(ScalarValue::Utf8(format!("{pad}-{i}")));
+            }
+            source.push(
+                RowVector::new_with_rows(
+                    input.clone(),
+                    vec![
+                        Vector::from_scalars(&DataType::Int64, &grp).unwrap(),
+                        Vector::from_scalars(&DataType::TimestampMicros, &ts).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &val).unwrap(),
+                        Vector::from_scalars(&DataType::Utf8, &pads).unwrap(),
+                    ],
+                    len,
+                )
+                .unwrap(),
+            );
+        }
+        let mk = |func, args, frame, ignore_nulls, dt| WindowExpr {
+            func,
+            args,
+            partition_by: vec![col("grp")],
+            order_by: vec![SortExpr::new(col("ts"), true, false)],
+            frame,
+            filter: None,
+            ignore_nulls,
+            data_type: dt,
+        };
+        let thirty_min = goose_ir::RangeOffset::interval(0, 1_800_000_000).unwrap();
+        let exprs = vec![
+            mk(
+                WindowFunc::Ntile,
+                vec![lit(5i64)],
+                None,
+                false,
+                DataType::Int64,
+            ),
+            mk(
+                WindowFunc::PercentRank,
+                vec![],
+                None,
+                false,
+                DataType::Float64,
+            ),
+            mk(WindowFunc::CumeDist, vec![], None, false, DataType::Float64),
+            mk(
+                WindowFunc::FirstValue,
+                vec![col("val")],
+                Some(WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: Bound::Preceding(5),
+                    end: Bound::Following(5),
+                }),
+                true,
+                DataType::Int64,
+            ),
+            mk(
+                WindowFunc::LastValue,
+                vec![col("val")],
+                Some(WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: Bound::Preceding(5),
+                    end: Bound::Following(5),
+                }),
+                true,
+                DataType::Int64,
+            ),
+            mk(
+                WindowFunc::NthValue,
+                vec![col("val"), lit(2i64)],
+                Some(WindowFrame {
+                    units: WindowFrameUnits::Rows,
+                    start: Bound::Preceding(5),
+                    end: Bound::Following(5),
+                }),
+                true,
+                DataType::Int64,
+            ),
+            mk(
+                WindowFunc::Lag,
+                vec![col("val"), lit(2i64), lit(-1i64)],
+                None,
+                true,
+                DataType::Int64,
+            ),
+            mk(
+                WindowFunc::Lead,
+                vec![col("val"), lit(2i64), lit(-2i64)],
+                None,
+                true,
+                DataType::Int64,
+            ),
+            mk(
+                WindowFunc::Sum,
+                vec![col("val")],
+                Some(WindowFrame {
+                    units: WindowFrameUnits::Range,
+                    start: Bound::RangePreceding(thirty_min),
+                    end: Bound::RangeFollowing(thirty_min),
+                }),
+                false,
+                DataType::Int64,
+            ),
+        ];
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
+        let config = ExecutionConfig {
+            batch_size: 64,
+            num_drivers: 1,
+            ..Default::default()
+        };
+        let expected = execute_batches(&source, &input, &exprs, None, &schema, &config).unwrap();
+        let dir = std::env::temp_dir().join(goose_io::new_run_id());
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
+        let pool = MemoryPool::new(192 * 1024);
+        let metrics = OperatorMetrics::new_arc();
+        let output = execute_stream(
+            BatchStream::from_references(source),
+            input,
+            &exprs,
+            None,
+            schema,
+            &config,
+            Some(pool.clone()),
+            Some(runtime.clone()),
+            metrics.clone(),
+            None,
+            None,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let mut actual = Vec::new();
+        while let Some(batch) = output.next_batch().unwrap() {
+            actual.push(batch);
+        }
+        assert!(metrics.snapshot().spill_files > 0);
+        let mut actual_rows = rows(&actual);
+        let mut expected_rows = rows(&expected);
+        actual_rows.sort();
+        expected_rows.sort();
+        assert_eq!(actual_rows, expected_rows);
+        drop(output);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

@@ -446,6 +446,8 @@ fn build_multi_table_case(
             distinct: false,
             filter: None,
             data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
         };
         let sum_target = root_schema
             .fields
@@ -462,6 +464,8 @@ fn build_multi_table_case(
                 distinct: false,
                 filter: None,
                 data_type: DataType::Int64,
+                ignore_nulls: false,
+                limit: None,
             });
             aggr_fields.push(Field::new("sum_v", DataType::Int64, true));
         }

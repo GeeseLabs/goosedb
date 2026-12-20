@@ -587,6 +587,8 @@ fn common_expand_preserves_signed_zero_in_values_and_project_literals() {
                         distinct: false,
                         filter: None,
                         data_type: DataType::Float64,
+                        ignore_nulls: false,
+                        limit: None,
                     }],
                     default_groups: vec![],
                     schema: agg_schema.clone(),
@@ -938,6 +940,8 @@ fn compare_scalar_expand(exprs: [Expr; 2], data_type: DataType, expected: [&str;
             distinct: false,
             filter: None,
             data_type: data_type.clone(),
+            ignore_nulls: false,
+            limit: None,
         },
         Expr::Aggregate {
             func: goose_ir::AggFunc::AnyValue,
@@ -946,6 +950,8 @@ fn compare_scalar_expand(exprs: [Expr; 2], data_type: DataType, expected: [&str;
             distinct: false,
             filter: None,
             data_type,
+            ignore_nulls: false,
+            limit: None,
         },
     ];
     let expand = goose_ir::test_support::bind_test_plan(LogicalPlan::Project {

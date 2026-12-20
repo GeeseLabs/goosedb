@@ -39,6 +39,8 @@ mod slot_tests {
             filter: None,
             order_by: vec![],
             data_type: DataType::Float64,
+            ignore_nulls: false,
+            limit: None,
         };
         let spec_int = AggSpec::from_expr(&expr_int, &int_schema).unwrap();
         let mut col_int = TypedAccCol::new(&spec_int);
@@ -70,6 +72,8 @@ mod slot_tests {
                 filter: None,
                 order_by: vec![],
                 data_type: DataType::Float64,
+                ignore_nulls: false,
+                limit: None,
             };
             let spec = AggSpec::from_expr(&expr, &schema).unwrap();
             let mut col = TypedAccCol::new(&spec);
@@ -245,6 +249,8 @@ mod slot_tests {
             output_type: DataType::Int64,
             wide_decimal_sum: false,
             distinct: false,
+            ignore_nulls: false,
+            limit: None,
             name: "c".into(),
         }]);
         let mut accs = ColumnarAccs::new(specs);
@@ -267,6 +273,8 @@ mod slot_tests {
             output_type: DataType::Int32,
             wide_decimal_sum: false,
             distinct: false,
+            ignore_nulls: false,
+            limit: None,
             name: "s".into(),
         };
         let mut slot = AggSlot::new(&spec);
@@ -310,6 +318,8 @@ mod slot_tests {
             output_type: DataType::Int64,
             wide_decimal_sum: false,
             distinct: false,
+            ignore_nulls: false,
+            limit: None,
             name: "s".into(),
         };
         let col = TypedAccCol::SumI64 {
@@ -359,6 +369,8 @@ mod slot_tests {
             output_type: DataType::Decimal(38, 2),
             wide_decimal_sum: true,
             distinct: false,
+            ignore_nulls: false,
+            limit: None,
             name: "s".into(),
         };
         let low = Vector::from_scalars(
@@ -439,6 +451,8 @@ mod slot_tests {
             output_type: DataType::Int64,
             wide_decimal_sum: false,
             distinct: false,
+            ignore_nulls: false,
+            limit: None,
             name: "si".into(),
         };
         let pos_low = Vector::from_scalars(
@@ -516,6 +530,8 @@ mod typed_tests {
             filter: None,
             order_by: vec![],
             data_type: DataType::Utf8,
+            ignore_nulls: false,
+            limit: None,
         };
         AggSpec::from_expr(&expr, &schema).unwrap()
     }

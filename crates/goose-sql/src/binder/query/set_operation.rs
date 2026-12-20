@@ -300,6 +300,7 @@ fn combine_set_operation(
             order_by: Vec::new(),
             frame: None,
             filter: None,
+            ignore_nulls: false,
             data_type: DataType::Int64,
         };
         let win = LogicalPlan::Window {

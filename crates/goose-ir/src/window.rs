@@ -31,6 +31,9 @@ pub enum WindowFunc {
     RowNumber,
     Rank,
     DenseRank,
+    Ntile,
+    PercentRank,
+    CumeDist,
     Sum,
     Avg,
     Min,
@@ -40,6 +43,7 @@ pub enum WindowFunc {
     Lead,
     FirstValue,
     LastValue,
+    NthValue,
 }
 
 impl WindowFunc {
@@ -48,11 +52,19 @@ impl WindowFunc {
     }
 
     pub fn is_value(self) -> bool {
-        self.is_offset() || matches!(self, Self::FirstValue | Self::LastValue)
+        self.is_offset() || matches!(self, Self::FirstValue | Self::LastValue | Self::NthValue)
+    }
+
+    pub fn supports_null_treatment(self) -> bool {
+        self.is_value()
     }
 
     pub fn is_rank(self) -> bool {
         matches!(self, Self::RowNumber | Self::Rank | Self::DenseRank)
+    }
+
+    pub fn is_distribution(self) -> bool {
+        matches!(self, Self::PercentRank | Self::CumeDist)
     }
 
     pub fn aggregate(self) -> Option<AggFunc> {
@@ -60,10 +72,14 @@ impl WindowFunc {
             Self::RowNumber
             | Self::Rank
             | Self::DenseRank
+            | Self::Ntile
+            | Self::PercentRank
+            | Self::CumeDist
             | Self::Lag
             | Self::Lead
             | Self::FirstValue
-            | Self::LastValue => return None,
+            | Self::LastValue
+            | Self::NthValue => return None,
             Self::Sum => AggFunc::Sum,
             Self::Avg => AggFunc::Avg,
             Self::Min => AggFunc::Min,
@@ -85,6 +101,7 @@ pub enum WindowFrameUnits {
 pub enum RangeOffset {
     Exact(i128, i8),
     Float(OrderedF64),
+    Interval { months: i64, micros: i64 },
 }
 
 impl RangeOffset {
@@ -102,10 +119,21 @@ impl RangeOffset {
         Ok(offset)
     }
 
-    fn validate(self) -> Result<(), IrError> {
+    pub fn interval(months: i64, micros: i64) -> Result<Self, IrError> {
+        let offset = Self::Interval { months, micros };
+        offset.validate()?;
+        Ok(offset)
+    }
+
+    pub fn is_interval(self) -> bool {
+        matches!(self, Self::Interval { .. })
+    }
+
+    pub fn validate(self) -> Result<(), IrError> {
         match self {
             Self::Exact(n, s) if n >= 0 && decimal::check_unbounded(n, s).is_ok() => Ok(()),
             Self::Float(OrderedF64(f)) if f.is_finite() && f >= 0.0 => Ok(()),
+            Self::Interval { months, micros } if months >= 0 && micros >= 0 => Ok(()),
             _ => Err(IrError::invalid_sql(
                 "RANGE offset must be finite and nonnegative",
             )),
@@ -116,6 +144,9 @@ impl RangeOffset {
         match self {
             Self::Exact(n, s) => ScalarValue::Decimal128(n, 38, s),
             Self::Float(f) => ScalarValue::Float64(f.0),
+            Self::Interval { months, micros } => {
+                ScalarValue::Utf8(format!("{months} months {micros} microseconds"))
+            }
         }
     }
 }
@@ -162,9 +193,38 @@ impl WindowFrame {
 
     pub fn validate_order(&self, order: &[SortExpr], schema: &Schema) -> Result<(), IrError> {
         self.validate()?;
-        if self.has_range_offset()
-            && !matches!(order, [key] if key.expr.data_type(schema)?.is_numeric())
-        {
+        if !self.has_range_offset() {
+            return Ok(());
+        }
+        let mut has_numeric = false;
+        let mut has_interval = false;
+        for bound in [self.start, self.end] {
+            if let Some(offset) = bound.offset() {
+                if offset.is_interval() {
+                    has_interval = true;
+                } else {
+                    has_numeric = true;
+                }
+            }
+        }
+        if has_numeric && has_interval {
+            return Err(IrError::invalid_sql(
+                "RANGE frame cannot mix numeric and interval offsets",
+            ));
+        }
+        if has_interval {
+            if !matches!(
+                order,
+                [key] if matches!(
+                    key.expr.data_type(schema)?,
+                    DataType::Date32 | DataType::TimestampMicros | DataType::Null
+                )
+            ) {
+                return Err(IrError::invalid_sql(
+                    "Interval RANGE offset requires exactly one DATE or TIMESTAMP ORDER BY expression",
+                ));
+            }
+        } else if !matches!(order, [key] if key.expr.data_type(schema)?.is_numeric()) {
             return Err(IrError::invalid_sql(
                 "RANGE offset requires exactly one numeric ORDER BY expression",
             ));
@@ -210,6 +270,7 @@ pub struct WindowExpr {
     pub order_by: Vec<SortExpr>,
     pub frame: Option<WindowFrame>,
     pub filter: Option<Box<Expr>>,
+    pub ignore_nulls: bool,
     pub data_type: DataType,
 }
 
@@ -221,6 +282,7 @@ impl PartialEq for WindowExpr {
             && self.order_by == other.order_by
             && self.frame == other.frame
             && self.filter == other.filter
+            && self.ignore_nulls == other.ignore_nulls
     }
 }
 
@@ -234,6 +296,7 @@ impl Hash for WindowExpr {
         self.order_by.hash(state);
         self.frame.hash(state);
         self.filter.hash(state);
+        self.ignore_nulls.hash(state);
     }
 }
 
@@ -246,8 +309,9 @@ impl WindowExpr {
             WindowFunc::RowNumber
             | WindowFunc::Rank
             | WindowFunc::DenseRank
+            | WindowFunc::Ntile
             | WindowFunc::Count => DataType::Int64,
-            WindowFunc::Avg => DataType::Float64,
+            WindowFunc::Avg | WindowFunc::PercentRank | WindowFunc::CumeDist => DataType::Float64,
             WindowFunc::Sum => match self.args.first().map(Expr::get_type) {
                 Some(DataType::Decimal(_, s)) => DataType::Decimal(38, s),
                 Some(dt) if dt.is_signed_integer() => DataType::Int64,
@@ -261,7 +325,8 @@ impl WindowExpr {
             | WindowFunc::Lag
             | WindowFunc::Lead
             | WindowFunc::FirstValue
-            | WindowFunc::LastValue => self
+            | WindowFunc::LastValue
+            | WindowFunc::NthValue => self
                 .args
                 .first()
                 .map(Expr::get_type)
@@ -281,6 +346,7 @@ impl WindowExpr {
                 return None;
             }
             match w.func {
+                WindowFunc::Ntile | WindowFunc::PercentRank | WindowFunc::CumeDist => return None,
                 WindowFunc::Lag if w.args.get(1).is_none_or(|offset|
                     matches!(offset, Expr::Literal(value) if value.as_integer().is_some_and(|n| n >= 0))
                 ) => {}
@@ -372,6 +438,12 @@ impl WindowExpr {
         for key in &self.order_by {
             key.expr.data_type(schema)?;
         }
+        if self.ignore_nulls && !self.func.supports_null_treatment() {
+            return Err(IrError::invalid_sql(format!(
+                "IGNORE NULLS is not supported for {:?}",
+                self.func
+            )));
+        }
         if let Some(filter) = &self.filter
             && (self.func.aggregate().is_none() || filter.data_type(schema)? != DataType::Boolean)
         {
@@ -379,9 +451,29 @@ impl WindowExpr {
                 "Window FILTER requires a Boolean predicate and aggregate",
             ));
         }
+        if self.func == WindowFunc::Ntile {
+            if self.args.len() != 1 {
+                return Err(IrError::invalid_sql(
+                    "Invalid argument count for Ntile".to_owned(),
+                ));
+            }
+            self.args[0].data_type(schema)?;
+            return Ok(Field::new(name, DataType::Int64, true));
+        }
+        if self.func.is_distribution() {
+            if !self.args.is_empty() {
+                return Err(IrError::invalid_sql(format!(
+                    "Invalid argument count for {:?}",
+                    self.func
+                )));
+            }
+            return Ok(Field::new(name, DataType::Float64, false));
+        }
         if self.func.is_value() {
             let valid = if self.func.is_offset() {
                 (1..=3).contains(&self.args.len())
+            } else if self.func == WindowFunc::NthValue {
+                self.args.len() == 2
             } else {
                 self.args.len() == 1
             };
@@ -446,6 +538,18 @@ impl std::fmt::Display for WindowFrameBound {
             Self::UnboundedFollowing => f.write_str("UNBOUNDED FOLLOWING"),
             Self::Preceding(n) => write!(f, "{n} PRECEDING"),
             Self::Following(n) => write!(f, "{n} FOLLOWING"),
+            Self::RangePreceding(RangeOffset::Interval { months, micros }) => {
+                write!(
+                    f,
+                    "INTERVAL '{months} months {micros} microseconds' PRECEDING"
+                )
+            }
+            Self::RangeFollowing(RangeOffset::Interval { months, micros }) => {
+                write!(
+                    f,
+                    "INTERVAL '{months} months {micros} microseconds' FOLLOWING"
+                )
+            }
             Self::RangePreceding(n) => write!(f, "{} PRECEDING", n.scalar()),
             Self::RangeFollowing(n) => write!(f, "{} FOLLOWING", n.scalar()),
         }
@@ -467,6 +571,9 @@ impl WindowExpr {
             WindowFunc::RowNumber => "ROW_NUMBER",
             WindowFunc::Rank => "RANK",
             WindowFunc::DenseRank => "DENSE_RANK",
+            WindowFunc::Ntile => "NTILE",
+            WindowFunc::PercentRank => "PERCENT_RANK",
+            WindowFunc::CumeDist => "CUME_DIST",
             WindowFunc::Sum => "SUM",
             WindowFunc::Avg => "AVG",
             WindowFunc::Min => "MIN",
@@ -476,6 +583,7 @@ impl WindowExpr {
             WindowFunc::Lead => "LEAD",
             WindowFunc::FirstValue => "FIRST_VALUE",
             WindowFunc::LastValue => "LAST_VALUE",
+            WindowFunc::NthValue => "NTH_VALUE",
         };
         let args = if self.func == WindowFunc::Count && self.args.is_empty() {
             "*".to_owned()
@@ -497,6 +605,9 @@ impl WindowExpr {
             clauses.push(format!("{units} BETWEEN {} AND {}", frame.start, frame.end));
         }
         write!(f, "{func}({args})")?;
+        if self.ignore_nulls {
+            f.write_str(" IGNORE NULLS")?;
+        }
         if let Some(predicate) = &self.filter {
             write!(f, " FILTER (WHERE {})", labels.expr(predicate))?;
         }

@@ -128,6 +128,8 @@ fn scalar_agg_subquery(
         filter: None,
         order_by: vec![],
         data_type: out_ty.clone(),
+        ignore_nulls: false,
+        limit: None,
     };
     let agg_field = Field::new("agg_out", out_ty, func != AggFunc::Count).with_id(next_column_id());
     let agg_plan = LogicalPlan::Aggregate {
