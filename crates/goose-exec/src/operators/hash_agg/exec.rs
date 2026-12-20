@@ -1875,6 +1875,35 @@ impl HashAggExec {
                 rank_args,
             }
         };
+        let collapsed_key_slot: [Vector; 1];
+        let mut values_in = values_in;
+        let (eff_keys, eff_active_indices, eff_active_n, eff_num_rows) = if !final_stage
+            && num_keys == 1
+            && matches!(state, DriverAggState::I64(_) | DriverAggState::Radix(_))
+            && super::table::integral_group_key(&self.key_types[0])
+            && let IngestValues::Raw { args, rank_args } = &values_in
+            && let Some((ckey, cargs, n_runs)) = super::run_collapse::try_collapse_i64_runs(
+                &key_vecs[0],
+                &self.agg_specs,
+                args,
+                &active_indices,
+                active_n,
+            ) {
+            let rank_args = *rank_args;
+            values_in = IngestValues::Raw {
+                args: cargs,
+                rank_args,
+            };
+            collapsed_key_slot = [ckey];
+            (collapsed_key_slot.as_slice(), &[][..], n_runs, n_runs)
+        } else {
+            (
+                key_vecs,
+                active_indices.as_slice(),
+                active_n,
+                batch.num_rows,
+            )
+        };
         match state {
             DriverAggState::Global { accs, has_rows } => {
                 *has_rows = true;
@@ -1902,10 +1931,10 @@ impl HashAggExec {
             DriverAggState::I64(adaptive) => {
                 self.ingest_i64(
                     adaptive,
-                    &key_vecs[0],
-                    active_n,
-                    &active_indices,
-                    batch.num_rows,
+                    &eff_keys[0],
+                    eff_active_n,
+                    eff_active_indices,
+                    eff_num_rows,
                     &values_in,
                 )?;
             }
@@ -1937,9 +1966,9 @@ impl HashAggExec {
             DriverAggState::Radix(_) => {
                 self.ingest_radix(
                     state,
-                    key_vecs,
-                    &active_indices,
-                    batch.num_rows,
+                    eff_keys,
+                    eff_active_indices,
+                    eff_num_rows,
                     values_in,
                     retained,
                 )?;
