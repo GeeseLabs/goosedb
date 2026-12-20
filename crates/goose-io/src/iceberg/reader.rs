@@ -542,6 +542,7 @@ impl IcebergTableSource {
         })
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) fn open_local_metadata(
         name: String,
         table_dir: PathBuf,

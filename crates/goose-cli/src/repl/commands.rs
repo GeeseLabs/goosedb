@@ -48,7 +48,10 @@ const HELP: &[(&str, &str)] = &[
         "Set or show the maximum display width",
     ),
     (".nullvalue [text]", "Set or show the display text for NULL"),
-    (".headers [on|off]", "Set or show column headers"),
+    (
+        ".headers [on|off]",
+        "Set or show column headers (.header is an alias)",
+    ),
     (".timer [on|off]", "Set or show statement timing"),
     (
         ".profile [on|off|--export [--no-sql] FILE]",
@@ -93,7 +96,7 @@ const ALIASES: &[(&str, &str)] = &[
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
     HELP.iter()
         .map(|(usage, _)| usage.split_whitespace().next().unwrap())
-        .chain([".format", ".exit"])
+        .chain([".format", ".header", ".exit"])
         .chain(ALIASES.iter().map(|(name, _)| *name))
 }
 
@@ -103,6 +106,7 @@ pub(super) fn canonical(command: &str) -> &str {
         "help" | "?" => ".help",
         "clear" => ".clear",
         ".format" => ".mode",
+        ".header" => ".headers",
         value => ALIASES
             .iter()
             .find(|(alias, _)| *alias == value)

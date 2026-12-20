@@ -1580,6 +1580,7 @@ impl OpenDalObjectStore {
         result
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) async fn write_if_match(
         &self,
         key: &str,

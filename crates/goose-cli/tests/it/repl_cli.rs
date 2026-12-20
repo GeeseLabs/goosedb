@@ -941,3 +941,52 @@ fn workspace_online_contacts_named_compute_only_for_explicit_files() {
     let explicit = run(&["Goosefile.toml"]);
     assert!(explicit.status.success(), "{explicit:?}");
 }
+
+#[test]
+fn headerless_script_generation_via_dot_header_and_no_header_flag() {
+    let home = CliFixture::new();
+    let sql = concat!(
+        "select 'create table t32k('\n",
+        "union all\n",
+        "select 'c'||CAST(value AS VARCHAR)||' int,' from generate_series(1,3) t(value)\n",
+        "union all\n",
+        "select 'c int)'\n",
+        ";\n",
+    );
+    let expected = "create table t32k(\nc1 int,\nc2 int,\nc3 int,\nc int)\n";
+    let script = home.0.join("gen.sql");
+    std::fs::write(&script, sql).unwrap();
+
+    // Default -f --format tsv includes the header row.
+    let with_header = command(&home.0)
+        .args(["-f", script.to_str().unwrap(), "--format", "tsv"])
+        .output()
+        .unwrap();
+    assert!(with_header.status.success(), "{with_header:?}");
+    assert_eq!(
+        String::from_utf8(with_header.stdout).unwrap(),
+        format!("create table t32k(\n{expected}")
+    );
+
+    // --no-header and --no-headers suppress the header in -f script mode.
+    for flag in ["--no-header", "--no-headers"] {
+        let output = command(&home.0)
+            .args(["-f", script.to_str().unwrap(), "--format", "tsv", flag])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flag}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            expected,
+            "{flag}"
+        );
+    }
+
+    // Piped REPL input supports `.header off` as an alias for `.headers off`.
+    let piped = pipe(
+        command(&home.0),
+        &["sql", "--format", "tsv"],
+        &format!(".header off\n{sql}"),
+    );
+    assert_eq!(piped, expected);
+}

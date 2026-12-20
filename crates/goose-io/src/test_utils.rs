@@ -1484,9 +1484,12 @@ pub mod pread {
         fn buffered_handle(&self) -> std::io::Result<Arc<std::fs::File>>;
         #[cfg(target_os = "linux")]
         fn direct_file(&self) -> Result<Arc<std::fs::File>, crate::pread::DirectOpenError>;
+        #[cfg(target_os = "linux")]
         fn buffered_file(&self) -> std::io::Result<Arc<std::fs::File>>;
         fn read_bytes_at(&self, start: u64, len: usize) -> exn::Result<Bytes, IoError>;
+        #[cfg(target_os = "linux")]
         fn file_id(&self) -> (u64, u64);
+        #[cfg(target_os = "linux")]
         fn device(&self) -> &crate::local_io::Device;
     }
 
@@ -1507,15 +1510,18 @@ pub mod pread {
         fn direct_file(&self) -> Result<Arc<std::fs::File>, crate::pread::DirectOpenError> {
             self.direct_file()
         }
+        #[cfg(target_os = "linux")]
         fn buffered_file(&self) -> std::io::Result<Arc<std::fs::File>> {
             self.buffered_file()
         }
         fn read_bytes_at(&self, start: u64, len: usize) -> exn::Result<Bytes, IoError> {
             self.read_bytes_at(start, len)
         }
+        #[cfg(target_os = "linux")]
         fn file_id(&self) -> (u64, u64) {
             self.file_id()
         }
+        #[cfg(target_os = "linux")]
         fn device(&self) -> &crate::local_io::Device {
             self.device()
         }

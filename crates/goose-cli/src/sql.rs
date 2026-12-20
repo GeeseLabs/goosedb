@@ -189,6 +189,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     }
     let mut mode =
         repl::ReplSettings::new(settings.format, args.explain, args.profile, interactive);
+    mode.render.headers = !settings.no_header;
     mode.render.agent_mode = settings.agent_mode;
     mode.render.agent_table = settings.agent_table;
     if let Some(max_rows) = settings.max_rows {

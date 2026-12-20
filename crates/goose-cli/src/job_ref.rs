@@ -336,6 +336,7 @@ impl ResultCache {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn with_root(root: PathBuf, budget: u64) -> Self {
         Self { root, budget }
     }
@@ -350,10 +351,6 @@ impl ResultCache {
             .as_deref()
             .filter(|s| is_scope(s))
             .or_else(|| job.coordinator_id.as_deref().filter(|s| is_scope(s)))
-    }
-
-    pub fn path_for(&self, scope: &str, job_id: &str) -> PathBuf {
-        self.root.join(scope).join(format!("{job_id}.goose"))
     }
 
     /// Finds a cached result and marks it recently used.
