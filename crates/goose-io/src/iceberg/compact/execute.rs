@@ -42,6 +42,7 @@ use crate::goose_db::GooseWriteOptions;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
+use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::reject_nested_fields;
 use crate::iceberg::metadata::resolve_iceberg_location;
@@ -53,6 +54,7 @@ use crate::iceberg::writer::load_existing_metadata_version;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::is_remote_uri;
+use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
 use crate::sink::plain_encode_report;
 use crate::sink::staging_dir_for;
@@ -110,11 +112,21 @@ pub fn execute_compaction_group(
             "Compaction staging directory does not match the run",
         )));
     }
-    let Some((_, _, meta)) = load_existing_metadata_version(&task.table_dir)? else {
-        return Err(exn::Exn::new(IoError::internal(format!(
-            "No Iceberg table found at {}",
-            task.table_dir.display()
-        ))));
+    // The plan pins the metadata it was made from. A catalog-managed table names its
+    // metadata files after the catalog's commits, so listing `metadata/` cannot find them.
+    let meta = match task.base_metadata_location.as_deref() {
+        Some(location) => {
+            IcebergTableMetadata::load_from_file(&local_path_from_location(location)?)?
+        }
+        None => {
+            let Some((_, _, meta)) = load_existing_metadata_version(&task.table_dir)? else {
+                return Err(exn::Exn::new(IoError::internal(format!(
+                    "No Iceberg table found at {}",
+                    task.table_dir.display()
+                ))));
+            };
+            meta
+        }
     };
     validate_output_spec(&meta, task.partition_spec_id)?;
     let allowed_keys: HashSet<PathBuf> = task
@@ -126,6 +138,7 @@ pub fn execute_compaction_group(
     let src = IcebergTableSource::open_for_compaction(
         format!("compact_g{}", task.group_id),
         &task.table_dir,
+        meta,
         task.base_snapshot_id,
         &allowed_keys,
     )?;
