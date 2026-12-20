@@ -972,10 +972,10 @@ fn binder_expressions() -> (Vec<String>, Vec<String>) {
         ] {
             required.push(format!("DATE_PART('{unit}', {value})"));
             required.push(format!("DATE_TRUNC('{unit}', {value})"));
-            required.push(format!("DATEADD('{unit}', c_i16, {value})"));
+            required.push(format!("DATE_ADD('{unit}', c_i16, {value})"));
             required.push(format!("DATE_ADD('{unit}', -2, {value})"));
             for other in ["c_d", "c_ts"] {
-                required.push(format!("DATEDIFF('{unit}', {value}, {other})"));
+                required.push(format!("DATE_DIFF('{unit}', {value}, {other})"));
             }
         }
     }

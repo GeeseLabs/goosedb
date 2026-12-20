@@ -1004,8 +1004,10 @@ impl Expr {
             }
             Expr::ScalarFunction { func, args, .. } => match func {
                 ScalarFunc::NullIf
+                | ScalarFunc::NullIfZero
                 | ScalarFunc::TryParseJson
                 | ScalarFunc::TryStrptime
+                | ScalarFunc::TryBase64Decode
                 | ScalarFunc::VariantGet
                 | ScalarFunc::VariantGetStr
                 | ScalarFunc::VariantGetField
@@ -1017,7 +1019,15 @@ impl Expr {
                 | ScalarFunc::ArraySlice
                 | ScalarFunc::ArrayLength
                 | ScalarFunc::ObjectKeys => true,
-                ScalarFunc::MakeArray | ScalarFunc::Concat | ScalarFunc::TypeOf => false,
+                ScalarFunc::MakeArray
+                | ScalarFunc::Concat
+                | ScalarFunc::TypeOf
+                | ScalarFunc::Xxhash64
+                | ScalarFunc::Uuid
+                | ScalarFunc::UuidV7
+                | ScalarFunc::Random
+                | ScalarFunc::Pi
+                | ScalarFunc::ZeroIfNull => false,
                 ScalarFunc::Coalesce | ScalarFunc::Greatest | ScalarFunc::Least => {
                     args.iter().all(|a| a.nullable(schema))
                 }

@@ -107,30 +107,30 @@ UNPIVOT ("Label" FOR LABEL IN (a))
 ----
 a 10
 
-# TRY only wraps scalar expressions, and quoting never activates a syntactic construct.
+# Generic TRY(...) is rejected in public SQL, and quoting never activates a syntactic construct.
 
-statement error InvalidSql TRY requires a scalar expression
+statement error InvalidSql Unsupported SQL function: TRY
 SELECT TRY(COUNT(*))
 
-statement error InvalidSql TRY requires a scalar expression
+statement error InvalidSql Unsupported SQL function: TRY
 SELECT TRY(ROW_NUMBER() OVER ())
 
-statement error InvalidSql TRY requires a scalar expression
+statement error InvalidSql Unsupported SQL function: TRY
 SELECT TRY(GROUPING(1))
 
-statement error InvalidSql TRY requires a scalar expression
+statement error InvalidSql Unsupported SQL function: TRY
 SELECT TRY(UNNEST(PARSE_JSON('[1]')))
 
-statement error InvalidSql TRY requires a scalar expression
+statement error InvalidSql Unsupported SQL function: TRY
 SELECT TRY((SELECT 1))
 
-statement error InvalidSql TRY requires a scalar expression
+statement error InvalidSql Unsupported SQL function: TRY
 SELECT TRY(1 IN (SELECT 1))
 
-statement error InvalidSql TRY requires a scalar expression
+statement error InvalidSql Unsupported SQL function: TRY
 SELECT TRY(EXISTS (SELECT 1))
 
-statement error InvalidSql TRY requires a scalar expression
+statement error InvalidSql Unsupported SQL function: TRY
 SELECT TRY(*)
 
 statement error InvalidSql

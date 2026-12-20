@@ -812,7 +812,7 @@ fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
         "SELECT l.l_orderkey, o.o_orderkey FROM lineitem l JOIN orders o ON CAST(l.l_orderkey AS DECIMAL(14,2))=o.o_orderkey",
         "SELECT o_custkey FROM orders EXCEPT ALL SELECT c_custkey FROM customer",
         "WITH c(k, name) AS (SELECT c_custkey,c_mktsegment FROM customer) SELECT SUBSTR(name,1,2), CONCAT('x',NULL,name), ROUND(CAST(k AS DECIMAL(10,1)),0), NULLIF(k,1) FROM c WHERE name LIKE '%U%' AND (k,1) IN ((1,1),(2,1),(3,1))",
-        "SELECT o_orderkey, DATEADD(month,1,o_orderdate), o_orderdate - INTERVAL 1 DAY, EXTRACT(MONTH FROM o_orderdate), EXTRACT(DAY FROM o_orderdate), o_orderstatus || o_orderstatus FROM orders ORDER BY o_orderkey LIMIT 10",
+        "SELECT o_orderkey, DATE_ADD(month,1,o_orderdate), o_orderdate - INTERVAL 1 DAY, EXTRACT(MONTH FROM o_orderdate), EXTRACT(DAY FROM o_orderdate), o_orderstatus || o_orderstatus FROM orders ORDER BY o_orderkey LIMIT 10",
         "WITH l AS (SELECT o_orderkey AS k, o_shippriority AS v FROM orders WHERE o_orderkey<8), r(x,y) AS (VALUES (1,2),(2,NULL),(4,4)) SELECT k, v IN (SELECT y FROM r WHERE x=k), v NOT IN (SELECT y FROM r), EXISTS(SELECT 1 FROM r WHERE x=k AND y<>v), (SELECT MAX(y) FROM r WHERE x=k), (SELECT COUNT(*)+2 FROM r WHERE x=k) FROM l ORDER BY k",
         "WITH r(x) AS (VALUES (2),(4),(NULL)) SELECT CASE WHEN EXISTS(SELECT 1 FROM r WHERE x IN (SELECT 4)) THEN (SELECT COUNT(*) FROM r) ELSE 0 END",
         "SELECT COUNT(*),COUNT(DISTINCT o_custkey) FROM orders WHERE o_orderkey<0 GROUP BY GROUPING SETS ((),(),(),(),(),(),(),())",

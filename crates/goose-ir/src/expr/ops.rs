@@ -232,7 +232,7 @@ impl ScalarFunc {
     /// to yield identical outputs (independent of row order, batch boundaries, or external state).
     pub const fn is_deterministic(self) -> bool {
         match self {
-            Self::Unnest | Self::SamplePriority => false,
+            Self::Unnest | Self::SamplePriority | Self::Uuid | Self::UuidV7 | Self::Random => false,
             Self::Upper
             | Self::Lower
             | Self::Length
@@ -309,12 +309,43 @@ impl ScalarFunc {
             | Self::Ln
             | Self::Log10
             | Self::Log2
+            | Self::Log
             | Self::Sign
             | Self::Greatest
             | Self::Least
             | Self::OctetLength
             | Self::Hex
-            | Self::Unhex => true,
+            | Self::Unhex
+            | Self::ConvertTimezone
+            | Self::ToDate
+            | Self::ToTimestamp
+            | Self::EpochMs
+            | Self::MakeDate
+            | Self::MakeTimestamp
+            | Self::LastDay
+            | Self::Xxhash64
+            | Self::Md5
+            | Self::Sha256
+            | Self::Base64Encode
+            | Self::Base64Decode
+            | Self::TryBase64Decode
+            | Self::Div0
+            | Self::ZeroIfNull
+            | Self::NullIfZero
+            | Self::Cbrt
+            | Self::Pi
+            | Self::Sin
+            | Self::Cos
+            | Self::Tan
+            | Self::Asin
+            | Self::Acos
+            | Self::Atan
+            | Self::Atan2
+            | Self::Degrees
+            | Self::Radians
+            | Self::IsNan
+            | Self::IsInf
+            | Self::WidthBucket => true,
         }
     }
 }
@@ -332,7 +363,7 @@ scalar_functions! {
     Like => "LIKE",
     Round => "ROUND",
     NullIf => "NULLIF",
-    DateAdd => "DATEADD",
+    DateAdd => "DATE_ADD",
     ExtractMonth => "EXTRACT_MONTH",
     ExtractDay => "EXTRACT_DAY",
     ParseJson => "PARSE_JSON",
@@ -363,7 +394,7 @@ scalar_functions! {
     ObjectKeys => "OBJECT_KEYS",
     IsNullValue => "IS_NULL_VALUE",
     DateTrunc => "DATE_TRUNC",
-    DateDiff => "DATEDIFF",
+    DateDiff => "DATE_DIFF",
     DatePart => "DATE_PART",
     ExtractEpoch => "EXTRACT_EPOCH",
     Strftime => "STRFTIME",
@@ -397,6 +428,7 @@ scalar_functions! {
     Ln => "LN",
     Log10 => "LOG10",
     Log2 => "LOG2",
+    Log => "LOG",
     Sign => "SIGN",
     Greatest => "GREATEST",
     Least => "LEAST",
@@ -404,6 +436,39 @@ scalar_functions! {
     OctetLength => "OCTET_LENGTH",
     Hex => "HEX",
     Unhex => "UNHEX",
+    ConvertTimezone => "CONVERT_TIMEZONE",
+    ToDate => "TO_DATE",
+    ToTimestamp => "TO_TIMESTAMP",
+    EpochMs => "EPOCH_MS",
+    MakeDate => "MAKE_DATE",
+    MakeTimestamp => "MAKE_TIMESTAMP",
+    LastDay => "LAST_DAY",
+    Xxhash64 => "XXHASH64",
+    Md5 => "MD5",
+    Sha256 => "SHA256",
+    Base64Encode => "BASE64_ENCODE",
+    Base64Decode => "BASE64_DECODE",
+    TryBase64Decode => "TRY_BASE64_DECODE",
+    Uuid => "UUID",
+    UuidV7 => "UUID_V7",
+    Div0 => "DIV0",
+    ZeroIfNull => "ZEROIFNULL",
+    NullIfZero => "NULLIFZERO",
+    Random => "RANDOM",
+    Cbrt => "CBRT",
+    Pi => "PI",
+    Sin => "SIN",
+    Cos => "COS",
+    Tan => "TAN",
+    Asin => "ASIN",
+    Acos => "ACOS",
+    Atan => "ATAN",
+    Atan2 => "ATAN2",
+    Degrees => "DEGREES",
+    Radians => "RADIANS",
+    IsNan => "IS_NAN",
+    IsInf => "IS_INF",
+    WidthBucket => "WIDTH_BUCKET",
 }
 
 macro_rules! expr_bin_methods {
@@ -668,8 +733,15 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         | ScalarFunc::RegexpExtract
         | ScalarFunc::RegexpReplace
         | ScalarFunc::TypeOf
-        | ScalarFunc::Hex => DataType::Utf8,
-        ScalarFunc::Unhex => DataType::Binary,
+        | ScalarFunc::Hex
+        | ScalarFunc::Md5
+        | ScalarFunc::Sha256
+        | ScalarFunc::Base64Encode
+        | ScalarFunc::Uuid
+        | ScalarFunc::UuidV7 => DataType::Utf8,
+        ScalarFunc::Unhex | ScalarFunc::Base64Decode | ScalarFunc::TryBase64Decode => {
+            DataType::Binary
+        }
         ScalarFunc::Unnest
         | ScalarFunc::ParseJson
         | ScalarFunc::TryParseJson
@@ -688,7 +760,10 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         | ScalarFunc::ArrayLength
         | ScalarFunc::DateDiff
         | ScalarFunc::DatePart
-        | ScalarFunc::Strpos => DataType::Int64,
+        | ScalarFunc::Strpos
+        | ScalarFunc::EpochMs
+        | ScalarFunc::Xxhash64
+        | ScalarFunc::WidthBucket => DataType::Int64,
         ScalarFunc::Length
         | ScalarFunc::OctetLength
         | ScalarFunc::ExtractYear
@@ -700,18 +775,38 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         | ScalarFunc::StartsWith
         | ScalarFunc::EndsWith
         | ScalarFunc::Contains
-        | ScalarFunc::RegexpMatches => DataType::Boolean,
+        | ScalarFunc::RegexpMatches
+        | ScalarFunc::IsNan
+        | ScalarFunc::IsInf => DataType::Boolean,
         ScalarFunc::ExtractEpoch
         | ScalarFunc::Power
         | ScalarFunc::Sqrt
         | ScalarFunc::Exp
         | ScalarFunc::Ln
         | ScalarFunc::Log10
-        | ScalarFunc::Log2 => DataType::Float64,
+        | ScalarFunc::Log2
+        | ScalarFunc::Log
+        | ScalarFunc::Div0
+        | ScalarFunc::Random
+        | ScalarFunc::Cbrt
+        | ScalarFunc::Pi
+        | ScalarFunc::Sin
+        | ScalarFunc::Cos
+        | ScalarFunc::Tan
+        | ScalarFunc::Asin
+        | ScalarFunc::Acos
+        | ScalarFunc::Atan
+        | ScalarFunc::Atan2
+        | ScalarFunc::Degrees
+        | ScalarFunc::Radians => DataType::Float64,
+        ScalarFunc::ToDate | ScalarFunc::MakeDate | ScalarFunc::LastDay => DataType::Date32,
         ScalarFunc::Strptime
         | ScalarFunc::TryStrptime
         | ScalarFunc::DateParse
-        | ScalarFunc::FromUnixtime => DataType::TimestampMicros,
+        | ScalarFunc::FromUnixtime
+        | ScalarFunc::ConvertTimezone
+        | ScalarFunc::ToTimestamp
+        | ScalarFunc::MakeTimestamp => DataType::TimestampMicros,
         ScalarFunc::DateBin => DataType::TimestampMicros,
         ScalarFunc::TimeBucket
             if args
@@ -724,6 +819,7 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
             args.first(),
             args.get(2).map_or(DataType::Null, Expr::get_type),
         ),
+        ScalarFunc::DateTrunc if args.len() == 3 => DataType::TimestampMicros,
         ScalarFunc::DateAdd | ScalarFunc::DateTrunc => {
             let input = if func == ScalarFunc::DateAdd { 2 } else { 1 };
             temporal_unit_output(
@@ -731,7 +827,11 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
                 args.get(input).map_or(DataType::Null, Expr::get_type),
             )
         }
-        ScalarFunc::Abs | ScalarFunc::NullIf => {
+        ScalarFunc::ZeroIfNull => match args.first().map(Expr::get_type) {
+            Some(DataType::Null) | None => DataType::Int64,
+            Some(dt) => dt,
+        },
+        ScalarFunc::Abs | ScalarFunc::NullIf | ScalarFunc::NullIfZero => {
             args.first().map(Expr::get_type).unwrap_or(DataType::Null)
         }
         ScalarFunc::Floor | ScalarFunc::Ceil | ScalarFunc::Trunc => {

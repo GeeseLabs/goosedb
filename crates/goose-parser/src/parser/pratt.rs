@@ -30,6 +30,7 @@ pub(super) enum Precedence {
     Sum,
     Product,
     Prefix,
+    AtTimeZone,
     Postfix,
 }
 
@@ -39,6 +40,7 @@ enum Operator {
     Between(bool),
     In(bool),
     Like { negated: bool, insensitive: bool },
+    AtTimeZone,
     Access,
     Cast,
 }
@@ -73,6 +75,12 @@ fn operator(i: Grammar<'_>) -> Option<(Precedence, Operator, usize)> {
     }
     if op.word("IS") {
         return Some((Precedence::Is, Operator::Is, 1));
+    }
+    if op.word("AT")
+        && i.tokens.get(i.pos + 1).is_some_and(|t| t.word("TIME"))
+        && i.tokens.get(i.pos + 2).is_some_and(|t| t.word("ZONE"))
+    {
+        return Some((Precedence::AtTimeZone, Operator::AtTimeZone, 3));
     }
     match op.text {
         "." | "[" => Some((Precedence::Postfix, Operator::Access, 0)),
@@ -166,6 +174,10 @@ impl Grammar<'_> {
                 kind: CastKind::DoubleColon,
                 expr: left,
                 data_type: self.accept(expression::ty)?,
+            },
+            Operator::AtTimeZone => ExprKind::AtTimeZone {
+                timestamp: left,
+                time_zone: Box::new(self.expr_until(binding, pivot_key)?),
             },
             Operator::Access => {
                 let subscript = expression::subscript;

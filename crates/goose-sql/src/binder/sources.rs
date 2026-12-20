@@ -712,6 +712,10 @@ impl SourceCollector<'_> {
             | BinaryOp {
                 left: l, right: r, ..
             }
+            | AtTimeZone {
+                timestamp: l,
+                time_zone: r,
+            }
             | Position { expr: l, r#in: r } => {
                 self.expr(l);
                 self.expr(r);

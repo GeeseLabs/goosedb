@@ -549,14 +549,14 @@ SortExec: [id ASC NULLS LAST]
 SortExec: [id ASC NULLS LAST]
 └─ ProjectExec
    └─ FilterExec
-      └─ MorselScanExec: docs projection=[id, payload], filters=[(JSON_EXTRACT_STRING(payload, '$.state') = 'ok'), (CAST(VARIANT_GET_FIELD(payload, 'code') AS Int64) > 1)]
+      └─ MorselScanExec: docs projection=[id, payload], filters=[(VARIANT_GET_STR(payload, '$.state') = 'ok'), (CAST(VARIANT_GET_FIELD(payload, 'code') AS Int64) > 1)]
 
 === nested_fields w=4 ===
 SortExec: [id ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
    └─ ProjectExec
       └─ FilterExec
-         └─ MorselScanExec: docs projection=[id, payload], filters=[(JSON_EXTRACT_STRING(payload, '$.state') = 'ok'), (CAST(VARIANT_GET_FIELD(payload, 'code') AS Int64) > 1)]
+         └─ MorselScanExec: docs projection=[id, payload], filters=[(VARIANT_GET_STR(payload, '$.state') = 'ok'), (CAST(VARIANT_GET_FIELD(payload, 'code') AS Int64) > 1)]
 
 === expanded w=1 ===
 SortExec: [id ASC NULLS LAST, item ASC NULLS LAST]

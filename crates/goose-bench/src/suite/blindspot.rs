@@ -900,7 +900,7 @@ pub fn blindspot_workloads() -> &'static [WorkloadDef<'static>] {
         WorkloadDef {
             name: "f05_temporal_trunc_diff_bin",
             sql: "SELECT COUNT(DISTINCT DATE_TRUNC('hour', event_ts)),
-                         SUM(DATEDIFF('minute', TIMESTAMP '2025-01-01 00:00:00', event_ts)),
+                         SUM(DATE_DIFF('minute', TIMESTAMP '2025-01-01 00:00:00', event_ts)),
                          COUNT(DISTINCT DATE_BIN(INTERVAL '15 minutes', event_ts, TIMESTAMP '2025-01-01 00:00:00'))
                   FROM skew_events",
             spill_workload: false,
@@ -914,7 +914,7 @@ pub fn blindspot_workloads() -> &'static [WorkloadDef<'static>] {
         },
         WorkloadDef {
             name: "f07_json_parse_extract_keys",
-            sql: "SELECT SUM(LENGTH(COALESCE(JSON_EXTRACT_SCALAR(json_text, '$.user.tier'), ''))),
+            sql: "SELECT SUM(LENGTH(COALESCE(VARIANT_GET_STR(json_text, '$.user.tier'), ''))),
                          SUM(ARRAY_LENGTH(OBJECT_KEYS(PARSE_JSON(json_text))))
                   FROM skew_events",
             spill_workload: false,

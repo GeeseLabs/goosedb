@@ -367,6 +367,10 @@ pub enum ExprKind {
         data_type: DataType,
         kind: CastKind,
     },
+    AtTimeZone {
+        timestamp: Box<Expr>,
+        time_zone: Box<Expr>,
+    },
     CompoundFieldAccess {
         root: Box<Expr>,
         access_chain: Vec<AccessExpr>,

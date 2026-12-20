@@ -1328,6 +1328,35 @@ fn check_scalar_function(
                 ));
             }
         }
+        ScalarArguments::ConvertTimezone => {
+            if args.len() == 2 {
+                coerce_in_place(&mut args[0], &DataType::Utf8);
+                coerce_temporal_in_place(&mut args[1]);
+            } else {
+                coerce_in_place(&mut args[0], &DataType::Utf8);
+                coerce_in_place(&mut args[1], &DataType::Utf8);
+                coerce_temporal_in_place(&mut args[2]);
+            }
+        }
+        ScalarArguments::ToTimestamp => {
+            if args.len() == 1 {
+                let dt = args[0].get_type();
+                if dt != DataType::Null
+                    && !dt.is_numeric()
+                    && !matches!(
+                        dt,
+                        DataType::Utf8 | DataType::Date32 | DataType::TimestampMicros
+                    )
+                {
+                    exn::bail!(FunctionError::type_mismatch(format!(
+                        "TO_TIMESTAMP expects a numeric, string, date, or timestamp argument, got {dt}"
+                    )));
+                }
+            } else {
+                coerce_in_place(&mut args[0], &DataType::Utf8);
+                coerce_in_place(&mut args[1], &DataType::Utf8);
+            }
+        }
     }
     Ok(goose_ir::scalar_fn(func, args))
 }

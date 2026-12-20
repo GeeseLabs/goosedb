@@ -24,7 +24,7 @@ pub const KNOWN_RULE_VIOLATIONS: &[KnownViolation] = &[
     // functions whose type depends on literal arguments, without retyping the call.
     KnownViolation {
         rule: "EquivalencePropagation",
-        error: "expression DATEADD(",
+        error: "expression DATE_ADD(",
     },
 ];
 

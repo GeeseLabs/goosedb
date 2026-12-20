@@ -254,11 +254,11 @@ fn aliased_and_swapped_projections_get_fresh_ids_and_drop_qualifiers() {
     assert_eq!(grouped.schema().field(0).name, "k");
     assert_eq!(grouped.schema().field(1).name, "cnt");
 
-    // TRY(*) preserves its dedicated scalar-expression error message.
+    // Generic TRY(...) is rejected in public SQL.
     let err = bind_error("SELECT TRY(*)");
     assert_eq!(err.code, ErrorCode::InvalidSql);
     assert!(
-        err.message.contains("TRY requires a scalar expression"),
+        err.message.contains("Unsupported SQL function: TRY"),
         "{}",
         err.message
     );
