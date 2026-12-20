@@ -997,7 +997,20 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     ])))
     .unwrap();
     let job_id = detached["job_id"].as_str().unwrap().to_string();
+    let job_ref = detached["ref"].as_str().unwrap().to_string();
+    assert_eq!(job_ref, format!("flock://analytics-pool:{job_id}"));
     assert_eq!(detached["coordinator_id"], coordinator_id);
+
+    // Passing the qualified flock://<name>:<job_id> ref verbatim to `goose job result` works
+    // without repeating --connect.
+    let result_by_ref = checked_output(run(&["job", "result", &job_ref, "--format", "jsonl"]));
+    let result_rows: Vec<Value> = result_by_ref
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(result_rows.len(), 20);
+    assert_eq!(result_rows[0], json!({"x": 0, "doubled": 0}));
+    assert_eq!(result_rows[19], json!({"x": 19, "doubled": 38}));
 
     // Compact `goose job wait` omits bulky plans/profiles by default.
     let compact_wait: Value = serde_json::from_str(&checked_output(run(&[
