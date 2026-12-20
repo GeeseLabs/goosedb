@@ -1683,8 +1683,20 @@ fn flip_join(
     };
     if semi {
         // Each build row is emitted by the one table that owns it, so the caller keeps
-        // the build partitioned. The output is exactly the build columns.
-        return Some(PhysicalPlan::HashJoin {
+        // the build partitioned. The output is exactly the build columns. When build
+        // columns were disambiguated with internal `__build_i` names, wrap the join in
+        // a restoring Project so downstream `prune_join_outputs` cannot expose them.
+        let join_schema = if build_schema == ls {
+            schema.clone()
+        } else {
+            Schema::new(
+                l_idxs
+                    .iter()
+                    .map(|&i| build_schema.field(i).clone())
+                    .collect(),
+            )
+        };
+        let join = PhysicalPlan::HashJoin {
             build_side: Default::default(),
             left: Box::new(probe),
             right: Box::new(renamed_left),
@@ -1692,8 +1704,20 @@ fn flip_join(
             on,
             null_equals_null: null_equals_null.to_vec(),
             filter: residual,
+            schema: join_schema,
+            output_projection: Some((Vec::new(), l_idxs.clone())),
+        };
+        if build_schema == ls {
+            return Some(join);
+        }
+        let exprs = l_idxs
+            .iter()
+            .map(|&i| goose_ir::col_ref(build_schema.field(i)))
+            .collect();
+        return Some(PhysicalPlan::Project {
+            input: Box::new(join),
+            exprs,
             schema: schema.clone(),
-            output_projection: Some((Vec::new(), l_idxs)),
         });
     }
     // Committed co-partitioned inputs already give each build row a single owner.

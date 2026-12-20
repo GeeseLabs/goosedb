@@ -5684,3 +5684,273 @@ fn bushy_inner_join_guards_tiny_right_join_and_allows_decisive_width_flip() {
         wide_plan.display_tree()
     );
 }
+
+#[test]
+fn left_semi_flip_with_duplicate_names_restores_original_schema_after_pruning() {
+    use goose_ir::ColumnId;
+    use goose_ir::col_with_id;
+
+    let a_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(ColumnId(1)),
+        Field::new("tag", DataType::Int64, false).with_id(ColumnId(2)),
+    ]);
+    let b_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(ColumnId(3)),
+        Field::new("tag", DataType::Int64, false).with_id(ColumnId(4)),
+    ]);
+    let r_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false).with_id(ColumnId(5)),
+        Field::new("pad", DataType::Utf8, false).with_id(ColumnId(6)),
+    ]);
+
+    let a_rows = 16usize;
+    let r_rows = 600usize;
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert(
+        "semi_a".into(),
+        memory_table(
+            "semi_a",
+            &a_schema,
+            vec![
+                (0..a_rows as i64).map(ScalarValue::Int64).collect(),
+                (0..a_rows as i64)
+                    .map(|i| ScalarValue::Int64(i * 10))
+                    .collect(),
+            ],
+        ),
+    );
+    catalog.insert(
+        "semi_b".into(),
+        memory_table(
+            "semi_b",
+            &b_schema,
+            vec![
+                (0..a_rows as i64).map(ScalarValue::Int64).collect(),
+                (0..a_rows as i64)
+                    .map(|i| ScalarValue::Int64(i * 100))
+                    .collect(),
+            ],
+        ),
+    );
+    catalog.insert(
+        "semi_big".into(),
+        memory_table(
+            "semi_big",
+            &r_schema,
+            vec![
+                (0..r_rows as i64)
+                    .map(|i| ScalarValue::Int64(i % 24))
+                    .collect(),
+                (0..r_rows)
+                    .map(|i| ScalarValue::Utf8(format!("semi_pad_{i:04}_{}", "z".repeat(32))))
+                    .collect(),
+            ],
+        ),
+    );
+
+    let left_schema = a_schema.merge(&b_schema);
+    let left_sub = L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new("semi_a", a_schema.clone()))),
+        right: Box::new(L::TableScan(TableScanSpec::new("semi_b", b_schema.clone()))),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(
+            col_with_id(ColumnId(1), None, "k", DataType::Int64).eq(col_with_id(
+                ColumnId(3),
+                None,
+                "k",
+                DataType::Int64,
+            )),
+        ),
+        schema: left_schema.clone(),
+    };
+    let logical = L::Join {
+        left: Box::new(left_sub),
+        right: Box::new(L::TableScan(TableScanSpec::new(
+            "semi_big",
+            r_schema.clone(),
+        ))),
+        kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
+        condition: Some(
+            col_with_id(ColumnId(3), None, "k", DataType::Int64).eq(col_with_id(
+                ColumnId(5),
+                None,
+                "rk",
+                DataType::Int64,
+            )),
+        ),
+        schema: left_schema.clone(),
+    };
+
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+    plan.verify().unwrap();
+    assert!(
+        plan.display_tree().contains("HashJoinExec (RightSemi)"),
+        "expected LeftSemi -> RightSemi flip:\n{}",
+        plan.display_tree()
+    );
+    assert_eq!(plan.schema(), logical.schema());
+    assert!(
+        plan.schema()
+            .fields
+            .iter()
+            .all(|f| !f.name.starts_with("__build_")),
+        "RightSemi flip must not leak internal __build_ names after pruning: {:?}",
+        plan.schema()
+    );
+
+    let mut no_flip_cfg = cfg.clone();
+    no_flip_cfg.plan_overrides.flip_join_build = true;
+    let unflipped = PhysicalPlanner::new(&no_flip_cfg, &catalog)
+        .plan(&logical)
+        .unwrap();
+    let expected = sorted_rows(&unflipped, &no_flip_cfg, &catalog);
+    let actual = sorted_rows(&plan, &cfg, &catalog);
+    assert!(!expected.is_empty());
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn distributed_repartition_flip_preserves_cast_hash_key_distribution() {
+    use goose_ir::ColumnId;
+    use goose_ir::col_with_id;
+
+    // Duplicate "k" columns are Int32 while the wide right key "rk" is Int64, forcing
+    // implicit Cast(k AS Int64) hash-exchange keys across the renaming Project.
+    let a_schema = Schema::new(vec![
+        Field::new("k", DataType::Int32, false).with_id(ColumnId(1)),
+        Field::new("tag", DataType::Int32, false).with_id(ColumnId(2)),
+    ]);
+    let b_schema = Schema::new(vec![
+        Field::new("k", DataType::Int32, false).with_id(ColumnId(3)),
+        Field::new("tag", DataType::Int32, false).with_id(ColumnId(4)),
+    ]);
+    let r_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false).with_id(ColumnId(5)),
+        Field::new("tag", DataType::Int32, false).with_id(ColumnId(6)),
+        Field::new("pad1", DataType::Utf8, false).with_id(ColumnId(7)),
+        Field::new("pad2", DataType::Utf8, false).with_id(ColumnId(8)),
+    ]);
+
+    let a_rows = 24usize;
+    let r_rows = 600usize;
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert(
+        "cast_a".into(),
+        memory_table(
+            "cast_a",
+            &a_schema,
+            vec![
+                (0..a_rows as i32).map(ScalarValue::Int32).collect(),
+                (0..a_rows as i32)
+                    .map(|i| ScalarValue::Int32(i % 3))
+                    .collect(),
+            ],
+        ),
+    );
+    catalog.insert(
+        "cast_b".into(),
+        memory_table(
+            "cast_b",
+            &b_schema,
+            vec![
+                (0..a_rows as i32).map(ScalarValue::Int32).collect(),
+                (0..a_rows as i32)
+                    .map(|i| ScalarValue::Int32((i + 1) % 3))
+                    .collect(),
+            ],
+        ),
+    );
+    catalog.insert(
+        "cast_wide_r".into(),
+        memory_table(
+            "cast_wide_r",
+            &r_schema,
+            vec![
+                (0..r_rows as i64)
+                    .map(|i| ScalarValue::Int64(i % 40))
+                    .collect(),
+                (0..r_rows as i32)
+                    .map(|i| ScalarValue::Int32(i % 4))
+                    .collect(),
+                (0..r_rows)
+                    .map(|i| ScalarValue::Utf8(format!("cast_pad_a_{i:04}_{}", "x".repeat(32))))
+                    .collect(),
+                (0..r_rows)
+                    .map(|i| ScalarValue::Utf8(format!("cast_pad_b_{i:04}_{}", "y".repeat(32))))
+                    .collect(),
+            ],
+        ),
+    );
+
+    let left_schema = a_schema.merge(&b_schema);
+    let left_sub = L::Join {
+        left: Box::new(L::TableScan(TableScanSpec::new("cast_a", a_schema.clone()))),
+        right: Box::new(L::TableScan(TableScanSpec::new("cast_b", b_schema.clone()))),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(
+            col_with_id(ColumnId(1), None, "k", DataType::Int32).eq(col_with_id(
+                ColumnId(3),
+                None,
+                "k",
+                DataType::Int32,
+            )),
+        ),
+        schema: left_schema.clone(),
+    };
+    let eq_cond = col_with_id(ColumnId(3), None, "k", DataType::Int32).eq(col_with_id(
+        ColumnId(5),
+        None,
+        "rk",
+        DataType::Int64,
+    ));
+    let residual = col_with_id(ColumnId(2), None, "tag", DataType::Int32).neq(col_with_id(
+        ColumnId(6),
+        None,
+        "tag",
+        DataType::Int32,
+    ));
+    let logical = L::Join {
+        left: Box::new(left_sub),
+        right: Box::new(L::TableScan(TableScanSpec::new(
+            "cast_wide_r",
+            r_schema.clone(),
+        ))),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(eq_cond.and(residual)),
+        schema: left_schema.merge(&r_schema),
+    };
+
+    let cfg_local = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::Local);
+    let local_plan = PhysicalPlanner::new(&cfg_local, &catalog)
+        .plan_for_workers(&logical, 1)
+        .unwrap();
+    let expected = sorted_rows(&local_plan, &cfg_local, &catalog);
+    assert!(!expected.is_empty());
+
+    let mut cfg_dist = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    cfg_dist.broadcast_threshold_bytes = 0;
+    let dist_plan = PhysicalPlanner::new(&cfg_dist, &catalog)
+        .plan_for_workers(&logical, 4)
+        .unwrap();
+    let PhysicalPlan::HashJoin { left, right, .. } = find_hash_join(&dist_plan) else {
+        unreachable!()
+    };
+    assert!(
+        left.display_tree().contains("cast_wide_r") && right.display_tree().contains("cast_a"),
+        "expected flipped distributed join with cast hash key:\n{}",
+        dist_plan.display_tree()
+    );
+    dist_plan.verify_for_workers(4).unwrap_or_else(|e| {
+        panic!(
+            "flipped cast-key repartition join failed verify_for_workers: {e}\n{}",
+            dist_plan.display_tree()
+        )
+    });
+    crate::distributed::verify_plan_layouts(&dist_plan, 4, &catalog).unwrap();
+    assert_eq!(sorted_rows(&dist_plan, &cfg_dist, &catalog), expected);
+}
