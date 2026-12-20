@@ -2631,6 +2631,9 @@ fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_mode
     //    SelectionVectors: verifies all input batch column Arcs are dropped and probe matches exact
     //    rows.
     let (batches, weaks) = make_batches(true);
+    // Keep the input allocations alive while checking retention so the allocator
+    // cannot hand a freed input address to a new build_batch allocation.
+    let _held_batches = batches.clone();
     let pool = MemoryPool::new(64 * 1024 * 1024);
     let build = |batches, keys: &[Expr], join_type, columns: &[usize]| {
         let columns = (Some(columns), 4);
@@ -2718,6 +2721,7 @@ fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_mode
     // 2. Duplicate pruned bare-column key (`k0` used twice) must deduplicate cleanly without
     //    double-taking `col_vecs[0]`.
     let (dup_batches, dup_weaks) = make_batches(false);
+    let _held_dup = dup_batches.clone();
     let dup_table = build(dup_batches, &[col("k0"), col("k0")], JoinType::Inner, &[2]);
     let mut dup_retained = std::collections::HashSet::new();
     dup_table.build_batch.visit_allocations(|id, _| {
@@ -2730,6 +2734,7 @@ fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_mode
 
     // 3. Mixed computed expression key (`k0 + 1`) + bare pruned column key (`k1`).
     let (expr_batches, expr_weaks) = make_batches(false);
+    let _held_expr = expr_batches.clone();
     let expr_key = Expr::BinaryExpr {
         left: Box::new(col("k0")),
         op: goose_ir::BinaryOp::Add,
@@ -2770,6 +2775,7 @@ fn hash_join_build_drains_input_columns_incrementally_and_preserves_all_key_mode
 
     // 4. Cross join with pruned columns skips key evaluation and drains cleanly.
     let (cross_batches, cross_weaks) = make_batches(false);
+    let _held_cross = cross_batches.clone();
     let columns = (Some(&[2][..]), 4);
     let cross_table = pooled(
         cross_batches,
