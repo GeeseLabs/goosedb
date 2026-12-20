@@ -111,43 +111,43 @@ const tab = ref<'tails' | 'triage'>('tails')
           {{ isZh ? '36 条执行期快路径最终去向（SF5 Parquet 消融，0 checksum 偏差）' : 'Final disposition of 36 specialized fast paths (SF5 Parquet, 0 checksum diffs)' }}
         </text>
         <rect x="12" y="32" width="454" height="24" rx="4" fill="var(--flow-s3)" />
-        <text x="239" y="48" text-anchor="middle" font-size="11" font-weight="700" fill="#fff" class="cs-mono">
+        <text x="239" y="48" text-anchor="middle" font-size="11" font-weight="700" fill="var(--blog-fig-on-fill)" class="cs-mono">
           {{ isZh ? '25 保留 (≥5%)' : '25 Kept (≥5%)' }}
         </text>
         <rect x="469" y="32" width="126" height="24" rx="4" fill="var(--warn)" />
-        <text x="532" y="48" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fff" class="cs-mono">
+        <text x="532" y="48" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--blog-fig-on-fill)" class="cs-mono">
           {{ isZh ? '7 未命中' : '7 Unhit' }}
         </text>
-        <rect x="598" y="32" width="17" height="24" rx="3" fill="var(--blog-fig-muted)" />
-        <text x="606.5" y="48" text-anchor="middle" font-size="10" font-weight="700" fill="#fff" class="cs-mono">1</text>
-        <rect x="617" y="32" width="35" height="24" rx="3" fill="var(--blog-fig-orange)" />
-        <text x="634.5" y="48" text-anchor="middle" font-size="10" font-weight="700" fill="#fff" class="cs-mono">2</text>
+        <rect x="598" y="32" width="17" height="24" rx="3" fill="var(--blog-fig-slate)" />
+        <text x="606.5" y="48" text-anchor="middle" font-size="10" font-weight="700" fill="var(--blog-fig-on-fill)" class="cs-mono">1</text>
+        <rect x="617" y="32" width="35" height="24" rx="3" fill="var(--brand-text)" />
+        <text x="634.5" y="48" text-anchor="middle" font-size="10" font-weight="700" fill="var(--blog-fig-on-fill)" class="cs-mono">2</text>
         <rect x="654" y="32" width="16" height="24" rx="3" fill="var(--err)" />
-        <text x="662" y="48" text-anchor="middle" font-size="10" font-weight="700" fill="#fff" class="cs-mono">1</text>
+        <text x="662" y="48" text-anchor="middle" font-size="10" font-weight="700" fill="var(--blog-fig-on-fill)" class="cs-mono">1</text>
 
-        <text x="12" y="74" font-size="10.5" fill="var(--blog-fig-muted)">
+        <text x="12" y="74" font-size="10" fill="var(--blog-fig-muted)">
           {{ isZh ? '灰 1：分片建表待 SF100/16T 测 · 橙 2：direct/block probe 删后精简请回 · 红 1：短字符串内联聚合永久删除' : 'Slate 1: sharded build (test at SF100/16T) · Orange 2: direct/block probe restored streamlined · Red 1: inline UTF-8 agg deleted' }}
         </text>
 
         <line x1="12" y1="86" x2="668" y2="86" stroke="var(--blog-fig-rule)" />
 
         <g v-for="(w, i) in ABLATION_TOP_WINNERS" :key="w.id" :transform="`translate(12, ${98 + i * 25})`">
-          <text x="168" y="13" text-anchor="end" font-size="11" class="bf-t-fg">
+          <text x="142" y="13" text-anchor="end" font-size="10.5" class="bf-t-fg">
             {{ isZh ? w.labelZh : w.labelEn }}
           </text>
-          <rect x="178" y="2" width="180" height="13" rx="3" fill="var(--blog-fig-neutral)" />
+          <rect x="150" y="2" width="112" height="13" rx="3" fill="var(--blog-fig-neutral)" />
           <rect
-            x="178"
+            x="150"
             y="2"
-            :width="Math.max(10, (Math.log10(w.impactPct + 1) / Math.log10(700)) * 180)"
+            :width="Math.max(10, (Math.log10(w.impactPct + 1) / Math.log10(700)) * 112)"
             height="13"
             rx="3"
             fill="var(--flow-s3)"
           />
-          <text x="368" y="13" font-size="10.5" font-weight="700" fill="var(--flow-s3)" class="cs-mono">
+          <text x="270" y="13" font-size="10" font-weight="700" fill="var(--flow-s3)" class="cs-mono">
             {{ w.displayPct }}
           </text>
-          <text x="458" y="13" font-size="10" fill="var(--blog-fig-muted)">
+          <text x="358" y="13" font-size="9.5" fill="var(--blog-fig-muted)">
             {{ isZh ? w.queriesZh : w.queriesEn }}
           </text>
         </g>
@@ -173,6 +173,7 @@ const tab = ref<'tails' | 'triage'>('tails')
   width: 100%;
   height: auto;
   display: block;
+  font-family: var(--font-sans);
 }
 .cs-mono {
   font-family: var(--vp-font-family-mono);
