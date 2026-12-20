@@ -22,6 +22,7 @@ use goose_ir::Field;
 use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::col_ref;
@@ -173,7 +174,16 @@ impl Rewrite {
                     let default = defaults.get(slot).ok_or_else(|| {
                         IrError::invalid_plan("Missing lateral empty-group value")
                     })?;
-                    value = conditional(missing.clone(), default.clone(), value);
+                    let source_field = pulled_schema.field(slot);
+                    value = if !source_field.nullable && !default.nullable(&Schema::empty()) {
+                        Expr::ScalarFunction {
+                            func: ScalarFunc::Coalesce,
+                            args: vec![value, default.clone()],
+                            data_type: source_field.data_type.clone(),
+                        }
+                    } else {
+                        conditional(missing.clone(), default.clone(), value)
+                    };
                 }
                 locals.replacements.insert(i, value);
             }

@@ -34,9 +34,9 @@ use goose_ir::combine_conjunction;
 use goose_ir::is_null;
 use goose_ir::lit;
 use goose_ir::map_expr_children;
+use goose_ir::map_plan_children;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
-use goose_ir::transform_plan_up;
 use goose_ir::unary;
 
 use super::InnerColumns;
@@ -244,228 +244,243 @@ fn simplify_case(mut node: Expr) -> Result<Transformed<Expr>, IrError> {
 }
 
 impl Rewrite {
-    pub(super) fn plan(&mut self, plan: LogicalPlan) -> Result<LogicalPlan, IrError> {
-        transform_plan_up(plan, &mut |mut node| {
-            self.reserved
-                .extend(node.schema().fields.into_iter().map(|f| f.name));
-            let original = node.schema();
-            let result = match &mut node {
-                LogicalPlan::Join {
-                    kind:
-                        goose_ir::JoinKind::Regular(
-                            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full,
-                        ),
-                    condition,
-                    ..
-                } if condition
-                    .as_ref()
-                    .is_some_and(|p| p.any_expr(&mut is_subquery)) =>
-                {
-                    self.lift_join_on(node)?
+    #[stacksafe::stacksafe]
+    pub(super) fn plan(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
+        // Keep CTEs lifted inside a WITH block scoped to that WITH block so they can
+        // legally reference its local CTE definitions in topological order.
+        if let LogicalPlan::WithCtes { ctes, body } = &mut node {
+            let saved = std::mem::take(&mut self.lifted_ctes);
+            let mut out_ctes = Vec::with_capacity(ctes.len());
+            for mut cte in std::mem::take(ctes) {
+                let rewritten = self.plan(cte.plan);
+                let cte_lifted = std::mem::take(&mut self.lifted_ctes);
+                match rewritten {
+                    Ok(plan) => {
+                        cte.plan = plan;
+                        out_ctes.extend(cte_lifted);
+                        out_ctes.push(cte);
+                    }
+                    Err(err) => {
+                        self.lifted_ctes = saved;
+                        return Err(err);
+                    }
                 }
+            }
+            let body_result = self.plan(body.take());
+            let body_lifted = std::mem::take(&mut self.lifted_ctes);
+            self.lifted_ctes = saved;
+            **body = body_result?;
+            out_ctes.extend(body_lifted);
+            *ctes = super::super::cte::topo_sort_ctes(out_ctes);
+            return Ok(node);
+        }
+        node = map_plan_children(node, |child| Ok(Transformed::yes(self.plan(child)?)))?.data;
+        self.plan_node(node)
+    }
 
-                LogicalPlan::Join {
-                    left,
-                    right,
-                    kind: goose_ir::JoinKind::Regular(join_type),
-                    ..
-                } if matches!(
-                    join_type,
-                    JoinType::Cross | JoinType::Inner | JoinType::Left
-                ) && super::refers_to_left(right, left) =>
-                {
-                    self.lateral(node)?
-                }
-                LogicalPlan::Filter { input, predicate }
-                    if predicate.any_expr(&mut is_subquery) =>
-                {
-                    let (with, plain): (Vec<_>, _) = split_conjunction(predicate.take())
-                        .into_iter()
-                        .partition(|e| e.any_expr(&mut is_subquery));
-                    let mut base = wrap_filter(input.take(), plain);
-                    for mut expr in with {
-                        match &mut expr {
-                            Expr::Exists { subquery, negated } => {
-                                base = self
-                                    .attach(
-                                        base,
-                                        subquery.take(),
-                                        Kind::Exists,
-                                        *negated,
-                                        None,
-                                        true,
-                                    )?
-                                    .0;
-                            }
-                            Expr::InSubquery {
-                                comparison: goose_ir::BinaryOp::Eq,
-                                expr,
-                                subquery,
-                                negated: false,
-                            } => {
-                                let probe = self.expr(expr.take(), &mut base)?;
-                                base = self
-                                    .attach(
-                                        base,
-                                        subquery.take(),
-                                        Kind::In,
-                                        false,
-                                        Some(probe),
-                                        true,
-                                    )?
-                                    .0;
-                            }
-                            _ => {
-                                let rewritten = self.expr(expr, &mut base)?;
-                                base = wrap_filter(base, vec![rewritten]);
-                            }
+    fn plan_node(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
+        self.reserved
+            .extend(node.schema().fields.into_iter().map(|f| f.name));
+        let original = node.schema();
+        let result = match &mut node {
+            LogicalPlan::Join {
+                kind:
+                    goose_ir::JoinKind::Regular(
+                        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full,
+                    ),
+                condition,
+                ..
+            } if condition
+                .as_ref()
+                .is_some_and(|p| p.any_expr(&mut is_subquery)) =>
+            {
+                self.lift_join_on(node)?
+            }
+
+            LogicalPlan::Join {
+                left,
+                right,
+                kind: goose_ir::JoinKind::Regular(join_type),
+                ..
+            } if matches!(
+                join_type,
+                JoinType::Cross | JoinType::Inner | JoinType::Left
+            ) && super::refers_to_left(right, left) =>
+            {
+                self.lateral(node)?
+            }
+            LogicalPlan::Filter { input, predicate } if predicate.any_expr(&mut is_subquery) => {
+                let (with, plain): (Vec<_>, _) = split_conjunction(predicate.take())
+                    .into_iter()
+                    .partition(|e| e.any_expr(&mut is_subquery));
+                let mut base = wrap_filter(input.take(), plain);
+                for mut expr in with {
+                    match &mut expr {
+                        Expr::Exists { subquery, negated } => {
+                            base = self
+                                .attach(base, subquery.take(), Kind::Exists, *negated, None, true)?
+                                .0;
+                        }
+                        Expr::InSubquery {
+                            comparison: goose_ir::BinaryOp::Eq,
+                            expr,
+                            subquery,
+                            negated: false,
+                        } => {
+                            let probe = self.expr(expr.take(), &mut base)?;
+                            base = self
+                                .attach(base, subquery.take(), Kind::In, false, Some(probe), true)?
+                                .0;
+                        }
+                        _ => {
+                            let rewritten = self.expr(expr, &mut base)?;
+                            base = wrap_filter(base, vec![rewritten]);
                         }
                     }
-                    restore(base, original)
                 }
+                restore(base, original)
+            }
+            LogicalPlan::Project {
+                input,
+                exprs,
+                schema,
+            } if exprs.iter().any(|e| e.any_expr(&mut is_subquery)) => {
+                let mut base = input.take();
+                let out = std::mem::take(exprs)
+                    .into_iter()
+                    .map(|e| self.expr(e, &mut base))
+                    .collect::<Result<_, _>>()?;
                 LogicalPlan::Project {
-                    input,
-                    exprs,
+                    input: Box::new(base),
+                    exprs: out,
+                    schema: std::mem::replace(schema, Schema::empty()),
+                }
+            }
+            LogicalPlan::Unnest {
+                outer_on,
+                input,
+                exprs,
+                fields,
+            } if exprs.iter().any(|e| e.any_expr(&mut is_subquery)) => {
+                let mut base = input.take();
+                let original = base.schema();
+                let mut new_exprs = Vec::with_capacity(exprs.len());
+                for expr in std::mem::take(exprs) {
+                    new_exprs.push(self.expr(expr, &mut base)?);
+                }
+                let output = LogicalPlan::Unnest {
+                    outer_on: outer_on.clone(),
+                    input: Box::new(base),
+                    exprs: new_exprs,
+                    fields: fields.clone(),
+                };
+                // Correlation and scalar-subquery columns are private to the expansion.
+                let mut schema = original;
+                schema.fields.extend(fields.iter().cloned());
+                LogicalPlan::Project {
+                    input: Box::new(output),
+                    exprs: schema.fields.iter().map(col_ref).collect(),
                     schema,
-                } if exprs.iter().any(|e| e.any_expr(&mut is_subquery)) => {
-                    let mut base = input.take();
-                    let out = std::mem::take(exprs)
-                        .into_iter()
-                        .map(|e| self.expr(e, &mut base))
-                        .collect::<Result<_, _>>()?;
-                    LogicalPlan::Project {
-                        input: Box::new(base),
-                        exprs: out,
-                        schema: std::mem::replace(schema, Schema::empty()),
-                    }
                 }
-                LogicalPlan::Unnest {
-                    outer_on,
-                    input,
-                    exprs,
-                    fields,
-                } if exprs.iter().any(|e| e.any_expr(&mut is_subquery)) => {
-                    let mut base = input.take();
-                    let original = base.schema();
-                    let mut new_exprs = Vec::with_capacity(exprs.len());
-                    for expr in std::mem::take(exprs) {
-                        new_exprs.push(self.expr(expr, &mut base)?);
-                    }
-                    let output = LogicalPlan::Unnest {
-                        outer_on: outer_on.clone(),
-                        input: Box::new(base),
-                        exprs: new_exprs,
-                        fields: fields.clone(),
-                    };
-                    // Correlation and scalar-subquery columns are private to the expansion.
-                    let mut schema = original;
-                    schema.fields.extend(fields.iter().cloned());
-                    LogicalPlan::Project {
-                        input: Box::new(output),
-                        exprs: schema.fields.iter().map(col_ref).collect(),
-                        schema,
-                    }
-                }
-                LogicalPlan::Window {
-                    input,
-                    window_exprs,
-                    partition_limit,
-                    ..
-                } if window_exprs
-                    .iter()
-                    .flat_map(WindowExpr::expressions)
-                    .any(|e| e.any_expr(&mut is_subquery)) =>
-                {
-                    let mut base = input.take();
-                    // Shared partition and order keys must keep the same materialized column
-                    // across all functions in this stage, including scalar subqueries.
-                    let mut keys = HashMap::<_, Expr>::new();
-                    for window in window_exprs.iter_mut() {
-                        self.guard_filtered_arguments(
-                            &mut window.args,
-                            &mut [],
-                            &mut window.filter,
-                            &mut base,
-                        )?;
-                        for expr in window.expressions_mut() {
-                            if expr.any_expr(&mut is_subquery) {
-                                let key = subquery_key(expr);
-                                if let Some(rewritten) = keys.get(&key) {
-                                    *expr = rewritten.clone();
-                                } else {
-                                    *expr = self.expr(expr.take(), &mut base)?;
-                                    keys.insert(key, expr.clone());
-                                }
+            }
+            LogicalPlan::Window {
+                input,
+                window_exprs,
+                partition_limit,
+                ..
+            } if window_exprs
+                .iter()
+                .flat_map(WindowExpr::expressions)
+                .any(|e| e.any_expr(&mut is_subquery)) =>
+            {
+                let mut base = input.take();
+                // Shared partition and order keys must keep the same materialized column
+                // across all functions in this stage, including scalar subqueries.
+                let mut keys = HashMap::<_, Expr>::new();
+                for window in window_exprs.iter_mut() {
+                    self.guard_filtered_arguments(
+                        &mut window.args,
+                        &mut [],
+                        &mut window.filter,
+                        &mut base,
+                    )?;
+                    for expr in window.expressions_mut() {
+                        if expr.any_expr(&mut is_subquery) {
+                            let key = subquery_key(expr);
+                            if let Some(rewritten) = keys.get(&key) {
+                                *expr = rewritten.clone();
+                            } else {
+                                *expr = self.expr(expr.take(), &mut base)?;
+                                keys.insert(key, expr.clone());
                             }
                         }
                     }
-                    let base_len = base.schema().len();
-                    let orig_win_start = original.len().saturating_sub(window_exprs.len());
-                    let win_names: Vec<&str> = original.fields[orig_win_start..]
-                        .iter()
-                        .map(|f| f.name.as_str())
-                        .collect();
-                    let mut schema = WindowExpr::stage_schema(
-                        window_exprs,
-                        &win_names,
-                        *partition_limit,
-                        &base.schema(),
-                    )?;
-                    for (field, orig_f) in schema
-                        .fields
-                        .get_mut(base_len..)
-                        .ok_or_else(|| IrError::invalid_plan("Invalid window output width"))?
-                        .iter_mut()
-                        .zip(&original.fields[orig_win_start..])
-                    {
-                        field.id = orig_f.id;
-                    }
-                    restore(
-                        LogicalPlan::Window {
-                            input: Box::new(base),
-                            window_exprs: std::mem::take(window_exprs),
-                            partition_limit: *partition_limit,
-                            schema,
-                        },
-                        original,
-                    )
                 }
-                LogicalPlan::Aggregate {
-                    default_groups,
-                    input,
-                    group_exprs,
-                    grouping_sets,
-                    aggr_exprs,
-                    schema,
-                } if group_exprs
+                let base_len = base.schema().len();
+                let orig_win_start = original.len().saturating_sub(window_exprs.len());
+                let win_names: Vec<&str> = original.fields[orig_win_start..]
                     .iter()
-                    .chain(aggr_exprs.iter())
-                    .any(|e| e.any_expr(&mut is_subquery)) =>
+                    .map(|f| f.name.as_str())
+                    .collect();
+                let mut schema = WindowExpr::stage_schema(
+                    window_exprs,
+                    &win_names,
+                    *partition_limit,
+                    &base.schema(),
+                )?;
+                for (field, orig_f) in schema
+                    .fields
+                    .get_mut(base_len..)
+                    .ok_or_else(|| IrError::invalid_plan("Invalid window output width"))?
+                    .iter_mut()
+                    .zip(&original.fields[orig_win_start..])
                 {
-                    let mut base = input.take();
-                    let group_exprs = std::mem::take(group_exprs)
-                        .into_iter()
-                        .map(|e| self.expr(e, &mut base))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let aggr_exprs = std::mem::take(aggr_exprs)
-                        .into_iter()
-                        .map(|e| self.aggregate_expr(e, &mut base))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    LogicalPlan::Aggregate {
-                        default_groups: std::mem::take(default_groups),
-                        input: Box::new(base),
-                        group_exprs,
-                        grouping_sets: std::mem::take(grouping_sets),
-                        aggr_exprs,
-                        schema: std::mem::replace(schema, Schema::empty()),
-                    }
+                    field.id = orig_f.id;
                 }
-                _ => return Ok(Transformed::no(node)),
-            };
-            self.changed = true;
-            Ok(Transformed::yes(result))
-        })
-        .map(|r| r.data)
+                restore(
+                    LogicalPlan::Window {
+                        input: Box::new(base),
+                        window_exprs: std::mem::take(window_exprs),
+                        partition_limit: *partition_limit,
+                        schema,
+                    },
+                    original,
+                )
+            }
+            LogicalPlan::Aggregate {
+                default_groups,
+                input,
+                group_exprs,
+                grouping_sets,
+                aggr_exprs,
+                schema,
+            } if group_exprs
+                .iter()
+                .chain(aggr_exprs.iter())
+                .any(|e| e.any_expr(&mut is_subquery)) =>
+            {
+                let mut base = input.take();
+                let group_exprs = std::mem::take(group_exprs)
+                    .into_iter()
+                    .map(|e| self.expr(e, &mut base))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let aggr_exprs = std::mem::take(aggr_exprs)
+                    .into_iter()
+                    .map(|e| self.aggregate_expr(e, &mut base))
+                    .collect::<Result<Vec<_>, _>>()?;
+                LogicalPlan::Aggregate {
+                    default_groups: std::mem::take(default_groups),
+                    input: Box::new(base),
+                    group_exprs,
+                    grouping_sets: std::mem::take(grouping_sets),
+                    aggr_exprs,
+                    schema: std::mem::replace(schema, Schema::empty()),
+                }
+            }
+            _ => return Ok(node),
+        };
+        self.changed = true;
+        Ok(result)
     }
 
     pub(super) fn expr(&mut self, e: Expr, input: &mut LogicalPlan) -> Result<Expr, IrError> {

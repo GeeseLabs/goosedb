@@ -47,7 +47,7 @@ impl<'a> Spec<'a> {
         ctx.register_flow_plan(self.plan, &metrics);
         let start = Instant::now();
         let (batch, _batch_charge) =
-            collect_subquery_build(stream, Arc::new(self.right.schema()), &metrics, ctx)?;
+            collect_subquery_build(stream, Arc::new(self.right.schema()), None, &metrics, ctx)?;
         let global_facts = match self.right {
             PhysicalPlan::ExchangeSource { exchange_id, .. } => {
                 ctx.exchange_membership_facts.get(exchange_id).copied()

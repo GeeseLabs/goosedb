@@ -1018,3 +1018,132 @@ FROM o ORDER BY id
 2 12
 3 2
 4 12
+
+# Correlated scalar COUNT across UNION / UNION ALL preserves NOT NULL and returns 0 on empty groups.
+query III nosort
+WITH v(id) AS (VALUES (1),(2),(3),(4)),
+     e(s,t) AS (VALUES (1,2),(2,1),(2,3))
+SELECT v.id,
+  (SELECT COUNT(*) FROM (SELECT e.t AS n FROM e WHERE e.s = v.id UNION SELECT e.s AS n FROM e WHERE e.t = v.id) u),
+  (SELECT COUNT(*) FROM (SELECT e.t AS n FROM e WHERE e.s = v.id UNION ALL SELECT e.s AS n FROM e WHERE e.t = v.id) u)
+FROM v ORDER BY v.id
+----
+1 1 2
+2 2 3
+3 1 1
+4 0 0
+
+# Correlated scalar COUNT over DISTINCT MIN and outer-column COUNT(t.a) with empty inner filter.
+query II nosort
+WITH t(m) AS (VALUES (1),(CAST(NULL AS BIGINT))),
+     emp(a) AS (VALUES (10),(20))
+SELECT m, (SELECT COUNT(*) FROM (SELECT DISTINCT MIN(a) FROM emp WHERE t.m IS NULL OR t.m IS NOT NULL))
+FROM t ORDER BY m NULLS LAST
+----
+1 1
+NULL 1
+
+query I nosort
+SELECT (SELECT COUNT(t.a) FROM (VALUES (1),(2)) AS u(a) WHERE u.a > 999)
+FROM (VALUES (1),(2)) AS t(a)
+----
+0
+0
+
+query II nosort
+WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
+SELECT a.id, (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k = a.id) g)
+FROM a ORDER BY a.id
+----
+22 2
+53 0
+
+query II nosort
+WITH a(id) AS (VALUES (1),(2)), b(k) AS (VALUES (1),(1))
+SELECT a.id, s.c
+FROM a CROSS JOIN LATERAL (SELECT COUNT(*) AS c FROM b WHERE b.k = a.id) s
+ORDER BY a.id
+----
+1 2
+2 0
+
+# Nested ordered correlated scalar subqueries inside a view CTE keep lifted CTEs in topological scope.
+statement ok
+CREATE TEMP TABLE nested_vw_src(a BIGINT, k BIGINT, v BIGINT)
+
+statement ok
+INSERT INTO nested_vw_src VALUES (1,1,10),(1,1,5),(1,2,20),(2,1,30),(3,1,40)
+
+statement ok
+CREATE TEMP VIEW nested_ordered_vw AS
+WITH base AS (SELECT a, k, v FROM nested_vw_src),
+     c AS (
+       SELECT b.a,
+              (SELECT (SELECT b2.v FROM base b2 WHERE b2.a = b.a AND b2.k = b1.k ORDER BY b2.v LIMIT 1)
+               FROM base b1 WHERE b1.a = b.a ORDER BY b1.k LIMIT 1) AS x
+       FROM base b
+     )
+SELECT DISTINCT a, x FROM c
+
+query II nosort
+SELECT a, x FROM nested_ordered_vw ORDER BY a
+----
+1 5
+2 30
+3 40
+
+statement ok
+DROP VIEW nested_ordered_vw
+
+statement ok
+DROP TABLE nested_vw_src
+
+# Correlated GROUP BY CUBE / ROLLUP with window function resolves rebound domain columns cleanly.
+statement error Scalar subquery returned more than one row
+WITH t0(c0) AS (VALUES (1),(2))
+SELECT (SELECT count(*) OVER() GROUP BY CUBE(c0)) FROM t0
+
+query II nosort
+WITH t0(c0) AS (VALUES (1),(2))
+SELECT c0, (SELECT count(*) OVER() GROUP BY CUBE(c0) LIMIT 1) FROM t0 ORDER BY c0
+----
+1 2
+2 2
+
+query II nosort
+WITH t0(c0) AS (VALUES (1),(2))
+SELECT t0.c0, s.cnt
+FROM t0 CROSS JOIN LATERAL (SELECT count(*) OVER() AS cnt GROUP BY ROLLUP(t0.c0)) s
+ORDER BY t0.c0, s.cnt
+----
+1 2
+1 2
+2 2
+2 2
+
+query II nosort
+WITH t0(c0) AS (VALUES (1),(2)), u(x) AS (VALUES (10))
+SELECT c0, (SELECT count(*) OVER() FROM u WHERE u.x < 0 GROUP BY CUBE(c0) LIMIT 1)
+FROM t0 ORDER BY c0
+----
+1 1
+2 1
+
+query I nosort
+WITH t0(c0) AS (SELECT 1 WHERE FALSE)
+SELECT (SELECT count(*) OVER() GROUP BY CUBE(c0)) FROM t0
+----
+
+# Uncorrelated scalar subquery short-circuits multi-way Cartesian product at 2 rows.
+statement ok
+CREATE TEMP TABLE sq_cartesian AS SELECT 1 AS a FROM range(600)
+
+statement error Scalar subquery returned more than one row
+SELECT 1 FROM sq_cartesian GROUP BY NULL, (SELECT NULL FROM sq_cartesian, sq_cartesian, sq_cartesian, sq_cartesian, sq_cartesian, sq_cartesian, sq_cartesian)
+
+query I nosort
+SELECT 1 FROM sq_cartesian WHERE a < 0 GROUP BY NULL, (SELECT NULL FROM sq_cartesian, sq_cartesian, sq_cartesian, sq_cartesian, sq_cartesian, sq_cartesian, sq_cartesian)
+----
+
+statement ok
+DROP TABLE sq_cartesian

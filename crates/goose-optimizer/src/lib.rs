@@ -94,7 +94,9 @@ fn builtin_rule_can_apply(rule_name: &str, features: PlanFeatures) -> bool {
                 && features.contains(PlanFeatures::HAS_JOIN)
         }
         "FilterMerge" => features.intersects(PlanFeatures::HAS_FILTER),
-        "LimitPushdown" => features.intersects(PlanFeatures::HAS_LIMIT),
+        "LimitPushdown" => {
+            features.intersects(PlanFeatures::HAS_LIMIT.union(PlanFeatures::HAS_JOIN))
+        }
         "JoinReductions" | "ExistentialSelfJoin" | "IntersectInputs" | "NarrowJoinProject" => {
             features.intersects(PlanFeatures::HAS_JOIN)
         }
