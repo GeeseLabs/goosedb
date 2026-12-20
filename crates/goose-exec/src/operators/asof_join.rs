@@ -197,38 +197,38 @@ fn cmp_vector_cell(a: &Vector, ra: usize, b: &Vector, rb: usize) -> Option<Order
             (
                 FlatVector::Utf8 {
                     views: va,
-                    buffers: ba,
+                    buffers: bufs_a,
                     ..
                 },
                 FlatVector::Utf8 {
                     views: vb,
-                    buffers: bb,
+                    buffers: bufs_b,
                     ..
                 },
             ) => {
                 return Some(
                     va.as_slice()[ra]
-                        .as_str(ba)
-                        .cmp(vb.as_slice()[rb].as_str(bb)),
+                        .as_str(bufs_a)
+                        .cmp(vb.as_slice()[rb].as_str(bufs_b)),
                 );
             }
             (
                 FlatVector::Binary {
                     views: va,
-                    buffers: ba,
+                    buffers: bufs_a,
                     ..
                 },
                 FlatVector::Binary {
                     views: vb,
-                    buffers: bb,
+                    buffers: bufs_b,
                     ..
                 },
             ) => {
                 return Some(
                     va.as_slice()[ra]
                         .0
-                        .as_bytes(ba)
-                        .cmp(vb.as_slice()[rb].0.as_bytes(bb)),
+                        .as_bytes(bufs_a)
+                        .cmp(vb.as_slice()[rb].0.as_bytes(bufs_b)),
                 );
             }
             _ => {}
