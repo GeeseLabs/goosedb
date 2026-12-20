@@ -148,3 +148,36 @@ fn sql_use_switches_session_catalog_and_namespace_and_rejects_unknown() {
     );
     assert!(msg.contains("lake"), "{msg}");
 }
+
+#[test]
+fn file_warehouse_use_memory_clears_baseline_main_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    std::fs::create_dir_all(&warehouse).unwrap();
+    let sql = local(warehouse.to_str().unwrap());
+    let cancel = AtomicBool::new(false);
+
+    // File-backed warehouse starts with `main` as its baseline default catalog.
+    assert_eq!(sql.session.current_catalog().as_deref(), Some("main"));
+
+    // `workspace::edit` must delegate `USE memory` so baseline `main` is actually cleared.
+    let mut out = Vec::new();
+    let handled = sql.edit_workspace("USE memory", &mut out).unwrap();
+    assert!(!handled, "USE memory should delegate to SQL engine");
+    sql.execute("USE memory", false, &cancel).unwrap();
+    assert_eq!(sql.session.current_catalog(), None);
+    assert_eq!(sql.session.current_namespace(), None);
+
+    // Switching to a workspace catalog and back to `memory` clears both workspace default and
+    // baseline `main`.
+    let spec: goose_io::workspace::WorkspaceSpec = toml::from_str(
+        "version = 1\n[defaults]\nuse = \"demo\"\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = 0.01\n",
+    )
+    .unwrap();
+    sql.session.set_workspace(&spec).unwrap();
+    assert_eq!(sql.session.current_catalog().as_deref(), Some("demo"));
+    assert!(!sql.edit_workspace("USE memory", &mut out).unwrap());
+    sql.execute("USE memory", false, &cancel).unwrap();
+    assert_eq!(sql.session.current_catalog(), None);
+    assert_eq!(sql.session.workspace().defaults.database, None);
+}

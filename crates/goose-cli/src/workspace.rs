@@ -370,12 +370,29 @@ pub fn edit(
             .split_once(char::is_whitespace)
             .ok_or_else(|| CliError::invalid_arg("Missing session setting"))?;
         if verb.eq_ignore_ascii_case("use") {
-            let target = rest.trim();
-            let root = target.split('.').next().unwrap_or(target);
-            if root.eq_ignore_ascii_case("memory") {
-                next.defaults.database = None;
-            } else if next.catalogs.contains_key(root) {
-                next.defaults.database = Some(target.to_owned());
+            let Ok(Some(goose_control::ContextStatement::Use {
+                database,
+                namespace,
+            })) = goose_control::parse_context_sql(text)
+            else {
+                return Ok(false);
+            };
+            if database.eq_ignore_ascii_case("memory") {
+                // Delegate `USE memory` to the SQL engine / remote client so file-based
+                // warehouses clear their baseline `main` default and print confirmation.
+                return Ok(false);
+            }
+            if let Some(cat) = next
+                .catalogs
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(&database))
+                .cloned()
+            {
+                let target = match namespace {
+                    Some(ns) => format!("{cat}.{ns}"),
+                    None => cat,
+                };
+                next.defaults.database = Some(target);
             } else {
                 // Delegate non-workspace catalogs (mounted/server-side catalogs or unknown
                 // names) to the SQL engine / remote catalog validator.

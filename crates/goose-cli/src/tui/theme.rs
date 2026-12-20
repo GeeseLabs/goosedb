@@ -315,6 +315,7 @@ pub(crate) fn probe_terminal(color_enabled: bool) -> TerminalProbe {
 }
 
 /// Returns true when `raw` contains a valid CSI DSR cursor-position reply (`\x1b[<row>;<col>R`).
+#[cfg(any(unix, feature = "test-utils"))]
 pub fn has_dsr_cursor_reply(raw: &[u8]) -> bool {
     let mut i = 0;
     while i + 4 < raw.len() {
@@ -341,6 +342,7 @@ pub fn has_dsr_cursor_reply(raw: &[u8]) -> bool {
 }
 
 /// Parses an OSC 11 background color reply (`\x1b]11;rgb:RRRR/GGGG/BBBB(\x07|\x1b\\)`).
+#[cfg(any(unix, feature = "test-utils"))]
 pub fn parse_osc11_response(raw: &[u8]) -> Option<ThemeKind> {
     let text = std::str::from_utf8(raw).ok()?;
     let lower = text.to_ascii_lowercase();
@@ -362,6 +364,7 @@ pub fn parse_osc11_response(raw: &[u8]) -> Option<ThemeKind> {
     })
 }
 
+#[cfg(any(unix, feature = "test-utils"))]
 fn parse_hex_channel(hex: &str) -> Option<f64> {
     if hex.is_empty() || hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

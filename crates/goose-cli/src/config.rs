@@ -571,19 +571,7 @@ impl std::fmt::Debug for ServerSection {
 }
 
 impl ServerConfigFile {
-    /// Loads server configuration strictly when `--config <FILE>` or `GOOSE_SERVER_CONFIG` is
-    /// provided; returns empty defaults when neither is set (never silently reads CWD files).
-    pub fn load(cli_path: Option<&Path>) -> exn::Result<Self, CliError> {
-        let resolved_path = match cli_path {
-            Some(p) => Some(p.to_path_buf()),
-            None => non_empty_env("GOOSE_SERVER_CONFIG").map(PathBuf::from),
-        };
-        let Some(path) = resolved_path else {
-            return Ok(Self::default());
-        };
-        Self::load_from_path(&path)
-    }
-
+    #[cfg(feature = "test-utils")]
     pub fn load_from_path(path: &Path) -> exn::Result<Self, CliError> {
         Ok(layers::Settings::from_paths(vec![(layers::Layer::Explicit, path.to_owned())])?.file)
     }

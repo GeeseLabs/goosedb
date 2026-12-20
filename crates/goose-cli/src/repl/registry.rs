@@ -945,6 +945,72 @@ fn is_local_data_file(value: &str) -> bool {
     has_data_ext && std::path::Path::new(trimmed).is_file()
 }
 
+/// Formats a `.use <catalog[.namespace]>` target for SQL `USE`, folding unquoted ASCII
+/// identifiers to lowercase while preserving explicit double-quoted identifiers.
+pub(crate) fn format_use_target(value: &str) -> exn::Result<String, CliError> {
+    let invalid = || {
+        CliError::invalid_arg(
+            "Expected a catalog or catalog.namespace target with nonempty segments",
+        )
+    };
+    let mut parts: Vec<(String, bool)> = Vec::new();
+    let mut part = String::new();
+    let mut quoted = false;
+    let mut was_quoted = false;
+    let mut chars = value.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if quoted && chars.next_if_eq(&'"').is_some() => part.push('"'),
+            '"' => {
+                quoted = !quoted;
+                was_quoted = true;
+            }
+            '.' if !quoted => {
+                let seg = if was_quoted {
+                    std::mem::take(&mut part)
+                } else {
+                    std::mem::take(&mut part).trim().to_ascii_lowercase()
+                };
+                if seg.is_empty() {
+                    return Err(invalid().into());
+                }
+                parts.push((seg, std::mem::take(&mut was_quoted)));
+            }
+            ch => part.push(ch),
+        }
+    }
+    let last = if was_quoted {
+        part
+    } else {
+        part.trim().to_ascii_lowercase()
+    };
+    if quoted || last.is_empty() {
+        return Err(invalid().into());
+    }
+    parts.push((last, was_quoted));
+    if parts.len() > 2 {
+        return Err(invalid().into());
+    }
+    let is_simple_ident = |s: &str| {
+        let mut bytes = s.bytes();
+        bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    Ok(parts
+        .into_iter()
+        .map(|(seg, explicit_quote)| {
+            if !explicit_quote && is_simple_ident(&seg) {
+                seg
+            } else {
+                format!("\"{}\"", seg.replace('"', "\"\""))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("."))
+}
+
 /// Quotes a table or catalog.namespace.table identifier (or preserves a quoted file path).
 pub(crate) fn quote_table(value: &str) -> exn::Result<String, CliError> {
     if let Some(literal) = single_quoted_path_literal(value) {

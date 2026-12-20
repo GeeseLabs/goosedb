@@ -162,6 +162,7 @@ pub struct Remote {
     layers: crate::workspace::SessionSettings,
     active_catalog: Option<String>,
     active_namespace: Option<String>,
+    remote_catalogs: std::collections::BTreeSet<String>,
 }
 
 pub(crate) fn coordinator_url(endpoint: &str) -> exn::Result<Url, CliError> {
@@ -239,6 +240,7 @@ impl Remote {
             layers: Default::default(),
             active_catalog: None,
             active_namespace: None,
+            remote_catalogs: std::collections::BTreeSet::new(),
         })
     }
 
@@ -292,11 +294,17 @@ impl Remote {
             };
             return Ok(Some(format!("Active catalog: {display}\n")));
         }
-        let target = match &namespace {
-            Some(ns) => format!("{database}.{ns}"),
-            None => database.clone(),
-        };
-        if self.workspace.catalogs.contains_key(&database) {
+        if let Some(ws_cat) = self
+            .workspace
+            .catalogs
+            .keys()
+            .find(|cat| cat.eq_ignore_ascii_case(&database))
+            .cloned()
+        {
+            let target = match &namespace {
+                Some(ns) => format!("{ws_cat}.{ns}"),
+                None => ws_cat.clone(),
+            };
             let mut next = self.workspace.clone();
             next.defaults.database = Some(target.clone());
             self.call(
@@ -306,13 +314,18 @@ impl Remote {
             )
             .await?;
             self.workspace = next;
-            self.active_catalog = Some(database);
+            self.active_catalog = Some(ws_cat);
             self.active_namespace = namespace;
             return Ok(Some(format!("Active catalog: {target}\n")));
         }
         // Validate against remote catalogs exposed by `/api/v1/tables`.
         let tables = self.call(Method::GET, "/api/v1/tables", None).await?;
         let snapshot = repl::CatalogSnapshot::remote(&tables);
+        self.remote_catalogs = snapshot
+            .catalogs()
+            .iter()
+            .map(|cat| cat.to_ascii_lowercase())
+            .collect();
         let matched = snapshot
             .catalogs()
             .iter()
@@ -334,6 +347,7 @@ impl Remote {
             Some(ns) => format!("{canonical_cat}.{ns}"),
             None => canonical_cat.clone(),
         };
+        self.workspace.defaults.database = None;
         self.active_catalog = Some(canonical_cat);
         self.active_namespace = namespace;
         Ok(Some(format!("Active catalog: {display}\n")))
@@ -587,7 +601,9 @@ impl Remote {
             }
             return Ok(None);
         }
-        if self.try_handle_use(sql).await?.is_some() {
+        if let Some(msg) = self.try_handle_use(sql).await? {
+            out.write_all(msg.as_bytes())
+                .map_err(crate::repl::output_error)?;
             return Ok(None);
         }
         self.run_query(sql, settings, out, interrupt).await
@@ -614,6 +630,42 @@ impl Remote {
             })
     }
 
+    fn prepare_sql_for_active_catalog(&self, sql: &str) -> (String, bool) {
+        if self.workspace.defaults.database.is_some() {
+            return (sql.to_owned(), false);
+        }
+        let Some(active_db) = self.active_catalog_display() else {
+            return (sql.to_owned(), false);
+        };
+        let mut known_catalogs = self.remote_catalogs.clone();
+        for cat in self.workspace.catalogs.keys() {
+            known_catalogs.insert(cat.to_ascii_lowercase());
+        }
+        known_catalogs.insert("memory".to_owned());
+        known_catalogs.insert("sample".to_owned());
+        let empty_session_tables = std::collections::BTreeSet::new();
+        let empty_views = std::collections::BTreeMap::new();
+        let ctx = goose_control::RemoteRewriteContext {
+            default_db: Some(active_db.as_str()),
+            known_catalogs: &known_catalogs,
+            session_tables: &empty_session_tables,
+            remote_views: &empty_views,
+        };
+        let ranges = goose_control::split_sql_statement_ranges(sql);
+        if ranges.is_empty() {
+            return (sql.to_owned(), false);
+        }
+        let mut out = sql.to_owned();
+        let mut all_applied = true;
+        for range in ranges.into_iter().rev() {
+            if let Ok(prepared) = goose_control::prepare_remote_sql(&sql[range.clone()], &ctx) {
+                all_applied &= prepared.default_db_applied;
+                out.replace_range(range, &prepared.sql);
+            }
+        }
+        (out, !all_applied)
+    }
+
     /// Submits without waiting and also returns the durable state ID when the server reports one.
     pub(crate) async fn submit_detached(
         &self,
@@ -621,8 +673,13 @@ impl Remote {
         inputs: &std::collections::BTreeMap<String, String>,
         coordinator_id: Option<&str>,
     ) -> exn::Result<(JobRef, Option<String>), CliError> {
-        let mut body = json!({"sql": sql, "wait_ms": 0});
-        if self.workspace != WorkspaceSpec::default() {
+        let (effective_sql, needs_workspace_default) = self.prepare_sql_for_active_catalog(sql);
+        let mut body = json!({"sql": effective_sql, "wait_ms": 0});
+        if needs_workspace_default && let Some(active_db) = self.active_catalog_display() {
+            let mut ws = self.workspace.clone();
+            ws.defaults.database = Some(active_db);
+            body["workspace"] = json!(ws);
+        } else if self.workspace != WorkspaceSpec::default() {
             body["workspace"] = json!(self.workspace);
         }
         if !inputs.is_empty() {

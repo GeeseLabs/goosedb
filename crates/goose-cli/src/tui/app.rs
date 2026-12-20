@@ -1191,6 +1191,10 @@ impl WorkbenchApp {
                 self.catalog.filtering = true;
             }
             KeyCode::Char('r') => {
+                if self.has_inflight_request() {
+                    self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
+                    return;
+                }
                 self.pending_requests.push(BackendRequest::RefreshCatalog);
                 self.status_detail = "Refreshing catalog…".to_owned();
             }
@@ -1218,20 +1222,36 @@ impl WorkbenchApp {
         }
     }
 
+    fn has_inflight_request(&self) -> bool {
+        self.is_running() || !self.pending_requests.is_empty()
+    }
+
     fn apply_catalog_action(&mut self, action: CatalogAction, now_ns: u64) {
         self.focus = FocusPane::Prompt;
         match action {
-            CatalogAction::PreviewSql(sql) => {
-                self.dispatch_sql(&sql, None, false, now_ns);
-            }
             CatalogAction::InsertText(text) => {
                 self.editor.insert_str(&text);
             }
+            CatalogAction::PreviewSql(sql) => {
+                if self.has_inflight_request() {
+                    self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
+                    return;
+                }
+                self.dispatch_sql(&sql, None, false, now_ns);
+            }
             CatalogAction::Describe(table) => {
+                if self.has_inflight_request() {
+                    self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
+                    return;
+                }
                 let sql = format!("DESCRIBE {table};");
                 self.dispatch_sql(&sql, None, false, now_ns);
             }
             CatalogAction::Summarize(table) => {
+                if self.has_inflight_request() {
+                    self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
+                    return;
+                }
                 let sql = format!("SUMMARIZE {table};");
                 self.dispatch_sql(&sql, None, false, now_ns);
             }
@@ -1392,7 +1412,7 @@ impl WorkbenchApp {
     }
 
     pub fn submit_editor(&mut self, plan_only: bool, now_ns: u64) {
-        if self.is_running() {
+        if self.has_inflight_request() {
             self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
             return;
         }
@@ -1466,7 +1486,7 @@ impl WorkbenchApp {
                     self.push_meta_error(text, ".use requires a catalog[.namespace] argument");
                     return;
                 }
-                match registry::quote_table(value) {
+                match registry::format_use_target(value) {
                     Ok(target) => self.dispatch_sql_with_echo(
                         text,
                         &format!("USE {target}"),
@@ -1604,6 +1624,10 @@ impl WorkbenchApp {
         plan_only: bool,
         now_ns: u64,
     ) {
+        if self.has_inflight_request() {
+            self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
+            return;
+        }
         self.transcript.push_running(echo.to_owned());
         self.start_running(
             now_ns,

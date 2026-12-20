@@ -883,15 +883,120 @@ fn prompt_reflects_embedded_and_remote_catalog_and_namespace_and_dot_use() {
     app.connection_label = "remote:prod:8080/lake".to_owned();
     assert!(render_text(&mut app, 100, 20).contains(" goose [prod:8080:lake]> "));
 
-    // `.use lake.analytics` dispatches SQL `USE "lake"."analytics"`.
-    app.editor.set_text(".use lake.analytics");
+    // `.use Lake.Analytics` folds unquoted identifiers without spurious double quotes, while
+    // explicit double-quoted identifiers preserve case and special characters.
+    app.editor.set_text(".use Lake.Analytics");
     app.handle_key(key(KeyCode::Enter), 10);
     let reqs = app.drain_requests();
     assert_eq!(reqs.len(), 1);
     match &reqs[0] {
         BackendRequest::Execute { sql, .. } => {
-            assert_eq!(sql, "USE \"lake\".\"analytics\"");
+            assert_eq!(sql, "USE lake.analytics");
         }
         other => panic!("expected Execute request, got {other:?}"),
     }
+    app.handle_backend_event(
+        BackendEvent::Message {
+            text: "Active catalog: lake.analytics".to_owned(),
+            catalog: None,
+            connection_label: "local:memory/lake.analytics".to_owned(),
+            catalogs: vec![],
+        },
+        20,
+    );
+
+    app.editor.set_text(".use \"My-Cat\".Analytics");
+    app.handle_key(key(KeyCode::Enter), 30);
+    let reqs = app.drain_requests();
+    assert_eq!(reqs.len(), 1);
+    match &reqs[0] {
+        BackendRequest::Execute { sql, .. } => {
+            assert_eq!(sql, "USE \"My-Cat\".analytics");
+        }
+        other => panic!("expected Execute request, got {other:?}"),
+    }
+}
+
+#[test]
+fn lexer_handles_multibyte_utf8_dollar_quotes_without_panicking() {
+    use api::repl::lexer::ends_with_expanded_terminator;
+    use api::repl::lexer::is_complete;
+    use api::repl::lexer::split_statements;
+
+    let sql = "SELECT $$中文;分号$$ AS a; SELECT $tag$日本語; 🦆$tag$ AS b;";
+    assert!(is_complete(sql));
+    let slices = split_statements(sql);
+    assert_eq!(slices.len(), 2);
+    assert_eq!(&sql[slices[0].range.clone()], "SELECT $$中文;分号$$ AS a");
+    assert_eq!(
+        sql[slices[1].range.clone()].trim(),
+        "SELECT $tag$日本語; 🦆$tag$ AS b"
+    );
+
+    assert!(!is_complete("SELECT $$未闭合中文"));
+    assert!(ends_with_expanded_terminator("SELECT $$中文\\G$$\\G"));
+    assert!(!ends_with_expanded_terminator("SELECT $$中文\\G"));
+}
+
+#[test]
+fn catalog_actions_while_running_do_not_orphan_running_turn_or_stall_scrollback() {
+    let (mut app, _local) = sample_app();
+    // Open catalog sidebar and select a table row.
+    app.catalog.visible = true;
+    app.editor.set_text("SELECT 1;");
+    app.handle_key(key(KeyCode::Enter), 10);
+    assert!(app.is_running());
+    let first_reqs = app.drain_requests();
+    assert_eq!(first_reqs.len(), 1);
+
+    // Triggering catalog refresh/preview/describe/summarize while running must be ignored.
+    app.focus = FocusPane::Catalog;
+    for code in [
+        KeyCode::Char('r'),
+        KeyCode::Enter,
+        KeyCode::Char('d'),
+        KeyCode::Char('s'),
+    ] {
+        app.focus = FocusPane::Catalog;
+        app.handle_key(key(code), 20);
+        assert!(
+            app.drain_requests().is_empty(),
+            "catalog key {code:?} must not enqueue while running"
+        );
+    }
+
+    // Completing the original query finishes the sole Running turn and unblocks scrollback.
+    app.handle_backend_event(
+        BackendEvent::Message {
+            text: "ok".to_owned(),
+            catalog: None,
+            connection_label: "local:memory/default".to_owned(),
+            catalogs: vec![],
+        },
+        30,
+    );
+    assert!(!app.is_running());
+    let lines = app.take_pending_scrollback(80);
+    assert!(!lines.is_empty());
+    // Follow-up completed turn also flushes to scrollback (no stuck Running turn).
+    app.focus = FocusPane::Prompt;
+    app.editor.set_text("SELECT 2;");
+    app.handle_key(key(KeyCode::Enter), 40);
+    assert_eq!(app.drain_requests().len(), 1);
+    app.handle_backend_event(
+        BackendEvent::Message {
+            text: "2".to_owned(),
+            catalog: None,
+            connection_label: "local:memory/default".to_owned(),
+            catalogs: vec![],
+        },
+        50,
+    );
+    let next_lines = app.take_pending_scrollback(80);
+    assert!(
+        next_lines
+            .iter()
+            .any(|l| l.to_string().contains("SELECT 2;")),
+        "scrollback stalled after running turn completed"
+    );
 }

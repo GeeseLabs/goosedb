@@ -548,8 +548,15 @@ impl SessionContext {
             let (db, ns) = selected
                 .split_once('.')
                 .map_or((selected.as_str(), None), |(db, ns)| (db, Some(ns)));
-            runtime.database = Some(db.to_owned());
-            runtime.namespace = ns.map(str::to_owned);
+            if db.eq_ignore_ascii_case("memory") {
+                runtime.database = None;
+                runtime.namespace = ns
+                    .filter(|n| !n.eq_ignore_ascii_case("default"))
+                    .map(str::to_owned);
+            } else {
+                runtime.database = Some(db.to_owned());
+                runtime.namespace = ns.map(str::to_owned);
+            }
         }
         if let Some(zone) = &spec.defaults.timezone {
             runtime.settings.insert("timezone".into(), zone.clone());

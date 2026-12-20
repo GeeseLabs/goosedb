@@ -198,10 +198,12 @@ impl Transcript {
     }
 
     pub fn finish_running(&mut self, body: TurnBody) {
-        if let Some(last) = self.turns.last_mut()
-            && matches!(last.body, TurnBody::Running)
+        if let Some(running) = self
+            .turns
+            .iter_mut()
+            .find(|turn| matches!(turn.body, TurnBody::Running))
         {
-            last.body = body;
+            running.body = body;
             self.follow_bottom = true;
             return;
         }

@@ -1296,6 +1296,7 @@ struct ConnectionWorkbenchDriver {
     done_rx: Option<std::sync::mpsc::Receiver<(Connection, crate::tui::app::BackendEvent)>>,
     progress_rx:
         Option<std::sync::mpsc::Receiver<(goose_dataframe::ExecutionProgressSnapshot, u64)>>,
+    pending: std::collections::VecDeque<crate::tui::app::BackendRequest>,
 }
 
 impl ConnectionWorkbenchDriver {
@@ -1312,6 +1313,7 @@ impl ConnectionWorkbenchDriver {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             done_rx: None,
             progress_rx: None,
+            pending: std::collections::VecDeque::new(),
         }
     }
 }
@@ -1337,6 +1339,7 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
 
     fn dispatch(&mut self, request: crate::tui::app::BackendRequest) {
         let Some(mut conn) = self.connection.take() else {
+            self.pending.push_back(request);
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1446,6 +1449,9 @@ impl crate::tui::WorkbenchDriver for ConnectionWorkbenchDriver {
             self.done_rx = None;
             self.progress_rx = None;
             events.push(ev);
+            if let Some(next) = self.pending.pop_front() {
+                self.dispatch(next);
+            }
         }
         events
     }
@@ -1464,7 +1470,10 @@ fn run_interactive_repl(
 ) -> exn::Result<(), CliError> {
     let stdin = io::stdin();
     let tty = stdin.is_terminal() && io::stdout().is_terminal();
-    if tty {
+    let dumb_term = goose_ir::GlobalContext::current()
+        .env_var("TERM")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("dumb"));
+    if tty && !dumb_term {
         let mut driver = ConnectionWorkbenchDriver::new(connection);
         crate::tui::run(&mut driver, connection_label, settings)
     } else {

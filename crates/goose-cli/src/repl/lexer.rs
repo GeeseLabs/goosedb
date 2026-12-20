@@ -122,7 +122,7 @@ impl<'a> SqlScanner<'a> {
                     }
                 }
                 ScanState::DollarQuote(tag) => {
-                    if self.input[i..].starts_with(tag) {
+                    if self.bytes[i..].starts_with(tag.as_bytes()) {
                         self.pos += tag.len();
                         self.state = ScanState::Normal;
                     } else {

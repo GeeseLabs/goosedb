@@ -197,7 +197,6 @@ zstd = "0.14"
 
 [profile.dev]
 debug = "line-tables-only"
-opt-level = 1
 
 [profile.test]
 debug = "line-tables-only"

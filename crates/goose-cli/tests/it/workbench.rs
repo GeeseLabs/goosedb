@@ -615,3 +615,67 @@ fn agent_bounds_long_values_scan_rows_and_escapes_special_paths() {
     let evidence_rows = fs::read_to_string(root.join("long_proof/rows.jsonl")).unwrap();
     assert!(evidence_rows.contains(&"a".repeat(2048)));
 }
+
+#[test]
+fn remote_use_switches_to_server_catalog_and_routes_unqualified_queries() {
+    let home = CliFixture::new();
+    let root = &home.0;
+    let server_ws = root.join("server.toml");
+    fs::write(
+        &server_ws,
+        r#"
+version = 1
+[catalogs.srv_tpch]
+type = "sample"
+dataset = "tpch"
+sf = 0.01
+"#,
+    )
+    .unwrap();
+    let (_server, endpoint) = start_server(
+        goose(root),
+        &["--token", "fixture-only", "-w", server_ws.to_str().unwrap()],
+    );
+
+    // Connect with a client workspace that initially defaults to a different catalog (`cli_cat`),
+    // then `USE srv_tpch` to switch to the server-mounted catalog and query `region` unqualified.
+    let client_ws = root.join("client.toml");
+    fs::write(
+        &client_ws,
+        r#"
+version = 1
+[defaults]
+use = "cli_cat"
+[catalogs.cli_cat]
+type = "sample"
+dataset = "market"
+sf = 0.01
+"#,
+    )
+    .unwrap();
+    let out = run(
+        root,
+        &[
+            "sql",
+            "--endpoint",
+            &endpoint,
+            "--token",
+            "fixture-only",
+            "-w",
+            client_ws.to_str().unwrap(),
+            "--format",
+            "csv",
+            "-c",
+            "USE srv_tpch; SELECT COUNT(*) AS n FROM region;",
+        ],
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("Active catalog: srv_tpch"),
+        "expected USE confirmation in stdout, got: {stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.trim() == "5"),
+        "expected unqualified `region` query to resolve against `srv_tpch` (5 rows), got: {stdout}"
+    );
+}

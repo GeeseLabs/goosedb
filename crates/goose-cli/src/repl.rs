@@ -488,7 +488,7 @@ impl Session {
                 if value.is_empty() {
                     return Err(missing().into());
                 }
-                let target = registry::quote_table(value)?;
+                let target = registry::format_use_target(value)?;
                 self.execute(&format!("USE {target}"), None, output, execute)?;
             }
             registry::CommandId::Tables => {
