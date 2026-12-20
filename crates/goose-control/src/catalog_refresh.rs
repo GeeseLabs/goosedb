@@ -26,6 +26,9 @@ use crate::catalog::TableRecord;
 
 impl ControlPlane {
     pub(super) fn refresh_query_sources(&self, sql: &str) -> exn::Result<(), ControlError> {
+        // Mounted catalog tables follow their catalog pointers from the first use in each
+        // statement, including in DESCRIBE, EXPLAIN, view bodies and binds that fail.
+        self.catalog.read_session().begin_statement();
         let names = self.query_source_names(sql);
         if names.is_empty() {
             return Ok(());

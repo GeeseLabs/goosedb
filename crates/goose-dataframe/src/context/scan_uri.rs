@@ -189,9 +189,11 @@ impl SessionContext {
     ) -> exn::Result<Option<Arc<dyn TableSource>>, goose_io::IoError> {
         let always_refresh = name.starts_with("goose_scan://iceberg_metadata?");
         if !always_refresh {
-            let guard = self.adhoc_sources.read();
-            if let Some(src) = guard.get(name) {
-                return Ok(Some(Arc::clone(src)));
+            let cached = self.adhoc_sources.read().get(name).cloned();
+            if let Some(src) = cached
+                && self.mounted_source_current(name, &src)?
+            {
+                return Ok(Some(src));
             }
         }
         let Some(arc) = self.inspect_adhoc_location(name)? else {
@@ -205,7 +207,11 @@ impl SessionContext {
             guard.insert(name.to_owned(), Arc::clone(&arc));
             return Ok(Some(arc));
         }
-        Ok(Some(cache_adhoc_source(&mut guard, name, arc)))
+        let source = cache_adhoc_source(&mut guard, name, arc);
+        drop(guard);
+        // A table opened in this statement is at its committed snapshot.
+        self.mark_mounted_checked(name);
+        Ok(Some(source))
     }
 
     pub(super) fn resolve_adhoc_uri_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
@@ -216,6 +222,76 @@ impl SessionContext {
     /// committed files or Iceberg snapshots.
     pub fn clear_adhoc_sources(&self) {
         self.adhoc_sources.write().clear();
+    }
+
+    /// Starts a statement. The first use of a cached mounted catalog table in each statement
+    /// rereads that table's catalog pointer, so the statement binds and runs against the
+    /// latest commit even when another writer advanced, evolved or dropped the table.
+    pub fn begin_statement(&self) {
+        self.statement_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn mark_mounted_checked(&self, name: &str) {
+        let epoch = self
+            .statement_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let mut checked = self.adhoc_checked.lock();
+        if checked.len() >= 2 * MAX_ADHOC_SOURCES && !checked.contains_key(name) {
+            let cached = self.adhoc_sources.read();
+            checked.retain(|key, _| cached.contains_key(key));
+        }
+        checked.insert(name.to_owned(), epoch);
+    }
+
+    /// Whether `cached`, the reader of `name`, may serve the current statement. The reader
+    /// of a mounted Iceberg catalog table qualifies while the table's catalog pointer still
+    /// names the metadata it was opened from; otherwise it is evicted. One read of the
+    /// pointer per statement decides: table metadata is never listed, so a metadata file no
+    /// commit published is never picked up. A name that is both a table and a view fails
+    /// closed. Other sources always qualify.
+    fn mounted_source_current(
+        &self,
+        name: &str,
+        cached: &Arc<dyn TableSource>,
+    ) -> exn::Result<bool, goose_io::IoError> {
+        let Some((mount, namespace, table)) = self.runtime.name_parts(name) else {
+            return Ok(true);
+        };
+        if mount.kind != goose_io::mounts::MountKind::Iceberg {
+            return Ok(true);
+        }
+        let epoch = self
+            .statement_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        if self.adhoc_checked.lock().get(name) == Some(&epoch) {
+            return Ok(true);
+        }
+        let _context = self.enter_context();
+        let opened = cached
+            .as_any()
+            .downcast_ref::<IcebergTableSource>()
+            .and_then(IcebergTableSource::metadata_location);
+        let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+            &mount.source,
+            self.mount_credentials(mount, &mount.source)?,
+        )?;
+        let id = super::runtime::directory_table_id(namespace, table);
+        let committed = catalog.load_table(&id.namespace, &id.name)?;
+        let current = matches!(
+            (opened, &committed),
+            (Some(opened), Some(loaded))
+                if goose_io::same_storage_location(opened, &loaded.pointer.metadata_location)
+        );
+        if current {
+            self.mark_mounted_checked(name);
+        } else {
+            let mut guard = self.adhoc_sources.write();
+            if guard.get(name).is_some_and(|src| Arc::ptr_eq(src, cached)) {
+                guard.remove(name);
+            }
+        }
+        Ok(current)
     }
 
     /// Returns the canonical `goose_scan://` source key used to cache and execute a
