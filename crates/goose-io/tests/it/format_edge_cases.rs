@@ -2235,7 +2235,7 @@ mod parquet_files {
                     .set_data_page_offset(at + data_offset.unwrap_or(0) as i64)
                     .set_total_compressed_size(len)
                     .set_total_uncompressed_size(len)
-                    .set_num_values(4)
+                    .set_num_values(row_count.unwrap_or(4))
                     .set_offset_index_offset(None)
                     .set_offset_index_length(None)
                     .set_column_index_offset(None)

@@ -368,7 +368,9 @@ fn primitive(kind: u8, bytes: &mut &[u8], out: &mut VariantBuilder) -> exn::Resu
             }
             .map_err(IoError::from)?;
         }
-        17 => out.add_i64(i64::from_le_bytes(word(bytes)?)),
+        17 => out.add_i64(crate::schema::checked_time_micros(i64::from_le_bytes(
+            word(bytes)?,
+        ))?),
         18 | 19 => out.add_timestamp_micros(i64::from_le_bytes(word(bytes)?).div_euclid(1000)),
         20 => {
             let id = crate::schema::uuid_text(take(bytes, 16)?)?;
