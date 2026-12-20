@@ -959,3 +959,97 @@ fn large_bloom_above_4mib_roundtrips_without_4mib_folding_or_saturation() {
         );
     }
 }
+
+#[test]
+fn plan_worker_slices_with_skew_balances_coarse_multi_producer_chunks() {
+    let pool = MemoryPool::new(32 << 20);
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    // Case 1: 3 producers each emitting 2 uneven chunks (25% + 75%) on hot partition 0.
+    // Per-producer slicing into k=3 ranges places both chunk start offsets < total/3 on every
+    // producer, collapsing 100% of rows onto worker 0; producer-aware LPT skew slicing must
+    // spread chunks across all 3 workers with exact zero-duplicate / zero-drop parity.
+    // Case 2: 3 producers each emitting a single chunk on hot partition 0.
+    // Case 3: 1 oversized producer alongside 2 small producers across 3 workers.
+    // Case 4: 1 producer emitting 6 chunks on hot partition 0.
+    let cases: &[(&str, &[&[usize]], u16)] = &[
+        (
+            "three_producers_two_uneven_chunks",
+            &[&[200, 600], &[200, 600], &[180, 540]],
+            3,
+        ),
+        (
+            "three_producers_single_chunk_each",
+            &[&[500], &[500], &[500]],
+            3,
+        ),
+        (
+            "one_heavy_producer_among_three",
+            &[&[100], &[100], &[200, 200, 200, 200, 200, 200]],
+            3,
+        ),
+        ("single_producer_six_chunks", &[&[200; 6]], 3),
+    ];
+
+    for (case_idx, &(label, producer_chunks, k)) in cases.iter().enumerate() {
+        let job_id = 900 + case_idx as u64;
+        let mut stores = BTreeMap::new();
+        let mut tables = Vec::new();
+        let mut expected_ids = Vec::new();
+        let mut next_id = 0i64;
+
+        for (p_idx, chunk_sizes) in producer_chunks.iter().enumerate() {
+            let store = ShufflePartitionStore::new(pool.clone(), false);
+            let writer = store
+                .begin_attempt(
+                    job_id,
+                    100 + p_idx as u64,
+                    p_idx as u32,
+                    2,
+                    None,
+                    cancelled.clone(),
+                )
+                .unwrap();
+            for &rows in *chunk_sizes {
+                let batch = make_rows_batch(next_id, rows, label);
+                expected_ids.extend(next_id..next_id + rows as i64);
+                next_id += rows as i64;
+                writer.append_wire(0, encode_batch(&batch)).unwrap();
+                writer.add_rows(rows as u64);
+            }
+            let addr = format!("p{p_idx}");
+            tables.push((addr.clone(), writer.seal().unwrap()));
+            stores.insert(addr, store);
+        }
+
+        let dir = ExchangeDirectory::from_tables(job_id, 2, tables).unwrap();
+        let fetcher = Arc::new(InMemoryStoreFetcher { stores });
+
+        let mut actual_ids = Vec::new();
+        let mut per_worker_counts = Vec::new();
+        for w in 0..k {
+            let slices = dir.plan_worker_slices_with_skew(&[], &[(0, w, k)], u32::from(w), false);
+            let cfg = PullShuffleConfig::for_pool(&pool, 0, false);
+            let stream = PullShuffleStream::new(
+                job_id,
+                slices,
+                pool.clone(),
+                fetcher.clone(),
+                None,
+                cancelled.clone(),
+                cfg,
+            );
+            let ids = collect_ids(&stream);
+            per_worker_counts.push(ids.len());
+            actual_ids.extend(ids);
+        }
+
+        expected_ids.sort_unstable();
+        actual_ids.sort_unstable();
+        assert_eq!(actual_ids, expected_ids, "{label}: row parity mismatch");
+        assert!(
+            per_worker_counts.iter().all(|&c| c > 0),
+            "{label}: expected every skew-split worker to receive rows, got {per_worker_counts:?}"
+        );
+    }
+}
