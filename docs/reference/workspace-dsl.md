@@ -29,6 +29,12 @@ sql = "SELECT * FROM events LIMIT 10"
 
 [profiles.batch.defaults]
 stage_execution_mode = "batch"
+
+[profiles.prod.catalogs.lake]
+type = "iceberg"
+uri = "s3://my-bucket/warehouse"
+auth = "s3_lake"
+read_only = false
 ```
 
 Put `include = ["base.toml"]` at the top of the file. Includes load in order, followed by this file and then the selected profile. Each relative path uses the directory of the file declaring it. Duplicate resource names are errors. Views require a single read-only query. Use explicit values in a pivot so validation can determine columns without running a discovery query.
@@ -50,7 +56,7 @@ Configure the connection separately on the client. This catalog routes reads fro
 ```toml
 [catalogs.prod]
 type = "remote"
-compute = "sg"
+connection = "sg"
 ```
 
 Remote catalogs default to read-only. Set `read_only = false` under `[catalogs.prod]` to forward writes. Every source and target must use the same compute connection and explicitly allow writes. The session, workspace and coordinator can still refuse them. Statements that mix local and remote data, including `COPY` between files and remote tables, are rejected.

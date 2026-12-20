@@ -29,6 +29,12 @@ sql = "SELECT * FROM events LIMIT 10"
 
 [profiles.batch.defaults]
 stage_execution_mode = "batch"
+
+[profiles.prod.catalogs.lake]
+type = "iceberg"
+uri = "s3://my-bucket/warehouse"
+auth = "s3_lake"
+read_only = false
 ```
 
 在文件开头使用 `include = ["base.toml"]`。加载器按顺序合并被引用的文件，再应用本文件和所选配置。相对路径以声明它的文件所在目录为基准。重复资源名会导致错误。视图只接受只读查询。
@@ -50,7 +56,7 @@ goose workspace schema
 ```toml
 [catalogs.prod]
 type = "remote"
-compute = "sg"
+connection = "sg"
 ```
 
 远端目录默认只读。在 `[catalogs.prod]` 下设 `read_only = false` 可转发写语句。每个源和目标都必须使用同一个计算连接并显式允许写入；会话、工作区和 Coordinator 仍可拒绝。混用本地与远端数据的语句（包括 `COPY` 在文件与远端表之间）会被拒绝。
