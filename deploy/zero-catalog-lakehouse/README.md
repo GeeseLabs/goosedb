@@ -19,11 +19,15 @@ docker compose up -d --no-build
 docker compose logs -f gooseflow views
 ```
 
-Wait for the initial snapshot and view publication, then run in another shell:
+Wait for the initial snapshot and view publication (the controllers poll every
+five seconds, so querying immediately before the first wave finishes may report
+that the view does not exist yet or still show the previous wave's totals), then
+run in another shell:
 
 ```sh
 ./scripts/query-lakehouse.sh
 ./scripts/simulate-oltp.sh
+# Wait one 5-second poll cycle (or re-run until revenue_cents totals 166200):
 ./scripts/query-lakehouse.sh
 ```
 
@@ -63,7 +67,11 @@ Use the default credentials only in an isolated demo. The host bindings
 default to loopback. Override `PG_PASSWORD`, `GOOSE_CLIENT_TOKEN`,
 `S3_ACCESS_KEY` and `S3_SECRET_KEY` before first startup.
 `docker compose down` retains data. Only add `-v` to discard the selected
-project's data.
+project's data. When restarting an existing remote S3 (`GOOSE_PROFILE=prod`)
+deployment with retained volumes, bump `[advanced].writer_epoch` in
+`postberg/postberg.toml` after confirming the previous writer has stopped so
+fencing remains explicit on object storage. Local directory mode advances its
+epoch automatically under the local directory lock.
 
 ## Acceptance checks
 

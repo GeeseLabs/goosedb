@@ -33,41 +33,41 @@ const heroPillars = computed(() =>
     ? [
         {
           num: '01',
-          title: '随处运行 SQL',
-          desc: '嵌入 Python、Rust、C11，或用 goose ui 启动本地工作台。',
+          title: '核心接口统一',
+          desc: 'CLI / REPL、Python、Rust、C11 与 HTTP API 共享同一套 SQL 语义。',
         },
         {
           num: '02',
-          title: '零目录 Iceberg v3',
-          desc: 'S3 条件写直查直写 Parquet 与 Iceberg，无需目录服务。',
+          title: '直查开放数据',
+          desc: '直接读写本地与对象存储上的 Parquet、Apache Iceberg、CSV 与 JSONL。',
         },
         {
           num: '03',
           title: '有界内存与弹性扩展',
-          desc: '硬内存上限自动 LZ4 落盘，无缝扩至无状态鹅群。',
+          desc: '硬内存上限自动 LZ4 落盘，同一份 Goosefile 无缝切到远端集群。',
         },
       ]
     : [
         {
           num: '01',
-          title: 'SQL Everywhere',
-          desc: 'Python, Rust, C11, CLI, or zero-setup goose ui.',
+          title: 'Unified Core APIs',
+          desc: 'CLI/REPL, Python, Rust, C11, and HTTP share the same SQL semantics.',
         },
         {
           num: '02',
-          title: 'Zero-Catalog Iceberg',
-          desc: 'Query & write Parquet and Iceberg straight on S3.',
+          title: 'Open Data Native',
+          desc: 'Read and write Parquet, Apache Iceberg, CSV, and JSONL on disk or S3.',
         },
         {
           num: '03',
           title: 'Bounded & Elastic',
-          desc: 'Hard memory caps with LZ4 spill, or scale to a flock.',
+          desc: 'Hard memory caps with LZ4 spill, or scale the same Goosefile to a flock.',
         },
       ],
 )
 
-/* Band 2: Interactive 3-Topology Architecture Continuum */
-type ArchKey = 'local' | 'lakehouse' | 'cluster'
+/* Band 2: Core API & Guide Entry Tabs */
+type ArchKey = 'cli' | 'embed' | 'workspace'
 interface ArchTopology {
   key: ArchKey
   num: string
@@ -84,126 +84,132 @@ interface ArchTopology {
 
 const archTopologies = computed<ArchTopology[]>(() => [
   {
-    key: 'local',
-    num: isZh.value ? '拓扑 01' : '01',
-    tabTitle: isZh.value ? '进程内与工作台' : 'In-Process & UI',
-    tabShort: isZh.value ? '单机嵌入' : 'In-Process',
+    key: 'cli',
+    num: '01',
+    tabTitle: isZh.value ? 'CLI 与开放数据 SQL' : 'CLI & Open Data SQL',
+    tabShort: 'CLI / SQL',
     nodes: [
       {
-        k: isZh.value ? '客户端' : 'CLIENT',
-        v: 'CLI / Python / C11',
-        s: isZh.value ? 'Arrow 零拷贝' : 'Arrow C Stream',
+        k: isZh.value ? '入口' : 'ENTRY',
+        v: 'goose / goose sql',
+        s: isZh.value ? 'REPL · 脚本 · JSONL' : 'REPL · Script · JSONL',
       },
       {
         k: isZh.value ? '引擎' : 'ENGINE',
         v: isZh.value ? 'GooseDB 进程内引擎' : 'GooseDB In-Process',
-        s: isZh.value ? 'Rust 向量化 + goose ui' : 'Rust SIMD + goose ui',
+        s: isZh.value ? 'Rust 向量化 + 有界内存' : 'Rust SIMD + memory cap',
         core: true,
       },
       {
         k: isZh.value ? '开放格式' : 'OPEN DATA',
-        v: 'Parquet / Iceberg',
-        s: isZh.value ? '本地 NVMe 或 S3' : 'Local NVMe or S3',
+        v: 'Parquet / Iceberg / CSV',
+        s: isZh.value ? '本地目录或 S3 / GCS / Azure' : 'Local disk or S3 / GCS / Azure',
       },
     ],
     specs: [
       [isZh.value ? '部署形态' : 'FOOTPRINT', isZh.value ? '单静态二进制' : '1 static binary'],
       [isZh.value ? '内存上限' : 'MEMORY CAP', '--memory-limit 512M'],
-      [isZh.value ? '控制台' : 'WORKBENCH', 'goose ui (air-gapped)'],
+      [isZh.value ? '文件探查' : 'INSPECT', 'goose inspect <path>'],
     ],
-    file: 'local_embedded.py',
-    code: `import pygoose
+    file: 'quickstart.sh',
+    code: `# Query Parquet, CSV, JSONL, and Iceberg directly
+goose "SELECT o_orderstatus, COUNT(*) AS n
+       FROM read_parquet('./orders/*.parquet')
+       GROUP BY 1 ORDER BY 1"
 
-res = pygoose.sql("""
-  SELECT o_orderstatus, COUNT(*) AS n
-  FROM read_parquet('./orders/*.parquet')
-  GROUP BY 1 ORDER BY 1
-""")
-res.show()`,
-    foot: isZh.value ? 'PyArrow / Polars 零拷贝互通' : 'PyArrow & Polars zero-copy',
+goose inspect ./orders.parquet`,
+    foot: isZh.value ? '零安装依赖，支持 CSV / TSV / JSONL / Parquet / Iceberg' : 'Zero setup for CSV, TSV, JSONL, Parquet, and Iceberg',
     guideLink: isZh.value ? '/zh/guide/quickstart' : '/guide/quickstart',
     guideLabel: isZh.value ? '快速上手 →' : 'Quickstart →',
   },
   {
-    key: 'lakehouse',
-    num: isZh.value ? '拓扑 02' : '02',
-    tabTitle: isZh.value ? '零目录 Iceberg v3' : 'Zero-Catalog Iceberg',
-    tabShort: isZh.value ? 'Iceberg' : 'Iceberg v3',
+    key: 'embed',
+    num: '02',
+    tabTitle: isZh.value ? 'Python / Rust / C11 嵌入' : 'Python, Rust & C11 APIs',
+    tabShort: isZh.value ? '嵌入式 API' : 'Embed APIs',
     nodes: [
       {
-        k: 'OLTP WAL',
-        v: 'PostgreSQL + Postberg',
-        s: isZh.value ? '亚秒级 CDC 同步' : 'Sub-second CDC',
+        k: isZh.value ? '宿主语言' : 'HOST',
+        v: 'Python / Rust / C11',
+        s: isZh.value ? 'Arrow C Stream 零拷贝' : 'Zero-copy Arrow C Stream',
       },
       {
-        k: isZh.value ? '湖仓分析' : 'ANALYTICS',
-        v: 'GooseDB + GooseFlow',
-        s: isZh.value ? '动态表 + CHECK 闸门' : 'Dynamic Tables + CHECK',
+        k: isZh.value ? '运行时' : 'RUNTIME',
+        v: 'pygoose / goose-dataframe',
+        s: isZh.value ? '进程内同步/流式执行' : 'In-process streaming execution',
         core: true,
       },
       {
-        k: isZh.value ? '对象存储' : 'STORAGE',
-        v: 'Pure S3 / MinIO',
-        s: isZh.value ? 'S3 条件写 · 零目录' : 'S3 conditional writes',
+        k: isZh.value ? '数据帧互通' : 'DATAFRAMES',
+        v: 'PyArrow / Polars / pandas',
+        s: isZh.value ? '零序列化开销' : 'No serialization copies',
       },
     ],
     specs: [
-      [isZh.value ? '目录服务' : 'CATALOG', isZh.value ? '无需部署' : 'None required'],
-      [isZh.value ? '时间旅行' : 'TIME TRAVEL', 'FOR VERSION AS OF'],
-      [isZh.value ? 'CDC 延迟' : 'CDC LATENCY', isZh.value ? '亚秒级' : 'Sub-second'],
+      ['PYTHON', 'pip install pygoose'],
+      ['C11 ABI', 'goose.h / libgoose_dataframe'],
+      ['INTEROP', '__arrow_c_stream__'],
     ],
-    file: 'lakehouse_iceberg.sql',
-    code: `-- Zero Metastore, zero Kafka, zero Flink
-CREATE TABLE curated.revenue
-USING ICEBERG LOCATION 's3://lakehouse/curated'
-AS SELECT day, SUM(amount) AS rev
-FROM iceberg_scan('s3://lakehouse/orders')
-GROUP BY 1;`,
-    foot: isZh.value ? '内置 5 分钟 Docker 湖仓演示' : '5-min Docker Compose in repo',
-    guideLink: isZh.value ? '/zh/guide/data-sources' : '/guide/data-sources',
-    guideLabel: isZh.value ? '数据源 →' : 'Data Sources →',
+    file: 'embed_pygoose.py',
+    code: `import pygoose
+
+res = pygoose.sql("""
+  SELECT region, SUM(amount) AS revenue
+  FROM read_parquet('./orders/*.parquet')
+  GROUP BY region ORDER BY revenue DESC
+""")
+res.show()`,
+    foot: isZh.value ? '支持 PyArrow RecordBatchReader 与 Polars 零拷贝转换' : 'Zero-copy handoff to PyArrow and Polars',
+    guideLink: isZh.value ? '/zh/guide/embed/python' : '/guide/embed/python',
+    guideLabel: isZh.value ? 'Python API 指南 →' : 'Python Guide →',
   },
   {
-    key: 'cluster',
-    num: isZh.value ? '拓扑 03' : '03',
-    tabTitle: isZh.value ? '无状态弹性集群' : 'Stateless Flock',
-    tabShort: isZh.value ? '弹性集群' : 'Elastic Flock',
+    key: 'workspace',
+    num: '03',
+    tabTitle: isZh.value ? 'Goosefile 与 HTTP / 集群 API' : 'Goosefile & HTTP / Flock API',
+    tabShort: 'Goosefile & HTTP',
     nodes: [
       {
-        k: isZh.value ? '调度层' : 'DISPATCH',
-        v: isZh.value ? '无状态协调节点' : 'Stateless Coordinator',
-        s: isZh.value ? '零外置元数据库' : 'Zero metadata DB',
+        k: isZh.value ? '声明配置' : 'WORKSPACE',
+        v: 'Goosefile.toml',
+        s: isZh.value ? 'Catalog · Profile · 凭据隔离' : 'Catalogs · Profiles · Auth',
       },
       {
-        k: isZh.value ? '执行层' : 'EXECUTION',
-        v: isZh.value ? '16 × 弹性 Worker' : '16 × Elastic Workers',
-        s: isZh.value ? '直连 TCP + 流控' : 'Direct TCP + flow control',
+        k: isZh.value ? '服务端' : 'COORDINATOR',
+        v: 'goose serve + workers',
+        s: isZh.value ? 'HTTP /api/v1/jobs · Web Console' : 'HTTP /api/v1/jobs · Console',
         core: true,
       },
       {
-        k: isZh.value ? '实测' : 'RESULT',
-        v: '1.03B rows/s Cold S3',
-        s: isZh.value ? '约 $0.21 Spot / TB' : '~$0.21 Spot / TB',
+        k: isZh.value ? '客户端' : 'CLIENTS',
+        v: 'CLI / Python / Go / TS',
+        s: isZh.value ? '同一条 SQL 零改写扩至集群' : 'Same SQL, local to cluster',
       },
     ],
     specs: [
-      ['SHUFFLE', 'Direct TCP / S3'],
-      [isZh.value ? '伸缩模式' : 'SCALING', isZh.value ? '无状态可缩零' : 'Scale-to-zero'],
-      [isZh.value ? 'SQL 改写' : 'REWRITE', isZh.value ? '零改写' : 'Zero SQL change'],
+      ['HTTP API', 'POST /api/v1/jobs'],
+      [isZh.value ? '工作区校验' : 'VALIDATION', 'goose workspace check'],
+      [isZh.value ? '切换环境' : 'PROFILES', '--profile prod'],
     ],
-    file: 'cluster_flock.sh',
-    code: `# Same SQL, dispatched to an elastic flock
-export GOOSE_ENDPOINT=https://flock.internal:8080
-goose sql "CALL tpch(6)"
+    file: 'Goosefile.toml',
+    code: `[defaults]
+use = "lake"
 
-goose worker --join http://coordinator:8080`,
-    foot: isZh.value ? '16 × i8g.2xlarge · 冷 S3 1 TB 仅 246.0 s' : '16 × i8g.2xlarge · 246.0 s cold S3',
-    guideLink: isZh.value ? '/zh/guide/local-to-cluster' : '/guide/local-to-cluster',
-    guideLabel: isZh.value ? '本地到集群 →' : 'Cluster Guide →',
+[catalogs.lake]
+type = "iceberg"
+uri = "./warehouse"
+read_only = false
+
+[profiles.prod.catalogs.lake]
+uri = "s3://my-bucket/warehouse"
+auth = "s3_lake"`,
+    foot: isZh.value ? '同一份 Goosefile 本地开发，切 --profile prod 上对象存储与集群' : 'One Goosefile for local dev and production object storage',
+    guideLink: isZh.value ? '/zh/reference/workspace-dsl' : '/reference/workspace-dsl',
+    guideLabel: isZh.value ? 'Workspace 参考 →' : 'Goosefile Reference →',
   },
 ])
 
-const activeArchKey = ref<ArchKey>('local')
+const activeArchKey = ref<ArchKey>('cli')
 const activeArch = computed(
   () => archTopologies.value.find((t) => t.key === activeArchKey.value) ?? archTopologies.value[0],
 )
@@ -383,101 +389,6 @@ const activeBenchKey = ref<BenchScaleKey>('sf1000')
 const activeBench = computed(
   () => benchScales.value.find((b) => b.key === activeBenchKey.value) ?? benchScales.value[1],
 )
-
-/* Band 4: Interactive 5-Layer z-index Execution Crew */
-interface FlockMember {
-  id: 'w1' | 'w2' | 'chief' | 'w3' | 'w4'
-  code: string
-  role: string
-  metric: string
-  desc: string
-  src: string
-  alt: string
-  z: number
-  layerClass: string
-}
-
-const flockCrew = computed<FlockMember[]>(() => [
-  {
-    id: 'w1',
-    code: 'W-01',
-    role: isZh.value ? 'IO 通信工兵' : 'IO Comms',
-    metric: 'DIRECT TCP · ARROW IPC',
-    desc: isZh.value
-      ? '零拷贝 Direct TCP 与背压流控 Shuffle。'
-      : 'Zero-copy Direct TCP & credit-based shuffle.',
-    src: withBase('/brand/workers/worker-01-comms.webp'),
-    alt: 'Worker 01 IO Comms Goose',
-    z: 1,
-    layerClass: 'flock-layer-w1',
-  },
-  {
-    id: 'w2',
-    code: 'W-02',
-    role: isZh.value ? '重载扫描工兵' : 'Parquet Scan',
-    metric: '1.03B ROWS/S · COLD S3',
-    desc: isZh.value
-      ? '谓词下推、行组裁剪与并行异步预取。'
-      : 'Row-group pruning and async prefetch on NVMe & S3.',
-    src: withBase('/brand/workers/worker-02-ibeam.webp'),
-    alt: 'Worker 02 Heavy Lift Parquet Scan Goose',
-    z: 2,
-    layerClass: 'flock-layer-w2',
-  },
-  {
-    id: 'chief',
-    code: 'COORD',
-    role: isZh.value ? '首席系统架构鹅' : 'Chief Systems Goose',
-    metric: '121/121 VERIFIED · 0 OOM',
-    desc: isZh.value
-      ? '统一优化器与有界调度，单机集群同计划。'
-      : 'One optimizer & bounded scheduler, laptop to flock.',
-    src: withBase('/brand/mascot-builder-vest.webp'),
-    alt: 'Chief Systems Goose with hard hat, reflective vest, coffee and clipboard',
-    z: 3,
-    layerClass: 'flock-layer-chief',
-  },
-  {
-    id: 'w3',
-    code: 'W-03',
-    role: isZh.value ? '向量执行工兵' : 'Vector Exec',
-    metric: 'SIMD · 1.83× GEOMEAN',
-    desc: isZh.value
-      ? '列存 Rust SIMD 算子，跑满每颗核心。'
-      : 'Columnar Rust SIMD operators built to saturate every core.',
-    src: withBase('/brand/workers/worker-03-rack.webp'),
-    alt: 'Worker 03 Server Rack Vector Exec Goose',
-    z: 2,
-    layerClass: 'flock-layer-w3',
-  },
-  {
-    id: 'w4',
-    code: 'W-04',
-    role: isZh.value ? '内存落盘卫士' : 'Spill Guard',
-    metric: 'LZ4 SPILL · HARD CAP',
-    desc: isZh.value
-      ? '硬内存上限 + 自动 LZ4 落盘，全程零 OOM。'
-      : 'Hard memory caps with automatic LZ4 spill — zero OOM.',
-    src: withBase('/brand/workers/worker-04-guard.webp'),
-    alt: 'Worker 04 Spill Guard Goose',
-    z: 1,
-    layerClass: 'flock-layer-w4',
-  },
-])
-
-const activeWorkerId = ref<FlockMember['id']>('chief')
-const activeWorker = computed(
-  () => flockCrew.value.find((m) => m.id === activeWorkerId.value) ?? flockCrew.value[2],
-)
-
-const streetStickers = computed(() => [
-  { id: 'coffee', src: withBase('/brand/stickers/sticker-coffee.webp'), alt: 'Fuelled by Espresso & SQL sticker', tilt: '-3deg' },
-  { id: 'flex', src: withBase('/brand/stickers/sticker-flex.webp'), alt: 'Zero OOM Muscle Goose sticker', tilt: '2.5deg' },
-  { id: 'shipit', src: withBase('/brand/stickers/sticker-shipit.webp'), alt: 'Ship It Fast sticker', tilt: '-2deg' },
-  { id: 'debug', src: withBase('/brand/stickers/sticker-debug.webp'), alt: 'Debug Mode Goose sticker', tilt: '3deg' },
-  { id: 'keynote', src: withBase('/brand/stickers/sticker-keynote.webp'), alt: 'Keynote Release Goose sticker', tilt: '-2.5deg' },
-  { id: 'emblem', src: withBase('/brand/stickers/sticker-emblem.webp'), alt: 'GeeseLabs Emblem sticker', tilt: '2deg' },
-])
 </script>
 
 <template>
@@ -527,6 +438,9 @@ const streetStickers = computed(() => [
             <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')" class="btn-goosedb-primary v2-btn-lg">
               {{ isZh ? '快速上手' : 'Get Started' }} <span aria-hidden="true">→</span>
             </a>
+            <a :href="withBase(isZh ? '/zh/reference/' : '/reference/')" class="v2-btn-outline">
+              {{ isZh ? 'API 参考' : 'API Reference' }}
+            </a>
             <a
               href="https://github.com/GeeseLabs/GooseDB"
               class="v2-btn-outline"
@@ -567,18 +481,18 @@ const streetStickers = computed(() => [
       </div>
     </section>
 
-    <!-- Band 2: Interactive 3-Topology Architecture Continuum -->
+    <!-- Band 2: Core APIs & Guides -->
     <section class="v2-band" aria-labelledby="arch-heading">
       <div class="v2-wrap">
         <div class="v2-band-head">
           <div>
-            <span class="v2-kicker">{{ isZh ? '01 · 架构' : '01 · ARCHITECTURE' }}</span>
+            <span class="v2-kicker">{{ isZh ? '01 · 核心接口' : '01 · CORE APIS' }}</span>
             <h2 id="arch-heading" class="v2-band-h2">
-              {{ isZh ? '同一条 SQL，三种拓扑。' : 'One SQL plan, three topologies.' }}
+              {{ isZh ? '一套引擎，核心接口直达。' : 'One engine, direct core APIs.' }}
             </h2>
           </div>
-          <a :href="withBase(isZh ? '/zh/architecture/' : '/architecture/')" class="v2-band-link">
-            {{ isZh ? '系统架构 →' : 'Architecture →' }}
+          <a :href="withBase(isZh ? '/zh/reference/' : '/reference/')" class="v2-band-link">
+            {{ isZh ? '完整 API 参考 →' : 'Full Reference →' }}
           </a>
         </div>
 
@@ -724,97 +638,9 @@ const streetStickers = computed(() => [
       </div>
     </section>
 
-    <!-- Band 4: Interactive 5-Layer z-index Execution Crew -->
-    <section class="v2-band" aria-labelledby="flock-crew-heading">
-      <div class="v2-wrap">
-        <div class="v2-band-head">
-          <div>
-            <span class="v2-kicker">
-              {{ isZh ? '03 · 弹性鹅群 · 分布式执行' : '03 · ELASTIC FLOCK · SCALE-OUT' }}
-            </span>
-            <h2 id="flock-crew-heading" class="v2-band-h2">
-              {{ isZh ? '从一只鹅，到一群鹅。' : 'From one goose to a flock.' }}
-            </h2>
-          </div>
-          <span class="v2-wip-pill">
-            <span class="v2-wip-led" aria-hidden="true" />
-            {{ isZh ? '施工中 · 暂勿用于生产' : 'UNDER CONSTRUCTION · NON-PROD' }}
-          </span>
-        </div>
-
-        <div class="flock-stage-shell">
-          <div
-            class="flock-stage-canvas"
-            role="group"
-            :aria-label="isZh ? 'GooseDB 5 层 Worker 鹅群阵容' : 'GooseDB 5-layer Worker Flock'"
-          >
-            <div class="flock-stage-grid bg-engineering-grid" aria-hidden="true" />
-            <button
-              v-for="member in flockCrew"
-              :key="member.id"
-              type="button"
-              class="flock-layer"
-              :class="[member.layerClass, { 'is-active': activeWorkerId === member.id }]"
-              :style="{ '--layer-z': member.z }"
-              :aria-pressed="activeWorkerId === member.id"
-              @mouseenter="activeWorkerId = member.id"
-              @focus="activeWorkerId = member.id"
-              @click="activeWorkerId = member.id"
-            >
-              <img :src="member.src" :alt="member.alt" class="flock-layer-img" decoding="async" />
-              <span class="flock-layer-tag">{{ member.code }}</span>
-            </button>
-          </div>
-
-          <div class="flock-telemetry-bar">
-            <div class="flock-telemetry-chips" role="tablist" :aria-label="isZh ? '选择 Worker 节点' : 'Select worker role'">
-              <button
-                v-for="member in flockCrew"
-                :key="`chip-${member.id}`"
-                type="button"
-                role="tab"
-                class="flock-chip"
-                :class="{ 'is-active': activeWorkerId === member.id }"
-                :aria-selected="activeWorkerId === member.id"
-                @click="activeWorkerId = member.id"
-              >
-                <span class="flock-chip-code">{{ member.code }}</span>
-                <span class="flock-chip-role">{{ member.role }}</span>
-              </button>
-            </div>
-            <div class="flock-telemetry-readout">
-              <div class="flock-readout-head">
-                <span class="flock-readout-led" aria-hidden="true" />
-                <strong class="flock-readout-title">{{ activeWorker.code }} · {{ activeWorker.role }}</strong>
-                <span class="flock-readout-metric">{{ activeWorker.metric }}</span>
-              </div>
-              <p class="flock-readout-desc">{{ activeWorker.desc }}</p>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Band 5: 10% Die-Cut Vinyl Sticker Strip + Architectural Footer -->
+    <!-- Architectural Footer -->
     <footer class="v2-footer" :aria-label="isZh ? '站点页脚' : 'Site footer'">
       <div class="v2-wrap">
-        <div class="v2-sticker-bar">
-          <span class="v2-kicker v2-kicker-muted">
-            {{ isZh ? 'GEESELABS 实验室贴纸' : 'GEESELABS VINYL PACK' }}
-          </span>
-          <div class="v2-sticker-row">
-            <img
-              v-for="sticker in streetStickers"
-              :key="sticker.id"
-              :src="sticker.src"
-              :alt="sticker.alt"
-              class="v2-vinyl-sticker"
-              :style="{ '--tilt': sticker.tilt }"
-              decoding="async"
-            />
-          </div>
-        </div>
-
         <div class="v2-footer-grid">
           <div class="v2-footer-brand">
             <img :src="withBase('/brand/goosedb-lockup-dark.svg')" class="dark-only" height="28" alt="GooseDB by GeeseLabs" />
