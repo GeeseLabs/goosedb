@@ -82,33 +82,54 @@ pub fn location(
         .map(|p| p.to_string_lossy().into_owned()))
 }
 
+pub fn profile(flag: Option<&str>) -> Option<String> {
+    flag.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| crate::config::non_empty_env("GOOSE_PROFILE"))
+}
+
 pub async fn load(
     location: Option<&str>,
     posture: WorkspacePosture,
 ) -> exn::Result<WorkspaceSpec, CliError> {
+    load_with_profile(location, None, posture).await
+}
+
+pub async fn load_with_profile(
+    location: Option<&str>,
+    selected_profile: Option<&str>,
+    posture: WorkspacePosture,
+) -> exn::Result<WorkspaceSpec, CliError> {
+    let explicit_profile = selected_profile.map(str::trim).filter(|s| !s.is_empty());
     let Some(location) = location else {
+        if explicit_profile.is_some() {
+            exn::bail!(CliError::invalid_arg("A profile requires a Goosefile"));
+        }
         return Ok(WorkspaceSpec::default());
     };
+    let selected = profile(explicit_profile);
     if goose_io::is_remote_uri(location) {
         let credentials = remote_script_credentials(location, posture.clone())?;
         let source = read_remote_script(location, credentials)
             .await
             .map_err(CliError::from_io)?;
-        parse_text(&source, posture)
+        parse_text_with_profile(&source, selected.as_deref(), posture)
     } else {
         let path = goose_io::local_path_from_location(location).map_err(CliError::from_io)?;
-        parse_local_file(&path, posture)
+        parse_local_file(&path, selected.as_deref(), posture)
     }
 }
 
 fn parse_local_file(
     path: &Path,
+    profile: Option<&str>,
     posture: WorkspacePosture,
 ) -> exn::Result<WorkspaceSpec, CliError> {
     if posture == WorkspacePosture::RemoteUntrusted {
-        return parse_text(&read_local_script(path)?, posture);
+        return parse_text_with_profile(&read_local_script(path)?, profile, posture);
     }
-    let spec = workspace::load_from_path(path, None, posture)
+    let spec = workspace::load_from_path(path, profile, posture)
         .map_err(CliError::from_io)?
         .spec;
     if path.parent() == Some(Path::new("."))
@@ -128,9 +149,17 @@ fn parse_local_file(
 }
 
 pub fn parse_text(text: &str, posture: WorkspacePosture) -> exn::Result<WorkspaceSpec, CliError> {
+    parse_text_with_profile(text, None, posture)
+}
+
+fn parse_text_with_profile(
+    text: &str,
+    profile: Option<&str>,
+    posture: WorkspacePosture,
+) -> exn::Result<WorkspaceSpec, CliError> {
     let spec = workspace::parse_str(text, WorkspaceFormat::sniff(text))
         .map_err(CliError::from_io)?
-        .resolve_profile(None)
+        .resolve_profile(profile)
         .map_err(CliError::from_io)?;
     spec.validate_resources(posture)
         .map_err(CliError::from_io)?;
@@ -385,7 +414,8 @@ pub fn edit(
             }
             ("load", path) if !path.is_empty() => {
                 let path = crate::repl::expand_path(path);
-                let spec = parse_local_file(&path, posture)?;
+                let selected = profile(None);
+                let spec = parse_local_file(&path, selected.as_deref(), posture)?;
                 let base = spec.defaults.clone();
                 apply(spec)?;
                 *layers = SessionSettings {

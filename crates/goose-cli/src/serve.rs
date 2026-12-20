@@ -684,8 +684,9 @@ fn attach_reloader(
                 cluster_auth: cluster_tokens(&args, &file.auth)?,
             };
             let path = workspace::location(args.workspace.clone(), file.server.workspace, false)?;
-            let spec = runtime.block_on(workspace::load(
+            let spec = runtime.block_on(workspace::load_with_profile(
                 path.as_deref(),
+                args.profile.as_deref(),
                 WorkspacePosture::TrustedHost,
             ))?;
             Ok((spec, auth))
@@ -753,7 +754,12 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     };
     let workspace_path =
         workspace::location(args.workspace.clone(), server_file.server.workspace, false)?;
-    let spec = workspace::load(workspace_path.as_deref(), WorkspacePosture::TrustedHost).await?;
+    let spec = workspace::load_with_profile(
+        workspace_path.as_deref(),
+        args.profile.as_deref(),
+        WorkspacePosture::TrustedHost,
+    )
+    .await?;
     #[cfg(unix)]
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|error| CliError::internal(format!("Cannot register reload signal: {error}")))?;

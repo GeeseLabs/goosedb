@@ -97,3 +97,74 @@ secret_access_key={literal="fixture-key"}"#,
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn load_with_profile_applies_flag_and_env_overlay() {
+    let content = r#"[defaults]
+use = "curated"
+
+[catalogs.curated]
+type = "iceberg"
+uri = "./local-curated"
+read_only = false
+
+[profiles.prod.catalogs.curated]
+type = "iceberg"
+uri = "s3://lakehouse/curated"
+read_only = false
+
+[profiles.staging.catalogs.curated]
+type = "iceberg"
+uri = "s3://staging/curated"
+read_only = false
+"#;
+    let loc = "/etc/goose/Goosefile.toml";
+    let curated_uri = |spec: &WorkspaceSpec| match &spec.catalogs["curated"] {
+        goose_io::workspace::CatalogSpec::Iceberg { uri, .. } => uri.clone(),
+        other => panic!("expected iceberg catalog, got {other:?}"),
+    };
+
+    // Explicit flag applies overlay; omitted flag uses base workspace.
+    {
+        let host = goose_ir::GlobalContext::isolated()
+            .host_file(loc, content)
+            .build();
+        let _guard = host.enter();
+        let spec = load_with_profile(Some(loc), Some("prod"), WorkspacePosture::TrustedHost)
+            .await
+            .unwrap();
+        assert_eq!(curated_uri(&spec), "s3://lakehouse/curated");
+    }
+
+    // GOOSE_PROFILE env applies when flag is omitted; explicit flag overrides env.
+    let host = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_PROFILE", "prod")
+        .host_file(loc, content)
+        .build();
+    let _guard = host.enter();
+    let env_spec = load_with_profile(Some(loc), None, WorkspacePosture::TrustedHost)
+        .await
+        .unwrap();
+    assert_eq!(curated_uri(&env_spec), "s3://lakehouse/curated");
+
+    let override_spec =
+        load_with_profile(Some(loc), Some("staging"), WorkspacePosture::TrustedHost)
+            .await
+            .unwrap();
+    assert_eq!(curated_uri(&override_spec), "s3://staging/curated");
+
+    // GOOSE_PROFILE without a workspace succeeds (e.g., --no-workspace), whereas an explicit
+    // --profile flag without a workspace fails closed.
+    let empty = load_with_profile(None, None, WorkspacePosture::TrustedHost)
+        .await
+        .unwrap();
+    assert!(empty.catalogs.is_empty());
+    let err = load_with_profile(None, Some("prod"), WorkspacePosture::TrustedHost)
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("requires a Goosefile"),
+        "{}",
+        err.message
+    );
+}

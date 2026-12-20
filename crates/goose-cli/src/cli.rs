@@ -942,6 +942,9 @@ pub struct ServeArgs {
         value_name = "FILE"
     )]
     pub workspace: Option<String>,
+    /// Select a named workspace profile overlay (env: GOOSE_PROFILE).
+    #[arg(help_heading = "Workspace & Data", long, value_name = "NAME")]
+    pub profile: Option<String>,
 
     /// Optional local .goose database, local directory, or remote URI warehouse root
     /// to auto-discover on startup and use as the default `CREATE TABLE` location (env:
