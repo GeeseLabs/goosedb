@@ -192,6 +192,44 @@ FROM ts_events;
 4 70 40
 5 100 100
 
+# Calendar month INTERVAL on TIMESTAMP where month-end clamping makes (cur - 1 month) non-monotonic
+statement ok
+CREATE TEMP TABLE ts_month_clamp (id INT, ts TIMESTAMP, val INT);
+
+statement ok
+INSERT INTO ts_month_clamp VALUES
+  (1, TIMESTAMP '2025-02-28 12:00:00', 100),
+  (2, TIMESTAMP '2025-03-29 23:00:00', 10),
+  (3, TIMESTAMP '2025-03-30 01:00:00', 1);
+
+query IIIII rowsort
+SELECT
+  id,
+  SUM(val) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW),
+  MIN(val) OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW),
+  SUM(val) OVER (ORDER BY ts DESC RANGE BETWEEN CURRENT ROW AND INTERVAL '1 month' FOLLOWING),
+  FIRST_VALUE(val) IGNORE NULLS OVER (ORDER BY ts ASC RANGE BETWEEN INTERVAL '1 month' PRECEDING AND CURRENT ROW)
+FROM ts_month_clamp;
+----
+1 100 100 100 100
+2 10 10 10 10
+3 111 1 111 100
+
+# WindowTopNPushdown with ROW_NUMBER() <= 1 and FIRST_VALUE(x) IGNORE NULLS under default RANGE frame
+# must retain all ties of the first peer group so NULL leading peers still see non-NULL peers.
+query III
+SELECT k, rn, fv
+FROM (
+  SELECT
+    k,
+    ROW_NUMBER() OVER (ORDER BY k) AS rn,
+    FIRST_VALUE(x) IGNORE NULLS OVER (ORDER BY k) AS fv
+  FROM (VALUES (1, CAST(NULL AS INT)), (1, 42), (2, 99)) AS t(k, x)
+) s
+WHERE rn <= 1;
+----
+1 1 42
+
 # Invalid interval RANGE offsets must fail
 statement error
 SELECT SUM(amt) OVER (ORDER BY ts RANGE BETWEEN INTERVAL '-1 hour' PRECEDING AND CURRENT ROW) FROM ts_events;

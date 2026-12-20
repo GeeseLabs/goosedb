@@ -470,29 +470,54 @@ impl FrameBounds {
             return Ok(self.interval());
         }
         let order = &expr.order_by[0];
+        let is_timestamp = matches!(current, ScalarValue::TimestampMicros(_));
         for (i, bound) in [lo, hi].into_iter().enumerate() {
             let pos = &mut self.positions[i];
             if bound == Bound::CurrentRow {
                 *pos = if i == 0 { peer.start } else { peer.end };
                 continue;
             }
-            *pos = (*pos).max(base);
-            while *pos < partition.end {
-                let candidate = key(i, *pos)?;
-                let before = if candidate.is_null() {
+            let is_before = |candidate: &ScalarValue| -> bool {
+                if candidate.is_null() {
                     order.nulls_first
                 } else if let Some(offset) = bound.offset() {
                     let subtract = bound.is_preceding() == order.asc;
-                    let cmp = compare_offset(&candidate, &current, offset, subtract);
+                    let cmp = compare_offset(candidate, &current, offset, subtract);
                     let cmp = if order.asc { cmp } else { cmp.reverse() };
                     cmp.is_lt() || (i == 1 && cmp.is_eq())
                 } else {
                     bound == Bound::UnboundedFollowing
-                };
-                if !before {
-                    break;
                 }
-                *pos += 1;
+            };
+            // Calendar-month clamping on TimestampMicros preserves time-of-day, so
+            // `current +/- months` is not monotonic across consecutive peers.
+            let non_monotonic = is_timestamp
+                && matches!(
+                    bound.offset(),
+                    Some(RangeOffset::Interval { months, .. }) if months != 0
+                );
+            if non_monotonic {
+                let mut left = base;
+                let mut right = partition.end;
+                while left < right {
+                    let mid = left + (right - left) / 2;
+                    let candidate = key(i, mid)?;
+                    if is_before(&candidate) {
+                        left = mid + 1;
+                    } else {
+                        right = mid;
+                    }
+                }
+                *pos = left;
+            } else {
+                *pos = (*pos).max(base);
+                while *pos < partition.end {
+                    let candidate = key(i, *pos)?;
+                    if !is_before(&candidate) {
+                        break;
+                    }
+                    *pos += 1;
+                }
             }
         }
         Ok(self.interval())
@@ -772,18 +797,30 @@ pub fn compute(
                 .collect();
             let mut nn_lo = 0usize;
             let mut nn_hi = 0usize;
+            let mut prev_a = 0usize;
+            let mut prev_b = 0usize;
             for peer in peers {
                 for i in peer.clone() {
                     let (a, b) = frame(i, peer)?;
-                    while nn_lo < non_nulls.len() && non_nulls[nn_lo] < a {
-                        nn_lo += 1;
+                    if a < prev_a {
+                        nn_lo = non_nulls.partition_point(|&p| p < a);
+                    } else {
+                        while nn_lo < non_nulls.len() && non_nulls[nn_lo] < a {
+                            nn_lo += 1;
+                        }
                     }
-                    if nn_hi < nn_lo {
-                        nn_hi = nn_lo;
+                    if b < prev_b {
+                        nn_hi = non_nulls.partition_point(|&p| p < b).max(nn_lo);
+                    } else {
+                        if nn_hi < nn_lo {
+                            nn_hi = nn_lo;
+                        }
+                        while nn_hi < non_nulls.len() && non_nulls[nn_hi] < b {
+                            nn_hi += 1;
+                        }
                     }
-                    while nn_hi < non_nulls.len() && non_nulls[nn_hi] < b {
-                        nn_hi += 1;
-                    }
+                    prev_a = a;
+                    prev_b = b;
                     let row = match func {
                         WindowFunc::FirstValue => {
                             (nn_lo < nn_hi).then(|| rows[non_nulls[nn_lo]] as usize)
@@ -853,7 +890,12 @@ pub fn compute(
     for peer in peers {
         for i in peer.clone() {
             let (a, b) = frame(i, peer)?;
+            let regressed = a < start || b < end;
             if let Some(compare) = &compare_extremum {
+                if regressed {
+                    extremum.clear();
+                    end = a;
+                }
                 while extremum.front().is_some_and(|p| *p < a) {
                     extremum.pop_front();
                 }
@@ -879,6 +921,11 @@ pub fn compute(
             } else if func == WindowFunc::Count
                 || numeric && matches!(func, WindowFunc::Sum | WindowFunc::Avg)
             {
+                if regressed {
+                    acc = SlidingNumericAcc::default();
+                    start = a;
+                    end = a;
+                }
                 for &r in &rows[start..a.min(end)] {
                     let r = r as usize;
                     if valid(r) {
@@ -893,7 +940,7 @@ pub fn compute(
                 }
                 out.scalar(acc.finalize_scalar(func, &spec.input_type, &spec.output_type)?)?;
             } else {
-                if start != a {
+                if start != a || b < end {
                     slot = AggSlot::new(spec);
                     end = a;
                 }

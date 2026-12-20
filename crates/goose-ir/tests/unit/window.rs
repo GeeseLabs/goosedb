@@ -69,5 +69,25 @@ mod tests {
             None
         );
         assert_eq!(prefix(FirstValue, vec![col("v")], None), Some(RowNumber));
+        // FIRST_VALUE IGNORE NULLS under a RANGE frame must retain peer rows so a
+        // leading NULL peer can still see a later non-NULL peer with the same order key.
+        let fv_ignore_range = WindowExpr {
+            func: FirstValue,
+            args: vec![col("v")],
+            ignore_nulls: true,
+            ..rank.clone()
+        };
+        assert_eq!(
+            WindowExpr::prefix_function([&rank, &fv_ignore_range]),
+            Some(Rank)
+        );
+        let fv_ignore_rows = WindowExpr {
+            frame: frame(CurrentRow),
+            ..fv_ignore_range.clone()
+        };
+        assert_eq!(
+            WindowExpr::prefix_function([&rank, &fv_ignore_rows]),
+            Some(RowNumber)
+        );
     }
 }

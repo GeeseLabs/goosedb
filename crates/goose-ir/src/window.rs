@@ -350,9 +350,13 @@ impl WindowExpr {
                 WindowFunc::Lag if w.args.get(1).is_none_or(|offset|
                     matches!(offset, Expr::Literal(value) if value.as_integer().is_some_and(|n| n >= 0))
                 ) => {}
-                WindowFunc::FirstValue if w.frame.is_none_or(|f|
-                    f.start == UnboundedPreceding || f.start.is_preceding()
-                ) => {}
+                WindowFunc::FirstValue
+                    if w.frame
+                        .is_none_or(|f| f.start == UnboundedPreceding || f.start.is_preceding()) =>
+                {
+                    peers |= w.ignore_nulls
+                        && w.frame.is_none_or(|f| f.units == WindowFrameUnits::Range);
+                }
                 f if f.is_value() => return None,
                 WindowFunc::DenseRank => rank = Some(WindowFunc::DenseRank),
                 WindowFunc::Rank if rank != Some(WindowFunc::DenseRank) => {

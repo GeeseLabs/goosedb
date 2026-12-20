@@ -196,12 +196,21 @@ impl<'a> FrameState<'a> {
             }
         };
         if !self.expr.ignore_nulls {
-            if lo == hi {
-                return Ok(self.null());
-            }
             return match self.expr.func {
-                WindowFunc::FirstValue => self.until.get(lo),
-                WindowFunc::LastValue => self.until.get(hi - 1),
+                WindowFunc::FirstValue => {
+                    if lo == hi {
+                        Ok(self.null())
+                    } else {
+                        self.until.get(lo)
+                    }
+                }
+                WindowFunc::LastValue => {
+                    if lo == hi {
+                        Ok(self.null())
+                    } else {
+                        self.until.get(hi - 1)
+                    }
+                }
                 WindowFunc::NthValue => match resolve_nth(&mut self.from)? {
                     Some(off) => match lo.checked_add(off).filter(|&pos| pos < hi) {
                         Some(pos) => self.until.get(pos),
@@ -212,11 +221,20 @@ impl<'a> FrameState<'a> {
                 _ => unreachable!(),
             };
         }
+        let regressed = lo < self.start || hi < self.end;
         match self.expr.func {
             WindowFunc::FirstValue => {
-                if self.extremum.as_ref().is_some_and(|(at, _)| *at < lo) {
+                if regressed
+                    || self
+                        .extremum
+                        .as_ref()
+                        .is_some_and(|(at, _)| *at < lo || *at >= hi)
+                {
                     self.extremum = None;
                     self.extremum_memory.clear();
+                    if regressed {
+                        self.end = lo;
+                    }
                 }
                 if self.extremum.is_none() {
                     let mut scan = self.end.max(lo);
@@ -231,15 +249,24 @@ impl<'a> FrameState<'a> {
                     }
                     self.end = scan;
                 }
+                self.start = lo;
                 Ok(self
                     .extremum
                     .as_ref()
                     .map_or_else(|| self.null(), |(_, value)| value.clone()))
             }
             WindowFunc::LastValue => {
-                if self.extremum.as_ref().is_some_and(|(at, _)| *at < lo) {
+                if regressed
+                    || self
+                        .extremum
+                        .as_ref()
+                        .is_some_and(|(at, _)| *at < lo || *at >= hi)
+                {
                     self.extremum = None;
                     self.extremum_memory.clear();
+                    if regressed {
+                        self.end = lo;
+                    }
                 }
                 for at in self.end.max(lo)..hi {
                     let value = self.until.get(at)?;
@@ -248,13 +275,18 @@ impl<'a> FrameState<'a> {
                         self.extremum = Some((at, value));
                     }
                 }
-                self.end = self.end.max(hi);
+                self.start = lo;
+                self.end = hi;
                 Ok(self
                     .extremum
                     .as_ref()
                     .map_or_else(|| self.null(), |(_, value)| value.clone()))
             }
             WindowFunc::NthValue => {
+                if regressed {
+                    self.non_null_positions.clear();
+                    self.end = lo;
+                }
                 while self.non_null_positions.front().is_some_and(|&p| p < lo) {
                     self.non_null_positions.pop_front();
                 }
@@ -264,7 +296,8 @@ impl<'a> FrameState<'a> {
                         self.non_null_positions.push_back(at);
                     }
                 }
-                self.end = self.end.max(hi);
+                self.start = lo;
+                self.end = hi;
                 self.extremum_memory.try_resize(
                     self.non_null_positions
                         .capacity()
@@ -392,6 +425,12 @@ impl<'a> FrameState<'a> {
     }
 
     fn aggregate(&mut self, lo: usize, hi: usize) -> exn::Result<ScalarValue, ExecError> {
+        if lo < self.start || hi < self.end {
+            self.acc = SlidingNumericAcc::default();
+            self.float_memory.clear();
+            self.start = lo;
+            self.end = lo;
+        }
         // Float values leave the frame through the accumulator's retained stacks.
         // Without memory for them, a frame that drops a value restarts its fold.
         // Subtracting would change rounding and NaNs.
@@ -426,16 +465,28 @@ impl<'a> FrameState<'a> {
     }
 
     fn extremum(&mut self, lo: usize, hi: usize) -> exn::Result<ScalarValue, ExecError> {
+        let regressed = lo < self.start || hi < self.end;
         if let Some(queue) = &mut self.sliding {
-            queue.discard_before(lo)?;
+            if regressed {
+                queue.clear();
+                self.end = lo;
+            } else {
+                queue.discard_before(lo)?;
+            }
             for at in self.end.max(lo)..hi {
                 queue.push(at, self.until.get(at)?)?;
             }
+            self.start = lo;
             self.end = hi;
             return Ok(queue.result()?.unwrap_or_else(|| self.null()));
         }
         let mut scan = self.end.max(lo);
-        if self.extremum.as_ref().is_some_and(|(at, _)| *at < lo) {
+        if regressed
+            || self
+                .extremum
+                .as_ref()
+                .is_some_and(|(at, _)| *at < lo || *at >= hi)
+        {
             self.extremum = None;
             self.extremum_memory.clear();
             scan = lo;

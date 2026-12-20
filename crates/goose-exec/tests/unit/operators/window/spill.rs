@@ -2290,6 +2290,260 @@ mod spill_tests {
         drop(runtime);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn timestamp_calendar_month_range_non_monotonic_matches_in_memory_and_spill() {
+        let input = Arc::new(Schema::new(vec![
+            Field::new("grp", DataType::Int64, false),
+            Field::new("ts", DataType::TimestampMicros, false),
+            Field::new("val", DataType::Int64, true),
+            Field::new("pad", DataType::Utf8, false),
+        ]));
+        let ts_of = |y, m, d, h: i64| {
+            let days = goose_ir::types::days_from_civil_wide(y, m, d);
+            ScalarValue::TimestampMicros(days * 86_400_000_000 + h * 3_600_000_000)
+        };
+        // Exact calendar-month clamping counterexample:
+        //   2025-02-28 12:00 (100)
+        //   2025-03-29 23:00 (10)  -> -1 month = 2025-02-28 23:00 (excludes row 0)
+        //   2025-03-30 01:00 (1)   -> -1 month = 2025-02-28 01:00 (re-includes row 0!)
+        // Repeat across 40 partitions with padding so spill triggers cleanly.
+        let pad = "m".repeat(512);
+        let mut source = Vec::new();
+        for g in 0..40i64 {
+            let grp = vec![ScalarValue::Int64(g); 4];
+            let ts = vec![
+                ts_of(2025, 2, 28, 12),
+                ts_of(2025, 3, 29, 23),
+                ts_of(2025, 3, 30, 1),
+                ts_of(2025, 3, 31, 0),
+            ];
+            let val = vec![
+                ScalarValue::Int64(100),
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Int64(10),
+                ScalarValue::Int64(1),
+            ];
+            let pads = (0..4)
+                .map(|i| ScalarValue::Utf8(format!("{pad}-{g}-{i}")))
+                .collect::<Vec<_>>();
+            source.push(
+                RowVector::new_with_rows(
+                    input.clone(),
+                    vec![
+                        Vector::from_scalars(&DataType::Int64, &grp).unwrap(),
+                        Vector::from_scalars(&DataType::TimestampMicros, &ts).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &val).unwrap(),
+                        Vector::from_scalars(&DataType::Utf8, &pads).unwrap(),
+                    ],
+                    4,
+                )
+                .unwrap(),
+            );
+        }
+        let one_month = goose_ir::RangeOffset::interval(1, 0).unwrap();
+        for asc in [true, false] {
+            let frame = if asc {
+                WindowFrame {
+                    units: WindowFrameUnits::Range,
+                    start: Bound::RangePreceding(one_month),
+                    end: Bound::CurrentRow,
+                }
+            } else {
+                WindowFrame {
+                    units: WindowFrameUnits::Range,
+                    start: Bound::CurrentRow,
+                    end: Bound::RangeFollowing(one_month),
+                }
+            };
+            let mk = |func, args, ignore_nulls| WindowExpr {
+                func,
+                args,
+                partition_by: vec![col("grp")],
+                order_by: vec![SortExpr::new(col("ts"), asc, false)],
+                frame: Some(frame),
+                filter: None,
+                ignore_nulls,
+                data_type: DataType::Int64,
+            };
+            let exprs = vec![
+                mk(WindowFunc::Sum, vec![col("val")], false),
+                mk(WindowFunc::Min, vec![col("val")], false),
+                mk(WindowFunc::Max, vec![col("val")], false),
+                mk(WindowFunc::FirstValue, vec![col("val")], true),
+                mk(WindowFunc::LastValue, vec![col("val")], true),
+                mk(WindowFunc::NthValue, vec![col("val"), lit(2i64)], true),
+            ];
+            let schema = Arc::new(stage_schema(&exprs, None, &input));
+            let config = ExecutionConfig {
+                batch_size: 16,
+                num_drivers: 1,
+                ..Default::default()
+            };
+            let expected =
+                execute_batches(&source, &input, &exprs, None, &schema, &config).unwrap();
+            let dir = std::env::temp_dir().join(goose_io::new_run_id());
+            let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
+            let pool = MemoryPool::new(128 * 1024);
+            let metrics = OperatorMetrics::new_arc();
+            let output = execute_stream(
+                BatchStream::from_references(source.clone()),
+                input.clone(),
+                &exprs,
+                None,
+                schema,
+                &config,
+                Some(pool.clone()),
+                Some(runtime.clone()),
+                metrics.clone(),
+                None,
+                None,
+                &|| Ok(()),
+            )
+            .unwrap();
+            let mut actual = Vec::new();
+            while let Some(batch) = output.next_batch().unwrap() {
+                actual.push(batch);
+            }
+            assert!(metrics.snapshot().spill_files > 0);
+            let mut actual_rows = rows(&actual);
+            let mut expected_rows = rows(&expected);
+            actual_rows.sort();
+            expected_rows.sort();
+            assert_eq!(actual_rows, expected_rows, "asc={asc}");
+            // Verify row 2 (2025-03-30 01:00) re-includes row 0 (2025-02-28 12:00, val=100)
+            // in BOTH ASC and DESC!
+            let row_mar30 = actual_rows
+                .iter()
+                .find(|r| r[0] == ScalarValue::Int64(0) && r[1] == ts_of(2025, 3, 30, 1))
+                .expect("mar30 row");
+            // SUM = 100 + 10 = 110, MIN = 10, MAX = 100.
+            assert_eq!(row_mar30[4], ScalarValue::Int64(110), "asc={asc} SUM");
+            assert_eq!(row_mar30[5], ScalarValue::Int64(10), "asc={asc} MIN");
+            assert_eq!(row_mar30[6], ScalarValue::Int64(100), "asc={asc} MAX");
+            if asc {
+                assert_eq!(row_mar30[7], ScalarValue::Int64(100), "asc FIRST_VALUE");
+                assert_eq!(row_mar30[8], ScalarValue::Int64(10), "asc LAST_VALUE");
+                assert_eq!(row_mar30[9], ScalarValue::Int64(10), "asc NTH_VALUE(2)");
+            } else {
+                assert_eq!(row_mar30[7], ScalarValue::Int64(10), "desc FIRST_VALUE");
+                assert_eq!(row_mar30[8], ScalarValue::Int64(100), "desc LAST_VALUE");
+                assert_eq!(row_mar30[9], ScalarValue::Int64(100), "desc NTH_VALUE(2)");
+            }
+            drop(output);
+            assert_eq!(pool.reserved_bytes(), 0);
+            drop(runtime);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn spilled_nth_value_validates_non_positive_index_on_empty_frame() {
+        let input = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("val", DataType::Int64, true),
+            Field::new("bad_n", DataType::Int64, false),
+            Field::new("pad", DataType::Utf8, false),
+        ]));
+        let pad = "x".repeat(1024);
+        let len = 128usize;
+        let batch = RowVector::new_with_rows(
+            input.clone(),
+            vec![
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..len as i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..len as i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                Vector::from_scalars(&DataType::Int64, &vec![ScalarValue::Int64(0); len]).unwrap(),
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &(0..len)
+                        .map(|i| ScalarValue::Utf8(format!("{pad}-{i}")))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ],
+            len,
+        )
+        .unwrap();
+        // Frame ROWS BETWEEN 5 PRECEDING AND 3 PRECEDING is empty for row 0.
+        let exprs = vec![WindowExpr {
+            func: WindowFunc::NthValue,
+            args: vec![col("val"), col("bad_n")],
+            partition_by: vec![],
+            order_by: vec![SortExpr::new(col("seq"), true, false)],
+            frame: Some(WindowFrame {
+                units: WindowFrameUnits::Rows,
+                start: Bound::Preceding(5),
+                end: Bound::Preceding(3),
+            }),
+            filter: None,
+            ignore_nulls: false,
+            data_type: DataType::Int64,
+        }];
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
+        let config = ExecutionConfig {
+            batch_size: 32,
+            num_drivers: 1,
+            ..Default::default()
+        };
+        let inmem_err = execute_batches(
+            std::slice::from_ref(&batch),
+            &input,
+            &exprs,
+            None,
+            &schema,
+            &config,
+        )
+        .unwrap_err();
+        assert_eq!(inmem_err.code, ErrorCode::InvalidSql);
+
+        let dir = std::env::temp_dir().join(goose_io::new_run_id());
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
+        let pool = MemoryPool::new(96 * 1024);
+        let metrics = OperatorMetrics::new_arc();
+        let output = execute_stream(
+            BatchStream::from_references(vec![batch]),
+            input,
+            &exprs,
+            None,
+            schema,
+            &config,
+            Some(pool.clone()),
+            Some(runtime.clone()),
+            metrics,
+            None,
+            None,
+            &|| Ok(()),
+        );
+        let spill_err = match output {
+            Ok(stream) => {
+                let mut err = None;
+                loop {
+                    match stream.next_batch() {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                err.expect("spilled NTH_VALUE(x, 0) on empty frame must fail")
+            }
+            Err(e) => e,
+        };
+        assert_eq!(spill_err.code, ErrorCode::InvalidSql);
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 mod extrema_tests {
