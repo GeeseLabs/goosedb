@@ -121,47 +121,6 @@ impl StageCol {
         }
     }
 
-    pub(super) fn append_from_flat(
-        &mut self,
-        flat: &FlatVector,
-        rows: &[usize],
-        remap: Option<(&[u32], bool)>,
-    ) -> exn::Result<(), ExecError> {
-        let Self::Views {
-            views,
-            nulls,
-            has_null,
-            ..
-        } = self
-        else {
-            if let Self::Values(builder) = self {
-                builder
-                    .append_rows(flat, rows.iter().copied())
-                    .map_err(ExecError::from_vector)?;
-            }
-            return Ok(());
-        };
-        let source = match flat {
-            FlatVector::Utf8 { views, .. } => views.as_slice(),
-            FlatVector::Binary { views, .. } => BinaryView::byte_views(views),
-            _ => unreachable!("Expected byte views"),
-        };
-        let (map, identity) = remap.expect("byte view slab remap");
-        views.reserve(rows.len());
-        for &row in rows {
-            let absent = flat.is_null(row);
-            push_null_flag(nulls, has_null, views.len(), absent);
-            views.push(if absent {
-                StringView::default()
-            } else if identity {
-                source[row]
-            } else {
-                remap_view(source[row], map)
-            });
-        }
-        Ok(())
-    }
-
     pub(super) fn append_constant(
         &mut self,
         scalar: &ScalarValue,
@@ -666,10 +625,7 @@ impl DriverRadixStage {
                 }
                 let dst = &mut self.parts[p];
                 dst.num_rows += rows.len();
-                dst.hashes.reserve(rows.len());
-                for &r in rows {
-                    dst.hashes.push(self.hash_buf[r]);
-                }
+                dst.hashes.extend(rows.iter().map(|&r| self.hash_buf[r]));
             }
         } else {
             for (p, rows) in self.part_rows.iter().enumerate() {
@@ -708,6 +664,9 @@ pub(super) fn scatter_column(
     mut slabs: Option<&mut DriverUtf8Slabs>,
     mut get_col: impl FnMut(&mut StagePart) -> &mut StageCol,
 ) -> exn::Result<(), ExecError> {
+    if parts.is_empty() {
+        return Ok(());
+    }
     let flat;
     let flat = match vec {
         Vector::Constant(c) => {
@@ -729,18 +688,101 @@ pub(super) fn scatter_column(
             &flat
         }
     };
-    let remap = match (flat, slabs) {
-        (FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. }, Some(s)) => {
-            Some(s.resolve(buffers))
+    if matches!(get_col(&mut parts[0]), StageCol::Views { .. }) {
+        let (source, src_nulls, buffers) = match flat {
+            FlatVector::Utf8 {
+                views,
+                buffers,
+                nulls,
+            } => (views.as_slice(), nulls.as_ref(), buffers),
+            FlatVector::Binary {
+                views,
+                buffers,
+                nulls,
+            } => (BinaryView::byte_views(views), nulls.as_ref(), buffers),
+            _ => unreachable!("Expected byte views"),
+        };
+        let (map, identity) = slabs.expect("byte view slab remap").resolve(buffers);
+        match (src_nulls, identity) {
+            (None, true) => {
+                for (part, rows) in parts.iter_mut().zip(part_rows) {
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let StageCol::Views {
+                        views,
+                        nulls,
+                        has_null,
+                        ..
+                    } = get_col(part)
+                    else {
+                        unreachable!("Expected StageCol::Views");
+                    };
+                    views.extend_exact(rows.iter().map(|&r| source[r]));
+                    if *has_null {
+                        nulls.resize(views.len(), 0);
+                    }
+                }
+            }
+            (None, false) => {
+                for (part, rows) in parts.iter_mut().zip(part_rows) {
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let StageCol::Views {
+                        views,
+                        nulls,
+                        has_null,
+                        ..
+                    } = get_col(part)
+                    else {
+                        unreachable!("Expected StageCol::Views");
+                    };
+                    views.extend_exact(rows.iter().map(|&r| remap_view(source[r], map)));
+                    if *has_null {
+                        nulls.resize(views.len(), 0);
+                    }
+                }
+            }
+            (Some(src_nulls), _) => {
+                for (part, rows) in parts.iter_mut().zip(part_rows) {
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let StageCol::Views {
+                        views,
+                        nulls,
+                        has_null,
+                        ..
+                    } = get_col(part)
+                    else {
+                        unreachable!("Expected StageCol::Views");
+                    };
+                    views.reserve(rows.len());
+                    if *has_null {
+                        nulls.reserve(rows.len());
+                    }
+                    for &row in rows {
+                        let absent = !src_nulls.is_set(row);
+                        push_null_flag(nulls, has_null, views.len(), absent);
+                        views.push(if absent {
+                            StringView::default()
+                        } else if identity {
+                            source[row]
+                        } else {
+                            remap_view(source[row], map)
+                        });
+                    }
+                }
+            }
         }
-        _ => None,
-    };
-    for (part, rows) in parts.iter_mut().zip(part_rows) {
-        if !rows.is_empty() {
-            get_col(part).append_from_flat(flat, rows, remap)?;
-        }
+        return Ok(());
     }
-    Ok(())
+    ColumnBuilder::scatter_rows(flat, parts, part_rows, |part| match get_col(part) {
+        StageCol::Values(builder) => builder,
+        StageCol::Views { .. } => unreachable!("Expected StageCol::Values"),
+    })
+    .map_err(ExecError::from_vector)
 }
 
 /// Pre-adopts any `StringBuffer` slab shared across multiple drivers in a partition so

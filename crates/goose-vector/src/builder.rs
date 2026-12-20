@@ -334,6 +334,8 @@ macro_rules! columns {
             ) -> exn::Result<(), VectorError> {
                 macro_rules! fixed {
                     ($buf:expr, $values:expr, $get:expr) => {{
+                        let hint = rows.size_hint().0;
+                        $buf.reserve(hint);
                         let Some(nulls) = src.nulls() else {
                             for row in rows {
                                 $buf.push(($get)($values, row));
@@ -344,10 +346,15 @@ macro_rules! columns {
                             self.len = $buf.len();
                             return Ok(());
                         };
+                        if let Some(valid) = &mut self.valid {
+                            valid.reserve(hint);
+                        }
                         for row in rows {
                             let keep = nulls.is_set(row);
                             if !keep && self.valid.is_none() {
-                                self.valid = Some(MutableBitmap::new_all_set(self.len));
+                                let mut valid = MutableBitmap::new_all_set(self.len);
+                                valid.reserve(hint);
+                                self.valid = Some(valid);
                             }
                             if let Some(valid) = &mut self.valid {
                                 valid.push(keep);
@@ -411,6 +418,310 @@ macro_rules! columns {
                     _ => exn::bail!(VectorError::type_mismatch(
                         "Incompatible column builder and input vector"
                     )),
+                }
+                Ok(())
+            }
+
+            /// Scatters rows from `src` into multiple destination builders while hoisting the
+            /// source vector type and null-bitmap dispatch out of the partition loop.
+            pub fn scatter_rows<T>(
+                src: &FlatVector,
+                targets: &mut [T],
+                part_rows: &[Vec<usize>],
+                mut get_builder: impl FnMut(&mut T) -> &mut Self,
+            ) -> exn::Result<(), VectorError> {
+                assert_eq!(targets.len(), part_rows.len());
+                macro_rules! scatter_fixed {
+                    ($variant:ident, $values:expr, $nulls:expr) => {{
+                        let values = $values;
+                        match $nulls {
+                            None => {
+                                for (target, rows) in targets.iter_mut().zip(part_rows) {
+                                    if rows.is_empty() {
+                                        continue;
+                                    }
+                                    let builder = get_builder(target);
+                                    match &mut builder.storage {
+                                        Storage::$variant(buf) => {
+                                            buf.extend_exact(rows.iter().map(|&r| values[r]));
+                                            if let Some(valid) = &mut builder.valid {
+                                                valid.append_range(None, rows.len());
+                                            }
+                                            builder.len = buf.len();
+                                        }
+                                        Storage::Null => builder.len += rows.len(),
+                                        _ => exn::bail!(VectorError::type_mismatch(
+                                            "Incompatible column builder and input vector"
+                                        )),
+                                    }
+                                }
+                            }
+                            Some(nulls) => {
+                                for (target, rows) in targets.iter_mut().zip(part_rows) {
+                                    if rows.is_empty() {
+                                        continue;
+                                    }
+                                    let builder = get_builder(target);
+                                    match &mut builder.storage {
+                                        Storage::$variant(buf) => {
+                                            buf.extend_exact(rows.iter().map(|&r| values[r]));
+                                            if let Some(valid) = &mut builder.valid {
+                                                valid.reserve(rows.len());
+                                                for &row in rows {
+                                                    valid.push(nulls.is_set(row));
+                                                }
+                                            } else if let Some(first_null) =
+                                                rows.iter().position(|&r| !nulls.is_set(r))
+                                            {
+                                                let mut valid = MutableBitmap::new_all_set(
+                                                    builder.len + first_null,
+                                                );
+                                                valid.reserve(rows.len() - first_null);
+                                                for &row in &rows[first_null..] {
+                                                    valid.push(nulls.is_set(row));
+                                                }
+                                                builder.valid = Some(valid);
+                                            }
+                                            builder.len = buf.len();
+                                        }
+                                        Storage::Null => builder.len += rows.len(),
+                                        _ => exn::bail!(VectorError::type_mismatch(
+                                            "Incompatible column builder and input vector"
+                                        )),
+                                    }
+                                }
+                            }
+                        }
+                    }};
+                }
+                match src {
+                    FlatVector::Boolean { values, nulls, .. } => match nulls.as_ref() {
+                        None => {
+                            for (target, rows) in targets.iter_mut().zip(part_rows) {
+                                if rows.is_empty() {
+                                    continue;
+                                }
+                                let builder = get_builder(target);
+                                match &mut builder.storage {
+                                    Storage::Boolean(buf) => {
+                                        buf.reserve(rows.len());
+                                        for &row in rows {
+                                            buf.push(values.is_set(row));
+                                        }
+                                        if let Some(valid) = &mut builder.valid {
+                                            valid.append_range(None, rows.len());
+                                        }
+                                        builder.len = buf.len();
+                                    }
+                                    Storage::Null => builder.len += rows.len(),
+                                    _ => exn::bail!(VectorError::type_mismatch(
+                                        "Incompatible column builder and input vector"
+                                    )),
+                                }
+                            }
+                        }
+                        Some(nulls) => {
+                            for (target, rows) in targets.iter_mut().zip(part_rows) {
+                                if rows.is_empty() {
+                                    continue;
+                                }
+                                let builder = get_builder(target);
+                                match &mut builder.storage {
+                                    Storage::Boolean(buf) => {
+                                        buf.reserve(rows.len());
+                                        for &row in rows {
+                                            buf.push(values.is_set(row));
+                                        }
+                                        if let Some(valid) = &mut builder.valid {
+                                            valid.reserve(rows.len());
+                                            for &row in rows {
+                                                valid.push(nulls.is_set(row));
+                                            }
+                                        } else if let Some(first_null) =
+                                            rows.iter().position(|&r| !nulls.is_set(r))
+                                        {
+                                            let mut valid = MutableBitmap::new_all_set(
+                                                builder.len + first_null,
+                                            );
+                                            valid.reserve(rows.len() - first_null);
+                                            for &row in &rows[first_null..] {
+                                                valid.push(nulls.is_set(row));
+                                            }
+                                            builder.valid = Some(valid);
+                                        }
+                                        builder.len = buf.len();
+                                    }
+                                    Storage::Null => builder.len += rows.len(),
+                                    _ => exn::bail!(VectorError::type_mismatch(
+                                        "Incompatible column builder and input vector"
+                                    )),
+                                }
+                            }
+                        }
+                    },
+                    $(
+                        FlatVector::$kind { values, nulls } => {
+                            scatter_fixed!($kind, values.as_slice(), nulls.as_ref());
+                        }
+                    )+
+                    FlatVector::Decimal128 {
+                        values,
+                        nulls,
+                        precision,
+                        scale,
+                    } => {
+                        let values = values.as_slice();
+                        match nulls.as_ref() {
+                            None => {
+                                for (target, rows) in targets.iter_mut().zip(part_rows) {
+                                    if rows.is_empty() {
+                                        continue;
+                                    }
+                                    let builder = get_builder(target);
+                                    match &mut builder.storage {
+                                        Storage::Decimal(buf, p, s)
+                                            if p == precision && s == scale =>
+                                        {
+                                            buf.extend_exact(rows.iter().map(|&r| values[r]));
+                                            if let Some(valid) = &mut builder.valid {
+                                                valid.append_range(None, rows.len());
+                                            }
+                                            builder.len = buf.len();
+                                        }
+                                        Storage::Null => builder.len += rows.len(),
+                                        _ => exn::bail!(VectorError::type_mismatch(
+                                            "Incompatible column builder and input vector"
+                                        )),
+                                    }
+                                }
+                            }
+                            Some(nulls) => {
+                                for (target, rows) in targets.iter_mut().zip(part_rows) {
+                                    if rows.is_empty() {
+                                        continue;
+                                    }
+                                    let builder = get_builder(target);
+                                    match &mut builder.storage {
+                                        Storage::Decimal(buf, p, s)
+                                            if p == precision && s == scale =>
+                                        {
+                                            buf.extend_exact(rows.iter().map(|&r| values[r]));
+                                            if let Some(valid) = &mut builder.valid {
+                                                valid.reserve(rows.len());
+                                                for &row in rows {
+                                                    valid.push(nulls.is_set(row));
+                                                }
+                                            } else if let Some(first_null) =
+                                                rows.iter().position(|&r| !nulls.is_set(r))
+                                            {
+                                                let mut valid = MutableBitmap::new_all_set(
+                                                    builder.len + first_null,
+                                                );
+                                                valid.reserve(rows.len() - first_null);
+                                                for &row in &rows[first_null..] {
+                                                    valid.push(nulls.is_set(row));
+                                                }
+                                                builder.valid = Some(valid);
+                                            }
+                                            builder.len = buf.len();
+                                        }
+                                        Storage::Null => builder.len += rows.len(),
+                                        _ => exn::bail!(VectorError::type_mismatch(
+                                            "Incompatible column builder and input vector"
+                                        )),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FlatVector::Utf8 {
+                        views,
+                        buffers,
+                        nulls,
+                    } => {
+                        let nulls = nulls.as_ref();
+                        for (target, rows) in targets.iter_mut().zip(part_rows) {
+                            if rows.is_empty() {
+                                continue;
+                            }
+                            let builder = get_builder(target);
+                            match &mut builder.storage {
+                                Storage::Utf8(b) => {
+                                    for &r in rows {
+                                        if nulls.is_some_and(|n| !n.is_set(r)) {
+                                            b.append_null();
+                                        } else {
+                                            b.try_append_str(views[r].as_str(buffers))?;
+                                        }
+                                        builder.len += 1;
+                                    }
+                                }
+                                Storage::Null => builder.len += rows.len(),
+                                _ => exn::bail!(VectorError::type_mismatch(
+                                    "Incompatible column builder and input vector"
+                                )),
+                            }
+                        }
+                    }
+                    FlatVector::Binary {
+                        views,
+                        buffers,
+                        nulls,
+                    } => {
+                        let nulls = nulls.as_ref();
+                        for (target, rows) in targets.iter_mut().zip(part_rows) {
+                            if rows.is_empty() {
+                                continue;
+                            }
+                            let builder = get_builder(target);
+                            match &mut builder.storage {
+                                Storage::Binary(b) => {
+                                    for &r in rows {
+                                        if nulls.is_some_and(|n| !n.is_set(r)) {
+                                            b.append_null();
+                                        } else {
+                                            b.try_append(views[r].0.as_bytes(buffers))?;
+                                        }
+                                        builder.len += 1;
+                                    }
+                                }
+                                Storage::Null => builder.len += rows.len(),
+                                _ => exn::bail!(VectorError::type_mismatch(
+                                    "Incompatible column builder and input vector"
+                                )),
+                            }
+                        }
+                    }
+                    FlatVector::Variant {
+                        slices,
+                        arena,
+                        nulls,
+                    } => {
+                        let nulls = nulls.as_ref();
+                        let arena = arena.as_slice();
+                        for (target, rows) in targets.iter_mut().zip(part_rows) {
+                            if rows.is_empty() {
+                                continue;
+                            }
+                            let builder = get_builder(target);
+                            match &mut builder.storage {
+                                Storage::Variant(b) => {
+                                    for &r in rows {
+                                        if nulls.is_some_and(|n| !n.is_set(r)) {
+                                            b.append_null();
+                                        } else {
+                                            b.try_append_variant_bytes(slices[r].as_bytes(arena))?;
+                                        }
+                                        builder.len += 1;
+                                    }
+                                }
+                                Storage::Null => builder.len += rows.len(),
+                                _ => exn::bail!(VectorError::type_mismatch(
+                                    "Incompatible column builder and input vector"
+                                )),
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }

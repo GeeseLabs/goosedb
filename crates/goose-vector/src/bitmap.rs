@@ -407,6 +407,19 @@ impl MutableBitmap {
     }
 
     #[inline]
+    pub fn reserve(&mut self, additional_bits: usize) {
+        let needed_words = self
+            .len
+            .checked_add(additional_bits)
+            .expect("bitmap capacity overflow")
+            .div_ceil(64);
+        let extra = needed_words.saturating_sub(self.words.len());
+        if extra > 0 {
+            self.words.reserve(extra);
+        }
+    }
+
+    #[inline]
     pub fn push(&mut self, val: bool) {
         let bit_pos = self.len & 63;
         if bit_pos == 0 {

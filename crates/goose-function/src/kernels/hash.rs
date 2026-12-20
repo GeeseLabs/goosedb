@@ -34,32 +34,42 @@ fn combine_hash(prefix: u64, next: u64) -> u64 {
 
 /// Vectorized XXH3 over canonical key bytes for scalar and vector encodings.
 pub fn hash_vector(vec: &Vector, hashes: &mut [u64], combine: bool) {
-    fill_hashes::<false>(vec, hashes, combine);
+    if combine {
+        fill_hashes::<false, true>(vec, hashes);
+    } else {
+        fill_hashes::<false, false>(vec, hashes);
+    }
 }
 
 /// Feed one column of a known-width key in order, reusing the row hash buffer.
 /// For two columns the first pass stores canonical words. The second hashes both
 /// words together, so two integer keys cost one XXH3 over exactly 16 bytes.
+/// For three or more columns, subsequent passes feed canonical fixed-width words
+/// directly into the seeded combiner instead of hashing each word twice.
 /// Fixed-width values use their normalized bits. Variable-width components use
 /// their content digest, preserving field boundaries and bounding scratch space.
 pub fn hash_key_column(vec: &Vector, hashes: &mut [u64], index: usize, width: usize) {
     assert!(index < width);
     if width == 2 {
-        fill_hashes::<true>(vec, hashes, index != 0);
+        if index == 0 {
+            fill_hashes::<true, false>(vec, hashes);
+        } else {
+            fill_hashes::<true, true>(vec, hashes);
+        }
     } else {
         hash_vector(vec, hashes, index != 0);
     }
 }
 
-fn component<const PAIR: bool>(column: &Vector, row: usize) -> u64 {
+fn component<const RAW_INT: bool>(column: &Vector, row: usize) -> u64 {
     match column.decoded_row(row) {
         None => NULL_HASH,
-        Some(goose_vector::DecodedRow::Constant(v)) => hash_scalar::<PAIR>(v),
+        Some(goose_vector::DecodedRow::Constant(v)) => hash_scalar::<RAW_INT>(v),
         Some(goose_vector::DecodedRow::Flat(flat, i)) => match flat {
             FlatVector::Utf8 { views, buffers, .. } => hash_bytes(views[i].as_bytes(buffers)),
             FlatVector::Binary { views, buffers, .. } => hash_bytes(views[i].0.as_bytes(buffers)),
             FlatVector::Variant { slices, arena, .. } => hash_value(slices[i].as_variant(arena)),
-            fixed => hash_scalar::<PAIR>(&fixed.get_scalar(i)),
+            fixed => hash_scalar::<RAW_INT>(&fixed.get_scalar(i)),
         },
     }
 }
@@ -72,13 +82,13 @@ pub fn hash_key_row(columns: &[Vector], row: usize) -> u64 {
     }
     let (first, rest) = columns.split_first().expect("a grouping key has columns");
     rest.iter().fold(component::<false>(first, row), |h, c| {
-        extend::<false>(h, component::<false>(c, row))
+        extend::<false>(h, component::<true>(c, row))
     })
 }
 
 #[inline]
-fn integer_word<const PAIR: bool>(bits: u64) -> u64 {
-    if PAIR { bits } else { hash_u64(bits) }
+fn integer_word<const RAW_INT: bool>(bits: u64) -> u64 {
+    if RAW_INT { bits } else { hash_u64(bits) }
 }
 
 #[inline]
@@ -93,14 +103,18 @@ fn extend<const PAIR: bool>(first: u64, next: u64) -> u64 {
     }
 }
 
-fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool) {
+fn fill_hashes<const PAIR: bool, const COMBINE: bool>(vec: &Vector, hashes: &mut [u64]) {
     assert_eq!(vec.len(), hashes.len());
     let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
     let flat = match vec {
         Vector::Flat(f) => f,
         Vector::Constant(c) => {
-            let h = hash_scalar::<PAIR>(c.value());
-            if combine {
+            let h = if PAIR || COMBINE {
+                hash_scalar::<true>(c.value())
+            } else {
+                hash_scalar::<false>(c.value())
+            };
+            if COMBINE {
                 for dst in hashes.iter_mut() {
                     *dst = extend::<PAIR>(*dst, h);
                 }
@@ -118,24 +132,27 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
                     .is_ok() =>
         {
             let mut values = vec![0; dict.values.len()];
-            fill_hashes::<PAIR>(&dict.values.to_vector(), &mut values, false);
+            if PAIR || COMBINE {
+                fill_hashes::<true, false>(&dict.values.to_vector(), &mut values);
+            } else {
+                fill_hashes::<false, false>(&dict.values.to_vector(), &mut values);
+            }
             for (row, (dst, &index)) in hashes.iter_mut().zip(dict.indices.as_slice()).enumerate() {
                 let h = if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
                     NULL_HASH
                 } else {
                     values[index as usize]
                 };
-                *dst = if combine { extend::<PAIR>(*dst, h) } else { h };
+                *dst = if COMBINE { extend::<PAIR>(*dst, h) } else { h };
             }
             return;
         }
         Vector::Dictionary(dict) => {
-            fill_dict_flat_hashes::<PAIR>(
+            fill_dict_flat_hashes::<PAIR, COMBINE>(
                 &dict.values,
                 dict.indices.as_slice(),
                 dict.nulls.as_ref(),
                 hashes,
-                combine,
             );
             return;
         }
@@ -144,7 +161,7 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
     macro_rules! hash_slice_items {
         ($slice:expr, $nulls:expr, $hash_item:expr) => {{
             let slice = $slice;
-            match ($nulls, combine) {
+            match ($nulls, COMBINE) {
                 (None, false) => {
                     for (dst, item) in hashes.iter_mut().zip(slice.iter()) {
                         *dst = $hash_item(item);
@@ -178,61 +195,57 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
         }};
     }
 
+    macro_rules! word {
+        ($bits:expr) => {
+            if PAIR || COMBINE {
+                integer_word::<true>($bits)
+            } else {
+                integer_word::<false>($bits)
+            }
+        };
+    }
+
     match flat {
         FlatVector::Boolean { values, nulls, .. } => {
             for (i, dst) in hashes.iter_mut().enumerate() {
                 let h = if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
                     NULL_HASH
                 } else {
-                    integer_word::<PAIR>(u64::from(values.is_set(i)) ^ BOOLEAN_HASH_DOMAIN)
+                    word!(u64::from(values.is_set(i)) ^ BOOLEAN_HASH_DOMAIN)
                 };
-                *dst = if combine { extend::<PAIR>(*dst, h) } else { h };
+                *dst = if COMBINE { extend::<PAIR>(*dst, h) } else { h };
             }
         }
         FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &i32| integer_word::<PAIR>(
+            hash_slice_items!(values.as_slice(), nulls, |&val: &i32| word!(
                 val as i64 as u64
             ));
         }
         FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &i64| integer_word::<PAIR>(
-                val as u64
-            ));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &i64| word!(val as u64));
         }
         FlatVector::Int8 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &i8| integer_word::<PAIR>(
-                val as u64
-            ));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &i8| word!(val as u64));
         }
         FlatVector::Int16 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &i16| integer_word::<PAIR>(
-                val as u64
-            ));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &i16| word!(val as u64));
         }
         FlatVector::UInt8 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &u8| integer_word::<PAIR>(
-                u64::from(val)
-            ));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &u8| word!(u64::from(val)));
         }
         FlatVector::UInt16 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &u16| integer_word::<PAIR>(
-                u64::from(val)
-            ));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &u16| word!(u64::from(val)));
         }
         FlatVector::UInt32 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &u32| integer_word::<PAIR>(
-                u64::from(val)
-            ));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &u32| word!(u64::from(val)));
         }
         FlatVector::UInt64 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &u64| integer_word::<PAIR>(
-                val
-            ));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &u64| word!(val));
         }
         FlatVector::Float32 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &f32| integer_word::<PAIR>(
-                u64::from(canonical_f32_bits(val))
-            ));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &f32| word!(u64::from(
+                canonical_f32_bits(val)
+            )));
         }
         FlatVector::Decimal128 {
             values,
@@ -240,14 +253,12 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
             scale,
             ..
         } => {
-            hash_slice_items!(
-                values.as_slice(),
-                nulls,
-                |&val: &i128| integer_word::<PAIR>(decimal_hash_bits(val, *scale))
-            );
+            hash_slice_items!(values.as_slice(), nulls, |&val: &i128| word!(
+                decimal_hash_bits(val, *scale)
+            ));
         }
         FlatVector::Float64 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &f64| integer_word::<PAIR>(
+            hash_slice_items!(values.as_slice(), nulls, |&val: &f64| word!(
                 canonical_f64_bits(val)
             ));
         }
@@ -317,18 +328,17 @@ fn hash_scalar<const PAIR: bool>(v: &ScalarValue) -> u64 {
 
 /// Directly hashes a `Vector::Dictionary` backed by a `FlatVector` without flattening or
 /// repacking variable-width string/binary/variant buffers.
-fn fill_dict_flat_hashes<const PAIR: bool>(
+fn fill_dict_flat_hashes<const PAIR: bool, const COMBINE: bool>(
     flat: &FlatVector,
     indices: &[u32],
     dict_nulls: Option<&goose_vector::bitmap::Bitmap>,
     hashes: &mut [u64],
-    combine: bool,
 ) {
     macro_rules! hash_indexed {
         ($slice:expr, $val_nulls:expr, $hash_item:expr) => {{
             let slice = $slice;
             let val_nulls = $val_nulls.as_ref();
-            match (dict_nulls, val_nulls, combine) {
+            match (dict_nulls, val_nulls, COMBINE) {
                 (None, None, false) => {
                     for (dst, &idx) in hashes.iter_mut().zip(indices) {
                         *dst = $hash_item(&slice[idx as usize]);
@@ -372,11 +382,21 @@ fn fill_dict_flat_hashes<const PAIR: bool>(
                                 $hash_item(&slice[i])
                             }
                         };
-                        *dst = if combine { extend::<PAIR>(*dst, h) } else { h };
+                        *dst = if COMBINE { extend::<PAIR>(*dst, h) } else { h };
                     }
                 }
             }
         }};
+    }
+
+    macro_rules! word {
+        ($bits:expr) => {
+            if PAIR || COMBINE {
+                integer_word::<true>($bits)
+            } else {
+                integer_word::<false>($bits)
+            }
+        };
     }
 
     match flat {
@@ -390,56 +410,42 @@ fn fill_dict_flat_hashes<const PAIR: bool>(
                     if val_nulls.is_some_and(|n| !n.is_set(i)) {
                         NULL_HASH
                     } else {
-                        integer_word::<PAIR>(u64::from(values.is_set(i)) ^ BOOLEAN_HASH_DOMAIN)
+                        word!(u64::from(values.is_set(i)) ^ BOOLEAN_HASH_DOMAIN)
                     }
                 };
-                *dst = if combine { extend::<PAIR>(*dst, h) } else { h };
+                *dst = if COMBINE { extend::<PAIR>(*dst, h) } else { h };
             }
         }
         FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-            hash_indexed!(values.as_slice(), nulls, |&val: &i32| integer_word::<PAIR>(
+            hash_indexed!(values.as_slice(), nulls, |&val: &i32| word!(
                 val as i64 as u64
             ));
         }
         FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-            hash_indexed!(values.as_slice(), nulls, |&val: &i64| integer_word::<PAIR>(
-                val as u64
-            ));
+            hash_indexed!(values.as_slice(), nulls, |&val: &i64| word!(val as u64));
         }
         FlatVector::Int8 { values, nulls } => {
-            hash_indexed!(values.as_slice(), nulls, |&val: &i8| integer_word::<PAIR>(
-                val as u64
-            ));
+            hash_indexed!(values.as_slice(), nulls, |&val: &i8| word!(val as u64));
         }
         FlatVector::Int16 { values, nulls } => {
-            hash_indexed!(values.as_slice(), nulls, |&val: &i16| integer_word::<PAIR>(
-                val as u64
-            ));
+            hash_indexed!(values.as_slice(), nulls, |&val: &i16| word!(val as u64));
         }
         FlatVector::UInt8 { values, nulls } => {
-            hash_indexed!(values.as_slice(), nulls, |&val: &u8| integer_word::<PAIR>(
-                u64::from(val)
-            ));
+            hash_indexed!(values.as_slice(), nulls, |&val: &u8| word!(u64::from(val)));
         }
         FlatVector::UInt16 { values, nulls } => {
-            hash_indexed!(values.as_slice(), nulls, |&val: &u16| integer_word::<PAIR>(
-                u64::from(val)
-            ));
+            hash_indexed!(values.as_slice(), nulls, |&val: &u16| word!(u64::from(val)));
         }
         FlatVector::UInt32 { values, nulls } => {
-            hash_indexed!(values.as_slice(), nulls, |&val: &u32| integer_word::<PAIR>(
-                u64::from(val)
-            ));
+            hash_indexed!(values.as_slice(), nulls, |&val: &u32| word!(u64::from(val)));
         }
         FlatVector::UInt64 { values, nulls } => {
-            hash_indexed!(values.as_slice(), nulls, |&val: &u64| integer_word::<PAIR>(
-                val
-            ));
+            hash_indexed!(values.as_slice(), nulls, |&val: &u64| word!(val));
         }
         FlatVector::Float32 { values, nulls } => {
-            hash_indexed!(values.as_slice(), nulls, |&val: &f32| integer_word::<PAIR>(
-                u64::from(canonical_f32_bits(val))
-            ));
+            hash_indexed!(values.as_slice(), nulls, |&val: &f32| word!(u64::from(
+                canonical_f32_bits(val)
+            )));
         }
         FlatVector::Decimal128 {
             values,
@@ -447,14 +453,12 @@ fn fill_dict_flat_hashes<const PAIR: bool>(
             scale,
             ..
         } => {
-            hash_indexed!(
-                values.as_slice(),
-                nulls,
-                |&val: &i128| integer_word::<PAIR>(decimal_hash_bits(val, *scale))
-            );
+            hash_indexed!(values.as_slice(), nulls, |&val: &i128| word!(
+                decimal_hash_bits(val, *scale)
+            ));
         }
         FlatVector::Float64 { values, nulls } => {
-            hash_indexed!(values.as_slice(), nulls, |&val: &f64| integer_word::<PAIR>(
+            hash_indexed!(values.as_slice(), nulls, |&val: &f64| word!(
                 canonical_f64_bits(val)
             ));
         }
