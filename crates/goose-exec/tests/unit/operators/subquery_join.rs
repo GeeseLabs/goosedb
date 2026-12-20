@@ -386,3 +386,94 @@ fn uncorrelated_single_emits_constant_and_preserves_selection_and_sql_errors() {
     assert!(matches!(out_str[0].column(1), Vector::Flat(_)));
     assert_eq!(out_str[0].column(1).get_scalar(0), Utf8("wide".repeat(64)));
 }
+
+#[test]
+fn uncorrelated_single_join_short_circuits_cascading_cross_join_build() {
+    use goose_exec::ExecutionConfig;
+    use goose_exec::ExecutionContext;
+    use goose_exec::PhysicalPlan;
+    use goose_exec::execute_physical_plan;
+    use goose_exec::planner::BuildSide;
+
+    let leaf_schema = Schema::new(vec![int_field("a")]);
+    let rows_600: Vec<Vec<goose_ir::ScalarValue>> = vec![vec![Int64(1)]; 600];
+    let make_leaf = || PhysicalPlan::Values {
+        schema: leaf_schema.clone(),
+        rows: rows_600.clone(),
+    };
+
+    // Build an unoptimized 7-way Cartesian product (600^7 pairs) on the build side of an
+    // uncorrelated Single join with a Filter above the CrossJoins to verify execution-side
+    // short-circuiting even without LimitPushdown.
+    let mut cartesian = make_leaf();
+    for _ in 0..6 {
+        let rhs = make_leaf();
+        let schema = cartesian.schema().merge(&rhs.schema());
+        cartesian = PhysicalPlan::HashJoin {
+            left: Box::new(cartesian),
+            right: Box::new(rhs),
+            join_type: JoinType::Cross,
+            on: vec![],
+            null_equals_null: vec![],
+            filter: None,
+            build_side: BuildSide::Right,
+            output_projection: None,
+            schema,
+        };
+    }
+    let filtered = PhysicalPlan::Filter {
+        input: Box::new(cartesian),
+        predicate: lit(true),
+    };
+    let right_schema = Schema::new(vec![Field::new("v", DataType::Null, true)]);
+    let right = PhysicalPlan::Project {
+        input: Box::new(filtered),
+        exprs: vec![lit(Null(DataType::Null))],
+        schema: right_schema.clone(),
+    };
+
+    let left_non_empty = PhysicalPlan::Values {
+        schema: leaf_schema.clone(),
+        rows: vec![vec![Int64(1)]],
+    };
+    let out_schema = leaf_schema.merge(&right_schema);
+    let plan = PhysicalPlan::HashJoin {
+        left: Box::new(left_non_empty),
+        right: Box::new(right.clone()),
+        join_type: JoinType::Single,
+        on: vec![],
+        null_equals_null: vec![],
+        filter: None,
+        build_side: BuildSide::Right,
+        output_projection: None,
+        schema: out_schema.clone(),
+    };
+
+    let cfg = ExecutionConfig::default().with_num_drivers(4);
+    let catalog = std::collections::HashMap::new();
+    let ctx = ExecutionContext::local(&cfg, &catalog);
+    let err = execute_physical_plan(&plan, &ctx).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql);
+    assert_eq!(err.message, "Scalar subquery returned more than one row");
+
+    // Empty probe side must still return 0 rows without raising a cardinality error,
+    // and the Single join build must stop after collecting 2 rows.
+    let empty_plan = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::EmptyRelation {
+            schema: leaf_schema,
+            produce_one_row: false,
+        }),
+        right: Box::new(right),
+        join_type: JoinType::Single,
+        on: vec![],
+        null_equals_null: vec![],
+        filter: None,
+        build_side: BuildSide::Right,
+        output_projection: None,
+        schema: out_schema,
+    };
+    let (batches, profile) = execute_physical_plan(&empty_plan, &ctx).unwrap();
+    let total_rows: usize = batches.iter().map(RowVector::active_rows).sum();
+    assert_eq!(total_rows, 0);
+    assert_eq!(profile.root.as_ref().unwrap().metrics.rows_in, 2);
+}

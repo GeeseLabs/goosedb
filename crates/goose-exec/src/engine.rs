@@ -683,23 +683,99 @@ pub fn split_batches_for_output(batches: Vec<RowVector>, batch_size: usize) -> V
     out
 }
 
+fn can_append_streaming_limit(plan: &PhysicalPlan) -> bool {
+    if ordered_range(plan) {
+        return false;
+    }
+    match plan {
+        PhysicalPlan::Window { .. } => steps::streams_row_numbers(plan),
+        PhysicalPlan::Scan { .. }
+        | PhysicalPlan::Values { .. }
+        | PhysicalPlan::EmptyRelation { .. }
+        | PhysicalPlan::ExchangeSource { .. }
+        | PhysicalPlan::Filter { .. }
+        | PhysicalPlan::Unnest { .. }
+        | PhysicalPlan::Expand { .. }
+        | PhysicalPlan::Project { .. }
+        | PhysicalPlan::Limit { .. }
+        | PhysicalPlan::AsofJoin { .. } => true,
+        PhysicalPlan::HashJoin { join_type, .. } => !join_type.appends_subquery_value(),
+        _ => false,
+    }
+}
+
+fn execute_uncorrelated_single_build(
+    right: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+    sink_summary: &mut Option<SinkCommitInfo>,
+) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
+    if matches!(
+        right,
+        PhysicalPlan::Limit {
+            skip: 0,
+            fetch: Some(fetch),
+            ..
+        } if *fetch <= 2
+    ) || !can_append_streaming_limit(right)
+    {
+        return execute_node_stream(right, ctx, sink_summary);
+    }
+    let (source, mut steps) = decompose_pipeline(right, ctx, vec![])?;
+    steps.push(StreamStep::Limit {
+        ordered_input: right.produces_ordered_rows(),
+        op: LimitOp::new(0, Some(2), OperatorMetrics::new_arc()),
+        name: "LimitExec (skip=0, fetch=Some(2))".to_string(),
+    });
+    let pipe_res = run_decomposed_pipeline(
+        source,
+        steps,
+        right.produces_ordered_rows(),
+        PipelineSinkKind::Collect,
+        ctx,
+    )?;
+    let GlobalSinkResult::Batches(batches) = pipe_res.sink_result else {
+        unreachable!()
+    };
+    Ok((batches, pipe_res.profile))
+}
+
 fn collect_subquery_build(
     build: BatchStream,
     right_schema: Arc<Schema>,
+    max_rows: Option<usize>,
     metrics: &OperatorMetrics,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(RowVector, MemoryReservation), ExecError> {
     let mut batches = Vec::new();
     let mut charges = Vec::new();
-    while let Some((batch, charge)) =
+    let mut collected = 0usize;
+    while let Some((mut batch, charge)) =
         build.next_charged_batch_checking(ctx.memory_pool.clone(), "SubqueryJoinBuild", &|| {
             ctx.check_cancelled()
         })?
     {
+        let active = batch.active_rows();
+        if active == 0 {
+            continue;
+        }
+        if let Some(limit) = max_rows {
+            let remaining = limit.saturating_sub(collected);
+            if remaining == 0 {
+                break;
+            }
+            if active > remaining {
+                batch = batch.compact().slice(0, remaining);
+            }
+        }
+        let rows = batch.active_rows();
         metrics.add_batches_in(1);
-        metrics.add_rows_in(batch.active_rows() as u64);
+        metrics.add_rows_in(rows as u64);
+        collected = collected.saturating_add(rows);
         batches.push(batch);
         charges.push(charge);
+        if max_rows.is_some_and(|limit| collected >= limit) {
+            break;
+        }
     }
     let mut concat_charge = MemoryReservation::new(ctx.memory_pool.clone(), "SubqueryJoinConcat");
     if batches.len() > 1 {
@@ -749,12 +825,22 @@ fn execute_subquery_join(
         unreachable!()
     };
     let (probe, lp) = execute_node_stream(left, ctx, sink_summary)?;
-    let (build, rp) = execute_node_stream(right, ctx, sink_summary)?;
+    let uncorrelated_single = *join_type == JoinType::Single && on.is_empty() && filter.is_none();
+    let (build, rp) = if uncorrelated_single {
+        execute_uncorrelated_single_build(right, ctx, sink_summary)?
+    } else {
+        execute_node_stream(right, ctx, sink_summary)?
+    };
     let metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(plan, &metrics);
     let start = Instant::now();
-    let (build, build_charge) =
-        collect_subquery_build(build, Arc::new(right.schema()), &metrics, ctx)?;
+    let (build, build_charge) = collect_subquery_build(
+        build,
+        Arc::new(right.schema()),
+        uncorrelated_single.then_some(2),
+        &metrics,
+        ctx,
+    )?;
     if *join_type == JoinType::Single
         && on.is_empty()
         && filter.is_none()

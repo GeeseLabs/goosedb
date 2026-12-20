@@ -20,12 +20,6 @@ use goose_optimizer::verify::KnownViolation;
 use goose_optimizer::verify::tolerate_known_violations;
 
 pub const KNOWN_RULE_VIOLATIONS: &[KnownViolation] = &[
-    // A decorrelated scalar COUNT keeps its NOT NULL field after it becomes
-    // `CASE WHEN <no match> IS NULL THEN 0 ELSE <count from the outer join> END`.
-    KnownViolation {
-        rule: "SubqueryDecorrelation",
-        error: "is declared NOT NULL but derives nullable",
-    },
     // Substituting a constant for an argument changes the derived result type of
     // functions whose type depends on literal arguments, without retyping the call.
     KnownViolation {

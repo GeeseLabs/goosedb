@@ -3788,10 +3788,16 @@ fn cross_join_probe_range_matches_full_probe_across_tile_boundaries() {
                 };
                 for start in (0..total_pairs).step_by(tile_size) {
                     let end = (start + tile_size).min(total_pairs);
-                    ht.probe_cross_range(&probe, &spec, start..end, |batch| {
-                        tiled_batches.push(batch);
-                        Ok(())
-                    })
+                    ht.probe_cross_range(
+                        &probe,
+                        &spec,
+                        start..end,
+                        || false,
+                        |batch| {
+                            tiled_batches.push(batch);
+                            Ok(())
+                        },
+                    )
                     .unwrap();
                 }
                 assert_eq!(
@@ -3810,15 +3816,27 @@ fn cross_join_probe_range_matches_full_probe_across_tile_boundaries() {
                 output_projection: Some(&projection),
                 batch_size: 4,
             };
-            ht.probe_cross_range(&probe, &spec, 5..5, |b| {
-                empty_batches.push(b);
-                Ok(())
-            })
+            ht.probe_cross_range(
+                &probe,
+                &spec,
+                5..5,
+                || false,
+                |b| {
+                    empty_batches.push(b);
+                    Ok(())
+                },
+            )
             .unwrap();
-            ht.probe_cross_range(&probe, &spec, total_pairs..total_pairs + 10, |b| {
-                empty_batches.push(b);
-                Ok(())
-            })
+            ht.probe_cross_range(
+                &probe,
+                &spec,
+                total_pairs..total_pairs + 10,
+                || false,
+                |b| {
+                    empty_batches.push(b);
+                    Ok(())
+                },
+            )
             .unwrap();
             assert!(empty_batches.is_empty());
         }

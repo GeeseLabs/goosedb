@@ -295,26 +295,32 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
                 }
                 let pair_start = tile * tile_pairs;
                 let pair_end = (pair_start + tile_pairs).min(total_pairs);
-                table.probe_cross_range(&compact_probe, spec, pair_start..pair_end, |chunk| {
-                    self.ctx.check_cancelled()?;
-                    if pipeline_limit_exhausted(tail) || self.sink_kind.branch_done() {
-                        return Ok(());
-                    }
-                    let out_bytes = track_flow_bytes.then(|| {
-                        let b = chunk.decoded_bytes() as u64;
-                        table.metrics.add_output_bytes(b);
-                        b
-                    });
-                    goose_ir::timeline::output(|| (chunk.active_rows(), None));
-                    apply_steps_and_feed_with_bytes(
-                        chunk,
-                        out_bytes,
-                        tail,
-                        &mut driver.scratches,
-                        &mut driver.sink,
-                        self.ctx,
-                    )
-                })?;
+                table.probe_cross_range(
+                    &compact_probe,
+                    spec,
+                    pair_start..pair_end,
+                    || pipeline_limit_exhausted(tail) || self.sink_kind.branch_done(),
+                    |chunk| {
+                        self.ctx.check_cancelled()?;
+                        if pipeline_limit_exhausted(tail) || self.sink_kind.branch_done() {
+                            return Ok(());
+                        }
+                        let out_bytes = track_flow_bytes.then(|| {
+                            let b = chunk.decoded_bytes() as u64;
+                            table.metrics.add_output_bytes(b);
+                            b
+                        });
+                        goose_ir::timeline::output(|| (chunk.active_rows(), None));
+                        apply_steps_and_feed_with_bytes(
+                            chunk,
+                            out_bytes,
+                            tail,
+                            &mut driver.scratches,
+                            &mut driver.sink,
+                            self.ctx,
+                        )
+                    },
+                )?;
                 Ok(true)
             },
         )?;

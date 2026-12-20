@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::JoinKind;
+use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
@@ -54,7 +56,15 @@ impl OptimizerRule for LimitPushdown {
 
 #[stacksafe::stacksafe]
 fn has_fetch_limit(plan: &LogicalPlan) -> bool {
-    if matches!(plan, LogicalPlan::Limit { fetch: Some(_), .. }) {
+    if matches!(
+        plan,
+        LogicalPlan::Limit { fetch: Some(_), .. }
+            | LogicalPlan::Join {
+                kind: JoinKind::Regular(JoinType::Single),
+                condition: None,
+                ..
+            }
+    ) {
         return true;
     }
     let mut found = false;
@@ -168,8 +178,28 @@ fn push_node(
                 LogicalPlan::Union { inputs, .. } => {
                     bound_branches(inputs, bound, None, memo, scope)
                 }
+                LogicalPlan::Join {
+                    left,
+                    right,
+                    kind: JoinKind::Regular(JoinType::Cross),
+                    condition: None,
+                    ..
+                } if bound > 0 => {
+                    let left_changed = bound_branch(left, bound, None, memo, scope);
+                    let right_changed = bound_branch(right, bound, None, memo, scope);
+                    left_changed || right_changed
+                }
                 _ => false,
             }
+        }
+        LogicalPlan::Join {
+            right,
+            kind: JoinKind::Regular(JoinType::Single),
+            condition: None,
+            ..
+        } => {
+            // An uncorrelated scalar subquery only distinguishes 0, 1, or >1 rows.
+            bound_branch(right, 2, None, memo, scope)
         }
         _ => false,
     };
@@ -248,6 +278,38 @@ fn push_order(
     }
 }
 
+fn bound_branch(
+    branch: &mut LogicalPlan,
+    fetch: usize,
+    order: Option<Vec<SortExpr>>,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
+) -> bool {
+    if memo
+        .properties(branch, scope)
+        .max_rows
+        .is_some_and(|n| n <= fetch)
+    {
+        return false;
+    }
+    let input = Box::new(branch.take());
+    let bounded = match order {
+        Some(exprs) => LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Sort { input, exprs }),
+            skip: 0,
+            fetch: Some(fetch),
+        },
+        None => LogicalPlan::Limit {
+            input,
+            skip: 0,
+            fetch: Some(fetch),
+        },
+    };
+    // The subtree was already visited. Only the new bound needs pushing.
+    *branch = push_node(bounded, memo, scope).data;
+    true
+}
+
 // A branch can contribute at most K rows to the global prefix. The outer
 // operator still merges candidates and applies any offset exactly once.
 fn bound_branches(
@@ -260,30 +322,7 @@ fn bound_branches(
     let mut changed = false;
     let mut orders = orders.into_iter().flatten();
     for branch in inputs {
-        let order = orders.next();
-        if memo
-            .properties(branch, scope)
-            .max_rows
-            .is_some_and(|n| n <= fetch)
-        {
-            continue;
-        }
-        let input = Box::new(branch.take());
-        let bounded = match order {
-            Some(exprs) => LogicalPlan::Limit {
-                input: Box::new(LogicalPlan::Sort { input, exprs }),
-                skip: 0,
-                fetch: Some(fetch),
-            },
-            None => LogicalPlan::Limit {
-                input,
-                skip: 0,
-                fetch: Some(fetch),
-            },
-        };
-        // The subtree was already visited. Only the new bound needs pushing.
-        *branch = push_node(bounded, memo, scope).data;
-        changed = true;
+        changed |= bound_branch(branch, fetch, orders.next(), memo, scope);
     }
     changed
 }

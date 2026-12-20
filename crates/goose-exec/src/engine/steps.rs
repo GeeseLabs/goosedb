@@ -701,24 +701,31 @@ pub(super) fn apply_steps_and_feed_with_fanout(
                 {
                     return Ok(());
                 }
-                return table.probe_with_scratch(&batch, &spec, &mut cur_slice[0], |chunk| {
-                    ctx.check_cancelled()?;
-                    let out_bytes = track_flow_bytes.then(|| {
-                        let b = chunk.decoded_bytes() as u64;
-                        table.metrics.add_output_bytes(b);
-                        b
-                    });
-                    goose_ir::timeline::output(|| (chunk.active_rows(), None));
-                    apply_steps_and_feed_with_fanout(
-                        chunk,
-                        out_bytes,
-                        &steps[idx + 1..],
-                        rest_scratches,
-                        sink,
-                        ctx,
-                        cross_fanout,
-                    )
-                });
+                let tail = &steps[idx + 1..];
+                return table.probe_with_scratch_until(
+                    &batch,
+                    &spec,
+                    &mut cur_slice[0],
+                    || pipeline_limit_exhausted(tail),
+                    |chunk| {
+                        ctx.check_cancelled()?;
+                        let out_bytes = track_flow_bytes.then(|| {
+                            let b = chunk.decoded_bytes() as u64;
+                            table.metrics.add_output_bytes(b);
+                            b
+                        });
+                        goose_ir::timeline::output(|| (chunk.active_rows(), None));
+                        apply_steps_and_feed_with_fanout(
+                            chunk,
+                            out_bytes,
+                            tail,
+                            rest_scratches,
+                            sink,
+                            ctx,
+                            cross_fanout,
+                        )
+                    },
+                );
             }
             StreamStep::NotIn(join) => {
                 let mut visit = |input| {

@@ -716,12 +716,23 @@ impl HashJoinTable {
         scratch: &mut JoinProbeScratch,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
+        self.probe_with_scratch_until(probe_batch, spec, scratch, || false, emit_batch)
+    }
+
+    pub fn probe_with_scratch_until(
+        &self,
+        probe_batch: &RowVector,
+        spec: &ProbeSpec<'_>,
+        scratch: &mut JoinProbeScratch,
+        stop: impl Fn() -> bool,
+        emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
         let t0 = Instant::now();
         let active_in = probe_batch.active_rows();
         self.metrics.add_rows_in(active_in as u64);
         self.metrics.add_batches_in(1);
 
-        if probe_batch.num_rows == 0 || active_in == 0 {
+        if probe_batch.num_rows == 0 || active_in == 0 || stop() {
             self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             return Ok(());
         }
@@ -730,7 +741,7 @@ impl HashJoinTable {
             || (self.join_type == JoinType::Inner && spec.probe_keys.is_empty())
         {
             let compact_probe = probe_batch.compact();
-            return self.probe_cross(&compact_probe, spec, t0, emit_batch);
+            return self.probe_cross(&compact_probe, spec, t0, stop, emit_batch);
         }
 
         let Some(index) = &self.index else {
@@ -1227,6 +1238,8 @@ impl HashJoinTable {
 
     /// Probes a contiguous linear sub-range `pair_range` of the Cartesian product
     /// `0..(compact_probe.num_rows * self.build_batch.num_rows)`.
+    /// Probes a flat `[start, end)` pair range of a keyless cross join, stopping
+    /// early if `stop()` becomes true.
     ///
     /// Callers must pass a compacted `compact_probe` (`selection.is_none()`) and
     /// account for `rows_in` / `batches_in` once per input batch before fanning out.
@@ -1235,11 +1248,12 @@ impl HashJoinTable {
         compact_probe: &RowVector,
         spec: &ProbeSpec<'_>,
         pair_range: std::ops::Range<usize>,
+        stop: impl Fn() -> bool,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
         debug_assert!(compact_probe.selection.is_none());
         let start_ns = GlobalContext::current().monotonic_ns();
-        self.probe_cross_pairs(compact_probe, spec, pair_range, emit_batch, || {
+        self.probe_cross_pairs(compact_probe, spec, pair_range, stop, emit_batch, || {
             GlobalContext::current()
                 .monotonic_ns()
                 .saturating_sub(start_ns)
@@ -1251,18 +1265,24 @@ impl HashJoinTable {
         compact_probe: &RowVector,
         spec: &ProbeSpec<'_>,
         t0: Instant,
+        stop: impl Fn() -> bool,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
         let probe_rows = compact_probe.num_rows;
         let bn = self.build_batch.num_rows;
-        if probe_rows == 0 || bn == 0 {
+        if probe_rows == 0 || bn == 0 || stop() {
             self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             return Ok(());
         }
         // Both counts are below `u32::MAX`, so their product fits in a 64-bit `usize`.
-        self.probe_cross_pairs(compact_probe, spec, 0..probe_rows * bn, emit_batch, || {
-            t0.elapsed().as_nanos() as u64
-        })
+        self.probe_cross_pairs(
+            compact_probe,
+            spec,
+            0..probe_rows * bn,
+            stop,
+            emit_batch,
+            || t0.elapsed().as_nanos() as u64,
+        )
     }
 
     fn probe_cross_pairs(
@@ -1270,6 +1290,7 @@ impl HashJoinTable {
         compact_probe: &RowVector,
         spec: &ProbeSpec<'_>,
         pair_range: std::ops::Range<usize>,
+        stop: impl Fn() -> bool,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
         elapsed_ns: impl Fn() -> u64,
     ) -> exn::Result<(), ExecError> {
@@ -1279,7 +1300,7 @@ impl HashJoinTable {
         let max_pairs = probe_rows.saturating_mul(bn);
         let start = pair_range.start.min(max_pairs);
         let end = pair_range.end.min(max_pairs);
-        if probe_rows == 0 || bn == 0 || start >= end {
+        if probe_rows == 0 || bn == 0 || start >= end || stop() {
             self.metrics.add_wall_ns(elapsed_ns());
             return Ok(());
         }
@@ -1310,9 +1331,9 @@ impl HashJoinTable {
                                        cb: &mut Vec<u32>,
                                        out_p: &mut Vec<u32>,
                                        out_b: &mut Vec<u32>|
-             -> exn::Result<(), ExecError> {
+             -> exn::Result<bool, ExecError> {
                 if cp.is_empty() {
-                    return Ok(());
+                    return Ok(stop());
                 }
                 let cand_batch =
                     assemble_join_batch(compact_probe, &self.build_batch, cp, cb, &cand_assemble)?;
@@ -1322,16 +1343,22 @@ impl HashJoinTable {
                     out_b.push(cb[i]);
                     if out_p.len() >= chunk_limit {
                         emitter.flush(out_p, out_b, false)?;
+                        if stop() {
+                            cp.clear();
+                            cb.clear();
+                            return Ok(true);
+                        }
                     }
                 }
                 cp.clear();
                 cb.clear();
-                Ok(())
+                Ok(stop())
             };
             let mut pr = start / bn;
             let mut br = start % bn;
             let mut remaining = range_len;
-            while remaining > 0 {
+            let mut stopped = false;
+            'residual: while remaining > 0 {
                 let row_rem = remaining.min(bn - br);
                 let pr_u32 = pr as u32;
                 let mut b = br;
@@ -1341,21 +1368,26 @@ impl HashJoinTable {
                     cand_p.resize(cand_p.len() + step, pr_u32);
                     cand_b.extend(b as u32..(b + step) as u32);
                     b += step;
-                    if cand_p.len() >= chunk_limit {
-                        eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)?;
+                    if cand_p.len() >= chunk_limit
+                        && eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)?
+                    {
+                        stopped = true;
+                        break 'residual;
                     }
                 }
                 remaining -= row_rem;
                 pr += 1;
                 br = 0;
             }
-            eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)?;
-            emitter.flush(&mut out_p, &mut out_b, false)?;
+            if !stopped && !eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)? {
+                emitter.flush(&mut out_p, &mut out_b, false)?;
+            }
         } else {
             let mut pr = start / bn;
             let mut br = start % bn;
             let mut remaining = range_len;
-            while remaining > 0 {
+            let mut stopped = false;
+            'cross: while remaining > 0 {
                 let row_rem = remaining.min(bn - br);
                 let pr_u32 = pr as u32;
                 let mut b = br;
@@ -1367,13 +1399,19 @@ impl HashJoinTable {
                     b += step;
                     if out_p.len() >= chunk_limit {
                         emitter.flush(&mut out_p, &mut out_b, false)?;
+                        if stop() {
+                            stopped = true;
+                            break 'cross;
+                        }
                     }
                 }
                 remaining -= row_rem;
                 pr += 1;
                 br = 0;
             }
-            emitter.flush(&mut out_p, &mut out_b, false)?;
+            if !stopped {
+                emitter.flush(&mut out_p, &mut out_b, false)?;
+            }
         }
         emitter.finish_wall_ns(elapsed_ns());
         Ok(())
