@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use goose_dataframe::SessionContext;
-use goose_dataframe::SqlOutput;
+use goose_dataframe::internal::SqlOutput;
 
 use crate::sql_fixture::SqlFixture;
 

@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use goose_dataframe::DataFrameError;
 use goose_dataframe::SessionContext;
-use goose_dataframe::SqlOutput;
+use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionProfile;
 use goose_ir::DataType;
 use goose_ir::Field;

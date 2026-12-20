@@ -19,10 +19,11 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use goose_dataframe::*;
 use goose_exec::ExecutionProfile;
 use goose_io::workspace::TableFormatSpec;
 use goose_ir::ScalarValue;
+
+use crate::prelude::*;
 
 #[test]
 fn explicit_parquet_readers_preserve_worker_configuration_with_and_without_hive() {

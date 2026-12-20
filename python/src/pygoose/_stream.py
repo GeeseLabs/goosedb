@@ -544,8 +544,6 @@ class QueryResult:
         import pyarrow as pa
         return pa.RecordBatchReader.from_stream(self).read_all()
 
-    arrow = to_arrow
-
     def to_polars(self):
         import polars as pl
         frame = pl.from_arrow(self)
@@ -553,12 +551,8 @@ class QueryResult:
             return frame.struct.unnest()
         return frame
 
-    pl = to_polars
-
     def to_pandas(self):
         return self.to_arrow().to_pandas()
-
-    df = to_pandas
 
     def to_pylist(self) -> list[dict[str, object]]:
         names = [field.name for field in self.schema]

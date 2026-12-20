@@ -5,14 +5,15 @@ description: Embed GooseDB natively in Rust with goose-dataframe or in C, C++, G
 
 # Rust & C11 ABI
 
-GooseDB embeds directly into host applications without IPC serialization or background processes. Rust programs call `goose-dataframe` directly, while C, C++, Go, Zig, and Python bindings link against the **12-symbol** panic-safe C11 ABI declared in `crates/goose-dataframe/include/goose.h`.
+GooseDB embeds directly into host applications without IPC serialization or background processes. Rust programs call the minimal 7-type **`goosedb`** facade crate (`Database`, `DatabaseOptions`, `Session`, `SessionOptions`, `QueryStream`, `ExecutionProgressSnapshot`, `Error` / `Result`), while C, C++, Go, Zig, and Python bindings link against the **12-symbol** panic-safe C11 ABI exported by `goose-dataframe::ffi` and declared in `crates/goose-dataframe/include/goose.h`.
 
-## 1. Rust Embedding (`goose-dataframe`)
+## 1. Rust Embedding (`goosedb`)
 
-`goose-dataframe` exposes thread-safe `Arc<Database>` instances, isolated Copy-on-Write `Session` handles, and pull-based `QueryStream` iterators:
+`goosedb` exposes thread-safe `Arc<Database>` instances, isolated Copy-on-Write `Session` handles, and pull-based `QueryStream` iterators:
 
 ```rust
-use goose_dataframe::{Database, DatabaseOptions, ScalarValue, SessionOptions};
+use goosedb::{Database, DatabaseOptions, SessionOptions};
+use goosedb::types::ScalarValue;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open(":memory:", DatabaseOptions::default())?;
@@ -31,18 +32,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     })?;
 
-    let (batches, profile) = reader
-        .query(
-            "SELECT o_orderpriority, SUM(o_totalprice) FROM sample.tpch.orders WHERE o_orderstatus = $status GROUP BY 1",
-            &[("status", ScalarValue::Utf8("F".into()))],
-        )?
-        .collect_with_profile()?;
+    let mut stream = reader.query(
+        "SELECT o_orderpriority, SUM(o_totalprice) FROM sample.tpch.orders WHERE o_orderstatus = $status GROUP BY 1",
+        &[("status", ScalarValue::Utf8("F".into()))],
+    )?;
+    let mut rows = 0;
+    while let Some(batch) = stream.next_batch()? {
+        rows += batch.active_rows();
+    }
 
     println!(
-        "batches={}, rows_scanned={}, operators={}",
-        batches.len(),
+        "rows={}, rows_scanned={}",
+        rows,
         reader.progress().rows_scanned,
-        profile.len(),
     );
     Ok(())
 }

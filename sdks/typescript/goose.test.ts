@@ -37,10 +37,17 @@ test("negotiates typed NDJSON, preserves affinity and cancels a submitted job", 
       const body = JSON.parse(Buffer.concat(chunks).toString());
       assert.match(body.idempotency_key, /^[a-f0-9-]{36}$/);
       if (body.sql === "invalid") {
-        res.writeHead(400).end(JSON.stringify({error: "unknown mode", error_code: "invalid_sql"}));
+        res.writeHead(400).end(JSON.stringify({error: {code: "invalid_sql", message: "unknown mode", retryable: false}}));
         return;
       }
-      if (body.sql === "wait") assert.equal(body.stage_execution_mode, "batch");
+      if (body.sql === "busy") {
+        res.writeHead(429).end(JSON.stringify({error: {code: "quota_exceeded", message: "try later", retryable: true}}));
+        return;
+      }
+      if (body.sql === "wait") {
+        assert.equal(body.stage_execution_mode, "batch");
+        assert.deepEqual(body.limits, {timeout_ms: 5000, memory_limit: 1048576, max_scan_bytes: 2097152, max_inflight_reads: 4});
+      }
       running = body.sql === "running" || body.sql === "wait";
     } else if (req.method === "GET") {
       assert.equal(req.url, "/api/v1/jobs/job_7?wait_ms=5000");
@@ -57,11 +64,25 @@ test("negotiates typed NDJSON, preserves affinity and cancels a submitted job", 
   t.after(() => {server.closeAllConnections(); server.close();});
   const endpoint = "http://127.0.0.1:" + (server.address() as {port:number}).port;
   const client = connect({endpoint, token:"fixture"});
+  assert.equal("sql" in client, false);
+  assert.equal("request" in client, false);
   assert.deepEqual(await client.query("select"), [{v:9223372036854775807n, v_2:2n, d:"1.2300", json:{v:9,a:[9007199254740993n]}}]);
   await assert.rejects(client.submit("select", {params:{v:[NaN]}}), /Non-finite/);
   await assert.rejects(client.submit("select", {params:{v:Infinity}}), /Non-finite/);
-  assert.equal((await (await client.submit("wait", {stageExecutionMode:"batch"})).wait()).state, "SUCCEEDED");
-  await assert.rejects(client.submit("invalid"), /400.*invalid_sql.*unknown mode/);
+  assert.equal((await (await client.submit("wait", {
+    stageExecutionMode: "batch",
+    limits: {timeoutMs: 5000, memoryLimit: 1048576, maxScanBytes: 2097152, maxInflightReads: 4},
+  })).wait()).state, "SUCCEEDED");
+  await assert.rejects(client.submit("invalid"), (err: unknown) => {
+    assert.ok(err instanceof Error && /400.*invalid_sql.*unknown mode/.test(err.message));
+    assert.equal((err as {retryable?: boolean}).retryable, false);
+    return true;
+  });
+  await assert.rejects(client.submit("busy"), (err: unknown) => {
+    assert.ok(err instanceof Error && /429.*quota_exceeded.*try later/.test(err.message));
+    assert.equal((err as {retryable?: boolean}).retryable, true);
+    return true;
+  });
   const ac = new AbortController();
   const job = await client.submit("running", {signal:ac.signal});
   ac.abort();
@@ -126,4 +147,27 @@ test("a failed wait releases the caller's abort listener", async t => {
   await assert.rejects(job.wait(), /fetch failed/);
   assert.equal(job.state, "RUNNING");
   assert.ok(!getEventListeners(ac.signal, "abort").includes(onAbort));
+});
+
+test("JobHandle.wait(signal) aborts an in-flight poll immediately", async t => {
+  let pollStarted!: () => void;
+  const polling = new Promise<void>(resolve => { pollStarted = resolve; });
+  const server = http.createServer((req, res) => {
+    if (req.method === "POST") {
+      res.end(JSON.stringify({state: "RUNNING", job_id: "job_10", progress: {}, schema: []}));
+      return;
+    }
+    // Hold the long-poll open until the caller aborts wait(signal).
+    pollStarted();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const endpoint = "http://127.0.0.1:" + (server.address() as {port: number}).port;
+  const job = await connect({endpoint}).submit("running");
+  const waitAc = new AbortController();
+  const waiting = job.wait(waitAc.signal);
+  await polling;
+  waitAc.abort(new Error("caller-wait-aborted"));
+  await assert.rejects(waiting, /caller-wait-aborted/);
 });

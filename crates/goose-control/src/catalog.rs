@@ -22,11 +22,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use goose_dataframe::SessionContext;
-use goose_dataframe::StorageCredentials;
 use goose_exec::ExecutionConfig;
 use goose_io::IcebergTableSource;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
+use goose_io::credentials::StorageCredentials;
 use goose_io::discover_parquet_files;
 use goose_io::iceberg::metadata::IcebergTableMetadata;
 use goose_io::iceberg::metadata::is_iceberg_table_dir;
@@ -91,7 +91,7 @@ pub struct FieldDto {
     pub nullable: bool,
 }
 
-pub use goose_dataframe::format_ir_data_type as format_data_type;
+pub use goose_dataframe::internal::format_ir_data_type as format_data_type;
 
 pub fn schema_to_field_dtos(schema: &Schema) -> Vec<FieldDto> {
     schema
@@ -673,7 +673,7 @@ impl ControlCatalog {
 
     pub(crate) fn fork_for_session(
         &self,
-        baseline: Arc<goose_dataframe::RuntimeContext>,
+        baseline: Arc<goose_dataframe::internal::RuntimeContext>,
         local_roots: &[PathBuf],
         bootstrap: Option<&SessionContext>,
         server_session: bool,

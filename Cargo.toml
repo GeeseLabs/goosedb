@@ -31,6 +31,7 @@ members = [
   "crates/goose-io",
   "crates/goose-exec",
   "crates/goose-dataframe",
+  "crates/goosedb",
   "crates/goose-control",
   "crates/goose-cli",
   "crates/goose-test-utils",
@@ -82,6 +83,7 @@ goose-types = { path = "crates/goose-types", version = "0.1.0" }
 goose-value = { path = "crates/goose-value", version = "0.1.0" }
 goose-variant = { path = "crates/goose-variant", version = "0.1.0" }
 goose-vector = { path = "crates/goose-vector", version = "0.1.0" }
+goosedb = { path = "crates/goosedb", version = "0.1.0" }
 
 annotate-snippets = "0.12"
 anyhow = "1"

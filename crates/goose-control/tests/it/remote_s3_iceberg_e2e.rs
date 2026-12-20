@@ -619,7 +619,7 @@ read_only=false"#
     .unwrap();
     for out in [direct_out, encoded_out] {
         match out {
-            goose_dataframe::SqlOutput::Rows { batches, .. } => {
+            goose_dataframe::internal::SqlOutput::Rows { batches, .. } => {
                 assert_eq!(batches.len(), 1);
                 let row = batches[0].compact().get_row(0);
                 assert_eq!(row[0], ScalarValue::Int64(2));
@@ -669,7 +669,7 @@ read_only=false"#
     .unwrap();
     assert_eq!(file_rows.1.rows, vec![vec![json!(2), json!(42)]]);
     match file_rows.0 {
-        goose_dataframe::SqlOutput::Rows { batches, .. } => {
+        goose_dataframe::internal::SqlOutput::Rows { batches, .. } => {
             let row = batches[0].compact().get_row(0);
             assert_eq!(row[0], ScalarValue::Int64(2));
             assert_eq!(row[1], ScalarValue::Int64(42));
@@ -796,13 +796,13 @@ read_only=false"#
         let ctx1 = SessionContext::new().with_storage_credentials(ep1_creds);
         let ctx2 = SessionContext::new().with_storage_credentials(ep2_creds);
         let r1 = match ctx1.fork().execute_etl_sql(&shared_sql).unwrap() {
-            goose_dataframe::SqlOutput::Rows { batches, .. } => {
+            goose_dataframe::internal::SqlOutput::Rows { batches, .. } => {
                 batches[0].compact().get_row(0)[0].clone()
             }
             other => panic!("Unexpected output: {other:?}"),
         };
         let r2 = match ctx2.fork().execute_etl_sql(&shared_sql).unwrap() {
-            goose_dataframe::SqlOutput::Rows { batches, .. } => {
+            goose_dataframe::internal::SqlOutput::Rows { batches, .. } => {
                 batches[0].compact().get_row(0)[0].clone()
             }
             other => panic!("Unexpected output: {other:?}"),
@@ -971,7 +971,7 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
     use std::time::Duration;
     use std::time::UNIX_EPOCH;
 
-    use goose_dataframe::SqlOutput;
+    use goose_dataframe::internal::SqlOutput;
     use goose_io::iceberg::expire_snapshots_location;
     use goose_ir::GlobalContext;
 
@@ -1168,7 +1168,7 @@ async fn remote_s3_iceberg_metadata_tables_and_maintenance_receipts() {
     use std::time::Duration;
     use std::time::UNIX_EPOCH;
 
-    use goose_dataframe::SqlOutput;
+    use goose_dataframe::internal::SqlOutput;
     use goose_io::iceberg::expire_snapshots_location;
     use goose_ir::GlobalContext;
 

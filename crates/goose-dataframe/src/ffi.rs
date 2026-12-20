@@ -25,12 +25,12 @@ use std::ptr;
 use std::sync::Arc;
 use std::thread::LocalKey;
 
+use goose_io::ArrowArray;
+use goose_io::ArrowArrayStream;
+use goose_io::ArrowSchema;
 use goose_io::arrow_ffi::catch_ffi_panic;
 use parking_lot::Mutex;
 
-use crate::ArrowArray;
-use crate::ArrowArrayStream;
-use crate::ArrowSchema;
 use crate::DataFrameError;
 use crate::Database;
 use crate::DatabaseOptions;

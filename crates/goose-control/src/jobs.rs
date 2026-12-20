@@ -219,6 +219,7 @@ pub struct JobRequest {
     /// Optional upstream materialized job results bound as read-only cell tables (`alias ->
     /// job_id`).
     pub inputs: BTreeMap<String, String>,
+    pub read_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -241,6 +242,8 @@ pub(crate) struct JobEnvelope {
     /// job_id`).
     #[serde(default)]
     inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    read_only: bool,
 }
 
 impl TryFrom<JobEnvelope> for JobRequest {
@@ -256,6 +259,7 @@ impl TryFrom<JobEnvelope> for JobRequest {
             result_mode: wire.result_mode,
             stage_execution_mode: wire.stage_execution_mode,
             inputs: wire.inputs,
+            read_only: wire.read_only,
             ..Default::default()
         }
         .with_remote_workspace(wire.workspace)
@@ -1827,6 +1831,12 @@ impl JobManager {
                 return Err(invalid_job_syntax(statement, &req.sql, primary).into());
             }
             let read_only = goose_sql::validate_read_only_sql(statement).is_ok();
+            if req.read_only && !read_only {
+                return Err(ControlError::access_denied(
+                    "Session is read-only; only read-only queries are allowed",
+                )
+                .into());
+            }
             if stream && !read_only {
                 return Err(ControlError::invalid_sql(
                     "stream_arrow requires a single read-only statement",

@@ -286,14 +286,16 @@ class RemoteHttpTest(unittest.TestCase):
     def test_http_errors_keep_status_and_code(self):
         cases = [
             (400, {"error": {"code": "invalid_sql", "message": "bad <sql>", "retryable": False}}, "invalid_sql",
-             "Goose returned HTTP 400 [invalid_sql]: bad <sql>"),
-            (401, {"error": "missing token"}, None, "Goose returned HTTP 401: missing token"),
-            (502, b"<html>bad gateway</html>", None, "Goose returned HTTP 502"),
-            (503, b'{"error":', None, "Goose returned HTTP 503"),
-            (500, {"error": "x" * (70 * 1024)}, None, "Goose returned HTTP 500"),
-            (500, [1, 2], None, "Goose returned HTTP 500"),
+             "Goose returned HTTP 400 [invalid_sql]: bad <sql>", False),
+            (429, {"error": {"code": "quota_exceeded", "message": "busy", "retryable": True}}, "quota_exceeded",
+             "Goose returned HTTP 429 [quota_exceeded]: busy", True),
+            (401, {"error": "missing token"}, None, "Goose returned HTTP 401: missing token", False),
+            (502, b"<html>bad gateway</html>", None, "Goose returned HTTP 502", True),
+            (503, b'{"error":', None, "Goose returned HTTP 503", True),
+            (500, {"error": "x" * (70 * 1024)}, None, "Goose returned HTTP 500", False),
+            (500, [1, 2], None, "Goose returned HTTP 500", False),
         ]
-        for status, body, code, message in cases:
+        for status, body, code, message, retryable in cases:
             with self.subTest(status=status, body=str(body)[:20]):
                 coordinator = self.serve(lambda h, _, s=status, b=body: send(h, s, b))
                 with goose.connect(coordinator.url) as db:
@@ -303,6 +305,22 @@ class RemoteHttpTest(unittest.TestCase):
                 self.assertEqual(str(error), message)
                 self.assertEqual(error.status, status)
                 self.assertEqual(error.code, code)
+                self.assertEqual(error.retryable, retryable)
+
+    def test_flock_read_only_propagates_to_job_payload(self):
+        coordinator = self.serve(lambda h, _: send(h, 200, {
+            "job_id": "job_9", "state": "SUCCEEDED", "coordinator_id": "sg-1"}))
+        with goose.connect("flock://analytics", compute={"analytics": coordinator.url}, read_only=True) as db:
+            self.assertTrue(db.read_only)
+            db.submit("SELECT 1")
+            resumed = db.resume("job_9", coordinator_id="sg-1")
+            self.assertTrue(resumed._session.read_only)
+            with self.assertRaises(goose.GooseError):
+                resumed.sql("CREATE TABLE blocked AS SELECT 1 AS x")
+        posts = [req for req in coordinator.requests if req[0] == "POST"]
+        self.assertEqual(len(posts), 2)
+        self.assertTrue(posts[0][3].get("read_only"))
+        self.assertTrue(posts[1][3].get("read_only"))
 
     def test_malformed_job_records_raise_goose_error(self):
         for body in (b"", b"not json", b"[]", b"null", b'{"job_id": "job_1"}', b'{"state": "RUNNING"}',

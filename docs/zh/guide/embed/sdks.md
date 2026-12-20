@@ -12,38 +12,40 @@ GooseDB 在源码仓库中提供零第三方运行时依赖的 TypeScript（`sdk
 
 ## TypeScript 客户端（`sdks/typescript`，Node.js 24+）
 
-TypeScript 客户端基于 `Node.js 24+` 原生 `fetch` 与 `JSON.rawJSON` 实现，无任何外部 npm 运行时依赖。可直接流式遍历 `db.sql(...)`，使用 `db.query(...)` 一次性收集结果数组，或通过 `db.submit(...)` 获取异步 `JobHandle`：
+TypeScript 客户端基于 `Node.js 24+` 原生 `fetch` 与 `JSON.rawJSON` 实现，无任何外部 npm 运行时依赖。使用 `db.query(...)` 一次性收集结果数组，或通过 `db.submit(...)` 获取异步 `JobHandle` 并流式遍历 `job.result()`：
 
 ```ts
 import { connect, GooseHttpError } from "./sdks/typescript/goose.ts";
 
 const db = connect({
-  endpoint: process.env.GOOSE_ENDPOINT ?? "http://127.0.0.1:8080",
+  endpoint: process.env.GOOSE_CONNECT ?? "http://127.0.0.1:8080",
   token: process.env.GOOSE_TOKEN ?? "goose-dev-token",
-  workspace: { use: "sample.tpch" },
+  workspace: { defaults: { catalog: "sample.tpch" } },
 });
 
 const controller = new AbortController();
 
 try {
-  for await (const row of db.sql(
+  const job = await db.submit(
     "SELECT r_regionkey, r_name FROM region WHERE r_regionkey >= $min_key ORDER BY 1",
     {
       params: { min_key: 1n }, // bigint 参数通过 JSON.rawJSON 无损序列化
       signal: controller.signal,
       stageExecutionMode: "interactive",
+      limits: { timeoutMs: 15_000 },
     },
-  )) {
+  );
+  for await (const row of job.result(controller.signal)) {
     console.log(row.r_regionkey, row.r_name);
   }
 } catch (err) {
   if (err instanceof GooseHttpError) {
-    console.error(`HTTP ${err.status} [${err.code ?? "unknown"}]: ${err.detail}`);
+    console.error(`HTTP ${err.status} [${err.code ?? "unknown"}] retryable=${err.retryable}: ${err.detail}`);
   }
 }
 ```
 
-- **异步作业控制**：`db.submit(sql, options)` 返回 `JobHandle`，提供 `jobId`、`state`、`progress()`、`wait()`、`result()` 与 `cancel()`。
+- **异步作业控制**：`db.submit(sql, options)` 返回 `JobHandle`，提供 `jobId`、`state`、`progress(signal?)`、`wait(signal?)`、`result(signal?)` 与 `cancel()`。
 - **中断即取消**：传入 `AbortSignal` 后，一旦触发 `abort()`（包括在 `submit()` 尚未收到响应期间触发），客户端会立即拒绝 Promise 并在拿到作业 ID 后自动向 Coordinator 发送远端取消请求。
 
 ## Go 客户端（`github.com/GeeseLabs/GooseDB/sdks/go`，Go 1.22+）
@@ -78,7 +80,7 @@ func main() {
 	db, err := goose.Connect(
 		"http://127.0.0.1:8080",
 		goose.WithToken(os.Getenv("GOOSE_TOKEN")),
-		goose.WithWorkspace(map[string]any{"use": "sample.tpch"}),
+		goose.WithWorkspace(map[string]any{"defaults": map[string]any{"catalog": "sample.tpch"}}),
 	)
 	if err != nil {
 		log.Fatal(err)

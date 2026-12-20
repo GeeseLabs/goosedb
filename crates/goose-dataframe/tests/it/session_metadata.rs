@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use goose_dataframe::*;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -23,6 +22,7 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use crate::WorkspaceTestExt;
+use crate::prelude::*;
 use crate::sql_fixture::SqlFixture;
 
 #[test]

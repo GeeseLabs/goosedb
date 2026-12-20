@@ -42,12 +42,14 @@ class ImportContractTest(unittest.TestCase):
             import pygoose
             loaded = [m for m in ("http.client", "ssl", "email.parser") if m in sys.modules]
             print("loaded:" + ",".join(loaded))
-            print("names:" + ",".join(sorted(n for n in ("Job", "RemoteSession") if hasattr(pygoose, n))))
+            print("names:" + ",".join(sorted(n for n in ("Flock", "RemoteSession") if hasattr(pygoose, n))))
+            print("has_job:" + str(hasattr(pygoose, "Job")))
         """ % str(SRC))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("loaded:", result.stdout)
         self.assertEqual(result.stdout.strip().splitlines()[0], "loaded:")
-        self.assertIn("names:Job,RemoteSession", result.stdout)
+        self.assertIn("names:Flock,RemoteSession", result.stdout)
+        self.assertIn("has_job:False", result.stdout)
 
     def test_unloadable_library_fails_at_import_with_the_path(self):
         missing = Path("/nonexistent/does-not-exist.so")

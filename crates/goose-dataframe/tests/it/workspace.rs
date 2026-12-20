@@ -22,7 +22,7 @@ use std::time::UNIX_EPOCH;
 
 use goose_dataframe::Database;
 use goose_dataframe::SessionContext;
-use goose_dataframe::SqlOutput;
+use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_io::workspace::TrustPosture::*;
 use goose_io::workspace::WorkspaceFormat;

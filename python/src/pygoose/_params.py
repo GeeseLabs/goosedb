@@ -29,7 +29,7 @@ from ._ffi import ArrowArray, ArrowSchema, ArrayPointer, SchemaPointer
 _SQL_TOKEN = re.compile(
     r"""--[^\r\n]*|/\*|(?<!\w)[eE]'(?:\\.|''|[^'\\])*'|(?:'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`)|"""
     r"""(?<![\w$])(?:\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$)|::|"""
-    r"""(?<![\w$])\$[a-zA-Z_0-9]+|:[a-zA-Z_][a-zA-Z_0-9]*|\?|;|\[|\]"""
+    r"""(?<![\w$])\$[a-zA-Z_0-9]+|:[a-zA-Z_][a-zA-Z_0-9]*|:[0-9]+|;|\[|\]"""
 )
 
 
@@ -69,12 +69,12 @@ def _tokens(sql):
                 subscripts.append(token == "[" and can_subscript)
             elif token in ("]", ")") and subscripts:
                 subscripts.pop()
-            if token != "::" and token[0] in "$:?;" and not (
+            if token != "::" and token[0] in "$:;" and not (
                 token.startswith(":") and subscripts and subscripts[-1]
             ):
                 yield match
             can_subscript = (
-                token in ("]", ")", "?") or token[0] in "$:'\"`" or token[0].isdecimal()
+                token in ("]", ")") or token[0] in "$:'\"`" or token[0].isdecimal()
                 or token.isidentifier() and token.upper() not in _ARRAY_PREFIX
             )
 
@@ -193,11 +193,23 @@ def _binding(value, remote):
     return value, "{}"
 
 
+def _reject_colon_placeholder(token):
+    raise ValueError(f"Colon placeholder '{token}' is not supported; use '${token[1:]}' instead")
+
+
 def referenced_params(sql, params):
     """Keep unused local bindings out of a routed SQL request."""
     if not isinstance(params, Mapping):
         return params
-    used = {m.group()[1:] for m in _tokens(sql) if m.group()[0] in "$:"}
+    used = set()
+    for match in _tokens(sql):
+        token = match.group()
+        if token.startswith(":"):
+            name = token[1:]
+            if name in params or name.isdigit():
+                _reject_colon_placeholder(token)
+        elif token.startswith("$"):
+            used.add(token[1:])
     return {name: value for name, value in params.items() if name in used}
 
 
@@ -211,38 +223,32 @@ def prepare(sql, params, *, remote=False):
         params = {str(i): value for i, value in enumerate(params, 1)}
     bindings = {name: _binding(value, remote) for name, value in params.items()}
     values = {name: value for name, (value, _) in bindings.items()}
-    if not positional and all(wrapper == "{}" for _, wrapper in bindings.values()):
+    needs_rewrite = positional or any(wrapper != "{}" for _, wrapper in bindings.values())
+    if not needs_rewrite and ":" not in sql:
         return sql, values
     parts = []
-    copied = count = 0
+    copied = 0
     positional_names = set()
-    numbered = False
     for match in _tokens(sql):
         token = match.group()
         if token == ";":
             continue
-        if token == "?":
-            if not positional:
-                raise ValueError("question-mark parameters require a sequence")
-            if numbered:
-                raise ValueError("Cannot mix question-mark and numbered parameters")
-            count += 1
-            name = str(count)
-        else:
-            name = token[1:]
-            if positional and token.startswith("$") and name.isdigit():
-                if count:
-                    raise ValueError("Cannot mix question-mark and numbered parameters")
-                numbered = True
+        name = token[1:]
+        if token.startswith(":"):
+            if name in bindings or name.isdigit():
+                _reject_colon_placeholder(token)
+            continue
         if positional:
-            if name not in bindings:
+            if not name.isdigit() or name not in bindings:
                 raise ValueError("positional parameter count does not match SQL")
             positional_names.add(name)
-        if name in bindings:
+        if needs_rewrite and name in bindings:
             parts.extend((sql[copied:match.start()], " " + bindings[name][1].format("$" + name) + " "))
             copied = match.end()
     if positional and positional_names != params.keys():
         raise ValueError("positional parameter count does not match SQL")
+    if not needs_rewrite:
+        return sql, values
     parts.append(sql[copied:])
     return "".join(parts), values
 

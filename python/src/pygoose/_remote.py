@@ -118,9 +118,12 @@ class _HttpError(GooseError):
         if nested is not None:
             self.code = nested.get("code")
             self.reason = nested.get("message")
+            retryable = nested.get("retryable")
+            self.retryable = retryable if isinstance(retryable, bool) else status in (429, 502, 503, 504)
         else:
             self.code = detail.get("error_code") if isinstance(detail, dict) else None
             self.reason = detail.get("error") if isinstance(detail, dict) else None
+            self.retryable = status in (429, 502, 503, 504)
         message = f"Goose returned HTTP {status}"
         if isinstance(self.reason, str):
             if isinstance(self.code, str):
@@ -153,7 +156,9 @@ class _ResultBody:
 
 class RemoteSession:
     def __init__(self, uri, *, token: str | Callable[[], str] | None = None, workspace=None, tenant_id=None, timeout=30,
-                 tls_ca_file=None, ssl_context=None):
+                 tls_ca_file=None, ssl_context=None, read_only: bool = False):
+        if not isinstance(read_only, bool):
+            raise TypeError("Expected read_only to be a bool")
         endpoint = urlsplit(uri)
         if (endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.username is not None
                 or endpoint.password is not None or endpoint.fragment or endpoint.query):
@@ -162,10 +167,15 @@ class RemoteSession:
             raise ValueError("Specify one TLS trust configuration")
         self._endpoint, self._token, self.timeout = endpoint, token, timeout
         self.tenant_id = tenant_id
+        self._read_only = read_only
         self._tls = ssl_context or (ssl.create_default_context(cafile=tls_ca_file) if endpoint.scheme == "https" else None)
         self._workspace = workspace_spec(workspace)
         self._coordinator = self._last_job = None
         self._closed = False
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
 
     def __enter__(self):
         if self._closed:
@@ -178,10 +188,13 @@ class RemoteSession:
     def close(self):
         self._closed = True
 
-    def session(self, *, workspace=None, tenant_id=None):
+    def session(self, *, workspace=None, tenant_id=None, read_only: bool = False):
+        if not isinstance(read_only, bool):
+            raise TypeError("Expected read_only to be a bool")
         with_options = copy.copy(self)
         with_options._last_job = None
         with_options._workspace = copy.deepcopy(self._workspace) if workspace is None else workspace_spec(workspace)
+        with_options._read_only = self._read_only or read_only
         if tenant_id is not None:
             with_options.tenant_id = tenant_id
         if self._closed:
@@ -356,9 +369,13 @@ class RemoteSession:
                 raise TypeError("Expected limits to be a dict")
             payload["limits"] = dict(limits)
         if write_origin is not None:
+            if self._read_only:
+                raise GooseError("Read-only session does not allow write_origin")
             if not isinstance(write_origin, (str, dict)):
                 raise TypeError("Expected write_origin to be a str or dict")
             payload["write_origin"] = write_origin
+        if self._read_only:
+            payload["read_only"] = True
         if params is not None:
             payload["params"] = params
         if self._workspace is not None:
@@ -396,8 +413,6 @@ class RemoteSession:
             limits=limits,
             write_origin=write_origin,
         ).result()
-
-    execute = sql
 
     def cursor(self):
         return Cursor(self)

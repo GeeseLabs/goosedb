@@ -611,9 +611,9 @@ impl SessionContext {
         std::iter::once(None).chain(self.active_directory_namespace(mount).map(Some))
     }
 
-    pub(crate) fn catalog_metadata(&self) -> crate::CatalogMetadata {
+    pub(crate) fn catalog_metadata(&self) -> crate::internal::CatalogMetadata {
         let _context = self.enter_context();
-        let mut metadata = crate::CatalogMetadata::default();
+        let mut metadata = crate::internal::CatalogMetadata::default();
         let mut registered = self.registered_catalog();
         registered.retain(|name, _| self.visible_table(name));
         for mount in self

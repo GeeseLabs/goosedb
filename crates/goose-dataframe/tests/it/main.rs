@@ -32,6 +32,13 @@ mod iceberg_diff_sql;
 mod iceberg_metadata_tables;
 mod iceberg_time_travel;
 mod internals;
+pub(crate) mod prelude {
+    pub use goose_dataframe::internal::*;
+    pub use goose_dataframe::*;
+    pub use goose_exec::ExecutionConfig;
+    pub use goose_io::credentials::StorageCredentials;
+    pub use goose_ir::SinkFormat;
+}
 #[path = "../../../goose-test-utils/src/sql_fixture.rs"]
 pub mod sql_fixture;
 #[path = "../../../goose-test-utils/src/test_dir.rs"]
@@ -67,7 +74,7 @@ impl WorkspaceTestExt for goose_dataframe::SessionContext {
 fn fixture_output(
     ctx: &goose_dataframe::SessionContext,
     sql: &str,
-) -> exn::Result<goose_dataframe::SqlOutput, goose_dataframe::DataFrameError> {
+) -> exn::Result<goose_dataframe::internal::SqlOutput, goose_dataframe::DataFrameError> {
     sql_fixture::SqlFixture::fixture_output(ctx, sql)
 }
 

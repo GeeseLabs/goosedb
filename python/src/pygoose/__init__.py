@@ -29,7 +29,19 @@ from . import _ffi
 from typing import TYPE_CHECKING, Callable as _Callable
 
 from ._cursor import Cursor
-from ._ffi import GooseError
+from ._ffi import (
+    DataError,
+    DatabaseError,
+    Error,
+    GooseError,
+    IntegrityError,
+    InterfaceError,
+    InternalError,
+    NotSupportedError,
+    OperationalError,
+    ProgrammingError,
+    Warning,
+)
 from ._params import referenced_params as _referenced_params
 from ._params import Parameters as _Parameters, prepare as _prepare, statements as _statements, read_sources as _read_sources
 from ._frames import Arguments as _Arguments, TableBinding as _TableBinding, ArrayReader as _ArrayReader
@@ -39,9 +51,38 @@ from ._workspace import embedded_workspace as _workspace
 if TYPE_CHECKING:  # resolved lazily at runtime, but visible to type checkers
     from .compute import FlockSession
     from .flock import Flock
-    from ._remote import Job, RemoteSession
+    from ._remote import RemoteSession
 
-__all__ = ["Flock", "GooseError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField", "Session", "connect", "sql", "version"]
+apilevel = "2.0"
+threadsafety = 1
+# Parameter placeholders use $1, $2, ... for positional sequences and $name for mappings.
+paramstyle = "numeric_dollar"
+
+__all__ = [
+    "DataError",
+    "Database",
+    "DatabaseError",
+    "Error",
+    "Flock",
+    "GooseError",
+    "IntegrityError",
+    "InterfaceError",
+    "InternalError",
+    "NotSupportedError",
+    "OperationalError",
+    "ProgrammingError",
+    "QueryResult",
+    "RemoteSession",
+    "SchemaField",
+    "Session",
+    "Warning",
+    "apilevel",
+    "connect",
+    "paramstyle",
+    "sql",
+    "threadsafety",
+    "version",
+]
 
 
 def __dir__() -> list[str]:
@@ -54,7 +95,7 @@ def __getattr__(name: str):
     if name == "Flock":
         from . import flock
         return getattr(flock, name)
-    if name in ("Job", "RemoteSession"):
+    if name == "RemoteSession":
         from . import _remote
 
         return getattr(_remote, name)
@@ -219,7 +260,7 @@ class Session(_Handle):
     def _connection(self, name, *, coordinator_id=None):
         from .compute import _connection
         key = name.rstrip("/") if isinstance(name, str) else name
-        return _connection(self._compute.get(key), name, coordinator_id=coordinator_id)
+        return _connection(self._compute.get(key), name, coordinator_id=coordinator_id, read_only=self._read_only)
 
     def _submit_remote(self, statement, params, *, stream):
         self._last_remote = None
@@ -320,8 +361,6 @@ class Session(_Handle):
                     stream.release(_C.byref(stream))
                 raise
             return QueryResult(stream)
-
-    execute = sql
 
     def cursor(self):
         return Cursor(self)
@@ -453,8 +492,6 @@ class Database(_Handle):
     def sql(self, sql, params=None):
         return self._default.sql(sql, params)
 
-    execute = sql
-
     def cursor(self):
         return Cursor(self)
 
@@ -481,6 +518,11 @@ def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_thre
             token: str | _Callable[[], str] | None = None,
             timeout=30, tls_ca_file=None, ssl_context=None, compute=None,
             flock: str | Flock | None = None) -> Database | RemoteSession | FlockSession:
+    if isinstance(uri, str) and uri.startswith("flock://"):
+        if flock is not None:
+            raise ValueError("Specify either a flock:// URI or flock=..., not both")
+        flock = uri.removeprefix("flock://")
+        uri = ":memory:"
     if flock is not None:
         if (uri != ":memory:" or not allow_local_paths or timeout != 30 or
                 any(v is not None for v in (workspace, memory_limit_bytes, num_threads, scratch_dir,
@@ -490,12 +532,13 @@ def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_thre
 
         return FlockSession(flock, compute, read_only=read_only)
     if isinstance(uri, str) and uri.startswith(("http://", "https://")):
-        if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, compute)) or read_only or not allow_local_paths:
+        if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, compute)) or not allow_local_paths:
             raise ValueError("Embedded session options cannot be applied to a remote coordinator")
         from ._remote import RemoteSession
 
         return RemoteSession(uri, workspace=workspace, token=token, tenant_id=tenant_id,
-                             timeout=timeout, tls_ca_file=tls_ca_file, ssl_context=ssl_context)
+                             timeout=timeout, tls_ca_file=tls_ca_file, ssl_context=ssl_context,
+                             read_only=read_only)
     if any(v is not None for v in (token, tls_ca_file, ssl_context)):
         raise ValueError("HTTP credentials and TLS configuration require a remote endpoint")
     return Database(uri, workspace=workspace, memory_limit_bytes=memory_limit_bytes, num_threads=num_threads,

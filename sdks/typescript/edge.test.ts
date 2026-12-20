@@ -78,9 +78,6 @@ test("a replacement serves durable status and rows while mutations stay pinned",
   for await (const row of handle.result()) rows.push(row);
   assert.deepEqual(rows, [{n: "ok"}]);
   await assert.rejects(handle.cancel(), /coordinator changed/);
-  await assert.rejects(client.request("POST", "", {
-    coordinator: "coord-A", body: JSON.stringify({inputs: {prior: handle.jobId}}),
-  }), /coordinator changed/);
 });
 
 test("decodes NULL, non-finite floats, 64-bit integers and exact decimals", async t => {
@@ -138,7 +135,7 @@ test("returns no rows for an empty stream and streams a large result", async t =
     res.end();
   }));
   let seen = 0;
-  for await (const row of large.sql("select")) {
+  for await (const row of (await large.submit("select")).result()) {
     assert.equal(row.n, BigInt(seen) * 2n ** 21n);
     seen++;
   }
@@ -161,23 +158,24 @@ test("rejects malformed, truncated and mislabelled result bodies", async t => {
 });
 
 test("reports HTTP failures as GooseHttpError and never follows redirects", async t => {
-  const cases: [number, string, string | undefined, string | undefined, RegExp][] = [
-    [400, JSON.stringify({error: {code: "invalid_sql", message: "bad <sql>", retryable: false}}), "invalid_sql", "bad <sql>", /^Goose HTTP 400 \[invalid_sql\]: bad <sql>$/],
-    [400, JSON.stringify({error: {code: "invalid_request", message: "Invalid JSON", retryable: false}}), "invalid_request", "Invalid JSON", /^Goose HTTP 400 \[invalid_request\]: Invalid JSON$/],
-    [503, JSON.stringify({error: {code: "transport", message: "Coordinator is draining", retryable: true}}), "transport", "Coordinator is draining", /^Goose HTTP 503 \[transport\]: Coordinator is draining$/],
-    [404, JSON.stringify({error: {code: "not_found", message: "Unknown job", retryable: false}}), "not_found", "Unknown job", /^Goose HTTP 404 \[not_found\]: Unknown job$/],
-    [401, JSON.stringify({error: "missing token"}), undefined, "missing token", /^Goose HTTP 401: missing token$/],
-    [502, "<html>bad gateway</html>", undefined, undefined, /^Goose HTTP 502$/],
-    [503, '{"error":', undefined, undefined, /^Goose HTTP 503$/],
-    [500, JSON.stringify({error: "x".repeat(70 * 1024)}), undefined, undefined, /^Goose HTTP 500$/],
+  const cases: [number, string, string | undefined, string | undefined, boolean, RegExp][] = [
+    [400, JSON.stringify({error: {code: "invalid_sql", message: "bad <sql>", retryable: false}}), "invalid_sql", "bad <sql>", false, /^Goose HTTP 400 \[invalid_sql\]: bad <sql>$/],
+    [400, JSON.stringify({error: {code: "invalid_request", message: "Invalid JSON", retryable: false}}), "invalid_request", "Invalid JSON", false, /^Goose HTTP 400 \[invalid_request\]: Invalid JSON$/],
+    [503, JSON.stringify({error: {code: "transport", message: "Coordinator is draining", retryable: true}}), "transport", "Coordinator is draining", true, /^Goose HTTP 503 \[transport\]: Coordinator is draining$/],
+    [404, JSON.stringify({error: {code: "not_found", message: "Unknown job", retryable: false}}), "not_found", "Unknown job", false, /^Goose HTTP 404 \[not_found\]: Unknown job$/],
+    [401, JSON.stringify({error: "missing token"}), undefined, "missing token", false, /^Goose HTTP 401: missing token$/],
+    [502, "<html>bad gateway</html>", undefined, undefined, true, /^Goose HTTP 502$/],
+    [503, '{"error":', undefined, undefined, true, /^Goose HTTP 503$/],
+    [500, JSON.stringify({error: "x".repeat(70 * 1024)}), undefined, undefined, false, /^Goose HTTP 500$/],
   ];
-  for (const [status, body, code, detail, message] of cases) {
+  for (const [status, body, code, detail, retryable, message] of cases) {
     const client = await serve(t, (_req, res) => { res.writeHead(status).end(body); });
     const error = await client.submit("select").then(() => assert.fail("accepted"), (e: unknown) => e);
     assert.ok(error instanceof GooseHttpError, String(error));
     assert.equal(error.status, status);
     assert.equal(error.code, code);
     assert.equal(error.detail, detail);
+    assert.equal(error.retryable, retryable);
     assert.match(error.message, message);
   }
   const redirect = await serve(t, (_req, res) => { res.writeHead(307, {Location: "http://example.invalid/"}).end(); });
@@ -238,7 +236,8 @@ test("an abort mid-stream closes the result and cancels the job", async t => {
   const ac = new AbortController();
   const rows: unknown[] = [];
   await assert.rejects((async () => {
-    for await (const row of client.sql("select", {signal: ac.signal})) {
+    const job = await client.submit("select", {signal: ac.signal});
+    for await (const row of job.result()) {
       rows.push(row);
       ac.abort();
     }

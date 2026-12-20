@@ -152,6 +152,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "parking_lot",
             "tikv-jemallocator",
         ]),
+        "goosedb" => Some(&["exn", "goose-dataframe"]),
         "goose-control" => Some(&[
             "asyncband",
             "blake3",
@@ -396,6 +397,7 @@ const LIBRARIES: &[&str] = &[
     "goose-sample",
     "goose-exec",
     "goose-dataframe",
+    "goosedb",
     "goose-control",
 ];
 
@@ -926,6 +928,7 @@ const MANAGED_CRATES: &[&str] = &[
     "goose-sample",
     "goose-exec",
     "goose-dataframe",
+    "goosedb",
     "goose-control",
     "goose-cli",
 ];

@@ -18,8 +18,8 @@ use goose_dataframe::DataFrameError;
 use goose_dataframe::Database;
 use goose_dataframe::QueryStream;
 use goose_dataframe::SessionContext;
-use goose_dataframe::SqlOutput;
 use goose_dataframe::context::StatementPlan;
+use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionProfile;
 use goose_exec::PhysicalPlan;
 use goose_ir::LogicalPlan;
@@ -95,9 +95,7 @@ impl FixtureQuery<'_> {
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
         self.execute_stream()?.collect_with_profile()
     }
-    pub fn into_arrow_c_stream(
-        self,
-    ) -> exn::Result<goose_dataframe::ArrowArrayStream, DataFrameError> {
+    pub fn into_arrow_c_stream(self) -> exn::Result<goose_io::ArrowArrayStream, DataFrameError> {
         self.execute_stream()?.into_arrow_c_stream()
     }
 }

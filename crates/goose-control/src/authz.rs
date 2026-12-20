@@ -15,8 +15,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use goose_dataframe::RuntimeContext;
 use goose_dataframe::context::location_within_directory as within;
+use goose_dataframe::internal::RuntimeContext;
 use goose_io::auth::Principal;
 use goose_io::workspace::WorkspaceSpec;
 

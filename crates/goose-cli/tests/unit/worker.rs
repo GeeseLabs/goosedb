@@ -18,7 +18,7 @@ use goose_cli::test_utils as api;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::HttpControlServer;
-use goose_dataframe::ExecutionConfig;
+use goose_exec::ExecutionConfig;
 use goose_exec::distributed::WorkerNode;
 
 #[tokio::test]

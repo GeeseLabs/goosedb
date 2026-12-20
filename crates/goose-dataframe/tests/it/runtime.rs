@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_dataframe::*;
 use goose_io::IoError;
 use goose_io::TableSource;
 use goose_io::iceberg::rest_client::TableIdentifier;
@@ -26,6 +25,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 
 use crate::WorkspaceTestExt;
+use crate::prelude::*;
 use crate::sql_fixture::SqlFixture;
 
 fn scalar(output: SqlOutput) -> ScalarValue {

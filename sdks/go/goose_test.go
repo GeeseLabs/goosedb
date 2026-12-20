@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -48,20 +49,31 @@ func TestExactRowsAndCancellation(t *testing.T) {
 		state := "SUCCEEDED"
 		if r.Method == "POST" {
 			var q struct {
-				SQL  string
-				Mode string `json:"stage_execution_mode"`
-				Key  string `json:"idempotency_key"`
+				SQL    string
+				Mode   string  `json:"stage_execution_mode"`
+				Key    string  `json:"idempotency_key"`
+				Limits *Limits `json:"limits"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&q); err != nil || len(q.Key) != 36 {
 				t.Error("invalid submit")
 			}
 			if q.SQL == "invalid" {
 				w.WriteHeader(400)
-				fmt.Fprint(w, `{"error":"unknown mode","error_code":"invalid_sql"}`)
+				fmt.Fprint(w, `{"error":{"code":"invalid_sql","message":"unknown mode","retryable":false}}`)
 				return
 			}
-			if q.SQL == "wait" && q.Mode != "interactive" {
-				t.Error("missing interactive mode")
+			if q.SQL == "busy" {
+				w.WriteHeader(429)
+				fmt.Fprint(w, `{"error":{"code":"quota_exceeded","message":"try later","retryable":true}}`)
+				return
+			}
+			if q.SQL == "wait" {
+				if q.Mode != "interactive" {
+					t.Error("missing interactive mode")
+				}
+				if q.Limits == nil || q.Limits.TimeoutMs != 5000 || q.Limits.MemoryLimit != 1048576 || q.Limits.MaxScanBytes != 2097152 || q.Limits.MaxInflightReads != 4 {
+					t.Errorf("unexpected limits: %+v", q.Limits)
+				}
 			}
 			if q.SQL == "running" || q.SQL == "wait" {
 				state = "RUNNING"
@@ -96,7 +108,9 @@ func TestExactRowsAndCancellation(t *testing.T) {
 	if v["v"] != int64(9223372036854775807) || v["v_2"] != uint64(18446744073709551615) || v["d"] != "1.2300" {
 		t.Fatal(v)
 	}
-	job, err := c.Submit(context.Background(), "wait", WithStageExecutionMode("interactive"))
+	job, err := c.Submit(context.Background(), "wait",
+		WithStageExecutionMode("interactive"),
+		WithLimits(Limits{TimeoutMs: 5000, MemoryLimit: 1048576, MaxScanBytes: 2097152, MaxInflightReads: 4}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +122,19 @@ func TestExactRowsAndCancellation(t *testing.T) {
 	}
 	if _, err = c.Submit(context.Background(), "invalid"); err == nil || !strings.Contains(err.Error(), "400 [invalid_sql]: unknown mode") {
 		t.Fatal(err)
+	} else {
+		var ge *Error
+		if !errors.As(err, &ge) || ge.Retryable {
+			t.Fatalf("expected non-retryable *Error, got %+v", ge)
+		}
+	}
+	if _, err = c.Submit(context.Background(), "busy"); err == nil {
+		t.Fatal("expected 429 error")
+	} else {
+		var ge *Error
+		if !errors.As(err, &ge) || ge.StatusCode != 429 || ge.Code != "quota_exceeded" || !ge.Retryable {
+			t.Fatalf("expected retryable 429 *Error, got %+v", ge)
+		}
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	_, err = c.Submit(ctx, "running")

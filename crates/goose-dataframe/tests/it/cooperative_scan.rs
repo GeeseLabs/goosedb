@@ -25,9 +25,9 @@ use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
 
-use goose_dataframe::ExecutionConfig;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecGlobalContext;
+use goose_exec::ExecutionConfig;
 use goose_exec::pool::MorselThreadPool;
 use goose_io::BoxFuture;
 use goose_io::CoalesceOptions;

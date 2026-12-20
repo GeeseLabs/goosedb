@@ -20,7 +20,10 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionProfile;
+use goose_io::ArrowArrayStream;
+use goose_io::LocationPolicy;
 use goose_io::caching::CachingObjectStore;
 use goose_io::caching::LocalFileStore;
 use goose_io::caching::close_process_cache;
@@ -39,12 +42,9 @@ use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 use parking_lot::Mutex;
 
-use crate::ArrowArrayStream;
 use crate::DataFrameError;
-use crate::ExecutionConfig;
-use crate::LocationPolicy;
-use crate::SessionContext;
-use crate::SqlOutput;
+use crate::context::SessionContext;
+use crate::context::SqlOutput;
 use crate::stream::PlannedQuery;
 use crate::stream::RecordBatchStream;
 
@@ -446,6 +446,7 @@ impl Session {
         self.ctx.try_lock().is_none() && self.db.baseline.try_lock().is_none()
     }
 
+    #[doc(hidden)]
     pub fn workspace(&self) -> WorkspaceSpec {
         self.ctx.lock().workspace().clone()
     }
@@ -480,14 +481,17 @@ impl Session {
         snapshot.catalog_metadata()
     }
 
+    #[doc(hidden)]
     pub fn set_stdin_available(&self, available: bool) {
         self.ctx.lock().set_stdin_available(available);
     }
 
+    #[doc(hidden)]
     pub fn workspace_digest(&self) -> Option<String> {
         self.ctx.lock().workspace_digest().map(str::to_owned)
     }
 
+    #[doc(hidden)]
     pub fn apply_workspace(
         &self,
         spec: &goose_io::workspace::WorkspaceSpec,
@@ -502,6 +506,7 @@ impl Session {
         Ok(())
     }
 
+    #[doc(hidden)]
     pub fn set_workspace(&self, spec: &WorkspaceSpec) -> exn::Result<(), DataFrameError> {
         self.apply_workspace(spec, self.posture.clone())
     }
@@ -909,6 +914,7 @@ pub struct QueryStream {
 }
 
 impl QueryStream {
+    #[doc(hidden)]
     pub fn profile(&self) -> Option<&ExecutionProfile> {
         self.profile.as_ref()
     }
@@ -936,6 +942,7 @@ impl QueryStream {
             self.state.phase.store(phase, Ordering::Release);
         }
     }
+    #[doc(hidden)]
     pub fn into_sql_output(mut self) -> exn::Result<SqlOutput, DataFrameError> {
         if let Some(text) = self.explain.take() {
             return Ok(SqlOutput::Explain(text));
@@ -948,6 +955,7 @@ impl QueryStream {
             profile,
         })
     }
+    #[doc(hidden)]
     pub fn collect_with_profile(
         mut self,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
@@ -1036,6 +1044,7 @@ mod placement {
     impl Session {
         /// Return the remote compute binding or None for local execution.
         /// The caller owns the HTTP transport and credentials.
+        #[doc(hidden)]
         pub fn remote_route(&self, sql: &str) -> exn::Result<Option<RemoteRoute>, DataFrameError> {
             resolve(&self.ctx.lock(), sql)
         }
@@ -1043,6 +1052,7 @@ mod placement {
         /// Prepare SQL and the wire `WorkspaceSpec` for a resolved remote route:
         /// expands deferred remote workspace views and qualifies unqualified references
         /// using `defaults.catalog` so standard queries do not require `workspace:override`.
+        #[doc(hidden)]
         pub fn prepare_remote_sql(
             &self,
             sql: &str,

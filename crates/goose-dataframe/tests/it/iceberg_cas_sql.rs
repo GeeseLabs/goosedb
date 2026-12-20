@@ -14,11 +14,11 @@
 
 use std::path::Path;
 
-use goose_dataframe::*;
 use goose_io::IcebergTableMetadata;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 
+use crate::prelude::*;
 use crate::test_dir::TestDir;
 
 fn load_local_metadata(table_dir: &Path) -> IcebergTableMetadata {

@@ -120,16 +120,16 @@ class OnDemandCompute:
         self._resources.close()
 
 
-def _connection(target, name, *, coordinator_id=None) -> RemoteSession:
+def _connection(target, name, *, coordinator_id=None, read_only: bool = False) -> RemoteSession:
     if isinstance(target, str):
-        return RemoteSession(target)
+        return RemoteSession(target, read_only=read_only)
     if isinstance(target, RemoteSession):
-        return target.session()
+        return target.session(read_only=read_only)
     if isinstance(target, ComputeProvider):
         remote = target.acquire() if coordinator_id is None else target.attach(coordinator_id)
         if not isinstance(remote, RemoteSession):
             raise TypeError("Compute provider must return a RemoteSession")
-        return remote.session()
+        return remote.session(read_only=read_only)
     raise GooseError(f"Configure compute {name!r} with a coordinator URL, RemoteSession or ComputeProvider")
 
 
@@ -195,7 +195,7 @@ class _ManagedCliFlock:
         record = _read_cli_flock_record(self.name)
         if record is None:
             raise GooseError(
-                f"Local Flock {self.name!r} is not running. Start it with 'goose flock up {self.name} --size ...'."
+                f"Local Flock {self.name!r} is not running. Start it with 'goose flock up {self.name} --profile ...'."
             )
         return self._open(record)
 
@@ -282,7 +282,7 @@ class FlockSession:
         if not isinstance(sql, str) or not sql.strip():
             raise ValueError("Expected a SQL statement")
         sql, params = prepare(sql, params, remote=True)
-        remote = _connection(self._target, self.name)
+        remote = _connection(self._target, self.name, read_only=self._read_only)
         self._last_job = remote._submit_prepared(
             sql,
             params,
@@ -313,12 +313,15 @@ class FlockSession:
             write_origin=write_origin,
         ).result()
 
-    execute = sql
-
     def resume(self, job_id, *, coordinator_id):
         self._check_open()
         _validate_job_reference(job_id, coordinator_id)
-        remote = _connection(self._target, self.name, coordinator_id=coordinator_id)
+        remote = _connection(
+            self._target,
+            self.name,
+            coordinator_id=coordinator_id,
+            read_only=self._read_only,
+        )
         self._last_job = remote.resume(job_id, coordinator_id=coordinator_id)
         return self._last_job
 
