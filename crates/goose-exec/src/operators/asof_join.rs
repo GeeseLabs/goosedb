@@ -27,6 +27,8 @@ use goose_ir::types::cmp_i64_f64;
 use goose_vector::ColumnBuilder;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
+use goose_vector::StringView;
+use goose_vector::VariantSlice;
 use goose_vector::Vector;
 
 use crate::error::ExecError;
@@ -421,11 +423,108 @@ pub struct AsofMerge {
     pub match_op: AsofMatchOp,
 }
 
+fn estimate_builder_init_bytes(dt: &DataType, cap: usize) -> usize {
+    let bitmap = cap.div_ceil(64).saturating_mul(8);
+    match dt {
+        DataType::Null => 0,
+        DataType::Boolean => bitmap,
+        DataType::Int8 | DataType::UInt8 => cap,
+        DataType::Int16 | DataType::UInt16 => cap.saturating_mul(2),
+        DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => {
+            cap.saturating_mul(4)
+        }
+        DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::TimestampMicros => {
+            cap.saturating_mul(8)
+        }
+        DataType::Decimal(_, _) => cap.saturating_mul(16),
+        DataType::Utf8 | DataType::Binary => cap
+            .saturating_mul(size_of::<StringView>().saturating_add(16))
+            .saturating_add(bitmap),
+        DataType::Variant => cap
+            .saturating_mul(size_of::<VariantSlice>().saturating_add(16))
+            .saturating_add(bitmap),
+    }
+}
+
+fn scalar_variable_bytes(value: &ScalarValue) -> usize {
+    match value {
+        ScalarValue::Utf8(s) if s.len() > StringView::INLINE_MAX => s.len(),
+        ScalarValue::Binary(b) if b.len() > StringView::INLINE_MAX => b.len(),
+        ScalarValue::Variant(v) => v.as_bytes().len(),
+        _ => 0,
+    }
+}
+
+fn flat_row_variable_bytes(flat: &FlatVector, row: usize) -> usize {
+    match flat {
+        FlatVector::Utf8 { views, nulls, .. } => {
+            if nulls.as_ref().is_some_and(|m| !m.is_set(row)) {
+                return 0;
+            }
+            let len = views[row].len as usize;
+            if len > StringView::INLINE_MAX { len } else { 0 }
+        }
+        FlatVector::Binary { views, nulls, .. } => {
+            if nulls.as_ref().is_some_and(|m| !m.is_set(row)) {
+                return 0;
+            }
+            let len = views[row].0.len as usize;
+            if len > StringView::INLINE_MAX { len } else { 0 }
+        }
+        FlatVector::Variant { slices, nulls, .. } => {
+            if nulls.as_ref().is_some_and(|m| !m.is_set(row)) {
+                return 0;
+            }
+            slices[row].len as usize
+        }
+        _ => 0,
+    }
+}
+
+fn pending_variable_bytes(batch: &RowVector, right_columns: &[usize], pending: &[usize]) -> usize {
+    let mut total = 0usize;
+    for &col_idx in right_columns {
+        let col_bytes = match &batch.columns[col_idx] {
+            Vector::Flat(flat) => match flat {
+                FlatVector::Utf8 { .. }
+                | FlatVector::Binary { .. }
+                | FlatVector::Variant { .. } => pending.iter().fold(0usize, |acc, &r| {
+                    acc.saturating_add(flat_row_variable_bytes(flat, r))
+                }),
+                _ => 0,
+            },
+            Vector::Constant(c) => scalar_variable_bytes(c.value()).saturating_mul(pending.len()),
+            Vector::Dictionary(dict) => match dict.values.as_ref() {
+                FlatVector::Utf8 { .. }
+                | FlatVector::Binary { .. }
+                | FlatVector::Variant { .. } => {
+                    let indices = dict.indices.as_slice();
+                    pending.iter().fold(0usize, |acc, &r| {
+                        if dict.nulls.as_ref().is_some_and(|m| !m.is_set(r)) {
+                            acc
+                        } else {
+                            acc.saturating_add(flat_row_variable_bytes(
+                                dict.values.as_ref(),
+                                indices[r] as usize,
+                            ))
+                        }
+                    })
+                }
+                _ => 0,
+            },
+        };
+        total = total.saturating_add(col_bytes);
+    }
+    total
+}
+
 fn flush_pending_right(
     right: &Cursor,
     right_columns: &[usize],
     builders: &mut [ColumnBuilder],
     pending: &mut Vec<usize>,
+    charge: &mut MemoryReservation,
+    has_pool: bool,
 ) -> exn::Result<(), ExecError> {
     if pending.is_empty() {
         return Ok(());
@@ -435,6 +534,12 @@ fn flush_pending_right(
         .as_ref()
         .expect("pending ASOF right rows require active right batch")
         .data;
+    if has_pool {
+        let extra = pending_variable_bytes(batch, right_columns, pending);
+        if extra > 0 {
+            charge.try_grow(extra)?;
+        }
+    }
     for (&col_idx, builder) in right_columns.iter().zip(builders.iter_mut()) {
         match &batch.columns[col_idx] {
             Vector::Flat(flat) => {
@@ -539,7 +644,14 @@ impl AsofMerge {
                 .is_none_or(|b| self.right.row >= b.data.num_rows);
             if need_next_right {
                 if !pending.is_empty() {
-                    flush_pending_right(&self.right, &self.right_columns, builders, pending)?;
+                    flush_pending_right(
+                        &self.right,
+                        &self.right_columns,
+                        builders,
+                        pending,
+                        charge,
+                        self.pool.is_some(),
+                    )?;
                     self.update_charge(charge, selected_cap, pending.capacity(), builders)?;
                 }
                 self.snapshot_current_best()?;
@@ -602,10 +714,17 @@ impl AsofMerge {
                 .num_rows;
             let start = self.left.row;
             let remaining = (left_num_rows - start).min(self.batch_size);
+            let init_builders_bytes: usize = self
+                .right_types
+                .iter()
+                .map(|ty| estimate_builder_init_bytes(ty, remaining))
+                .sum();
             let mut charge = MemoryReservation::new(self.pool.clone(), MERGE_LABEL);
-            charge.try_grow(remaining.saturating_mul(
-                size_of::<u32>().saturating_add(self.right_types.len().saturating_mul(8)),
-            ))?;
+            charge.try_grow(
+                remaining
+                    .saturating_mul(size_of::<u32>())
+                    .saturating_add(init_builders_bytes),
+            )?;
             let mut selected = Vec::with_capacity(remaining);
             let mut pending = Vec::new();
             let mut right_builders: Vec<ColumnBuilder> = self
@@ -643,7 +762,15 @@ impl AsofMerge {
                                     &self.right_columns,
                                     &mut right_builders,
                                     &mut pending,
+                                    &mut charge,
+                                    self.pool.is_some(),
                                 )?;
+                            }
+                            if self.pool.is_some() {
+                                let extra: usize = payload.iter().map(scalar_variable_bytes).sum();
+                                if extra > 0 {
+                                    charge.try_grow(extra)?;
+                                }
                             }
                             for (builder, value) in right_builders.iter_mut().zip(payload) {
                                 builder
@@ -666,6 +793,8 @@ impl AsofMerge {
                             &self.right_columns,
                             &mut right_builders,
                             &mut pending,
+                            &mut charge,
+                            self.pool.is_some(),
                         )?;
                         self.update_charge(
                             &mut charge,
@@ -687,6 +816,8 @@ impl AsofMerge {
                     &self.right_columns,
                     &mut right_builders,
                     &mut pending,
+                    &mut charge,
+                    self.pool.is_some(),
                 )?;
                 self.update_charge(
                     &mut charge,
@@ -717,7 +848,7 @@ impl AsofMerge {
             let batch =
                 RowVector::new_with_rows(self.output_schema.clone(), columns, selected.len())
                     .map_err(ExecError::from_vector)?;
-            let _output = charge_batch(&batch, self.pool.clone(), MERGE_LABEL, None)?;
+            let _output = charge_batch(&batch, self.pool.clone(), MERGE_LABEL, Some(&mut charge))?;
             return Ok(Some(batch));
         }
         Ok(None)

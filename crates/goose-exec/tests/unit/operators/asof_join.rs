@@ -257,3 +257,90 @@ fn asof_merge_spans_right_batches_with_nulls_ties_and_pool_accounting() {
         ]
     );
 }
+
+#[test]
+fn asof_merge_rejects_large_utf8_fanout_before_materializing_under_tight_pool() {
+    use goose_ir::ErrorCode;
+    use goose_ir::Field;
+    use goose_ir::col;
+
+    let l_schema = Schema::new(vec![
+        Field::new("sym", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, false),
+    ]);
+    let r_schema = Schema::new(vec![
+        Field::new("sym", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]);
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("sym", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+
+    let n_left = 16usize;
+    let left_batch = RowVector::new(
+        Arc::new(l_schema.clone()),
+        vec![
+            Vector::from_scalars(&DataType::Int64, &vec![ScalarValue::Int64(1); n_left]).unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(10..10 + n_left as i64)
+                    .map(ScalarValue::Int64)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let big = "x".repeat(128 << 10);
+    let right_batch = RowVector::new(
+        Arc::new(r_schema.clone()),
+        vec![
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(big)]).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    // 16 * 128 KiB = 2 MiB output fanout must be denied before materializing under a 512 KiB pool.
+    let limit = 512 << 10;
+    let pool = MemoryPool::new(limit);
+    let mut merge = AsofMerge {
+        left: Cursor::new(
+            BatchStream::from_references(vec![left_batch]),
+            vec![col("sym")],
+            col("ts"),
+            l_schema,
+        ),
+        right: Cursor::new(
+            BatchStream::from_references(vec![right_batch]),
+            vec![col("sym")],
+            col("ts"),
+            r_schema,
+        ),
+        best: None,
+        pool: Some(pool.clone()),
+        batch_size: n_left,
+        output_schema: out_schema,
+        left_columns: vec![0],
+        right_columns: vec![2],
+        right_types: vec![DataType::Utf8],
+        join_type: AsofJoinType::Inner,
+        match_op: AsofMatchOp::GtEq,
+    };
+
+    let err = merge
+        .next(&|| Ok(()))
+        .expect_err("fanout exceeding tight pool must return MemoryLimitExceeded");
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    assert!(
+        pool.peak_bytes() <= limit,
+        "peak {} exceeded limit {}",
+        pool.peak_bytes(),
+        limit
+    );
+    drop(merge);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
