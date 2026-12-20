@@ -394,3 +394,513 @@ fn metadata_enforces_row_group_row_cap_footer_cap_and_strict_dict_offset() {
         ErrorCode::DataCorruption
     );
 }
+
+#[test]
+fn binary_variant_rejects_forged_element_counts_and_non_object_shredded_residuals() {
+    use goose_ir::variant::VariantBuilder;
+    use goose_parquet::variant::test_utils::Dictionary;
+    use goose_parquet::variant::test_utils::decode_value;
+    use parquet::basic::LogicalType;
+    use parquet::basic::Repetition;
+    use parquet::basic::Type as PhysicalType;
+    use parquet::basic::VariantType;
+    use parquet::data_type::ByteArray;
+    use parquet::schema::types::Type;
+
+    // 1. Forged 4-byte container element counts (u32::MAX / 1e9) must reject cleanly without OOM.
+    let keys = Dictionary::read(&[1, 0]).unwrap();
+    // Object: kind=2, large=16 -> header=16, tag=(16<<2)|2 = 66.
+    let mut forged_obj_max = vec![(16u8 << 2) | 2];
+    forged_obj_max.extend_from_slice(&u32::MAX.to_le_bytes());
+    let mut forged_obj_huge = vec![(16u8 << 2) | 2];
+    forged_obj_huge.extend_from_slice(&1_000_000_000u32.to_le_bytes());
+    // Array: kind=3, large=4 -> header=4, tag=(4<<2)|3 = 19.
+    let mut forged_arr_max = vec![(4u8 << 2) | 3];
+    forged_arr_max.extend_from_slice(&u32::MAX.to_le_bytes());
+    let mut forged_arr_huge = vec![(4u8 << 2) | 3];
+    forged_arr_huge.extend_from_slice(&1_000_000_000u32.to_le_bytes());
+    // Forged dictionary count in metadata (widths=4, n=u32::MAX).
+    let mut forged_dict = vec![(3u8 << 6) | 1];
+    forged_dict.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        Dictionary::read(&forged_dict).err().unwrap().code,
+        ErrorCode::DataCorruption
+    );
+
+    for bad in [
+        forged_obj_max.as_slice(),
+        forged_obj_huge.as_slice(),
+        forged_arr_max.as_slice(),
+        forged_arr_huge.as_slice(),
+    ] {
+        let err = decode_value(bad, &keys, &mut VariantBuilder::new(), 0).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DataCorruption);
+    }
+
+    // 2. Shredded Parquet VARIANT file with non-object `value` alongside `typed_value` struct.
+    let build_shredded_variant_parquet =
+        |metadata_bytes: &[u8], value_bytes: Option<&[u8]>, typed_price: Option<i32>| -> Bytes {
+            let meta_col = Arc::new(
+                Type::primitive_type_builder("metadata", PhysicalType::BYTE_ARRAY)
+                    .with_repetition(Repetition::REQUIRED)
+                    .build()
+                    .unwrap(),
+            );
+            let val_col = Arc::new(
+                Type::primitive_type_builder("value", PhysicalType::BYTE_ARRAY)
+                    .with_repetition(Repetition::OPTIONAL)
+                    .build()
+                    .unwrap(),
+            );
+            let price_typed = Arc::new(
+                Type::primitive_type_builder("typed_value", PhysicalType::INT32)
+                    .with_repetition(Repetition::OPTIONAL)
+                    .build()
+                    .unwrap(),
+            );
+            let price_val = Arc::new(
+                Type::primitive_type_builder("value", PhysicalType::BYTE_ARRAY)
+                    .with_repetition(Repetition::OPTIONAL)
+                    .build()
+                    .unwrap(),
+            );
+            let price_wrapper = Arc::new(
+                Type::group_type_builder("price")
+                    .with_repetition(Repetition::OPTIONAL)
+                    .with_fields(vec![price_val, price_typed])
+                    .build()
+                    .unwrap(),
+            );
+            let typed_obj = Arc::new(
+                Type::group_type_builder("typed_value")
+                    .with_repetition(Repetition::OPTIONAL)
+                    .with_fields(vec![price_wrapper])
+                    .build()
+                    .unwrap(),
+            );
+            let variant_col = Arc::new(
+                Type::group_type_builder("doc")
+                    .with_repetition(Repetition::OPTIONAL)
+                    .with_logical_type(Some(LogicalType::Variant(VariantType {
+                        specification_version: Some(1),
+                    })))
+                    .with_fields(vec![meta_col, val_col, typed_obj])
+                    .build()
+                    .unwrap(),
+            );
+            let schema = Arc::new(
+                Type::group_type_builder("root")
+                    .with_fields(vec![variant_col])
+                    .build()
+                    .unwrap(),
+            );
+            let mut buf = Vec::new();
+            let mut writer = SerializedFileWriter::new(
+                &mut buf,
+                schema,
+                Arc::new(WriterProperties::builder().build()),
+            )
+            .unwrap();
+            let mut rg = writer.next_row_group().unwrap();
+            // col 0: doc.metadata (def_level = 1 when doc is present)
+            let mut c0 = rg.next_column().unwrap().unwrap();
+            c0.typed::<parquet::data_type::ByteArrayType>()
+                .write_batch(&[ByteArray::from(metadata_bytes)], Some(&[1]), None)
+                .unwrap();
+            c0.close().unwrap();
+            // col 1: doc.value (max_def = 2)
+            let mut c1 = rg.next_column().unwrap().unwrap();
+            if let Some(v) = value_bytes {
+                c1.typed::<parquet::data_type::ByteArrayType>()
+                    .write_batch(&[ByteArray::from(v)], Some(&[2]), None)
+                    .unwrap();
+            } else {
+                c1.typed::<parquet::data_type::ByteArrayType>()
+                    .write_batch(&[], Some(&[1]), None)
+                    .unwrap();
+            }
+            c1.close().unwrap();
+            // col 2: doc.typed_value.price.value (max_def = 4; always null here)
+            let mut c2 = rg.next_column().unwrap().unwrap();
+            let def2 = if typed_price.is_some() { 3 } else { 1 };
+            c2.typed::<parquet::data_type::ByteArrayType>()
+                .write_batch(&[], Some(&[def2]), None)
+                .unwrap();
+            c2.close().unwrap();
+            // col 3: doc.typed_value.price.typed_value (max_def = 4)
+            let mut c3 = rg.next_column().unwrap().unwrap();
+            if let Some(p) = typed_price {
+                c3.typed::<parquet::data_type::Int32Type>()
+                    .write_batch(&[p], Some(&[4]), None)
+                    .unwrap();
+            } else {
+                c3.typed::<parquet::data_type::Int32Type>()
+                    .write_batch(&[], Some(&[1]), None)
+                    .unwrap();
+            }
+            c3.close().unwrap();
+            rg.close().unwrap();
+            writer.close().unwrap();
+            Bytes::from(buf)
+        };
+
+    // Primitive int8 = 42: kind=0, header=3 (INT8) -> tag=(3<<2)|0 = 12, byte=42.
+    let int_variant = [12u8, 42u8];
+    // (a) Non-object residual `value` paired with non-null `typed_value` struct -> DataCorruption.
+    let bad_residual = build_shredded_variant_parquet(&[1, 0], Some(&int_variant), Some(100));
+    let reader = ParquetReader::from_bytes(bad_residual).unwrap();
+    let err = reader.read(&ParquetReadOptions::default()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // (b) Forged element count inside shredded `value` -> DataCorruption.
+    let bad_forged = build_shredded_variant_parquet(&[1, 0], Some(&forged_arr_max), None);
+    let reader = ParquetReader::from_bytes(bad_forged).unwrap();
+    let err = reader.read(&ParquetReadOptions::default()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // (c) Valid non-object fallback (`typed_value` NULL, `value` = int 42) decodes cleanly.
+    let ok_fallback = build_shredded_variant_parquet(&[1, 0], Some(&int_variant), None);
+    let reader = ParquetReader::from_bytes(ok_fallback).unwrap();
+    let batches = reader.read(&ParquetReadOptions::default()).unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].num_rows, 1);
+    let scalar = batches[0].column(0).get_scalar(0);
+    assert_eq!(scalar.to_string(), "42");
+}
+
+#[test]
+fn page_num_values_mismatch_with_row_group_rows_is_rejected() {
+    use std::io::Write;
+
+    use parquet::column::page::CompressedPage;
+    use parquet::column::page::Page;
+    use parquet::column::page::PageWriter;
+    use parquet::file::metadata::FileMetaData;
+    use parquet::file::metadata::ParquetMetaData;
+    use parquet::file::metadata::ParquetMetaDataWriter;
+    use parquet::file::writer::SerializedPageWriter;
+    use parquet::file::writer::TrackedWrite;
+
+    let build_mismatched_parquet = |rg_rows: i64,
+                                    chunk_num_values: i64,
+                                    page_num_values: u32,
+                                    payload_vals: &[i64]|
+     -> Bytes {
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(
+            parse_message_type("message s { REQUIRED INT64 x; }").unwrap(),
+        )));
+        let mut buf = Vec::new();
+        let mut file = TrackedWrite::new(&mut buf);
+        file.write_all(b"PAR1").unwrap();
+        let offset = file.bytes_written();
+        let raw: Bytes = payload_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let size = raw.len();
+        let page = CompressedPage::new(
+            Page::DataPage {
+                buf: raw,
+                num_values: page_num_values,
+                encoding: Encoding::PLAIN,
+                def_level_encoding: Encoding::RLE,
+                rep_level_encoding: Encoding::RLE,
+                statistics: None,
+            },
+            size,
+        );
+        let mut writer = SerializedPageWriter::new(&mut file);
+        writer.write_page(page).unwrap();
+        let comp_size = (file.bytes_written() - offset) as i64;
+        let chunk = ColumnChunkMetaData::builder(schema.column(0))
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_encodings(vec![Encoding::PLAIN])
+            .set_num_values(chunk_num_values)
+            .set_data_page_offset(offset as i64)
+            .set_total_compressed_size(comp_size)
+            .set_total_uncompressed_size(comp_size)
+            .build()
+            .unwrap();
+        let rg = RowGroupMetaData::builder(Arc::clone(&schema))
+            .set_num_rows(rg_rows)
+            .set_total_byte_size(comp_size)
+            .set_column_metadata(vec![chunk])
+            .build()
+            .unwrap();
+        let footer = FileMetaData::new(1, rg_rows, None, None, schema, None);
+        let meta = ParquetMetaData::new(footer, vec![rg]);
+        ParquetMetaDataWriter::new_with_tracked(file, &meta)
+            .finish()
+            .unwrap();
+        Bytes::from(buf)
+    };
+
+    // 1. Page header num_values (5) > row group num_rows (2): rejected on full scan AND fallback.
+    let over_page = build_mismatched_parquet(2, 2, 5, &[1, 2, 3, 4, 5]);
+    let reader = ParquetReader::from_bytes(over_page).unwrap();
+    let err = reader.read(&ParquetReadOptions::default()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    let payload: Vec<u8> = [1i64, 2, 3, 4, 5]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let page = build_v1_data_page(5, 0, &payload);
+    let rg = single_col_rg("message s { REQUIRED INT64 x; }", 2, page.len() as i64);
+    let slice = ColumnChunkSlice::from_bytes(Bytes::from(page), 4, 1024);
+    let err = open_slice_column_reader(&rg, 0, slice)
+        .err()
+        .expect("fallback must reject page num_values > rg_rows");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // 2. Page header num_values (1) < row group num_rows (2): rejected on full scan AND fallback.
+    let under_page = build_mismatched_parquet(2, 2, 1, &[1]);
+    let reader = ParquetReader::from_bytes(under_page).unwrap();
+    let err = reader.read(&ParquetReadOptions::default()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    let short_page = build_v1_data_page(1, 0, &1i64.to_le_bytes());
+    let rg_short = single_col_rg(
+        "message s { REQUIRED INT64 x; }",
+        2,
+        short_page.len() as i64,
+    );
+    let slice_short = ColumnChunkSlice::from_bytes(Bytes::from(short_page), 4, 1024);
+    let err = open_slice_column_reader(&rg_short, 0, slice_short)
+        .err()
+        .expect("fallback must reject page num_values < rg_rows");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // 3. Column chunk metadata num_values (5) != rg_rows (2): rejected even on empty projection
+    //    (COUNT(*) / metadata-only scan).
+    let bad_meta = build_mismatched_parquet(2, 5, 2, &[1, 2]);
+    let reader = ParquetReader::from_bytes(bad_meta).unwrap();
+    let err = reader
+        .read(&ParquetReadOptions {
+            projection: Some(vec![]),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+}
+
+#[test]
+fn parquet_time_values_enforce_day_range_across_all_units() {
+    use arrow_array::Time32MillisecondArray;
+    use arrow_array::Time64MicrosecondArray;
+    use arrow_array::Time64NanosecondArray;
+    use arrow_schema::TimeUnit as ArrowTimeUnit;
+    use goose_ir::ScalarValue;
+    use goose_parquet::schema::MICROS_PER_DAY;
+    use goose_parquet::schema::ScalarEncoding;
+    use parquet::basic::LogicalType;
+    use parquet::basic::Repetition;
+    use parquet::basic::TimeType;
+    use parquet::basic::TimeUnit;
+    use parquet::basic::Type as PhysicalType;
+    use parquet::schema::types::Type;
+
+    // 1. Direct ScalarEncoding boundary checks for TIME_MILLIS / TIME_MICROS / TIME_NANOS.
+    assert_eq!(
+        ScalarEncoding::TimeMillis.decode_i64(0).unwrap(),
+        ScalarValue::Int64(0)
+    );
+    assert_eq!(
+        ScalarEncoding::TimeMillis.decode_i64(86_399_999).unwrap(),
+        ScalarValue::Int64(86_399_999_000)
+    );
+    assert_eq!(
+        ScalarEncoding::TimeMicros.decode_i64(0).unwrap(),
+        ScalarValue::Int64(0)
+    );
+    assert_eq!(
+        ScalarEncoding::TimeMicros
+            .decode_i64(MICROS_PER_DAY - 1)
+            .unwrap(),
+        ScalarValue::Int64(MICROS_PER_DAY - 1)
+    );
+    assert_eq!(
+        ScalarEncoding::TimeNanos.decode_i64(0).unwrap(),
+        ScalarValue::Int64(0)
+    );
+    assert_eq!(
+        ScalarEncoding::TimeNanos
+            .decode_i64(86_399_999_999_999)
+            .unwrap(),
+        ScalarValue::Int64(MICROS_PER_DAY - 1)
+    );
+
+    for bad_ms in [-1, 86_400_000, i64::MIN, i64::MAX] {
+        assert_eq!(
+            ScalarEncoding::TimeMillis
+                .decode_i64(bad_ms)
+                .unwrap_err()
+                .code,
+            ErrorCode::DataCorruption
+        );
+    }
+    for bad_us in [-1, MICROS_PER_DAY, i64::MIN, i64::MAX] {
+        assert_eq!(
+            ScalarEncoding::TimeMicros
+                .decode_i64(bad_us)
+                .unwrap_err()
+                .code,
+            ErrorCode::DataCorruption
+        );
+    }
+    for bad_ns in [-1, 86_400_000_000_000, i64::MIN, i64::MAX] {
+        assert_eq!(
+            ScalarEncoding::TimeNanos
+                .decode_i64(bad_ns)
+                .unwrap_err()
+                .code,
+            ErrorCode::DataCorruption
+        );
+    }
+
+    // 2. End-to-end ParquetReader check for TIME_MILLIS, TIME_MICROS, and TIME_NANOS.
+    let write_time_i32_parquet = |vals: &[i32]| -> Bytes {
+        let col = Arc::new(
+            Type::primitive_type_builder("t", PhysicalType::INT32)
+                .with_repetition(Repetition::REQUIRED)
+                .with_logical_type(Some(LogicalType::Time(TimeType {
+                    is_adjusted_to_u_t_c: false,
+                    unit: TimeUnit::MILLIS,
+                })))
+                .build()
+                .unwrap(),
+        );
+        let schema = Arc::new(
+            Type::group_type_builder("root")
+                .with_fields(vec![col])
+                .build()
+                .unwrap(),
+        );
+        let mut buf = Vec::new();
+        let mut writer = SerializedFileWriter::new(
+            &mut buf,
+            schema,
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap();
+        let mut rg = writer.next_row_group().unwrap();
+        let mut cw = rg.next_column().unwrap().unwrap();
+        cw.typed::<parquet::data_type::Int32Type>()
+            .write_batch(vals, None, None)
+            .unwrap();
+        cw.close().unwrap();
+        rg.close().unwrap();
+        writer.close().unwrap();
+        Bytes::from(buf)
+    };
+
+    let write_time_i64_parquet = |unit: TimeUnit, vals: &[i64]| -> Bytes {
+        let col = Arc::new(
+            Type::primitive_type_builder("t", PhysicalType::INT64)
+                .with_repetition(Repetition::REQUIRED)
+                .with_logical_type(Some(LogicalType::Time(TimeType {
+                    is_adjusted_to_u_t_c: false,
+                    unit,
+                })))
+                .build()
+                .unwrap(),
+        );
+        let schema = Arc::new(
+            Type::group_type_builder("root")
+                .with_fields(vec![col])
+                .build()
+                .unwrap(),
+        );
+        let mut buf = Vec::new();
+        let mut writer = SerializedFileWriter::new(
+            &mut buf,
+            schema,
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap();
+        let mut rg = writer.next_row_group().unwrap();
+        let mut cw = rg.next_column().unwrap().unwrap();
+        cw.typed::<parquet::data_type::Int64Type>()
+            .write_batch(vals, None, None)
+            .unwrap();
+        cw.close().unwrap();
+        rg.close().unwrap();
+        writer.close().unwrap();
+        Bytes::from(buf)
+    };
+
+    // Valid files succeed and decode to expected microseconds.
+    let ok_ms = ParquetReader::from_bytes(write_time_i32_parquet(&[0, 86_399_999]))
+        .unwrap()
+        .read(&ParquetReadOptions::default())
+        .unwrap();
+    assert_eq!(ok_ms[0].column(0).get_scalar(0), ScalarValue::Int64(0));
+    assert_eq!(
+        ok_ms[0].column(0).get_scalar(1),
+        ScalarValue::Int64(86_399_999_000)
+    );
+
+    let ok_us = ParquetReader::from_bytes(write_time_i64_parquet(
+        TimeUnit::MICROS,
+        &[0, MICROS_PER_DAY - 1],
+    ))
+    .unwrap()
+    .read(&ParquetReadOptions::default())
+    .unwrap();
+    assert_eq!(
+        ok_us[0].column(0).get_scalar(1),
+        ScalarValue::Int64(MICROS_PER_DAY - 1)
+    );
+
+    let ok_ns = ParquetReader::from_bytes(write_time_i64_parquet(
+        TimeUnit::NANOS,
+        &[0, 86_399_999_999_999],
+    ))
+    .unwrap()
+    .read(&ParquetReadOptions::default())
+    .unwrap();
+    assert_eq!(
+        ok_ns[0].column(0).get_scalar(1),
+        ScalarValue::Int64(MICROS_PER_DAY - 1)
+    );
+
+    // Out-of-range values fail with DataCorruption across all 3 time units.
+    for bad in [
+        write_time_i32_parquet(&[-1]),
+        write_time_i32_parquet(&[86_400_000]),
+        write_time_i64_parquet(TimeUnit::MICROS, &[-1]),
+        write_time_i64_parquet(TimeUnit::MICROS, &[MICROS_PER_DAY]),
+        write_time_i64_parquet(TimeUnit::NANOS, &[-1]),
+        write_time_i64_parquet(TimeUnit::NANOS, &[86_400_000_000_000]),
+    ] {
+        let reader = ParquetReader::from_bytes(bad).unwrap();
+        let err = reader.read(&ParquetReadOptions::default()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DataCorruption);
+    }
+
+    // 3. Arrow Time32/Time64 conversion path also enforces day range.
+    let bad_arrow_ms: ArrayRef = Arc::new(Time32MillisecondArray::from(vec![86_400_000]));
+    assert_eq!(
+        ipc_array_to_vector(&bad_arrow_ms, &DataType::Int64)
+            .unwrap_err()
+            .code,
+        ErrorCode::DataCorruption
+    );
+    let bad_arrow_us: ArrayRef = Arc::new(Time64MicrosecondArray::from(vec![-1]));
+    assert_eq!(
+        ipc_array_to_vector(&bad_arrow_us, &DataType::Int64)
+            .unwrap_err()
+            .code,
+        ErrorCode::DataCorruption
+    );
+    let bad_arrow_ns: ArrayRef = Arc::new(Time64NanosecondArray::from(vec![86_400_000_000_000]));
+    assert_eq!(
+        ipc_array_to_vector(&bad_arrow_ns, &DataType::Int64)
+            .unwrap_err()
+            .code,
+        ErrorCode::DataCorruption
+    );
+    let ok_arrow_us: ArrayRef = Arc::new(Time64MicrosecondArray::from(vec![0, MICROS_PER_DAY - 1]));
+    assert_eq!(
+        ok_arrow_us.data_type(),
+        &ArrowDataType::Time64(ArrowTimeUnit::Microsecond)
+    );
+    assert!(ipc_array_to_vector(&ok_arrow_us, &DataType::Int64).is_ok());
+}

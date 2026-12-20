@@ -142,10 +142,19 @@ pub fn decode_iceberg_bound(bytes: &[u8], dt: &DataType) -> Option<ScalarValue> 
             SpecLiteral::Date(v) => Some(ScalarValue::Date32(v)),
             _ => None,
         },
-        DataType::Int64 => match goose_iceberg_spec::decode_bound(bytes, "long")? {
-            SpecLiteral::Long(v) => Some(ScalarValue::Int64(v)),
-            _ => None,
-        },
+        DataType::Int64 => {
+            if bytes.len() == 4 {
+                match goose_iceberg_spec::decode_bound(bytes, "int")? {
+                    SpecLiteral::Int(v) => Some(ScalarValue::Int64(i64::from(v))),
+                    _ => None,
+                }
+            } else {
+                match goose_iceberg_spec::decode_bound(bytes, "long")? {
+                    SpecLiteral::Long(v) => Some(ScalarValue::Int64(v)),
+                    _ => None,
+                }
+            }
+        }
         DataType::TimestampMicros => match goose_iceberg_spec::decode_bound(bytes, "timestamp")? {
             SpecLiteral::Timestamp(v) => Some(ScalarValue::TimestampMicros(v)),
             _ => None,
@@ -154,10 +163,19 @@ pub fn decode_iceberg_bound(bytes: &[u8], dt: &DataType) -> Option<ScalarValue> 
             SpecLiteral::Float(v) => Some(ScalarValue::Float32(v)),
             _ => None,
         },
-        DataType::Float64 => match goose_iceberg_spec::decode_bound(bytes, "double")? {
-            SpecLiteral::Double(v) => Some(ScalarValue::Float64(v)),
-            _ => None,
-        },
+        DataType::Float64 => {
+            if bytes.len() == 4 {
+                match goose_iceberg_spec::decode_bound(bytes, "float")? {
+                    SpecLiteral::Float(v) => Some(ScalarValue::Float64(f64::from(v))),
+                    _ => None,
+                }
+            } else {
+                match goose_iceberg_spec::decode_bound(bytes, "double")? {
+                    SpecLiteral::Double(v) => Some(ScalarValue::Float64(v)),
+                    _ => None,
+                }
+            }
+        }
         DataType::Utf8 => match goose_iceberg_spec::decode_bound(bytes, "string")? {
             SpecLiteral::String(s) => Some(ScalarValue::Utf8(s)),
             _ => None,

@@ -168,3 +168,51 @@ read_only = false
         err.message
     );
 }
+
+#[test]
+fn drop_view_if_exists_removes_workspace_view_and_falls_through_when_absent() {
+    let posture = WorkspacePosture::TrustedHost;
+    let mut current = WorkspaceSpec::default();
+    current.views.insert(
+        "existing".into(),
+        goose_io::workspace::ViewSpec {
+            sql: "SELECT 1".into(),
+            description: None,
+        },
+    );
+    let baseline = WorkspaceSpec::default();
+    let mut layers = SessionSettings::default();
+    let mut out = Vec::new();
+    let mut saved = None;
+    let handled = edit(
+        "DROP VIEW IF EXISTS existing",
+        &current,
+        &baseline,
+        &mut layers,
+        posture.clone(),
+        &mut out,
+        |next| {
+            saved = Some(next);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(handled);
+    assert!(saved.unwrap().views.is_empty());
+
+    let mut applied = false;
+    let handled_missing = edit(
+        "DROP VIEW IF EXISTS nonexistent_v",
+        &current,
+        &baseline,
+        &mut layers,
+        posture,
+        &mut out,
+        |_| {
+            applied = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!handled_missing && !applied);
+}

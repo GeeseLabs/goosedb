@@ -2760,3 +2760,479 @@ fn rewrite_manifests_preserves_existing_null_origin_and_dropped_decimal_partitio
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn equality_delete_filters_unprojected_key_with_extra_delete_file_columns() {
+    let dir = unique_dir("eq-del-unprojected-extra-cols");
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::create_dir_all(dir.join("metadata")).unwrap();
+    let table_uri = path_to_file_uri(&dir).unwrap();
+
+    let data_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("secret_key", DataType::Utf8, false),
+        Field::new("payload", DataType::Int64, false),
+    ]));
+    let data_batch = RowVector::new(
+        Arc::clone(&data_schema),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[
+                    ScalarValue::Int32(1),
+                    ScalarValue::Int32(2),
+                    ScalarValue::Int32(3),
+                    ScalarValue::Int32(4),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("k1".into()),
+                    ScalarValue::Utf8("k2".into()),
+                    ScalarValue::Utf8("k3".into()),
+                    ScalarValue::Utf8("k4".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(100),
+                    ScalarValue::Int64(200),
+                    ScalarValue::Int64(300),
+                    ScalarValue::Int64(400),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let data_rel = "data/d1.parquet";
+    write_parquet_file_with_field_ids(
+        &dir.join(data_rel),
+        &data_schema,
+        &[1, 2, 3],
+        &[data_batch],
+        1024,
+    )
+    .unwrap();
+    let data_uri = child_uri(&table_uri, data_rel);
+
+    // Equality delete file includes `secret_key` (field_id=2) PLUS two extra unreferenced columns.
+    let eq_schema = Arc::new(Schema::new(vec![
+        Field::new("extra_prefix", DataType::Utf8, true),
+        Field::new("secret_key", DataType::Utf8, false),
+        Field::new("extra_flag", DataType::Boolean, true),
+    ]));
+    let eq_batch = RowVector::new(
+        Arc::clone(&eq_schema),
+        vec![
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("audit-a".into()),
+                    ScalarValue::Utf8("audit-b".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("k2".into()),
+                    ScalarValue::Utf8("k4".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Boolean,
+                &[ScalarValue::Boolean(true), ScalarValue::Boolean(false)],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let eq_rel = "data/eq_del_extra.parquet";
+    write_parquet_file_with_field_ids(
+        &dir.join(eq_rel),
+        &eq_schema,
+        &[99, 2, 100],
+        &[eq_batch],
+        1024,
+    )
+    .unwrap();
+    let eq_uri = child_uri(&table_uri, eq_rel);
+
+    let ice_schema = IcebergSchema {
+        schema_type: "struct".into(),
+        schema_id: 0,
+        fields: vec![
+            IcebergField {
+                id: 1,
+                name: "id".into(),
+                required: true,
+                field_type: serde_json::json!("int"),
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 2,
+                name: "secret_key".into(),
+                required: true,
+                field_type: serde_json::json!("string"),
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 3,
+                name: "payload".into(),
+                required: true,
+                field_type: serde_json::json!("long"),
+                initial_default: None,
+                write_default: None,
+            },
+        ],
+    };
+    let spec = PartitionSpec {
+        spec_id: 0,
+        fields: vec![],
+    };
+
+    let data_m_rel = "metadata/m-data.avro";
+    write_manifest_file(
+        &dir.join(data_m_rel),
+        &ice_schema,
+        Some(&spec),
+        &[ManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            first_row_id: None,
+            data_file: DataFileEntry {
+                content: 0,
+                file_path: data_uri,
+                file_format: "PARQUET".into(),
+                partition: HashMap::new(),
+                record_count: 4,
+                file_size_in_bytes: std::fs::metadata(dir.join(data_rel)).unwrap().len() as i64,
+                column_sizes: HashMap::new(),
+                value_counts: HashMap::new(),
+                null_value_counts: HashMap::new(),
+                nan_value_counts: HashMap::new(),
+                lower_bounds: HashMap::new(),
+                upper_bounds: HashMap::new(),
+                split_offsets: Vec::new(),
+                equality_ids: Vec::new(),
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+            },
+        }],
+    )
+    .unwrap();
+
+    let del_m_rel = "metadata/m-del.avro";
+    write_manifest_file(
+        &dir.join(del_m_rel),
+        &ice_schema,
+        Some(&spec),
+        &[ManifestEntry {
+            status: 1,
+            snapshot_id: Some(2),
+            sequence_number: Some(2),
+            file_sequence_number: Some(2),
+            first_row_id: None,
+            data_file: DataFileEntry {
+                content: 2,
+                file_path: eq_uri,
+                file_format: "PARQUET".into(),
+                partition: HashMap::new(),
+                record_count: 2,
+                file_size_in_bytes: std::fs::metadata(dir.join(eq_rel)).unwrap().len() as i64,
+                column_sizes: HashMap::new(),
+                value_counts: HashMap::new(),
+                null_value_counts: HashMap::new(),
+                nan_value_counts: HashMap::new(),
+                lower_bounds: HashMap::new(),
+                upper_bounds: HashMap::new(),
+                split_offsets: Vec::new(),
+                equality_ids: vec![2],
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+            },
+        }],
+    )
+    .unwrap();
+
+    let ml_rel = "metadata/ml.avro";
+    write_manifest_list_with_meta(
+        &dir.join(ml_rel),
+        &[
+            ManifestListEntry {
+                manifest_path: child_uri(&table_uri, data_m_rel),
+                manifest_length: std::fs::metadata(dir.join(data_m_rel)).unwrap().len() as i64,
+                partition_spec_id: 0,
+                content: 0,
+                sequence_number: 1,
+                min_sequence_number: 1,
+                added_snapshot_id: 1,
+                added_files_count: 1,
+                existing_files_count: 0,
+                deleted_files_count: 0,
+                added_rows_count: Some(4),
+                existing_rows_count: Some(0),
+                deleted_rows_count: 0,
+                partitions: None,
+                first_row_id: None,
+            },
+            ManifestListEntry {
+                manifest_path: child_uri(&table_uri, del_m_rel),
+                manifest_length: std::fs::metadata(dir.join(del_m_rel)).unwrap().len() as i64,
+                partition_spec_id: 0,
+                content: 1,
+                sequence_number: 2,
+                min_sequence_number: 2,
+                added_snapshot_id: 2,
+                added_files_count: 1,
+                existing_files_count: 0,
+                deleted_files_count: 0,
+                added_rows_count: Some(2),
+                existing_rows_count: Some(0),
+                deleted_rows_count: 0,
+                partitions: None,
+                first_row_id: None,
+            },
+        ],
+        2,
+        2,
+        None,
+        2,
+    )
+    .unwrap();
+
+    let meta = IcebergTableMetadata {
+        format_version: 2,
+        table_uuid: "00000000-0000-4000-8000-000000000099".into(),
+        location: table_uri.clone(),
+        last_sequence_number: 2,
+        last_updated_ms: 1_700_000_000_000,
+        last_column_id: 3,
+        current_schema_id: 0,
+        schemas: vec![ice_schema],
+        default_spec_id: 0,
+        partition_specs: vec![spec],
+        properties: HashMap::new(),
+        current_snapshot_id: Some(2),
+        snapshots: vec![IcebergSnapshot {
+            snapshot_id: 2,
+            parent_snapshot_id: None,
+            sequence_number: 2,
+            timestamp_ms: 1_700_000_000_000,
+            manifest_list: child_uri(&table_uri, ml_rel),
+            summary: HashMap::new(),
+            schema_id: Some(0),
+            first_row_id: None,
+            added_rows: None,
+        }],
+        next_row_id: None,
+        extra: HashMap::new(),
+    };
+    let meta_path = dir.join("metadata/00001-eqdel.metadata.json");
+    std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+    let source = IcebergTableSource::open("eq_unprojected", &meta_path, None).unwrap();
+
+    // Project ONLY `payload` (col 2): equality-delete key `secret_key` (col 1) is neither
+    // projected nor in WHERE, yet rows with k2 and k4 must be filtered out.
+    let mut rows = scan_all_rows(&source, Some(&[2]), &[]);
+    rows.sort_by_key(|r| match &r[0] {
+        ScalarValue::Int64(v) => *v,
+        other => panic!("unexpected scalar {other:?}"),
+    });
+    assert_eq!(
+        rows,
+        vec![vec![ScalarValue::Int64(100)], vec![ScalarValue::Int64(300)],]
+    );
+
+    // Filter only on `payload >= 200` with projection `[2]`: only row 3 (300) survives.
+    let filter = goose_ir::col("payload").gte(goose_ir::lit(200i64));
+    let filtered = scan_all_rows(&source, Some(&[2]), &[filter]);
+    assert_eq!(filtered, vec![vec![ScalarValue::Int64(300)]]);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn decode_iceberg_bound_widens_schema_evolution_bounds_and_prunes_manifests() {
+    use goose_io::iceberg::manifest::decode_iceberg_bound;
+
+    // Legacy 4-byte Int32 and Float32 bounds must widen losslessly into Int64 and Float64.
+    assert_eq!(
+        decode_iceberg_bound(&42i32.to_le_bytes(), &DataType::Int64),
+        Some(ScalarValue::Int64(42))
+    );
+    assert_eq!(
+        decode_iceberg_bound(&i32::MIN.to_le_bytes(), &DataType::Int64),
+        Some(ScalarValue::Int64(i64::from(i32::MIN)))
+    );
+    assert_eq!(
+        decode_iceberg_bound(&1.5f32.to_le_bytes(), &DataType::Float64),
+        Some(ScalarValue::Float64(1.5))
+    );
+    assert_eq!(
+        decode_iceberg_bound(&(-3.25f32).to_le_bytes(), &DataType::Float64),
+        Some(ScalarValue::Float64(-3.25))
+    );
+    // Non-4/8 widths are still rejected.
+    assert_eq!(decode_iceberg_bound(&[0u8; 3], &DataType::Int64), None);
+    assert_eq!(decode_iceberg_bound(&[0u8; 5], &DataType::Int64), None);
+    assert_eq!(decode_iceberg_bound(&[0u8; 3], &DataType::Float64), None);
+    assert_eq!(decode_iceberg_bound(&[0u8; 5], &DataType::Float64), None);
+
+    // End-to-end manifest pruning on a pre-evolution file whose manifest bounds are 4-byte
+    // INT32 / FLOAT32 while the current table schema evolved to INT64 / FLOAT64.
+    let dir = unique_dir("iceberg-evolved-bound-pruning");
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::create_dir_all(dir.join("metadata")).unwrap();
+    let table_uri = path_to_file_uri(&dir).unwrap();
+
+    // Point the manifest at a non-existent data file: if manifest pruning succeeds using
+    // widened 4-byte bounds, the scan returns 0 rows without opening the file; if decoding
+    // returned None, the scan would try to open the file and fail.
+    let missing_uri = child_uri(&table_uri, "data/pruned-legacy-file.parquet");
+    let evolved_schema = IcebergSchema {
+        schema_type: "struct".into(),
+        schema_id: 1,
+        fields: vec![
+            IcebergField {
+                id: 1,
+                name: "id".into(),
+                required: true,
+                field_type: serde_json::json!("long"),
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 2,
+                name: "score".into(),
+                required: true,
+                field_type: serde_json::json!("double"),
+                initial_default: None,
+                write_default: None,
+            },
+        ],
+    };
+    let spec = PartitionSpec {
+        spec_id: 0,
+        fields: vec![],
+    };
+    let mut lower = HashMap::new();
+    let mut upper = HashMap::new();
+    lower.insert(1, 1i32.to_le_bytes().to_vec());
+    upper.insert(1, 10i32.to_le_bytes().to_vec());
+    lower.insert(2, 1.0f32.to_le_bytes().to_vec());
+    upper.insert(2, 2.0f32.to_le_bytes().to_vec());
+
+    let m_rel = "metadata/m0.avro";
+    write_manifest_file(
+        &dir.join(m_rel),
+        &evolved_schema,
+        Some(&spec),
+        &[ManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            first_row_id: None,
+            data_file: DataFileEntry {
+                content: 0,
+                file_path: missing_uri,
+                file_format: "PARQUET".into(),
+                partition: HashMap::new(),
+                record_count: 10,
+                file_size_in_bytes: 128,
+                column_sizes: HashMap::new(),
+                value_counts: HashMap::new(),
+                null_value_counts: HashMap::new(),
+                nan_value_counts: HashMap::from([(2, 0)]),
+                lower_bounds: lower,
+                upper_bounds: upper,
+                split_offsets: Vec::new(),
+                equality_ids: Vec::new(),
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+            },
+        }],
+    )
+    .unwrap();
+
+    let ml_rel = "metadata/ml.avro";
+    write_manifest_list_with_meta(
+        &dir.join(ml_rel),
+        &[ManifestListEntry {
+            manifest_path: child_uri(&table_uri, m_rel),
+            manifest_length: std::fs::metadata(dir.join(m_rel)).unwrap().len() as i64,
+            partition_spec_id: 0,
+            content: 0,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id: 1,
+            added_files_count: 1,
+            existing_files_count: 0,
+            deleted_files_count: 0,
+            added_rows_count: Some(10),
+            existing_rows_count: Some(0),
+            deleted_rows_count: 0,
+            partitions: None,
+            first_row_id: None,
+        }],
+        1,
+        1,
+        None,
+        1,
+    )
+    .unwrap();
+
+    let meta = IcebergTableMetadata {
+        format_version: 2,
+        table_uuid: "00000000-0000-4000-8000-000000000101".into(),
+        location: table_uri.clone(),
+        last_sequence_number: 1,
+        last_updated_ms: 1_700_000_000_000,
+        last_column_id: 2,
+        current_schema_id: 1,
+        schemas: vec![evolved_schema],
+        default_spec_id: 0,
+        partition_specs: vec![spec],
+        properties: HashMap::new(),
+        current_snapshot_id: Some(1),
+        snapshots: vec![IcebergSnapshot {
+            snapshot_id: 1,
+            parent_snapshot_id: None,
+            sequence_number: 1,
+            timestamp_ms: 1_700_000_000_000,
+            manifest_list: child_uri(&table_uri, ml_rel),
+            summary: HashMap::new(),
+            schema_id: Some(1),
+            first_row_id: None,
+            added_rows: None,
+        }],
+        next_row_id: None,
+        extra: HashMap::new(),
+    };
+    let meta_path = dir.join("metadata/00001-evolved.metadata.json");
+    std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+    let source = IcebergTableSource::open("evolved_bounds", &meta_path, None).unwrap();
+    let id_filter = goose_ir::col("id").gt(goose_ir::lit(100i64));
+    assert!(scan_all_rows(&source, None, &[id_filter]).is_empty());
+
+    let score_filter = goose_ir::col("score").gt(goose_ir::lit(10.0f64));
+    assert!(scan_all_rows(&source, None, &[score_filter]).is_empty());
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

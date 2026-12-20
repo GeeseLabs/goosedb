@@ -430,6 +430,18 @@ pub fn row_group_rows(meta: &RowGroupMetaData) -> exn::Result<usize, IoError> {
             "Parquet row group row count ({rows}) exceeds limit ({MAX_ROW_GROUP_ROWS})"
         )));
     }
+    for column in meta.columns() {
+        if column.column_descr().max_rep_level() == 0 {
+            let values = usize::try_from(column.num_values()).map_err(|_| {
+                IoError::data_corruption("Invalid Parquet column chunk value count")
+            })?;
+            if values != rows {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Parquet column chunk value count ({values}) does not match row group size ({rows})"
+                )));
+            }
+        }
+    }
     Ok(rows)
 }
 

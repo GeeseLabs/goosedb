@@ -1103,22 +1103,21 @@ fn arrow_array_to_variant_selected(
 }
 
 fn arrow_time_micros(arr: &dyn Array, row: usize) -> exn::Result<i64, IoError> {
-    Ok(match arr.data_type() {
-        ArrowDataType::Time32(TimeUnit::Second) => {
-            i64::from(arr.as_primitive::<Time32SecondType>().value(row)) * 1_000_000
+    match arr.data_type() {
+        ArrowDataType::Time32(TimeUnit::Second) => crate::schema::checked_time_secs(i64::from(
+            arr.as_primitive::<Time32SecondType>().value(row),
+        )),
+        ArrowDataType::Time32(TimeUnit::Millisecond) => crate::schema::checked_time_millis(
+            i64::from(arr.as_primitive::<Time32MillisecondType>().value(row)),
+        ),
+        ArrowDataType::Time64(TimeUnit::Microsecond) => crate::schema::checked_time_micros(
+            arr.as_primitive::<Time64MicrosecondType>().value(row),
+        ),
+        ArrowDataType::Time64(TimeUnit::Nanosecond) => {
+            crate::schema::checked_time_nanos(arr.as_primitive::<Time64NanosecondType>().value(row))
         }
-        ArrowDataType::Time32(TimeUnit::Millisecond) => {
-            i64::from(arr.as_primitive::<Time32MillisecondType>().value(row)) * 1_000
-        }
-        ArrowDataType::Time64(TimeUnit::Microsecond) => {
-            arr.as_primitive::<Time64MicrosecondType>().value(row)
-        }
-        ArrowDataType::Time64(TimeUnit::Nanosecond) => arr
-            .as_primitive::<Time64NanosecondType>()
-            .value(row)
-            .div_euclid(1_000),
         _ => exn::bail!(IoError::data_corruption("Expected Arrow time column")),
-    })
+    }
 }
 
 fn arrow_timestamp_micros(arr: &dyn Array, row: usize) -> exn::Result<i64, IoError> {

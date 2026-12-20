@@ -141,3 +141,40 @@ SELECT "GROUPING"(1)
 
 statement error InvalidSql
 SELECT * FROM "RANGE"(1)
+
+# DROP VIEW IF EXISTS / DROP TEMP VIEW IF EXISTS on missing and existing views.
+
+statement ok
+DROP VIEW IF EXISTS nonexistent_v
+
+statement ok
+DROP TEMP VIEW IF EXISTS nonexistent_tv
+
+statement ok
+CREATE TEMP VIEW v_drop_if_exists AS SELECT 42 AS x
+
+query I
+SELECT x FROM v_drop_if_exists
+----
+42
+
+statement ok
+DROP VIEW IF EXISTS v_drop_if_exists
+
+statement ok
+DROP VIEW IF EXISTS v_drop_if_exists
+
+statement error TableNotFound
+SELECT x FROM v_drop_if_exists
+
+statement ok
+CREATE TEMP VIEW tv_drop_if_exists AS SELECT 7 AS y
+
+statement ok
+DROP TEMP VIEW IF EXISTS tv_drop_if_exists
+
+statement ok
+DROP TEMP VIEW IF EXISTS tv_drop_if_exists
+
+statement error TableNotFound
+SELECT y FROM tv_drop_if_exists

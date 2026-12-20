@@ -301,13 +301,20 @@ fn change_catalog(text: &str, next: &mut WorkspaceSpec) -> exn::Result<bool, Cli
                 description: None,
             },
         );
-    } else if let Some(name) = keyword(text, "drop").and_then(|rest| keyword(rest, "view")) {
-        // Only intercept existing unqualified workspace views; forward catalog views and
-        // `DROP VIEW IF EXISTS ...` directly to the SQL engine.
-        if name.contains(['.', '/', '\\', ':', '\0']) || !next.views.contains_key(name) {
+    } else if let Some(rest) = keyword(text, "drop").and_then(|rest| keyword(rest, "view")) {
+        // Intercept existing unqualified workspace views (including `DROP VIEW IF EXISTS <name>`),
+        // and forward catalog views or absent views directly to the SQL engine.
+        let name = keyword(rest, "if")
+            .and_then(|rest| keyword(rest, "exists"))
+            .unwrap_or(rest)
+            .trim();
+        if name.is_empty()
+            || name.split_whitespace().nth(1).is_some()
+            || name.contains(['.', '/', '\\', ':', '\0'])
+            || next.views.remove(name).is_none()
+        {
             return Ok(false);
         }
-        next.views.remove(name);
     } else {
         return Ok(false);
     }
