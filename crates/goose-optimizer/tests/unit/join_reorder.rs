@@ -2057,3 +2057,92 @@ fn rejected_products_visit_each_projected_input_once() {
         assert!(long <= 2 * short, "{short} -> {long} statistics lookups");
     }
 }
+
+#[test]
+fn proven_unique_aggregate_leaf_suppresses_unknown_key_multiplicity_risk() {
+    use goose_ir::AggFunc;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::lit;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::scan;
+
+    struct RowOnlyStats;
+    impl StatisticsProvider for RowOnlyStats {
+        fn table_stats(&self, table: &str) -> Option<TableStatistics> {
+            let rows = match table {
+                "customer" => 750_000,
+                "orders" => 7_500_000,
+                "lineitem" => 30_000_000,
+                _ => return None,
+            };
+            Some(TableStatistics {
+                num_rows: Some(Estimate::Exact {
+                    value: rows,
+                    source: Provenance::Catalog,
+                }),
+                ..Default::default()
+            })
+        }
+    }
+
+    let customer = scan("customer", &["c_custkey"]);
+    let orders = scan("orders", &["o_orderkey", "o_custkey"]);
+    let lineitem = scan("lineitem", &["l_orderkey", "l_quantity"]);
+    let agg_expr = Expr::Aggregate {
+        func: AggFunc::Sum,
+        args: vec![col("l_quantity")],
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+        data_type: DataType::Int64,
+    };
+    let agg_schema = Schema::new(vec![
+        Field::new("l_orderkey", DataType::Int64, true),
+        Field::new("sum_qty", DataType::Int64, true),
+    ]);
+    let lineitem_agg = filter(
+        LogicalPlan::Aggregate {
+            input: Box::new(lineitem),
+            group_exprs: vec![col("l_orderkey")],
+            aggr_exprs: vec![agg_expr],
+            grouping_sets: vec![],
+            default_groups: vec![],
+            schema: agg_schema,
+        },
+        col("sum_qty").gt(lit(300_i64)),
+    );
+
+    // Initial order joins (customer, orders) before lineitem_agg. Without proven uniqueness
+    // on `l_orderkey`, `orders JOIN lineitem_agg` gets a higher unknown-multiplicity risk
+    // than `orders JOIN customer`, trapping the join in `((orders, customer), lineitem_agg)`.
+    let co = inner_join(
+        customer,
+        orders.clone(),
+        vec![(col("c_custkey"), col("o_custkey"))],
+    );
+    let root = goose_ir::test_support::bind_test_plan(inner_join(
+        co,
+        lineitem_agg.clone(),
+        vec![(col("o_orderkey"), col("l_orderkey"))],
+    ));
+
+    let trace = RefCell::new(JoinTrace::default());
+    let (out, changed) = JoinReorder::LOCAL
+        .search(root, Some(&RowOnlyStats), Some(&trace))
+        .unwrap();
+    let report = trace.into_inner().text;
+    assert!(
+        changed,
+        "expected JoinReorder to join orders with unique aggregate leaf first:\n{report}"
+    );
+    assert!(
+        !report.contains("join estimate basis=0 mask=6 "),
+        "unique aggregate pair (mask=6) must not carry unknown-key-multiplicity risk:\n{report}"
+    );
+    assert!(
+        report.contains("chosen tree=((1,2),0)") || report.contains("chosen tree=((2,1),0)"),
+        "expected orders and lineitem_agg to join before customer:\n{report}\n{out:?}"
+    );
+}

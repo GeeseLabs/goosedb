@@ -632,3 +632,52 @@ fn verify_canonical_respects_fallible_or_barrier_for_equality_folding() {
     );
     let _ = canon_and_verify_plan(plan);
 }
+
+#[test]
+fn non_deterministic_scalar_predicates_are_not_deduplicated() {
+    use goose_ir::ScalarFunc;
+
+    let schema = Schema::new(vec![
+        Field::new("x", DataType::Int64, false).with_id(next_column_id()),
+    ]);
+    let rand_lt_half = Expr::ScalarFunction {
+        func: ScalarFunc::Random,
+        args: vec![],
+        data_type: DataType::Float64,
+    }
+    .lt(lit(0.5_f64));
+    let pred = rand_lt_half.clone().and(rand_lt_half);
+    let plan = filter(
+        LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone())),
+        pred,
+    );
+    let out = canon_and_verify_plan(plan);
+    let LogicalPlan::Filter { predicate, .. } = &out else {
+        panic!("expected Filter");
+    };
+    assert_eq!(
+        goose_ir::split_conjunction(predicate.clone()).len(),
+        2,
+        "duplicate RANDOM() conjuncts must not be deduplicated: {predicate}"
+    );
+
+    let uuid_non_null = Expr::IsNotNull(Box::new(Expr::ScalarFunction {
+        func: ScalarFunc::Uuid,
+        args: vec![],
+        data_type: DataType::Utf8,
+    }));
+    let pred_uuid = uuid_non_null.clone().and(uuid_non_null);
+    let plan_uuid = filter(
+        LogicalPlan::TableScan(TableScanSpec::new("t", schema)),
+        pred_uuid,
+    );
+    let out_uuid = canon_and_verify_plan(plan_uuid);
+    let LogicalPlan::Filter { predicate, .. } = &out_uuid else {
+        panic!("expected Filter");
+    };
+    assert_eq!(
+        goose_ir::split_conjunction(predicate.clone()).len(),
+        2,
+        "duplicate UUID() conjuncts must not be deduplicated: {predicate}"
+    );
+}

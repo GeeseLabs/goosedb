@@ -2580,6 +2580,19 @@ fn price_join_pairs(
     capture: bool,
 ) -> PairPricing {
     let domain_sizes = equivalent::domain_sizes(leaves, edges, estimates);
+    let mut cte_props = HashMap::with_capacity(cte_plans.len());
+    let mut cte_ids: Vec<u64> = cte_plans.keys().copied().collect();
+    cte_ids.sort_unstable();
+    for id in cte_ids {
+        if let Some(plan) = cte_plans.get(&id) {
+            let props = goose_ir::properties::LogicalProperties::in_scope(plan, &cte_props);
+            cte_props.insert(id, props);
+        }
+    }
+    let leaf_props: Vec<goose_ir::properties::LogicalProperties> = leaves
+        .iter()
+        .map(|leaf| goose_ir::properties::LogicalProperties::in_scope(leaf, &cte_props))
+        .collect();
     let mut risks = Vec::new();
     let mut pairs = std::collections::BTreeMap::<(usize, usize), Vec<(&Expr, &Expr)>>::new();
     for e in edges {
@@ -2606,26 +2619,47 @@ fn price_join_pairs(
                 .into_iter()
                 .map(|(l, r)| (l, r, domains(l, r)))
                 .collect();
+            let left_slots: Vec<usize> = keys
+                .iter()
+                .filter_map(|(l, _, _)| {
+                    goose_ir::properties::direct_slot(l, &leaves[i].schema_ref())
+                })
+                .collect();
+            let right_slots: Vec<usize> = keys
+                .iter()
+                .filter_map(|(_, r, _)| {
+                    goose_ir::properties::direct_slot(r, &leaves[j].schema_ref())
+                })
+                .collect();
+            let unique_left = leaf_props[i].unique_on(&left_slots);
+            let unique_right = leaf_props[j].unique_on(&right_slots);
+            let has_unique_side = unique_left || unique_right;
             let limits = [i, j].map(|leaf| sources[leaf].output.upper_bound());
             let tuple_size = ei.base_rows.min(ej.base_rows);
-            let uncertainty = match keys.as_slice() {
-                [(l, _, evidence)] => {
-                    let size = bare_column_id(l)
-                        .and_then(|key| domain_sizes.get(&(i, key)).copied())
-                        .unwrap_or(tuple_size);
-                    uncertain_join(ei, ej, size, *evidence, limits)
+            // A provably unique join side (e.g. GROUP BY / DISTINCT / single-row leaf)
+            // bounds per-row multiplicity to <= 1, ruling out unknown M:N fanout risk.
+            let uncertainty = if has_unique_side {
+                None
+            } else {
+                match keys.as_slice() {
+                    [(l, _, evidence)] => {
+                        let size = bare_column_id(l)
+                            .and_then(|key| domain_sizes.get(&(i, key)).copied())
+                            .unwrap_or(tuple_size);
+                        uncertain_join(ei, ej, size, *evidence, limits)
+                    }
+                    // Marginal caps do not give a point for the joint tuple. With an
+                    // incomplete composite key, use the same prior on the tuple domain.
+                    keys if keys.iter().any(|(_, _, evidence)| {
+                        evidence
+                            .iter()
+                            .any(|n| n.and_then(Estimate::point).is_none())
+                    }) =>
+                    {
+                        uncertain_join(ei, ej, tuple_size, [None; 2], limits)
+                    }
+                    _ => None,
                 }
-                // Marginal caps do not give a point for the joint tuple. With an
-                // incomplete composite key, use the same prior on the tuple domain.
-                keys if keys.iter().any(|(_, _, evidence)| {
-                    evidence
-                        .iter()
-                        .any(|n| n.and_then(Estimate::point).is_none())
-                }) =>
-                {
-                    uncertain_join(ei, ej, tuple_size, [None; 2], limits)
-                }
-                _ => None,
             };
             if let Some(estimate) = uncertainty {
                 // A cap below both base cardinalities indicates repeated keys
@@ -2651,6 +2685,26 @@ fn price_join_pairs(
                 });
                 return None;
             }
+            let unique_side_bound = || {
+                if !has_unique_side {
+                    return None;
+                }
+                let uniform = uniform_join_estimate(ei, ej);
+                let bound = match (unique_left, unique_right) {
+                    (true, true) => ei.est_rows.min(ej.est_rows),
+                    (true, false) => ej.est_rows,
+                    (false, true) => ei.est_rows,
+                    (false, false) => return None,
+                }
+                .max(1.0);
+                (bound < uniform * 0.999).then(|| {
+                    (
+                        (bound / uniform).clamp(0.05, 1.0),
+                        FactorModel::ForeignKey,
+                        None,
+                    )
+                })
+            };
             let mut ndvs = |l: &Expr, r: &Expr, values: [Option<Estimate<u64>>; 2]| {
                 let [Some(a), Some(b)] = values else {
                     return None;
@@ -2660,47 +2714,62 @@ fn price_join_pairs(
                 }
                 Some((a, b))
             };
-            let (factor, model, fanout_key_cols) = if let [(l, r, values)] = keys.as_slice() {
-                let (a, b) = ndvs(l, r, *values)?;
-                let ranges_overlap = || {
-                    let Some(stats) = stats else {
-                        return false;
+            let measured = if let [(l, r, values)] = keys.as_slice() {
+                ndvs(l, r, *values).and_then(|(a, b)| {
+                    let ranges_overlap = || {
+                        let Some(stats) = stats else {
+                            return false;
+                        };
+                        let pair = key_range(&leaves[i], l, cte_plans, stats)
+                            .zip(key_range(&leaves[j], r, cte_plans, stats));
+                        pair.is_some_and(|((a, b), (c, d))| {
+                            a.sql_partial_cmp(&d).is_some_and(|o| o.is_le())
+                                && c.sql_partial_cmp(&b).is_some_and(|o| o.is_le())
+                        })
                     };
-                    let pair = key_range(&leaves[i], l, cte_plans, stats)
-                        .zip(key_range(&leaves[j], r, cte_plans, stats));
-                    pair.is_some_and(|((a, b), (c, d))| {
-                        a.sql_partial_cmp(&d).is_some_and(|o| o.is_le())
-                            && c.sql_partial_cmp(&b).is_some_and(|o| o.is_le())
-                    })
-                };
-                let (factor, model) = single_key_factor(ei, ej, a, b, ranges_overlap)?;
-                let cols = bare_column_id(l).zip(bare_column_id(r));
-                (factor, model, cols)
+                    let (factor, model) = single_key_factor(ei, ej, a, b, ranges_overlap)?;
+                    let cols = bare_column_id(l).zip(bare_column_id(r));
+                    Some((factor, model, cols))
+                })
             } else {
                 let mut domain = 1.;
                 let mut left_keys = HashSet::new();
                 let mut right_keys = HashSet::new();
+                let mut ok = true;
                 for (l, r, values) in keys {
-                    if !left_keys.insert(column_id(l)?) || !right_keys.insert(column_id(r)?) {
-                        return None;
+                    let (Some(lid), Some(rid), Some((a, b))) =
+                        (column_id(l), column_id(r), ndvs(l, r, values))
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    if !left_keys.insert(lid) || !right_keys.insert(rid) {
+                        ok = false;
+                        break;
                     }
-                    let (a, b) = ndvs(l, r, values)?;
                     let (a, b) = (a.costing_value(), b.costing_value());
                     // A near-key often has dependent attributes. Avoid multiplying their domains.
                     if a as f64 * 2. >= ei.base_rows || b as f64 * 2. >= ej.base_rows {
-                        return None;
+                        ok = false;
+                        break;
                     }
                     domain *= a.max(b).max(1) as f64;
                 }
-                let ratio = ei.base_rows.min(ej.base_rows) / domain;
-                // Keeping a bridge together can turn two edges to different
-                // tables into one composite key. Retain measured fanout here
-                // so the search does not build on a large intermediate.
-                if ratio >= 1. && !retained_join(&leaves[i]) && !retained_join(&leaves[j]) {
-                    return None;
+                if ok {
+                    let ratio = ei.base_rows.min(ej.base_rows) / domain;
+                    // Keeping a bridge together can turn two edges to different
+                    // tables into one composite key. Retain measured fanout here
+                    // so the search does not build on a large intermediate.
+                    if ratio >= 1. && !retained_join(&leaves[i]) && !retained_join(&leaves[j]) {
+                        None
+                    } else {
+                        Some((ratio.max(0.05), FactorModel::Composite, None))
+                    }
+                } else {
+                    None
                 }
-                (ratio.max(0.05), FactorModel::Composite, None)
             };
+            let (factor, model, fanout_key_cols) = measured.or_else(unique_side_bound)?;
             Some(PairFactor {
                 pair: (1 << i) | (1 << j),
                 factor,

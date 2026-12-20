@@ -1382,7 +1382,7 @@ fn canonicalize_between(
 }
 
 /// Whether `expr` can safely be reordered or deduplicated within an associative/
-/// commutative chain without changing short-circuit error or subquery semantics.
+/// commutative chain without changing short-circuit error, volatility, or subquery semantics.
 pub(crate) fn is_reorder_safe(expr: &Expr, schema: &Schema) -> bool {
     total(expr, schema)
         && !expr.any_expr(&mut |e| {
@@ -1393,10 +1393,10 @@ pub(crate) fn is_reorder_safe(expr: &Expr, schema: &Schema) -> bool {
                     | Expr::InSubquery { .. }
                     | Expr::OuterColumn { .. }
                     | Expr::Aggregate { .. }
-                    | Expr::ScalarFunction {
-                        func: ScalarFunc::Unnest,
-                        ..
-                    }
+            ) || matches!(
+                e,
+                Expr::ScalarFunction { func, .. }
+                    if *func == ScalarFunc::Unnest || !func.is_deterministic()
             )
         })
 }
