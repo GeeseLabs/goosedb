@@ -473,3 +473,220 @@ fn non_inner_joins_non_equi_filters_aggregates_and_fallible_exprs_stay_unchanged
             .1
     );
 }
+
+#[test]
+fn semi_and_anti_right_omits_outer_distinct_only_when_safe() {
+    let make_distinct_branch = || {
+        let fk = bind("fk", DataType::Int64, false);
+        let tag = bind("tag", DataType::Int32, false);
+        let pk = bind("pk", DataType::Int64, false);
+        let label = bind("label", DataType::Utf8, false);
+        let fact = LogicalPlan::TableScan(TableScanSpec {
+            table_name: "fact".into(),
+            schema: Schema::new(vec![fk.clone(), tag.clone()]),
+            projection: None,
+            filters: vec![],
+            limit: None,
+            key_sets: vec![],
+        });
+        let dim = LogicalPlan::TableScan(TableScanSpec {
+            table_name: "dim".into(),
+            schema: Schema::new(vec![pk.clone(), label.clone()]),
+            projection: None,
+            filters: vec![],
+            limit: None,
+            key_sets: vec![],
+        });
+        let join_schema = Schema::new(vec![fk.clone(), tag.clone(), pk.clone(), label.clone()]);
+        let join = LogicalPlan::Join {
+            left: Box::new(fact),
+            right: Box::new(dim),
+            kind: JoinKind::Regular(JoinType::Inner),
+            condition: join_condition(vec![(col_ref(&fk), col_ref(&pk))], None),
+            schema: join_schema,
+        };
+        let out_label = bind("label", DataType::Utf8, false);
+        let out_tag = bind("tag", DataType::Int32, false);
+        let agg = LogicalPlan::Aggregate {
+            default_groups: vec![],
+            input: Box::new(join),
+            group_exprs: vec![col_ref(&label), col_ref(&tag)],
+            grouping_sets: vec![],
+            aggr_exprs: vec![],
+            schema: Schema::new(vec![out_label.clone(), out_tag.clone()]),
+        };
+        (agg, out_label, out_tag)
+    };
+
+    let stats_unique_dim = DistinctStats {
+        rows: vec![("fact", 1_000_000), ("dim", 10_000)],
+        ndvs: vec![
+            ("fact", "fk", 10_000),
+            ("fact", "tag", 4),
+            ("dim", "pk", 10_000),
+            ("dim", "label", 1_000),
+        ],
+        eq_rows: vec![],
+    };
+
+    // 1. LeftSemi and LeftAnti: right side omits outer Aggregate (1 agg left: inner fact dedup),
+    //    while left side retains both inner + outer Aggregate (2 aggs).
+    for join_type in [JoinType::LeftSemi, JoinType::LeftAnti] {
+        let (left_agg, l_label, l_tag) = make_distinct_branch();
+        let (right_agg, r_label, r_tag) = make_distinct_branch();
+        let left_schema = left_agg.schema();
+        let join = LogicalPlan::Join {
+            left: Box::new(left_agg),
+            right: Box::new(right_agg),
+            kind: JoinKind::Regular(join_type),
+            condition: join_condition(
+                vec![
+                    (col_ref(&l_label), col_ref(&r_label)),
+                    (col_ref(&l_tag), col_ref(&r_tag)),
+                ],
+                None,
+            ),
+            schema: left_schema,
+        };
+        let (opt, changed) = EagerDistinctPushdown
+            .optimize_with_stats(join, Some(&stats_unique_dim))
+            .unwrap();
+        assert!(changed);
+        verify_plan(&opt, Phase::Bound).unwrap();
+        let LogicalPlan::Join { left, right, .. } = &opt else {
+            panic!("expected join");
+        };
+        assert_eq!(count_aggregates(left), 2, "{join_type:?} left keeps outer");
+        assert_eq!(
+            count_aggregates(right),
+            1,
+            "{join_type:?} right omits outer"
+        );
+    }
+
+    // 2. Expanding (many-to-many) dimension keeps outer Aggregate even on LeftAnti right side.
+    let stats_expanding_dim = DistinctStats {
+        rows: vec![("fact", 1_000_000), ("dim", 50_000)],
+        ndvs: vec![
+            ("fact", "fk", 1_000),
+            ("fact", "tag", 4),
+            ("dim", "pk", 1_000),
+            ("dim", "label", 500),
+        ],
+        eq_rows: vec![],
+    };
+    let (left_agg, l_label, l_tag) = make_distinct_branch();
+    let (right_agg, r_label, r_tag) = make_distinct_branch();
+    let left_schema = left_agg.schema();
+    let expanding_join = LogicalPlan::Join {
+        left: Box::new(left_agg),
+        right: Box::new(right_agg),
+        kind: JoinKind::Regular(JoinType::LeftAnti),
+        condition: join_condition(
+            vec![
+                (col_ref(&l_label), col_ref(&r_label)),
+                (col_ref(&l_tag), col_ref(&r_tag)),
+            ],
+            None,
+        ),
+        schema: left_schema,
+    };
+    let (opt, changed) = EagerDistinctPushdown
+        .optimize_with_stats(expanding_join, Some(&stats_expanding_dim))
+        .unwrap();
+    assert!(changed);
+    verify_plan(&opt, Phase::Bound).unwrap();
+    let LogicalPlan::Join { right, .. } = &opt else {
+        panic!("expected join");
+    };
+    assert_eq!(
+        count_aggregates(right),
+        2,
+        "expanding dimension must retain outer distinct"
+    );
+
+    // 3. Volatile Project above right-hand DISTINCT blocks duplicate-insensitive elision.
+    let (left_agg, l_label, l_tag) = make_distinct_branch();
+    let (right_agg, r_label, r_tag) = make_distinct_branch();
+    let rand_field = bind("rnd", DataType::Float64, false);
+    let volatile_right = LogicalPlan::Project {
+        input: Box::new(right_agg),
+        exprs: vec![
+            col_ref(&r_label),
+            col_ref(&r_tag),
+            Expr::ScalarFunction {
+                func: goose_ir::ScalarFunc::Random,
+                args: vec![],
+                data_type: DataType::Float64,
+            },
+        ],
+        schema: Schema::new(vec![r_label.clone(), r_tag.clone(), rand_field]),
+    };
+    let left_schema = left_agg.schema();
+    let volatile_join = LogicalPlan::Join {
+        left: Box::new(left_agg),
+        right: Box::new(volatile_right),
+        kind: JoinKind::Regular(JoinType::LeftSemi),
+        condition: join_condition(
+            vec![
+                (col_ref(&l_label), col_ref(&r_label)),
+                (col_ref(&l_tag), col_ref(&r_tag)),
+            ],
+            None,
+        ),
+        schema: left_schema,
+    };
+    let (opt, changed) = EagerDistinctPushdown
+        .optimize_with_stats(volatile_join, Some(&stats_unique_dim))
+        .unwrap();
+    assert!(changed);
+    verify_plan(&opt, Phase::Bound).unwrap();
+    let LogicalPlan::Join { right, .. } = &opt else {
+        panic!("expected join");
+    };
+    assert_eq!(
+        count_aggregates(right),
+        2,
+        "volatile projection must retain outer distinct"
+    );
+
+    // 4. Non-deterministic residual join condition blocks duplicate-insensitive elision on right.
+    let (left_agg, l_label, l_tag) = make_distinct_branch();
+    let (right_agg, r_label, r_tag) = make_distinct_branch();
+    let left_schema = left_agg.schema();
+    let volatile_residual = binary(
+        Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::Random,
+            args: vec![],
+            data_type: DataType::Float64,
+        },
+        BinaryOp::Lt,
+        lit(0.01_f64),
+    );
+    let volatile_cond_join = LogicalPlan::Join {
+        left: Box::new(left_agg),
+        right: Box::new(right_agg),
+        kind: JoinKind::Regular(JoinType::LeftSemi),
+        condition: join_condition(
+            vec![
+                (col_ref(&l_label), col_ref(&r_label)),
+                (col_ref(&l_tag), col_ref(&r_tag)),
+            ],
+            Some(volatile_residual),
+        ),
+        schema: left_schema,
+    };
+    let (opt, changed) = EagerDistinctPushdown
+        .optimize_with_stats(volatile_cond_join, Some(&stats_unique_dim))
+        .unwrap();
+    assert!(changed);
+    verify_plan(&opt, Phase::Bound).unwrap();
+    let LogicalPlan::Join { right, .. } = &opt else {
+        panic!("expected join");
+    };
+    assert_eq!(
+        count_aggregates(right),
+        2,
+        "volatile join condition must retain outer distinct"
+    );
+}
