@@ -1698,8 +1698,6 @@ pub mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use std::collections::HashMap;
-    use std::collections::HashSet;
-    use std::collections::VecDeque;
 
     use super::ColumnRangeReq;
     use super::LocalIoMode;
