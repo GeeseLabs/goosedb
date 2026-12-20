@@ -328,30 +328,30 @@ impl PhysicalPlanner<'_> {
         if multi_phase
             && grouping_sets.is_empty()
             && default_groups.is_empty()
-            && let Some(key) = distinct_count_key(aggr_exprs)
+            && let Some(spec) = pair_distinct_spec(group_exprs, aggr_exprs, &inp.schema(), schema)?
         {
-            // The compact grouped set needs a single table locally. Pair
-            // materialization pays for itself when it reduces network rows
-            // or the estimated working set requires spillable deduplication.
-            // Without groups, every driver's set merges into one on a single
-            // thread, so many distinct keys are deduplicated by the parallel,
-            // spillable hash aggregate instead.
+            // COUNT(DISTINCT) uses compact native per-group sets locally, so
+            // grouped pair materialization pays off there when it reduces
+            // network rows or the working set needs spillable deduplication.
+            // Other distinct aggregates box values per group, and ungrouped
+            // distinct sets merge on a single thread, so high-cardinality keys
+            // are deduplicated by the parallel, spillable hash aggregate first.
+            let est_ndv = sizes
+                .ndv(input, &spec.ndv_key)
+                .map_or(sizes.size(input).est_rows, |n| n as f64);
             let pays_off = if group_exprs.is_empty() {
-                num_workers == 1
-                    && sizes
-                        .ndv(input, key)
-                        .map_or(sizes.size(input).est_rows, |n| n as f64)
-                        >= UNGROUPED_PAIR_COUNT_MIN_KEYS
+                num_workers == 1 && est_ndv >= UNGROUPED_PAIR_COUNT_MIN_KEYS
             } else {
                 num_workers > 1
                     || self
                         .config
                         .memory_limit_bytes
                         .is_some_and(|limit| sizes.size(input).est_bytes >= (limit / 2) as u64)
+                    || (!spec.count_only && est_ndv >= UNGROUPED_PAIR_COUNT_MIN_KEYS)
             };
             if pays_off && self.config.fast_paths.select(FastPath::AggPairCount) {
                 return Ok((
-                    plan_pair_count(inp, group_exprs, key, schema, num_workers, &positions)?,
+                    plan_pair_distinct(inp, group_exprs, &spec, schema, num_workers, &positions)?,
                     inp_cost,
                     partial_exch_est,
                 ));
@@ -661,44 +661,121 @@ fn lower_grouping_sets_to_expand(
     Ok((expanded, expanded_group_exprs))
 }
 
-/// Estimated distinct keys from which an ungrouped `COUNT(DISTINCT x)` is
-/// planned as a grouping on `x` followed by a count. Below it, the per-driver
-/// sets merge faster than a second aggregation pass.
+/// Estimated distinct keys from which an ungrouped (or non-`COUNT` grouped)
+/// single-key distinct aggregate is planned as a grouping on the key followed
+/// by a plain aggregate. Below it, per-driver distinct sets merge faster than
+/// a second aggregation pass.
 const UNGROUPED_PAIR_COUNT_MIN_KEYS: f64 = 65_536.0;
 
-// The inner grouping retains the NULL pair, so a group containing only NULL
-// still reaches the outer COUNT with the correct result of zero.
-fn distinct_count_key(aggregates: &[Expr]) -> Option<&Expr> {
-    let [aggregate] = aggregates else {
-        return None;
-    };
-    let agg = aggregate;
-    let Expr::Aggregate {
-        func: AggFunc::Count,
-        args,
-        distinct: true,
-        filter: None,
-        order_by,
-        ..
-    } = agg
-    else {
-        return None;
-    };
-    let [key @ Expr::Column { .. }] = args.as_slice() else {
-        return None;
-    };
-    order_by.is_empty().then_some(key)
+struct PairDistinctSpec {
+    /// Expression deduplicated per outer group (`arg`, or `CASE WHEN pred THEN arg ELSE NULL END`
+    /// when every aggregate shares the same `FILTER` predicate).
+    key: Expr,
+    /// Unfiltered argument expression used for NDV estimation; filtering never increases NDV.
+    ndv_key: Expr,
+    /// Decomposable aggregate functions and output types evaluated after deduplication.
+    aggs: Vec<(AggFunc, DataType)>,
+    /// True when every aggregate is `COUNT(DISTINCT ...)`, which has a compact native local set.
+    count_only: bool,
 }
 
-fn plan_pair_count(
+// The inner grouping retains the NULL pair, so a group containing only NULL
+// still reaches the outer aggregates with the correct result (0 for COUNT,
+// NULL for SUM/AVG/STDDEV/etc.).
+fn pair_distinct_spec(
+    groups: &[Expr],
+    aggregates: &[Expr],
+    input_schema: &Schema,
+    output_schema: &Schema,
+) -> exn::Result<Option<PairDistinctSpec>, ExecError> {
+    if aggregates.is_empty()
+        || output_schema.len() != groups.len() + aggregates.len()
+        || groups.iter().any(contains_sample_priority)
+    {
+        return Ok(None);
+    }
+    let mut shared_key: Option<Expr> = None;
+    let mut ndv_key: Option<Expr> = None;
+    let mut aggs = Vec::with_capacity(aggregates.len());
+    let mut count_only = true;
+    for (i, agg) in aggregates.iter().enumerate() {
+        let Expr::Aggregate {
+            func,
+            args,
+            distinct: true,
+            filter,
+            order_by,
+            ..
+        } = agg
+        else {
+            return Ok(None);
+        };
+        if !order_by.is_empty()
+            || !is_decomposable_distinct_func(*func)
+            || args.len() != 1
+            || contains_sample_priority(&args[0])
+            || filter.as_deref().is_some_and(contains_sample_priority)
+        {
+            return Ok(None);
+        }
+        if !args[0].any_expr(&mut |e| matches!(e, Expr::Column { .. })) {
+            return Ok(None);
+        }
+        let dt = args[0].data_type(input_schema).map_err(ExecError::from)?;
+        if dt == DataType::Null {
+            return Ok(None);
+        }
+        // Every decomposable distinct aggregate ignores NULL inputs, so a row
+        // rejected by FILTER contributes the same as NULL. CASE evaluates the
+        // argument only on rows whose filter holds.
+        let key_expr = match filter {
+            Some(pred) => Expr::Case {
+                operand: None,
+                when_then: vec![(pred.as_ref().clone(), args[0].clone())],
+                else_expr: Some(Box::new(Expr::Literal(ScalarValue::Null(dt.clone())))),
+                data_type: dt,
+            },
+            None => args[0].clone(),
+        };
+        match &shared_key {
+            Some(existing) if existing != &key_expr => return Ok(None),
+            Some(_) => {}
+            None => {
+                shared_key = Some(key_expr);
+                ndv_key = Some(args[0].clone());
+            }
+        }
+        count_only &= *func == AggFunc::Count;
+        let out_dt = output_schema.fields[groups.len() + i].data_type.clone();
+        aggs.push((*func, out_dt));
+    }
+    let Some(key) = shared_key else {
+        return Ok(None);
+    };
+    let Some(ndv_key) = ndv_key else {
+        return Ok(None);
+    };
+    Ok(Some(PairDistinctSpec {
+        key,
+        ndv_key,
+        aggs,
+        count_only,
+    }))
+}
+
+fn plan_pair_distinct(
     input: PhysicalPlan,
     groups: &[Expr],
-    key: &Expr,
+    spec: &PairDistinctSpec,
     output: &Schema,
     workers: usize,
     positions: &[usize],
 ) -> exn::Result<PhysicalPlan, ExecError> {
-    let keys: Vec<_> = groups.iter().chain(std::iter::once(key)).cloned().collect();
+    let keys: Vec<_> = groups
+        .iter()
+        .chain(std::iter::once(&spec.key))
+        .cloned()
+        .collect();
     let input_schema = input.schema();
     let fields = keys
         .iter()
@@ -725,24 +802,30 @@ fn plan_pair_count(
     let mut pairs = aggregate(input, keys);
     if workers > 1 {
         // Partition by the outer groups. Both the final pair deduplication
-        // and the subsequent count can then finish on the same worker.
+        // and the subsequent aggregation can then finish on the same worker.
         let dist = hash_or_single_partitioning(&bound[..groups.len()], positions, workers);
         let requirement = Required::partition(dist, workers, true);
         if requirement.needs_exchange(&pairs) {
             pairs = aggregate(requirement.enforce(pairs), bound.clone());
         }
     }
-    Ok(PhysicalPlan::HashAgg {
-        input: Box::new(pairs),
-        group_exprs: bound[..groups.len()].to_vec(),
-        aggr_exprs: vec![Expr::Aggregate {
-            func: AggFunc::Count,
-            args: vec![bound[groups.len()].clone()],
+    let key_col = bound[groups.len()].clone();
+    let aggr_exprs = spec
+        .aggs
+        .iter()
+        .map(|(func, data_type)| Expr::Aggregate {
+            func: *func,
+            args: vec![key_col.clone()],
             distinct: false,
             filter: None,
             order_by: vec![],
-            data_type: DataType::Int64,
-        }],
+            data_type: data_type.clone(),
+        })
+        .collect();
+    Ok(PhysicalPlan::HashAgg {
+        input: Box::new(pairs),
+        group_exprs: bound[..groups.len()].to_vec(),
+        aggr_exprs,
         default_groups: vec![],
         default_key_positions: vec![],
         mode: HashAggMode::Single,
@@ -771,6 +854,7 @@ fn is_decomposable_distinct_func(func: AggFunc) -> bool {
             | AggFunc::Min
             | AggFunc::Max
             | AggFunc::StddevSamp
+            | AggFunc::StddevSampCentered
             | AggFunc::StddevPop
             | AggFunc::VarSamp
             | AggFunc::VarPop
