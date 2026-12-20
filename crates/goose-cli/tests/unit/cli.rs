@@ -218,7 +218,7 @@ fn serve_parses_workspace_profile_flag() {
         "--default-timeout-secs",
         "5m",
         "--drain-timeout-secs",
-        "500ms",
+        "1000ms",
         "--idle-exit-secs",
         "30s",
         "--idle-ttl-secs",
@@ -236,10 +236,25 @@ fn serve_parses_workspace_profile_flag() {
     );
     assert_eq!(
         dur_args.drain_timeout_secs.and_then(|d| d.checked_millis()),
-        Some(500)
+        Some(1_000)
     );
     assert_eq!(dur_args.idle_exit_secs.map(|d| d.as_secs()), Some(30));
     assert_eq!(dur_args.idle_ttl_secs.map(|d| d.as_secs()), Some(86_400));
+
+    // Sub-second values must be rejected rather than silently truncated to 0 seconds.
+    for flag in [
+        "--idle-ttl-secs",
+        "--default-timeout-secs",
+        "--drain-timeout-secs",
+        "--idle-exit-secs",
+    ] {
+        for bad in ["500ms", "1500ms"] {
+            assert!(
+                parse_cli_from(["goose", "serve", "--dev-token", flag, bad]).is_err(),
+                "expected {flag} {bad} to fail"
+            );
+        }
+    }
 }
 
 #[test]

@@ -123,18 +123,16 @@ impl<'de> Deserialize<'de> for ByteSize {
     }
 }
 
-/// Human-readable duration setting backed by `goose_ir::DurationSpec`, accepting
-/// bare integer seconds as well as explicit duration units (`500ms`, `30s`, `5m`, `24h`).
+/// Human-readable whole-second duration setting backed by `goose_ir::DurationSpec`,
+/// accepting bare integer seconds as well as explicit duration units (`30s`, `5m`, `24h`,
+/// or whole-second millisecond values like `1000ms`). Sub-second remainders are rejected
+/// so `*_secs` settings never silently truncate to `0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DurationSecs(pub goose_ir::DurationSpec);
 
 impl DurationSecs {
     pub const fn from_secs(secs: u64) -> Self {
         Self(goose_ir::DurationSpec::from_secs(secs))
-    }
-
-    pub const fn from_millis(ms: u64) -> Self {
-        Self(goose_ir::DurationSpec::from_millis(ms))
     }
 
     pub const fn as_duration(self) -> std::time::Duration {
@@ -148,11 +146,15 @@ impl DurationSecs {
     pub fn checked_millis(self) -> Option<u64> {
         self.0.checked_millis()
     }
-}
 
-impl From<goose_ir::DurationSpec> for DurationSecs {
-    fn from(value: goose_ir::DurationSpec) -> Self {
-        Self(value)
+    fn parse_whole_secs(raw: &str) -> Result<Self, String> {
+        let spec = goose_ir::DurationSpec::parse_secs(raw).map_err(|err| err.to_string())?;
+        if !spec.is_whole_secs() {
+            return Err(format!(
+                "invalid duration '{raw}': must be a whole number of seconds (for example '30s', '5m', '24h', or integer seconds)"
+            ));
+        }
+        Ok(Self(spec))
     }
 }
 
@@ -166,9 +168,7 @@ impl FromStr for DurationSecs {
     type Err = CliError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        goose_ir::DurationSpec::parse_secs(raw)
-            .map(Self)
-            .map_err(|err| CliError::invalid_arg(err.to_string()))
+        Self::parse_whole_secs(raw).map_err(CliError::invalid_arg)
     }
 }
 
@@ -183,11 +183,7 @@ impl Serialize for DurationSecs {
     where
         S: Serializer,
     {
-        if self.0.is_whole_secs() {
-            serializer.serialize_u64(self.0.as_secs())
-        } else {
-            serializer.serialize_str(&self.0.to_string())
-        }
+        serializer.serialize_u64(self.0.as_secs())
     }
 }
 
@@ -203,7 +199,7 @@ impl<'de> Deserialize<'de> for DurationSecs {
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(
-                    "an integer number of seconds or a duration string such as '30s' or '5m'",
+                    "an integer number of seconds or a whole-second duration string such as '30s' or '5m'",
                 )
             }
 
@@ -224,9 +220,7 @@ impl<'de> Deserialize<'de> for DurationSecs {
             where
                 E: serde::de::Error,
             {
-                goose_ir::DurationSpec::parse_secs(value)
-                    .map(DurationSecs)
-                    .map_err(E::custom)
+                DurationSecs::parse_whole_secs(value).map_err(E::custom)
             }
         }
 

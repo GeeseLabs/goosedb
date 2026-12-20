@@ -646,7 +646,7 @@ max_local_scan = "48MiB"
         r#"
 [server]
 default_timeout_secs = "5m"
-drain_timeout_secs = "500ms"
+drain_timeout_secs = "1000ms"
 idle_exit_secs = "24h"
 [pool]
 idle_ttl_secs = "10m"
@@ -666,13 +666,25 @@ idle_ttl_secs = "10m"
             .server
             .drain_timeout_secs
             .and_then(|d| d.checked_millis()),
-        Some(500)
+        Some(1_000)
     );
     assert_eq!(
         dur_file.server.idle_exit_secs.map(|d| d.as_secs()),
         Some(86_400)
     );
     assert_eq!(dur_file.pool.idle_ttl_secs.map(|d| d.as_secs()), Some(600));
+
+    // Sub-second values must be rejected in TOML and env vars rather than truncating to 0s.
+    let subsec_toml = dir.join("subsec.toml");
+    std::fs::write(&subsec_toml, "[pool]\nidle_ttl_secs = \"500ms\"\n").unwrap();
+    assert!(ServerConfigFile::load_from_path(&subsec_toml).is_err());
+
+    let host_subsec = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_IDLE_TTL_SECS", "500ms")
+        .build();
+    let _subsec_ctx = host_subsec.enter();
+    assert!(api::serve::resolve_serve_config(&serve_args, &file).is_err());
+    drop(_subsec_ctx);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
