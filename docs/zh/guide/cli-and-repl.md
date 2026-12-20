@@ -9,14 +9,14 @@ description: goose 命令行工具的 7 个子命令概览、管道与输出模�
 
 ## 7 个子命令与位置简写
 
-直接运行 `goose` 可查看命令概览与示例，所有子命令均支持 `-h`/`--help` 与 `-V`/`--version`。
+直接运行 `goose` 可在终端中直接进入交互式 SQL REPL（或执行管道传入的 SQL）；运行 `goose --help` 可查看全部子命令概览与示例，所有子命令均支持 `-h`/`--help` 与 `-V`/`--version`。
 
 | 子命令 | 作用 |
 | --- | --- |
 | `goose sql` | 非交互式执行 SQL 语句或脚本，或打开本地/远程交互式终端 REPL |
 | `goose serve` | 启动无状态 HTTP Coordinator，暴露 `/api/v1/*`、`/metrics` 与离线 Web Console |
 | `goose worker` | 作为无状态直连 TCP Worker 注册并加入 Coordinator 集群 |
-| `goose profile` | 在独立子进程中采样单条查询的线程时间线与 CPU 栈，或将已有采样导出为 HTML/SVG |
+| `goose perf` | 在独立子进程中采样单条查询的线程时间线与 CPU 栈，或将已有采样导出为 HTML/SVG |
 | `goose config` | `goose config show` 展示当前生效的客户端配置及其来源层级（自动隐藏令牌明文） |
 | `goose job` | 管理远程后台作业（`ls`、`show`、`wait`、`cancel`、`result`） |
 | `goose workspace` | 创建、检查、预览、比较和保存 `Goosefile` |
@@ -90,7 +90,7 @@ token_file = "prod.token"
 
 ## 交互式 REPL
 
-在终端运行 `goose sql` 进入交互式会话。耗时超过 2 秒的查询会在 `stderr` 实时刷新计划扫描完成百分比（`scan`）与最近 8 秒执行器核心繁忙度点阵（`cpu`）；输入 `.help` 或 `?` 可查看命令分组与示例查询。
+在终端直接运行 `goose`（或 `goose sql`）进入交互式会话。耗时超过 2 秒的查询会在 `stderr` 实时刷新计划扫描完成百分比（`scan`）与最近 8 秒执行器核心繁忙度点阵（`cpu`）；输入 `.help` 或 `?` 可查看命令分组与示例查询。
 
 | 类别 | 常用点命令 | 行为说明 |
 | --- | --- | --- |
@@ -99,7 +99,7 @@ token_file = "prod.token"
 | **工作区与会话** | `.workspace [show\|init\|load <file>\|save [path]\|reset]` / `.settings [key]` | 查看脱敏工作区、加载或保存 `Goosefile`、检查会话参数（用 `set k = v;` 修改） |
 | **连接与脚本** | `.connect <target> [--token ...]` / `.read <path>`（`\i`） | 在线切换 `:memory:`、本地 `.goose` 或远程 Coordinator；执行 SQL 文件 |
 | **显示与重定向** | `.mode <fmt>` / `.maxrows <N\|off>` / `.output [path\|stdout]` / `.once <path>` | 切换输出格式、调整终端预览行数上限（默认 `40`）或将结果重定向到文件 |
-| **计时与剖析** | `.timer [on\|off]` / `.explain [on\|off]` / `.profile [on\|off\|--export FILE]` | 打印耗时、展示执行计划或将算子剖析导出为离线 HTML 报告 |
+| **计时与剖析** | `.timer [on\|off]` / `.explain [on\|off]` / `.perf [on\|off\|--export FILE]` | 打印耗时、展示执行计划或将算子剖析导出为离线 HTML 报告 |
 | **退出** | `.quit`（`.exit`、`\q`） | 退出 REPL 会话 |
 
 REPL 历史默认以 `0600` 权限保存在 `~/.goose_history`（可通过 `GOOSE_HISTORY` 覆盖，上限 `2,000` 条），并自动过滤前导空格行、`secret ...` 块、含查询参数或用户信息的 URI 以及包含 `TOKEN`、`SECRET_KEY`、`PASSWORD` 等凭证关键字的输入。
@@ -107,7 +107,7 @@ REPL 历史默认以 `0600` 权限保存在 `~/.goose_history`（可通过 `GOOS
 ## 延伸阅读
 
 - [CLI 完整参数参考 (EN)](../../reference/cli.md) — `goose sql`、`goose serve`、`goose worker` 等全部子命令的完整参数、环境变量与 `config.toml` 键名对照表。
-- [查询剖析与执行流回放](./profiling.md) — 使用 `EXPLAIN ANALYZE`、`goose profile` 与执行流采样定位性能瓶颈。
+- [查询剖析与执行流回放](./profiling.md) — 使用 `EXPLAIN ANALYZE`、`goose perf` 与执行流采样定位性能瓶颈。
 
 ## 检查数据和导出查询证据
 

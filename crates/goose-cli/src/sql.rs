@@ -127,16 +127,20 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             ));
         };
         let remote = if let Some(target) = target {
-            let spec = workspace::load(
+            let spec = workspace::load_with_profile(
                 settings.workspace.as_deref(),
+                args.options.profile.as_deref(),
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?;
             client::Remote::from_target(&target)?.with_workspace(spec)?
         } else {
-            let spec =
-                workspace::load(settings.workspace.as_deref(), WorkspacePosture::TrustedHost)
-                    .await?;
+            let spec = workspace::load_with_profile(
+                settings.workspace.as_deref(),
+                args.options.profile.as_deref(),
+                WorkspacePosture::TrustedHost,
+            )
+            .await?;
             let db = Database::open(
                 ":memory:",
                 DatabaseOptions {
@@ -187,8 +191,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         }
         return crate::output::stdout_line(format_args!("{}", recent.reference()));
     }
-    let mut mode =
-        repl::ReplSettings::new(settings.format, args.explain, args.profile, interactive);
+    let mut mode = repl::ReplSettings::new(settings.format, args.explain, args.perf, interactive);
     mode.render.headers = !settings.no_header;
     mode.render.agent_mode = settings.agent_mode;
     mode.render.agent_table = settings.agent_table;
@@ -238,8 +241,9 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
                     "--input and --coordinator-id require SQL input"
                 ));
             }
-            let spec = workspace::load(
+            let spec = workspace::load_with_profile(
                 settings.workspace.as_deref(),
+                args.options.profile.as_deref(),
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?;
@@ -278,8 +282,9 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         }
         return run_remote_sql(
             &target,
-            workspace::load(
+            workspace::load_with_profile(
                 settings.workspace.as_deref(),
+                args.options.profile.as_deref(),
                 WorkspacePosture::RemoteUntrusted,
             )
             .await?,
@@ -296,8 +301,12 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         ));
     }
 
-    let mut spec =
-        workspace::load(settings.workspace.as_deref(), WorkspacePosture::TrustedHost).await?;
+    let mut spec = workspace::load_with_profile(
+        settings.workspace.as_deref(),
+        args.options.profile.as_deref(),
+        WorkspacePosture::TrustedHost,
+    )
+    .await?;
     let job_cache = crate::job_ref::ResultCache::new(&settings.cache);
     let files = &args.options.remote.files;
     let mut parsed_inputs = parsed_inputs;

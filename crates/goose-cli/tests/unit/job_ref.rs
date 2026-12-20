@@ -248,6 +248,22 @@ fn job_commands_accept_references_and_tags() {
             "@daily",
             "SELECT count(*) FROM prior",
         ],
+        &[
+            "goose",
+            "job",
+            "sql",
+            "--tag",
+            "daily",
+            "SELECT count(*) FROM prior",
+        ],
+        &[
+            "goose",
+            "job",
+            "--tag",
+            "daily",
+            "sql",
+            "SELECT count(*) FROM prior",
+        ],
         &["goose", "job", "fetch", "job_1", "--cache-disk", "1GiB"],
         &["goose", "sql", "--detach", "--tag", "daily", "SELECT 1"],
     ] {

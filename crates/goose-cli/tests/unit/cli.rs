@@ -211,3 +211,72 @@ fn serve_parses_workspace_profile_flag() {
     assert_eq!(args.profile.as_deref(), Some("prod"));
     assert_eq!(args.idle_exit_secs, Some(300));
 }
+
+#[test]
+fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
+    let bare = parse_cli_from(["goose"]).unwrap();
+    let Command::Sql(sql) = bare.command else {
+        panic!("expected bare `goose` to enter Sql REPL");
+    };
+    assert!(sql.sql.is_none() && sql.command.is_none() && sql.file.is_none());
+
+    for args in [
+        &["goose", "--profile", "prod", "-c", "SHOW CATALOGS"][..],
+        &["goose", "sql", "--profile", "prod", "-c", "SHOW CATALOGS"][..],
+        &[
+            "goose",
+            "-w",
+            "Goosefile.toml",
+            "--profile",
+            "prod",
+            "SHOW CATALOGS",
+        ][..],
+    ] {
+        let Command::Sql(sql) = parse_cli_from(args.iter().copied()).unwrap().command else {
+            panic!("expected Sql command for {args:?}");
+        };
+        assert_eq!(sql.options.profile.as_deref(), Some("prod"), "{args:?}");
+        assert!(!sql.perf, "{args:?}");
+    }
+
+    let Command::Sql(perf_sql) =
+        parse_cli_from(["goose", "sql", "--perf", "--export", "out.html", "SELECT 1"])
+            .unwrap()
+            .command
+    else {
+        panic!("expected Sql command for --perf");
+    };
+    assert!(perf_sql.perf);
+    assert_eq!(
+        perf_sql.export.as_deref(),
+        Some(std::path::Path::new("out.html"))
+    );
+
+    assert!(matches!(
+        parse_cli_from(["goose", "perf", "--out", "./capture", "SELECT 1"])
+            .unwrap()
+            .command,
+        Command::Perf(_)
+    ));
+
+    // `goose job sql` accepts both `--tag <name> <SQL>` and `<REF> <SQL>`.
+    let Command::Job(job_tag) = parse_cli_from([
+        "goose",
+        "job",
+        "sql",
+        "--tag",
+        "daily_orders",
+        "SELECT COUNT(*) FROM prior",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected Job command");
+    };
+    assert_eq!(job_tag.tag.as_deref(), Some("daily_orders"));
+    let api::cli::JobCommand::Sql { first, second, .. } = job_tag.operation else {
+        panic!("expected JobCommand::Sql");
+    };
+    assert_eq!(first, "SELECT COUNT(*) FROM prior");
+    assert!(second.is_none());
+}

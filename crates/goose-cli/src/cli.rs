@@ -31,9 +31,10 @@ use crate::error::CliError;
     about = "Analytical SQL engine: run queries in-process or on a coordinator/worker cluster",
     propagate_version = true,
     after_help = r#"Examples:
-  goose sql
+  goose
   goose "SELECT 1"
   goose -c "SELECT * FROM 'data.parquet' LIMIT 10"
+  goose -w Goosefile.toml --profile prod "SHOW CATALOGS"
   goose --agent -c "SELECT * FROM 'data.parquet'"
   goose --flock dev "SELECT 1"
   goose sql data.goose
@@ -50,7 +51,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "ui",
     "serve",
     "worker",
-    "profile",
+    "perf",
     "config",
     "job",
     "flock",
@@ -66,12 +67,12 @@ where
 {
     let mut raw: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
     if raw.len() == 1 {
-        raw.push("--help".into());
+        raw.push("sql".into());
     }
     let first = raw.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
     if first == "sql" {
         promote_sql_warehouse(&mut raw);
-        return Cli::try_parse_from(raw);
+        return Cli::try_parse_from(raw).and_then(validate_parsed_cli);
     }
     if KNOWN_SUBCOMMANDS.contains(&first)
         || matches!(
@@ -79,7 +80,7 @@ where
             "--help" | "-h" | "--version" | "-V" | "compact" | "context" | "jobs" | "mcp" | "help"
         )
     {
-        return Cli::try_parse_from(raw);
+        return Cli::try_parse_from(raw).and_then(validate_parsed_cli);
     }
 
     // Accept connection and mode flags before an explicit sql subcommand.
@@ -101,6 +102,7 @@ where
                 | "--input"
                 | "--coordinator-id"
                 | "--max-rows"
+                | "--profile"
         ) {
             index += 2;
         } else if [
@@ -113,6 +115,7 @@ where
             "--input=",
             "--coordinator-id=",
             "--max-rows=",
+            "--profile=",
         ]
         .iter()
         .any(|flag| arg.starts_with(flag))
@@ -137,15 +140,34 @@ where
             if raw[1] == "sql" {
                 promote_sql_warehouse(&mut raw);
             }
-            return Cli::try_parse_from(raw);
+            return Cli::try_parse_from(raw).and_then(validate_parsed_cli);
         }
     }
     let shorthand_directory = raw.len() == 2 && std::path::Path::new(&raw[1]).is_dir();
     raw.insert(1, "sql".into());
     promote_sql_warehouse(&mut raw);
-    let mut cli = Cli::try_parse_from(raw)?;
+    let mut cli = Cli::try_parse_from(raw).and_then(validate_parsed_cli)?;
     if let Command::Sql(args) = &mut cli.command {
         args.shorthand_directory = shorthand_directory;
+    }
+    Ok(cli)
+}
+
+fn validate_parsed_cli(cli: Cli) -> Result<Cli, clap::Error> {
+    if let Command::Job(job) = &cli.command
+        && let JobCommand::Sql { first, second, .. } = &job.operation
+    {
+        if second.is_some() {
+            if let Err(msg) = parse_job_reference(first) {
+                return Err(<Cli as clap::CommandFactory>::command()
+                    .error(clap::error::ErrorKind::ValueValidation, msg));
+            }
+        } else if job.tag.is_none() {
+            return Err(<Cli as clap::CommandFactory>::command().error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "Expected <REF> <SQL>, or pass --tag <NAME> <SQL>",
+            ));
+        }
     }
     Ok(cli)
 }
@@ -154,6 +176,7 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
     const VALUE_OPTIONS: &[&str] = &[
         "-w",
         "--workspace",
+        "--profile",
         "--endpoint",
         "--config",
         "--connection",
@@ -270,8 +293,8 @@ pub enum Command {
     /// Run SQL or open a local or remote SQL REPL
     #[command(after_help = CONFIG_ORDER)]
     Sql(Box<SqlArgs>),
-    /// Profile a single local query with a timeline and CPU samples
-    Profile(crate::profile::Args),
+    /// Measure a single local query with a timeline and CPU samples
+    Perf(crate::profile::Args),
     /// Open a zero-install local Web workbench on 127.0.0.1
     Ui(Box<UiArgs>),
     /// Serve SQL over HTTP with an embedded console
@@ -618,7 +641,7 @@ impl std::fmt::Debug for JobArgs {
     }
 }
 
-fn parse_job_reference(raw: &str) -> Result<String, String> {
+pub(crate) fn parse_job_reference(raw: &str) -> Result<String, String> {
     crate::job_ref::JobSpec::parse(raw)
         .map(|_| raw.trim().to_owned())
         .map_err(|_| "Expected a job ID, <connection>:<job_id>, @last or @<tag>".to_owned())
@@ -670,12 +693,12 @@ pub enum JobCommand {
     },
     /// Query a retained result on its coordinator, read as the table `prior`
     Sql {
-        /// Job ID, <connection>:<job_id>, @last or @<tag>
-        #[arg(value_parser = parse_job_reference, value_name = "REF", required = true)]
-        reference: Option<String>,
-        /// Read-only SQL over the retained result
+        /// Job ID, <connection>:<job_id>, @last or @<tag> (omit when passing --tag)
+        #[arg(value_name = "REF_OR_SQL", allow_hyphen_values = true)]
+        first: String,
+        /// Read-only SQL over the retained result (when passing an explicit <REF>)
         #[arg(value_name = "SQL", allow_hyphen_values = true)]
-        sql: String,
+        second: Option<String>,
         /// Table name bound to the retained result
         #[arg(long, default_value = "prior", value_name = "NAME")]
         alias: String,
@@ -707,6 +730,9 @@ pub struct SqlOptions {
     /// Disable automatic Goosefile discovery.
     #[arg(help_heading = "Workspace & Data", long)]
     pub no_workspace: bool,
+    /// Select a named workspace profile overlay (env: GOOSE_PROFILE).
+    #[arg(help_heading = "Workspace & Data", long, value_name = "NAME")]
+    pub profile: Option<String>,
 
     /// Use a local .goose database, a local directory, or a remote warehouse URI (env:
     /// GOOSE_WAREHOUSE)
@@ -829,7 +855,7 @@ pub(crate) fn effective_agent_mode(command: &Command) -> bool {
 pub struct SqlArgs {
     /// Submit one SQL statement to the coordinator, print its job ID (or JSON with --format json),
     /// and exit.
-    #[arg(long, conflicts_with_all=["explain", "profile", "export", "timing"])]
+    #[arg(long, conflicts_with_all=["explain", "perf", "export", "timing"])]
     pub detach: bool,
     /// Remember a detached job under this name for `@NAME` and `goose job --tag NAME`
     #[arg(long, requires = "detach", value_name = "NAME")]
@@ -858,14 +884,14 @@ pub struct SqlArgs {
     /// Print logical, optimized, and physical plans
     #[arg(help_heading = "Execution & Output", long)]
     pub explain: bool,
-    /// Print white-box operator execution profile
+    /// Print white-box operator execution performance profile
     #[arg(help_heading = "Execution & Output", long)]
-    pub profile: bool,
-    /// Save the operator profile of the last completed query as an offline HTML file.
+    pub perf: bool,
+    /// Save the operator performance profile of the last completed query as an offline HTML file.
     #[arg(
         help_heading = "Execution & Output",
         long,
-        requires = "profile",
+        requires = "perf",
         value_name = "FILE"
     )]
     pub export: Option<PathBuf>,

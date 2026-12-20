@@ -1,6 +1,6 @@
 ---
 title: 查询剖析与执行流回放
-description: 使用 EXPLAIN、EXPLAIN ANALYZE、goose profile 离线火焰图报告与 goose-flow-v0 执行流轨迹定位查询性能瓶颈。
+description: 使用 EXPLAIN、EXPLAIN ANALYZE、goose perf 离线火焰图报告与 goose-flow-v0 执行流轨迹定位查询性能瓶颈。
 ---
 
 # 查询剖析与执行流回放
@@ -11,7 +11,7 @@ GooseDB 内置从静态计划检视到毫秒级逐线程数据流回放的四层
 | --- | --- | --- |
 | `EXPLAIN` | 仅编译与优化（不执行） | 检查谓词与投影下推、连接顺序、已证明基数上界与点估计 |
 | `EXPLAIN ANALYZE [VERBOSE]` | 极低（算子级原子计数与抽样计时） | 对比每个物理算子的真实输入/输出行数、累计耗时与估计误差 |
-| `goose sql --profile` / `goose profile` | 低至中（支持 199 Hz CPU 栈与内存采样） | 导出单文件离线交互式 HTML 报告、Perfetto 时间线、火焰图与分布式关键路径 |
+| `goose sql --perf` / `goose perf` | 低至中（支持 199 Hz CPU 栈与内存采样） | 导出单文件离线交互式 HTML 报告、Perfetto 时间线、火焰图与分布式关键路径 |
 | `GOOSE_FLOW_SAMPLE_MS` + `GOOSE_FLOW_SAMPLE_OUT` | 低（默认 20–100 ms 周期快照） | 录制 `goose-flow-v0` JSONL 轨迹，在浏览器中交互回放算子 DAG 流速与逐线程热度 |
 
 ## 1. `EXPLAIN` 与 `EXPLAIN ANALYZE`
@@ -38,28 +38,28 @@ GROUP BY 1;
 EXPLAIN ANALYZE VERBOSE CALL sample_query('market', 1);
 ```
 
-## 2. 离线算子报告与 `goose profile` 采样剖析
+## 2. 离线算子报告与 `goose perf` 采样剖析
 
 ### 导出常规查询的算子树与分布式关键路径
 
-对于任意本地或远程查询，可以在 `goose sql` 中开启 `--profile --export`（或在交互式 REPL 中执行 `.profile --export operators.html`），将刚完成查询的算子指标树保存为自包含的离线 HTML 报告：
+对于任意本地或远程查询，可以在 `goose sql` 中开启 `--perf --export`（或在交互式 REPL 中执行 `.perf --export operators.html`），将刚完成查询的算子指标树保存为自包含的离线 HTML 报告：
 
 ```sh
-goose sql --profile --export operators.html "SELECT COUNT(*) FROM sample.tpch.lineitem"
+goose sql --perf --export operators.html "SELECT COUNT(*) FROM sample.tpch.lineitem"
 ```
 
 如果查询在远程 Worker 集群上执行，双击打开生成的 HTML 文件并切换到 **Critical path** 视图，即可查看跨 Stage 的关键路径以及 **Saved at 2×** 估算（预测若将某一 Stage 组提速一倍，整体最终响应可提前多少毫秒返回，同时通过 **Show all groups** 识别限制收益的并行分支）。原理详见 [可观测性架构 (EN)](../../architecture/observability.md#critical-path-and-counterfactuals)。
 
-### `goose profile` 进程级时间线与 CPU 调用栈采集
+### `goose perf` 进程级时间线与 CPU 调用栈采集
 
-当需要深入分析单机线程调度、锁等待、内存曲线与函数级 CPU 火焰图时，使用 `goose profile` 子命令。若需采集 199 Hz CPU 调用栈，请先安装 `samply 0.13.1`（Linux 还需具备子进程采样权限的 `perf`），并使用保留符号表的二进制运行：
+当需要深入分析单机线程调度、锁等待、内存曲线与函数级 CPU 火焰图时，使用 `goose perf` 子命令。若需采集 199 Hz CPU 调用栈，请先安装 `samply 0.13.1`（Linux 还需具备子进程采样权限的 `perf`），并使用保留符号表的二进制运行：
 
 ```sh
 # 可选：构建保留函数符号的 release 二进制，使火焰图显示完整 Rust 函数名
 cargo rustc --release --locked -p goose-cli --bin goose -- -C strip=none
 
 # 在全新的输出文件目录 capture 中运行剖析，同时记录内存曲线与静态 SVG 预览
-target/release/goose profile \
+target/release/goose perf \
   --file query.sql \
   --threads 4 \
   --memory \
@@ -76,8 +76,8 @@ target/release/goose profile \
 无需重新运行 SQL，也可随时从已有采样目录重新导出报告（添加 `--no-sql` 可脱敏移除 SQL 文本与计划字面量以便对外分享）：
 
 ```sh
-goose profile export capture --out shared.html --no-sql
-goose profile export capture --out preview.svg
+goose perf export capture --out shared.html --no-sql
+goose perf export capture --out preview.svg
 ```
 
 ## 3. 录制执行流轨迹并在 `/zh/benchmarks/flow` 回放

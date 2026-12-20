@@ -124,7 +124,9 @@ impl Report {
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "{}  ({} rows)", self.target, self.row_count)?;
         for relation in &self.relations {
-            writeln!(out, "{}  ({} rows)", relation.name, relation.row_count)?;
+            if self.relations.len() != 1 || relation.name != self.target {
+                writeln!(out, "{}  ({} rows)", relation.name, relation.row_count)?;
+            }
             for col in &relation.schema {
                 let ratio = col
                     .null_fraction
@@ -326,13 +328,14 @@ pub fn run(args: Inspect) -> exn::Result<(), CliError> {
             false,
             false,
         )?;
+        let selected_profile = crate::workspace::profile(None);
         let spec = settings
             .workspace
             .as_deref()
             .map(|path| {
                 goose_io::workspace::load_from_path(
                     path,
-                    None,
+                    selected_profile.as_deref(),
                     goose_io::workspace::TrustPosture::TrustedHost,
                 )
                 .map(|loaded| loaded.spec)
