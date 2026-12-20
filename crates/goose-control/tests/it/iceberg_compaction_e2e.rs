@@ -222,3 +222,85 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
     w1.stop();
     w2.stop();
 }
+
+/// `OPTIMIZE TABLE` compacts a table in a local `type = "iceberg"` catalog, including one
+/// whose warehouse path needs percent-encoding in a `file://` URI.
+#[test]
+fn local_iceberg_catalog_tables_optimize_data_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("my lake%20x");
+    let workspace = format!(
+        "[defaults]\nuse=\"lake\"\n[catalogs.lake]\ntype=\"iceberg\"\nuri={}\nread_only=false\n",
+        json!(warehouse)
+    );
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    control
+        .apply_workspace(
+            &goose_io::workspace::WorkspaceSpec::parse(&workspace).unwrap(),
+            goose_io::workspace::TrustPosture::TrustedHost,
+        )
+        .unwrap();
+    control
+        .execute_sql("CREATE TABLE orders (id BIGINT)", None)
+        .unwrap();
+    for id in 1..=3 {
+        control
+            .execute_sql(&format!("INSERT INTO orders VALUES ({id})"), None)
+            .unwrap();
+    }
+    let files = |control: &ControlPlane| {
+        control
+            .execute_sql("SELECT COUNT(*) FROM lake.default.orders.files", Some(1))
+            .unwrap()
+            .rows[0][0]
+            .clone()
+    };
+    assert_eq!(files(&control), json!(3));
+
+    let optimized = control
+        .execute_sql("OPTIMIZE TABLE orders (DATA, FORCE)", Some(10))
+        .unwrap();
+    assert_eq!(optimized.total_rows, 1, "{:?}", optimized.rows);
+    assert_eq!(files(&control), json!(1));
+    assert_eq!(
+        control
+            .execute_sql("SELECT COUNT(*), SUM(id) FROM orders", Some(1))
+            .unwrap()
+            .rows,
+        vec![vec![json!(3), json!(6)]]
+    );
+
+    // An embedded session compacts the same catalog.
+    let mut session = goose_dataframe::SessionContext::new();
+    session
+        .apply_workspace_text(&workspace, goose_io::workspace::TrustPosture::TrustedHost)
+        .unwrap();
+    session
+        .execute_etl_sql("INSERT INTO orders VALUES (4)")
+        .unwrap();
+    session
+        .execute_etl_sql("OPTIMIZE TABLE lake.default.orders (DATA, FORCE)")
+        .unwrap();
+    assert_eq!(files(&control), json!(1));
+
+    // The other maintenance actions run on the same table.
+    control
+        .execute_sql(
+            "OPTIMIZE TABLE orders (DATA, MANIFESTS, EXPIRE_SNAPSHOTS, RETAIN_LAST 1, FORCE)",
+            Some(10),
+        )
+        .unwrap();
+    control
+        .execute_sql("OPTIMIZE TABLE orders", Some(10))
+        .unwrap();
+    assert_eq!(
+        control
+            .execute_sql("SELECT COUNT(*), SUM(id) FROM orders", Some(1))
+            .unwrap()
+            .rows,
+        vec![vec![json!(4), json!(10)]]
+    );
+}

@@ -146,18 +146,23 @@ impl ObjectWriter {
         let mut pending = InFlight(Some(writer));
         let (mut pending, result) = wait_for_upload(self.wait, async move {
             let writer = pending.0.as_mut().expect("active upload");
-            let result =
-                crate::object_store::before_deadline(crate::object_store::io_deadline(), async {
-                    let _permit = store
-                        .admit_segment_part(&key, data.as_ref().map_or(0, Vec::len))
-                        .await?;
-                    match data {
-                        Some(bytes) => writer.write(bytes).await,
-                        None => writer.close().await.map(|_| ()),
-                    }
-                    .map_err(|e| crate::opendal_store::map_opendal_error(e, "write result", &key))
-                })
-                .await;
+            let result = async {
+                let _permit =
+                    crate::object_store::before_deadline(crate::object_store::io_deadline(), {
+                        store.admit_segment_part(&key, data.as_ref().map_or(0, Vec::len))
+                    })
+                    .await?;
+                // The transport interrupts each request at the deadline or on cancellation,
+                // but lets a dispatched multipart initiation return its upload ID first.
+                // Dropping the write here instead could discard that ID and leave an upload
+                // that no abort can name.
+                match data {
+                    Some(bytes) => writer.write(bytes).await,
+                    None => writer.close().await.map(|_| ()),
+                }
+                .map_err(|e| crate::opendal_store::map_opendal_error(e, "write result", &key))
+            }
+            .await;
             Ok((pending, result))
         })?;
         self.writer = pending.0.take();

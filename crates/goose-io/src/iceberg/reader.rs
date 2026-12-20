@@ -737,7 +737,14 @@ impl IcebergTableSource {
         if !crate::is_remote_uri(location) {
             let local_path = crate::absolute_local_path(location)?;
             let allowed_paths: HashSet<PathBuf> = allowed_keys.iter().map(PathBuf::from).collect();
-            return Self::open_for_compaction(name, &local_path, snapshot_id, &allowed_paths);
+            let metadata = IcebergTableMetadata::load_from_table_dir(&local_path)?;
+            return Self::open_for_compaction(
+                name,
+                &local_path,
+                metadata,
+                snapshot_id,
+                &allowed_paths,
+            );
         }
         let opendal = Arc::new(crate::OpenDalObjectStore::from_uri(
             location,
@@ -837,10 +844,10 @@ impl IcebergTableSource {
     pub(crate) fn open_for_compaction(
         name: String,
         table_dir: &Path,
+        metadata: IcebergTableMetadata,
         snapshot_id: i64,
         allowed_keys: &HashSet<PathBuf>,
     ) -> exn::Result<Self, IoError> {
-        let metadata = IcebergTableMetadata::load_from_table_dir(table_dir)?;
         let allowed: HashSet<String> = allowed_keys
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
