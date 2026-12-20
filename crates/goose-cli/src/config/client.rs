@@ -62,6 +62,11 @@ pub struct ClientSettings {
     /// Named connection or Flock selected for remote execution, if any.
     pub connection: Option<String>,
     pub editor: crate::repl::EditorSettings,
+    pub expanded: crate::config::ExpandedMode,
+    pub show_types: bool,
+    pub max_col_width: Option<usize>,
+    pub float_digits: Option<usize>,
+    pub pager: crate::config::PagerMode,
     pub timing: bool,
     endpoint: Option<String>,
     credential: Option<Credential>,
@@ -228,6 +233,7 @@ impl ClientSettings {
         let editor = crate::repl::EditorSettings {
             hints: file.repl.history_hints.unwrap_or(true),
             edit_mode: file.repl.edit_mode.unwrap_or_default(),
+            completion: file.repl.completion.unwrap_or_default(),
             // Resolve against the starting directory so `.cd` cannot move the history file.
             history_file: non_empty_env("GOOSE_HISTORY")
                 .map(PathBuf::from)
@@ -240,6 +246,17 @@ impl ClientSettings {
                 .unwrap_or(crate::repl::DEFAULT_HISTORY_SIZE),
             color: file.repl.color.unwrap_or(true) && crate::repl::color_enabled(),
         };
+        let expanded = file.repl.expanded.unwrap_or_default();
+        let show_types = file.repl.show_types.unwrap_or(true);
+        let max_col_width = file.repl.max_col_width.filter(|&n| n > 0);
+        let float_digits = file.repl.float_digits.map(|n| n.min(15));
+        let pager = file.repl.pager.unwrap_or_else(|| {
+            if non_empty_env("GOOSE_PAGER").is_some() {
+                crate::config::PagerMode::Auto
+            } else {
+                crate::config::PagerMode::Off
+            }
+        });
         let threads = platform::resolve_threads(opts.common.threads, file.execution.threads)?;
         let memory_limit = platform::resolve_memory_limit_bytes(
             opts.common.memory_limit,
@@ -497,6 +514,11 @@ impl ClientSettings {
             connection_label,
             connection: named.as_ref().map(|name| name.value.clone()),
             editor,
+            expanded,
+            show_types,
+            max_col_width,
+            float_digits,
+            pager,
             timing,
             endpoint: endpoint.map(|v| v.value),
             credential: credential.map(|v| v.value),

@@ -76,7 +76,12 @@ pub struct RenderOptions {
     pub agent_table: bool,
     pub(crate) max_rows: usize,
     pub max_width: usize,
+    pub max_col_width: Option<usize>,
     pub headers: bool,
+    pub show_types: bool,
+    pub expanded: crate::config::ExpandedMode,
+    pub float_digits: Option<usize>,
+    pub pager: crate::config::PagerMode,
     pub terminal: bool,
     pub(crate) color: bool,
     pub null_value: Option<String>,
@@ -121,7 +126,12 @@ impl RenderOptions {
             agent_table: false,
             max_rows: 0,
             max_width: 0,
+            max_col_width: None,
             headers: true,
+            show_types: true,
+            expanded: crate::config::ExpandedMode::Off,
+            float_digits: None,
+            pager: crate::config::PagerMode::Off,
             terminal: false,
             color: true,
             null_value: None,
@@ -327,6 +337,30 @@ fn cell_text<'a>(value: Cell<'a>, scratch: &'a mut String, null: &'a str) -> &'a
     }
 }
 
+fn cell_text_human<'a>(
+    value: Cell<'a>,
+    scratch: &'a mut String,
+    null: &'a str,
+    float_digits: Option<usize>,
+) -> &'a str {
+    if let Some(digits) = float_digits {
+        match &value {
+            Cell::Value(ScalarValue::Float32(v)) if v.is_finite() => {
+                scratch.clear();
+                write!(scratch, "{v:.digits$}").expect("write to String");
+                return scratch;
+            }
+            Cell::Value(ScalarValue::Float64(v)) if v.is_finite() => {
+                scratch.clear();
+                write!(scratch, "{v:.digits$}").expect("write to String");
+                return scratch;
+            }
+            _ => {}
+        }
+    }
+    cell_text(value, scratch, null)
+}
+
 fn write_csv_cell(out: &mut dyn Write, s: &str) -> io::Result<()> {
     if !s.bytes().any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n')) {
         return out.write_all(s.as_bytes());
@@ -526,11 +560,40 @@ struct LayoutColumn {
     width: usize,
 }
 
-fn layout(widths: &[usize], limit: usize, minimum: usize) -> Vec<LayoutColumn> {
+/// Water-filling column width allocation that protects short columns and headers
+/// from being crushed by a single wide outlier column, and elides middle columns
+/// cleanly once the terminal cannot fit readable columns.
+fn layout(
+    widths: &[usize],
+    headers: &[usize],
+    limit: usize,
+    minimum: usize,
+    max_col_width: Option<usize>,
+) -> Vec<LayoutColumn> {
+    if widths.is_empty() {
+        return Vec::new();
+    }
+    // Use an adaptive readable floor on normal terminals so wide schemas (e.g. 16-col
+    // tables on 120 cols) elide cleanly with `…` instead of squeezing every header to `a…`.
+    // Keep `minimum` untouched on very narrow widths (< 40 cols) or single-column tables.
+    let slot_floor = if limit >= 40 && widths.len() > 1 {
+        let target = (limit / 14).clamp(6, 10);
+        let mut needs: Vec<usize> = widths
+            .iter()
+            .zip(headers.iter())
+            .map(|(w, h)| (*w).max(*h).min(target))
+            .collect();
+        needs.sort_unstable();
+        let median_need = needs[needs.len() / 2];
+        median_need.max(minimum).min(target)
+    } else {
+        minimum
+    };
     // Every cell takes two spaces and one separator in addition to its content.
     let count = widths
         .len()
-        .min((limit.saturating_sub(1) / (minimum + 3)).max(1));
+        .min((limit.saturating_sub(1) / (slot_floor + 3)).max(1));
+    let cap = max_col_width.filter(|&c| c > 0);
     let mut columns: Vec<_> = (0..count)
         .map(|index| {
             let source = if count == widths.len() || index < count / 2 {
@@ -540,17 +603,18 @@ fn layout(widths: &[usize], limit: usize, minimum: usize) -> Vec<LayoutColumn> {
             } else {
                 Some(widths.len() - (count - index))
             };
-            let width = source.map_or(minimum, |index| widths[index].max(minimum));
+            let width = source.map_or(minimum, |idx| {
+                let raw = widths[idx].max(minimum);
+                cap.map_or(raw, |c| raw.min(c.max(minimum)))
+            });
             LayoutColumn { source, width }
         })
         .collect();
-    if count == 0 {
-        return columns;
-    }
     if count == 1 && columns[0].source.is_none() {
+        let raw = widths[0].max(minimum);
         columns[0] = LayoutColumn {
             source: Some(0),
-            width: widths[0].max(minimum),
+            width: cap.map_or(raw, |c| raw.min(c.max(minimum))),
         };
     }
     let budget = limit.saturating_sub(count * 3 + 1);
@@ -558,22 +622,55 @@ fn layout(widths: &[usize], limit: usize, minimum: usize) -> Vec<LayoutColumn> {
     if total <= budget {
         return columns;
     }
-    let minimum = minimum.min(budget / count).max(1);
-    let surplus = budget.saturating_sub(minimum * count);
-    let desired = total.saturating_sub(minimum * count);
-    if desired == 0 {
-        return columns;
+
+    // Water-filling: lock columns whose full desired width fits within the current fair share
+    // so short columns and column names stay completely unclipped while wide columns absorb
+    // the compression.
+    let floor = minimum.min(budget / count).max(1);
+    let mut locked = vec![false; count];
+    let mut remaining_budget = budget;
+    let mut remaining_count = count;
+    // Reserve the ellipsis column at its exact narrow width (`minimum`, usually 1).
+    for (i, col) in columns.iter_mut().enumerate() {
+        if col.source.is_none() {
+            let w = minimum.min(remaining_budget);
+            col.width = w;
+            locked[i] = true;
+            remaining_budget = remaining_budget.saturating_sub(w);
+            remaining_count -= 1;
+        }
     }
-    let mut left = surplus;
-    let mut remainder = 0;
-    for column in &mut columns {
-        let share = (column.width - minimum) as u128 * surplus as u128 + remainder;
-        let extra = (share / desired as u128) as usize;
-        remainder = share % desired as u128;
-        column.width = minimum + extra;
-        left -= extra;
+    loop {
+        if remaining_count == 0 {
+            break;
+        }
+        let share = remaining_budget / remaining_count;
+        let mut progress = false;
+        for (i, col) in columns.iter().enumerate() {
+            if !locked[i] && col.width <= share {
+                locked[i] = true;
+                remaining_budget = remaining_budget.saturating_sub(col.width);
+                remaining_count -= 1;
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
     }
-    debug_assert_eq!(left, 0);
+    if let Some(raw_share) = remaining_budget.checked_div(remaining_count) {
+        // Distribute remaining budget across the wide outlier columns, honoring headers first
+        // when possible and splitting any leftover evenly.
+        let share = raw_share.max(floor);
+        let mut extra = remaining_budget.saturating_sub(share * remaining_count);
+        for (i, col) in columns.iter_mut().enumerate() {
+            if !locked[i] {
+                let bonus = usize::from(extra > 0);
+                extra = extra.saturating_sub(bonus);
+                col.width = (share + bonus).min(col.width).max(floor);
+            }
+        }
+    }
     columns
 }
 
@@ -586,6 +683,31 @@ fn terminal_width(options: &RenderOptions) -> usize {
         return usize::MAX;
     }
     tty_columns(options.terminal, false, 120)
+}
+
+pub(crate) fn tty_rows(tty: bool, fallback: usize) -> usize {
+    #[cfg(not(unix))]
+    let _ = tty;
+    #[cfg(unix)]
+    if tty {
+        let mut size = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: TIOCGWINSZ writes a winsize to the valid, initialized pointer.
+        if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0
+            && size.ws_row != 0
+        {
+            return usize::from(size.ws_row);
+        }
+    }
+    goose_ir::GlobalContext::current()
+        .env_var("LINES")
+        .and_then(|rows| rows.parse::<usize>().ok())
+        .filter(|rows| *rows > 0)
+        .unwrap_or(fallback)
 }
 
 pub(crate) fn tty_columns(tty: bool, stderr: bool, fallback: usize) -> usize {
@@ -691,6 +813,8 @@ fn write_grid_row<'a>(
     out: &mut dyn Write,
     layout: &[LayoutColumn],
     format: OutputFormat,
+    border_style: &str,
+    float_digits: Option<usize>,
     scratch: &mut String,
     mut value: impl FnMut(Option<usize>) -> (Cell<'a>, bool, &'static str),
 ) -> io::Result<()> {
@@ -699,12 +823,17 @@ fn write_grid_row<'a>(
     } else {
         "|"
     };
+    let border_reset = if border_style.is_empty() {
+        ""
+    } else {
+        "\x1b[0m"
+    };
     for column in layout {
         let (text, right, style) = value(column.source);
         let markdown = format == OutputFormat::Markdown;
-        let escaped = display_text(cell_text(text, scratch, ""), markdown);
+        let escaped = display_text(cell_text_human(text, scratch, "", float_digits), markdown);
         let (shown, ellipsis, pad) = clipped(&escaped, column.width, markdown);
-        write!(out, "{border} ")?;
+        write!(out, "{border_style}{border}{border_reset} ")?;
         if right {
             write!(out, "{:pad$}", "")?;
         }
@@ -715,15 +844,17 @@ fn write_grid_row<'a>(
         }
         out.write_all(b" ")?;
     }
-    writeln!(out, "{border}")
+    writeln!(out, "{border_style}{border}{border_reset}")
 }
 
 fn grid_rule(
     out: &mut dyn Write,
     columns: &[LayoutColumn],
     (left, joint, right, rule): (&str, &str, &str, &str),
+    style: &str,
 ) -> io::Result<()> {
-    write!(out, "{left}")?;
+    let reset = if style.is_empty() { "" } else { "\x1b[0m" };
+    write!(out, "{style}{left}")?;
     for (i, column) in columns.iter().enumerate() {
         if i != 0 {
             write!(out, "{joint}")?;
@@ -732,7 +863,222 @@ fn grid_rule(
             write!(out, "{rule}")?;
         }
     }
-    writeln!(out, "{right}")
+    writeln!(out, "{right}{reset}")
+}
+
+fn sanitize_multiline_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.chars().any(|ch| ch == '\t' || ch.is_control()) {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        match ch {
+            '\t' => out.push_str("    "),
+            '\r' => {}
+            ch if ch.is_control() => out.extend(ch.escape_default()),
+            ch => out.push(ch),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn wrap_display_line(line: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 || line.width() <= max_width {
+        return vec![line.to_owned()];
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut cur_w = 0usize;
+    for ch in line.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if cur_w > 0 && cur_w + cw > max_width {
+            chunks.push(std::mem::take(&mut current));
+            cur_w = 0;
+        }
+        current.push(ch);
+        cur_w += cw;
+    }
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn format_expanded_value<'a>(
+    value: Cell<'a>,
+    null: &'a str,
+    float_digits: Option<usize>,
+    scratch: &'a mut String,
+) -> (String, bool, bool) {
+    match value {
+        Cell::Null => (null.to_owned(), true, false),
+        Cell::Variant(v) => {
+            scratch.clear();
+            v.write_json(scratch);
+            let pretty = serde_json::from_str::<serde_json::Value>(scratch)
+                .and_then(|val| serde_json::to_string_pretty(&val))
+                .unwrap_or_else(|_| scratch.clone());
+            (pretty, false, true)
+        }
+        Cell::Text(text) => {
+            let trimmed = text.trim();
+            if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && let Ok(pretty) = serde_json::to_string_pretty(&val)
+            {
+                return (pretty, false, true);
+            }
+            (text.to_owned(), false, false)
+        }
+        other => (
+            cell_text_human(other, scratch, null, float_digits).to_owned(),
+            false,
+            false,
+        ),
+    }
+}
+
+fn render_expanded(
+    out: &mut dyn Write,
+    columns: &[OutputColumn],
+    result: &HumanRows<'_>,
+    options: &RenderOptions,
+    wall_ms: Option<f64>,
+    auto_triggered: bool,
+) -> io::Result<()> {
+    let limit = terminal_width(options).min(if options.max_width == 0 && !options.terminal {
+        120
+    } else {
+        usize::MAX
+    });
+    let color = options.terminal && options.color && crate::repl::color_enabled();
+    let bold = if color { "\x1b[1m" } else { "" };
+    let dim = if color { "\x1b[2m" } else { "" };
+    let cyan = if color { "\x1b[36m" } else { "" };
+    let reset = if color { "\x1b[0m" } else { "" };
+    let null = options.human_null();
+    let mut scratch = String::new();
+
+    let name_widths: Vec<usize> = columns
+        .iter()
+        .map(|c| display_text(&c.name, false).width())
+        .collect();
+    let max_name = name_widths.iter().copied().max().unwrap_or(1);
+    let label_cap = (limit / 3).clamp(8, 36);
+    let key_width = max_name.min(label_cap).max(1);
+    // Optional compact type tag when `show_types` is enabled and terminal has enough room.
+    let show_types = options.show_types && limit >= key_width + 32;
+    let type_width = if show_types {
+        columns
+            .iter()
+            .map(|c| c.label.width())
+            .max()
+            .unwrap_or(0)
+            .min(16)
+    } else {
+        0
+    };
+    let gutter_width = if options.headers {
+        key_width + if show_types { type_width + 3 } else { 0 } + 3 // " │ "
+    } else {
+        0
+    };
+    let mut value_budget = limit.saturating_sub(gutter_width).max(16);
+    if let Some(cap) = options.max_col_width.filter(|&c| c > 0) {
+        value_budget = value_budget.min(cap.max(8));
+    }
+
+    let head_count = if result.limit == 0 {
+        result.total
+    } else {
+        result.limit.div_ceil(2).min(result.total)
+    };
+    let elided_rows = result.total.saturating_sub(result.shown());
+
+    for (display_idx, row) in result.display().enumerate() {
+        let Some(row) = row else {
+            if display_idx != 0 {
+                writeln!(out)?;
+            }
+            writeln!(
+                out,
+                "{dim}· ({elided_rows} row{} elided){reset}",
+                if elided_rows == 1 { "" } else { "s" }
+            )?;
+            continue;
+        };
+        let row_num = if display_idx < head_count {
+            display_idx + 1
+        } else {
+            result.total - (result.shown() - display_idx) + 1
+        };
+        let header_label = format!("──[ Row {row_num} ]");
+        let fill = limit.min(80).saturating_sub(header_label.width()).max(2);
+        writeln!(out, "{dim}{header_label}{}{reset}", "─".repeat(fill))?;
+        for (i, column) in columns.iter().enumerate() {
+            let raw_cell = row.cell(i);
+            let is_bool = matches!(raw_cell, Cell::Value(ScalarValue::Boolean(_)));
+            let (formatted, is_null, _is_json) =
+                format_expanded_value(raw_cell, null, options.float_digits, &mut scratch);
+            let value_style = if is_null {
+                dim
+            } else if is_bool {
+                cyan
+            } else {
+                ""
+            };
+            let value_reset = if value_style.is_empty() { "" } else { reset };
+            let mut wrapped_lines = Vec::new();
+            for line in formatted.split('\n') {
+                let clean = sanitize_multiline_line(line);
+                wrapped_lines.extend(wrap_display_line(&clean, value_budget));
+            }
+            if wrapped_lines.is_empty() {
+                wrapped_lines.push(String::new());
+            }
+            for (line_idx, text_line) in wrapped_lines.iter().enumerate() {
+                if options.headers {
+                    if line_idx == 0 {
+                        let escaped_name = display_text(&column.name, false);
+                        let (shown_name, ellipsis, pad) = clipped(&escaped_name, key_width, false);
+                        write!(out, "{:pad$}{bold}{shown_name}{ellipsis}{reset}", "")?;
+                        if show_types {
+                            let (shown_ty, ty_el, ty_pad) =
+                                clipped(&column.label, type_width, false);
+                            write!(out, " {dim}({shown_ty}{ty_el}){:ty_pad$}{reset}", "")?;
+                        }
+                        writeln!(out, " {dim}│{reset} {value_style}{text_line}{value_reset}")?;
+                    } else {
+                        let blank_w = gutter_width.saturating_sub(3);
+                        writeln!(
+                            out,
+                            "{:blank_w$} {dim}│{reset} {value_style}{text_line}{value_reset}",
+                            ""
+                        )?;
+                    }
+                } else {
+                    writeln!(out, "{value_style}{text_line}{value_reset}")?;
+                }
+            }
+        }
+    }
+    let total = result.total;
+    let shown = result.shown();
+    let count = columns.len();
+    let plural = |n| if n == 1 { "" } else { "s" };
+    write!(out, "{dim}{total} row{}", plural(total))?;
+    if shown < total {
+        write!(out, " ({shown} shown)")?;
+    }
+    write!(out, " · {count} column{}", plural(count))?;
+    if auto_triggered {
+        write!(out, " · expanded (auto)")?;
+    }
+    if let Some(ms) = wall_ms {
+        write!(out, " · {ms:.2} ms")?;
+    }
+    writeln!(out, "{reset}")
 }
 
 pub fn render_human(
@@ -749,8 +1095,17 @@ pub fn render_human(
     let color = options.terminal && options.color && !markdown && crate::repl::color_enabled();
     let bold = if color { "\x1b[1m" } else { "" };
     let dim = if color { "\x1b[2m" } else { "" };
+    let cyan = if color { "\x1b[36m" } else { "" };
+    let reset = if color { "\x1b[0m" } else { "" };
+    let border_style = if is_box && color { dim } else { "" };
     let null = options.human_null();
     let mut scratch = String::new();
+    if format == OutputFormat::Expanded
+        || (matches!(format, OutputFormat::Box | OutputFormat::Table)
+            && options.expanded == crate::config::ExpandedMode::On)
+    {
+        return render_expanded(out, columns, result, options, wall_ms, false);
+    }
     if format == OutputFormat::Line {
         for (index, row) in result.display().enumerate() {
             if index != 0 {
@@ -762,7 +1117,10 @@ pub fn render_human(
             };
             for (i, column) in columns.iter().enumerate() {
                 let label = display_text(&column.name, false);
-                let value = display_text(cell_text(row.cell(i), &mut scratch, null), false);
+                let value = display_text(
+                    cell_text_human(row.cell(i), &mut scratch, null, options.float_digits),
+                    false,
+                );
                 if options.headers {
                     writeln!(out, "{label} = {value}")?;
                 } else {
@@ -778,12 +1136,12 @@ pub fn render_human(
         // There are too few columns for even one cell with its borders and padding.
         return writeln!(out, "…");
     }
-    let mut widths: Vec<_> = columns
+    let header_widths: Vec<_> = columns
         .iter()
         .map(|column| {
             if options.headers {
                 let name = display_text(&column.name, markdown).width();
-                if is_box {
+                if is_box && options.show_types {
                     name.max(column.label.width())
                 } else {
                     name
@@ -793,40 +1151,81 @@ pub fn render_human(
             }
         })
         .collect();
+    let mut widths = header_widths.clone();
     for row in result.display().flatten() {
         for (index, width) in widths.iter_mut().enumerate() {
-            let value = cell_text(row.cell(index), &mut scratch, null);
+            let value = cell_text_human(row.cell(index), &mut scratch, null, options.float_digits);
             *width = (*width).max(display_text(value, markdown).width());
         }
     }
-    let layout = layout(&widths, limit, minimum);
+    let layout = layout(
+        &widths,
+        &header_widths,
+        limit,
+        minimum,
+        options.max_col_width,
+    );
     let shown_columns = layout
         .iter()
         .filter(|column| column.source.is_some())
         .count();
+    if matches!(format, OutputFormat::Box | OutputFormat::Table)
+        && options.expanded == crate::config::ExpandedMode::Auto
+    {
+        let headers_clipped = options.headers
+            && layout.iter().any(|c| {
+                c.source
+                    .is_some_and(|idx| c.width < display_text(&columns[idx].name, false).width())
+            });
+        let total_desired: usize = widths.iter().sum::<usize>() + widths.len() * 3 + 1;
+        if shown_columns < columns.len()
+            || headers_clipped
+            || (result.shown() > 0 && result.shown() <= 3 && total_desired > limit)
+        {
+            return render_expanded(out, columns, result, options, wall_ms, true);
+        }
+    }
     let ascii = ("+", "+", "+", "-");
     if is_box {
-        grid_rule(out, &layout, ("┌", "┬", "┐", "─"))?;
+        grid_rule(out, &layout, ("┌", "┬", "┐", "─"), border_style)?;
     } else if !markdown {
-        grid_rule(out, &layout, ascii)?;
+        grid_rule(out, &layout, ascii, "")?;
     }
     if options.headers {
-        write_grid_row(out, &layout, format, &mut scratch, |source| {
-            (
-                Cell::Text(source.map_or("…", |index| &columns[index].name)),
-                false,
-                if is_box { bold } else { "" },
-            )
-        })?;
-        if is_box {
-            write_grid_row(out, &layout, format, &mut scratch, |source| {
+        write_grid_row(
+            out,
+            &layout,
+            format,
+            border_style,
+            options.float_digits,
+            &mut scratch,
+            |source| {
                 (
-                    Cell::Text(source.map_or("", |index| &columns[index].label)),
+                    Cell::Text(source.map_or("…", |index| &columns[index].name)),
                     false,
-                    dim,
+                    if is_box { bold } else { "" },
                 )
-            })?;
-            grid_rule(out, &layout, ("├", "┼", "┤", "─"))?;
+            },
+        )?;
+        if is_box {
+            if options.show_types {
+                write_grid_row(
+                    out,
+                    &layout,
+                    format,
+                    border_style,
+                    options.float_digits,
+                    &mut scratch,
+                    |source| {
+                        (
+                            Cell::Text(source.map_or("", |index| &columns[index].label)),
+                            false,
+                            dim,
+                        )
+                    },
+                )?;
+            }
+            grid_rule(out, &layout, ("├", "┼", "┤", "─"), border_style)?;
         } else if markdown {
             for column in &layout {
                 out.write_all(b"| ")?;
@@ -841,30 +1240,39 @@ pub fn render_human(
             }
             out.write_all(b"|\n")?;
         } else {
-            grid_rule(out, &layout, ascii)?;
+            grid_rule(out, &layout, ascii, "")?;
         }
     }
     for row in result.display() {
-        write_grid_row(out, &layout, format, &mut scratch, |source| {
-            let Some(row) = &row else {
-                return (Cell::Text("·"), false, dim);
-            };
-            let Some(index) = source else {
-                return (Cell::Text("…"), false, dim);
-            };
-            let right = columns[index].numeric;
-            match row.cell(index) {
-                Cell::Null => (Cell::Text(null), right, dim),
-                value => (value, right, ""),
-            }
-        })?;
+        write_grid_row(
+            out,
+            &layout,
+            format,
+            border_style,
+            options.float_digits,
+            &mut scratch,
+            |source| {
+                let Some(row) = &row else {
+                    return (Cell::Text("·"), false, dim);
+                };
+                let Some(index) = source else {
+                    return (Cell::Text("…"), false, dim);
+                };
+                let right = columns[index].numeric;
+                match row.cell(index) {
+                    Cell::Null => (Cell::Text(null), right, dim),
+                    value @ Cell::Value(ScalarValue::Boolean(_)) => (value, right, cyan),
+                    value => (value, right, ""),
+                }
+            },
+        )?;
     }
     let total = result.total;
     let shown = result.shown();
     let plural = |count| if count == 1 { "" } else { "s" };
     if is_box {
-        grid_rule(out, &layout, ("└", "┴", "┘", "─"))?;
-        write!(out, "{total} row{}", plural(total))?;
+        grid_rule(out, &layout, ("└", "┴", "┘", "─"), border_style)?;
+        write!(out, "{dim}{total} row{}", plural(total))?;
         if shown < total {
             write!(out, " ({shown} shown)")?;
         }
@@ -876,11 +1284,11 @@ pub fn render_human(
         if let Some(ms) = wall_ms {
             write!(out, " · {ms:.2} ms")?;
         }
-        writeln!(out)
+        writeln!(out, "{reset}")
     } else if markdown {
         Ok(())
     } else {
-        grid_rule(out, &layout, ascii)?;
+        grid_rule(out, &layout, ascii, "")?;
         if shown < total {
             writeln!(out, "({total} rows, {shown} shown)")
         } else {
@@ -1207,7 +1615,8 @@ pub fn render_sql_output(
             OutputFormat::Box
             | OutputFormat::Table
             | OutputFormat::Markdown
-            | OutputFormat::Line => {
+            | OutputFormat::Line
+            | OutputFormat::Expanded => {
                 let result = HumanRows::from_batches(batches, options.max_rows);
                 let columns: Vec<_> = res
                     .schema
@@ -1304,7 +1713,11 @@ pub fn render_sql_output(
         show_profile
             || matches!(
                 format,
-                OutputFormat::Csv | OutputFormat::Tsv | OutputFormat::Json | OutputFormat::Line
+                OutputFormat::Csv
+                    | OutputFormat::Tsv
+                    | OutputFormat::Json
+                    | OutputFormat::Line
+                    | OutputFormat::Expanded
             )
     }) {
         let mut meta = vec![

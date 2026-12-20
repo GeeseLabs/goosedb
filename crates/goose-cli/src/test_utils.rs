@@ -30,6 +30,9 @@ pub mod client {
 }
 pub mod config {
     pub use crate::config::ByteSize;
+    pub use crate::config::CompletionStyle;
+    pub use crate::config::ExpandedMode;
+    pub use crate::config::PagerMode;
     pub use crate::config::ServerConfigFile;
     pub use crate::config::cluster_credentials;
     pub use crate::config::resolve_bool_env;
@@ -161,6 +164,7 @@ pub mod repl {
         pub use crate::repl::helper::CatalogSnapshot;
         pub use crate::repl::helper::GooseReplHelper;
         pub use crate::repl::helper::declaration_prefix;
+        pub use crate::repl::helper::ends_with_expanded_terminator;
         pub use crate::repl::helper::first_sql_word;
         pub use crate::repl::helper::is_complete;
     }

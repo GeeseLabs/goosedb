@@ -27,6 +27,7 @@ pub const DEFAULT_HISTORY_SIZE: usize = 2_000;
 pub struct EditorSettings {
     pub hints: bool,
     pub edit_mode: crate::config::EditMode,
+    pub completion: crate::config::CompletionStyle,
     pub history_file: Option<PathBuf>,
     pub history_size: usize,
     pub color: bool,
@@ -37,6 +38,7 @@ impl Default for EditorSettings {
         Self {
             hints: true,
             edit_mode: Default::default(),
+            completion: Default::default(),
             history_file: history_path(),
             history_size: DEFAULT_HISTORY_SIZE,
             color: color_enabled(),
@@ -197,7 +199,12 @@ pub(crate) fn run_tty(
     let config = history::config(color, settings.editor.history_size).map_err(input_error)?;
     let repl_history = history::ReplHistory::with_config(&config);
     let mut editor = Editor::with_history(config, repl_history).map_err(input_error)?;
-    editor.set_helper(Some(helper::GooseReplHelper::new(catalog, color)));
+    let pending = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    editor.set_helper(Some(helper::GooseReplHelper::with_pending(
+        catalog,
+        color,
+        pending.clone(),
+    )));
     let path = settings.editor.history_file.clone();
     let mut session = Session::new(settings, path);
     if let Some(path) = &session.history_path
@@ -213,13 +220,13 @@ pub(crate) fn run_tty(
         runtime.block_on(interrupt.drain());
         execute(sql, mode, out, &mut interrupt)
     };
-    let mut pending = String::new();
     let mut interrupted_empty = false;
     let mut previous_editor = None;
     let result = loop {
         let prefs = &session.settings.editor;
         if previous_editor.as_ref() != Some(prefs) {
             editor.set_edit_mode(prefs.edit_mode.editor());
+            editor.set_completion_type(prefs.completion.completion_type());
             editor
                 .set_max_history_size(prefs.history_size)
                 .map_err(input_error)?;
@@ -235,7 +242,7 @@ pub(crate) fn run_tty(
             }
             previous_editor = Some(prefs.clone());
         }
-        let prompt = if pending.is_empty() {
+        let prompt = if pending.borrow().is_empty() {
             prompt()
         } else {
             "   ..> ".to_owned()
@@ -243,12 +250,15 @@ pub(crate) fn run_tty(
         match editor.readline(&prompt) {
             Ok(line) => {
                 interrupted_empty = false;
-                pending.push_str(&line);
-                if !helper::is_complete(&pending) {
-                    pending.push('\n');
-                    continue;
+                {
+                    let mut buf = pending.borrow_mut();
+                    buf.push_str(&line);
+                    if !helper::is_complete(&buf) {
+                        buf.push('\n');
+                        continue;
+                    }
                 }
-                let line = std::mem::take(&mut pending);
+                let line = std::mem::take(&mut *pending.borrow_mut());
                 if history::should_persist_history(&line)
                     && let Err(error) = editor.add_history_entry(line.as_str())
                 {
@@ -273,8 +283,9 @@ pub(crate) fn run_tty(
                 }
             }
             Err(ReadlineError::Interrupted) => {
-                let empty = pending.is_empty() && editor.helper().is_none_or(|h| !h.editing.get());
-                pending.clear();
+                let empty =
+                    pending.borrow().is_empty() && editor.helper().is_none_or(|h| !h.editing.get());
+                pending.borrow_mut().clear();
                 if empty && interrupted_empty {
                     break Ok(());
                 }
@@ -326,9 +337,15 @@ pub fn run(
                 }
             }
             if offset > 0 || !crate::workspace::is_declaration(&pending) {
-                let (sql, consumed) = split_sql_prefix(&pending[offset..], eof);
-                statements.extend(sql);
-                offset += consumed;
+                let rest = &pending[offset..];
+                if helper::ends_with_expanded_terminator(rest) {
+                    statements.push(rest.trim().to_owned());
+                    offset = pending.len();
+                } else {
+                    let (sql, consumed) = split_sql_prefix(rest, eof);
+                    statements.extend(sql);
+                    offset += consumed;
+                }
             }
             pending.drain(..offset);
             for sql in statements {
@@ -482,7 +499,7 @@ impl Session {
         if file.is_some() {
             mode.render.terminal = false;
         }
-        let write = |out: &mut dyn Write| {
+        let mut write = |out: &mut dyn Write| {
             if mode.echo && history::should_persist_history(sql) {
                 writeln!(out, "{sql}").map_err(output_error)?;
                 out.flush().map_err(output_error)?;
@@ -500,6 +517,13 @@ impl Session {
                     error
                 }
             })
+        } else if mode.render.terminal
+            && mode.render.pager != crate::config::PagerMode::Off
+            && matches!(output, Destination::Stdout)
+        {
+            let mut buf = Vec::new();
+            write(&mut buf)?;
+            write_maybe_paged(&buf, mode.render.pager)
         } else {
             output.with_writer(write)
         }
@@ -518,13 +542,25 @@ impl Session {
         ) -> exn::Result<Option<f64>, CliError>,
     ) -> exn::Result<(), CliError> {
         let raw = &source[range.clone()];
-        let sql = raw.trim();
+        let trimmed = raw.trim();
         let start = range.start + raw.len() - raw.trim_start().len();
-        if sql.starts_with('.') {
+        if trimmed.starts_with('.') {
             exn::bail!(CliError::invalid_arg("Enter a dot command on its own line"));
         }
-        self.execute(sql, None, output, execute)
-            .map_err(|e| CliError::at_source(e, source, start..start + sql.len(), name))
+        let (sql, force_expanded) = if helper::ends_with_expanded_terminator(trimmed) {
+            (trimmed[..trimmed.len() - 2].trim_end(), true)
+        } else {
+            (trimmed, false)
+        };
+        let saved_expanded = self.settings.render.expanded;
+        if force_expanded {
+            self.settings.render.expanded = crate::config::ExpandedMode::On;
+        }
+        let result = self
+            .execute(sql, None, output, execute)
+            .map_err(|e| CliError::at_source(e, source, start..start + sql.len(), name));
+        self.settings.render.expanded = saved_expanded;
+        result
     }
 
     fn submit(
@@ -548,7 +584,13 @@ impl Session {
             if offset > 0 {
                 self.execute(text[..offset].trim(), None, output, execute)?;
             }
-            for range in split_sql_statement_ranges(&text[offset..]) {
+            let tail = &text[offset..];
+            let ranges = split_sql_statement_ranges(tail);
+            if ranges.is_empty() && helper::ends_with_expanded_terminator(tail) {
+                self.execute_statement(text, offset..text.len(), "SQL", output, execute)?;
+                return Ok(false);
+            }
+            for range in ranges {
                 let range = range.start + offset..range.end + offset;
                 if let Err(error) = self.execute_statement(text, range, "SQL", output, execute) {
                     if error.is_interrupted() || error.is_output_error() {
@@ -611,22 +653,153 @@ impl Session {
                 }
             }
             ".width" => self.settings.render.max_width = parse_limit(value, &["auto"])?,
+            ".maxcolwidth" if value.is_empty() => {
+                if let Some(cap) = self.settings.render.max_col_width {
+                    output.message(format_args!("{cap}\n"))?;
+                } else {
+                    output.message(format_args!("auto\n"))?;
+                }
+            }
+            ".maxcolwidth" => {
+                let cap = parse_limit(value, &["auto", "off", "unlimited"])?;
+                self.settings.render.max_col_width = (cap > 0).then_some(cap);
+            }
+            ".expanded" if value.is_empty() => {
+                // Bare `\x` toggles off <-> on (psql convention); bare `.expanded` prints current
+                // mode.
+                if text.trim_start().to_ascii_lowercase().starts_with("\\x") {
+                    self.settings.render.expanded = match self.settings.render.expanded {
+                        crate::config::ExpandedMode::Off => crate::config::ExpandedMode::On,
+                        crate::config::ExpandedMode::On | crate::config::ExpandedMode::Auto => {
+                            crate::config::ExpandedMode::Off
+                        }
+                    };
+                    output.message(format_args!(
+                        "Expanded display is {}.\n",
+                        self.settings.render.expanded.name()
+                    ))?;
+                } else {
+                    output.message(format_args!("{}\n", self.settings.render.expanded.name()))?;
+                }
+            }
+            ".expanded" => {
+                self.settings.render.expanded = crate::config::ExpandedMode::parse(value)?;
+            }
+            ".types" => toggle(value, &mut self.settings.render.show_types, output)?,
+            ".pager" if value.is_empty() => {
+                output.message(format_args!("{}\n", self.settings.render.pager.name()))?;
+            }
+            ".pager" => {
+                self.settings.render.pager = crate::config::PagerMode::parse(value)?;
+            }
             ".nullvalue" if value.is_empty() => {
                 output.message(format_args!("{}\n", self.settings.render.human_null()))?
             }
             ".nullvalue" => {
-                self.settings.render.null_value = Some(commands::unquote(value).to_owned())
+                let v = commands::unquote(value);
+                self.settings.render.null_value = if v.eq_ignore_ascii_case("default") {
+                    None
+                } else {
+                    Some(v.to_owned())
+                };
             }
             ".headers" => toggle(value, &mut self.settings.render.headers, output)?,
+            ".set" if value.is_empty() => {
+                let r = &self.settings.render;
+                let e = &self.settings.editor;
+                let max_rows = if r.max_rows == 0 {
+                    "unlimited".to_owned()
+                } else {
+                    r.max_rows.to_string()
+                };
+                let max_width = if r.max_width == 0 {
+                    "auto".to_owned()
+                } else {
+                    r.max_width.to_string()
+                };
+                let max_col_width = r
+                    .max_col_width
+                    .map_or_else(|| "auto".to_owned(), |n| n.to_string());
+                let float_digits = r
+                    .float_digits
+                    .map_or_else(|| "auto".to_owned(), |n| n.to_string());
+                let on_off = |b| if b { "on" } else { "off" };
+                output.message(format_args!(
+                    "format = {}\nexpanded = {}\nmax_rows = {max_rows}\nmax_width = {max_width}\nmax_col_width = {max_col_width}\nnull_value = {}\nheaders = {}\nshow_types = {}\nfloat_digits = {float_digits}\npager = {}\ntiming = {}\ncolor = {}\ncompletion = {}\nhistory_hints = {}\nedit_mode = {}\nhistory_size = {}\n",
+                    r.format.name(),
+                    r.expanded.name(),
+                    r.human_null(),
+                    on_off(r.headers),
+                    on_off(r.show_types),
+                    r.pager.name(),
+                    on_off(self.settings.timer),
+                    on_off(e.color),
+                    e.completion.name(),
+                    on_off(e.hints),
+                    e.edit_mode.name(),
+                    e.history_size,
+                ))?;
+            }
             ".set" => {
-                let (key, raw) = value.split_once(|c:char|c=='=' || c.is_whitespace())
-                    .ok_or_else(|| CliError::invalid_arg("Usage: .set history_hints|edit_mode|history_file|history_size|format|timing|color VALUE"))?;
+                let (key, raw) = value
+                    .split_once(|c: char| c == '=' || c.is_whitespace())
+                    .ok_or_else(|| {
+                        CliError::invalid_arg(
+                            "Usage: .set <key> <value> (run `.set` alone to list settings)",
+                        )
+                    })?;
                 let raw = raw.trim_start();
                 let value = commands::unquote(raw.strip_prefix('=').unwrap_or(raw).trim());
                 match key.trim() {
                     "format" => {
                         self.settings.render.format = OutputFormat::parse(value)?;
                         self.settings.render.agent_table = false;
+                    }
+                    "expanded" => {
+                        self.settings.render.expanded = crate::config::ExpandedMode::parse(value)?;
+                    }
+                    "max_rows" => {
+                        self.settings.render.max_rows = parse_limit(value, &["off", "unlimited"])?;
+                    }
+                    "max_width" => {
+                        self.settings.render.max_width = parse_limit(value, &["auto"])?;
+                    }
+                    "max_col_width" => {
+                        let cap = parse_limit(value, &["auto", "off", "unlimited"])?;
+                        self.settings.render.max_col_width = (cap > 0).then_some(cap);
+                    }
+                    "null_value" => {
+                        self.settings.render.null_value = if value.eq_ignore_ascii_case("default") {
+                            None
+                        } else {
+                            Some(value.to_owned())
+                        };
+                    }
+                    "headers" => toggle(value, &mut self.settings.render.headers, output)?,
+                    "show_types" => toggle(value, &mut self.settings.render.show_types, output)?,
+                    "float_digits" => {
+                        if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("off") {
+                            self.settings.render.float_digits = None;
+                        } else {
+                            let d: usize = value.parse().map_err(|_| {
+                                CliError::invalid_arg(
+                                    "float_digits expects auto or an integer 0..=15",
+                                )
+                            })?;
+                            if d > 15 {
+                                exn::bail!(CliError::invalid_arg(
+                                    "float_digits must be between 0 and 15"
+                                ));
+                            }
+                            self.settings.render.float_digits = Some(d);
+                        }
+                    }
+                    "pager" => {
+                        self.settings.render.pager = crate::config::PagerMode::parse(value)?;
+                    }
+                    "completion" => {
+                        self.settings.editor.completion =
+                            crate::config::CompletionStyle::parse(value)?;
                     }
                     "timing" => toggle(value, &mut self.settings.timer, output)?,
                     "color" => {
@@ -787,4 +960,85 @@ fn parse_limit(value: &str, aliases: &[&str]) -> exn::Result<usize, CliError> {
     value
         .parse()
         .map_err(|_| CliError::invalid_arg("Expected a nonnegative integer").into())
+}
+
+fn should_page_output(buf: &[u8], mode: crate::config::PagerMode) -> bool {
+    match mode {
+        crate::config::PagerMode::Off => false,
+        crate::config::PagerMode::On => true,
+        crate::config::PagerMode::Auto => {
+            let max_rows = crate::output::tty_rows(true, 24).saturating_sub(3);
+            let max_cols = crate::output::tty_columns(true, false, usize::MAX);
+            let text = String::from_utf8_lossy(buf);
+            let mut lines = 0usize;
+            for line in text.lines() {
+                lines += 1;
+                if lines > max_rows || visible_line_width(line) > max_cols {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn visible_line_width(line: &str) -> usize {
+    use unicode_width::UnicodeWidthChar;
+
+    let mut width = 0usize;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for esc in chars.by_ref() {
+                if ('@'..='~').contains(&esc) {
+                    break;
+                }
+            }
+            continue;
+        }
+        width += UnicodeWidthChar::width(ch).unwrap_or(0);
+    }
+    width
+}
+
+fn pager_command() -> (String, Vec<String>) {
+    let ctx = goose_ir::GlobalContext::current();
+    for var in ["GOOSE_PAGER", "PAGER"] {
+        if let Some(value) = ctx.env_var(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                let mut parts = trimmed.split_whitespace();
+                if let Some(program) = parts.next() {
+                    return (program.to_owned(), parts.map(str::to_owned).collect());
+                }
+            }
+        }
+    }
+    ("less".to_owned(), vec!["-FRXS".to_owned()])
+}
+
+fn write_maybe_paged(buf: &[u8], mode: crate::config::PagerMode) -> exn::Result<(), CliError> {
+    if should_page_output(buf, mode) {
+        let (program, args) = pager_command();
+        if let Ok(mut child) = std::process::Command::new(&program)
+            .args(&args)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take()
+                && let Err(err) = stdin.write_all(buf)
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                let _ = child.wait();
+                return Err(output_error(err).into());
+            }
+            let _ = child.wait();
+            return Ok(());
+        }
+    }
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(buf).map_err(output_error)?;
+    stdout.flush().map_err(output_error)?;
+    Ok(())
 }

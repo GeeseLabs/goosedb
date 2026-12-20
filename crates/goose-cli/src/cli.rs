@@ -468,6 +468,8 @@ pub enum OutputFormat {
     Csv,
     Tsv,
     Line,
+    #[value(alias = "vertical")]
+    Expanded,
 }
 
 impl<'de> Deserialize<'de> for OutputFormat {
@@ -481,6 +483,7 @@ impl OutputFormat {
     pub const fn names() -> &'static [&'static str] {
         &[
             "box", "table", "markdown", "csv", "tsv", "json", "agent", "jsonl", "ndjson", "line",
+            "expanded", "vertical",
         ]
     }
 

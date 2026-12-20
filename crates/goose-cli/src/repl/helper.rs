@@ -337,6 +337,7 @@ impl CatalogSnapshot {
 
 pub struct GooseReplHelper<'a> {
     pub(super) editing: std::cell::Cell<bool>,
+    pub(super) pending: std::rc::Rc<std::cell::RefCell<String>>,
     catalog: Box<dyn Fn() -> CatalogSnapshot + 'a>,
     hints: HistoryHinter,
     pub(super) hints_enabled: bool,
@@ -345,9 +346,22 @@ pub struct GooseReplHelper<'a> {
 
 impl<'a> GooseReplHelper<'a> {
     pub fn new(catalog: impl Fn() -> CatalogSnapshot + 'a, color: bool) -> Self {
+        Self::with_pending(
+            catalog,
+            color,
+            std::rc::Rc::new(std::cell::RefCell::new(String::new())),
+        )
+    }
+
+    pub fn with_pending(
+        catalog: impl Fn() -> CatalogSnapshot + 'a,
+        color: bool,
+        pending: std::rc::Rc<std::cell::RefCell<String>>,
+    ) -> Self {
         Self {
             catalog: Box::new(catalog),
             editing: Default::default(),
+            pending,
             hints: HistoryHinter::new(),
             hints_enabled: true,
             color,
@@ -382,6 +396,9 @@ pub fn is_complete(mut input: &str) -> bool {
     if input.trim().is_empty() || commands::is_meta(input) {
         return true;
     }
+    if ends_with_expanded_terminator(input) {
+        return true;
+    }
     if !tokens(input).any(|(start, end, token)| token == Token::Other && &input[start..end] == ";")
     {
         return false;
@@ -390,6 +407,19 @@ pub fn is_complete(mut input: &str) -> bool {
     let entered = format!("{input}\n");
     let (_, offset) = goose_control::split_sql_prefix(&entered, false);
     offset == entered.len()
+}
+
+/// Returns true when the SQL ends with an unquoted `\G` expanded-display terminator.
+pub fn ends_with_expanded_terminator(input: &str) -> bool {
+    let trimmed = input.trim_end();
+    if !trimmed.ends_with("\\G") {
+        return false;
+    }
+    let body = &trimmed[..trimmed.len() - 2];
+    if body.trim().is_empty() {
+        return false;
+    }
+    !tokens(body).any(|(_, _, token)| token == Token::OpenString)
 }
 
 /// Keep each session command distinct when several share a line with SQL.
@@ -425,6 +455,22 @@ fn declaration_end(input: &str) -> Option<usize> {
     (quote.is_none() && nesting <= 0).then_some(input.len())
 }
 
+impl GooseReplHelper<'_> {
+    pub fn complete_line(&self, current: &str) -> (usize, Vec<Pair>) {
+        let pending = self.pending.borrow();
+        if pending.is_empty() {
+            self.candidates(current)
+        } else {
+            let mut full = String::with_capacity(pending.len() + current.len());
+            full.push_str(&pending);
+            full.push_str(current);
+            let (start, items) = self.candidates(&full);
+            let rel = start.saturating_sub(pending.len()).min(current.len());
+            (rel, items)
+        }
+    }
+}
+
 impl Completer for GooseReplHelper<'_> {
     type Candidate = Pair;
 
@@ -434,8 +480,115 @@ impl Completer for GooseReplHelper<'_> {
         pos: usize,
         _: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
-        Ok(self.candidates(line.get(..pos).unwrap_or(line)))
+        let current = line.get(..pos).unwrap_or(line);
+        Ok(self.complete_line(current))
     }
+}
+
+const TABLE_FUNCTIONS: &[&str] = &[
+    "READ_PARQUET",
+    "READ_CSV",
+    "READ_JSON",
+    "READ_GOOSE",
+    "READ_ICEBERG",
+    "GENERATE_SERIES",
+    "RANGE",
+    "TPCH_QUERIES",
+    "SAMPLE_DATASETS",
+];
+
+const SET_KEYS: &[&str] = &[
+    "format",
+    "expanded",
+    "max_rows",
+    "max_width",
+    "max_col_width",
+    "null_value",
+    "headers",
+    "show_types",
+    "float_digits",
+    "pager",
+    "timing",
+    "color",
+    "completion",
+    "history_hints",
+    "edit_mode",
+    "history_size",
+    "history_file",
+];
+
+/// Extract `(alias_or_table_lowercase -> canonical_table_name)` from `FROM`/`JOIN` clauses.
+fn extract_query_tables(
+    sql: &str,
+    catalog: &CatalogSnapshot,
+) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for (start, end, token) in tokens(sql) {
+        let text = &sql[start..end];
+        match token {
+            Token::Word => cur.push_str(text),
+            Token::Other if text == "." && !cur.is_empty() => cur.push('.'),
+            _ => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                if token == Token::Other && matches!(text, "," | "(" | ")" | ";") {
+                    words.push(text.to_owned());
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+
+    let resolve_table = |raw: &str| -> Option<String> {
+        catalog
+            .tables
+            .iter()
+            .find(|t| {
+                t.eq_ignore_ascii_case(raw) || catalog.short_name(t).eq_ignore_ascii_case(raw)
+            })
+            .cloned()
+    };
+
+    let mut referenced = Vec::new();
+    let mut aliases = BTreeMap::new();
+    let mut i = 0;
+    while i < words.len() {
+        if (words[i].eq_ignore_ascii_case("FROM") || words[i].eq_ignore_ascii_case("JOIN"))
+            && let Some(table_tok) = words.get(i + 1)
+            && let Some(resolved) = resolve_table(table_tok)
+        {
+            if !referenced.contains(&resolved) {
+                referenced.push(resolved.clone());
+            }
+            let mut alias_idx = i + 2;
+            if words
+                .get(alias_idx)
+                .is_some_and(|w| w.eq_ignore_ascii_case("AS"))
+            {
+                alias_idx += 1;
+            }
+            if let Some(cand) = words.get(alias_idx)
+                && !cand.contains('.')
+                && !matches!(cand.as_str(), "," | "(" | ")" | ";")
+                && !KEYWORDS.iter().any(|kw| cand.eq_ignore_ascii_case(kw))
+            {
+                aliases.insert(cand.to_ascii_lowercase(), resolved);
+            }
+        }
+        i += 1;
+    }
+    (referenced, aliases)
+}
+
+fn contains_ci(candidate: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && candidate
+            .to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
 }
 
 impl GooseReplHelper<'_> {
@@ -464,12 +617,53 @@ impl GooseReplHelper<'_> {
                             matches(OutputFormat::names().iter().copied(), value, false),
                         );
                     }
-                    ".timer" | ".perf" | ".profile" | ".explain" | ".headers" | ".echo" => {
+                    ".timer" | ".perf" | ".profile" | ".explain" | ".headers" | ".echo"
+                    | ".types" => {
                         return (offset, matches(["on", "off"], value, false));
                     }
+                    ".expanded" => {
+                        return (offset, matches(["off", "on", "auto"], value, false));
+                    }
+                    ".pager" => {
+                        return (offset, matches(["off", "auto", "on"], value, false));
+                    }
                     ".maxrows" => return (offset, matches(["off", "unlimited"], value, false)),
-                    ".width" => return (offset, matches(["auto"], value, false)),
+                    ".width" | ".maxcolwidth" => {
+                        return (offset, matches(["auto"], value, false));
+                    }
+                    ".nullvalue" => return (offset, matches(["default"], value, false)),
                     ".history" => return (offset, matches(["clear"], value, false)),
+                    ".workspace" => {
+                        return (
+                            offset,
+                            matches(["show", "init", "load", "save", "reset"], value, false),
+                        );
+                    }
+                    ".set" => {
+                        if let Some((key, rest)) = value.split_once(char::is_whitespace) {
+                            let val_prefix = rest.trim_start();
+                            let val_offset = before.len() - val_prefix.len();
+                            let options: &[&str] = match key.trim() {
+                                "format" => OutputFormat::names(),
+                                "expanded" => &["off", "on", "auto"],
+                                "pager" => &["off", "auto", "on"],
+                                "completion" => &["list", "circular"],
+                                "edit_mode" => &["emacs", "vi"],
+                                "timing" | "color" | "history_hints" | "headers" | "show_types" => {
+                                    &["on", "off"]
+                                }
+                                "max_rows" => &["off", "unlimited", "40"],
+                                "max_width" | "max_col_width" | "float_digits" => &["auto"],
+                                "null_value" => &["default"],
+                                _ => &[],
+                            };
+                            return (
+                                val_offset,
+                                matches(options.iter().copied(), val_prefix, false),
+                            );
+                        }
+                        return (offset, matches(SET_KEYS.iter().copied(), value, false));
+                    }
                     ".help" => {
                         let names = commands::names();
                         return (offset, matches(names, value, false));
@@ -519,18 +713,29 @@ impl GooseReplHelper<'_> {
         .iter()
         .any(|word| previous.eq_ignore_ascii_case(word));
         let catalog = (self.catalog)();
+        let (referenced_tables, aliases) = extract_query_tables(before, &catalog);
         if let Some((qualifier, tail)) = prefix.rsplit_once('.') {
             let mut values = BTreeSet::new();
+            let alias_target = aliases.get(&qualifier.to_ascii_lowercase());
             for (table, columns) in &catalog.columns_by_table {
-                if table.eq_ignore_ascii_case(qualifier)
+                if alias_target.is_some_and(|target| target == table)
+                    || table.eq_ignore_ascii_case(qualifier)
                     || catalog.short_name(table).eq_ignore_ascii_case(qualifier)
                 {
-                    values.extend(
-                        columns
-                            .iter()
-                            .filter(|column| starts(column, tail))
-                            .map(|column| format!("{qualifier}.{column}")),
-                    );
+                    let mut prefix_hits: Vec<_> = columns
+                        .iter()
+                        .filter(|column| starts(column, tail))
+                        .map(|column| format!("{qualifier}.{column}"))
+                        .collect();
+                    if prefix_hits.is_empty() && tail.len() >= 2 {
+                        prefix_hits.extend(
+                            columns
+                                .iter()
+                                .filter(|column| contains_ci(column, tail))
+                                .map(|column| format!("{qualifier}.{column}")),
+                        );
+                    }
+                    values.extend(prefix_hits);
                 } else if table
                     .get(..qualifier.len())
                     .is_some_and(|name| name.eq_ignore_ascii_case(qualifier))
@@ -550,21 +755,55 @@ impl GooseReplHelper<'_> {
                 matches(catalog.databases.iter().map(String::as_str), prefix, false),
             );
         }
-        let mut result = if expect_table {
-            Vec::new()
-        } else {
-            matches(
-                catalog.all_columns.iter().map(String::as_str),
-                prefix,
-                false,
-            )
-        };
+        if expect_table {
+            let mut result = catalog.table_completions(prefix);
+            result.extend(matches(TABLE_FUNCTIONS.iter().copied(), prefix, true));
+            if result.is_empty() && prefix.len() >= 2 {
+                for name in &catalog.tables {
+                    if contains_ci(name, prefix) {
+                        result.push(pair(name.clone()));
+                    }
+                }
+            }
+            let mut seen = BTreeSet::new();
+            result.retain(|item| seen.insert(item.replacement.clone()));
+            return (start, result);
+        }
+        let mut result = Vec::new();
+        // Prioritize columns from tables referenced in FROM/JOIN clauses.
+        for table in &referenced_tables {
+            if let Some(cols) = catalog.columns_by_table.get(table) {
+                result.extend(matches(cols.iter().map(String::as_str), prefix, false));
+            }
+        }
+        result.extend(matches(
+            catalog.all_columns.iter().map(String::as_str),
+            prefix,
+            false,
+        ));
         result.extend(catalog.table_completions(prefix));
         result.extend(matches(
             KEYWORDS.iter().copied().chain(FUNCTIONS.iter().copied()),
             prefix,
             true,
         ));
+        // Substring fallback when no prefix matched (e.g. `price` -> `l_extendedprice`).
+        if result.is_empty() && prefix.len() >= 2 {
+            for table in &referenced_tables {
+                if let Some(cols) = catalog.columns_by_table.get(table) {
+                    for col in cols {
+                        if contains_ci(col, prefix) {
+                            result.push(pair(col.clone()));
+                        }
+                    }
+                }
+            }
+            for col in &catalog.all_columns {
+                if contains_ci(col, prefix) {
+                    result.push(pair(col.clone()));
+                }
+            }
+        }
         let mut seen = BTreeSet::new();
         result.retain(|item| seen.insert(item.replacement.clone()));
         (start, result)
@@ -781,6 +1020,31 @@ impl Highlighter for GooseReplHelper<'_> {
             Cow::Owned(format!("\x1b[2m{hint}\x1b[0m"))
         } else {
             Cow::Borrowed(hint)
+        }
+    }
+
+    fn highlight_candidate<'c>(
+        &self,
+        candidate: &'c str,
+        _: rustyline::CompletionType,
+    ) -> Cow<'c, str> {
+        if !self.color {
+            return Cow::Borrowed(candidate);
+        }
+        if candidate.starts_with(['.', '\\'])
+            || KEYWORDS.iter().any(|kw| candidate.eq_ignore_ascii_case(kw))
+        {
+            Cow::Owned(format!("\x1b[36m{candidate}\x1b[0m"))
+        } else if FUNCTIONS.iter().any(|f| candidate.eq_ignore_ascii_case(f))
+            || TABLE_FUNCTIONS
+                .iter()
+                .any(|f| candidate.eq_ignore_ascii_case(f))
+        {
+            Cow::Owned(format!("\x1b[33m{candidate}\x1b[0m"))
+        } else if candidate.contains('.') {
+            Cow::Owned(format!("\x1b[32m{candidate}\x1b[0m"))
+        } else {
+            Cow::Borrowed(candidate)
         }
     }
 

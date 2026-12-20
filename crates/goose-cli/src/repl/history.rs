@@ -150,6 +150,10 @@ pub fn config(color: bool, limit: usize) -> rustyline::Result<Config> {
         .history_ignore_dups(true)?
         .history_ignore_space(true)
         .auto_add_history(false)
+        .completion_type(rustyline::CompletionType::List)
+        .completion_show_all_if_ambiguous(true)
+        .completion_prompt_limit(50)
+        .bell_style(rustyline::config::BellStyle::None)
         .color_mode(if color {
             ColorMode::Enabled
         } else {

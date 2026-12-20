@@ -991,3 +991,30 @@ fn headerless_script_generation_via_dot_header_and_no_header_flag() {
     );
     assert_eq!(piped, expected);
 }
+
+#[test]
+fn repl_expanded_cards_backslash_g_and_render_settings_work() {
+    let home = CliFixture::new();
+    let input = concat!(
+        "SELECT 1 AS id, PARSE_JSON('{\"k\":42}') AS payload\\G\n",
+        "\\x on\n",
+        "SELECT 2 AS id, CAST(3.14159 AS DOUBLE) AS pi;\n",
+        "\\x off\n",
+        ".set float_digits 2\n",
+        ".types off\n",
+        ".maxcolwidth 10\n",
+        ".nullvalue '-'\n",
+        ".nullvalue default\n",
+        ".set\n",
+        "SELECT CAST(3.14159 AS DOUBLE) AS pi, NULL::INT AS empty_col;\n",
+        "\\q\n",
+    );
+    let out = pipe(command(&home.0), &["sql", "--format", "box"], input);
+    assert!(out.contains("──[ Row 1 ]"), "{out}");
+    assert!(out.contains("  \"k\": 42"), "{out}");
+    assert!(out.contains("float_digits = 2"), "{out}");
+    assert!(out.contains("show_types = off"), "{out}");
+    assert!(out.contains("max_col_width = 10"), "{out}");
+    assert!(out.contains("null_value = NULL"), "{out}");
+    assert!(out.contains("│ 3.14 │      NULL │"), "{out}");
+}
