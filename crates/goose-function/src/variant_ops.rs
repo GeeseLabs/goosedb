@@ -83,7 +83,7 @@ fn strict_array_at<'a>(
     match v.variant_at(row) {
         None => Ok(None),
         Some(VariantRef::Array(arr)) => Ok(Some(arr)),
-        Some(other) => exn::bail!(FunctionError::type_mismatch(format!(
+        Some(other) => exn::bail!(FunctionError::invalid_sql(format!(
             "{fn_name} expects a Variant array, got {}",
             other.type_name()
         ))),
