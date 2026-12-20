@@ -517,7 +517,6 @@ async fn job_rejects_retired_workspace_sql_before_reservation() {
         "CREATE SECRET s (TYPE bearer)",
         "DROP SECRET s",
         "SHOW SECRETS",
-        "USE main",
         "SET nested=true",
     ] {
         let mut request = req("POST", "/api/v1/jobs");

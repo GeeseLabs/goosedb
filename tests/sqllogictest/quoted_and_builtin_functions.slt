@@ -187,22 +187,22 @@ SELECT approx_distinct(column1, 0.003) FROM (VALUES (1))
 statement error InvalidSql Approximate distinct error
 SELECT approx_distinct(column1, column2) FROM (VALUES (1, 0.1))
 
-statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+statement error InvalidSql Configure mounts, settings and defaults in a workspace
 SET tenant = 'other'
 
-statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+statement error InvalidSql Configure mounts, settings and defaults in a workspace
 SET tenant_id = 'other'
 
-statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+statement error InvalidSql Configure mounts, settings and defaults in a workspace
 SET tenant_weight = 'other'
 
-statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+statement error InvalidSql Configure mounts, settings and defaults in a workspace
 SET goose.tenant = 'other'
 
-statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+statement error InvalidSql Configure mounts, settings and defaults in a workspace
 SET "goose"."tenant_id" = 'other'
 
-statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+statement error InvalidSql Configure mounts, settings and defaults in a workspace
 SET goose.tenant_weight = 'other'
 
 query IIIIT
