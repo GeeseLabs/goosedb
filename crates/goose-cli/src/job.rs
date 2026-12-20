@@ -37,44 +37,28 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
         mut remote,
         coordinator_id,
         verbose,
-        tag,
         operation,
     } = args;
-    let (reference, sql_override, format) = match &operation {
-        JobCommand::Ls => (None, None, None),
+    let (reference, format) = match &operation {
+        JobCommand::Ls => (None, None),
         JobCommand::Show { reference }
         | JobCommand::Wait { reference }
         | JobCommand::Cancel { reference }
-        | JobCommand::Fetch { reference, .. } => (Some(reference.as_deref()), None, None),
+        | JobCommand::Fetch { reference, .. } => (Some(reference.as_str()), None),
         JobCommand::Result { reference, format }
         | JobCommand::Preview {
             reference, format, ..
-        } => (Some(reference.as_deref()), None, *format),
-        JobCommand::Sql {
-            first,
-            second,
-            format,
-            ..
-        } => match second {
-            Some(sql) => {
-                crate::cli::parse_job_reference(first).map_err(CliError::invalid_arg)?;
-                (Some(Some(first.as_str())), Some(sql.clone()), *format)
-            }
-            None if tag.is_some() => (Some(None), Some(first.clone()), *format),
-            None => exn::bail!(CliError::invalid_arg(
-                "Expected <REF> <SQL>, or pass --tag <NAME> <SQL>"
-            )),
-        },
+        }
+        | JobCommand::Sql {
+            reference, format, ..
+        } => (Some(reference.as_str()), *format),
     };
     let job = match reference {
         Some(reference) => {
-            let job = resolve_reference(reference, tag.as_deref())?;
+            let job = crate::job_ref::lookup(reference)?;
             select_compute(&mut remote, job.compute.as_deref())?;
             Some(job)
         }
-        None if tag.is_some() => exn::bail!(CliError::invalid_arg(
-            "--tag selects one job and cannot be used with this command"
-        )),
         None => None,
     };
     let coordinator = coordinator_id.or_else(|| job.as_ref()?.affinity().map(str::to_owned));
@@ -91,7 +75,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
     let client = ClientSettings::resolve(&opts, false, false)?;
     let target = client.target()?.ok_or_else(|| {
         CliError::invalid_arg(
-            "Job commands require a coordinator. Select --endpoint or --connection.",
+            "Job commands require a coordinator. Select --connect or configure [client] connect.",
         )
     })?;
     let remote = Remote::from_target(&target)?;
@@ -146,8 +130,7 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
             out.flush().map_err(CliError::from_output)?;
             return settings.report_time(elapsed);
         }
-        JobCommand::Sql { alias, .. } => {
-            let sql = sql_override.expect("validated SQL argument for job sql");
+        JobCommand::Sql { sql, alias, .. } => {
             if !crate::drilldown::identifier(&alias) {
                 exn::bail!(CliError::invalid_arg(
                     "Expected an SQL identifier for --alias"
@@ -187,25 +170,6 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
     crate::output::stdout_line(format_args!("{record}"))
 }
 
-/// Resolves the positional reference or `--tag`; exactly one must be present.
-pub(crate) fn resolve_reference(
-    reference: Option<&str>,
-    tag: Option<&str>,
-) -> exn::Result<RecentJob, CliError> {
-    match (reference, tag) {
-        (Some(_), Some(_)) => exn::bail!(CliError::invalid_arg(
-            "Pass either a job reference or --tag, not both"
-        )),
-        (Some(reference), None) => crate::job_ref::lookup(reference),
-        (None, Some(tag)) => {
-            crate::job_ref::lookup(&format!("@{}", crate::job_ref::tag_name(tag)?))
-        }
-        (None, None) => exn::bail!(CliError::invalid_arg(
-            "Expected a job reference (job ID, <connection>:<job_id>, @last or @<tag>) or --tag"
-        )),
-    }
-}
-
 /// Routes a reference to the connection that accepted it unless the caller chose another.
 pub(crate) fn select_compute(
     remote: &mut ConnectionArgs,
@@ -214,17 +178,16 @@ pub(crate) fn select_compute(
     let Some(compute) = compute else {
         return Ok(());
     };
-    if remote.endpoint.is_some()
-        || remote
-            .connection
-            .as_deref()
-            .is_some_and(|selected| selected != compute)
+    if remote
+        .connect
+        .as_deref()
+        .is_some_and(|selected| selected != compute)
     {
         exn::bail!(CliError::invalid_arg(format!(
-            "The job reference belongs to connection '{compute}'. Omit --endpoint and --connection, or pass a bare job ID."
+            "The job reference belongs to connection '{compute}'. Omit --connect, or pass a bare job ID."
         )));
     }
-    remote.connection = Some(compute.to_owned());
+    remote.connect = Some(compute.to_owned());
     Ok(())
 }
 
@@ -282,7 +245,7 @@ pub(crate) async fn local_result_file(
                 config: files.config.clone(),
                 no_config: files.no_config,
             },
-            connection: Some(compute),
+            connect: Some(compute),
             ..Default::default()
         },
         ..Default::default()

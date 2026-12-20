@@ -94,15 +94,15 @@ PY
 
 ## 4. 用命令行提交同一条查询
 
-继续使用终端二的客户端 `Goosefile`。由于远端目录已经自带 `endpoint`，`goose sql` 不需要额外的客户端配置文件。`--detach` 输出作业 ID，后续命令直接传同一个 `--endpoint`（或个人 CLI 配置里的 `[connection.<name>]` 别名）即可查看作业并拉取结果。
+继续使用终端二的客户端 `Goosefile`。由于远端目录已经自带 `endpoint`，`goose sql` 不需要额外的客户端配置文件。`--detach` 输出作业 ID，后续命令直接传同一个 `--connect`（或个人 CLI 配置里的 `[connection.<name>]` 别名）即可查看作业并拉取结果。
 
 ```sh
 query='SELECT r_regionkey AS k FROM prod.region ORDER BY k'
 goose sql -w Goosefile -c "EXPLAIN PLACEMENT $query"
 job_id=$(goose sql -w Goosefile --detach -c "$query")
-goose job --endpoint http://127.0.0.1:8080 wait "$job_id" |
+goose job --connect http://127.0.0.1:8080 wait "$job_id" |
   python3 -c 'import json, sys; j = json.load(sys.stdin); print(j["progress"]["routing_reason"], j["needed_workers"])'
-goose job --endpoint http://127.0.0.1:8080 result "$job_id" --format jsonl
+goose job --connect http://127.0.0.1:8080 result "$job_id" --format jsonl
 ```
 
 最后会输出五行 JSON。完成后在终端一按 Ctrl+C 停止服务。关闭终端二即可结束这次临时环境。

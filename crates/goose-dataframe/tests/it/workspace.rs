@@ -69,7 +69,7 @@ fn external_files_views_and_metadata() {
 catalogs:
   files: {type: directory, uri: .}
   demo: {type: sample, dataset: tpch, sf: 0.01, seed: 2}
-defaults: {use: demo, timezone: UTC, stage_execution_mode: batch}
+defaults: {catalog: demo, timezone: UTC, stage_execution_mode: batch}
 tables:
   pq: {uri: data.parquet, format: parquet}
   parts: {uri: 'part*.csv', format: {type: csv, delimiter: '|', header: true}}
@@ -219,7 +219,7 @@ fn native_catalog_type_rejected_and_directory_goose_works() {
     assert!(parse_str(&rejected, WorkspaceFormat::Yaml).is_err());
 
     let writer = spec(&format!(
-        "catalogs: {{report: {{type: directory, uri: '{}', read_only: false}}}}\ndefaults: {{use: report}}",
+        "catalogs: {{report: {{type: directory, uri: '{}', read_only: false}}}}\ndefaults: {{catalog: report}}",
         dir.path().display()
     ));
     ctx.apply_workspace(&writer, TrustedHost).unwrap();
@@ -640,7 +640,7 @@ fn mounted_exact_spelling_precedes_folded_view() {
     let workspace = spec(
         r#"
 catalogs: {demo: {type: sample, dataset: tpch}}
-defaults: {use: demo}
+defaults: {catalog: demo}
 views: {region: {sql: 'SELECT count(*) AS n FROM REGION'}}
 "#,
     );
@@ -882,7 +882,7 @@ fn empty_goose_table_follows_its_directory_mount() {
     let new = tempfile::tempdir().unwrap();
     let mut ctx = SessionContext::new();
     let mut original = directory_workspace(old.path());
-    original.defaults.database = Some("files".into());
+    original.defaults.catalog = Some("files".into());
     ctx.apply_workspace(&original, TrustedHost).unwrap();
     ctx.execute_etl_sql("CREATE TABLE files.events (id BIGINT) USING GOOSE")
         .unwrap();
@@ -978,7 +978,7 @@ fn default_catalog_validation_uses_only_visible_mounts() {
     )
     .unwrap();
     let mut session = host.with_restricted_runtime(true);
-    let select = spec("defaults: {use: demo.main}");
+    let select = spec("defaults: {catalog: demo.main}");
     assert!(select.validate(RemoteUntrusted).is_err());
     session
         .validate_workspace(&select, &RemoteUntrusted)
@@ -987,7 +987,7 @@ fn default_catalog_validation_uses_only_visible_mounts() {
     let project = UntrustedProject { root: ".".into() };
     assert!(session.validate_workspace(&select, &project).is_err());
     assert!(session.apply_workspace(&select, project).is_err());
-    spec("defaults: {use: sample.tpch}")
+    spec("defaults: {catalog: sample.tpch}")
         .validate(RemoteUntrusted)
         .unwrap();
 }
@@ -1042,7 +1042,7 @@ fn changing_default_catalog_redirects_reads_and_writes_after_shared_refresh() {
         let b = tempfile::tempdir().unwrap();
         let workspace = |selected| {
             spec(&format!(
-                "defaults: {{use: {selected}}}\ncatalogs:\n  a: {{type: directory, uri: '{}', read_only: false}}\n  b: {{type: directory, uri: '{}', read_only: false}}",
+                "defaults: {{catalog: {selected}}}\ncatalogs:\n  a: {{type: directory, uri: '{}', read_only: false}}\n  b: {{type: directory, uri: '{}', read_only: false}}",
                 a.path().display(),
                 b.path().display()
             ))
@@ -1100,7 +1100,7 @@ fn removed_default_directory_can_be_replaced_by_a_view() {
     let dir = tempfile::tempdir().unwrap();
     let mut ctx = SessionContext::new();
     let mut workspace = directory_workspace(dir.path());
-    workspace.defaults.database = Some("files".into());
+    workspace.defaults.catalog = Some("files".into());
     ctx.apply_workspace(&workspace, TrustedHost).unwrap();
     ctx.execute_etl_sql("CREATE TABLE events USING PARQUET AS SELECT 1 AS id")
         .unwrap();
@@ -1207,14 +1207,14 @@ fn sample_overwrite_cannot_replace_external_storage_under_another_name() {
 fn switching_default_namespace_drops_only_the_old_unqualified_reader() {
     let dir = tempfile::tempdir().unwrap();
     let mut workspace = directory_workspace(dir.path());
-    workspace.defaults.database = Some("files.old".into());
+    workspace.defaults.catalog = Some("files.old".into());
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(&workspace, TrustedHost).unwrap();
     ctx.execute_etl_sql("CREATE TABLE events USING PARQUET AS SELECT 1 AS id")
         .unwrap();
     ctx.execute_etl_sql("CREATE TABLE files.new.events USING PARQUET AS SELECT 2 AS id")
         .unwrap();
-    workspace.defaults.database = Some("files.new".into());
+    workspace.defaults.catalog = Some("files.new".into());
     ctx.apply_workspace(&workspace, TrustedHost).unwrap();
     assert_eq!(
         first(&mut ctx, "SELECT id FROM events"),
@@ -1368,7 +1368,7 @@ fn private_default_writers_share_commits_without_publishing_their_defaults() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
     let mut workspace = spec(&format!(
-        "defaults: {{use: a}}\ncatalogs:\n  a: {{type: directory, uri: '{}', read_only: false}}\n  b: {{type: directory, uri: '{}', read_only: false}}",
+        "defaults: {{catalog: a}}\ncatalogs:\n  a: {{type: directory, uri: '{}', read_only: false}}\n  b: {{type: directory, uri: '{}', read_only: false}}",
         a.path().display(),
         b.path().display()
     ));
@@ -1381,7 +1381,7 @@ fn private_default_writers_share_commits_without_publishing_their_defaults() {
     let db = Database::from_context(ctx);
     let s1 = db.session(Default::default()).unwrap();
     let s2 = db.session(Default::default()).unwrap();
-    workspace.defaults.database = Some("b".into());
+    workspace.defaults.catalog = Some("b".into());
     for session in [&s1, &s2] {
         session.apply_workspace(&workspace, TrustedHost).unwrap();
     }
@@ -1406,7 +1406,7 @@ fn private_default_writers_share_commits_without_publishing_their_defaults() {
 fn anonymous_copy_refreshes_mounted_aliases_and_preserves_independent_readers() {
     let dir = tempfile::tempdir().unwrap();
     let mut workspace = directory_workspace(dir.path());
-    workspace.defaults.database = Some("files".into());
+    workspace.defaults.catalog = Some("files".into());
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(&workspace, TrustedHost).unwrap();
     ctx.execute_etl_sql("CREATE TABLE files.events USING PARQUET AS SELECT 1 AS id")
@@ -1505,7 +1505,7 @@ fn remounted_native_replacement_keeps_one_physical_table() {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let mut workspace = directory_workspace(dir.path());
-            workspace.defaults.database = Some("files".into());
+            workspace.defaults.catalog = Some("files".into());
             let mut ctx = SessionContext::new();
             ctx.apply_workspace(&workspace, TrustedHost).unwrap();
             ctx.execute_etl_sql(&format!(
@@ -1721,7 +1721,7 @@ fn write_parquet_id(path: &Path, id: i64) {
 
 fn writable_directory(path: &Path) -> (SessionContext, WorkspaceSpec) {
     let mut workspace = directory_workspace(path);
-    workspace.defaults.database = Some("files".into());
+    workspace.defaults.catalog = Some("files".into());
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(&workspace, TrustedHost).unwrap();
     (ctx, workspace)
@@ -2181,7 +2181,7 @@ fn namespaced_native_aliases_share_a_single_physical_destination() {
     for namespace in ["ns", "ns.archive"] {
         let dir = tempfile::tempdir().unwrap();
         let mut workspace = directory_workspace(dir.path());
-        workspace.defaults.database = Some(format!("files.{namespace}"));
+        workspace.defaults.catalog = Some(format!("files.{namespace}"));
         let open = || {
             let mut ctx = SessionContext::new();
             ctx.apply_workspace(&workspace, TrustedHost).unwrap();
@@ -2508,7 +2508,7 @@ fn information_schema_keeps_active_directory_namespace_after_copy() {
     for namespace in ["ns", "ns.archive"] {
         let dir = tempfile::tempdir().unwrap();
         let mut workspace = directory_workspace(dir.path());
-        workspace.defaults.database = Some(format!("files.{namespace}"));
+        workspace.defaults.catalog = Some(format!("files.{namespace}"));
         let mut ctx = SessionContext::new();
         ctx.apply_workspace(&workspace, TrustedHost).unwrap();
         ctx.execute_etl_sql(&format!(
@@ -2647,7 +2647,7 @@ fn sales_catalog(root: &Path) -> SessionContext {
     ctx.apply_workspace_text(
         &format!(
             r#"[defaults]
-use="lake.sales"
+catalog="lake.sales"
 [catalogs.lake]
 type="iceberg"
 uri="{}"
@@ -2724,7 +2724,7 @@ fn information_schema_lists_root_and_active_directory_namespace() {
     ctx.execute_etl_sql("CREATE TABLE files.events USING GOOSE AS SELECT 42 AS id")
         .unwrap();
     drop(ctx);
-    workspace.defaults.database = Some("files.ns".into());
+    workspace.defaults.catalog = Some("files.ns".into());
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(&workspace, TrustedHost).unwrap();
     ctx.execute_etl_sql("CREATE TABLE files.ns.ev USING GOOSE AS SELECT 17 AS id")
@@ -2791,7 +2791,7 @@ fn directory_native_purge_removes_only_the_dedicated_dataset_before_and_after_re
 
 fn directory_namespace(path: &Path, namespace: &str) -> SessionContext {
     let mut workspace = directory_workspace(path);
-    workspace.defaults.database = Some(format!("files.{namespace}"));
+    workspace.defaults.catalog = Some(format!("files.{namespace}"));
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(&workspace, TrustedHost).unwrap();
     ctx

@@ -178,9 +178,6 @@ pub fn json_schema() -> Value {
         }
         variants.extend(inferred);
     }
-    let defaults = &mut defs["WorkspaceDefaults"];
-    defaults["properties"]["database"] = defaults["properties"]["use"].clone();
-    defaults["not"] = json!({"required":["use","database"]});
     for (section, ty) in [
         ("auth", "AuthSpec"),
         ("catalogs", "CatalogSpec"),

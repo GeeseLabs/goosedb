@@ -151,7 +151,7 @@ class RemoteHttpTest(unittest.TestCase):
                 def read(default):
                     with db.session() as child:
                         if default:
-                            child.apply_workspace(f'[defaults]\nuse="prod"\n[catalogs.prod]\ntype="remote"\nendpoint="{pool_url}"')
+                            child.apply_workspace(f'[defaults]\ncatalog="prod"\n[catalogs.prod]\ntype="remote"\nendpoint="{pool_url}"')
                         ready.wait()
                         child.submit("SELECT * FROM prod.x")
 
@@ -160,7 +160,7 @@ class RemoteHttpTest(unittest.TestCase):
             self.assertEqual(events, ["start"])
         pool.close()
         self.assertEqual(events, ["start", "stop"])
-        self.assertCountEqual([r[3]["workspace"] for r in api.requests], [{"version": 1, "defaults": {"use": "prod"}, "limits": {}}, {"version": 1, "defaults": {}, "limits": {}}])
+        self.assertCountEqual([r[3]["workspace"] for r in api.requests], [{"version": 1, "defaults": {"catalog": "prod"}, "limits": {}}, {"version": 1, "defaults": {}, "limits": {}}])
         with self.assertRaisesRegex(goose.GooseError, "closed"):
             pool.acquire()
 
@@ -253,7 +253,7 @@ class RemoteHttpTest(unittest.TestCase):
             token.literal = "private-token"
             [defaults]
             stage_execution_mode = "batch"
-            use = "prod"
+            catalog = "prod"
         """
         with goose.connect(workspace=workspace, compute={coordinator.url: coordinator.url}) as db:
             self.assertEqual(db.sql("SELECT 3").fetchone(), (3,))
@@ -268,7 +268,7 @@ class RemoteHttpTest(unittest.TestCase):
         method, path, headers, body = coordinator.requests[0]
         self.assertEqual((method, path), ("POST", "/api/v1/jobs"))
         self.assertNotIn("Authorization", headers)
-        self.assertEqual(body["workspace"], {"version": 1, "defaults": {"use": "prod", "stage_execution_mode": "batch"}, "limits": {}})
+        self.assertEqual(body["workspace"], {"version": 1, "defaults": {"catalog": "prod", "stage_execution_mode": "batch"}, "limits": {}})
         self.assertEqual(body["params"], {"n": 7})
 
     def test_resume_checks_both_ids_before_fetching_rows(self):
@@ -285,7 +285,7 @@ class RemoteHttpTest(unittest.TestCase):
 
     def test_http_errors_keep_status_and_code(self):
         cases = [
-            (400, {"error": "bad <sql>", "error_code": "invalid_sql"}, "invalid_sql",
+            (400, {"error": {"code": "invalid_sql", "message": "bad <sql>", "retryable": False}}, "invalid_sql",
              "Goose returned HTTP 400 [invalid_sql]: bad <sql>"),
             (401, {"error": "missing token"}, None, "Goose returned HTTP 401: missing token"),
             (502, b"<html>bad gateway</html>", None, "Goose returned HTTP 502"),

@@ -211,9 +211,10 @@ func TestHTTPErrors(t *testing.T) {
 		message string
 		text    string
 	}{
-		{400, `{"error":"bad <sql>","error_code":"invalid_sql"}`, "invalid_sql", "bad <sql>", "Goose HTTP 400 [invalid_sql]: bad <sql>"},
-		{400, `{"error":"Invalid JSON","error_code":"invalid_request"}`, "invalid_request", "Invalid JSON", "Goose HTTP 400 [invalid_request]: Invalid JSON"},
-		{503, `{"error":"Coordinator is draining","error_code":"transport"}`, "transport", "Coordinator is draining", "Goose HTTP 503 [transport]: Coordinator is draining"},
+		{400, `{"error":{"code":"invalid_sql","message":"bad <sql>","retryable":false}}`, "invalid_sql", "bad <sql>", "Goose HTTP 400 [invalid_sql]: bad <sql>"},
+		{400, `{"error":{"code":"invalid_request","message":"Invalid JSON","retryable":false}}`, "invalid_request", "Invalid JSON", "Goose HTTP 400 [invalid_request]: Invalid JSON"},
+		{503, `{"error":{"code":"transport","message":"Coordinator is draining","retryable":true}}`, "transport", "Coordinator is draining", "Goose HTTP 503 [transport]: Coordinator is draining"},
+		{404, `{"error":{"code":"not_found","message":"Unknown job","retryable":false}}`, "not_found", "Unknown job", "Goose HTTP 404 [not_found]: Unknown job"},
 		{401, `{"error":"missing token"}`, "", "missing token", "Goose HTTP 401: missing token"},
 		{502, `<html>bad gateway</html>`, "", "", "Goose HTTP 502"},
 		{503, `{"error":`, "", "", "Goose HTTP 503"},

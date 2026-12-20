@@ -499,7 +499,7 @@ class DatabaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             spec = root / "Goosefile"
-            spec.write_text("[defaults]\nuse='sample.tpch'", encoding="utf-8")
+            spec.write_text("[defaults]\ncatalog='sample.tpch'", encoding="utf-8")
             with goose.connect(scratch_dir=root / "a", workspace=spec) as a:
                 b = goose.connect(scratch_dir=root / "b")
                 with b.session() as child:
@@ -516,7 +516,7 @@ class DatabaseTest(unittest.TestCase):
                     child.apply_workspace('[defaults]\nstage_execution_mode = "interactive"')
                     with self.assertRaisesRegex(goose.GooseError, "stage_execution_mode"):
                         child.apply_workspace('[defaults]\nstage_execution_mode = "stream"')
-                    child.apply_workspace("[defaults]\nuse='sample.tpch'")
+                    child.apply_workspace("[defaults]\ncatalog='sample.tpch'")
                     self.assertEqual(child.sql("SELECT count(*) FROM nation").fetchall(), [(25,)])
                     self.assertGreater(child.progress()["rows_scanned"], 0)
 
@@ -533,7 +533,7 @@ class DatabaseTest(unittest.TestCase):
             workspace.write_text(
                 '# unused path "./not-a-mount"\n'
                 '[auth.api]\ntype="bearer"\ntoken.file="secret file.txt"\n'
-                '[catalogs.db]\nuri="./store"\nread_only=false\n[defaults]\nuse="db"\n',
+                '[catalogs.db]\nuri="./store"\nread_only=false\n[defaults]\ncatalog="db"\n',
                 encoding="utf-8",
             )
             previous = Path.cwd()
@@ -556,7 +556,7 @@ class DatabaseTest(unittest.TestCase):
                     db.sql("CREATE TABLE lake.sales.trial (id BIGINT)").fetchall()
                     db.sql(f"INSERT INTO lake.sales.trial VALUES ({value})").fetchall()
             file = project / "Goosefile"
-            file.write_text('[catalogs.lake]\ntype="iceberg"\nuri="./warehouse"\nread_only=false\n[defaults]\nuse="lake.sales"', encoding="utf-8")
+            file.write_text('[catalogs.lake]\ntype="iceberg"\nuri="./warehouse"\nread_only=false\n[defaults]\ncatalog="lake.sales"', encoding="utf-8")
             previous = Path.cwd()
             try:
                 os.chdir(root)
@@ -589,7 +589,7 @@ class DatabaseTest(unittest.TestCase):
     def test_workspace_file_duplicates_are_not_interactive_edits(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Goosefile"
-            for statement in ("[defaults]\nuse='sample.tpch'", '[defaults]\nstage_execution_mode = "batch"'):
+            for statement in ("[defaults]\ncatalog='sample.tpch'", '[defaults]\nstage_execution_mode = "batch"'):
                 repeated = f"{statement}\n{statement}"
                 path.write_text(repeated, encoding="utf-8")
                 with goose.connect() as local, goose.connect("http://localhost") as remote:
@@ -619,7 +619,7 @@ class DatabaseTest(unittest.TestCase):
                 db.apply_workspace(str(path))
             with self.assertRaises(IsADirectoryError):
                 db.apply_workspace(tmp)
-            path.write_text("[defaults]\nuse='sample.tpch'")
+            path.write_text("[defaults]\ncatalog='sample.tpch'")
             db.apply_workspace(path)
             self.assertEqual(db.sql("SELECT count(*) FROM nation").fetchall(), [(25,)])
             with self.assertRaises(goose.GooseError):

@@ -6,7 +6,7 @@ The optional version is the integer 1. A URI ending in .goose identifies a colum
 
 ```toml
 [defaults]
-use = "lake"
+catalog = "lake"
 
 [catalogs.raw]
 uri = "./events"

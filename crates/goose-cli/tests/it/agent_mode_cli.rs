@@ -29,8 +29,8 @@ fn goose(root: &Path) -> Command {
         .env("HOME", root)
         .env("GOOSE_NO_CONFIG", "true")
         .env_remove("GOOSE_WORKSPACE")
-        .env_remove("GOOSE_WAREHOUSE")
-        .env_remove("GOOSE_ENDPOINT")
+        .env_remove("GOOSE_CATALOG")
+        .env_remove("GOOSE_CONNECT")
         .env_remove("GOOSE_TOKEN")
         .env_remove("GOOSE_FORMAT")
         .env_remove("GOOSE_TIMING");
@@ -198,7 +198,7 @@ fn agent_mode_renders_compact_markdown_and_escapes_special_and_long_cells() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(
         lines[0],
-        "| tag:VARCHAR | empty_col:INT64 | payload:VARCHAR |"
+        "| tag:VARCHAR | empty_col:BIGINT | payload:VARCHAR |"
     );
     assert_eq!(lines[1], "| --- | --- | --- |");
     assert!(
@@ -236,7 +236,7 @@ fn agent_mode_truncates_rows_with_explicit_footer_and_honors_max_rows() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines[0], "| n:INT64 |");
+    assert_eq!(lines[0], "| n:BIGINT |");
     assert_eq!(lines[1], "| --- |");
     assert_eq!(lines[2], "| 1 |");
     assert_eq!(lines[51], "| 50 |");
@@ -449,7 +449,7 @@ fn agent_mode_separates_stderr_cost_summary_and_reports_scanned_and_spilled_byte
         !stdout.contains("[goose]"),
         "stdout leaked summary:\n{stdout}"
     );
-    assert!(stdout.contains("| id:INT64 | payload:VARCHAR |"));
+    assert!(stdout.contains("| id:BIGINT | payload:VARCHAR |"));
     assert!(stderr.contains("[goose] elapsed="), "stderr:\n{stderr}");
     assert!(stderr.contains("rows=10 "), "stderr:\n{stderr}");
     assert!(stderr.contains("scanned_rows="), "stderr:\n{stderr}");

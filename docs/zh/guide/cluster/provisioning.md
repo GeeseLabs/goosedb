@@ -30,9 +30,9 @@ export PYTHONPATH="$PWD/python/src"
 "$GOOSE_BIN" flock up analytics --threads 2 --memory-limit 2GiB --idle-secs 300
 
 # 用户 / Agent 侧：随时加入、后台提交、分页预览、二次查询，用完直接离开
-ref=$("$GOOSE_BIN" --flock analytics --detach --format json "SELECT x, x * 2 AS d FROM range(0, 20) t(x) ORDER BY x")
-"$GOOSE_BIN" job --flock analytics preview 1 --limit 5 --format json
-"$GOOSE_BIN" --flock analytics --input prior=1 "SELECT count(*), sum(d) FROM prior"
+ref=$("$GOOSE_BIN" --connect flock://analytics --detach --format json "SELECT x, x * 2 AS d FROM range(0, 20) t(x) ORDER BY x")
+"$GOOSE_BIN" job --connect flock://analytics preview 1 --limit 5 --format json
+"$GOOSE_BIN" --connect flock://analytics --input prior=1 "SELECT count(*), sum(d) FROM prior"
 
 # 运维侧：查看状态或提前停止
 "$GOOSE_BIN" flock status analytics
@@ -66,7 +66,7 @@ print(pool.describe().state)  # Closed
 
 ## 按需获取 Coordinator
 
-在 Python 中，将提供方绑定到客户端 Goosefile 中远端目录的 `endpoint` URL。下面的例子在首次远端查询时连接已有服务。把服务的 HTTPS 地址放在 `GOOSE_ENDPOINT`，只读令牌文件的路径放在 `GOOSE_TOKEN_FILE`。服务端需提供含有 `region` 表的 `prod` 目录，可用 `[catalogs.prod]\ntype="sample"\ndataset="tpch"` 试跑。
+在 Python 中，将提供方绑定到客户端 Goosefile 中远端目录的 `endpoint` URL。下面的例子在首次远端查询时连接已有服务。把服务的 HTTPS 地址放在 `GOOSE_CONNECT`，只读令牌文件的路径放在 `GOOSE_TOKEN_FILE`。服务端需提供含有 `region` 表的 `prod` 目录，可用 `[catalogs.prod]\ntype="sample"\ndataset="tpch"` 试跑。
 
 ```python
 import os
@@ -74,7 +74,7 @@ from pathlib import Path
 import pygoose
 from pygoose.compute import OnDemandCompute
 
-endpoint = os.environ["GOOSE_ENDPOINT"]
+endpoint = os.environ["GOOSE_CONNECT"]
 
 def open_reader():
     path = Path(os.environ["GOOSE_TOKEN_FILE"])
@@ -119,7 +119,7 @@ python3 scripts/local_provisioner.py --max-workers 2
 **终端三**提交查询。生成的 3,400 万个整数按每个 Worker 约 256 MiB 的目标需要两个 Worker。求和结果应为 `577999983000000`。
 
 ```sh
-target/debug/goose sql --endpoint http://127.0.0.1:8080 \
+target/debug/goose sql --connect http://127.0.0.1:8080 \
   "SELECT SUM(x) FROM range(0, 34000000) t(x)"
 curl -fsS http://127.0.0.1:8080/api/v1/cluster/autoscaler
 ```

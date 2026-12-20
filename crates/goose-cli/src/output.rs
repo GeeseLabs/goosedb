@@ -69,7 +69,6 @@ pub const DEFAULT_AGENT_MAX_ROWS: usize = 50;
 pub struct RenderOptions {
     pub(crate) no_sql: bool,
     pub(crate) drafts: Option<std::path::PathBuf>,
-    pub(crate) evidence_out: Option<std::path::PathBuf>,
     pub(crate) profile_export: Option<std::path::PathBuf>,
     pub format: OutputFormat,
     pub agent_mode: bool,
@@ -95,7 +94,7 @@ impl RenderOptions {
         sql: &str,
         enabled: bool,
     ) -> io::Result<()> {
-        if self.drafts.is_some() || self.evidence_out.is_some() {
+        if self.drafts.is_some() {
             validate_batch_widths(&result.schema, &result.batches)?;
         }
         if let Some(dir) = &self.drafts
@@ -105,9 +104,6 @@ impl RenderOptions {
             if self.format != OutputFormat::Agent {
                 writeln!(io::stderr().lock(), "scratch: {}.goose", result.query_id)?;
             }
-        }
-        if let Some(path) = &self.evidence_out {
-            crate::evidence::save(path, sql, result)?;
         }
         if let Some(path) = self.profile_export.as_deref().filter(|_| enabled) {
             crate::profile::export::operator_report(path, result, sql, self.no_sql)?;
@@ -125,7 +121,6 @@ impl RenderOptions {
     pub fn new(format: OutputFormat) -> Self {
         Self {
             drafts: None,
-            evidence_out: None,
             profile_export: None,
             no_sql: false,
             format,
@@ -567,9 +562,11 @@ impl OutputColumn {
             "UTF8" => "varchar".to_owned(),
             value => value.to_ascii_lowercase(),
         };
-        let numeric = ["int", "uint", "float", "decimal"]
-            .iter()
-            .any(|prefix| label.starts_with(prefix));
+        let numeric = [
+            "tinyint", "smallint", "int", "bigint", "uint", "real", "double", "float", "decimal",
+        ]
+        .iter()
+        .any(|prefix| label.starts_with(prefix));
         Self {
             name: name.to_owned(),
             label,
@@ -1417,7 +1414,7 @@ pub fn render_agent_markdown(
     } else if any_cell_clipped {
         writeln!(
             out,
-            "[truncated: cell values clipped at {AGENT_MAX_VALUE_CHARS} chars; use --format jsonl or --evidence-out for full values]"
+            "[truncated: cell values clipped at {AGENT_MAX_VALUE_CHARS} chars; use --format jsonl for full values]"
         )?;
     }
     Ok((shown, total))

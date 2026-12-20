@@ -6,7 +6,7 @@
 
 ```toml
 [defaults]
-use = "lake"
+catalog = "lake"
 
 [catalogs.raw]
 uri = "./events"

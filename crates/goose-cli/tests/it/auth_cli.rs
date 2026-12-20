@@ -106,7 +106,7 @@ async fn ephemeral_token_unlocks_sql_and_repl_while_worker_rpc_uses_its_own_file
     let sql = goose(&home.0)
         .args([
             "sql",
-            "--endpoint",
+            "--connect",
             &base,
             "--token",
             &secret,

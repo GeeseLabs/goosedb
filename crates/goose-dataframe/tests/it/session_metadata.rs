@@ -287,7 +287,7 @@ fn test_dataframe_sink_and_etl_sql_closed_loop() {
     let mut ctx = SessionContext::new();
     ctx.edit_workspace(&format!(
         r#"[defaults]
-use="main"
+catalog="main"
 [catalogs.main]
 type="directory"
 uri="{}"

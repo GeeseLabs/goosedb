@@ -130,7 +130,7 @@ auth = "prod_s3"
 read_only = false
 
 [defaults]
-use = "rest_lake.sales"
+catalog = "rest_lake.sales"
 ```
 
 ```sql

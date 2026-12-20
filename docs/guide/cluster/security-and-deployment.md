@@ -98,11 +98,11 @@ write_roles = ["accountant", "manager"]
 public = true
 ```
 
-Each file in `policies.d/*.toml` declares `[catalogs.<name>]` entries (for example per team or domain) and reloads atomically on `POST /api/v1/cluster/reload` or `SIGHUP`:
+Each file in `policies.d/*.toml` declares `[access.catalogs.<name>]` entries (for example per team or domain) and reloads atomically on `POST /api/v1/cluster/reload` or `SIGHUP`:
 
 ```toml
 # policies.d/marketing.toml
-[catalogs.marketing]
+[access.catalogs.marketing]
 allow_roles = ["marketer", "analyst"]
 write_roles = ["marketing-etl"]
 ```

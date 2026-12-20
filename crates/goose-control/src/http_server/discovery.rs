@@ -90,15 +90,15 @@ impl Route {
     }
 
     pub(super) async fn respond(self, req: &ParsedHttpRequest, ctrl: ControlPlane) -> HttpOut {
-        let workspace = if matches!(self, Self::Functions(..) | Self::LocalFiles)
-            || req.body.is_empty() && !req.query.contains_key("workspace")
-        {
+        if !req.body.is_empty() {
+            return HttpOut::error(&ControlError::invalid_request(
+                "GET discovery endpoints do not accept a request body; pass parameters in the query string",
+            ));
+        }
+        let workspace = if matches!(self, Self::Functions(..) | Self::LocalFiles) {
             None
-        } else {
-            let raw = req
-                .query
-                .get("workspace")
-                .map_or(req.body.as_slice(), String::as_bytes);
+        } else if let Some(raw_str) = req.query.get("workspace") {
+            let raw = raw_str.as_bytes();
             #[derive(serde::Deserialize)]
             struct Envelope<'a> {
                 #[serde(borrow)]
@@ -118,6 +118,8 @@ impl Route {
                     Err(err) => return HttpOut::error(&err),
                 }
             }
+        } else {
+            None
         };
         let limits = match &workspace {
             Some(spec) => goose_dataframe::context::workspace_limits(spec),
@@ -194,7 +196,7 @@ fn tables(ctrl: &ControlPlane) -> HttpOut {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for name in members {
             let rest = name.split_once('.').map_or(name.as_str(), |(_, rest)| rest);
-            let schema = rest.rsplit_once('.').map_or("main", |(ns, _)| ns);
+            let schema = rest.rsplit_once('.').map_or("default", |(ns, _)| ns);
             groups.entry(schema).or_default().push(name);
         }
         schemas.insert(catalog, groups);
@@ -432,14 +434,14 @@ fn observed_type(value: VariantRef<'_>) -> String {
     match value {
         VariantRef::JsonNull => "NULL",
         VariantRef::Boolean(_) => "BOOLEAN",
-        VariantRef::Int(_) => "INT64",
-        VariantRef::UInt(n) if i64::try_from(n).is_ok() => "INT64",
+        VariantRef::Int(_) => "BIGINT",
+        VariantRef::UInt(n) if i64::try_from(n).is_ok() => "BIGINT",
         VariantRef::UInt(_) => "UINT64",
-        VariantRef::Float(_) => "FLOAT64",
+        VariantRef::Float(_) => "DOUBLE",
         VariantRef::Decimal(..) => "DECIMAL",
         VariantRef::Date32(_) => "DATE",
         VariantRef::TimestampMicros(_) => "TIMESTAMP",
-        VariantRef::String(_) => "UTF8",
+        VariantRef::String(_) => "VARCHAR",
         VariantRef::Binary(_) => "BINARY",
         VariantRef::Object(_) => "OBJECT",
         VariantRef::Array(items) => {

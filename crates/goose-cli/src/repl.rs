@@ -482,7 +482,7 @@ impl Session {
                 output.message(format_args!("{}", registry::help(value)?))?
             }
             registry::CommandId::Catalogs => {
-                self.execute("SHOW DATABASES", None, output, execute)?;
+                self.execute("SHOW CATALOGS", None, output, execute)?;
             }
             registry::CommandId::Use => {
                 if value.is_empty() {

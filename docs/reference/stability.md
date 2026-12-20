@@ -11,7 +11,7 @@ This page defines the public contract for GooseDB's first stable release (`v1.0`
 
 Every `1.x` release preserves five architectural invariants:
 
-1. **One engine, zero client sizing**: Clients connect to a logical endpoint or Flock (`--endpoint`, `--flock`, or `pygoose.connect(...)`) and never pass t-shirt sizes (`XS`/`S`/`M`/`L`) or node counts.
+1. **One engine, zero client sizing**: Clients connect to a logical endpoint or Flock (`--connect`, or `pygoose.connect(...)`) and never pass t-shirt sizes (`XS`/`S`/`M`/`L`) or node counts.
 2. **Two-axis physical operations**: Operators configure compute along two orthogonal axes at startup or orchestration time — per-node physical limits (`--threads`, `--memory-limit`, or a recommended `--profile`) and pool elasticity (`--min-workers`..`--max-workers`, `--idle-ttl-secs`, `--idle-exit-secs`).
 3. **Lightweight single-Flock control plane**: GooseDB core stays strictly at one zero-external-database Coordinator plus an elastic Worker pool. Multi-Flock fleet orchestration, billing, and control planes live in external platform layers.
 4. **Strict local scratch vs. remote storage separation**: `--scratch-dir` is strictly for disposable local node state (object cache, operator spill, local-tier results). Remote shuffle uses `--shuffle-uri`, and durable cross-restart job history/results use `--state-uri` (`--job-store-tier object-store`).
@@ -40,7 +40,7 @@ Only the environment variables listed below belong to the `1.x` stable contract.
 
 | Group | Stable Environment Variables |
 | --- | --- |
-| **Config & Connection** | `GOOSE_CONFIG` (client TOML), `GOOSE_NO_CONFIG`, `GOOSE_SERVER_CONFIG` (server/worker TOML; isolated from client config), `GOOSE_CONNECTION`, `GOOSE_ENDPOINT`, `GOOSE_TOKEN`, `GOOSE_TOKEN_FILE`, `GOOSE_WAREHOUSE`, `GOOSE_WORKSPACE`, `GOOSE_PROFILE`, `GOOSE_FLOCK_DIR` |
+| **Config & Connection** | `GOOSE_CONFIG` (client TOML), `GOOSE_NO_CONFIG`, `GOOSE_SERVER_CONFIG` (server/worker TOML; isolated from client config), `GOOSE_CONNECT`, `GOOSE_TOKEN`, `GOOSE_TOKEN_FILE`, `GOOSE_CATALOG`, `GOOSE_WORKSPACE`, `GOOSE_PROFILE`, `GOOSE_FLOCK_DIR` |
 | **Output & Diagnostics** | `GOOSE_FORMAT`, `GOOSE_TIMING`, `GOOSE_HISTORY`, `GOOSE_ERROR_TRACE`, `GOOSE_AGENT_MODE` |
 | **Execution & Storage** | `GOOSE_THREADS`, `GOOSE_MEMORY_LIMIT`, `GOOSE_SCRATCH_DIR`, `GOOSE_CACHE_DIR`, `GOOSE_CACHE_DISK`, `GOOSE_CACHE_MEMORY`, `GOOSE_NOTEBOOKS_DIR`, `GOOSE_STATE_URI`, `GOOSE_JOB_STORE_TIER` |
 | **Server & Security** | `GOOSE_HTTP_ADDR`, `GOOSE_READ_ONLY`, `GOOSE_ALLOW_LOCAL_PATHS`, `GOOSE_INSECURE_NO_AUTH`, `GOOSE_CORS_ALLOW_ORIGIN`, `GOOSE_CLUSTER_TOKEN_FILE`, `GOOSE_HMAC_SECRET`, `GOOSE_HMAC_SECRET_FILE`, `GOOSE_HMAC_ISSUER`, `GOOSE_HMAC_AUDIENCE`, `GOOSE_OIDC_ISSUER`, `GOOSE_OIDC_AUDIENCE`, `GOOSE_OIDC_JWKS_URI`, `GOOSE_TENANT_CLAIM`, `GOOSE_DEFAULT_MAX_SCAN`, `GOOSE_MAX_CELL_INPUT_ROWS`, `GOOSE_MAX_CELL_INPUT_BYTES`, `GOOSE_DRAIN_TIMEOUT_SECS`, `GOOSE_IDLE_EXIT_SECS` |

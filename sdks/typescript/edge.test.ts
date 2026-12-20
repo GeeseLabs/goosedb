@@ -162,9 +162,10 @@ test("rejects malformed, truncated and mislabelled result bodies", async t => {
 
 test("reports HTTP failures as GooseHttpError and never follows redirects", async t => {
   const cases: [number, string, string | undefined, string | undefined, RegExp][] = [
-    [400, JSON.stringify({error: "bad <sql>", error_code: "invalid_sql"}), "invalid_sql", "bad <sql>", /^Goose HTTP 400 \[invalid_sql\]: bad <sql>$/],
-    [400, JSON.stringify({error: "Invalid JSON", error_code: "invalid_request"}), "invalid_request", "Invalid JSON", /^Goose HTTP 400 \[invalid_request\]: Invalid JSON$/],
-    [503, JSON.stringify({error: "Coordinator is draining", error_code: "transport"}), "transport", "Coordinator is draining", /^Goose HTTP 503 \[transport\]: Coordinator is draining$/],
+    [400, JSON.stringify({error: {code: "invalid_sql", message: "bad <sql>", retryable: false}}), "invalid_sql", "bad <sql>", /^Goose HTTP 400 \[invalid_sql\]: bad <sql>$/],
+    [400, JSON.stringify({error: {code: "invalid_request", message: "Invalid JSON", retryable: false}}), "invalid_request", "Invalid JSON", /^Goose HTTP 400 \[invalid_request\]: Invalid JSON$/],
+    [503, JSON.stringify({error: {code: "transport", message: "Coordinator is draining", retryable: true}}), "transport", "Coordinator is draining", /^Goose HTTP 503 \[transport\]: Coordinator is draining$/],
+    [404, JSON.stringify({error: {code: "not_found", message: "Unknown job", retryable: false}}), "not_found", "Unknown job", /^Goose HTTP 404 \[not_found\]: Unknown job$/],
     [401, JSON.stringify({error: "missing token"}), undefined, "missing token", /^Goose HTTP 401: missing token$/],
     [502, "<html>bad gateway</html>", undefined, undefined, /^Goose HTTP 502$/],
     [503, '{"error":', undefined, undefined, /^Goose HTTP 503$/],

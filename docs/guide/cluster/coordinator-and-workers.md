@@ -95,10 +95,10 @@ The test sets `--max-local-scan 4MiB` so the first aggregate must wait for worke
 With the unauthenticated loopback server above running, inspect a small job and the entire pool from a third terminal. On an authenticated deployment, the pool endpoint requires `cluster:admin`.
 
 ```sh
-export GOOSE_ENDPOINT=http://127.0.0.1:8080
+export GOOSE_CONNECT=http://127.0.0.1:8080
 job_id=$(goose sql --detach "SELECT 42")
 goose job wait "$job_id"
-curl -fsS "$GOOSE_ENDPOINT/api/v1/cluster"
+curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 ```
 
 The job's `needed_workers` describes that query. The cluster response field `autoscaler.desired_workers` gives the target total. During prewarming, the first can be zero while the second is positive. The [job timings](../../reference/api/protocols-and-console.md) include `provisioning_ms` within `pool_wait_ms`.

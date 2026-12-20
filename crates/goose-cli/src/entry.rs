@@ -147,15 +147,6 @@ pub fn main() {
     if let Command::Workspace(args) = &cli.command {
         std::process::exit(workspace_tools::run(args));
     }
-    if let Command::Inspect(args) = cli.command {
-        if let Err(error) = inspect::run(args)
-            && !error.is_broken_pipe()
-        {
-            eprintln!("error: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
     if let Command::Perf(args) = &cli.command {
         if let Err(error) = profile::run(args) {
             eprintln!("error: {error}");
@@ -178,9 +169,10 @@ pub fn main() {
 
     let exit_code = rt.block_on(async {
         let res = match cli.command {
-            Command::Workspace(_) | Command::Perf(_) | Command::Inspect(_) => {
+            Command::Workspace(_) | Command::Perf(_) => {
                 unreachable!("handled before runtime startup")
             }
+            Command::Inspect(args) => inspect::run(args).await,
             Command::Job(args) => job::run(args).await,
             Command::Flock(cmd) => flock::handle_command(cmd).await,
             Command::Sql(args) => sql::run(*args).await,

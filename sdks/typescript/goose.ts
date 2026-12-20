@@ -104,7 +104,7 @@ function decodeRow(line: string, types: Map<string, string>): Row {
   if (!obj || typeof obj !== "object" || Array.isArray(obj) || obj instanceof Numeric) throw new Error("Invalid NDJSON row");
   return Object.fromEntries(Object.entries(obj).map(([k, v]) => {
     const type = types.get(k);
-    if (v !== null && (type === "INT64" || type === "UINT64" || type?.startsWith("DECIMAL("))) {
+    if (v !== null && (type === "BIGINT" || type === "INT64" || type === "UINT64" || type?.startsWith("DECIMAL("))) {
       const exact = v instanceof Numeric ? v.text : v;
       if (typeof exact !== "string") throw new Error("Invalid numeric result");
       if (type.startsWith("DECIMAL(")) return [k, exact];
@@ -112,7 +112,7 @@ function decodeRow(line: string, types: Map<string, string>): Row {
       if (!integerText.test(exact)) throw new Error("Invalid integer result");
       return [k, BigInt(exact)];
     }
-    if ((type === "FLOAT64" || type === "FLOAT32") && typeof v === "string" && nonFinite.test(v)) return [k, Number(v)];
+    if ((type === "DOUBLE" || type === "REAL" || type === "FLOAT64" || type === "FLOAT32") && typeof v === "string" && nonFinite.test(v)) return [k, Number(v)];
     return [k, ordinary(v)];
   }));
 }
@@ -133,6 +133,8 @@ async function httpError(response: Response): Promise<Error> {
       text += decoder.decode(value, {stream: true});
     }
     const detail = JSON.parse(text + decoder.decode());
+    if (detail?.error && typeof detail.error === "object" && typeof detail.error.message === "string")
+      return new GooseHttpError(response.status, detail.error.message, typeof detail.error.code === "string" ? detail.error.code : undefined);
     if (typeof detail?.error === "string")
       return new GooseHttpError(response.status, detail.error, typeof detail.error_code === "string" ? detail.error_code : undefined);
   } catch { /* Non-JSON error responses retain their HTTP status. */ }

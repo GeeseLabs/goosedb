@@ -247,7 +247,7 @@ impl SqlBinder<'_> {
         }
         let path = self.provider.default_table_location(table_name).ok_or_else(|| {
                 exn::Exn::new(SqlError::invalid_sql(format!(
-                    "CREATE TABLE '{table_name}' needs a storage target. Configure --warehouse <dir>, specify LOCATION '<path>', or use CREATE TEMP TABLE"
+                    "CREATE TABLE '{table_name}' needs a storage target. Configure --catalog <dir>, specify LOCATION '<path>', or use CREATE TEMP TABLE"
                 )))
             })?;
         Ok(path)

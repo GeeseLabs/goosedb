@@ -717,7 +717,7 @@ impl ControlPlane {
                 CatalogSpec::from_location(inferred.kind, location.into())
                     .map_err(ControlError::from_io)?,
             );
-            full.defaults.database.get_or_insert_with(|| "main".into());
+            full.defaults.catalog.get_or_insert_with(|| "main".into());
         }
         session
             .apply_workspace(&full, TrustPosture::TrustedHost)

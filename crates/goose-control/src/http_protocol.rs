@@ -285,7 +285,12 @@ pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
         let key = key.to_ascii_lowercase();
         if matches!(
             key.as_str(),
-            "authorization" | "host" | "origin" | "content-type" | "content-length"
+            "authorization"
+                | "host"
+                | "origin"
+                | "content-type"
+                | "content-length"
+                | "idempotency-key"
         ) && headers.contains_key(&key)
         {
             return Err(HttpFrameError::BadRequest(format!("Duplicate HTTP {key}")));
@@ -419,7 +424,10 @@ impl HttpOut {
 
     pub(crate) fn json<T: Serialize>(status: u16, value: &T) -> Self {
         let body = serde_json::to_vec(value).unwrap_or_else(|e| {
-            format!(r#"{{"error":"serialize error: {e}","error_code":"internal"}}"#).into_bytes()
+            format!(
+                r#"{{"error":{{"code":"internal","message":"serialize error: {e}","retryable":false}}}}"#
+            )
+            .into_bytes()
         });
         Self::bytes(status, "application/json; charset=utf-8", body)
     }
@@ -460,16 +468,40 @@ impl HttpOut {
         }
     }
 
+    pub(super) fn not_found(message: impl ToString) -> Self {
+        let message = goose_io::redact_uri_in_text(&message.to_string());
+        Self::json(
+            404,
+            &json!({
+                "error": {
+                    "code": "not_found",
+                    "message": message,
+                    "retryable": false,
+                    "next_action": "Check the resource path or identifier.",
+                }
+            }),
+        )
+    }
+
     pub(super) fn error_with_status(status: u16, err: &ControlError) -> Self {
-        let mut body = json!({
-            "error": goose_io::redact_uri_in_text(&err.message),
-            "error_code": err.code.as_str(),
-            "error_detail": err.error_detail(),
+        let code = err.code;
+        let mut error = json!({
+            "code": code.as_str(),
+            "message": goose_io::redact_uri_in_text(&err.message),
+            "retryable": code.is_retryable(),
+            "next_action": error_next_action(code),
+            "detail": err.error_detail(),
         });
         if let Some(site) = &err.sql_location {
-            body["sql_location"] = json!(site);
+            error["location"] = json!(site.primary);
+            error["sql_location"] = json!(site);
         }
-        Self::json(status, &body)
+        let response = Self::json(status, &json!({"error": error}));
+        if status == 429 {
+            response.with_header("Retry-After", "1")
+        } else {
+            response
+        }
     }
 
     pub(crate) fn bad_json(err: impl fmt::Display) -> Self {
@@ -484,6 +516,21 @@ impl HttpOut {
 
     pub fn empty(status: u16) -> Self {
         Self::bytes(status, "text/plain; charset=utf-8", Vec::new())
+    }
+}
+
+pub(crate) fn error_next_action(code: goose_ir::ErrorCode) -> &'static str {
+    match code {
+        goose_ir::ErrorCode::AuthRequired => "Supply a bearer token.",
+        goose_ir::ErrorCode::AccessDenied => "Check permissions and tenant.",
+        goose_ir::ErrorCode::MemoryLimitExceeded | goose_ir::ErrorCode::Timeout => {
+            "Reduce the query workload."
+        }
+        goose_ir::ErrorCode::Internal | goose_ir::ErrorCode::DataCorruption => {
+            "Contact the server operator."
+        }
+        _ if code.is_retryable() => "Retry after a delay.",
+        _ => "Check the request and SQL before resubmitting.",
     }
 }
 

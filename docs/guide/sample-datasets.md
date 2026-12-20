@@ -48,7 +48,7 @@ sf = 0.1
 seed = 42
 
 [defaults]
-use = "tpch"
+catalog = "tpch"
 ```
 
 ```sql

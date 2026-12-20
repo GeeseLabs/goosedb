@@ -27,7 +27,7 @@ fn service_and_client_load_independent_settings() {
         .home_dir("/home/test".into())
         .host_file(
             "/home/test/.config/goose/config.toml",
-            b"[server]\nwarehouse='deployment'".to_vec(),
+            b"[server]\ncatalog='deployment'".to_vec(),
         )
         .host_file("relative/goose/config.toml", b"invalid".to_vec())
         .host_file("goose.toml", b"[output]\ntiming=true".to_vec())
@@ -40,11 +40,11 @@ fn service_and_client_load_independent_settings() {
     let _scope = context.enter();
     let flags = ConfigFiles::default();
     let client = Settings::load(&flags, false).unwrap();
-    assert_eq!(client.file.client.warehouse, None);
+    assert_eq!(client.file.client.catalog, None);
     assert_eq!(client.file.output.timing, Some(true));
     assert_eq!(client.file.execution.threads, Some(2));
     let server = Settings::load(&flags, true).unwrap();
-    assert_eq!(server.file.server.warehouse.as_deref(), Some("deployment"));
+    assert_eq!(server.file.server.catalog.as_deref(), Some("deployment"));
     assert_eq!(server.file.output.timing, None);
     assert_eq!(server.file.execution.threads, Some(3));
     let flags = ConfigFiles {
@@ -52,7 +52,7 @@ fn service_and_client_load_independent_settings() {
         no_config: true,
     };
     let server = Settings::load(&flags, true).unwrap();
-    assert_eq!(server.file.server.warehouse, None);
+    assert_eq!(server.file.server.catalog, None);
     assert_eq!(server.file.execution.threads, Some(2));
 }
 

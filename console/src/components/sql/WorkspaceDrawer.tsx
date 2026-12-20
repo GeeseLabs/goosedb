@@ -104,7 +104,7 @@ export function WorkspaceDrawer({
             <div id="workspace-plan-view" className="workspace-plan-box">
               <div className="workspace-plan-head">
                 <span>
-                  Default database: <code>{wsPlan.database ?? "(session default)"}</code>
+                  Default catalog: <code>{wsPlan.catalog ?? "(session default)"}</code>
                 </span>
                 <button className="soft-btn !h-5 !px-1.5 !text-[11px]" onClick={onHidePlan}>
                   Hide plan

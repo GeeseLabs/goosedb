@@ -92,12 +92,20 @@ function parseJsonObject(text: string): Record<string, unknown> | null {
 export function errorFromResponse(status: number, text: string): ApiError {
   const parsed = parseJsonObject(text);
   const excerpt = text.trim();
+  const nested =
+    parsed && parsed.error && typeof parsed.error === "object"
+      ? (parsed.error as Record<string, unknown>)
+      : null;
   const msg =
+    (nested && typeof nested.message === "string" && nested.message) ||
     (parsed && typeof parsed.error === "string" && parsed.error) ||
     (excerpt.length > MAX_ERROR_TEXT ? `${excerpt.slice(0, MAX_ERROR_TEXT)}…` : excerpt) ||
     `HTTP ${status}`;
-  const code = parsed && typeof parsed.error_code === "string" ? parsed.error_code : undefined;
-  return new ApiError(status, msg, code, parsed?.sql_location as SqlLocation | undefined);
+  const code =
+    (nested && typeof nested.code === "string" ? nested.code : undefined) ??
+    (parsed && typeof parsed.error_code === "string" ? parsed.error_code : undefined);
+  const location = (nested?.sql_location ?? parsed?.sql_location) as SqlLocation | undefined;
+  return new ApiError(status, msg, code, location);
 }
 
 async function requestJson<T>(

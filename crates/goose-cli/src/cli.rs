@@ -37,7 +37,7 @@ use crate::error::CliError;
   goose -c "SELECT * FROM 'data.parquet' LIMIT 10"
   goose -w Goosefile.toml --profile prod "SHOW CATALOGS"
   goose --agent -c "SELECT * FROM 'data.parquet'"
-  goose --flock dev "SELECT 1"
+  goose --connect flock://dev "SELECT 1"
   goose sql data.goose
   goose ui
   goose serve --http 127.0.0.1:8080"#
@@ -60,7 +60,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "inspect",
 ];
 
-/// Parses SQL shorthand and opens a positional Goose database or warehouse.
+/// Parses SQL shorthand and opens a positional Goose catalog.
 pub fn parse_cli_from<I, T>(itr: I) -> Result<Cli, clap::Error>
 where
     I: IntoIterator<Item = T>,
@@ -72,14 +72,14 @@ where
     }
     let first = raw.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
     if first == "sql" {
-        promote_sql_warehouse(&mut raw);
-        return Cli::try_parse_from(raw).and_then(validate_parsed_cli);
+        promote_sql_catalog(&mut raw);
+        return Cli::try_parse_from(raw);
     }
     if KNOWN_SUBCOMMANDS.contains(&first)
         || matches!(first, "--help" | "-h" | "--version" | "-V" | "help")
         || is_bare_unknown_subcommand(first)
     {
-        return Cli::try_parse_from(raw).and_then(validate_parsed_cli);
+        return Cli::try_parse_from(raw);
     }
 
     // Accept connection and mode flags before an explicit sql subcommand.
@@ -92,12 +92,10 @@ where
             index += 1;
         } else if matches!(
             arg,
-            "--endpoint"
+            "--connect"
                 | "--token"
                 | "--token-file"
                 | "--config"
-                | "--connection"
-                | "--flock"
                 | "--input"
                 | "--coordinator-id"
                 | "--max-rows"
@@ -105,12 +103,10 @@ where
         ) {
             index += 2;
         } else if [
-            "--endpoint=",
+            "--connect=",
             "--token=",
             "--token-file=",
             "--config=",
-            "--connection=",
-            "--flock=",
             "--input=",
             "--coordinator-id=",
             "--max-rows=",
@@ -137,53 +133,31 @@ where
         if command_len > 0 {
             raw[1..index + command_len].rotate_right(command_len);
             if raw[1] == "sql" {
-                promote_sql_warehouse(&mut raw);
+                promote_sql_catalog(&mut raw);
             }
-            return Cli::try_parse_from(raw).and_then(validate_parsed_cli);
+            return Cli::try_parse_from(raw);
         }
     }
     let shorthand_directory = raw.len() == 2 && std::path::Path::new(&raw[1]).is_dir();
     raw.insert(1, "sql".into());
-    promote_sql_warehouse(&mut raw);
-    let mut cli = Cli::try_parse_from(raw).and_then(validate_parsed_cli)?;
+    promote_sql_catalog(&mut raw);
+    let mut cli = Cli::try_parse_from(raw)?;
     if let Command::Sql(args) = &mut cli.command {
         args.shorthand_directory = shorthand_directory;
     }
     Ok(cli)
 }
 
-fn validate_parsed_cli(cli: Cli) -> Result<Cli, clap::Error> {
-    if let Command::Job(job) = &cli.command
-        && let JobCommand::Sql { first, second, .. } = &job.operation
-    {
-        if second.is_some() {
-            if let Err(msg) = parse_job_reference(first) {
-                return Err(<Cli as clap::CommandFactory>::command()
-                    .error(clap::error::ErrorKind::ValueValidation, msg));
-            }
-        } else if job.tag.is_none() {
-            return Err(<Cli as clap::CommandFactory>::command().error(
-                clap::error::ErrorKind::MissingRequiredArgument,
-                "Expected <REF> <SQL>, or pass --tag <NAME> <SQL>",
-            ));
-        }
-    }
-    Ok(cli)
-}
-
-fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
+fn promote_sql_catalog(args: &mut Vec<std::ffi::OsString>) {
     const VALUE_OPTIONS: &[&str] = &[
         "-w",
         "--workspace",
         "--profile",
-        "--endpoint",
+        "--connect",
         "--config",
-        "--connection",
-        "--flock",
         "--input",
         "--param",
         "--coordinator-id",
-        "--evidence-out",
         "--token",
         "--token-file",
         "--format",
@@ -218,7 +192,7 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         let (option, inline_value) = arg
             .split_once('=')
             .map_or((arg, false), |(key, _)| (key, true));
-        if matches!(option, "--warehouse" | "--database") {
+        if option == "--catalog" {
             return;
         }
         if !arg.starts_with('-') || arg == "-" {
@@ -231,14 +205,14 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
     let Some(position) = first_positional else {
         return;
     };
-    if !args[position].to_str().is_some_and(is_warehouse_shorthand) {
+    if !args[position].to_str().is_some_and(is_catalog_shorthand) {
         return;
     }
     if let Some(delimiter) = end_of_options.filter(|delimiter| *delimiter < position) {
-        let warehouse = args.remove(position);
-        args.splice(delimiter..delimiter, ["--warehouse".into(), warehouse]);
+        let catalog = args.remove(position);
+        args.splice(delimiter..delimiter, ["--catalog".into(), catalog]);
     } else {
-        args.insert(position, "--warehouse".into());
+        args.insert(position, "--catalog".into());
     }
 }
 
@@ -280,7 +254,7 @@ fn is_bare_unknown_subcommand(arg: &str) -> bool {
         && !std::path::Path::new(arg).exists()
 }
 
-fn is_warehouse_shorthand(arg: &str) -> bool {
+fn is_catalog_shorthand(arg: &str) -> bool {
     if goose_sample::is_sample_uri(arg) {
         return !arg.chars().any(char::is_whitespace);
     }
@@ -354,16 +328,13 @@ pub enum FlockCommand {
         /// Maximum workers for elastic scale-out (default 0)
         #[arg(long, default_value_t = 0)]
         max_workers: usize,
-        /// Print machine-readable JSON
-        #[arg(long)]
-        json: bool,
         /// Output format (table or json)
         #[arg(long, value_enum)]
         format: Option<FlockOutputFormat>,
     },
     /// Start a shared local Flock with physical resource limits and optional elastic idle shutdown
     Up {
-        /// Lowercase Flock name (used with `--flock <NAME>`)
+        /// Lowercase Flock name (used with `--connect flock://<NAME>`)
         name: String,
         /// Recommended physical profile (dev, small, medium, large); explicit flags override it
         #[arg(long)]
@@ -386,18 +357,12 @@ pub enum FlockCommand {
         /// Optional server Goosefile loaded by the coordinator
         #[arg(short = 'w', long, value_name = "PATH_OR_URI")]
         workspace: Option<String>,
-        /// Print machine-readable JSON
-        #[arg(long)]
-        json: bool,
         /// Output format (table or json)
         #[arg(long, value_enum)]
         format: Option<FlockOutputFormat>,
     },
     /// List running local Flocks
     Ls {
-        /// Print machine-readable JSON
-        #[arg(long)]
-        json: bool,
         /// Output format (table or json)
         #[arg(long, value_enum)]
         format: Option<FlockOutputFormat>,
@@ -405,9 +370,6 @@ pub enum FlockCommand {
     /// Show live coordinator and worker status for a local Flock
     Status {
         name: String,
-        /// Print machine-readable JSON
-        #[arg(long)]
-        json: bool,
         /// Output format (table or json)
         #[arg(long, value_enum)]
         format: Option<FlockOutputFormat>,
@@ -415,9 +377,6 @@ pub enum FlockCommand {
     /// Stop a running local Flock and clean up its scratch state
     Down {
         name: String,
-        /// Print machine-readable JSON
-        #[arg(long)]
-        json: bool,
         /// Output format (table or json)
         #[arg(long, value_enum)]
         format: Option<FlockOutputFormat>,
@@ -594,24 +553,15 @@ pub struct ObjectCacheArgs {
 pub struct ConnectionArgs {
     #[command(flatten)]
     pub files: ConfigFiles,
-    /// Select a named coordinator connection (env: GOOSE_CONNECTION).
+    /// Remote coordinator target: http(s)://URL, flock://<name>, or [connection.<name>] (env:
+    /// GOOSE_CONNECT)
     #[arg(
-        visible_alias = "flock",
         long,
         global = true,
-        value_name = "NAME",
-        help_heading = "Configuration",
-        conflicts_with = "endpoint"
+        value_name = "TARGET",
+        help_heading = "Connection"
     )]
-    pub connection: Option<String>,
-    /// Remote coordinator HTTP(S) endpoint for ad-hoc remote execution (env: GOOSE_ENDPOINT)
-    #[arg(
-        help_heading = "Network & Auth",
-        long,
-        global = true,
-        value_name = "URL"
-    )]
-    pub endpoint: Option<String>,
+    pub connect: Option<String>,
     /// Bearer token for remote coordinator authentication (env: GOOSE_TOKEN)
     #[arg(
         help_heading = "Network & Auth",
@@ -643,9 +593,6 @@ pub struct JobArgs {
     /// Include full query plans and execution profiles in job JSON output
     #[arg(short = 'v', long, global = true, help_heading = "Output")]
     pub verbose: bool,
-    /// Select the most recent detached job recorded with `goose sql --detach --tag NAME`
-    #[arg(long, global = true, value_name = "NAME", help_heading = "Connection")]
-    pub tag: Option<String>,
     #[command(subcommand)]
     pub operation: JobCommand,
 }
@@ -672,25 +619,25 @@ pub enum JobCommand {
     Show {
         /// Job ID, <connection>:<job_id>, @last or @<tag>
         #[arg(value_parser = parse_job_reference, value_name = "REF")]
-        reference: Option<String>,
+        reference: String,
     },
     /// Wait until the job finishes and print its status
     Wait {
         /// Job ID, <connection>:<job_id>, @last or @<tag>
         #[arg(value_parser = parse_job_reference, value_name = "REF")]
-        reference: Option<String>,
+        reference: String,
     },
     /// Request cancellation of a job
     Cancel {
         /// Job ID, <connection>:<job_id>, @last or @<tag>
         #[arg(value_parser = parse_job_reference, value_name = "REF")]
-        reference: Option<String>,
+        reference: String,
     },
     /// Wait for the result and write it in the selected format
     Result {
         /// Job ID, <connection>:<job_id>, @last or @<tag>
         #[arg(value_parser = parse_job_reference, value_name = "REF")]
-        reference: Option<String>,
+        reference: String,
         #[arg(long, value_enum)]
         format: Option<OutputFormat>,
     },
@@ -698,7 +645,7 @@ pub enum JobCommand {
     Preview {
         /// Job ID, <connection>:<job_id>, @last or @<tag>
         #[arg(value_parser = parse_job_reference, value_name = "REF")]
-        reference: Option<String>,
+        reference: String,
         /// Maximum rows to return (default 10)
         #[arg(long, default_value_t = 10)]
         limit: usize,
@@ -710,12 +657,12 @@ pub enum JobCommand {
     },
     /// Query a retained result on its coordinator, read as the table `prior`
     Sql {
-        /// Job ID, <connection>:<job_id>, @last or @<tag> (omit when passing --tag)
-        #[arg(value_name = "REF_OR_SQL", allow_hyphen_values = true)]
-        first: String,
-        /// Read-only SQL over the retained result (when passing an explicit <REF>)
+        /// Job ID, <connection>:<job_id>, @last or @<tag>
+        #[arg(value_parser = parse_job_reference, value_name = "REF")]
+        reference: String,
+        /// Read-only SQL over the retained result
         #[arg(value_name = "SQL", allow_hyphen_values = true)]
-        second: Option<String>,
+        sql: String,
         /// Table name bound to the retained result
         #[arg(long, default_value = "prior", value_name = "NAME")]
         alias: String,
@@ -726,7 +673,7 @@ pub enum JobCommand {
     Fetch {
         /// Job ID, <connection>:<job_id>, @last or @<tag>
         #[arg(value_parser = parse_job_reference, value_name = "REF")]
-        reference: Option<String>,
+        reference: String,
         #[command(flatten)]
         cache: ObjectCacheArgs,
     },
@@ -751,16 +698,14 @@ pub struct SqlOptions {
     #[arg(help_heading = "Workspace & Data", long, value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Use a local .goose database, a local directory, or a remote warehouse URI (env:
-    /// GOOSE_WAREHOUSE)
+    /// Use a local .goose file, local directory, or remote catalog URI (env: GOOSE_CATALOG)
     #[arg(
         help_heading = "Workspace & Data",
         long,
-        alias = "database",
-        conflicts_with = "connection",
-        value_name = "DIR_OR_URI"
+        conflicts_with = "connect",
+        value_name = "NAME_OR_PATH"
     )]
-    pub warehouse: Option<String>,
+    pub catalog: Option<String>,
 
     #[command(flatten)]
     pub common: ExecutionArgs,
@@ -872,9 +817,9 @@ pub(crate) fn effective_agent_mode(command: &Command) -> bool {
 pub struct SqlArgs {
     /// Submit one SQL statement to the coordinator, print its job ID (or JSON with --format json),
     /// and exit.
-    #[arg(long, conflicts_with_all=["explain", "perf", "export", "timing"])]
+    #[arg(long, conflicts_with_all=["explain", "perf", "timing"])]
     pub detach: bool,
-    /// Remember a detached job under this name for `@NAME` and `goose job --tag NAME`
+    /// Remember a detached job under this name for `@NAME`
     #[arg(long, requires = "detach", value_name = "NAME")]
     pub tag: Option<String>,
     /// Bind a local file, scratch ID or retained remote job as a table (repeatable)
@@ -904,25 +849,6 @@ pub struct SqlArgs {
     /// Print white-box operator execution performance profile
     #[arg(help_heading = "Execution & Output", long)]
     pub perf: bool,
-    /// Save the operator performance profile of the last completed query as an offline HTML file.
-    #[arg(
-        help_heading = "Execution & Output",
-        long,
-        requires = "perf",
-        value_name = "FILE"
-    )]
-    pub export: Option<PathBuf>,
-    /// Save SQL, schema, execution summary and all result rows in a new directory
-    #[arg(
-        help_heading = "Execution & Output",
-        long,
-        value_name = "DIR",
-        conflicts_with = "detach"
-    )]
-    pub evidence_out: Option<PathBuf>,
-    /// Omit SQL text and SQL details in the offline operator report.
-    #[arg(long, requires = "export")]
-    pub no_sql: bool,
     /// Execute SQL non-interactively and exit
     #[arg(
         help_heading = "Execution & Output",
@@ -991,11 +917,11 @@ pub struct ServeArgs {
     #[arg(help_heading = "Workspace & Data", long, value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Optional local .goose database, local directory, or remote URI warehouse root
+    /// Optional local .goose file, local directory, or remote catalog URI
     /// to auto-discover on startup and use as the default `CREATE TABLE` location (env:
-    /// GOOSE_WAREHOUSE)
-    #[arg(value_name = "WAREHOUSE")]
-    pub warehouse: Option<String>,
+    /// GOOSE_CATALOG)
+    #[arg(value_name = "CATALOG")]
+    pub catalog: Option<String>,
     /// Permit SQL and API access to all local filesystem paths (env: GOOSE_ALLOW_LOCAL_PATHS).
     #[arg(help_heading = "Workspace & Data", long)]
     pub allow_local_paths: bool,

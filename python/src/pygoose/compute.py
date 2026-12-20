@@ -139,8 +139,8 @@ _CLI_FLOCK_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
 def _cli_flocks_root() -> Path:
     for env_key, suffix in (
         ("GOOSE_FLOCK_DIR", ()),
-        ("XDG_CACHE_HOME", ("goose", "flocks")),
-        ("HOME", (".cache", "goose", "flocks")),
+        ("XDG_STATE_HOME", ("goose", "flocks")),
+        ("HOME", (".local", "state", "goose", "flocks")),
     ):
         value = os.environ.get(env_key, "").strip()
         if value:

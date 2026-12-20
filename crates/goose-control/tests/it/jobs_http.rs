@@ -194,7 +194,65 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
         )
         .await;
         assert_eq!(conflict, 409);
-        assert_eq!(error["error_code"], "cas_conflict");
+        assert_eq!(error["error"]["code"], "cas_conflict");
+        // Verify Idempotency-Key header deduplication, conflict (409), and header/body mismatch
+        // (400).
+        let hdr_body = serde_json::to_vec(&json!({"sql": "select 17"})).unwrap();
+        let hdr_first = http_request(
+            "POST",
+            &format!("{base}/api/v1/jobs"),
+            Some(&hdr_body),
+            &[
+                ("Authorization", "Bearer test-only"),
+                ("Content-Type", "application/json"),
+                ("Idempotency-Key", "hdr-key-1"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(hdr_first.status, 200);
+        let hdr_first_json: Value = serde_json::from_slice(&hdr_first.body).unwrap();
+        let hdr_replay = http_request(
+            "POST",
+            &format!("{base}/api/v1/jobs"),
+            Some(&hdr_body),
+            &[
+                ("Authorization", "Bearer test-only"),
+                ("Content-Type", "application/json"),
+                ("Idempotency-Key", "hdr-key-1"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(hdr_replay.status, 200);
+        let hdr_replay_json: Value = serde_json::from_slice(&hdr_replay.body).unwrap();
+        assert_eq!(hdr_replay_json["job_id"], hdr_first_json["job_id"]);
+        let hdr_conflict = http_request(
+            "POST",
+            &format!("{base}/api/v1/jobs"),
+            Some(br#"{"sql":"select 18"}"#),
+            &[
+                ("Authorization", "Bearer test-only"),
+                ("Content-Type", "application/json"),
+                ("Idempotency-Key", "hdr-key-1"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(hdr_conflict.status, 409);
+        let hdr_mismatch = http_request(
+            "POST",
+            &format!("{base}/api/v1/jobs"),
+            Some(br#"{"sql":"select 17","idempotency_key":"other"}"#),
+            &[
+                ("Authorization", "Bearer test-only"),
+                ("Content-Type", "application/json"),
+                ("Idempotency-Key", "hdr-key-1"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(hdr_mismatch.status, 400);
         let mut changed_mode = query.clone();
         changed_mode["stage_execution_mode"] = json!("batch");
         assert_eq!(
@@ -457,7 +515,7 @@ async fn result_formats_and_workspace_bound_retries() {
     for sql in ["", "select 1; seleTC fixture"] {
         let (status, error) = call(&base, "POST", "/api/v1/jobs", Some(json!({"sql": sql}))).await;
         assert_eq!(status, 400);
-        assert_eq!(error["error_code"], "invalid_sql");
+        assert_eq!(error["error"]["code"], "invalid_sql");
     }
     let (status, error) = call(
         &base,
@@ -470,14 +528,19 @@ async fn result_formats_and_workspace_bound_retries() {
     assert_eq!(
         error,
         json!({
-            "error": "Invalid SQL statement at Line: 1, Column: 1",
-            "error_code": "invalid_sql",
-            "error_detail": {
-                "category": "user",
+            "error": {
+                "code": "invalid_sql",
+                "message": "Invalid SQL statement at Line: 1, Column: 1",
                 "retryable": false,
-                "truncated": false
-            },
-            "sql_location": {"primary": {"start": 0, "end": 6}}
+                "next_action": "Check the request and SQL before resubmitting.",
+                "detail": {
+                    "category": "user",
+                    "retryable": false,
+                    "truncated": false
+                },
+                "location": {"start": 0, "end": 6},
+                "sql_location": {"primary": {"start": 0, "end": 6}}
+            }
         })
     );
     let marker = output_dir.path().join("script-preflight");
@@ -499,7 +562,7 @@ async fn result_formats_and_workspace_bound_retries() {
         "the first statement wrote a durable file: {rejected}"
     );
     assert!(
-        rejected["error"]
+        rejected["error"]["message"]
             .as_str()
             .unwrap()
             .contains("Stateless HTTP"),
@@ -514,7 +577,7 @@ async fn result_formats_and_workspace_bound_retries() {
     )
     .await;
     assert!(
-        rejected["error"]
+        rejected["error"]["message"]
             .as_str()
             .unwrap()
             .contains("Invalid Goosefile"),
@@ -557,7 +620,7 @@ async fn result_formats_and_workspace_bound_retries() {
     )
     .await;
     assert_eq!(status, 400);
-    assert!(e["error"].as_str().unwrap().contains("CALL"));
+    assert!(e["error"]["message"].as_str().unwrap().contains("CALL"));
     assert!(!e.to_string().contains("private-fixture"));
     let (status, validated) = call(
         &base,
@@ -597,7 +660,10 @@ async fn result_formats_and_workspace_bound_retries() {
             ] {
                 let (status, error) = call(&base, "POST", path, Some(body)).await;
                 assert_eq!(status, 400, "{error}");
-                assert!(error["error"].as_str().unwrap().contains(key), "{error}");
+                assert!(
+                    error["error"]["message"].as_str().unwrap().contains(key),
+                    "{error}"
+                );
             }
         }
     }
@@ -962,7 +1028,7 @@ async fn live_result_errors_distinguish_deadline_and_delete() {
         assert_eq!(record["error_code"], code);
         let (status, error) = call(&base, "GET", &format!("/api/v1/jobs/{id}/results"), None).await;
         assert_eq!(status, expected, "{error}");
-        assert_eq!(error["error_code"], code);
+        assert_eq!(error["error"]["code"], code);
     }
     server.stop().await;
 }
@@ -1035,7 +1101,7 @@ async fn live_cursor_formats_empty_results_and_preflight_errors() {
     .await;
     assert_eq!(status, 400);
     assert_eq!(
-        err["error"],
+        err["error"]["message"],
         "stream_arrow requires a single read-only statement"
     );
     server.stop().await;
@@ -1075,7 +1141,7 @@ async fn live_cursor_preserves_errors_before_and_after_first_rows() {
     .await
     .unwrap();
     assert_eq!(
-        serde_json::from_slice::<Value>(&response.body).unwrap()["error_code"],
+        serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"],
         "type_mismatch"
     );
 
@@ -1143,9 +1209,10 @@ async fn job_and_query_cursors_walk_newest_first() {
     }
     let (status, error) = call(&base, "GET", &format!("{path}&cursor=a%2Fb"), None).await;
     assert_eq!(status, 400);
-    assert_eq!(error["error_code"], "invalid_request");
-    let (status, _) = call(&base, "GET", "/api/v1/queries?limit=2", None).await;
+    assert_eq!(error["error"]["code"], "invalid_request");
+    let (status, not_found) = call(&base, "GET", "/api/v1/queries?limit=2", None).await;
     assert_eq!(status, 404);
+    assert_eq!(not_found["error"]["code"], "not_found");
     server.stop().await;
 }
 
@@ -1962,7 +2029,7 @@ read_only=true"#,
             )
             .await;
             assert_eq!(status, 403, "{sql} {response}");
-            assert_eq!(response["error_code"], "access_denied");
+            assert_eq!(response["error"]["code"], "access_denied");
         }
     }
     server.stop().await;
@@ -2532,7 +2599,33 @@ async fn workspace_query_discovery_and_isolation() {
             assert_eq!(body["rows"], json!([[42]]));
         }
     }
-    let (status, listing) = call(&base, "GET", "/api/v1/tables", Some(envelope.clone())).await;
+    let encoded_ws: String = workspace
+        .to_string()
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    // Non-standard GET body is rejected on discovery endpoints; workspace must be in query params.
+    let (body_status, body_err) = call(
+        &base,
+        "GET",
+        "/api/v1/tables/summary/sample",
+        Some(envelope.clone()),
+    )
+    .await;
+    assert_eq!(body_status, 400, "{body_err}");
+    assert_eq!(body_err["error"]["code"], "invalid_request");
+    let (status, listing) = call(
+        &base,
+        "GET",
+        &format!("/api/v1/tables?workspace={encoded_ws}"),
+        None,
+    )
+    .await;
     assert_eq!(status, 200, "{listing}");
     for (name, kind) in [
         ("summary", "view"),
@@ -2551,8 +2644,8 @@ async fn workspace_query_discovery_and_isolation() {
     let (status, desc) = call(
         &base,
         "GET",
-        "/api/v1/tables/summary",
-        Some(envelope.clone()),
+        &format!("/api/v1/tables/summary?workspace={encoded_ws}"),
+        None,
     )
     .await;
     assert_eq!(status, 200, "{desc}");
@@ -2561,8 +2654,8 @@ async fn workspace_query_discovery_and_isolation() {
     let (status, sample) = call(
         &base,
         "GET",
-        "/api/v1/tables/summary/sample",
-        Some(envelope),
+        &format!("/api/v1/tables/summary/sample?workspace={encoded_ws}"),
+        None,
     )
     .await;
     assert_eq!(status, 200, "{sample}");
@@ -2620,15 +2713,25 @@ async fn workspace_http_denies_host_authority_and_writes() {
         .await;
         assert_eq!(status, 403, "{body}");
         assert_eq!(body["error"]["code"], "access_denied");
+        let encoded_ws: String = workspace
+            .to_string()
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
         let (status, body) = call(
             &base,
             "GET",
-            "/api/v1/tables",
-            Some(json!({"workspace":workspace})),
+            &format!("/api/v1/tables?workspace={encoded_ws}"),
+            None,
         )
         .await;
         assert_eq!(status, 403, "{body}");
-        assert_eq!(body["error_code"], "access_denied");
+        assert_eq!(body["error"]["code"], "access_denied");
     }
     for views in [
         json!({"v": {"sql": "drop table t"}}),
@@ -2731,7 +2834,7 @@ async fn workspace_settings_match_validation_and_query() {
             assert_eq!(status, 400, "{error}");
         }
     }
-    let missing = json!({"version":1,"defaults":{"use":"missing"}});
+    let missing = json!({"version":1,"defaults":{"catalog":"missing"}});
     let (status, validation) = call(
         &base,
         "POST",
@@ -2748,10 +2851,10 @@ async fn workspace_settings_match_validation_and_query() {
     .await;
     assert_eq!(status, 404, "{validation}");
     assert_eq!(dry_status, status, "{preview}");
-    assert_eq!(validation["error_code"], "table_not_found");
-    assert_eq!(validation["error"], "Database is not mounted");
-    assert_eq!(preview["error"]["code"], validation["error_code"]);
-    assert_eq!(preview["error"]["message"], validation["error"]);
+    assert_eq!(validation["error"]["code"], "table_not_found");
+    assert_eq!(validation["error"]["message"], "Catalog is not mounted");
+    assert_eq!(preview["error"]["code"], validation["error"]["code"]);
+    assert_eq!(preview["error"]["message"], validation["error"]["message"]);
     for mode in ["batch", "interactive", "auto"] {
         let workspace =
             json!({"version":1, "defaults":{"timezone":"UTC","stage_execution_mode":mode}});
@@ -3034,7 +3137,7 @@ async fn stale_insert_guard_is_a_conflict() {
     });
     let spec = goose_io::workspace::WorkspaceSpec::parse(&format!(
         r#"[defaults]
-use="lake.sales"
+catalog="lake.sales"
 [catalogs.lake]
 type="iceberg"
 uri={}

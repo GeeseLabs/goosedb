@@ -438,7 +438,7 @@ scope="s3://{TEST_BUCKET}/{prefix}/raw""#
             None,
             Some(&crate::common::workspace(&format!(
                 r#"[defaults]
-use="remote.lake"
+catalog="remote.lake"
 [auth.catalog_auth]
 type="oauth2"
 client_id.literal="goose-e2e"
@@ -542,7 +542,7 @@ read_only=false"#
     let worker_addr = second_worker.addr();
     let mount_sql = format!(
         r#"[defaults]
-use="attached.lake"
+catalog="attached.lake"
 [catalogs.attached]
 type="iceberg_rest"
 uri="{rest_url}"

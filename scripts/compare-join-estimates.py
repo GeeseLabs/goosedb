@@ -93,7 +93,7 @@ def main():
     expected = json.loads(args.expect.read_text()) if args.expect else {}
     traces = {}
     workspace = args.output / "workspace.toml"
-    workspace.write_text("[catalogs.data]\ntype='directory'\nuri=" + json.dumps(str(root)) + "\n[defaults]\nuse='data'")
+    workspace.write_text("[catalogs.data]\ntype='directory'\nuri=" + json.dumps(str(root)) + "\n[defaults]\ncatalog='data'")
     for mode in ("mounted", "parquet", "iceberg"):
         bound = bind(sql, tables, mode)
         command = [args.probe.resolve(), workspace]

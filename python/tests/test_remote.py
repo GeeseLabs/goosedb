@@ -85,14 +85,14 @@ class RemoteStreamTest(unittest.TestCase):
                         return io.BytesIO()
                     attempts.append(payload.copy())
                     if len(attempts) == 1:
-                        raise _HttpError(400, {"error": reason, "error_code": code})
+                        raise _HttpError(400, {"error": {"code": code, "message": reason, "retryable": False}})
                     return record
                 with patch.object(db, "_request", request), patch("pygoose._remote.Reader"):
                     db.sql("SELECT 17")
                 self.assertEqual(attempts[0].pop("result_mode"), "stream_arrow")
                 self.assertEqual(attempts[0], attempts[1])
         with goose.connect("http://localhost") as db, patch.object(db, "_request") as request:
-            request.side_effect = _HttpError(400, {"error": "bad SQL", "error_code": "invalid_sql"})
+            request.side_effect = _HttpError(400, {"error": {"code": "invalid_sql", "message": "bad SQL", "retryable": False}})
             with self.assertRaisesRegex(goose.GooseError, "bad SQL"):
                 db.sql("SELECT 17")
             request.assert_called_once()
@@ -262,7 +262,7 @@ class RemoteTest(unittest.TestCase):
 
     def test_remote_parameters_workspace_progress_and_types(self):
         with patch("pygoose._ffi.library", side_effect=AssertionError("unexpected native load")):
-            with self.connect(workspace="[defaults]\nuse='sample.tpch'") as db:
+            with self.connect(workspace="[defaults]\ncatalog='sample.tpch'") as db:
                 self.assertEqual(db.sql("SELECT COUNT(*) FROM region").fetchall(), [(5,)])
                 job = db.submit("SELECT $n AS n, CAST('123456789012345.67' AS DECIMAL(20,2)) AS d, "
                                 "CAST(NULL AS VARCHAR) AS s, TIMESTAMP '2020-01-02 03:04:05' AS t",
@@ -287,8 +287,8 @@ class RemoteTest(unittest.TestCase):
                     db.submit("SELECT 1")
 
     def test_remote_typed_bindings_and_workspace_edits(self):
-        with self.connect(workspace='[catalogs.data]\ntype="sample"\ndataset="market"\n[defaults]\nuse="data"') as db:
-            db.apply_workspace("[defaults]\nuse='sample.tpch'")
+        with self.connect(workspace='[catalogs.data]\ntype="sample"\ndataset="market"\n[defaults]\ncatalog="data"') as db:
+            db.apply_workspace("[defaults]\ncatalog='sample.tpch'")
             self.assertEqual(db.sql("SELECT COUNT(*) FROM region").fetchone(), (5,))
             for value in [float("nan"), float("inf"), float("-inf")]:
                 with self.assertRaisesRegex(ValueError, "Non-finite numeric parameter"):
@@ -483,7 +483,7 @@ class PlacementTest(unittest.TestCase):
                 db.sql("SELECT * FROM prod.region, picks")
             with db.session() as child:
                 child.apply_workspace(
-                    f'[defaults]\nuse="prod"\n[catalogs.prod]\ntype="remote"\nendpoint="{self.endpoint}"'
+                    f'[defaults]\ncatalog="prod"\n[catalogs.prod]\ntype="remote"\nendpoint="{self.endpoint}"'
                 )
                 job = child.submit("SELECT r_regionkey AS k FROM region WHERE r_regionkey < ? ORDER BY k", [4])
                 reference = json.loads(json.dumps(job.reference))
@@ -522,6 +522,6 @@ class PlacementTest(unittest.TestCase):
             self.assertIn("-w", refused.stderr)
             detached = cli("sql", "-w", "Goosefile", "--detach", "-c", query)
             self.assertEqual(detached.returncode, 0, detached.stderr)
-            result = cli("job", "--endpoint", self.endpoint, "--token", self.token, "result", detached.stdout.strip(), "--format", "csv")
+            result = cli("job", "--connect", self.endpoint, "--token", self.token, "result", detached.stdout.strip(), "--format", "csv")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.split(), ["n", "5"])

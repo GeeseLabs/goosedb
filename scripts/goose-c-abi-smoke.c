@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
     assert(producer && reader && peer && !diagnostic);
     goose_db_close(a);
     goose_db_close(b);
-    assert(goose_session_apply_workspace(producer, "[defaults]\nuse = \"sample.tpch\"\ntimezone = \"UTC\"\n") == 0);
+    assert(goose_session_apply_workspace(producer, "[defaults]\ncatalog = \"sample.tpch\"\ntimezone = \"UTC\"\n") == 0);
 
     int64_t value = 42;
     struct ArrowSchema field = {.format = "l", .name = "answer"};

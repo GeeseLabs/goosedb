@@ -15,17 +15,147 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
 use goose_io::SinkWriteMode;
 use goose_io::workspace::ViewSpec;
 use goose_io::workspace::WorkspaceSpec;
+use goose_ir::GlobalContext;
 use serde_json::Value;
 
 use crate::error::CliError;
-use crate::evidence;
 use crate::output::QueryOutput;
+
+pub(crate) fn check_text(value: &str) -> io::Result<()> {
+    let upper = value.to_ascii_uppercase();
+    if !crate::repl::safe_to_echo_sql(value)
+        || [
+            "TOKEN",
+            "SECRET",
+            "CREDENTIAL",
+            "API-KEY",
+            "APIKEY",
+            "PASSWORD",
+            "PASSWD",
+            "PRIVATE KEY",
+            "ACCESS KEY",
+            "ACCESSKEY",
+            "AUTHORIZATION",
+            "SIGNATURE=",
+        ]
+        .iter()
+        .any(|key| upper.contains(key))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Refusing to export possible credentials",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_value(value: &Value) -> io::Result<()> {
+    match value {
+        Value::String(s) => check_text(s),
+        Value::Array(values) => values.iter().try_for_each(check_value),
+        Value::Object(fields) => fields.iter().try_for_each(|(key, value)| {
+            check_text(key)?;
+            check_value(value)
+        }),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn local_path(path: &Path) -> io::Result<PathBuf> {
+    if path.file_name().is_none()
+        || path.components().any(|c| c == Component::ParentDir)
+        || path.to_string_lossy().contains("://")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a local path without parent traversal",
+        ));
+    }
+    let host = GlobalContext::current();
+    // Strip a trailing slash or dot so metadata checks the final link itself.
+    let dest: PathBuf = host.absolute_path(path)?.components().collect();
+    let parent = dest.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    // Consult the host before creating even a temporary directory.
+    if host.host_file_regular_status(parent)? || !parent.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected an existing parent directory",
+        ));
+    }
+    for ancestor in parent.ancestors() {
+        if !fs::symlink_metadata(ancestor)?.is_symlink() {
+            continue;
+        }
+        if !system_alias(ancestor) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Symlink in local path",
+            ));
+        }
+    }
+    if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_symlink()) {
+        return Err(io::Error::other("Symlink in local path"));
+    }
+    Ok(dest)
+}
+
+/// macOS ships root-level aliases that resolve into `/private`; ordinary temp-dir
+/// paths pass through them. Only those exact root-owned links are tolerated.
+#[cfg(target_os = "macos")]
+fn system_alias(link: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(target) = [
+        ("/var", "private/var"),
+        ("/tmp", "private/tmp"),
+        ("/etc", "private/etc"),
+    ]
+    .iter()
+    .find_map(|(alias, target)| (Path::new(alias) == link).then_some(*target)) else {
+        return false;
+    };
+    let Ok(metadata) = fs::symlink_metadata(link) else {
+        return false;
+    };
+    metadata.is_symlink()
+        && metadata.uid() == 0
+        && fs::read_link(link).is_ok_and(|destination| destination == Path::new(target))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_alias(_link: &Path) -> bool {
+    false
+}
+
+fn validate_dest(path: &Path, sql: &str) -> io::Result<PathBuf> {
+    check_text(sql)?;
+    let dest = local_path(path)?;
+    match fs::symlink_metadata(&dest) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(dest),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Destination already exists",
+        )),
+    }
+}
+
+fn staging_dir(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(parent)
+}
 
 pub fn identifier(name: &str) -> bool {
     name.bytes()
@@ -46,8 +176,8 @@ pub fn bind(script: &str, params: &[String]) -> exn::Result<String, CliError> {
         if value.is_array() || value.is_object() {
             exn::bail!(CliError::invalid_arg("Expected a scalar --param value"));
         }
-        evidence::check_text(key)
-            .and_then(|_| evidence::check_value(&value))
+        check_text(key)
+            .and_then(|_| check_value(&value))
             .map_err(|_| CliError::invalid_arg("Do not pass credentials as query parameters"))?;
         if values.insert(key.to_owned(), value).is_some() {
             exn::bail!(CliError::invalid_arg("Duplicate --param name"));
@@ -57,7 +187,7 @@ pub fn bind(script: &str, params: &[String]) -> exn::Result<String, CliError> {
 }
 
 pub fn prepare(dir: &Path) -> io::Result<PathBuf> {
-    let dir = evidence::local_path(dir)?;
+    let dir = local_path(dir)?;
     if !dir.try_exists()? {
         #[cfg(unix)]
         {
@@ -105,8 +235,8 @@ pub fn add_inputs(
         } else {
             PathBuf::from(input)
         };
-        let path = evidence::local_path(&path)
-            .map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
+        let path =
+            local_path(&path).map_err(|_| CliError::invalid_arg("Invalid local input path"))?;
         let name = path
             .to_str()
             .filter(|name| !goose_io::contains_glob(name) && path.is_file())
@@ -130,17 +260,17 @@ pub fn save(dir: &Path, sql: &str, result: &QueryOutput) -> io::Result<()> {
     if !goose_control::jobs::is_valid_job_id(&result.query_id) {
         return Err(io::Error::other("Invalid query ID"));
     }
-    let dest = evidence::validate(&dir.join(format!("{}.goose", result.query_id)), sql)?;
-    evidence::check_value(&result.metadata(result.total_rows, result.total_rows, false))?;
+    let dest = validate_dest(&dir.join(format!("{}.goose", result.query_id)), sql)?;
+    check_value(&result.metadata(result.total_rows, result.total_rows, false))?;
     for batch in &result.batches {
         let batch = batch.compact();
         for i in 0..batch.num_rows {
             for cell in batch.get_row(i) {
-                evidence::check_value(&goose_control::scalar_to_json(&cell))?;
+                check_value(&goose_control::scalar_to_json(&cell))?;
             }
         }
     }
-    let stage = evidence::staging_dir(dir, ".draft-")?;
+    let stage = staging_dir(dir, ".draft-")?;
     let file = stage.path().join("result.goose");
     goose_io::write_goose_file(
         &file,

@@ -25,7 +25,7 @@ cargo build --locked --release -p goose-cli
 
 `goose serve` exposes the HTTP API (`/api/v1/*`), embedded web console (`/`), health probes (`/healthz`, `/readyz`), and Prometheus `/metrics`.
 
-Coordinators hold no shared peer election state and can scale active-active behind an HTTP load balancer; for async `/api/v1/jobs/{id}` polling, `/results` fetching, and cancellation (including remote `goose --endpoint` job runs), enable sticky session affinity (or route on `X-Goose-Coordinator-Id`) so follow-up requests return to the coordinator that accepted the job. Declare shared operator secrets, lazy catalog mounts (`.goose`, directory, Iceberg REST, or `sample`), and defaults with an optional `<WAREHOUSE>` plus `-w` / `--workspace <FILE>` (`GOOSE_WORKSPACE` or `[server].workspace` in TOML). Send `SIGHUP` to reload the `Goosefile` atomically without dropping active queries.
+Coordinators hold no shared peer election state and can scale active-active behind an HTTP load balancer; for async `/api/v1/jobs/{id}` polling, `/results` fetching, and cancellation (including remote `goose --connect` job runs), enable sticky session affinity (or route on `X-Goose-Coordinator-Id`) so follow-up requests return to the coordinator that accepted the job. Declare shared operator secrets, lazy catalog mounts (`.goose`, directory, Iceberg REST, or `sample`), and defaults with an optional `[CATALOG]` plus `-w` / `--workspace <FILE>` (`GOOSE_WORKSPACE` or `[server].workspace` in TOML). Send `SIGHUP` to reload the `Goosefile` atomically without dropping active queries.
 
 By default goose performs no local filesystem writes (`readOnlyRootFilesystem: true` compatible) and keeps all coordinator job state strictly in memory. Pass `--scratch-dir <DIR>` (`GOOSE_SCRATCH_DIR`) to enable disposable `<DIR>/cache`, `<DIR>/spill`, and `<DIR>/results` (stale result spills are purged automatically on startup). Capacity flags accept `64MiB`, `1GiB`, `256KB`, or raw byte counts. Server configuration resolves strictly in `CLI > GOOSE_* > --config TOML > defaults` order and rejects unknown TOML keys.
 
@@ -49,7 +49,7 @@ goose worker --join http://127.0.0.1:8080 --cluster-token-file /etc/goose-auth/c
 goose worker --join http://127.0.0.1:8080 --direct-bind 0.0.0.0:9001 --cluster-token-file /etc/goose-auth/cluster-token --idle-exit-secs 120 --id worker-2
 
 # Query remotely via CLI (stateless per-request workspace JSON + Arrow IPC /results)
-goose --endpoint http://127.0.0.1:8080 --token-file /etc/goose-auth/token -c "SHOW DATABASES" --format jsonl
+goose --connect http://127.0.0.1:8080 --token-file /etc/goose-auth/token -c "SHOW DATABASES" --format jsonl
 ```
 
 The default `manual` provisioner publishes desired capacity. The `webhook` provisioner posts changes to an external controller. You or the controller start and stop worker processes. To keep a fixed pool, set `--min-workers` to the number you start and omit `--idle-exit-secs` on workers.

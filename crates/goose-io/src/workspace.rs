@@ -115,9 +115,8 @@ impl Default for WorkspaceSpec {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceDefaults {
-    #[serde(rename = "use", alias = "database")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub database: Option<String>,
+    pub catalog: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
     #[schemars(extend("enum"=["auto","interactive","batch",null]))]
@@ -470,14 +469,14 @@ impl WorkspaceSpec {
             limits: self.limits.clone(),
             ..WorkspaceSpec::default()
         };
-        if let Some(db) = &self.defaults.database
+        if let Some(db) = &self.defaults.catalog
             && self
                 .catalogs
                 .get(db.split('.').next().unwrap_or_default())
                 .and_then(CatalogSpec::remote_target)
                 == Some((endpoint, auth))
         {
-            workspace.defaults.database = Some(db.clone());
+            workspace.defaults.catalog = Some(db.clone());
         }
         workspace.defaults.timezone = self.defaults.timezone.clone();
         workspace.defaults.stage_execution_mode = self.defaults.stage_execution_mode.clone();

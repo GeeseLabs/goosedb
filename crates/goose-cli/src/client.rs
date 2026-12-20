@@ -255,7 +255,7 @@ impl Remote {
     }
 
     fn sync_active_catalog_from_workspace(&mut self, spec: &WorkspaceSpec) {
-        if let Some(selected) = spec.defaults.database.as_deref() {
+        if let Some(selected) = spec.defaults.catalog.as_deref() {
             let (cat, ns) = selected
                 .split_once('.')
                 .map_or((selected, None), |(c, n)| (c, Some(n)));
@@ -285,7 +285,7 @@ impl Remote {
         };
         if database.eq_ignore_ascii_case("memory") {
             let ns = namespace.filter(|n| !n.eq_ignore_ascii_case("default"));
-            self.workspace.defaults.database = None;
+            self.workspace.defaults.catalog = None;
             self.active_catalog = None;
             self.active_namespace = ns.clone();
             let display = match ns {
@@ -306,7 +306,7 @@ impl Remote {
                 None => ws_cat.clone(),
             };
             let mut next = self.workspace.clone();
-            next.defaults.database = Some(target.clone());
+            next.defaults.catalog = Some(target.clone());
             self.call(
                 Method::POST,
                 "/api/v1/workspaces/validate",
@@ -347,7 +347,7 @@ impl Remote {
             Some(ns) => format!("{canonical_cat}.{ns}"),
             None => canonical_cat.clone(),
         };
-        self.workspace.defaults.database = None;
+        self.workspace.defaults.catalog = None;
         self.active_catalog = Some(canonical_cat);
         self.active_namespace = namespace;
         Ok(Some(format!("Active catalog: {display}\n")))
@@ -595,7 +595,7 @@ impl Remote {
                     Some(&json!(&spec)),
                 )
                 .await?;
-                if spec.defaults.database != self.workspace.defaults.database
+                if spec.defaults.catalog != self.workspace.defaults.catalog
                     || sql
                         .trim_start()
                         .get(..".workspace".len())
@@ -636,7 +636,7 @@ impl Remote {
     }
 
     fn prepare_sql_for_active_catalog(&self, sql: &str) -> (String, bool) {
-        if self.workspace.defaults.database.is_some() {
+        if self.workspace.defaults.catalog.is_some() {
             return (sql.to_owned(), false);
         }
         let Some(active_db) = self.active_catalog_display() else {
@@ -682,7 +682,7 @@ impl Remote {
         let mut body = json!({"sql": effective_sql, "wait_ms": 0});
         if needs_workspace_default && let Some(active_db) = self.active_catalog_display() {
             let mut ws = self.workspace.clone();
-            ws.defaults.database = Some(active_db);
+            ws.defaults.catalog = Some(active_db);
             body["workspace"] = json!(ws);
         } else if self.workspace != WorkspaceSpec::default() {
             body["workspace"] = json!(self.workspace);
@@ -1024,7 +1024,7 @@ impl Remote {
                     Some(&json!(&spec)),
                 )
                 .await?;
-                if spec.defaults.database != self.workspace.defaults.database
+                if spec.defaults.catalog != self.workspace.defaults.catalog
                     || sql
                         .trim_start()
                         .get(..".workspace".len())
@@ -1249,10 +1249,16 @@ pub fn parse_http_error(
 ) -> CliError {
     const MAX_HTTP_ERROR_SNIPPET_CHARS: usize = 2048;
     let parsed = serde_json::from_slice::<Value>(body).ok();
-    let code = parsed
-        .as_ref()
-        .and_then(|value| value["error_code"].as_str());
-    let detail = parsed.as_ref().and_then(|value| value["error"].as_str());
+    let code = parsed.as_ref().and_then(|value| {
+        value["error"]["code"]
+            .as_str()
+            .or_else(|| value["error_code"].as_str())
+    });
+    let detail = parsed.as_ref().and_then(|value| {
+        value["error"]["message"]
+            .as_str()
+            .or_else(|| value["error"].as_str())
+    });
     let raw = String::from_utf8_lossy(body);
     let detail = detail.unwrap_or(raw.trim());
     let detail = goose_io::redact_uri_in_text(detail);

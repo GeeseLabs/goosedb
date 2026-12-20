@@ -34,22 +34,24 @@ fn positional_goose_and_local_directory_open_a_warehouse() {
     };
     for location in [missing, existing, dir_name] {
         assert_eq!(
-            parse_sql(&["goose", location]).options.warehouse.as_deref(),
+            parse_sql(&["goose", location]).options.catalog.as_deref(),
             Some(location)
         );
         let flag = parse_sql(&["goose", location, "-c", "SELECT 1"]);
-        assert_eq!(flag.options.warehouse.as_deref(), Some(location));
+        assert_eq!(flag.options.catalog.as_deref(), Some(location));
         assert_eq!(flag.command.as_deref(), Some("SELECT 1"));
         let file = parse_sql(&["goose", location, "-f", "setup.sql"]);
         assert_eq!(file.file.unwrap(), std::path::Path::new("setup.sql"));
         let positional = parse_sql(&["goose", location, "SELECT 2"]);
         assert_eq!(positional.sql.as_deref(), Some("SELECT 2"));
     }
-    let explicit = parse_sql(&["goose", "sql", "--database", missing, "SELECT 3"]);
-    assert_eq!(explicit.options.warehouse.as_deref(), Some(missing));
+    let explicit = parse_sql(&["goose", "sql", "--catalog", missing, "SELECT 3"]);
+    assert_eq!(explicit.options.catalog.as_deref(), Some(missing));
+    assert!(parse_cli_from(["goose", "sql", "--warehouse", missing, "SELECT 3"]).is_err());
+    assert!(parse_cli_from(["goose", "sql", "--database", missing, "SELECT 3"]).is_err());
     let select = parse_sql(&["goose", "SELECT * FROM app.goose"]);
     assert_eq!(select.sql.as_deref(), Some("SELECT * FROM app.goose"));
-    assert!(select.options.warehouse.is_none());
+    assert!(select.options.catalog.is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -74,7 +76,7 @@ fn positional_sample_warehouses_and_calls_parse() {
     let Command::Sql(args) = cli.command else {
         panic!("Expected SQL command");
     };
-    assert_eq!(args.options.warehouse.as_deref(), Some(warehouse));
+    assert_eq!(args.options.catalog.as_deref(), Some(warehouse));
     assert_eq!(args.sql.as_deref(), Some(call));
 
     for sql in [
@@ -87,7 +89,7 @@ fn positional_sample_warehouses_and_calls_parse() {
         let Command::Sql(args) = cli.command else {
             panic!("Expected SQL command");
         };
-        assert!(args.options.warehouse.is_none(), "{sql:?}");
+        assert!(args.options.catalog.is_none(), "{sql:?}");
         assert_eq!(args.sql.as_deref(), Some(sql));
     }
 
@@ -95,7 +97,7 @@ fn positional_sample_warehouses_and_calls_parse() {
     let Command::Serve(args) = cli.command else {
         panic!("Expected serve command");
     };
-    assert_eq!(args.warehouse.as_deref(), Some(warehouse));
+    assert_eq!(args.catalog.as_deref(), Some(warehouse));
 }
 
 #[test]
@@ -142,7 +144,7 @@ fn positional_sql_and_warehouse_flags_parse() {
     .unwrap();
     match serve.command {
         Command::Serve(args) => {
-            assert_eq!(args.warehouse.as_deref(), Some("s3://my-bucket/lake"));
+            assert_eq!(args.catalog.as_deref(), Some("s3://my-bucket/lake"));
             assert!(args.auto_compact);
             assert_eq!(args.provisioner, Some(ProvisionerKind::Manual));
             assert_eq!(args.scale_out_threshold, Some(ByteSize(64 << 20)));
@@ -284,18 +286,19 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
         assert!(!sql.perf, "{args:?}");
     }
 
-    let Command::Sql(perf_sql) =
-        parse_cli_from(["goose", "sql", "--perf", "--export", "out.html", "SELECT 1"])
-            .unwrap()
-            .command
+    let Command::Sql(perf_sql) = parse_cli_from(["goose", "sql", "--perf", "SELECT 1"])
+        .unwrap()
+        .command
     else {
         panic!("expected Sql command for --perf");
     };
     assert!(perf_sql.perf);
-    assert_eq!(
-        perf_sql.export.as_deref(),
-        Some(std::path::Path::new("out.html"))
+    assert!(
+        parse_cli_from(["goose", "sql", "--perf", "--export", "out.html", "SELECT 1"]).is_err()
     );
+    assert!(parse_cli_from(["goose", "sql", "--evidence-out", "dir", "SELECT 1"]).is_err());
+    assert!(parse_cli_from(["goose", "flock", "ls", "--json"]).is_err());
+    assert!(parse_cli_from(["goose", "flock", "ls", "--format", "json"]).is_ok());
 
     assert!(matches!(
         parse_cli_from(["goose", "perf", "--out", "./capture", "SELECT 1"])
@@ -304,13 +307,12 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
         Command::Perf(_)
     ));
 
-    // `goose job sql` accepts both `--tag <name> <SQL>` and `<REF> <SQL>`.
-    let Command::Job(job_tag) = parse_cli_from([
+    // `goose job sql` takes positional `<REF> <SQL>` (no global `--tag`).
+    let Command::Job(job_sql) = parse_cli_from([
         "goose",
         "job",
         "sql",
-        "--tag",
-        "daily_orders",
+        "@daily_orders",
         "SELECT COUNT(*) FROM prior",
     ])
     .unwrap()
@@ -318,10 +320,20 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
     else {
         panic!("expected Job command");
     };
-    assert_eq!(job_tag.tag.as_deref(), Some("daily_orders"));
-    let api::cli::JobCommand::Sql { first, second, .. } = job_tag.operation else {
+    let api::cli::JobCommand::Sql { reference, sql, .. } = job_sql.operation else {
         panic!("expected JobCommand::Sql");
     };
-    assert_eq!(first, "SELECT COUNT(*) FROM prior");
-    assert!(second.is_none());
+    assert_eq!(reference, "@daily_orders");
+    assert_eq!(sql, "SELECT COUNT(*) FROM prior");
+    assert!(
+        parse_cli_from([
+            "goose",
+            "job",
+            "sql",
+            "--tag",
+            "daily_orders",
+            "SELECT COUNT(*) FROM prior",
+        ])
+        .is_err()
+    );
 }

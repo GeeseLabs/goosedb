@@ -53,8 +53,8 @@ goose worker --join http://127.0.0.1:8080 \
 
 ```sh
 # CLI 单次远程查询与后台作业
-goose --endpoint http://127.0.0.1:8080 --token-file /etc/goose-auth/client-token "CALL tpch(6)"
-goose sql --endpoint http://127.0.0.1:8080 --token "$GOOSE_TOKEN" --detach "SELECT COUNT(*) FROM sample.tpch.lineitem"
+goose --connect http://127.0.0.1:8080 --token-file /etc/goose-auth/client-token "CALL tpch(6)"
+goose sql --connect http://127.0.0.1:8080 --token "$GOOSE_TOKEN" --detach "SELECT COUNT(*) FROM sample.tpch.lineitem"
 
 # REPL 内动态切换至远程集群
 goose sql
@@ -141,10 +141,10 @@ python3 scripts/verify-provisioning.py
 在上面的本机免认证服务运行期间，用第三个终端查看一次作业和整个池。启用认证后，读取池指标需要 `cluster:admin` 权限。
 
 ```sh
-export GOOSE_ENDPOINT=http://127.0.0.1:8080
+export GOOSE_CONNECT=http://127.0.0.1:8080
 job_id=$(goose sql --detach "SELECT 42")
 goose job wait "$job_id"
-curl -fsS "$GOOSE_ENDPOINT/api/v1/cluster"
+curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 ```
 
 作业的 `needed_workers` 描述本次需求。集群响应中的 `autoscaler.desired_workers` 描述希望维持的总容量。预热时前者可以为零，后者可以大于零。申请资源的时间 `provisioning_ms` 已包含在 `pool_wait_ms` 中。详见[作业字段](../../../reference/api/protocols-and-console.md)。

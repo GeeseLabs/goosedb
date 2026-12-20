@@ -147,7 +147,7 @@ with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluste
 ```
 
 ```sh
-goose sql --endpoint http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
+goose sql --connect http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
 ```
 
 小查询可能完全在 Coordinator 内执行。Compose 默认启动两个 Worker。你可以[检查一次查询用了几个 Worker](./cluster/operations-runbook.md)。要观察从零开始的扩容和空闲回收，请看[本机扩缩容测试](./cluster/coordinator-and-workers.md)。

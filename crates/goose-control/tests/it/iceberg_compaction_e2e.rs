@@ -269,7 +269,7 @@ fn local_iceberg_catalog_tables_optimize_data_files() {
     let dir = tempfile::tempdir().unwrap();
     let warehouse = dir.path().join("my lake%20x");
     let workspace = format!(
-        "[defaults]\nuse=\"lake\"\n[catalogs.lake]\ntype=\"iceberg\"\nuri={}\nread_only=false\n",
+        "[defaults]\ncatalog=\"lake\"\n[catalogs.lake]\ntype=\"iceberg\"\nuri={}\nread_only=false\n",
         json!(warehouse)
     );
     let control = ControlPlane::new(ControlPlaneConfig {

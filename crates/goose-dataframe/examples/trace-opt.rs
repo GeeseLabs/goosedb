@@ -191,7 +191,7 @@ fn execute(cli: CliArgs) -> Result<bool, String> {
     if let Some(sf) = &cli.tpch_sf {
         ctx.apply_workspace_text(
             &format!(
-                "[catalogs.tpch]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = {sf}\n\n[defaults]\nuse = \"tpch\"\n"
+                "[catalogs.tpch]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = {sf}\n\n[defaults]\ncatalog = \"tpch\"\n"
             ),
             TrustPosture::TrustedHost,
         )
@@ -200,7 +200,7 @@ fn execute(cli: CliArgs) -> Result<bool, String> {
     if let Some(sf) = &cli.tpcds_sf {
         ctx.apply_workspace_text(
             &format!(
-                "[catalogs.tpcds]\ntype = \"sample\"\ndataset = \"tpcds\"\nsf = {sf}\n\n[defaults]\nuse = \"tpcds\"\n"
+                "[catalogs.tpcds]\ntype = \"sample\"\ndataset = \"tpcds\"\nsf = {sf}\n\n[defaults]\ncatalog = \"tpcds\"\n"
             ),
             TrustPosture::TrustedHost,
         )

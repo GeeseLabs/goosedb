@@ -118,7 +118,7 @@ auth = "ec2_warehouse"
 read_only = false
 
 [defaults]
-use = "lake.sales"
+catalog = "lake.sales"
 ```
 
 ```sql

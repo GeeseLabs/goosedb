@@ -124,7 +124,7 @@ fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
 
 fn attach(ctx: &mut SessionContext, warehouse: &Path) {
     let dsl = format!(
-        "[defaults]\nuse='warehouse'\n[catalogs.warehouse]\ntype='directory'\nuri={}\nread_only=false",
+        "[defaults]\ncatalog='warehouse'\n[catalogs.warehouse]\ntype='directory'\nuri={}\nread_only=false",
         serde_json::to_string(warehouse).unwrap()
     );
     ctx.apply_workspace(

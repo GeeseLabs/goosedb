@@ -29,9 +29,9 @@ export PYTHONPATH="$PWD/python/src"
 "$GOOSE_BIN" flock up analytics --threads 2 --memory-limit 2GiB --idle-secs 300
 
 # User / Agent side: join, detach, preview, query retained results, and leave
-ref=$("$GOOSE_BIN" --flock analytics --detach --format json "SELECT x, x * 2 AS d FROM range(0, 20) t(x) ORDER BY x")
-"$GOOSE_BIN" job --flock analytics preview 1 --limit 5 --format json
-"$GOOSE_BIN" --flock analytics --input prior=1 "SELECT count(*), sum(d) FROM prior"
+ref=$("$GOOSE_BIN" --connect flock://analytics --detach --format json "SELECT x, x * 2 AS d FROM range(0, 20) t(x) ORDER BY x")
+"$GOOSE_BIN" job --connect flock://analytics preview 1 --limit 5 --format json
+"$GOOSE_BIN" --connect flock://analytics --input prior=1 "SELECT count(*), sum(d) FROM prior"
 
 # Operator side: inspect or stop early
 "$GOOSE_BIN" flock status analytics
@@ -65,7 +65,7 @@ For catalog routing, set the server workspace with `pygoose.flock.LocalProvision
 
 ## Open a coordinator on demand
 
-In Python, bind a provider to the same connection name used in the client Goosefile. This example opens a connection to an existing service on first use. Set `GOOSE_ENDPOINT` to its HTTPS URL and `GOOSE_TOKEN_FILE` to a file holding a reader token. The server needs a `prod` catalog with a `region` table, for example `[catalogs.prod]\ntype="sample"\ndataset="tpch"`.
+In Python, bind a provider to the same connection name used in the client Goosefile. This example opens a connection to an existing service on first use. Set `GOOSE_CONNECT` to its HTTPS URL and `GOOSE_TOKEN_FILE` to a file holding a reader token. The server needs a `prod` catalog with a `region` table, for example `[catalogs.prod]\ntype="sample"\ndataset="tpch"`.
 
 ```python
 import os
@@ -75,10 +75,10 @@ from pygoose.compute import OnDemandCompute
 
 def open_reader():
     path = Path(os.environ["GOOSE_TOKEN_FILE"])
-    return pygoose.connect(os.environ["GOOSE_ENDPOINT"], token=lambda: path.read_text().strip())
+    return pygoose.connect(os.environ["GOOSE_CONNECT"], token=lambda: path.read_text().strip())
 
 with OnDemandCompute(open_reader) as pool:
-    endpoint = os.environ["GOOSE_ENDPOINT"]
+    endpoint = os.environ["GOOSE_CONNECT"]
     options = dict(
         workspace=f'[catalogs.prod]\ntype="remote"\nendpoint="{endpoint}"',
         compute={endpoint: pool},
@@ -117,7 +117,7 @@ python3 scripts/local_provisioner.py --max-workers 2
 **Terminal three** runs a query over 34 million generated integers. At the default target of 256 MiB per worker the scan needs two workers. Expect `577999983000000`.
 
 ```sh
-target/debug/goose sql --endpoint http://127.0.0.1:8080 \
+target/debug/goose sql --connect http://127.0.0.1:8080 \
   "SELECT SUM(x) FROM range(0, 34000000) t(x)"
 curl -fsS http://127.0.0.1:8080/api/v1/cluster/autoscaler
 ```

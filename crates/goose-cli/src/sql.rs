@@ -48,7 +48,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             .is_empty()
         {
             exn::bail!(CliError::invalid_arg(
-                "A warehouse directory needs SQL input. Use goose sql <directory> -c 'SELECT …' or pipe SQL into goose sql <directory>."
+                "A catalog directory needs SQL input. Use goose sql <directory> -c 'SELECT …' or pipe SQL into goose sql <directory>."
             ));
         }
     }
@@ -66,8 +66,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         Some(ref path) => Some(repl::read_script_input(path, sql_from_stdin)?),
         None => args.command.or(args.sql),
     };
-    if (args.evidence_out.is_some()
-        || !args.params.is_empty()
+    if (!args.params.is_empty()
         || args.options.common.scratch_dir.is_some()
         || !args.inputs.is_empty())
         && script.is_none()
@@ -81,19 +80,6 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| CliError::invalid_arg("--param requires SQL input"))?;
         script = Some(crate::drilldown::bind(sql, &args.params)?);
-    }
-    if let Some(dir) = &args.evidence_out {
-        let sql = script.as_deref().unwrap_or_default();
-        if split_sql_statement_ranges(sql).len() != 1
-            || workspace::is_declaration(sql)
-            || is_explain_placement_only(sql)
-            || sql.trim_start().starts_with('.')
-        {
-            exn::bail!(CliError::invalid_arg(
-                "--evidence-out requires one SQL statement"
-            ));
-        }
-        crate::evidence::validate(dir, sql).map_err(|e| CliError::invalid_arg(e.to_string()))?;
     }
     let interactive = script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
@@ -156,7 +142,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             let local = LocalSql::new_with_posture(&db, posture)?;
             local.remote_async(&sql[range.clone()]).await?.ok_or_else(|| {
                 CliError::invalid_arg(
-                    "--detach requires a coordinator. Select --endpoint or --connection, or use a remote catalog.",
+                    "--detach requires a coordinator. Select --connect, or use a remote catalog.",
                 )
             })?
         };
@@ -202,19 +188,13 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     {
         mode.render.max_rows = crate::output::DEFAULT_AGENT_MAX_ROWS;
     }
-    if let Some(path) = &args.export {
-        crate::profile::export::validate_html_path(path).map_err(CliError::invalid_arg)?;
-    }
     if let Some(dir) = &args.options.common.scratch_dir {
         if let Some(sql) = &script {
-            crate::evidence::check_text(sql).map_err(|e| CliError::invalid_arg(e.to_string()))?;
+            crate::drilldown::check_text(sql).map_err(|e| CliError::invalid_arg(e.to_string()))?;
         }
         mode.render.drafts =
             Some(crate::drilldown::prepare(dir).map_err(|e| CliError::invalid_arg(e.to_string()))?);
     }
-    mode.render.evidence_out = args.evidence_out;
-    mode.render.profile_export = args.export;
-    mode.render.no_sql = args.no_sql;
     mode.timer = settings.timing;
     mode.editor = settings.editor.clone();
     mode.render.color = mode.editor.color;
@@ -235,7 +215,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         }
         if settings.connection_label == "endpoint (environment)" && !interactive {
             crate::output::stderr_line(format_args!(
-                "Using the remote coordinator selected by GOOSE_ENDPOINT. Unset GOOSE_ENDPOINT to run locally."
+                "Using the remote coordinator selected by GOOSE_CONNECT. Unset GOOSE_CONNECT to run locally."
             ))?;
         }
         if !parsed_inputs.is_empty() || coordinator_id.is_some() {
@@ -297,7 +277,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     }
     if coordinator_id.is_some() {
         exn::bail!(CliError::invalid_arg(
-            "--coordinator-id requires a coordinator (--endpoint, --connection, or --flock)"
+            "--coordinator-id requires a coordinator (--connect)"
         ));
     }
 
@@ -327,7 +307,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     }
     run_local_sql(LocalSqlConfig {
         posture,
-        warehouse: settings.warehouse,
+        warehouse: settings.catalog,
         spec,
         script,
         sql_from_stdin,
@@ -509,11 +489,6 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             for range in statements {
                 let sql = &script[range.clone()];
                 if local.edit_workspace(sql, &mut out)? {
-                    if options.evidence_out.is_some() {
-                        exn::bail!(CliError::invalid_arg(
-                            "Workspace changes produce no query evidence"
-                        ));
-                    }
                     continue;
                 }
                 if let Some((mut remote, remote_sql)) = local
@@ -838,7 +813,7 @@ impl Connection {
                 });
                 (
                     label.clone(),
-                    active.or_else(|| sql.session.workspace().defaults.database),
+                    active.or_else(|| sql.session.workspace().defaults.catalog),
                 )
             }
             Self::Remote(cache) => (
@@ -874,8 +849,12 @@ impl Connection {
                 "Expected .connect <target> [--token <token> | --token-file <path>]"
             )),
         };
-        if target.starts_with("http://") || target.starts_with("https://") {
-            let remote = client::Remote::from_endpoint_and_token(target, token)?;
+        if let Some(resolved) = crate::config::client::resolve_remote_target(
+            target,
+            token.clone(),
+            &crate::cli::ConfigFiles::default(),
+        )? {
+            let remote = client::Remote::from_target(&resolved)?;
             tokio::runtime::Handle::current().block_on(async {
                 tokio::select! {
                     result = remote.check_connection() => result,
@@ -889,7 +868,7 @@ impl Connection {
             || target.is_empty()
         {
             exn::bail!(CliError::invalid_arg(
-                "Expected a local path, local, :memory:, or HTTP(S) coordinator"
+                "Expected a local path, local, :memory:, http(s)://URL, flock://<name>, or [connection.<name>]"
             ));
         }
         let target_raw = if target.eq_ignore_ascii_case("local") {
@@ -1057,8 +1036,12 @@ fn open_connection_cancellable(
     if cancel.load(Ordering::Acquire) {
         exn::bail!(CliError::interrupted());
     }
-    if target.starts_with("http://") || target.starts_with("https://") {
-        let remote = client::Remote::from_endpoint_and_token(target, token)?;
+    if let Some(resolved) = crate::config::client::resolve_remote_target(
+        target,
+        token.clone(),
+        &crate::cli::ConfigFiles::default(),
+    )? {
+        let remote = client::Remote::from_target(&resolved)?;
         tokio::runtime::Handle::current().block_on(remote.check_connection())?;
         return Ok(Connection::remote(remote));
     }
@@ -1067,7 +1050,7 @@ fn open_connection_cancellable(
         || target.is_empty()
     {
         exn::bail!(CliError::invalid_arg(
-            "Expected a local path, local, :memory:, or HTTP(S) coordinator"
+            "Expected a local path, local, :memory:, http(s)://URL, flock://<name>, or [connection.<name>]"
         ));
     }
     let target_raw = if target.eq_ignore_ascii_case("local") {

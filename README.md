@@ -104,7 +104,7 @@ Explore per-query charts and reproduction harnesses at [goosedb.org/benchmarks](
 
 ## Why GooseDB
 
-- **One engine, zero client sizing.** Write SQL once. Clients connect to an embedded session or a logical Flock (`--endpoint`, `--flock`, `pygoose.connect(...)`) without passing cluster shapes or node counts.
+- **One engine, zero client sizing.** Write SQL once. Clients connect to an embedded session or a logical Flock (`--connect`, `pygoose.connect(...)`) without passing cluster shapes or node counts.
 - **Open formats & zero-catalog Iceberg.** Read and write Parquet, Apache Iceberg (v2/v3), JSONL, and CSV on local NVMe or object storage (`s3://`, `gs://`, `az://`), including catalog-free `iceberg-s3` tables backed by S3 conditional writes.
 - **Elastic, topology-aware execution.** One lightweight zero-external-database coordinator manages an elastic worker pool with credit-based backpressure and automatic Direct TCP or object-storage shuffle.
 - **Hard resource & security boundaries.** Enforce per-query memory limits, scan budgets, deadlines, deterministic disk spill to `--scratch-dir`, `Goosefile` scoped credentials (`internal = true` operator secrets), and RBAC/OIDC auth.
@@ -128,7 +128,7 @@ docker compose -f deploy/compose.yaml up --build
 Submit interactive or detached jobs from the CLI or Python:
 
 ```sh
-export GOOSE_ENDPOINT=http://127.0.0.1:8080
+export GOOSE_CONNECT=http://127.0.0.1:8080
 job_id=$(goose sql --detach "SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1")
 goose job result "$job_id" --format jsonl
 ```
@@ -154,7 +154,7 @@ Declare mounts, Iceberg warehouses, and mount-scoped credentials in `./Goosefile
 
 ```toml
 [defaults]
-use = "lake"
+catalog = "lake"
 
 [catalogs.raw]
 uri = "./events"

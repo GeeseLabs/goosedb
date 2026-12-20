@@ -12,7 +12,7 @@ Use this skill when installing GooseDB in a user's workspace, querying local or 
 Use a running coordinator. If it requires authentication, add `-H "Authorization: Bearer $GOOSE_TOKEN"` to each request.
 
 ```sh
-base=${GOOSE_ENDPOINT:-http://127.0.0.1:8080}
+base=${GOOSE_CONNECT:-http://127.0.0.1:8080}
 curl -sS "$base/api/v1"
 curl -sS "$base/api/v1/tables"
 curl -sS "$base/api/v1/query" -H 'Content-Type: application/json' \
@@ -106,10 +106,10 @@ goose sql "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet' (FORMAT
 
 ### Detached remote jobs (long-running cluster queries)
 
-When connected to a coordinator (`GOOSE_ENDPOINT` + `GOOSE_TOKEN`), prefer the detached job loop for large scans so you can inspect status, preview bounded pages, and chain results without pulling large payloads back to the agent host:
+When connected to a coordinator (`GOOSE_CONNECT` + `GOOSE_TOKEN`), prefer the detached job loop for large scans so you can inspect status, preview bounded pages, and chain results without pulling large payloads back to the agent host:
 
 ```sh
-export GOOSE_ENDPOINT="http://127.0.0.1:8080"
+export GOOSE_CONNECT="http://127.0.0.1:8080"
 
 # Submit detached job -> {"job_id": "...", "coordinator_id": "..."}
 goose sql --detach --format json "SELECT l_returnflag, COUNT(*) AS n FROM sample.tpch.lineitem GROUP BY 1"
@@ -156,7 +156,7 @@ access_key_id.env = "AWS_ACCESS_KEY_ID"
 secret_access_key.env = "AWS_SECRET_ACCESS_KEY"
 
 [defaults]
-use = "lake"
+catalog = "lake"
 
 [catalogs.raw]
 uri = "./events"

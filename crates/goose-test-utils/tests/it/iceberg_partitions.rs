@@ -447,7 +447,7 @@ fn inferred_ctas_enforces_not_null_partition_before_publishing() {
     let mut ctx = SessionContext::new();
     ctx.apply_workspace_text(
         &format!(
-            "[defaults]\nuse='lake'\n[catalogs.lake]\ntype='directory'\nuri={}\nread_only=false",
+            "[defaults]\ncatalog='lake'\n[catalogs.lake]\ntype='directory'\nuri={}\nread_only=false",
             serde_json::to_string(root.path()).unwrap()
         ),
         TrustPosture::TrustedHost,

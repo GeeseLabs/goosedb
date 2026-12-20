@@ -32,9 +32,9 @@ fn command(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
     cmd.env("HOME", home)
         .env_remove("GOOSE_WORKSPACE")
-        .env_remove("GOOSE_ENDPOINT")
+        .env_remove("GOOSE_CONNECT")
         .env_remove("GOOSE_TOKEN")
-        .env_remove("GOOSE_WAREHOUSE");
+        .env_remove("GOOSE_CATALOG");
     crate::common::clear_agent_env(&mut cmd);
     cmd
 }
@@ -68,26 +68,8 @@ fn local_scan_samples_reach_sql_and_cli_profiles() {
     std::fs::write(&path, "qty\n1\n2\n3\n").unwrap();
     let sql = format!("SELECT SUM(qty) FROM '{}'", path.display());
     let run = |args: &[&str]| checked_output(command(&home.0).args(args).output().unwrap());
-    let exported = home.0.join("operators.html");
-    let output = run(&[
-        "sql",
-        "--no-workspace",
-        "--perf",
-        "--export",
-        exported.to_str().unwrap(),
-        "--format",
-        "json",
-        &sql,
-    ]);
+    let output = run(&["sql", "--no-workspace", "--perf", "--format", "json", &sql]);
     let json: Value = serde_json::from_str(&output).unwrap();
-    let report = std::fs::read_to_string(exported).unwrap();
-    let (_, data) = report
-        .split_once("<script id=\"goose-profile\" type=\"application/json\">")
-        .unwrap();
-    let exported: Value = serde_json::from_str(data.split_once("</script>").unwrap().0).unwrap();
-    assert_eq!(exported["sql"], sql);
-    assert_eq!(exported["profile"], json["profile"]);
-    assert!(exported.get("rows").is_none());
     fn scan(node: &Value) -> Option<&Value> {
         node["metrics"]
             .get("scan_timing")
@@ -122,7 +104,7 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
     let run = |args: &[&str]| {
         checked_output(
             command(&home.0)
-                .env("GOOSE_ENDPOINT", &endpoint)
+                .env("GOOSE_CONNECT", &endpoint)
                 .args(args)
                 .output()
                 .unwrap(),
@@ -139,7 +121,7 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
         "show",
         id,
         "--no-config",
-        "--endpoint",
+        "--connect",
         &endpoint,
     ]))
     .unwrap();
@@ -165,7 +147,7 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
     assert_eq!(cancelled["job_id"], pending.trim());
     let mut waiter = ServerGuard(
         command(&home.0)
-            .env("GOOSE_ENDPOINT", &endpoint)
+            .env("GOOSE_CONNECT", &endpoint)
             .args(["job", "wait", pending.trim()])
             .spawn()
             .unwrap(),
@@ -210,7 +192,7 @@ fn detach_rejects_empty_and_multi_statement_scripts_before_submission() {
             cmd.args([
                 "sql",
                 "--no-config",
-                "--endpoint",
+                "--connect",
                 "http://127.0.0.1:1",
                 "--detach",
             ]);
@@ -248,7 +230,7 @@ async fn job_result_reports_expiry_after_result_file_is_removed() {
     let id = job["job_id"].as_str().unwrap().to_string();
     let run = |op| {
         command(&home.0)
-            .env("GOOSE_ENDPOINT", &endpoint)
+            .env("GOOSE_CONNECT", &endpoint)
             .args(["job", op, &id])
             .output()
             .unwrap()
@@ -272,13 +254,13 @@ async fn remote_workspace_selects_operator_mount_for_durable_ddl() {
     let warehouse = home.0.join("warehouse");
     std::fs::create_dir(&warehouse).unwrap();
     let startup = home.0.join("Goosefile");
-    std::fs::write(&startup, "[defaults]\nuse='main'").unwrap();
+    std::fs::write(&startup, "[defaults]\ncatalog='main'").unwrap();
     let (_server, endpoint) = start_server(command(&home.0), &[warehouse.to_str().unwrap()]);
     let output = checked_output(
         command(&home.0)
             .args([
                 "sql",
-                "--endpoint",
+                "--connect",
                 &endpoint,
                 "-w",
                 startup.to_str().unwrap(),
@@ -319,7 +301,7 @@ dataset="tpch""#,
     let mut cli = ServerGuard(
         command(&home.0)
             .args([
-                "--endpoint",
+                "--connect",
                 &endpoint,
                 "sql",
                 "--format",
@@ -393,7 +375,7 @@ async fn server_reloads_workspace_atomically_and_allows_a_fresh_confined_databas
     let bootstrap = |name| {
         format!(
             r#"[defaults]
-use="db"
+catalog="db"
 [catalogs.db]
 type="directory"
 uri="{}"
@@ -424,7 +406,7 @@ dataset="market""#,
         .unwrap();
     let body: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(result_rows(&query, &body).await[0][0], 42);
-    std::fs::write(&init, "[defaults]\nuse='missing'").unwrap();
+    std::fs::write(&init, "[defaults]\ncatalog='missing'").unwrap();
     signal(&server, "-HUP");
     let response = http_post_json(&query, &json!({"sql":"SELECT id FROM items"}))
         .await
@@ -460,7 +442,7 @@ async fn control_c_cancels_remote_sql_job() {
         "SELECT SUM(a.n * b.n * c.n) FROM numbers a CROSS JOIN numbers b CROSS JOIN numbers c";
     let mut cli = ServerGuard(
         command(&home.0)
-            .args(["sql", "--endpoint", &endpoint, "-c", sql])
+            .args(["sql", "--connect", &endpoint, "-c", sql])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -518,7 +500,7 @@ async fn remote_temp_mutations_fail_and_local_temp_tables_work() {
         "CALL load_sample('telemetry',sf=0,format='memory')",
     ] {
         let output = command(&fixture.0)
-            .args(["sql", "--endpoint", &endpoint, "-c", sql])
+            .args(["sql", "--connect", &endpoint, "-c", sql])
             .output()
             .unwrap();
         assert!(!output.status.success(), "{sql}");
@@ -561,15 +543,15 @@ read_only=false"#,
         let mut remote = command(&home.0);
         remote.current_dir(&home.0);
         if via_env {
-            remote.env("GOOSE_ENDPOINT", &endpoint);
+            remote.env("GOOSE_CONNECT", &endpoint);
         } else {
-            remote.args(["--endpoint", &endpoint]);
+            remote.args(["--connect", &endpoint]);
         }
         checked_output(remote.arg("SHOW DATABASES").output().unwrap());
     }
     for via_env in [false, true] {
         let mut remote = command(&home.0);
-        remote.current_dir(&home.0).args(["--endpoint", &endpoint]);
+        remote.current_dir(&home.0).args(["--connect", &endpoint]);
         if via_env {
             remote.env("GOOSE_WORKSPACE", "./Goosefile");
         } else {
@@ -602,7 +584,7 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
     std::fs::create_dir(&worker).unwrap();
     std::fs::write(
         config.join("Goosefile"),
-        "[catalogs.db]\ntype='directory'\nuri='./store'\nread_only=false\n[defaults]\nuse='db'",
+        "[catalogs.db]\ntype='directory'\nuri='./store'\nread_only=false\n[defaults]\ncatalog='db'",
     )
     .unwrap();
     let input = project.0.join("input.jsonl");
@@ -680,9 +662,9 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
             .unwrap();
         let error: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(response.status, 400, "{error}");
-        assert_eq!(error["error_code"], "invalid_sql");
+        assert_eq!(error["error"]["code"], "invalid_sql");
         assert!(
-            error["error"]
+            error["error"]["message"]
                 .as_str()
                 .unwrap()
                 .contains("absolute shared path"),
@@ -697,7 +679,7 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
 
     let query = |sql: &str| {
         let out = command(&project.0)
-            .args(["--endpoint", &endpoint, "--format", "json", sql])
+            .args(["--connect", &endpoint, "--format", "json", sql])
             .output()
             .unwrap();
         serde_json::from_str::<Value>(&checked_output(out)).unwrap()
@@ -874,7 +856,7 @@ fn flock_profiles_and_client_rejects_removed_size_flags() {
     let home = CliFixture::new();
     let run = |args: &[&str]| {
         command(&home.0)
-            .env_remove("GOOSE_CONNECTION")
+            .env_remove("GOOSE_CONNECT")
             .current_dir(&home.0)
             .args(args)
             .output()
@@ -922,7 +904,7 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     let home = CliFixture::new();
     let run = |args: &[&str]| {
         command(&home.0)
-            .env_remove("GOOSE_CONNECTION")
+            .env_remove("GOOSE_CONNECT")
             .current_dir(&home.0)
             .args(args)
             .output()
@@ -959,7 +941,8 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
         "flock",
         "status",
         "analytics-pool",
-        "--json",
+        "--format",
+        "json",
     ])))
     .unwrap();
     assert_eq!(status["coordinator_id"], coordinator_id);
@@ -968,8 +951,8 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
 
     // EXPLAIN PLACEMENT works cleanly when targeting a Flock directly.
     let explain: Value = serde_json::from_str(&checked_output(run(&[
-        "--flock",
-        "analytics-pool",
+        "--connect",
+        "flock://analytics-pool",
         "EXPLAIN PLACEMENT SELECT 1",
     ])))
     .unwrap();
@@ -1002,11 +985,11 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     ]));
     assert!(placement.contains(&flock_endpoint), "{placement}");
 
-    // Join the Flock with --flock, detach with --format json, preview a bounded page,
+    // Join the Flock with --connect flock://..., detach with --format json, preview a bounded page,
     // verify compact job show, coordinator affinity rejection, and remote chaining via --input.
     let detached: Value = serde_json::from_str(&checked_output(run(&[
-        "--flock",
-        "analytics-pool",
+        "--connect",
+        "flock://analytics-pool",
         "--detach",
         "--format",
         "json",
@@ -1019,8 +1002,8 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     // Compact `goose job wait` omits bulky plans/profiles by default.
     let compact_wait: Value = serde_json::from_str(&checked_output(run(&[
         "job",
-        "--flock",
-        "analytics-pool",
+        "--connect",
+        "flock://analytics-pool",
         "--coordinator-id",
         &coordinator_id,
         "wait",
@@ -1033,8 +1016,8 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     // JSON preview includes pagination metadata (offset, limit, total_job_rows, has_more).
     let preview_json: Value = serde_json::from_str(&checked_output(run(&[
         "job",
-        "--flock",
-        "analytics-pool",
+        "--connect",
+        "flock://analytics-pool",
         "--coordinator-id",
         &coordinator_id,
         "preview",
@@ -1057,8 +1040,8 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     // Wrong coordinator ID must be rejected cleanly with HTTP 409 details.
     let bad = run(&[
         "job",
-        "--flock",
-        "analytics-pool",
+        "--connect",
+        "flock://analytics-pool",
         "--coordinator-id",
         "wrong-coordinator",
         "show",
@@ -1068,8 +1051,8 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
 
     let input_arg = format!("prior={job_id}");
     let followup_out = checked_output(run(&[
-        "--flock",
-        "analytics-pool",
+        "--connect",
+        "flock://analytics-pool",
         "--input",
         &input_arg,
         "--coordinator-id",
@@ -1091,7 +1074,7 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     .unwrap();
     assert_eq!(stopped["state"], "Stopped");
     let after: Value =
-        serde_json::from_str(&checked_output(run(&["flock", "ls", "--json"]))).unwrap();
+        serde_json::from_str(&checked_output(run(&["flock", "ls", "--format", "json"]))).unwrap();
     assert_eq!(after.as_array().unwrap().len(), 0);
 }
 
@@ -1224,17 +1207,17 @@ dataset="market""#,
         .unwrap();
     assert_eq!(bad_scope.status, 400);
     assert_eq!(
-        serde_json::from_slice::<Value>(&bad_scope.body).unwrap()["error_code"],
+        serde_json::from_slice::<Value>(&bad_scope.body).unwrap()["error"]["code"],
         "invalid_request"
     );
     std::fs::write(&config, valid).unwrap();
-    std::fs::write(&workspace, "[defaults]\nuse='missing'").unwrap();
+    std::fs::write(&workspace, "[defaults]\ncatalog='missing'").unwrap();
     let bad_ws = http_request("POST", &reload, None, &client_a)
         .await
         .unwrap();
     assert_eq!(bad_ws.status, 400);
     assert_eq!(
-        serde_json::from_slice::<Value>(&bad_ws.body).unwrap()["error_code"],
+        serde_json::from_slice::<Value>(&bad_ws.body).unwrap()["error"]["code"],
         "invalid_request"
     );
     let old = http_request("GET", &tables, None, &client_a).await.unwrap();
@@ -1266,7 +1249,7 @@ dataset="market""#,
         .unwrap();
     assert_eq!(bad_body.status, 400);
     assert_eq!(
-        serde_json::from_slice::<Value>(&bad_body.body).unwrap()["error_code"],
+        serde_json::from_slice::<Value>(&bad_body.body).unwrap()["error"]["code"],
         "invalid_request"
     );
     let response = http_request("POST", &reload, Some(b"{}"), &client_a)
@@ -1350,7 +1333,7 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
         "sql",
         "--config",
         config,
-        "--connection",
+        "--connect",
         "sg",
         "--detach",
         "--tag",
@@ -1367,13 +1350,13 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
     assert_eq!(entry["tag"], "answer");
     assert!(!history.contains("SELECT"));
 
-    // The reference carries the connection, so no --connection is needed.
+    // The reference carries the connection, so no --connect is needed.
     let wait: Value =
         serde_json::from_str(&run(&["job", "--config", config, "wait", reference])).unwrap();
     assert_eq!(wait["state"], "SUCCEEDED");
     assert_eq!(
         run(&[
-            "job", "--config", config, "--tag", "answer", "result", "--format", "jsonl"
+            "job", "--config", config, "result", "@answer", "--format", "jsonl"
         ])
         .trim(),
         r#"{"n":42}"#
@@ -1397,7 +1380,7 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
             "sql",
             "--config",
             config,
-            "--connection",
+            "--connect",
             "sg",
             "--input",
             "prior=@answer",
@@ -1415,7 +1398,7 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
             "job",
             "--config",
             config,
-            "--endpoint",
+            "--connect",
             &endpoint,
             "show",
             "@answer",
@@ -1510,7 +1493,7 @@ async fn server_access_policies_dir_enforces_deny_by_default_and_hot_reloads() {
     .unwrap();
     std::fs::write(
         policies_dir.join("01-finance.toml"),
-        "[catalogs.finance]\nallow_roles = [\"analyst\"]\n",
+        "[access.catalogs.finance]\nallow_roles = [\"analyst\"]\n",
     )
     .unwrap();
     let server_toml = home.0.join("server.toml");
@@ -1570,7 +1553,7 @@ scopes = ["cluster:admin", "query:read"]
     // 2. Add a second policy fragment and hot-reload via POST /api/v1/cluster/reload.
     std::fs::write(
         policies_dir.join("02-marketing.toml"),
-        "[catalogs.marketing]\nallow_roles = [\"analyst\"]\n",
+        "[access.catalogs.marketing]\nallow_roles = [\"analyst\"]\n",
     )
     .unwrap();
     let reload = http_request(
@@ -1605,11 +1588,36 @@ scopes = ["cluster:admin", "query:read"]
     assert!(body["catalogs"]["marketing"].is_array(), "{body}");
     assert!(body["catalogs"].get("sample").is_none(), "{body}");
 
-    // 3. Duplicate catalog rule across policy files fails reload atomically without disrupting live
+    // 3. Bare `[catalogs.<name>]` without `[access.catalogs.<name>]` is rejected on reload.
+    std::fs::write(
+        policies_dir.join("03-bare-invalid.toml"),
+        "[catalogs.marketing]\nallow_roles = [\"other\"]\n",
+    )
+    .unwrap();
+    let bare_reload = http_request(
+        "POST",
+        &reload_url,
+        Some(b"{}"),
+        &[
+            ("Authorization", "Bearer admin-secret-token"),
+            ("Content-Type", "application/json"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bare_reload.status,
+        400,
+        "{:?}",
+        String::from_utf8_lossy(&bare_reload.body)
+    );
+    std::fs::remove_file(policies_dir.join("03-bare-invalid.toml")).unwrap();
+
+    // 4. Duplicate catalog rule across policy files fails reload atomically without disrupting live
     //    traffic.
     std::fs::write(
         policies_dir.join("03-duplicate.toml"),
-        "[catalogs.finance]\nallow_roles = [\"other\"]\n",
+        "[access.catalogs.finance]\nallow_roles = [\"other\"]\n",
     )
     .unwrap();
     let bad_reload = http_request(

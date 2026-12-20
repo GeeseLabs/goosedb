@@ -133,8 +133,8 @@ read_epoch() {
 }
 read_epoch
 url=http://127.0.0.1:8080
-job_id=$(goose sql --no-config --endpoint "$url" --detach -c 'SELECT 155 AS total')
-goose job --no-config --endpoint "$url" wait "$job_id"
+job_id=$(goose sql --no-config --connect "$url" --detach -c 'SELECT 155 AS total')
+goose job --no-config --connect "$url" wait "$job_id"
 ```
 
 Press Ctrl+C in terminal one. Wait for the process to exit and rerun the same
@@ -143,7 +143,7 @@ by the original job ID without resubmitting the SQL.
 
 ```bash
 read_epoch
-goose job --no-config --endpoint "$url" result "$job_id" --format jsonl
+goose job --no-config --connect "$url" result "$job_id" --format jsonl
 ```
 
 ## 3. Zero-Downtime Upgrades & Worker Protocol Compatibility

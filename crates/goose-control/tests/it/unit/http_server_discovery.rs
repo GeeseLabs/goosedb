@@ -63,9 +63,9 @@ async fn catalog_names_round_trip_with_variant_paths() {
         let payload = columns.iter().find(|c| c["name"] == "payload").unwrap();
         assert_eq!(payload["data_type"], "VARIANT");
         let paths = &payload["observed_paths"];
-        assert_eq!(paths["request.method"], "UTF8");
-        assert_eq!(paths["response.status"], "INT64");
-        assert_eq!(paths["tags"], "ARRAY<UTF8>");
+        assert_eq!(paths["request.method"], "VARCHAR");
+        assert_eq!(paths["response.status"], "BIGINT");
+        assert_eq!(paths["tags"], "ARRAY<VARCHAR>");
     }
 }
 
@@ -103,7 +103,7 @@ async fn samples_are_bounded_and_names_are_literal() {
         "tables/events%3BSELECT%201/sample",
     ] {
         assert_eq!(
-            get(&control, target, 404).await["error_code"],
+            get(&control, target, 404).await["error"]["code"],
             "table_not_found"
         );
     }
@@ -123,7 +123,7 @@ async fn each_variant_column_has_its_own_paths_and_sampling_is_optional() {
         .register_memory("items", data.schema, data.batches);
     let body = get(&control, "tables/items", 200).await;
     assert_eq!(body["columns"][0]["observed_paths"], json!({"x":"BOOLEAN"}));
-    assert_eq!(body["columns"][2]["observed_paths"], json!({"y":"INT64"}));
+    assert_eq!(body["columns"][2]["observed_paths"], json!({"y":"BIGINT"}));
 
     let response = describe_table_for_test(&control, "items", || {
         QueryDeadline::after_ms(Some(0)).enter()

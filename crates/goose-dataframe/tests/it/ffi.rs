@@ -337,7 +337,7 @@ fn every_entrypoint_rejects_hostile_handles_strings_and_sizes() {
             assert!(!goose_session_last_error(session).is_null());
         }
         assert_eq!(
-            goose_session_apply_workspace(session, c"[defaults]\nuse='sample.tpch'".as_ptr()),
+            goose_session_apply_workspace(session, c"[defaults]\ncatalog='sample.tpch'".as_ptr()),
             0
         );
         assert!(goose_session_last_error(session).is_null());

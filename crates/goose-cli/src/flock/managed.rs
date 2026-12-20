@@ -15,7 +15,7 @@
 //! Managed local Flocks: shared loopback pools configured with physical resources
 //! (`--threads`, `--memory-limit`, optional `--profile`) and elasticity (`--min-workers`,
 //! `--max-workers`, `--idle-secs`). Any CLI, Python, or Goosefile session joins via
-//! `--flock <name>` / `connect(flock=...)` and leaves at any time.
+//! `--connect flock://<name>` / `connect(flock=...)` and leaves at any time.
 
 use std::fs;
 use std::path::Path;
@@ -89,12 +89,13 @@ fn flocks_root() -> PathBuf {
     if let Some(dir) = config::non_empty_env("GOOSE_FLOCK_DIR") {
         return PathBuf::from(dir);
     }
-    if let Some(cache) = config::non_empty_env("XDG_CACHE_HOME") {
-        return PathBuf::from(cache).join("goose").join("flocks");
+    if let Some(state) = config::non_empty_env("XDG_STATE_HOME") {
+        return PathBuf::from(state).join("goose").join("flocks");
     }
     if let Some(home) = config::non_empty_env("HOME") {
         return PathBuf::from(home)
-            .join(".cache")
+            .join(".local")
+            .join("state")
             .join("goose")
             .join("flocks");
     }
@@ -173,14 +174,15 @@ fn read_live_record(name: &str) -> Option<FlockRecord> {
     }
 }
 
-/// Look up a running local managed Flock by name for `--flock <name>` and Goosefile mounts.
+/// Look up a running local managed Flock by name for `--connect flock://<name>` and Goosefile
+/// mounts.
 pub(crate) fn lookup_live(name: &str) -> Option<(String, PathBuf)> {
     let record = read_live_record(name)?;
     Some((record.endpoint, record.reader_token_file))
 }
 
-fn wants_json(json: bool, format: Option<FlockOutputFormat>) -> bool {
-    json || matches!(format, Some(FlockOutputFormat::Json))
+fn wants_json(format: Option<FlockOutputFormat>) -> bool {
+    matches!(format, Some(FlockOutputFormat::Json))
 }
 
 pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliError> {
@@ -191,10 +193,9 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             memory_limit,
             min_workers,
             max_workers,
-            json,
             format,
         } => show_profiles(
-            wants_json(json, format),
+            wants_json(format),
             profile.as_deref(),
             threads,
             memory_limit,
@@ -210,7 +211,6 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             max_workers,
             idle_secs,
             workspace,
-            json,
             format,
         } => {
             start_flock(StartFlockArgs {
@@ -222,17 +222,13 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 max_workers,
                 idle_secs,
                 workspace,
-                json: wants_json(json, format),
+                json: wants_json(format),
             })
             .await
         }
-        FlockCommand::Ls { json, format } => list_flocks(wants_json(json, format)),
-        FlockCommand::Status { name, json, format } => {
-            status_flock(&name, wants_json(json, format)).await
-        }
-        FlockCommand::Down { name, json, format } => {
-            stop_flock(&name, wants_json(json, format)).await
-        }
+        FlockCommand::Ls { format } => list_flocks(wants_json(format)),
+        FlockCommand::Status { name, format } => status_flock(&name, wants_json(format)).await,
+        FlockCommand::Down { name, format } => stop_flock(&name, wants_json(format)).await,
         FlockCommand::ServeInternal {
             name,
             profile,
@@ -376,7 +372,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
                 format!("idle {}s", record.idle_secs)
             };
             return stdout_line(format_args!(
-                "Flock '{}' running at {} (coordinator {}, {} threads, {} memory/node, workers {}..{}, {}). Join with: goose --flock {}",
+                "Flock '{}' running at {} (coordinator {}, {} threads, {} memory/node, workers {}..{}, {}). Join with: goose --connect flock://{}",
                 record.name,
                 record.endpoint,
                 record.coordinator_id,

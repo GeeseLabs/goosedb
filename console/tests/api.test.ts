@@ -16,7 +16,18 @@ function respond(t: TestContext, status: number, body: string, contentType = "ap
 }
 
 test("JSON error details become typed ApiErrors", async (t) => {
-  respond(t, 400, JSON.stringify({ error: "Unknown column <b>", error_code: "invalid_sql", sql_location: { offset: 7 } }));
+  respond(
+    t,
+    400,
+    JSON.stringify({
+      error: {
+        code: "invalid_sql",
+        message: "Unknown column <b>",
+        retryable: false,
+        sql_location: { primary: { start: 7, end: 10 } },
+      },
+    }),
+  );
   const error = await api.submitJob({ sql: "SELECT <b>" }).then(
     () => assert.fail("accepted"),
     (e: unknown) => e,
@@ -25,7 +36,7 @@ test("JSON error details become typed ApiErrors", async (t) => {
   assert.equal(error.status, 400);
   assert.equal(error.code, "invalid_sql");
   assert.equal(error.message, "Unknown column <b>");
-  assert.deepEqual(error.location, { offset: 7 });
+  assert.deepEqual(error.location, { primary: { start: 7, end: 10 } });
 });
 
 test("non-JSON error pages are reported briefly", () => {

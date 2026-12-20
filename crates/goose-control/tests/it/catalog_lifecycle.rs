@@ -121,7 +121,7 @@ read_only=false"#,
             mount.display()
         ),
     );
-    crate::common::edit_workspace(&session, "[defaults]\nuse='main'");
+    crate::common::edit_workspace(&session, "[defaults]\ncatalog='main'");
     writer
         .execute_sql(
             &format!(

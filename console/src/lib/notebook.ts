@@ -56,7 +56,7 @@ export function collectWorkspaceTableNames(
   workspacePlan: WorkspacePlan | null,
 ): Set<string> {
   const names = new Set<string>();
-  const activeDb = workspacePlan?.database?.toLowerCase() ?? null;
+  const activeDb = workspacePlan?.catalog?.toLowerCase() ?? null;
   if (catalog) {
     for (const t of catalog.tables) {
       const full = t.name.toLowerCase();

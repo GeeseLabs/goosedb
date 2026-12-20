@@ -5,7 +5,7 @@ description: goose 命令行工具的 7 个子命令概览、管道与输出模�
 
 # CLI 与交互式 REPL
 
-`goose` 单体可执行文件集成了本地进程内查询、交互式终端 REPL、远程异步作业管理、离线 `Goosefile` 校验以及无状态集群节点启动能力。本地模式直接在当前进程内执行 SQL（`Ctrl-C` 立即取消）；传入 `--endpoint` 或设置 `GOOSE_ENDPOINT` 时则通过 Arrow IPC 连接远程 Coordinator。
+`goose` 单体可执行文件集成了本地进程内查询、交互式终端 REPL、远程异步作业管理、离线 `Goosefile` 校验以及无状态集群节点启动能力。本地模式直接在当前进程内执行 SQL（`Ctrl-C` 立即取消）；传入 `--connect` 或设置 `GOOSE_CONNECT` 时则通过 Arrow IPC 连接远程 Coordinator。
 
 ## 7 个子命令与位置简写
 
@@ -26,7 +26,7 @@ description: goose 命令行工具的 7 个子命令概览、管道与输出模�
 ```sh
 goose "CALL tpch(6)"                                                  # 进程内执行单条 SQL
 goose app.goose "SELECT COUNT(*) FROM daily_events"                   # 打开或创建 .goose 数据库后执行
-goose --endpoint http://127.0.0.1:8080 --token "$TOKEN" "CALL tpch(6)" # 提交至远程 Coordinator
+goose --connect http://127.0.0.1:8080 --token "$TOKEN" "CALL tpch(6)" # 提交至远程 Coordinator
 goose workspace check                  # CI 离线校验 Goosefile
 ```
 
@@ -35,7 +35,7 @@ goose workspace check                  # CI 离线校验 Goosefile
 连接远程 Coordinator 时，`goose sql --detach` 会在服务端接收语句后立即向 `stdout` 输出作业引用并退出，随后可在任意终端通过 `goose job` 追踪状态或拉取结果：
 
 ```sh
-export GOOSE_ENDPOINT=http://127.0.0.1:8080
+export GOOSE_CONNECT=http://127.0.0.1:8080
 export GOOSE_TOKEN=goose-dev-token
 
 job_id=$(goose sql --detach "CALL tpch(6)")
@@ -46,7 +46,7 @@ goose job result "$job_id" --format jsonl
 通过命名连接或 Flock 提交时，`--detach` 输出 `<connection>:<job_id>`，后续命令无需再传连接参数。`@last` 指最近一次提交，`--tag` 为提交命名。用 `goose job sql` 在 Coordinator 上二次查询保留结果，或用 `job('<ref>')` 读取本地缓存的 `.goose` 副本并与本地数据关联：
 
 ```sh
-goose sql --flock analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
+goose sql --connect flock://analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
 goose job wait @daily
 goose job sql @daily "SELECT count(*) FROM prior"
 goose sql -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
@@ -75,7 +75,7 @@ goose sql -f - --format csv < report.sql > report.csv
 
 本地 `goose sql` 默认按顺序自动发现当前文件目录下的 `./Goosefile`  或其 TOML、YAML、JSON 变体（`--no-workspace` 可禁用自动发现；远程 SQL 与 `goose serve` 绝不隐式加载 `./Goosefile`，须显式传入 `-w Goosefile`）。
 
-客户端配置按以下顺序叠加（后者覆盖前者）：内置默认值 → `/etc/goose/config.toml` → `~/.config/goose/config.toml` → `./goose.toml` → `--config FILE` → `GOOSE_*` 环境变量 → 命令行参数。你可在用户配置文件中声明命名连接并通过 `goose sql --connection prod` 切换，并用 `goose config show` 核对实际生效值：
+客户端配置按以下顺序叠加（后者覆盖前者）：内置默认值 → `/etc/goose/config.toml` → `~/.config/goose/config.toml` → `./goose.toml` → `--config FILE` → `GOOSE_*` 环境变量 → 命令行参数。你可在用户配置文件中声明命名连接并通过 `goose sql --connect prod` 切换，并用 `goose config show` 核对实际生效值：
 
 ```toml
 [execution]
@@ -115,19 +115,16 @@ REPL 历史默认以 `0600` 权限保存在 `~/.goose_history`（可通过 `GOOS
 - [CLI 完整参数参考 (EN)](../../reference/cli.md) — `goose sql`、`goose serve`、`goose worker` 等全部子命令的完整参数、环境变量与 `config.toml` 键名对照表。
 - [查询剖析与执行流回放](./profiling.md) — 使用 `EXPLAIN ANALYZE`、`goose perf` 与执行流采样定位性能瓶颈。
 
-## 检查数据和导出查询证据
+## 检查数据与结构化代理输出
 
 ```sh
 goose inspect ./sales.parquet --sample 3
 goose inspect lake.orders -w Goosefile.toml --format agent
-goose sql --format agent --evidence-out ./run-01 -c "SELECT id FROM orders ORDER BY id"
 ```
 
-`inspect` 支持 Parquet、CSV、JSON、JSONL、NDJSON、`.goose`、本地目录和工作区中的表或视图。检查会分批扫描完整数据，统计行数、空值比例和极值。`--sample` 只限制整个目标的预览行数，默认 5，设为 0 可省略样本。
+`inspect` 支持 Parquet、CSV、JSON、JSONL、NDJSON、`.goose`、本地目录、远程 URI 和工作区中的表或视图。检查会分批扫描完整数据，统计行数、空值比例和极值。`--sample` 只限制整个目标的预览行数，默认 5，设为 0 可省略样本。
 
 批量查询使用 `--format agent` 时，每条查询输出一个紧凑 JSON 对象。按 `schema` 顺序读取 `rows` 中的值。预览最多返回 100 行，`row_count` 为完整行数，`returned_rows` 为预览行数，`truncated` 标记截断，`summary` 给出执行摘要。
-
-`--evidence-out` 仅接受一条前台 SQL。指定已存在父目录下的新目录，客户端通过重命名一次性发布 `query.sql`、`metadata.json` 和包含全部结果的 `rows.jsonl`。导出会拒绝已存在的目标、父目录跳转、符号链接及识别到的凭据标记。请勿将机密数据选入结果集。
 
 ## 复用草稿和批量执行
 
