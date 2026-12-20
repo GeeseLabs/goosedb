@@ -194,6 +194,9 @@ pub mod serve {
 pub mod sql {
     pub use crate::sql::LocalSql;
 }
+pub mod ui {
+    pub use crate::ui::resolve_ui_config;
+}
 pub mod worker {
     pub use crate::worker::connect_tunnel_seeds;
     pub use crate::worker::resolve_worker_config;

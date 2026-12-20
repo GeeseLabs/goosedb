@@ -30,7 +30,7 @@ use crate::platform::derive_memory_envelope;
 use crate::platform::open_cache;
 use crate::platform::resolve_cache_settings;
 use crate::platform::resolve_drain_timeout;
-use crate::platform::resolve_idle_exit_secs;
+use crate::platform::resolve_idle_exit;
 use crate::platform::resolve_scratch_dir;
 use crate::platform::resolve_size;
 use crate::platform::resolve_threads;
@@ -82,8 +82,7 @@ pub fn resolve_worker_config(
             "1" | "true" | "yes" | "on"
         )
     });
-    let idle_exit = resolve_idle_exit_secs(args.idle_exit_secs, file.server.idle_exit_secs)?
-        .map(Duration::from_secs);
+    let idle_exit = resolve_idle_exit(args.idle_exit_secs, file.server.idle_exit_secs)?;
     let drain_timeout =
         resolve_drain_timeout(args.drain_timeout_secs, file.server.drain_timeout_secs)?;
 
@@ -100,7 +99,7 @@ pub fn resolve_worker_config(
 }
 
 pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
-    let server_file = ServerConfigFile::load(args.config.as_deref())?;
+    let server_file = config::layers::Settings::load(&args.files, true)?.file;
     let resolved = resolve_worker_config(&args, &server_file)?;
 
     if let Some(scratch) = &resolved.scratch_dir {

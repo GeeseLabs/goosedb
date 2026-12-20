@@ -14,6 +14,7 @@
 
 mod behavior {
     mod clock;
+    mod duration;
     mod entropy;
     mod error;
     mod global;

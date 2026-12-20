@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use crate::cli::ObjectCacheArgs;
 use crate::config;
 use crate::config::ByteSize;
+use crate::config::DurationSecs;
 use crate::error::CliError;
 
 pub(crate) async fn wait_for_shutdown_signal() {
@@ -102,14 +103,6 @@ fn resolve_with<T>(
     Ok(parse(env_key)?.or(toml))
 }
 
-pub(crate) fn resolve_u64(
-    cli: Option<u64>,
-    env_key: &str,
-    toml: Option<u64>,
-) -> exn::Result<Option<u64>, CliError> {
-    resolve_with(cli, env_key, toml, config::parse_env_u64)
-}
-
 pub(crate) fn resolve_usize(
     cli: Option<usize>,
     env_key: &str,
@@ -126,20 +119,30 @@ pub(crate) fn resolve_size(
     resolve_with(cli, env_key, toml, config::parse_env_size)
 }
 
-pub(crate) fn resolve_drain_timeout(
-    cli: Option<u64>,
-    toml: Option<u64>,
-) -> exn::Result<std::time::Duration, CliError> {
-    Ok(std::time::Duration::from_secs(
-        resolve_u64(cli, "GOOSE_DRAIN_TIMEOUT_SECS", toml)?.unwrap_or(25),
-    ))
+pub(crate) fn resolve_duration_secs(
+    cli: Option<DurationSecs>,
+    env_key: &str,
+    toml: Option<DurationSecs>,
+) -> exn::Result<Option<DurationSecs>, CliError> {
+    resolve_with(cli, env_key, toml, config::parse_env_duration_secs)
 }
 
-pub(crate) fn resolve_idle_exit_secs(
-    cli: Option<u64>,
-    toml: Option<u64>,
-) -> exn::Result<Option<u64>, CliError> {
-    resolve_u64(cli, "GOOSE_IDLE_EXIT_SECS", toml)
+pub(crate) fn resolve_drain_timeout(
+    cli: Option<DurationSecs>,
+    toml: Option<DurationSecs>,
+) -> exn::Result<std::time::Duration, CliError> {
+    Ok(
+        resolve_duration_secs(cli, "GOOSE_DRAIN_TIMEOUT_SECS", toml)?
+            .map(DurationSecs::as_duration)
+            .unwrap_or_else(|| std::time::Duration::from_secs(25)),
+    )
+}
+
+pub(crate) fn resolve_idle_exit(
+    cli: Option<DurationSecs>,
+    toml: Option<DurationSecs>,
+) -> exn::Result<Option<std::time::Duration>, CliError> {
+    Ok(resolve_duration_secs(cli, "GOOSE_IDLE_EXIT_SECS", toml)?.map(DurationSecs::as_duration))
 }
 
 pub(crate) fn resolve_string(

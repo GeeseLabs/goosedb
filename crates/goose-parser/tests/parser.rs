@@ -761,4 +761,15 @@ fn view_ddl_and_storage_order() {
     ] {
         assert!(parse(sql).is_err(), "{sql}");
     }
+    let ext_err = parse("CREATE EXTERNAL TABLE ext (id BIGINT) LOCATION 'data.parquet'")
+        .unwrap_err()
+        .to_string();
+    assert!(!ext_err.contains("ATTACH"), "{ext_err}");
+    assert!(
+        ext_err.contains("Goosefile.toml")
+            && ext_err.contains("REGISTER TABLE ... USING ICEBERG LOCATION")
+            && ext_err.contains("CREATE VIEW")
+            && ext_err.contains("read_<format>(...)"),
+        "{ext_err}"
+    );
 }

@@ -157,16 +157,26 @@ class LocalFlockTest(unittest.TestCase):
         with patch.dict(os.environ, GOOSE_BIN=str(self.binary)):
             with Flock(threads=1, memory_limit="256MiB") as pool:
                 with pygoose.connect(flock=pool, read_only=True) as db:
+                    self.assertTrue(db.read_only)
                     self.assertEqual(db.describe().max_workers, 0)
                     self.assertEqual(db.describe().state, "Suspended")
                     with self.assertRaisesRegex(pygoose.GooseError, "No compute binding"):
                         pygoose.connect(flock=db.name)
                     child = pool.connect(read_only=True)
+                    self.assertTrue(child.read_only)
+                    with self.assertRaisesRegex(pygoose.GooseError, "write_origin"):
+                        child.submit("SELECT 1", write_origin="override")
+                    with self.assertRaises(TypeError):
+                        pool.connect(read_only="yes")
+                    rw = pool.connect(read_only=False)
+                    self.assertFalse(rw.read_only)
+                    rw.close()
                     self.assertEqual(child.sql("SELECT 42").fetchone(), (42,))
                     self.assertEqual(db.describe().state, "Running")
                     self.assertEqual(db.describe().threads, 1)
                     self.assertEqual(db.describe().memory_limit, "256MiB")
                     with db.session() as other:
+                        self.assertTrue(other.read_only)
                         self.assertEqual(other.describe(), child.describe())
                     self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
                     child.close()

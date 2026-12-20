@@ -419,10 +419,9 @@ class Flock:
 
     def connect(self, *, read_only=False):
         """Open a borrowed session against this Flock."""
-        del read_only
         from .compute import FlockSession
 
-        return FlockSession(self)
+        return FlockSession(self, read_only=read_only)
 
     def acquire(self):
         with self._lock:

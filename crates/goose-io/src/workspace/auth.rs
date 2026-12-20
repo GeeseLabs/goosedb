@@ -161,6 +161,9 @@ pub fn compile_auth(
             props.insert("client_secret", resolve(name, client_secret, posture)?);
             "oauth2"
         }
+        // Delegated per-caller auth modes do not compile to static SecretSpecs; they attach
+        // as AuthMode::OidcSts / AuthMode::Passthrough on mounts and fail closed with
+        // AuthRequired in delegation.rs whenever no verified caller JWT is present.
         AuthSpec::OidcSts { .. } | AuthSpec::Passthrough { .. } => return Ok(None),
     };
     props.insert("type", kind.into());

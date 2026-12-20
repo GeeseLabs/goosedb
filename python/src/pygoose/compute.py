@@ -216,7 +216,9 @@ class _ManagedCliFlock:
 class FlockSession:
     """Route every statement to one trusted binding, including catalog-free SQL."""
 
-    def __init__(self, flock, compute=None):
+    def __init__(self, flock, compute=None, *, read_only=False):
+        if not isinstance(read_only, bool):
+            raise TypeError("Expected read_only to be a bool")
         if isinstance(flock, str):
             if not flock.strip():
                 raise ValueError("Expected a non-empty Flock name")
@@ -235,9 +237,14 @@ class FlockSession:
             if compute is not None:
                 raise ValueError("A Flock object already specifies its compute binding")
             self.name, self._target = flock.name, flock
+        self._read_only = read_only
         self._resources = ExitStack()
         self._closed = False
         self._last_job = None
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
 
     def _check_open(self):
         if self._closed:
@@ -262,12 +269,16 @@ class FlockSession:
             raise GooseError("This compute binding has no Flock description")
         return self._target.describe()
 
-    def session(self):
+    def session(self, *, read_only=False):
         self._check_open()
-        return FlockSession(self.name, {self.name: self._target})
+        if not isinstance(read_only, bool):
+            raise TypeError("Expected read_only to be a bool")
+        return FlockSession(self.name, {self.name: self._target}, read_only=self._read_only or read_only)
 
     def _submit(self, sql, params, mode, *, stream, limits=None, write_origin=None):
         self._check_open()
+        if self._read_only and write_origin is not None:
+            raise GooseError("Read-only Flock session does not allow write_origin")
         if not isinstance(sql, str) or not sql.strip():
             raise ValueError("Expected a SQL statement")
         sql, params = prepare(sql, params, remote=True)

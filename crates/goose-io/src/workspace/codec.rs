@@ -370,6 +370,8 @@ pub(super) fn decode_at<T: serde::de::DeserializeOwned>(
             || message.starts_with("missing field")
             || message.starts_with("duplicate field")
             || message.starts_with("Invalid max_scan_bytes")
+            || message.starts_with("Invalid max_cell_input_bytes")
+            || message.starts_with("Invalid timeout_ms")
         {
             &message
         } else {
@@ -447,27 +449,61 @@ pub(super) fn table_format<'de, D: Deserializer<'de>>(de: D) -> Result<TableForm
     serde_json::from_value(value).map_err(D::Error::custom)
 }
 
+fn parse_bsize_value(value: Value) -> Option<u64> {
+    match value {
+        Value::Number(n) => n.as_u64(),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                None
+            } else {
+                trimmed
+                    .parse::<bsize::BSize64>()
+                    .ok()
+                    .map(bsize::BSize64::bytes)
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn byte_size<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
     let Some(value) = Option::<Value>::deserialize(de)? else {
         return Ok(None);
     };
-    let bytes = value.as_u64().or_else(|| {
-        let text = value.as_str()?.trim();
-        let split = text
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(text.len());
-        let n = text[..split].parse::<u64>().ok()?;
-        let factor = match text[split..].trim().to_ascii_lowercase().as_str() {
-            "" | "b" => 1,
-            "kb" | "kib" => 1 << 10,
-            "mb" | "mib" => 1 << 20,
-            "gb" | "gib" => 1 << 30,
-            "tb" | "tib" => 1 << 40,
-            _ => return None,
-        };
-        n.checked_mul(factor)
-    });
-    bytes.map(Some).ok_or_else(|| {
+    parse_bsize_value(value).map(Some).ok_or_else(|| {
         D::Error::custom("Invalid max_scan_bytes, expected bytes or a size such as 50 GiB")
+    })
+}
+
+pub(super) fn byte_size_usize<'de, D: Deserializer<'de>>(de: D) -> Result<Option<usize>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(de)? else {
+        return Ok(None);
+    };
+    parse_bsize_value(value)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            D::Error::custom(
+                "Invalid max_cell_input_bytes, expected bytes or a size such as 128 MiB",
+            )
+        })
+}
+
+pub(super) fn duration_ms<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(de)? else {
+        return Ok(None);
+    };
+    let millis = match value {
+        Value::Number(n) => n.as_u64(),
+        Value::String(text) => goose_ir::DurationSpec::parse_millis(&text)
+            .ok()
+            .and_then(goose_ir::DurationSpec::checked_millis),
+        _ => None,
+    };
+    millis.map(Some).ok_or_else(|| {
+        D::Error::custom(
+            "Invalid timeout_ms, expected milliseconds or a duration such as 500ms, 30s, or 5m",
+        )
     })
 }

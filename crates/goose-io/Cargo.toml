@@ -40,6 +40,7 @@ asyncband = { workspace = true, features = ["once-cell"] }
 aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
+bsize = { workspace = true }
 bytes = { workspace = true }
 cache2 = { workspace = true }
 crc32fast = { workspace = true }

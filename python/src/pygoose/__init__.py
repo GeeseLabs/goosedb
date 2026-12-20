@@ -488,7 +488,7 @@ def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_thre
             raise ValueError("A Flock uses the workspace and credentials of its compute binding")
         from .compute import FlockSession
 
-        return FlockSession(flock, compute)
+        return FlockSession(flock, compute, read_only=read_only)
     if isinstance(uri, str) and uri.startswith(("http://", "https://")):
         if any(v is not None for v in (memory_limit_bytes, num_threads, scratch_dir, compute)) or read_only or not allow_local_paths:
             raise ValueError("Embedded session options cannot be applied to a remote coordinator")

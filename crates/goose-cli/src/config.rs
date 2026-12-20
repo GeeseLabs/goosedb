@@ -123,6 +123,111 @@ impl<'de> Deserialize<'de> for ByteSize {
     }
 }
 
+/// Human-readable whole-second duration setting backed by `goose_ir::DurationSpec`,
+/// accepting bare integer seconds as well as explicit duration units (`30s`, `5m`, `24h`,
+/// or whole-second millisecond values like `1000ms`). Sub-second remainders are rejected
+/// so `*_secs` settings never silently truncate to `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DurationSecs(pub goose_ir::DurationSpec);
+
+impl DurationSecs {
+    pub const fn from_secs(secs: u64) -> Self {
+        Self(goose_ir::DurationSpec::from_secs(secs))
+    }
+
+    pub const fn as_duration(self) -> std::time::Duration {
+        self.0.as_duration()
+    }
+
+    pub const fn as_secs(self) -> u64 {
+        self.0.as_secs()
+    }
+
+    pub fn checked_millis(self) -> Option<u64> {
+        self.0.checked_millis()
+    }
+
+    fn parse_whole_secs(raw: &str) -> Result<Self, String> {
+        let spec = goose_ir::DurationSpec::parse_secs(raw).map_err(|err| err.to_string())?;
+        if !spec.is_whole_secs() {
+            return Err(format!(
+                "invalid duration '{raw}': must be a whole number of seconds (for example '30s', '5m', '24h', or integer seconds)"
+            ));
+        }
+        Ok(Self(spec))
+    }
+}
+
+impl From<u64> for DurationSecs {
+    fn from(secs: u64) -> Self {
+        Self::from_secs(secs)
+    }
+}
+
+impl FromStr for DurationSecs {
+    type Err = CliError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse_whole_secs(raw).map_err(CliError::invalid_arg)
+    }
+}
+
+impl fmt::Display for DurationSecs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Serialize for DurationSecs {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_u64(self.0.as_secs())
+    }
+}
+
+impl<'de> Deserialize<'de> for DurationSecs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DurationSecsVisitor;
+
+        impl serde::de::Visitor<'_> for DurationSecsVisitor {
+            type Value = DurationSecs;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "an integer number of seconds or a whole-second duration string such as '30s' or '5m'",
+                )
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(DurationSecs::from_secs(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                u64::try_from(value)
+                    .map(DurationSecs::from_secs)
+                    .map_err(|_| E::custom("duration cannot be negative"))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                DurationSecs::parse_whole_secs(value).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(DurationSecsVisitor)
+    }
+}
+
 /// Resolved coordinator URL and bearer credential.
 pub struct CoordinatorTarget {
     pub endpoint: String,
@@ -362,13 +467,13 @@ pub struct ServerSection {
     pub state_uri: Option<String>,
     pub job_store_tier: Option<String>,
     pub worker_transport: Option<WorkerTransportArg>,
-    pub default_timeout_secs: Option<u64>,
+    pub default_timeout_secs: Option<DurationSecs>,
     pub default_max_scan: Option<ByteSize>,
     pub max_cell_input_rows: Option<usize>,
     pub max_cell_input_bytes: Option<ByteSize>,
     pub notebooks_dir: Option<PathBuf>,
-    pub drain_timeout_secs: Option<u64>,
-    pub idle_exit_secs: Option<u64>,
+    pub drain_timeout_secs: Option<DurationSecs>,
+    pub idle_exit_secs: Option<DurationSecs>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -427,7 +532,7 @@ pub struct PoolSection {
     pub provisioner: Option<ProvisionerKind>,
     pub min_workers: Option<usize>,
     pub max_workers: Option<usize>,
-    pub idle_ttl_secs: Option<u64>,
+    pub idle_ttl_secs: Option<DurationSecs>,
     pub scale_out_threshold: Option<ByteSize>,
     pub max_local_scan: Option<ByteSize>,
     pub provisioner_webhook: Option<String>,
@@ -557,6 +662,15 @@ pub fn parse_env_size(key: &str) -> exn::Result<Option<ByteSize>, CliError> {
     }
 }
 
+pub fn parse_env_duration_secs(key: &str) -> exn::Result<Option<DurationSecs>, CliError> {
+    match non_empty_env(key) {
+        Some(raw) => DurationSecs::from_str(&raw)
+            .map(Some)
+            .map_err(|e| CliError::invalid_arg(format!("Invalid {key}='{raw}': {e}")).into()),
+        None => Ok(None),
+    }
+}
+
 fn parse_env_int<T: std::str::FromStr>(key: &str) -> exn::Result<Option<T>, CliError> {
     match non_empty_env(key) {
         Some(raw) => raw.trim().parse::<T>().map(Some).map_err(|_| {
@@ -564,10 +678,6 @@ fn parse_env_int<T: std::str::FromStr>(key: &str) -> exn::Result<Option<T>, CliE
         }),
         None => Ok(None),
     }
-}
-
-pub fn parse_env_u64(key: &str) -> exn::Result<Option<u64>, CliError> {
-    parse_env_int(key)
 }
 
 pub fn parse_env_usize(key: &str) -> exn::Result<Option<usize>, CliError> {

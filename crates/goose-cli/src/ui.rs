@@ -30,14 +30,55 @@ use goose_control::scan_local_data_files;
 use goose_io::workspace::WorkspaceSpec;
 
 use crate::cli::UiArgs;
+use crate::config;
+use crate::config::ByteSize;
+use crate::config::ServerConfigFile;
 use crate::error::CliError;
-use crate::platform::default_threads;
 use crate::platform::prepare_local_warehouse;
+use crate::platform::resolve_scratch_dir;
+use crate::platform::resolve_size;
+use crate::platform::resolve_threads;
 use crate::platform::wait_for_shutdown_signal;
 use crate::serve;
 
 const DEFAULT_UI_PORT: u16 = 8080;
 const UI_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct ResolvedUiConfig {
+    pub threads: usize,
+    pub memory_limit_bytes: Option<usize>,
+    pub scratch_dir: Option<PathBuf>,
+    pub read_only: bool,
+}
+
+pub fn resolve_ui_config(
+    args: &UiArgs,
+    file: &ServerConfigFile,
+) -> exn::Result<ResolvedUiConfig, CliError> {
+    let threads = resolve_threads(args.threads, file.execution.threads)?;
+    let memory_limit_bytes = resolve_size(
+        args.memory_limit,
+        "GOOSE_MEMORY_LIMIT",
+        file.execution.memory_limit,
+    )?
+    .map(ByteSize::as_usize)
+    .transpose()?;
+    let scratch_dir = resolve_scratch_dir(
+        args.scratch_dir.as_deref(),
+        file.server.scratch_dir.as_deref(),
+    );
+    let read_only = config::resolve_bool_env(
+        args.read_only,
+        "GOOSE_READ_ONLY",
+        file.server.read_only.unwrap_or(false),
+    )?;
+    Ok(ResolvedUiConfig {
+        threads,
+        memory_limit_bytes,
+        scratch_dir,
+        read_only,
+    })
+}
 
 struct ResolvedMount {
     files_root: PathBuf,
@@ -174,13 +215,13 @@ fn format_memory_label(bytes: Option<usize>) -> String {
 }
 
 pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
+    let file = config::layers::Settings::load(&args.files, false)?.file;
+    let resolved = resolve_ui_config(&args, &file)?;
     let mount = resolve_ui_mount(args.path)?;
-    let threads = args.threads.unwrap_or_else(default_threads).max(1);
-    let memory_limit_bytes = args
-        .memory_limit
-        .map(|sz| usize::try_from(sz.as_u64()).unwrap_or(usize::MAX));
+    let threads = resolved.threads;
+    let memory_limit_bytes = resolved.memory_limit_bytes;
     let warehouse_dir = prepare_local_warehouse(mount.warehouse_location.as_deref(), true)?;
-    let spill_dir = args.scratch_dir.as_ref().map(|d| d.join("spill"));
+    let spill_dir = resolved.scratch_dir.as_ref().map(|d| d.join("spill"));
     if let Some(dir) = &spill_dir {
         goose_io::DiskSpillRuntime::reclaim_orphans(dir)
             .map_err(|e| CliError::invalid_arg(format!("Cannot recover scratch directory: {e}")))?;
@@ -209,8 +250,8 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     }
 
     let jobs = JobOptions {
-        read_only: args.read_only,
-        scratch_dir: args.scratch_dir.clone(),
+        read_only: resolved.read_only,
+        scratch_dir: resolved.scratch_dir.clone(),
         ..Default::default()
     };
     let control = control
@@ -238,7 +279,7 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
         .as_ref()
         .map(|f| format!("\n  Selected   : {}", f.display()))
         .unwrap_or_default();
-    let spill_note = if args.scratch_dir.is_some() {
+    let spill_note = if resolved.scratch_dir.is_some() {
         "disk spill enabled"
     } else {
         "in-memory"
