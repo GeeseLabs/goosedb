@@ -2094,6 +2094,8 @@ fn proven_unique_aggregate_leaf_suppresses_unknown_key_multiplicity_risk() {
         func: AggFunc::Sum,
         args: vec![col("l_quantity")],
         distinct: false,
+        ignore_nulls: false,
+        limit: None,
         filter: None,
         order_by: vec![],
         data_type: DataType::Int64,
