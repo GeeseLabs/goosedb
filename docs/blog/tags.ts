@@ -20,6 +20,7 @@ export interface TagInfo {
 
 export const ALLOWED_TAGS: Record<string, TagInfo> = {
   announcement: { id: 'announcement', en: 'Announcement', zh: '公告' },
+  architecture: { id: 'architecture', en: 'Architecture', zh: '架构' },
   benchmarks: { id: 'benchmarks', en: 'Benchmarks', zh: '基准测试' },
   distributed: { id: 'distributed', en: 'Distributed', zh: '分布式' },
   engineering: { id: 'engineering', en: 'Engineering', zh: '工程实践' },
@@ -28,6 +29,7 @@ export const ALLOWED_TAGS: Record<string, TagInfo> = {
   optimizer: { id: 'optimizer', en: 'Optimizer', zh: '优化器' },
   performance: { id: 'performance', en: 'Performance', zh: '性能' },
   release: { id: 'release', en: 'Release', zh: '版本发布' },
+  sql: { id: 'sql', en: 'SQL', zh: 'SQL' },
   storage: { id: 'storage', en: 'Storage', zh: '存储格式' },
 }
 

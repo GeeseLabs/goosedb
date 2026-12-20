@@ -56,6 +56,10 @@ function authorNames(ids: string[]): string {
     .join(', ')
 }
 
+function formatDate(date: string): string {
+  return date.replaceAll('-', '.')
+}
+
 function tagHref(id: string): string {
   return withBase(`${isZh.value ? '/zh/blog/tags' : '/blog/tags'}#${id}`)
 }
@@ -119,7 +123,7 @@ const tagsPageHref = computed(() => withBase(isZh.value ? '/zh/blog/tags' : '/bl
         <div class="blog-featured-meta">
           <span class="blog-featured-kicker">{{ isZh ? '精选长文' : 'FEATURED' }}</span>
           <span aria-hidden="true">·</span>
-          <time :datetime="featuredPost.date" class="blog-date">{{ featuredPost.date }}</time>
+          <time :datetime="featuredPost.date" class="blog-date">{{ formatDate(featuredPost.date) }}</time>
           <template v-if="featuredPost.readingTime">
             <span aria-hidden="true">·</span>
             <span>{{ featuredPost.readingTime }}</span>
@@ -160,7 +164,7 @@ const tagsPageHref = computed(() => withBase(isZh.value ? '/zh/blog/tags' : '/bl
       <ol v-if="archivePosts.length" class="blog-archive-list">
         <li v-for="post in archivePosts" :key="post.url" class="blog-archive-row">
           <div class="blog-archive-date-col">
-            <time :datetime="post.date" class="blog-date">{{ post.date }}</time>
+            <time :datetime="post.date" class="blog-date">{{ formatDate(post.date) }}</time>
             <span v-if="post.readingTime" class="blog-reading-sub">{{ post.readingTime }}</span>
           </div>
           <div class="blog-archive-main">

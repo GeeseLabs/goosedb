@@ -15,7 +15,7 @@
 // Per-page search and AI-answer metadata: canonical + hreflang, Open Graph,
 // JSON-LD, sitemap alternates, and llms.txt / llms-full.txt.
 
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import type { HeadConfig, PageData, SiteConfig, TransformContext } from 'vitepress'
 import { AUTHORS } from '../blog/authors'
@@ -293,6 +293,94 @@ function llmsPages(siteConfig: SiteConfig): LlmsPage[] {
     .sort((a, b) => a.order - b.order || a.rel.localeCompare(b.rel))
 }
 
+function cleanMarkdownBody(raw: string): string {
+  let body = stripFrontmatter(raw)
+    .replace(/^\s*<script\b[\s\S]*?<\/script>\s*$/gm, '')
+    // Replace paired interactive Vue widget blocks with their caption text as a blockquote.
+    .replace(
+      /<([A-Z][\w]*)\b[^>]*>([\s\S]*?)<\/\1>/g,
+      (_match, _tag, inner: string) => {
+        const caption = inner.replace(/\s+/g, ' ').trim()
+        return caption ? `\n> ${caption}\n` : ''
+      },
+    )
+    .replace(/^\s*<([A-Z][\w]*)\b[^>]*\/>\s*$/gm, '')
+    // Unwrap collapsible SQL blocks into plain Markdown.
+    .replace(
+      /<details\b[^>]*>\s*<summary>([\s\S]*?)<\/summary>([\s\S]*?)<\/details>/g,
+      (_match, summary: string, inner: string) => {
+        const label = summary.replace(/<[^>]+>/g, '').trim()
+        const content = inner.trim()
+        return label ? `\n**${label}**\n\n${content}\n` : `\n${content}\n`
+      },
+    )
+    // Flatten formula divs into clean fenced/quoted blocks.
+    .replace(
+      /<div\s+class="blog-formula">([\s\S]*?)<\/div>/g,
+      (_match, formula: string) => `\n\`\`\`text\n${formula.trim()}\n\`\`\`\n`,
+    )
+    // Convert HTML inline citations `<sup class="cite"><a href="#ref-1">[1]</a></sup>` -> `[1]`.
+    .replace(/<sup\b[^>]*>\s*<a\b[^>]*>(\[\d+\])<\/a>\s*<\/sup>/g, '$1')
+    // Convert `<ol class="blog-refs">` lists to clean numbered Markdown items.
+    .replace(/<ol\s+class="blog-refs">([\s\S]*?)<\/ol>/g, (_match, inner: string) => {
+      const items: string[] = []
+      const liRe = /<li\b[^>]*>([\s\S]*?)<\/li>/g
+      let m: RegExpExecArray | null
+      let idx = 1
+      while ((m = liRe.exec(inner)) !== null) {
+        const text = m[1]
+          .replace(/<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g, (_a, href: string, label: string) => {
+            const cleanLabel = label.replace(/<[^>]+>/g, '').trim()
+            return cleanLabel && cleanLabel !== href ? `[${cleanLabel}](${href})` : href
+          })
+          .replace(/<(?:i|em)>([\s\S]*?)<\/(?:i|em)>/g, '*$1*')
+          .replace(/<(?:b|strong)>([\s\S]*?)<\/(?:b|strong)>/g, '**$1**')
+          .replace(/<[^>]+>/g, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+        if (text) items.push(`${idx++}. ${text}`)
+      }
+      return items.join('\n')
+    })
+    .replace(/<p\s+class="blog-foot">([\s\S]*?)<\/p>/g, (_match, inner: string) =>
+      inner.replace(/<[^>]+>/g, '').trim(),
+    )
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+
+  return body
+}
+
+function renderBlogMarkdown(siteConfig: SiteConfig, rel: string): string {
+  const src = readSource(siteConfig, rel)
+  const fm = readFrontmatter(siteConfig, rel)
+  const title = String(fm.title ?? firstHeading(src) ?? pagePath(rel))
+  const date = normalizeDate(fm.date)
+  const summary = String(fm.summary ?? fm.description ?? '').trim()
+  const url = `${SITE}${pagePath(rel)}`
+  const body = cleanMarkdownBody(src)
+  const hasLeadingH1 = /^#\s+/.test(body)
+  const header: string[] = []
+  if (!hasLeadingH1) header.push(`# ${title}`, '')
+  header.push(`- Source: ${url}`)
+  if (date) header.push(`- Date: ${date}`)
+  if (summary) header.push(`- Summary: ${summary}`)
+  header.push('', body, '')
+  return header.join('\n')
+}
+
+/** Emit clean static `.md` mirrors for all published EN and ZH blog posts. */
+export function writeBlogMarkdownMirrors(siteConfig: SiteConfig): void {
+  for (const rel of siteConfig.pages) {
+    if (!isBlogPost(rel)) continue
+    const fm = readFrontmatter(siteConfig, rel)
+    if (fm.draft === true) continue
+    const outPath = path.join(siteConfig.outDir, rel)
+    mkdirSync(path.dirname(outPath), { recursive: true })
+    writeFileSync(outPath, renderBlogMarkdown(siteConfig, rel))
+  }
+}
+
 /** Write `llms.txt` (index) and `llms-full.txt` (all English docs and posts as Markdown). */
 export function writeLlmsTxt(siteConfig: SiteConfig, description: string): void {
   const pages = llmsPages(siteConfig)
@@ -312,7 +400,10 @@ export function writeLlmsTxt(siteConfig: SiteConfig, description: string): void 
     const inSection = pages.filter((p) => p.rel.startsWith(section.prefix))
     if (!inSection.length) continue
     lines.push(`## ${section.title}`, '')
-    for (const p of inSection) lines.push(`- [${p.title}](${p.url})${p.description ? `: ${p.description}` : ''}`)
+    for (const p of inSection) {
+      const href = isBlogPost(p.rel) ? `${p.url}.md` : p.url
+      lines.push(`- [${p.title}](${href})${p.description ? `: ${p.description}` : ''}`)
+    }
     lines.push('')
   }
   lines.push(
@@ -328,11 +419,7 @@ export function writeLlmsTxt(siteConfig: SiteConfig, description: string): void 
 
   const full: string[] = [`# GooseDB documentation and blog (full text)`, '', `> Source: ${SITE}. Generated at build time.`, '']
   for (const p of pages) {
-    const body = stripFrontmatter(readSource(siteConfig, p.rel))
-      // Interactive Vue figures do not survive as text; keep their captions, drop the tags.
-      .replace(/^\s*<([A-Z][\w]*)\b[^>]*\/>\s*$/gm, '')
-      .replace(/^\s*<script\b[\s\S]*?<\/script>\s*$/gm, '')
-      .trim()
+    const body = cleanMarkdownBody(readSource(siteConfig, p.rel))
     full.push('---', '', `URL: ${p.url}`, '', body, '')
   }
   writeFileSync(path.join(siteConfig.outDir, 'llms-full.txt'), full.join('\n'))
