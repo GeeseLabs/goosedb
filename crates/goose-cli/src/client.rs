@@ -595,15 +595,20 @@ impl Remote {
                     Some(&json!(&spec)),
                 )
                 .await?;
-                self.sync_active_catalog_from_workspace(&spec);
+                if spec.defaults.database != self.workspace.defaults.database
+                    || sql
+                        .trim_start()
+                        .get(..".workspace".len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(".workspace"))
+                {
+                    self.sync_active_catalog_from_workspace(&spec);
+                }
                 self.workspace = spec;
                 self.layers = layers;
             }
             return Ok(None);
         }
-        if let Some(msg) = self.try_handle_use(sql).await? {
-            out.write_all(msg.as_bytes())
-                .map_err(crate::repl::output_error)?;
+        if self.try_handle_use(sql).await?.is_some() {
             return Ok(None);
         }
         self.run_query(sql, settings, out, interrupt).await
@@ -1019,7 +1024,14 @@ impl Remote {
                     Some(&json!(&spec)),
                 )
                 .await?;
-                self.sync_active_catalog_from_workspace(&spec);
+                if spec.defaults.database != self.workspace.defaults.database
+                    || sql
+                        .trim_start()
+                        .get(..".workspace".len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(".workspace"))
+                {
+                    self.sync_active_catalog_from_workspace(&spec);
+                }
                 self.workspace = spec;
                 self.layers = layers;
             }

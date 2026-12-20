@@ -664,18 +664,22 @@ sf = 0.01
             "-w",
             client_ws.to_str().unwrap(),
             "--format",
-            "csv",
+            "jsonl",
             "-c",
-            "USE srv_tpch; SELECT COUNT(*) AS n FROM region;",
+            "USE srv_tpch; SET timezone = 'UTC'; SELECT COUNT(*) AS n FROM region;",
         ],
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        stdout.contains("Active catalog: srv_tpch"),
-        "expected USE confirmation in stdout, got: {stdout}"
-    );
-    assert!(
-        stdout.lines().any(|line| line.trim() == "5"),
-        "expected unqualified `region` query to resolve against `srv_tpch` (5 rows), got: {stdout}"
+    let rows: Vec<Value> = stdout
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|err| panic!("expected clean jsonl stdout, got {stdout:?}: {err}"))
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![json!({"n": 5})],
+        "expected unqualified `region` query to resolve against `srv_tpch` after `SET timezone`, got: {stdout}"
     );
 }
