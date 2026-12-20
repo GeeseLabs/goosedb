@@ -27,6 +27,7 @@ pub mod ordered;
 pub mod packed;
 pub mod probe;
 pub mod rollup;
+mod run_collapse;
 pub mod shared;
 pub(crate) mod shifted_sum;
 pub mod slot;

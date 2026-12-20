@@ -214,7 +214,7 @@ pub fn integer_group_ids<K: Copy + Eq>(
     // Keep the ordinary probe loop for independent keys. A prefix sample chooses
     // the cheaper lookup path; actual key equality always determines reuse.
     let clustered =
-        rows.len() >= 32 && crate::operators::has_clustered_prefix(rows.clone().map(&key));
+        rows.len() >= 16 && crate::operators::has_clustered_prefix(rows.clone().map(&key));
     if !clustered {
         out.extend(rows.map(|r| lookup(r, key(r))));
         return;
