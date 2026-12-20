@@ -26,7 +26,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use goose_dataframe::SessionContext;
-use goose_dataframe::SqlOutput;
+use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_io::GooseFile;

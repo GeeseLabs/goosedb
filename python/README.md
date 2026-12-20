@@ -74,13 +74,13 @@ with pygoose.connect(":memory:", workspace='[defaults]\ntimezone = "UTC"', memor
         trades = s.sql("SELECT * FROM sample.market.trades LIMIT $n", params={"n": 5}).to_pylist()
 ```
 
-- `params` binds mapping (`$name`) or positional (`?`) parameters supporting `None`, `bool`, finite `int`/`float`, `bytes`, `Decimal`, `date`, `datetime`, `UUID`, and `list`; `sql(...)` / `execute(...)` runs semicolon-separated SQL scripts in order and returns the last statement's result (`RemoteSession` also exposes `.mount()` / `.unmount()`).
+- `params` binds mapping (`$name`) or positional (`$1`, `$2`, ...) parameters supporting `None`, `bool`, finite `int`/`float`, `bytes`, `Decimal`, `date`, `datetime`, `UUID`, and `list`; `sql(...)` runs semicolon-separated SQL scripts in order and returns the last statement's result (`RemoteSession` also exposes `.mount()` / `.unmount()`).
 - `workspace` accepts a `Goosefile` path or inline TOML, JSON or YAML; `scratch_dir` isolates spill and disk cache per `connect()` call; `.tenant_id` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`, default `"default"`) is immutable from SQL.
 - `read_only=True` blocks writes (`CREATE TABLE`, `INSERT`, `COPY`, `DROP`, `CALL dbgen`, `CALL load_sample`) while permitting `import_arrow_stream` and `sample.*` reads.
 
 ## Results & Arrow / Polars Interop
 
-`show(max_rows=20, *, file=None)`, `format_table(max_rows=20)`, and `_repr_html_()` retain their displayed preview batches so `.fetchone()`, `.fetchmany(n)`, `.fetchall()`, `.to_arrow()` (`.arrow()`), `.to_polars()` (`.pl()`), `.to_pandas()` (`.df()`), `.to_pylist()`, and `.to_pydict()` still read the complete stream; `db.cursor()` provides PEP 249 `execute()` / `executemany()` / `fetchone()` / `fetchmany()` / `fetchall()` compatibility. Local reads can also resolve a Python dataframe variable by name for a single query.
+`show(max_rows=20, *, file=None)`, `format_table(max_rows=20)`, and `_repr_html_()` retain their displayed preview batches so `.fetchone()`, `.fetchmany(n)`, `.fetchall()`, `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.to_pylist()`, and `.to_pydict()` still read the complete stream; `db.cursor()` provides PEP 249 `execute()` / `executemany()` / `fetchone()` / `fetchmany()` / `fetchall()` compatibility alongside DB-API 2.0 constants (`apilevel`, `threadsafety`, `paramstyle`) and exception hierarchy. Local reads can also resolve a Python dataframe variable by name for a single query.
 
 ```python
 import polars as pl
@@ -116,17 +116,17 @@ To keep local tables in Python and send reads of one catalog to a remote service
 
 ## API Reference
 
-Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `Database`, `Flock`, `GooseError`, `Job`, `QueryResult`, `RemoteSession`, `SchemaField`, `Session`, `connect`, `sql`, `version`.
+Exports (`dir(pygoose) == sorted(pygoose.__all__)`): `Database`, `Flock`, `GooseError`, `QueryResult`, `RemoteSession`, `SchemaField`, `Session`, `connect`, `sql`, `version`, plus DB-API 2.0 constants (`apilevel`, `threadsafety`, `paramstyle`) and exceptions (`Warning`, `Error`, `InterfaceError`, `DatabaseError`, `DataError`, `OperationalError`, `IntegrityError`, `InternalError`, `ProgrammingError`, `NotSupportedError`).
 
 | Symbol | Contract |
 | --- | --- |
 | `pygoose.version()` / `pygoose.sql(sql, params=None)` | Linked library version / one-shot `:memory:` query |
-| `pygoose.connect(uri=":memory:", ...)` / `Database` / `RemoteSession` | Open embedded database (`:memory:`, dir, `sample://`) or HTTP(S) coordinator; `.session(...)` for CoW sessions |
-| `sql(sql, params=None)` (`.execute`) / `submit(...)` / `cursor()` | Run SQL scripts (`QueryResult`), submit async `Job` (`.job_id`, `.state`, `.progress()`, `.wait()`, `.result()`, `.cancel()`), or open DB-API `Cursor` (`execute`, `executemany`, `fetchone`, `fetchmany`, `fetchall`) |
+| `pygoose.connect(uri=":memory:", ...)` / `Database` / `RemoteSession` | Open embedded database (`:memory:`, dir, `sample://`), HTTP(S) coordinator (`http(s)://...`), or Flock (`flock://<name>`); `.session(...)` for CoW sessions |
+| `sql(sql, params=None)` / `submit(...)` / `cursor()` | Run SQL scripts (`QueryResult`), submit async job (`.job_id`, `.state`, `.progress()`, `.wait()`, `.result()`, `.cancel()`), or open DB-API `Cursor` (`execute`, `executemany`, `fetchone`, `fetchmany`, `fetchall`) |
 | `apply_workspace(ws)` / `mount(...)` / `unmount(...)` / `cancel()` / `progress()` / `close()` | Update workspace or remote mounts, cancel lock-free, read progress (`phase`, `current_stage`, `total_stages`, `splits_done`, `splits_total`, `rows_scanned`, `bytes_scanned`, `spilled_bytes`), or close |
 | `import_arrow_stream(name, obj)` / `register(name, obj)` | Register Arrow stream/array, `LazyFrame`, or `__dataframe__` producer on `Database` or `Session` |
-| `QueryResult` | `.schema` (`SchemaField(name, format, nullable, metadata)`), `.columns`, `repr()`, `.format_table()`, `.show()`, `._repr_html_()`, `.__arrow_c_stream__()`, `.to_arrow()`/`.arrow()`, `.to_polars()`/`.pl()`, `.to_pandas()`/`.df()`, `.fetchone()`, `.fetchmany()`, `.fetchall()`, `.to_pylist()`, `.to_pydict()` |
-| `GooseError` | `RuntimeError` subclass raised on engine, stream, closed-handle, or library errors |
+| `QueryResult` | `.schema` (`SchemaField(name, format, nullable, metadata)`), `.columns`, `repr()`, `.format_table()`, `.show()`, `._repr_html_()`, `.__arrow_c_stream__()`, `.to_arrow()`, `.to_polars()`, `.to_pandas()`, `.fetchone()`, `.fetchmany()`, `.fetchall()`, `.to_pylist()`, `.to_pydict()` |
+| `GooseError` | `DatabaseError` / `RuntimeError` subclass raised on engine, stream, closed-handle, HTTP (`status`, `code`, `retryable`), or library errors |
 
 ## Testing & License
 

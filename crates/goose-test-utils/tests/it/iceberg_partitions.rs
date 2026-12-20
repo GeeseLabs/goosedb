@@ -14,9 +14,9 @@
 
 use std::path::Path;
 
-use goose_dataframe::ExecutionConfig;
 use goose_dataframe::SessionContext;
-use goose_dataframe::SqlOutput;
+use goose_dataframe::internal::SqlOutput;
+use goose_exec::ExecutionConfig;
 use goose_io::IcebergTableMetadata;
 use goose_io::IcebergTableSource;
 use goose_io::OpenDalObjectStore;
@@ -715,7 +715,7 @@ fn unicode_truncate_key_bounds_directory_component_and_explain_shows_transforms(
          PARTITIONED BY (truncate(30, label), bucket(8, id)) \
          AS SELECT 1 AS id, '{thirty_snow}' AS label"
     );
-    let goose_dataframe::SqlOutput::Explain(plan_text) =
+    let goose_dataframe::internal::SqlOutput::Explain(plan_text) =
         ctx.execute_etl_sql(&format!("EXPLAIN {ctas}")).unwrap()
     else {
         panic!("expected EXPLAIN output");

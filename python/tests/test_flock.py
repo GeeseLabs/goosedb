@@ -112,9 +112,12 @@ class BindingTest(unittest.TestCase):
             def attach(self, coordinator_id):
                 raise pygoose.GooseError("no original")
 
-        with pygoose.connect(flock="analytics", compute={"analytics": Provider()}) as db:
+        with pygoose.connect("flock://analytics", compute={"analytics": Provider()}) as db:
+            self.assertFalse(hasattr(db, "execute"))
             with self.assertRaises(ValueError):
-                db.sql("SELECT ?", [])
+                db.sql("SELECT $1", [])
+            with self.assertRaises(ValueError):
+                db.sql("SELECT ?", [1])
             with self.assertRaises(ValueError):
                 db.submit("  ")
             with self.assertRaises(ValueError):
@@ -123,6 +126,10 @@ class BindingTest(unittest.TestCase):
                 db.resume("job_1", coordinator_id="old")
         with self.assertRaisesRegex(pygoose.GooseError, "closed"):
             db.sql("SELECT 1")
+        with self.assertRaises(ValueError):
+            pygoose.connect("flock://analytics", flock="analytics")
+        with self.assertRaisesRegex(pygoose.GooseError, "--profile"):
+            compute._ManagedCliFlock("nonexistent-flock").acquire()
 
 
 class LocalFlockTest(unittest.TestCase):
@@ -253,9 +260,9 @@ class LocalFlockTest(unittest.TestCase):
                     job = db.submit(query)
                     self.assertEqual(job.result().fetchall(), [(5,)])
                     ref = job.reference
-                with pygoose.connect(flock="analytics") as direct:
+                with pygoose.connect("flock://analytics") as direct:
                     self.assertEqual(direct.resume(**ref).preview().fetchall(), [(5,)])
-                    self.assertEqual(direct.sql("SELECT ? + 1", [41]).fetchone(), (42,))
+                    self.assertEqual(direct.sql("SELECT $1 + 1", [41]).fetchone(), (42,))
                     with self.assertRaisesRegex(pygoose.GooseError, "403"):
                         direct.submit("DROP TABLE prod.region")
                     self.assertEqual(pool.status().coordinator_id, ref["coordinator_id"])
@@ -270,9 +277,9 @@ class LocalFlockTest(unittest.TestCase):
         barrier = Barrier(4)
         with LocalFlock("analytics", binary=self.binary) as pool:
             def run(k):
-                with pygoose.connect(flock="analytics", compute={"analytics": pool}) as db:
+                with pygoose.connect("flock://analytics", compute={"analytics": pool}) as db:
                     barrier.wait(5)
-                    job = db.submit("SELECT ?", [k])
+                    job = db.submit("SELECT $1", [k])
                     self.assertEqual(job.result().fetchone(), (k,))
                     return job.reference["coordinator_id"]
 

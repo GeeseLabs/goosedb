@@ -16,13 +16,13 @@ use std::path::Path;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
-use goose_dataframe::*;
 use goose_io::IcebergTableMetadata;
 use goose_io::iceberg::expire_snapshots;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 
+use crate::prelude::*;
 use crate::test_dir::TestDir;
 
 // 2026-01-01T00:00:00.000Z in UTC epoch milliseconds.

@@ -29,7 +29,7 @@ from ._ffi import ArrowArray, ArrowSchema, ArrayPointer, SchemaPointer
 _SQL_TOKEN = re.compile(
     r"""--[^\r\n]*|/\*|(?<!\w)[eE]'(?:\\.|''|[^'\\])*'|(?:'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`)|"""
     r"""(?<![\w$])(?:\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$)|::|"""
-    r"""(?<![\w$])\$[a-zA-Z_0-9]+|:[a-zA-Z_][a-zA-Z_0-9]*|\?|;|\[|\]"""
+    r"""(?<![\w$])\$[a-zA-Z_0-9]+|;"""
 )
 
 
@@ -46,12 +46,9 @@ def _comment_end(sql, pos):
 
 
 def _tokens(sql):
-    """Locations of bind markers and delimiters outside SQL strings and comments."""
+    """Locations of $1/$name bind markers and statement delimiters outside SQL strings and comments."""
     pos = 0
-    subscripts = []
-    can_subscript = False
-    scanner = _SOURCE if "[" in sql else _SQL_TOKEN
-    while match := scanner.search(sql, pos):
+    while match := _SQL_TOKEN.search(sql, pos):
         token = match.group()
         pos = match.end()
         if token == "/*":
@@ -59,28 +56,14 @@ def _tokens(sql):
         elif token.startswith("--"):
             continue
         elif token.startswith("$") and token.endswith("$"):
-            can_subscript = True
             end = sql.find(token, pos)
             if end < 0:
                 return
             pos = end + len(token)
-        else:
-            if token in ("[", "("):
-                subscripts.append(token == "[" and can_subscript)
-            elif token in ("]", ")") and subscripts:
-                subscripts.pop()
-            if token != "::" and token[0] in "$:?;" and not (
-                token.startswith(":") and subscripts and subscripts[-1]
-            ):
-                yield match
-            can_subscript = (
-                token in ("]", ")", "?") or token[0] in "$:'\"`" or token[0].isdecimal()
-                or token.isidentifier() and token.upper() not in _ARRAY_PREFIX
-            )
+        elif token != "::" and token[0] in "$;":
+            yield match
 
 
-_ARRAY_PREFIX = {"SELECT", "ARRAY", "WHERE", "WHEN", "THEN", "ELSE", "BY", "AS",
-                 "AND", "OR", "IN", "RETURNING", "DISTINCT", "ALL"}
 _SOURCE = re.compile(_SQL_TOKEN.pattern + r"|[a-zA-Z_][\w$]*|[^\s]")
 
 
@@ -197,7 +180,7 @@ def referenced_params(sql, params):
     """Keep unused local bindings out of a routed SQL request."""
     if not isinstance(params, Mapping):
         return params
-    used = {m.group()[1:] for m in _tokens(sql) if m.group()[0] in "$:"}
+    used = {m.group()[1:] for m in _tokens(sql) if m.group()[0] == "$"}
     return {name: value for name, value in params.items() if name in used}
 
 
@@ -214,28 +197,15 @@ def prepare(sql, params, *, remote=False):
     if not positional and all(wrapper == "{}" for _, wrapper in bindings.values()):
         return sql, values
     parts = []
-    copied = count = 0
+    copied = 0
     positional_names = set()
-    numbered = False
     for match in _tokens(sql):
         token = match.group()
         if token == ";":
             continue
-        if token == "?":
-            if not positional:
-                raise ValueError("question-mark parameters require a sequence")
-            if numbered:
-                raise ValueError("Cannot mix question-mark and numbered parameters")
-            count += 1
-            name = str(count)
-        else:
-            name = token[1:]
-            if positional and token.startswith("$") and name.isdigit():
-                if count:
-                    raise ValueError("Cannot mix question-mark and numbered parameters")
-                numbered = True
+        name = token[1:]
         if positional:
-            if name not in bindings:
+            if not name.isdigit() or name not in bindings:
                 raise ValueError("positional parameter count does not match SQL")
             positional_names.add(name)
         if name in bindings:

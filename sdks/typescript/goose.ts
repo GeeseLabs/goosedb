@@ -23,10 +23,24 @@ const maxErrorBodyBytes = 64 * 1024;
 export type Row = Record<string, unknown>;
 export type Workspace = Record<string, unknown>;
 export type ConnectOptions = { endpoint: string; token?: string; workspace?: Workspace; headers?: HeadersInit };
-export type QueryOptions = { params?: Record<string, unknown>; signal?: AbortSignal; idempotencyKey?: string; stageExecutionMode?: "auto" | "interactive" | "batch" };
+export type QueryLimits = {
+  timeoutMs?: number;
+  memoryLimit?: number;
+  maxScanBytes?: number;
+  maxInflightReads?: number;
+};
+export type QueryOptions = {
+  params?: Record<string, unknown>;
+  signal?: AbortSignal;
+  idempotencyKey?: string;
+  stageExecutionMode?: "auto" | "interactive" | "batch";
+  limits?: QueryLimits;
+};
 type Field = { name: string; data_type: string };
 type JobRecord = { job_id: string; state: string; progress: Row; schema: Field[];
   coordinator_id?: string; error?: string };
+type RequestOpts = { body?: string; signal?: AbortSignal; coordinator?: string; accept?: string };
+type Requester = (method: string, path: string, opts?: RequestOpts) => Promise<Response>;
 
 const terminal = new Set(["SUCCEEDED", "CANCELLED", "FAILED"]);
 const jobIdText = /^[A-Za-z0-9_-]{1,64}$/;
@@ -39,12 +53,14 @@ export class GooseHttpError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly detail?: string;
-  constructor(status: number, detail?: string, code?: string) {
+  readonly retryable: boolean;
+  constructor(status: number, detail?: string, code?: string, retryable = false) {
     super("Goose HTTP " + status + (detail === undefined ? "" : (code === undefined ? "" : " [" + code + "]") + ": " + detail));
     this.name = "GooseHttpError";
     this.status = status;
     this.code = code;
     this.detail = detail;
+    this.retryable = retryable;
   }
 }
 
@@ -118,7 +134,8 @@ function decodeRow(line: string, types: Map<string, string>): Row {
 }
 
 async function httpError(response: Response): Promise<Error> {
-  const fallback = new GooseHttpError(response.status);
+  const defaultRetryable = response.status === 429 || response.status === 502 || response.status === 503 || response.status === 504;
+  const fallback = new GooseHttpError(response.status, undefined, undefined, defaultRetryable);
   const reader = response.body?.getReader();
   if (!reader) return fallback;
   try {
@@ -133,13 +150,25 @@ async function httpError(response: Response): Promise<Error> {
       text += decoder.decode(value, {stream: true});
     }
     const detail = JSON.parse(text + decoder.decode());
-    if (detail?.error && typeof detail.error === "object" && typeof detail.error.message === "string")
-      return new GooseHttpError(response.status, detail.error.message, typeof detail.error.code === "string" ? detail.error.code : undefined);
+    if (detail?.error && typeof detail.error === "object" && typeof detail.error.message === "string") {
+      const retryable = typeof detail.error.retryable === "boolean" ? detail.error.retryable : defaultRetryable;
+      return new GooseHttpError(response.status, detail.error.message, typeof detail.error.code === "string" ? detail.error.code : undefined, retryable);
+    }
     if (typeof detail?.error === "string")
-      return new GooseHttpError(response.status, detail.error, typeof detail.error_code === "string" ? detail.error_code : undefined);
+      return new GooseHttpError(response.status, detail.error, typeof detail.error_code === "string" ? detail.error_code : undefined, defaultRetryable);
   } catch { /* Non-JSON error responses retain their HTTP status. */ }
   finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
   return fallback;
+}
+
+function encodeLimits(limits?: QueryLimits): Record<string, number> | undefined {
+  if (!limits) return undefined;
+  const out: Record<string, number> = {};
+  if (limits.timeoutMs !== undefined) out.timeout_ms = limits.timeoutMs;
+  if (limits.memoryLimit !== undefined) out.memory_limit = limits.memoryLimit;
+  if (limits.maxScanBytes !== undefined) out.max_scan_bytes = limits.maxScanBytes;
+  if (limits.maxInflightReads !== undefined) out.max_inflight_reads = limits.maxInflightReads;
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export class Client {
@@ -158,8 +187,7 @@ export class Client {
     this.workspace = options.workspace;
   }
 
-  async request(method: string, path: string, opts: {body?: string; signal?: AbortSignal;
-    coordinator?: string; accept?: string} = {}): Promise<Response> {
+  async #request(method: string, path: string, opts: RequestOpts = {}): Promise<Response> {
     const headers = new Headers(this.headers);
     headers.set("Accept", opts.accept ?? "application/json");
     if (opts.body !== undefined) headers.set("Content-Type", "application/json");
@@ -180,16 +208,24 @@ export class Client {
 
   async submit(sql: string, opts: QueryOptions = {}): Promise<JobHandle> {
     opts.signal?.throwIfAborted();
-    const body = JSON.stringify({sql, params: opts.params, workspace: this.workspace, wait_ms: 0, stage_execution_mode: opts.stageExecutionMode,
-      idempotency_key: opts.idempotencyKey ?? crypto.randomUUID()}, (_k, v) => {
-        if (typeof v === "number" && !Number.isFinite(v)) throw new RangeError("Non-finite numeric parameter");
-        return typeof v === "bigint" ? JSON.rawJSON(v.toString()) : v;
-      });
+    const body = JSON.stringify({
+      sql,
+      params: opts.params,
+      workspace: this.workspace,
+      wait_ms: 0,
+      stage_execution_mode: opts.stageExecutionMode,
+      limits: encodeLimits(opts.limits),
+      idempotency_key: opts.idempotencyKey ?? crypto.randomUUID(),
+    }, (_k, v) => {
+      if (typeof v === "number" && !Number.isFinite(v)) throw new RangeError("Non-finite numeric parameter");
+      return typeof v === "bigint" ? JSON.rawJSON(v.toString()) : v;
+    });
     // The acknowledgement outlives the caller's signal so that an abort during submission can
     // still learn the job ID and cancel the remote job. The caller does not wait for it.
     const signal = opts.signal;
-    const ack = this.request("POST", "", {body, signal: AbortSignal.timeout(30000)}).then(async response =>
-      new JobHandle(this, await readJobRecord(response), signal, response.headers.get("X-Goose-Coordinator-Id")));
+    const requester: Requester = (method, path, reqOpts) => this.#request(method, path, reqOpts);
+    const ack = this.#request("POST", "", {body, signal: AbortSignal.timeout(30000)}).then(async response =>
+      new JobHandle(requester, await readJobRecord(response), signal, response.headers.get("X-Goose-Coordinator-Id")));
     if (!signal) return ack;
     let onAbort = () => {};
     const aborted = new Promise<never>((_, reject) => {
@@ -212,29 +248,25 @@ export class Client {
     return job;
   }
 
-  async *sql(sql: string, opts: QueryOptions = {}): AsyncGenerator<Row> {
-    const job = await this.submit(sql, opts);
-    yield* job.result();
-  }
-
   async query(sql: string, opts: QueryOptions = {}): Promise<Row[]> {
-    const rows = [];
-    for await (const row of this.sql(sql, opts)) rows.push(row);
+    const job = await this.submit(sql, opts);
+    const rows: Row[] = [];
+    for await (const row of job.result()) rows.push(row);
     return rows;
   }
 }
 
 export class JobHandle {
   readonly jobId: string;
-  private client: Client;
+  private requester: Requester;
   private record: JobRecord;
   private coordinator?: string;
   private signal?: AbortSignal;
   private cancellation?: Promise<void>;
   private onAbort = () => { void this.cancel().catch(() => {}); };
 
-  constructor(client: Client, record: JobRecord, signal?: AbortSignal, affinity?: string | null) {
-    this.client = client;
+  constructor(requester: Requester, record: JobRecord, signal?: AbortSignal, affinity?: string | null) {
+    this.requester = requester;
     this.record = record;
     if (typeof record.job_id !== "string" || !jobIdText.test(record.job_id)) throw new Error("Invalid job ID");
     this.jobId = record.job_id;
@@ -256,35 +288,42 @@ export class JobHandle {
   // A caller's signal may outlive many jobs; drop the listener once this handle stops tracking the job.
   private detach() { this.signal?.removeEventListener("abort", this.onAbort); }
 
+  private combineSignals(signal?: AbortSignal): AbortSignal | undefined {
+    if (this.signal && signal) return AbortSignal.any([this.signal, signal]);
+    return signal ?? this.signal;
+  }
+
   private async refresh(signal?: AbortSignal, query = ""): Promise<Row> {
-    const response = await this.client.request("GET", "/" + this.jobId + query, {coordinator: this.coordinator, signal});
+    const response = await this.requester("GET", "/" + this.jobId + query, {coordinator: this.coordinator, signal});
     this.update(await readJobRecord(response));
     return this.record.progress;
   }
 
   progress(signal?: AbortSignal): Promise<Row> { return this.refresh(signal); }
 
-  async wait(): Promise<this> {
+  async wait(signal?: AbortSignal): Promise<this> {
+    const effective = this.combineSignals(signal);
     try {
       while (!terminal.has(this.state)) {
-        this.signal?.throwIfAborted();
-        await this.refresh(this.signal, "?wait_ms=5000");
+        effective?.throwIfAborted();
+        await this.refresh(effective, "?wait_ms=5000");
       }
     } catch (error) {
       // A failed poll (network error, HTTP error, abort) ends the wait; without detaching, a
       // long-lived signal would keep this handle and its client reachable.
-      this.detach();
+      if (!signal?.aborted || this.signal?.aborted) this.detach();
       throw error;
     }
-    this.signal?.throwIfAborted();
+    effective?.throwIfAborted();
     return this;
   }
 
-  async *result(): AsyncGenerator<Row> {
-    await this.wait();
+  async *result(signal?: AbortSignal): AsyncGenerator<Row> {
+    const effective = this.combineSignals(signal);
+    await this.wait(signal);
     if (this.state !== "SUCCEEDED") throw new Error(this.record.error ?? this.state);
-    const response = await this.client.request("GET", "/" + this.jobId + "/results", {
-      coordinator: this.coordinator, signal: this.signal, accept: "application/x-ndjson"});
+    const response = await this.requester("GET", "/" + this.jobId + "/results", {
+      coordinator: this.coordinator, signal: effective, accept: "application/x-ndjson"});
     if (!response.body || response.headers.get("content-type")?.split(";")[0] !== "application/x-ndjson") {
       await response.body?.cancel();
       throw new Error("Expected an NDJSON result stream");
@@ -310,7 +349,7 @@ export class JobHandle {
   }
 
   cancel(): Promise<void> {
-    this.cancellation ??= this.client.request("DELETE", "/" + this.jobId, {coordinator: this.coordinator,
+    this.cancellation ??= this.requester("DELETE", "/" + this.jobId, {coordinator: this.coordinator,
       signal: AbortSignal.timeout(5000)}).then(async response => this.update(await readJobRecord(response)))
       .catch(error => { this.cancellation = undefined; throw error; });
     return this.cancellation;

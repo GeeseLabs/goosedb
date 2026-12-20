@@ -28,7 +28,7 @@ func main() {
 ```
 
 - **Typed decoding**: `BIGINT`/`UINT64` decode to `int64`/`uint64`, `DECIMAL(...)` returns exact `string`, and other numbers preserve `json.Number`.
-- **Errors**: a non-2xx response returns `*goose.Error` (`StatusCode`, `Code`, `Message`); use `errors.As` to inspect it. `REAL`/`DOUBLE` values, including `NaN` and `±Infinity`, decode to `json.Number`.
-- **Jobs & cancellation**: `Submit` returns a `*Job` (`ID`, `State`, `Progress`, `Wait`, `Rows`, `Cancel`); `WithHTTPClient`/`WithWorkspace`/`WithHeaders` configure transport, UUID v4 `idempotency_key`, `X-Goose-Coordinator-Id` pinning, and `ctx` cancellation. A `ctx` that ends during `Submit` returns at once; the job is cancelled once the coordinator acknowledges it.
+- **Errors**: a non-2xx response returns `*goose.Error` (`StatusCode`, `Code`, `Message`, `Retryable`); use `errors.As` to inspect it. `REAL`/`DOUBLE` values, including `NaN` and `±Infinity`, decode to `json.Number`.
+- **Jobs & cancellation**: `Submit` returns a `*Job` (`ID`, `State`, `Progress`, `Wait`, `Rows`, `Cancel`); `WithHTTPClient`/`WithWorkspace`/`WithHeaders`/`WithLimits` configure transport, per-job resource caps, UUID v4 `idempotency_key`, `X-Goose-Coordinator-Id` pinning, and `ctx` cancellation. A `ctx` that ends during `Submit` returns at once; the job is cancelled once the coordinator acknowledges it.
 
 Run `go test ./...` (`cargo build --bin goose` at repo root enables live coordinator integration tests).

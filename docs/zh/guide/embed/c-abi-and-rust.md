@@ -5,14 +5,15 @@ description: 通过 goose-dataframe 在 Rust 进程内嵌入 GooseDB，或通过
 
 # C ABI 与 Rust 嵌入
 
-`goose-dataframe` 将完整的 GooseDB 查询引擎封装为进程内库，既提供类型安全的原生 Rust API，也通过 `crates/goose-dataframe/include/goose.h` 导出 **12 个** Panic 安全的 C11 `extern "C"` 函数。C、C++、Go（`cgo`）或 Zig 宿主程序可以直接通过标准 Arrow C Data 与 Arrow C Stream 接口零拷贝传入参数、注册内存流并拉取向量化结果批次。
+Rust 嵌入推荐使用极简的 7 类型门面 crate **`goosedb`**（`Database`、`DatabaseOptions`、`Session`、`SessionOptions`、`QueryStream`、`ExecutionProgressSnapshot`、`Error` / `Result`）；C、C++、Go（`cgo`）或 Zig 宿主程序可直接链接 `goose-dataframe` 通过 `goose-dataframe::ffi` 与 `crates/goose-dataframe/include/goose.h` 导出的 **12 个** Panic 安全的 C11 `extern "C"` 函数，通过标准 Arrow C Data 与 Arrow C Stream 接口零拷贝传入参数、注册内存流并拉取向量化结果批次。
 
-## Rust 原生嵌入（`goose-dataframe`）
+## Rust 原生嵌入（`goosedb`）
 
 在 Rust 工作区中，`Database::open` 会创建独立的 `Arc<Database>` 句柄（拥有隔离的 `GlobalContext` 扩展与 `cache2` 缓存作用域，并在 `Drop` 时平滑关闭缓存）。调用 `db.session(...)` 可派生任意数量的写时复制（Copy-on-Write）并发 `Session`，在共享底层缓存与 WFQ 调度时钟的同时隔离各自的临时表、租户配额与只读安全策略：
 
 ```rust
-use goose_dataframe::{Database, DatabaseOptions, ScalarValue, SessionOptions};
+use goosedb::{Database, DatabaseOptions, SessionOptions};
+use goose_ir::ScalarValue;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open("./demo.goose", DatabaseOptions::default())?;

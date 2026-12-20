@@ -292,9 +292,15 @@ class RemoteTest(unittest.TestCase):
             self.assertEqual(db.sql("SELECT COUNT(*) FROM region").fetchone(), (5,))
             for value in [float("nan"), float("inf"), float("-inf")]:
                 with self.assertRaisesRegex(ValueError, "Non-finite numeric parameter"):
-                    db.sql("SELECT ?", [value])
-            self.assertEqual(db.sql("SELECT ?, ?, ?", (b"\x00\xff", Decimal("2.30"), ["a", None])).fetchone(),
+                    db.sql("SELECT $1", [value])
+            self.assertEqual(db.sql("SELECT $1, $2, $3", (b"\x00\xff", Decimal("2.30"), ["a", None])).fetchone(),
                              (b"\x00\xff", Decimal("2.30"), ["a", None]))
+            self.assertFalse(hasattr(db, "execute"))
+            with self.connect(read_only=True) as ro:
+                self.assertTrue(ro.read_only)
+                self.assertEqual(ro.sql("SELECT 1").fetchone(), (1,))
+                with self.assertRaisesRegex(goose.GooseError, "403.*read-only"):
+                    ro.submit("CREATE TABLE blocked AS SELECT 1 AS x")
 
     def test_remote_result_preview_and_display(self):
         query = "SELECT i AS n FROM generate_series(1, 3) s(i) ORDER BY i"
@@ -449,7 +455,7 @@ class PlacementTest(unittest.TestCase):
                 with self.assertRaisesRegex(goose.GooseError, "read-only"):
                     db.submit("DROP TABLE prod.region")
                 with self.assertRaisesRegex(ValueError, "positional parameter count"):
-                    db.sql("SELECT ? FROM prod.region", [])
+                    db.sql("SELECT $1 FROM prod.region", [])
                 with self.assertRaisesRegex(ValueError, "Non-finite"):
                     db.submit("SELECT $v FROM prod.region", {"v": float("nan")})
                 self.assertEqual(events, [])
@@ -477,7 +483,7 @@ class PlacementTest(unittest.TestCase):
             db.sql("CREATE TEMP TABLE picks AS SELECT 42 AS k")
             self.assertEqual(db.sql("SELECT count(*) FROM prod.region").fetchall(), [(5,)])
             self.assertEqual(db.sql("SELECT * FROM picks").fetchall(), [(42,)])
-            self.assertEqual(db.sql("SELECT ? AS amount FROM prod.region LIMIT 1",
+            self.assertEqual(db.sql("SELECT $1 AS amount FROM prod.region LIMIT 1",
                                     [Decimal("2.30")]).fetchone(), (Decimal("2.30"),))
             with self.assertRaisesRegex(goose.GooseError, "mixes local"):
                 db.sql("SELECT * FROM prod.region, picks")
@@ -485,7 +491,7 @@ class PlacementTest(unittest.TestCase):
                 child.apply_workspace(
                     f'[defaults]\ncatalog="prod"\n[catalogs.prod]\ntype="remote"\nendpoint="{self.endpoint}"'
                 )
-                job = child.submit("SELECT r_regionkey AS k FROM region WHERE r_regionkey < ? ORDER BY k", [4])
+                job = child.submit("SELECT r_regionkey AS k FROM region WHERE r_regionkey < $1 ORDER BY k", [4])
                 reference = json.loads(json.dumps(job.reference))
             self.assertEqual(set(reference), {"job_id", "coordinator_id"})
         with self.connect() as db:

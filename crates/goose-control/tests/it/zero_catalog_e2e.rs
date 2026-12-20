@@ -91,7 +91,8 @@ async fn remote_hive_partition_value() {
         let mut ctx =
             goose_dataframe::SessionContext::new().with_storage_credentials(s3_creds(addr));
         let sql = format!("SELECT city FROM 's3://{BUCKET}/cities/city=*/*.parquet'");
-        let goose_dataframe::SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(&sql).unwrap()
+        let goose_dataframe::internal::SqlOutput::Rows { batches, .. } =
+            ctx.execute_etl_sql(&sql).unwrap()
         else {
             panic!("expected rows")
         };

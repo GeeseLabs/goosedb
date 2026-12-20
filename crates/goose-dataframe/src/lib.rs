@@ -20,67 +20,35 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod allocator;
+#[doc(hidden)]
 pub mod context;
 mod database;
 #[doc(hidden)]
-mod stream;
+pub mod error;
+pub mod ffi;
 #[doc(hidden)]
-pub use database::CatalogMetadata;
+pub mod internal {
+    pub use crate::context::RuntimeContext;
+    pub use crate::context::SampleLoadTable;
+    pub use crate::context::SessionContext;
+    pub use crate::context::SqlOutput;
+    pub use crate::context::format_ir_data_type;
+    pub use crate::database::CatalogMetadata;
+    #[cfg(feature = "test-utils")]
+    pub use crate::database::bind_params_for_test;
+    #[cfg(feature = "test-utils")]
+    pub use crate::stream::RecordBatchStream;
+}
+#[doc(hidden)]
+mod stream;
+
+// Kept hidden at root so external test crates that stay untouched compile unchanged.
+#[doc(hidden)]
+pub use context::SessionContext;
 pub use database::Database;
 pub use database::DatabaseOptions;
 pub use database::ExecutionProgressSnapshot;
 pub use database::QueryStream;
 pub use database::Session;
 pub use database::SessionOptions;
-#[cfg(feature = "test-utils")]
-#[doc(hidden)]
-pub use database::bind_params_for_test;
-#[cfg(feature = "test-utils")]
-#[doc(hidden)]
-pub use stream::RecordBatchStream;
-pub mod error;
-pub mod ffi;
-
-pub use context::RuntimeContext;
-pub use context::SampleLoadTable;
-pub use context::SessionContext;
-pub use context::SqlOutput;
-pub use context::format_ir_data_type;
 pub use error::DataFrameError;
-pub use ffi::GooseDatabase;
-pub use ffi::GooseDbOptions;
-pub use ffi::GooseProgress;
-pub use ffi::GooseSession;
-pub use ffi::GooseSessionOptions;
-pub use ffi::goose_db_close;
-pub use ffi::goose_db_open;
-pub use ffi::goose_session_apply_workspace;
-pub use ffi::goose_session_cancel;
-pub use ffi::goose_session_close;
-pub use ffi::goose_session_import_arrow_stream;
-pub use ffi::goose_session_last_error;
-pub use ffi::goose_session_last_error_json;
-pub use ffi::goose_session_open;
-pub use ffi::goose_session_progress;
-pub use ffi::goose_session_query_arrow_stream;
-pub use ffi::goose_version;
-pub use goose_exec::ExecutionConfig;
-pub use goose_io::ArrowArray;
-pub use goose_io::ArrowArrayStream;
-pub use goose_io::ArrowSchema;
-pub use goose_io::HttpUrlPolicy;
-pub use goose_io::LocalPathPolicy;
-pub use goose_io::LocationPolicy;
-pub use goose_io::SinkCommitSummary;
-pub use goose_io::credentials::StorageCredentials;
-pub use goose_ir::DataType;
-pub use goose_ir::Field;
-pub use goose_ir::ParquetEncoderProfile;
-pub use goose_ir::ScalarValue;
-pub use goose_ir::Schema;
-pub use goose_ir::SinkFormat;
-pub use goose_ir::SinkOptions;
-pub use goose_ir::SinkWriteMode;
-pub use goose_ir::VariantValue;
-pub use goose_vector::RowVector;
-pub use goose_vector::Vector;

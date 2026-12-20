@@ -21,7 +21,7 @@ use goose_bench::BenchError;
 use goose_bench::next_arg;
 use goose_bench::parse_next_arg;
 use goose_dataframe::SessionContext;
-use goose_dataframe::SqlOutput;
+use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_io::CoalesceOptions;
 use goose_io::IcebergTableSource;

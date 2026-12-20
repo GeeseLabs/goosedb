@@ -1099,7 +1099,7 @@ impl ControlPlane {
         &self,
         state: &CatalogState,
         spec: &goose_sql::SampleLoadSpec,
-    ) -> exn::Result<Vec<goose_dataframe::SampleLoadTable>, ControlError> {
+    ) -> exn::Result<Vec<goose_dataframe::internal::SampleLoadTable>, ControlError> {
         let provider = self.schema_provider(state, PivotDiscovery::Reject);
         let tables = state
             .session

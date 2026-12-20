@@ -349,7 +349,7 @@ impl QueryExecutionResponse {
 /// Operator configuration snapshotted once when a request or connection begins.
 #[derive(Default)]
 struct InstanceBaseline {
-    runtime: Arc<goose_dataframe::RuntimeContext>,
+    runtime: Arc<goose_dataframe::internal::RuntimeContext>,
     local_roots: Vec<PathBuf>,
     tables: Option<SessionContext>,
 }
@@ -386,7 +386,7 @@ pub struct ControlPlane {
     request_generation: Option<ServerGeneration>,
     reloader: Option<Arc<Reloader>>,
     reload_lock: Arc<parking_lot::Mutex<()>>,
-    operator_runtime: Option<Arc<goose_dataframe::RuntimeContext>>,
+    operator_runtime: Option<Arc<goose_dataframe::internal::RuntimeContext>>,
     table_authorizer: Option<Arc<dyn TableAuthorizer>>,
     overlay: bool,
     pub history: Arc<QueryHistory>,

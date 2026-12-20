@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use goose_dataframe::*;
 use goose_io::workspace::CatalogSpec;
 use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceSpec;
@@ -25,6 +24,8 @@ use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_ir::TenantTag;
+
+use crate::prelude::*;
 
 fn rows(session: &Session, sql: &str) -> Vec<Vec<ScalarValue>> {
     session

@@ -19,8 +19,10 @@ use std::ffi::c_int;
 use std::ptr;
 use std::sync::Arc;
 
-use goose_dataframe::*;
+use goose_dataframe::ffi::*;
 use parking_lot::Mutex;
+
+use crate::prelude::*;
 
 #[test]
 fn arrow_stream_slots_have_defined_ownership_after_validation_errors() {

@@ -41,6 +41,7 @@ type Error struct {
 	StatusCode int
 	Code       string
 	Message    string
+	Retryable  bool
 }
 
 func (e *Error) Error() string {
@@ -96,10 +97,23 @@ func Connect(endpoint string, options ...Option) (*Client, error) {
 	return c, nil
 }
 
+// Limits caps per-job execution resources on the coordinator.
+type Limits struct {
+	TimeoutMs        uint64 `json:"timeout_ms,omitempty"`
+	MemoryLimit      uint64 `json:"memory_limit,omitempty"`
+	MaxScanBytes     uint64 `json:"max_scan_bytes,omitempty"`
+	MaxInflightReads uint32 `json:"max_inflight_reads,omitempty"`
+}
+
+func (l Limits) empty() bool {
+	return l.TimeoutMs == 0 && l.MemoryLimit == 0 && l.MaxScanBytes == 0 && l.MaxInflightReads == 0
+}
+
 type queryOptions struct {
 	params    map[string]any
 	key       string
 	stageMode string
+	limits    *Limits
 }
 type QueryOption func(*queryOptions)
 
@@ -110,6 +124,12 @@ func WithStageExecutionMode(mode string) QueryOption {
 	return func(o *queryOptions) { o.stageMode = mode }
 }
 func WithIdempotencyKey(key string) QueryOption { return func(o *queryOptions) { o.key = key } }
+func WithLimits(limits Limits) QueryOption {
+	return func(o *queryOptions) {
+		l := limits
+		o.limits = &l
+	}
+}
 
 type Field struct {
 	Name     string `json:"name"`
@@ -177,19 +197,27 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 		defer res.Body.Close()
 		var nested struct {
 			Error struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
+				Code      string `json:"code"`
+				Message   string `json:"message"`
+				Retryable *bool  `json:"retryable"`
 			} `json:"error"`
 		}
 		var flat struct {
 			Error string `json:"error"`
 			Code  string `json:"error_code"`
 		}
-		e := &Error{StatusCode: res.StatusCode}
+		defaultRetryable := res.StatusCode == http.StatusTooManyRequests ||
+			res.StatusCode == http.StatusBadGateway ||
+			res.StatusCode == http.StatusServiceUnavailable ||
+			res.StatusCode == http.StatusGatewayTimeout
+		e := &Error{StatusCode: res.StatusCode, Retryable: defaultRetryable}
 		data, err := io.ReadAll(io.LimitReader(res.Body, maxErrorBodyBytes+1))
 		if err == nil && len(data) <= maxErrorBodyBytes {
 			if json.Unmarshal(data, &nested) == nil && nested.Error.Message != "" {
 				e.Code, e.Message = nested.Error.Code, nested.Error.Message
+				if nested.Error.Retryable != nil {
+					e.Retryable = *nested.Error.Retryable
+				}
 			} else if json.Unmarshal(data, &flat) == nil && flat.Error != "" {
 				e.Code, e.Message = flat.Code, flat.Error
 			}
@@ -245,6 +273,9 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 	payload := map[string]any{"sql": sql, "wait_ms": 0, "idempotency_key": o.key}
 	if o.stageMode != "" {
 		payload["stage_execution_mode"] = o.stageMode
+	}
+	if o.limits != nil && !o.limits.empty() {
+		payload["limits"] = o.limits
 	}
 	if o.params != nil {
 		payload["params"] = o.params

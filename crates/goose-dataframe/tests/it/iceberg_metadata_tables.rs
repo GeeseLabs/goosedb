@@ -15,7 +15,6 @@
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
-use goose_dataframe::*;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
@@ -25,6 +24,7 @@ use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
+use crate::prelude::*;
 use crate::test_dir::TestDir;
 
 const BASE_TS_MS: u64 = 1_767_225_600_000; // 2026-01-01T00:00:00.000Z

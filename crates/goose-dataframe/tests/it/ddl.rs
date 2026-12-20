@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::*;
 use goose_ir::LogicalPlan;
 use goose_ir::SinkSpec;
 use goose_sql::SqlStatement;
 
 use crate::WorkspaceTestExt;
+use crate::prelude::*;
 use crate::sql_fixture::SqlFixture;
 
 #[test]

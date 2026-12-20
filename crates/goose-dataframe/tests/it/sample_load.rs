@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_dataframe::*;
 use goose_ir::ScalarValue;
 use goose_sample::SampleDataset;
 use goose_sql::SchemaProvider;
 
 use crate::WorkspaceTestExt;
+use crate::prelude::*;
 
 fn rows_for(ctx: &mut SessionContext, sql: &str) -> Vec<Vec<ScalarValue>> {
     let SqlOutput::Rows { batches, .. } = ctx.execute_etl_sql(sql).unwrap() else {

@@ -27,7 +27,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use goose_dataframe::SessionContext;
-use goose_dataframe::SqlOutput;
+use goose_dataframe::internal::SqlOutput;
 use goose_exec::ExecutionConfig;
 use goose_io::workspace::TrustPosture;
 use goose_ir::ScalarValue;

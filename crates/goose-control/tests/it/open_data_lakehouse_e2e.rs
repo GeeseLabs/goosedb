@@ -30,7 +30,7 @@ use std::sync::atomic::Ordering;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_dataframe::SessionContext;
-use goose_dataframe::SqlOutput;
+use goose_dataframe::internal::SqlOutput;
 use goose_io::OpenDalObjectStore;
 use goose_io::credentials::StorageCredentials;
 use goose_io::write_parquet_file;

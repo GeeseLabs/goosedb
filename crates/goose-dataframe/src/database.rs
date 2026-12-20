@@ -20,7 +20,10 @@ use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionProfile;
+use goose_io::ArrowArrayStream;
+use goose_io::LocationPolicy;
 use goose_io::caching::CachingObjectStore;
 use goose_io::caching::LocalFileStore;
 use goose_io::caching::close_process_cache;
@@ -39,12 +42,9 @@ use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 use parking_lot::Mutex;
 
-use crate::ArrowArrayStream;
 use crate::DataFrameError;
-use crate::ExecutionConfig;
-use crate::LocationPolicy;
-use crate::SessionContext;
-use crate::SqlOutput;
+use crate::context::SessionContext;
+use crate::context::SqlOutput;
 use crate::stream::PlannedQuery;
 use crate::stream::RecordBatchStream;
 

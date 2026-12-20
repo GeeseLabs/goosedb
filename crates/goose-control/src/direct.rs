@@ -20,7 +20,7 @@ impl ControlPlane {
         &self,
         statement: goose_sql::ContextStatement,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> exn::Result<(goose_dataframe::SqlOutput, usize, bool), ControlError> {
+    ) -> exn::Result<(goose_dataframe::internal::SqlOutput, usize, bool), ControlError> {
         use goose_dataframe::context::optimize_output;
 
         let goose_sql::ContextStatement::Optimize {
@@ -239,7 +239,7 @@ impl ControlPlane {
             SqlStatement::Context(statement) => {
                 let (output, workers_used, committed) =
                     self.execute_context_statement_with_cancel(*statement, cancel)?;
-                let goose_dataframe::SqlOutput::Rows {
+                let goose_dataframe::internal::SqlOutput::Rows {
                     schema, batches, ..
                 } = output
                 else {
@@ -277,7 +277,7 @@ impl ControlPlane {
                     self.publish_storage_changes(paths);
                 }
                 let output = output.map_err(ControlError::from_dataframe)?;
-                let goose_dataframe::SqlOutput::Rows {
+                let goose_dataframe::internal::SqlOutput::Rows {
                     schema, batches, ..
                 } = output
                 else {

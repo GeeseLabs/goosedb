@@ -18,14 +18,15 @@ import {connect} from "./sdks/typescript/goose.ts";
 const db = connect({
   endpoint: "https://goose.example.com",
   token: process.env.GOOSE_TOKEN,
-  workspace: {use: "sample.tpch"},
+  workspace: {defaults: {catalog: "sample.tpch"}},
 });
-for await (const row of db.sql("SELECT r_name FROM region WHERE r_regionkey = $key", {params: {key: 1}})) {
+const rows = await db.query("SELECT r_name FROM region WHERE r_regionkey = $key", {params: {key: 1}});
+for (const row of rows) {
   console.log(row.r_name);
 }
 ```
 
-Use `query()` to collect rows or `submit()` for a `JobHandle` (`jobId`, `state`, `progress()`, `wait()`, `result()`, `cancel()`). Pass `AbortSignal` to cancel remotely; `INT64`/`UINT64` decode to `bigint` and decimals keep exact text. Nested `Variant` integers outside the safe JavaScript integer range decode to `bigint`. Parameters must contain finite numbers.
+Use `query()` to collect rows or `submit()` for a `JobHandle` (`jobId`, `state`, `progress(signal?)`, `wait(signal?)`, `result(signal?)`, `cancel()`). Pass `AbortSignal` to cancel remotely and `limits` to cap job resources; `GooseHttpError` exposes `status`, `code`, `detail`, and `retryable`. `BIGINT`/`UINT64` decode to `bigint` and decimals keep exact text. Nested `Variant` integers outside the safe JavaScript integer range decode to `bigint`. Parameters must contain finite numbers.
 
 ## Go (Go 1.22+, local `replace` module)
 

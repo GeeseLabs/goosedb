@@ -40,7 +40,9 @@ fn dynamic_pivot_explain_does_not_read_data() {
         "EXPLAIN PIVOT counted ON n USING COUNT(*)",
         "EXPLAIN SELECT * FROM counted PIVOT(COUNT(*) FOR n IN (ANY))",
     ] {
-        let goose_dataframe::SqlOutput::Explain(explain) = ctx.fixture_output(sql).unwrap() else {
+        let goose_dataframe::internal::SqlOutput::Explain(explain) =
+            ctx.fixture_output(sql).unwrap()
+        else {
             panic!("expected an explain plan")
         };
         assert!(explain.contains("pivot_value"), "{explain}");

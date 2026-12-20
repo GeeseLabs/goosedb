@@ -119,12 +119,43 @@ class DatabaseTest(unittest.TestCase):
                     self.assertEqual(result, [(v,) for v in expected])
 
     def test_public_namespace(self):
-        expected = ["Flock", "GooseError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField",
-                    "Session", "connect", "sql", "version"]
+        expected = [
+            "DataError",
+            "Database",
+            "DatabaseError",
+            "Error",
+            "Flock",
+            "GooseError",
+            "IntegrityError",
+            "InterfaceError",
+            "InternalError",
+            "NotSupportedError",
+            "OperationalError",
+            "ProgrammingError",
+            "QueryResult",
+            "RemoteSession",
+            "SchemaField",
+            "Session",
+            "Warning",
+            "apilevel",
+            "connect",
+            "paramstyle",
+            "sql",
+            "threadsafety",
+            "version",
+        ]
         self.assertEqual(goose.__all__, expected)
         self.assertEqual(dir(goose), sorted(expected))
+        self.assertFalse(hasattr(goose, "Job"))
         for name in expected:
             self.assertIsNotNone(getattr(goose, name))
+        self.assertEqual(goose.apilevel, "2.0")
+        self.assertEqual(goose.threadsafety, 1)
+        self.assertEqual(goose.paramstyle, "numeric")
+        self.assertTrue(issubclass(goose.GooseError, goose.DatabaseError))
+        self.assertTrue(issubclass(goose.DatabaseError, goose.Error))
+        self.assertTrue(issubclass(goose.InterfaceError, goose.Error))
+        self.assertTrue(issubclass(goose.ProgrammingError, goose.DatabaseError))
         self.assertIs(goose.SchemaField, _stream.SchemaField)
 
     def test_version_and_library_override_errors(self):
@@ -184,7 +215,12 @@ class DatabaseTest(unittest.TestCase):
             with self.assertRaisesRegex(goose.GooseError, "already consumed"):
                 result.__arrow_c_stream__()
             sandbox.register("items", capsule)
-            self.assertEqual(sandbox.execute("SELECT n + 2 AS x FROM items").to_pydict(), {"x": [42]})
+            self.assertFalse(hasattr(sandbox, "execute"))
+            self.assertFalse(hasattr(sandbox._default, "execute"))
+            self.assertFalse(hasattr(result, "arrow"))
+            self.assertFalse(hasattr(result, "pl"))
+            self.assertFalse(hasattr(result, "df"))
+            self.assertEqual(sandbox.sql("SELECT n + 2 AS x FROM items").to_pydict(), {"x": [42]})
             with self.assertRaisesRegex(goose.GooseError, "already consumed"):
                 sandbox.register("again", capsule)
             del capsule
@@ -359,16 +395,18 @@ class DatabaseTest(unittest.TestCase):
         stamp = datetime(1970, 1, 1, 1, tzinfo=timezone(timedelta(hours=1)))
         uid = UUID(int=42)
         with goose.connect() as db, db.cursor() as cur:
-            cur.execute("SELECT ? AS x, '?', /* nested /* ? */ */ ?, ?, ?, ?",
+            cur.execute("SELECT $1 AS x, '$1', /* nested /* $2 */ */ $2, $3, $4, $5",
                         [Decimal("0.0010"), stamp, date(2000, 2, 29), uid, [2, None]])
             self.assertEqual(cur.description[0][0], "x")
-            self.assertEqual(cur.fetchone(), (Decimal("0.0010"), "?", datetime(1970, 1, 1),
+            self.assertEqual(cur.fetchone(), (Decimal("0.0010"), "$1", datetime(1970, 1, 1),
                                               date(2000, 2, 29), str(uid), [2, None]))
             self.assertEqual(cur.fetchall(), [])
             cur.execute("SELECT $2 + $1 AS total", (40, 2))
             self.assertEqual(cur.fetchmany(2), [(42,)])
             with self.assertRaises(ValueError):
-                cur.execute("SELECT ?", [])
+                cur.execute("SELECT $1", [])
+            with self.assertRaises(ValueError):
+                cur.execute("SELECT ?", [1])
 
     @unittest.skipIf(pa is None, "optional pyarrow unavailable")
     def test_import_views_nested_and_dictionary_slices(self):
@@ -415,14 +453,14 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(result.to_arrow().column(0).to_pylist(), [3, 4, 5, 8])
         with goose.connect() as db:
             result = db.sql("CREATE TEMP TABLE once AS SELECT 42 AS x; SELECT * FROM chunks, once")
-            self.assertEqual(result.pl().rows(), [(5, 42), (8, 42)])
+            self.assertEqual(result.to_polars().rows(), [(5, 42), (8, 42)])
 
     @unittest.skipIf(pa is None, "optional PyArrow fixture unavailable")
     def test_statement_local_frame_ownership(self):
         frame = pa.record_batch({"x": [2]})
         with goose.connect(read_only=True) as db:
             before = db.sql("SHOW TABLES").fetchall()
-            self.assertEqual(db.sql("SELECT x FROM frame").arrow().column(0).to_pylist(), [2])
+            self.assertEqual(db.sql("SELECT x FROM frame").to_arrow().column(0).to_pylist(), [2])
             frame = pa.record_batch({"x": [3, 5]})
             self.assertEqual(db.sql("SELECT sum(x) FROM frame").fetchall(), [(8,)])
             job = db.submit("SELECT sum(x) FROM frame")
@@ -478,18 +516,20 @@ class DatabaseTest(unittest.TestCase):
 
     def test_positional_parameters_and_cursor_lifecycle(self):
         from pygoose._params import prepare
-        stmt = r"SELECT E'it\'s ?' AS v, arr[1:stop], ?AS n"
-        self.assertEqual(prepare(stmt, [4]), (stmt.replace("?AS", " $1 AS"), {"1": 4}))
-        wrapped, _ = prepare("SELECT [:v, :v][1:stop]", {"v": date(2025, 1, 1)})
+        stmt = r"SELECT E'it\'s $1' AS v, arr[1:stop], $1 AS n"
+        self.assertEqual(prepare(stmt, [4]), (stmt.replace("$1 AS n", " $1  AS n"), {"1": 4}))
+        wrapped, _ = prepare("SELECT [$v, $v][1:stop]", {"v": date(2025, 1, 1)})
         self.assertEqual(wrapped.count("CAST($v AS DATE)"), 2)
         self.assertIn("[1:stop]", wrapped)
-        with self.assertRaisesRegex(ValueError, "Cannot mix"):
-            prepare("SELECT ? + $1", [2])
-        self.assertEqual(goose.sql("SELECT 1+?AS result", [2]).fetchall(), [(3,)])
+        with self.assertRaises(ValueError):
+            prepare("SELECT ?", [2])
+        with self.assertRaises(ValueError):
+            prepare("SELECT ? + $1", [2, 3])
+        self.assertEqual(goose.sql("SELECT 1+$1 AS result", [2]).fetchall(), [(3,)])
         with goose.connect() as db:
             with db.cursor() as cursor:
-                cursor.executemany("SELECT ? AS n", [(1,), (2,)])
-                cursor.execute("SELECT ? AS n", [3])
+                cursor.executemany("SELECT $1 AS n", [(1,), (2,)])
+                cursor.execute("SELECT $1 AS n", [3])
                 self.assertEqual(cursor.fetchone(), (3,))
             with self.assertRaisesRegex(goose.GooseError, "closed"):
                 with cursor:
