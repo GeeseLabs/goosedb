@@ -28,6 +28,9 @@
 //!   rewritten).
 //! - All pushed fact-side expressions and inlined projection expressions must be infallible on the
 //!   fact schema so pushdown cannot introduce or drop errors.
+//! - When the `DISTINCT` feeds a duplicate-insensitive join build side (`LeftSemi`, `LeftAnti`,
+//!   `LeftMark`, `LeftMarkIn`, `MarkIn`) and every unwrapped dimension join is non-expanding on its
+//!   join key, the redundant outer `Aggregate` above the dimension join is omitted.
 
 use std::collections::HashSet;
 
@@ -52,11 +55,147 @@ use goose_ir::stats::cardinality::DEFAULT_BASE_ROWS;
 use goose_ir::stats::estimate_predicate_selectivity;
 use goose_ir::stats::literal_domain;
 use goose_ir::stats::scan_cardinality;
-use goose_ir::transform_plan_up;
 
 use crate::OptimizerRule;
 
 pub struct EagerDistinctPushdown;
+
+fn is_duplicate_insensitive_right(kind: &JoinKind) -> bool {
+    matches!(
+        kind,
+        JoinKind::Regular(
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark | JoinType::LeftMarkIn
+        ) | JoinKind::MarkIn(_)
+    )
+}
+
+#[stacksafe::stacksafe]
+fn rewrite_eager_distinct(
+    mut node: LogicalPlan,
+    dup_insensitive: bool,
+    stats: &dyn StatisticsProvider,
+) -> Result<Transformed<LogicalPlan>, IrError> {
+    let mut changed = false;
+    match &mut node {
+        LogicalPlan::Join {
+            left, right, kind, ..
+        } => {
+            let right_insensitive = is_duplicate_insensitive_right(kind);
+            let left_insensitive = right_insensitive && dup_insensitive;
+            let l = rewrite_eager_distinct(left.take(), left_insensitive, stats)?;
+            let r = rewrite_eager_distinct(right.take(), right_insensitive, stats)?;
+            changed |= l.transformed || r.transformed;
+            **left = l.data;
+            **right = r.data;
+        }
+        LogicalPlan::Project { input, exprs, .. } => {
+            let child_insensitive =
+                dup_insensitive && exprs.iter().all(Expr::is_deterministic_scalar);
+            let child = rewrite_eager_distinct(input.take(), child_insensitive, stats)?;
+            changed |= child.transformed;
+            **input = child.data;
+        }
+        LogicalPlan::Filter { input, predicate } => {
+            let child_insensitive = dup_insensitive && predicate.is_deterministic_scalar();
+            let child = rewrite_eager_distinct(input.take(), child_insensitive, stats)?;
+            changed |= child.transformed;
+            **input = child.data;
+        }
+        LogicalPlan::WithCtes { ctes, body } => {
+            for cte in ctes.iter_mut() {
+                let d = rewrite_eager_distinct(cte.plan.take(), false, stats)?;
+                changed |= d.transformed;
+                cte.plan = d.data;
+            }
+            let b = rewrite_eager_distinct(body.take(), dup_insensitive, stats)?;
+            changed |= b.transformed;
+            **body = b.data;
+        }
+        _ => {
+            let t = goose_ir::tree::try_map_plan_children(node.take(), |child| {
+                rewrite_eager_distinct(child, false, stats)
+            })?;
+            changed |= t.transformed;
+            node = t.data;
+        }
+    }
+
+    let LogicalPlan::Aggregate {
+        default_groups,
+        input,
+        group_exprs,
+        grouping_sets,
+        aggr_exprs,
+        schema,
+    } = &node
+    else {
+        return Ok(Transformed {
+            data: node,
+            transformed: changed,
+        });
+    };
+    if !aggr_exprs.is_empty()
+        || !grouping_sets.is_empty()
+        || !default_groups.is_empty()
+        || group_exprs.is_empty()
+        || schema.fields.len() != group_exprs.len()
+        || !schema
+            .fields
+            .iter()
+            .enumerate()
+            .all(|(i, f)| schema.index_of_id(f.column_id()) == Some(i))
+    {
+        return Ok(Transformed {
+            data: node,
+            transformed: changed,
+        });
+    }
+    let Some((mut pushed, dim_non_expanding)) =
+        push_distinct_below_join(input.as_ref(), group_exprs.as_slice(), stats)?
+    else {
+        return Ok(Transformed {
+            data: node,
+            transformed: changed,
+        });
+    };
+    let pushed_schema = pushed.schema();
+    if pushed_schema.fields.len() != schema.fields.len()
+        || pushed_schema
+            .fields
+            .iter()
+            .zip(&schema.fields)
+            .any(|(a, b)| a.data_type != b.data_type || a.nullable != b.nullable)
+    {
+        return Ok(Transformed {
+            data: node,
+            transformed: changed,
+        });
+    }
+    let schema = schema.clone();
+    if dup_insensitive
+        && dim_non_expanding
+        && let LogicalPlan::Project {
+            input: join_input,
+            exprs,
+            schema: proj_schema,
+        } = &mut pushed
+        && exprs
+            .iter()
+            .all(|e| total_on_schema(e, &join_input.schema_ref()))
+    {
+        *proj_schema = schema;
+        return Ok(Transformed::yes(pushed));
+    }
+    let outer_groups = pushed_schema.fields.iter().map(col_ref).collect();
+    Ok(Transformed::yes(LogicalPlan::Aggregate {
+        default_groups: Vec::new(),
+        input: Box::new(pushed),
+        group_exprs: outer_groups,
+        grouping_sets: Vec::new(),
+        aggr_exprs: Vec::new(),
+        schema,
+    }))
+}
 
 impl OptimizerRule for EagerDistinctPushdown {
     fn name(&self) -> &'static str {
@@ -75,55 +214,7 @@ impl OptimizerRule for EagerDistinctPushdown {
         let Some(stats) = stats else {
             return Ok((plan, false));
         };
-        let result = transform_plan_up(plan, &mut |node| {
-            let LogicalPlan::Aggregate {
-                default_groups,
-                input,
-                group_exprs,
-                grouping_sets,
-                aggr_exprs,
-                schema,
-            } = &node
-            else {
-                return Ok(Transformed::no(node));
-            };
-            if !aggr_exprs.is_empty()
-                || !grouping_sets.is_empty()
-                || !default_groups.is_empty()
-                || group_exprs.is_empty()
-                || schema.fields.len() != group_exprs.len()
-                || !schema
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .all(|(i, f)| schema.index_of_id(f.column_id()) == Some(i))
-            {
-                return Ok(Transformed::no(node));
-            }
-            let Some(pushed) = push_distinct_below_join(input, group_exprs, stats)? else {
-                return Ok(Transformed::no(node));
-            };
-            let pushed_schema = pushed.schema();
-            if pushed_schema.fields.len() != schema.fields.len()
-                || pushed_schema
-                    .fields
-                    .iter()
-                    .zip(&schema.fields)
-                    .any(|(a, b)| a.data_type != b.data_type || a.nullable != b.nullable)
-            {
-                return Ok(Transformed::no(node));
-            }
-            let outer_groups = pushed_schema.fields.iter().map(col_ref).collect();
-            let schema = schema.clone();
-            Ok(Transformed::yes(LogicalPlan::Aggregate {
-                default_groups: Vec::new(),
-                input: Box::new(pushed),
-                group_exprs: outer_groups,
-                grouping_sets: Vec::new(),
-                aggr_exprs: Vec::new(),
-                schema,
-            }))
-        })?;
+        let result = rewrite_eager_distinct(plan, false, stats)?;
         Ok((result.data, result.transformed))
     }
 }
@@ -206,6 +297,16 @@ fn plan_has_filter_or_reduction(plan: &LogicalPlan) -> bool {
 /// An unfiltered dimension may itself be a tree of inner equi-joins after join
 /// reordering. Its duplicate matches can still repeat fact rows, which the outer
 /// `Aggregate` removes.
+fn is_single_table_dimension(mut plan: &LogicalPlan) -> bool {
+    loop {
+        match plan {
+            LogicalPlan::TableScan(_) | LogicalPlan::Values { .. } => return true,
+            LogicalPlan::Project { input, .. } => plan = input,
+            _ => return false,
+        }
+    }
+}
+
 fn unfiltered_dimension(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Join {
@@ -568,7 +669,7 @@ fn push_distinct_below_join(
     input: &LogicalPlan,
     groups: &[Expr],
     stats: &dyn StatisticsProvider,
-) -> Result<Option<LogicalPlan>, IrError> {
+) -> Result<Option<(LogicalPlan, bool)>, IrError> {
     if !matches!(
         input,
         LogicalPlan::Join {
@@ -771,18 +872,39 @@ fn push_distinct_below_join(
         .sum();
     let cheaper = cheaper_distinct(fact_rows, estimate, partial_width, final_width, join_width);
 
-    let dedup_fact = match push_distinct_below_join(fact, &keys, stats)? {
-        Some(pushed) => pushed,
-        None if cheaper => LogicalPlan::Aggregate {
-            default_groups: Vec::new(),
-            input: fact.clone(),
-            group_exprs: keys,
-            grouping_sets: Vec::new(),
-            aggr_exprs: Vec::new(),
-            schema: Schema::new(key_fields),
-        },
+    let dim_join_keys: Vec<Expr> = join_keys
+        .iter()
+        .map(|(l, r)| if swapped { l.clone() } else { r.clone() })
+        .collect();
+    let cur_dim_non_expanding = LogicalProperties::derive(dim)
+        .unique_keys
+        .unique_on_exprs(&dim_join_keys, &ds)
+        || (dim_join_keys.len() == 1
+            && is_single_table_dimension(dim)
+            && bare(&dim_join_keys[0]).is_some_and(|col_name| {
+                base_rows(dim, stats, false)
+                    .zip(key_ndv(dim, col_name, stats))
+                    .is_some_and(|(rows, ndv)| {
+                        rows > 0 && (rows as f64) <= (ndv.max(1) as f64) * 1.25
+                    })
+            }));
+
+    let (dedup_fact, inner_non_expanding) = match push_distinct_below_join(fact, &keys, stats)? {
+        Some((pushed, inner_ok)) => (pushed, inner_ok),
+        None if cheaper => (
+            LogicalPlan::Aggregate {
+                default_groups: Vec::new(),
+                input: fact.clone(),
+                group_exprs: keys,
+                grouping_sets: Vec::new(),
+                aggr_exprs: Vec::new(),
+                schema: Schema::new(key_fields),
+            },
+            true,
+        ),
         None => return Ok(None),
     };
+    let dim_non_expanding = cur_dim_non_expanding && inner_non_expanding;
 
     let dedup_schema = dedup_fact.schema();
     let (new_left, new_right) = if swapped {
@@ -819,9 +941,12 @@ fn push_distinct_below_join(
         fields.push(original);
     }
 
-    Ok(Some(LogicalPlan::Project {
-        input: Box::new(new_join),
-        exprs,
-        schema: Schema::new(fields),
-    }))
+    Ok(Some((
+        LogicalPlan::Project {
+            input: Box::new(new_join),
+            exprs,
+            schema: Schema::new(fields),
+        },
+        dim_non_expanding,
+    )))
 }
