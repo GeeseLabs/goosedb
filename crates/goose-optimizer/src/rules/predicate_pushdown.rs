@@ -812,21 +812,10 @@ fn push_node(
         LogicalPlan::Join {
             left,
             right,
-            kind: goose_ir::JoinKind::Regular(join_type),
+            kind,
             condition,
             ..
         } if condition.is_some() => {
-            // ON controls matching. A one-sided predicate can discard rows only
-            // on sides whose unmatched rows would already disappear.
-            let (push_left, push_right) = match join_type {
-                JoinType::Inner | JoinType::LeftSemi => (true, true),
-                JoinType::Left | JoinType::LeftAnti => (false, true),
-                JoinType::Right => (true, false),
-                _ => {
-                    let hints = default_hints(memo.as_deref());
-                    return Ok((Transformed::no(node), None, hints));
-                }
-            };
             let cids = orig_id.and_then(|id| memo.as_deref().map(|m| m.child_ids_of(id).to_vec()));
             let ls_arc = cids
                 .as_ref()
@@ -842,6 +831,56 @@ fn push_node(
                 Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
                 None => right.schema_ref(),
             };
+            let mut normalized = false;
+            if let Some(p) = condition.as_ref()
+                && offset::has_additive_equality(p)
+                && !expr_has_subquery_or_outer(p)
+            {
+                let columns = JoinColumns::from_schemas(
+                    Cow::Borrowed(ls.as_ref()),
+                    Cow::Borrowed(rs.as_ref()),
+                    None,
+                );
+                let mut updated = Vec::new();
+                for c in split_conjunction(p.clone()) {
+                    if let Some(separated) = offset::separate_additive_equality(
+                        &c,
+                        left,
+                        right,
+                        &columns,
+                        definitions,
+                        stats,
+                        &mut analysis.bounds,
+                    ) {
+                        updated.push(separated);
+                        normalized = true;
+                    } else {
+                        updated.push(c);
+                    }
+                }
+                if normalized {
+                    *condition = combine_conjunction(updated);
+                }
+            }
+            // ON controls matching. A one-sided predicate can discard rows only
+            // on sides whose unmatched rows would already disappear.
+            let (push_left, push_right) = match kind {
+                goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::LeftSemi) => (true, true),
+                goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftAnti) => (false, true),
+                goose_ir::JoinKind::Regular(JoinType::Right) => (true, false),
+                _ => {
+                    drop((ls, rs));
+                    let hints = default_hints(memo.as_deref());
+                    return Ok((
+                        Transformed {
+                            data: node,
+                            transformed: normalized,
+                        },
+                        None,
+                        hints,
+                    ));
+                }
+            };
             let p = condition.as_ref().unwrap();
             if !condition_may_have_pushable_conjunct(p, &ls, &rs, push_left, push_right)
                 || expr_has_subquery_or_outer(p)
@@ -853,7 +892,14 @@ fn push_node(
             {
                 drop((ls, rs));
                 let hints = default_hints(memo.as_deref());
-                return Ok((Transformed::no(node), None, hints));
+                return Ok((
+                    Transformed {
+                        data: node,
+                        transformed: normalized,
+                    },
+                    None,
+                    hints,
+                ));
             }
             // An emptied input may also skip the other side's hash keys or input.
             // Preserve errors from both evaluation domains; on blocked outer-join
@@ -888,7 +934,14 @@ fn push_node(
             if !eligible {
                 drop((ls, rs));
                 let hints = default_hints(memo.as_deref());
-                return Ok((Transformed::no(node), None, hints));
+                return Ok((
+                    Transformed {
+                        data: node,
+                        transformed: normalized,
+                    },
+                    None,
+                    hints,
+                ));
             }
             let columns = JoinColumns::from_schemas(Cow::Borrowed(&ls), Cow::Borrowed(&rs), None);
             let mut legacy_keys = None;
@@ -922,7 +975,7 @@ fn push_node(
             });
             let lc = push_child_filter_tracked(left, l, analysis);
             let rc = push_child_filter_tracked(right, r, analysis);
-            let changed = lc | rc;
+            let changed = normalized | lc | rc;
             let child_hints = if let Some(ids) = cids {
                 let lh = if !lc {
                     NodeMemoHint::Exact(ids[0])
@@ -2648,8 +2701,23 @@ fn push_filter_through(
             let mut legacy_keys: Option<(HashSet<ColumnId>, HashSet<ColumnId>)> = None;
             let mut null_safe_mirror: Option<(bool, HashMap<usize, usize>)> = None;
 
-            for c in conjuncts {
+            for mut c in conjuncts {
                 let side = columns.side(&c);
+                if side == JoinSide::Both
+                    && !saw_fallible_keep
+                    && matches!(join_type, JoinType::Inner | JoinType::Cross)
+                    && let Some(separated) = offset::separate_additive_equality(
+                        &c,
+                        left,
+                        right,
+                        &columns,
+                        definitions,
+                        stats,
+                        &mut analysis.bounds,
+                    )
+                {
+                    c = separated;
+                }
                 if !expr_is_infallible(&c, Some(schema)) {
                     if saw_fallible_keep || !matches!(join_type, JoinType::Inner | JoinType::Cross)
                     {
@@ -3100,7 +3168,11 @@ impl<'a> JoinColumns<'a> {
         }
     }
 
-    fn merged_schema(&self) -> &Schema {
+    pub(super) fn left_len(&self) -> usize {
+        self.left_schema.len()
+    }
+
+    pub(super) fn merged_schema(&self) -> &Schema {
         self.merged
             .get_or_init(|| self.left_schema.merge(&self.right_schema))
     }
@@ -3182,7 +3254,7 @@ impl<'a> JoinColumns<'a> {
             (false, false) => JoinSide::Neither,
         }
     }
-    fn equijoin(&self, expr: &Expr) -> Option<(Expr, Expr)> {
+    pub(super) fn equijoin(&self, expr: &Expr) -> Option<(Expr, Expr)> {
         let Expr::BinaryExpr {
             left,
             op: BinaryOp::Eq,
