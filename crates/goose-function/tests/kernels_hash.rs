@@ -464,6 +464,18 @@ fn hash_all_types_encodings_and_null_masks_agree_with_flat_and_row_oracle() {
                     "{dt} pair row {row}"
                 );
             }
+            let triple_cols = [dict.clone(), flat.clone(), dict.clone()];
+            let mut triple = vec![0u64; len];
+            for (i, col) in triple_cols.iter().enumerate() {
+                hash_key_column(col, &mut triple, i, triple_cols.len());
+            }
+            for (row, &expected) in triple.iter().enumerate() {
+                assert_eq!(
+                    hash_key_row(&triple_cols, row),
+                    expected,
+                    "{dt} triple row {row}"
+                );
+            }
         }
 
         // Canonicalization spot checks
