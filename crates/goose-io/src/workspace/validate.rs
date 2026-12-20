@@ -347,24 +347,36 @@ impl WorkspaceSpec {
                         goose_sample::validate_scale_factor(*sf)?;
                     }
                 }
-                CatalogSpec::Remote {
-                    connection: compute,
-                    ..
-                } => {
-                    if posture == TrustPosture::RemoteUntrusted {
-                        exn::bail!(IoError::access_denied(
-                            "Remote compute bindings are client-only"
+                CatalogSpec::Remote { endpoint, auth, .. } => {
+                    match posture {
+                        TrustPosture::RemoteUntrusted => {
+                            exn::bail!(IoError::access_denied(
+                                "Remote catalog bindings are client-only"
+                            ));
+                        }
+                        TrustPosture::UntrustedProject { .. } => {
+                            exn::bail!(trust_required("Remote catalogs require trust"));
+                        }
+                        TrustPosture::TrustedHost => {}
+                    }
+                    let parsed = crate::HttpUrlPolicy::default().validate_http_url(endpoint)?;
+                    if !parsed.username().is_empty()
+                        || parsed.password().is_some()
+                        || parsed.query().is_some()
+                        || parsed.fragment().is_some()
+                    {
+                        exn::bail!(IoError::invalid_sql(
+                            "Remote catalog endpoint must be an http:// or https:// base URL without credentials, query, or fragment"
                         ));
                     }
-                    let valid = compute
-                        .as_bytes()
-                        .first()
-                        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-                        && compute
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
-                    if !valid {
-                        exn::bail!(IoError::invalid_sql("Invalid remote compute name"));
+                    reference(auth)?;
+                    if let Some(auth_name) = auth.as_deref().filter(|name| *name != "none")
+                        && let Some(auth_spec) = self.auth.get(auth_name)
+                        && !matches!(auth_spec, AuthSpec::Bearer { .. } | AuthSpec::OAuth2 { .. })
+                    {
+                        exn::bail!(IoError::invalid_sql(format!(
+                            "Remote catalog auth '{auth_name}' must use type 'bearer' or 'oauth2'"
+                        )));
                     }
                 }
                 CatalogSpec::Plugin { driver, auth, .. } => {

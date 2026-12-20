@@ -218,7 +218,8 @@ class Session(_Handle):
 
     def _connection(self, name, *, coordinator_id=None):
         from .compute import _connection
-        return _connection(self._compute.get(name), name, coordinator_id=coordinator_id)
+        key = name.rstrip("/") if isinstance(name, str) else name
+        return _connection(self._compute.get(key), name, coordinator_id=coordinator_id)
 
     def _submit_remote(self, statement, params, *, stream):
         self._last_remote = None
@@ -228,11 +229,11 @@ class Session(_Handle):
         # introspection query does not open data or disturb an active stream.
         query = _encode("EXPLAIN PLACEMENT " + statement, "SQL")
         placement = _json.loads(self._execute_query(query, None).fetchone()[0])
-        if placement["compute"] is None:
+        if placement["endpoint"] is None:
             return None
         # Reject invalid bindings before a cold start can allocate resources.
         sql, values = _prepare(statement, _referenced_params(statement, params), remote=True)
-        remote = self._connection(placement["compute"])
+        remote = self._connection(placement["endpoint"])
         remote.apply_workspace(placement["workspace"])
         self._last_remote = remote
         return remote._submit_prepared(sql, values, stream=stream)
@@ -403,7 +404,10 @@ class Database(_Handle):
                  scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None,
                  compute=None):
         self._default = None
-        self._compute = dict(compute or {})
+        self._compute = {
+            (k.rstrip("/") if isinstance(k, str) else k): v
+            for k, v in (compute or {}).items()
+        }
         self._read_only = read_only
         self._memory_limit_bytes = memory_limit_bytes
         self._num_threads = num_threads

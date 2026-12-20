@@ -51,15 +51,20 @@ goose workspace schema
 
 ## 在同一会话使用本地与远程目录
 
-远端连接名必须由客户端配置。下例将 prod 的查询发往 sg。
+在远端目录中直接声明 Coordinator 的 `endpoint`，并通过可选 `auth` 引用 `[auth.*]` 中的 `bearer` 或 `oauth2` 凭据（无需依赖本机 `config.toml`）。远端目录需要显式指定工作区文件（`-w FILE`）。
 
 ```toml
+[auth.sg_token]
+type = "bearer"
+token.env = "GOOSE_SG_TOKEN"
+
 [catalogs.prod]
 type = "remote"
-connection = "sg"
+endpoint = "https://goose-sg.example.com"
+auth = "sg_token"
 ```
 
-远端目录默认只读。在 `[catalogs.prod]` 下设 `read_only = false` 可转发写语句。每个源和目标都必须使用同一个计算连接并显式允许写入；会话、工作区和 Coordinator 仍可拒绝。混用本地与远端数据的语句（包括 `COPY` 在文件与远端表之间）会被拒绝。
+远端目录默认只读。在 `[catalogs.prod]` 下设 `read_only = false` 可转发写语句。每个源和目标都必须使用同一个远端 `endpoint` 与认证配置并显式允许写入；会话、工作区和 Coordinator 仍可拒绝。混用本地与远端数据的语句（包括 `COPY` 在文件与远端表之间）会被拒绝。
 
 ## 把保留的作业结果作为表
 

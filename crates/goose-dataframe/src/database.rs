@@ -701,8 +701,8 @@ impl Session {
         ctx.clear_adhoc_sources();
         if let Some(route) = placement::resolve(ctx, sql)? {
             exn::bail!(DataFrameError::invalid_sql(format!(
-                "Remote query requires compute '{}'. Configure the connection in the client",
-                route.compute
+                "Remote query requires coordinator '{}'. Run through the Goose CLI or a remote client",
+                route.endpoint
             )));
         }
         let statement = ctx.bound_sql(sql)?;
@@ -1066,7 +1066,9 @@ mod placement {
         sql: &str,
     ) -> exn::Result<Option<RemoteRoute>, DataFrameError> {
         let spec = ctx.workspace();
-        if !spec.catalogs.values().any(|m| m.compute().is_some()) || explain_target(sql).is_some() {
+        if !spec.catalogs.values().any(|m| m.remote_target().is_some())
+            || explain_target(sql).is_some()
+        {
             return Ok(None);
         }
         let sources = goose_sql::statement_sources(sql).map_err(DataFrameError::from_sql)?;
@@ -1076,7 +1078,7 @@ mod placement {
             .as_deref()
             .and_then(|n| n.split('.').next());
         let mut local = false;
-        let mut compute = None;
+        let mut target_route = None;
         let mut read_only_catalog = None;
         for source in &sources.sources {
             // Session tables shadow the default catalog. Explicit mount names
@@ -1099,7 +1101,7 @@ mod placement {
             };
             let Some((name, binding, target)) = catalog.and_then(|name| {
                 let binding = spec.catalogs.get(name)?;
-                Some((name, binding, binding.compute()?))
+                Some((name, binding, binding.remote_target()?))
             }) else {
                 local = true;
                 continue;
@@ -1107,18 +1109,21 @@ mod placement {
             if binding.is_read_only() {
                 read_only_catalog = Some(name);
             }
-            if compute.replace(target).is_some_and(|other| other != target) {
+            if target_route
+                .replace(target)
+                .is_some_and(|other| other != target)
+            {
                 exn::bail!(DataFrameError::invalid_sql(
-                    "Query spans multiple compute connections. Run each part separately"
+                    "Query spans multiple remote catalog targets. Run each part separately"
                 ));
             }
         }
-        if local && compute.is_some() {
+        if local && target_route.is_some() {
             exn::bail!(DataFrameError::invalid_sql(
                 "Query mixes local and remote sources. No data was transferred. Run each part separately"
             ));
         }
-        if !sources.read_only && compute.is_some() {
+        if !sources.read_only && target_route.is_some() {
             if ctx.is_read_only() {
                 exn::bail!(DataFrameError::invalid_sql(
                     "The session or workspace is read-only"
@@ -1130,7 +1135,7 @@ mod placement {
                 )));
             }
         }
-        Ok(compute.map(|name| spec.remote_route(name)))
+        Ok(target_route.map(|(endpoint, auth)| spec.remote_route(endpoint, auth)))
     }
 }
 

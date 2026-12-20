@@ -906,25 +906,33 @@ fn workspace_session_save_roundtrips_active_catalogs_views_and_settings() {
 }
 
 #[test]
-fn workspace_online_contacts_named_compute_only_for_explicit_files() {
+fn workspace_online_contacts_remote_catalogs_only_for_explicit_files() {
     let home = CliFixture::new();
-    let (_server, endpoint) = start_server(command(&home.0), &["--token", "fixture-token"]);
-    let config = home.0.join("config/goose");
-    std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(config.join("fixture.token"), "fixture-token\n").unwrap();
+    let server_ws = home.0.join("server.toml");
     std::fs::write(
-        config.join("config.toml"),
-        format!("[connection.pool]\nendpoint='{endpoint}'\ntoken_file='fixture.token'\n"),
+        &server_ws,
+        "[catalogs.prod]\ntype='sample'\ndataset='tpch'\n",
     )
     .unwrap();
+    let (_server, endpoint) = start_server(
+        command(&home.0),
+        &[
+            "--token",
+            "fixture-token",
+            "-w",
+            server_ws.to_str().unwrap(),
+        ],
+    );
     std::fs::write(
         home.0.join("Goosefile.toml"),
-        "[catalogs.prod]\ntype='remote'\ncompute='pool'\n",
+        format!(
+            "[auth.prod_token]\ntype='bearer'\ntoken.env='GOOSE_FIXTURE_TOKEN'\n\n[catalogs.prod]\ntype='remote'\nendpoint='{endpoint}'\nauth='prod_token'\n"
+        ),
     )
     .unwrap();
     let run = |args: &[&str]| {
         command(&home.0)
-            .env("XDG_CONFIG_HOME", home.0.join("config"))
+            .env("GOOSE_FIXTURE_TOKEN", "fixture-token")
             .env_remove("GOOSE_NO_CONFIG")
             .env_remove("GOOSE_CONFIG")
             .env_remove("GOOSE_CONNECTION")
@@ -941,6 +949,34 @@ fn workspace_online_contacts_named_compute_only_for_explicit_files() {
     );
     let explicit = run(&["Goosefile.toml"]);
     assert!(explicit.status.success(), "{explicit:?}");
+
+    // Auto-discovered Goosefile in CWD cannot redirect SQL or read host auth without `-w`.
+    let untrusted_sql = command(&home.0)
+        .env("GOOSE_FIXTURE_TOKEN", "fixture-token")
+        .args(["sql", "-c", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(!untrusted_sql.status.success());
+    assert!(
+        String::from_utf8_lossy(&untrusted_sql.stderr).contains("-w"),
+        "{untrusted_sql:?}"
+    );
+    let trusted_sql = command(&home.0)
+        .env("GOOSE_FIXTURE_TOKEN", "fixture-token")
+        .args([
+            "sql",
+            "-w",
+            "Goosefile.toml",
+            "-c",
+            "SELECT count(*) FROM prod.region",
+        ])
+        .output()
+        .unwrap();
+    assert!(trusted_sql.status.success(), "{trusted_sql:?}");
+    assert!(
+        String::from_utf8_lossy(&trusted_sql.stdout).contains('5'),
+        "{trusted_sql:?}"
+    );
 }
 
 #[test]

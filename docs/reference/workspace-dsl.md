@@ -51,15 +51,20 @@ Initialization preserves existing files. The default check and plan operate offl
 
 ## Read local and remote catalogs in one session
 
-Configure the connection separately on the client. This catalog routes reads from prod to sg.
+Declare the coordinator base URL directly under the remote catalog and reference an optional `bearer` or `oauth2` entry under `[auth.*]`. Remote catalogs require an explicit workspace (`-w FILE`).
 
 ```toml
+[auth.sg_token]
+type = "bearer"
+token.env = "GOOSE_SG_TOKEN"
+
 [catalogs.prod]
 type = "remote"
-connection = "sg"
+endpoint = "https://goose-sg.example.com"
+auth = "sg_token"
 ```
 
-Remote catalogs default to read-only. Set `read_only = false` under `[catalogs.prod]` to forward writes. Every source and target must use the same compute connection and explicitly allow writes. The session, workspace and coordinator can still refuse them. Statements that mix local and remote data, including `COPY` between files and remote tables, are rejected.
+Remote catalogs default to read-only. Set `read_only = false` under `[catalogs.prod]` to forward writes. Every source and target must use the same remote endpoint and auth profile and explicitly allow writes. The session, workspace and coordinator can still refuse them. Statements that mix local and remote data, including `COPY` between files and remote tables, are rejected.
 
 ## Use a retained job result as a table
 

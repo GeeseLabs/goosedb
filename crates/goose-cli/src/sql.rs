@@ -31,7 +31,6 @@ use parking_lot::Mutex;
 use crate::cli::SqlArgs;
 use crate::client;
 use crate::config;
-use crate::config::client::ComputeConnections;
 use crate::error::CliError;
 use crate::output::QueryOutput;
 use crate::output::render_sql_output;
@@ -135,10 +134,12 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             .await?;
             client::Remote::from_target(&target)?.with_workspace(spec)?
         } else {
+            let posture =
+                local_workspace_posture(settings.workspace.is_some(), settings.workspace_explicit)?;
             let spec = workspace::load_with_profile(
                 settings.workspace.as_deref(),
                 args.options.profile.as_deref(),
-                WorkspacePosture::TrustedHost,
+                posture.clone(),
             )
             .await?;
             let db = Database::open(
@@ -149,8 +150,8 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
                 },
             )
             .map_err(CliError::from_dataframe)?;
-            let local = LocalSql::new(&db, settings.compute)?;
-            local.remote(&sql[range.clone()])?.ok_or_else(|| {
+            let local = LocalSql::new_with_posture(&db, posture)?;
+            local.remote_async(&sql[range.clone()]).await?.ok_or_else(|| {
                 CliError::invalid_arg(
                     "--detach requires a coordinator. Select --endpoint or --connection, or use a remote catalog.",
                 )
@@ -274,13 +275,8 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         if let Some(sql) = script.as_deref()
             && is_explain_placement_only(sql)
         {
-            let compute = settings
-                .connection_label
-                .split(" (")
-                .next()
-                .unwrap_or(&settings.connection_label);
             let placement = serde_json::json!({
-                "compute": compute,
+                "endpoint": target.endpoint,
                 "workspace": {},
             });
             return crate::output::stdout_line(format_args!("{placement}"));
@@ -306,10 +302,12 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         ));
     }
 
+    let posture =
+        local_workspace_posture(settings.workspace.is_some(), settings.workspace_explicit)?;
     let mut spec = workspace::load_with_profile(
         settings.workspace.as_deref(),
         args.options.profile.as_deref(),
-        WorkspacePosture::TrustedHost,
+        posture.clone(),
     )
     .await?;
     let job_cache = crate::job_ref::ResultCache::new(&settings.cache);
@@ -329,7 +327,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         script = Some(crate::job::bind_job_functions(sql, files, &job_cache).await?);
     }
     run_local_sql(LocalSqlConfig {
-        compute: settings.compute,
+        posture,
         warehouse: settings.warehouse,
         spec,
         script,
@@ -439,7 +437,7 @@ pub(crate) async fn run_remote_sql(
 }
 
 struct LocalSqlConfig {
-    compute: ComputeConnections,
+    posture: WorkspacePosture,
     warehouse: Option<String>,
     spec: WorkspaceSpec,
     script: Option<String>,
@@ -481,7 +479,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             },
         )
         .map_err(CliError::from_dataframe)?;
-        let local = LocalSql::new(&db, cfg.compute)?;
+        let local = LocalSql::new_with_posture(&db, cfg.posture)?;
         local
             .session
             .set_stdin_available(cfg.script.is_some() && !cfg.sql_from_stdin);
@@ -579,7 +577,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
 }
 
 pub struct LocalSql {
-    compute: ComputeConnections,
+    posture: WorkspacePosture,
     pub session: Session,
     pub baseline: WorkspaceSpec,
     layers: Mutex<workspace::SessionSettings>,
@@ -587,15 +585,19 @@ pub struct LocalSql {
 }
 
 impl LocalSql {
-    pub fn new(
+    pub fn new(db: &Arc<Database>) -> exn::Result<Arc<Self>, CliError> {
+        Self::new_with_posture(db, WorkspacePosture::TrustedHost)
+    }
+
+    pub(crate) fn new_with_posture(
         db: &Arc<Database>,
-        compute: ComputeConnections,
+        posture: WorkspacePosture,
     ) -> exn::Result<Arc<Self>, CliError> {
         let session = db
             .session(Default::default())
             .map_err(CliError::from_dataframe)?;
         Ok(Arc::new(Self {
-            compute,
+            posture,
             layers: Mutex::new(workspace::SessionSettings {
                 baseline: session.workspace().defaults,
                 ..Default::default()
@@ -605,7 +607,8 @@ impl LocalSql {
             catalog: Mutex::new(None),
         }))
     }
-    fn remote(&self, sql: &str) -> exn::Result<Option<client::Remote>, CliError> {
+
+    async fn remote_async(&self, sql: &str) -> exn::Result<Option<client::Remote>, CliError> {
         let Some(route) = self
             .session
             .remote_route(sql)
@@ -613,9 +616,20 @@ impl LocalSql {
         else {
             return Ok(None);
         };
-        Ok(Some(
-            compute_remote(&self.compute, &route.compute)?.with_workspace(route.workspace)?,
-        ))
+        let spec = self.session.workspace();
+        let remote = client::Remote::from_workspace_route(
+            &route.endpoint,
+            route.auth.as_deref(),
+            &spec,
+            &self.posture,
+        )
+        .await?
+        .with_workspace(route.workspace)?;
+        Ok(Some(remote))
+    }
+
+    fn remote(&self, sql: &str) -> exn::Result<Option<client::Remote>, CliError> {
+        tokio::runtime::Handle::current().block_on(self.remote_async(sql))
     }
 
     pub fn execute(
@@ -866,10 +880,7 @@ impl Connection {
             prepare_local_warehouse(Some(target), true)?;
         }
         let db = Database::open(target, Default::default()).map_err(CliError::from_dataframe)?;
-        Ok(Self::local(
-            LocalSql::new(&db, Default::default())?,
-            Some(target),
-        ))
+        Ok(Self::local(LocalSql::new(&db)?, Some(target)))
     }
 
     fn execute(
@@ -944,26 +955,16 @@ impl Connection {
     }
 }
 
-pub(crate) fn compute_remote(
-    connections: &ComputeConnections,
-    name: &str,
-) -> exn::Result<client::Remote, CliError> {
-    if let Some(connection) = connections.get(name) {
-        let token = connection
-            .token_file
-            .as_deref()
-            .map(config::read_token)
-            .transpose()?;
-        return client::Remote::from_endpoint_and_token(&connection.endpoint, token);
+fn local_workspace_posture(
+    has_workspace: bool,
+    explicit: bool,
+) -> exn::Result<WorkspacePosture, CliError> {
+    if !has_workspace || explicit {
+        return Ok(WorkspacePosture::TrustedHost);
     }
-    if let Some((endpoint, token_file)) = crate::flock::lookup_live(name) {
-        let token = config::read_token(&token_file)?;
-        return client::Remote::from_endpoint_and_token(&endpoint, Some(token));
-    }
-    exn::bail!(CliError::invalid_arg(format!(
-        "Compute '{}' requires an explicit workspace (-w) and either a trusted named connection in user config/--config or a running local Flock ('goose flock up {}')",
-        name, name
-    )));
+    let root = std::env::current_dir()
+        .map_err(|e| CliError::transport(format!("Could not read working directory: {e}")))?;
+    Ok(WorkspacePosture::UntrustedProject { root })
 }
 
 pub(crate) fn connection_words(input: &str) -> exn::Result<Vec<String>, CliError> {

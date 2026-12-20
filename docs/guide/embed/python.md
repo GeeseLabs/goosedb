@@ -73,8 +73,12 @@ import os
 import pygoose
 
 def connect():
-    sg = pygoose.connect("https://sg.example.com", token=os.environ["SG_TOKEN"])
-    return pygoose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="sg"', compute={"sg": sg})
+    endpoint = "https://sg.example.com"
+    sg = pygoose.connect(endpoint, token=os.environ["SG_TOKEN"])
+    return pygoose.connect(
+        workspace=f'[catalogs.prod]\ntype="remote"\nendpoint="{endpoint}"',
+        compute={endpoint: sg},
+    )
 
 with connect() as db:
     print(db.sql("SELECT 1").fetchone())
@@ -82,7 +86,7 @@ with connect() as db:
     reference = job.reference
 
 with connect() as db:
-    job = db.resume("sg", **reference)
+    job = db.resume("https://sg.example.com", **reference)
     db.register("page", job.preview(2, offset=1))
     print(db.sql("SELECT sum(k) FROM page").fetchone())     # (3,)
     print(job.sql("SELECT count(*) FROM prior").fetchone())  # (5,)

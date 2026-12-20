@@ -226,18 +226,19 @@ class LocalFlockTest(unittest.TestCase):
                 with self.assertRaisesRegex(pygoose.GooseError, "already bound"):
                     with LocalFlock("analytics", binary=self.binary):
                         pass
-                bindings = {"lake": pool}
+                lake_url = "https://lake.example.com"
+                bindings = {lake_url: pool}
                 # An untrusted workspace cannot opt into a context-bound Flock by name.
-                with pygoose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="analytics"', compute=bindings) as db:
+                with pygoose.connect(workspace='[catalogs.prod]\ntype="remote"\nendpoint="https://analytics.example.com"', compute=bindings) as db:
                     with self.assertRaisesRegex(pygoose.GooseError, "Configure compute"):
                         db.sql("SELECT * FROM prod.region")
                 self.assertEqual(pool.status().state, "Suspended")
-                with pygoose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="lake"', compute=bindings) as db:
+                with pygoose.connect(workspace=f'[catalogs.prod]\ntype="remote"\nendpoint="{lake_url}"', compute=bindings) as db:
                     query = "SELECT count(*) FROM prod.region"
                     self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
-                    self.assertIn('"lake"', db.sql("EXPLAIN PLACEMENT " + query).fetchone()[0])
+                    self.assertIn(f'"{lake_url}"', db.sql("EXPLAIN PLACEMENT " + query).fetchone()[0])
                     with self.assertRaisesRegex(pygoose.GooseError, "no longer running"):
-                        db.resume("lake", "job_1", coordinator_id="old")
+                        db.resume(lake_url, "job_1", coordinator_id="old")
                     self.assertEqual(pool.status().state, "Suspended")
                     job = db.submit(query)
                     self.assertEqual(job.result().fetchall(), [(5,)])

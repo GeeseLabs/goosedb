@@ -22,7 +22,7 @@ fn coordinator_rejects_client_compute_bindings() {
     let spec = WorkspaceSpec::parse(
         r#"[catalogs.prod]
 type="remote"
-compute="sg""#,
+endpoint="https://sg.example.com""#,
     )
     .unwrap();
     let control = ControlPlane::new(ControlPlaneConfig::default());

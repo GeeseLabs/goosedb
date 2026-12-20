@@ -99,39 +99,39 @@ fn online(
         .map_err(CliError::from_io)?;
     let mut context = goose_dataframe::SessionContext::new();
     context
-        .apply_workspace(spec, posture)
+        .apply_workspace(spec, posture.clone())
         .map_err(CliError::from_dataframe)?;
-    let mut computes = std::collections::BTreeSet::new();
+    let mut remote_targets = std::collections::BTreeSet::new();
     for (name, catalog) in &spec.catalogs {
-        if let Some(compute) = catalog.compute() {
-            computes.insert(compute);
+        if let Some((endpoint, auth)) = catalog.remote_target() {
+            remote_targets.insert((endpoint.to_owned(), auth.map(str::to_owned)));
         } else {
             context.list_mounted_tables(name, None).map_err(|e| {
                 CliError::invalid_arg(format!("Cannot read catalog {name}: {}", e.message))
             })?;
         }
     }
-    if !computes.is_empty() {
-        let path = path.ok_or_else(|| {
-            CliError::invalid_arg("Specify a Goosefile explicitly to check remote compute")
-        })?;
-        let settings = crate::config::client::ClientSettings::resolve(
-            &crate::cli::SqlOptions {
-                workspace: Some(path.display().to_string()),
-                ..Default::default()
-            },
-            false,
-            false,
-        )?;
+    if !remote_targets.is_empty() {
+        if path.is_none() {
+            exn::bail!(CliError::invalid_arg(
+                "Specify a Goosefile explicitly to check remote catalogs"
+            ));
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| CliError::internal(e.to_string()))?;
-        for name in computes {
+        for (endpoint, auth) in remote_targets {
             runtime.block_on(async {
-                crate::sql::compute_remote(&settings.compute, name)?
-                    .check_connection()
-                    .await
+                crate::client::Remote::from_workspace_route(
+                    &endpoint,
+                    auth.as_deref(),
+                    spec,
+                    &posture,
+                )
+                .await?
+                .check_connection()
+                .await
             })?;
         }
     }

@@ -48,7 +48,7 @@ A custom `pygoose.flock.Provisioner` supplies `profiles()` and resolves each req
 
 ### Catalog placement
 
-Set `compute` on an embedded database to map [remote catalog connections](../workspace-dsl.md#read-local-and-remote-catalogs-in-one-session) to HTTP(S) URLs, authenticated `RemoteSession` objects or providers from `pygoose.compute`. Child sessions inherit the mapping. Each routed statement gets a separate session with the target's credentials, TLS options and workspace.
+Set `compute` on an embedded database to map [remote catalog endpoints](../workspace-dsl.md#read-local-and-remote-catalogs-in-one-session) to authenticated `RemoteSession` objects or providers from `pygoose.compute`. Child sessions inherit the mapping. Each routed statement gets a separate session with the target's credentials, TLS options and workspace.
 
 | Provider API | Contract |
 | --- | --- |
@@ -69,7 +69,7 @@ The methods below are available identically on both `Database` (delegating to it
 | --- | --- | --- |
 | `sql(sql, params=None)` / `execute(sql, params=None)` | `QueryResult` | Executes one or more semicolon-separated SQL statements and streams the final result. Local SQL also discovers `pyarrow`, `Polars`, and `pandas` DataFrame variables from the caller's Python frame by table name. |
 | `submit(sql, params=None)` | `Job` | Runs local SQL on a background thread or submits a remote read to its named coordinator. |
-| `resume(compute, job_id, *, coordinator_id)` | `Job` | Reopen a retained job with `db.resume("sg", **job.reference)`. |
+| `resume(endpoint, job_id, *, coordinator_id)` | `Job` | Reopen a retained job with `db.resume("https://sg.example.com", **job.reference)`. |
 | `cursor()` | `Cursor` | Creates a DB-API 2.0 row cursor bound to this database or session. |
 | `apply_workspace(workspace)` | `None` | Applies [Goosefile](../workspace-dsl.md) text, a `Path` to a `Goosefile`, or a workspace `dict`. `read_only=True` enforces `RemoteUntrusted` posture rules. |
 | `import_arrow_stream(name, obj)` / `register(name, obj)` | `None` | Registers an Arrow C Stream (`__arrow_c_stream__`), Arrow C Array (`__arrow_c_array__`), `pyarrow` Table/RecordBatch/Array, `Polars` DataFrame/LazyFrame, or `pandas` DataFrame/Series (`__dataframe__`) as a named session table. |
