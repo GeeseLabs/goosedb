@@ -450,6 +450,9 @@ impl SessionContext {
             runtime.temp_views.clone_from(&self.runtime.temp_views);
         }
         for (name, auth) in &spec.auth {
+            if !spec.is_auth_active(name, auth) {
+                continue;
+            }
             if let Some(secret) = goose_io::workspace::compile_auth(name, auth, &posture)
                 .map_err(DataFrameError::from_io)?
                 && runtime.secrets.insert(secret).is_some()

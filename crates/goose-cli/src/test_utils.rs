@@ -47,6 +47,9 @@ pub mod config {
         pub use crate::config::layers::Settings;
     }
 }
+pub mod diagnostic {
+    pub use crate::diagnostic::format_agent_error;
+}
 pub mod entry {
     #[cfg(target_os = "linux")]
     pub use crate::entry::NR_OPEN_PATH;

@@ -199,13 +199,30 @@ fn validate_section_patches(
                     "auth",
                     "read_only",
                     "limits",
+                    "allow_roles",
+                    "write_roles",
                 ],
                 Some("remote") => &["type", "compute", "connection", "read_only"],
-                Some("iceberg" | "iceberg-s3" | "iceberg_s3" | "directory") => {
-                    &["type", "uri", "auth", "read_only", "limits"]
-                }
+                Some("iceberg" | "iceberg-s3" | "iceberg_s3" | "directory") => &[
+                    "type",
+                    "uri",
+                    "auth",
+                    "read_only",
+                    "limits",
+                    "allow_roles",
+                    "write_roles",
+                ],
                 Some("sample") => &["type", "dataset", "sf", "seed"],
-                Some("plugin") => &["type", "driver", "uri", "auth", "read_only", "options"],
+                Some("plugin") => &[
+                    "type",
+                    "driver",
+                    "uri",
+                    "auth",
+                    "read_only",
+                    "options",
+                    "allow_roles",
+                    "write_roles",
+                ],
                 Some(_) => {
                     return Err(IoError::invalid_sql(
                         "unknown field in catalog profile patch",
@@ -220,6 +237,8 @@ fn validate_section_patches(
                     "auth",
                     "read_only",
                     "limits",
+                    "allow_roles",
+                    "write_roles",
                     "dataset",
                     "sf",
                     "seed",
@@ -369,6 +388,29 @@ impl WorkspaceSpec {
             patch(name, "tables", &mut self.tables, overlay.tables, |_| true)?;
             patch(name, "views", &mut self.views, overlay.views, |_| false)?;
         }
+        let mut inactive_refs = BTreeSet::new();
+        for overlay in profiles.values() {
+            for patch in overlay.catalogs.values().chain(overlay.tables.values()) {
+                if let Some(auth_name) = patch.0.get("auth").and_then(Value::as_str)
+                    && !auth_name.eq_ignore_ascii_case("none")
+                {
+                    inactive_refs.insert(auth_name.to_owned());
+                }
+            }
+        }
+        self.dormant_auth = self
+            .auth
+            .iter()
+            .filter_map(|(name, auth)| {
+                let active_ref = auth.has_scope()
+                    || self.catalogs.values().any(|c| c.auth() == Some(name))
+                    || self
+                        .tables
+                        .values()
+                        .any(|t| t.auth.as_deref() == Some(name));
+                (!active_ref && inactive_refs.contains(name)).then(|| name.clone())
+            })
+            .collect();
         Ok(self)
     }
 }

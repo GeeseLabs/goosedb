@@ -1364,7 +1364,15 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
             "Row-level DELETE, UPDATE and MERGE are not supported",
         ),
         (
+            "UPDATE t AS alias SET a = 1",
+            "Row-level DELETE, UPDATE and MERGE are not supported",
+        ),
+        (
             "DELETE FROM t WHERE zz = 1",
+            "Row-level DELETE, UPDATE and MERGE are not supported",
+        ),
+        (
+            "MERGE INTO t AS dst USING (SELECT 1 AS a) AS src ON dst.a = src.a WHEN MATCHED THEN UPDATE SET a = src.a",
             "Row-level DELETE, UPDATE and MERGE are not supported",
         ),
         ("TRUNCATE t", "TRUNCATE is not supported"),

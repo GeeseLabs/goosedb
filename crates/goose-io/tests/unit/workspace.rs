@@ -825,3 +825,85 @@ fn legacy_mount_spellings_serialize_to_the_canonical_names() {
         assert!(v["other"].get("compute").is_none());
     }
 }
+
+#[test]
+fn profile_catalog_patch_accepts_allow_and_write_roles() {
+    let spec = parse_str(
+        r#"
+version = 1
+
+[catalogs.mart]
+type = "iceberg"
+uri = "./warehouse"
+read_only = false
+
+[profiles.prod.catalogs.mart]
+type = "iceberg"
+uri = "s3://corp/mart"
+allow_roles = ["analyst", "etl"]
+write_roles = ["etl"]
+read_only = false
+"#,
+        Toml,
+    )
+    .unwrap();
+    let prod = spec.resolve_profile(Some("prod")).unwrap();
+    prod.validate(TrustedHost).unwrap();
+    assert_eq!(prod.catalogs["mart"].allow_roles(), ["analyst", "etl"]);
+    assert_eq!(prod.catalogs["mart"].write_roles(), ["etl"]);
+}
+
+#[test]
+fn unused_auth_is_inactive_and_missing_env_names_variable_and_block() {
+    let spec = parse_str(
+        r#"
+version = 1
+
+[auth.s3_prod]
+type = "s3"
+region = "us-east-1"
+access_key_id.env = "MISSING_UX_TEST_KEY"
+secret_access_key.env = "MISSING_UX_TEST_SECRET"
+
+[auth.ambient_default]
+type = "s3"
+region = "us-east-1"
+access_key_id.env = "AMBIENT_KEY"
+secret_access_key.env = "AMBIENT_SECRET"
+
+[auth.ambient_scoped]
+type = "s3"
+region = "us-east-1"
+scope = "s3://scoped-bucket/"
+access_key_id.env = "MISSING_SCOPED_KEY"
+secret_access_key.env = "MISSING_SCOPED_SECRET"
+
+[catalogs.mart]
+type = "iceberg"
+uri = "./warehouse"
+
+[profiles.prod.catalogs.mart]
+type = "iceberg"
+uri = "s3://corp/mart"
+auth = "s3_prod"
+"#,
+        Toml,
+    )
+    .unwrap();
+    let local = spec.clone().resolve_profile(None).unwrap();
+    assert!(!local.is_auth_active("s3_prod", &local.auth["s3_prod"]));
+    assert!(local.is_auth_active("ambient_default", &local.auth["ambient_default"]));
+    assert!(local.is_auth_active("ambient_scoped", &local.auth["ambient_scoped"]));
+
+    let prod = spec.resolve_profile(Some("prod")).unwrap();
+    assert!(prod.is_auth_active("s3_prod", &prod.auth["s3_prod"]));
+
+    let _guard = goose_ir::GlobalContext::isolated().build().enter();
+    let err = goose_io::workspace::compile_auth("s3_prod", &prod.auth["s3_prod"], &TrustedHost)
+        .unwrap_err();
+    assert!(
+        err.message.contains("MISSING_UX_TEST_KEY") && err.message.contains("[auth.s3_prod]"),
+        "expected env var and auth block name in error, got: {}",
+        err.message
+    );
+}

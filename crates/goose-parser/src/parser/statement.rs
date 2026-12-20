@@ -198,18 +198,42 @@ fn show(i: Grammar<'_>) -> Parsed<'_, Statement> {
 }
 
 fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    let alias = name_token(NameRole::ImplicitAlias);
+    fn opt_alias(stop: &'static str) -> impl Fn(Grammar<'_>) -> Parsed<'_, ()> {
+        move |i| {
+            let alias = name_token(NameRole::ImplicitAlias);
+            if let Ok((rest, _)) = rule! { "AS" ~ ^#alias }.parse(i) {
+                return Ok((rest, ()));
+            }
+            if !i.at(stop)
+                && let Ok((rest, _)) = name_token(NameRole::ImplicitAlias).parse(i)
+            {
+                return Ok((rest, ()));
+            }
+            Ok((i, ()))
+        }
+    }
     let assignment = || rule! {#name ~ ^"=" ~ ^#expr};
     let assignments = || comma1(assignment(), true);
-    let delete =
-        rule! { "DELETE" ~ "FROM"? ~ ^#name ~ #alias? ~ ("WHERE" ~ ^#expr)? }.map(|_| ROW_WRITE);
-    let update = rule! { "UPDATE" ~ ^#name ~ ^"SET" ~ ^#assignments() ~ ("WHERE" ~ ^#expr)? }
-        .map(|_| ROW_WRITE);
-    let merge = rule! {
-        "MERGE" ~ ^"INTO" ~ ^#name ~ ^"USING" ~ ^#name ~ ^"ON" ~ ^#expr
-        ~ ^"WHEN" ~ ^"MATCHED" ~ ^"THEN" ~ ^"UPDATE" ~ ^"SET" ~ ^#assignments()
+    let delete = rule! {
+        "DELETE" ~ "FROM"? ~ ^#name ~ #opt_alias("WHERE") ~ ("WHERE" ~ ^#expr)?
     }
     .map(|_| ROW_WRITE);
+    let update = rule! {
+        "UPDATE" ~ ^#name ~ #opt_alias("SET") ~ ^"SET" ~ ^#assignments() ~ ("WHERE" ~ ^#expr)?
+    }
+    .map(|_| ROW_WRITE);
+    fn unsupported_merge(i: Grammar<'_>) -> Parsed<'_, &'static str> {
+        let (mut rest, _) =
+            rule! { "MERGE" ~ ^"INTO" ~ ^#name ~ #opt_alias("USING") ~ ^"USING" }.parse(i)?;
+        while let Some(token) = rest.peek() {
+            if token.text == ";" {
+                break;
+            }
+            rest.pos += 1;
+        }
+        Ok((rest, ROW_WRITE))
+    }
+    let merge = unsupported_merge;
     fn unsupported_schema(i: Grammar<'_>) -> Parsed<'_, &'static str> {
         let (_, (_, schema)) = rule! {"CREATE" ~ "SCHEMA"}.parse(i)?;
         Err(nom::Err::Failure(SyntaxError::at_span(

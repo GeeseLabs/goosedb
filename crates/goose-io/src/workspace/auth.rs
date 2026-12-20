@@ -22,20 +22,33 @@ use crate::workspace::AuthSpec;
 use crate::workspace::SecretValue;
 use crate::workspace::TrustPosture;
 
-fn resolve(value: &SecretValue, posture: &TrustPosture) -> exn::Result<String, IoError> {
+fn resolve(
+    auth_name: &str,
+    value: &SecretValue,
+    posture: &TrustPosture,
+) -> exn::Result<String, IoError> {
     let host = GlobalContext::current();
     match value {
         SecretValue::Literal(value) => Ok(value.clone()),
         _ if *posture != TrustPosture::TrustedHost => {
             exn::bail!(IoError::access_denied("Host credentials require trust"))
         }
-        SecretValue::Env(key) => host
-            .env_var(key)
-            .ok_or_else(|| IoError::auth_required("Missing workspace environment variable").into()),
+        SecretValue::Env(key) => host.env_var(key).ok_or_else(|| {
+            IoError::auth_required(format!(
+                "Missing workspace environment variable '{key}' for [auth.{auth_name}]"
+            ))
+            .into()
+        }),
         SecretValue::File(path) => host
             .read_host_to_string(path)
             .map(|value| value.trim_end_matches(['\r', '\n']).to_owned())
-            .map_err(|_| IoError::auth_required("Cannot read workspace credential file").into()),
+            .map_err(|_| {
+                IoError::auth_required(format!(
+                    "Cannot read workspace credential file '{}' for [auth.{auth_name}]",
+                    path.display()
+                ))
+                .into()
+            }),
     }
 }
 
@@ -68,10 +81,10 @@ pub fn compile_auth(
             if *internal {
                 props.insert("internal", "true".into());
             }
-            props.insert("key_id", resolve(access_key_id, posture)?);
-            props.insert("secret", resolve(secret_access_key, posture)?);
+            props.insert("key_id", resolve(name, access_key_id, posture)?);
+            props.insert("secret", resolve(name, secret_access_key, posture)?);
             if let Some(token) = session_token {
-                props.insert("session_token", resolve(token, posture)?);
+                props.insert("session_token", resolve(name, token, posture)?);
             }
             "s3"
         }
@@ -108,7 +121,7 @@ pub fn compile_auth(
                 );
             }
             if let Some(token) = token {
-                props.insert("token", resolve(token, posture)?);
+                props.insert("token", resolve(name, token, posture)?);
             }
             "gcs"
         }
@@ -123,15 +136,15 @@ pub fn compile_auth(
             put("endpoint", endpoint);
             props.insert("account_name", account_name.clone());
             if let Some(token) = sas_token {
-                props.insert("sas_token", resolve(token, posture)?);
+                props.insert("sas_token", resolve(name, token, posture)?);
             }
             if let Some(key) = access_key {
-                props.insert("secret", resolve(key, posture)?);
+                props.insert("secret", resolve(name, key, posture)?);
             }
             "azure"
         }
         AuthSpec::Bearer { token } => {
-            props.insert("token", resolve(token, posture)?);
+            props.insert("token", resolve(name, token, posture)?);
             "bearer"
         }
         AuthSpec::OAuth2 {
@@ -144,8 +157,8 @@ pub fn compile_auth(
             put("audience", audience);
             put("oauth2_scope", scope);
             props.insert("token_url", token_url.clone());
-            props.insert("client_id", resolve(client_id, posture)?);
-            props.insert("client_secret", resolve(client_secret, posture)?);
+            props.insert("client_id", resolve(name, client_id, posture)?);
+            props.insert("client_secret", resolve(name, client_secret, posture)?);
             "oauth2"
         }
         AuthSpec::OidcSts { .. } | AuthSpec::Passthrough { .. } => return Ok(None),

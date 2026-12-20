@@ -3709,3 +3709,48 @@ fn legacy_warehouse_tables_are_discovered_only_for_reads() {
     cat.drop_table(&["sales".into()], "orders", false).unwrap();
     assert!(cat.list_all_tables().unwrap().is_empty());
 }
+
+#[test]
+fn unused_top_level_auth_does_not_fail_local_profile_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let wh = dir.path().join("warehouse");
+    fs::create_dir_all(&wh).unwrap();
+    let toml = format!(
+        r#"
+version = 1
+
+[auth.s3_prod]
+type = "s3"
+region = "us-east-1"
+access_key_id.env = "GOOSE_UX_MISSING_ACCESS_KEY"
+secret_access_key.env = "GOOSE_UX_MISSING_SECRET_KEY"
+
+[catalogs.mart]
+type = "iceberg"
+uri = "{}"
+read_only = false
+
+[profiles.prod.catalogs.mart]
+type = "iceberg"
+uri = "s3://corp/mart"
+auth = "s3_prod"
+"#,
+        wh.to_string_lossy().replace('\\', "\\\\")
+    );
+    let parsed = goose_io::workspace::WorkspaceSpec::parse(&toml).unwrap();
+    let _guard = goose_ir::GlobalContext::isolated().build().enter();
+
+    let local = parsed.clone().resolve_profile(None).unwrap();
+    let mut ctx = SessionContext::new();
+    ctx.apply_workspace(&local, TrustedHost).unwrap();
+
+    let prod = parsed.resolve_profile(Some("prod")).unwrap();
+    let mut prod_ctx = SessionContext::new();
+    let err = prod_ctx.apply_workspace(&prod, TrustedHost).unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRequired);
+    assert!(
+        err.message.contains("GOOSE_UX_MISSING_ACCESS_KEY")
+            && err.message.contains("[auth.s3_prod]"),
+        "expected missing env var and auth block name, got: {err}"
+    );
+}

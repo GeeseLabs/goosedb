@@ -23,6 +23,7 @@ mod tooling;
 mod validate;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -49,7 +50,7 @@ pub use self::tooling::json_schema;
 pub use self::validate::LintWarning;
 pub use self::validate::TrustPosture;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSpec {
     #[serde(
@@ -74,6 +75,24 @@ pub struct WorkspaceSpec {
     pub views: BTreeMap<String, ViewSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, ProfileOverlay>,
+    /// Auth block names referenced exclusively by inactive `[profiles.*]` overlays
+    /// after `resolve_profile` completes; skipped during routine session compilation.
+    #[serde(skip)]
+    pub(crate) dormant_auth: BTreeSet<String>,
+}
+
+impl PartialEq for WorkspaceSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.include == other.include
+            && self.defaults == other.defaults
+            && self.limits == other.limits
+            && self.auth == other.auth
+            && self.catalogs == other.catalogs
+            && self.tables == other.tables
+            && self.views == other.views
+            && self.profiles == other.profiles
+    }
 }
 
 impl Default for WorkspaceSpec {
@@ -88,6 +107,7 @@ impl Default for WorkspaceSpec {
             tables: BTreeMap::new(),
             views: BTreeMap::new(),
             profiles: BTreeMap::new(),
+            dormant_auth: BTreeSet::new(),
         }
     }
 }
@@ -330,7 +350,32 @@ pub enum CatalogSpec {
     },
 }
 
+impl AuthSpec {
+    pub fn has_scope(&self) -> bool {
+        match self {
+            Self::S3 { scope, .. }
+            | Self::AwsChain { scope, .. }
+            | Self::OidcSts { scope, .. }
+            | Self::Gcs { scope, .. }
+            | Self::Azure { scope, .. }
+            | Self::OAuth2 { scope, .. }
+            | Self::Passthrough { scope, .. } => scope.is_some(),
+            Self::Bearer { .. } => false,
+        }
+    }
+}
+
 impl CatalogSpec {
+    pub fn auth(&self) -> Option<&str> {
+        match self {
+            Self::IcebergRest { auth, .. }
+            | Self::Iceberg { auth, .. }
+            | Self::Directory { auth, .. }
+            | Self::Plugin { auth, .. } => auth.as_deref(),
+            Self::Sample { .. } | Self::Remote { .. } => None,
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
         match self {
             Self::IcebergRest { read_only, .. }
@@ -535,6 +580,33 @@ impl CatalogSpec {
 }
 
 impl WorkspaceSpec {
+    /// Validates that every declared `[auth.*]` profile resolves its credentials.
+    ///
+    /// Regular session compilation only resolves auth profiles referenced by active
+    /// catalogs or connections; `workspace check --online` validates every profile.
+    pub fn validate_all_auth(&self, posture: TrustPosture) -> exn::Result<(), crate::IoError> {
+        for (name, auth) in &self.auth {
+            auth::compile_auth(name, auth, &posture)?;
+        }
+        Ok(())
+    }
+
+    /// Returns true when an `[auth.<name>]` entry should be compiled for this resolved
+    /// workspace.
+    ///
+    /// Auth blocks reserved exclusively for inactive `[profiles.*]` overlays stay dormant
+    /// so local execution does not require unselected profile credentials, while explicitly
+    /// referenced, scoped, and ambient object-store auth blocks remain active.
+    pub fn is_auth_active(&self, name: &str, auth: &AuthSpec) -> bool {
+        auth.has_scope()
+            || self.catalogs.values().any(|c| c.auth() == Some(name))
+            || self
+                .tables
+                .values()
+                .any(|t| t.auth.as_deref() == Some(name))
+            || !self.dormant_auth.contains(name)
+    }
+
     pub fn parse(text: &str) -> exn::Result<Self, crate::IoError> {
         parse_str(text, WorkspaceFormat::sniff(text))
     }

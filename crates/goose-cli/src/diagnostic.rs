@@ -212,10 +212,29 @@ fn classify_agent_error(
             "overflow",
             Some("Cast intermediate values to a wider numeric type (such as BIGINT or DOUBLE)."),
         ),
-        ErrorCode::AuthRequired | ErrorCode::AccessDenied => (
-            code.as_str(),
+        ErrorCode::AuthRequired | ErrorCode::AccessDenied => {
+            if message.starts_with("Missing workspace environment variable")
+                || message.starts_with("Cannot read workspace credential file")
+            {
+                (
+                    code.as_str(),
+                    Some(
+                        "Export the referenced environment variable (or verify the credential file path), or switch to a workspace profile that does not require it.",
+                    ),
+                )
+            } else {
+                (
+                    code.as_str(),
+                    Some(
+                        "Verify credentials (--token / --token-file / GOOSE_TOKEN) and permissions for the target resource.",
+                    ),
+                )
+            }
+        }
+        ErrorCode::QuotaExceeded => (
+            "quota_exceeded",
             Some(
-                "Verify credentials (--token / --token-file / GOOSE_TOKEN) and permissions for the target resource.",
+                "Narrow the scan with predicates or LIMIT, or raise the configured scan/concurrency quota.",
             ),
         ),
         ErrorCode::Timeout => (
