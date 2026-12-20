@@ -1482,3 +1482,182 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("tagged 'missing'"));
 }
+
+#[tokio::test]
+async fn server_access_policies_dir_enforces_deny_by_default_and_hot_reloads() {
+    let home = CliFixture::new();
+    let finance_dir = home.0.join("finance");
+    let marketing_dir = home.0.join("marketing");
+    let policies_dir = home.0.join("policies.d");
+    std::fs::create_dir_all(&finance_dir).unwrap();
+    std::fs::create_dir_all(&marketing_dir).unwrap();
+    std::fs::create_dir_all(&policies_dir).unwrap();
+    std::fs::write(finance_dir.join("ledger.jsonl"), "{\"amount\":42}\n").unwrap();
+    std::fs::write(marketing_dir.join("clicks.jsonl"), "{\"clicks\":7}\n").unwrap();
+
+    let ws_path = home.0.join("Goosefile.toml");
+    std::fs::write(
+        &ws_path,
+        format!(
+            "[catalogs.finance]\ntype = \"directory\"\nuri = {}\n\n[catalogs.marketing]\ntype = \"directory\"\nuri = {}\n",
+            json!(finance_dir),
+            json!(marketing_dir),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        policies_dir.join("01-finance.toml"),
+        "[catalogs.finance]\nallow_roles = [\"analyst\"]\n",
+    )
+    .unwrap();
+    let server_toml = home.0.join("server.toml");
+    std::fs::write(
+        &server_toml,
+        r#"
+[server]
+workspace = "./Goosefile.toml"
+
+[access]
+policies_dir = "./policies.d"
+
+[[auth.tokens]]
+subject = "analyst-user"
+tenant = "default"
+token = "analyst-secret-token"
+roles = ["analyst"]
+scopes = ["query:read"]
+
+[[auth.tokens]]
+subject = "ops-admin"
+tenant = "default"
+token = "admin-secret-token"
+roles = []
+scopes = ["cluster:admin", "query:read"]
+"#,
+    )
+    .unwrap();
+
+    let (_server, endpoint) = start_server(
+        command(&home.0),
+        &["--config", server_toml.to_str().unwrap()],
+    );
+    let tables_url = format!("{endpoint}/api/v1/tables");
+    let reload_url = format!("{endpoint}/api/v1/cluster/reload");
+
+    // 1. Deny-by-default: analyst sees ONLY `finance` (neither `marketing` nor `sample`).
+    let resp = http_request(
+        "GET",
+        &tables_url,
+        None,
+        &[("Authorization", "Bearer analyst-secret-token")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resp.status,
+        200,
+        "{:?}",
+        String::from_utf8_lossy(&resp.body)
+    );
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert!(body["catalogs"]["finance"].is_array(), "{body}");
+    assert!(body["catalogs"].get("marketing").is_none(), "{body}");
+    assert!(body["catalogs"].get("sample").is_none(), "{body}");
+
+    // 2. Add a second policy fragment and hot-reload via POST /api/v1/cluster/reload.
+    std::fs::write(
+        policies_dir.join("02-marketing.toml"),
+        "[catalogs.marketing]\nallow_roles = [\"analyst\"]\n",
+    )
+    .unwrap();
+    let reload = http_request(
+        "POST",
+        &reload_url,
+        Some(b"{}"),
+        &[
+            ("Authorization", "Bearer admin-secret-token"),
+            ("Content-Type", "application/json"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reload.status,
+        200,
+        "{:?}",
+        String::from_utf8_lossy(&reload.body)
+    );
+
+    let resp = http_request(
+        "GET",
+        &tables_url,
+        None,
+        &[("Authorization", "Bearer analyst-secret-token")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert!(body["catalogs"]["finance"].is_array(), "{body}");
+    assert!(body["catalogs"]["marketing"].is_array(), "{body}");
+    assert!(body["catalogs"].get("sample").is_none(), "{body}");
+
+    // 3. Duplicate catalog rule across policy files fails reload atomically without disrupting live
+    //    traffic.
+    std::fs::write(
+        policies_dir.join("03-duplicate.toml"),
+        "[catalogs.finance]\nallow_roles = [\"other\"]\n",
+    )
+    .unwrap();
+    let bad_reload = http_request(
+        "POST",
+        &reload_url,
+        Some(b"{}"),
+        &[
+            ("Authorization", "Bearer admin-secret-token"),
+            ("Content-Type", "application/json"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bad_reload.status,
+        400,
+        "{:?}",
+        String::from_utf8_lossy(&bad_reload.body)
+    );
+
+    let resp = http_request(
+        "GET",
+        &tables_url,
+        None,
+        &[("Authorization", "Bearer analyst-secret-token")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert!(body["catalogs"]["finance"].is_array(), "{body}");
+    assert!(body["catalogs"]["marketing"].is_array(), "{body}");
+
+    // 4. Implicit project config rejects `[access]` section.
+    let project_dir = home.0.join("untrusted-repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(
+        project_dir.join("goose.toml"),
+        "[access.catalogs.finance]\nallow_roles = [\"analyst\"]\n",
+    )
+    .unwrap();
+    let bad_project = command(&home.0)
+        .current_dir(&project_dir)
+        .env_remove("GOOSE_NO_CONFIG")
+        .env_remove("GOOSE_CONFIG")
+        .args(["sql", "-c", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(!bad_project.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_project.stderr).contains("Implicit project config"),
+        "{bad_project:?}"
+    );
+}

@@ -276,10 +276,6 @@ pub enum CatalogSpec {
         read_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         limits: Option<SourceLimits>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        allow_roles: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        write_roles: Vec<String>,
     },
     #[serde(alias = "iceberg-s3", alias = "iceberg_s3")]
     Iceberg {
@@ -292,10 +288,6 @@ pub enum CatalogSpec {
         read_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         limits: Option<SourceLimits>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        allow_roles: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        write_roles: Vec<String>,
     },
     Directory {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -307,10 +299,6 @@ pub enum CatalogSpec {
         read_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         limits: Option<SourceLimits>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        allow_roles: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        write_roles: Vec<String>,
     },
     Sample {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -344,10 +332,6 @@ pub enum CatalogSpec {
         read_only: bool,
         #[serde(default)]
         options: BTreeMap<String, Value>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        allow_roles: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        write_roles: Vec<String>,
     },
 }
 
@@ -396,26 +380,6 @@ impl CatalogSpec {
                 auth.as_deref().filter(|name| *name != "none"),
             )),
             _ => None,
-        }
-    }
-
-    pub fn allow_roles(&self) -> &[String] {
-        match self {
-            Self::IcebergRest { allow_roles, .. }
-            | Self::Iceberg { allow_roles, .. }
-            | Self::Directory { allow_roles, .. }
-            | Self::Plugin { allow_roles, .. } => allow_roles,
-            Self::Sample { .. } | Self::Remote { .. } => &[],
-        }
-    }
-
-    pub fn write_roles(&self) -> &[String] {
-        match self {
-            Self::IcebergRest { write_roles, .. }
-            | Self::Iceberg { write_roles, .. }
-            | Self::Directory { write_roles, .. }
-            | Self::Plugin { write_roles, .. } => write_roles,
-            Self::Sample { .. } | Self::Remote { .. } => &[],
         }
     }
 }

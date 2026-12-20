@@ -879,14 +879,24 @@ async fn mount_policies_cover_catalog_jobs_paths_and_workspace_overrides() {
         r#"[catalogs.finance]
 type="directory"
 uri={}
-allow_roles=["analyst"]
-write_roles=["accountant"]
 read_only=false"#,
         json!(dir.path())
     );
     let spec = WorkspaceSpec::parse(&dsl).unwrap();
     let plane = control(Authenticator::Static(tokens));
     plane.reload_workspace(None, Some(&spec)).unwrap();
+    plane.set_access_policy(Some(goose_control::CatalogAccessPolicy::deny_by_default(
+        [(
+            "finance".into(),
+            goose_control::CatalogAccessRule {
+                public: false,
+                allow_roles: vec!["analyst".into()],
+                write_roles: vec!["accountant".into()],
+            },
+        )]
+        .into_iter()
+        .collect(),
+    )));
     let http_server = crate::common::TestHttpServer::start(plane).await;
     let base = http_server.url();
     let tables = "/api/v1/tables";
@@ -1032,9 +1042,7 @@ read_only=false
         )
         .unwrap();
     }
-    let spec =
-        goose_io::workspace::WorkspaceSpec::parse(&format!("{workspace}allow_roles=[\"owner\"]\n"))
-            .unwrap();
+    let spec = goose_io::workspace::WorkspaceSpec::parse(&workspace).unwrap();
     let mut tokens = StaticTokens::default();
     let mut reader = Principal::operator();
     reader.roles = vec!["reader".into()];
@@ -1056,6 +1064,28 @@ read_only=false
     )
     .unwrap();
     plane.reload_workspace(None, Some(&spec)).unwrap();
+    plane.set_access_policy(Some(goose_control::CatalogAccessPolicy::deny_by_default(
+        [
+            (
+                "lake".into(),
+                goose_control::CatalogAccessRule {
+                    public: true,
+                    allow_roles: Vec::new(),
+                    write_roles: Vec::new(),
+                },
+            ),
+            (
+                "hidden".into(),
+                goose_control::CatalogAccessRule {
+                    public: false,
+                    allow_roles: vec!["owner".into()],
+                    write_roles: Vec::new(),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    )));
     let server = crate::common::TestHttpServer::start(plane).await;
     let base = server.url();
     for sql in [
@@ -1109,7 +1139,9 @@ read_only=false
 
 #[test]
 fn remote_mount_matches_aliases_and_globs() {
-    use goose_control::MountRoleAuthorizer;
+    use goose_control::CatalogAccessPolicy;
+    use goose_control::CatalogAccessRule;
+    use goose_control::CatalogPolicyAuthorizer;
     use goose_control::TableAccess;
     use goose_control::TableAuthorizer;
     use goose_control::TableResource;
@@ -1117,12 +1149,23 @@ fn remote_mount_matches_aliases_and_globs() {
     let spec = goose_io::workspace::WorkspaceSpec::parse(
         r#"[catalogs.remote]
 type="directory"
-uri="s3://bucket/private"
-allow_roles=["analyst"]"#,
+uri="s3://bucket/private""#,
     )
     .unwrap();
     plane.reload_workspace(None, Some(&spec)).unwrap();
-    let auth = MountRoleAuthorizer::new(plane.operator_runtime_for_test());
+    let policy = Arc::new(CatalogAccessPolicy::deny_by_default(
+        [(
+            "remote".into(),
+            CatalogAccessRule {
+                public: false,
+                allow_roles: vec!["analyst".into()],
+                write_roles: Vec::new(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+    ));
+    let auth = CatalogPolicyAuthorizer::new(plane.operator_runtime_for_test(), policy);
     let mut p = Principal::operator();
     p.scopes.remove("cluster:admin");
     for path in [

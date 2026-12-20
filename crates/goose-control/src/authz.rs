@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use goose_dataframe::RuntimeContext;
@@ -44,15 +45,76 @@ pub trait TableAuthorizer: Send + Sync {
     ) -> exn::Result<(), ControlError>;
 }
 
-/// Apply every matching server mount, including overlapping roots and aliases
-/// shadowed by a per-job workspace. Never take grants from the overlay.
-pub struct MountRoleAuthorizer {
-    runtime: Arc<RuntimeContext>,
+/// Server-owned role rules for a single catalog.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogAccessRule {
+    pub public: bool,
+    pub allow_roles: Vec<String>,
+    pub write_roles: Vec<String>,
 }
 
-impl MountRoleAuthorizer {
-    pub fn new(runtime: Arc<RuntimeContext>) -> Self {
-        Self { runtime }
+impl CatalogAccessRule {
+    pub fn permits(&self, principal: &Principal, access: TableAccess) -> bool {
+        let intersects = |roles: &[String]| principal.roles.iter().any(|r| roles.contains(r));
+        match access {
+            TableAccess::Show | TableAccess::Select => {
+                self.public || intersects(&self.allow_roles) || intersects(&self.write_roles)
+            }
+            TableAccess::Write if !self.write_roles.is_empty() => intersects(&self.write_roles),
+            TableAccess::Write if !self.allow_roles.is_empty() => intersects(&self.allow_roles),
+            TableAccess::Write => false,
+        }
+    }
+}
+
+/// Server-owned catalog visibility and role access policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogAccessPolicy {
+    pub default_deny: bool,
+    pub catalogs: BTreeMap<String, CatalogAccessRule>,
+}
+
+impl CatalogAccessPolicy {
+    pub fn deny_by_default(catalogs: BTreeMap<String, CatalogAccessRule>) -> Self {
+        Self {
+            default_deny: true,
+            catalogs,
+        }
+    }
+
+    pub fn allow_all() -> Self {
+        Self {
+            default_deny: false,
+            catalogs: BTreeMap::new(),
+        }
+    }
+
+    pub fn allows(&self, catalog: &str, principal: &Principal, access: TableAccess) -> bool {
+        match self.catalogs.get(catalog) {
+            Some(rule) => rule.permits(principal, access),
+            None => !self.default_deny,
+        }
+    }
+}
+
+/// Apply server catalog access policy across every matching operator mount,
+/// including overlapping storage prefixes and aliases shadowed by a per-job
+/// workspace. Never take grants from per-job overlays.
+pub struct CatalogPolicyAuthorizer {
+    runtime: Arc<RuntimeContext>,
+    policy: Arc<CatalogAccessPolicy>,
+}
+
+impl CatalogPolicyAuthorizer {
+    pub fn new(runtime: Arc<RuntimeContext>, policy: Arc<CatalogAccessPolicy>) -> Self {
+        Self { runtime, policy }
+    }
+
+    pub fn allow_all(runtime: Arc<RuntimeContext>) -> Self {
+        Self {
+            runtime,
+            policy: Arc::new(CatalogAccessPolicy::allow_all()),
+        }
     }
 }
 
@@ -67,7 +129,7 @@ pub(super) fn matches_location(root: &str, location: &str) -> bool {
     false
 }
 
-impl TableAuthorizer for MountRoleAuthorizer {
+impl TableAuthorizer for CatalogPolicyAuthorizer {
     fn authorize(
         &self,
         principal: &Principal,
@@ -77,29 +139,24 @@ impl TableAuthorizer for MountRoleAuthorizer {
         if principal.scopes.contains("cluster:admin") {
             return Ok(());
         }
-        let intersects = |roles: &[String]| principal.roles.iter().any(|r| roles.contains(r));
+        let mut matched_mount = false;
         for mount in self.runtime.mounts().iter() {
-            let allowed = match access {
-                TableAccess::Show | TableAccess::Select => {
-                    mount.allow_roles.is_empty()
-                        || intersects(&mount.allow_roles)
-                        || intersects(&mount.write_roles)
-                }
-                TableAccess::Write if !mount.write_roles.is_empty() => {
-                    intersects(&mount.write_roles)
-                }
-                TableAccess::Write => {
-                    mount.allow_roles.is_empty() || intersects(&mount.allow_roles)
-                }
-            };
-            if !allowed
-                && (resource.mount_alias == Some(mount.alias.as_str())
-                    || resource
-                        .location
-                        .is_some_and(|path| matches_location(&mount.source, path)))
+            if resource.mount_alias == Some(mount.alias.as_str())
+                || resource
+                    .location
+                    .is_some_and(|path| matches_location(&mount.source, path))
             {
-                exn::bail!(ControlError::access_denied("Mount role required"));
+                matched_mount = true;
+                if !self.policy.allows(&mount.alias, principal, access) {
+                    exn::bail!(ControlError::access_denied("Catalog role required"));
+                }
             }
+        }
+        if !matched_mount
+            && let Some(alias) = resource.mount_alias
+            && !self.policy.allows(alias, principal, access)
+        {
+            exn::bail!(ControlError::access_denied("Catalog role required"));
         }
         Ok(())
     }
@@ -159,18 +216,20 @@ impl ControlPlane {
     }
 
     pub(super) fn has_table_policy(&self) -> bool {
-        self.table_authorizer.is_some()
-            || self
-                .operator_runtime()
-                .mounts()
-                .iter()
-                .any(|m| !m.allow_roles.is_empty() || !m.write_roles.is_empty())
+        self.table_authorizer.is_some() || self.access_policy().is_some()
     }
 
     pub(super) fn table_policy(&self) -> Arc<dyn TableAuthorizer> {
-        self.table_authorizer
-            .clone()
-            .unwrap_or_else(|| Arc::new(MountRoleAuthorizer::new(self.operator_runtime())))
+        if let Some(policy) = &self.table_authorizer {
+            return policy.clone();
+        }
+        match self.access_policy() {
+            Some(policy) => Arc::new(CatalogPolicyAuthorizer::new(
+                self.operator_runtime(),
+                policy,
+            )),
+            None => Arc::new(CatalogPolicyAuthorizer::allow_all(self.operator_runtime())),
+        }
     }
 
     pub(super) fn authorize_table(
@@ -192,19 +251,16 @@ impl ControlPlane {
                 "Cannot write into a read-only mount"
             ));
         }
+        if !self.has_table_policy() {
+            return Ok(());
+        }
         let resource = TableResource {
             table_name: name,
             mount_alias: alias,
             location,
         };
-        match &self.table_authorizer {
-            Some(policy) => policy.authorize(&self.principal, access, &resource),
-            None => MountRoleAuthorizer::new(self.operator_runtime()).authorize(
-                &self.principal,
-                access,
-                &resource,
-            ),
-        }
+        self.table_policy()
+            .authorize(&self.principal, access, &resource)
     }
 
     pub(super) fn authorize_workspace(

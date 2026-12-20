@@ -80,22 +80,36 @@ Scopes are independent (`cluster:admin` does not grant `query:read` or `query:wr
 - **Job isolation & quotas**: Non-admin callers see only their own jobs (`404` on others), `idempotency_key` is isolated per caller and workspace, and `X-Goose-Tenant` requires `cluster:admin` when AuthN is active (`403`). Per-job `limits` (`memory_limit`, `timeout_ms`, and `max_scan_bytes`) clamp to `min(server, caller, request)`, while `max_concurrency` violations return `429` (`Retry-After: 1`).
 - **HTTP, worker TCP & TLS**: Missing or duplicate security headers return `400`, untrusted `Origin` or loopback `Host` mismatches return `403`, and non-JSON `POST` bodies return `415`. Pre-auth worker TCP handshakes cap frames at `64 KiB` (`256` max concurrent connections). `--cors-allow-origin` requires exact origins (rejecting `*`), permits `Authorization`, `Content-Type`, `X-Goose-Tenant`, and `X-Goose-Timeout-Ms`, and exposes `X-Goose-Coordinator-Id`. Terminate HTTPS at a reverse proxy or Ingress.
 
-## Server mount policies and job ownership
+## Server catalog access policies and job ownership
 
-Set role lists on a server Goosefile mount. Remote workspaces cannot set either field.
+Catalog visibility and role rules live in server configuration (`server.toml` under `[access]` and optional composable files in `policies_dir`, e.g. `policies.d/*.toml`) — never inside `Goosefile.toml`.
 
-```text
-[catalogs.finance]
-type = "directory"
-uri = "s3://corp/finance"
+```toml
+# server.toml
+[access]
+default_deny = true            # default when [access] is active
+policies_dir = "./policies.d"  # optional; sorted *.toml files, duplicate catalog rules rejected
+
+[access.catalogs.finance]
 allow_roles = ["analyst", "auditor"]
 write_roles = ["accountant", "manager"]
-read_only = false
+
+[access.catalogs.sample]
+public = true
 ```
 
-An empty `allow_roles` permits reads. Otherwise a caller needs a role in either list to see or read the mount. Writes require a role in `write_roles` when set, falling back to `allow_roles` when empty. Two empty lists impose no role restriction. Role names are case-sensitive. The admin scope bypasses role checks. Read-only mounts still block writes.
+Each file in `policies.d/*.toml` declares `[catalogs.<name>]` entries (for example per team or domain) and reloads atomically on `POST /api/v1/cluster/reload` or `SIGHUP`:
 
-GooseDB checks the server alias and every matching storage prefix, including direct paths and workspace aliases. Embedders can replace the default policy with a `TableAuthorizer` via `ControlPlane::with_table_authorizer`. Delegated catalogs receive the verified caller identity.
+```toml
+# policies.d/marketing.toml
+[catalogs.marketing]
+allow_roles = ["marketer", "analyst"]
+write_roles = ["marketing-etl"]
+```
+
+When `[access]` is omitted, local/dev servers stay open by default. Once `[access]` is active (via `[access.catalogs.*]`, `policies_dir`, or `default_deny = true`), catalogs are **denied by default** across `SHOW CATALOGS`, `SHOW TABLES`, `GET /api/v1/tables`, `SELECT`, and writes unless a matching rule grants access (`public = true` permits reads for authenticated callers without granting writes; `allow_roles` permits visibility and reads; `write_roles` permits writes and reads, falling back to `allow_roles` when `write_roles` is empty). Role names are case-sensitive. The `cluster:admin` scope bypasses role checks. Read-only mounts still block writes.
+
+GooseDB checks the server alias and every matching storage prefix, including direct paths and workspace aliases. Embedders can replace the default policy with a `TableAuthorizer` via `ControlPlane::with_table_authorizer`. Delegated catalogs (`type = "passthrough"` on Iceberg REST) receive the verified caller identity for fine-grained downstream governance.
 
 The `tenant` label groups fair scheduling and metrics. The label grants no data permissions. Mount policies and downstream catalogs control data access. Job ownership follows `owner_subject`, including when callers share a label.
 

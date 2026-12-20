@@ -139,9 +139,33 @@ pub struct ServerConfigFile {
     pub connection: BTreeMap<String, NamedConnection>,
     pub server: ServerSection,
     pub auth: AuthSection,
+    pub access: AccessSection,
     pub execution: ExecutionSection,
     pub cache: CacheSection,
     pub pool: PoolSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccessSection {
+    pub default_deny: Option<bool>,
+    pub policies_dir: Option<PathBuf>,
+    pub catalogs: BTreeMap<String, CatalogAccessSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct CatalogAccessSpec {
+    pub public: bool,
+    pub allow_roles: Vec<String>,
+    pub write_roles: Vec<String>,
+}
+
+/// Composable policy fragment loaded from `access.policies_dir` (`policies.d/*.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccessPolicyFile {
+    pub catalogs: BTreeMap<String, CatalogAccessSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -678,4 +702,113 @@ fn read_credential_file(path: &Path) -> exn::Result<String, CliError> {
         .map_err(|_| CliError::auth_required("Invalid credential file"))?;
     let value = text.trim_end_matches(['\r', '\n']);
     Ok(value.into())
+}
+
+fn validate_role_list(
+    roles: &[String],
+    catalog: &str,
+    source: &str,
+) -> exn::Result<Vec<String>, CliError> {
+    roles
+        .iter()
+        .map(|role| {
+            let trimmed = role.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                exn::bail!(CliError::invalid_arg(format!(
+                    "Invalid role name in catalog access rule '{catalog}' ({source})"
+                )));
+            }
+            Ok(trimmed.to_owned())
+        })
+        .collect()
+}
+
+fn insert_catalog_rules(
+    dest: &mut BTreeMap<String, goose_control::CatalogAccessRule>,
+    origins: &mut BTreeMap<String, String>,
+    specs: &BTreeMap<String, CatalogAccessSpec>,
+    source: &str,
+) -> exn::Result<(), CliError> {
+    for (catalog, spec) in specs {
+        let name = catalog.trim();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Invalid catalog name in access policy ({source})"
+            )));
+        }
+        if let Some(previous) = origins.get(name) {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Duplicate catalog access rule for '{name}' in {source} (already defined in {previous})"
+            )));
+        }
+        let rule = goose_control::CatalogAccessRule {
+            public: spec.public,
+            allow_roles: validate_role_list(&spec.allow_roles, name, source)?,
+            write_roles: validate_role_list(&spec.write_roles, name, source)?,
+        };
+        origins.insert(name.to_owned(), source.to_owned());
+        dest.insert(name.to_owned(), rule);
+    }
+    Ok(())
+}
+
+/// Loads server-owned catalog visibility and role policy from `[access]` and
+/// optional `access.policies_dir` (`*.toml`, sorted lexicographically).
+/// Returns `Ok(None)` when no server access policy is configured so local/dev
+/// servers stay open by default.
+pub fn load_access_policy(
+    access: &AccessSection,
+) -> exn::Result<Option<goose_control::CatalogAccessPolicy>, CliError> {
+    let mut catalogs = BTreeMap::new();
+    let mut origins = BTreeMap::new();
+    insert_catalog_rules(&mut catalogs, &mut origins, &access.catalogs, "server.toml")?;
+
+    if let Some(dir) = access.policies_dir.as_deref() {
+        let entries = std::fs::read_dir(dir).map_err(|e| {
+            CliError::invalid_arg(format!(
+                "Cannot read access policies directory '{}': {e}",
+                dir.display()
+            ))
+        })?;
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                CliError::invalid_arg(format!(
+                    "Cannot read entry in access policies directory '{}': {e}",
+                    dir.display()
+                ))
+            })?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("toml") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        for path in files {
+            let text = goose_ir::GlobalContext::current()
+                .read_host_to_string(&path)
+                .map_err(|e| {
+                    CliError::invalid_arg(format!(
+                        "Cannot read access policy file '{}': {e}",
+                        path.display()
+                    ))
+                })?;
+            let parsed: AccessPolicyFile = toml::from_str(&text).map_err(|e| {
+                CliError::invalid_arg(format!(
+                    "Invalid access policy file '{}': {e}",
+                    path.display()
+                ))
+            })?;
+            let label = path.display().to_string();
+            insert_catalog_rules(&mut catalogs, &mut origins, &parsed.catalogs, &label)?;
+        }
+    }
+
+    if access.policies_dir.is_none() && catalogs.is_empty() && access.default_deny != Some(true) {
+        return Ok(None);
+    }
+    Ok(Some(goose_control::CatalogAccessPolicy {
+        default_deny: access.default_deny.unwrap_or(true),
+        catalogs,
+    }))
 }

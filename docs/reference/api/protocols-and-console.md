@@ -179,7 +179,7 @@ Notebook `GET` and `PUT` responses include the same quoted content hash in the `
 
 ### Authorization and reload
 
-The six scopes are independent. Writes that read tables require both query scopes. Read-only servers block SQL writes, notebook mutations and non-empty workspace overlays. Job visibility and cancellation follow `owner_subject` unless the caller has administrator access. Tenant labels control fair scheduling and metrics. Data access depends on server mount roles (`allow_roles` and `write_roles`), the configured `TableAuthorizer` and downstream catalog delegation.
+The six scopes are independent. Writes that read tables require both query scopes. Read-only servers block SQL writes, notebook mutations and non-empty workspace overlays. Job visibility and cancellation follow `owner_subject` unless the caller has administrator access. Tenant labels control fair scheduling and metrics. Data access depends on server `[access]` / `policies.d/*.toml` catalog policies (`allow_roles` and `write_roles`), the configured `TableAuthorizer` and downstream catalog delegation.
 
 The reload endpoint applies the usual Origin and Host checks. Success returns HTTP 200 with counts such as `{"reloaded":true,"mounts":2,"static_tokens":3,"cluster_tokens":2}`. Invalid configuration returns 400 and retains the active generation. An embedded coordinator without a reload callback returns 409.
 
