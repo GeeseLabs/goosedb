@@ -21,6 +21,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -29,6 +30,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -236,6 +238,9 @@ def wait_child(proc: subprocess.Popen[bytes], timeout: float) -> tuple[int, floa
     return proc.returncode, time.monotonic() - start, 0.0, 0.0
 
 
+_DECIMAL_STR_RE = re.compile(r"^-?(?:0|[1-9]\d*)\.\d+$")
+
+
 def canonicalize_value(value: Any) -> str:
     """Produce a deterministic cross-engine canonical string for one scalar cell."""
     if value is None:
@@ -255,6 +260,18 @@ def canonicalize_value(value: Any) -> str:
             return str(int(value))
         return f"{value:.10g}"
     if isinstance(value, str):
+        if value in ("Infinity", "+Infinity", "Inf", "+Inf"):
+            return "Inf"
+        if value in ("-Infinity", "-Inf"):
+            return "-Inf"
+        if value == "NaN":
+            return "NaN"
+        if _DECIMAL_STR_RE.match(value):
+            dec = Decimal(value)
+            if dec == 0:
+                return "0"
+            normalized = format(dec, "f").rstrip("0").rstrip(".")
+            return "0" if normalized in ("", "-0") else normalized
         # Normalize ISO timestamp separator T -> space so DuckDB and GooseDB match.
         if (
             len(value) >= 19
@@ -353,16 +370,29 @@ def run_goose_sql(
         cmd.extend(["-w", str(workspace)])
     else:
         cmd.append("--no-workspace")
-    cmd.extend(["-c", sql])
 
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=err,
-            cwd=cwd or REPO_ROOT,
-        )
+    # Pass SQL via a temporary file (`-f`) so wide-schema scripts (e.g. 16k-32k columns,
+    # > 250 KiB) never hit Linux MAX_ARG_STRLEN / E2BIG argv limits.
+    with (
+        tempfile.NamedTemporaryFile(
+            mode="w", suffix=".sql", encoding="utf-8", delete=True
+        ) as sql_file,
+        tempfile.TemporaryFile() as out,
+        tempfile.TemporaryFile() as err,
+    ):
+        sql_file.write(sql)
+        sql_file.flush()
+        full_cmd = [*cmd, "-f", sql_file.name]
+        try:
+            proc = subprocess.Popen(
+                full_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                cwd=cwd or REPO_ROOT,
+            )
+        except OSError as exc:
+            raise BenchError(f"failed to launch goose ({goose_bin}): {exc}") from exc
         code, wall_s, cpu_s, rss_mib = wait_child(proc, timeout)
         out.seek(0)
         err.seek(0)
@@ -445,13 +475,16 @@ def run_duckdb_sql(
     with tempfile.TemporaryFile() as inp, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         inp.write(payload_in)
         inp.seek(0)
-        proc = subprocess.Popen(
-            [py, "-c", _DUCKDB_DRIVER],
-            stdin=inp,
-            stdout=out,
-            stderr=err,
-            cwd=REPO_ROOT,
-        )
+        try:
+            proc = subprocess.Popen(
+                [py, "-c", _DUCKDB_DRIVER],
+                stdin=inp,
+                stdout=out,
+                stderr=err,
+                cwd=REPO_ROOT,
+            )
+        except OSError as exc:
+            raise BenchError(f"failed to launch duckdb python ({py}): {exc}") from exc
         code, wall_s, cpu_s, rss_mib = wait_child(proc, timeout)
         out.seek(0)
         err.seek(0)

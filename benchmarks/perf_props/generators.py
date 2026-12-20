@@ -399,6 +399,23 @@ def generate_all_cases(
     return deduped
 
 
+def subquadratic_step_limit(step_factor: float, base_4x_limit: float) -> float:
+    """Compute a strictly sub-quadratic latency ratio cap for step size `step_factor`.
+
+    For a 4x scale step (quadratic = 16x), returns `base_4x_limit` (8.0 for rows, 10.0 for width).
+    For smaller steps such as 2x (16384 -> 32768, quadratic = 4x), scales proportionally below
+    `step_factor**2` so quadratic blowups are still caught cleanly.
+    """
+    if step_factor <= 1.0:
+        return base_4x_limit
+    if step_factor >= 4.0:
+        return base_4x_limit * ((step_factor / 4.0) ** 2)
+    # Keep strictly below quadratic (step_factor**2) while giving linear scaling headroom.
+    quadratic = step_factor**2
+    ratio_4x_frac = min(0.75, base_4x_limit / 16.0)
+    return round(max(step_factor * 1.4, quadratic * ratio_4x_frac), 2)
+
+
 def evaluate_invariants(
     records: list[dict[str, Any]],
     case_index: dict[str, PropCase],
@@ -410,6 +427,10 @@ def evaluate_invariants(
     max_regression: float = DEFAULT_MAX_REGRESSION,
 ) -> None:
     """Attach P1-P5 invariant assertions to case records in-place and mark violations failed."""
+    # Snapshot execution-succeeded cases up front so invariant failures in P1-P4 never
+    # suppress P5 checks or drop intermediate points from P4 scaling chains.
+    exec_ok_ids = {r["id"] for r in records if r["status"] == "ok"}
+
     by_group: dict[str, list[dict[str, Any]]] = {}
     for rec in records:
         by_group.setdefault(rec["group"], []).append(rec)
@@ -425,7 +446,7 @@ def evaluate_invariants(
     for group, group_recs in by_group.items():
         if not group.startswith("p1-"):
             continue
-        ok_recs = [r for r in group_recs if r["status"] == "ok"]
+        ok_recs = [r for r in group_recs if r["id"] in exec_ok_ids]
         if len(ok_recs) < 2:
             continue
         hashes = {r["result_hash"] for r in ok_recs}
@@ -455,7 +476,7 @@ def evaluate_invariants(
     for group, group_recs in by_group.items():
         if not group.startswith("p2-"):
             continue
-        ok_recs = [r for r in group_recs if r["status"] == "ok"]
+        ok_recs = [r for r in group_recs if r["id"] in exec_ok_ids]
         if len(ok_recs) < 2:
             continue
         latencies = [float(r["median_ms"]) for r in ok_recs]
@@ -474,7 +495,7 @@ def evaluate_invariants(
     # P3: parallelism utilization >= 0.4 * threads (full profile).
     min_cores = MIN_CPU_UTILIZATION * threads
     for rec in by_group.get("p3-parallelism", []):
-        if rec["status"] != "ok":
+        if rec["id"] not in exec_ok_ids:
             continue
         cpu = float(rec["cpu_avg_cores"])
         cpu_ok = (cpu >= min_cores) if profile == "full" else (cpu >= 0.0)
@@ -487,7 +508,7 @@ def evaluate_invariants(
 
     # P4: sub-quadratic row & width scaling + bounded RSS.
     for rec in records:
-        if not rec["group"].startswith("p4-") or rec["status"] != "ok":
+        if not rec["group"].startswith("p4-") or rec["id"] not in exec_ok_ids:
             continue
         rss = float(rec["peak_rss_mib"])
         add_assertion(
@@ -497,15 +518,19 @@ def evaluate_invariants(
             f"peak_rss={rss:.1f} MiB (limit {max_rss_mib:.0f} MiB)",
         )
 
-    for group, limit in (
+    for group, base_4x in (
         ("p4-row-scaling", ROW_SCALE_MAX_RATIO),
         ("p4-width-scaling", WIDTH_SCALE_MAX_RATIO),
     ):
         ok_recs = sorted(
-            [r for r in by_group.get(group, []) if r["status"] == "ok"],
+            [r for r in by_group.get(group, []) if r["id"] in exec_ok_ids],
             key=lambda r: case_index[r["id"]].scale_factor if r["id"] in case_index else 1,
         )
         for prev, curr in zip(ok_recs, ok_recs[1:]):
+            prev_scale = case_index[prev["id"]].scale_factor if prev["id"] in case_index else 1
+            curr_scale = case_index[curr["id"]].scale_factor if curr["id"] in case_index else 4
+            step_factor = curr_scale / prev_scale if prev_scale > 0 else 4.0
+            limit = subquadratic_step_limit(step_factor, base_4x)
             p_ms = float(prev["median_ms"])
             c_ms = float(curr["median_ms"])
             step_ratio = c_ms / p_ms if p_ms > 0.0 else float("inf")
@@ -514,12 +539,12 @@ def evaluate_invariants(
                 curr,
                 "p4_subquadratic_scaling",
                 passed,
-                f"{prev['id']} -> {curr['id']} ratio={step_ratio:.2f}x (limit {limit:.2f}x, profile={profile})",
+                f"{prev['id']} -> {curr['id']} ({step_factor:.1f}x step) ratio={step_ratio:.2f}x (limit {limit:.2f}x, profile={profile})",
             )
 
-    # P5: DuckDB reference envelope & baseline regression gate.
+    # P5: DuckDB reference envelope & baseline regression gate (always runs on exec_ok_ids).
     for rec in records:
-        if rec["status"] != "ok":
+        if rec["id"] not in exec_ok_ids:
             continue
         if rec["hash_match"] is False:
             add_assertion(

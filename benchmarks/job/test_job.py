@@ -30,7 +30,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.common import build_s3_sync_cmd, validate_suite_receipt  # noqa: E402
-from benchmarks.job.prepare import main as prepare_main  # noqa: E402
+from benchmarks.job.prepare import (  # noqa: E402
+    build_csv_to_parquet_sql,
+    main as prepare_main,
+)
 from benchmarks.job.run import DEFAULT_QUERIES_DIR, main as run_main, select_queries  # noqa: E402
 from benchmarks.job.schema import (  # noqa: E402
     JOB_TABLES,
@@ -66,6 +69,13 @@ class JobCatalogTest(unittest.TestCase):
         picked = select_queries(queries, ["1a", "33c"])
         self.assertEqual([qid for qid, _ in picked], ["1a", "33c"])
 
+    def test_csv_to_parquet_sql_uses_single_backslash_escape(self):
+        sql = build_csv_to_parquet_sql(
+            Path("/tmp/title.csv"), Path("/tmp/title.parquet"), JOB_TABLES["title"]
+        )
+        self.assertIn("escape='\\'", sql)
+        self.assertNotIn("escape='\\\\'", sql)
+
 
 class JobPrepareAndRunnerTest(unittest.TestCase):
     def test_s3_cache_dry_run_commands(self):
@@ -90,9 +100,14 @@ class JobPrepareAndRunnerTest(unittest.TestCase):
             mock_goose = tmp_path / "goose"
             mock_goose.write_text(
                 "#!/bin/sh\n"
-                "case \"$*\" in\n"
+                "sql=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '-f' ]; then shift; sql=$(cat \"$1\"); fi\n"
+                "  shift\n"
+                "done\n"
+                "case \"$sql\" in\n"
                 "  *COPY*)\n"
-                "    out=$(printf '%s' \"$*\" | sed -n \"s/.*TO '\\([^']*\\)'.*/\\1/p\")\n"
+                "    out=$(printf '%s' \"$sql\" | sed -n \"s/.*TO '\\([^']*\\)'.*/\\1/p\")\n"
                 "    touch \"$out\"\n"
                 "    echo '{\"rows\":[[1]],\"wall_ms\":1.0}'\n"
                 "    ;;\n"

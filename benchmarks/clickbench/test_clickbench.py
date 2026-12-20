@@ -29,17 +29,25 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.clickbench.prepare import main as prepare_main  # noqa: E402
+from benchmarks.clickbench.prepare import (  # noqa: E402
+    build_normalize_sql,
+    main as prepare_main,
+)
 from benchmarks.clickbench.queries import (  # noqa: E402
     DEFAULT_QUERIES_FILE,
     HARDWARE_TARGET,
     HITS_COLUMNS,
     NONDETERMINISTIC_QIDS,
+    TIE_KEY_COLUMNS,
     load_queries,
     smoke_hits_select_sql,
 )
-from benchmarks.clickbench.run import main as run_main, select_queries  # noqa: E402
-from benchmarks.common import build_s3_sync_cmd, validate_suite_receipt  # noqa: E402
+from benchmarks.clickbench.run import (  # noqa: E402
+    compare_clickbench_results,
+    main as run_main,
+    select_queries,
+)
+from benchmarks.common import build_s3_sync_cmd, hash_rows, validate_suite_receipt  # noqa: E402
 
 
 class ClickBenchCatalogTest(unittest.TestCase):
@@ -68,6 +76,70 @@ class ClickBenchCatalogTest(unittest.TestCase):
         queries = load_queries(DEFAULT_QUERIES_FILE)
         picked = select_queries(queries, ["q00", "q28", "q42"])
         self.assertEqual([q.id for q in picked], ["q00", "q28", "q42"])
+
+    def test_normalize_sql_only_replaces_non_date_timestamp_columns(self):
+        raw = Path("/tmp/raw.parquet")
+        out = Path("/tmp/out.parquet")
+        raw_types = {
+            "EventDate": "SMALLINT",
+            "EventTime": "BIGINT",
+            "ClientEventTime": "INTEGER",
+            "LocalEventTime": "BIGINT",
+        }
+        sql_raw = build_normalize_sql(raw, out, raw_types)
+        self.assertIn("REPLACE (", sql_raw)
+        self.assertIn("DATE '1970-01-01' + CAST(EventDate AS INTEGER) AS EventDate", sql_raw)
+        self.assertIn("epoch_ms(CAST(EventTime AS BIGINT) * 1000) AS EventTime", sql_raw)
+        self.assertNotIn("CASE WHEN typeof", sql_raw)
+
+        typed = {
+            "EventDate": "DATE",
+            "EventTime": "TIMESTAMP",
+            "ClientEventTime": "TIMESTAMP",
+            "LocalEventTime": "TIMESTAMP",
+        }
+        sql_typed = build_normalize_sql(raw, out, typed)
+        self.assertNotIn("REPLACE", sql_typed)
+        self.assertIn("SELECT * FROM read_parquet('/tmp/raw.parquet', binary_as_string=True)", sql_typed)
+
+    def test_tie_aware_comparator_catches_non_tie_tampering(self):
+        queries = {q.id: q for q in load_queries(DEFAULT_QUERIES_FILE)}
+        # Q42 has unique minute buckets and must not be in TIE_KEY_COLUMNS.
+        self.assertNotIn("q42", TIE_KEY_COLUMNS)
+        q42 = queries["q42"]
+        g42 = [["2013-07-14 10:00:00", 5]]
+        d42 = [["2013-07-14 10:00:00", 6]]
+        ok, _ = compare_clickbench_results(q42, g42, hash_rows(g42)[1], d42, hash_rows(d42)[1])
+        self.assertFalse(ok)
+
+        # Q07 (no LIMIT): reordering equal counts passes, tampering non-tie AdvEngineID fails.
+        q07 = queries["q07"]
+        g07 = [[1, 10], [2, 10]]
+        d07_reordered = [[2, 10], [1, 10]]
+        d07_tampered = [[99, 10], [1, 10]]
+        ok, _ = compare_clickbench_results(q07, g07, hash_rows(g07)[1], d07_reordered, hash_rows(d07_reordered)[1])
+        self.assertTrue(ok)
+        ok, _ = compare_clickbench_results(q07, g07, hash_rows(g07)[1], d07_tampered, hash_rows(d07_tampered)[1])
+        self.assertFalse(ok)
+
+        # Q08 (LIMIT 10): tampering an interior non-tie column fails; boundary ties pass.
+        q08 = queries["q08"]
+        base = [[i, 100 - i] for i in range(9)] + [[9, 10]]
+        boundary_tie = [[i, 100 - i] for i in range(9)] + [[99, 10]]
+        interior_tampered = [[999, 100]] + [[i, 100 - i] for i in range(1, 9)] + [[9, 10]]
+        ok, _ = compare_clickbench_results(q08, base, hash_rows(base)[1], boundary_tie, hash_rows(boundary_tie)[1])
+        self.assertTrue(ok)
+        ok, _ = compare_clickbench_results(
+            q08, base, hash_rows(base)[1], interior_tampered, hash_rows(interior_tampered)[1]
+        )
+        self.assertFalse(ok)
+
+        # Q10 (LIMIT 10) when untruncated (len=2 < 10): tampering any column fails.
+        q10 = queries["q10"]
+        g10 = [["m1", 5], ["m2", 5]]
+        d10_tampered = [["m1", 5], ["WRONG", 5]]
+        ok, _ = compare_clickbench_results(q10, g10, hash_rows(g10)[1], d10_tampered, hash_rows(d10_tampered)[1])
+        self.assertFalse(ok)
 
 
 class ClickBenchPrepareAndRunnerTest(unittest.TestCase):
@@ -116,9 +188,14 @@ class ClickBenchPrepareAndRunnerTest(unittest.TestCase):
             mock_goose = tmp_path / "goose"
             mock_goose.write_text(
                 "#!/bin/sh\n"
-                "case \"$*\" in\n"
+                "sql=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '-f' ]; then shift; sql=$(cat \"$1\"); fi\n"
+                "  shift\n"
+                "done\n"
+                "case \"$sql\" in\n"
                 "  *COPY*)\n"
-                "    out=$(printf '%s' \"$*\" | sed -n \"s/.*TO '\\([^']*\\)'.*/\\1/p\")\n"
+                "    out=$(printf '%s' \"$sql\" | sed -n \"s/.*TO '\\([^']*\\)'.*/\\1/p\")\n"
                 "    touch \"$out\"\n"
                 "    echo '{\"rows\":[[1]],\"wall_ms\":1.0}'\n"
                 "    ;;\n"

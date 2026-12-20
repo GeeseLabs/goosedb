@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_QUERIES_FILE = HERE / "queries.sql"
@@ -134,12 +135,16 @@ HITS_COLUMNS: list[tuple[str, str]] = [
 ]
 
 # Q17 (0-indexed; 18th query) has `LIMIT 10` without `ORDER BY`, and Q24 orders by
-# unprojected `EventTime` which can tie on equal timestamps; check row count on tie.
+# unprojected `EventTime` which can tie on equal timestamps.
 NONDETERMINISTIC_QIDS = {"q17", "q24"}
 
-# 0-based projection index of the primary ORDER BY sort key for LIMIT queries where
-# equal sort keys permit valid engine-specific tie-breaking (e.g. Q31/Q32 where WatchID
-# is unique and every group has COUNT(*) = 1).
+# 0-based projection index of the primary ORDER BY sort key for queries where equal
+# sort keys permit valid engine-specific tie-breaking.
+# - Unbounded queries (e.g. Q07, no LIMIT) still require exact full-row multiset equality
+#   across all columns, allowing only reordering within equal sort-key groups.
+# - Bounded LIMIT/OFFSET queries require exact full-row multiset equality for every
+#   strictly interior sort-key group and relax only rows sitting on the cutoff boundary.
+# - Q42 groups by unique `DATE_TRUNC('minute', EventTime)` so exact full-row equality applies.
 TIE_KEY_COLUMNS: dict[str, int] = {
     "q07": 1,
     "q08": 1,
@@ -169,8 +174,10 @@ TIE_KEY_COLUMNS: dict[str, int] = {
     "q39": 5,
     "q40": 2,
     "q41": 2,
-    "q42": 0,
 }
+
+_LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
+_OFFSET_RE = re.compile(r"\bOFFSET\s+(\d+)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -183,6 +190,8 @@ class ClickBenchQuery:
     ordered: bool
     deterministic_result: bool
     tie_key_col: int | None = None
+    limit: int | None = None
+    has_offset: bool = False
 
 
 def load_queries(path: Path = DEFAULT_QUERIES_FILE) -> list[ClickBenchQuery]:
@@ -197,6 +206,9 @@ def load_queries(path: Path = DEFAULT_QUERIES_FILE) -> list[ClickBenchQuery]:
         qid = f"q{idx:02d}"
         upper = sql.upper()
         has_order = "ORDER BY" in upper
+        limit_match = _LIMIT_RE.search(sql)
+        limit = int(limit_match.group(1)) if limit_match else None
+        has_offset = bool(_OFFSET_RE.search(sql))
         queries.append(
             ClickBenchQuery(
                 id=qid,
@@ -205,6 +217,8 @@ def load_queries(path: Path = DEFAULT_QUERIES_FILE) -> list[ClickBenchQuery]:
                 ordered=has_order and qid not in NONDETERMINISTIC_QIDS,
                 deterministic_result=qid not in NONDETERMINISTIC_QIDS,
                 tie_key_col=TIE_KEY_COLUMNS.get(qid),
+                limit=limit,
+                has_offset=has_offset,
             )
         )
     return queries

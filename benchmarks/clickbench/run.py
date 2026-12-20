@@ -81,6 +81,82 @@ SUITE_NAME = "clickbench"
 DEFAULT_OUT = HERE / "results" / "latest.json"
 
 
+def _canon_row(row: list[Any]) -> tuple[str, ...]:
+    return tuple(canonicalize_value(cell) for cell in row)
+
+
+def compare_clickbench_results(
+    query: ClickBenchQuery,
+    goose_rows: list[list[Any]],
+    goose_hash: str,
+    duck_rows: list[list[Any]],
+    duck_hash: str,
+) -> tuple[bool, str]:
+    """Compare GooseDB and DuckDB ClickBench rows without swallowing non-tie errors.
+
+    - Exact hash match always passes.
+    - Non-deterministic LIMIT queries without a projected sort key (`q17`, `q24`) require full
+      multiset equality when untruncated (`len < limit`), and row-count equality when truncated.
+    - Queries with `tie_key_col`:
+      * Verify identical row counts and identical ordered sort-key sequences.
+      * When no LIMIT truncation occurred (`limit is None` or `len < limit` without `OFFSET`),
+        require exact full-row multiset equality across ALL columns.
+      * When LIMIT/OFFSET truncated the output, require exact full-row multiset equality for
+        every strictly interior sort-key group and relax only the cutoff boundary tie group(s).
+    """
+    if len(goose_rows) != len(duck_rows):
+        return False, f"row count mismatch: goose={len(goose_rows)} vs duckdb={len(duck_rows)}"
+    if goose_hash == duck_hash:
+        return True, f"hash={goose_hash}"
+
+    g_canon = [_canon_row(r) for r in goose_rows]
+    d_canon = [_canon_row(r) for r in duck_rows]
+
+    if not query.deterministic_result:
+        truncated = query.limit is not None and len(goose_rows) >= query.limit
+        if not truncated and not query.has_offset:
+            if sorted(g_canon) == sorted(d_canon):
+                return True, f"full multiset match (rows={len(goose_rows)})"
+            return False, f"untruncated multiset mismatch: goose={goose_hash} vs duckdb={duck_hash}"
+        return True, f"row_count={len(goose_rows)} (non-deterministic LIMIT)"
+
+    if query.tie_key_col is None:
+        return False, f"goose={goose_hash}({len(goose_rows)}) vs duckdb={duck_hash}({len(duck_rows)})"
+
+    col = query.tie_key_col
+    if any(len(r) <= col for r in g_canon) or any(len(r) <= col for r in d_canon):
+        return False, f"sort key col={col} out of range"
+
+    g_keys = [r[col] for r in g_canon]
+    d_keys = [r[col] for r in d_canon]
+    if g_keys != d_keys:
+        return False, f"sort-key sequence mismatch on col={col}: goose={goose_hash} vs duckdb={duck_hash}"
+
+    # No LIMIT truncation (e.g. Q07 or len < LIMIT without OFFSET): every row must match across all columns.
+    truncated = (query.limit is not None and len(goose_rows) >= query.limit) or query.has_offset
+    if not truncated:
+        if sorted(g_canon) == sorted(d_canon):
+            return True, f"tie-group full-row match (col={col}, rows={len(goose_rows)})"
+        return False, f"non-tie column mismatch: goose={goose_hash} vs duckdb={duck_hash}"
+
+    # Truncated LIMIT/OFFSET: strictly interior sort-key groups must match full rows identically.
+    boundary_keys = {g_keys[-1]}
+    if query.has_offset:
+        boundary_keys.add(g_keys[0])
+
+    g_interior = sorted(r for r in g_canon if r[col] not in boundary_keys)
+    d_interior = sorted(r for r in d_canon if r[col] not in boundary_keys)
+    if g_interior != d_interior:
+        return (
+            False,
+            f"interior non-tie column mismatch (col={col}): goose={goose_hash} vs duckdb={duck_hash}",
+        )
+    return (
+        True,
+        f"boundary tie match (col={col}, interior_rows={len(g_interior)}, total={len(goose_rows)})",
+    )
+
+
 def run_clickbench_query(
     query: ClickBenchQuery,
     *,
@@ -157,27 +233,13 @@ def run_clickbench_query(
             rec["duckdb_row_count"] = d_stats["row_count"]
             rec["duckdb_hash"] = d_stats["result_hash"]
             if engine == "both":
-                detail = f"hash={rec['result_hash']}"
-                if not query.deterministic_result:
-                    match = rec["row_count"] == d_stats["row_count"]
-                    detail = f"row_count={rec['row_count']}"
-                elif (
-                    rec["row_count"] == d_stats["row_count"]
-                    and rec["result_hash"] == d_stats["result_hash"]
-                ):
-                    match = True
-                elif (
-                    query.tie_key_col is not None
-                    and rec["row_count"] == d_stats["row_count"]
-                    and [canonicalize_value(r[query.tie_key_col]) for r in goose_rows]
-                    == [canonicalize_value(r[query.tie_key_col]) for r in duck_rows]
-                ):
-                    match = True
-                    detail = (
-                        f"tie-aware sort-key match (col={query.tie_key_col}, rows={rec['row_count']})"
-                    )
-                else:
-                    match = False
+                match, detail = compare_clickbench_results(
+                    query,
+                    goose_rows,
+                    rec["result_hash"],
+                    duck_rows,
+                    d_stats["result_hash"],
+                )
                 rec["hash_match"] = match
                 if d_stats["median_ms"] > 0.0:
                     rec["ratio_vs_duckdb"] = round(rec["median_ms"] / d_stats["median_ms"], 3)
@@ -186,10 +248,10 @@ def run_clickbench_query(
                         {
                             "name": "duckdb_hash_match",
                             "passed": False,
-                            "detail": f"goose={rec['result_hash']}({rec['row_count']}) vs duckdb={d_stats['result_hash']}({d_stats['row_count']})",
+                            "detail": detail,
                         }
                     )
-                    rec["notes"] = f"HASH MISMATCH: goose={rec['result_hash']} duckdb={d_stats['result_hash']}"
+                    rec["notes"] = f"HASH MISMATCH: {detail}"
                     rec["status"] = "failed"
                     return rec
                 rec["assertions"].append(

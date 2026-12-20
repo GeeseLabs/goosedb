@@ -86,6 +86,23 @@ def write_smoke_dataset(
     return write_goosefile_tables(data_dir / "Goosefile.toml", table_uris)
 
 
+def build_csv_to_parquet_sql(
+    csv_path: Path,
+    out_pq: Path,
+    cols: list[tuple[str, str]],
+) -> str:
+    """Build the DuckDB COPY SQL for converting one headerless IMDb CSV into ZSTD Parquet."""
+    col_spec = ", ".join(f"'{name}': '{ctype}'" for name, ctype in cols)
+    csv_esc = str(csv_path).replace("'", "''")
+    pq_esc = str(out_pq).replace("'", "''")
+    # DuckDB SQL string literals do not backslash-escape; pass a single backslash character.
+    return (
+        f"COPY (SELECT * FROM read_csv('{csv_esc}', header=false, delim=',', quote='\"', "
+        f"escape='\\', nullstr='', columns={{{col_spec}}})) "
+        f"TO '{pq_esc}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+    )
+
+
 def convert_imdb_csvs_to_parquet(
     csv_dir: Path,
     data_dir: Path,
@@ -106,14 +123,7 @@ def convert_imdb_csvs_to_parquet(
         if not csv_path.is_file():
             raise BenchError(f"missing expected IMDb CSV file: {csv_path}")
         out_pq = data_dir / f"{table}.parquet"
-        col_spec = ", ".join(f"'{name}': '{ctype}'" for name, ctype in cols)
-        csv_esc = str(csv_path).replace("'", "''")
-        pq_esc = str(out_pq).replace("'", "''")
-        sql = (
-            f"COPY (SELECT * FROM read_csv('{csv_esc}', header=false, delim=',', quote='\"', "
-            f"escape='\\\\', nullstr='', columns={{{col_spec}}})) "
-            f"TO '{pq_esc}' (FORMAT PARQUET, COMPRESSION ZSTD)"
-        )
+        sql = build_csv_to_parquet_sql(csv_path, out_pq, cols)
         run_duckdb_sql(sql, threads=threads, timeout=600.0, ordered=False, duckdb_python=py)
         table_uris[table] = str(out_pq.resolve())
         print(f"converted {table}.csv -> {out_pq}", flush=True)

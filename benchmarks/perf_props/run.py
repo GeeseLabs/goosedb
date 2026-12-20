@@ -273,6 +273,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.engine in ("goose", "both") and not (Path(goose_bin).is_file() or shutil.which(goose_bin)):
             print(f"error: goose binary not found at {goose_bin}", file=sys.stderr)
             return 2
+        if args.prev_bin and not (Path(args.prev_bin).is_file() or shutil.which(args.prev_bin)):
+            print(f"error: previous goose binary not found at {args.prev_bin}", file=sys.stderr)
+            return 2
         duckdb_py = args.duckdb_python or default_duckdb_python()
         if args.engine in ("duckdb", "both") and not duckdb_py:
             print("error: DuckDB Python package not found (set --duckdb-python or DUCKDB_PYTHON)", file=sys.stderr)
@@ -300,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=args.timeout,
             )
 
+        prev_bin_errors: dict[str, str] = {}
         if args.prev_bin and not args.baseline:
             for c in cases:
                 prev_rec = execute_case(
@@ -316,6 +320,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if prev_rec["status"] == "ok" and prev_rec["median_ms"] > 0.0:
                     baseline_medians[c.id] = float(prev_rec["median_ms"])
+                else:
+                    prev_bin_errors[c.id] = prev_rec["notes"] or "previous binary returned no valid latency"
 
         records: list[dict[str, Any]] = []
         for idx, case in enumerate(cases, 1):
@@ -350,6 +356,15 @@ def main(argv: list[str] | None = None) -> int:
             max_duckdb_ratio=args.max_duckdb_ratio,
             max_regression=args.max_regression,
         )
+        for rec in records:
+            if rec["id"] in prev_bin_errors:
+                detail = prev_bin_errors[rec["id"]]
+                rec["assertions"].append(
+                    {"name": "p5_prev_bin_execution", "passed": False, "detail": detail}
+                )
+                rec["status"] = "failed"
+                prefix = f"{rec['notes']}; " if rec["notes"] else ""
+                rec["notes"] = f"{prefix}p5_prev_bin_execution: {detail}"
 
         meta = {
             "git_sha": args.git_sha or git_sha(),

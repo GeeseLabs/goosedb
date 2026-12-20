@@ -130,6 +130,52 @@ def download_file(url: str, dest: Path) -> None:
         urllib.request.urlretrieve(url, dest)
 
 
+def describe_parquet_columns(
+    raw_path: Path,
+    *,
+    duckdb_python: str | None,
+    threads: int,
+) -> dict[str, str]:
+    """Return `{column_name: UPPER_DUCKDB_TYPE}` by inspecting `DESCRIBE` via DuckDB."""
+    raw_esc = str(raw_path).replace("'", "''")
+    res = run_duckdb_sql(
+        f"DESCRIBE SELECT * FROM read_parquet('{raw_esc}', binary_as_string=True)",
+        threads=threads,
+        timeout=120.0,
+        ordered=False,
+        duckdb_python=duckdb_python,
+    )
+    return {str(row[0]): str(row[1]).upper() for row in res.rows if len(row) >= 2}
+
+
+def build_normalize_sql(
+    raw_path: Path,
+    out_path: Path,
+    column_types: dict[str, str],
+) -> str:
+    """Build a DuckDB COPY SQL query that normalizes only columns not already DATE/TIMESTAMP."""
+    raw_esc = str(raw_path).replace("'", "''")
+    out_esc = str(out_path).replace("'", "''")
+    replacements: list[str] = []
+
+    event_date_ty = column_types.get("EventDate", "")
+    if event_date_ty and event_date_ty != "DATE":
+        replacements.append("DATE '1970-01-01' + CAST(EventDate AS INTEGER) AS EventDate")
+
+    for ts_col in ("EventTime", "ClientEventTime", "LocalEventTime"):
+        ts_ty = column_types.get(ts_col, "")
+        if ts_ty and "TIMESTAMP" not in ts_ty:
+            replacements.append(f"epoch_ms(CAST({ts_col} AS BIGINT) * 1000) AS {ts_col}")
+
+    select_clause = (
+        f"SELECT * REPLACE ({', '.join(replacements)})" if replacements else "SELECT *"
+    )
+    return (
+        f"COPY ({select_clause} FROM read_parquet('{raw_esc}', binary_as_string=True)) "
+        f"TO '{out_esc}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+    )
+
+
 def normalize_parquet_file(
     raw_path: Path,
     out_path: Path,
@@ -143,19 +189,8 @@ def normalize_parquet_file(
         raise BenchError(
             "Normalizing ClickBench Parquet requires DuckDB Python (`pip install duckdb` or set DUCKDB_PYTHON)"
         )
-    raw_esc = str(raw_path).replace("'", "''")
-    out_esc = str(out_path).replace("'", "''")
-    sql = (
-        "COPY ("
-        "SELECT * REPLACE ("
-        "CASE WHEN typeof(EventDate) = 'DATE' THEN EventDate ELSE DATE '1970-01-01' + CAST(EventDate AS INTEGER) END AS EventDate, "
-        "CASE WHEN typeof(EventTime) = 'TIMESTAMP' THEN EventTime ELSE epoch_ms(CAST(EventTime AS BIGINT) * 1000) END AS EventTime, "
-        "CASE WHEN typeof(ClientEventTime) = 'TIMESTAMP' THEN ClientEventTime ELSE epoch_ms(CAST(ClientEventTime AS BIGINT) * 1000) END AS ClientEventTime, "
-        "CASE WHEN typeof(LocalEventTime) = 'TIMESTAMP' THEN LocalEventTime ELSE epoch_ms(CAST(LocalEventTime AS BIGINT) * 1000) END AS LocalEventTime"
-        ") "
-        f"FROM read_parquet('{raw_esc}', binary_as_string=True)"
-        f") TO '{out_esc}' (FORMAT PARQUET, COMPRESSION ZSTD)"
-    )
+    col_types = describe_parquet_columns(raw_path, duckdb_python=py, threads=threads)
+    sql = build_normalize_sql(raw_path, out_path, col_types)
     run_duckdb_sql(sql, threads=threads, timeout=1800.0, ordered=False, duckdb_python=py)
 
 

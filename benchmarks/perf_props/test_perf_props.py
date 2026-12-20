@@ -32,15 +32,18 @@ if str(REPO_ROOT) not in sys.path:
 
 from benchmarks.common import (  # noqa: E402
     build_suite_receipt,
+    canonicalize_value,
     hash_rows,
     make_empty_case,
     render_markdown_summary,
+    run_goose_sql,
     validate_suite_receipt,
 )
 from benchmarks.perf_props.generators import (  # noqa: E402
     build_wide_schema_sql,
     evaluate_invariants,
     generate_all_cases,
+    subquadratic_step_limit,
 )
 from benchmarks.perf_props.run import main, parse_args  # noqa: E402
 
@@ -138,6 +141,45 @@ class InvariantEvaluatorTest(unittest.TestCase):
         evaluate_invariants(recs, idx, profile="full", threads=16, max_regression=1.25)
         self.assertEqual(recs[0]["status"], "failed")
         self.assertEqual(recs[1]["status"], "ok")
+
+    def test_p5_still_runs_when_p1_fails_and_p4_2x_step_catches_quadratic(self):
+        # P1 fails on symmetry + P5 fails on DuckDB hash & baseline regression: all must be reported.
+        p1_cases = generate_all_cases("full", seed=1, properties={"P1"})[:2]
+        p4_cases = generate_all_cases("full", seed=1, properties={"P4"}, max_width=32768)
+        cases = p1_cases + p4_cases
+        idx = {c.id: c for c in cases}
+        recs = [_mock_rec(c, median_ms=10.0, rss=100.0) for c in cases]
+        by_id = {r["id"]: r for r in recs}
+        by_id[p1_cases[1].id]["median_ms"] = 30.0
+        by_id[p1_cases[0].id]["hash_match"] = False
+        by_id[p1_cases[0].id]["duckdb_hash"] = "0000000000000000"
+        by_id[p1_cases[0].id]["ratio_vs_baseline"] = 1.5
+        # RSS failure on intermediate width 1024 must NOT drop it from scaling chain;
+        # 16384 -> 32768 is a 2x step so 4.0x slowdown is quadratic and must fail.
+        by_id["p4-width-256"]["median_ms"] = 10.0
+        by_id["p4-width-1024"]["median_ms"] = 40.0
+        by_id["p4-width-1024"]["peak_rss_mib"] = 5000.0
+        by_id["p4-width-4096"]["median_ms"] = 160.0
+        by_id["p4-width-16384"]["median_ms"] = 640.0
+        by_id["p4-width-32768"]["median_ms"] = 2560.0  # 4.0x on a 2x step = quadratic!
+
+        evaluate_invariants(recs, idx, profile="full", threads=16, max_rss_mib=4096.0)
+        p1_assertions = {a["name"]: a["passed"] for a in by_id[p1_cases[0].id]["assertions"]}
+        self.assertFalse(p1_assertions["p1_symmetry_ratio"])
+        self.assertFalse(p1_assertions["p5_duckdb_hash_match"])
+        self.assertFalse(p1_assertions["p5_baseline_regression"])
+        # 1024 -> 4096 still compared against 1024 (4.0x <= 10.0x), NOT 256 (16.0x)!
+        w4096_scale = next(
+            a for a in by_id["p4-width-4096"]["assertions"] if a["name"] == "p4_subquadratic_scaling"
+        )
+        self.assertTrue(w4096_scale["passed"], w4096_scale)
+        self.assertIn("p4-width-1024 -> p4-width-4096", w4096_scale["detail"])
+        # 16384 -> 32768 (2x step) with 4.0x slowdown exceeds subquadratic limit (< 4.0).
+        self.assertLess(subquadratic_step_limit(2.0, 10.0), 4.0)
+        w32k_scale = next(
+            a for a in by_id["p4-width-32768"]["assertions"] if a["name"] == "p4_subquadratic_scaling"
+        )
+        self.assertFalse(w32k_scale["passed"], w32k_scale)
 
 
 class ReceiptAndRunnerTest(unittest.TestCase):
@@ -241,6 +283,95 @@ class ReceiptAndRunnerTest(unittest.TestCase):
             r2 = json.loads(out_json2.read_text(encoding="utf-8"))
             self.assertEqual(r2["summary"]["baseline_regressions"], 0)
             self.assertEqual(r2["cases"][0]["ratio_vs_baseline"], 1.0)
+
+    def test_canonicalize_inf_nan_and_decimals(self):
+        self.assertEqual(canonicalize_value("Infinity"), canonicalize_value(float("inf")))
+        self.assertEqual(canonicalize_value("-Infinity"), canonicalize_value(float("-inf")))
+        self.assertEqual(canonicalize_value("NaN"), canonicalize_value(float("nan")))
+        self.assertEqual(canonicalize_value("1.50"), "1.5")
+        self.assertEqual(canonicalize_value("1.50"), canonicalize_value(1.5))
+        self.assertEqual(canonicalize_value("-0.00"), "0")
+        self.assertEqual(canonicalize_value("0.00"), "0")
+        self.assertEqual(canonicalize_value("100.00"), "100")
+        self.assertEqual(canonicalize_value("007"), "007")
+
+    @unittest.skipIf(sys.platform == "win32", "requires POSIX mock executable")
+    def test_wide_16k_sql_passes_via_file_without_e2big(self):
+        wide_sql = build_wide_schema_sql(16384)
+        self.assertGreater(len(wide_sql), 131072)  # exceeds Linux MAX_ARG_STRLEN (128 KiB)
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_goose = Path(tmp) / "goose"
+            mock_goose.write_text(
+                "#!/bin/sh\n"
+                "sql_file=''\n"
+                "while [ $# -gt 0 ]; do\n"
+                "  if [ \"$1\" = '-f' ]; then shift; sql_file=\"$1\"; fi\n"
+                "  shift\n"
+                "done\n"
+                "[ -f \"$sql_file\" ] || exit 9\n"
+                "echo '{\"rows\":[[1,8192,16384]],\"wall_ms\":12.0}'\n",
+                encoding="utf-8",
+            )
+            mock_goose.chmod(0o755)
+            res = run_goose_sql(str(mock_goose), wide_sql, threads=1, timeout=10.0)
+            self.assertEqual(res.row_count, 1)
+
+    @unittest.skipIf(sys.platform == "win32", "requires POSIX mock executable")
+    def test_prev_bin_missing_or_failing_fails_explicitly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            good_goose = tmp_path / "goose-good"
+            good_goose.write_text("#!/bin/sh\necho '{\"rows\":[[1]],\"wall_ms\":5.0}'\n", encoding="utf-8")
+            good_goose.chmod(0o755)
+            bad_goose = tmp_path / "goose-bad"
+            bad_goose.write_text("#!/bin/sh\necho boom >&2\nexit 1\n", encoding="utf-8")
+            bad_goose.chmod(0o755)
+            rc_missing = main(
+                [
+                    "--goose",
+                    str(good_goose),
+                    "--prev-bin",
+                    str(tmp_path / "nonexistent"),
+                    "--profile",
+                    "smoke",
+                    "--property",
+                    "P1",
+                    "--filter",
+                    "p1-commute",
+                    "--allow-busy",
+                ]
+            )
+            self.assertEqual(rc_missing, 2)
+            out_json = tmp_path / "prev-fail.json"
+            rc_fail = main(
+                [
+                    "--goose",
+                    str(good_goose),
+                    "--prev-bin",
+                    str(bad_goose),
+                    "--profile",
+                    "smoke",
+                    "--property",
+                    "P1",
+                    "--filter",
+                    "p1-commute",
+                    "--warmup",
+                    "0",
+                    "--runs",
+                    "1",
+                    "--allow-busy",
+                    "--out",
+                    str(out_json),
+                ]
+            )
+            self.assertEqual(rc_fail, 1)
+            receipt = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(
+                any(
+                    a["name"] == "p5_prev_bin_execution" and not a["passed"]
+                    for a in receipt["cases"][0]["assertions"]
+                )
+            )
 
     def test_parse_args_defaults(self):
         args = parse_args(["--profile", "full", "--engine", "both", "--seed", "99"])
