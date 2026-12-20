@@ -588,11 +588,57 @@ pub(crate) fn distribution_from_children(
         } => {
             let source = input.schema();
             let mut projected = goose_ir::properties::projected_slots(exprs, &source, schema);
-            remap(
-                child(0, input),
-                |key| projected(column_index(key, &source)?),
-                schema,
-            )
+            let delivery = child(0, input);
+            match delivery {
+                Distribution::Hash(classes, n) => {
+                    let mut mapped = Vec::with_capacity(classes.len());
+                    for class in classes {
+                        let mut alternatives = Vec::new();
+                        for (key, ty) in class {
+                            if let Some(src_slot) = column_index(&key, &source) {
+                                if let Some(out) = projected(src_slot)
+                                    && schema.fields.get(out).is_some_and(|f| f.data_type == ty)
+                                    && let Some(expr) = canonical_column(schema, out)
+                                {
+                                    let candidate = (expr, ty.clone());
+                                    if !alternatives.contains(&candidate) {
+                                        alternatives.push(candidate);
+                                    }
+                                }
+                            } else if let Some(expr) =
+                                goose_ir::transform_expr_up_opt(key, &mut |node| {
+                                    if matches!(node, Expr::Column { .. }) {
+                                        let src_slot = column_index(&node, &source)?;
+                                        let out = projected(src_slot)?;
+                                        if schema.fields.get(out)?.data_type
+                                            != source.field(src_slot).data_type
+                                        {
+                                            return None;
+                                        }
+                                        Some(goose_ir::Transformed::yes(canonical_column(
+                                            schema, out,
+                                        )?))
+                                    } else {
+                                        Some(goose_ir::Transformed::no(node))
+                                    }
+                                })
+                                .map(|t| t.data)
+                            {
+                                let candidate = (expr, ty);
+                                if !alternatives.contains(&candidate) {
+                                    alternatives.push(candidate);
+                                }
+                            }
+                        }
+                        if alternatives.is_empty() {
+                            return Distribution::Any;
+                        }
+                        mapped.push(alternatives);
+                    }
+                    Distribution::Hash(mapped, n)
+                }
+                other => other,
+            }
         }
         P::Expand {
             input,

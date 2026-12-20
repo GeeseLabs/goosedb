@@ -345,8 +345,9 @@ impl PhysicalPlanner<'_> {
                 if (smaller_scan_build
                     || should_flip_local_join(
                         eff_join_type,
-                        filter_rem.is_none(),
                         compact_groups,
+                        left,
+                        right,
                         l_est,
                         r_est,
                     )
@@ -677,8 +678,9 @@ impl PhysicalPlanner<'_> {
                         && (smaller_scan_build
                             || should_flip_local_join(
                                 jt,
-                                flt.is_none(),
                                 compact_groups,
+                                left,
+                                right,
                                 l_est,
                                 r_est,
                             )
@@ -769,6 +771,12 @@ impl PhysicalPlanner<'_> {
         } else {
             None
         };
+        let bushy_keep_right_bcast = eff_join_type == JoinType::Inner
+            && right_bcast_net.is_some()
+            && is_join_subtree(left)
+            && is_join_subtree(right)
+            && (r_est.broadcast_bytes < MIN_BUSHY_FLIP_RIGHT_BYTES
+                || l_est.broadcast_bytes.saturating_mul(3) >= r_est.broadcast_bytes);
         let left_bcast_net = if !right_already_broadcast
             && matches!(eff_join_type, JoinType::Inner | JoinType::Right)
         {
@@ -782,6 +790,8 @@ impl PhysicalPlanner<'_> {
                         .broadcast_bytes
                         .saturating_mul(num_workers.saturating_sub(1) as u64),
                 )
+            } else if bushy_keep_right_bcast {
+                None
             } else {
                 broadcast_cost_fn(l_est.broadcast_bytes, rbytes)
             }
@@ -1462,10 +1472,29 @@ fn forced_join_distribution(
     }
 }
 
+/// Minimum estimated build size on the right side before overriding a bushy
+/// join-on-join orientation from `JoinReorder`. Flipping away from an already
+/// L2-resident build side has negligible upside and high misestimation risk.
+const MIN_BUSHY_FLIP_RIGHT_BYTES: u64 = 256 * 1024;
+
+/// Returns `true` when stripping passthrough projections/filters reveals a nested join.
+fn is_join_subtree(mut plan: &LogicalPlan) -> bool {
+    loop {
+        match plan {
+            LogicalPlan::Project { input, .. } | LogicalPlan::Filter { input, .. } => {
+                plan = input;
+            }
+            LogicalPlan::Join { .. } => return true,
+            _ => return false,
+        }
+    }
+}
+
 fn should_flip_local_join(
     join_type: JoinType,
-    filter_is_none: bool,
     compact_groups: bool,
+    left_plan: &LogicalPlan,
+    right_plan: &LogicalPlan,
     left: size::PlanSizeEstimate,
     right: size::PlanSizeEstimate,
 ) -> bool {
@@ -1479,16 +1508,19 @@ fn should_flip_local_join(
     if compact_groups {
         return flipped < current;
     }
-    // Flip a general inner join when the left subtree has both no more estimated
-    // rows and materially lower build-side byte cost (e.g. a narrow dimension-filtered
-    // subtree against a wider fact-filtered subtree).
+    // Flip a general inner join (with or without a symmetric residual predicate) when
+    // the left subtree has both no more estimated rows and materially lower build-side
+    // byte cost. When both sides are join subtrees (bushy join already oriented by
+    // JoinReorder), skip tiny L2-resident right build sides and require a decisive 3x
+    // cost win to avoid flipping under chained-join cardinality uncertainty.
     if join_type == JoinType::Inner
-        && filter_is_none
         && left.est_rows <= right.est_rows
         && left.est_bytes < right.est_bytes
-        && flipped * 1.25 < current
     {
-        return true;
+        if is_join_subtree(left_plan) && is_join_subtree(right_plan) {
+            return right.est_bytes >= MIN_BUSHY_FLIP_RIGHT_BYTES && flipped * 3.0 < current;
+        }
+        return flipped * 1.25 < current;
     }
     // A right outer join tracks matches and scans unmatched build rows.
     join_type == JoinType::Left
@@ -1534,13 +1566,26 @@ fn flip_join(
 ) -> Option<PhysicalPlan> {
     let ls = left.schema();
     let rs = right.schema();
-    let unique = |s: &Schema| {
+    let unique_names = |s: &Schema| {
         s.fields
             .iter()
             .map(|f| &f.name)
             .collect::<HashSet<_>>()
             .len()
             == s.len()
+    };
+    let unique_bound_ids = |s: &Schema| {
+        s.fields.iter().all(|f| f.column_id().is_bound())
+            && s.fields
+                .iter()
+                .map(goose_ir::Field::column_id)
+                .collect::<HashSet<_>>()
+                .len()
+                == s.len()
+    };
+    let disjoint_bound_ids = |a: &Schema, b: &Schema| {
+        let ids: HashSet<_> = a.fields.iter().map(goose_ir::Field::column_id).collect();
+        b.fields.iter().all(|f| !ids.contains(&f.column_id()))
     };
     let semi = kind == JoinType::LeftSemi;
     // Input columns that form the caller's positional output.
@@ -1552,27 +1597,53 @@ fn flip_join(
         };
         ((0..ls.len()).collect(), r_idxs)
     });
-    if !unique(&ls) || !unique(&rs) || schema.len() != l_idxs.len() + r_idxs.len() {
+    let can_disambiguate = (unique_names(&ls) && unique_names(&rs))
+        || (unique_bound_ids(&ls) && unique_bound_ids(&rs) && disjoint_bound_ids(&ls, &rs));
+    if !can_disambiguate || schema.len() != l_idxs.len() + r_idxs.len() {
         return None;
     }
-    let mut probe_schema = rs.clone();
     let mut taken: HashSet<_> = ls
         .fields
         .iter()
         .chain(&rs.fields)
         .map(|f| f.name.clone())
         .collect();
-    // Only a residual sees both inputs of a semi join, which outputs build columns.
-    let disjoint_names = !semi || filter.is_some();
-    for (i, f) in probe_schema.fields.iter_mut().enumerate() {
-        if disjoint_names && ls.index_of(&f.name).is_some() {
-            let mut name = format!("__probe_{i}");
+    let mut build_schema = ls.clone();
+    let mut seen_build = HashSet::with_capacity(ls.len());
+    for (i, f) in build_schema.fields.iter_mut().enumerate() {
+        if !seen_build.insert(f.name.clone()) {
+            let mut name = format!("__build_{i}");
             while !taken.insert(name.clone()) {
-                name.push('_')
+                name.push('_');
             }
-            f.name = name;
+            f.name = name.clone();
+            seen_build.insert(name);
         }
     }
+    let mut probe_schema = rs.clone();
+    // Only a residual sees both inputs of a semi join, which outputs build columns.
+    let disjoint_names = !semi || filter.is_some();
+    let mut seen_probe = HashSet::with_capacity(rs.len());
+    for (i, f) in probe_schema.fields.iter_mut().enumerate() {
+        let collides_build = disjoint_names && seen_build.contains(&f.name);
+        if collides_build || !seen_probe.insert(f.name.clone()) {
+            let mut name = format!("__probe_{i}");
+            while !taken.insert(name.clone()) {
+                name.push('_');
+            }
+            f.name = name.clone();
+            seen_probe.insert(name);
+        }
+    }
+    let renamed_left = if build_schema == ls {
+        left.clone()
+    } else {
+        PhysicalPlan::Project {
+            input: Box::new(left.clone()),
+            exprs: ls.fields.iter().map(goose_ir::col_ref).collect(),
+            schema: build_schema.clone(),
+        }
+    };
     let probe = if probe_schema == rs {
         right.clone()
     } else {
@@ -1583,44 +1654,77 @@ fn flip_join(
         }
     };
     let rename = |e: &Expr, from: &Schema, to: &Schema| {
-        goose_ir::transform_expr_up(e.clone(), &mut |node| {
-            Ok(match goose_ir::properties::column_slot(&node, from) {
-                Some(i) => goose_ir::Transformed::yes(goose_ir::col_ref(to.field(i))),
-                None => goose_ir::Transformed::no(node),
-            })
+        goose_ir::transform_expr_up_opt(e.clone(), &mut |node| {
+            if matches!(node, Expr::Column { .. }) {
+                let i = goose_ir::properties::column_slot(&node, from)?;
+                return Some(goose_ir::Transformed::yes(goose_ir::col_ref(to.field(i))));
+            }
+            Some(goose_ir::Transformed::no(node))
         })
-        .ok()
         .map(|v| v.data)
     };
     let on = on
         .iter()
-        .map(|(l, r)| Some((rename(r, &rs, &probe_schema)?, l.clone())))
+        .map(|(l, r)| {
+            Some((
+                rename(r, &rs, &probe_schema)?,
+                if build_schema == ls {
+                    l.clone()
+                } else {
+                    rename(l, &ls, &build_schema)?
+                },
+            ))
+        })
         .collect::<Option<Vec<_>>>()?;
-    let restored = ls.merge(&probe_schema);
+    let restored = build_schema.merge(&probe_schema);
     let residual = match filter {
         Some(f) => Some(rename(f, &ls.merge(&rs), &restored)?),
         None => None,
     };
     if semi {
         // Each build row is emitted by the one table that owns it, so the caller keeps
-        // the build partitioned. The output is exactly the build columns.
-        return Some(PhysicalPlan::HashJoin {
+        // the build partitioned. The output is exactly the build columns. When build
+        // columns were disambiguated with internal `__build_i` names, wrap the join in
+        // a restoring Project so downstream `prune_join_outputs` cannot expose them.
+        let join_schema = if build_schema == ls {
+            schema.clone()
+        } else {
+            Schema::new(
+                l_idxs
+                    .iter()
+                    .map(|&i| build_schema.field(i).clone())
+                    .collect(),
+            )
+        };
+        let join = PhysicalPlan::HashJoin {
             build_side: Default::default(),
             left: Box::new(probe),
-            right: Box::new(left.clone()),
+            right: Box::new(renamed_left),
             join_type: JoinType::RightSemi,
             on,
             null_equals_null: null_equals_null.to_vec(),
             filter: residual,
+            schema: join_schema,
+            output_projection: Some((Vec::new(), l_idxs.clone())),
+        };
+        if build_schema == ls {
+            return Some(join);
+        }
+        let exprs = l_idxs
+            .iter()
+            .map(|&i| goose_ir::col_ref(build_schema.field(i)))
+            .collect();
+        return Some(PhysicalPlan::Project {
+            input: Box::new(join),
+            exprs,
             schema: schema.clone(),
-            output_projection: Some((Vec::new(), l_idxs)),
         });
     }
     // Committed co-partitioned inputs already give each build row a single owner.
     let build = match broadcast_workers {
         Some(workers) => Required::partition(Partitioning::Broadcast, workers, false)
-            .enforce_distribution(left.clone()),
-        None => left.clone(),
+            .enforce_distribution(renamed_left),
+        None => renamed_left,
     };
     // A pruned join keeps only the columns its restoring projection reads.
     let (join_schema, join_projection) = match output_projection {
@@ -1629,12 +1733,12 @@ fn flip_join(
                 r_idxs
                     .iter()
                     .map(|&i| probe_schema.field(i).clone())
-                    .chain(l_idxs.iter().map(|&i| ls.field(i).clone()))
+                    .chain(l_idxs.iter().map(|&i| build_schema.field(i).clone()))
                     .collect(),
             ),
             Some((r_idxs.clone(), l_idxs.clone())),
         ),
-        None => (probe_schema.merge(&ls), None),
+        None => (probe_schema.merge(&build_schema), None),
     };
     let join = PhysicalPlan::HashJoin {
         build_side: Default::default(),

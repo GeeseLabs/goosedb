@@ -168,7 +168,7 @@ GROUP BY c_custkey, c_name, c_acctbal, n_name, c_address, c_phone, c_comment
 ORDER BY revenue DESC
 LIMIT 20
 ---- fast paths, 1 driver
-join-direct-lookup,join-direct-probe
+agg-deferred-keys,join-direct-lookup,join-direct-probe
 == Q11
 SELECT ps_partkey, SUM(ps_supplycost * ps_availqty) AS value
 FROM partsupp, supplier, nation
