@@ -668,7 +668,7 @@ fn non_deterministic_scalar_predicates_are_not_deduplicated() {
     }));
     let pred_uuid = uuid_non_null.clone().and(uuid_non_null);
     let plan_uuid = filter(
-        LogicalPlan::TableScan(TableScanSpec::new("t", schema)),
+        LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone())),
         pred_uuid,
     );
     let out_uuid = canon_and_verify_plan(plan_uuid);
@@ -679,5 +679,59 @@ fn non_deterministic_scalar_predicates_are_not_deduplicated() {
         goose_ir::split_conjunction(predicate.clone()).len(),
         2,
         "duplicate UUID() conjuncts must not be deduplicated: {predicate}"
+    );
+
+    // OR deduplication and common-factor extraction must also skip non-deterministic calls.
+    let rand_a = Expr::ScalarFunction {
+        func: ScalarFunc::Random,
+        args: vec![],
+        data_type: DataType::Float64,
+    }
+    .lt(lit(0.5_f64));
+    let or_dup = filter(
+        LogicalPlan::TableScan(TableScanSpec::new("t", schema)),
+        rand_a.clone().or(rand_a.clone()),
+    );
+    let out_or = canon_and_verify_plan(or_dup);
+    let LogicalPlan::Filter { predicate, .. } = &out_or else {
+        panic!("expected Filter");
+    };
+    assert!(
+        matches!(
+            predicate,
+            Expr::BinaryExpr {
+                op: BinaryOp::Or,
+                ..
+            }
+        ),
+        "duplicate RANDOM() disjuncts must not be deduplicated: {predicate}"
+    );
+
+    let ab_schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, false).with_id(next_column_id()),
+        Field::new("b", DataType::Int64, false).with_id(next_column_id()),
+    ]);
+    let a = col_ref(ab_schema.field(0));
+    let b = col_ref(ab_schema.field(1));
+    let or_factor = filter(
+        LogicalPlan::TableScan(TableScanSpec::new("ab", ab_schema)),
+        rand_a
+            .clone()
+            .and(a.eq(lit(1_i64)))
+            .or(rand_a.and(b.eq(lit(1_i64)))),
+    );
+    let out_factor = canon_and_verify_plan(or_factor);
+    let LogicalPlan::Filter { predicate, .. } = &out_factor else {
+        panic!("expected Filter");
+    };
+    assert!(
+        matches!(
+            predicate,
+            Expr::BinaryExpr {
+                op: BinaryOp::Or,
+                ..
+            }
+        ),
+        "volatile RANDOM() must not be factored out of OR branches: {predicate}"
     );
 }

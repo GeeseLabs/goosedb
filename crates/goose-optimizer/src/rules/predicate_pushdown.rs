@@ -3418,7 +3418,12 @@ impl Factoring<'_> {
             ),
             Expr::ScalarFunction {
                 func, data_type, ..
-            } => K::Scalar(*func, data_type.clone(), ids),
+            } => {
+                if !func.is_deterministic() {
+                    return None;
+                }
+                K::Scalar(*func, data_type.clone(), ids)
+            }
             Expr::Aggregate {
                 func,
                 data_type,
