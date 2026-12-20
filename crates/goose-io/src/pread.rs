@@ -562,7 +562,7 @@ struct PreadFileInner {
     file_id: (u64, u64),
     #[cfg(target_os = "linux")]
     direct: Option<DirectFileState>,
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(windows)))]
     seek_lock: Arc<parking_lot::Mutex<()>>,
 }
 
@@ -640,7 +640,7 @@ impl PreadFile {
                 file_id: identity.dev_ino,
                 #[cfg(target_os = "linux")]
                 direct,
-                #[cfg(not(unix))]
+                #[cfg(all(not(unix), not(windows)))]
                 seek_lock: Arc::new(parking_lot::Mutex::new(())),
             }),
         })
@@ -664,7 +664,7 @@ impl PreadFile {
                 file_id,
                 #[cfg(target_os = "linux")]
                 direct: None,
-                #[cfg(not(unix))]
+                #[cfg(all(not(unix), not(windows)))]
                 seek_lock: Arc::new(parking_lot::Mutex::new(())),
             }),
         })
@@ -775,7 +775,16 @@ impl PreadFile {
                 ))
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            read_exact_at_windows(file.as_ref(), start, dst).map_err(|e| {
+                exn::Exn::new(classify_pread_io_error(
+                    &format!("Failed positional read at [{start}..{end})"),
+                    e,
+                ))
+            })
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             use std::io::Seek;
             let _g = self.inner.seek_lock.lock();
@@ -817,12 +826,36 @@ fn read_at_some(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+#[cfg(windows)]
+fn read_exact_at_windows(file: &File, mut offset: u64, mut dst: &mut [u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !dst.is_empty() {
+        match file.seek_read(dst, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                offset = offset.checked_add(n as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "offset overflow")
+                })?;
+                dst = &mut dst[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub struct PreadStream {
     device: crate::local_io::Device,
     file: Arc<File>,
     pos: u64,
     end: u64,
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(windows)))]
     seek_lock: Arc<parking_lot::Mutex<()>>,
 }
 
@@ -840,7 +873,9 @@ impl Read for PreadStream {
         let slice = &mut buf[..max_len];
         #[cfg(unix)]
         let n = read_at_some(&self.file, self.pos, slice)?;
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(&self.file, slice, self.pos)?;
+        #[cfg(all(not(unix), not(windows)))]
         let n = {
             use std::io::Seek;
             let _g = self.seek_lock.lock();
@@ -877,7 +912,7 @@ impl ChunkReader for PreadFile {
                 file,
                 pos: start,
                 end: self.inner.len,
-                #[cfg(not(unix))]
+                #[cfg(all(not(unix), not(windows)))]
                 seek_lock: Arc::clone(&self.inner.seek_lock),
             },
         ))
@@ -906,7 +941,9 @@ impl ChunkReader for PreadFile {
         let mut pooled = PooledChunkBuf::acquire(length);
         #[cfg(unix)]
         std::os::unix::fs::FileExt::read_exact_at(file.as_ref(), pooled.as_mut_slice(), start)?;
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        read_exact_at_windows(file.as_ref(), start, pooled.as_mut_slice())?;
+        #[cfg(all(not(unix), not(windows)))]
         {
             use std::io::Seek;
             let _g = self.inner.seek_lock.lock();
