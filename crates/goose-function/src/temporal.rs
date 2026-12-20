@@ -551,6 +551,24 @@ pub fn eval_date_trunc(
     }
     let unit = typed::<Utf8Type>(args[0])?;
     let parse = unit_parser(unit);
+    if args.len() == 3 {
+        let tz_vec = typed::<Utf8Type>(args[2])?;
+        let parse_tz = tz_parser(tz_vec);
+        return with_temporal!(args[1], Input, values, {
+            vectorize_3_fallible::<Utf8Type, Input, Utf8Type, TimestampMicrosType, _>(
+                unit,
+                values,
+                tz_vec,
+                active,
+                (),
+                |u, v, tz| {
+                    let unit = parse(u)?;
+                    let zone = parse_tz(tz)?;
+                    date_trunc_in_tz(unit, Input::micros(v), &zone)
+                },
+            )
+        });
+    }
     with_temporal!(args[1], Input, values, {
         if *out == DataType::Date32 {
             vectorize_2_fallible::<Utf8Type, Input, Date32Type, _>(
@@ -810,4 +828,541 @@ pub fn eval_try_strptime(
 /// Parses an ISO date or timestamp literal in UTC.
 pub fn parse_timestamp_literal(text: &str) -> Option<i64> {
     goose_ir::types::parse_iso_timestamp_micros(text).ok()
+}
+
+fn parse_fixed_offset(s: &str) -> Option<jiff::tz::Offset> {
+    let rest = s
+        .strip_prefix("UTC")
+        .or_else(|| s.strip_prefix("utc"))
+        .or_else(|| s.strip_prefix("GMT"))
+        .or_else(|| s.strip_prefix("gmt"))
+        .unwrap_or(s);
+    let (sign, rest) = match rest.as_bytes().first()? {
+        b'+' => (1_i32, &rest[1..]),
+        b'-' => (-1_i32, &rest[1..]),
+        _ => return None,
+    };
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return None;
+    }
+    let (hours, minutes, seconds) = if rest.contains(':') {
+        let mut parts = rest.split(':');
+        let h: i32 = parts.next()?.parse().ok()?;
+        let m: i32 = parts.next()?.parse().ok()?;
+        let sec: i32 = match parts.next() {
+            Some(s) => s.parse().ok()?,
+            None => 0,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        (h, m, sec)
+    } else {
+        match rest.len() {
+            1 | 2 => (rest.parse::<i32>().ok()?, 0, 0),
+            4 => (
+                rest[..2].parse::<i32>().ok()?,
+                rest[2..4].parse::<i32>().ok()?,
+                0,
+            ),
+            6 => (
+                rest[..2].parse::<i32>().ok()?,
+                rest[2..4].parse::<i32>().ok()?,
+                rest[4..6].parse::<i32>().ok()?,
+            ),
+            _ => return None,
+        }
+    };
+    if !(0..=23).contains(&hours) || !(0..=59).contains(&minutes) || !(0..=59).contains(&seconds) {
+        return None;
+    }
+    let total = sign * (hours * 3600 + minutes * 60 + seconds);
+    jiff::tz::Offset::from_seconds(total).ok()
+}
+
+fn parse_time_zone(tz: &str) -> exn::Result<jiff::tz::TimeZone, FunctionError> {
+    let s = tz.trim();
+    if s.is_empty() {
+        exn::bail!(FunctionError::invalid_sql("Empty time zone"));
+    }
+    if s.eq_ignore_ascii_case("UTC")
+        || s.eq_ignore_ascii_case("GMT")
+        || s.eq_ignore_ascii_case("Z")
+        || s.eq_ignore_ascii_case("Etc/UTC")
+    {
+        return Ok(jiff::tz::TimeZone::UTC);
+    }
+    if let Ok(zone) = jiff::tz::TimeZone::get(s) {
+        return Ok(zone);
+    }
+    if let Some(offset) = parse_fixed_offset(s) {
+        return Ok(jiff::tz::TimeZone::fixed(offset));
+    }
+    exn::bail!(FunctionError::invalid_sql(format!(
+        "Unknown time zone '{tz}'"
+    )))
+}
+
+fn tz_parser(
+    zones: VectorView<'_, Utf8Type>,
+) -> impl Fn(&str) -> exn::Result<jiff::tz::TimeZone, FunctionError> + use<> {
+    let cached = match zones {
+        VectorView::Const { value: Some(s), .. } => parse_time_zone(s).ok(),
+        _ => None,
+    };
+    move |s| match &cached {
+        Some(zone) => Ok(zone.clone()),
+        None => parse_time_zone(s),
+    }
+}
+
+fn micros_to_jiff_timestamp(micros: i128) -> exn::Result<jiff::Timestamp, FunctionError> {
+    let us = i64::try_from(micros).map_err(|_| date_overflow())?;
+    jiff::Timestamp::from_microsecond(us).map_err(|_| date_overflow().into())
+}
+
+fn micros_to_civil_datetime(micros: i128) -> exn::Result<jiff::civil::DateTime, FunctionError> {
+    let days = day_of(micros)?;
+    let (y, m, d) = civil_from_days(days);
+    let time = micros.rem_euclid(DAY) as i64;
+    let h = (time / 3_600_000_000) as i8;
+    let min = ((time / 60_000_000) % 60) as i8;
+    let sec = ((time / 1_000_000) % 60) as i8;
+    let subsec_nanos = ((time % 1_000_000) * 1_000) as i32;
+    let year = i16::try_from(y).map_err(|_| date_overflow())?;
+    jiff::civil::DateTime::new(year, m as i8, d as i8, h, min, sec, subsec_nanos)
+        .map_err(|_| date_overflow().into())
+}
+
+fn civil_datetime_to_micros(dt: jiff::civil::DateTime) -> i128 {
+    let days = days_from_civil_wide(i32::from(dt.year()), dt.month() as u32, dt.day() as u32);
+    let time = i128::from(dt.hour()) * 3_600_000_000
+        + i128::from(dt.minute()) * 60_000_000
+        + i128::from(dt.second()) * 1_000_000
+        + i128::from(dt.subsec_nanosecond() / 1_000);
+    i128::from(days) * DAY + time
+}
+
+fn convert_timezone_micros(
+    src_tz: &jiff::tz::TimeZone,
+    dst_tz: &jiff::tz::TimeZone,
+    micros: i128,
+) -> exn::Result<TimestampMicros, FunctionError> {
+    if src_tz == dst_tz {
+        return timestamp(micros);
+    }
+    let inst = if src_tz == &jiff::tz::TimeZone::UTC {
+        micros_to_jiff_timestamp(micros)?
+    } else {
+        let wall = micros_to_civil_datetime(micros)?;
+        src_tz
+            .to_ambiguous_timestamp(wall)
+            .compatible()
+            .map_err(|_| date_overflow())?
+    };
+    if dst_tz == &jiff::tz::TimeZone::UTC {
+        return timestamp(i128::from(inst.as_microsecond()));
+    }
+    let dst_wall = dst_tz.to_datetime(inst);
+    timestamp(civil_datetime_to_micros(dst_wall))
+}
+
+fn date_trunc_in_tz(
+    unit: TemporalUnit,
+    micros: i128,
+    tz: &jiff::tz::TimeZone,
+) -> exn::Result<TimestampMicros, FunctionError> {
+    if tz == &jiff::tz::TimeZone::UTC {
+        return timestamp(date_trunc(unit, micros)?);
+    }
+    let inst = micros_to_jiff_timestamp(micros)?;
+    let local_dt = tz.to_datetime(inst);
+    let local_micros = civil_datetime_to_micros(local_dt);
+    let truncated_local = date_trunc(unit, local_micros)?;
+    let truncated_dt = micros_to_civil_datetime(truncated_local)?;
+    let utc_inst = match unit {
+        TemporalUnit::Hour
+        | TemporalUnit::Minute
+        | TemporalUnit::Second
+        | TemporalUnit::Millisecond
+        | TemporalUnit::Microsecond => tz
+            .to_offset(inst)
+            .to_timestamp(truncated_dt)
+            .map_err(|_| date_overflow())?,
+        TemporalUnit::Day
+        | TemporalUnit::Week
+        | TemporalUnit::Month
+        | TemporalUnit::Quarter
+        | TemporalUnit::Year => tz
+            .to_ambiguous_timestamp(truncated_dt)
+            .compatible()
+            .map_err(|_| date_overflow())?,
+    };
+    timestamp(i128::from(utc_inst.as_microsecond()))
+}
+
+pub fn eval_convert_timezone(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    out: &DataType,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    if null_input(args, active, len) {
+        return Ok(Vector::new_null(out.clone(), len));
+    }
+    if args.len() == 2 {
+        let dst = typed::<Utf8Type>(args[0])?;
+        let parse_dst = tz_parser(dst);
+        let utc = jiff::tz::TimeZone::UTC;
+        with_temporal!(args[1], Input, values, {
+            vectorize_2_fallible::<Utf8Type, Input, TimestampMicrosType, _>(
+                dst,
+                values,
+                active,
+                (),
+                |dst_s, v| convert_timezone_micros(&utc, &parse_dst(dst_s)?, Input::micros(v)),
+            )
+        })
+    } else {
+        let src = typed::<Utf8Type>(args[0])?;
+        let dst = typed::<Utf8Type>(args[1])?;
+        let parse_src = tz_parser(src);
+        let parse_dst = tz_parser(dst);
+        with_temporal!(args[2], Input, values, {
+            vectorize_3_fallible::<Utf8Type, Utf8Type, Input, TimestampMicrosType, _>(
+                src,
+                dst,
+                values,
+                active,
+                (),
+                |src_s, dst_s, v| {
+                    convert_timezone_micros(
+                        &parse_src(src_s)?,
+                        &parse_dst(dst_s)?,
+                        Input::micros(v),
+                    )
+                },
+            )
+        })
+    }
+}
+
+pub fn eval_to_date(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    out: &DataType,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    if null_input(args, active, len) {
+        return Ok(Vector::new_null(out.clone(), len));
+    }
+    let text = typed::<Utf8Type>(args[0])?;
+    if args.len() == 1 {
+        vectorize_1_fallible::<Utf8Type, Date32Type, _>(text, active, (), |s| {
+            if let Ok(days) = goose_ir::parse_date32(s) {
+                return Ok(Date32(days));
+            }
+            if let Ok(micros) = goose_ir::types::parse_iso_timestamp_micros(s) {
+                return day_of(i128::from(micros)).map(Date32);
+            }
+            exn::bail!(FunctionError::invalid_sql(format!(
+                "TO_DATE could not parse '{s}'"
+            )))
+        })
+    } else {
+        let fmt = typed::<Utf8Type>(args[1])?;
+        vectorize_2_fallible::<Utf8Type, Utf8Type, Date32Type, _>(text, fmt, active, (), |s, f| {
+            let ts =
+                crate::temporal_format::parse(s, f, crate::temporal_format::FormatStyle::Posix)
+                    .ok_or_else(|| {
+                        FunctionError::invalid_sql(
+                            "TO_DATE could not parse input with the supplied format",
+                        )
+                    })?;
+            day_of(i128::from(ts.0)).map(Date32)
+        })
+    }
+}
+
+pub fn eval_to_timestamp(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    out: &DataType,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    if null_input(args, active, len) {
+        return Ok(Vector::new_null(out.clone(), len));
+    }
+    if args.len() == 2 {
+        return eval_strptime(args, active, out, len);
+    }
+    match args[0].data_type() {
+        DataType::Utf8 => {
+            let text = typed::<Utf8Type>(args[0])?;
+            vectorize_1_fallible::<Utf8Type, TimestampMicrosType, _>(text, active, (), |s| {
+                if let Ok(micros) = goose_ir::types::parse_iso_timestamp_micros(s) {
+                    return Ok(TimestampMicros(micros));
+                }
+                if let Ok(days) = goose_ir::parse_date32(s) {
+                    return timestamp(i128::from(days) * DAY);
+                }
+                exn::bail!(FunctionError::invalid_sql(format!(
+                    "TO_TIMESTAMP could not parse '{s}'"
+                )))
+            })
+        }
+        DataType::Date32 => {
+            let dates = typed::<Date32Type>(args[0])?;
+            vectorize_1_fallible::<Date32Type, TimestampMicrosType, _>(dates, active, (), |d| {
+                timestamp(i128::from(d.0) * DAY)
+            })
+        }
+        DataType::TimestampMicros => args[0]
+            .clone()
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector),
+        dt if dt.is_numeric() => eval_from_unixtime(args, active, out, len),
+        dt => exn::bail!(FunctionError::type_mismatch(format!(
+            "TO_TIMESTAMP expects a numeric, string, date, or timestamp argument, got {dt}"
+        ))),
+    }
+}
+
+pub fn eval_epoch_ms(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    out: &DataType,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    if null_input(args, active, len) {
+        return Ok(Vector::new_null(out.clone(), len));
+    }
+    match args[0].data_type() {
+        DataType::Date32 => {
+            let values = typed::<Date32Type>(args[0])?;
+            Ok(vectorize_1::<Date32Type, Int64Type, _>(
+                values,
+                active,
+                (),
+                |d| Int64(i64::from(d.0) * 86_400_000),
+            ))
+        }
+        DataType::TimestampMicros => {
+            let values = typed::<TimestampMicrosType>(args[0])?;
+            Ok(vectorize_1::<TimestampMicrosType, Int64Type, _>(
+                values,
+                active,
+                (),
+                |ts| Int64(ts.0.div_euclid(1_000)),
+            ))
+        }
+        dt => exn::bail!(FunctionError::type_mismatch(format!(
+            "EPOCH_MS expects a date or timestamp, got {dt}"
+        ))),
+    }
+}
+
+pub fn eval_make_date(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    out: &DataType,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    if null_input(args, active, len) {
+        return Ok(Vector::new_null(out.clone(), len));
+    }
+    let years = typed::<Int64Type>(args[0])?;
+    let months = typed::<Int64Type>(args[1])?;
+    let days = typed::<Int64Type>(args[2])?;
+    vectorize_3_fallible::<Int64Type, Int64Type, Int64Type, Date32Type, _>(
+        years,
+        months,
+        days,
+        active,
+        (),
+        |y, m, d| {
+            let year = i32::try_from(y.0).map_err(|_| date_overflow())?;
+            let month = u32::try_from(m.0)
+                .ok()
+                .filter(|v| (1..=12).contains(v))
+                .ok_or_else(|| {
+                    FunctionError::invalid_sql(format!("Invalid month {} in MAKE_DATE", m.0))
+                })?;
+            let day = u32::try_from(d.0)
+                .ok()
+                .filter(|v| (1..=31).contains(v))
+                .ok_or_else(|| {
+                    FunctionError::invalid_sql(format!("Invalid day {} in MAKE_DATE", d.0))
+                })?;
+            checked_day(year, month, day).map(Date32).ok_or_else(|| {
+                FunctionError::invalid_sql(format!(
+                    "Invalid date {:04}-{:02}-{:02} in MAKE_DATE",
+                    year, month, day
+                ))
+                .into()
+            })
+        },
+    )
+}
+
+pub fn eval_make_timestamp(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    out: &DataType,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    if null_input(args, active, len)
+        || args
+            .iter()
+            .any(|v| matches!(v, Vector::Constant(c) if c.value().is_null()))
+    {
+        return Ok(Vector::new_null(out.clone(), len));
+    }
+    let years = typed::<Int64Type>(args[0])?;
+    let months = typed::<Int64Type>(args[1])?;
+    let days = typed::<Int64Type>(args[2])?;
+    let hours = typed::<Int64Type>(args[3])?;
+    let minutes = typed::<Int64Type>(args[4])?;
+    let seconds = typed::<Float64Type>(args[5])?;
+
+    let build_one = |y: i64,
+                     m: i64,
+                     d: i64,
+                     h: i64,
+                     min: i64,
+                     s: f64|
+     -> exn::Result<TimestampMicros, FunctionError> {
+        let year = i32::try_from(y).map_err(|_| date_overflow())?;
+        let month = u32::try_from(m)
+            .ok()
+            .filter(|v| (1..=12).contains(v))
+            .ok_or_else(|| {
+                FunctionError::invalid_sql(format!("Invalid month {m} in MAKE_TIMESTAMP"))
+            })?;
+        let day = u32::try_from(d)
+            .ok()
+            .filter(|v| (1..=31).contains(v))
+            .ok_or_else(|| {
+                FunctionError::invalid_sql(format!("Invalid day {d} in MAKE_TIMESTAMP"))
+            })?;
+        let date_days = checked_day(year, month, day).ok_or_else(|| {
+            FunctionError::invalid_sql(format!(
+                "Invalid date {year:04}-{month:02}-{day:02} in MAKE_TIMESTAMP"
+            ))
+        })?;
+        if !(0..=23).contains(&h) {
+            exn::bail!(FunctionError::invalid_sql(format!(
+                "Invalid hour {h} in MAKE_TIMESTAMP"
+            )));
+        }
+        if !(0..=59).contains(&min) {
+            exn::bail!(FunctionError::invalid_sql(format!(
+                "Invalid minute {min} in MAKE_TIMESTAMP"
+            )));
+        }
+        if !s.is_finite() || !(0.0..60.0).contains(&s) {
+            exn::bail!(FunctionError::invalid_sql(format!(
+                "Invalid second {s} in MAKE_TIMESTAMP"
+            )));
+        }
+        let sec_micros = (s * 1_000_000.0).round() as i128;
+        if sec_micros >= 60_000_000 {
+            exn::bail!(FunctionError::invalid_sql(format!(
+                "Invalid second {s} in MAKE_TIMESTAMP"
+            )));
+        }
+        let total = i128::from(date_days) * DAY
+            + i128::from(h) * 3_600_000_000
+            + i128::from(min) * 60_000_000
+            + sec_micros;
+        timestamp(total)
+    };
+
+    if args.iter().all(|v| matches!(v, Vector::Constant(_))) {
+        let Some(((((y, m), d), (h, min)), s)) = years
+            .get(0)
+            .zip(months.get(0))
+            .zip(days.get(0))
+            .zip(hours.get(0).zip(minutes.get(0)))
+            .zip(seconds.get(0))
+        else {
+            return Ok(Vector::new_null(out.clone(), len));
+        };
+        let ts = build_one(y.0, m.0, d.0, h.0, min.0, s.0)?;
+        return Vector::new_constant(goose_ir::ScalarValue::TimestampMicros(ts.0), len)
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
+    }
+
+    let mut builder = <TimestampMicrosType as ConcreteType>::Builder::with_capacity(len);
+    for row in 0..len {
+        if active.is_some_and(|sel| !sel.is_selected(row)) {
+            builder.append_null();
+            continue;
+        }
+        let Some(((((y, m), d), (h, min)), s)) = years
+            .get(row)
+            .zip(months.get(row))
+            .zip(days.get(row))
+            .zip(hours.get(row).zip(minutes.get(row)))
+            .zip(seconds.get(row))
+        else {
+            builder.append_null();
+            continue;
+        };
+        builder.append(build_one(y.0, m.0, d.0, h.0, min.0, s.0)?);
+    }
+    Ok(Vector::Flat(builder.finish()))
+}
+
+fn last_day_of(days: i32, unit: &str) -> exn::Result<Date32, FunctionError> {
+    let trimmed = unit.trim();
+    let (year, month, _) = civil_from_days(days);
+    let result = if trimmed.eq_ignore_ascii_case("month") || trimmed.eq_ignore_ascii_case("months")
+    {
+        month_date(month_index(year, month), 31)?
+    } else if trimmed.eq_ignore_ascii_case("year") || trimmed.eq_ignore_ascii_case("years") {
+        checked_day(year, 12, 31).ok_or_else(date_overflow)?
+    } else if trimmed.eq_ignore_ascii_case("quarter") || trimmed.eq_ignore_ascii_case("quarters") {
+        let end_month = ((month - 1) / 3 + 1) * 3;
+        month_date(month_index(year, end_month), 31)?
+    } else if trimmed.eq_ignore_ascii_case("week") || trimmed.eq_ignore_ascii_case("weeks") {
+        let d = i64::from(days);
+        let sunday = d + (7 - iso_weekday(d));
+        i32::try_from(sunday).map_err(|_| date_overflow())?
+    } else {
+        exn::bail!(FunctionError::invalid_sql(format!(
+            "Unsupported LAST_DAY unit '{unit}'"
+        )));
+    };
+    Ok(Date32(result))
+}
+
+pub fn eval_last_day(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    out: &DataType,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    if null_input(args, active, len) {
+        return Ok(Vector::new_null(out.clone(), len));
+    }
+    if args.len() == 1 {
+        with_temporal!(args[0], Input, values, {
+            vectorize_1_fallible::<Input, Date32Type, _>(values, active, (), |v| {
+                last_day_of(day_of(Input::micros(v))?, "month")
+            })
+        })
+    } else {
+        let unit = typed::<Utf8Type>(args[1])?;
+        with_temporal!(args[0], Input, values, {
+            vectorize_2_fallible::<Input, Utf8Type, Date32Type, _>(
+                values,
+                unit,
+                active,
+                (),
+                |v, u| last_day_of(day_of(Input::micros(v))?, u),
+            )
+        })
+    }
 }

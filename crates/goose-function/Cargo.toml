@@ -29,9 +29,12 @@ workspace = true
 
 # Strictly pure Arrow-free, serde-free, tokio-free function & type-checking registry.
 [dependencies]
+base64 = { workspace = true }
 exn = { workspace = true }
 goose-ir = { workspace = true }
 goose-vector = { workspace = true }
+hashcrew = { workspace = true }
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 macroweave = { workspace = true }
 regex = { workspace = true }
 stacksafe = { workspace = true }

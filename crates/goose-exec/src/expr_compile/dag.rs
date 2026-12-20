@@ -769,7 +769,11 @@ impl Builder<'_, '_> {
                         ));
                     }
                 }
-                (Kind::ScalarFn(*func), self.many(args)?, Op::ScalarFn(entry))
+                let inputs = self.many(args)?;
+                if !func.is_deterministic() {
+                    return Ok(self.insert(e, inputs, None, Op::ScalarFn(entry)));
+                }
+                (Kind::ScalarFn(*func), inputs, Op::ScalarFn(entry))
             }
             Expr::Try(inner) => {
                 let block = self.nested(inner)?;

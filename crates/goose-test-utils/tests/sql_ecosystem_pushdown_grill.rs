@@ -472,7 +472,7 @@ const ETL_CDC: &[(&str, &str)] = &[
     ("scalar_metric", "WITH base AS (SELECT c.id,c.k,a.geo FROM changes c LEFT JOIN accounts a ON c.k=a.k)
         SELECT id,geo,(SELECT MAX(v) FROM prior p WHERE p.k=b.k) AS latest FROM base b ORDER BY id"),
     ("nested_fields", "SELECT id,CAST(payload.code AS BIGINT) AS code FROM docs
-        WHERE JSON_EXTRACT_STRING(payload,'$.state')='ok' AND CAST(payload.code AS BIGINT)>1 ORDER BY id"),
+        WHERE VARIANT_GET_STR(payload,'$.state')='ok' AND CAST(payload.code AS BIGINT)>1 ORDER BY id"),
     ("expanded", "SELECT * FROM (SELECT id,CAST(UNNEST(items) AS BIGINT) AS item FROM docs) d
         WHERE id<4 AND item>0 ORDER BY id,item"),
     ("asof_boundary", "SELECT id,price FROM (SELECT c.id,p.id AS stamp,p.v AS price FROM changes c

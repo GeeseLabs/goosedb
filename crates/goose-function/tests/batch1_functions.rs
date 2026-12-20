@@ -1,0 +1,403 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Unit tests for Batch 1 scalar functions: timezone/calendar, hash/base64/UUID,
+//! safe division/zero helpers, and math/trig/width_bucket kernels.
+
+use std::collections::HashSet;
+
+use goose_function::FuncRegistry;
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::Expr;
+use goose_ir::ScalarFunc;
+use goose_ir::ScalarValue;
+use goose_ir::days_from_civil;
+use goose_vector::Bitmap;
+use goose_vector::SelectivityVector;
+use goose_vector::Vector;
+
+fn reg() -> &'static FuncRegistry {
+    FuncRegistry::get()
+}
+
+fn eval1(func: ScalarFunc, args: &[ScalarValue], out: &DataType) -> ScalarValue {
+    reg()
+        .eval_scalar_func(func, args, out)
+        .unwrap_or_else(|e| panic!("{func} failed: {e}"))
+}
+
+fn ts_utc(y: i32, m: u32, d: u32, h: i64, min: i64, s: i64) -> ScalarValue {
+    let days = i64::from(days_from_civil(y, m, d));
+    ScalarValue::TimestampMicros(
+        days * 86_400_000_000 + h * 3_600_000_000 + min * 60_000_000 + s * 1_000_000,
+    )
+}
+
+#[test]
+fn convert_timezone_handles_iana_dst_and_fixed_offsets() {
+    let winter_utc = ts_utc(2024, 1, 15, 15, 0, 0);
+    let winter_ny = eval1(
+        ScalarFunc::ConvertTimezone,
+        &[
+            ScalarValue::Utf8("America/New_York".into()),
+            winter_utc.clone(),
+        ],
+        &DataType::TimestampMicros,
+    );
+    assert_eq!(winter_ny, ts_utc(2024, 1, 15, 10, 0, 0));
+
+    let summer_utc = ts_utc(2024, 7, 15, 15, 0, 0);
+    let summer_ny = eval1(
+        ScalarFunc::ConvertTimezone,
+        &[ScalarValue::Utf8("America/New_York".into()), summer_utc],
+        &DataType::TimestampMicros,
+    );
+    assert_eq!(summer_ny, ts_utc(2024, 7, 15, 11, 0, 0));
+
+    let ny_to_shanghai = eval1(
+        ScalarFunc::ConvertTimezone,
+        &[
+            ScalarValue::Utf8("America/New_York".into()),
+            ScalarValue::Utf8("Asia/Shanghai".into()),
+            ts_utc(2024, 1, 15, 10, 0, 0),
+        ],
+        &DataType::TimestampMicros,
+    );
+    assert_eq!(ny_to_shanghai, ts_utc(2024, 1, 15, 23, 0, 0));
+
+    let fixed_offset = eval1(
+        ScalarFunc::ConvertTimezone,
+        &[
+            ScalarValue::Utf8("+05:30".into()),
+            ts_utc(2024, 1, 15, 0, 0, 0),
+        ],
+        &DataType::TimestampMicros,
+    );
+    assert_eq!(fixed_offset, ts_utc(2024, 1, 15, 5, 30, 0));
+
+    let err = reg()
+        .eval_scalar_func(
+            ScalarFunc::ConvertTimezone,
+            &[ScalarValue::Utf8("Invalid/Zone".into()), winter_utc],
+            &DataType::TimestampMicros,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql);
+}
+
+#[test]
+fn date_trunc_with_timezone_respects_local_boundaries_and_dst() {
+    // 2024-01-01 18:00:00Z is 2024-01-02 02:00:00 in Asia/Shanghai -> trunc day = 2024-01-01
+    // 16:00:00Z
+    let out = eval1(
+        ScalarFunc::DateTrunc,
+        &[
+            ScalarValue::Utf8("day".into()),
+            ts_utc(2024, 1, 1, 18, 0, 0),
+            ScalarValue::Utf8("Asia/Shanghai".into()),
+        ],
+        &DataType::TimestampMicros,
+    );
+    assert_eq!(out, ts_utc(2024, 1, 1, 16, 0, 0));
+
+    // Fall-back day in America/New_York (2024-11-03):
+    // 05:30Z = 01:30 EDT (-04:00) -> trunc hour = 05:00Z
+    // 06:30Z = 01:30 EST (-05:00) -> trunc hour = 06:00Z
+    let edt_hour = eval1(
+        ScalarFunc::DateTrunc,
+        &[
+            ScalarValue::Utf8("hour".into()),
+            ts_utc(2024, 11, 3, 5, 30, 0),
+            ScalarValue::Utf8("America/New_York".into()),
+        ],
+        &DataType::TimestampMicros,
+    );
+    assert_eq!(edt_hour, ts_utc(2024, 11, 3, 5, 0, 0));
+
+    let est_hour = eval1(
+        ScalarFunc::DateTrunc,
+        &[
+            ScalarValue::Utf8("hour".into()),
+            ts_utc(2024, 11, 3, 6, 30, 0),
+            ScalarValue::Utf8("America/New_York".into()),
+        ],
+        &DataType::TimestampMicros,
+    );
+    assert_eq!(est_hour, ts_utc(2024, 11, 3, 6, 0, 0));
+}
+
+#[test]
+fn calendar_constructors_epoch_ms_and_last_day() {
+    assert_eq!(
+        eval1(
+            ScalarFunc::MakeDate,
+            &[
+                ScalarValue::Int64(2024),
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(29)
+            ],
+            &DataType::Date32,
+        ),
+        ScalarValue::Date32(days_from_civil(2024, 2, 29))
+    );
+    assert_eq!(
+        eval1(
+            ScalarFunc::MakeTimestamp,
+            &[
+                ScalarValue::Int64(2024),
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(29),
+                ScalarValue::Int64(12),
+                ScalarValue::Int64(34),
+                ScalarValue::Float64(56.5),
+            ],
+            &DataType::TimestampMicros,
+        ),
+        ScalarValue::TimestampMicros(
+            i64::from(days_from_civil(2024, 2, 29)) * 86_400_000_000
+                + 12 * 3_600_000_000
+                + 34 * 60_000_000
+                + 56_500_000
+        )
+    );
+    assert_eq!(
+        eval1(
+            ScalarFunc::EpochMs,
+            &[ScalarValue::TimestampMicros(-1_500)],
+            &DataType::Int64,
+        ),
+        ScalarValue::Int64(-2)
+    );
+    assert_eq!(
+        eval1(
+            ScalarFunc::LastDay,
+            &[ScalarValue::Date32(days_from_civil(2024, 2, 1))],
+            &DataType::Date32,
+        ),
+        ScalarValue::Date32(days_from_civil(2024, 2, 29))
+    );
+    assert_eq!(
+        eval1(
+            ScalarFunc::LastDay,
+            &[
+                ScalarValue::Date32(days_from_civil(2024, 1, 3)),
+                ScalarValue::Utf8("week".into())
+            ],
+            &DataType::Date32,
+        ),
+        ScalarValue::Date32(days_from_civil(2024, 1, 7))
+    );
+}
+
+#[test]
+fn crypto_hash_and_base64_vectors_and_selectivity() {
+    // RFC 1321 MD5 & FIPS 180-4 SHA-256 reference vectors
+    assert_eq!(
+        eval1(
+            ScalarFunc::Md5,
+            &[ScalarValue::Utf8("".into())],
+            &DataType::Utf8
+        ),
+        ScalarValue::Utf8("d41d8cd98f00b204e9800998ecf8427e".into())
+    );
+    assert_eq!(
+        eval1(
+            ScalarFunc::Md5,
+            &[ScalarValue::Utf8(
+                "The quick brown fox jumps over the lazy dog".into()
+            )],
+            &DataType::Utf8
+        ),
+        ScalarValue::Utf8("9e107d9d372bb6826bd81d3542a419d6".into())
+    );
+    assert_eq!(
+        eval1(
+            ScalarFunc::Sha256,
+            &[ScalarValue::Utf8(
+                "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".into()
+            )],
+            &DataType::Utf8
+        ),
+        ScalarValue::Utf8(
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1".into()
+        )
+    );
+
+    // Base64 decode must skip invalid inactive rows under a selectivity mask.
+    let col = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("aGVsbG8=".into()),
+            ScalarValue::Utf8("!!!bad!!!".into()),
+            ScalarValue::Utf8("d29ybGQ=".into()),
+        ],
+    )
+    .unwrap();
+    let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, true]));
+    let out = reg()
+        .eval_scalar(
+            ScalarFunc::Base64Decode,
+            &[&col],
+            Some(&active),
+            &DataType::Binary,
+            3,
+        )
+        .unwrap();
+    assert_eq!(out.get_scalar(0), ScalarValue::Binary(b"hello".to_vec()));
+    assert!(out.get_scalar(1).is_null());
+    assert_eq!(out.get_scalar(2), ScalarValue::Binary(b"world".to_vec()));
+
+    let try_out = reg()
+        .eval_scalar(
+            ScalarFunc::TryBase64Decode,
+            &[&col],
+            None,
+            &DataType::Binary,
+            3,
+        )
+        .unwrap();
+    assert_eq!(
+        try_out.get_scalar(0),
+        ScalarValue::Binary(b"hello".to_vec())
+    );
+    assert!(try_out.get_scalar(1).is_null());
+    assert_eq!(
+        try_out.get_scalar(2),
+        ScalarValue::Binary(b"world".to_vec())
+    );
+}
+
+#[test]
+fn non_deterministic_uuid_and_random_never_constant_fold_and_stay_distinct() {
+    for func in [ScalarFunc::Uuid, ScalarFunc::UuidV7, ScalarFunc::Random] {
+        let expr = goose_ir::scalar_fn(func, vec![]);
+        assert!(
+            reg().eval_constant_expr(&expr).is_none(),
+            "{func} must not constant fold"
+        );
+    }
+
+    let v4 = reg()
+        .eval_scalar(ScalarFunc::Uuid, &[], None, &DataType::Utf8, 32)
+        .unwrap();
+    let mut seen_v4 = HashSet::new();
+    for i in 0..32 {
+        let ScalarValue::Utf8(s) = v4.get_scalar(i) else {
+            panic!("expected utf8 uuid");
+        };
+        assert_eq!(s.len(), 36);
+        assert_eq!(&s[14..15], "4");
+        assert!(matches!(&s[19..20], "8" | "9" | "a" | "b"));
+        assert!(seen_v4.insert(s));
+    }
+
+    let v7 = reg()
+        .eval_scalar(ScalarFunc::UuidV7, &[], None, &DataType::Utf8, 32)
+        .unwrap();
+    let mut prev = String::new();
+    for i in 0..32 {
+        let ScalarValue::Utf8(s) = v7.get_scalar(i) else {
+            panic!("expected utf8 uuid_v7");
+        };
+        assert_eq!(s.len(), 36);
+        assert_eq!(&s[14..15], "7");
+        assert!(matches!(&s[19..20], "8" | "9" | "a" | "b"));
+        if !prev.is_empty() {
+            assert!(
+                s > prev,
+                "UUID_V7 should be strictly increasing within a batch"
+            );
+        }
+        prev = s;
+    }
+
+    let rnd = reg()
+        .eval_scalar(ScalarFunc::Random, &[], None, &DataType::Float64, 32)
+        .unwrap();
+    let mut bits = HashSet::new();
+    for i in 0..32 {
+        let ScalarValue::Float64(x) = rnd.get_scalar(i) else {
+            panic!("expected float64 random");
+        };
+        assert!((0.0..1.0).contains(&x));
+        bits.insert(x.to_bits());
+    }
+    assert!(bits.len() > 1);
+}
+
+#[test]
+fn div0_zeroifnull_nullifzero_and_width_bucket_edge_cases() {
+    assert_eq!(
+        eval1(
+            ScalarFunc::Div0,
+            &[ScalarValue::Float64(10.0), ScalarValue::Float64(0.0)],
+            &DataType::Float64
+        ),
+        ScalarValue::Float64(0.0)
+    );
+    assert_eq!(
+        eval1(
+            ScalarFunc::Div0,
+            &[
+                ScalarValue::Null(DataType::Float64),
+                ScalarValue::Float64(0.0)
+            ],
+            &DataType::Float64
+        ),
+        ScalarValue::Null(DataType::Float64)
+    );
+
+    assert_eq!(
+        eval1(
+            ScalarFunc::ZeroIfNull,
+            &[ScalarValue::Null(DataType::Int32)],
+            &DataType::Int32
+        ),
+        ScalarValue::Int32(0)
+    );
+    assert_eq!(
+        eval1(
+            ScalarFunc::NullIfZero,
+            &[ScalarValue::Float64(-0.0)],
+            &DataType::Float64
+        ),
+        ScalarValue::Null(DataType::Float64)
+    );
+    assert_eq!(
+        eval1(ScalarFunc::Pi, &[], &DataType::Float64),
+        ScalarValue::Float64(std::f64::consts::PI)
+    );
+
+    // Extreme finite bounds (span overflows f64) still compute valid buckets without NaN.
+    assert_eq!(
+        eval1(
+            ScalarFunc::WidthBucket,
+            &[
+                ScalarValue::Float64(0.0),
+                ScalarValue::Float64(f64::MIN),
+                ScalarValue::Float64(f64::MAX),
+                ScalarValue::Int64(10),
+            ],
+            &DataType::Int64
+        ),
+        ScalarValue::Int64(6)
+    );
+    // Constant PI() still folds cleanly.
+    let pi_expr: Expr = goose_ir::scalar_fn(ScalarFunc::Pi, vec![]);
+    assert_eq!(
+        reg().eval_constant_expr(&pi_expr),
+        Some(ScalarValue::Float64(std::f64::consts::PI))
+    );
+}

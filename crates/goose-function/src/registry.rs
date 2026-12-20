@@ -50,6 +50,7 @@ use crate::arith;
 use crate::cast;
 use crate::cast_vector_with_active;
 use crate::cmp;
+use crate::crypto;
 use crate::error::FunctionError;
 use crate::interval;
 use crate::regex;
@@ -129,6 +130,8 @@ pub(crate) enum ScalarArguments {
     Map,
     Array,
     Priority,
+    ConvertTimezone,
+    ToTimestamp,
 }
 
 pub struct ScalarFuncEntry {
@@ -194,6 +197,11 @@ impl ScalarFuncEntry {
                     | Lower
                     | Hex
                     | Unhex
+                    | Md5
+                    | Sha256
+                    | Base64Encode
+                    | Base64Decode
+                    | TryBase64Decode
                     | Left
                     | Right
                     | Substring
@@ -658,8 +666,8 @@ impl FuncRegistry {
             ),
             scalar_entry!(
                 DateTrunc,
-                Coerce(&[Text, Temporal]),
-                (2, Some(2)),
+                Coerce(&[Text, Temporal, Text]),
+                (2, Some(3)),
                 true,
                 temporal::eval_date_trunc
             ),
@@ -720,6 +728,93 @@ impl FuncRegistry {
                 temporal::eval_from_unixtime
             ),
             scalar_entry!(
+                ConvertTimezone,
+                ConvertTimezone,
+                (2, Some(3)),
+                true,
+                temporal::eval_convert_timezone
+            ),
+            scalar_entry!(
+                ToDate,
+                Coerce(&[Text]),
+                (1, Some(2)),
+                true,
+                temporal::eval_to_date
+            ),
+            scalar_entry!(
+                ToTimestamp,
+                ToTimestamp,
+                (1, Some(2)),
+                true,
+                temporal::eval_to_timestamp
+            ),
+            scalar_entry!(
+                EpochMs,
+                Coerce(&[Temporal]),
+                (1, Some(1)),
+                false,
+                temporal::eval_epoch_ms
+            ),
+            scalar_entry!(
+                MakeDate,
+                Coerce(&[BigInt]),
+                (3, Some(3)),
+                true,
+                temporal::eval_make_date
+            ),
+            scalar_entry!(
+                MakeTimestamp,
+                Coerce(&[BigInt, BigInt, BigInt, BigInt, BigInt, Double]),
+                (6, Some(6)),
+                true,
+                temporal::eval_make_timestamp
+            ),
+            scalar_entry!(
+                LastDay,
+                Coerce(&[Temporal, Text]),
+                (1, Some(2)),
+                true,
+                temporal::eval_last_day
+            ),
+            scalar_entry!(Xxhash64, Any, (1, None), false, crypto::eval_xxhash64),
+            scalar_entry!(Md5, TEXT_OR_BYTES, (1, Some(1)), false, crypto::eval_md5),
+            scalar_entry!(
+                Sha256,
+                TEXT_OR_BYTES,
+                (1, Some(1)),
+                false,
+                crypto::eval_sha256
+            ),
+            scalar_entry!(
+                Base64Encode,
+                TEXT_OR_BYTES,
+                (1, Some(1)),
+                true,
+                crypto::eval_base64_encode
+            ),
+            scalar_entry!(
+                Base64Decode,
+                Overloads {
+                    signatures: &[&[Utf8]],
+                    null_defaults: &[Utf8]
+                },
+                (1, Some(1)),
+                true,
+                |args, active, _, len| crypto::eval_base64_decode(args, active, len, false)
+            ),
+            scalar_entry!(
+                TryBase64Decode,
+                Overloads {
+                    signatures: &[&[Utf8]],
+                    null_defaults: &[Utf8]
+                },
+                (1, Some(1)),
+                false,
+                |args, active, _, len| crypto::eval_base64_decode(args, active, len, true)
+            ),
+            scalar_entry!(Uuid, Any, (0, Some(0)), false, crypto::eval_uuid),
+            scalar_entry!(UuidV7, Any, (0, Some(0)), false, crypto::eval_uuid_v7),
+            scalar_entry!(
                 JsonExtractScalar,
                 JsonScalar,
                 (2, Some(2)),
@@ -777,6 +872,30 @@ impl FuncRegistry {
             scalar_entry!(numeric Ln, Coerce(&[Double]), (1, Some(1)), true),
             scalar_entry!(numeric Log10, Coerce(&[Double]), (1, Some(1)), true),
             scalar_entry!(numeric Log2, Coerce(&[Double]), (1, Some(1)), true),
+            scalar_entry!(numeric Log, Coerce(&[Double]), (2, Some(2)), true),
+            scalar_entry!(numeric Div0, Coerce(&[Double]), (2, Some(2)), false),
+            scalar_entry!(numeric ZeroIfNull, Numeric, (1, Some(1)), false),
+            scalar_entry!(numeric NullIfZero, Numeric, (1, Some(1)), false),
+            scalar_entry!(numeric Random, Any, (0, Some(0)), false),
+            scalar_entry!(numeric Cbrt, Coerce(&[Double]), (1, Some(1)), false),
+            scalar_entry!(numeric Pi, Any, (0, Some(0)), false),
+            scalar_entry!(numeric Sin, Coerce(&[Double]), (1, Some(1)), false),
+            scalar_entry!(numeric Cos, Coerce(&[Double]), (1, Some(1)), false),
+            scalar_entry!(numeric Tan, Coerce(&[Double]), (1, Some(1)), false),
+            scalar_entry!(numeric Asin, Coerce(&[Double]), (1, Some(1)), true),
+            scalar_entry!(numeric Acos, Coerce(&[Double]), (1, Some(1)), true),
+            scalar_entry!(numeric Atan, Coerce(&[Double]), (1, Some(1)), false),
+            scalar_entry!(numeric Atan2, Coerce(&[Double]), (2, Some(2)), false),
+            scalar_entry!(numeric Degrees, Coerce(&[Double]), (1, Some(1)), false),
+            scalar_entry!(numeric Radians, Coerce(&[Double]), (1, Some(1)), false),
+            scalar_entry!(numeric IsNan, Numeric, (1, Some(1)), false),
+            scalar_entry!(numeric IsInf, Numeric, (1, Some(1)), false),
+            scalar_entry!(
+                numeric WidthBucket,
+                Coerce(&[Double, Double, Double, BigInt]),
+                (4, Some(4)),
+                true
+            ),
             scalar_entry!(numeric Sign, Numeric, (1, Some(1)), false),
             scalar_entry!(numeric Greatest, Common, (1, None), false),
             scalar_entry!(numeric Least, Common, (1, None), false),
@@ -1337,6 +1456,9 @@ impl FuncRegistry {
                 args,
                 data_type,
             } => {
+                if !func.is_deterministic() {
+                    return Ok(None);
+                }
                 let mut vectors = Vec::with_capacity(args.len());
                 for arg in args {
                     vectors.push(child!(arg));

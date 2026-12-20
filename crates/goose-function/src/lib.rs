@@ -21,6 +21,7 @@ pub mod cast;
 pub mod check;
 pub mod cmp;
 pub mod common_type;
+pub mod crypto;
 pub mod error;
 mod interval;
 pub mod kernels;

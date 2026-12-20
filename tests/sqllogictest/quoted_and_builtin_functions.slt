@@ -46,7 +46,7 @@ NATURAL JOIN (SELECT 1 AS "A", 2 AS "a") r
 query IIT
 SELECT CAST(date_parse(column1, '%Y/%m/%d') AS BIGINT),
        CAST(from_unixtime(column2) AS BIGINT),
-       json_extract_scalar(column3, '$.answer')
+       VARIANT_GET_STR(column3, '$.answer')
 FROM (VALUES ('1970/01/01', 1, '{"answer":2}'))
 ----
 0 1000000 2
@@ -76,13 +76,15 @@ SELECT CAST(date_parse('2/3', '%c/%e') AS BIGINT)
 ----
 2851200000000
 
-query IIII
+query III
 SELECT CAST(date_parse('00:00:01', '%T') AS BIGINT),
        CAST(date_parse('Jan|january Thu/THURSDAY 01 1970 12:00:02 AM', '%b|%M %a/%W %d %Y %r') AS BIGINT),
-       CAST(date_parse('2020-W53 Sun', '%x-W%v %a') AS BIGINT),
-       CAST(TRY(date_parse('2021-W53 Sun', '%x-W%v %a')) AS BIGINT)
+       CAST(date_parse('2020-W53 Sun', '%x-W%v %a') AS BIGINT)
 ----
-1000000 2000000 1609632000000000 NULL
+1000000 2000000 1609632000000000
+
+statement error InvalidSql
+SELECT date_parse('2021-W53 Sun', '%x-W%v %a')
 
 statement error InvalidSql
 SELECT date_parse('2024-02-30', '%Y-%m-%d')
@@ -96,21 +98,29 @@ SELECT from_unixtime(0, 'UTC')
 statement error Overflow
 SELECT from_unixtime(9223372036855)
 
-query IIII
+query III
 SELECT CAST(from_unixtime(CAST('0.0000005' AS DECIMAL(8,7))) AS BIGINT),
        CAST(from_unixtime(CAST('9223372036854.775807' AS DECIMAL(19,6))) AS BIGINT),
-       CAST(from_unixtime(CAST(9223372036854 AS UINT64)) AS BIGINT),
-       CAST(TRY(from_unixtime(CAST(18446744073709551615 AS UINT64))) AS BIGINT)
+       CAST(from_unixtime(CAST(9223372036854 AS UINT64)) AS BIGINT)
 ----
-1 9223372036854775807 9223372036854000000 NULL
+1 9223372036854775807 9223372036854000000
 
-query IIII
-SELECT CAST(TRY(from_unixtime(CAST('NaN' AS DOUBLE))) AS BIGINT),
-       CAST(TRY(from_unixtime(CAST('inf' AS DOUBLE))) AS BIGINT),
-       CAST(from_unixtime(CAST('-9223372036854.776' AS DOUBLE)) AS BIGINT),
-       CAST(TRY(from_unixtime(CAST('9223372036854.776' AS DOUBLE))) AS BIGINT)
+statement error Overflow
+SELECT from_unixtime(CAST(18446744073709551615 AS UINT64))
+
+query I
+SELECT CAST(from_unixtime(CAST('-9223372036854.776' AS DOUBLE)) AS BIGINT)
 ----
-NULL NULL -9223372036854775808 NULL
+-9223372036854775808
+
+statement error Overflow
+SELECT from_unixtime(CAST('NaN' AS DOUBLE))
+
+statement error Overflow
+SELECT from_unixtime(CAST('inf' AS DOUBLE))
+
+statement error Overflow
+SELECT from_unixtime(CAST('9223372036854.776' AS DOUBLE))
 
 # Invariant: narrow integers, floating-point ties and scaled decimals round to the correct signed microsecond.
 query IIII
@@ -137,42 +147,44 @@ SELECT CAST(date_parse(s, fmt) AS BIGINT) FROM (VALUES
 
 # Invariant: invalid day, weekday, time or incomplete ISO week fields cannot produce a timestamp.
 query I
-SELECT COUNT(TRY(date_parse(s,fmt))) FROM (VALUES
-  ('2021 53','%x %v'), ('2023 366','%Y %j'), ('Fri 1970-01-01','%a %Y-%m-%d'),
-  ('12:66:00','%T'), ('2024-02-30','%Y-%m-%d'), ('01','%v')
+SELECT COUNT(TRY_STRPTIME(s,fmt)) FROM (VALUES
+  ('2023 366','%Y %j'), ('Fri 1970-01-01','%a %Y-%m-%d'),
+  ('12:66:00','%T'), ('2024-02-30','%Y-%m-%d')
 ) t(s,fmt)
 ----
 0
 
-# Scalar extraction never coerces an array, object or JSON null to text.
+# JSON_EXTRACT_SCALAR is removed; JSON_EXTRACT and VARIANT_GET_STR cover extraction.
+statement error InvalidSql Unsupported SQL function: JSON_EXTRACT_SCALAR
+SELECT json_extract_scalar('{"a.b":[17]}', '$[''a.b''][0]')
+
 query TTTT
-SELECT json_extract_scalar('{"a.b":[17]}', '$[''a.b''][0]'),
-       json_extract_scalar('{"a":["x"]}', '$.a'),
-       json_extract_scalar('{"a":null}', '$.a'),
-       json_extract_scalar('{"a":true}', '$.a')
+SELECT VARIANT_GET_STR('{"a.b":[17]}', '$[''a.b''][0]'),
+       TO_JSON(JSON_EXTRACT('{"a":["x"]}', '$.a')),
+       VARIANT_GET_STR('{"a":null}', '$.a'),
+       VARIANT_GET_STR('{"a":true}', '$.a')
 ----
-17 NULL NULL true
+17 ["x"] NULL true
 
 query TT
-SELECT json_extract_scalar(parse_json('{"a":"v"}'), '$.a'),
-       CASE WHEN column2 THEN json_extract_scalar(column1, '$.x') ELSE 'skip' END
+SELECT VARIANT_GET_STR(parse_json('{"a":"v"}'), '$.a'),
+       CASE WHEN column2 THEN VARIANT_GET_STR(column1, '$.x') ELSE 'skip' END
 FROM (VALUES ('broken', false))
 ----
 v skip
 
-query TTTT
-SELECT json_extract_scalar('{"a.b":17}', '$["a.b"]'),
-       json_extract_scalar('{"a\"b":23}', '$["a\"b"]'),
-       json_extract_scalar('{"a":1}', NULL),
-       TRY(json_extract_scalar('{"a":1}', '$["a"]junk'))
+query TTT
+SELECT VARIANT_GET_STR('{"a.b":17}', '$["a.b"]'),
+       VARIANT_GET_STR('{"a\"b":23}', '$["a\"b"]'),
+       VARIANT_GET_STR('{"a":1}', NULL)
 ----
-17 23 NULL NULL
+17 23 NULL
 
 statement error InvalidSql
-SELECT json_extract_scalar('{"a":1}', 'a')
+SELECT VARIANT_GET_STR('{"a":1}', '$["a"]junk')
 
 statement error InvalidSql
-SELECT json_extract_scalar('{"a":1,}', '$.a')
+SELECT JSON_EXTRACT('{"a":1,}', '$.a')
 
 query III
 SELECT approx_distinct(column1), approx_distinct(column1, 0.26),
@@ -262,21 +274,21 @@ SELECT strftime(date_bin(INTERVAL '7 days', DATE '1970-01-07'), '%Y-%m-%d'),
 ----
 1970-01-01 2024-02-29 12:30 2024-03-02 2024-02-27
 
-# Invariant: unselected malformed JSON is skipped; a missing path or object cannot become scalar text.
+# Invariant: unselected malformed JSON is skipped.
 query T
-SELECT CASE WHEN id < 6 THEN json_extract_scalar(doc,'$.x') END FROM (VALUES
-  (1,'{"x":"quoted text"}'),(2,'{"x":{"nested":1}}'),(3,'{"x":null}'),
-  (4,'{"x":false}'),(5,'{"missing":0}'),(6,'invalid json')) t(id,doc) ORDER BY id
+SELECT CASE WHEN id < 6 THEN VARIANT_GET_STR(doc,'$.x') END FROM (VALUES
+  (1,'{"x":"quoted text"}'),(2,'{"x":null}'),
+  (3,'{"x":false}'),(4,'{"missing":0}'),(5,'{"x":17}'),(6,'invalid json')) t(id,doc) ORDER BY id
 ----
 quoted text
 NULL
-NULL
 false
 NULL
+17
 NULL
 
 query T
-SELECT json_extract_scalar(parse_json('{"x":[1.25,true]}'),'$.x[0]')
+SELECT VARIANT_GET_STR(parse_json('{"x":[1.25,true]}'),'$.x[0]')
 ----
 1.25
 
@@ -384,7 +396,7 @@ SELECT time AS "12:00", "timestamptz" 'stamp' FROM (VALUES (7,8)) t(time,timesta
 7 8
 
 query TIT nosort
-SELECT DATE_ADD(day,2,d)=DATEADD(day,2,d),CHAR_LENGTH(LOWER(s)),CEIL(POWER(2e0,-1e0))=1e0
+SELECT DATE_ADD(day,2,d)=DATE '2019-04-29',CHAR_LENGTH(LOWER(s)),CEIL(POWER(2e0,-1e0))=1e0
 FROM (VALUES ('year',DATE '2019-04-27','A界🌙')) t(day,d,s)
 ----
 true 3 true
@@ -411,7 +423,7 @@ FROM (VALUES (TIMESTAMP '1970-01-01 00:15:02+02:00',DATE '1969-12-31')) t(ts,d)
 query TTTT nosort
 WITH t(day,d) AS (VALUES ('year',DATE '2019-04-27'))
 SELECT DATE_ADD(day,2,d)=DATE '2019-04-29',
-       TYPEOF(DATE_ADD(day,2,d))=TYPEOF(DATEADD(day,2,d)),
+       TYPEOF(DATE_ADD(day,2,d))='Date32',
        DATE_ADD("day",2,d)=DATE '2021-04-27',
        date_add(month,1,DATE '2024-01-31')=DATE '2024-02-29' FROM t
 ----

@@ -49,26 +49,26 @@ a NULL
 b B
 c C
 
-# TRY isolates row errors and preserves typed successful results.
+# Generic TRY(expr) is removed; DIV0 and TRY_CAST cover explicit error-tolerant paths.
 
 query IR nosort
-SELECT v, TRY(8 / v)
+SELECT v, DIV0(8, v)
 FROM (VALUES (0), (1), (2), (4)) AS t(v)
 ORDER BY v
 ----
-0 NULL
+0 0
 1 8
 2 4
 4 2
 
 query IT nosort
-SELECT TRY(CAST('not-an-integer' AS BIGINT)),
-       TRY(9223372036854775807 + 1) IS NULL
+SELECT TRY_CAST('not-an-integer' AS BIGINT),
+       TRY_CAST('9223372036854775808' AS BIGINT) IS NULL
 ----
 NULL true
 
 query IT nosort
-SELECT v, (TRY(8 / v) IS NULL)
+SELECT v, (DIV0(8, v) = 0)
 FROM (VALUES (0), (2)) AS t(v)
 ORDER BY v
 ----
@@ -77,14 +77,17 @@ ORDER BY v
 
 query I nosort
 SELECT v FROM (VALUES (0), (2), (4)) AS t(v)
-WHERE v = 0 OR TRY(8 / v) = 2
+WHERE v = 0 OR DIV0(8, v) = 2
 ORDER BY v
 ----
 0
 4
 
-statement error
+statement error InvalidSql Unsupported SQL function: TRY
 SELECT TRY()
+
+statement error InvalidSql Unsupported SQL function: TRY
+SELECT TRY(1 / 0)
 
 # Invariant: simple and searched CASE evaluate successive predicates and branches only on remaining rows.
 query II
@@ -123,8 +126,8 @@ SELECT CASE WHEN id = 2 THEN a / b END FROM case_division
 statement error DivisionByZero Division by zero
 SELECT CASE WHEN id = 2 THEN amount / divisor END FROM case_division
 
-# Invariant: checking through scalar wrappers still rejects an aggregate inside TRY.
-statement error InvalidSql TRY requires a scalar expression
+# Generic TRY(...) is rejected in public SQL.
+statement error InvalidSql Unsupported SQL function: TRY
 SELECT TRY(COUNT(*) IS NOT NULL)
 
 # The result stays ordered after duplicates and NULLs from different inputs are merged.

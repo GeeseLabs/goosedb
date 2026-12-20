@@ -341,7 +341,7 @@ fn total_casts_membership_and_variant_paths_can_be_discarded() {
         SELECT id, CAST(CAST(n AS DATE) AS INT) AS d,
                CAST(CAST(id AS TIMESTAMP) AS BIGINT) AS t,
                CAST(flag AS DOUBLE) AS f, CAST(flag AS VARCHAR) AS txt,
-               JSON_EXTRACT_SCALAR(doc, '$') AS scalar_value,
+               JSON_EXTRACT(doc, '$') AS scalar_value,
                n IN (CAST(1 AS BIGINT), CAST(2 AS BIGINT), NULL) AS hit
         FROM typed
     ) s ORDER BY id";
@@ -354,7 +354,7 @@ fn total_casts_membership_and_variant_paths_can_be_discarded() {
     );
 
     // A malformed path can fail even on a pre-parsed Variant.
-    let invalid = sql.replace("'$'", "'bad'");
+    let invalid = sql.replace("'$'", "'$.'");
     let bound = ctx.query_logical_plan(&invalid).unwrap();
     assert!(eval_oracle(&bound, &ctx).is_err());
     assert!(ctx.execute_logical_plan(bound).is_err());

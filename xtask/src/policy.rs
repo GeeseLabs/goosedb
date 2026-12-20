@@ -108,8 +108,11 @@ fn dependencies(package: &Package) -> Result<(), String> {
         ]),
         "goose-vector" => Some(&["goose-ir", "exn", "macroweave", "rkyv"]),
         "goose-function" => Some(&[
+            "base64",
             "goose-ir",
             "goose-vector",
+            "hashcrew",
+            "jiff",
             "exn",
             "macroweave",
             "regex",

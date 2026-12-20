@@ -1,0 +1,292 @@
+# Orthogonal removals and Batch 1 scalar functions:
+# timezone/calendar, hashing/encoding/UUID, safe division/zero helpers, and math.
+
+# --- 1. Orthogonal removals ---
+
+statement error InvalidSql Unsupported SQL function: TRY
+SELECT TRY(1 / 0)
+
+statement error InvalidSql Unsupported SQL function: DATEADD
+SELECT DATEADD(day, 1, DATE '2024-01-01')
+
+statement error InvalidSql Unsupported SQL function: DATEDIFF
+SELECT DATEDIFF('day', DATE '2024-01-01', DATE '2024-01-02')
+
+statement error InvalidSql Unsupported SQL function: JSON_EXTRACT_STRING
+SELECT JSON_EXTRACT_STRING('{"a":"b"}', '$.a')
+
+statement error InvalidSql Unsupported SQL function: JSON_EXTRACT_SCALAR
+SELECT JSON_EXTRACT_SCALAR('{"a":"b"}', '$.a')
+
+statement error InvalidSql LN(x)
+SELECT LOG(10)
+
+statement error InvalidSql Function LOG expects 2 arguments, got 3
+SELECT LOG(2, 8, 1)
+
+# --- 2. Timezone and calendar functions ---
+
+query TTTT nosort
+SELECT STRFTIME(CONVERT_TIMEZONE('Asia/Shanghai', TIMESTAMP '2024-01-15 00:30:00'), '%F %T'),
+       STRFTIME(CONVERT_TIMEZONE('UTC', 'Asia/Shanghai', TIMESTAMP '2024-01-15 00:30:00'), '%F %T'),
+       STRFTIME(CONVERT_TIMEZONE('America/New_York', 'Asia/Shanghai', TIMESTAMP '2024-01-15 10:00:00'), '%F %T'),
+       STRFTIME(CONVERT_TIMEZONE('America/New_York', 'Asia/Shanghai', TIMESTAMP '2024-07-15 10:00:00'), '%F %T')
+----
+2024-01-15 08:30:00 2024-01-15 08:30:00 2024-01-15 23:00:00 2024-07-15 22:00:00
+
+# Fixed offsets and AT TIME ZONE postfix expression (including chaining and precedence).
+query TTTT nosort
+SELECT STRFTIME(TIMESTAMP '2024-01-15 00:30:00' AT TIME ZONE 'Asia/Shanghai', '%F %T'),
+       STRFTIME(TIMESTAMP '2024-07-01 12:00:00' AT TIME ZONE 'America/New_York', '%F %T'),
+       STRFTIME(TIMESTAMP '2024-01-15 00:00:00' AT TIME ZONE '+05:30', '%F %T'),
+       STRFTIME(TIMESTAMP '2024-01-15 00:00:00' AT TIME ZONE 'UTC' AT TIME ZONE 'UTC+8', '%F %T')
+----
+2024-01-15 08:30:00 2024-07-01 08:00:00 2024-01-15 05:30:00 2024-01-15 08:00:00
+
+query T nosort
+SELECT TIMESTAMP '2024-01-15 00:30:00' AT TIME ZONE 'Asia/Shanghai' = TIMESTAMP '2024-01-15 08:30:00'
+----
+true
+
+# Timezone-aware DATE_TRUNC returns the UTC instant corresponding to the local boundary.
+query TTTT nosort
+SELECT STRFTIME(DATE_TRUNC('day', TIMESTAMP '2024-01-01 18:00:00', 'Asia/Shanghai'), '%F %T'),
+       STRFTIME(DATE_TRUNC('day', TIMESTAMP '2024-01-01 15:00:00', 'Asia/Shanghai'), '%F %T'),
+       STRFTIME(DATE_TRUNC('month', TIMESTAMP '2024-02-29 17:00:00', 'Asia/Shanghai'), '%F %T'),
+       STRFTIME(DATE_TRUNC('hour', TIMESTAMP '2024-11-03 06:30:00', 'America/New_York'), '%F %T')
+----
+2024-01-01 16:00:00 2023-12-31 16:00:00 2024-02-29 16:00:00 2024-11-03 06:00:00
+
+statement error InvalidSql Unknown time zone
+SELECT CONVERT_TIMEZONE('Mars/Olympus', TIMESTAMP '2024-01-01 00:00:00')
+
+statement error InvalidSql Unknown time zone
+SELECT DATE_TRUNC('day', TIMESTAMP '2024-01-01 00:00:00', 'Not/A_Zone')
+
+# TO_DATE, TO_TIMESTAMP, EPOCH_MS, MAKE_DATE, MAKE_TIMESTAMP, LAST_DAY.
+query TTTT nosort
+SELECT TO_DATE('2024-02-29'),
+       TO_DATE('2024-02-29 15:45:00'),
+       TO_DATE('29/02/2024', '%d/%m/%Y'),
+       TO_DATE(NULL, '%Y-%m-%d')
+----
+2024-02-29 2024-02-29 2024-02-29 NULL
+
+query TTTT nosort
+SELECT STRFTIME(TO_TIMESTAMP(1709251199), '%F %T'),
+       STRFTIME(TO_TIMESTAMP(1709251199.5), '%F %T.%f'),
+       STRFTIME(TO_TIMESTAMP('2024-02-29 12:34:56.123456'), '%F %T.%f'),
+       STRFTIME(TO_TIMESTAMP('2024/02/29 03:04:05', '%Y/%m/%d %H:%M:%S'), '%F %T')
+----
+2024-02-29 23:59:59 2024-02-29 23:59:59.500000 2024-02-29 12:34:56.123456 2024-02-29 03:04:05
+
+query IIII nosort
+SELECT EPOCH_MS(TIMESTAMP '1970-01-01 00:00:00'),
+       EPOCH_MS(TIMESTAMP '1970-01-01 00:00:01.234567'),
+       EPOCH_MS(DATE '1970-01-02'),
+       EPOCH_MS(TIMESTAMP '1969-12-31 23:59:59.999000')
+----
+0 1234 86400000 -1
+
+query TTTT nosort
+SELECT MAKE_DATE(2024, 2, 29),
+       STRFTIME(MAKE_TIMESTAMP(2024, 2, 29, 23, 59, 58.125), '%F %T.%f'),
+       MAKE_DATE(2024, NULL, 1),
+       MAKE_TIMESTAMP(2024, 2, 29, 0, 0, NULL)
+----
+2024-02-29 2024-02-29 23:59:58.125000 NULL NULL
+
+statement error InvalidSql
+SELECT MAKE_DATE(2023, 2, 29)
+
+statement error InvalidSql
+SELECT MAKE_TIMESTAMP(2024, 1, 1, 24, 0, 0)
+
+statement error InvalidSql
+SELECT MAKE_TIMESTAMP(2024, 1, 1, 0, 0, 60.0)
+
+query TTTTT nosort
+SELECT LAST_DAY(DATE '2024-02-10'),
+       LAST_DAY(DATE '2023-02-10', 'month'),
+       LAST_DAY(DATE '2024-05-10', 'quarter'),
+       LAST_DAY(DATE '2024-05-10', 'year'),
+       LAST_DAY(TIMESTAMP '2024-01-03 14:00:00', 'week')
+----
+2024-02-29 2023-02-28 2024-06-30 2024-12-31 2024-01-07
+
+statement error InvalidSql Unsupported LAST_DAY unit
+SELECT LAST_DAY(DATE '2024-01-01', 'century')
+
+# --- 3. Hashing, Base64, and UUID ---
+
+query ITTTT nosort
+SELECT XXHASH64('hello'),
+       XXHASH64('hello') = XXHASH64(CAST('hello' AS VARBINARY)),
+       XXHASH64(1, 'a') = XXHASH64(CAST(1 AS INT), 'a'),
+       XXHASH64('a', 'bc') <> XXHASH64('ab', 'c'),
+       XXHASH64(1, NULL) <> XXHASH64(1, 0)
+----
+2794345569481354659 true true true true
+
+query TTTT nosort
+SELECT MD5(''),
+       MD5('abc'),
+       SHA256(''),
+       SHA256('abc')
+----
+d41d8cd98f00b204e9800998ecf8427e 900150983cd24fb0d6963f7d28e17f72 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+
+query TTTT nosort
+SELECT MD5(CAST('abc' AS VARBINARY)) = MD5('abc'),
+       SHA256(CAST('abc' AS VARBINARY)) = SHA256('abc'),
+       MD5(NULL) IS NULL,
+       SHA256(NULL) IS NULL
+----
+true true true true
+
+query TTTTT nosort
+SELECT BASE64_ENCODE('hello'),
+       BASE64_ENCODE(X'000102'),
+       CAST(BASE64_DECODE('aGVsbG8=') AS VARCHAR),
+       HEX(TRY_BASE64_DECODE('AAEC')),
+       TRY_BASE64_DECODE('!!!not-base64!!!') IS NULL
+----
+aGVsbG8= AAEC hello 000102 true
+
+statement error InvalidSql Invalid base64 input
+SELECT BASE64_DECODE('!!!not-base64!!!')
+
+# UUID v4 and v7 structure, version nibble, variant nibble, and per-row uniqueness.
+query TTTT nosort
+SELECT LENGTH(UUID()) = 36,
+       SUBSTR(UUID(), 15, 1) = '4',
+       LENGTH(UUID_V7()) = 36,
+       SUBSTR(UUID_V7(), 15, 1) = '7'
+----
+true true true true
+
+query T nosort
+SELECT UUID() <> UUID()
+----
+true
+
+query I nosort
+SELECT COUNT(DISTINCT u) FROM (
+    SELECT UUID() AS u FROM (VALUES (1),(2),(3),(4),(5),(6),(7),(8)) t(x)
+) s
+----
+8
+
+query I nosort
+SELECT COUNT(DISTINCT u) FROM (
+    SELECT UUID_V7() AS u FROM (VALUES (1),(2),(3),(4),(5),(6),(7),(8)) t(x)
+) s
+----
+8
+
+# --- 4. Safe division, zero/null helpers, RANDOM, and math/trig ---
+
+query RRRRR nosort
+SELECT DIV0(10, 4), DIV0(10, 0), DIV0(-5.5, -0.0), DIV0(NULL, 0), DIV0(10, NULL)
+----
+2.5 0 0 NULL NULL
+
+query IITTT nosort
+SELECT ZEROIFNULL(NULL),
+       ZEROIFNULL(42),
+       CAST(ZEROIFNULL(CAST(NULL AS DECIMAL(6,2))) AS VARCHAR),
+       NULLIFZERO(0) IS NULL,
+       NULLIFZERO(-0.0) IS NULL
+----
+0 42 0.00 true true
+
+query II nosort
+SELECT NULLIFZERO(7), ZEROIFNULL(CAST(NULL AS INT))
+----
+7 0
+
+query TTT nosort
+SELECT RANDOM() >= 0.0 AND RANDOM() < 1.0,
+       RANDOM() <> RANDOM(),
+       COUNT(DISTINCT r) > 1
+FROM (SELECT RANDOM() AS r FROM (VALUES (1),(2),(3),(4),(5),(6),(7),(8)) t(x)) s
+----
+true true true
+
+query RRRRRR nosort
+SELECT ROUND(LOG(2, 8), 10),
+       ROUND(LOG(10, 1000), 10),
+       ROUND(CBRT(27), 10),
+       ROUND(CBRT(-8), 10),
+       ROUND(PI(), 6),
+       ROUND(DEGREES(RADIANS(180)), 10)
+----
+3 3 3 -2 3.141593 180
+
+query RRRRRRR nosort
+SELECT ROUND(SIN(0), 10),
+       ROUND(COS(0), 10),
+       ROUND(TAN(0), 10),
+       ROUND(SIN(PI() / 2.0), 10),
+       ROUND(ASIN(1), 6),
+       ROUND(ACOS(1), 10),
+       ROUND(ATAN2(1, 1) * 4.0, 6)
+----
+0 1 0 1 1.570796 0 3.141593
+
+query R nosort
+SELECT ROUND(ATAN(1) * 4.0, 6)
+----
+3.141593
+
+statement error InvalidSql
+SELECT LOG(1, 10)
+
+statement error InvalidSql
+SELECT LOG(-2, 10)
+
+statement error InvalidSql
+SELECT LOG(2, 0)
+
+statement error InvalidSql
+SELECT ASIN(1.5)
+
+statement error InvalidSql
+SELECT ACOS(-1.5)
+
+query TTTTTT nosort
+SELECT IS_NAN(CAST('NaN' AS DOUBLE)),
+       IS_NAN(1.0),
+       IS_NAN(42),
+       IS_INF(CAST('Infinity' AS DOUBLE)),
+       IS_INF(CAST('-Infinity' AS REAL)),
+       IS_INF(42)
+----
+true false false true true false
+
+query TT nosort
+SELECT IS_NAN(NULL) IS NULL, IS_INF(CAST(NULL AS DOUBLE)) IS NULL
+----
+true true
+
+# WIDTH_BUCKET ascending, descending, boundary, NULL, and invalid parameter checks.
+query IIIIII nosort
+SELECT WIDTH_BUCKET(-1.0, 0.0, 10.0, 5),
+       WIDTH_BUCKET(0.0, 0.0, 10.0, 5),
+       WIDTH_BUCKET(5.35, 0.024, 10.06, 5),
+       WIDTH_BUCKET(10.0, 0.0, 10.0, 5),
+       WIDTH_BUCKET(5.0, 10.0, 0.0, 5),
+       WIDTH_BUCKET(0.0, 10.0, 0.0, 5)
+----
+0 1 3 6 3 6
+
+query I nosort
+SELECT WIDTH_BUCKET(NULL, 0.0, 10.0, 5)
+----
+NULL
+
+statement error InvalidSql WIDTH_BUCKET count must be positive
+SELECT WIDTH_BUCKET(5.0, 0.0, 10.0, 0)
+
+statement error InvalidSql WIDTH_BUCKET bounds must be finite and distinct
+SELECT WIDTH_BUCKET(5.0, 10.0, 10.0, 5)

@@ -240,6 +240,7 @@ fn accepted_signatures_have_kernels_and_honest_fallibility() {
         DataType::Date32,
         DataType::TimestampMicros,
     ];
+    let narrow = [DataType::Null, DataType::Int64, DataType::Float64];
     let mut seen = HashSet::new();
     let mut violations = Vec::new();
     let mut accepted_funcs = HashSet::new();
@@ -249,8 +250,14 @@ fn accepted_signatures_have_kernels_and_honest_fallibility() {
             .expect("every function is registered")
             .sig;
         let max = sig.max_args.unwrap_or(3);
-        for arity in sig.min_args..=max.min(4) {
-            let types: &[DataType] = if arity > 3 { &wide } else { TYPES };
+        for arity in sig.min_args..=max.min(4).max(sig.min_args) {
+            let types: &[DataType] = if arity > 4 {
+                &narrow
+            } else if arity > 3 {
+                &wide
+            } else {
+                TYPES
+            };
             if arity > 3 && sig.min_args <= 3 {
                 continue;
             }

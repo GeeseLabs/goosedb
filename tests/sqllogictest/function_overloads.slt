@@ -56,12 +56,11 @@ SELECT JSON_EXTRACT(NULL, 'k'), JSON_EXTRACT(CAST(NULL AS VARIANT), 'k'),
 ----
 NULL NULL NULL NULL 7
 
-query TTTTT
-SELECT JSON_EXTRACT_STRING(NULL, 'k'), JSON_EXTRACT_STRING(CAST(NULL AS VARIANT), 'k'),
-       JSON_EXTRACT_STRING(CAST(42 AS VARIANT), 'k'), JSON_EXTRACT_STRING('[3,7]', NULL),
-       JSON_EXTRACT_STRING('{"k":7}', 'k')
-----
-NULL NULL NULL NULL 7
+statement error InvalidSql Unsupported SQL function: JSON_EXTRACT_STRING
+SELECT JSON_EXTRACT_STRING('{"k":7}', 'k')
+
+statement error InvalidSql Unsupported SQL function: JSON_EXTRACT_SCALAR
+SELECT JSON_EXTRACT_SCALAR('{"k":7}', '$.k')
 
 # A NULL elsewhere in the call does not make an incompatible argument legal.
 statement error TypeMismatch No matching signature
@@ -99,6 +98,3 @@ SELECT VARIANT_GET_FIELD_STR(42, 'k')
 
 statement error TypeMismatch No matching signature
 SELECT JSON_EXTRACT(42, 'k')
-
-statement error TypeMismatch No matching signature
-SELECT JSON_EXTRACT_STRING(42, 'k')

@@ -110,21 +110,9 @@ impl SqlBinder<'_> {
 
         let unquoted = matches!(func.name.0.as_slice(), [part] if part.quote_style.is_none());
         if fname == "TRY" && unquoted {
-            if func.over.is_some() || args_list.len() != 1 {
-                exn::bail!(SqlError::invalid_sql(
-                    "TRY requires one unmodified expression"
-                ));
-            }
-            if matches!(args_list, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]) {
-                exn::bail!(SqlError::invalid_sql("TRY requires a scalar expression"));
-            }
-            let mut args = self.lower_fn_args(args_list, scope, aliases)?;
-            let expr = args.remove(0);
-            goose_function::check::validate_try_operand(&expr).map_err(SqlError::from_function)?;
-            if self.specials.borrow().untyped_contains_special(&expr) {
-                exn::bail!(SqlError::invalid_sql("TRY requires a scalar expression"));
-            }
-            return Ok(UntypedExpr::Try(Box::new(expr)));
+            exn::bail!(SqlError::invalid_sql(
+                "Unsupported SQL function: TRY. Use TRY_CAST, TRY_PARSE_JSON, TRY_STRPTIME, TRY_BASE64_DECODE, or DIV0 instead"
+            ));
         }
 
         if fname == "GROUPING" && unquoted {
@@ -504,6 +492,18 @@ impl SqlBinder<'_> {
             });
         }
         let spec = scalar_function_spec(fname);
+        if spec.is_none()
+            && !matches!(
+                fname,
+                "DATE_PART" | "IF" | "MOD" | "LOG" | "ROUND" | "SUBSTR" | "SUBSTRING"
+            )
+        {
+            let mut message = format!("Unsupported SQL function: {fname}");
+            if let Some(candidate) = suggest_sql_function(fname) {
+                message.push_str(&format!(". Did you mean '{candidate}'?"));
+            }
+            exn::bail!(SqlError::invalid_sql(message));
+        }
         if matches!(spec, Some((ScalarFunc::DateAdd, _)))
             && let [
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlExpr {
@@ -566,6 +566,18 @@ impl SqlBinder<'_> {
                     left: Box::new(left),
                     op: BinaryOp::Mod,
                     right: Box::new(right),
+                })
+            }
+            "LOG" => {
+                if bound_args.len() == 1 {
+                    exn::bail!(SqlError::invalid_sql(
+                        "LOG requires two arguments: LOG(base, x). Use LN(x) or LOG10(x) for single-argument logarithms"
+                    ));
+                }
+                ensure_arity_untyped(fname, &bound_args, 2)?;
+                Ok(UntypedExpr::ScalarFunction {
+                    func: ScalarFunc::Log,
+                    args: bound_args,
                 })
             }
             "ROUND" if (1..=2).contains(&bound_args.len()) => Ok(UntypedExpr::ScalarFunction {
@@ -675,8 +687,6 @@ fn scalar_function_spec(name: &str) -> Option<(ScalarFunc, Option<usize>)> {
     use ScalarFunc::*;
 
     let canonical = match name {
-        "DATE_ADD" => "DATEADD",
-        "DATE_DIFF" => "DATEDIFF",
         "INSTR" => "STRPOS",
         "REGEXP_LIKE" => "REGEXP_MATCHES",
         "STR_SPLIT" | "STRING_TO_ARRAY" => "STRING_SPLIT",
@@ -690,15 +700,21 @@ fn scalar_function_spec(name: &str) -> Option<(ScalarFunc, Option<usize>)> {
     };
     let func = ScalarFunc::from_name(canonical)?;
     let arity = match func {
-        // These are internal or handled by dedicated syntax above.
+        // These are internal, removed from public SQL, or handled by dedicated syntax above.
         ExtractYear | Substring | ConcatStrict | Like | Round | ExtractMonth | ExtractDay
-        | SamplePriority | MakeArray | DateBin | TimeBucket | ExtractEpoch => return None,
+        | SamplePriority | MakeArray | DateBin | TimeBucket | ExtractEpoch | JsonExtractString
+        | JsonExtractScalar => return None,
+        Pi | Random | Uuid | UuidV7 => Some(0),
         FromUnixtime | Upper | Lower | Length | OctetLength | Hex | Unhex | Abs | ParseJson
-        | TryParseJson | ToJson | VariantTypeof | ArrayLength | ObjectKeys | IsNullValue => Some(1),
-        DateParse | JsonExtractScalar | ArrayElement | MakeMap | NullIf | VariantGet
-        | VariantGetStr | VariantGetField | VariantGetFieldStr | JsonExtract
-        | JsonExtractString => Some(2),
-        ArraySlice => Some(3),
+        | TryParseJson | ToJson | VariantTypeof | ArrayLength | ObjectKeys | IsNullValue
+        | EpochMs | Md5 | Sha256 | Base64Encode | Base64Decode | TryBase64Decode | ZeroIfNull
+        | NullIfZero | Cbrt | Sin | Cos | Tan | Asin | Acos | Atan | Degrees | Radians | IsNan
+        | IsInf => Some(1),
+        DateParse | ArrayElement | MakeMap | NullIf | VariantGet | VariantGetStr
+        | VariantGetField | VariantGetFieldStr | JsonExtract | Log | Div0 | Atan2 => Some(2),
+        ArraySlice | MakeDate => Some(3),
+        WidthBucket => Some(4),
+        MakeTimestamp => Some(6),
         _ => None,
     };
     Some((func, arity))
@@ -768,6 +784,8 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
                 | ScalarFunc::MakeArray
                 | ScalarFunc::ConcatStrict
                 | ScalarFunc::Like
+                | ScalarFunc::JsonExtractString
+                | ScalarFunc::JsonExtractScalar
         ) {
             return None;
         }

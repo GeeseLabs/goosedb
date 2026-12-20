@@ -376,7 +376,7 @@ IS_NULL_VALUE(payload['extra']) AS extra_is_jnull,
 payload['extra'] IS NULL AS extra_is_sqlnull,
 VARIANT_TYPEOF(mixed) AS mixed_ty,
 TO_JSON(OBJECT_KEYS(payload)) AS keys_json,
-JSON_EXTRACT_STRING(payload, '$.user.name') AS jx_name
+VARIANT_GET_STR(payload, '$.user.name') AS jx_name
 FROM '{fixtures}/mixed_variant.jsonl'
 ORDER BY id
 ----
@@ -399,7 +399,7 @@ TO_JSON(PARSE_JSON('{"b":1,"a":2}')) AS norm,
 TRY_PARSE_JSON('not-valid-json') IS NULL AS bad_is_null,
 VARIANT_GET_STR(PARSE_JSON('{"k":[10,20,30]}'), '$.k[-1]') AS last_el,
 VARIANT_TYPEOF(CAST(99 AS VARIANT)) AS cast_ty,
-JSON_EXTRACT_STRING('{"x":{"y":"ok"}}', '$.x.y') AS str_jx
+VARIANT_GET_STR('{"x":{"y":"ok"}}', '$.x.y') AS str_jx
 ----
 {"a":2,"b":1} true 30 integer ok
 
@@ -447,7 +447,7 @@ IS_NULL_VALUE(payload['extra']) AS extra_is_jnull,
 payload['extra'] IS NULL AS extra_is_sqlnull,
 VARIANT_TYPEOF(mixed) AS mixed_ty,
 TO_JSON(OBJECT_KEYS(payload)) AS keys_json,
-JSON_EXTRACT_STRING(payload, '$.user.name') AS jx_name
+VARIANT_GET_STR(payload, '$.user.name') AS jx_name
 FROM '{fixtures}/mixed_variant.jsonl'
 ORDER BY id
 ----
@@ -495,7 +495,7 @@ WHERE id = 1
 # Object-only path aliases select the same JSONL leaves. Array indices and a
 # text-producing intermediate retain their normal evaluation rules.
 query TII
-SELECT JSON_EXTRACT_STRING(payload, '$.user.name') AS n, COUNT(*), COUNT(id)
+SELECT VARIANT_GET_STR(payload, '$.user.name') AS n, COUNT(*), COUNT(id)
 FROM '{fixtures}/mixed_variant.jsonl' GROUP BY n ORDER BY n NULLS LAST
 ----
 alice 1 1
@@ -503,7 +503,7 @@ bob 1 1
 NULL 2 2
 
 query TT
-SELECT VARIANT_GET_STR(payload, '$.tags[0]'), JSON_EXTRACT_STRING(payload, '$["user"].name')
+SELECT VARIANT_GET_STR(payload, '$.tags[0]'), VARIANT_GET_STR(payload, '$["user"].name')
 FROM '{fixtures}/mixed_variant.jsonl' WHERE id = 1
 ----
 rust alice
@@ -511,9 +511,9 @@ rust alice
 # Sibling leaves share a root. The user ID cast runs after the name filter,
 # which excludes the malformed ID on the third record.
 query II
-SELECT CAST(JSON_EXTRACT_STRING(payload, '$.user.id') AS BIGINT) AS uid, COUNT(*)
+SELECT CAST(VARIANT_GET_STR(payload, '$.user.id') AS BIGINT) AS uid, COUNT(*)
 FROM '{fixtures}/mixed_variant.jsonl'
-WHERE JSON_EXTRACT_STRING(payload, '$.user.name') IS NOT NULL
+WHERE VARIANT_GET_STR(payload, '$.user.name') IS NOT NULL
 GROUP BY uid ORDER BY uid
 ----
 10 1
@@ -530,17 +530,17 @@ FROM '{fixtures}/mixed_variant.jsonl' ORDER BY id
 4 NULL NULL
 
 statement error
-SELECT CAST(JSON_EXTRACT_STRING(payload, '$.user.id') AS BIGINT)
+SELECT CAST(VARIANT_GET_STR(payload, '$.user.id') AS BIGINT)
 FROM read_jsonl('{fixtures}/mixed_variant.jsonl', ignore_errors = true)
-WHERE JSON_EXTRACT_STRING(payload, '$.user.name') IS NULL
+WHERE VARIANT_GET_STR(payload, '$.user.name') IS NULL
 
 # Malformed JSON strings raise an error consistently across JSON extraction operators;
-# TRY and TRY_PARSE_JSON provide the explicit null-tolerant paths.
+# TRY_PARSE_JSON provides the explicit null-tolerant path.
 statement error InvalidSql
 SELECT JSON_EXTRACT('{bad', '$.a')
 
 statement error InvalidSql
-SELECT JSON_EXTRACT_STRING('{bad', '$.a')
+SELECT VARIANT_GET_STR('{bad', '$.a')
 
 statement error InvalidSql
 SELECT '{bad' -> 'a'
@@ -551,13 +551,12 @@ SELECT '{bad' ->> 'a'
 statement error InvalidSql
 SELECT '[1, 2'[1]
 
-query TTT nosort
-SELECT TRY(JSON_EXTRACT_STRING('{bad', '$.a')),
-       TRY_PARSE_JSON('{bad') ->> 'a',
-       CASE WHEN ok THEN JSON_EXTRACT_STRING(s, '$.a') ELSE 'skipped' END
+query TT nosort
+SELECT TRY_PARSE_JSON('{bad') ->> 'a',
+       CASE WHEN ok THEN VARIANT_GET_STR(s, '$.a') ELSE 'skipped' END
 FROM (VALUES (false, '{bad')) t(ok, s)
 ----
-NULL NULL skipped
+NULL skipped
 
 # CAST(utf8 AS JSON/JSONB) parses JSON text (rather than boxing as a string scalar),
 # TRY_CAST returns NULL on invalid JSON, and Utf8 -> / ->> supports JSONPath expressions.
@@ -582,20 +581,19 @@ SELECT '{not json' ->> '$.a'
 
 # Double-quoted JSONPath segments ($."a.b", escapes) match bracket notation ($["a.b"]),
 # and invalid JSONPath expressions raise InvalidSql instead of returning NULL silently.
-query TTTTT nosort
-SELECT JSON_EXTRACT_STRING('{"a.b":1,"x":{"a\"b":2,"c\\d":3}}', '$."a.b"'),
+query TTTT nosort
+SELECT VARIANT_GET_STR('{"a.b":1,"x":{"a\"b":2,"c\\d":3}}', '$."a.b"'),
        VARIANT_GET_STR(PARSE_JSON('{"a.b":1,"x":{"a\"b":2,"c\\d":3}}'), '$.x."a\"b"'),
-       JSON_EXTRACT_STRING('{"a.b":1,"x":{"a\"b":2,"c\\d":3}}', '$.x."c\\d"'),
-       JSON_EXTRACT_SCALAR('{"a.b":1}', '$."a.b"'),
+       VARIANT_GET_STR('{"a.b":1,"x":{"a\"b":2,"c\\d":3}}', '$.x."c\\d"'),
        '{"a.b":1}' ->> '$."a.b"'
 ----
-1 2 3 1 1
+1 2 3 1
 
 statement error InvalidSql
 SELECT JSON_EXTRACT('{"a":1}', '$.')
 
 statement error InvalidSql
-SELECT JSON_EXTRACT_STRING('{"a":1}', '$."unterminated')
+SELECT VARIANT_GET_STR('{"a":1}', '$."unterminated')
 
 statement error InvalidSql
 SELECT VARIANT_GET(PARSE_JSON('{"a":1}'), '$."a"b')

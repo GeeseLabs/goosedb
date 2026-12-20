@@ -21,15 +21,18 @@ use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
+use goose_vector::BooleanType;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteType;
 use goose_vector::Decimal128;
 use goose_vector::Decimal128Type;
 use goose_vector::DecimalMeta;
+use goose_vector::Float32Type;
 use goose_vector::Float64;
 use goose_vector::Float64Type;
 use goose_vector::Int32;
 use goose_vector::Int32Type;
+use goose_vector::Int64;
 use goose_vector::Int64Type;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -41,6 +44,8 @@ use crate::eval_binary as vec_eval_binary;
 use crate::eval_unary_neg as vec_eval_unary_neg;
 use crate::vectorize::vectorize_1;
 use crate::vectorize::vectorize_1_fallible;
+use crate::vectorize::vectorize_1_nullable;
+use crate::vectorize::vectorize_2;
 use crate::vectorize::vectorize_2_fallible;
 
 /// Evaluates binary arithmetic (`+`, `-`, `*`, `/`, `%`) respecting `active` lanes.
@@ -650,6 +655,286 @@ fn eval_extrema(
     })
 }
 
+fn zero_scalar_for(dt: &DataType) -> exn::Result<ScalarValue, FunctionError> {
+    Ok(match dt {
+        DataType::Null | DataType::Int64 => ScalarValue::Int64(0),
+        DataType::Int8 => ScalarValue::Int8(0),
+        DataType::Int16 => ScalarValue::Int16(0),
+        DataType::Int32 => ScalarValue::Int32(0),
+        DataType::UInt8 => ScalarValue::UInt8(0),
+        DataType::UInt16 => ScalarValue::UInt16(0),
+        DataType::UInt32 => ScalarValue::UInt32(0),
+        DataType::UInt64 => ScalarValue::UInt64(0),
+        DataType::Float32 => ScalarValue::Float32(0.0),
+        DataType::Float64 => ScalarValue::Float64(0.0),
+        DataType::Decimal(p, s) => ScalarValue::Decimal128(0, *p, *s),
+        other => exn::bail!(FunctionError::type_mismatch(format!(
+            "ZEROIFNULL expects a numeric argument, got {other}"
+        ))),
+    })
+}
+
+fn eval_zero_if_null(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    let dt = arg.data_type();
+    if dt == DataType::Null {
+        return Ok(Vector::new_constant(ScalarValue::Int64(0), len));
+    }
+    if let Vector::Constant(c) = arg {
+        return if c.value().is_null() {
+            Ok(Vector::new_constant(zero_scalar_for(&dt)?, len))
+        } else {
+            Ok(arg.clone())
+        };
+    }
+    if !arg.may_have_nulls() {
+        return mask_vector(arg, active);
+    }
+    goose_vector::with_number_types!(|T| {
+        if dt == <T as ConcreteType>::default_data_type() {
+            let input = arg.view::<T>().expect("numeric type");
+            let mut builder = <T as ConcreteType>::Builder::with_capacity(len);
+            for row in 0..len {
+                if active.is_some_and(|sel| !sel.is_selected(row)) {
+                    builder.append_null();
+                } else {
+                    builder.append(input.get(row).unwrap_or_default());
+                }
+            }
+            return Ok(Vector::Flat(builder.finish()));
+        }
+    });
+    if let DataType::Decimal(p, s) = dt {
+        let input = arg.view::<Decimal128Type>().expect("decimal type");
+        let mut builder = <Decimal128Type as ConcreteType>::Builder::with_capacity_and_meta(
+            len,
+            DecimalMeta::new(p, s),
+        );
+        for row in 0..len {
+            if active.is_some_and(|sel| !sel.is_selected(row)) {
+                builder.append_null();
+            } else {
+                builder.append(input.get(row).unwrap_or(Decimal128(0)));
+            }
+        }
+        return Ok(Vector::Flat(builder.finish()));
+    }
+    exn::bail!(FunctionError::type_mismatch(format!(
+        "ZEROIFNULL expects a numeric argument, got {dt}"
+    )))
+}
+
+fn eval_null_if_zero(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    let dt = arg.data_type();
+    if dt == DataType::Null || matches!(arg, Vector::Constant(c) if c.value().is_null()) {
+        return Ok(Vector::new_null(dt, len));
+    }
+    goose_vector::with_number_types!(|T| {
+        if dt == <T as ConcreteType>::default_data_type() {
+            let input = arg.view::<T>().expect("numeric type");
+            return Ok(vectorize_1_nullable::<T, T, _>(input, active, (), |v| {
+                let v = v?;
+                let zero = <T as ConcreteType>::Datum::default();
+                (v.0 != zero.0).then_some(v)
+            }));
+        }
+    });
+    if let DataType::Decimal(p, s) = dt {
+        let input = arg.view::<Decimal128Type>().expect("decimal type");
+        return Ok(vectorize_1_nullable::<Decimal128Type, Decimal128Type, _>(
+            input,
+            active,
+            DecimalMeta::new(p, s),
+            |v| {
+                let v = v?;
+                (v.0 != 0).then_some(v)
+            },
+        ));
+    }
+    exn::bail!(FunctionError::type_mismatch(format!(
+        "NULLIFZERO expects a numeric argument, got {dt}"
+    )))
+}
+
+fn eval_float_predicate(
+    arg: &Vector,
+    active: Option<&SelectivityVector>,
+    len: usize,
+    is_nan: bool,
+) -> exn::Result<Vector, FunctionError> {
+    let dt = arg.data_type();
+    if dt == DataType::Null || matches!(arg, Vector::Constant(c) if c.value().is_null()) {
+        return Ok(Vector::new_null(DataType::Boolean, len));
+    }
+    match dt {
+        DataType::Float32 => {
+            let input = arg.view::<Float32Type>().expect("Float32");
+            Ok(vectorize_1::<Float32Type, BooleanType, _>(
+                input,
+                active,
+                (),
+                |x| {
+                    if is_nan {
+                        x.0.is_nan()
+                    } else {
+                        x.0.is_infinite()
+                    }
+                },
+            ))
+        }
+        DataType::Float64 => {
+            let input = arg.view::<Float64Type>().expect("Float64");
+            Ok(vectorize_1::<Float64Type, BooleanType, _>(
+                input,
+                active,
+                (),
+                |x| {
+                    if is_nan {
+                        x.0.is_nan()
+                    } else {
+                        x.0.is_infinite()
+                    }
+                },
+            ))
+        }
+        dt if dt.is_numeric() => {
+            if !arg.may_have_nulls() {
+                return Ok(Vector::new_constant(ScalarValue::Boolean(false), len));
+            }
+            let nulls = arg.null_bitmap();
+            let mut builder = <BooleanType as ConcreteType>::Builder::with_capacity(len);
+            for row in 0..len {
+                if active.is_none_or(|sel| sel.is_selected(row))
+                    && nulls.as_ref().is_none_or(|m| m.is_set(row))
+                {
+                    builder.append(false);
+                } else {
+                    builder.append_null();
+                }
+            }
+            Ok(Vector::Flat(builder.finish()))
+        }
+        other => exn::bail!(FunctionError::type_mismatch(format!(
+            "{} expects a numeric argument, got {other}",
+            if is_nan { "IS_NAN" } else { "IS_INF" }
+        ))),
+    }
+}
+
+fn width_bucket_one(x: f64, b1: f64, b2: f64, count: i64) -> exn::Result<Int64, FunctionError> {
+    if count <= 0 {
+        exn::bail!(FunctionError::invalid_sql(
+            "WIDTH_BUCKET count must be positive"
+        ));
+    }
+    if !b1.is_finite() || !b2.is_finite() || b1 == b2 {
+        exn::bail!(FunctionError::invalid_sql(
+            "WIDTH_BUCKET bounds must be finite and distinct"
+        ));
+    }
+    if b1 < b2 {
+        if x.is_nan() || x >= b2 {
+            let hi = count
+                .checked_add(1)
+                .ok_or_else(|| FunctionError::overflow("WIDTH_BUCKET overflow"))?;
+            return Ok(Int64(hi));
+        }
+        if x < b1 {
+            return Ok(Int64(0));
+        }
+        let span = b2 - b1;
+        let ratio = if span.is_finite() {
+            (x - b1) / span
+        } else {
+            (x * 0.5 - b1 * 0.5) / (b2 * 0.5 - b1 * 0.5)
+        };
+        let bucket = ((ratio * (count as f64)).floor() as i64)
+            .saturating_add(1)
+            .clamp(1, count);
+        Ok(Int64(bucket))
+    } else {
+        if x.is_nan() || x > b1 {
+            return Ok(Int64(0));
+        }
+        if x <= b2 {
+            let hi = count
+                .checked_add(1)
+                .ok_or_else(|| FunctionError::overflow("WIDTH_BUCKET overflow"))?;
+            return Ok(Int64(hi));
+        }
+        let span = b1 - b2;
+        let ratio = if span.is_finite() {
+            (b1 - x) / span
+        } else {
+            (b1 * 0.5 - x * 0.5) / (b1 * 0.5 - b2 * 0.5)
+        };
+        let bucket = ((ratio * (count as f64)).floor() as i64)
+            .saturating_add(1)
+            .clamp(1, count);
+        Ok(Int64(bucket))
+    }
+}
+
+fn eval_width_bucket(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    let invalid = || FunctionError::type_mismatch("Invalid arguments for WIDTH_BUCKET");
+    let xs = args[0].view::<Float64Type>().ok_or_else(invalid)?;
+    let b1s = args[1].view::<Float64Type>().ok_or_else(invalid)?;
+    let b2s = args[2].view::<Float64Type>().ok_or_else(invalid)?;
+    let counts = args[3].view::<Int64Type>().ok_or_else(invalid)?;
+    if args.iter().all(|v| matches!(v, Vector::Constant(_))) {
+        let Some(((x, b1), (b2, c))) = xs.get(0).zip(b1s.get(0)).zip(b2s.get(0).zip(counts.get(0)))
+        else {
+            return Ok(Vector::new_null(DataType::Int64, len));
+        };
+        let res = width_bucket_one(x.0, b1.0, b2.0, c.0)?;
+        return Ok(Vector::new_constant(ScalarValue::Int64(res.0), len));
+    }
+    let mut builder = <Int64Type as ConcreteType>::Builder::with_capacity(len);
+    for row in 0..len {
+        if active.is_some_and(|sel| !sel.is_selected(row)) {
+            builder.append_null();
+            continue;
+        }
+        let Some(((x, b1), (b2, c))) = xs
+            .get(row)
+            .zip(b1s.get(row))
+            .zip(b2s.get(row).zip(counts.get(row)))
+        else {
+            builder.append_null();
+            continue;
+        };
+        builder.append(width_bucket_one(x.0, b1.0, b2.0, c.0)?);
+    }
+    Ok(Vector::Flat(builder.finish()))
+}
+
+fn eval_random(active: Option<&SelectivityVector>, len: usize) -> Vector {
+    let mut rng =
+        crate::crypto::BatchRng::new(goose_ir::runtime::EntropyDomain::Named("sql_random"));
+    let mut builder = <Float64Type as ConcreteType>::Builder::with_capacity(len);
+    const SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
+    for row in 0..len {
+        if active.is_some_and(|sel| !sel.is_selected(row)) {
+            builder.append_null();
+        } else {
+            let value = ((rng.next_u64() >> 11) as f64) * SCALE;
+            builder.append(Float64(value));
+        }
+    }
+    Vector::Flat(builder.finish())
+}
+
 pub(crate) fn eval_numeric_func(
     func: ScalarFunc,
     args: &[&Vector],
@@ -661,6 +946,24 @@ pub(crate) fn eval_numeric_func(
     if len == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
         return Ok(Vector::new_null(out_type.clone(), len));
     }
+    if func == Pi {
+        return Ok(Vector::new_constant(
+            ScalarValue::Float64(std::f64::consts::PI),
+            len,
+        ));
+    }
+    if func == Random {
+        return Ok(eval_random(active, len));
+    }
+    if func == ZeroIfNull {
+        return eval_zero_if_null(args[0], active, len);
+    }
+    if func == NullIfZero {
+        return eval_null_if_zero(args[0], active, len);
+    }
+    if matches!(func, IsNan | IsInf) {
+        return eval_float_predicate(args[0], active, len, func == IsNan);
+    }
     if matches!(func, Greatest | Least) {
         return eval_extrema(args, active, out_type, len, func == Greatest);
     }
@@ -668,6 +971,9 @@ pub(crate) fn eval_numeric_func(
         v.data_type() == DataType::Null || matches!(v, Vector::Constant(c) if c.value().is_null())
     }) {
         return Ok(Vector::new_null(out_type.clone(), len));
+    }
+    if func == WidthBucket {
+        return eval_width_bucket(args, active, len);
     }
     let arg = args[0];
     let dt = arg.data_type();
@@ -749,6 +1055,48 @@ pub(crate) fn eval_numeric_func(
             },
         );
     }
+    if func == Log {
+        let value = args[1].view::<Float64Type>().ok_or_else(invalid)?;
+        return vectorize_2_fallible::<Float64Type, Float64Type, Float64Type, _>(
+            input,
+            value,
+            active,
+            (),
+            |Float64(base), Float64(x)| {
+                if base <= 0.0 || base == 1.0 {
+                    exn::bail!(FunctionError::invalid_sql(
+                        "LOG base must be positive and not equal to 1"
+                    ));
+                }
+                if x <= 0.0 {
+                    exn::bail!(FunctionError::invalid_sql(
+                        "LOG expects a positive argument"
+                    ));
+                }
+                Ok(Float64(x.log(base)))
+            },
+        );
+    }
+    if func == Div0 {
+        let divisor = args[1].view::<Float64Type>().ok_or_else(invalid)?;
+        return Ok(vectorize_2::<Float64Type, Float64Type, Float64Type, _>(
+            input,
+            divisor,
+            active,
+            (),
+            |Float64(a), Float64(b)| Float64(if b == 0.0 { 0.0 } else { a / b }),
+        ));
+    }
+    if func == Atan2 {
+        let x = args[1].view::<Float64Type>().ok_or_else(invalid)?;
+        return Ok(vectorize_2::<Float64Type, Float64Type, Float64Type, _>(
+            input,
+            x,
+            active,
+            (),
+            |Float64(y), Float64(x)| Float64(y.atan2(x)),
+        ));
+    }
     vectorize_1_fallible::<Float64Type, Float64Type, _>(input, active, (), |Float64(x)| {
         Ok(Float64(match func {
             Sqrt if x < 0.0 => exn::bail!(FunctionError::invalid_sql(
@@ -757,11 +1105,25 @@ pub(crate) fn eval_numeric_func(
             Ln | Log10 | Log2 if x <= 0.0 => exn::bail!(FunctionError::invalid_sql(format!(
                 "{func} expects a positive argument"
             ))),
+            Asin | Acos if !x.is_nan() && !(-1.0..=1.0).contains(&x) => {
+                exn::bail!(FunctionError::invalid_sql(format!(
+                    "{func} expects an argument in [-1, 1]"
+                )))
+            }
             Sqrt => x.sqrt(),
+            Cbrt => x.cbrt(),
             Exp => x.exp(),
             Ln => x.ln(),
             Log10 => x.log10(),
             Log2 => x.log2(),
+            Sin => x.sin(),
+            Cos => x.cos(),
+            Tan => x.tan(),
+            Asin => x.asin(),
+            Acos => x.acos(),
+            Atan => x.atan(),
+            Degrees => x.to_degrees(),
+            Radians => x.to_radians(),
             _ => exn::bail!(invalid()),
         }))
     })

@@ -426,6 +426,17 @@ impl SqlBinder<'_> {
                     })
                 }
             }
+            ExprKind::AtTimeZone {
+                timestamp,
+                time_zone,
+            } => {
+                let ts = self.lower_expr(timestamp, scope, aliases)?;
+                let tz = self.lower_expr(time_zone, scope, aliases)?;
+                Ok(UntypedExpr::ScalarFunction {
+                    func: ScalarFunc::ConvertTimezone,
+                    args: vec![tz, ts],
+                })
+            }
             ExprKind::IsNull(inner) => Ok(UntypedExpr::IsNull(Box::new(
                 self.lower_expr(inner, scope, aliases)?,
             ))),
