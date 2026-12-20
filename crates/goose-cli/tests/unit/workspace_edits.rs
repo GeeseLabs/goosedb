@@ -270,3 +270,104 @@ fn parse_http_error_preserves_long_messages_and_error_detail() {
     assert_eq!(empty_err.code, goose_ir::ErrorCode::Expired);
     assert_eq!(empty_err.message, "Job results expired");
 }
+
+#[test]
+fn catalog_qualified_views_pass_through_and_attach_rejects_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let parquet = dir.path().join("orders.parquet");
+    std::fs::write(&parquet, b"PAR1").unwrap();
+
+    let base = WorkspaceSpec::default();
+    let mut layers = api::workspace::SessionSettings::default();
+    let mut out = Vec::new();
+
+    // Catalog-qualified CREATE VIEW / DROP VIEW and DDL variants must pass through to SQL engine.
+    for sql in [
+        "CREATE VIEW mart.default.kpi_summary AS SELECT 1 AS n",
+        "CREATE VIEW IF NOT EXISTS local_v AS SELECT 1 AS n",
+        "CREATE OR REPLACE VIEW local_v AS SELECT 1 AS n",
+        "DROP VIEW mart.default.kpi_summary",
+        "DROP VIEW IF EXISTS missing_view",
+    ] {
+        let handled = api::workspace::edit(
+            sql,
+            &base,
+            &base,
+            &mut layers,
+            goose_io::workspace::TrustPosture::TrustedHost,
+            &mut out,
+            |_| panic!("should not rewrite workspace for '{sql}'"),
+        )
+        .unwrap();
+        assert!(!handled, "expected SQL engine passthrough for '{sql}'");
+    }
+
+    // Simple unqualified workspace CREATE VIEW / DROP VIEW still edits workspace.
+    let mut updated = None;
+    let handled = api::workspace::edit(
+        "CREATE VIEW v_local AS SELECT 1 AS n",
+        &base,
+        &base,
+        &mut layers,
+        goose_io::workspace::TrustPosture::TrustedHost,
+        &mut out,
+        |spec| {
+            updated = Some(spec);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(handled);
+    let with_view = updated.expect("workspace updated with local view");
+    assert!(with_view.views.contains_key("v_local"));
+
+    // ATTACH on a single regular file must fail with an actionable hint.
+    let attach_sql = format!("ATTACH '{}' AS orders", parquet.display());
+    let err = api::workspace::edit(
+        &attach_sql,
+        &base,
+        &base,
+        &mut layers,
+        goose_io::workspace::TrustPosture::TrustedHost,
+        &mut out,
+        |_| panic!("must not accept single file in ATTACH"),
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("not a single file") && err.message.contains("CREATE VIEW orders"),
+        "unexpected ATTACH error: {}",
+        err.message
+    );
+}
+
+#[test]
+fn agent_diagnostic_classifies_workspace_env_and_quota_exceeded() {
+    let env_err = api::error::CliError::auth_required(
+        "Missing workspace environment variable 'AWS_ACCESS_KEY_ID' for [auth.s3_prod]",
+    );
+    let env_json: Value =
+        serde_json::from_str(&api::diagnostic::format_agent_error(&env_err)).unwrap();
+    assert_eq!(env_json["error"]["code"], "auth_required");
+    assert!(
+        env_json["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("environment variable"),
+        "{env_json}"
+    );
+
+    let quota_err = api::error::CliError::new(
+        goose_ir::ErrorCode::QuotaExceeded,
+        "Estimated scan of 20000000 bytes exceeds max_scan_bytes 1048576",
+    );
+    let quota_json: Value =
+        serde_json::from_str(&api::diagnostic::format_agent_error(&quota_err)).unwrap();
+    assert_eq!(quota_json["error"]["code"], "quota_exceeded");
+    assert!(
+        quota_json["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("quota"),
+        "{quota_json}"
+    );
+}

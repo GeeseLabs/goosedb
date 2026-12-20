@@ -341,10 +341,13 @@ impl QueryPreview {
                     .remaining()
                     .filter(|&cap| self.known_bytes > u128::from(cap))
                 {
-                    exn::bail!(ControlError::invalid_sql(format!(
-                        "Estimated scan of {} bytes exceeds max_scan_bytes {cap}",
-                        self.known_bytes
-                    )));
+                    exn::bail!(ControlError::new(
+                        ErrorCode::QuotaExceeded,
+                        format!(
+                            "Estimated scan of {} bytes exceeds max_scan_bytes {cap}",
+                            self.known_bytes
+                        ),
+                    ));
                 }
                 self.bytes = self
                     .bytes
@@ -1208,9 +1211,10 @@ impl ControlPlane {
     ) -> exn::Result<(AdmissionPlan, crate::routing::WorkerDemand), ControlError> {
         let bytes = prepared.bytes();
         if let Some(cap) = cap.filter(|&cap| bytes > cap) {
-            exn::bail!(ControlError::invalid_sql(format!(
-                "Estimated scan of {bytes} bytes exceeds max_scan_bytes {cap}"
-            )));
+            exn::bail!(ControlError::new(
+                ErrorCode::QuotaExceeded,
+                format!("Estimated scan of {bytes} bytes exceeds max_scan_bytes {cap}"),
+            ));
         }
         let sources = state.session.effective_catalog();
         let need = match &mut prepared {

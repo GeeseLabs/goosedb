@@ -199,13 +199,30 @@ fn validate_section_patches(
                     "auth",
                     "read_only",
                     "limits",
+                    "allow_roles",
+                    "write_roles",
                 ],
                 Some("remote") => &["type", "compute", "connection", "read_only"],
-                Some("iceberg" | "iceberg-s3" | "iceberg_s3" | "directory") => {
-                    &["type", "uri", "auth", "read_only", "limits"]
-                }
+                Some("iceberg" | "iceberg-s3" | "iceberg_s3" | "directory") => &[
+                    "type",
+                    "uri",
+                    "auth",
+                    "read_only",
+                    "limits",
+                    "allow_roles",
+                    "write_roles",
+                ],
                 Some("sample") => &["type", "dataset", "sf", "seed"],
-                Some("plugin") => &["type", "driver", "uri", "auth", "read_only", "options"],
+                Some("plugin") => &[
+                    "type",
+                    "driver",
+                    "uri",
+                    "auth",
+                    "read_only",
+                    "options",
+                    "allow_roles",
+                    "write_roles",
+                ],
                 Some(_) => {
                     return Err(IoError::invalid_sql(
                         "unknown field in catalog profile patch",
@@ -220,6 +237,8 @@ fn validate_section_patches(
                     "auth",
                     "read_only",
                     "limits",
+                    "allow_roles",
+                    "write_roles",
                     "dataset",
                     "sf",
                     "seed",

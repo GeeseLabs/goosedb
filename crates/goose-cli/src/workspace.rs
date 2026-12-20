@@ -240,10 +240,15 @@ fn change_catalog(text: &str, next: &mut WorkspaceSpec) -> exn::Result<bool, Cli
         let uri = if uri.contains("://") {
             uri.clone()
         } else {
-            std::path::absolute(uri)
-                .map_err(|_| CliError::invalid_arg("Invalid catalog path"))?
-                .to_string_lossy()
-                .into_owned()
+            let absolute = std::path::absolute(uri)
+                .map_err(|_| CliError::invalid_arg("Invalid catalog path"))?;
+            if goose_ir::GlobalContext::current().host_file_is_regular(&absolute) {
+                let display = absolute.to_string_lossy();
+                exn::bail!(CliError::invalid_arg(format!(
+                    "ATTACH expects a catalog directory or URI, not a single file ('{display}'). Query the file directly or run CREATE VIEW {name} AS SELECT * FROM '{display}'."
+                )));
+            }
+            absolute.to_string_lossy().into_owned()
         };
         let mount = goose_io::mounts::MountSpec::new(
             &uri,
@@ -269,12 +274,23 @@ fn change_catalog(text: &str, next: &mut WorkspaceSpec) -> exn::Result<bool, Cli
             next.defaults.database = None;
         }
     } else if let Some(args) = keyword(text, "create").and_then(|rest| keyword(rest, "view")) {
+        // Only intercept simple unqualified workspace views (`CREATE VIEW v AS <query>`).
+        // Catalog-qualified views (`mart.default.v`), `IF NOT EXISTS`, column lists, and
+        // `OR REPLACE` pass directly to the SQL engine so persisted Iceberg/catalog views work.
         let Some((name, sql)) = args
             .split_once(char::is_whitespace)
             .and_then(|(name, rest)| keyword(rest, "as").map(|sql| (name, sql)))
         else {
-            exn::bail!(CliError::invalid_arg("Expected CREATE VIEW name AS query"));
+            return Ok(false);
         };
+        if name.contains(['.', '/', '\\', ':', '\0', '(', ')'])
+            || name.eq_ignore_ascii_case("if")
+            || name.eq_ignore_ascii_case("or")
+            || name.eq_ignore_ascii_case("temp")
+            || name.eq_ignore_ascii_case("temporary")
+        {
+            return Ok(false);
+        }
         if next.views.contains_key(name) {
             exn::bail!(CliError::invalid_arg(format!("View {name} already exists")));
         }
@@ -286,9 +302,12 @@ fn change_catalog(text: &str, next: &mut WorkspaceSpec) -> exn::Result<bool, Cli
             },
         );
     } else if let Some(name) = keyword(text, "drop").and_then(|rest| keyword(rest, "view")) {
-        if next.views.remove(name).is_none() {
-            exn::bail!(CliError::invalid_arg(format!("Unknown view {name}")));
+        // Only intercept existing unqualified workspace views; forward catalog views and
+        // `DROP VIEW IF EXISTS ...` directly to the SQL engine.
+        if name.contains(['.', '/', '\\', ':', '\0']) || !next.views.contains_key(name) {
+            return Ok(false);
         }
+        next.views.remove(name);
     } else {
         return Ok(false);
     }

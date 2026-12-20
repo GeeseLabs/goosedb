@@ -330,7 +330,32 @@ pub enum CatalogSpec {
     },
 }
 
+impl AuthSpec {
+    pub fn has_scope(&self) -> bool {
+        match self {
+            Self::S3 { scope, .. }
+            | Self::AwsChain { scope, .. }
+            | Self::OidcSts { scope, .. }
+            | Self::Gcs { scope, .. }
+            | Self::Azure { scope, .. }
+            | Self::OAuth2 { scope, .. }
+            | Self::Passthrough { scope, .. } => scope.is_some(),
+            Self::Bearer { .. } => false,
+        }
+    }
+}
+
 impl CatalogSpec {
+    pub fn auth(&self) -> Option<&str> {
+        match self {
+            Self::IcebergRest { auth, .. }
+            | Self::Iceberg { auth, .. }
+            | Self::Directory { auth, .. }
+            | Self::Plugin { auth, .. } => auth.as_deref(),
+            Self::Sample { .. } | Self::Remote { .. } => None,
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
         match self {
             Self::IcebergRest { read_only, .. }
@@ -535,6 +560,17 @@ impl CatalogSpec {
 }
 
 impl WorkspaceSpec {
+    /// Returns true when an `[auth.<name>]` entry is active in this resolved workspace:
+    /// either referenced by an active catalog/table mount or carrying a URI `scope`.
+    pub fn is_auth_active(&self, name: &str, auth: &AuthSpec) -> bool {
+        auth.has_scope()
+            || self.catalogs.values().any(|c| c.auth() == Some(name))
+            || self
+                .tables
+                .values()
+                .any(|t| t.auth.as_deref() == Some(name))
+    }
+
     pub fn parse(text: &str) -> exn::Result<Self, crate::IoError> {
         parse_str(text, WorkspaceFormat::sniff(text))
     }

@@ -876,7 +876,7 @@ impl ControlPlane {
                 .filter(|spec| spec.format != SinkFormat::Memory);
             if max_scan_bytes.is_some_and(|cap| est_bytes > cap) {
                 exn::bail!(ControlError::new(
-                    ErrorCode::InvalidSql,
+                    ErrorCode::QuotaExceeded,
                     format!(
                         "Estimated scan of {est_bytes} bytes exceeds max_scan_bytes {}",
                         max_scan_bytes.unwrap()
