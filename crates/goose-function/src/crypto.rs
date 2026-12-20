@@ -103,10 +103,11 @@ fn xxh64_scalar(value: &ScalarValue) -> u64 {
         ScalarValue::UInt64(v) => xxh64(&v.to_le_bytes(), 0),
         ScalarValue::Float32(v) => xxh64(&canonical_f32_bits(*v).to_le_bytes(), 0),
         ScalarValue::Float64(v) => xxh64(&canonical_f64_bits(*v).to_le_bytes(), 0),
-        ScalarValue::Decimal128(v, p, s) => {
+        ScalarValue::Decimal128(v, _, s) => {
+            let (nv, ns) = goose_ir::decimal::normalize(*v, *s);
             let mut h = Xxh64::with_seed(0);
-            h.update(&v.to_le_bytes());
-            h.update(&[*p, *s as u8]);
+            h.update(&nv.to_le_bytes());
+            h.update(&[ns as u8]);
             h.digest()
         }
         ScalarValue::Date32(v) => xxh64(&i64::from(*v).to_le_bytes(), 0),
@@ -165,7 +166,9 @@ pub fn eval_xxhash64(
         for arg in &args[1..] {
             acc = combine_xxh64(acc, xxh64_cell(arg, 0));
         }
-        return Ok(Vector::new_constant(ScalarValue::Int64(acc as i64), len));
+        return Vector::new_constant(ScalarValue::Int64(acc as i64), len)
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
     }
     let mut builder = <Int64Type as goose_vector::ConcreteType>::Builder::with_capacity(len);
     for row in 0..len {
@@ -380,7 +383,9 @@ fn eval_bytes_to_utf8(
             ))),
         };
         transform(bytes, &mut scratch)?;
-        return Ok(Vector::new_constant(ScalarValue::Utf8(scratch), len));
+        return Vector::new_constant(ScalarValue::Utf8(scratch), len)
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
     }
     let mut out = StringViewBuilder::try_with_capacity(len).map_err(FunctionError::from_vector)?;
     match arg.data_type() {
@@ -492,7 +497,9 @@ pub fn eval_base64_decode(
             ))),
         };
         return match BASE64_STANDARD.decode_vec(text, &mut scratch) {
-            Ok(()) => Ok(Vector::new_constant(ScalarValue::Binary(scratch), len)),
+            Ok(()) => Vector::new_constant(ScalarValue::Binary(scratch), len)
+                .with_active_rows(active.and_then(SelectivityVector::bitmap))
+                .map_err(FunctionError::from_vector),
             Err(_) if try_mode => Ok(Vector::new_null(DataType::Binary, len)),
             Err(_) => exn::bail!(FunctionError::invalid_sql("Invalid base64 input")),
         };

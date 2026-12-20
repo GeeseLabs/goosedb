@@ -681,13 +681,13 @@ fn eval_zero_if_null(
 ) -> exn::Result<Vector, FunctionError> {
     let dt = arg.data_type();
     if dt == DataType::Null {
-        return Ok(Vector::new_constant(ScalarValue::Int64(0), len));
+        return mask_vector(&Vector::new_constant(ScalarValue::Int64(0), len), active);
     }
     if let Vector::Constant(c) = arg {
         return if c.value().is_null() {
-            Ok(Vector::new_constant(zero_scalar_for(&dt)?, len))
+            mask_vector(&Vector::new_constant(zero_scalar_for(&dt)?, len), active)
         } else {
-            Ok(arg.clone())
+            mask_vector(arg, active)
         };
     }
     if !arg.may_have_nulls() {
@@ -806,7 +806,10 @@ fn eval_float_predicate(
         }
         dt if dt.is_numeric() => {
             if !arg.may_have_nulls() {
-                return Ok(Vector::new_constant(ScalarValue::Boolean(false), len));
+                return mask_vector(
+                    &Vector::new_constant(ScalarValue::Boolean(false), len),
+                    active,
+                );
             }
             let nulls = arg.null_bitmap();
             let mut builder = <BooleanType as ConcreteType>::Builder::with_capacity(len);
@@ -898,7 +901,10 @@ fn eval_width_bucket(
             return Ok(Vector::new_null(DataType::Int64, len));
         };
         let res = width_bucket_one(x.0, b1.0, b2.0, c.0)?;
-        return Ok(Vector::new_constant(ScalarValue::Int64(res.0), len));
+        return mask_vector(
+            &Vector::new_constant(ScalarValue::Int64(res.0), len),
+            active,
+        );
     }
     let mut builder = <Int64Type as ConcreteType>::Builder::with_capacity(len);
     for row in 0..len {
@@ -947,10 +953,10 @@ pub(crate) fn eval_numeric_func(
         return Ok(Vector::new_null(out_type.clone(), len));
     }
     if func == Pi {
-        return Ok(Vector::new_constant(
-            ScalarValue::Float64(std::f64::consts::PI),
-            len,
-        ));
+        return mask_vector(
+            &Vector::new_constant(ScalarValue::Float64(std::f64::consts::PI), len),
+            active,
+        );
     }
     if func == Random {
         return Ok(eval_random(active, len));

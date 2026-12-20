@@ -1090,7 +1090,7 @@ fn numeric_range_matches_row_oracle() {
 #[test]
 fn null_safe_hash_join_matches_row_oracle_and_spills() {
     let sql = "
-        SELECT l.tag, r.tag, TRY(12 / (l.tag - 2))
+        SELECT l.tag, r.tag, 12 / NULLIFZERO(l.tag - 2)
         FROM (
             VALUES (CAST('NaN' AS DOUBLE), 1), (CAST('-0.0' AS DOUBLE), 2), (NULL, 3)
         ) AS l(k, tag)

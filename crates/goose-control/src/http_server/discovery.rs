@@ -489,7 +489,9 @@ fn functions(search: &str, offset: usize, limit: usize) -> HttpOut {
             | ScalarFunc::ExtractYear
             | ScalarFunc::ExtractMonth
             | ScalarFunc::ExtractDay
-            | ScalarFunc::ExtractEpoch => continue,
+            | ScalarFunc::ExtractEpoch
+            | ScalarFunc::JsonExtractString
+            | ScalarFunc::JsonExtractScalar => continue,
             ScalarFunc::DateBin | ScalarFunc::TimeBucket => {
                 add(sig.name, "scalar", "(interval, timestamp[, origin])")
             }

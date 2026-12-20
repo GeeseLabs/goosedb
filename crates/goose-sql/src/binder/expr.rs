@@ -430,12 +430,30 @@ impl SqlBinder<'_> {
                 timestamp,
                 time_zone,
             } => {
-                let ts = self.lower_expr(timestamp, scope, aliases)?;
-                let tz = self.lower_expr(time_zone, scope, aliases)?;
-                Ok(UntypedExpr::ScalarFunction {
-                    func: ScalarFunc::ConvertTimezone,
-                    args: vec![tz, ts],
-                })
+                let mut inner = timestamp.as_ref();
+                while let ExprKind::Nested(unwrapped) = &inner.kind {
+                    inner = unwrapped.as_ref();
+                }
+                if let ExprKind::AtTimeZone {
+                    timestamp: base_ts,
+                    time_zone: src_tz,
+                } = &inner.kind
+                {
+                    let src = self.lower_expr(src_tz, scope, aliases)?;
+                    let dst = self.lower_expr(time_zone, scope, aliases)?;
+                    let ts = self.lower_expr(base_ts, scope, aliases)?;
+                    Ok(UntypedExpr::ScalarFunction {
+                        func: ScalarFunc::ConvertTimezone,
+                        args: vec![src, dst, ts],
+                    })
+                } else {
+                    let ts = self.lower_expr(timestamp, scope, aliases)?;
+                    let tz = self.lower_expr(time_zone, scope, aliases)?;
+                    Ok(UntypedExpr::ScalarFunction {
+                        func: ScalarFunc::ConvertTimezone,
+                        args: vec![tz, ts],
+                    })
+                }
             }
             ExprKind::IsNull(inner) => Ok(UntypedExpr::IsNull(Box::new(
                 self.lower_expr(inner, scope, aliases)?,

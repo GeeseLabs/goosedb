@@ -401,3 +401,114 @@ fn div0_zeroifnull_nullifzero_and_width_bucket_edge_cases() {
         Some(ScalarValue::Float64(std::f64::consts::PI))
     );
 }
+
+#[test]
+fn xxhash64_normalizes_equal_decimals_and_constant_fast_paths_respect_active_mask() {
+    // Equal decimals with different precision/scale must hash identically.
+    let d1 = eval1(
+        ScalarFunc::Xxhash64,
+        &[ScalarValue::Decimal128(10, 10, 1)],
+        &DataType::Int64,
+    );
+    let d2 = eval1(
+        ScalarFunc::Xxhash64,
+        &[ScalarValue::Decimal128(100, 18, 2)],
+        &DataType::Int64,
+    );
+    assert_eq!(d1, d2);
+
+    let z1 = eval1(
+        ScalarFunc::Xxhash64,
+        &[ScalarValue::Decimal128(0, 5, 1)],
+        &DataType::Int64,
+    );
+    let z2 = eval1(
+        ScalarFunc::Xxhash64,
+        &[ScalarValue::Decimal128(0, 18, 4)],
+        &DataType::Int64,
+    );
+    assert_eq!(z1, z2);
+
+    // Direct kernel calls with constant inputs must still null inactive rows.
+    let active = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, true]));
+    let assert_masked = |vec: Vector| {
+        assert!(!vec.get_scalar(0).is_null());
+        assert!(vec.get_scalar(1).is_null());
+        assert!(!vec.get_scalar(2).is_null());
+    };
+
+    let c_utf8 = Vector::new_constant(ScalarValue::Utf8("aGVsbG8=".into()), 3);
+    assert_masked(
+        goose_function::crypto::eval_xxhash64(&[&c_utf8], Some(&active), &DataType::Int64, 3)
+            .unwrap(),
+    );
+    assert_masked(
+        goose_function::crypto::eval_md5(&[&c_utf8], Some(&active), &DataType::Utf8, 3).unwrap(),
+    );
+    assert_masked(
+        goose_function::crypto::eval_sha256(&[&c_utf8], Some(&active), &DataType::Utf8, 3).unwrap(),
+    );
+    assert_masked(
+        goose_function::crypto::eval_base64_encode(&[&c_utf8], Some(&active), &DataType::Utf8, 3)
+            .unwrap(),
+    );
+    assert_masked(
+        goose_function::crypto::eval_base64_decode(&[&c_utf8], Some(&active), 3, false).unwrap(),
+    );
+
+    let c_null = Vector::new_null(DataType::Null, 3);
+    let c_i32 = Vector::new_constant(ScalarValue::Int32(7), 3);
+    let c_f64 = Vector::new_constant(ScalarValue::Float64(5.0), 3);
+    let c_b1 = Vector::new_constant(ScalarValue::Float64(0.0), 3);
+    let c_b2 = Vector::new_constant(ScalarValue::Float64(10.0), 3);
+    let c_cnt = Vector::new_constant(ScalarValue::Int64(5), 3);
+    assert_masked(
+        reg()
+            .eval_scalar(
+                ScalarFunc::ZeroIfNull,
+                &[&c_null],
+                Some(&active),
+                &DataType::Int64,
+                3,
+            )
+            .unwrap(),
+    );
+    assert_masked(
+        reg()
+            .eval_scalar(
+                ScalarFunc::ZeroIfNull,
+                &[&c_i32],
+                Some(&active),
+                &DataType::Int32,
+                3,
+            )
+            .unwrap(),
+    );
+    assert_masked(
+        reg()
+            .eval_scalar(
+                ScalarFunc::IsNan,
+                &[&c_i32],
+                Some(&active),
+                &DataType::Boolean,
+                3,
+            )
+            .unwrap(),
+    );
+    assert_masked(
+        reg()
+            .eval_scalar(
+                ScalarFunc::WidthBucket,
+                &[&c_f64, &c_b1, &c_b2, &c_cnt],
+                Some(&active),
+                &DataType::Int64,
+                3,
+            )
+            .unwrap(),
+    );
+    assert_masked(
+        reg()
+            .eval_scalar(ScalarFunc::Pi, &[], Some(&active), &DataType::Float64, 3)
+            .unwrap(),
+    );
+}
