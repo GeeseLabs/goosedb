@@ -55,7 +55,8 @@ if TYPE_CHECKING:  # resolved lazily at runtime, but visible to type checkers
 
 apilevel = "2.0"
 threadsafety = 1
-paramstyle = "numeric"
+# Parameter placeholders use $1, $2, ... for positional sequences and $name for mappings.
+paramstyle = "numeric_dollar"
 
 __all__ = [
     "DataError",

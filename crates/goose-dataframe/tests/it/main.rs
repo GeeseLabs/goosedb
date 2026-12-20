@@ -36,13 +36,8 @@ pub(crate) mod prelude {
     pub use goose_dataframe::internal::*;
     pub use goose_dataframe::*;
     pub use goose_exec::ExecutionConfig;
-    pub use goose_io::ArrowArray;
-    pub use goose_io::ArrowArrayStream;
-    pub use goose_io::ArrowSchema;
     pub use goose_io::credentials::StorageCredentials;
-    pub use goose_ir::Schema;
     pub use goose_ir::SinkFormat;
-    pub use goose_vector::RowVector;
 }
 #[path = "../../../goose-test-utils/src/sql_fixture.rs"]
 pub mod sql_fixture;

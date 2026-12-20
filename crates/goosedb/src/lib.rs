@@ -14,7 +14,7 @@
 
 //! Minimal embedded Rust facade for GooseDB.
 //!
-//! This crate exposes only the seven core embedding types:
+//! The crate root exposes only the seven core embedding types:
 //!
 //! - [`Database`] and [`DatabaseOptions`]
 //! - [`Session`] and [`SessionOptions`]
@@ -22,17 +22,24 @@
 //! - [`ExecutionProgressSnapshot`]
 //! - [`Error`] (and convenience alias [`Result`])
 //!
+//! Supporting parameter, batch, schema, error-code, and Arrow C Stream types live under
+//! [`types`] so embedders only need to depend on `goosedb`.
+//!
 //! # Quick start
 //!
 //! ```rust
 //! use goosedb::Database;
 //! use goosedb::DatabaseOptions;
 //! use goosedb::SessionOptions;
+//! use goosedb::types::ScalarValue;
 //!
 //! # fn main() -> goosedb::Result<()> {
 //! let db = Database::open(":memory:", DatabaseOptions::default())?;
 //! let session = db.session(SessionOptions::default())?;
-//! let mut stream = session.query("SELECT 42 AS answer", &[])?;
+//! let mut stream = session.query(
+//!     "SELECT $answer AS answer",
+//!     &[("answer", ScalarValue::Int64(42))],
+//! )?;
 //! let batch = stream.next_batch()?.expect("one result batch");
 //! assert_eq!(batch.active_rows(), 1);
 //! # Ok(())
@@ -49,3 +56,21 @@ pub use goose_dataframe::SessionOptions;
 
 /// Convenience result alias for embedded GooseDB operations.
 pub type Result<T> = exn::Result<T, Error>;
+
+/// Supporting value, schema, error-code, and Arrow C Stream types used by [`Database`],
+/// [`Session`], and [`QueryStream`] signatures.
+pub mod types {
+    pub use exn::Exn;
+    pub use goose_dataframe::internal::ArrowArray;
+    pub use goose_dataframe::internal::ArrowArrayStream;
+    pub use goose_dataframe::internal::ArrowSchema;
+    pub use goose_dataframe::internal::DataType;
+    pub use goose_dataframe::internal::ErrorCode;
+    pub use goose_dataframe::internal::Field;
+    pub use goose_dataframe::internal::LocationPolicy;
+    pub use goose_dataframe::internal::RowVector;
+    pub use goose_dataframe::internal::ScalarValue;
+    pub use goose_dataframe::internal::Schema;
+    pub use goose_dataframe::internal::VariantValue;
+    pub use goose_dataframe::internal::Vector;
+}

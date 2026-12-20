@@ -151,7 +151,7 @@ class DatabaseTest(unittest.TestCase):
             self.assertIsNotNone(getattr(goose, name))
         self.assertEqual(goose.apilevel, "2.0")
         self.assertEqual(goose.threadsafety, 1)
-        self.assertEqual(goose.paramstyle, "numeric")
+        self.assertEqual(goose.paramstyle, "numeric_dollar")
         self.assertTrue(issubclass(goose.GooseError, goose.DatabaseError))
         self.assertTrue(issubclass(goose.DatabaseError, goose.Error))
         self.assertTrue(issubclass(goose.InterfaceError, goose.Error))
@@ -515,16 +515,26 @@ class DatabaseTest(unittest.TestCase):
             self.assertEqual(db.sql("SELECT sum(n) FROM frames").fetchall(), [(4,)])
 
     def test_positional_parameters_and_cursor_lifecycle(self):
-        from pygoose._params import prepare
+        from pygoose._params import prepare, referenced_params
         stmt = r"SELECT E'it\'s $1' AS v, arr[1:stop], $1 AS n"
         self.assertEqual(prepare(stmt, [4]), (stmt.replace("$1 AS n", " $1  AS n"), {"1": 4}))
         wrapped, _ = prepare("SELECT [$v, $v][1:stop]", {"v": date(2025, 1, 1)})
         self.assertEqual(wrapped.count("CAST($v AS DATE)"), 2)
         self.assertIn("[1:stop]", wrapped)
+        # Array slice syntax with a matching param name must not be flagged as a colon placeholder.
+        self.assertEqual(prepare("SELECT arr[1:stop], $stop", {"stop": 3}), ("SELECT arr[1:stop], $stop", {"stop": 3}))
         with self.assertRaises(ValueError):
             prepare("SELECT ?", [2])
         with self.assertRaises(ValueError):
             prepare("SELECT ? + $1", [2, 3])
+        with self.assertRaisesRegex(ValueError, r"use '\$1'"):
+            prepare("SELECT :1", [42])
+        with self.assertRaisesRegex(ValueError, r"use '\$d'"):
+            prepare("SELECT :d", {"d": date(2025, 1, 1)})
+        with self.assertRaisesRegex(ValueError, r"use '\$d'"):
+            prepare("SELECT :d", {"d": 1})
+        with self.assertRaisesRegex(ValueError, r"use '\$d'"):
+            referenced_params("SELECT :d", {"d": 1})
         self.assertEqual(goose.sql("SELECT 1+$1 AS result", [2]).fetchall(), [(3,)])
         with goose.connect() as db:
             with db.cursor() as cursor:

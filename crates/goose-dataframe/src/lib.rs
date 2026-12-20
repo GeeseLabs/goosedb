@@ -28,6 +28,19 @@ pub mod error;
 pub mod ffi;
 #[doc(hidden)]
 pub mod internal {
+    pub use goose_io::ArrowArray;
+    pub use goose_io::ArrowArrayStream;
+    pub use goose_io::ArrowSchema;
+    pub use goose_io::LocationPolicy;
+    pub use goose_ir::DataType;
+    pub use goose_ir::ErrorCode;
+    pub use goose_ir::Field;
+    pub use goose_ir::ScalarValue;
+    pub use goose_ir::Schema;
+    pub use goose_ir::VariantValue;
+    pub use goose_vector::RowVector;
+    pub use goose_vector::Vector;
+
     pub use crate::context::RuntimeContext;
     pub use crate::context::SampleLoadTable;
     pub use crate::context::SessionContext;

@@ -316,7 +316,12 @@ class FlockSession:
     def resume(self, job_id, *, coordinator_id):
         self._check_open()
         _validate_job_reference(job_id, coordinator_id)
-        remote = _connection(self._target, self.name, coordinator_id=coordinator_id)
+        remote = _connection(
+            self._target,
+            self.name,
+            coordinator_id=coordinator_id,
+            read_only=self._read_only,
+        )
         self._last_job = remote.resume(job_id, coordinator_id=coordinator_id)
         return self._last_job
 

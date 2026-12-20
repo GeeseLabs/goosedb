@@ -13,7 +13,7 @@ GooseDB embeds directly into host applications without IPC serialization or back
 
 ```rust
 use goosedb::{Database, DatabaseOptions, SessionOptions};
-use goose_ir::ScalarValue;
+use goosedb::types::ScalarValue;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open(":memory:", DatabaseOptions::default())?;
@@ -32,18 +32,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     })?;
 
-    let (batches, profile) = reader
-        .query(
-            "SELECT o_orderpriority, SUM(o_totalprice) FROM sample.tpch.orders WHERE o_orderstatus = $status GROUP BY 1",
-            &[("status", ScalarValue::Utf8("F".into()))],
-        )?
-        .collect_with_profile()?;
+    let mut stream = reader.query(
+        "SELECT o_orderpriority, SUM(o_totalprice) FROM sample.tpch.orders WHERE o_orderstatus = $status GROUP BY 1",
+        &[("status", ScalarValue::Utf8("F".into()))],
+    )?;
+    let mut rows = 0;
+    while let Some(batch) = stream.next_batch()? {
+        rows += batch.active_rows();
+    }
 
     println!(
-        "batches={}, rows_scanned={}, operators={}",
-        batches.len(),
+        "rows={}, rows_scanned={}",
+        rows,
         reader.progress().rows_scanned,
-        profile.len(),
     );
     Ok(())
 }

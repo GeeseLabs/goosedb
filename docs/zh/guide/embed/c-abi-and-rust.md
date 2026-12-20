@@ -13,7 +13,7 @@ Rust 嵌入推荐使用极简的 7 类型门面 crate **`goosedb`**（`Database`
 
 ```rust
 use goosedb::{Database, DatabaseOptions, SessionOptions};
-use goose_ir::ScalarValue;
+use goosedb::types::ScalarValue;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open("./demo.goose", DatabaseOptions::default())?;
@@ -26,9 +26,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 2. 通过可写会话初始化示例表
     let writer = db.session(SessionOptions::default())?;
-    writer
-        .execute_sql_script("CALL dbgen(sf = 0.01)")?
-        .collect_with_profile()?;
+    let mut init = writer.execute_sql_script("CALL dbgen(sf = 0.01)")?;
+    while init.next_batch()?.is_some() {}
 
     // 3. 派生受内存上限与只读策略约束的多租户查询会话
     let reader = db.session(SessionOptions {
@@ -38,24 +37,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     })?;
 
-    let (batches, _profile) = reader
-        .query(
-            "SELECT o_orderpriority, SUM(o_totalprice) FROM orders WHERE o_orderstatus = $status GROUP BY 1",
-            &[("status", ScalarValue::Utf8("F".into()))],
-        )?
-        .collect_with_profile()?;
+    let mut stream = reader.query(
+        "SELECT o_orderpriority, SUM(o_totalprice) FROM orders WHERE o_orderstatus = $status GROUP BY 1",
+        &[("status", ScalarValue::Utf8("F".into()))],
+    )?;
+    let mut rows = 0;
+    while let Some(batch) = stream.next_batch()? {
+        rows += batch.active_rows();
+    }
 
     println!(
-        "batches={}, rows_scanned={}",
-        batches.len(),
+        "rows={}, rows_scanned={}",
+        rows,
         reader.progress().rows_scanned
     );
     Ok(())
 }
 ```
 
-- **`Session` 核心能力**：支持 `apply_workspace` / `apply_workspace_dsl`、`unsafe import_arrow_stream`（即使 `read_only = true` 也可安全导入内存流，且受 `memory_limit_bytes` 约束）、单语句参数化 `query`、多语句 `execute_sql_script`，以及跨线程无锁调用的 `cancel()` 与 `progress()`。
-- **拉取式 `QueryStream`**：提供 `schema()`、`next_batch()`、`collect_with_profile()`、`into_arrow_c_stream()`、`profile()` 与 `explain_text()`；提前丢弃（Drop）未消费完的 `QueryStream` 会自动取消底层执行流水线。
+- **`Session` 核心能力**：支持 `apply_workspace_text`、`unsafe import_arrow_stream`（即使 `read_only = true` 也可安全导入内存流，且受 `memory_limit_bytes` 约束）、单语句参数化 `query`、多语句 `execute_sql_script`，以及跨线程无锁调用的 `cancel()` 与 `progress()`。
+- **拉取式 `QueryStream` 与配套类型**：提供 `schema()`、`next_batch()`、`into_arrow_c_stream()` 与 `explain_text()`；提前丢弃（Drop）未消费完的 `QueryStream` 会自动取消底层执行流水线。参数值与结果配套类型（`ScalarValue`、`RowVector`、`Schema`、`ErrorCode`、`ArrowArrayStream`、`Exn`）均由 `goosedb::types` 单包重导出。
 
 ## 12 个导出符号的 C11 ABI（`goose.h`）
 

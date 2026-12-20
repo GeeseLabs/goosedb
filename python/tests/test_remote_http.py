@@ -313,8 +313,14 @@ class RemoteHttpTest(unittest.TestCase):
         with goose.connect("flock://analytics", compute={"analytics": coordinator.url}, read_only=True) as db:
             self.assertTrue(db.read_only)
             db.submit("SELECT 1")
-        self.assertEqual(len(coordinator.requests), 1)
-        self.assertTrue(coordinator.requests[0][3].get("read_only"))
+            resumed = db.resume("job_9", coordinator_id="sg-1")
+            self.assertTrue(resumed._session.read_only)
+            with self.assertRaises(goose.GooseError):
+                resumed.sql("CREATE TABLE blocked AS SELECT 1 AS x")
+        posts = [req for req in coordinator.requests if req[0] == "POST"]
+        self.assertEqual(len(posts), 2)
+        self.assertTrue(posts[0][3].get("read_only"))
+        self.assertTrue(posts[1][3].get("read_only"))
 
     def test_malformed_job_records_raise_goose_error(self):
         for body in (b"", b"not json", b"[]", b"null", b'{"job_id": "job_1"}', b'{"state": "RUNNING"}',
