@@ -61,7 +61,7 @@ fn every_command_spec_and_alias_resolves_through_registry_help() {
     }
     // Typo suggestions resolve close matches
     assert_eq!(suggest_command(".tbles"), Some(".tables"));
-    assert_eq!(suggest_command(".catlogs"), Some(".catalogs"));
+    assert_eq!(suggest_command(".catalogz"), Some(".catalogs"));
     assert_eq!(suggest_command(".header"), Some(".headers"));
     assert_eq!(suggest_command(".completely_unrelated_xyz"), None);
 
