@@ -17,3 +17,4 @@ node_modules/
 /docs/.vitepress/dist/
 /docs/.vitepress/cache/
 .wrangler/
+docs/public/og/blog/
