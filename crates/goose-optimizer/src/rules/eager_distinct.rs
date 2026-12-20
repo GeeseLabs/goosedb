@@ -60,13 +60,19 @@ use crate::OptimizerRule;
 
 pub struct EagerDistinctPushdown;
 
-fn is_duplicate_insensitive_right(kind: &JoinKind) -> bool {
-    matches!(
-        kind,
+fn is_duplicate_insensitive_right(kind: &JoinKind, condition: Option<&Expr>) -> bool {
+    if !condition.is_none_or(Expr::is_deterministic_scalar) {
+        return false;
+    }
+    match kind {
         JoinKind::Regular(
-            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark | JoinType::LeftMarkIn
-        ) | JoinKind::MarkIn(_)
-    )
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark | JoinType::LeftMarkIn,
+        ) => true,
+        JoinKind::MarkIn(spec) => {
+            spec.left_expr.is_deterministic_scalar() && spec.right_expr.is_deterministic_scalar()
+        }
+        _ => false,
+    }
 }
 
 #[stacksafe::stacksafe]
@@ -78,9 +84,13 @@ fn rewrite_eager_distinct(
     let mut changed = false;
     match &mut node {
         LogicalPlan::Join {
-            left, right, kind, ..
+            left,
+            right,
+            kind,
+            condition,
+            ..
         } => {
-            let right_insensitive = is_duplicate_insensitive_right(kind);
+            let right_insensitive = is_duplicate_insensitive_right(kind, condition.as_ref());
             let left_insensitive = right_insensitive && dup_insensitive;
             let l = rewrite_eager_distinct(left.take(), left_insensitive, stats)?;
             let r = rewrite_eager_distinct(right.take(), right_insensitive, stats)?;
@@ -181,7 +191,7 @@ fn rewrite_eager_distinct(
         } = &mut pushed
         && exprs
             .iter()
-            .all(|e| total_on_schema(e, &join_input.schema_ref()))
+            .all(|e| total_on_schema(e, &join_input.schema_ref()) && e.is_deterministic_scalar())
     {
         *proj_schema = schema;
         return Ok(Transformed::yes(pushed));

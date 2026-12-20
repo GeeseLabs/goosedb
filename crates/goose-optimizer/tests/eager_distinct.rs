@@ -649,4 +649,44 @@ fn semi_and_anti_right_omits_outer_distinct_only_when_safe() {
         2,
         "volatile projection must retain outer distinct"
     );
+
+    // 4. Non-deterministic residual join condition blocks duplicate-insensitive elision on right.
+    let (left_agg, l_label, l_tag) = make_distinct_branch();
+    let (right_agg, r_label, r_tag) = make_distinct_branch();
+    let left_schema = left_agg.schema();
+    let volatile_residual = binary(
+        Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::Random,
+            args: vec![],
+            data_type: DataType::Float64,
+        },
+        BinaryOp::Lt,
+        lit(0.01_f64),
+    );
+    let volatile_cond_join = LogicalPlan::Join {
+        left: Box::new(left_agg),
+        right: Box::new(right_agg),
+        kind: JoinKind::Regular(JoinType::LeftSemi),
+        condition: join_condition(
+            vec![
+                (col_ref(&l_label), col_ref(&r_label)),
+                (col_ref(&l_tag), col_ref(&r_tag)),
+            ],
+            Some(volatile_residual),
+        ),
+        schema: left_schema,
+    };
+    let (opt, changed) = EagerDistinctPushdown
+        .optimize_with_stats(volatile_cond_join, Some(&stats_unique_dim))
+        .unwrap();
+    assert!(changed);
+    verify_plan(&opt, Phase::Bound).unwrap();
+    let LogicalPlan::Join { right, .. } = &opt else {
+        panic!("expected join");
+    };
+    assert_eq!(
+        count_aggregates(right),
+        2,
+        "volatile join condition must retain outer distinct"
+    );
 }
