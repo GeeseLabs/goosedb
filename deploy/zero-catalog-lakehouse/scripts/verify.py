@@ -1,0 +1,217 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run from the sample directory. Each backend gets an isolated project."""
+import argparse
+import concurrent.futures
+import json
+import os
+import secrets
+import subprocess
+import time
+import tomllib
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import unquote
+
+FLOW = "curated.default.clean_orders"
+VIEW = "curated.default.regional_revenue_view"
+RAW = "raw.public.orders"
+MODEL = "/etc/gooseflow/models.sql"
+WORKSPACE = "/etc/goose/Goosefile.toml"
+EXPECTED = [["eu-central", "growth", 1, 9500], ["us-east", "enterprise", 3, 81000],
+            ["us-west", "enterprise", 1, 18900]]
+REPORT = f"SELECT region,tier,paid_orders,revenue_cents FROM {VIEW} ORDER BY region,tier"
+
+
+def wait(check):
+    end = time.monotonic() + 180
+    while True:
+        try:
+            if check():
+                return
+            reason = "unexpected result"
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            reason = str(error)
+        if time.monotonic() > end:
+            raise TimeoutError(f"{check}: {reason}")
+        time.sleep(2)
+
+
+class Stack:
+    def __init__(self, prod):
+        self.prod = prod
+        self.env = dict(os.environ)
+        self.env.pop("GOOSE_PROFILE", None)
+        if prod:
+            self.env["GOOSE_PROFILE"] = "prod"
+        self.env["GOOSE_CLIENT_TOKEN"] = secrets.token_hex(24)
+        self.prefix = ["docker", "compose", "-p", "lake-" + secrets.token_hex(6),
+                       "-f", "docker-compose.yml", "-f", "verify.yml"]
+
+    def dc(self, *args, check=True):
+        return subprocess.run(self.prefix + list(args), env=self.env, stdout=subprocess.PIPE,
+                              text=True, check=check, timeout=240).stdout.strip()
+
+    def pg(self, sql):
+        return self.dc("exec", "-T", "postgres", "psql", "-XAt", "-U", "postgres",
+                       "-d", "shop", "-v", "ON_ERROR_STOP=1", "-c", sql)
+
+    def query(self, sql, denied=False):
+        req = urllib.request.Request(self.url, json.dumps({"sql": sql, "wait_ms": 30000}).encode(),
+                                     {"Authorization": "Bearer " + self.env["GOOSE_CLIENT_TOKEN"],
+                                      "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=40) as response:
+                result = json.load(response)
+        except urllib.error.HTTPError as error:
+            if denied and error.code == 403:
+                return
+            raise
+        assert not denied, f"expected HTTP 403 for {sql}"
+        return result.get("rows", [])
+
+    def read(self, key):
+        assert key.startswith(("raw/", "curated/")) and ".." not in key.split("/")
+        if self.prod:
+            data = self.dc("run", "--rm", "--no-deps", "bucket",
+                           "python", "/s3.py", "cat", "http://s3:9000", "lakehouse", key)
+        else:
+            data = self.dc("exec", "-T", "goose", "cat", "/warehouse/" + key)
+        return json.loads(data)
+
+    def metadata(self, name):
+        catalog, ns, table = name.split(".")
+        pointer = self.read(f"{catalog}/_catalog/tables/{ns}/{table}.json")
+        uri = pointer["metadata_location"]
+        if self.prod:
+            assert uri.startswith("s3://lakehouse/")
+            return self.read(uri.removeprefix("s3://lakehouse/"))
+        path = unquote(uri.removeprefix("file://"))
+        assert path.startswith("/warehouse/")
+        return self.read(path.removeprefix("/warehouse/"))
+
+    def snapshot(self, *modes):
+        meta = self.metadata(FLOW)
+        snap = next(s for s in meta["snapshots"] if s["snapshot-id"] == meta["current-snapshot-id"])
+        summary = snap["summary"]
+        assert summary["gooseflow.refresh_mode"] in modes, summary
+        assert RAW in summary["gooseflow.upstream_watermarks"]
+        return snap["snapshot-id"]
+
+    def tick(self, endpoint="http://goose:8080", check=True):
+        self.dc("run", "--rm", "--no-deps", "gooseflow", "up", MODEL, "--watch", "--once",
+                "--force", "-w", WORKSPACE, "--endpoint", endpoint, "--token-env", "GOOSE_TOKEN",
+                check=check)
+
+    def fault(self, *args):
+        return self.dc("exec", "-T", "fault", *args)
+
+    def exact(self, count, total):
+        assert self.query(f"SELECT COUNT(*),COUNT(DISTINCT order_id),SUM(amount_cents) FROM {FLOW}") == [
+            [count, count, total]]
+        assert self.query(f"SELECT SUM(paid_orders),SUM(revenue_cents) FROM {VIEW}") == [[count, total]]
+
+    def run(self):
+        self.dc("up", "-d", "--no-build", "fault", "gooseflow", "views")
+        self.url = "http://" + self.dc("port", "goose", "8080") + "/api/v1/query"
+        wait(lambda: self.query(REPORT) == EXPECTED)
+        for table in (RAW, "raw.public.customers", FLOW, "curated.default.regional_revenue"):
+            self.metadata(table)
+        assert self.read("curated/_catalog/views/default/regional_revenue_view.json")
+        self.exact(5, 109400)
+        old = self.metadata(RAW)
+        self.pg("ALTER TABLE orders ADD COLUMN discount_cents BIGINT DEFAULT 0; "
+                "INSERT INTO orders VALUES (2000,1,'paid',100,11)")
+        wait(lambda: self.query(f"SELECT order_id,amount_cents,discount_cents FROM {RAW} "
+                                "WHERE order_id=2000") == [[2000, 100, 11]])
+        self.pg("ALTER TABLE orders ALTER COLUMN amount_cents TYPE BIGINT; "
+                "INSERT INTO orders VALUES (2001,1,'paid',3000000000,71)")
+        expected = [[2001, 3000000000, 71]]
+        wait(lambda: self.query(f"SELECT order_id,amount_cents,discount_cents FROM {FLOW} "
+                                "WHERE order_id=2001") == expected)
+        wait(lambda: self.query(f"SELECT SUM(revenue_cents) FROM {VIEW}") == [[3000109500]])
+        current = self.metadata(RAW)
+        schema = next(s for s in current["schemas"] if s["schema-id"] == current["current-schema-id"])
+        fields = {f["name"]: f for f in schema["fields"]}
+        assert fields["discount_cents"]["id"] > old["last-column-id"]
+        assert fields["amount_cents"]["type"] == "long"
+        self.dc("stop", "gooseflow")
+        base = self.snapshot("full")
+        for table in (RAW, FLOW):
+            self.query(f"INSERT INTO {table} SELECT * FROM {table} WHERE order_id=1001", True)
+            self.query(f"DROP TABLE {table}", True)
+        if self.prod:
+            self.query("COPY (SELECT 1 AS n) TO 's3a://lakehouse/raw/probe.parquet'", True)
+        self.pg("INSERT INTO orders VALUES (2002,2,'paid',101,5)")
+        wait(lambda: self.query(f"SELECT COUNT(*) FROM {RAW} WHERE order_id=2002") == [[1]])
+        self.fault("touch", "/race")
+        proxy = "http://fault:8090"
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(self.tick, proxy) for _ in range(2)]
+        assert any(job.exception() is None for job in jobs)
+        sql = self.fault("cat", "/race-ok")
+        assert (
+            (sql.startswith("INSERT INTO ") or sql.startswith("CREATE OR REPLACE TABLE "))
+            and f"'expected_snapshot_id' = '{base}'" in sql
+            and "'summary.gooseflow.refresh_mode' = 'incremental" in sql
+        ), f"base={base} sql={sql!r}"
+        self.fault("rm", "/race")
+        self.exact(8, 3000109601)
+        after = self.snapshot("incremental", "incremental_snapshot_diff")
+        assert after != base
+        self.pg("INSERT INTO orders VALUES (2003,3,'paid',202,6)")
+        wait(lambda: self.query(f"SELECT COUNT(*) FROM {RAW} WHERE order_id=2003") == [[1]])
+        self.fault("touch", "/lose")
+        self.tick(proxy, check=False)
+        self.fault("test", "-f", "/lost")
+        self.tick()
+        self.exact(9, 3000109803)
+        recovered = self.snapshot("incremental", "incremental_snapshot_diff")
+        assert recovered != after
+        self.tick()
+        assert self.snapshot("incremental", "incremental_snapshot_diff") == recovered
+        self.exact(9, 3000109803)
+        return self.query(REPORT)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    if not __debug__:
+        raise RuntimeError("Run without PYTHONOPTIMIZE")
+    spec = tomllib.loads(Path("Goosefile.toml").read_text())
+    assert spec["catalogs"]["raw"]["read_only"] and not spec["catalogs"]["curated"]["read_only"]
+    assert tomllib.loads(Path("postberg/postberg.toml").read_text())["destination"]["workspace"] == WORKSPACE
+    results = []
+    for prod in (False, True):
+        stack = Stack(prod)
+        stack.dc("config", "-q")
+        if args.dry_run:
+            continue
+        try:
+            results.append(stack.run())
+        finally:
+            stack.dc("down", "-v", "--remove-orphans")
+    if args.dry_run:
+        print("Both Compose configurations and TOML bindings passed. No containers started.")
+    else:
+        assert results[0] == results[1]
+        print("Local and S3 checks passed", results[0])
+
+
+if __name__ == "__main__":
+    main()

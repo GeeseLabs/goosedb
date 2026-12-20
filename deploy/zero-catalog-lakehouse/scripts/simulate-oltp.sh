@@ -20,7 +20,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-COMPOSE_FILE="${COMPOSE_FILE:-${SCRIPT_DIR}/docker-compose.yml}"
+COMPOSE_FILE="${COMPOSE_FILE:-${SCRIPT_DIR}/../docker-compose.yml}"
 
 echo "==> Applying live OLTP changes (INSERT + UPDATE + DELETE) to PostgreSQL 16..."
 docker compose -f "$COMPOSE_FILE" exec -T postgres psql -U postgres -d shop -v ON_ERROR_STOP=1 <<'SQL'

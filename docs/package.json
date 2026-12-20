@@ -4,12 +4,10 @@
   "type": "module",
   "scripts": {
     "dev": "vitepress dev",
-    "og": "node scripts/gen-blog-og.mjs",
-    "build": "node scripts/gen-blog-og.mjs && vitepress build",
+    "build": "vitepress build",
     "preview": "vitepress preview"
   },
   "devDependencies": {
-    "@resvg/resvg-js": "^2.6.2",
     "vitepress": "^1.6.4"
   }
 }

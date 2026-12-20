@@ -1,89 +1,85 @@
-# 5-Minute Zero-Catalog Composable Lakehouse
+# Zero-catalog lakehouse
 
-Run a complete open lakehouse locally in five minutes — **PostgreSQL 16 -> Postberg -> GooseFlow -> GooseDB** — backed by pure S3 / MinIO with **zero external catalog servers** (no Hive Metastore, no Glue, no Polaris, no REST catalog), **zero Kafka/Debezium**, and **zero Flink**.
+PostgreSQL logical replication feeds Postberg. Postberg owns the raw Iceberg
+tables. GooseFlow submits snapshot-pinned jobs to GooseDB and publishes two
+Flow Tables and a persistent view. Each warehouse holds its own catalog
+pointers. There is no separate catalog service.
 
-```text
-+---------------+    Logical WAL     +--------------+    Apache Iceberg v3     +---------------+
-| PostgreSQL 16 | -----------------> |   Postberg   | -----------------------> |   GooseFlow   |
-|  (OLTP shop)  |  zero Kafka/Debez  |  (CDC sync)  |  zero external catalog   | Dynamic Tables|
-+---------------+                    +--------------+                          +-------+-------+
-                                            |                                          |
-                                            | raw Iceberg v3                           | /api/v1/jobs
-                                            | snapshots                                | (VERSION AS OF
-                                            v                                          |  + CHECK gates)
-                                     +-------------------------------------------------+
-                                     |                     GooseDB                     |
-                                     |   Embedded Console (:8080) + SQL Execution      |
-                                     +------------------------+------------------------+
-                                                              |
-                                                              | iceberg-s3 (S3 conditional writes)
-                                                              v
-                                                     +-----------------+
-                                                     |  MinIO / Pure S3|
-                                                     | s3://lakehouse  |
-                                                     +-----------------+
-```
+## Run locally
 
-## Components
-
-| Component | Role | Zero-Infrastructure Choice |
-| --- | --- | --- |
-| **PostgreSQL 16** | Source OLTP database (`wal_level=logical`) | Seeded `customers` & `orders` tables + `postberg_pub` |
-| **Postberg** | Logical-replication CDC into Apache Iceberg v3 | No Kafka, no Debezium, no catalog server |
-| **GooseFlow** | Declarative Dynamic Tables (`models.sql`) with `CHECK` gates | Reads live Iceberg snapshot metadata directly; dispatches pinned SQL jobs to GooseDB |
-| **GooseDB** | Vectorized SQL engine + embedded Web Console | Queries Postberg Iceberg v3 tables and writes curated `iceberg-s3` tables straight to MinIO |
-| **MinIO** | Pure S3-compatible object storage (`s3://lakehouse`) | Zero Hive Metastore / Glue / Polaris / REST catalog |
-
-## 5-Minute Walkthrough
-
-### 1. Start the stack
+Use Docker Compose 2.24.4 or newer. From this directory, build the three
+images once. The default contexts use this checkout for GooseDB and the
+main branches of Postberg and GooseFlow. To pin those builds set
+`POSTBERG_BUILD_CONTEXT` and `GOOSEFLOW_BUILD_CONTEXT` to local checkout paths.
 
 ```sh
-docker compose -f deploy/zero-catalog-lakehouse/docker-compose.yml up -d --build
+unset GOOSE_PROFILE
+docker compose build goose postberg gooseflow
+docker compose up -d --no-build
+docker compose logs -f gooseflow views
 ```
 
-> [!TIP]
-> By default, `postberg` and `gooseflow` build directly from their GitHub repositories (`GeeseLabs/postberg` and `GeeseLabs/gooseflow`) and `goose` builds from this repository. If you have local checkouts or prebuilt images, override `POSTBERG_BUILD_CONTEXT`, `GOOSEFLOW_BUILD_CONTEXT`, `POSTBERG_IMAGE`, `GOOSEFLOW_IMAGE`, or `GOOSE_IMAGE`.
-
-Wait for all services to report healthy (~15s after images are built):
+Wait for the initial snapshot and view publication, then run in another shell:
 
 ```sh
-docker compose -f deploy/zero-catalog-lakehouse/docker-compose.yml ps
+./scripts/query-lakehouse.sh
+./scripts/simulate-oltp.sh
+./scripts/query-lakehouse.sh
 ```
 
-### 2. Query the initial CDC snapshot and publish to MinIO (`iceberg-s3`)
+The first query should show five paid orders worth 109400 cents. After
+replication and refresh it should show seven worth 166200 cents. Refresh
+is asynchronous. The controllers poll every five seconds and may restart
+while the upstream tables are first being created. To inspect the DAG:
 
 ```sh
-bash deploy/zero-catalog-lakehouse/scripts/query-lakehouse.sh
+docker compose exec gooseflow gooseflow status /etc/gooseflow/models.sql -w /etc/goose/Goosefile.toml
 ```
 
-This verifies:
+The two controllers use separate inputs. `models.sql` filters paid orders
+into `curated.default.clean_orders` and joins them to `raw.public.customers`
+for regional totals. `views.sql` consumes those totals after publication.
+Postberg keeps its scratch directory on an independent volume. Pause and
+recompute state live in table metadata.
 
-- Postberg backfilled PostgreSQL's `customers` and `orders` into Apache Iceberg v3 (`postberg status --json`).
-- GooseDB queries live Iceberg v3 tables directly (`raw.orders JOIN raw.customers`).
-- GooseFlow validated and refreshed the `clean_orders` and `regional_revenue` Dynamic Tables with `CHECK` quality gates (`gooseflow flock status`).
-- GooseDB writes curated Iceberg v3 snapshots directly to MinIO (`lake.analytics.regional_revenue`) using S3 conditional writes (`type = "iceberg-s3"`).
+## Switch storage
 
-### 3. Stream live OLTP changes (`INSERT`, `UPDATE`, `DELETE`)
+The three applications share `Goosefile.toml`. By default they use
+`/warehouse/raw` and `/warehouse/curated`. The prod profile uses the
+same keys under `s3://lakehouse/` on the bundled RustFS S3-compatible service.
+Use a different project to keep PostgreSQL replication slots and scratch
+volumes separate. Keep these environment variables set for subsequent commands.
 
 ```sh
-bash deploy/zero-catalog-lakehouse/scripts/simulate-oltp.sh
+docker compose down
+export COMPOSE_PROJECT_NAME=lakehouse-prod GOOSE_PROFILE=prod
+docker compose up -d --no-build
+./scripts/query-lakehouse.sh
+docker compose exec gooseflow gooseflow status /etc/gooseflow/models.sql -w /etc/goose/Goosefile.toml --profile prod
+docker compose down
 ```
 
-Wait ~5 seconds for Postberg's 500 ms flush + GooseFlow's next 5 s reconciliation tick, then re-run:
+Use the default credentials only in an isolated demo. The host bindings
+default to loopback. Override `PG_PASSWORD`, `GOOSE_CLIENT_TOKEN`,
+`S3_ACCESS_KEY` and `S3_SECRET_KEY` before first startup.
+`docker compose down` retains data. Only add `-v` to discard the selected
+project's data.
+
+## Acceptance checks
+
+With the three images built, use Python 3.11+ on the host:
 
 ```sh
-bash deploy/zero-catalog-lakehouse/scripts/query-lakehouse.sh
+./scripts/verify-v1-e2e.sh --dry-run
+./scripts/verify-v1-e2e.sh
 ```
 
-Observe:
+Dry run parses both Compose configurations and checks TOML bindings.
+The live run creates two random project names with ephemeral loopback
+ports, uses fresh volumes and removes only those projects and volumes on exit.
 
-- The inserted customer (`Margaret Hamilton`, `eu-central`), newly paid orders (`1007`, `1008`), updated order (`1005`), and deleted order (`1006`) propagate automatically through Iceberg v3 data files and deletion vectors.
-- `lake.analytics.regional_revenue.snapshots` now records multiple Iceberg snapshots on MinIO — query any historical snapshot with `SELECT * FROM lake.analytics.regional_revenue FOR VERSION AS OF <snapshot_id>`.
-- Open the embedded GooseDB Web Console at `http://127.0.0.1:8080` (dev token: `goose-lakehouse-token`) and MinIO Console at `http://127.0.0.1:9001` (`minioadmin` / `minioadmin`).
-
-### 4. Clean teardown (zero leftovers)
-
-```sh
-docker compose -f deploy/zero-catalog-lakehouse/docker-compose.yml down -v
-```
+1. Check both raw pointers, both curated pointers, the view and ordered results on both backends.
+2. Add a discount column and then widen the amount column. Verify field IDs, a value beyond the 32-bit range, full refresh and subsequent incremental refresh.
+3. Require HTTP 403 for ad hoc inserts and drops on raw and managed tables and for an S3 alias write into the protected raw prefix.
+4. Stop the table watcher and synchronize two fresh controllers at job submission. Check their shared key, expected snapshot and exact counts and sums.
+5. Replace one successful submission response with HTTP 503 after forwarding the job. Run a fresh tick and check that another tick leaves the snapshot unchanged. This tests a lost acknowledgement, not a storage outage.
