@@ -190,12 +190,51 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
     )
     .await
     .unwrap();
-    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    assert!(
+        matches!(resp.status, 200 | 202),
+        "{}: {}",
+        resp.status,
+        String::from_utf8_lossy(&resp.body)
+    );
     let report: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(report["routing_mode"], "DistributedCluster");
+    let job_id = report["job_id"].as_str().unwrap().to_owned();
+    let mut job = report;
+    if resp.status == 202 {
+        let mut terminal = false;
+        for _ in 0..120 {
+            let status = http_request(
+                "GET",
+                &format!("{base}/api/v1/jobs/{job_id}?wait_ms=5000"),
+                None,
+                &[("Authorization", &auth)],
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                status.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&status.body)
+            );
+            job = serde_json::from_slice(&status.body).unwrap();
+            if matches!(
+                job["state"].as_str(),
+                Some("SUCCEEDED" | "FAILED" | "CANCELLED")
+            ) {
+                terminal = true;
+                break;
+            }
+        }
+        assert!(
+            terminal,
+            "job {job_id} did not reach a terminal state: {job}"
+        );
+    }
+    assert_eq!(job["state"], "SUCCEEDED", "{job}");
+    assert_eq!(job["routing_mode"], "DistributedCluster");
     let rows = crate::common::job_rows(
         &format!("{base}/api/v1/jobs"),
-        report["job_id"].as_str().unwrap(),
+        &job_id,
         &[("Authorization", &auth)],
     )
     .await;

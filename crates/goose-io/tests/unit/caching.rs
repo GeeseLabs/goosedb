@@ -1084,18 +1084,23 @@ async fn cached_goose_reads_probe_the_origin_once_after_the_first_read() {
     // The first read has no prior observation: a probe on each side of the fill.
     assert_eq!(read(0).await.as_ref(), &[1; 4]);
     assert_eq!(counts(), (2, 1));
+    // Flush the asynchronous append shard so the fill is visible as a cache hit.
+    cache.hot_ref().open().await.unwrap().drain().await.unwrap();
     // A cached block needs one confirming probe and no range read.
     assert_eq!(read(0).await.as_ref(), &[1; 4]);
     assert_eq!(counts(), (3, 1));
     // A missing block needs one range read and one probe after it.
     assert_eq!(read(512 << 10).await.as_ref(), &[1; 4]);
     assert_eq!(counts(), (4, 2));
+    cache.hot_ref().open().await.unwrap().drain().await.unwrap();
     // A changed object is read from the origin, and its new version is cached next time.
     inner.version.store(2, Ordering::Relaxed);
     assert_eq!(read(0).await.as_ref(), &[2; 4]);
     assert_eq!(counts(), (5, 3));
     assert_eq!(read(0).await.as_ref(), &[2; 4]);
     assert_eq!(counts(), (6, 4));
+    // Flush the new version's fill before the confirming cached read.
+    cache.hot_ref().open().await.unwrap().drain().await.unwrap();
     assert_eq!(read(0).await.as_ref(), &[2; 4]);
     assert_eq!(counts(), (7, 4));
     cache.close_warm().await.unwrap();

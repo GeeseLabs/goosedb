@@ -360,7 +360,8 @@ fn orphan_retention_default_floor_and_override() {
     use goose_ir::WriteOriginWire;
     let now = orphan_cutoff_ms(Some(0), &WriteOriginWire::Override).unwrap();
     let default = orphan_cutoff_ms(None, &WriteOriginWire::Adhoc).unwrap();
-    assert!((259_200_000..259_201_000).contains(&(now - default)));
+    // The two calls read the wall clock separately; allow for it to advance between them.
+    assert!((259_199_000..259_201_000).contains(&(now - default)));
     for origin in [
         WriteOriginWire::Adhoc,
         WriteOriginWire::Managed("owner".into()),

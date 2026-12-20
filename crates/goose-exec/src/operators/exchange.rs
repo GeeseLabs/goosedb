@@ -615,8 +615,14 @@ pub fn scatter(
         (Err(err), Some(pool), Some(compiled)) if err.code == ErrorCode::MemoryLimitExceeded => {
             // Sparse computed keys may fit only on the compact input. For
             // nearly dense selections the gather itself can crowd out keys.
-            let bounded =
-                |input: &RowVector| prepare_bounded(input, compiled, pool, prepaid, check);
+            // Sibling operators on the same worker may still be holding memory that
+            // the spill arbiter can reclaim, so retry admission through it before failing.
+            let bounded = |input: &RowVector| {
+                pool.spill_arbiter.retry(
+                    || prepare_bounded(input, compiled, pool, prepaid, check),
+                    check,
+                )
+            };
             let plan = match bounded(dense.as_ref().unwrap_or(&batch)) {
                 Err(err) if dense.is_some() && err.code == ErrorCode::MemoryLimitExceeded => {
                     drop((dense.take(), compact));
