@@ -395,9 +395,9 @@ impl SqlBinder<'_> {
                 let bound_type = bind_data_type(data_type)?;
                 let bound_expr = self.lower_expr(inner, scope, aliases)?;
                 if matches!(data_type.name.as_str(), "JSON" | "JSONB") {
-                    Ok(UntypedExpr::ScalarFunction {
-                        func: ScalarFunc::ParseJson,
-                        args: vec![bound_expr],
+                    Ok(UntypedExpr::JsonCast {
+                        expr: Box::new(bound_expr),
+                        try_cast: false,
                     })
                 } else {
                     Ok(UntypedExpr::Cast {
@@ -415,9 +415,9 @@ impl SqlBinder<'_> {
                 let bound_type = bind_data_type(data_type)?;
                 let bound_expr = self.lower_expr(inner, scope, aliases)?;
                 if matches!(data_type.name.as_str(), "JSON" | "JSONB") {
-                    Ok(UntypedExpr::ScalarFunction {
-                        func: ScalarFunc::TryParseJson,
-                        args: vec![bound_expr],
+                    Ok(UntypedExpr::JsonCast {
+                        expr: Box::new(bound_expr),
+                        try_cast: true,
                     })
                 } else {
                     Ok(UntypedExpr::TryCast {

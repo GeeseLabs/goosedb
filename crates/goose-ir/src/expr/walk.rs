@@ -91,7 +91,7 @@ enum ScopeRef<'a> {
 }
 
 macro_rules! expr_children {
-    ($name:ident, $iter:ident, $deref:ident $(,$mutable:ident)? $(; $located:ident)?) => {
+    ($name:ident, $iter:ident, $deref:ident $(,$mutable:ident)? $(; $located:ident, $json_cast:ident)?) => {
         pub(crate) fn $name<'a, E>(
             &'a $($mutable)? self,
             mut visit: impl FnMut(&'a $($mutable)? Self) -> Result<(), E>,
@@ -105,7 +105,7 @@ macro_rules! expr_children {
                     visit(left)?;
                     visit(right)
                 }
-                $(Self::$located { expr, .. } |)? Self::UnaryExpr { expr, .. } | Self::Cast { expr, .. }
+                $(Self::$located { expr, .. } | Self::$json_cast { expr, .. } |)? Self::UnaryExpr { expr, .. } | Self::Cast { expr, .. }
                 | Self::TryCast { expr, .. } | Self::Try(expr)
                 | Self::InSubquery { expr, .. } | Self::IsNull(expr) | Self::IsNotNull(expr) => visit(expr),
                 Self::Case { operand, when_then, else_expr, .. } => {
@@ -132,9 +132,9 @@ macro_rules! expr_children {
 pub(crate) use expr_children;
 
 macro_rules! impl_expr_walk {
-    ($ty:ident $(; $located:ident)?) => {
+    ($ty:ident $(; $located:ident, $json_cast:ident)?) => {
         impl $ty {
-            $crate::expr::expr_children!(try_for_each_child_mut, iter_mut, as_deref_mut, mut $(; $located)?);
+            $crate::expr::expr_children!(try_for_each_child_mut, iter_mut, as_deref_mut, mut $(; $located, $json_cast)?);
             fn is_leaf(&self) -> bool {
                 matches!(
                     self,
@@ -143,7 +143,7 @@ macro_rules! impl_expr_walk {
                         | Self::OuterColumn { .. }
                 )
             }
-            $crate::expr::expr_children!(try_for_each_child, iter, as_deref $(; $located)?);
+            $crate::expr::expr_children!(try_for_each_child, iter, as_deref $(; $located, $json_cast)?);
             /// Walk this expression within its lexical scope. Subquery plans are separate scopes.
             #[stacksafe::stacksafe]
             pub fn any_expr<'a>(&'a self, test: &mut impl FnMut(&'a Self) -> bool) -> bool {

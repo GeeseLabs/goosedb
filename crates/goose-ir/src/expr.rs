@@ -199,11 +199,11 @@ macro_rules! impl_node_clone {
 
 // Bound expressions cache the result type of operators. Untyped expressions share their shape.
 macro_rules! impl_ir_clone {
-    ($ty:ident $(, $result_type:ident)? $(; $located:ident)?) => {
+    ($ty:ident $(, $result_type:ident)? $(; $located:ident, $json_cast:ident)?) => {
         $crate::expr::impl_node_clone! {
             $ty;
             ScalarSubquery, Literal, Try, IsNull, IsNotNull;
-            $($located { expr, span },)?
+            $($located { expr, span }, $json_cast { expr, try_cast },)?
             OuterColumn { id, qualifier, name, data_type, nullable, depth },
             Exists { subquery, negated },
             InSubquery { expr, subquery, negated, comparison },

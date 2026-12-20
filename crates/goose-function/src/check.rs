@@ -374,6 +374,31 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
         UntypedExpr::TryCast { expr, data_type } => {
             check_cast_node(expr.take(), data_type, schema, true)
         }
+        UntypedExpr::JsonCast { expr, try_cast } => {
+            let inner = type_check(expr.take(), schema)?;
+            if inner.get_type() == DataType::Utf8 {
+                Ok(goose_ir::scalar_fn(
+                    if *try_cast {
+                        ScalarFunc::TryParseJson
+                    } else {
+                        ScalarFunc::ParseJson
+                    },
+                    vec![inner],
+                ))
+            } else if inner.get_type() == DataType::Variant {
+                Ok(inner)
+            } else if *try_cast {
+                Ok(Expr::TryCast {
+                    expr: Box::new(inner),
+                    data_type: DataType::Variant,
+                })
+            } else {
+                Ok(Expr::Cast {
+                    expr: Box::new(inner),
+                    data_type: DataType::Variant,
+                })
+            }
+        }
         UntypedExpr::Try(expr) => {
             validate_try_operand(expr)?;
             Ok(Expr::Try(Box::new(type_check(expr.take(), schema)?)))
@@ -722,11 +747,11 @@ fn check_binary(
 
     if op.is_arithmetic() || op.is_bitwise() {
         // Date arithmetic rewrites (shared by SQL & DataFrame):
-        // - DATE +/- INT -> DATEADD('day', +/-n, date)
-        // - INT + DATE   -> DATEADD('day', n, date)
-        // - DATE - DATE  -> CAST(l AS BIGINT) - CAST(r AS BIGINT)
+        // - DATE +/- (INT | NULL) -> DATEADD('day', +/-n, date)
+        // - (INT | NULL) + DATE   -> DATEADD('day', n, date)
+        // - (DATE | NULL) - DATE  -> CAST(l AS BIGINT) - CAST(r AS BIGINT)
         if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
-            if lt == DataType::Date32 && rt.is_integer() {
+            if lt == DataType::Date32 && (rt.is_integer() || rt == DataType::Null) {
                 let count_i64 = coerce_to(r, &DataType::Int64);
                 let n = if op == BinaryOp::Sub {
                     Expr::UnaryExpr {
@@ -743,7 +768,10 @@ fn check_binary(
                     data_type: DataType::Date32,
                 });
             }
-            if op == BinaryOp::Add && lt.is_integer() && rt == DataType::Date32 {
+            if op == BinaryOp::Add
+                && (lt.is_integer() || lt == DataType::Null)
+                && rt == DataType::Date32
+            {
                 let count_i64 = coerce_to(l, &DataType::Int64);
                 return Ok(Expr::ScalarFunction {
                     func: ScalarFunc::DateAdd,
@@ -751,22 +779,15 @@ fn check_binary(
                     data_type: DataType::Date32,
                 });
             }
-            if lt == DataType::Date32 && rt == DataType::Date32 && op == BinaryOp::Sub {
+            if matches!(lt, DataType::Date32 | DataType::Null)
+                && rt == DataType::Date32
+                && op == BinaryOp::Sub
+            {
                 return Ok(Expr::BinaryExpr {
                     left: Box::new(coerce_to(l, &DataType::Int64)),
                     op: BinaryOp::Sub,
                     right: Box::new(coerce_to(r, &DataType::Int64)),
                     data_type: DataType::Int64,
-                });
-            }
-            if (lt == DataType::Date32 && rt == DataType::Null)
-                || (lt == DataType::Null && rt == DataType::Date32 && op == BinaryOp::Add)
-            {
-                return Ok(Expr::BinaryExpr {
-                    left: Box::new(l),
-                    op,
-                    right: Box::new(r),
-                    data_type: DataType::Date32,
                 });
             }
         }
