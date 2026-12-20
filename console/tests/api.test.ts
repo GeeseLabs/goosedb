@@ -107,3 +107,22 @@ test("cluster reload posts empty JSON object to /api/v1/cluster/reload", async (
   assert.equal(new Headers(calls[0].init?.headers).get("Content-Type"), "application/json");
   assert.equal(calls[0].init?.body, "{}");
 });
+
+test("submitJob sends per-job resource limits under nested limits object", async (t) => {
+  const calls = respond(t, 200, JSON.stringify({ job_id: "job_9", state: "QUEUED" }));
+  await api.submitJob({
+    sql: "SELECT 1",
+    wait_ms: 0,
+    limits: { timeout_ms: 5000, memory_limit: 536870912, max_scan_bytes: 1073741824 },
+  });
+  assert.equal(calls[0].url, "/api/v1/jobs");
+  const sent = JSON.parse(String(calls[0].init?.body));
+  assert.deepEqual(sent.limits, {
+    timeout_ms: 5000,
+    memory_limit: 536870912,
+    max_scan_bytes: 1073741824,
+  });
+  assert.equal("timeout_ms" in sent, false);
+  assert.equal("memory_limit" in sent, false);
+  assert.equal("max_scan_bytes" in sent, false);
+});

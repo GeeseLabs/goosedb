@@ -987,3 +987,44 @@ auth = "s3_prod"
         err.message
     );
 }
+
+#[test]
+fn limits_use_bsize64_si_vs_iec_and_duration_spec() {
+    let si = parse_str(
+        "version = 1\n[limits]\nmax_scan_bytes = \"100 KB\"\nmax_cell_input_bytes = \"2 MB\"\ntimeout_ms = \"30s\"\n",
+        Toml,
+    )
+    .unwrap();
+    assert_eq!(si.limits.max_scan_bytes, Some(100_000));
+    assert_eq!(si.limits.max_cell_input_bytes, Some(2_000_000));
+    assert_eq!(si.limits.timeout_ms, Some(30_000));
+
+    let iec = parse_str(
+        "version = 1\n[limits]\nmax_scan_bytes = \"1.5 GiB\"\nmax_cell_input_bytes = \"64 MiB\"\ntimeout_ms = \"5m\"\n",
+        Toml,
+    )
+    .unwrap();
+    assert_eq!(iec.limits.max_scan_bytes, Some(1536 << 20));
+    assert_eq!(iec.limits.max_cell_input_bytes, Some(64 << 20));
+    assert_eq!(iec.limits.timeout_ms, Some(300_000));
+
+    let ms_and_hours = parse_str(
+        r#"{"version":1,"limits":{"max_scan_bytes":4096,"timeout_ms":"500ms"}}"#,
+        Json,
+    )
+    .unwrap();
+    assert_eq!(ms_and_hours.limits.max_scan_bytes, Some(4096));
+    assert_eq!(ms_and_hours.limits.timeout_ms, Some(500));
+
+    let day = parse_str("version: 1\nlimits:\n  timeout_ms: 24h\n", Yaml).unwrap();
+    assert_eq!(day.limits.timeout_ms, Some(86_400_000));
+
+    for bad in [
+        "version = 1\n[limits]\nmax_scan_bytes = \"-5 MiB\"\n",
+        "version = 1\n[limits]\ntimeout_ms = \"-10s\"\n",
+        "version = 1\n[limits]\ntimeout_ms = \"10ns\"\n",
+        "version = 1\n[limits]\nmax_cell_input_bytes = \"12XB\"\n",
+    ] {
+        assert!(parse_str(bad, Toml).is_err(), "expected error for: {bad}");
+    }
+}

@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::config::ByteSize;
+use crate::config::DurationSecs;
 use crate::error::CliError;
 
 #[derive(Debug, Parser)]
@@ -75,10 +76,8 @@ where
         return Cli::try_parse_from(raw).and_then(validate_parsed_cli);
     }
     if KNOWN_SUBCOMMANDS.contains(&first)
-        || matches!(
-            first,
-            "--help" | "-h" | "--version" | "-V" | "compact" | "context" | "jobs" | "mcp" | "help"
-        )
+        || matches!(first, "--help" | "-h" | "--version" | "-V" | "help")
+        || is_bare_unknown_subcommand(first)
     {
         return Cli::try_parse_from(raw).and_then(validate_parsed_cli);
     }
@@ -243,19 +242,9 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
     }
 }
 
-fn is_warehouse_shorthand(arg: &str) -> bool {
-    if goose_sample::is_sample_uri(arg) {
-        return !arg.chars().any(char::is_whitespace);
-    }
-    let path = std::path::Path::new(arg);
-    if path.is_dir() {
-        return true;
-    }
-    if path.is_file() {
-        return true;
-    }
+fn begins_with_sql_keyword(arg: &str) -> bool {
     let first = arg.split_ascii_whitespace().next().unwrap_or_default();
-    let begins_sql = [
+    [
         "SELECT",
         "WITH",
         "VALUES",
@@ -278,8 +267,31 @@ fn is_warehouse_shorthand(arg: &str) -> bool {
         "OPTIMIZE",
     ]
     .iter()
-    .any(|word| first.eq_ignore_ascii_case(word));
-    !begins_sql
+    .any(|word| first.eq_ignore_ascii_case(word))
+}
+
+fn is_bare_unknown_subcommand(arg: &str) -> bool {
+    !arg.is_empty()
+        && !arg.starts_with('-')
+        && !arg.starts_with("/*")
+        && !arg.contains(char::is_whitespace)
+        && !arg.contains([';', '(', ')', '/', '\\', '.', ':'])
+        && !begins_with_sql_keyword(arg)
+        && !std::path::Path::new(arg).exists()
+}
+
+fn is_warehouse_shorthand(arg: &str) -> bool {
+    if goose_sample::is_sample_uri(arg) {
+        return !arg.chars().any(char::is_whitespace);
+    }
+    let path = std::path::Path::new(arg);
+    if path.is_dir() {
+        return true;
+    }
+    if path.is_file() {
+        return true;
+    }
+    !begins_with_sql_keyword(arg)
         && !arg.starts_with('-')
         && !arg.starts_with("/*")
         && (goose_io::goose_db::is_goose_location(arg)
@@ -296,11 +308,13 @@ pub enum Command {
     /// Measure a single local query with a timeline and CPU samples
     Perf(crate::profile::Args),
     /// Open a zero-install local Web workbench on 127.0.0.1
+    #[command(after_help = CONFIG_ORDER)]
     Ui(Box<UiArgs>),
     /// Serve SQL over HTTP with an embedded console
     #[command(after_help = CONFIG_ORDER)]
     Serve(Box<ServeArgs>),
     /// Join a coordinator as an elastic worker
+    #[command(after_help = CONFIG_ORDER)]
     Worker(WorkerArgs),
     /// Manage jobs on a remote coordinator
     Job(JobArgs),
@@ -947,9 +961,11 @@ pub struct UiArgs {
     /// Optional local scratch directory for disk spill
     #[arg(long, value_name = "DIR")]
     pub scratch_dir: Option<PathBuf>,
-    /// Start the local workbench in read-only mode
+    /// Start the local workbench in read-only mode (env: GOOSE_READ_ONLY)
     #[arg(long)]
     pub read_only: bool,
+    #[command(flatten)]
+    pub files: ConfigFiles,
 }
 
 #[derive(Args)]
@@ -1014,9 +1030,9 @@ pub struct ServeArgs {
         conflicts_with = "token"
     )]
     pub token_file: Option<PathBuf>,
-    /// Default job execution deadline in seconds
-    #[arg(help_heading = "Execution & Output", long, value_name = "SECONDS")]
-    pub default_timeout_secs: Option<u64>,
+    /// Default job execution deadline (e.g. 30s, 5m, or integer seconds)
+    #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
+    pub default_timeout_secs: Option<DurationSecs>,
     /// Default estimated scan byte limit (e.g. 10GiB; env: GOOSE_DEFAULT_MAX_SCAN)
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub default_max_scan: Option<ByteSize>,
@@ -1068,14 +1084,14 @@ pub struct ServeArgs {
     /// Job and result storage (default auto, GOOSE_JOB_STORE_TIER).
     #[arg(long, value_parser = ["auto", "memory", "scratch", "object-store"])]
     pub job_store_tier: Option<String>,
-    /// Maximum seconds to drain in-flight queries on SIGTERM/shutdown (default: 25; env:
-    /// GOOSE_DRAIN_TIMEOUT_SECS)
-    #[arg(help_heading = "Execution & Output", long, value_name = "SECONDS")]
-    pub drain_timeout_secs: Option<u64>,
-    /// Self-exit cleanly with code 0 after being idle (0 active queries and jobs) for this many
-    /// seconds (env: GOOSE_IDLE_EXIT_SECS)
-    #[arg(help_heading = "Execution & Output", long, value_name = "SECONDS")]
-    pub idle_exit_secs: Option<u64>,
+    /// Maximum duration to drain in-flight queries on SIGTERM/shutdown (default: 25s; e.g. 30s,
+    /// 5m, or integer seconds; env: GOOSE_DRAIN_TIMEOUT_SECS)
+    #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
+    pub drain_timeout_secs: Option<DurationSecs>,
+    /// Self-exit cleanly with code 0 after being idle (0 active queries and jobs) for this
+    /// duration (e.g. 30s, 5m, or integer seconds; env: GOOSE_IDLE_EXIT_SECS)
+    #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
+    pub idle_exit_secs: Option<DurationSecs>,
     /// Skip speculative worker starts for queries that run locally on a cold pool
     #[arg(help_heading = "Worker Pool", long)]
     pub no_prewarm: bool,
@@ -1085,9 +1101,9 @@ pub struct ServeArgs {
     /// Maximum workers in the pool (env: GOOSE_MAX_WORKERS)
     #[arg(help_heading = "Worker Pool", long, value_name = "N")]
     pub max_workers: Option<usize>,
-    /// Idle worker drain TTL in seconds (env: GOOSE_IDLE_TTL_SECS)
-    #[arg(help_heading = "Worker Pool", long, value_name = "SECONDS")]
-    pub idle_ttl_secs: Option<u64>,
+    /// Idle worker drain TTL (e.g. 60s, 5m, or integer seconds; env: GOOSE_IDLE_TTL_SECS)
+    #[arg(help_heading = "Worker Pool", long, value_name = "DURATION")]
+    pub idle_ttl_secs: Option<DurationSecs>,
     /// Worker provisioning backend (default: manual; env: GOOSE_PROVISIONER)
     #[arg(help_heading = "Worker Pool", long, value_enum)]
     pub provisioner: Option<ProvisionerKind>,
@@ -1120,9 +1136,8 @@ pub struct WorkerArgs {
     /// Worker keys, one per line, primary first (env: GOOSE_CLUSTER_TOKEN_FILE).
     #[arg(help_heading = "Network & Auth", long, value_name = "PATH")]
     pub cluster_token_file: Option<PathBuf>,
-    /// Explicit server TOML configuration file (env: GOOSE_SERVER_CONFIG)
-    #[arg(help_heading = "Workspace & Data", long, value_name = "FILE")]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub files: ConfigFiles,
     /// Optional single local scratch directory (derives `<DIR>/cache` and `<DIR>/spill` when
     /// unset; env: GOOSE_SCRATCH_DIR; omitting keeps local disk untouched for
     /// `readOnlyRootFilesystem: true`)
@@ -1144,14 +1159,14 @@ pub struct WorkerArgs {
     /// Worker RPC address advertised to the cluster (defaults to the coordinator-facing address).
     #[arg(help_heading = "Network & Auth", long, value_name = "HOST:PORT")]
     pub advertise: Option<String>,
-    /// Self-exit cleanly after being idle with 0 active stages for this many seconds (env:
-    /// GOOSE_IDLE_EXIT_SECS)
-    #[arg(help_heading = "Execution & Output", long, value_name = "SECONDS")]
-    pub idle_exit_secs: Option<u64>,
-    /// Maximum seconds to drain in-flight stages on SIGTERM (default: 25; env:
-    /// GOOSE_DRAIN_TIMEOUT_SECS)
-    #[arg(help_heading = "Execution & Output", long, value_name = "SECONDS")]
-    pub drain_timeout_secs: Option<u64>,
+    /// Self-exit cleanly after being idle with 0 active stages for this duration (e.g. 30s, 5m, or
+    /// integer seconds; env: GOOSE_IDLE_EXIT_SECS)
+    #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
+    pub idle_exit_secs: Option<DurationSecs>,
+    /// Maximum duration to drain in-flight stages on SIGTERM (default: 25s; e.g. 30s, 5m, or
+    /// integer seconds; env: GOOSE_DRAIN_TIMEOUT_SECS)
+    #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
+    pub drain_timeout_secs: Option<DurationSecs>,
     /// Unique worker identifier
     #[arg(help_heading = "Worker Pool", long, value_name = "WORKER_ID")]
     pub id: Option<String>,

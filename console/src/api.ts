@@ -161,9 +161,12 @@ export const api = {
       wait_ms?: number;
       params?: Record<string, unknown>;
       stage_execution_mode?: StageExecutionMode;
-      timeout_ms?: number;
-      memory_limit?: number;
-      max_scan_bytes?: number;
+      limits?: {
+        timeout_ms?: number;
+        memory_limit?: number;
+        max_scan_bytes?: number;
+        max_inflight_reads?: number;
+      };
       inputs?: Record<string, string>;
     },
     signal?: AbortSignal,

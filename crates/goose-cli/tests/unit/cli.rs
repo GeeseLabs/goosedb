@@ -209,7 +209,37 @@ fn serve_parses_workspace_profile_flag() {
     };
     assert_eq!(args.workspace.as_deref(), Some("Goosefile.toml"));
     assert_eq!(args.profile.as_deref(), Some("prod"));
-    assert_eq!(args.idle_exit_secs, Some(300));
+    assert_eq!(args.idle_exit_secs.map(|d| d.as_secs()), Some(300));
+
+    let dur = parse_cli_from([
+        "goose",
+        "serve",
+        "--dev-token",
+        "--default-timeout-secs",
+        "5m",
+        "--drain-timeout-secs",
+        "500ms",
+        "--idle-exit-secs",
+        "30s",
+        "--idle-ttl-secs",
+        "24h",
+    ])
+    .unwrap();
+    let Command::Serve(dur_args) = dur.command else {
+        panic!("expected Serve command");
+    };
+    assert_eq!(
+        dur_args
+            .default_timeout_secs
+            .and_then(|d| d.checked_millis()),
+        Some(300_000)
+    );
+    assert_eq!(
+        dur_args.drain_timeout_secs.and_then(|d| d.checked_millis()),
+        Some(500)
+    );
+    assert_eq!(dur_args.idle_exit_secs.map(|d| d.as_secs()), Some(30));
+    assert_eq!(dur_args.idle_ttl_secs.map(|d| d.as_secs()), Some(86_400));
 }
 
 #[test]

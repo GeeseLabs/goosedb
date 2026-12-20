@@ -320,7 +320,7 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
     if let Some(token) = storage.filter(|t| t.word("EXTERNAL")) {
         return Err(nom::Err::Failure(SyntaxError::at_span(
             token.span,
-            "CREATE EXTERNAL TABLE is not supported; use ATTACH, CREATE VIEW, or read_<format>(...)",
+            "CREATE EXTERNAL TABLE is not supported; configure a Goosefile.toml source, REGISTER TABLE ... USING ICEBERG LOCATION ..., CREATE VIEW, or read_<format>(...)",
         )));
     }
     let cols = rule! {"(" ~ ^#comma1(column,true) ~ ^")"}.map(|(_, v, _)| v);

@@ -42,13 +42,13 @@ use crate::platform::open_cache;
 use crate::platform::prepare_local_warehouse;
 use crate::platform::resolve_cache_settings;
 use crate::platform::resolve_drain_timeout;
-use crate::platform::resolve_idle_exit_secs;
+use crate::platform::resolve_duration_secs;
+use crate::platform::resolve_idle_exit;
 use crate::platform::resolve_memory_limit_bytes;
 use crate::platform::resolve_optional_threads;
 use crate::platform::resolve_scratch_dir;
 use crate::platform::resolve_size;
 use crate::platform::resolve_string;
-use crate::platform::resolve_u64;
 use crate::platform::resolve_usize;
 use crate::platform::wait_for_shutdown_signal;
 use crate::workspace;
@@ -74,7 +74,7 @@ pub struct ResolvedServeConfig {
     max_cell_input_bytes: Option<usize>,
     notebooks_dir: Option<PathBuf>,
     drain_timeout: Duration,
-    pub idle_exit_secs: Option<u64>,
+    pub idle_exit: Option<Duration>,
     pub bearer: Option<String>,
     cluster_tokens: ClusterTokens,
     access_policy: Option<goose_control::CatalogAccessPolicy>,
@@ -132,12 +132,12 @@ fn resolve_pool_config(
     if let Some(v) = resolve_usize(args.max_workers, "GOOSE_MAX_WORKERS", file.pool.max_workers)? {
         pool.max_workers = v;
     }
-    if let Some(v) = resolve_u64(
+    if let Some(v) = resolve_duration_secs(
         args.idle_ttl_secs,
         "GOOSE_IDLE_TTL_SECS",
         file.pool.idle_ttl_secs,
     )? {
-        pool.idle_ttl_secs = v;
+        pool.idle_ttl_secs = v.as_secs();
     }
     if let Some(sz) = resolve_size(
         args.scale_out_threshold,
@@ -245,8 +245,9 @@ pub fn resolve_serve_config(
     let default_timeout_ms = args
         .default_timeout_secs
         .or(file.server.default_timeout_secs)
-        .map(|secs| {
-            secs.checked_mul(1000)
+        .map(|duration| {
+            duration
+                .checked_millis()
                 .ok_or_else(|| CliError::invalid_arg("Default timeout too large"))
         })
         .transpose()?;
@@ -285,7 +286,7 @@ pub fn resolve_serve_config(
 
     let drain_timeout =
         resolve_drain_timeout(args.drain_timeout_secs, file.server.drain_timeout_secs)?;
-    let idle_exit_secs = resolve_idle_exit_secs(args.idle_exit_secs, file.server.idle_exit_secs)?;
+    let idle_exit = resolve_idle_exit(args.idle_exit_secs, file.server.idle_exit_secs)?;
     let bearer = config::resolve_bearer_credential(
         args.token.as_deref(),
         args.token_file.as_deref(),
@@ -341,7 +342,7 @@ pub fn resolve_serve_config(
         max_cell_input_bytes,
         notebooks_dir,
         drain_timeout,
-        idle_exit_secs,
+        idle_exit,
         cluster_tokens: cluster_tokens(args, &file.auth)?,
         access_policy: config::load_access_policy(&file.access)?,
         bearer,
@@ -366,8 +367,8 @@ pub(crate) async fn drain_coordinator(control: &ControlPlane, drain_timeout: Dur
     }
 }
 
-pub(crate) async fn wait_for_coordinator_idle(idle_exit_secs: Option<u64>, control: ControlPlane) {
-    let Some(exit_after) = idle_exit_secs.map(Duration::from_secs) else {
+pub(crate) async fn wait_for_coordinator_idle(idle_exit: Option<Duration>, control: ControlPlane) {
+    let Some(exit_after) = idle_exit else {
         return std::future::pending().await;
     };
     let mut idle_since: Option<tokio::time::Instant> = None;
@@ -955,9 +956,10 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
             shutdown.request_shutdown();
             result
         }
-        _ = wait_for_coordinator_idle(resolved.idle_exit_secs, control.clone()) => {
-            log::info!("Goose {} idle for {}s; draining and exiting cleanly.", control.mode, resolved.idle_exit_secs.unwrap_or(0));
-            eprintln!("Goose {} idle for {}s; draining and exiting cleanly.", control.mode, resolved.idle_exit_secs.unwrap_or(0));
+        _ = wait_for_coordinator_idle(resolved.idle_exit, control.clone()) => {
+            let idle = resolved.idle_exit.map(goose_ir::DurationSpec::from_duration).unwrap_or_else(|| goose_ir::DurationSpec::from_secs(0));
+            log::info!("Goose {} idle for {idle}; draining and exiting cleanly.", control.mode);
+            eprintln!("Goose {} idle for {idle}; draining and exiting cleanly.", control.mode);
             drain_coordinator(&control, resolved.drain_timeout).await;
             shutdown.request_shutdown();
             h_http.await

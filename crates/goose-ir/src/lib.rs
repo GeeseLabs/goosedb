@@ -26,6 +26,8 @@ pub mod display;
 pub mod domain;
 pub use goose_common::error;
 pub mod expr;
+pub use goose_common::DurationParseError;
+pub use goose_common::DurationSpec;
 pub use goose_common::GlobalContext;
 pub use goose_common::GlobalContextBuilder;
 pub use goose_common::GlobalContextGuard;

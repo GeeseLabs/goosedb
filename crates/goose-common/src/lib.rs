@@ -16,6 +16,7 @@
 //! reporting, the `GlobalContext` host boundary, XXH3 query hashing (`hashcrew`), tenant
 //! tags, WFQ clocks, timeline observers, task paths, and `StageExecutionMode`.
 
+pub mod duration;
 pub mod error;
 mod global;
 pub mod hash;
@@ -26,6 +27,8 @@ pub mod tenant;
 pub mod timeline;
 pub mod wfq;
 
+pub use duration::DurationParseError;
+pub use duration::DurationSpec;
 pub use error::ErrorCategory;
 pub use error::ErrorCode;
 pub use error::ErrorContext;

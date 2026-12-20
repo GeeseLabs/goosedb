@@ -130,7 +130,8 @@ pub struct WorkspaceDefaults {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceLimits {
-    #[schemars(range(min = 1))]
+    #[serde(deserialize_with = "codec::duration_ms")]
+    #[schemars(schema_with = "tooling::duration_ms_schema")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(deserialize_with = "codec::byte_size")]
@@ -143,7 +144,8 @@ pub struct WorkspaceLimits {
     #[schemars(range(min = 1))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cell_input_rows: Option<usize>,
-    #[schemars(range(min = 1))]
+    #[serde(deserialize_with = "codec::byte_size_usize")]
+    #[schemars(schema_with = "tooling::byte_size_schema")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cell_input_bytes: Option<usize>,
 }

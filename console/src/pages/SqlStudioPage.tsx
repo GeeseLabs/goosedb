@@ -587,6 +587,15 @@ export function SqlStudioPage({
           const issueFor = (message: string, location?: SqlLocation | null) =>
             makeEditorIssue(docSnapshot, querySql, step.from, explainPrefix, message, location);
 
+          const limitsPayload =
+            parsedTimeout !== undefined || parsedMem !== undefined || parsedScan !== undefined
+              ? {
+                  ...(parsedTimeout !== undefined ? { timeout_ms: parsedTimeout } : {}),
+                  ...(parsedMem !== undefined ? { memory_limit: parsedMem } : {}),
+                  ...(parsedScan !== undefined ? { max_scan_bytes: parsedScan } : {}),
+                }
+              : undefined;
+
           try {
             let job = await api.submitJob(
               {
@@ -596,9 +605,7 @@ export function SqlStudioPage({
                 params: paramsPayload,
                 stage_execution_mode:
                   currentTabState.stageMode !== "auto" ? currentTabState.stageMode : undefined,
-                timeout_ms: parsedTimeout,
-                memory_limit: parsedMem,
-                max_scan_bytes: parsedScan,
+                limits: limitsPayload,
               },
               ticket.signal,
             );

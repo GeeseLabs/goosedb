@@ -738,7 +738,11 @@ async fn serve_internal_inner(args: ServeFlockArgs) -> exn::Result<(), CliError>
     let stop_file = state_dir.join("stop");
     let idle_exit = async {
         if idle_secs > 0 {
-            crate::serve::wait_for_coordinator_idle(Some(idle_secs), control.clone()).await;
+            crate::serve::wait_for_coordinator_idle(
+                Some(std::time::Duration::from_secs(idle_secs)),
+                control.clone(),
+            )
+            .await;
         } else {
             std::future::pending::<()>().await;
         }
