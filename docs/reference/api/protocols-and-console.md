@@ -141,7 +141,11 @@ Treat `job_id` as an opaque string. The coordinator generates a `job_` prefix fo
   - Resource limits clamp to `min(server_default, principal_cap, request_limit)`; exceeding `max_concurrency` returns `429` (`quota_exceeded`, `Retry-After: 1`).
 - **Idempotency & response envelope**:
   - `idempotency_key` binds to the caller's tenant, subject, SQL, parameters, workspace digest, write origin, limits, and result mode, returning `409 cas_conflict` on mismatched reuse. Retrying the same payload after failure or cancellation creates a new job ID. The previous attempt remains available by ID subject to retention. In-flight and successful requests replay the original job.
+  - Uncertain catalog commit outcomes (`DurabilityUncertain`) return HTTP `503` without locking the `idempotency_key`, allowing stateless callers to reconcile and retry safely.
   - Responses set `X-Goose-Coordinator-Id` and include `owner_subject`, `tenant_id`, output `schema`, live `progress` counters (`phase`, stages, splits, `rows_scanned`, `bytes_scanned`, `estimated_scan_bytes`, `spilled_bytes`, `active_workers`), and terminal `result` metadata (`total_rows`, `total_bytes`, `chunk_count`, `preferred_chunk_rows: 65536`, `expires_at_ms`).
+- **Persisted views & catalog freshness**:
+  - Persisted Iceberg views (`CREATE [OR REPLACE] VIEW`, `DROP VIEW`) execute as `SECURITY INVOKER` with live query type binding. Neither `SHOW VIEWS` (`catalog`, `namespace`, `view_name`) nor `GET /api/v1/tables` exposes raw view SQL definitions.
+  - Every read and write statement validates mounted Iceberg catalog pointers once per statement per table (without listing `metadata/`), discovering externally created tables and views lazily and failing closed when both a table and a view share the same name.
 
 ### Deadlines and cancellation
 

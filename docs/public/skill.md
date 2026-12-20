@@ -143,9 +143,9 @@ with pygoose.connect(memory_limit_bytes=512 * 1024 * 1024, read_only=True) as db
     print(res.to_pylist())
 ```
 
-### Workspaces (`Goosefile`) & Open Tables
+### Workspaces (`Goosefile.toml`) & Open Tables
 
-Declare mounts and scoped secrets in `./Goosefile` (autoloaded by `goose sql`), then validate before running:
+Declare catalogs, tables, views, and scoped credentials in `./Goosefile.toml` (autoloaded by `goose sql`), then validate before running:
 
 ```toml
 [auth.prod_s3]
@@ -165,12 +165,25 @@ uri = "./events"
 type = "iceberg"
 uri = "./warehouse"
 read_only = false
+
+[profiles.prod.catalogs.lake]
+type = "iceberg"
+uri = "s3://company-lake/warehouse"
+auth = "prod_s3"
+read_only = false
 ```
 
 ```sh
 goose workspace check
 goose workspace plan
 ```
+
+### Managed Writes, Idempotency & Persisted Views
+
+- **Strict jobs envelope (`POST /api/v1/jobs`)**: Unknown fields are rejected (`deny_unknown_fields`). Omit `write_origin` for ad hoc writes; pass `"write_origin": {"managed": "<owner>"}` (requires an authenticated principal with `query:write` + role `managed-writer:<owner>`, or `cluster:admin`) to stamp/mutate `goose.managed_by`-owned Iceberg tables and views, or `"write_origin": "override"` (`cluster:admin` only). `POST /api/v1/query` always executes with `adhoc` write origin.
+- **Retryable idempotency**: Reusing an `idempotency_key` with the same payload replays in-flight or `SUCCEEDED` jobs, but allows clean re-execution after `FAILED` or `CANCELLED` (and returns `503` on uncertain catalog commit durability without locking the key).
+- **Atomic Iceberg SQL options**: `INSERT INTO tbl WITH ('summary.batch' = 'b1', 'expected_snapshot_id' = '123') SELECT ...` fails fast with `409 cas_conflict` on snapshot mismatch (use `'0'` or `'null'` when expecting no snapshot yet). `CREATE OR REPLACE TABLE tbl WITH ('retired.key' = NULL) AS ...` preserves existing properties (including `goose.managed_by`), clears explicitly nulled keys, and preserves compatible column field IDs.
+- **Persisted views (`SECURITY INVOKER`)**: `CREATE [OR REPLACE] VIEW` / `DROP VIEW` / `SHOW VIEWS` bind live upstream query types at execution time and never expose raw view SQL in `SHOW VIEWS` or `GET /api/v1/tables`.
 
 ### Query Plans & Profiling
 
@@ -184,7 +197,7 @@ goose profile export ./prof --out report.html --no-sql
 
 - **File paths vs. catalog tables**: Wrap file paths and globs in single quotes (`FROM './orders.parquet'`) or use `read_parquet(...)` / `read_iceberg(...)`. Unquoted names (`FROM orders`) resolve mounted catalog tables.
 - **Stable storage formats**: Use Parquet or Apache Iceberg for durable cross-version storage. Treat the native `.goose` file format as experimental.
-- **Credentials**: Never inline cloud keys in SQL. Declare scoped `secret` blocks using `env(...)` or `file(...)` in a `Goosefile`.
+- **Credentials**: Never inline cloud keys in SQL. Declare scoped `[auth.*]` blocks using `env` or `file` references in `Goosefile.toml`.
 - **Resource bounds**: When running exploratory queries on unknown datasets, add `LIMIT`, `--memory-limit` / `memory_limit_bytes`, or `--read-only` / `read_only=True`.
 - **Coordinator + workers**: Start a local cluster with `goose serve --http 127.0.0.1:8080` and `goose worker --join http://127.0.0.1:8080`, or via `docker compose -f deploy/compose.yaml up --build`.
 
