@@ -475,8 +475,7 @@ read_only=false"#
     let q_resp = crate::common::run_job(
         &format!("{base}/api/v1/jobs"),
         &json!({
-            "sql": "SELECT COUNT(*) AS cnt FROM remote.\"analytics\x1fevents_db\".events WHERE ev_date >= DATE '2024-01-01'",
-            "max_rows": 10
+            "sql": "SELECT COUNT(*) AS cnt FROM remote.\"analytics\x1fevents_db\".events WHERE ev_date >= DATE '2024-01-01'"
         }),
     )
     .await

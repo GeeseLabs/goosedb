@@ -1534,7 +1534,10 @@ fn iceberg_column_options_reach_workers_and_survive_compaction_and_replace() {
         )
         .unwrap();
     let replaced = goose_io::IcebergTableSource::open("policies", &table, None).unwrap();
-    assert!(replaced.write_options().unwrap().column_options.is_empty());
+    let replaced_options = replaced.write_options().unwrap();
+    // Replacement inherits table properties, including old column options; new columns have none.
+    assert!(replaced_options.column_options.contains_key("Id.x"));
+    assert!(!replaced_options.column_options.contains_key("fresh"));
     for worker in &mut workers {
         worker.stop();
     }
