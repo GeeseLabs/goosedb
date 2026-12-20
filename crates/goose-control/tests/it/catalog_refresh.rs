@@ -437,3 +437,100 @@ fn writes_refresh_registered_sources_but_not_their_own_target() {
         vec![vec![json!(9)]]
     );
 }
+
+/// Statements that only bind against the new schema, and statements that describe or explain
+/// a mounted table, see another writer's schema change, drop or conflicting view.
+#[test]
+fn mounted_tables_follow_external_schema_changes_in_every_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("lake");
+    let workspace = lake_workspace(&warehouse);
+    let control = lake_control(&workspace);
+    control
+        .execute_sql(
+            "CREATE TABLE lake.raw.orders AS SELECT CAST(1 AS BIGINT) AS id",
+            None,
+        )
+        .unwrap();
+    control
+        .execute_sql(
+            "CREATE VIEW lake.raw.orders_v AS SELECT * FROM lake.raw.orders",
+            None,
+        )
+        .unwrap();
+    assert_eq!(count(&control, "lake.raw.orders"), json!(1));
+    assert_eq!(count(&control, "lake.raw.orders_v"), json!(1));
+    let describe = |table: &str| {
+        control
+            .execute_sql(&format!("DESCRIBE {table}"), Some(100))
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(describe("lake.raw.orders"), vec![json!("id")]);
+
+    let mut external = lake_session(&workspace);
+    external
+        .execute_etl_sql(
+            "CREATE OR REPLACE TABLE lake.raw.orders AS \
+             SELECT CAST(2 AS BIGINT) AS id, CAST(150 AS BIGINT) AS discount_cents",
+        )
+        .unwrap();
+
+    assert_eq!(
+        control
+            .execute_sql("SELECT id, discount_cents FROM lake.raw.orders", Some(1))
+            .unwrap()
+            .rows,
+        vec![vec![json!(2), json!(150)]]
+    );
+    control
+        .execute_sql(
+            "CREATE TABLE lake.curated.discounts AS SELECT discount_cents FROM lake.raw.orders",
+            None,
+        )
+        .unwrap();
+    assert_eq!(count(&control, "lake.curated.discounts"), json!(1));
+    assert_eq!(
+        describe("lake.raw.orders"),
+        vec![json!("id"), json!("discount_cents")]
+    );
+    assert_eq!(
+        control
+            .execute_sql("SELECT discount_cents FROM lake.raw.orders_v", Some(1))
+            .unwrap()
+            .rows,
+        vec![vec![json!(150)]]
+    );
+
+    // A conflicting view pointer and a drop reach DESCRIBE and EXPLAIN too.
+    let views = warehouse.join("_catalog/views/raw");
+    fs::write(
+        views.join("orders.json"),
+        fs::read(views.join("orders_v.json")).unwrap(),
+    )
+    .unwrap();
+    for sql in [
+        "DESCRIBE lake.raw.orders",
+        "EXPLAIN SELECT * FROM lake.raw.orders",
+    ] {
+        let error = control.execute_sql(sql, Some(10)).unwrap_err();
+        assert!(
+            error.message.contains("both a table and a view"),
+            "{sql}: {error}"
+        );
+    }
+    fs::remove_file(views.join("orders.json")).unwrap();
+    assert_eq!(count(&control, "lake.raw.orders"), json!(1));
+    external
+        .execute_etl_sql("DROP TABLE lake.raw.orders")
+        .unwrap();
+    for sql in [
+        "DESCRIBE lake.raw.orders",
+        "EXPLAIN SELECT * FROM lake.raw.orders",
+    ] {
+        assert!(control.execute_sql(sql, Some(10)).is_err(), "{sql}");
+    }
+}

@@ -26,6 +26,9 @@ use crate::catalog::TableRecord;
 
 impl ControlPlane {
     pub(super) fn refresh_query_sources(&self, sql: &str) -> exn::Result<(), ControlError> {
+        // Mounted catalog tables follow their catalog pointers from the first use in each
+        // statement, including in DESCRIBE, EXPLAIN, view bodies and binds that fail.
+        self.catalog.read_session().begin_statement();
         let names = self.query_source_names(sql);
         if names.is_empty() {
             return Ok(());
@@ -37,12 +40,6 @@ impl ControlPlane {
         let mut changed: Vec<(String, String, crate::catalog::TableRecord)> = Vec::new();
         for n in names {
             let Some(previous) = self.catalog.get_table(&n) else {
-                // A mounted catalog table is opened on first use and follows its catalog
-                // pointer from then on.
-                self.catalog
-                    .read_session()
-                    .revalidate_mounted_source(&n)
-                    .map_err(ControlError::from_io)?;
                 continue;
             };
             let fresh = staged.refresh_source(&previous)?;
