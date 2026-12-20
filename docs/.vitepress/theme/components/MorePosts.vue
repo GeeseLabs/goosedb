@@ -75,7 +75,7 @@ const blogHref = computed(() => withBase(isZh.value ? '/zh/blog/' : '/blog/'))
       <li v-for="post in picks" :key="post.url" class="more-post">
         <a :href="withBase(post.url)" class="more-post-link">
           <span class="more-post-meta">
-            <time :datetime="post.date" class="blog-date">{{ post.date }}</time>
+            <time :datetime="post.date" class="blog-date">{{ post.date.replaceAll('-', '.') }}</time>
             <template v-if="post.readingTime">
               <span class="blog-meta-sep" aria-hidden="true">·</span>
               <span>{{ post.readingTime }}</span>
