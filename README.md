@@ -20,9 +20,8 @@
 
 <p align="center">
   <a href="https://goosedb.org/guide/quickstart">Quickstart</a> ·
-  <a href="deploy/demos/README.md">30s Demos</a> ·
-  <a href="deploy/zero-catalog-lakehouse/README.md">5-Min Lakehouse</a> ·
-  <a href="https://goosedb.org/reference/">SQL Reference</a> ·
+  <a href="https://goosedb.org/guide/">Guides</a> ·
+  <a href="https://goosedb.org/reference/">SQL &amp; API Reference</a> ·
   <a href="https://goosedb.org/reference/stability">v1.0 Stability</a> ·
   <a href="https://goosedb.org/benchmarks/">Benchmarks</a> ·
   <a href="https://goosedb.org/blog/">Blog</a> ·
@@ -37,7 +36,7 @@
 > **Under Ultra-Fast Construction — Not Production-Ready Yet**
 > GooseDB is evolving at an extremely fast pace. APIs, configuration schemas, storage formats, and cluster protocols may change without notice, and edge-case bugs are still being actively ironed out. Please use GooseDB for evaluation, benchmarking, and experimentation only — **do not deploy it to production workloads yet**.
 
-GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV from a single binary or embedded inside Python, C, or Rust — then scale the exact same SQL across an elastic cluster or a zero-catalog S3 lakehouse.
+GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV from a single binary or embedded inside Python, C11, or Rust — or scale the exact same SQL across an elastic cluster.
 
 ## 30-Second Local Experience
 
@@ -90,57 +89,6 @@ curl -sS -X POST -H "Content-Type: application/json" \
   -d '{"sql":"SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1 ORDER BY 1","wait_ms":15000}' \
   https://play.goosedb.org/api/v1/jobs
 ```
-
-### Two 30-Second Local Showcase Demos
-
-Run both self-contained demos locally against a single `goose` binary — zero external data downloads, automatic cleanup on exit ([full demo guide](deploy/demos/README.md)):
-
-| Demo | Command | What It Proves Locally |
-| --- | --- | --- |
-| **A. 512 MiB Hard-Limit Spill ETL** | `bash deploy/demos/spill-512m-etl.sh` | Joins **8M orders × 6M customers** (14M input rows), aggregates and sorts 6M output rows to Parquet under `--memory-limit 512M` with automatic grace-hash spill (`~19 s`, **0 OOM**). |
-| **B. Same SQL: Local -> 2-Worker Cluster** | `bash deploy/demos/local-to-cluster.sh` | Runs a 2M-row analytical query in-process (`routing=LocalScaleUp`), launches 1 coordinator + 2 local `goose worker`s, runs the **exact same SQL** (`routing=DistributedCluster`), verifies byte-for-byte identical CSV results, and tears down cleanly (`~3 s`). |
-
-## 5-Minute Zero-Catalog Composable Lakehouse
-
-Go from a live transactional database to continuously refreshed Apache Iceberg v3 analytics on **pure S3 / MinIO** — with **zero Hive Metastore, zero Glue/Polaris/REST catalog, zero Kafka/Debezium, and zero Flink**:
-
-```text
-+---------------+   Logical WAL   +--------------+   Apache Iceberg v3   +---------------+
-| PostgreSQL 16 | --------------> |   Postberg   | --------------------> |   GooseFlow   |
-|  (OLTP shop)  |  zero Kafka     |  (CDC sync)  |  zero catalog server  | Dynamic Tables|
-+---------------+                 +--------------+                       +-------+-------+
-                                         |                                       |
-                                         | live Iceberg v3                       | /api/v1/jobs
-                                         | data + DVs                            | (VERSION AS OF
-                                         v                                       |  + CHECK gates)
-                                  +----------------------------------------------+
-                                  |                   GooseDB                    |
-                                  |  SQL Engine + Embedded Web Console (:8080)   |
-                                  +----------------------+-----------------------+
-                                                         |
-                                                         | iceberg-s3 (S3 conditional writes)
-                                                         v
-                                                +-----------------+
-                                                |  MinIO / Pure S3|
-                                                | s3://lakehouse  |
-                                                +-----------------+
-```
-
-Clone this repository and launch the full stack with Docker Compose ([step-by-step walkthrough](deploy/zero-catalog-lakehouse/README.md)):
-
-```sh
-docker compose -f deploy/zero-catalog-lakehouse/docker-compose.yml up -d --build
-bash deploy/zero-catalog-lakehouse/scripts/query-lakehouse.sh
-bash deploy/zero-catalog-lakehouse/scripts/simulate-oltp.sh
-bash deploy/zero-catalog-lakehouse/scripts/query-lakehouse.sh
-docker compose -f deploy/zero-catalog-lakehouse/docker-compose.yml down -v
-```
-
-Verified highlights:
-
-- **PostgreSQL 16 -> [Postberg](https://github.com/GeeseLabs/postberg)**: Streams live `INSERT`, `UPDATE`, and `DELETE` transactions straight into Apache Iceberg v3 data files and deletion vectors with sub-second flush.
-- **[GooseFlow](https://github.com/GeeseLabs/gooseflow) Dynamic Tables**: Inspects live Iceberg snapshot metadata directly, pins `VERSION AS OF <snapshot_id>` cuts, enforces `CHECK` / `ASSERT` quality gates before publication, and refreshes in tens of milliseconds on `goose serve`.
-- **GooseDB `iceberg-s3` on MinIO**: Reads live Postberg tables and publishes curated Apache Iceberg v3 tables straight to `s3://lakehouse/curated` via S3 conditional writes with `FOR VERSION AS OF` time travel.
 
 ## Benchmarks
 
