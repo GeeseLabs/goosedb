@@ -51,6 +51,7 @@ pub(super) fn alias_intro(i: Grammar<'_>) -> Parsed<'_, ()> {
     rule! {#explicit | #implicit}.parse(i)
 }
 
+#[inline(never)]
 fn unnest(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
     let ord = rule! {"WITH" ~ ^"ORDINALITY"};
     rule! {"UNNEST" ~ ^"(" ~ ^#expressions ~ ^")" ~ #ord? ~ #opt_alias}
@@ -58,6 +59,32 @@ fn unnest(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
             alias,
             array_exprs,
             with_ordinality: ord.is_some(),
+        })
+        .parse(i)
+}
+#[inline(never)]
+fn flatten(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
+    let args = enclosed_list("(", ")", expr, true);
+    rule! {"FLATTEN" ~ #args ~ #opt_alias}
+        .map(|(_, args, alias)| TableFactor::Flatten {
+            lateral: false,
+            args,
+            alias,
+        })
+        .parse(i)
+}
+#[inline(never)]
+fn lateral_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
+    let group = group_relation;
+    rule! {"LATERAL" ~ ^(#group | #unnest | #flatten)}
+        .map(|(_, mut r)| {
+            match &mut r {
+                TableFactor::Derived { lateral, .. } | TableFactor::Flatten { lateral, .. } => {
+                    *lateral = true;
+                }
+                _ => {}
+            }
+            r
         })
         .parse(i)
 }
@@ -90,14 +117,21 @@ fn named_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
 }
 fn primary_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
     // Parentheses can enclose a query, a grouped join or a parenthesized set operand.
-    let group = group_relation;
-    let lateral = rule! {"LATERAL" ~ ^(#group | #unnest)}.map(|(_, mut r)| {
-        if let TableFactor::Derived { lateral, .. } = &mut r {
-            *lateral = true;
+    if let Some(tok) = i.tokens.get(i.pos) {
+        if tok.word("LATERAL") {
+            return lateral_relation(i);
         }
-        r
-    });
-    rule! {#lateral | #group_relation | #unnest | #named_relation}.parse(i)
+        if tok.text == "(" {
+            return group_relation(i);
+        }
+        if tok.word("UNNEST") {
+            return unnest(i);
+        }
+        if tok.word("FLATTEN") && i.tokens.get(i.pos + 1).is_some_and(|n| n.text == "(") {
+            return flatten(i);
+        }
+    }
+    named_relation(i)
 }
 fn table_sample(i: Grammar<'_>) -> Parsed<'_, TableSample> {
     let method = rule! {"BERNOULLI"|"ROW"|"SYSTEM"|"BLOCK"}.map(|t| {

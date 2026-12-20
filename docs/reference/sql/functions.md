@@ -133,9 +133,22 @@ GooseDB represents arrays, maps, and JSON values with the binary `Variant` type.
 | `ARRAY_ELEMENT(arr, idx)` / `LIST_EXTRACT(arr, idx)` | `Variant` | 1-based array element lookup (same as `arr[idx]`; index `0` returns `NULL`, negative counts from the end). |
 | `ARRAY_SLICE(arr, start, end)` / `LIST_SLICE(...)` | `Variant` | 1-based inclusive slice (same as `arr[start:end]`). |
 | `ARRAY_LENGTH(v)` | `Int64` | Number of elements in a `Variant` array (`NULL` for non-arrays). |
+| `ARRAY_CONTAINS(arr, val)` | `Boolean` | Returns `TRUE` when `arr` contains an element equal to `val` (SQL `NULL` returns `NULL`; errors on non-array `Variant`). |
+| `ARRAY_POSITION(arr, val)` | `Int64` | 1-based position of the first element equal to `val`, or `NULL` when absent (errors on non-array `Variant`). |
+| `ARRAY_CONCAT(a, b[, ...])` | `Variant` | Concatenates two or more `Variant` arrays in order (SQL `NULL` returns `NULL`; errors on non-array `Variant`). |
+| `ARRAY_COMPACT(arr)` | `Variant` | Removes JSON `null` elements from a `Variant` array while preserving order (errors on non-array `Variant`). |
+| `ARRAY_DISTINCT(arr)` | `Variant` | Deduplicates elements in a `Variant` array while preserving first-occurrence order (errors on non-array `Variant`). |
+| `ARRAY_SORT(arr[, dir])` | `Variant` | Deterministically sorts a `Variant` array in `'ASC'` (default) or `'DESC'` total order (errors on non-array `Variant`). |
+| `ARRAY_TO_STRING(arr, sep)` | `Utf8` | Joins non-`null` elements of a `Variant` array as text separated by `sep`, skipping JSON `null` elements (errors on non-array `Variant`). |
+| `ARRAYS_OVERLAP(a, b)` | `Boolean` | Returns `TRUE` when two `Variant` arrays share at least one common non-`null` element (errors on non-array `Variant`). |
 | `RANGE(start, stop[, step])` | `Variant` | Scalar generator building an integer `Variant` array over `[start, stop)`. |
 | `GENERATE_SERIES(start, stop[, step])` | `Variant` | Scalar generator building an integer `Variant` array over `[start, stop]` (inclusive). |
 | `MAP(keys, values)` | `Variant` | Builds a `Variant` object from equal-length key and value arrays (keys must be unique, non-null scalars). |
+| `JSON_OBJECT([k1, v1, ...])` | `Variant` | Constructs a `Variant` object from alternating string keys and arbitrary values (0 arguments returns `{}`; SQL `NULL` keys raise an error; SQL `NULL` values become JSON `null`). |
+| `JSON_SET(v, path, val[, ...])` | `Variant` | Creates or updates values along rooted `'$.a.b[0]'` paths on a `Variant` (`NULL` values write JSON `null`; missing intermediate containers or out-of-bounds indices leave the document unchanged; invalid paths raise an error). |
+| `JSON_REMOVE(v, path[, ...])` | `Variant` | Removes object fields or array elements along rooted `'$.a.b[0]'` paths left to right (missing paths leave the document unchanged; invalid or root `'$'` paths raise an error). |
+| `STRIP_NULL_VALUES(v)` | `Variant` | Recursively removes object fields whose value is JSON `null` (SQL `NULL` returns `NULL`). |
+| `JSON_VALID(x)` | `Boolean` | Returns `TRUE` if UTF-8 text is valid RFC 8259 JSON (`FALSE` otherwise; non-null `Variant` returns `TRUE`; SQL `NULL` returns `NULL`). |
 | `PARSE_JSON(text)` / `TRY_PARSE_JSON(text)` | `Variant` | Parses JSON text into `Variant` (`TRY_PARSE_JSON` returns `NULL` on invalid JSON). |
 | `TO_JSON(v)` | `Utf8` | Serializes a `Variant` value to compact JSON text (JSON `null` becomes `'null'`). |
 | `v -> key_or_idx` | `Variant` | Extracts an object field by case-sensitive key or a 0-based array element (`-1` selects the last element). |
@@ -223,4 +236,5 @@ Table functions appear in `FROM` clauses and joins. File readers accept local pa
 | `range([start, ]stop[, step])` | `Int64`, or `DATE`/`TIMESTAMP` with `INTERVAL` `step` | Emits rows over the half-open interval `[start, stop)` (default `start = 0`, `step = 1`). |
 | `generate_series([start, ]stop[, step])` | `Int64`, or `DATE`/`TIMESTAMP` with `INTERVAL` `step` | Emits rows over the closed interval `[start, stop]` (inclusive of `stop`). |
 | `UNNEST(arr[, ...]) [WITH ORDINALITY]` | One or more `Variant` array expressions | Expands array elements into rows, optionally appending a 1-based `Int64` ordinality column. |
+| `FLATTEN(v[, path])` | `Variant` expression and optional path string | Expands a `Variant` array or object (supporting `FROM FLATTEN(...)` and `LATERAL FLATTEN(t.v)`) into `(key VARCHAR, index BIGINT, value VARIANT)` rows (arrays set `key = NULL` and 0-based `index`; objects set `key` and `index = NULL`; empty containers, scalars, and SQL `NULL` emit 0 rows). |
 | `tpch(query_id[, sf = f])` / `sample(dataset, query_id[, sf = f])` | Built-in `tpch`, `telemetry`, `market` workloads | Executes a built-in benchmark or sample query (`tpch_queries()`, `sample_datasets()`, and `sample_queries()` list catalog metadata). |

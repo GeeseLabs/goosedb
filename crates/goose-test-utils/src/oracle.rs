@@ -100,12 +100,60 @@ pub fn eval_oracle(
             let schema = input.schema();
             let mut out = Vec::new();
             let output_schema = plan.schema();
+            let flatten = goose_ir::plan::is_flatten_unnest(exprs, fields);
             for row in eval_oracle(input, ctx)? {
                 let start = out.len();
                 let values = exprs
                     .iter()
                     .map(|expr| eval_expr(Some(ctx), expr, &schema, &row))
                     .collect::<Result<Vec<_>, _>>()?;
+                if flatten {
+                    if let ScalarValue::Variant(v) = &values[0] {
+                        match v.as_ref() {
+                            VariantRef::Array(array) => {
+                                for (index, elem) in array.iter().enumerate() {
+                                    let mut expanded = row.clone();
+                                    expanded.push(ScalarValue::Null(DataType::Utf8));
+                                    expanded.push(ScalarValue::Int64(index as i64));
+                                    expanded.push(ScalarValue::Variant(elem.to_owned()));
+                                    if let Some(on) = outer_on
+                                        && eval_expr(Some(ctx), on, &output_schema, &expanded)?
+                                            != ScalarValue::Boolean(true)
+                                    {
+                                        continue;
+                                    }
+                                    out.push(expanded);
+                                }
+                            }
+                            VariantRef::Object(object) => {
+                                for (k, elem) in object.iter() {
+                                    let mut expanded = row.clone();
+                                    expanded.push(ScalarValue::Utf8(k.to_owned()));
+                                    expanded.push(ScalarValue::Null(DataType::Int64));
+                                    expanded.push(ScalarValue::Variant(elem.to_owned()));
+                                    if let Some(on) = outer_on
+                                        && eval_expr(Some(ctx), on, &output_schema, &expanded)?
+                                            != ScalarValue::Boolean(true)
+                                    {
+                                        continue;
+                                    }
+                                    out.push(expanded);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if outer_on.is_some() && out.len() == start {
+                        let mut expanded = row;
+                        expanded.extend(
+                            fields
+                                .iter()
+                                .map(|f| ScalarValue::Null(f.data_type.clone())),
+                        );
+                        out.push(expanded);
+                    }
+                    continue;
+                }
                 let arrays = values
                     .iter()
                     .map(|value| match value {

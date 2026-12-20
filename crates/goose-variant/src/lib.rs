@@ -25,6 +25,8 @@ pub use builder::VariantBuilder;
 pub use entry::Entry;
 pub use json::parse_json;
 pub use json::parse_json_into;
+pub use json::validate_json;
+pub use json::validate_json_with_scratch;
 pub use json::write_variant_json;
 pub use path::PathSegment;
 pub use path::VariantPath;

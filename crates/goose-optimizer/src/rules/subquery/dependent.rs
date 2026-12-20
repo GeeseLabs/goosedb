@@ -110,14 +110,18 @@ impl DependentJoin {
         if matches!(plan, LogicalPlan::Project {exprs,..} if exprs.iter().any(super::has_outer)) {
             return true;
         }
-        if (matches!(plan, |LogicalPlan::Union { .. }| LogicalPlan::Window { .. }
-            | LogicalPlan::Join {
-                kind: goose_ir::JoinKind::Regular(
-                    JoinType::Left | JoinType::Full | JoinType::Right
-                ),
-                ..
-            })
-            || (aggregate && above_aggregate))
+        if (matches!(
+            plan,
+            LogicalPlan::Union { .. }
+                | LogicalPlan::Window { .. }
+                | LogicalPlan::Unnest { .. }
+                | LogicalPlan::Join {
+                    kind: goose_ir::JoinKind::Regular(
+                        JoinType::Left | JoinType::Full | JoinType::Right
+                    ),
+                    ..
+                }
+        ) || (aggregate && above_aggregate))
             && has_parent_reference(plan)
         {
             return true;
@@ -260,6 +264,21 @@ impl DependentJoin {
         match &mut plan {
             LogicalPlan::Filter { input, .. } | LogicalPlan::Sort { input, .. } => {
                 **input = self.push(input.take(), rewrite)?;
+            }
+            LogicalPlan::Unnest { input, .. } => {
+                **input = self.push(input.take(), rewrite)?;
+                let schema = self.extended(original.clone());
+                let exprs = original
+                    .fields
+                    .iter()
+                    .map(col_ref)
+                    .chain(self.fields().map(|f| col_ref(&f)))
+                    .collect();
+                return Ok(LogicalPlan::Project {
+                    input: Box::new(plan),
+                    exprs,
+                    schema,
+                });
             }
             LogicalPlan::Limit { input, skip, fetch } => {
                 if let LogicalPlan::Project { input: child, .. } = input.as_mut()

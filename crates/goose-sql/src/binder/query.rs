@@ -450,6 +450,12 @@ impl SqlBinder<'_> {
                 (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &next_twj.joins)?;
                 continue;
             }
+            if super::join::is_flatten(&next_twj.relation) {
+                (acc_plan, acc_scope) =
+                    self.bind_table_flatten(acc_plan, acc_scope, &next_twj.relation)?;
+                (acc_plan, acc_scope) = self.bind_joins(acc_plan, acc_scope, &next_twj.joins)?;
+                continue;
+            }
             let (r_plan, r_scope) = if is_lateral(&next_twj.relation) {
                 self.outer_scopes.push(acc_scope.clone());
                 let bound = self.bind_table_with_joins(next_twj);

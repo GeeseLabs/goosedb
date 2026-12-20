@@ -29,8 +29,10 @@ use goose_ir::variant::VariantRef;
 use goose_vector::AlignedBuffer;
 use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
+use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
+use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
@@ -175,6 +177,12 @@ impl UnnestOp {
             .collect::<exn::Result<Vec<_>, ExecError>>()?;
         let schema = self.output_schema_for(&batch.schema);
         let mut charge = MemoryReservation::new(self.pool.clone(), "UnnestExec");
+        if goose_ir::plan::is_flatten_unnest(&self.exprs, &self.fields) {
+            self.process_flatten(&batch, &vectors[0], &schema, &mut charge, &mut emit)?;
+            self.metrics
+                .add_wall_ns(started.elapsed().as_nanos() as u64);
+            return Ok(());
+        }
         let mut chunk = Chunk::new(vectors.len(), self.fields.len() > vectors.len());
         let mut arrays = Vec::with_capacity(vectors.len());
         let mut elements = Vec::with_capacity(vectors.len());
@@ -606,6 +614,192 @@ impl UnnestOp {
         }
         Ok(true)
     }
+
+    fn process_flatten(
+        &self,
+        batch: &RowVector,
+        vector: &Vector,
+        schema: &Arc<Schema>,
+        charge: &mut MemoryReservation,
+        emit: &mut impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
+        let fixed = std::mem::size_of::<u32>().saturating_add(schema.len().saturating_mul(48));
+        let condition = self
+            .outer_on
+            .as_ref()
+            .filter(|on| !matches!(on, Expr::Literal(ScalarValue::Boolean(true))));
+        let mut chunk = FlattenChunk::new();
+        let mut variant_builder = VariantBuilder::new();
+        let mut flush =
+            |chunk: &mut FlattenChunk, charge: &mut MemoryReservation, fallback: Option<usize>| {
+                let out = if let Some(row) = fallback {
+                    charge.try_grow(fixed)?;
+                    let mut columns = batch.take(&[row as u32]).columns;
+                    columns.extend(
+                        self.fields.iter().map(|f| {
+                            Vector::new_constant(ScalarValue::Null(f.data_type.clone()), 1)
+                        }),
+                    );
+                    RowVector::new(schema.clone(), columns).map_err(ExecError::from_vector)?
+                } else {
+                    let out = chunk.take(batch, schema)?;
+                    if let Some(on) = condition {
+                        let compiled_on = self.compiled_outer_on.get_or_init(|| {
+                            ExprCompiler::compile_filter_arc(on, Arc::clone(&out.schema), None).ok()
+                        });
+                        let selected = match compiled_on
+                            .as_ref()
+                            .and_then(|p| p.try_eval_filter_trusted(&out, None))
+                        {
+                            Some(result) => result?,
+                            None => eval_filter(on, &out)?,
+                        };
+                        if selected.active_count() == out.num_rows {
+                            out
+                        } else {
+                            out.take(&selected.to_indices())
+                        }
+                    } else {
+                        out
+                    }
+                };
+                let n = out.num_rows;
+                if n > 0 {
+                    self.metrics.add_rows_out(n as u64);
+                    self.metrics.add_batches_out(1);
+                    emit(out)?;
+                }
+                charge.clear();
+                Ok::<_, exn::Exn<ExecError>>(n)
+            };
+
+        let mut reserved = 0usize;
+        let bulk_grow = fixed.saturating_mul(self.batch_size.min(256));
+        let arena_limit = u32::MAX as usize;
+
+        for row in 0..batch.num_rows {
+            if batch
+                .selection
+                .as_ref()
+                .is_some_and(|s| !s.is_selected(row))
+            {
+                continue;
+            }
+            let row_u32 = u32::try_from(row)
+                .map_err(|_| ExecError::overflow("FLATTEN row index overflow"))?;
+            let mut matched = 0usize;
+            let mut count = 0usize;
+
+            let mut push_entry = |key: Option<&str>,
+                                  index: Option<i64>,
+                                  value: VariantRef<'_>|
+             -> exn::Result<(), ExecError> {
+                count += 1;
+                let encoded_bytes = value
+                    .encoded_size_upper_bound()
+                    .saturating_add(key.map_or(0, str::len));
+                if encoded_bytes > arena_limit {
+                    exn::bail!(ExecError::overflow(
+                        "FLATTEN row exceeds the Variant arena limit"
+                    ));
+                }
+                if chunk.encoded_bytes.saturating_add(encoded_bytes) > arena_limit {
+                    matched += flush(&mut chunk, charge, None)?;
+                    reserved = 0;
+                }
+                let bytes = fixed.saturating_add(encoded_bytes.saturating_mul(4));
+                if reserved < bytes {
+                    let deficit = bytes - reserved;
+                    let chunk_grow = deficit.max(bulk_grow);
+                    match charge.try_grow(chunk_grow) {
+                        Ok(()) => reserved += chunk_grow,
+                        Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
+                            if let Err(exact_err) = charge.try_grow(deficit) {
+                                if exact_err.code != ErrorCode::MemoryLimitExceeded
+                                    || chunk.rows.is_empty()
+                                {
+                                    return Err(exact_err);
+                                }
+                                matched += flush(&mut chunk, charge, None)?;
+                                charge.try_grow(bytes)?;
+                                reserved = bytes;
+                            } else {
+                                reserved += deficit;
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                reserved -= bytes;
+                chunk.rows.push(row_u32);
+                chunk.encoded_bytes += encoded_bytes;
+                match key {
+                    Some(k) => chunk
+                        .keys
+                        .try_append_str(k)
+                        .map_err(ExecError::from_vector)?,
+                    None => chunk.keys.append_null(),
+                }
+                match index {
+                    Some(idx) => {
+                        chunk.indices.push(idx);
+                        chunk.index_nulls.push(true);
+                    }
+                    None => {
+                        chunk.indices.push(0);
+                        chunk.index_nulls.push(false);
+                        chunk.has_null_index = true;
+                    }
+                }
+                variant_builder.clear();
+                variant_builder.add_value(value).map_err(ExecError::from)?;
+                chunk
+                    .values
+                    .try_append_builder(&mut variant_builder)
+                    .map_err(ExecError::from_vector)?;
+                if chunk.rows.len() == self.batch_size {
+                    matched += flush(&mut chunk, charge, None)?;
+                    reserved = 0;
+                }
+                Ok(())
+            };
+
+            match vector.variant_at(row) {
+                Some(VariantRef::Array(arr)) => {
+                    for (idx, elem) in arr.iter().enumerate() {
+                        push_entry(None, Some(idx as i64), elem)?;
+                    }
+                }
+                Some(VariantRef::Object(obj)) => {
+                    for (k, val) in obj.iter() {
+                        push_entry(Some(k), None, val)?;
+                    }
+                }
+                _ => {}
+            }
+
+            if condition.is_some() {
+                if !chunk.rows.is_empty() {
+                    matched += flush(&mut chunk, charge, None)?;
+                    reserved = 0;
+                }
+                if matched == 0 {
+                    flush(&mut chunk, charge, Some(row))?;
+                    reserved = 0;
+                }
+            } else if self.outer_on.is_some() && count == 0 {
+                if !chunk.rows.is_empty() {
+                    flush(&mut chunk, charge, None)?;
+                }
+                flush(&mut chunk, charge, Some(row))?;
+                reserved = 0;
+            }
+        }
+        if !chunk.rows.is_empty() {
+            flush(&mut chunk, charge, None)?;
+        }
+        Ok(())
+    }
 }
 
 fn take_input_columns(input: &RowVector, out_cols: usize, rows: &[u32]) -> Vec<Vector> {
@@ -653,6 +847,55 @@ impl Chunk {
                 nulls: None,
             }));
         }
+        let count = self.rows.len();
+        self.rows = Vec::new();
+        self.encoded_bytes = 0;
+        RowVector::new_with_rows(schema.clone(), columns, count).map_err(ExecError::from_vector)
+    }
+}
+
+struct FlattenChunk {
+    rows: Vec<u32>,
+    keys: StringViewBuilder,
+    indices: MutableBuffer<i64>,
+    index_nulls: MutableBitmap,
+    has_null_index: bool,
+    values: VariantVectorBuilder,
+    encoded_bytes: usize,
+}
+
+impl FlattenChunk {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            keys: StringViewBuilder::with_capacity(0),
+            indices: MutableBuffer::new(),
+            index_nulls: MutableBitmap::with_capacity(0),
+            has_null_index: false,
+            values: VariantVectorBuilder::with_capacity(0),
+            encoded_bytes: 0,
+        }
+    }
+
+    fn take(
+        &mut self,
+        input: &RowVector,
+        schema: &Arc<Schema>,
+    ) -> exn::Result<RowVector, ExecError> {
+        let mut columns = take_input_columns(input, schema.len(), &self.rows);
+        let keys = std::mem::replace(&mut self.keys, StringViewBuilder::with_capacity(0)).finish();
+        let indices = std::mem::take(&mut self.indices).freeze();
+        let index_nulls = std::mem::replace(&mut self.index_nulls, MutableBitmap::with_capacity(0));
+        let nulls = self.has_null_index.then(|| index_nulls.freeze());
+        self.has_null_index = false;
+        let values =
+            std::mem::replace(&mut self.values, VariantVectorBuilder::with_capacity(0)).finish();
+        columns.push(Vector::Flat(keys));
+        columns.push(Vector::Flat(FlatVector::Int64 {
+            values: indices,
+            nulls,
+        }));
+        columns.push(Vector::Flat(values));
         let count = self.rows.len();
         self.rows = Vec::new();
         self.encoded_bytes = 0;

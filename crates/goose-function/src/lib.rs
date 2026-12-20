@@ -34,6 +34,7 @@ pub mod string;
 pub mod temporal;
 mod temporal_format;
 pub mod variant;
+mod variant_ops;
 pub mod vectorize;
 
 pub use aggr::AggregateDescriptor;

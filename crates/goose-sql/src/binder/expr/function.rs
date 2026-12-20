@@ -818,11 +818,12 @@ fn scalar_function_spec(name: &str) -> Option<(ScalarFunc, Option<usize>)> {
         Pi | Random | Uuid | UuidV7 => Some(0),
         FromUnixtime | Upper | Lower | Length | OctetLength | Hex | Unhex | Abs | ParseJson
         | TryParseJson | ToJson | VariantTypeof | ArrayLength | ObjectKeys | IsNullValue
-        | EpochMs | Md5 | Sha256 | Base64Encode | Base64Decode | TryBase64Decode | ZeroIfNull
-        | NullIfZero | Cbrt | Sin | Cos | Tan | Asin | Acos | Atan | Degrees | Radians | IsNan
-        | IsInf => Some(1),
+        | StripNullValues | JsonValid | ArrayCompact | ArrayDistinct | EpochMs | Md5 | Sha256
+        | Base64Encode | Base64Decode | TryBase64Decode | ZeroIfNull | NullIfZero | Cbrt | Sin
+        | Cos | Tan | Asin | Acos | Atan | Degrees | Radians | IsNan | IsInf => Some(1),
         DateParse | ArrayElement | MakeMap | NullIf | VariantGet | VariantGetStr
-        | VariantGetField | VariantGetFieldStr | JsonExtract | Log | Div0 | Atan2 => Some(2),
+        | VariantGetField | VariantGetFieldStr | JsonExtract | ArrayContains | ArrayPosition
+        | ArrayToString | ArraysOverlap | Log | Div0 | Atan2 => Some(2),
         ArraySlice | MakeDate => Some(3),
         WidthBucket => Some(4),
         MakeTimestamp => Some(6),
