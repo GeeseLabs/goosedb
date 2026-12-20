@@ -45,10 +45,13 @@ SELECT STRFTIME(TIMESTAMP '2024-01-15 00:30:00' AT TIME ZONE 'Asia/Shanghai', '%
 ----
 2024-01-15 08:30:00 2024-07-01 08:00:00 2024-01-15 05:30:00 2024-01-15 08:00:00 2024-01-15 23:00:00 2024-07-15 14:00:00
 
-query T nosort
-SELECT TIMESTAMP '2024-01-15 00:30:00' AT TIME ZONE 'Asia/Shanghai' = TIMESTAMP '2024-01-15 08:30:00'
+query TTTT nosort
+SELECT TIMESTAMP '2024-01-15 00:30:00' AT TIME ZONE 'Asia/Shanghai' = TIMESTAMP '2024-01-15 08:30:00',
+       STRFTIME((TIMESTAMP '2024-01-15 10:00:00' AT TIME ZONE 'America/New_York' AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'UTC', '%F %T'),
+       STRFTIME(TIMESTAMP '2024-01-15 10:00:00' AT TIME ZONE 'America/New_York' AT TIME ZONE 'Asia/Shanghai' AT TIME ZONE 'UTC', '%F %T'),
+       STRFTIME(TIMESTAMP '2024-01-15 10:00:00' AT TIME ZONE 'America/New_York' AT TIME ZONE 'Asia/Shanghai' AT TIME ZONE 'Asia/Shanghai' AT TIME ZONE 'America/New_York', '%F %T')
 ----
-true
+true 2024-01-15 23:00:00 2024-01-15 23:00:00 2024-01-15 10:00:00
 
 # Timezone-aware DATE_TRUNC returns the UTC instant corresponding to the local boundary.
 query TTTT nosort

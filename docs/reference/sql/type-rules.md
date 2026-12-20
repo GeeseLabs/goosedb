@@ -33,7 +33,7 @@ Floating-point comparisons treat every NaN as equal to every other NaN and great
 
 True division converts each operand to DOUBLE. Above 2^53, some integers round to the same floating-point value. A subsequent CAST uses that computed value, including when the quotient is read from a subquery. For an exact integer quotient use `DIV`. To obtain additional decimal digits, scale the numerator before applying `DIV`, within the input's precision limit. `DIV` truncates toward zero. Its mixed signed and unsigned integer result follows the common type rule for integer arithmetic. The smallest BIGINT divided by −1 with `DIV` overflows BIGINT. The corresponding remainder is zero.
 
-Integer and decimal division by zero raise a division-by-zero error. `TRY(1 / 0)` returns NULL. Explicitly floating-point division follows IEEE 754 for signed infinity and NaN.
+Integer and decimal division by zero raise a division-by-zero error. Use `DIV0(a, b)` to return `0` on a zero divisor, or `a / NULLIFZERO(b)` to return `NULL`. Explicitly floating-point division follows IEEE 754 for signed infinity and NaN.
 
 For `+`, `-`, `*`, and `/`, an integer or decimal operand combined with a floating-point operand produces DOUBLE. This includes literals, columns, and computed values such as a decimal SUM and a floating-point AVG. REAL also promotes to DOUBLE in these combinations. The exact-literal rules in the common-type section above continue to apply to common types used by CASE, IN, COALESCE, and set operations.
 

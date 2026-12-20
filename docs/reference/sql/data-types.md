@@ -37,16 +37,16 @@ For `CASE`, `COALESCE`, `IN`, `VALUES`, set operations, and `DIV` vs. `/`, see [
 - **Floats & `Decimal`**: Mixed floating-point and exact numeric arithmetic (`+`, `-`, `*`, `/`) produces `Float64`. `Int64`/`UInt64` vs. float comparisons evaluate without 53-bit truncation, and `Decimal` vs. integer comparisons use exact scaled coefficients. `Decimal` `+`, `-`, `*`, and `%` use 80-digit intermediates with half-away-from-zero rounding; `/` returns `Float64`, whereas `DIV` computes an exact integer quotient truncated toward zero.
 - **Grouping & ordering floats**: `-0.0` canonicalizes to `+0.0`, and all `NaN` bit patterns compare equal and sort after `+Infinity`.
 
-## Checked Overflow, Casts & `TRY(expr)`
+## Checked Overflow, Casts & Safe Helpers
 
 - `+`, `-`, `*`, `/`, `%`, unary `-`, `ABS`, and `ROUND` check overflow (SQLSTATE `22003`) and division by zero (`22012`); unary `-` on unsigned types fails at bind time.
 - Casting a float or decimal to an integer rounds to the nearest integer with ties away from zero, failing if the rounded value exceeds the target range. Use `TRUNC(x)::BIGINT` to truncate toward zero before casting.
 - `CAST` / `::` fails on out-of-range or non-finite inputs, while `TRY_CAST` / `SAFE_CAST` returns `NULL`.
-- `TRY(expr)` converts per-row runtime errors (division by zero, overflow, type mismatch, malformed input) to `NULL` while preserving query cancellation and memory-limit errors:
+- Dedicated error-tolerant scalar functions handle malformed input or zero divisors without wrapping arbitrary expressions: `TRY_CAST`, `TRY_PARSE_JSON`, `TRY_STRPTIME`, `TRY_BASE64_DECODE`, `DIV0`, `NULLIFZERO`, and `ZEROIFNULL`:
 
 ```sql
-SELECT TRY(100 / d), TRY(CAST(raw AS BIGINT) + 1), TRY_CAST('x' AS INT)
-FROM (VALUES (0, '42'), (5, '9223372036854775807')) AS t(d, raw);
+SELECT DIV0(100, d), 100 / NULLIFZERO(d), TRY_CAST('x' AS INT)
+FROM (VALUES (0), (5)) AS t(d);
 ```
 
 ## Bitwise & Null-Safe Operators
@@ -66,5 +66,5 @@ FROM (VALUES (0, '42'), (5, '9223372036854775807')) AS t(d, raw);
 | `v ->> 'key'` / `v ->> 0` | `Utf8` | Unquoted strings, text scalars, compact JSON containers, and SQL `NULL` for JSON `null` |
 
 - **Parsing & serialization**: `PARSE_JSON(text)` and `TRY_PARSE_JSON(text)` return `Variant`; `TO_JSON(v)` serializes to `Utf8` (JSON `null` becomes `'null'`).
-- **Path & field extraction**: `VARIANT_GET(v, path)` / `VARIANT_GET_STR(v, path)` (aliases `JSON_EXTRACT`, `JSON_EXTRACT_STRING`) evaluate `$.a.b[0]` / `$['a.b'][-1]`; `VARIANT_GET_FIELD(v, key)` / `VARIANT_GET_FIELD_STR(v, key)` look up literal keys; `JSON_EXTRACT_SCALAR(v_or_str, '$.path')` returns `Utf8` for scalars only (`NULL` otherwise).
+- **Path & field extraction**: `VARIANT_GET(v, path)` / `JSON_EXTRACT(v, path)` evaluate `$.a.b[0]` / `$['a.b'][-1]` returning `Variant`; `VARIANT_GET_STR(v, path)` and `v ->> 'key'` (or `v['k']::VARCHAR`) extract text; `VARIANT_GET_FIELD(v, key)` / `VARIANT_GET_FIELD_STR(v, key)` look up literal keys.
 - **Constructors & inspection**: `MAP(keys, values)` builds a `Variant` object from equal-length arrays of unique non-null scalar keys (`NULL` array → SQL `NULL`; `NULL` value elements → JSON `null`). `VARIANT_TYPEOF(v)` returns the runtime type tag, `ARRAY_LENGTH(v)` returns `Int64`, `OBJECT_KEYS(v)` returns a sorted key array, and `IS_NULL_VALUE(v)` returns `TRUE` only for JSON `null`.

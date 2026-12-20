@@ -430,30 +430,40 @@ impl SqlBinder<'_> {
                 timestamp,
                 time_zone,
             } => {
-                let mut inner = timestamp.as_ref();
-                while let ExprKind::Nested(unwrapped) = &inner.kind {
-                    inner = unwrapped.as_ref();
-                }
-                if let ExprKind::AtTimeZone {
-                    timestamp: base_ts,
-                    time_zone: src_tz,
-                } = &inner.kind
+                // Collect consecutive left-associated `AT TIME ZONE` hops without crossing
+                // explicit parentheses, then fold left-to-right in pairs: each `[src, dst]`
+                // becomes 3-arg `CONVERT_TIMEZONE(src, dst, acc)` and a trailing `[dst]`
+                // becomes 2-arg `CONVERT_TIMEZONE(dst, acc)`.
+                let mut zones = vec![time_zone.as_ref()];
+                let mut base = timestamp.as_ref();
+                while let ExprKind::AtTimeZone {
+                    timestamp: next_ts,
+                    time_zone: next_tz,
+                } = &base.kind
                 {
-                    let src = self.lower_expr(src_tz, scope, aliases)?;
-                    let dst = self.lower_expr(time_zone, scope, aliases)?;
-                    let ts = self.lower_expr(base_ts, scope, aliases)?;
-                    Ok(UntypedExpr::ScalarFunction {
-                        func: ScalarFunc::ConvertTimezone,
-                        args: vec![src, dst, ts],
-                    })
-                } else {
-                    let ts = self.lower_expr(timestamp, scope, aliases)?;
-                    let tz = self.lower_expr(time_zone, scope, aliases)?;
-                    Ok(UntypedExpr::ScalarFunction {
-                        func: ScalarFunc::ConvertTimezone,
-                        args: vec![tz, ts],
-                    })
+                    zones.push(next_tz.as_ref());
+                    base = next_ts.as_ref();
                 }
+                zones.reverse();
+                let mut acc = self.lower_expr(base, scope, aliases)?;
+                for pair in zones.chunks(2) {
+                    acc = match pair {
+                        [src, dst] => UntypedExpr::ScalarFunction {
+                            func: ScalarFunc::ConvertTimezone,
+                            args: vec![
+                                self.lower_expr(src, scope, aliases)?,
+                                self.lower_expr(dst, scope, aliases)?,
+                                acc,
+                            ],
+                        },
+                        [dst] => UntypedExpr::ScalarFunction {
+                            func: ScalarFunc::ConvertTimezone,
+                            args: vec![self.lower_expr(dst, scope, aliases)?, acc],
+                        },
+                        _ => unreachable!("chunks(2) yields 1 or 2 items"),
+                    };
+                }
+                Ok(acc)
             }
             ExprKind::IsNull(inner) => Ok(UntypedExpr::IsNull(Box::new(
                 self.lower_expr(inner, scope, aliases)?,

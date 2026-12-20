@@ -79,11 +79,19 @@ All temporal types and functions operate in UTC. Arithmetic accepts compound int
 | `NOW()` / `CURRENT_TIMESTAMP` | `TimestampMicros` | Statement-level UTC timestamp in microseconds. |
 | `CURRENT_DATE` | `Date32` | Statement-level UTC calendar date. |
 | `EXTRACT(field FROM x)` / `DATE_PART(unit, x)` | `Int64` / `Float64` | Extracts `YEAR`, `QUARTER`, `MONTH`, `WEEK` (`ISOWEEK`), `DAY`, `DOY` (`DAYOFYEAR`), `DOW` (`DAYOFWEEK`), `ISODOW`, `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND`, `MICROSECOND`, or `EPOCH` (seconds as `Float64`). |
-| `DATE_TRUNC(unit, x)` | `Date32` / `TimestampMicros` | Truncates `x` to `unit` (`week` aligns to ISO Monday). |
+| `DATE_TRUNC(unit, x[, tz])` | `Date32` / `TimestampMicros` | Truncates `x` to `unit` (`week` aligns to ISO Monday); with `tz`, truncates in that time zone and returns the corresponding UTC `TimestampMicros`. |
+| `CONVERT_TIMEZONE([src_tz, ]dst_tz, ts)` | `TimestampMicros` | Converts `ts` from `src_tz` (default UTC) to `dst_tz` using IANA names or fixed offsets. |
+| `ts AT TIME ZONE tz` | `TimestampMicros` | Postfix time-zone conversion (single hop converts UTC to `tz`; left-to-right pairs `ts AT TIME ZONE src AT TIME ZONE dst` fold to `CONVERT_TIMEZONE(src, dst, ts)`). |
 | `DATE_BIN(INTERVAL '...', ts[, origin])` | `TimestampMicros` | Bins `ts` into fixed interval strides aligned to `origin` (defaults to the Unix epoch `1970-01-01 00:00:00Z`). |
 | `TIME_BUCKET(INTERVAL '...', ts[, origin])` | `Date32` / `TimestampMicros` | Buckets `ts` by fixed or calendar-month intervals (defaults to Monday `2000-01-03` for fixed durations and `2000-01-01` for month widths). |
-| `DATEADD(unit, count, x)` / `DATE_ADD(...)` | `Date32` / `TimestampMicros` | Adds `count` units (identifier or string literal) to `x`. |
-| `DATEDIFF(unit, start, end)` / `DATE_DIFF(...)` | `Int64` | Signed boundary difference between `start` and `end` in `unit`. |
+| `DATE_ADD(unit, count, x)` | `Date32` / `TimestampMicros` | Adds `count` units (identifier or string literal) to `x`. |
+| `DATE_DIFF(unit, start, end)` | `Int64` | Signed boundary difference between `start` and `end` in `unit`. |
+| `TO_DATE(s[, fmt])` | `Date32` | Parses an ISO date/timestamp string or formatted string into `Date32`. |
+| `TO_TIMESTAMP(x[, fmt])` | `TimestampMicros` | Converts numeric Unix seconds, ISO text, or formatted text into `TimestampMicros`. |
+| `EPOCH_MS(x)` | `Int64` | Milliseconds since Unix epoch (`1970-01-01 00:00:00Z`). |
+| `MAKE_DATE(y, m, d)` | `Date32` | Constructs a validated calendar date. |
+| `MAKE_TIMESTAMP(y, m, d, h, min, s)` | `TimestampMicros` | Constructs a validated UTC timestamp (fractional seconds supported). |
+| `LAST_DAY(x[, unit])` | `Date32` | Last calendar day of the `month` (default), `quarter`, `year`, or ISO `week` containing `x`. |
 | `x +/- INTERVAL '...'` | `Date32` / `TimestampMicros` | Adds or subtracts single or compound intervals. |
 | `date +/- n` / `date1 - date2` | `Date32` / `Int64` | Shifts a `DATE` by `n` integer days, or subtracts two dates to produce `Int64` days. |
 | `STRFTIME(x, fmt)` | `Utf8` | Formats a `Date32` or `TimestampMicros` value using `strftime` specifiers. |
@@ -91,9 +99,9 @@ All temporal types and functions operate in UTC. Arithmetic accepts compound int
 | `DATE_PARSE(text, fmt)` | `TimestampMicros` | Parses timestamps using format specifiers (`%Y`, `%c`, `%i`, `%s`, `%b`, `%M`, `%f` up to 9 fractional digits). |
 | `FROM_UNIXTIME(seconds)` | `TimestampMicros` | Converts Unix epoch seconds to a UTC `TimestampMicros`. |
 
-## Conditional, Null, Type & Encoding
+## Conditional, Null, Type, Hash & Encoding
 
-Conditional expressions unify branch types according to [SQL Type Rules](./type-rules.md). `TRY(expr)` catches per-row evaluation errors while preserving query cancellation and memory limits.
+Conditional expressions unify branch types according to [SQL Type Rules](./type-rules.md). Use dedicated error-tolerant helpers (`TRY_CAST`, `TRY_PARSE_JSON`, `TRY_STRPTIME`, `TRY_BASE64_DECODE`, `DIV0`, `NULLIFZERO`, `ZEROIFNULL`) where row-level fallback semantics are required.
 
 | Function / Expression | Return Type | Description |
 | --- | --- | --- |
@@ -101,11 +109,17 @@ Conditional expressions unify branch types according to [SQL Type Rules](./type-
 | `IF(cond, then_expr, else_expr)` | Common branch type | Three-argument shorthand for `CASE WHEN cond THEN then_expr ELSE else_expr END`. |
 | `COALESCE(a, b, ...)` | Common argument type | Returns the first non-`NULL` argument, evaluating left to right. |
 | `NULLIF(a, b)` | Type of `a` | Returns `NULL` when `a = b`, otherwise returns `a`. |
+| `ZEROIFNULL(x)` / `NULLIFZERO(x)` | Type of `x` | Replaces numeric `NULL` with `0`, or numeric `0` with `NULL`. |
+| `DIV0(a, b)` | `Float64` | Divides `a` by `b`, returning `0.0` when `b = 0` while propagating `NULL`. |
 | `GREATEST(a, b, ...)` | Common argument type | Largest value across arguments (`NULL` rules follow common-type comparisons). |
 | `LEAST(a, b, ...)` | Common argument type | Smallest value across arguments. |
 | `CAST(x AS T)` / `x::T` | `T` | Checked type conversion; raises an error on overflow or invalid text. |
 | `TRY_CAST(x AS T)` / `SAFE_CAST(x AS T)` | `T` | Lossy-safe conversion that returns `NULL` when `CAST` would fail. |
-| `TRY(expr)` | Type of `expr` | Converts per-row runtime errors (overflow, division by zero, bad casts) into `NULL`. |
+| `XXHASH64(x, ...)` | `Int64` | Deterministic 64-bit hash across one or more expressions of any type. |
+| `MD5(x)` / `SHA256(x)` | `Utf8` | Lowercase hexadecimal MD5 / SHA-256 digest of text or binary input. |
+| `BASE64_ENCODE(x)` | `Utf8` | Standard Base64 encoding of text or binary input. |
+| `BASE64_DECODE(s)` / `TRY_BASE64_DECODE(s)` | `Binary` | Decodes standard Base64 text (`TRY_BASE64_DECODE` returns `NULL` on invalid input). |
+| `UUID()` / `UUID_V7()` | `Utf8` | Generates per-row RFC 9562 v4 or time-ordered v7 UUID strings. |
 | `TYPEOF(expr)` | `Utf8` | Returns the bound GooseDB SQL type name of `expr`. |
 | `GROUPING(c1, ...)` | `Int64` | Bitmask (1–63 columns) indicating which grouping columns are aggregated in `ROLLUP`, `CUBE`, or `GROUPING SETS`. |
 
@@ -127,10 +141,9 @@ GooseDB represents arrays, maps, and JSON values with the binary `Variant` type.
 | `v -> key_or_idx` | `Variant` | Extracts an object field by case-sensitive key or a 0-based array element (`-1` selects the last element). |
 | `v ->> key_or_idx` | `Utf8` | Extracts unquoted scalar text, compact JSON for containers, or SQL `NULL` for JSON `null`. |
 | `VARIANT_GET(v, path)` / `JSON_EXTRACT(v, path)` | `Variant` | Evaluates a JSONPath expression such as `'$.a.b[0]'` or `'$["a.b"][-1]'`. |
-| `VARIANT_GET_STR(v, path)` / `JSON_EXTRACT_STRING(...)` | `Utf8` | Evaluates a JSONPath expression and returns text (`NULL` for JSON `null`). |
+| `VARIANT_GET_STR(v, path)` | `Utf8` | Evaluates a JSONPath expression and returns text (`NULL` for JSON `null`). |
 | `VARIANT_GET_FIELD(v, key)` | `Variant` | Direct literal key lookup without path parsing. |
-| `VARIANT_GET_FIELD_STR(v, key)` | `Utf8` | Direct literal key lookup returning text. |
-| `JSON_EXTRACT_SCALAR(v_or_str, path)` | `Utf8` | Returns unquoted text when `path` resolves to a JSON scalar, or `NULL` for arrays, objects, and JSON `null`. |
+| `VARIANT_GET_FIELD_STR(v, key)` | `Utf8` | Direct literal key lookup returning text (or use `v['k']::VARCHAR`). |
 | `VARIANT_TYPEOF(v)` | `Utf8` | Returns `"null"`, `"boolean"`, `"integer"`, `"float"`, `"decimal"`, `"date"`, `"timestamp"`, `"varchar"`, `"binary"`, `"array"`, or `"object"`. |
 | `OBJECT_KEYS(v)` | `Variant` | Sorted `Variant` array of keys for an object (`NULL` otherwise). |
 | `IS_NULL_VALUE(v)` | `Boolean` | Returns `TRUE` only when `v` holds an explicit JSON `null` (SQL `NULL` yields SQL `NULL`). |
