@@ -355,7 +355,7 @@ impl Database {
         ctx = ctx.with_session_read_only(opts.read_only);
         let restricted = ctx.is_restricted_runtime();
         if let Some(n) = opts.num_threads {
-            ctx.config = ctx.config.clone().with_num_drivers(n);
+            ctx.config = ctx.config.with_num_drivers(n);
         }
         if let Some(bytes) = opts.memory_limit_bytes {
             ctx.config.memory_limit_bytes = Some(bytes);
@@ -1036,14 +1036,14 @@ fn bind_params<'a>(
         if matches!(value, ScalarValue::Binary(_)) {
             return Ok(format!("unhex('{}')", &text[2..]));
         }
-        let literal = text.replace('\'', "''");
-        if matches!(value, ScalarValue::Utf8(_)) {
-            return Ok(format!("'{literal}'"));
-        }
         if matches!(value, ScalarValue::Int64(n) if *n >= 0)
             || matches!(value, ScalarValue::Boolean(_))
         {
             return Ok(text);
+        }
+        let literal = text.replace('\'', "''");
+        if matches!(value, ScalarValue::Utf8(_)) {
+            return Ok(format!("'{literal}'"));
         }
         if matches!(value, ScalarValue::Variant(_)) {
             return Ok(format!("parse_json('{literal}')"));
@@ -1106,7 +1106,7 @@ impl QueryStream {
         if let Some(text) = self.explain.take() {
             return Ok(SqlOutput::Explain(text));
         }
-        let schema = self.schema.clone();
+        let schema = std::mem::replace(&mut self.schema, Schema::empty());
         let (batches, profile) = self.collect_with_profile()?;
         Ok(SqlOutput::Rows {
             schema,

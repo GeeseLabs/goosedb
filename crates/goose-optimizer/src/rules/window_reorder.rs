@@ -33,8 +33,6 @@ use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_ir::map_plan_children;
-use goose_ir::memo::PlanId;
-use goose_ir::memo::PlanMemo;
 
 use crate::OptimizerRule;
 
@@ -48,17 +46,6 @@ impl OptimizerRule for ReorderWindows {
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
         let res = rewrite_plan(plan)?;
         Ok((res.data, res.transformed))
-    }
-
-    fn optimize_with_memo_id(
-        &self,
-        plan: LogicalPlan,
-        _root_id: PlanId,
-        _stats: Option<&dyn goose_ir::StatisticsProvider>,
-        _memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
-        let (plan, changed) = self.optimize(plan)?;
-        Ok((plan, changed, None))
     }
 }
 
@@ -125,10 +112,6 @@ impl WindowStage {
         }
         Some(ids)
     }
-}
-
-fn order_is_prefix(shorter: &[SortExpr], longer: &[SortExpr]) -> bool {
-    shorter.len() <= longer.len() && shorter == &longer[..shorter.len()]
 }
 
 fn compute_reachability(n: usize, edges: &[Vec<usize>]) -> Vec<Vec<bool>> {
@@ -275,8 +258,7 @@ fn schedule_stages(stages: &[WindowStage], edges: &[Vec<usize>]) -> Vec<usize> {
                 .iter()
                 .copied()
                 .filter(|&i| {
-                    stages[i].partition_by() == p_part
-                        && order_is_prefix(stages[i].order_by(), p_ord)
+                    stages[i].partition_by() == p_part && p_ord.starts_with(stages[i].order_by())
                 })
                 .max_by(|&a, &b| {
                     stages[a]
@@ -354,10 +336,9 @@ fn rewrite_plan(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>, IrError> 
     } = cur
     {
         let window_exprs = std::mem::take(window_exprs);
-        let schema = std::mem::replace(schema, goose_ir::Schema::empty());
         let next = input.take();
         let base_len = schema.len().saturating_sub(window_exprs.len());
-        let out_fields = schema.fields[base_len..].to_vec();
+        let out_fields = schema.fields.split_off(base_len);
         rev_stages.push(WindowStage {
             window_exprs,
             out_fields,
@@ -462,7 +443,7 @@ fn rewrite_plan(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>, IrError> 
     }
 
     for stage in stages {
-        let in_schema = base_plan.schema();
+        let in_schema = base_plan.schema_ref();
         let names: Vec<&str> = stage.out_fields.iter().map(|f| f.name.as_str()).collect();
         let mut schema = WindowExpr::stage_schema(
             &stage.window_exprs,
@@ -482,7 +463,7 @@ fn rewrite_plan(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>, IrError> 
         };
     }
 
-    if base_plan.schema() != orig_top_schema {
+    if *base_plan.schema_ref() != orig_top_schema {
         let exprs = orig_top_schema.fields.iter().map(col_ref).collect();
         base_plan = LogicalPlan::Project {
             input: Box::new(base_plan),

@@ -22,9 +22,9 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
-use goose_ir::col_ref;
 use goose_ir::properties::direct_slot;
 
+use super::bindings::column_at;
 use super::bindings::slot;
 use super::bindings::total;
 
@@ -368,11 +368,6 @@ pub fn inner_below_left(plan: &LogicalPlan) -> Option<LogicalPlan> {
         .or_else(|| push_inner_below_left_side(right, left, false, condition.as_ref(), schema))
 }
 
-fn column_at(schema: &Schema, i: usize) -> Option<Expr> {
-    let e = col_ref(schema.fields.get(i)?);
-    (slot(&e, schema) == Some(i)).then_some(e)
-}
-
 fn push_inner_below_left_side(
     outer_side: &LogicalPlan,
     c: &LogicalPlan,
@@ -389,8 +384,8 @@ fn push_inner_below_left_side(
         ab,
         slot_map,
     } = unwrap_projected_left(outer_side)?;
-    let proj_schema = outer_side.schema();
-    let (sa, sb, sc) = (a.schema(), b.schema(), c.schema());
+    let proj_schema = outer_side.schema_ref();
+    let (sa, sb, sc) = (a.schema_ref(), b.schema_ref(), c.schema_ref());
     let expected_schema = if left_is_outer {
         proj_schema.merge(&sc)
     } else {

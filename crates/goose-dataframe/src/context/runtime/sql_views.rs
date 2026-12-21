@@ -782,7 +782,7 @@ impl SessionContext {
                 exn::bail!(DataFrameError::access_denied("View source access denied"));
             }
         }
-        let mut fields = plan.schema().fields().to_vec();
+        let mut fields = plan.schema().fields;
         if let Some(cols) = cols {
             if cols.len() != fields.len() {
                 exn::bail!(DataFrameError::invalid_sql("View column count mismatch"));

@@ -237,23 +237,7 @@ fn bare(expr: &Expr) -> Option<&str> {
 }
 
 fn total_on_schema(expr: &Expr, schema: &Schema) -> bool {
-    let unavailable = expr.any_expr(&mut |node| match node {
-        Expr::Column {
-            id,
-            qualifier,
-            name,
-            ..
-        } => schema
-            .resolve_column(*id, qualifier.as_deref(), name)
-            .is_none(),
-        Expr::OuterColumn { .. }
-        | Expr::Aggregate { .. }
-        | Expr::ScalarSubquery(_)
-        | Expr::InSubquery { .. }
-        | Expr::Exists { .. } => true,
-        _ => false,
-    });
-    !unavailable
+    only_uses_schema(expr, schema, false)
         && expr.is_infallible_with(
             Some(schema),
             false,
@@ -262,7 +246,7 @@ fn total_on_schema(expr: &Expr, schema: &Schema) -> bool {
         )
 }
 
-fn only_uses_schema(expr: &Expr, schema: &Schema) -> bool {
+fn only_uses_schema(expr: &Expr, schema: &Schema, require_column: bool) -> bool {
     let mut has_column = false;
     let invalid = expr.any_expr(&mut |node| match node {
         Expr::Column {
@@ -283,7 +267,7 @@ fn only_uses_schema(expr: &Expr, schema: &Schema) -> bool {
         | Expr::Exists { .. } => true,
         _ => false,
     });
-    has_column && !invalid
+    (!require_column || has_column) && !invalid
 }
 
 fn plan_has_filter_or_reduction(plan: &LogicalPlan) -> bool {
@@ -467,7 +451,7 @@ fn key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvider) -> Op
         LogicalPlan::Union { inputs, schema } if !inputs.is_empty() => {
             let idx = schema.index_of(name)?;
             inputs.iter().try_fold(0u64, |acc, input| {
-                let input_schema = input.schema();
+                let input_schema = input.schema_ref();
                 let field = input_schema.fields.get(idx)?;
                 Some(acc.saturating_add(key_ndv(input, &field.name, stats)?))
             })
@@ -531,7 +515,7 @@ fn filtered_key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvid
         LogicalPlan::Union { inputs, schema } if !inputs.is_empty() => {
             let idx = schema.index_of(name)?;
             inputs.iter().try_fold(0u64, |acc, input| {
-                let input_schema = input.schema();
+                let input_schema = input.schema_ref();
                 let field = input_schema.fields.get(idx)?;
                 Some(acc.saturating_add(filtered_key_ndv(input, &field.name, stats)?))
             })
@@ -587,7 +571,7 @@ fn distinct_key_ndv(plan: &LogicalPlan, name: &str, stats: &dyn StatisticsProvid
         LogicalPlan::Union { inputs, schema } if !inputs.is_empty() => {
             let idx = schema.index_of(name)?;
             inputs.iter().try_fold(0u64, |acc, input| {
-                let input_schema = input.schema();
+                let input_schema = input.schema_ref();
                 let field = input_schema.fields.get(idx)?;
                 Some(acc.saturating_add(distinct_key_ndv(input, &field.name, stats)?))
             })
@@ -689,7 +673,7 @@ fn push_distinct_below_join(
     ) {
         return Ok(None);
     }
-    let input_schema = input.schema();
+    let input_schema = input.schema_ref();
     let output_groups: Vec<Field> = groups
         .iter()
         .map(|g| g.to_field(&input_schema))
@@ -702,7 +686,7 @@ fn push_distinct_below_join(
         schema,
     } = current
     {
-        let child_schema = input.schema();
+        let child_schema = input.schema_ref();
         if !exprs.iter().all(|e| total_on_schema(e, &child_schema)) {
             return Ok(None);
         }
@@ -768,7 +752,7 @@ fn push_distinct_below_join(
 
     let mut dimension_key = false;
     for g in &groups {
-        if only_uses_schema(g, &ds) {
+        if only_uses_schema(g, &ds, true) {
             dimension_key = true;
         } else if !total_on_schema(g, &fs) {
             return Ok(None);
