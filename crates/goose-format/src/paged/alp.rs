@@ -601,29 +601,27 @@ impl ParsedBody<'_> {
         }
     }
 
-    /// Lane words in interleaved rows, the shortened last row zero-extended.
-    fn lane_words(&self) -> Vec<[u64; LANES]> {
-        let full = self.layout.full_words();
-        let partial = self.layout.partial_bytes();
-        let mut words = Vec::with_capacity(full + usize::from(partial > 0));
-        let (rows, rest) = self.lanes.as_chunks::<LANE_ROW_BYTES>();
-        for row in rows {
-            let mut w = [0u64; LANES];
-            for (dst, bytes) in w.iter_mut().zip(row.as_chunks::<8>().0) {
-                *dst = u64::from_le_bytes(*bytes);
-            }
-            words.push(w);
+    /// Loads a full interleaved lane-word row straight into a fixed stack array.
+    #[inline(always)]
+    fn load_full_row(row: &[u8; LANE_ROW_BYTES]) -> [u64; LANES] {
+        let chunks = row.as_chunks::<8>().0;
+        let mut w = [0u64; LANES];
+        for i in 0..LANES {
+            w[i] = u64::from_le_bytes(chunks[i]);
         }
-        if partial > 0 {
-            let mut w = [0u64; LANES];
-            for (dst, bytes) in w.iter_mut().zip(rest.chunks_exact(partial)) {
-                let mut buf = [0u8; 8];
-                buf[..partial].copy_from_slice(bytes);
-                *dst = u64::from_le_bytes(buf);
-            }
-            words.push(w);
+        w
+    }
+
+    /// Loads the shortened final lane-word row (when `partial_bytes() > 0`), zero-extended.
+    #[inline]
+    fn load_partial_row(rest: &[u8], partial: usize) -> [u64; LANES] {
+        let mut w = [0u64; LANES];
+        for (dst, bytes) in w.iter_mut().zip(rest.chunks_exact(partial)) {
+            let mut buf = [0u8; 8];
+            buf[..partial].copy_from_slice(bytes);
+            *dst = u64::from_le_bytes(buf);
         }
-        words
+        w
     }
 }
 
@@ -705,25 +703,42 @@ fn decode_body<T: AlpFloat>(body: &[u8], num_rows: usize) -> Result<MutableBuffe
     } else {
         let bw_usize = usize::from(bw);
         let mask = low_mask(bw);
-        let words = parsed.lane_words();
+        let (full_rows, rest) = parsed.lanes.as_chunks::<LANE_ROW_BYTES>();
+        let partial = parsed.layout.partial_bytes();
+        let partial_row = if partial > 0 {
+            ParsedBody::load_partial_row(rest, partial)
+        } else {
+            [0u64; LANES]
+        };
+        let load_row = |k: usize| -> [u64; LANES] {
+            if k < full_rows.len() {
+                ParsedBody::load_full_row(&full_rows[k])
+            } else {
+                partial_row
+            }
+        };
         let (blocks, tail_dst) = dst.as_chunks_mut::<LANES>();
         for (i, block) in blocks.iter_mut().enumerate() {
             let bit = i * bw_usize;
             let k = bit / 64;
             let off = (bit % 64) as u32;
-            let lo = &words[k];
+            let lo = load_row(k);
+            let mut enc = [0i64; LANES];
             if off as usize + bw_usize <= 64 {
-                for (out, &w) in block.iter_mut().zip(lo) {
-                    let delta = (w >> off) & mask;
-                    *out = T::reconstruct(min_enc.wrapping_add(delta as i64), fac, inv);
+                for l in 0..LANES {
+                    let delta = (lo[l] >> off) & mask;
+                    enc[l] = min_enc.wrapping_add(delta as i64);
                 }
             } else {
-                let hi = &words[k + 1];
+                let hi = load_row(k + 1);
                 let spill = 64 - off;
-                for ((out, &w), &h) in block.iter_mut().zip(lo).zip(hi) {
-                    let delta = ((w >> off) | (h << spill)) & mask;
-                    *out = T::reconstruct(min_enc.wrapping_add(delta as i64), fac, inv);
+                for l in 0..LANES {
+                    let delta = ((lo[l] >> off) | (hi[l] << spill)) & mask;
+                    enc[l] = min_enc.wrapping_add(delta as i64);
                 }
+            }
+            for l in 0..LANES {
+                block[l] = T::reconstruct(enc[l], fac, inv);
             }
         }
         for (t, out) in tail_dst.iter_mut().enumerate() {

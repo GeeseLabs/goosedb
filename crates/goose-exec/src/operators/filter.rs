@@ -26,12 +26,14 @@ use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
 use crate::expr_eval::eval_filter_with_active;
 use crate::metrics::OperatorMetrics;
+use crate::primitives::lane_ir::LaneFilterEval;
 
 pub struct FilterOp {
     pub predicate: Expr,
     pub compaction_threshold: f64,
     pub metrics: Arc<OperatorMetrics>,
     pub compiled: OnceLock<Option<CompiledProgram>>,
+    pub(crate) lane_filter: OnceLock<Option<LaneFilterEval>>,
 }
 
 impl FilterOp {
@@ -41,6 +43,7 @@ impl FilterOp {
             compaction_threshold,
             metrics,
             compiled: OnceLock::new(),
+            lane_filter: OnceLock::new(),
         }
     }
 
@@ -56,8 +59,11 @@ impl FilterOp {
     }
 
     pub(crate) fn recompile(&mut self, input_schema: &Schema) {
-        self.compiled =
-            OnceLock::from(ExprCompiler::compile_filter(&self.predicate, input_schema, None).ok());
+        let schema_arc = Arc::new(input_schema.clone());
+        self.compiled = OnceLock::from(
+            ExprCompiler::compile_filter_arc(&self.predicate, Arc::clone(&schema_arc), None).ok(),
+        );
+        self.lane_filter = OnceLock::from(LaneFilterEval::try_compile(&self.predicate, schema_arc));
     }
 
     pub fn clone_with_metrics(&self, metrics: Arc<OperatorMetrics>) -> Self {
@@ -66,6 +72,7 @@ impl FilterOp {
             compaction_threshold: self.compaction_threshold,
             metrics,
             compiled: self.compiled.clone(),
+            lane_filter: self.lane_filter.clone(),
         }
     }
 
@@ -109,15 +116,25 @@ impl FilterOp {
             return Ok(None);
         }
 
-        let compiled = self.compiled.get_or_init(|| {
-            ExprCompiler::compile_filter_arc(&self.predicate, Arc::clone(&batch.schema), None).ok()
+        let lane = self.lane_filter.get_or_init(|| {
+            LaneFilterEval::try_compile(&self.predicate, Arc::clone(&batch.schema))
         });
-        let combined = match compiled
+        let combined = if let Some(result) = lane
             .as_ref()
-            .and_then(|program| program.try_eval_filter_trusted(&batch, batch.selection.as_ref()))
+            .and_then(|lf| lf.try_eval(&batch, batch.selection.as_ref()))
         {
-            Some(result) => result?,
-            None => eval_filter_with_active(&self.predicate, &batch, batch.selection.as_ref())?,
+            result?
+        } else {
+            let compiled = self.compiled.get_or_init(|| {
+                ExprCompiler::compile_filter_arc(&self.predicate, Arc::clone(&batch.schema), None)
+                    .ok()
+            });
+            match compiled.as_ref().and_then(|program| {
+                program.try_eval_filter_trusted(&batch, batch.selection.as_ref())
+            }) {
+                Some(result) => result?,
+                None => eval_filter_with_active(&self.predicate, &batch, batch.selection.as_ref())?,
+            }
         };
         let active = combined.active_count();
         if active == 0 {
