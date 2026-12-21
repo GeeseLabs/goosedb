@@ -787,3 +787,231 @@ fn tight_memory_pool_spill_fallback_matches_baseline() {
     assert_eq!(cand.len(), 5000);
     assert_eq!(cand, base);
 }
+
+#[test]
+fn case_and_or_dead_branch_errors_are_masked_and_cuda_has_no_ub() {
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
+    let div_expr = Expr::BinaryExpr {
+        left: Box::new(Expr::Literal(ScalarValue::Int64(100))),
+        op: BinaryOp::IntDiv,
+        right: Box::new(col(&schema, 0)),
+        data_type: DataType::Int64,
+    };
+
+    // 1. CASE WHEN x = 0 THEN 0 ELSE 100 // x END
+    let case_expr = Expr::Case {
+        operand: None,
+        when_then: vec![(
+            Expr::BinaryExpr {
+                left: Box::new(col(&schema, 0)),
+                op: BinaryOp::Eq,
+                right: Box::new(Expr::Literal(ScalarValue::Int64(0))),
+                data_type: DataType::Boolean,
+            },
+            Expr::Literal(ScalarValue::Int64(0)),
+        )],
+        else_expr: Some(Box::new(div_expr.clone())),
+        data_type: DataType::Int64,
+    };
+    let mut lowerer = LaneLowerer::new(&schema);
+    let cval = lowerer.lower_expr(&case_expr, &schema).unwrap();
+    lowerer.emit_store(0, cval.reg, cval.lane_ty);
+    let cprog = lowerer.finish(1);
+
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[0, 5, 0, 20]),
+            nulls: Some(Bitmap::from_bools(&[true, true, false, true])),
+        })],
+    )
+    .unwrap();
+    let view = HostBatchView::from_row_vector(&batch, None).unwrap();
+    let mut out_vals = MutableBuffer::<i64>::zeroed(4);
+    let mut out_valid = MutableBuffer::<u64>::zeroed(1);
+    let mut outs = [MutColumnSpan {
+        data: out_vals.as_mut_slice().as_mut_ptr() as *mut u8,
+        valid_bits: out_valid.as_mut_slice().as_mut_ptr(),
+        len: 4,
+        elem_stride: 8,
+        kind: ColumnKind::Int64 as u8,
+        flags: 0,
+        precision: 0,
+        scale: 0,
+        _pad: [0; 2],
+    }];
+    let mut err_buf = ErrorBitmapBuf::with_capacity(4);
+    let mut regs = TileRegisterFile::for_program(&cprog);
+    // SAFETY: `view` and `outs` cover 4 rows.
+    let (surv, ekind) = unsafe {
+        run_program_batch(
+            &cprog,
+            view.cols_slice(),
+            &mut outs,
+            None,
+            4,
+            err_buf.as_mut_ptr(),
+            &mut regs,
+        )
+    };
+    assert_eq!(surv, 4);
+    assert_eq!(ekind, KernelErrorKind::None);
+    assert!(!err_buf.any_error());
+    assert_eq!(out_vals.as_slice()[0], 0);
+    assert_eq!(out_vals.as_slice()[1], 20);
+    assert_eq!(out_vals.as_slice()[3], 5);
+    assert_eq!(out_valid.as_slice()[0] & 0b1111, 0b1011);
+
+    // Verify CUDA C emission uses active_stack and has no signed left-shift UB.
+    let cuda_src = emit_cuda_c(&cprog);
+    assert!(cuda_src.contains("active_stack[mask_sp++]"));
+    assert!(cuda_src.contains("GOOSE_INT64_MIN"));
+    assert!(cuda_src.contains("wide128_to_u128"));
+    assert!(cuda_src.contains("canonical_f32_bits"));
+    assert!(!cuda_src.contains("((__int128)v.hi) << 64"));
+    assert!(!cuda_src.contains("(void)max_prec"));
+
+    // 2. SQL end-to-end differential: CASE, AND, and OR dead-branch division guards
+    let queries = [
+        "SELECT SUM(CASE WHEN x = 0 THEN 0 ELSE 100 / x END), COUNT(*) \
+         FROM (VALUES (0), (5), (NULL), (20)) t(x)",
+        "SELECT COUNT(*), SUM(x) FROM (VALUES (0), (5), (25), (NULL)) t(x) \
+         WHERE x <> 0 AND (100 / x) > 5",
+        "SELECT COUNT(*), SUM(x) FROM (VALUES (0), (5), (25), (NULL)) t(x) \
+         WHERE x = 0 OR (100 / x) > 5",
+    ];
+    for sql in queries {
+        let base = run_sql_with_primitives(sql, false, 2);
+        let cand = run_sql_with_primitives(sql, true, 2);
+        assert_eq!(cand, base, "Dead-branch guard mismatch on: {sql}");
+    }
+}
+
+#[test]
+fn float32_keys_const_str_lane0_float_div_zero_and_utf8_alias_swap() {
+    // 1. Constant UTF-8 key column when lane 0 is filtered out by preceding EmitMask.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let pred = Expr::BinaryExpr {
+        left: Box::new(col(&schema, 0)),
+        op: BinaryOp::Gt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(0))),
+        data_type: DataType::Boolean,
+    };
+    let mut lowerer = LaneLowerer::new(&schema);
+    lowerer.lower_filter(&pred, &schema).unwrap();
+    let skey = lowerer.lower_str_key(&col(&schema, 1), &schema, 3).unwrap();
+    lowerer.emit_store(0, skey.reg, skey.lane_ty);
+    let prog = lowerer.finish(1);
+
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&[0, 1, 2, 3]),
+                nulls: None,
+            }),
+            Vector::Constant(goose_vector::ConstantVector::new(
+                ScalarValue::Utf8("AB".into()),
+                4,
+            )),
+        ],
+    )
+    .unwrap();
+    let view = HostBatchView::from_row_vector(&batch, None).unwrap();
+    let mut out_vals = MutableBuffer::<u64>::zeroed(4);
+    let mut outs = [MutColumnSpan {
+        data: out_vals.as_mut_slice().as_mut_ptr() as *mut u8,
+        valid_bits: std::ptr::null_mut(),
+        len: 4,
+        elem_stride: 8,
+        kind: ColumnKind::UInt64 as u8,
+        flags: 0,
+        precision: 0,
+        scale: 0,
+        _pad: [0; 2],
+    }];
+    let mut err_buf = ErrorBitmapBuf::with_capacity(4);
+    let mut regs = TileRegisterFile::for_program(&prog);
+    // SAFETY: `view` and `outs` cover 4 rows.
+    let (surv, ekind) = unsafe {
+        run_program_batch(
+            &prog,
+            view.cols_slice(),
+            &mut outs,
+            None,
+            4,
+            err_buf.as_mut_ptr(),
+            &mut regs,
+        )
+    };
+    assert_eq!(surv, 3);
+    assert_eq!(ekind, KernelErrorKind::None);
+    let expected = KeyPackLayout::encode_inline_str(b"AB", 3).unwrap();
+    assert_ne!(expected, 0);
+    assert_eq!(out_vals.as_slice()[1], expected);
+    assert_eq!(out_vals.as_slice()[2], expected);
+    assert_eq!(out_vals.as_slice()[3], expected);
+
+    // Too-long constant string MUST trigger InlineStringTooLong even when lane 0 is filtered out.
+    let long_batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&[0, 1, 2, 3]),
+                nulls: None,
+            }),
+            Vector::Constant(goose_vector::ConstantVector::new(
+                ScalarValue::Utf8("LONGSTR".into()),
+                4,
+            )),
+        ],
+    )
+    .unwrap();
+    let long_view = HostBatchView::from_row_vector(&long_batch, None).unwrap();
+    err_buf.reset(4);
+    // SAFETY: `long_view` and `outs` cover 4 rows.
+    let (_, long_err) = unsafe {
+        run_program_batch(
+            &prog,
+            long_view.cols_slice(),
+            &mut outs,
+            None,
+            4,
+            err_buf.as_mut_ptr(),
+            &mut regs,
+        )
+    };
+    assert_eq!(long_err, KernelErrorKind::InlineStringTooLong);
+    assert_eq!(err_buf.words()[0] & 0b1111, 0b1110);
+
+    // 2. End-to-end SQL differential checks:
+    //    - Float32 group key packing (distinct values + -0.0/0.0 canonicalization)
+    //    - IEEE-754 Float64 / 0.0 without spurious DivisionByZero
+    //    - UTF-8 column alias swap (`SELECT a AS b, b AS a`) through Project -> HashAgg
+    //    - Decimal rescale edge cases + multi-driver high-cardinality merge (radix handoff)
+    let queries = [
+        "SELECT k, COUNT(*), SUM(v) FROM (VALUES \
+            (CAST(1.25 AS REAL), 10), (CAST(2.5 AS REAL), 20), \
+            (CAST(1.25 AS REAL), 5), (CAST(-0.0 AS REAL), 1), (CAST(0.0 AS REAL), 2) \
+         ) t(k, v) WHERE v > 0 GROUP BY k ORDER BY k",
+        "SELECT k, COUNT(*), SUM(CASE WHEN (a / b) > 0.0 THEN 1 ELSE 0 END) FROM (VALUES \
+            (1, CAST(1.0 AS DOUBLE), CAST(0.0 AS DOUBLE)), \
+            (1, CAST(4.0 AS DOUBLE), CAST(2.0 AS DOUBLE)), \
+            (2, CAST(-1.0 AS DOUBLE), CAST(0.0 AS DOUBLE)) \
+         ) t(k, a, b) GROUP BY k ORDER BY k",
+        "WITH swapped AS (SELECT a AS b, b AS a, v FROM (VALUES ('X', '1', 10), ('Y', '2', 20), ('X', '1', 5)) t(a, b, v) WHERE v > 0) \
+         SELECT a, b, SUM(v), COUNT(*) FROM swapped GROUP BY a, b ORDER BY a, b",
+        "SELECT CAST(x AS DECIMAL(38, 38)) AS d, COUNT(*) FROM (VALUES (0), (0)) t(x) GROUP BY 1",
+        "SELECT (i % 45000) AS k, (i % 7) AS b, SUM(i), COUNT(*) \
+         FROM range(0, 60000) t(i) WHERE i >= 0 GROUP BY (i % 45000), (i % 7) \
+         HAVING SUM(i) > 100000 ORDER BY k, b LIMIT 50",
+    ];
+    for sql in queries {
+        let base = run_sql_with_primitives(sql, false, 4);
+        let cand = run_sql_with_primitives(sql, true, 4);
+        assert_eq!(cand, base, "Regression mismatch on: {sql}");
+    }
+}

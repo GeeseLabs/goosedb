@@ -76,7 +76,16 @@ pub fn open_addr_probe_64(
     out_gids: &mut [u32],
 ) -> ProbeOutcome {
     let n = in_keys.len();
-    debug_assert!(slots.len().is_power_of_two());
+    assert!(
+        slots.len() >= 2 && slots.len().is_power_of_two(),
+        "open_addr_probe_64 requires power-of-two slot capacity >= 2"
+    );
+    if in_valid_mask.is_some() {
+        assert!(
+            n <= 64,
+            "open_addr_probe_64 with 64-bit validity mask requires in_keys.len() <= 64"
+        );
+    }
     debug_assert!(in_hashes.len() >= n && out_gids.len() >= n);
     debug_assert!(keys_store.len() >= max_groups as usize);
     debug_assert!(hashes_store.len() >= max_groups as usize);
@@ -192,7 +201,16 @@ pub fn open_addr_probe_128(
     out_gids: &mut [u32],
 ) -> ProbeOutcome {
     let n = in_keys.len();
-    debug_assert!(slots.len().is_power_of_two());
+    assert!(
+        slots.len() >= 2 && slots.len().is_power_of_two(),
+        "open_addr_probe_128 requires power-of-two slot capacity >= 2"
+    );
+    if in_valid_mask.is_some() {
+        assert!(
+            n <= 64,
+            "open_addr_probe_128 with 64-bit validity mask requires in_keys.len() <= 64"
+        );
+    }
     debug_assert!(in_hashes.len() >= n && out_gids.len() >= n);
     debug_assert!(keys_store.len() >= max_groups as usize);
     debug_assert!(hashes_store.len() >= max_groups as usize);

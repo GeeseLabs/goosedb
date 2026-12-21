@@ -179,6 +179,80 @@ impl AggregateSink {
         }
     }
 
+    /// Creates a local `AggregateSink` without registering a `SpillRegistration` with
+    /// `SpillArbiter` (used when owned inside an outer `SpillConsumer` such as `FusedAggDriver`
+    /// to avoid nested `arbitration.lock()` re-entrancy).
+    pub(crate) fn new_unregistered(
+        exec: Arc<HashAggExec>,
+        spill: Option<Arc<AggSpillCoordinator>>,
+        pool: Option<Arc<MemoryPool>>,
+    ) -> Self {
+        let driver = AggregateDriver {
+            state: Ok(exec.new_driver_state()),
+            exec,
+            spill,
+            reservation: MemoryReservation::new(pool, "HashAggExec"),
+        };
+        Self::Local(Box::new(driver))
+    }
+
+    pub(crate) fn reclaimable_bytes(&self) -> usize {
+        match self {
+            Self::Local(driver) => {
+                if driver.state.as_ref().is_ok_and(DriverAggState::has_groups) {
+                    driver.reservation.releasable_charge()
+                } else {
+                    0
+                }
+            }
+            Self::Spillable(state, _) => {
+                let driver = state.lock();
+                if driver.state.as_ref().is_ok_and(DriverAggState::has_groups) {
+                    driver.reservation.releasable_charge()
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    pub(crate) fn spill_with_work(
+        &mut self,
+        work: &mut SpillWork,
+    ) -> exn::Result<usize, ExecError> {
+        match self {
+            Self::Local(driver) => {
+                if driver.spill.is_none()
+                    || !driver
+                        .state
+                        .as_ref()
+                        .map_err(|e| exn::Exn::new(e.clone()))?
+                        .has_groups()
+                {
+                    return Ok(0);
+                }
+                let freed = driver.reservation.releasable_charge();
+                driver.spill_groups(Some(work))?;
+                Ok(freed)
+            }
+            Self::Spillable(state, _) => {
+                let mut driver = state.lock();
+                if driver.spill.is_none()
+                    || !driver
+                        .state
+                        .as_ref()
+                        .map_err(|e| exn::Exn::new(e.clone()))?
+                        .has_groups()
+                {
+                    return Ok(0);
+                }
+                let freed = driver.reservation.releasable_charge();
+                driver.spill_groups(Some(work))?;
+                Ok(freed)
+            }
+        }
+    }
+
     pub fn ingest(
         &mut self,
         batch: &RowVector,
@@ -199,7 +273,23 @@ impl AggregateSink {
 
     pub fn flush_memory(&mut self) -> exn::Result<(), ExecError> {
         match self {
-            Self::Local(_) => Ok(()),
+            Self::Local(driver) => {
+                if driver.spill.is_none() {
+                    return Ok(());
+                }
+                if driver
+                    .state
+                    .as_ref()
+                    .map_err(|e| exn::Exn::new(e.clone()))?
+                    .has_groups()
+                {
+                    driver.spill_groups(None)?;
+                }
+                match &driver.spill {
+                    Some(spill) => spill.flush_staged(),
+                    None => Ok(()),
+                }
+            }
             Self::Spillable(state, _) => {
                 let mut driver = state.lock();
                 if driver

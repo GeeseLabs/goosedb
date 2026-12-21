@@ -864,6 +864,23 @@ impl HashAggExec {
         self.use_radix
     }
 
+    /// Returns whether this `HashAggExec` is configured for multi-driver radix partitioning.
+    pub(crate) fn radix_enabled(&self) -> bool {
+        self.use_radix
+    }
+
+    /// Returns whether baseline `HashAggExec` has a compiled grouped fused-decimal fast path
+    /// (e.g. TPC-H Q01 `dictionary_pairs` + `FusedDecimalPlan`).
+    pub(crate) fn has_grouped_fused_decimal_fast_path(&self) -> bool {
+        !self.group_exprs.is_empty()
+            && self.fast_paths.enabled(FastPath::AggFusedDecimal)
+            && self
+                .prepared_args
+                .as_ref()
+                .and_then(|p| p.fused_decimal_plan(&self.agg_specs))
+                .is_some()
+    }
+
     /// A materialized rollup level knows how many active rows it will ingest before
     /// its drivers choose their first bucket. Keep small levels in local tables.
     pub fn size_rollup_partitions(&mut self, rows: usize, workers: usize) {

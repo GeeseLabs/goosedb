@@ -320,21 +320,53 @@ pub(super) fn execute_standard_grouping(
     };
 
     // Attempt single-pipeline fused primitive execution (`Filter* -> Project* -> Aggregate`).
+    // Skip when:
+    // - `ownership.is_some()` (disjoint integer-range partitioning where baseline `I64KeyStore` has
+    //   no cross-operator fusion work and a smaller memory footprint),
+    // - `tail_steps` is empty and the group key is a single bare integer column, or
+    // - `tail_steps` is empty and baseline `HashAggExec` has a compiled grouped fused-decimal fast
+    //   path (until native CPU JIT lowers `LaneProgram`).
     let tail_start = steps
         .iter()
         .rposition(|s| !matches!(s, StreamStep::Filter { .. } | StreamStep::Project { .. }))
         .map_or(0, |i| i + 1);
-    let fused_plan = crate::primitives::pipeline::pipeline_source_schema(&source)
-        .and_then(|base| {
-            crate::primitives::pipeline::prefix_steps_schema(&base, &steps[..tail_start])
-        })
-        .and_then(|tail_schema| {
-            crate::primitives::pipeline::FusedAggPlan::try_compile(
-                &agg_exec,
-                &tail_schema,
-                &steps[tail_start..],
+    let tail_empty = tail_start == steps.len();
+    let single_bare_int_key = agg_exec.group_exprs.len() == 1
+        && matches!(agg_exec.group_exprs[0], goose_ir::Expr::Column { .. })
+        && matches!(
+            agg_exec.key_types.first(),
+            Some(
+                goose_ir::DataType::Int8
+                    | goose_ir::DataType::Int16
+                    | goose_ir::DataType::Int32
+                    | goose_ir::DataType::Int64
+                    | goose_ir::DataType::UInt8
+                    | goose_ir::DataType::UInt16
+                    | goose_ir::DataType::UInt32
+                    | goose_ir::DataType::UInt64
+                    | goose_ir::DataType::Date32
+                    | goose_ir::DataType::TimestampMicros
             )
-        });
+        );
+    let skip_primitives = ownership.is_some()
+        || (tail_empty && single_bare_int_key)
+        || (tail_empty && agg_exec.has_grouped_fused_decimal_fast_path());
+    let fused_plan = if skip_primitives {
+        None
+    } else {
+        crate::primitives::pipeline::pipeline_source_schema(&source)
+            .and_then(|base| {
+                crate::primitives::pipeline::prefix_steps_schema(&base, &steps[..tail_start])
+            })
+            .and_then(|tail_schema| {
+                crate::primitives::pipeline::FusedAggPlan::try_compile(
+                    &agg_exec,
+                    &tail_schema,
+                    &steps[tail_start..],
+                    ctx.config.num_drivers,
+                )
+            })
+    };
     if let Some(plan) = fused_plan {
         let mut prefix_steps = steps;
         let tail_steps = prefix_steps.split_off(tail_start);

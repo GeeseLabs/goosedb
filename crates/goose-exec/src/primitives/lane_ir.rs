@@ -125,7 +125,24 @@ impl CmpOp {
     }
 }
 
-/// Typed ~32-op lane-level SSA micro-instruction set.
+/// Active-mask narrowing mode for [`LaneInst::PushMask`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MaskPushMode {
+    /// Keep lanes where `src` is valid and `true` (`CASE WHEN cond THEN ...`).
+    TrueOnly = 0,
+    /// Keep lanes where `src` is NOT definitively `true` (i.e. `false` or `NULL`;
+    /// used for `OR` RHS short-circuit and `CASE` remaining `WHEN`/`ELSE` branches).
+    NotTrue = 1,
+    /// Keep lanes where `src` is NOT definitively `false` (i.e. `true` or `NULL`;
+    /// used for `AND` RHS short-circuit).
+    NotFalse = 2,
+}
+
+/// Maximum nesting depth of [`LaneInst::PushMask`] / [`LaneInst::PopMask`] scopes.
+pub const MAX_MASK_STACK: usize = 16;
+
+/// Typed ~34-op lane-level SSA micro-instruction set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaneInst {
     /// Load fixed-width column `col_idx` into register `dst` (widening sub-64b scalars).
@@ -173,12 +190,14 @@ pub enum LaneInst {
         checked: bool,
     },
     /// 64-bit division (`I64` truncating, `U64`, `F64`). Records div-by-zero / overflow in
-    /// `err_bits`.
+    /// `err_bits` when `check_div_zero` is `true` (integers check; IEEE-754 floats return
+    /// `±Inf`/`NaN` without error).
     Div64 {
         dst: Reg,
         lhs: Reg,
         rhs: Reg,
         ty: LaneType,
+        check_div_zero: bool,
     },
     /// 64-bit remainder (`I64`, `U64`). Records div-by-zero in `err_bits`.
     Rem64 {
@@ -323,6 +342,12 @@ pub enum LaneInst {
     /// Apply boolean predicate register `src` to the tile's active mask (`active &= valid & val`).
     /// Subsequent instructions only check errors on surviving active lanes.
     EmitMask { src: Reg },
+    /// Save the current `active_mask` on the fixed-depth mask stack and narrow it using
+    /// boolean register `src` under `mode`, preventing dead branches (`CASE`/`AND`/`OR`)
+    /// from recording spurious errors into `err_bits`.
+    PushMask { src: Reg, mode: MaskPushMode },
+    /// Restore the saved `active_mask` from the top of the mask stack.
+    PopMask,
 }
 
 /// Compiled sequence of typed SSA micro-instructions ready for CPU tile execution
@@ -444,7 +469,7 @@ const POW10_U128: [u128; 39] = [
 
 #[inline(always)]
 fn pow10_u128(exp: u8) -> u128 {
-    POW10_U128[exp as usize]
+    POW10_U128.get(exp as usize).copied().unwrap_or(0)
 }
 
 #[inline(always)]
@@ -491,6 +516,8 @@ pub unsafe fn eval_tile(
 ) -> TileOutcome {
     debug_assert!(tile_len <= TILE_LANES);
     let mut active_mask = tile_mask_for_len(tile_len);
+    let mut mask_stack = [0u64; MAX_MASK_STACK];
+    let mut mask_sp = 0usize;
     let mut err_mask = 0u64;
     let mut err_kind = KernelErrorKind::None;
 
@@ -764,7 +791,13 @@ pub unsafe fn eval_tile(
                     _ => {}
                 }
             }
-            LaneInst::Div64 { dst, lhs, rhs, ty } => {
+            LaneInst::Div64 {
+                dst,
+                lhs,
+                rhs,
+                ty,
+                check_div_zero,
+            } => {
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 let vmask = regs.valid[l] & regs.valid[r] & active_mask;
                 regs.valid[d] = vmask;
@@ -775,13 +808,15 @@ pub unsafe fn eval_tile(
                             let b = regs.lo[r][i] as i64;
                             if b == 0 {
                                 regs.lo[d][i] = 0;
-                                record_err(
-                                    &mut err_mask,
-                                    &mut err_kind,
-                                    i,
-                                    vmask,
-                                    KernelErrorKind::DivisionByZero,
-                                );
+                                if check_div_zero {
+                                    record_err(
+                                        &mut err_mask,
+                                        &mut err_kind,
+                                        i,
+                                        vmask,
+                                        KernelErrorKind::DivisionByZero,
+                                    );
+                                }
                             } else if a == i64::MIN && b == -1 {
                                 regs.lo[d][i] = 0;
                                 record_err(
@@ -802,6 +837,25 @@ pub unsafe fn eval_tile(
                                 Some(q) => regs.lo[d][i] = q,
                                 None => {
                                     regs.lo[d][i] = 0;
+                                    if check_div_zero {
+                                        record_err(
+                                            &mut err_mask,
+                                            &mut err_kind,
+                                            i,
+                                            vmask,
+                                            KernelErrorKind::DivisionByZero,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LaneType::F64 => {
+                        if check_div_zero {
+                            for i in 0..tile_len {
+                                let b = f64::from_bits(regs.lo[r][i]);
+                                if b == 0.0 {
+                                    regs.lo[d][i] = 0;
                                     record_err(
                                         &mut err_mask,
                                         &mut err_kind,
@@ -809,24 +863,15 @@ pub unsafe fn eval_tile(
                                         vmask,
                                         KernelErrorKind::DivisionByZero,
                                     );
+                                } else {
+                                    regs.lo[d][i] = (f64::from_bits(regs.lo[l][i]) / b).to_bits();
                                 }
                             }
-                        }
-                    }
-                    LaneType::F64 => {
-                        for i in 0..tile_len {
-                            let b = f64::from_bits(regs.lo[r][i]);
-                            if b == 0.0 {
-                                regs.lo[d][i] = 0;
-                                record_err(
-                                    &mut err_mask,
-                                    &mut err_kind,
-                                    i,
-                                    vmask,
-                                    KernelErrorKind::DivisionByZero,
-                                );
-                            } else {
-                                regs.lo[d][i] = (f64::from_bits(regs.lo[l][i]) / b).to_bits();
+                        } else {
+                            for i in 0..tile_len {
+                                let res =
+                                    f64::from_bits(regs.lo[l][i]) / f64::from_bits(regs.lo[r][i]);
+                                regs.lo[d][i] = res.to_bits();
                             }
                         }
                     }
@@ -1178,7 +1223,7 @@ pub unsafe fn eval_tile(
                         let scaled = a
                             .to_i128()
                             .checked_mul(b.to_i128())
-                            .and_then(|p| rescale_i128(p, scale_shift));
+                            .and_then(|p| rescale_i128(p, i16::from(scale_shift)));
                         match scaled {
                             Some(v) if limit == 0 || v.unsigned_abs() < limit => {
                                 let w = Wide128::from_i128(v);
@@ -1210,7 +1255,7 @@ pub unsafe fn eval_tile(
                 let (d, s) = (dst.0 as usize, src.0 as usize);
                 let vmask = regs.valid[s] & active_mask;
                 regs.valid[d] = vmask;
-                let shift = to_scale - from_scale;
+                let shift = i16::from(to_scale) - i16::from(from_scale);
                 let limit = if max_precision > 0 {
                     pow10_u128(max_precision)
                 } else {
@@ -1584,7 +1629,7 @@ pub unsafe fn eval_tile(
                         } else {
                             i128::from(regs.lo[s][i])
                         };
-                        match rescale_i128(base, scale_pow10) {
+                        match rescale_i128(base, i16::from(scale_pow10)) {
                             Some(v) => {
                                 let w = Wide128::from_i128(v);
                                 regs.lo[d][i] = w.lo;
@@ -1712,9 +1757,10 @@ pub unsafe fn eval_tile(
                         for i in 0..tile_len {
                             if ((sv >> i) & 1) != 0 {
                                 let raw = match fmode {
-                                    1 => u64::from(canonical_f32_bits(f32::from_bits(
-                                        regs.lo[src_r][i] as u32,
-                                    ))),
+                                    1 => u64::from(canonical_f32_bits(f64::from_bits(
+                                        regs.lo[src_r][i],
+                                    )
+                                        as f32)),
                                     2 => canonical_f64_bits(f64::from_bits(regs.lo[src_r][i])),
                                     _ => regs.lo[src_r][i],
                                 };
@@ -1771,9 +1817,27 @@ pub unsafe fn eval_tile(
             LaneInst::EmitMask { src } => {
                 let s = src.0 as usize;
                 active_mask &= regs.valid[s] & regs.lo[s][0];
-                if active_mask == 0 {
+                if active_mask == 0 && mask_sp == 0 {
                     break;
                 }
+            }
+            LaneInst::PushMask { src, mode } => {
+                assert!(mask_sp < MAX_MASK_STACK, "LaneProgram mask stack overflow");
+                mask_stack[mask_sp] = active_mask;
+                mask_sp += 1;
+                let s = src.0 as usize;
+                let sv = regs.valid[s];
+                let sb = regs.lo[s][0];
+                active_mask &= match mode {
+                    MaskPushMode::TrueOnly => sv & sb,
+                    MaskPushMode::NotTrue => !(sv & sb),
+                    MaskPushMode::NotFalse => !(sv & !sb),
+                };
+            }
+            LaneInst::PopMask => {
+                assert!(mask_sp > 0, "LaneProgram mask stack underflow");
+                mask_sp -= 1;
+                active_mask = mask_stack[mask_sp];
             }
         }
     }
@@ -1786,15 +1850,22 @@ pub unsafe fn eval_tile(
 }
 
 #[inline(always)]
-fn rescale_i128(value: i128, shift: i8) -> Option<i128> {
+fn rescale_i128(value: i128, shift: i16) -> Option<i128> {
     if shift == 0 {
         return Some(value);
     }
     if shift > 0 {
+        if shift > 38 {
+            return (value == 0).then_some(0);
+        }
         let factor = pow10_u128(shift as u8) as i128;
         value.checked_mul(factor)
     } else {
-        let divisor = pow10_u128((-shift) as u8) as i128;
+        let down = (-shift) as u16;
+        if down > 38 {
+            return Some(0);
+        }
+        let divisor = pow10_u128(down as u8) as i128;
         let rem = value % divisor;
         let round_up = rem.unsigned_abs() >= (divisor as u128) / 2;
         Some(value / divisor + if round_up { value.signum() } else { 0 })
@@ -2134,6 +2205,10 @@ unsafe fn load_str_pack64_tile(
     err_mask: &mut u64,
     err_kind: &mut KernelErrorKind,
 ) {
+    assert!(
+        max_bytes <= 12,
+        "LoadStrPack64 max_bytes ({max_bytes}) exceeds StringView inline capacity (12)"
+    );
     let full_mask = tile_mask_for_len(tile_len) & active_mask;
     if span.is_all_null() {
         *dst_valid = 0;
@@ -2187,9 +2262,25 @@ unsafe fn load_str_pack64_tile(
     };
 
     if span.is_constant() {
+        if vmask == 0 {
+            dst_lo[..tile_len].fill(0);
+            return;
+        }
         // SAFETY: Constant string spans point to a valid `StringView`.
         let view = unsafe { &*sv.views_ptr };
-        let packed = encode_view(view, 0, vmask, err_mask, err_kind);
+        let slen = view.len as usize;
+        if slen > max_bytes as usize {
+            *err_mask |= vmask;
+            if *err_kind == KernelErrorKind::None {
+                *err_kind = KernelErrorKind::InlineStringTooLong;
+            }
+            dst_lo[..tile_len].fill(0);
+            return;
+        }
+        let p = (view as *const StringView as *const u8).wrapping_add(4);
+        // SAFETY: `slen <= max_bytes <= 12 == StringView::INLINE_MAX`.
+        let bytes = unsafe { std::slice::from_raw_parts(p, slen) };
+        let packed = KeyPackLayout::encode_inline_str(bytes, max_bytes).unwrap_or(0);
         dst_lo[..tile_len].fill(packed);
         return;
     }
@@ -2457,6 +2548,9 @@ pub struct LaneLowerer {
     used_cols: Vec<bool>,
     /// Current logical column bindings (rebound across each `Project` step).
     env: Vec<Option<LoweredVal>>,
+    /// Base input slot index for pass-through `Utf8` columns (survives column renames/swaps
+    /// across `Project` steps).
+    env_base_utf8: Vec<Option<usize>>,
     /// Base input schema (before any fused `Project` steps).
     base_schema: Schema,
     /// CSE cache for loaded columns and constant expressions in the current scope.
@@ -2468,16 +2562,22 @@ pub struct LaneLowerer {
     /// Incremented whenever `EmitMask` narrows the active lane set so fallible subexpressions
     /// are never hoisted across a filter boundary.
     filter_epoch: u32,
+    /// Current `PushMask` nesting depth (caches are read-only while `mask_depth > 0`).
+    mask_depth: usize,
 }
 
 impl LaneLowerer {
     pub fn new(base_schema: &Schema) -> Self {
         let n = base_schema.len();
+        let env_base_utf8 = (0..n)
+            .map(|i| (base_schema.field(i).data_type == DataType::Utf8).then_some(i))
+            .collect();
         Self {
             insts: Vec::with_capacity(32),
             reg_types: Vec::with_capacity(32),
             used_cols: vec![false; n],
             env: vec![None; n],
+            env_base_utf8,
             base_schema: base_schema.clone(),
             col_cache: HashMap::new(),
             str_pack_cache: HashMap::new(),
@@ -2485,6 +2585,7 @@ impl LaneLowerer {
             const128_cache: HashMap::new(),
             expr_cache: HashMap::new(),
             filter_epoch: 0,
+            mask_depth: 0,
         }
     }
 
@@ -2498,13 +2599,30 @@ impl LaneLowerer {
         self.insts.push(inst);
     }
 
+    fn push_mask(&mut self, src: Reg, mode: MaskPushMode) -> Option<()> {
+        if self.mask_depth >= MAX_MASK_STACK {
+            return None;
+        }
+        self.emit(LaneInst::PushMask { src, mode });
+        self.mask_depth += 1;
+        Some(())
+    }
+
+    fn pop_mask(&mut self) {
+        debug_assert!(self.mask_depth > 0);
+        self.mask_depth -= 1;
+        self.emit(LaneInst::PopMask);
+    }
+
     fn const64(&mut self, bits: u64, ty: LaneType) -> Option<Reg> {
         if let Some(&r) = self.const64_cache.get(&(bits, ty)) {
             return Some(r);
         }
         let dst = self.alloc_reg(ty)?;
         self.emit(LaneInst::Const64 { dst, bits, ty });
-        self.const64_cache.insert((bits, ty), dst);
+        if self.mask_depth == 0 {
+            self.const64_cache.insert((bits, ty), dst);
+        }
         Some(dst)
     }
 
@@ -2514,7 +2632,9 @@ impl LaneLowerer {
         }
         let dst = self.alloc_reg(LaneType::Wide128)?;
         self.emit(LaneInst::Const128 { dst, value });
-        self.const128_cache.insert(value, dst);
+        if self.mask_depth == 0 {
+            self.const128_cache.insert(value, dst);
+        }
         Some(dst)
     }
 
@@ -2538,7 +2658,19 @@ impl LaneLowerer {
     }
 
     /// Lowers a filter predicate expression and appends `EmitMask`.
+    /// Splits top-level `AND` conjunctions sequentially so earlier predicates narrow
+    /// `active_mask` before later (potentially fallible) predicates execute.
     pub fn lower_filter(&mut self, predicate: &Expr, schema: &Schema) -> Option<()> {
+        if let Expr::BinaryExpr {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } = predicate
+        {
+            self.lower_filter(left, schema)?;
+            return self.lower_filter(right, schema);
+        }
         let val = self.lower_expr(predicate, schema)?;
         if val.lane_ty != LaneType::Bool {
             return None;
@@ -2552,8 +2684,10 @@ impl LaneLowerer {
     /// Lowers a `Project` step by rebinding `self.env` to the lowered output expressions.
     pub fn lower_project(&mut self, exprs: &[Expr], input_schema: &Schema) -> Option<()> {
         let mut next_env = Vec::with_capacity(exprs.len());
+        let mut next_utf8 = Vec::with_capacity(exprs.len());
         for expr in exprs {
-            // Preserve bare inline UTF-8 column pass-throughs if needed by downstream group keys.
+            // Preserve bare inline UTF-8 column pass-throughs by original base column index
+            // so column renames/swaps (`SELECT a AS b, b AS a`) never collide on name lookup.
             if let Expr::Column {
                 id,
                 qualifier,
@@ -2564,15 +2698,18 @@ impl LaneLowerer {
                 let idx = input_schema.resolve_column(*id, qualifier.as_deref(), name)?;
                 let dt = input_schema.field(idx).data_type.clone();
                 if dt == DataType::Utf8 && self.env.get(idx).and_then(|v| v.as_ref()).is_none() {
-                    // Defer UTF-8 column loading until group-key packing binds its inline width.
+                    let base_slot = self.env_base_utf8.get(idx).copied().flatten()?;
                     next_env.push(None);
+                    next_utf8.push(Some(base_slot));
                     continue;
                 }
             }
             let val = self.lower_expr(expr, input_schema)?;
             next_env.push(Some(val));
+            next_utf8.push(None);
         }
         self.env = next_env;
+        self.env_base_utf8 = next_utf8;
         self.expr_cache.clear();
         Some(())
     }
@@ -2584,6 +2721,9 @@ impl LaneLowerer {
         schema: &Schema,
         max_bytes: u8,
     ) -> Option<LoweredVal> {
+        if max_bytes > 12 {
+            return None;
+        }
         let Expr::Column {
             id,
             qualifier,
@@ -2594,14 +2734,8 @@ impl LaneLowerer {
             return None;
         };
         let slot = schema.resolve_column(*id, qualifier.as_deref(), name)?;
-        // Only direct base schema columns (or identity-projected base columns) are supported here.
-        let base_slot = self
-            .base_schema
-            .resolve_column(*id, qualifier.as_deref(), name)?;
+        let base_slot = self.env_base_utf8.get(slot).copied().flatten()?;
         if self.base_schema.field(base_slot).data_type != DataType::Utf8 {
-            return None;
-        }
-        if slot >= self.env.len() {
             return None;
         }
         let col_idx = u16::try_from(base_slot).ok()?;
@@ -2615,7 +2749,9 @@ impl LaneLowerer {
                 col_idx,
                 max_bytes,
             });
-            self.str_pack_cache.insert((col_idx, max_bytes), dst);
+            if self.mask_depth == 0 {
+                self.str_pack_cache.insert((col_idx, max_bytes), dst);
+            }
             dst
         };
         Some(LoweredVal {
@@ -2662,7 +2798,9 @@ impl LaneLowerer {
                             col_idx,
                             ty: lane_ty,
                         });
-                        self.col_cache.insert((col_idx, lane_ty), dst);
+                        if self.mask_depth == 0 {
+                            self.col_cache.insert((col_idx, lane_ty), dst);
+                        }
                         dst
                     };
                     LoweredVal {
@@ -2718,8 +2856,8 @@ impl LaneLowerer {
                             data_type: DataType::Boolean,
                         }
                     }
-                    UnaryOp::Neg => match v.lane_ty {
-                        LaneType::I64 | LaneType::F64 => {
+                    UnaryOp::Neg => match (&v.data_type, v.lane_ty) {
+                        (DataType::Int64, LaneType::I64) | (DataType::Float64, LaneType::F64) => {
                             let dst = self.alloc_reg(v.lane_ty)?;
                             self.emit(LaneInst::Neg64 {
                                 dst,
@@ -2733,7 +2871,7 @@ impl LaneLowerer {
                                 data_type: dt.clone(),
                             }
                         }
-                        LaneType::Wide128 => {
+                        (DataType::Decimal(..), LaneType::Wide128) => {
                             let dst = self.alloc_reg(LaneType::Wide128)?;
                             self.emit(LaneInst::Neg128 { dst, src: v.reg });
                             LoweredVal {
@@ -2803,7 +2941,28 @@ impl LaneLowerer {
                 else_expr,
                 data_type: out_dt,
             } if !when_then.is_empty() => {
+                if self.mask_depth + when_then.len() + 1 > MAX_MASK_STACK {
+                    return None;
+                }
                 let target_lane = Self::lane_type_of(out_dt)?;
+                // Evaluate WHEN/THEN branches left-to-right under narrowed active masks so
+                // fallible expressions in unselected branches never write to `err_bits`.
+                let mut branches: Vec<(Reg, Reg)> = Vec::with_capacity(when_then.len());
+                let mut pushed_not_true = 0usize;
+                for (cond_expr, then_expr) in when_then {
+                    let cond = self.lower_expr(cond_expr, schema)?;
+                    if cond.lane_ty != LaneType::Bool {
+                        return None;
+                    }
+                    self.push_mask(cond.reg, MaskPushMode::TrueOnly)?;
+                    let then_v = self.lower_expr(then_expr, schema)?;
+                    let then_coerced = self.coerce_val(&then_v, out_dt)?;
+                    self.pop_mask();
+                    branches.push((cond.reg, then_coerced.reg));
+
+                    self.push_mask(cond.reg, MaskPushMode::NotTrue)?;
+                    pushed_not_true += 1;
+                }
                 let mut acc = match else_expr {
                     Some(e) => {
                         let ev = self.lower_expr(e, schema)?;
@@ -2822,18 +2981,15 @@ impl LaneLowerer {
                         }
                     }
                 };
-                for (cond_expr, then_expr) in when_then.iter().rev() {
-                    let cond = self.lower_expr(cond_expr, schema)?;
-                    if cond.lane_ty != LaneType::Bool {
-                        return None;
-                    }
-                    let then_v = self.lower_expr(then_expr, schema)?;
-                    let then_coerced = self.coerce_val(&then_v, out_dt)?;
+                for _ in 0..pushed_not_true {
+                    self.pop_mask();
+                }
+                for (cond_reg, then_reg) in branches.into_iter().rev() {
                     let dst = self.alloc_reg(target_lane)?;
                     self.emit(LaneInst::Select {
                         dst,
-                        cond: cond.reg,
-                        then_val: then_coerced.reg,
+                        cond: cond_reg,
+                        then_val: then_reg,
                         else_val: acc.reg,
                         ty: target_lane,
                     });
@@ -2848,7 +3004,9 @@ impl LaneLowerer {
             _ => return None,
         };
 
-        if let Some(key) = cache_key {
+        if self.mask_depth == 0
+            && let Some(key) = cache_key
+        {
             self.expr_cache.insert(key, lowered.clone());
         }
         Some(lowered)
@@ -2979,6 +3137,9 @@ impl LaneLowerer {
         match (&v.data_type, target_dt) {
             // Decimal -> Decimal rescale
             (DataType::Decimal(_, s1), DataType::Decimal(p2, s2)) => {
+                if (i16::from(*s2) - i16::from(*s1)).unsigned_abs() > 38 {
+                    return None;
+                }
                 if s1 == s2 && v.lane_ty == LaneType::Wide128 && *p2 >= 38 {
                     return Some(LoweredVal {
                         reg: v.reg,
@@ -3007,7 +3168,7 @@ impl LaneLowerer {
             (dt_in, DataType::Decimal(p2, s2))
                 if dt_in.is_integer() && matches!(v.lane_ty, LaneType::I64 | LaneType::U64) =>
             {
-                if try_cast {
+                if try_cast || s2.unsigned_abs() > 38 {
                     return None;
                 }
                 let dst = self.alloc_reg(LaneType::Wide128)?;
@@ -3111,8 +3272,13 @@ impl LaneLowerer {
         match op {
             BinaryOp::And => {
                 let l = self.lower_expr(left, schema)?;
+                if l.lane_ty != LaneType::Bool {
+                    return None;
+                }
+                self.push_mask(l.reg, MaskPushMode::NotFalse)?;
                 let r = self.lower_expr(right, schema)?;
-                if l.lane_ty != LaneType::Bool || r.lane_ty != LaneType::Bool {
+                self.pop_mask();
+                if r.lane_ty != LaneType::Bool {
                     return None;
                 }
                 let dst = self.alloc_reg(LaneType::Bool)?;
@@ -3129,8 +3295,13 @@ impl LaneLowerer {
             }
             BinaryOp::Or => {
                 let l = self.lower_expr(left, schema)?;
+                if l.lane_ty != LaneType::Bool {
+                    return None;
+                }
+                self.push_mask(l.reg, MaskPushMode::NotTrue)?;
                 let r = self.lower_expr(right, schema)?;
-                if l.lane_ty != LaneType::Bool || r.lane_ty != LaneType::Bool {
+                self.pop_mask();
+                if r.lane_ty != LaneType::Bool {
                     return None;
                 }
                 let dst = self.alloc_reg(LaneType::Bool)?;
@@ -3256,6 +3427,7 @@ impl LaneLowerer {
                         lhs: lc.reg,
                         rhs: rc.reg,
                         ty,
+                        check_div_zero: false,
                     },
                     BinaryOp::IntDiv if matches!(ty, LaneType::I64 | LaneType::U64) => {
                         LaneInst::Div64 {
@@ -3263,6 +3435,7 @@ impl LaneLowerer {
                             lhs: lc.reg,
                             rhs: rc.reg,
                             ty,
+                            check_div_zero: true,
                         }
                     }
                     BinaryOp::Mod if matches!(ty, LaneType::I64 | LaneType::U64) => {
@@ -3315,8 +3488,13 @@ impl LaneLowerer {
     ) -> Option<LoweredVal> {
         let dst = self.alloc_reg(LaneType::Bool)?;
         match (&lv.data_type, &rv.data_type) {
-            (DataType::Decimal(_, s1), DataType::Decimal(_, s2)) => {
+            (DataType::Decimal(p1, s1), DataType::Decimal(p2, s2)) => {
                 let target_scale = (*s1).max(*s2);
+                let req_p1 = i16::from(*p1) + i16::from(target_scale) - i16::from(*s1);
+                let req_p2 = i16::from(*p2) + i16::from(target_scale) - i16::from(*s2);
+                if req_p1 > 38 || req_p2 > 38 {
+                    return None;
+                }
                 let lc = self.coerce_val(lv, &DataType::Decimal(38, target_scale))?;
                 let rc = self.coerce_val(rv, &DataType::Decimal(38, target_scale))?;
                 self.emit(LaneInst::Cmp128 {
@@ -3327,6 +3505,9 @@ impl LaneLowerer {
                 });
             }
             (DataType::Decimal(_, s), other) if other.is_integer() => {
+                if *s < 0 || *s > 18 {
+                    return None;
+                }
                 let rc = self.coerce_val(rv, &DataType::Decimal(38, *s))?;
                 self.emit(LaneInst::Cmp128 {
                     dst,
@@ -3336,6 +3517,9 @@ impl LaneLowerer {
                 });
             }
             (other, DataType::Decimal(_, s)) if other.is_integer() => {
+                if *s < 0 || *s > 18 {
+                    return None;
+                }
                 let lc = self.coerce_val(lv, &DataType::Decimal(38, *s))?;
                 self.emit(LaneInst::Cmp128 {
                     dst,
