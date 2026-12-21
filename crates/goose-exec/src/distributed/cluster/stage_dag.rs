@@ -50,6 +50,7 @@ pub struct StageSpec {
     pub inputs: Inputs,
     pub key_slots: Vec<FilterKeySpec>,
     pub composite_key_slots: Vec<Vec<u32>>,
+    pub sort_sample_exprs: Vec<goose_ir::SortExpr>,
     pub track_null_key: bool,
     pub observed_limit: Option<f64>,
     pub promote_from: Option<usize>,
@@ -63,14 +64,28 @@ impl StageSpec {
             && self.promote_from.is_none()
             && self.key_slots.is_empty()
             && self.composite_key_slots.is_empty()
+            && self.sort_sample_exprs.is_empty()
             && !self.track_null_key
             && self.observed_limit.is_none()
             && self.on_decline.is_none()
     }
+    fn can_pipeline_probe_for(&self, inputs: &Inputs) -> bool {
+        !matches!(self.plan, PhysicalPlan::OrderedProducer { .. })
+            && self.exchange & SHARED_EXCHANGE == 0
+            && self.key_slots.is_empty()
+            && self.composite_key_slots.is_empty()
+            && self.sort_sample_exprs.is_empty()
+            && !self.track_null_key
+            && self.observed_limit.is_none()
+            && self.on_decline.is_none()
+            && self
+                .promote_from
+                .is_none_or(|b| inputs.data.contains(&b) && self.exchange != SHARED_EXCHANGE)
+    }
 }
 
-// A single unary path consumes the entire live stream. LIMIT and multi-input
-// plans are rejected by pipeline_source, including a LIMIT below this barrier.
+// A single unary path or a Build-Barrier + Pipelined-Probe HashJoin spine consumes the
+// entire live stream. LIMIT below the barrier is rejected by pipeline_source.
 fn drains_barrier(mut plan: &PhysicalPlan) -> bool {
     loop {
         match plan {
@@ -81,6 +96,17 @@ fn drains_barrier(mut plan: &PhysicalPlan) -> bool {
             | PhysicalPlan::Sort { .. }
             | PhysicalPlan::TopN { .. }
             | PhysicalPlan::Distinct { .. } => return true,
+            PhysicalPlan::HashJoin {
+                left,
+                right,
+                build_side,
+                ..
+            } => {
+                plan = match build_side {
+                    crate::planner::BuildSide::Right => left,
+                    crate::planner::BuildSide::Left(_) => right,
+                };
+            }
             _ => match plan.unary_input() {
                 Some(input) => plan = input,
                 None => return false,
@@ -650,10 +676,21 @@ pub struct PipelineEdge {
     pub exchange: u64,
     pub scan_blooms: Vec<StageScanBloom>,
 }
+
+/// Metadata for a root `Exchange(Single) -> Sort` rewritten to sampled range-partitioned
+/// parallel global sorting across workers.
+#[derive(Debug, Clone)]
+pub(super) struct ParallelGlobalSortSpec {
+    pub upstream_eid: u64,
+    pub upstream_schema: goose_ir::Schema,
+    pub sort_exprs: Vec<goose_ir::SortExpr>,
+}
+
 pub(super) struct ResolvedRoot {
     pub plan: PhysicalPlan,
     pub pipeline: Option<PipelineEdge>,
     pub scan_blooms: Vec<StageScanBloom>,
+    pub parallel_sort: Option<ParallelGlobalSortSpec>,
 }
 
 pub struct Build<'a> {
@@ -1112,6 +1149,7 @@ impl StageDag {
             inputs,
             key_slots,
             composite_key_slots: Vec::new(),
+            sort_sample_exprs: Vec::new(),
             track_null_key: false,
             observed_limit,
             promote_from,
@@ -1210,32 +1248,114 @@ impl StageDag {
 
     // A pipelined consumer must drain its sole live edge; filter publication,
     // shared CTEs and promotion decisions all require a completed producer.
+    // Supports both single-input unary stages and multi-input HashJoin stages where all build
+    // inputs materialize as a Build-Barrier and the sole probe edge streams live (Pipelined-Probe).
     fn pipeline_source(
         &self,
         inputs: &Inputs,
         mut plan: &PhysicalPlan,
         allow_gather_limit: bool,
-    ) -> Option<usize> {
-        let [source] = inputs.data.as_slice() else {
-            return None;
-        };
-        let stage = &self.stages[*source];
-        if !inputs.filter_edges.is_empty()
-            || !inputs.composite_filter_edges.is_empty()
-            || matches!(stage.partitioning, Partitioning::Broadcast)
-        {
+    ) -> Option<(usize, bool)> {
+        if inputs.data.is_empty() {
             return None;
         }
+        let mut saw_join = false;
+        let mut build_eids: Vec<u64> = Vec::new();
         let gather_limit = allow_gather_limit
-            && matches!(stage.partitioning, Partitioning::Single)
+            && inputs.data.len() == 1
+            && matches!(
+                self.stages[inputs.data[0]].partitioning,
+                Partitioning::Single
+            )
             && matches!(plan, PhysicalPlan::Limit { fetch: Some(_), .. });
         while !matches!(plan, PhysicalPlan::ExchangeSource { .. }) {
             if matches!(plan, PhysicalPlan::Limit { .. }) && !gather_limit {
                 return None;
             }
+            if let PhysicalPlan::HashJoin {
+                left,
+                right,
+                build_side,
+                ..
+            } = plan
+            {
+                saw_join = true;
+                let (probe, build) = match build_side {
+                    crate::planner::BuildSide::Right => (left.as_ref(), right.as_ref()),
+                    crate::planner::BuildSide::Left(_) => (right.as_ref(), left.as_ref()),
+                };
+                build.visit(&mut |n| {
+                    if let PhysicalPlan::ExchangeSource { exchange_id, .. } = n {
+                        build_eids.push(*exchange_id);
+                    }
+                });
+                plan = probe;
+                continue;
+            }
             plan = plan.unary_input()?;
         }
-        Some(*source)
+        let PhysicalPlan::ExchangeSource {
+            exchange_id: probe_eid,
+            ..
+        } = plan
+        else {
+            return None;
+        };
+        if build_eids.contains(probe_eid) {
+            return None;
+        }
+        let matching: Vec<usize> = inputs
+            .data
+            .iter()
+            .copied()
+            .filter(|&idx| self.stages[idx].exchange == *probe_eid)
+            .collect();
+        if matching.len() != 1 {
+            return None;
+        }
+        let source = matching[0];
+        let stage = &self.stages[source];
+        if matches!(stage.partitioning, Partitioning::Broadcast)
+            || inputs.filter_edges.iter().any(|e| e.producer == source)
+            || inputs
+                .composite_filter_edges
+                .iter()
+                .any(|e| e.producer == source)
+        {
+            return None;
+        }
+        if !saw_join {
+            // Unary consumer must have no extra data inputs or scan filter edges.
+            if inputs.data.len() != 1
+                || !inputs.filter_edges.is_empty()
+                || !inputs.composite_filter_edges.is_empty()
+            {
+                return None;
+            }
+            return Some((source, false));
+        }
+        // Build-Barrier + Pipelined-Probe: every non-probe input must be a materialized build
+        // exchange (Broadcast or co-partitioned Hash) and probe must not be a Single gather when
+        // hash-partitioned builds are present.
+        let mut has_hash_build = false;
+        for &dep in &inputs.data {
+            if dep == source {
+                continue;
+            }
+            let dep_stage = &self.stages[dep];
+            if !build_eids.contains(&dep_stage.exchange) {
+                return None;
+            }
+            match dep_stage.partitioning {
+                Partitioning::Broadcast => {}
+                Partitioning::Hash(..) => has_hash_build = true,
+                _ => return None,
+            }
+        }
+        if has_hash_build && !matches!(stage.partitioning, Partitioning::Hash(..)) {
+            return None;
+        }
+        Some((source, true))
     }
 
     pub fn pipeline_candidates(&self) -> Vec<bool> {
@@ -1270,6 +1390,15 @@ impl StageDag {
                 local_ctes: env.roster.single_worker(env.worker_addrs.len()),
             },
         )?;
+        // Identify root `Exchange(Single) -> Sort` (without an enclosing `Limit` or `Sink`)
+        // eligible for sampled range-partitioned parallel global sorting. Rewrite the upstream
+        // stage to keep worker-local shards while reservoir-sampling sort keys.
+        let parallel_sort = detect_and_prepare_parallel_global_sort(
+            &root,
+            &inputs,
+            &mut graph,
+            env.worker_addrs.len(),
+        );
         // A single root cursor can stop its producer as soon as the global
         // LIMIT is satisfied. Other shortcuts lack a stage-wide completion signal.
         let mut pipelines = std::collections::HashSet::new();
@@ -1307,15 +1436,79 @@ impl StageDag {
             }
             let root_allowed = !discover || (read_only && graph.stages.len() == 1);
             let mut available = graph.pipeline_candidates();
+            let mut protected_source = vec![false; graph.stages.len()];
+            for stage in &graph.stages {
+                for src in stage
+                    .promote_from
+                    .into_iter()
+                    .chain(stage.on_decline.as_ref().map(|a| a.build))
+                    .chain(stage.inputs.filter_edges.iter().map(|e| e.producer))
+                    .chain(
+                        stage
+                            .inputs
+                            .composite_filter_edges
+                            .iter()
+                            .map(|e| e.producer),
+                    )
+                {
+                    protected_source[src] = true;
+                }
+            }
+            for src in inputs
+                .filter_edges
+                .iter()
+                .map(|e| e.producer)
+                .chain(inputs.composite_filter_edges.iter().map(|e| e.producer))
+            {
+                protected_source[src] = true;
+            }
+            let mut paired_probe = vec![false; graph.stages.len()];
+            let can_use_source = |stages: &[StageSpec],
+                                  source: usize,
+                                  is_join_probe: bool,
+                                  cons_inputs: &Inputs,
+                                  avail: &[bool],
+                                  paired: &[bool]|
+             -> bool {
+                if paired[source] || protected_source[source] {
+                    return false;
+                }
+                if avail[source] {
+                    return true;
+                }
+                is_join_probe && stages[source].can_pipeline_probe_for(cons_inputs)
+            };
+            let should_materialize_join_probe =
+                |stages: &[StageSpec], source: usize, cons_inputs: &Inputs| -> bool {
+                    if !auto || !env.config.aqe_enabled {
+                        return false;
+                    }
+                    let has_hash_build = cons_inputs.data.iter().any(|&dep| {
+                        dep != source && matches!(stages[dep].partitioning, Partitioning::Hash(..))
+                    });
+                    if !has_hash_build {
+                        return false;
+                    }
+                    env.config.aqe_swap_build_ratio > 0 || env.config.aqe_skew_factor > 0
+                };
             let mut root_source = root_allowed
                 .then(|| graph.pipeline_source(&inputs, &root, env.output.is_some()))
                 .flatten()
-                .filter(|&source| available[source]);
+                .filter(|&(source, is_join)| {
+                    can_use_source(
+                        &graph.stages,
+                        source,
+                        is_join,
+                        &inputs,
+                        &available,
+                        &paired_probe,
+                    )
+                });
             let root_first = !auto || matches!(root, PhysicalPlan::Limit { .. });
-            if let Some(source) = root_source.filter(|_| root_first) {
+            if let Some((source, is_join)) = root_source.filter(|_| root_first) {
                 root_source = None;
                 let materialize = auto
-                    && auto_should_materialize_pipeline_edge(
+                    && (auto_should_materialize_pipeline_edge(
                         stage_estimates[source],
                         &graph.stages[source].partitioning,
                         root_est,
@@ -1323,13 +1516,16 @@ impl StageDag {
                         root_workers,
                         stage_mem_limit,
                         env.config.aqe_enabled,
-                    );
+                    ) || (is_join
+                        && should_materialize_join_probe(&graph.stages, source, &inputs)));
                 if materialize {
                     available[source] = false;
+                    paired_probe[source] = true;
                     materialized_barriers[source] = true;
                     auto_barriers += 1;
                 } else {
                     available[source] = false;
+                    paired_probe[source] = true;
                     pipelines.insert(graph.stages[source].exchange);
                 }
             }
@@ -1348,12 +1544,21 @@ impl StageDag {
                 if !available[i] || (auto && (!read_only || !drains_barrier(&stage.plan))) {
                     continue;
                 }
-                let Some(source) = graph.pipeline_source(&stage.inputs, &stage.plan, false) else {
+                let Some((source, is_join)) =
+                    graph.pipeline_source(&stage.inputs, &stage.plan, false)
+                else {
                     continue;
                 };
-                if available[source] {
+                if can_use_source(
+                    &graph.stages,
+                    source,
+                    is_join,
+                    &stage.inputs,
+                    &available,
+                    &paired_probe,
+                ) {
                     if auto
-                        && auto_should_materialize_pipeline_edge(
+                        && (auto_should_materialize_pipeline_edge(
                             stage_estimates[source],
                             &graph.stages[source].partitioning,
                             stage_estimates[i],
@@ -1361,7 +1566,8 @@ impl StageDag {
                             stage_workers[i],
                             stage_mem_limit,
                             env.config.aqe_enabled,
-                        )
+                        ) || (is_join
+                            && should_materialize_join_probe(&graph.stages, source, &stage.inputs)))
                     {
                         if !materialized_barriers[source] {
                             materialized_barriers[source] = true;
@@ -1371,13 +1577,23 @@ impl StageDag {
                     }
                     available[i] = false;
                     available[source] = false;
+                    paired_probe[source] = true;
                     pipelines.insert(graph.stages[source].exchange);
                     graph.stages[i].pipeline_source = Some(source);
                 }
             }
-            if let Some(source) = root_source.filter(|&source| available[source]) {
+            if let Some((source, is_join)) = root_source.filter(|&(source, is_join)| {
+                can_use_source(
+                    &graph.stages,
+                    source,
+                    is_join,
+                    &inputs,
+                    &available,
+                    &paired_probe,
+                )
+            }) {
                 let materialize = auto
-                    && auto_should_materialize_pipeline_edge(
+                    && (auto_should_materialize_pipeline_edge(
                         stage_estimates[source],
                         &graph.stages[source].partitioning,
                         root_est,
@@ -1385,14 +1601,18 @@ impl StageDag {
                         root_workers,
                         stage_mem_limit,
                         env.config.aqe_enabled,
-                    );
+                    ) || (is_join
+                        && should_materialize_join_probe(&graph.stages, source, &inputs)));
                 if materialize {
                     available[source] = false;
+                    paired_probe[source] = true;
                     if !materialized_barriers[source] {
                         materialized_barriers[source] = true;
                         auto_barriers += 1;
                     }
                 } else {
+                    available[source] = false;
+                    paired_probe[source] = true;
                     pipelines.insert(graph.stages[source].exchange);
                 }
             }
@@ -1597,6 +1817,7 @@ impl StageDag {
                     stage.partitioning,
                     &filter_keys,
                     &composite_keys,
+                    &stage.sort_sample_exprs,
                     stage.track_null_key,
                     pipeline,
                     &scan_blooms,
@@ -1628,8 +1849,105 @@ impl StageDag {
             plan: root,
             pipeline,
             scan_blooms,
+            parallel_sort,
         })
     }
+}
+
+fn detect_and_prepare_parallel_global_sort(
+    root: &PhysicalPlan,
+    root_inputs: &Inputs,
+    graph: &mut StageDag,
+    cluster_workers: usize,
+) -> Option<ParallelGlobalSortSpec> {
+    if cluster_workers <= 1 {
+        return None;
+    }
+    let sort_node = match root {
+        PhysicalPlan::Sort { .. } => root,
+        PhysicalPlan::Project { input, .. }
+            if matches!(input.as_ref(), PhysicalPlan::Sort { .. }) =>
+        {
+            input.as_ref()
+        }
+        _ => return None,
+    };
+    let PhysicalPlan::Sort { input, exprs } = sort_node else {
+        return None;
+    };
+    if exprs.is_empty()
+        || exprs.len() > crate::distributed::range_sort::MAX_SORT_SAMPLE_COLS
+        || !exprs.iter().all(|e| e.expr.is_infallible())
+    {
+        return None;
+    }
+    let PhysicalPlan::ExchangeSource {
+        exchange_id: upstream_eid,
+        schema: upstream_schema,
+        ..
+    } = input.as_ref()
+    else {
+        return None;
+    };
+    if *upstream_eid & SHARED_EXCHANGE != 0 {
+        return None;
+    }
+    let mut root_refs = 0usize;
+    root.visit(&mut |n| {
+        if let PhysicalPlan::ExchangeSource { exchange_id, .. } = n
+            && *exchange_id == *upstream_eid
+        {
+            root_refs += 1;
+        }
+    });
+    if root_refs != 1 || root_inputs.data.len() != 1 {
+        return None;
+    }
+    let stage_idx = root_inputs.data[0];
+    let stage = graph.stages.get(stage_idx)?;
+    if stage.exchange != *upstream_eid
+        || !matches!(stage.partitioning, Partitioning::Single)
+        || stage.promote_from.is_some()
+        || stage.on_decline.is_some()
+        || !stage.key_slots.is_empty()
+        || !stage.composite_key_slots.is_empty()
+        || stage.track_null_key
+        || matches!(
+            stage.plan,
+            PhysicalPlan::Values { .. } | PhysicalPlan::OrderedProducer { .. }
+        )
+    {
+        return None;
+    }
+    // Verify no other stage in the DAG consumes `stage_idx`.
+    let consumed_elsewhere = graph.stages.iter().enumerate().any(|(i, s)| {
+        i != stage_idx
+            && (s.inputs.data.contains(&stage_idx)
+                || s.promote_from == Some(stage_idx)
+                || s.inputs
+                    .filter_edges
+                    .iter()
+                    .any(|e| e.producer == stage_idx)
+                || s.inputs
+                    .composite_filter_edges
+                    .iter()
+                    .any(|e| e.producer == stage_idx))
+    });
+    if consumed_elsewhere {
+        return None;
+    }
+    // Only parallelize when the upstream stage itself executes across multiple workers.
+    if stage_active_workers(&stage.inputs, &graph.stages, cluster_workers) <= 1 {
+        return None;
+    }
+    let stage_mut = &mut graph.stages[stage_idx];
+    stage_mut.partitioning = Partitioning::RoundRobin(cluster_workers);
+    stage_mut.sort_sample_exprs = exprs.clone();
+    Some(ParallelGlobalSortSpec {
+        upstream_eid: *upstream_eid,
+        upstream_schema: upstream_schema.clone(),
+        sort_exprs: exprs.clone(),
+    })
 }
 
 pub const MAX_CONCURRENT_STAGES: usize = 8;
@@ -1908,10 +2226,10 @@ impl StageDag {
                             continue;
                         }
                     }
-                    if let Some(source) = stage.pipeline_source {
-                        let Output::Pipeline(edge) = std::mem::take(&mut outputs[source]) else {
-                            unreachable!("exclusive pipeline source");
-                        };
+                    if let Some(source) = stage.pipeline_source
+                        && matches!(outputs[source], Output::Pipeline(_))
+                        && let Output::Pipeline(edge) = std::mem::take(&mut outputs[source])
+                    {
                         stage.pipeline = Some(edge);
                     }
                     let scan_blooms =

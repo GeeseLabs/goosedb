@@ -595,14 +595,14 @@ pub struct DeviceQueues {
 impl HostIoScheduler {
     pub const DEFAULT_CAPACITY: usize = 128;
     pub const OBJECT_CAPACITY_PER_CORE: usize = 16;
-    pub const MIN_OBJECT_CAPACITY: usize = 32;
-    pub const MAX_OBJECT_CAPACITY: usize = 1024;
+    pub const MIN_OBJECT_CAPACITY: usize = 16;
+    pub const MAX_OBJECT_CAPACITY: usize = 4096;
     pub const DISK_CAPACITY_PER_CORE: usize = 4;
-    pub const MIN_DISK_CAPACITY: usize = 16;
-    pub const MAX_DISK_CAPACITY: usize = 128;
+    pub const MIN_DISK_CAPACITY: usize = 4;
+    pub const MAX_DISK_CAPACITY: usize = 512;
     pub const NETWORK_CAPACITY_PER_CORE: usize = 8;
-    pub const MIN_NETWORK_CAPACITY: usize = 32;
-    pub const MAX_NETWORK_CAPACITY: usize = 512;
+    pub const MIN_NETWORK_CAPACITY: usize = 8;
+    pub const MAX_NETWORK_CAPACITY: usize = 2048;
 
     /// High-latency object stores need wide concurrency that scales with node cores to saturate
     /// cloud NIC and S3 bandwidth (starting high on large nodes so tuning can dial downward).

@@ -30,14 +30,23 @@ fn capacity_bounds_and_retry_guardrails() {
     assert_eq!(c.needed(true, 64 << 20, None), 1);
     assert_eq!(c.needed(false, u64::MAX, None), 0);
     assert_eq!(c.needed(true, (256 << 20) + 1, None), 2);
-    assert_eq!(c.needed(true, u64::MAX, None), 16);
+    assert_eq!(
+        c.needed(true, u64::MAX, None),
+        goose_control::cluster::DEFAULT_MAX_WORKERS
+    );
     assert_eq!(c.needed(true, u64::MAX, Some(3)), 3);
     {
         let code = ErrorCode::MemoryLimitExceeded;
         assert_eq!(c.retry(true, 3, code), Some(6));
-        assert_eq!(c.retry(true, 15, code), Some(16));
+        assert_eq!(
+            c.retry(true, goose_control::cluster::DEFAULT_MAX_WORKERS - 1, code),
+            Some(goose_control::cluster::DEFAULT_MAX_WORKERS)
+        );
         assert_eq!(c.retry(false, 3, code), None);
-        assert_eq!(c.retry(true, 16, code), None);
+        assert_eq!(
+            c.retry(true, goose_control::cluster::DEFAULT_MAX_WORKERS, code),
+            None
+        );
         assert_eq!(c.retry(true, 0, code), None);
     }
     for code in [
@@ -688,4 +697,24 @@ fn slot_multiplexed_demand_and_prewarm_behavior() {
     // Async pre-warm bumps desired_workers immediately.
     p.record_prewarm(3);
     assert_eq!(cluster.autoscaler_metrics().desired_workers, 3);
+}
+
+#[test]
+fn auto_slots_per_worker_scales_from_hardware_resources() {
+    // 1-vCPU / 512 MiB container -> 1 slot.
+    assert_eq!(PoolConfig::derive_worker_slots(1, Some(512 << 20), 0), 1);
+    // 4-vCPU / 4 GiB worker -> 2 slots (4 / 2 = 2).
+    assert_eq!(PoolConfig::derive_worker_slots(4, Some(4 << 30), 0), 2);
+    // 8-vCPU / 16 GiB worker -> 4 slots.
+    assert_eq!(PoolConfig::derive_worker_slots(8, Some(16 << 30), 0), 4);
+    // 32-vCPU / 64 GiB worker -> 16 slots.
+    assert_eq!(PoolConfig::derive_worker_slots(32, Some(64 << 30), 0), 16);
+    // 64-vCPU / 128 GiB worker -> 32 slots.
+    assert_eq!(PoolConfig::derive_worker_slots(64, Some(128 << 30), 0), 32);
+    // 192-vCPU / 512 GiB worker -> capped at 64 slots.
+    assert_eq!(PoolConfig::derive_worker_slots(192, Some(512 << 30), 0), 64);
+    // Tight memory caps CPU-derived slots: 32-vCPU with only 512 MiB -> 2 slots.
+    assert_eq!(PoolConfig::derive_worker_slots(32, Some(512 << 20), 0), 2);
+    // Explicit worker advertisement overrides hardware derivation.
+    assert_eq!(PoolConfig::derive_worker_slots(32, Some(64 << 30), 6), 6);
 }

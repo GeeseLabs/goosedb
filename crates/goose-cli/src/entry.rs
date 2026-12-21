@@ -162,7 +162,11 @@ pub fn main() {
         raise_file_limit();
     }
     let agent_mode = cli::effective_agent_mode(&cli.command);
+    let control_threads = goose_ir::GlobalContext::current()
+        .available_parallelism()
+        .clamp(1, 8);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(control_threads)
         .enable_all()
         .build()
         .expect("Failed to create Tokio runtime");

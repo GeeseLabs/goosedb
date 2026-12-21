@@ -86,6 +86,8 @@ pub struct StreamingShuffle<'a> {
     composite_key_blooms: Mutex<Vec<(Vec<u32>, KeyRange)>>,
     composite_membership_words: Vec<usize>,
     composite_shared_blooms: Vec<&'a [AtomicU64]>,
+    sort_sampler: Mutex<Option<crate::distributed::range_sort::SortKeySampler>>,
+    next_driver_seed: AtomicU64,
     exchange: &'a OutgoingExchange,
     producer_worker_id: usize,
     num_buckets: usize,
@@ -122,6 +124,7 @@ pub struct DriverShuffleWriter<'a> {
     key_ranges: Vec<KeyRange>,
     observed_keys: Vec<Option<Vec<i64>>>,
     composite_key_blooms: Vec<KeyRange>,
+    sort_sampler: Option<crate::distributed::range_sort::SortKeySampler>,
     _key_charge: MemoryReservation,
     shuffle: &'a StreamingShuffle<'a>,
     pub chunks: Vec<Chunk>,
@@ -346,6 +349,13 @@ pub fn with_streaming_shuffle_with_transport<T>(
                 .iter_mut()
                 .map(|words| AtomicU64::from_mut_slice(words) as &[AtomicU64])
                 .collect(),
+            sort_sampler: Mutex::new((!exchange.sort_sample_exprs.is_empty()).then(|| {
+                crate::distributed::range_sort::SortKeySampler::new(
+                    crate::distributed::range_sort::MAX_SORT_SAMPLES_PER_WORKER,
+                    (producer_worker_id as u64).wrapping_add(1),
+                )
+            })),
+            next_driver_seed: AtomicU64::new(1),
             exchange,
             producer_worker_id,
             num_buckets,
@@ -378,6 +388,7 @@ pub fn with_streaming_shuffle_with_transport<T>(
                     output: None,
                     key_ranges: Vec::new(),
                     composite_key_blooms: Vec::new(),
+                    sort_samples: Vec::new(),
                     digest: shuffle.bucket_digest[b].load(Ordering::Relaxed),
                     rows,
                     bytes,
@@ -403,6 +414,13 @@ pub fn with_streaming_shuffle_with_transport<T>(
             .filter(|_| !exchange.composite_filter_keys.is_empty())
         {
             stat.composite_key_blooms = std::mem::take(&mut *shuffle.composite_key_blooms.lock());
+        }
+        if let Some(stat) = stats
+            .first_mut()
+            .filter(|_| !exchange.sort_sample_exprs.is_empty())
+            && let Some(sampler) = shuffle.sort_sampler.lock().take()
+        {
+            stat.sort_samples = sampler.into_samples();
         }
         let observed = std::mem::take(&mut *shuffle.observed_keys.lock());
         (r.map(|val| (val, stats, observed)), finish_wait)
@@ -566,6 +584,13 @@ impl StreamingShuffle<'_> {
                 range
             })
             .collect();
+        let driver_seed = self.next_driver_seed.fetch_add(1, Ordering::Relaxed);
+        let sort_sampler = (!self.exchange.sort_sample_exprs.is_empty()).then(|| {
+            crate::distributed::range_sort::SortKeySampler::new(
+                crate::distributed::range_sort::MAX_SORT_SAMPLES_PER_WORKER,
+                ((self.producer_worker_id as u64) << 32) ^ driver_seed,
+            )
+        });
         DriverShuffleWriter {
             pending: Vec::new(),
             pending_rows: 0,
@@ -580,6 +605,7 @@ impl StreamingShuffle<'_> {
             key_ranges,
             observed_keys,
             composite_key_blooms,
+            sort_sampler,
             _key_charge: key_charge,
             shuffle: self,
             hash_scratch: None,

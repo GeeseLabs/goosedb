@@ -17,6 +17,7 @@ mod common;
 mod cross_join_fanout;
 mod distributed_and_exchange;
 mod distributed_c1;
+mod distributed_c3;
 mod eager;
 mod filter_sample;
 mod generate_series_sum;

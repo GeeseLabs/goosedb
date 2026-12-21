@@ -41,16 +41,16 @@ pub(super) const PREFETCH_MIN_CHUNKS: u64 = 8;
 const STORE_PREFETCH_MAX_CHUNKS: usize = 2048;
 
 fn store_prefetch_workers() -> usize {
-    (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 8).clamp(4, 32)
+    (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 8).clamp(1, 128)
 }
 
 pub(super) fn segment_open_concurrency() -> usize {
-    (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 2).clamp(8, 64)
+    (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 2).clamp(2, 256)
 }
 
 fn store_prefetch_max_bytes(pool: &MemoryPool) -> usize {
     let cores = goose_ir::GlobalContext::current().available_parallelism();
-    let core_bytes = cores.saturating_mul(8 << 20).clamp(16 << 20, 256 << 20);
+    let core_bytes = cores.saturating_mul(8 << 20).clamp(8 << 20, 1024 << 20);
     if pool.is_bounded() {
         core_bytes.min((pool.limit_bytes() / 8).max(1))
     } else {

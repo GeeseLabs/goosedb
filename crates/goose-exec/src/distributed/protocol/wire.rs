@@ -106,6 +106,9 @@ pub struct BucketStat {
     /// Multi-column composite equality key 64-bit hash Bloom summaries, emitted once per
     /// producer stage (aligned with `OutgoingExchange::composite_filter_keys`).
     pub composite_key_blooms: Vec<(Vec<u32>, KeyRange)>,
+    /// Reservoir-sampled sort-key tuples emitted once per producer stage when
+    /// `OutgoingExchange::sort_sample_exprs` is non-empty.
+    pub sort_samples: Vec<Vec<goose_ir::ScalarValue>>,
     pub bucket_id: u16,
     pub rows: u64,
     pub bytes: u64,
@@ -596,6 +599,11 @@ pub struct OutgoingExchange {
     pub composite_filter_keys: Vec<(Vec<u32>, u32)>,
     /// True when producers must track whether any active row has a NULL hash key 0.
     pub track_null_key: bool,
+    /// Optional sort-key expressions to reservoir-sample during shuffle for downstream
+    /// sampled range-partitioned global sorting.
+    pub sort_sample_exprs: Vec<goose_ir::SortExpr>,
+    /// Optional ordered range-partition specification overriding `partitioning` during scatter.
+    pub range_partition: Option<Box<crate::distributed::range_sort::RangePartitionSpec>>,
     pub attempt: Option<u64>,
     pub local_target_idx: Option<usize>,
     pub exchange_id: u64,
@@ -647,6 +655,8 @@ impl OutgoingExchange {
             filter_keys: Vec::new(),
             composite_filter_keys: Vec::new(),
             track_null_key: false,
+            sort_sample_exprs: Vec::new(),
+            range_partition: None,
             attempt: None,
             local_target_idx: None,
             exchange_id,
@@ -779,8 +789,7 @@ pub enum WireMessage {
         #[rkyv(with = rkyv::with::AsBox)]
         plan: PhysicalPlan,
         stage_scans: Vec<EncodedStageScan>,
-        #[rkyv(with = rkyv::with::AsBox)]
-        outgoing: Option<OutgoingExchange>,
+        outgoing: Option<Box<OutgoingExchange>>,
         #[rkyv(with = rkyv::with::AsBox)]
         incoming_shuffle: Option<ObjectStoreShuffleSpec>,
         /// When non-empty alongside `incoming_shuffle: Some(..)`, restricts object-store reads to
@@ -1082,6 +1091,23 @@ fn validate_outgoing_exchange(out: &OutgoingExchange) -> exn::Result<(), Distrib
             "Virtual bucket owner index out of target bounds"
         ));
     }
+    if out.sort_sample_exprs.len() > crate::distributed::range_sort::MAX_SORT_SAMPLE_COLS {
+        exn::bail!(DistributedError::data_corruption(
+            "Too many sort sample expressions"
+        ));
+    }
+    if let Some(rp) = &out.range_partition
+        && (rp.exprs.is_empty()
+            || rp.exprs.len() > crate::distributed::range_sort::MAX_SORT_SAMPLE_COLS
+            || rp.num_partitions == 0
+            || rp.num_partitions != out.num_buckets
+            || rp.splitters.len() > crate::distributed::range_sort::MAX_RANGE_SPLITTERS
+            || rp.splitters.iter().any(|s| s.len() != rp.exprs.len()))
+    {
+        exn::bail!(DistributedError::data_corruption(
+            "Invalid range partition specification"
+        ));
+    }
     Ok(())
 }
 
@@ -1114,6 +1140,16 @@ fn validate_bucket_stats(stats: &[BucketStat]) -> exn::Result<(), DistributedErr
         }
         if !stat.composite_key_blooms.is_empty() {
             have_composite = true;
+        }
+        if stat.sort_samples.len() > crate::distributed::range_sort::MAX_SORT_SAMPLES_PER_WORKER
+            || stat
+                .sort_samples
+                .iter()
+                .any(|s| s.len() > crate::distributed::range_sort::MAX_SORT_SAMPLE_COLS)
+        {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid sort sample payload"
+            ));
         }
         let mut total_capacity = 0usize;
         for (idx, (slot, range)) in stat.key_ranges.iter().enumerate() {

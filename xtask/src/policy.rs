@@ -373,6 +373,11 @@ const HOST_BOUNDARIES: &[&str] = &[
     "crates/goose-dataframe/build.rs",
 ];
 
+/// Sole core source file permitted to use `target_arch`, `target_feature`, and
+/// `is_*_feature_detected!` for safe auto-vectorization dispatch. Raw `std::arch` /
+/// `core::arch` intrinsics and inline assembly remain forbidden even here.
+const SIMD_DISPATCH_BOUNDARY: &str = "crates/goose-common/src/simd.rs";
+
 const NON_BLOCKING_SCAN_CURSORS: &[&str] = &[
     "crates/goose-io/src/goose_db/scan/cursor.rs",
     "crates/goose-io/src/goose_db/scan/cursor/aggregate.rs",
@@ -795,9 +800,9 @@ fn names_std_lock(tokens: &[Token<'_>]) -> bool {
     })
 }
 
-/// Matches CPU-architecture-specific gates, intrinsics, feature probes, or inline
-/// assembly in portable core crates.
-fn is_arch_specific(tokens: &[Token<'_>]) -> bool {
+/// Matches raw architecture intrinsics (`std::arch`, `core::arch`) or inline assembly,
+/// which are prohibited everywhere in portable core crates (including `simd.rs`).
+fn is_forbidden_arch_intrinsics_or_asm(tokens: &[Token<'_>]) -> bool {
     let is_arch_path = |path: &[Token<'_>]| {
         if starts_with(path, &["arch", ":", ":"])
             || matches!(path, [single] if single.text == "arch")
@@ -815,17 +820,29 @@ fn is_arch_specific(tokens: &[Token<'_>]) -> bool {
         })
     };
     match tokens {
-        [ident, ..] if matches!(ident.text, "target_arch" | "target_feature") => true,
         [root, c1, c2, rest @ ..]
             if matches!(root.text, "std" | "core") && c1.text == ":" && c2.text == ":" =>
         {
             starts_with(rest, &["arch"]) || is_arch_path(rest)
         }
         [mac, bang, ..]
+            if bang.text == "!" && matches!(mac.text, "asm" | "global_asm" | "naked_asm") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Matches CPU-architecture feature-tier gates (`target_arch`, `target_feature`,
+/// `is_*_feature_detected!`), permitted only inside [`SIMD_DISPATCH_BOUNDARY`].
+fn is_arch_feature_dispatch(tokens: &[Token<'_>]) -> bool {
+    match tokens {
+        [ident, ..] if matches!(ident.text, "target_arch" | "target_feature") => true,
+        [mac, bang, ..]
             if bang.text == "!"
-                && (matches!(mac.text, "asm" | "global_asm" | "naked_asm")
-                    || (mac.text.starts_with("is_")
-                        && mac.text.ends_with("_feature_detected"))) =>
+                && mac.text.starts_with("is_")
+                && mac.text.ends_with("_feature_detected") =>
         {
             true
         }
@@ -1687,9 +1704,17 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
             _ if !std_locks && names_std_lock(remaining) => {
                 Some("use parking_lot::{Mutex, RwLock, Condvar} instead of std::sync locks")
             }
-            _ if portable_core && is_arch_specific(remaining) => Some(
-                "core crates must stay architecture-agnostic (no target_arch, std::arch, or inline asm)",
-            ),
+            _ if portable_core && is_forbidden_arch_intrinsics_or_asm(remaining) => {
+                Some("core crates must not use std::arch, core::arch, or inline asm")
+            }
+            _ if portable_core
+                && path != SIMD_DISPATCH_BOUNDARY
+                && is_arch_feature_dispatch(remaining) =>
+            {
+                Some(
+                    "core crates must stay architecture-agnostic (route feature dispatch through goose_common::simd)",
+                )
+            }
             [ident, ..]
                 if matches!(
                     ident.text,
@@ -2248,6 +2273,30 @@ mod tests {
             "const DOC: &str = \"target_arch\";",
         ] {
             assert!(check_source(LIB, source).is_ok(), "{source}");
+        }
+        // `crates/goose-common/src/simd.rs` is the sole core file permitted to use
+        // `target_arch`, `target_feature`, and `is_*_feature_detected!`, while raw
+        // `std::arch` / `core::arch` intrinsics and inline assembly stay forbidden.
+        for allowed in [
+            "#[cfg(target_arch = \"x86_64\")] fn f() {}",
+            "#[target_feature(enable = \"avx2\")] unsafe fn f() {}",
+            "fn f() -> bool { std::is_x86_feature_detected!(\"avx2\") }",
+        ] {
+            assert!(
+                check_source(SIMD_DISPATCH_BOUNDARY, allowed).is_ok(),
+                "{allowed}"
+            );
+        }
+        for forbidden in [
+            "use std::arch::x86_64::_mm_prefetch;",
+            "use core::arch::aarch64;",
+            "use std::{ptr, arch::x86_64::_mm_prefetch};",
+            "fn f() { unsafe { asm!(\"nop\"); } }",
+        ] {
+            assert!(
+                check_source(SIMD_DISPATCH_BOUNDARY, forbidden).is_err(),
+                "{forbidden}"
+            );
         }
     }
 

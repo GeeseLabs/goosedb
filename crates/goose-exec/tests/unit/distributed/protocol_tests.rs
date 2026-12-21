@@ -1015,6 +1015,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
         let stats = vec![BucketStat {
             key_ranges: vec![(0, key.clone())],
             composite_key_blooms: Vec::new(),
+            sort_samples: Vec::new(),
             bucket_id: 0,
             rows: 3,
             bytes: 24,
@@ -1241,6 +1242,7 @@ fn empty_membership_range_ignores_a_forged_ring_capacity() {
         bucket_stats: vec![BucketStat {
             key_ranges: vec![(0, KeyRange::default().with_words(vec![0; 64], false))],
             composite_key_blooms: Vec::new(),
+            sort_samples: Vec::new(),
             bucket_id: 0,
             rows: 0,
             bytes: 0,
@@ -1297,7 +1299,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             schema: Default::default(),
         },
         stage_scans: vec![],
-        outgoing: Some(out.clone()),
+        outgoing: Some(Box::new(out.clone())),
         incoming_shuffle: None,
         incoming_object_store_exchanges: vec![],
         incoming_exchanges: vec![],
@@ -1339,7 +1341,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
                 schema: Default::default(),
             },
             stage_scans: vec![],
-            outgoing: Some(p_out),
+            outgoing: Some(Box::new(p_out)),
             incoming_shuffle: None,
             incoming_object_store_exchanges: vec![],
             incoming_exchanges: vec![],
@@ -1374,7 +1376,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             schema: Default::default(),
         },
         stage_scans: vec![],
-        outgoing: Some(dup_out),
+        outgoing: Some(Box::new(dup_out)),
         incoming_shuffle: None,
         incoming_object_store_exchanges: vec![],
         incoming_exchanges: vec![],
@@ -1403,7 +1405,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             schema: Default::default(),
         },
         stage_scans: vec![],
-        outgoing: Some(over_out),
+        outgoing: Some(Box::new(over_out)),
         incoming_shuffle: None,
         incoming_object_store_exchanges: vec![],
         incoming_exchanges: vec![],
@@ -1443,6 +1445,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         bucket_stats: vec![BucketStat {
             key_ranges: vec![(0, k0.clone()), (2, k2.clone()), (5, k5.clone())],
             composite_key_blooms: Vec::new(),
+            sort_samples: Vec::new(),
             bucket_id: 0,
             rows: 2,
             bytes: 32,
@@ -1488,6 +1491,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             &wrap_stats(vec![BucketStat {
                 key_ranges: too_many_ranges,
                 composite_key_blooms: Vec::new(),
+                sort_samples: Vec::new(),
                 bucket_id: 0,
                 rows: 1,
                 bytes: 8,
@@ -1506,6 +1510,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             &wrap_stats(vec![BucketStat {
                 key_ranges: vec![(0, k5.clone()), (0, k5.clone())],
                 composite_key_blooms: Vec::new(),
+                sort_samples: Vec::new(),
                 bucket_id: 0,
                 rows: 1,
                 bytes: 8,
@@ -1526,6 +1531,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             &wrap_stats(vec![BucketStat {
                 key_ranges: vec![(0, big.clone()), (1, big)],
                 composite_key_blooms: Vec::new(),
+                sort_samples: Vec::new(),
                 bucket_id: 0,
                 rows: 1,
                 bytes: 8,
@@ -1545,6 +1551,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
                 BucketStat {
                     key_ranges: vec![(0, k0)],
                     composite_key_blooms: Vec::new(),
+                    sort_samples: Vec::new(),
                     bucket_id: 0,
                     rows: 1,
                     bytes: 8,
@@ -1555,6 +1562,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
                 BucketStat {
                     key_ranges: vec![(1, k5)],
                     composite_key_blooms: Vec::new(),
+                    sort_samples: Vec::new(),
                     bucket_id: 1,
                     rows: 1,
                     bytes: 8,
@@ -1856,6 +1864,7 @@ fn explicit_bloom_memberships_round_trip_untruncated_with_several_scan_sets() {
         bucket_stats: vec![BucketStat {
             key_ranges: vec![(0, bloom.clone()), (1, exact.clone())],
             composite_key_blooms: Vec::new(),
+            sort_samples: Vec::new(),
             bucket_id: 0,
             rows: keys.len() as u64,
             bytes: 8,
@@ -2236,7 +2245,7 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
                 schema: Schema::empty(),
             },
             stage_scans: vec![],
-            outgoing: Some(out),
+            outgoing: Some(Box::new(out)),
             incoming_shuffle: None,
             incoming_object_store_exchanges: vec![],
             incoming_exchanges: vec![IncomingExchangeSpec {
@@ -2329,6 +2338,7 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
         bucket_stats: vec![BucketStat {
             key_ranges: vec![],
             composite_key_blooms: Vec::new(),
+            sort_samples: Vec::new(),
             bucket_id: 0,
             rows: 0,
             bytes: 0,
@@ -2446,6 +2456,7 @@ fn typed_key_range_and_composite_bloom_wire_roundtrip_and_compaction() {
                 has_null_key: false,
                 key_ranges: vec![(0, r1.clone())],
                 composite_key_blooms: vec![(vec![0, 1], r1.clone())],
+                sort_samples: Vec::new(),
                 output: None,
             }],
             partition_table: None,

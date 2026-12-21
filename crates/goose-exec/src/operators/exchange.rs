@@ -677,11 +677,79 @@ pub fn scatter(
                 .saturating_sub(live.saturating_sub(prepaid)),
         );
     }
+    let non_empty_buckets = {
+        let mut prev = 0usize;
+        let mut count = 0usize;
+        for &end in &ends {
+            let end = end as usize;
+            if prev < end {
+                count += 1;
+            }
+            prev = end;
+        }
+        count
+    };
+    let all_contiguous = {
+        let mut prev = 0usize;
+        let mut ok = true;
+        for &end in &ends {
+            let end = end as usize;
+            if prev < end {
+                let len = end - prev;
+                if permutation[end - 1] - permutation[prev] != (len - 1) as u32 {
+                    ok = false;
+                    break;
+                }
+            }
+            prev = end;
+        }
+        ok
+    };
+    if all_contiguous {
+        let mut start = 0;
+        for (bucket, end) in ends.into_iter().enumerate() {
+            let end = end as usize;
+            if start < end {
+                let base = permutation[start] as usize;
+                emit(bucket, batch.slice(base, end - start))?;
+            }
+            start = end;
+        }
+        return Ok(());
+    }
+    // Materialize the permuted batch once when multiple non-empty buckets would otherwise
+    // perform `B` separate column-wide `take_shared` allocations, then hand each bucket a
+    // zero-copy slice of the contiguous permuted layout.
+    let mut permuted_charge = MemoryReservation::new(pool.cloned(), "Exchange permuted batch");
+    let use_single_gather = non_empty_buckets >= 2
+        && (pool.is_none()
+            || permuted_charge
+                .try_grow(batch.decoded_bytes().saturating_sub(prepaid))
+                .is_ok());
+    if use_single_gather {
+        let permuted = batch.take_shared(&permutation);
+        drop((permutation, batch, workspace));
+        let mut start = 0;
+        for (bucket, end) in ends.into_iter().enumerate() {
+            let end = end as usize;
+            if start < end {
+                emit(bucket, permuted.slice(start, end - start))?;
+            }
+            start = end;
+        }
+        return Ok(());
+    }
     let mut start = 0;
     for (bucket, end) in ends.into_iter().enumerate() {
         let end = end as usize;
         if start < end {
-            emit(bucket, batch.take_shared(&permutation[start..end]))?;
+            let len = end - start;
+            let shard = if permutation[end - 1] - permutation[start] == (len - 1) as u32 {
+                batch.slice(permutation[start] as usize, len)
+            } else {
+                batch.take_shared(&permutation[start..end])
+            };
+            emit(bucket, shard)?;
         }
         start = end;
     }
@@ -691,6 +759,8 @@ pub fn scatter(
 struct BoundedScatter {
     keys: Vec<Vector>,
     gather_capacity: Option<usize>,
+    bucket_ids: Option<Vec<u16>>,
+    non_empty_buckets: Vec<u64>,
     _charge: MemoryReservation,
 }
 
@@ -703,7 +773,7 @@ fn prepare_bounded(
     prepaid: usize,
     check: CheckCancelled<'_>,
 ) -> exn::Result<BoundedScatter, ExecError> {
-    let Partitioning::Hash(exprs, _) = compiled.partitioning else {
+    let Partitioning::Hash(exprs, partitions) = compiled.partitioning else {
         unreachable!("only hash partitioning needs bounded scatter");
     };
     check()?;
@@ -718,19 +788,50 @@ fn prepare_bounded(
         compiled.record_null_key(first, batch.selection.as_ref());
     }
     charge.absorb_eval_scope(scope, goose_vector::eval_memory::held_bytes())?;
-    let gather_capacity = if batch.active_rows() == batch.num_rows
+    let active_rows = batch.active_rows();
+    let gather_capacity = if active_rows == batch.num_rows
         && keys.iter().all(|v| matches!(v, Vector::Constant(_)))
     {
         None
     } else {
         let capacity = ((pool.available_bytes() / 2).saturating_add(prepaid) / size_of::<u32>())
-            .clamp(1, batch.active_rows());
+            .clamp(1, active_rows);
         charge.try_grow((capacity * size_of::<u32>()).saturating_sub(prepaid))?;
         Some(capacity)
     };
+    let mut bucket_ids = None;
+    let mut non_empty_buckets = Vec::new();
+    if gather_capacity.is_some()
+        && *partitions <= usize::from(u16::MAX)
+        && active_rows > 0
+        && charge
+            .try_grow(active_rows.saturating_mul(size_of::<u16>()))
+            .is_ok()
+    {
+        let n = (*partitions).max(1);
+        let mask = n.is_power_of_two().then_some(n - 1);
+        let mut ids = Vec::with_capacity(active_rows);
+        let mut mask_bits = vec![0u64; n.div_ceil(64)];
+        for (offset, row) in batch.active_indices().enumerate() {
+            if offset != 0 && offset.is_multiple_of(1024) {
+                check()?;
+            }
+            let h = goose_function::hash_key_row(&keys, row);
+            let b = match mask {
+                Some(m) => h as usize & m,
+                None => h as usize % n,
+            };
+            ids.push(b as u16);
+            mask_bits[b >> 6] |= 1u64 << (b & 63);
+        }
+        bucket_ids = Some(ids);
+        non_empty_buckets = mask_bits;
+    }
     Ok(BoundedScatter {
         keys,
         gather_capacity,
+        bucket_ids,
+        non_empty_buckets,
         _charge: charge,
     })
 }
@@ -744,11 +845,51 @@ fn scatter_bounded(
     check: CheckCancelled<'_>,
     mut emit: impl FnMut(usize, RowVector) -> exn::Result<(), ExecError>,
 ) -> exn::Result<(), ExecError> {
-    let bucket_of = |row| goose_function::hash_key_row(&plan.keys, row) as usize % partitions;
+    let mask = partitions.is_power_of_two().then_some(partitions - 1);
+    let bucket_of = |row| {
+        let h = goose_function::hash_key_row(&plan.keys, row);
+        match mask {
+            Some(m) => h as usize & m,
+            None => h as usize % partitions,
+        }
+    };
     let Some(capacity) = plan.gather_capacity else {
         return emit(bucket_of(0), batch.clone().into_compact());
     };
     let mut indices = Vec::with_capacity(capacity);
+    if let Some(bucket_ids) = &plan.bucket_ids {
+        // Check if `partitions` passed at scatter time matches the partition count hashed
+        // during `prepare_bounded`. If so, reuse the single-pass `bucket_ids` table (`O(N)`
+        // hashing instead of `O(B * N)`).
+        let exact_buckets = plan.non_empty_buckets.len() == partitions.div_ceil(64)
+            && bucket_ids.iter().all(|&b| (b as usize) < partitions);
+        if exact_buckets {
+            for bucket in 0..partitions {
+                if (plan.non_empty_buckets[bucket >> 6] & (1u64 << (bucket & 63))) == 0 {
+                    continue;
+                }
+                check()?;
+                for (offset, (row, &b)) in batch.active_indices().zip(bucket_ids.iter()).enumerate()
+                {
+                    if offset != 0 && offset.is_multiple_of(4096) {
+                        check()?;
+                    }
+                    if usize::from(b) == bucket {
+                        indices.push(row as u32);
+                        if indices.len() == capacity {
+                            emit(bucket, batch.take_shared(&indices))?;
+                            indices.clear();
+                        }
+                    }
+                }
+                if !indices.is_empty() {
+                    emit(bucket, batch.take_shared(&indices))?;
+                    indices.clear();
+                }
+            }
+            return Ok(());
+        }
+    }
     for bucket in 0..partitions {
         check()?;
         for (offset, row) in batch.active_indices().enumerate() {

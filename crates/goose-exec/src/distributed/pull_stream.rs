@@ -150,7 +150,7 @@ impl PullShuffleConfig {
         let effective_prefetch = if preserve_order || max_inflight < 2 * 1024 * 1024 {
             0
         } else {
-            prefetch_workers.min(4)
+            prefetch_workers.min(32)
         };
         Self {
             max_inflight_fetch_bytes: max_inflight,
@@ -732,7 +732,7 @@ impl PullInner {
         if self.stopped.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire) {
             return;
         }
-        let max_concurrent = self.config.prefetch_workers.clamp(1, 4);
+        let max_concurrent = self.config.prefetch_workers.clamp(1, 32);
         let double_buffer_cap = (self.config.max_batch_fetch_bytes as usize)
             .saturating_mul(2)
             .min(self.config.max_inflight_fetch_bytes.max(1));
@@ -770,6 +770,11 @@ impl PullInner {
                     st.inflight_requests = st.inflight_requests.saturating_sub(1);
                     for slice in batch.into_iter().rev() {
                         st.slices.push_front(slice);
+                    }
+                    drop(st);
+                    inner.cv.notify_all();
+                    if let Some(sig) = &inner.signal {
+                        sig.notify();
                     }
                     return;
                 }

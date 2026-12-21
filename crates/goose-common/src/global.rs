@@ -119,22 +119,84 @@ impl HostMode {
             .read_to_end(&mut bytes)?;
         Ok(bytes)
     }
+}
 
-    fn cgroup_memory_limit(self) -> Option<usize> {
-        if matches!(self, Self::Hermetic) || !cfg!(target_os = "linux") {
-            return None;
+fn cgroup_ancestor_dirs(root: &str, rel: &str) -> Vec<PathBuf> {
+    let base = PathBuf::from(root);
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rel.trim().split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            continue;
         }
-        [
-            "/sys/fs/cgroup/memory.max",
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-        ]
-        .iter()
-        .filter_map(|path| {
-            let bytes = self.read(Path::new(path)).ok()?;
-            parse_cgroup_limit(std::str::from_utf8(&bytes).ok()?)
-        })
-        .min()
+        parts.push(seg);
     }
+    let mut dirs = Vec::with_capacity(parts.len() + 1);
+    for depth in (0..=parts.len()).rev() {
+        let mut dir = base.clone();
+        for seg in &parts[..depth] {
+            dir.push(seg);
+        }
+        dirs.push(dir);
+    }
+    dirs
+}
+
+/// Parses `/proc/self/cgroup` into `(v2_unified_rel, v1_memory_rel, v1_cpu_rel)`.
+fn parse_proc_cgroup_paths(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut v2 = None;
+    let mut v1_mem = None;
+    let mut v1_cpu = None;
+    for line in raw.lines() {
+        let mut fields = line.splitn(3, ':');
+        let Some(id) = fields.next() else {
+            continue;
+        };
+        let Some(controllers) = fields.next() else {
+            continue;
+        };
+        let Some(path) = fields.next() else {
+            continue;
+        };
+        if id == "0" && controllers.is_empty() {
+            v2 = Some(path.trim().to_owned());
+        } else {
+            for ctrl in controllers.split(',') {
+                match ctrl {
+                    "memory" => v1_mem = Some(path.trim().to_owned()),
+                    "cpu" => v1_cpu = Some(path.trim().to_owned()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (v2, v1_mem, v1_cpu)
+}
+
+/// Parses a Linux cgroup v2 `cpu.max` file (`"$MAX $PERIOD"`), rounding fractional cores up.
+pub fn parse_cgroup_v2_cpu_max(raw: &str) -> Option<usize> {
+    let mut parts = raw.split_whitespace();
+    let quota_str = parts.next()?;
+    if quota_str.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let quota = quota_str.parse::<u64>().ok()?;
+    let period = parts.next()?.parse::<u64>().ok()?;
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    let cores = quota.div_ceil(period).max(1);
+    usize::try_from(cores).ok()
+}
+
+/// Parses Linux cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us`, rounding fractional cores up.
+pub fn parse_cgroup_v1_cpu_quota(quota_raw: &str, period_raw: &str) -> Option<usize> {
+    let quota = quota_raw.trim().parse::<i64>().ok()?;
+    let period = period_raw.trim().parse::<i64>().ok()?;
+    if quota <= 0 || period <= 0 {
+        return None;
+    }
+    let cores = (quota as u64).div_ceil(period as u64).max(1);
+    usize::try_from(cores).ok()
 }
 
 // Linux and Darwin's 64-bit POSIX ABIs use two consecutive signed longs for timespec.
@@ -479,18 +541,97 @@ impl GlobalContext {
         native_thread_cpu_ns()
     }
 
+    fn probe_cgroup_cpu_limit(&self) -> Option<usize> {
+        let has_override = !self.files.is_empty();
+        if !has_override && (matches!(self.host, HostMode::Hermetic) || !cfg!(target_os = "linux"))
+        {
+            return None;
+        }
+        let (v2_rel, _, v1_cpu_rel) = self
+            .read_host_to_string("/proc/self/cgroup")
+            .ok()
+            .map(|raw| parse_proc_cgroup_paths(&raw))
+            .unwrap_or((None, None, None));
+
+        let mut min_cores: Option<usize> = None;
+        let mut observe = |limit: Option<usize>| {
+            if let Some(v) = limit.filter(|&n| n > 0) {
+                min_cores = Some(min_cores.map_or(v, |prev| prev.min(v)));
+            }
+        };
+
+        let v2_dirs = cgroup_ancestor_dirs("/sys/fs/cgroup", v2_rel.as_deref().unwrap_or(""));
+        for dir in v2_dirs {
+            if let Ok(raw) = self.read_host_to_string(dir.join("cpu.max")) {
+                observe(parse_cgroup_v2_cpu_max(&raw));
+            }
+        }
+        for root in ["/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"] {
+            let v1_dirs = cgroup_ancestor_dirs(root, v1_cpu_rel.as_deref().unwrap_or(""));
+            for dir in v1_dirs {
+                if let (Ok(q), Ok(p)) = (
+                    self.read_host_to_string(dir.join("cpu.cfs_quota_us")),
+                    self.read_host_to_string(dir.join("cpu.cfs_period_us")),
+                ) {
+                    observe(parse_cgroup_v1_cpu_quota(&q, &p));
+                }
+            }
+        }
+        min_cores
+    }
+
+    fn probe_cgroup_memory_limit(&self) -> Option<usize> {
+        let has_override = !self.files.is_empty();
+        if !has_override && (matches!(self.host, HostMode::Hermetic) || !cfg!(target_os = "linux"))
+        {
+            return None;
+        }
+        let (v2_rel, v1_mem_rel, _) = self
+            .read_host_to_string("/proc/self/cgroup")
+            .ok()
+            .map(|raw| parse_proc_cgroup_paths(&raw))
+            .unwrap_or((None, None, None));
+
+        let mut min_bytes: Option<usize> = None;
+        let mut observe = |limit: Option<usize>| {
+            if let Some(v) = limit {
+                min_bytes = Some(min_bytes.map_or(v, |prev| prev.min(v)));
+            }
+        };
+
+        let v2_dirs = cgroup_ancestor_dirs("/sys/fs/cgroup", v2_rel.as_deref().unwrap_or(""));
+        for dir in v2_dirs {
+            if let Ok(raw) = self.read_host_to_string(dir.join("memory.max")) {
+                observe(parse_cgroup_limit(&raw));
+            }
+        }
+        let v1_dirs =
+            cgroup_ancestor_dirs("/sys/fs/cgroup/memory", v1_mem_rel.as_deref().unwrap_or(""));
+        for dir in v1_dirs {
+            if let Ok(raw) = self.read_host_to_string(dir.join("memory.limit_in_bytes")) {
+                observe(parse_cgroup_limit(&raw));
+            }
+        }
+        min_bytes
+    }
+
     pub fn available_parallelism(&self) -> usize {
         *self.cached_parallelism.get_or_init(|| {
-            self.parallelism
+            let base = self
+                .parallelism
                 .unwrap_or_else(|| self.host.parallelism())
-                .max(1)
+                .max(1);
+            match self.probe_cgroup_cpu_limit() {
+                Some(quota) => base.min(quota).max(1),
+                None => base,
+            }
         })
     }
 
     pub fn cgroup_memory_limit_bytes(&self) -> Option<usize> {
         *self.cached_cgroup_limit.get_or_init(|| {
             self.cgroup_limit
-                .unwrap_or_else(|| self.host.cgroup_memory_limit())
+                .unwrap_or_else(|| self.probe_cgroup_memory_limit())
         })
     }
 

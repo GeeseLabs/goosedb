@@ -58,6 +58,10 @@ pub struct PoolConfig {
     pub cold_scale_out_threshold_bytes: u64,
     pub target_bytes_per_worker: u64,
     pub slots_per_worker: usize,
+    /// When true, derive per-worker slot concurrency from each worker's advertised
+    /// `slot_capacity`, `cpu_cores`, and `memory_budget_bytes`.
+    #[serde(default)]
+    pub auto_slots_per_worker: bool,
     pub provision_grace_secs: u64,
     pub provision_timeout_secs: u64,
     pub oom_retry_enabled: bool,
@@ -70,7 +74,7 @@ impl Default for PoolConfig {
     fn default() -> Self {
         Self {
             min_workers: 0,
-            max_workers: 16,
+            max_workers: crate::cluster::DEFAULT_MAX_WORKERS,
             idle_ttl_secs: 120,
             scale_out_threshold_bytes: crate::DEFAULT_SCALE_OUT_THRESHOLD_BYTES,
             max_local_scan_bytes: None,
@@ -78,6 +82,7 @@ impl Default for PoolConfig {
             cold_scale_out_threshold_bytes: DEFAULT_COLD_SCALE_OUT_THRESHOLD_BYTES,
             target_bytes_per_worker: 256 << 20,
             slots_per_worker: DEFAULT_SLOTS_PER_WORKER,
+            auto_slots_per_worker: false,
             provision_grace_secs: 3,
             provision_timeout_secs: 60,
             oom_retry_enabled: true,
@@ -87,6 +92,39 @@ impl Default for PoolConfig {
     }
 }
 impl PoolConfig {
+    /// Derives per-worker slot concurrency from a worker's advertised slot capacity or hardware
+    /// telemetry (`cpu_cores`, `memory_budget_bytes`).
+    pub fn derive_worker_slots(
+        cpu_cores: usize,
+        memory_budget_bytes: Option<u64>,
+        advertised_slot_capacity: usize,
+    ) -> usize {
+        if advertised_slot_capacity > 0 {
+            return advertised_slot_capacity.clamp(1, 64);
+        }
+        let by_cpu = (cpu_cores / 2).max(1);
+        let by_mem = memory_budget_bytes
+            .filter(|&b| b > 0)
+            .map_or(usize::MAX, |b| (b / (256 << 20)).max(1) as usize);
+        by_cpu.min(by_mem).clamp(1, 64)
+    }
+
+    /// Effective slot limit for `worker`, using hardware-derived capacity when
+    /// `auto_slots_per_worker` is enabled and `slots_per_worker` otherwise.
+    pub fn effective_worker_slots(&self, worker: &WorkerEntry) -> usize {
+        if self.auto_slots_per_worker {
+            Self::derive_worker_slots(
+                worker.cpu_cores,
+                worker
+                    .memory_budget_bytes
+                    .or(self.default_worker_memory_bytes),
+                worker.slot_capacity,
+            )
+        } else {
+            self.slots_per_worker.max(1)
+        }
+    }
+
     pub fn validate(&self) -> exn::Result<(), ControlError> {
         if self.min_workers > self.max_workers
             || self.target_bytes_per_worker == 0
@@ -245,6 +283,7 @@ impl State {
             .map_or(0, |hint| hint.workers)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn demand(&self, limits: &PoolConfig) -> usize {
         self.demand_with_workers(limits, &[])
     }
@@ -268,7 +307,31 @@ impl State {
             .map(|lease| lease.provisioning_target)
             .fold(0usize, usize::saturating_add);
         let total_slot_demand = active_demand.saturating_add(pending_slots);
-        let slot_workers = total_slot_demand.div_ceil(limits.slots_per_worker.max(1));
+        let slots_per_worker = if limits.auto_slots_per_worker {
+            let healthy: Vec<_> = workers
+                .iter()
+                .filter(|w| {
+                    matches!(
+                        w.state,
+                        crate::cluster::WorkerLifecycleState::Healthy
+                            | crate::cluster::WorkerLifecycleState::Joining
+                    )
+                })
+                .collect();
+            if healthy.is_empty() {
+                limits.slots_per_worker.max(1)
+            } else {
+                healthy
+                    .iter()
+                    .map(|w| limits.effective_worker_slots(w))
+                    .sum::<usize>()
+                    .div_ceil(healthy.len())
+                    .max(1)
+            }
+        } else {
+            limits.slots_per_worker.max(1)
+        };
+        let slot_workers = total_slot_demand.div_ceil(slots_per_worker);
         let effective_budget = limits
             .default_worker_memory_bytes
             .filter(|&budget| budget > 0)
@@ -383,6 +446,7 @@ pub struct Lease<'a> {
     pub addrs: Vec<String>,
 }
 impl Lease<'_> {
+    #[cfg(feature = "test-utils")]
     pub fn worker_ids(&self) -> Vec<String> {
         self.leases.iter().map(|(id, _)| id.clone()).collect()
     }
@@ -475,6 +539,7 @@ impl Pool {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn worker_reserved_memory(&self, worker_id: &str) -> u64 {
         self.state.lock().memory_on(worker_id)
     }
@@ -516,16 +581,16 @@ impl Pool {
         // ceil(1.25 * average_load) and below slot/memory limits; overflow to less-loaded
         // workers when preferred nodes are overloaded.
         let table_hash = affinity_table_hash(affinity_keys);
-        let slot_limit = self.cfg.slots_per_worker.max(1);
         let n = workers.len().max(1);
         let load = |w: &WorkerEntry| state.slots_on(&w.worker_id).max(w.active_tasks);
         let total_load: usize = workers.iter().map(load).sum();
         let avg_ceil = total_load.div_ceil(n);
-        let load_bound = ((total_load.saturating_mul(5)) / (4 * n))
-            .max(avg_ceil)
-            .min(slot_limit.saturating_sub(1));
 
         workers.sort_by_cached_key(|w| {
+            let slot_limit = self.cfg.effective_worker_slots(w);
+            let load_bound = ((total_load.saturating_mul(5)) / (4 * n))
+                .max(avg_ceil)
+                .min(slot_limit.saturating_sub(1));
             let cur_load = load(w);
             let slots_full = state.slots_on(&w.worker_id) >= slot_limit
                 || (slot_limit == 1 && w.active_tasks > 0);
@@ -546,6 +611,7 @@ impl Pool {
     }
 
     /// Previews which worker IDs would be selected for a query width and table affinity set.
+    #[cfg(feature = "test-utils")]
     pub fn select_workers_preview(
         &self,
         cluster: &ClusterState,
@@ -555,12 +621,12 @@ impl Pool {
     ) -> Vec<String> {
         let state = self.state.lock();
         let req_mem = per_worker_memory_bytes(estimated_memory_bytes, width);
-        let limit = self.cfg.slots_per_worker.max(1);
         let (workers, _) =
             self.ranked_workers(&state, cluster.healthy_workers(), affinity_keys, req_mem);
         workers
             .into_iter()
             .filter(|w| {
+                let limit = self.cfg.effective_worker_slots(w);
                 state.slots_on(&w.worker_id) < limit
                     && (limit > 1 || w.active_tasks == 0)
                     && self.worker_fits_memory(&state, w, req_mem)
@@ -599,20 +665,25 @@ impl Pool {
     ) -> WarmAdmission<'a> {
         let mut state = self.state.lock();
         let snapshot = cluster.list_workers();
-        let limit = self.cfg.slots_per_worker.max(1);
         let req_mem = per_worker_memory_bytes(demand.estimated_memory_bytes, required);
-        let reason = |w: &WorkerEntry| match w.state {
-            crate::cluster::WorkerLifecycleState::Offline => w.offline_reason.or(Some("offline")),
-            crate::cluster::WorkerLifecycleState::Joining => Some("joining"),
-            crate::cluster::WorkerLifecycleState::Draining => Some("draining"),
-            _ if state.slots_on(&w.worker_id) >= limit => Some("slots_leased"),
-            _ if limit == 1 && w.active_tasks > 0 => Some("active_tasks"),
-            _ if !self.worker_fits_memory(&state, w, req_mem) => Some("memory_budget"),
-            _ => None,
+        let reason = |w: &WorkerEntry| {
+            let limit = self.cfg.effective_worker_slots(w);
+            match w.state {
+                crate::cluster::WorkerLifecycleState::Offline => {
+                    w.offline_reason.or(Some("offline"))
+                }
+                crate::cluster::WorkerLifecycleState::Joining => Some("joining"),
+                crate::cluster::WorkerLifecycleState::Draining => Some("draining"),
+                _ if state.slots_on(&w.worker_id) >= limit => Some("slots_leased"),
+                _ if limit == 1 && w.active_tasks > 0 => Some("active_tasks"),
+                _ if !self.worker_fits_memory(&state, w, req_mem) => Some("memory_budget"),
+                _ => None,
+            }
         };
         goose_io::execution_log::event("admission_candidates", || {
             serde_json::json!({
                 "job_id":id,"requested_workers":required,"retry":retry,"estimated_memory_per_worker":req_mem,"candidates":snapshot.iter().map(|w| {
+                    let limit = self.cfg.effective_worker_slots(w);
                     serde_json::json!({"worker_id":w.worker_id,"state":w.state,"excluded_reason":reason(w),
                         "rpc_addr":w.rpc_addr,"instance_id":w.instance_id,
                         "leased_slots":state.slots_on(&w.worker_id),"active_tasks":w.active_tasks,"slot_limit":limit,
@@ -634,22 +705,32 @@ impl Pool {
         } else {
             required.min(healthy_count)
         };
+        let total_slots_cap = if self.cfg.auto_slots_per_worker && !workers.is_empty() {
+            let sum_slots: usize = workers
+                .iter()
+                .map(|w| self.cfg.effective_worker_slots(w))
+                .sum();
+            let avg_slots = sum_slots.div_ceil(workers.len()).max(1);
+            let extra = self.cfg.max_workers.saturating_sub(workers.len());
+            sum_slots.saturating_add(extra.saturating_mul(avg_slots))
+        } else {
+            self.cfg
+                .max_workers
+                .saturating_mul(self.cfg.slots_per_worker.max(1))
+        };
         let workers: Vec<_> = workers
             .into_iter()
             .filter(|w| {
-                state.slots_on(&w.worker_id) < limit
-                    && (limit > 1 || w.active_tasks == 0)
+                let w_limit = self.cfg.effective_worker_slots(w);
+                state.slots_on(&w.worker_id) < w_limit
+                    && (w_limit > 1 || w.active_tasks == 0)
                     && self.worker_fits_memory(&state, w, req_mem)
             })
             .collect();
         if state.stopped || !state.pending.is_empty() || minimum == 0 || workers.len() < minimum {
             return WarmAdmission::Unavailable;
         }
-        let room = self
-            .cfg
-            .max_workers
-            .saturating_mul(limit)
-            .saturating_sub(state.total_leased_slots());
+        let room = total_slots_cap.saturating_sub(state.total_leased_slots());
         if room < minimum {
             return WarmAdmission::Unavailable;
         }
@@ -1045,6 +1126,7 @@ impl Pool {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn acquire_outcome<'a>(
         &'a self,
         cluster: &'a ClusterState,
@@ -1113,20 +1195,36 @@ impl Pool {
                 )));
             }
             let head = state.head();
-            let room = max_slots.saturating_sub(state.total_leased_slots());
+            let healthy = cluster.healthy_workers();
+            let healthy_count = healthy.len();
+            let cluster_max_slots = if self.cfg.auto_slots_per_worker && !healthy.is_empty() {
+                let avg_slots = healthy
+                    .iter()
+                    .map(|w| self.cfg.effective_worker_slots(w))
+                    .sum::<usize>()
+                    .div_ceil(healthy_count);
+                let extra = self.cfg.max_workers.saturating_sub(healthy_count);
+                healthy
+                    .iter()
+                    .map(|w| self.cfg.effective_worker_slots(w))
+                    .sum::<usize>()
+                    .saturating_add(extra.saturating_mul(avg_slots))
+            } else {
+                max_slots
+            };
+            let room = cluster_max_slots.saturating_sub(state.total_leased_slots());
             let job_state = if head != Some(id) || room < need || need > self.cfg.max_workers {
                 provision_started = None;
                 first_available = None;
                 JobState::Queued
             } else {
-                let healthy = cluster.healthy_workers();
-                let healthy_count = healthy.len();
                 let (ranked, _) = self.ranked_workers(&state, healthy, affinity_keys, req_mem);
                 let mut free: Vec<_> = ranked
                     .into_iter()
                     .filter(|w| {
-                        state.slots_on(&w.worker_id) < slots_limit
-                            && (slots_limit > 1 || w.active_tasks == 0)
+                        let w_slots = self.cfg.effective_worker_slots(w);
+                        state.slots_on(&w.worker_id) < w_slots
+                            && (w_slots > 1 || w.active_tasks == 0)
                             && self.worker_fits_memory(&state, w, req_mem)
                     })
                     .collect();

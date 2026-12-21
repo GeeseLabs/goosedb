@@ -187,7 +187,7 @@ pub(super) fn build_stage_exchange_stream_override(
     let store_exchanges_arc: Arc<[u64]> = Arc::from(incoming_object_store_exchanges);
     let fetcher = DataLaneShuffleFetcher::new(auth, Some(Arc::clone(&pool)));
     let prefetch_workers =
-        (goose_ir::GlobalContext::current().available_parallelism() / 2).clamp(2, 4);
+        (goose_ir::GlobalContext::current().available_parallelism() / 2).clamp(1, 32);
     Ok(Arc::new(move |node| {
         let PhysicalPlan::ExchangeSource { exchange_id, .. } = node else {
             return Ok(None);
@@ -393,6 +393,8 @@ pub struct CompletedExchange {
     pub per_bucket_bytes: Vec<u64>,
     pub broadcast_buckets: Vec<u16>,
     pub membership_facts: Option<crate::operators::subquery_join::MembershipFacts>,
+    /// Merged reservoir-sampled sort-key tuples from producers when `sort_sample_exprs` was set.
+    pub sort_samples: Vec<Vec<goose_ir::ScalarValue>>,
 }
 
 impl CompletedExchange {
@@ -428,6 +430,10 @@ impl CompletedExchange {
                     right_is_empty: total_rows == 0,
                     right_has_null: stats.iter().any(|st| st.has_null_key),
                 });
+        let sort_samples: Vec<Vec<goose_ir::ScalarValue>> = stats
+            .iter()
+            .flat_map(|st| st.sort_samples.iter().cloned())
+            .collect();
         Self {
             replayable: !out.stream_overlap && stats.iter().all(|st| st.output.is_some()),
             committed,
@@ -442,6 +448,7 @@ impl CompletedExchange {
             per_bucket_bytes,
             broadcast_buckets,
             membership_facts,
+            sort_samples,
         }
     }
 }

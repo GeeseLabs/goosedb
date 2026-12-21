@@ -287,11 +287,11 @@ fn stage_rpc_stops_waiting_for_a_silent_worker_at_the_query_deadline() {
 
 #[test]
 fn transport_pools_scale_with_cpu() {
-    assert_eq!(pool_sizes(1), (4, 4));
+    assert_eq!(pool_sizes(1), (2, 1));
     assert_eq!(pool_sizes(8), (16, 8));
-    assert_eq!(pool_sizes(24), (32, 24));
-    assert_eq!(pool_sizes(96), (32, 32));
-    assert_eq!(pool_sizes(256), (32, 32));
+    assert_eq!(pool_sizes(24), (48, 24));
+    assert_eq!(pool_sizes(96), (192, 96));
+    assert_eq!(pool_sizes(256), (256, 128));
 }
 
 #[test]
@@ -634,11 +634,11 @@ fn an_interrupt_scope_stops_a_blocked_reply_wait() {
 
 #[test]
 fn listener_credit_and_transfer_pools_are_bounded_separately() {
-    assert_eq!(credit_pool_size(1), 4);
+    assert_eq!(credit_pool_size(1), 1);
     assert_eq!(credit_pool_size(8), 8);
-    assert_eq!(credit_pool_size(64), 16);
-    assert_eq!(credit_pool_size(256), 16);
-    assert_eq!(pool_sizes(256).1, 32);
+    assert_eq!(credit_pool_size(64), 64);
+    assert_eq!(credit_pool_size(256), 64);
+    assert_eq!(pool_sizes(256).1, 128);
 }
 
 #[test]
