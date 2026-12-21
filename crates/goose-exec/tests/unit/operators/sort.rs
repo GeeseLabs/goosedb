@@ -3064,4 +3064,136 @@ mod topn_selection_tests {
             assert_eq!(snapshot.topn.ingest_ns > 0, ingested);
         }
     }
+
+    /// Skewed multi-driver scheduling can leave all candidates in a single driver's heap
+    /// while other drivers remain empty. Merging must reuse that single non-empty heap in
+    /// place without charging a duplicate `fetch * HEAP_SLOT` merge heap.
+    #[test]
+    fn topn_merge_reuses_single_non_empty_driver_heap_without_duplicate_slot_charge() {
+        let sort_exprs = order(false, false);
+        let fetch = 512;
+        // Keep the pool below the 256 KiB columnar threshold so `LocalTopNState` uses the
+        // heap path (matching
+        // `retaining_union_sort_releases_memory_before_opening_the_next_branch`).
+        let limit = 192 * 1024;
+        let pool = MemoryPool::new(limit);
+        let mut first = LocalTopNState::new_with_pool(
+            fetch,
+            SortPrograms::new(sort_exprs.clone()),
+            Some(pool.clone()),
+        );
+        first.ingest(&rows(0..fetch as i64)).unwrap();
+        let empty = LocalTopNState::new_with_pool(
+            fetch,
+            SortPrograms::new(sort_exprs.clone()),
+            Some(pool.clone()),
+        );
+        assert!(!first.sorting && !empty.sorting);
+        assert_eq!(first.heap.len(), fetch);
+        assert!(empty.heap.is_empty());
+
+        // Leave enough room for output batch materialization, but strictly less than a
+        // duplicate `fetch * HEAP_SLOT` (32 KiB) merge heap.
+        let free_room = fetch * HEAP_SLOT - 1_024;
+        let hog = hog_pool(&pool, free_room);
+        let metrics = OperatorMetrics::new_arc();
+        let mut params = params(&sort_exprs, fetch, &metrics);
+        params.memory_pool = Some(pool.clone());
+        let stream = merge_topn_states(vec![first, empty], params).unwrap();
+        drop(hog);
+        let got = collect(stream);
+        let expected: Vec<_> = (0..fetch as i64)
+            .rev()
+            .map(|t| (ScalarValue::Int64(t), ScalarValue::Int64(t)))
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(metrics.snapshot().spill_files, 0);
+        assert!(pool.peak_bytes() <= limit);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    /// When multiple non-empty driver heaps stay under the query pool during ingest but
+    /// charging the merged `BinaryHeap` (`capacity * HEAP_SLOT`) exceeds the pool, the
+    /// merge falls back to spilling each driver's heap to external sort when a spill runtime
+    /// is configured, and returns `MemoryLimitExceeded` without one.
+    #[test]
+    fn topn_merge_spills_multi_driver_heaps_when_merge_heap_exceeds_pool() {
+        let sort_exprs = order(false, false);
+        let fetch = 512;
+        // Keep the pool below the 256 KiB columnar threshold so both drivers stay on the
+        // heap path without spilling during ingest.
+        let limit = 192 * 1024;
+        let half = (fetch / 2) as i64;
+        let expected: Vec<_> = (0..fetch as i64)
+            .rev()
+            .map(|t| (ScalarValue::Int64(t), ScalarValue::Int64(t)))
+            .collect();
+
+        // 1. With spill runtime: falls back to external merge cleanly.
+        let pool = MemoryPool::new(limit);
+        let dir = tempfile::tempdir().unwrap();
+        let spill: Arc<dyn SpillRuntime> =
+            Arc::new(goose_io::DiskSpillRuntime::new(dir.path().to_path_buf()));
+        let metrics = OperatorMetrics::new_arc();
+        let make_state = |range: std::ops::Range<i64>| {
+            let fallback = LocalSortState::new(
+                schema(),
+                sort_exprs.clone(),
+                128,
+                Some(pool.clone()),
+                Some(spill.clone()),
+                metrics.clone(),
+            );
+            let mut topn = LocalTopNState::new_with_pool(
+                fetch,
+                SortPrograms::new(sort_exprs.clone()),
+                Some(pool.clone()),
+            )
+            .with_fallback(Some(fallback));
+            topn.ingest(&rows(range)).unwrap();
+            assert!(!topn.sorting);
+            topn
+        };
+        let first = make_state(0..half);
+        let second = make_state(half..fetch as i64);
+        assert_eq!(first.heap.len(), fetch / 2);
+        assert_eq!(second.heap.len(), fetch / 2);
+
+        let hog = hog_pool(&pool, (fetch * HEAP_SLOT) / 2);
+        let mut merge_params = params(&sort_exprs, fetch, &metrics);
+        merge_params.memory_pool = Some(pool.clone());
+        merge_params.spill_runtime = Some(spill.clone());
+        let stream = merge_topn_states(vec![first, second], merge_params).unwrap();
+        let got = collect(stream);
+        drop(hog);
+        assert_eq!(got, expected);
+        assert!(metrics.snapshot().spill_files > 0);
+        assert!(pool.peak_bytes() <= limit);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // 2. Without spill runtime: cleanly reports MemoryLimitExceeded with zero leaks.
+        let pool = MemoryPool::new(limit);
+        let metrics = OperatorMetrics::new_arc();
+        let make_unspilled = |range: std::ops::Range<i64>| {
+            let mut topn = LocalTopNState::new_with_pool(
+                fetch,
+                SortPrograms::new(sort_exprs.clone()),
+                Some(pool.clone()),
+            );
+            topn.ingest(&rows(range)).unwrap();
+            assert!(!topn.sorting);
+            topn
+        };
+        let first = make_unspilled(0..half);
+        let second = make_unspilled(half..fetch as i64);
+        let hog = hog_pool(&pool, (fetch * HEAP_SLOT) / 2);
+        let mut merge_params = params(&sort_exprs, fetch, &metrics);
+        merge_params.memory_pool = Some(pool.clone());
+        let err = merge_topn_states(vec![first, second], merge_params)
+            .err()
+            .unwrap();
+        drop(hog);
+        assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }
