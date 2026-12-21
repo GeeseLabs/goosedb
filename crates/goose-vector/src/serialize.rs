@@ -22,31 +22,12 @@ use crate::batch::RowVector;
 use crate::buffer::MutableAlignedSlab;
 use crate::error::VectorError;
 use crate::frame::GooseFrame;
-
-fn write_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
+use crate::frame::read_bytes;
+use crate::frame::write_u32;
 
 fn read_u32(data: &[u8], pos: &mut usize) -> exn::Result<u32, VectorError> {
-    if *pos + 4 > data.len() {
-        exn::bail!(VectorError::data_corruption("Unexpected EOF reading u32"));
-    }
-    let v = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
-    *pos += 4;
-    Ok(v)
-}
-
-fn read_bytes<'a>(
-    data: &'a [u8],
-    pos: &mut usize,
-    len: usize,
-) -> exn::Result<&'a [u8], VectorError> {
-    if len > data.len() - *pos {
-        exn::bail!(VectorError::data_corruption("Unexpected EOF reading bytes"));
-    }
-    let slice = &data[*pos..*pos + len];
-    *pos += len;
-    Ok(slice)
+    let bytes = read_bytes(data, pos, 4, "Unexpected EOF reading u32")?;
+    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
 /// Bit 31 in the leading `batch_count` header word marks a compressed chunk payload:
@@ -258,7 +239,12 @@ fn mount_chunk_frames(payload: &[u8], count: usize) -> exn::Result<Vec<RowVector
     let mut batches = Vec::with_capacity(count);
     for _ in 0..count {
         let frame_len = read_u32(payload, &mut fpos)? as usize;
-        let frame_bytes = read_bytes(payload, &mut fpos, frame_len)?;
+        let frame_bytes = read_bytes(
+            payload,
+            &mut fpos,
+            frame_len,
+            "Unexpected EOF reading bytes",
+        )?;
         let slab = MutableAlignedSlab::from_slice(frame_bytes).freeze();
         let batch = GooseFrame::mount_slab_with_schema(slab, shared_schema.as_ref())?;
         if shared_schema.is_none() {

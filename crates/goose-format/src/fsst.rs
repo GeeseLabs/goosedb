@@ -103,22 +103,21 @@ pub struct FsstTable {
 }
 
 impl FsstTable {
-    fn from_symbols(sym_list: &[FsstSym]) -> Self {
+    fn from_symbols(mut sorted: Vec<FsstSym>) -> Self {
         let mut syms = [FsstSym {
             bytes: [0u8; 8],
             len: 0,
         }; MAX_SYMS];
         let mut sym_u64 = [0u64; MAX_SYMS];
-        let nsyms = sym_list.len().min(MAX_SYMS);
-        let mut sorted: Vec<FsstSym> = sym_list[..nsyms].to_vec();
+        sorted.truncate(MAX_SYMS);
         sorted.sort_by(|a, b| {
             b.len
                 .cmp(&a.len)
                 .then_with(|| a.as_slice().cmp(b.as_slice()))
         });
         sorted.dedup();
-        let nsyms = sorted.len().min(MAX_SYMS);
-        syms[..nsyms].copy_from_slice(&sorted[..nsyms]);
+        let nsyms = sorted.len();
+        syms[..nsyms].copy_from_slice(&sorted);
         for (dst, s) in sym_u64.iter_mut().zip(syms.iter()).take(nsyms) {
             *dst = u64::from_le_bytes(s.bytes);
         }
@@ -400,7 +399,7 @@ impl FsstTable {
             });
             active.truncate(MAX_SYMS);
         }
-        let mut table = Self::from_symbols(&active);
+        let mut table = Self::from_symbols(active);
 
         let mut single_cnt = vec![0u32; MAX_SYMS + 256];
         let mut pair_cnt: std::collections::HashMap<(u16, u16), u32> =
@@ -493,7 +492,7 @@ impl FsstTable {
                     }
                 }
             }
-            table = Self::from_symbols(&next_syms);
+            table = Self::from_symbols(next_syms);
         }
         Some(table)
     }
@@ -582,7 +581,6 @@ pub fn decode_utf8_fsst_to_vector(
     let mut slab = vec![0u8; init_cap];
     let mut out_pos = 0usize;
     let mut pos = 0usize;
-    let has_nulls = nulls.is_some();
 
     macro_rules! decode_row {
         ($i:expr, $comp_len:expr) => {{
@@ -592,7 +590,7 @@ pub fn decode_utf8_fsst_to_vector(
             if end > comp_data.len() {
                 exn::bail!(IoError::data_corruption("Truncated FSST row payload"));
             }
-            if has_nulls && nulls.as_ref().is_some_and(|n| !n.is_set($i)) {
+            if nulls.as_ref().is_some_and(|n| !n.is_set($i)) {
                 views.push(StringView::default());
             } else {
                 let row_start = out_pos;
@@ -665,7 +663,6 @@ pub fn decode_utf8_fsst_selected_to_vector(
     let mut views = MutableBuffer::<StringView>::with_capacity(out_rows);
     let mut slab = vec![0u8; out_rows.saturating_mul(32).saturating_add(64)];
     let mut out_pos = 0usize;
-    let has_nulls = selected_nulls.is_some();
 
     if bw == 0 {
         let total = num_rows
@@ -678,7 +675,7 @@ pub fn decode_utf8_fsst_selected_to_vector(
             let idx = r as usize;
             let pos = idx * min_l;
             let end = pos + min_l;
-            if has_nulls && selected_nulls.as_ref().is_some_and(|n| !n.is_set(slot)) {
+            if selected_nulls.as_ref().is_some_and(|n| !n.is_set(slot)) {
                 views.push(StringView::default());
                 continue;
             }
@@ -726,7 +723,7 @@ pub fn decode_utf8_fsst_selected_to_vector(
             if active_rows[next_slot] as usize == idx {
                 let slot = next_slot;
                 next_slot += 1;
-                if has_nulls && selected_nulls.as_ref().is_some_and(|n| !n.is_set(slot)) {
+                if selected_nulls.as_ref().is_some_and(|n| !n.is_set(slot)) {
                     views.push(StringView::default());
                     pos = end;
                     continue;

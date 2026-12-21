@@ -101,7 +101,7 @@ fn write_u8(buf: &mut Vec<u8>, v: u8) {
     buf.push(v);
 }
 
-fn write_u32(buf: &mut Vec<u8>, v: u32) {
+pub(super) fn write_u32(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
@@ -125,68 +125,43 @@ fn write_buf_desc(buf: &mut Vec<u8>, desc: BufferDesc) {
     write_u64(buf, desc.byte_len);
 }
 
-fn read_u8(data: &[u8], pos: &mut usize) -> exn::Result<u8, VectorError> {
-    if *pos >= data.len() {
-        exn::bail!(VectorError::data_corruption(
-            "Unexpected EOF reading u8 in GooseFrame"
-        ));
-    }
-    let v = data[*pos];
-    *pos += 1;
-    Ok(v)
-}
-
-fn read_u16(data: &[u8], pos: &mut usize) -> exn::Result<u16, VectorError> {
-    if *pos + 2 > data.len() {
-        exn::bail!(VectorError::data_corruption(
-            "Unexpected EOF reading u16 in GooseFrame"
-        ));
-    }
-    let v = u16::from_le_bytes(data[*pos..*pos + 2].try_into().unwrap());
-    *pos += 2;
-    Ok(v)
-}
-
-fn read_u32(data: &[u8], pos: &mut usize) -> exn::Result<u32, VectorError> {
-    if *pos + 4 > data.len() {
-        exn::bail!(VectorError::data_corruption(
-            "Unexpected EOF reading u32 in GooseFrame"
-        ));
-    }
-    let v = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
-    *pos += 4;
-    Ok(v)
-}
-
-fn read_u64(data: &[u8], pos: &mut usize) -> exn::Result<u64, VectorError> {
-    if *pos + 8 > data.len() {
-        exn::bail!(VectorError::data_corruption(
-            "Unexpected EOF reading u64 in GooseFrame"
-        ));
-    }
-    let v = u64::from_le_bytes(data[*pos..*pos + 8].try_into().unwrap());
-    *pos += 8;
-    Ok(v)
-}
-
-fn read_bytes<'a>(
+pub(super) fn read_bytes<'a>(
     data: &'a [u8],
     pos: &mut usize,
     len: usize,
+    eof: &'static str,
 ) -> exn::Result<&'a [u8], VectorError> {
-    if len > data.len() - *pos {
-        exn::bail!(VectorError::data_corruption(
-            "Unexpected EOF reading bytes in GooseFrame"
-        ));
-    }
-    let slice = &data[*pos..*pos + len];
+    let bytes = data
+        .get(*pos..)
+        .and_then(|tail| tail.get(..len))
+        .ok_or_else(|| VectorError::data_corruption(eof))?;
     *pos += len;
-    Ok(slice)
+    Ok(bytes)
+}
+
+fn read_u8(data: &[u8], pos: &mut usize) -> exn::Result<u8, VectorError> {
+    let bytes = read_bytes(data, pos, 1, "Unexpected EOF reading u8 in GooseFrame")?;
+    Ok(u8::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+fn read_u16(data: &[u8], pos: &mut usize) -> exn::Result<u16, VectorError> {
+    let bytes = read_bytes(data, pos, 2, "Unexpected EOF reading u16 in GooseFrame")?;
+    Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+fn read_u32(data: &[u8], pos: &mut usize) -> exn::Result<u32, VectorError> {
+    let bytes = read_bytes(data, pos, 4, "Unexpected EOF reading u32 in GooseFrame")?;
+    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+fn read_u64(data: &[u8], pos: &mut usize) -> exn::Result<u64, VectorError> {
+    let bytes = read_bytes(data, pos, 8, "Unexpected EOF reading u64 in GooseFrame")?;
+    Ok(u64::from_le_bytes(bytes.try_into().unwrap()))
 }
 
 fn read_str(data: &[u8], pos: &mut usize) -> exn::Result<String, VectorError> {
     let len = read_u32(data, pos)? as usize;
-    let bytes = read_bytes(data, pos, len)?;
+    let bytes = read_bytes(data, pos, len, "Unexpected EOF reading bytes in GooseFrame")?;
     String::from_utf8(bytes.to_vec())
         .map_err(|e| VectorError::data_corruption(format!("Invalid UTF-8 in GooseFrame: {e}")))
         .map_err(Into::into)
