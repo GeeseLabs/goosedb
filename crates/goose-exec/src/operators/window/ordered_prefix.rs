@@ -1035,8 +1035,8 @@ pub(super) fn try_execute_ordered_batches(
     let mut running = vec![ExactAcc::default(); num_specs];
     for bi in 0..m {
         prefix_before[bi].copy_from_slice(&running);
-        for wi in 0..num_specs {
-            running[wi].merge(metas[bi].totals[wi]);
+        for (run, &total) in running.iter_mut().zip(&metas[bi].totals) {
+            run.merge(total);
         }
     }
 

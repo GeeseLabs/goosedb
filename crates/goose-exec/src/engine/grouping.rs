@@ -27,7 +27,7 @@ pub(crate) mod dictionary;
 mod execute;
 pub(crate) mod extrema;
 pub(crate) mod partial;
-mod ranges;
+pub(crate) mod ranges;
 mod semi_filter;
 pub(crate) mod sink;
 pub(crate) mod standard;

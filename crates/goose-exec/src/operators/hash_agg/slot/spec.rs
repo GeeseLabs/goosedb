@@ -476,7 +476,7 @@ impl AggSpec {
             && Self::is_int_avg_input(&self.input_type)
     }
 
-    pub(in crate::operators::hash_agg) fn has_signed_sum_state(&self) -> bool {
+    pub(crate) fn has_signed_sum_state(&self) -> bool {
         self.func == AggFunc::Sum
             && !self.distinct
             && matches!(self.output_type, DataType::Int32 | DataType::Int64)

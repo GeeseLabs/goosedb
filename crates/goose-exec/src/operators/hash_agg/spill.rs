@@ -221,13 +221,27 @@ impl AggSpillCoordinator {
         self.flush_staged_with(None)
     }
 
-    fn flush_staged_with(&self, mut work: Option<&mut SpillWork>) -> exn::Result<(), ExecError> {
+    pub(crate) fn flush_staged_with(
+        &self,
+        mut work: Option<&mut SpillWork>,
+    ) -> exn::Result<(), ExecError> {
         for (part, slot) in self.writers.iter().enumerate() {
             slot.lock().flush(&mut |writer, frame| {
                 self.write_frame(writer, 0, part, frame, work.as_deref_mut())
             })?;
         }
         Ok(())
+    }
+
+    /// Streams a pre-aggregated partial batch (matching `partial_state_schema()`) directly into
+    /// the radix spill files without building an intermediate `DriverAggState` in memory.
+    pub(crate) fn spill_partial_batch(
+        &self,
+        batch: RowVector,
+        hashes: &mut Vec<u64>,
+        work: Option<&mut SpillWork>,
+    ) -> exn::Result<(), ExecError> {
+        self.write_radix_partial(batch, hashes, work)
     }
 
     pub(super) fn write_radix_partial(

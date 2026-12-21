@@ -102,6 +102,13 @@ pub fn build_driver_sink<'a>(
             spill.clone(),
             ctx.memory_pool.clone(),
         ))),
+        PipelineSinkKind::FusedPrimitives(plan, spill) => Ok(DriverSink::FusedPrimitives(
+            crate::primitives::pipeline::FusedAggSink::new(
+                Arc::clone(plan),
+                spill.clone(),
+                ctx.memory_pool.clone(),
+            ),
+        )),
         PipelineSinkKind::HashAggStreamingPartial(exec, target) => {
             Ok(DriverSink::HashAggStreamingPartial(Box::new(
                 DriverPartialAgg::new(Arc::clone(exec), *target, effective_drivers, ctx),
@@ -225,6 +232,16 @@ pub fn collect_global_sink_result(
                 states.push(agg.finish()?);
             }
             Ok(GlobalSinkResult::AggStates(states))
+        }
+        PipelineSinkKind::FusedPrimitives(_, _) => {
+            let mut outcomes = Vec::with_capacity(sinks.len());
+            for s in sinks {
+                let DriverSink::FusedPrimitives(agg) = s else {
+                    unreachable!("fused primitives aggregate has a dedicated driver sink")
+                };
+                outcomes.push(agg.finish()?);
+            }
+            Ok(GlobalSinkResult::FusedPrimitives(outcomes))
         }
         PipelineSinkKind::HashAggStreamingPartial(exec, _) => {
             let identity = exec.group_exprs.is_empty() && sinks.iter().all(|sink| {

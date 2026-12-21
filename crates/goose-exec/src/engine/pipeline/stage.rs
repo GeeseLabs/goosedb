@@ -225,6 +225,7 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                             | PipelineSinkKind::SpillBoundary
                             | PipelineSinkKind::HashAggStreamingPartial(..)
                             | PipelineSinkKind::HashAgg(_, Some(_))
+                            | PipelineSinkKind::FusedPrimitives(_, Some(_))
                     ) =>
             {
                 source = seal_pipeline_output(source, ctx)?;
@@ -291,6 +292,9 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                             agg.flush_groups(ctx)?;
                         }
                         Some((DriverSink::HashAgg(agg), _)) => {
+                            agg.flush_memory()?;
+                        }
+                        Some((DriverSink::FusedPrimitives(agg), _)) => {
                             agg.flush_memory()?;
                         }
                         _ => {}
@@ -410,7 +414,8 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                     if bounded && sink_kind.can_flush_memory() {
                         let flush_between_branches = match sink_kind.target() {
                             PipelineSinkKind::HashAggStreamingPartial(..) => true,
-                            PipelineSinkKind::HashAgg(_, Some(_)) => {
+                            PipelineSinkKind::HashAgg(_, Some(_))
+                            | PipelineSinkKind::FusedPrimitives(_, Some(_)) => {
                                 inputs.get(idx + 1).is_some_and(|next| {
                                     if union_branch_is_streaming(next) {
                                         ctx.memory_pool.as_ref().is_some_and(|pool| {
