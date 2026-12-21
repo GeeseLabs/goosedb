@@ -91,6 +91,7 @@ pub mod pool;
 #[cfg(not(feature = "test-utils"))]
 mod pool;
 pub mod provisioner;
+pub mod result_cache;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod routing;
@@ -173,6 +174,8 @@ pub use provisioner::PoolWorker;
 pub use provisioner::ProvisioningPlan;
 pub use provisioner::WebhookProvisioner;
 pub use provisioner::WorkerProvisioner;
+pub use result_cache::ResultCacheConfig;
+pub use result_cache::ResultCacheStats;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -220,6 +223,8 @@ pub struct ControlPlaneConfig {
     pub spill_dir: Option<PathBuf>,
     /// Optional local directory exposed to the workbench file browser (`GET /api/v1/local-files`).
     pub local_files_root: Option<PathBuf>,
+    /// Bounded memory result cache for deterministic read-only queries.
+    pub result_cache: ResultCacheConfig,
 }
 
 impl std::fmt::Debug for ControlPlaneConfig {
@@ -266,6 +271,7 @@ impl Default for ControlPlaneConfig {
             state_credentials: None,
             spill_dir: None,
             local_files_root: None,
+            result_cache: ResultCacheConfig::default(),
         }
     }
 }
@@ -391,6 +397,7 @@ pub struct ControlPlane {
     overlay: bool,
     pub history: Arc<QueryHistory>,
     pub cluster: Arc<ClusterState>,
+    result_cache: Arc<result_cache::ResultCache>,
     draining: Arc<std::sync::atomic::AtomicBool>,
     coordinator_http_url: Arc<parking_lot::RwLock<Option<String>>>,
     spilled_bytes: Arc<std::sync::atomic::AtomicU64>,
@@ -516,6 +523,7 @@ impl ControlPlane {
             overlay: false,
             history: Arc::new(QueryHistory::new(cfg.max_history)),
             cluster,
+            result_cache: Arc::new(result_cache::ResultCache::new(cfg.result_cache)),
             draining: Arc::default(),
             coordinator_http_url: Arc::default(),
             spilled_bytes: Default::default(),
@@ -558,6 +566,14 @@ impl ControlPlane {
 
     pub fn global_context(&self) -> &Arc<goose_ir::GlobalContext> {
         &self.global
+    }
+
+    pub fn result_cache_stats(&self) -> ResultCacheStats {
+        self.result_cache.stats()
+    }
+
+    pub fn clear_result_cache(&self) {
+        self.result_cache.clear();
     }
 
     fn baseline(&self) -> Arc<InstanceBaseline> {

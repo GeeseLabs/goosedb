@@ -1799,8 +1799,10 @@ impl JobManager {
 
         let mut state = control.catalog.write_state();
         for (alias, source) in bound_sources {
+            state.registrations.remove(&alias);
             state.session.register_table(alias, source);
         }
+        state.memory_epoch = state.memory_epoch.wrapping_add(1);
         Ok(())
     }
     fn check_request<'a>(

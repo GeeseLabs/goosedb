@@ -64,6 +64,8 @@ pub struct WorkerEntry {
     #[serde(default)]
     pub slot_capacity: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_budget_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<goose_io::caching::CacheStats>,
     pub worker_id: String,
     pub rpc_addr: String,
@@ -465,6 +467,7 @@ impl ClusterState {
         }
         let entry = WorkerEntry {
             slot_capacity,
+            memory_budget_bytes: None,
             cache: None,
             instance_id,
             worker_id: worker_id.clone(),
@@ -563,6 +566,7 @@ impl ClusterState {
         }
         let entry = WorkerEntry {
             slot_capacity,
+            memory_budget_bytes: None,
             cache: None,
             instance_id,
             worker_id: worker_id.clone(),
@@ -719,6 +723,43 @@ impl ClusterState {
     ) -> exn::Result<WorkerEntry, ControlError> {
         self.heartbeat_with_cache(worker_id, generation, active_tasks, cpu_cores, None)
     }
+    pub fn set_worker_memory_budget(&self, worker_id: &str, bytes: Option<u64>) -> bool {
+        let mut live = self.workers.write();
+        let Some(entry) = live.get_mut(worker_id) else {
+            return false;
+        };
+        entry.memory_budget_bytes = bytes;
+        drop(live);
+        self.wake_pool();
+        true
+    }
+
+    pub(crate) fn heartbeat_with_cache_and_memory(
+        &self,
+        worker_id: &str,
+        generation: Option<u64>,
+        active_tasks: usize,
+        cpu_cores: Option<usize>,
+        cache: Option<goose_io::caching::CacheStats>,
+        memory_budget_bytes: Option<u64>,
+    ) -> exn::Result<WorkerEntry, ControlError> {
+        let entry =
+            self.heartbeat_with_cache(worker_id, generation, active_tasks, cpu_cores, cache)?;
+        if memory_budget_bytes.is_some() {
+            let mut guard = self.workers.write();
+            if let Some(live) = guard.get_mut(worker_id)
+                && live.generation == entry.generation
+            {
+                live.memory_budget_bytes = memory_budget_bytes;
+                let updated = live.clone();
+                drop(guard);
+                self.wake_pool();
+                return Ok(updated);
+            }
+        }
+        Ok(entry)
+    }
+
     pub(crate) fn heartbeat_with_cache(
         &self,
         worker_id: &str,

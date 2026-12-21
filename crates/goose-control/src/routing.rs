@@ -58,6 +58,34 @@ fn exchange_barriers(plan: &LogicalPlan) -> usize {
     count
 }
 
+/// Estimates total working-set memory required across workers for distributed admission.
+/// Pure streaming scans/filters/projections reserve 0 bytes so they never block behind
+/// materializing joins, hash aggregates, sorts, or windows.
+pub fn estimate_distributed_query_memory_bytes(plan: &LogicalPlan, scan_bytes: u64) -> u64 {
+    if scan_bytes == 0 || !crate::local_admission::materializes(plan) {
+        return 0;
+    }
+    scan_bytes
+}
+
+/// Extracts canonical, order-independent table affinity keys for consistent subcluster selection.
+pub(crate) fn plan_affinity_keys(plan: &LogicalPlan, state: &catalog::CatalogState) -> Vec<String> {
+    let mut keys: Vec<String> = plan
+        .referenced_tables()
+        .into_iter()
+        .map(|name| {
+            state
+                .table_record(&name)
+                .map(|rec| rec.location)
+                .filter(|loc| !loc.is_empty() && loc != "memory://")
+                .unwrap_or(name)
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
 /// The provisioning target is stable while the execution width depends on idle
 /// capacity at admission. Unknown split counts never justify borrowing workers.
 #[derive(Clone, Default)]
@@ -65,6 +93,8 @@ pub struct WorkerDemand {
     pub cold: usize,
     warm_limit: usize,
     pub fanout: goose_exec::planner::FanoutEstimate,
+    pub affinity_keys: Vec<String>,
+    pub estimated_memory_bytes: u64,
     bytes: u64,
     local_drivers: usize,
     barriers: usize,
@@ -84,10 +114,24 @@ impl WorkerDemand {
             local_drivers: local_drivers.max(1),
             barriers,
             fanout: Default::default(),
+            affinity_keys: Vec::new(),
+            estimated_memory_bytes: 0,
             warm_limit: usize::try_from(bytes / (8 << 20))
                 .unwrap_or(usize::MAX)
                 .min(splits.unwrap_or(0)),
         }
+    }
+
+    pub fn with_affinity_keys(mut self, mut keys: Vec<String>) -> Self {
+        keys.sort();
+        keys.dedup();
+        self.affinity_keys = keys;
+        self
+    }
+
+    pub fn with_estimated_memory_bytes(mut self, bytes: u64) -> Self {
+        self.estimated_memory_bytes = bytes;
+        self
     }
     pub fn warm_width(
         &self,
@@ -242,7 +286,9 @@ impl ControlPlane {
             splits,
             session.config().num_drivers,
             exchange_barriers(plan),
-        );
+        )
+        .with_affinity_keys(plan_affinity_keys(plan, state))
+        .with_estimated_memory_bytes(estimate_distributed_query_memory_bytes(plan, bytes));
         if need > 0 && demand.warm_limit.min(cfg.max_workers).min(workers.len()) > need {
             let shaped = goose_optimizer::rules::JoinReorder::admission_shape_with_trace(
                 plan, session, trace,

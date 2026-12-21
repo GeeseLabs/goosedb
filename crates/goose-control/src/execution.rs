@@ -265,7 +265,7 @@ impl ControlPlane {
         };
         let attempt = |dispatch: ExecutionDispatch<'_>,
                        prepared: Option<AdmissionPlan>,
-
+                       cache_hint: Option<Option<crate::result_cache::ResultCacheKey>>,
                        chosen: &mut RoutingMode|
          -> exn::Result<QueryExecutionResponse, ControlError> {
             evicted_workers.set(0);
@@ -277,18 +277,21 @@ impl ControlPlane {
             };
             let guards = lock_catalog();
             self.sync_adhoc_epoch()?;
-            let candidate = {
+            let (reused_admission, candidate) = {
                 let live = self.catalog.read_state();
                 match prepared {
                     // Admission already ran any data-dependent binding. Its own
                     // source snapshot is checked below, after worker acquisition.
-                    Some(admission)
-                        if matches!(&admission.prepared, PreparedStatement::Plan(p) if p.discovery_snapshot.is_some())
-                            || admission.valid_for(&live.session) =>
-                    {
-                        Some(admission.prepared)
+                    Some(admission) if matches!(&admission.prepared, PreparedStatement::Plan(p) if p.discovery_snapshot.is_some()) => {
+                        (false, Some(admission.prepared))
                     }
-                    _ => self.try_prepare_sql(sql, &live, PlanCapture::Trees, false)?,
+                    Some(admission) if admission.valid_for(&live) => {
+                        (true, Some(admission.prepared))
+                    }
+                    _ => (
+                        false,
+                        self.try_prepare_sql(sql, &live, PlanCapture::Trees, false)?,
+                    ),
                 }
             };
             let (_guards, prepared) = match candidate {
@@ -299,6 +302,7 @@ impl ControlPlane {
                     (lock_catalog(), prepared)
                 }
             };
+            let effective_cache_hint = if reused_admission { cache_hint } else { None };
             if let PreparedStatement::Plan(plan) = &prepared
                 && let Some(snapshot) = &plan.discovery_snapshot
             {
@@ -310,6 +314,7 @@ impl ControlPlane {
             let json_plan = matches!(&prepared, PreparedStatement::Plan(p) if p.explain.is_some_and(|o| o.format == ExplainFormat::Json));
             let (mut response, post_commit) = self.execute_sql_inner(
                 job_id,
+                sql,
                 prepared,
                 max_rows,
                 t0,
@@ -320,6 +325,7 @@ impl ControlPlane {
                 stage_create,
                 max_scan_bytes,
                 &evicted_workers,
+                effective_cache_hint,
             )?;
             if let Some(update) = post_commit {
                 self.register_committed_sink(*update)?;
@@ -357,7 +363,7 @@ impl ControlPlane {
         };
         let mut run = || -> exn::Result<QueryExecutionResponse, ControlError> {
             let Some(pool) = self.cluster.pool.get() else {
-                let result = attempt(ExecutionDispatch::Auto, None, &mut chosen_route);
+                let result = attempt(ExecutionDispatch::Auto, None, None, &mut chosen_route);
                 if read_only
                     && can_retry_transport()
                     && result
@@ -370,19 +376,46 @@ impl ControlPlane {
                         })
                     });
                     scan_budget.restore_checkpoint(&checkpoint);
-                    return attempt(ExecutionDispatch::Auto, None, &mut chosen_route);
+                    return attempt(ExecutionDispatch::Auto, None, None, &mut chosen_route);
                 }
                 return result;
             };
             // Release catalog locks before admission so cold workers can synchronize.
-            let (prepared, demand) =
+            let (mut prepared, demand) =
                 self.admission_plan(sql, &pool.cfg, max_scan_bytes, cancel.clone())?;
+            // Check the snapshot-keyed result cache completely lock-free before leasing any
+            // workers.
+            let mut prechecked_cache: Option<Option<crate::result_cache::ResultCacheKey>> = None;
+            if read_only
+                && self.result_cache.is_active()
+                && let PreparedStatement::Plan(plan) = &prepared.prepared
+                && plan.sink.is_none()
+                && plan.explain.is_none()
+                && plan.discovery_snapshot.is_none()
+                && !goose_vector::ScanByteBudget::current()
+                    .remaining()
+                    .is_some_and(|rem| plan.bytes > rem)
+            {
+                let key = prepared.cache_probe.take().and_then(|p| p.compute_key());
+                if let Some(cache_key) = key {
+                    if let Some(cached) = self.result_cache.get(&cache_key) {
+                        chosen_route = RoutingMode::LocalScaleUp;
+                        return self
+                            .finish_cached_response(job_id, &cached, max_rows, t0, track_job);
+                    }
+                    prechecked_cache = Some(Some(cache_key));
+                } else {
+                    self.result_cache.record_bypass();
+                    prechecked_cache = Some(None);
+                }
+            }
             let bytes = prepared.prepared.bytes();
             let need = demand.cold;
             goose_io::execution_log::event("pool_demand", || {
                 serde_json::json!({
                     "job_id":job_id,"needed_workers":need,"needed_workers_source":"cold_pool_estimate",
-                    "estimated_scan_bytes":bytes,"max_workers":pool.cfg.max_workers
+                    "estimated_scan_bytes":bytes,"estimated_memory_bytes":demand.estimated_memory_bytes,
+                    "max_workers":pool.cfg.max_workers
                 })
             });
             if need == 0 {
@@ -399,6 +432,7 @@ impl ControlPlane {
                         },
                     },
                     Some(prepared),
+                    prechecked_cache,
                     &mut chosen_route,
                 );
             }
@@ -419,12 +453,16 @@ impl ControlPlane {
                         },
                     },
                     Some(prepared),
+                    prechecked_cache,
                     &mut chosen_route,
                 );
             }
             let used = std::cell::Cell::new(need);
             let acquire_fixed = |req_need: usize,
                                  prepared_slot: Option<planning::AdmissionPlan>,
+                                 cache_hint: Option<
+                Option<crate::result_cache::ResultCacheKey>,
+            >,
                                  is_retry: bool,
                                  oom_retry: bool,
                                  chosen_route: &mut RoutingMode| {
@@ -437,11 +475,13 @@ impl ControlPlane {
                 ) {
                     pool::WarmAdmission::Published(lease) => (Some(lease), "warm_lease"),
                     pool::WarmAdmission::Local => (None, "local_cost"),
-                    pool::WarmAdmission::Unavailable => match pool.acquire_outcome(
+                    pool::WarmAdmission::Unavailable => match pool.acquire_outcome_with_demand(
                         &self.cluster,
                         job_id,
                         req_need,
                         bytes,
+                        &demand.affinity_keys,
+                        demand.estimated_memory_bytes,
                         cancel.as_deref(),
                         |state| {
                             if track_job {
@@ -487,12 +527,19 @@ impl ControlPlane {
                         reason,
                     },
                     prepared_slot,
+                    cache_hint,
                     chosen_route,
                 );
                 Ok((addrs.is_empty(), result))
             };
-            let (timed_out_local, result) =
-                acquire_fixed(need, Some(prepared), false, false, &mut chosen_route)?;
+            let (timed_out_local, result) = acquire_fixed(
+                need,
+                Some(prepared),
+                prechecked_cache,
+                false,
+                false,
+                &mut chosen_route,
+            )?;
             if timed_out_local {
                 return result;
             }
@@ -520,6 +567,7 @@ impl ControlPlane {
                     scan_budget.restore_checkpoint(&checkpoint);
                     let (_, retry_res) = acquire_fixed(
                         next,
+                        None,
                         None,
                         true,
                         err.code == ErrorCode::MemoryLimitExceeded,
@@ -587,6 +635,80 @@ impl ControlPlane {
         res
     }
 
+    pub(super) fn extract_result_cache_probe(
+        &self,
+        sql: &str,
+        plan: &LogicalPlan,
+        out_schema: &Schema,
+        state: &catalog::CatalogState,
+        catalog_snapshot: &std::collections::HashMap<String, Arc<dyn goose_io::TableSource>>,
+    ) -> Option<crate::result_cache::CacheProbe> {
+        let tenant = self.tenant();
+        crate::result_cache::extract_cache_probe(&crate::result_cache::CacheProbeContext {
+            sql,
+            plan,
+            out_schema,
+            tenant_id: tenant.id(),
+            principal: &self.principal,
+            caller: self.caller.as_ref(),
+            access_policy: self.access_policy(),
+            has_custom_authorizer: self.table_authorizer.is_some(),
+            state,
+            catalog_snapshot,
+        })
+    }
+
+    fn finish_cached_response(
+        &self,
+        query_id: &str,
+        cached: &crate::result_cache::CachedQueryResult,
+        max_rows: Option<usize>,
+        t0: Instant,
+        track_job: bool,
+    ) -> exn::Result<QueryExecutionResponse, ControlError> {
+        if track_job {
+            self.jobs.routed(
+                query_id,
+                RoutingMode::LocalScaleUp,
+                0,
+                Some(0),
+                "result_cache",
+            )?;
+        }
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (columns, rows, total_rows, truncated) =
+            summarize_batches(&cached.schema, &cached.batches, max_rows);
+        Ok(QueryExecutionResponse {
+            referenced_tables: cached.referenced_tables.clone(),
+            committed: false,
+            query_id: query_id.into(),
+            routing_mode: RoutingMode::LocalScaleUp,
+            wall_ms,
+            schema: cached.schema.clone(),
+            batches: cached.batches.clone(),
+            columns,
+            rows,
+            total_rows: if max_rows.is_some() {
+                total_rows
+            } else {
+                cached.total_rows
+            },
+            truncated,
+            bytes_scanned: 0,
+            spilled_bytes: 0,
+            pruned_row_groups: 0,
+            pruned_files: 0,
+            file_counts_incomplete: false,
+            logical_plan: cached.logical_plan.clone(),
+            optimized_plan: cached.optimized_plan.clone(),
+            physical_plan: cached.physical_plan.clone(),
+            rbo_trace: Vec::new(),
+            profile: cached.profile.clone(),
+            sink_summary: None,
+            explain_text: None,
+        })
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "One execution serves synchronous callers and jobs with distinct deadlines and limits"
@@ -594,6 +716,7 @@ impl ControlPlane {
     fn execute_sql_inner(
         &self,
         query_id: &str,
+        sql: &str,
         prepared: PreparedStatement,
         max_rows: Option<usize>,
         t0: Instant,
@@ -605,10 +728,12 @@ impl ControlPlane {
         stage_create: bool,
         max_scan_bytes: Option<u64>,
         evicted_workers: &std::cell::Cell<usize>,
+        cache_hint: Option<Option<crate::result_cache::ResultCacheKey>>,
     ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
         match prepared {
             PreparedStatement::Plan(plan) => self.execute_planned_sql_inner(
                 query_id,
+                sql,
                 plan,
                 max_rows,
                 t0,
@@ -619,6 +744,7 @@ impl ControlPlane {
                 stage_create,
                 max_scan_bytes,
                 evicted_workers,
+                cache_hint,
             ),
             PreparedStatement::Direct(SqlStatement::LoadSample(spec)) => self
                 .execute_sample_load_inner(
@@ -757,6 +883,7 @@ impl ControlPlane {
             let mut route = RoutingMode::LocalScaleUp;
             let executed = self.execute_planned_sql_inner(
                 query_id,
+                "",
                 prepared,
                 None,
                 t0,
@@ -767,6 +894,7 @@ impl ControlPlane {
                 false,
                 max_scan_bytes,
                 evicted_workers,
+                Some(None),
             );
             if route == RoutingMode::DistributedCluster {
                 *chosen_route = route;
@@ -813,6 +941,7 @@ impl ControlPlane {
     fn execute_planned_sql_inner(
         &self,
         query_id: &str,
+        sql: &str,
         prepared: PreparedSql,
         max_rows: Option<usize>,
         t0: Instant,
@@ -824,12 +953,91 @@ impl ControlPlane {
         stage_create: bool,
         max_scan_bytes: Option<u64>,
         evicted_workers: &std::cell::Cell<usize>,
+        cache_hint: Option<Option<crate::result_cache::ResultCacheKey>>,
     ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
         let target_workers = match dispatch {
             ExecutionDispatch::FixedWorkers { addrs, .. } => addrs.len(),
             _ => 1,
         };
         let estimated_scan_bytes = prepared.bytes;
+        if max_scan_bytes.is_some_and(|cap| estimated_scan_bytes > cap) {
+            exn::bail!(ControlError::new(
+                ErrorCode::QuotaExceeded,
+                format!(
+                    "Estimated scan of {estimated_scan_bytes} bytes exceeds max_scan_bytes {}",
+                    max_scan_bytes.unwrap()
+                )
+            ));
+        }
+
+        // Resolve the cache key completely outside the CatalogState read lock so
+        // filesystem/object-store stamp probes never block concurrent catalog writers.
+        struct CacheCatalogStamp {
+            memory_epoch: u64,
+            adhoc_epoch: u64,
+            sources: std::collections::HashMap<String, Arc<dyn goose_io::TableSource>>,
+        }
+        let mut pre_resolved_cache_key: Option<crate::result_cache::ResultCacheKey> = None;
+        let mut cache_validation: Option<CacheCatalogStamp> = None;
+        let ambient_exceeded = goose_vector::ScanByteBudget::current()
+            .remaining()
+            .is_some_and(|rem| estimated_scan_bytes > rem);
+        if self.result_cache.is_active()
+            && prepared.sink.is_none()
+            && prepared.explain.is_none()
+            && !ambient_exceeded
+        {
+            match cache_hint {
+                Some(key) => {
+                    pre_resolved_cache_key = key;
+                }
+                None => {
+                    let (probe, validation) = {
+                        let live = prepared
+                            .discovery_snapshot
+                            .is_none()
+                            .then(|| self.catalog.read_state());
+                        let state = prepared
+                            .discovery_snapshot
+                            .as_deref()
+                            .or(live.as_deref())
+                            .expect("execution catalog");
+                        let pre_schema = prepared.optimized.plan.schema();
+                        let pre_catalog =
+                            self.catalog_for_plan(&state.session, &prepared.optimized.plan, false)?;
+                        let probe = self.extract_result_cache_probe(
+                            sql,
+                            &prepared.optimized.plan,
+                            &pre_schema,
+                            state,
+                            &pre_catalog,
+                        );
+                        let validation = CacheCatalogStamp {
+                            memory_epoch: state.memory_epoch,
+                            adhoc_epoch: state.adhoc_epoch,
+                            sources: pre_catalog,
+                        };
+                        (probe, validation)
+                    };
+                    if let Some(key) = probe.and_then(|p| p.compute_key()) {
+                        if let Some(cached) = self.result_cache.get(&key) {
+                            *chosen_route = RoutingMode::LocalScaleUp;
+                            return Ok((
+                                self.finish_cached_response(
+                                    query_id, &cached, max_rows, t0, track_job,
+                                )?,
+                                None,
+                            ));
+                        }
+                        pre_resolved_cache_key = Some(key);
+                        cache_validation = Some(validation);
+                    } else {
+                        self.result_cache.record_bypass();
+                    }
+                }
+            }
+        }
+
         let (
             explain_mode,
             logical_tree,
@@ -848,6 +1056,7 @@ impl ControlPlane {
             sink_runtime_override,
             staged_commit,
             temp_sink,
+            cache_key,
         ) = {
             let live = prepared
                 .discovery_snapshot
@@ -859,6 +1068,19 @@ impl ControlPlane {
                 .or(live.as_deref())
                 .expect("execution catalog");
             let guard = &state.session;
+            let resolved_cache_key = match (pre_resolved_cache_key, cache_validation) {
+                (Some(key), Some(stamp)) => {
+                    let effective = guard.effective_catalog();
+                    let still_valid = state.memory_epoch == stamp.memory_epoch
+                        && state.adhoc_epoch == stamp.adhoc_epoch
+                        && stamp.sources.iter().all(|(name, src)| {
+                            effective.get(name).is_some_and(|cur| Arc::ptr_eq(cur, src))
+                        });
+                    still_valid.then_some(key)
+                }
+                (key, None) => key,
+                (None, Some(_)) => None,
+            };
             let PreparedSql {
                 admission_trace,
                 discovery_snapshot: _,
@@ -874,15 +1096,6 @@ impl ControlPlane {
             let routing_sink = sink
                 .as_deref()
                 .filter(|spec| spec.format != SinkFormat::Memory);
-            if max_scan_bytes.is_some_and(|cap| est_bytes > cap) {
-                exn::bail!(ControlError::new(
-                    ErrorCode::QuotaExceeded,
-                    format!(
-                        "Estimated scan of {est_bytes} bytes exceeds max_scan_bytes {}",
-                        max_scan_bytes.unwrap()
-                    )
-                ));
-            }
             if self.mode == "serve"
                 && sink
                     .as_ref()
@@ -1176,6 +1389,7 @@ impl ControlPlane {
                 sink_runtime_override,
                 staged_commit,
                 temp_sink,
+                resolved_cache_key,
             )
         };
 
@@ -1289,7 +1503,7 @@ impl ControlPlane {
             cancel.as_deref(),
         )?;
 
-        let (mut batches, mut profile, emitted_rows) = {
+        let (mut batches, mut profile, emitted_rows, streamed_cache_batches) = {
             let initial = match &exec_cfg.execution_mode {
                 ExecutionMode::DistributedTcp { worker_addrs } => worker_addrs.as_slice(),
                 _ => &[],
@@ -1325,7 +1539,7 @@ impl ControlPlane {
                     .get()
                     .map_or(usize::MAX, |p| p.cfg.max_workers),
             };
-            let output = if track_job
+            let raw_output = if track_job
                 && explain_mode.is_none()
                 && temp_sink.is_none()
                 && staged_commit.is_none()
@@ -1333,6 +1547,32 @@ impl ControlPlane {
                 self.jobs.root_output(query_id, &out_schema)
             } else {
                 None
+            };
+            type CacheTee = Arc<parking_lot::Mutex<Option<(Vec<RowVector>, usize)>>>;
+            let max_entry_bytes = self.result_cache.max_entry_bytes();
+            let cache_tee: Option<CacheTee> = (cache_key.is_some() && raw_output.is_some())
+                .then(|| Arc::new(parking_lot::Mutex::new(Some((Vec::new(), 64usize)))));
+            let output: Option<goose_exec::engine::RootOutput> = match (raw_output, &cache_tee) {
+                (Some(inner), Some(tee)) => {
+                    let tee_ref = Arc::clone(tee);
+                    Some(Arc::new(move |batch: RowVector| {
+                        {
+                            let mut guard = tee_ref.lock();
+                            if let Some((ref mut collected, ref mut bytes)) = *guard {
+                                let next =
+                                    bytes.saturating_add(batch.approx_memory_bytes().max(64));
+                                if next <= max_entry_bytes {
+                                    collected.push(batch.clone());
+                                    *bytes = next;
+                                } else {
+                                    *guard = None;
+                                }
+                            }
+                        }
+                        inner(batch)
+                    }))
+                }
+                (other, _) => other,
             };
             let planning_ns = t0.elapsed().as_nanos() as u64;
             let (batches, mut profile) = self
@@ -1357,10 +1597,12 @@ impl ControlPlane {
                     self.map_worker_exec_error(err, workers, evicted_workers)
                 })?;
             profile.query_timing.get_or_insert_default().planning_ns = planning_ns;
+            let captured = cache_tee.and_then(|tee| tee.lock().take().map(|(b, _)| b));
             (
                 batches,
                 profile,
                 output.and_then(|_| self.jobs.emitted_rows(query_id)),
+                captured,
             )
         };
         let post_exec_t0 = fastant::Instant::now();
@@ -1454,6 +1696,45 @@ impl ControlPlane {
             ) = summarize_batches(&out_schema, &batches, max_rows);
             if let Some(rows) = emitted_rows {
                 response.total_rows = rows;
+            }
+            if let Some(key) = cache_key {
+                let cache_batches = if emitted_rows.is_some() {
+                    streamed_cache_batches
+                } else {
+                    Some(batches.clone())
+                };
+                if let Some(cb) = cache_batches {
+                    let approx_bytes = crate::result_cache::batches_approx_bytes(&cb);
+                    self.result_cache.insert(
+                        key,
+                        crate::result_cache::CachedQueryResult {
+                            schema: out_schema.clone(),
+                            batches: cb,
+                            total_rows: response.total_rows,
+                            approx_bytes,
+                            referenced_tables: response.referenced_tables.clone(),
+                            logical_plan: response.logical_plan.clone(),
+                            optimized_plan: response.optimized_plan.clone(),
+                            physical_plan: response.physical_plan.clone(),
+                            profile: response.profile.clone(),
+                        },
+                    );
+                } else {
+                    self.result_cache.insert(
+                        key,
+                        crate::result_cache::CachedQueryResult {
+                            schema: out_schema.clone(),
+                            batches: Vec::new(),
+                            total_rows: response.total_rows,
+                            approx_bytes: self.result_cache.max_entry_bytes().saturating_add(1),
+                            referenced_tables: response.referenced_tables.clone(),
+                            logical_plan: String::new(),
+                            optimized_plan: String::new(),
+                            physical_plan: String::new(),
+                            profile: None,
+                        },
+                    );
+                }
             }
             response.schema = out_schema;
             response.batches = batches;

@@ -509,6 +509,7 @@ pub(crate) struct CatalogState {
     pub(crate) session: SessionContext,
     pub(crate) registrations: BTreeMap<String, RegistrationStamp>,
     pub(crate) adhoc_epoch: u64,
+    pub(crate) memory_epoch: u64,
 }
 
 impl CatalogState {
@@ -532,6 +533,7 @@ impl CatalogState {
     }
 
     fn remember_registration(&mut self, record: &TableRecord) {
+        self.memory_epoch = self.memory_epoch.wrapping_add(1);
         self.registrations.insert(
             record.name.clone(),
             RegistrationStamp {
@@ -679,6 +681,7 @@ impl ControlCatalog {
                 session,
                 registrations: BTreeMap::new(),
                 adhoc_epoch: 0,
+                memory_epoch: 0,
             })),
         }
     }
@@ -690,6 +693,7 @@ impl ControlCatalog {
                 session: state.session.fork().with_global_context(global),
                 registrations: state.registrations.clone(),
                 adhoc_epoch: state.adhoc_epoch,
+                memory_epoch: state.memory_epoch,
             })),
         }
     }
@@ -719,6 +723,7 @@ impl ControlCatalog {
             session,
             registrations: state.registrations.clone(),
             adhoc_epoch: state.adhoc_epoch,
+            memory_epoch: state.memory_epoch,
         };
         if let Some(bootstrap) = bootstrap {
             for name in bootstrap.catalog().keys() {
@@ -805,6 +810,7 @@ impl ControlCatalog {
         state.session.clear_adhoc_sources();
         state.import_sources(staged, changes.records);
         state.adhoc_epoch = epoch;
+        state.memory_epoch = state.memory_epoch.wrapping_add(1);
     }
 
     pub fn set_default_storage_credentials(
@@ -1145,7 +1151,9 @@ fn mounted_table(
 #[doc(hidden)]
 impl ControlCatalog {
     pub fn with_session_mut_for_test<R>(&self, f: impl FnOnce(&mut SessionContext) -> R) -> R {
-        f(&mut self.write_state().session)
+        let mut state = self.write_state();
+        state.memory_epoch = state.memory_epoch.wrapping_add(1);
+        f(&mut state.session)
     }
 }
 
