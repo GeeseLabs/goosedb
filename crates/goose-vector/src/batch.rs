@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use goose_ir::DataType;
@@ -246,19 +247,12 @@ impl RowVector {
     }
 
     pub fn concat(schema: Arc<Schema>, batches: &[RowVector]) -> exn::Result<Self, VectorError> {
-        let materialized: Vec<RowVector> = batches
+        let materialized: Vec<_> = batches
             .iter()
-            .filter_map(|b| {
-                let b = if let Some(sel) = b.selection.as_ref().filter(|s| !s.is_all_selected()) {
-                    b.take_shared(&sel.to_indices())
-                } else if b.selection.is_some() {
-                    let mut dense = b.clone();
-                    dense.selection = None;
-                    dense
-                } else {
-                    b.clone()
-                };
-                (b.num_rows > 0).then_some(b)
+            .filter(|b| b.active_rows() != 0)
+            .map(|b| match &b.selection {
+                Some(sel) if !sel.is_all_selected() => Cow::Owned(b.take_shared(&sel.to_indices())),
+                _ => Cow::Borrowed(b),
             })
             .collect();
         if materialized.is_empty() {
@@ -275,7 +269,12 @@ impl RowVector {
             )));
         }
         if materialized.len() == 1 {
-            return Ok(materialized.into_iter().next().unwrap().into_compact());
+            return Ok(materialized
+                .into_iter()
+                .next()
+                .unwrap()
+                .into_owned()
+                .into_compact());
         }
         let mut columns = Vec::with_capacity(schema.len());
         let total_rows: usize = materialized.iter().map(|b| b.num_rows).sum();

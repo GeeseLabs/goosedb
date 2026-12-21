@@ -713,6 +713,31 @@ impl Hash for VariantRef<'_> {
     }
 }
 
+fn container_slice<'a>(
+    parent: &'a [u8],
+    end: usize,
+    width: usize,
+    kind: &str,
+) -> Result<&'a [u8], IrError> {
+    let Some(trailer) = parent.get(..end).and_then(|data| data.last_chunk::<8>()) else {
+        return Err(IrError::invalid_sql(format!(
+            "Variant {kind} end out of bounds"
+        )));
+    };
+    let len = u32::from_le_bytes(trailer[..4].try_into().unwrap()) as usize;
+    let size = u32::from_le_bytes(trailer[4..].try_into().unwrap()) as usize;
+    let required = len
+        .checked_mul(width)
+        .and_then(|n| n.checked_add(8))
+        .ok_or_else(|| IrError::invalid_sql(format!("Variant {kind} size overflow")))?;
+    if size < required || size > end {
+        return Err(IrError::invalid_sql(format!(
+            "Variant {kind} byte_size inconsistent with length/bounds"
+        )));
+    }
+    Ok(&parent[end - size..end])
+}
+
 /// Zero-copy suffix-indexed array slice:
 /// `| payloads ... | entries: [Entry; len] | len: u32 LE | total_byte_size: u32 LE |`.
 #[derive(Clone, Copy)]
@@ -722,22 +747,8 @@ pub struct ArrayRef<'a> {
 
 impl<'a> ArrayRef<'a> {
     pub(crate) fn from_slice_checked(parent: &'a [u8], end: usize) -> Result<Self, IrError> {
-        if end < 8 || end > parent.len() {
-            return Err(IrError::invalid_sql("Variant array end out of bounds"));
-        }
-        let len = u32::from_le_bytes(parent[end - 8..end - 4].try_into().unwrap()) as usize;
-        let total_size = u32::from_le_bytes(parent[end - 4..end].try_into().unwrap()) as usize;
-        let entries_bytes = len
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(8))
-            .ok_or_else(|| IrError::invalid_sql("Variant array size overflow"))?;
-        if total_size < entries_bytes || total_size > end {
-            return Err(IrError::invalid_sql(
-                "Variant array byte_size inconsistent with length/bounds",
-            ));
-        }
         Ok(Self {
-            data: &parent[end - total_size..end],
+            data: container_slice(parent, end, 8, "array")?,
         })
     }
 
@@ -856,22 +867,8 @@ pub struct ObjectRef<'a> {
 
 impl<'a> ObjectRef<'a> {
     pub(crate) fn from_slice_checked(parent: &'a [u8], end: usize) -> Result<Self, IrError> {
-        if end < 8 || end > parent.len() {
-            return Err(IrError::invalid_sql("Variant object end out of bounds"));
-        }
-        let len = u32::from_le_bytes(parent[end - 8..end - 4].try_into().unwrap()) as usize;
-        let total_size = u32::from_le_bytes(parent[end - 4..end].try_into().unwrap()) as usize;
-        let entries_bytes = len
-            .checked_mul(16)
-            .and_then(|n| n.checked_add(8))
-            .ok_or_else(|| IrError::invalid_sql("Variant object size overflow"))?;
-        if total_size < entries_bytes || total_size > end {
-            return Err(IrError::invalid_sql(
-                "Variant object byte_size inconsistent with length/bounds",
-            ));
-        }
         Ok(Self {
-            data: &parent[end - total_size..end],
+            data: container_slice(parent, end, 16, "object")?,
         })
     }
 

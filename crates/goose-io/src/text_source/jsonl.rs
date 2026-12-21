@@ -206,13 +206,12 @@ impl Projection {
         let names = crate::unique_folded_names(schema.fields.iter().map(|f| (f.name.as_str(), ())));
         let mut exact = std::collections::HashMap::new();
         let mut folded = std::collections::HashMap::new();
-        let mut ordered = indices.to_vec();
         let mut captured = vec![false; schema.len()];
         for &i in indices {
             captured[i] = true;
         }
-        ordered.extend((0..schema.len()).filter(|&i| !captured[i]));
-        for (index, phys) in ordered.into_iter().enumerate() {
+        let remaining = (0..schema.len()).filter(|&i| !captured[i]);
+        for (index, phys) in indices.iter().copied().chain(remaining).enumerate() {
             let name = &schema.fields[phys].name;
             exact.insert(name.clone(), index);
             let lower = name.to_ascii_lowercase();

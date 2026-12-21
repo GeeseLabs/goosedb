@@ -164,16 +164,7 @@ fn parse_proc_mountinfo_cgroups(raw: &str) -> CgroupMounts {
             continue;
         };
         let mut left_fields = left.split_whitespace();
-        let Some(_) = left_fields.next() else {
-            continue;
-        };
-        let Some(_) = left_fields.next() else {
-            continue;
-        };
-        let Some(_) = left_fields.next() else {
-            continue;
-        };
-        let Some(mount_root_raw) = left_fields.next() else {
+        let Some(mount_root_raw) = left_fields.nth(3) else {
             continue;
         };
         let Some(mount_point_raw) = left_fields.next() else {
@@ -181,7 +172,7 @@ fn parse_proc_mountinfo_cgroups(raw: &str) -> CgroupMounts {
         };
 
         let mut right_fields = right.split_whitespace();
-        let Some(fs_type) = right_fields.next() else {
+        let Some(fs_type @ ("cgroup" | "cgroup2")) = right_fields.next() else {
             continue;
         };
         let Some(_) = right_fields.next() else {
@@ -195,7 +186,7 @@ fn parse_proc_mountinfo_cgroups(raw: &str) -> CgroupMounts {
         };
         if fs_type == "cgroup2" {
             mounts.v2.push(mount);
-        } else if fs_type == "cgroup" {
+        } else {
             let mut has_cpu = false;
             let mut has_mem = false;
             for opt in super_opts.split(',') {

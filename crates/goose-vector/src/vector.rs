@@ -1226,6 +1226,16 @@ impl Vector {
     }
 
     fn flatten_scalar(value: &ScalarValue, len: usize) -> exn::Result<FlatVector, VectorError> {
+        fn constant_view(
+            bytes: &[u8],
+        ) -> exn::Result<(StringView, Vec<StringBuffer>), VectorError> {
+            if bytes.len() <= StringView::INLINE_MAX {
+                return Ok((StringView::new_inline(bytes), Vec::new()));
+            }
+            let view = StringView::try_new_out_of_line(bytes, 0, 0)?;
+            Ok((view, vec![StringBuffer::from(bytes.to_vec())]))
+        }
+
         match value {
             ScalarValue::Null(dt) => {
                 let nulls = Some(Bitmap::new_all_unset(len));
@@ -1306,15 +1316,7 @@ impl Vector {
                             nulls: None,
                         },
                         ScalarValue::Utf8(s) => {
-                            let bytes = s.as_bytes();
-                            let (view, buffers) = if bytes.len() <= StringView::INLINE_MAX {
-                                (StringView::new_inline(bytes), Vec::new())
-                            } else {
-                                (
-                                    StringView::try_new_out_of_line(bytes, 0, 0)?,
-                                    vec![StringBuffer::from(bytes.to_vec())],
-                                )
-                            };
+                            let (view, buffers) = constant_view(s.as_bytes())?;
                             FlatVector::Utf8 {
                                 views: AlignedBuffer::new_filled(view, len),
                                 buffers: Arc::new(buffers),
@@ -1322,14 +1324,7 @@ impl Vector {
                             }
                         }
                         ScalarValue::Binary(bytes) => {
-                            let (view, buffers) = if bytes.len() <= StringView::INLINE_MAX {
-                                (StringView::new_inline(bytes), Vec::new())
-                            } else {
-                                (
-                                    StringView::try_new_out_of_line(bytes, 0, 0)?,
-                                    vec![StringBuffer::from(bytes.to_vec())],
-                                )
-                            };
+                            let (view, buffers) = constant_view(bytes)?;
                             FlatVector::Binary {
                                 views: AlignedBuffer::new_filled(BinaryView(view), len),
                                 buffers: Arc::new(buffers),

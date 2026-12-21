@@ -1100,6 +1100,14 @@ struct GooseMorselCursor {
 }
 
 impl GooseMorselCursor {
+    fn finish_empty_scan(&mut self) {
+        self.phase = if self.morsel.pushed_agg.is_some() {
+            GooseCursorPhase::EmitEmptyPushedAgg
+        } else {
+            GooseCursorPhase::Done
+        };
+    }
+
     fn get_prefetched_slice(&self, local_col: usize) -> Option<&ColumnChunkSlice> {
         let orig_col = *self.morsel.needed_cols.get(local_col)?;
         if let Some(s) = self
@@ -2031,11 +2039,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                             }
                             self.init_surviving_pages()?;
                             if self.active_pages.is_empty() {
-                                self.phase = if self.morsel.pushed_agg.is_some() {
-                                    GooseCursorPhase::EmitEmptyPushedAgg
-                                } else {
-                                    GooseCursorPhase::Done
-                                };
+                                self.finish_empty_scan();
                             } else if is_unfiltered {
                                 self.phase = GooseCursorPhase::LoadPayloadMetas {
                                     payload_cols: Vec::new(),
@@ -2075,11 +2079,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                         continue;
                     }
                     if self.active_pages.is_empty() {
-                        self.phase = if self.morsel.pushed_agg.is_some() {
-                            GooseCursorPhase::EmitEmptyPushedAgg
-                        } else {
-                            GooseCursorPhase::Done
-                        };
+                        self.finish_empty_scan();
                         continue;
                     }
 
@@ -2124,11 +2124,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 Ordering::Relaxed,
                             );
                             if self.active_pages.is_empty() {
-                                self.phase = if self.morsel.pushed_agg.is_some() {
-                                    GooseCursorPhase::EmitEmptyPushedAgg
-                                } else {
-                                    GooseCursorPhase::Done
-                                };
+                                self.finish_empty_scan();
                                 continue;
                             }
                         }
@@ -2383,11 +2379,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                     let ranges = if pending.is_none() && payload_cols.is_empty() {
                         self.apply_deletes_to_active_pages();
                         if self.active_pages.is_empty() {
-                            self.phase = if self.morsel.pushed_agg.is_some() {
-                                GooseCursorPhase::EmitEmptyPushedAgg
-                            } else {
-                                GooseCursorPhase::Done
-                            };
+                            self.finish_empty_scan();
                             continue;
                         }
                         for i in 0..self.columns.len() {

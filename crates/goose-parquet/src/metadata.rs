@@ -53,30 +53,28 @@ pub fn footer_length(
     file_len: u64,
     label: impl FnOnce() -> String,
 ) -> exn::Result<u64, IoError> {
-    if file_len < PARQUET_MIN_FILE_BYTES || tail.len() < PARQUET_TRAILER_BYTES as usize {
+    let Some(trailer) = tail
+        .last_chunk::<8>()
+        .filter(|_| file_len >= PARQUET_MIN_FILE_BYTES)
+    else {
         exn::bail!(IoError::data_corruption("Truncated Parquet trailer"));
-    }
-    if &tail[tail.len() - 4..] != b"PAR1" {
+    };
+    let (length, magic) = trailer.split_first_chunk::<4>().unwrap();
+    if magic != b"PAR1" {
         exn::bail!(IoError::data_corruption(format!(
             "Invalid Parquet footer magic in {}",
             label(),
         )));
     }
 
-    let footer_len = u32::from_le_bytes(
-        tail[tail.len() - 8..tail.len() - 4]
-            .try_into()
-            .map_err(|_| IoError::data_corruption("Invalid Parquet footer length bytes"))?,
-    ) as u64;
+    let footer_len = u64::from(u32::from_le_bytes(*length));
     if footer_len > MAX_PARQUET_FOOTER_BYTES {
         exn::bail!(IoError::data_corruption(format!(
             "Parquet footer length ({footer_len}) exceeds limit ({MAX_PARQUET_FOOTER_BYTES}) in {}",
             label(),
         )));
     }
-    let total_footer_bytes = footer_len
-        .checked_add(8)
-        .ok_or_else(|| IoError::overflow("Parquet footer length overflow"))?;
+    let total_footer_bytes = footer_len + PARQUET_TRAILER_BYTES;
     // The leading magic precedes the footer, so the footer and trailer end the remaining bytes.
     if total_footer_bytes > file_len - 4 {
         exn::bail!(IoError::data_corruption(format!(

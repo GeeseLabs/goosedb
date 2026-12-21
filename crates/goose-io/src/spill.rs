@@ -388,31 +388,27 @@ impl SpillFile {
     // A concurrent read holds its own Arc even if another reader evicts its cache entry.
     fn reader(&self) -> exn::Result<PreadFile, IoError> {
         let cache = &self.query_dir.read_cache;
-        {
-            let mut entries = cache.lock();
-            if let Some(pos) = entries.iter().position(|(path, _)| path == &self.path) {
-                let entry = entries.remove(pos);
-                let reader = entry.1.clone();
-                entries.push(entry);
-                return Ok(reader);
-            }
+        let lookup = |entries: &mut Vec<(PathBuf, PreadFile)>| {
+            let pos = entries.iter().position(|(path, _)| path == &self.path)?;
+            let entry = entries.remove(pos);
+            let reader = entry.1.clone();
+            entries.push(entry);
+            Some(reader)
+        };
+        if let Some(reader) = lookup(&mut cache.lock()) {
+            return Ok(reader);
         }
         let reader = PreadFile::open_spill(&self.path)?;
         let evicted = {
             let mut entries = cache.lock();
-            if let Some(pos) = entries.iter().position(|(path, _)| path == &self.path) {
-                let entry = entries.remove(pos);
-                let existing = entry.1.clone();
-                entries.push(entry);
+            if let Some(existing) = lookup(&mut entries) {
                 return Ok(existing);
             }
-            let limit = read_cache_fd_limit();
-            let excess = entries.len().saturating_add(1).saturating_sub(limit);
-            let evicted: Vec<_> = if excess > 0 {
-                entries.drain(..excess).collect()
-            } else {
-                Vec::new()
-            };
+            let excess = entries
+                .len()
+                .saturating_add(1)
+                .saturating_sub(read_cache_fd_limit());
+            let evicted: Vec<_> = entries.drain(..excess).collect();
             entries.push((self.path.clone(), reader.clone()));
             evicted
         };

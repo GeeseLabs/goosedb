@@ -346,7 +346,7 @@ fn build_arrow_schema(
 
 /// Exports a Goose [`Schema`] as an Arrow C Data Interface struct schema (`+s`).
 pub fn export_arrow_schema(schema: &Schema) -> exn::Result<ArrowSchema, IoError> {
-    export_arrow_schema_with_large_flags(schema, &vec![false; schema.len()])
+    export_arrow_schema_with_large_flags(schema, &[])
 }
 
 fn export_arrow_schema_with_large_flags(
@@ -527,6 +527,9 @@ fn arrow_utf8_cell_bytes(flat: &FlatVector, i: usize) -> exn::Result<usize, IoEr
 }
 
 fn arrow_utf8_column_bytes(flat: &FlatVector, len: usize) -> exn::Result<usize, IoError> {
+    if !flat.data_type().is_variable_width() {
+        return Ok(0);
+    }
     (0..len).try_fold(0usize, |total, row| {
         let bytes = arrow_utf8_cell_bytes(flat, row)?;
         Ok(total
@@ -539,16 +542,11 @@ pub fn split_arrow_batch(
     batch: RowVector,
     byte_cap: usize,
 ) -> exn::Result<VecDeque<RowVector>, IoError> {
-    let batch = batch.compact();
+    let batch = batch.into_compact();
     let variables: Vec<_> = batch
         .columns
         .iter()
-        .filter(|column| {
-            matches!(
-                column.data_type(),
-                DataType::Utf8 | DataType::Binary | DataType::Variant
-            )
-        })
+        .filter(|column| column.data_type().is_variable_width())
         .map(|column| column.to_flat())
         .collect();
     if variables.is_empty() {
@@ -660,6 +658,7 @@ fn export_utf8_buffers(
 fn export_flat_column(
     flat: &FlatVector,
     len: usize,
+    total_bytes: usize,
     force_large_utf8: bool,
 ) -> exn::Result<ArrowArray, IoError> {
     macro_rules! export_prim {
@@ -703,7 +702,7 @@ fn export_flat_column(
             nulls,
         } => {
             return export_utf8_buffers(
-                arrow_utf8_column_bytes(flat, len)?,
+                total_bytes,
                 nulls.as_ref(),
                 len,
                 force_large_utf8,
@@ -719,7 +718,7 @@ fn export_flat_column(
             nulls,
         } => {
             return export_utf8_buffers(
-                arrow_utf8_column_bytes(flat, len)?,
+                total_bytes,
                 nulls.as_ref(),
                 len,
                 force_large_utf8,
@@ -735,7 +734,7 @@ fn export_flat_column(
             nulls,
         } => {
             return export_utf8_buffers(
-                arrow_utf8_column_bytes(flat, len)?,
+                total_bytes,
                 nulls.as_ref(),
                 len,
                 force_large_utf8,
@@ -763,7 +762,9 @@ pub fn export_arrow_array(batch: &RowVector) -> exn::Result<ArrowArray, IoError>
         if is_null_field(&compact.schema, idx) {
             children.push(empty_null_array(len));
         } else {
-            children.push(export_flat_column(&col.to_flat(), len, false)?);
+            let flat = col.to_flat();
+            let total = arrow_utf8_column_bytes(&flat, len)?;
+            children.push(export_flat_column(&flat, len, total, false)?);
         }
     }
     // Struct array has 1 buffer (null validity bitmap, null when no struct-level nulls).
@@ -784,31 +785,24 @@ pub fn export_arrow_batch(batch: &RowVector) -> exn::Result<(ArrowSchema, ArrowA
     let compact = batch.compact();
     let len = compact.num_rows;
     let mut large_flags = vec![false; compact.columns.len()];
-    let mut flats: Vec<Option<FlatVector>> = Vec::with_capacity(compact.columns.len());
+    let mut flats = Vec::with_capacity(compact.columns.len());
     for (idx, col) in compact.columns.iter().enumerate() {
         if is_null_field(&compact.schema, idx) {
             flats.push(None);
             continue;
         }
         let flat = col.to_flat();
-        let total = if matches!(
-            flat,
-            FlatVector::Utf8 { .. } | FlatVector::Binary { .. } | FlatVector::Variant { .. }
-        ) {
-            arrow_utf8_column_bytes(&flat, len)?
-        } else {
-            0
-        };
-        if total > i32::MAX as usize {
-            large_flags[idx] = true;
-        }
-        flats.push(Some(flat));
+        let total = arrow_utf8_column_bytes(&flat, len)?;
+        large_flags[idx] = total > i32::MAX as usize;
+        flats.push(Some((flat, total)));
     }
     let schema = export_arrow_schema_with_large_flags(&compact.schema, &large_flags)?;
     let mut children = Vec::with_capacity(flats.len());
     for (idx, flat_opt) in flats.iter().enumerate() {
         match flat_opt {
-            Some(flat) => children.push(export_flat_column(flat, len, large_flags[idx])?),
+            Some((flat, total)) => {
+                children.push(export_flat_column(flat, len, *total, large_flags[idx])?)
+            }
             None => children.push(empty_null_array(len)),
         }
     }

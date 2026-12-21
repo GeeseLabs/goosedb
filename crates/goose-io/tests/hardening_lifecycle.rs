@@ -1,0 +1,184 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::fs;
+use std::sync::Arc;
+
+use goose_io::AvroTableSource;
+use goose_io::DiskSpillRuntime;
+use goose_io::ParquetTableSource;
+use goose_io::SimulatedObjectStore;
+use goose_io::TextTableSource;
+use goose_io::goose_db::GooseFile;
+use goose_io::prefetch::MorselPrefetchHub;
+use goose_io::prefetch::RgPrefetchPlan;
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::Field;
+use goose_ir::GlobalContext;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_ir::VariantValue;
+use goose_vector::ContainerMemory;
+use goose_vector::RowVector;
+use goose_vector::ScanByteBudget;
+use goose_vector::SpillFileReader;
+use goose_vector::SpillFileWriter;
+use goose_vector::Vector;
+
+fn assert_released() {
+    // A full-limit reservation succeeds only if the active byte counter is zero.
+    let pool = ContainerMemory::current().unwrap();
+    pool.try_reserve_spill_workspace(pool.limit(), "check released memory")
+        .unwrap();
+    pool.release(pool.limit());
+}
+
+#[test]
+fn spill_owners_release_buffers_and_file_charges() {
+    let host = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(2 << 20))
+        .build();
+    let _scope = host.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = DiskSpillRuntime::new(dir.path());
+    let batch = RowVector::new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Vector::new_constant(ScalarValue::Int64(42), 64)],
+    )
+    .unwrap();
+    for truncate in [false, true] {
+        let mut writer = runtime.create_disk_spill_file("rows").unwrap();
+        writer.write_batch(&batch).unwrap();
+        let reader = writer.finish_disk().unwrap();
+        assert!(runtime.account().total_accounted_bytes() > 0);
+        assert_eq!(reader.read_batch(0).unwrap(), batch);
+        if truncate {
+            fs::write(reader.file_path(), []).unwrap();
+            assert!(reader.read_batch(0).is_err());
+        } else {
+            assert_eq!(reader.read_batch(0).unwrap(), batch);
+        }
+        drop(reader);
+        assert_eq!(runtime.account().total_accounted_bytes(), 0);
+        assert_released();
+    }
+    let mut writer = runtime.create_disk_spill_file("abandoned").unwrap();
+    writer.write_batch(&batch).unwrap();
+    let pool = ContainerMemory::current().unwrap();
+    assert!(
+        pool.try_reserve_spill_workspace(pool.limit(), "live writer")
+            .is_err()
+    );
+    drop(writer);
+    assert_eq!(runtime.account().total_accounted_bytes(), 0);
+    assert_released();
+    pool.try_reserve_spill_workspace(pool.limit(), "pressure")
+        .unwrap();
+    let denied = runtime.create_disk_spill_file("denied");
+    assert_eq!(denied.err().unwrap().code, ErrorCode::MemoryLimitExceeded);
+    pool.release(pool.limit());
+    assert_released();
+}
+
+#[test]
+fn prefetch_releases_on_last_owner_and_failed_demand() {
+    let host = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(2 << 20))
+        .build();
+    let _scope = host.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column");
+    fs::write(&path, [7; 64]).unwrap();
+    let budget = ScanByteBudget::tracked(Some(256));
+    let _scan = budget.enter();
+    let store = Arc::new(SimulatedObjectStore::new(Default::default()));
+    for size in [32, 64, 1 << 21, 65] {
+        let plan = RgPrefetchPlan {
+            file_key: path.to_string_lossy().into_owned(),
+            file_len: size as u64,
+            cols: vec![(0, 0, size)],
+            morsel_count: 1,
+            ..Default::default()
+        };
+        let hub = MorselPrefetchHub::start(store.clone(), Default::default(), vec![plan]);
+        let ticket = hub.new_ticket(0);
+        let result = ticket.get_chunks();
+        if size == 32 {
+            ticket.release();
+        }
+        drop(ticket);
+        drop(hub);
+        if size <= 64 {
+            let chunks = result.unwrap();
+            assert_eq!(budget.prefetch_resident_bytes(), size as u64);
+            assert_eq!(chunks[&0].data().as_ref(), &[7; 64][..size]);
+        } else if size > 1 << 20 {
+            assert_eq!(result.err().unwrap().code, ErrorCode::MemoryLimitExceeded);
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(budget.prefetch_resident_bytes(), 0);
+        assert_released();
+    }
+}
+
+#[test]
+fn malformed_inputs_fail_without_retaining_memory() {
+    let host = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(2 << 20))
+        .build();
+    let _scope = host.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let native = file("bad.goose", b"GOOSEDB1\0\0");
+    assert!(GooseFile::open_location(native.to_str().unwrap(), Default::default()).is_err());
+    assert_released();
+    for bytes in [
+        b"PAR1".as_slice(),
+        b"PAR1\xff\xff\xff\xffPAR1",
+        b"PAR1\0\0\0\0FAIL",
+    ] {
+        assert!(ParquetTableSource::from_bytes("bad", bytes.into()).is_err());
+        assert_released();
+    }
+    let avro = file("bad.avro", b"Obj\x01\x02\x16avro.schema");
+    assert!(
+        AvroTableSource::open_locations(
+            "bad",
+            vec![avro.to_string_lossy().into_owned()],
+            Default::default(),
+            false
+        )
+        .is_err()
+    );
+    assert_released();
+    let csv = file("bad.csv", b"id,txt\n1,ok\n2,\"never closed\n3,x\n");
+    assert!(TextTableSource::open_paths("bad", vec![csv]).is_err());
+    assert_released();
+    for json in ["[1]", r#"{"id":1}"#] {
+        let mut data = goose_ir::variant::parse_json(json)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let trailer = data.len() - 16;
+        data[trailer..trailer + 4].fill(0xff);
+        assert!(VariantValue::from_bytes(&data).is_err());
+        assert_released();
+    }
+}

@@ -30,6 +30,7 @@ use goose_vector::RowVector;
 use goose_vector::Vector;
 
 use crate::error::IoError;
+use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::decode_iceberg_bound;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at;
@@ -221,9 +222,6 @@ fn bounds_map_to_json(
 }
 
 fn build_batch(schema: &Schema, rows: Vec<Vec<ScalarValue>>) -> exn::Result<RowVector, IoError> {
-    if rows.is_empty() {
-        return Ok(RowVector::empty(Arc::new(schema.clone())));
-    }
     let mut columns = Vec::with_capacity(schema.len());
     for (col_idx, field) in schema.fields().iter().enumerate() {
         let vals: Vec<ScalarValue> = rows.iter().map(|r| r[col_idx].clone()).collect();
@@ -283,10 +281,10 @@ impl IcebergTableSource {
         }
     }
 
-    fn build_files_rows(
+    fn current_manifests(
         &self,
         metadata: &IcebergTableMetadata,
-    ) -> exn::Result<Vec<Vec<ScalarValue>>, IoError> {
+    ) -> exn::Result<Vec<ManifestListEntry>, IoError> {
         let Some(snapshot) = metadata.resolve_snapshot(None)? else {
             return Ok(Vec::new());
         };
@@ -295,7 +293,14 @@ impl IcebergTableSource {
             Some(self.table_location()),
             &snapshot.manifest_list,
         );
-        let manifest_list = read_manifest_list_at(self.object_store(), &ml_key)?;
+        read_manifest_list_at(self.object_store(), &ml_key)
+    }
+
+    fn build_files_rows(
+        &self,
+        metadata: &IcebergTableMetadata,
+    ) -> exn::Result<Vec<Vec<ScalarValue>>, IoError> {
+        let manifest_list = self.current_manifests(metadata)?;
         let field_types = field_types_for_metadata(metadata);
         let mut rows = Vec::new();
         for manifest in &manifest_list {
@@ -309,12 +314,12 @@ impl IcebergTableSource {
                 if entry.status == 2 {
                     continue;
                 }
-                let df = &entry.data_file;
+                let df = entry.data_file;
                 let part_json = partition_to_json(&df.partition);
                 rows.push(vec![
                     ScalarValue::Int32(df.content),
-                    ScalarValue::Utf8(df.file_path.clone()),
-                    ScalarValue::Utf8(df.file_format.clone()),
+                    ScalarValue::Utf8(df.file_path),
+                    ScalarValue::Utf8(df.file_format),
                     ScalarValue::Int32(manifest.partition_spec_id),
                     json_variant(&part_json)?,
                     ScalarValue::Int64(df.record_count),
@@ -328,7 +333,6 @@ impl IcebergTableSource {
                     json_variant(&serde_json::json!(df.split_offsets))?,
                     json_variant(&serde_json::json!(df.equality_ids))?,
                     df.referenced_data_file
-                        .clone()
                         .map_or(ScalarValue::Null(DataType::Utf8), ScalarValue::Utf8),
                 ]);
             }
@@ -340,15 +344,7 @@ impl IcebergTableSource {
         &self,
         metadata: &IcebergTableMetadata,
     ) -> exn::Result<Vec<Vec<ScalarValue>>, IoError> {
-        let Some(snapshot) = metadata.resolve_snapshot(None)? else {
-            return Ok(Vec::new());
-        };
-        let ml_key = resolve_iceberg_location(
-            self.table_dir(),
-            Some(self.table_location()),
-            &snapshot.manifest_list,
-        );
-        let manifest_list = read_manifest_list_at(self.object_store(), &ml_key)?;
+        let manifest_list = self.current_manifests(metadata)?;
         let mut rows = Vec::with_capacity(manifest_list.len());
         for m in manifest_list {
             let summaries = match &m.partitions {
@@ -390,15 +386,7 @@ impl IcebergTableSource {
         &self,
         metadata: &IcebergTableMetadata,
     ) -> exn::Result<Vec<Vec<ScalarValue>>, IoError> {
-        let Some(snapshot) = metadata.resolve_snapshot(None)? else {
-            return Ok(Vec::new());
-        };
-        let ml_key = resolve_iceberg_location(
-            self.table_dir(),
-            Some(self.table_location()),
-            &snapshot.manifest_list,
-        );
-        let manifest_list = read_manifest_list_at(self.object_store(), &ml_key)?;
+        let manifest_list = self.current_manifests(metadata)?;
         let snap_ts_by_id: HashMap<i64, i64> = metadata
             .snapshots
             .iter()
