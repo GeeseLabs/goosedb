@@ -474,36 +474,36 @@ impl FrameBounds {
             return Ok(self.interval());
         }
         let current = key(2, row)?;
-        if current.is_null() {
-            self.positions = [peer.start, peer.end];
-            return Ok(self.interval());
-        }
         let order = &expr.order_by[0];
         let is_timestamp = matches!(current, ScalarValue::TimestampMicros(_));
         for (i, bound) in [lo, hi].into_iter().enumerate() {
             let pos = &mut self.positions[i];
-            if bound == Bound::CurrentRow {
-                *pos = if i == 0 { peer.start } else { peer.end };
+            // NULL peers define offset bounds, but unbounded ends still span the partition.
+            let Some(offset) = bound.offset().filter(|_| !current.is_null()) else {
+                *pos = match bound {
+                    Bound::UnboundedPreceding => base,
+                    Bound::UnboundedFollowing => partition.end,
+                    _ if i == 0 => peer.start,
+                    _ => peer.end,
+                };
                 continue;
-            }
+            };
             let is_before = |candidate: &ScalarValue| -> bool {
                 if candidate.is_null() {
                     order.nulls_first
-                } else if let Some(offset) = bound.offset() {
+                } else {
                     let subtract = bound.is_preceding() == order.asc;
                     let cmp = compare_offset(candidate, &current, offset, subtract);
                     let cmp = if order.asc { cmp } else { cmp.reverse() };
                     cmp.is_lt() || (i == 1 && cmp.is_eq())
-                } else {
-                    bound == Bound::UnboundedFollowing
                 }
             };
             // Calendar-month clamping on TimestampMicros preserves time-of-day, so
             // `current +/- months` is not monotonic across consecutive peers.
             let non_monotonic = is_timestamp
                 && matches!(
-                    bound.offset(),
-                    Some(RangeOffset::Interval { months, .. }) if months != 0
+                    offset,
+                    RangeOffset::Interval { months, .. } if months != 0
                 );
             if non_monotonic {
                 let mut left = base;

@@ -312,8 +312,44 @@ impl PhysicalPlanner<'_> {
             schema,
         )
         .map_err(ExecError::from)?;
-        let expanded_groups;
         let logical_group_exprs = group_exprs;
+        // Expand evaluates keys in each branch, and hash aggregation shares equal
+        // filter masks. Give volatile keys and filters their own input columns.
+        let volatile =
+            |expr: &Expr| !expr.is_deterministic_scalar() && !contains_sample_priority(expr);
+        let volatile_filter = |agg: &Expr| match agg {
+            Expr::Aggregate { filter, .. } => filter.as_deref().is_some_and(volatile),
+            _ => false,
+        };
+        let (mut groups, mut aggregates);
+        let (group_exprs, aggr_exprs) =
+            if group_exprs.iter().any(volatile) || aggr_exprs.iter().any(volatile_filter) {
+                groups = group_exprs.to_vec();
+                aggregates = aggr_exprs.to_vec();
+                let filters = aggregates.iter_mut().filter_map(|agg| match agg {
+                    Expr::Aggregate { filter, .. } => filter.as_deref_mut(),
+                    _ => None,
+                });
+                let mut projected = inp.schema();
+                let mut exprs: Vec<_> = projected.fields.iter().map(col_ref).collect();
+                for expr in groups.iter_mut().chain(filters).filter(|e| volatile(e)) {
+                    let field = expr
+                        .to_named_field(&projected, format!("__agg_input_{}", exprs.len()))
+                        .map_err(ExecError::from)?
+                        .with_id(next_column_id());
+                    exprs.push(std::mem::replace(expr, col_ref(&field)));
+                    projected.fields.push(field);
+                }
+                inp = PhysicalPlan::Project {
+                    input: Box::new(inp),
+                    exprs,
+                    schema: projected,
+                };
+                (groups.as_slice(), aggregates.as_slice())
+            } else {
+                (group_exprs, aggr_exprs)
+            };
+        let expanded_groups;
         let group_exprs: &[Expr] = if !grouping_sets.is_empty() {
             let (expanded, groups) =
                 lower_grouping_sets_to_expand(inp, group_exprs, grouping_sets, aggr_exprs, schema)?;
@@ -784,7 +820,9 @@ fn pair_distinct_spec(
             None => args[0].clone(),
         };
         match &shared_key {
-            Some(existing) if existing != &key_expr => return Ok(None),
+            Some(existing) if existing != &key_expr || !key_expr.is_deterministic_scalar() => {
+                return Ok(None);
+            }
             Some(_) => {}
             None => {
                 shared_key = Some(key_expr);
@@ -1048,7 +1086,9 @@ fn analyze_distributed_distinct(
                 },
                 None => args[0].clone(),
             };
-            let d_idx = if let Some(pos) = distinct_exprs.iter().position(|e| *e == d_expr) {
+            let d_idx = if d_expr.is_deterministic_scalar()
+                && let Some(pos) = distinct_exprs.iter().position(|e| *e == d_expr)
+            {
                 pos
             } else {
                 let slot = if let Some(s) = distinct_slot_types.iter().position(|t| t == &dt) {
@@ -1081,7 +1121,9 @@ fn analyze_distributed_distinct(
                 if let Expr::Literal(lit) = a {
                     plain_args.push(PlainAggArg::Literal(lit.clone()));
                 } else {
-                    let idx = if let Some(pos) = plain_arg_exprs.iter().position(|(e, _)| e == a) {
+                    let idx = if a.is_deterministic_scalar()
+                        && let Some(pos) = plain_arg_exprs.iter().position(|(e, _)| e == a)
+                    {
                         pos
                     } else {
                         let dt = a.data_type(input_schema).map_err(ExecError::from)?;

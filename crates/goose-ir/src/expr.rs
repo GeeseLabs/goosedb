@@ -246,6 +246,11 @@ macro_rules! impl_expr_identity {
                     // Substitution (e.g. a GROUP BY key) must preserve the literal's type.
                     Self::Literal(ScalarValue::Decimal128(v, p, s)) => matches!(other,
                         Self::Literal(ScalarValue::Decimal128(w, q, t)) if (v, p, s) == (w, q, t)),
+                    // SQL equality collapses signed zeros, but division observes the sign.
+                    Self::Literal(ScalarValue::Float32(v)) => matches!(other,
+                        Self::Literal(ScalarValue::Float32(w)) if v.to_bits() == w.to_bits()),
+                    Self::Literal(ScalarValue::Float64(v)) => matches!(other,
+                        Self::Literal(ScalarValue::Float64(w)) if v.to_bits() == w.to_bits()),
                     Self::Literal(left) => matches!(other, Self::Literal(right) if left == right),
                     $(Self::$tuple(left) => matches!(other, Self::$tuple(right) if left == right),)*
                     $(Self::$variant { $($field),+ $(, $cached: _)? } => {
@@ -269,8 +274,11 @@ macro_rules! impl_expr_identity {
                     }
                     Self::Literal(value) => {
                         value.hash(state);
-                        if let ScalarValue::Decimal128(_, precision, scale) = value {
-                            (precision, scale).hash(state);
+                        match value {
+                            ScalarValue::Decimal128(_, precision, scale) => (precision, scale).hash(state),
+                            ScalarValue::Float32(v) => v.to_bits().hash(state),
+                            ScalarValue::Float64(v) => v.to_bits().hash(state),
+                            _ => {}
                         }
                     }
                     $(Self::$tuple(inner) => inner.hash(state),)*

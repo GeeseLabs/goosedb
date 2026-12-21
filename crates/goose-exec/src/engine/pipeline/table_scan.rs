@@ -20,7 +20,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use goose_ir::Schema;
-use goose_vector::IoError;
 use goose_vector::IoMorsel;
 use goose_vector::LocalScanPrefetcher;
 use goose_vector::MorselBatchCursor;
@@ -56,7 +55,7 @@ type LookaheadMorsel = (
 );
 
 struct ActiveMorsel {
-    cursor: Box<dyn MorselBatchCursor>,
+    reader: MorselReader,
     charge: MemoryReservation,
     sequence: u64,
     timer: ScanReadTimer,
@@ -65,48 +64,14 @@ struct ActiveMorsel {
     _lookahead_charge: Option<MemoryReservation>,
 }
 
-struct FallbackMorselCursor {
-    source: Arc<dyn TableSource>,
-    morsel: IoMorsel,
-    batch_size: usize,
-    headroom: usize,
-    batches: Option<VecDeque<RowVector>>,
-}
-
-impl MorselBatchCursor for FallbackMorselCursor {
-    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
-        if self.batches.is_none() {
-            if let Some((signal, observed)) = self.morsel.pending_io_signal() {
-                return Ok(MorselPoll::PendingIo { signal, observed });
-            }
-            let mut queue = VecDeque::new();
-            self.source.read_morsel_streaming(
-                &self.morsel,
-                self.batch_size,
-                self.headroom,
-                &mut |batch| {
-                    queue.push_back(batch);
-                    Ok(true)
-                },
-            )?;
-            self.batches = Some(queue);
-        }
-        Ok(match self.batches.as_mut().unwrap().pop_front() {
-            Some(batch) => MorselPoll::Batch(batch),
-            None => MorselPoll::Done,
-        })
-    }
-}
-
-struct EagerVecCursor(VecDeque<RowVector>);
-
-impl MorselBatchCursor for EagerVecCursor {
-    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
-        Ok(match self.0.pop_front() {
-            Some(batch) => MorselPoll::Batch(batch),
-            None => MorselPoll::Done,
-        })
-    }
+enum MorselReader {
+    Cursor(Box<dyn MorselBatchCursor>),
+    Streaming {
+        morsel: IoMorsel,
+        prefetched: Option<Box<dyn Any + Send>>,
+        read_rows: usize,
+        headroom: usize,
+    },
 }
 
 enum ClaimedSplit {
@@ -291,54 +256,31 @@ pub(super) fn run_table_source<'a>(
         let read_rows = batch_size.min((headroom / scan_width).max(1));
         let planned_bytes = morsel.planned_scan_bytes();
 
-        let cursor: Box<dyn MorselBatchCursor> = if let Some(p) = prefetcher {
-            match p
-                .open_morsel_cursor(
-                    tbl_src.as_ref(),
-                    &morsel,
-                    &mut prefetched,
-                    read_rows,
-                    headroom,
-                )
-                .map_err(ExecError::from_io)?
-            {
-                Some(c) => c,
-                None => {
-                    let mut queue = VecDeque::new();
-                    p.read_morsel_streaming(
-                        tbl_src.as_ref(),
-                        &morsel,
-                        prefetched,
-                        read_rows,
-                        headroom,
-                        &mut |batch| {
-                            queue.push_back(batch);
-                            Ok(true)
-                        },
-                    )
-                    .map_err(ExecError::from_io)?;
-                    Box::new(EagerVecCursor(queue))
-                }
-            }
+        let cursor = if let Some(p) = prefetcher {
+            p.open_morsel_cursor(
+                tbl_src.as_ref(),
+                &morsel,
+                &mut prefetched,
+                read_rows,
+                headroom,
+            )
         } else {
-            match tbl_src
-                .open_morsel_cursor(&morsel, read_rows, headroom)
-                .map_err(ExecError::from_io)?
-            {
-                Some(c) => c,
-                None => Box::new(FallbackMorselCursor {
-                    source: Arc::clone(&tbl_src),
-                    morsel,
-                    batch_size: read_rows,
-                    headroom,
-                    batches: None,
-                }),
-            }
+            tbl_src.open_morsel_cursor(&morsel, read_rows, headroom)
+        }
+        .map_err(ExecError::from_io)?;
+        let reader = match cursor {
+            Some(cursor) => MorselReader::Cursor(cursor),
+            None => MorselReader::Streaming {
+                morsel,
+                prefetched,
+                read_rows,
+                headroom,
+            },
         };
 
         source_metrics.add_wall_ns(timer.stop());
         Ok(ActiveMorsel {
-            cursor,
+            reader,
             charge,
             sequence,
             timer,
@@ -377,6 +319,7 @@ pub(super) fn run_table_source<'a>(
     };
 
     let poll_active_morsel = |slot: &mut Option<ActiveMorsel>,
+                              prefetcher: Option<&mut Box<dyn LocalScanPrefetcher>>,
                               scratches: &mut [JoinProbeScratch],
                               sink: &mut DriverSink|
      -> exn::Result<MorselStep, ExecError> {
@@ -384,90 +327,130 @@ pub(super) fn run_table_source<'a>(
         let _scope = ctx.config.query_deadline.enter();
         let _budget = ctx.config.scan_byte_budget.enter();
         ctx.check_cancelled()?;
-        let poll = {
-            let _morsel = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel {
-                id: active.sequence,
-            });
-            let _scan = source_metrics.enter_compute("Scan", || 0);
-            active.timer.start();
-            let res = active.cursor.poll_next_batch();
-            source_metrics.add_wall_ns(active.timer.stop());
-            res.map_err(ExecError::from_io)?
+        let _morsel = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel {
+            id: active.sequence,
+        });
+        let stopped = || pipeline_limit_exhausted(steps) || sink_kind.branch_done();
+        let mut feed = |mut batch: RowVector| -> exn::Result<(), ExecError> {
+            ctx.check_cancelled()?;
+            if let Some(schema) = scan_schema_override
+                .as_ref()
+                .filter(|s| s.len() == batch.columns.len())
+            {
+                batch.schema = Arc::clone(schema);
+            }
+            if stopped() {
+                return Ok(());
+            }
+            let bytes = batch.decoded_bytes();
+            budget.observe_scan(batch.active_rows(), bytes);
+            active
+                .charge
+                .try_resize(bytes.saturating_sub(decoder_slot))?;
+            {
+                let _scan = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+                    operator: "Scan",
+                    instance: Some(source_metrics.profile_id()),
+                    rows: 0,
+                });
+                goose_ir::timeline::output(|| (batch.active_rows(), Some(bytes)));
+            }
+            source_metrics.add_output_bytes(bytes as u64);
+            source_metrics.add_rows_out(batch.active_rows() as u64);
+            source_metrics.add_batches_out(1);
+            let flow_bytes = ctx.flow_sampling_active().then_some(bytes as u64);
+            let processed = if steps.is_empty() {
+                crate::engine::steps::feed_sink_with_bytes(
+                    sink,
+                    batch,
+                    flow_bytes,
+                    Some(&mut active.charge),
+                    ctx,
+                )
+            } else {
+                crate::engine::steps::apply_steps_and_feed_with_fanout(
+                    batch,
+                    flow_bytes,
+                    steps,
+                    scratches,
+                    sink,
+                    ctx,
+                    cross_fanout.as_ref(),
+                )
+            };
+            active.charge.shrink(active.charge.bytes());
+            processed
         };
 
-        match poll {
-            MorselPoll::PendingIo { signal, observed } => Ok(MorselStep::Blocked(Some(
-                DriverTicket::from_io(signal, observed),
-            ))),
-            MorselPoll::Done => {
-                let done = slot.take().expect("active morsel");
-                retire_active_morsel(done);
-                Ok(MorselStep::FinishedMorsel)
-            }
-            MorselPoll::Batch(mut batch) => {
-                let processed = (|| -> exn::Result<(), ExecError> {
-                    ctx.check_cancelled()?;
-                    let _morsel =
-                        goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel {
-                            id: active.sequence,
-                        });
-                    if let Some(schema) = scan_schema_override
-                        .as_ref()
-                        .filter(|s| s.len() == batch.columns.len())
-                    {
-                        batch.schema = Arc::clone(schema);
+        active.timer.start();
+        match &mut active.reader {
+            MorselReader::Cursor(cursor) => {
+                let scan = source_metrics.enter_compute("Scan", || 0);
+                let poll = cursor.poll_next_batch();
+                source_metrics.add_wall_ns(active.timer.stop());
+                drop(scan);
+                match poll.map_err(ExecError::from_io)? {
+                    MorselPoll::PendingIo { signal, observed } => {
+                        return Ok(MorselStep::Blocked(Some(DriverTicket::from_io(
+                            signal, observed,
+                        ))));
                     }
-                    if pipeline_limit_exhausted(steps) || sink_kind.branch_done() {
-                        return Ok(());
+                    MorselPoll::Batch(batch) => {
+                        feed(batch)?;
+                        if !stopped() {
+                            return Ok(MorselStep::EmittedBatch);
+                        }
                     }
-                    let bytes = batch.decoded_bytes();
-                    budget.observe_scan(batch.active_rows(), bytes);
-                    active
-                        .charge
-                        .try_resize(bytes.saturating_sub(decoder_slot))?;
-                    {
-                        let _scan =
-                            goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
-                                operator: "Scan",
-                                instance: Some(source_metrics.profile_id()),
-                                rows: 0,
-                            });
-                        goose_ir::timeline::output(|| (batch.active_rows(), Some(bytes)));
-                    }
-                    source_metrics.add_output_bytes(bytes as u64);
-                    source_metrics.add_rows_out(batch.active_rows() as u64);
-                    source_metrics.add_batches_out(1);
-                    let flow_bytes = ctx.flow_sampling_active().then_some(bytes as u64);
-                    if steps.is_empty() {
-                        return crate::engine::steps::feed_sink_with_bytes(
-                            sink,
-                            batch,
-                            flow_bytes,
-                            Some(&mut active.charge),
-                            ctx,
-                        );
-                    }
-                    crate::engine::steps::apply_steps_and_feed_with_fanout(
-                        batch,
-                        flow_bytes,
-                        steps,
-                        scratches,
-                        sink,
-                        ctx,
-                        cross_fanout.as_ref(),
-                    )?;
-                    Ok(())
-                })();
-                active.charge.shrink(active.charge.bytes());
-                processed?;
-                if pipeline_limit_exhausted(steps) || sink_kind.branch_done() {
-                    let done = slot.take().expect("active morsel");
-                    retire_active_morsel(done);
-                    return Ok(MorselStep::LimitReached);
+                    MorselPoll::Done => {}
                 }
-                Ok(MorselStep::EmittedBatch)
+            }
+            MorselReader::Streaming {
+                morsel,
+                prefetched,
+                read_rows,
+                headroom,
+            } => {
+                if let Some((signal, observed)) = morsel.pending_io_signal() {
+                    return Ok(MorselStep::Blocked(Some(DriverTicket::from_io(
+                        signal, observed,
+                    ))));
+                }
+                // A callback source cannot resume. Process each batch in place and
+                // stop the decoder as soon as the consumer finishes or fails.
+                let mut failure = None;
+                let mut scan = Some(source_metrics.enter_compute("Scan", || 0));
+                let mut emit = |batch| {
+                    source_metrics.add_wall_ns(active.timer.stop());
+                    drop(scan.take());
+                    failure = feed(batch).err();
+                    scan = Some(source_metrics.enter_compute("Scan", || 0));
+                    active.timer.start();
+                    Ok(failure.is_none() && !stopped())
+                };
+                let result = match prefetcher {
+                    Some(p) => p.read_morsel_streaming(
+                        tbl_src.as_ref(),
+                        morsel,
+                        prefetched.take(),
+                        *read_rows,
+                        *headroom,
+                        &mut emit,
+                    ),
+                    None => tbl_src.read_morsel_streaming(morsel, *read_rows, *headroom, &mut emit),
+                };
+                source_metrics.add_wall_ns(active.timer.stop());
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                result.map_err(ExecError::from_io)?;
             }
         }
+        retire_active_morsel(slot.take().expect("active morsel"));
+        Ok(if stopped() {
+            MorselStep::LimitReached
+        } else {
+            MorselStep::FinishedMorsel
+        })
     };
 
     let morsels = match morsels {
@@ -532,7 +515,7 @@ pub(super) fn run_table_source<'a>(
                         )?);
                     }
 
-                    match poll_active_morsel(active, &mut state.scratches, &mut state.sink)? {
+                    match poll_active_morsel(active, None, &mut state.scratches, &mut state.sink)? {
                         MorselStep::EmittedBatch => return Ok(true),
                         MorselStep::LimitReached => return Ok(false),
                         MorselStep::Blocked(ticket) => {
@@ -596,7 +579,12 @@ pub(super) fn run_table_source<'a>(
                         None,
                     )?);
                 }
-                match poll_active_morsel(active, &mut state.scratches, &mut state.sink)? {
+                match poll_active_morsel(
+                    active,
+                    prefetcher.as_mut(),
+                    &mut state.scratches,
+                    &mut state.sink,
+                )? {
                     MorselStep::EmittedBatch => return Ok(true),
                     MorselStep::LimitReached => return Ok(false),
                     MorselStep::Blocked(ticket) => {
@@ -856,7 +844,12 @@ pub(super) fn run_table_source<'a>(
                     )?);
                 }
 
-                match poll_active_morsel(active, &mut state.scratches, &mut state.sink)? {
+                match poll_active_morsel(
+                    active,
+                    guard.prefetcher.as_mut(),
+                    &mut state.scratches,
+                    &mut state.sink,
+                )? {
                     MorselStep::EmittedBatch => return Ok(true),
                     MorselStep::LimitReached => {
                         guard.finished = true;
