@@ -872,9 +872,9 @@ fn sliding_segment_tree_matches_agg_slot_across_all_combinable_ops() {
             let b = (i + 13).min(n);
             let got = tree.query_scalar(a, b, &spec).unwrap();
             let mut slot = AggSlot::new(&spec);
-            for r in a..b {
-                if sel.is_selected(r) {
-                    slot.add_scalar(&int_vals[r]);
+            for (offset, val) in int_vals[a..b].iter().enumerate() {
+                if sel.is_selected(a + offset) {
+                    slot.add_scalar(val);
                 }
             }
             let expected = slot.finalize(&spec.output_type).unwrap();
@@ -915,8 +915,8 @@ fn sliding_segment_tree_matches_agg_slot_across_all_combinable_ops() {
             let b = (i + 5).min(n);
             let got = tree.query_scalar(a, b, &spec).unwrap();
             let mut slot = AggSlot::new(&spec);
-            for r in a..b {
-                slot.add_scalar(&bool_vals[r]);
+            for val in &bool_vals[a..b] {
+                slot.add_scalar(val);
             }
             let expected = slot.finalize(&spec.output_type).unwrap();
             assert_eq!(got, expected, "{func:?} frame [{a}..{b})");
@@ -963,8 +963,8 @@ fn sliding_segment_tree_matches_agg_slot_across_all_combinable_ops() {
             for (a, b) in [(i, i + 1), (i.saturating_sub(25), (i + 25).min(n))] {
                 let got = tree.query_scalar(a, b, &spec).unwrap();
                 let mut slot = AggSlot::new(&spec);
-                for r in a..b {
-                    slot.add_scalar(&flt_vals[r]);
+                for val in &flt_vals[a..b] {
+                    slot.add_scalar(val);
                 }
                 let expected = slot.finalize(&spec.output_type).unwrap();
                 compare_values(
