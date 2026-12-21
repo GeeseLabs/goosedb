@@ -734,9 +734,12 @@ fn execute_uncorrelated_single_build(
     }
     let (source, mut steps) = decompose_pipeline(right, ctx, vec![])?;
     let ordered = right.produces_ordered_rows()
-        && !steps
-            .iter()
-            .any(|s| matches!(s, StreamStep::HashJoinProbe { .. }));
+        && !steps.iter().any(|s| {
+            matches!(
+                s,
+                StreamStep::HashJoinProbe { .. } | StreamStep::CandidateJoin(_)
+            )
+        });
     steps.push(StreamStep::Limit {
         ordered_input: ordered,
         op: LimitOp::new(0, Some(2), OperatorMetrics::new_arc()),

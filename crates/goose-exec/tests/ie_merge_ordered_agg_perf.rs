@@ -3020,6 +3020,258 @@ fn reg_r2_p1_1_multicore_declined_merge_join_runs_parallel_hash_join_drivers() {
 }
 
 // =============================================================================
+// 4d. Audit R3 Regression Tests (BuildSide::Left exclusion + Limit ordered_input)
+// =============================================================================
+
+#[test]
+fn reg_r3_1_build_side_left_declines_merge_join_order_and_keeps_outer_sort() {
+    use goose_exec::planner::LeftBuild;
+
+    let l_schema = Schema::new(vec![
+        Field::new("lk", DataType::Int64, false),
+        Field::new("lv", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let r_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false),
+        Field::new("rv", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let l_batch = RowVector::new(
+        Arc::new(l_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(1..=16i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(1..=16i64)
+                    .map(|k| ScalarValue::Int64(k * 10))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let r_batch = RowVector::new(
+        Arc::new(r_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(1..=16i64)
+                    .filter(|k| k % 2 == 0)
+                    .map(ScalarValue::Int64)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(1..=16i64)
+                    .filter(|k| k % 2 == 0)
+                    .map(|k| ScalarValue::Int64(k * 100))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "r3_l".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "r3_l",
+                l_schema.clone(),
+                vec![l_batch],
+            )) as Arc<dyn TableSource>,
+        ),
+        (
+            "r3_r".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "r3_r",
+                r_schema.clone(),
+                vec![r_batch],
+            )) as Arc<dyn TableSource>,
+        ),
+    ]);
+
+    // `BuildSide::Left(LeftBuild::Membership)` intercepts in `decompose.rs` as a reversed semi
+    // join, so `compatible_merge_join_order()` MUST decline it and keep outer `Sort(lk DESC)`!
+    let plan = PhysicalPlan::Sort {
+        input: Box::new(PhysicalPlan::HashJoin {
+            build_side: BuildSide::Left(LeftBuild::Membership {
+                keys: vec![(0, "lk".to_owned())],
+                base: 16,
+                replay_bytes: 512,
+            }),
+            left: Box::new(PhysicalPlan::Sort {
+                input: Box::new(scan_plan("r3_l", &l_schema)),
+                exprs: vec![SortExpr::new(col_ref(l_schema.field(0)), false, false)],
+            }),
+            right: Box::new(PhysicalPlan::Sort {
+                input: Box::new(scan_plan("r3_r", &r_schema)),
+                exprs: vec![SortExpr::new(col_ref(r_schema.field(0)), false, false)],
+            }),
+            join_type: JoinType::LeftSemi,
+            on: vec![(col_ref(l_schema.field(0)), col_ref(r_schema.field(0)))],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: l_schema.clone(),
+            output_projection: None,
+        }),
+        exprs: vec![SortExpr::new(col_ref(l_schema.field(0)), false, false)],
+    };
+    let cfg = ExecutionConfig::default().with_num_drivers(4);
+    let (out, prof) =
+        execute_physical_plan(&plan, &ExecutionContext::local(&cfg, &catalog)).unwrap();
+    assert_eq!(
+        profile_op_name(&prof.root),
+        "SortExec",
+        "BuildSide::Left must NOT claim SortMergeJoin order or bypass outer Sort"
+    );
+    assert!(!profile_has_operator(&prof.root, "SortMergeJoinExec"));
+    let ks: Vec<ScalarValue> = collect_rows(&out)
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect();
+    let expected: Vec<ScalarValue> = (1..=16i64)
+        .rev()
+        .filter(|k| k % 2 == 0)
+        .map(ScalarValue::Int64)
+        .collect();
+    assert_eq!(ks, expected);
+}
+
+#[test]
+fn reg_r3_2_unordered_limit_over_hash_join_probe_clears_ordered_input_and_stays_parallel() {
+    use std::sync::atomic::AtomicBool;
+
+    use goose_exec::test_utils::distributed::protocol::wire::OutgoingExchange;
+    use goose_exec::test_utils::distributed::shuffle::transport;
+    use goose_exec::test_utils::distributed::shuffle::with_streaming_shuffle_with_transport;
+    use goose_exec::test_utils::engine::execute_streaming_stage;
+
+    let l_schema = Schema::new(vec![
+        Field::new("lk", DataType::Int64, false),
+        Field::new("lv", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let r_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false),
+        Field::new("rv", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let mut l_batches = Vec::new();
+    let mut r_batches = Vec::new();
+    for bi in 0..8usize {
+        let ks: Vec<ScalarValue> = (0..64)
+            .map(|i| ScalarValue::Int64((bi * 64 + i) as i64))
+            .collect();
+        let vs: Vec<ScalarValue> = (0..64)
+            .map(|i| ScalarValue::Int64((bi * 64 + i) as i64 * 5))
+            .collect();
+        l_batches.push(
+            RowVector::new(
+                Arc::new(l_schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+        r_batches.push(
+            RowVector::new(
+                Arc::new(r_schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "r3l_l".to_owned(),
+            Arc::new(MemoryTableSource::new("r3l_l", l_schema.clone(), l_batches))
+                as Arc<dyn TableSource>,
+        ),
+        (
+            "r3l_r".to_owned(),
+            Arc::new(MemoryTableSource::new("r3l_r", r_schema.clone(), r_batches))
+                as Arc<dyn TableSource>,
+        ),
+    ]);
+    let mut joined_fields = l_schema.fields.clone();
+    joined_fields.extend(r_schema.fields.iter().cloned());
+    let joined_schema = Schema::new(joined_fields);
+
+    // `Limit` over a `HashJoin` whose left is sorted ASC and right is unsorted -> stays on
+    // parallel `HashJoinProbe`, so `Limit.ordered_input` MUST be cleared and drivers > 1!
+    let plan = PhysicalPlan::Limit {
+        input: Box::new(PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: Box::new(PhysicalPlan::Sort {
+                input: Box::new(scan_plan("r3l_l", &l_schema)),
+                exprs: vec![SortExpr::new(col_ref(l_schema.field(0)), true, false)],
+            }),
+            right: Box::new(scan_plan("r3l_r", &r_schema)),
+            join_type: JoinType::Inner,
+            on: vec![(col_ref(l_schema.field(0)), col_ref(r_schema.field(0)))],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: joined_schema,
+            output_projection: None,
+        }),
+        skip: 0,
+        fetch: Some(256),
+    };
+
+    let mut out = OutgoingExchange::for_targets(
+        1,
+        goose_ir::Partitioning::Hash(vec![col_ref(l_schema.field(0))], 4),
+        vec!["127.0.0.1:9001".into(), "127.0.0.1:9002".into()],
+        4,
+        None,
+        goose_exec::ShuffleWireCompression::Never,
+    );
+    out.attempt = Some(1);
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(4)
+        .with_batch_size(64);
+    let ctx = ExecutionContext::local(&cfg, &catalog);
+    let cancelled = AtomicBool::new(false);
+    let pool = MemoryPool::unbounded();
+    let (profile, stats, _) = with_streaming_shuffle_with_transport(
+        &out,
+        100,
+        &cancelled,
+        transport(usize::MAX, &pool, None, Some(&|_, _, _| Ok(()))),
+        |stream| execute_streaming_stage(&plan, &ctx, stream),
+    )
+    .unwrap();
+    assert!(!profile_node_has_operator(&profile, "SortMergeJoinExec"));
+    let schedule = profile
+        .metrics
+        .output_schedule
+        .as_ref()
+        .expect("streaming stage records output_schedule");
+    assert_eq!(
+        schedule.ordered_runs, 0,
+        "unordered Limit over HashJoinProbe must NOT lock pipeline to ordered=true"
+    );
+    assert!(
+        schedule.requested > 1,
+        "unordered Limit over HashJoinProbe must keep parallel drivers > 1 (got requested={})",
+        schedule.requested
+    );
+    let total_rows: u64 = stats.iter().map(|s| s.rows).sum();
+    assert_eq!(total_rows, 256);
+}
+
+// =============================================================================
 // 5. Release Performance Benchmarks (`cargo test --release -- --ignored --nocapture`)
 // =============================================================================
 

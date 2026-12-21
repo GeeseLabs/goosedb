@@ -71,6 +71,8 @@ pub(super) fn decompose_for_sink<'plan>(
         // scan filters on the ordinary pipeline, including mandatory elisions.
         if runtime_filters.is_empty()
             && !crossed_mark
+            && !ctx.require_merge_join_order
+            && plan.ie_join_plan().is_none()
             && let PhysicalPlan::HashJoin {
                 build_side: crate::planner::BuildSide::Left(build),
                 join_type,
@@ -504,6 +506,7 @@ pub(super) fn decompose_for_sink<'plan>(
     }
 
     if let Some(prepared) = copartitioned_plan {
+        clear_ordered_limit_after_unordered_join(&mut steps);
         let source = super::copartitioned_join::build_copartitioned_agg_join(prepared, ctx)?;
         return Ok((source, steps));
     }
@@ -519,24 +522,31 @@ pub(super) fn decompose_for_sink<'plan>(
         if let Some(step) = step {
             steps.insert(0, step);
         }
+        clear_ordered_limit_after_unordered_join(&mut steps);
         return Ok((source, steps));
     }
     // A table sink consumes the sort exactly once, including through projections.
     if table_sink && matches!(plan, PhysicalPlan::Sort { .. }) && runtime_filters.is_empty() {
         let root = crate::engine::RootBatches::open(plan, ctx, &mut None)?;
         let profile = root.profile;
-        let source = PipelineSource::Materialized {
-            batches: root.rows,
-            schema: plan.schema(),
-            metrics: root.sort_metrics.expect("sort metrics"),
-            preserved_metrics: None,
-            profile_kind: profile.kind,
-            rf_meta: profile.rf_meta,
-            name: profile.operator,
-            children_profiles: profile.children,
+        let source = if let Some(metrics) = root.sort_metrics {
+            PipelineSource::Materialized {
+                batches: root.rows,
+                schema: plan.schema(),
+                metrics,
+                preserved_metrics: None,
+                profile_kind: profile.kind,
+                rf_meta: profile.rf_meta,
+                name: profile.operator,
+                children_profiles: profile.children,
+            }
+        } else {
+            PipelineSource::replay(root.rows, plan.schema(), profile)
         };
+        clear_ordered_limit_after_unordered_join(&mut steps);
         return Ok((source, steps));
     }
+    clear_ordered_limit_after_unordered_join(&mut steps);
     let source = build_pipeline_source(
         plan,
         &mut steps,
@@ -547,6 +557,24 @@ pub(super) fn decompose_for_sink<'plan>(
         ctx,
     )?;
     Ok((source, steps))
+}
+
+/// Clears `ordered_input` on any `StreamStep::Limit` positioned above an unordered parallel join
+/// step (`HashJoinProbe` or `CandidateJoin`), preventing `stage.rs` from locking the pipeline to
+/// `drivers = 1` when multi-core gating kept a parallel join probe.
+fn clear_ordered_limit_after_unordered_join(steps: &mut [StreamStep]) {
+    let mut saw_unordered_join = false;
+    for step in steps {
+        match step {
+            StreamStep::HashJoinProbe { .. } | StreamStep::CandidateJoin(_) => {
+                saw_unordered_join = true;
+            }
+            StreamStep::Limit { ordered_input, .. } if saw_unordered_join => {
+                *ordered_input = false;
+            }
+            _ => {}
+        }
+    }
 }
 
 fn is_unfiltered_scan_side(mut plan: &PhysicalPlan) -> bool {

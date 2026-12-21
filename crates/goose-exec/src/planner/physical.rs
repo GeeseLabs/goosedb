@@ -661,6 +661,7 @@ impl PhysicalPlan {
         Vec<crate::operators::merge_join::MergeKeyOrder>,
     )> {
         let Self::HashJoin {
+            build_side,
             left,
             right,
             join_type,
@@ -680,6 +681,7 @@ impl PhysicalPlan {
                 | JoinType::LeftSemi
                 | JoinType::LeftAnti
         ) || on.is_empty()
+            || matches!(build_side, BuildSide::Left(_))
             || self.ie_join_plan().is_some()
         {
             return None;
