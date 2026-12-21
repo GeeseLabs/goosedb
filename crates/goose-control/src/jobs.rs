@@ -1221,6 +1221,13 @@ impl JobManager {
                 "Invalid result_mode",
             )));
         }
+        if req.result_mode.as_deref() == Some("spill_parquet")
+            && self.options.job_store_tier == JobStoreTier::Memory
+        {
+            exn::bail!(ControlError::invalid_request(
+                "spill_parquet requires a scratch or object-store job store"
+            ));
+        }
         let mut job = JobRecord::new(id, req);
         job.state_id = self.state_id().map(str::to_owned);
         job.owner_subject = control.principal.subject.clone();
@@ -1346,11 +1353,14 @@ impl JobManager {
             self.store.update(&job)?;
             return Ok((job, None));
         };
-        let timer = |delay: Duration, reason: StopReason| {
+        let timer = |delay: Duration, reason: StopReason, stream: Option<Arc<live::LiveArrow>>| {
             let manager = Arc::downgrade(self);
             let id = job.job_id.clone();
             runtime()
                 .spawn(control.global.scope(async move {
+                    if let Some(stream) = stream {
+                        stream.wait_ready().await;
+                    }
                     tokio::time::sleep(delay).await;
                     if let Some(manager) = manager.upgrade() {
                         let timed_out = id.clone();
@@ -1372,13 +1382,14 @@ impl JobManager {
         let entry = active
             .get_mut(&job.job_id)
             .expect("reserved job remains active until publication");
-        entry.timer = timeout.map(|ms| timer(Duration::from_millis(ms), StopReason::Timeout));
-        if entry.live.is_some() {
-            entry.attach_timer = Some(timer(
+        entry.timer = timeout.map(|ms| timer(Duration::from_millis(ms), StopReason::Timeout, None));
+        entry.attach_timer = entry.live.clone().map(|stream| {
+            timer(
                 self.options.stream_attach_timeout,
                 StopReason::Unattached,
-            ));
-        }
+                Some(stream),
+            )
+        });
         if entry.pending_key.take().is_some() {
             self.preflight_finished.notify_all();
         }
@@ -1447,6 +1458,16 @@ impl JobManager {
         }
         self.store.get(id).map(|job| self.live_record(job))
     }
+
+    fn take_attempt(&self, id: &str) -> Option<Arc<Mutex<DurableAttempt>>> {
+        self.active.lock().get_mut(id)?.attempt.take()
+    }
+
+    pub(crate) fn discard_attempt(&self, id: &str) {
+        // Remote writer cleanup may block on storage. Release the active lock first.
+        drop(self.take_attempt(id));
+    }
+
     /// Each physical attempt starts with an empty unpublished writer. Dropping an
     /// earlier failed attempt releases both inline batches and scratch files.
     pub(crate) fn root_output(
@@ -1932,8 +1953,8 @@ impl JobManager {
         mut req: JobRequest,
     ) -> exn::Result<QueryPreview, ControlError> {
         let _context = control.global.enter();
-        let _tenant = control.enter_tenant();
         let control = Self::session_for_request(control, &mut req);
+        let _tenant = control.enter_tenant();
         let _limits = control.enter_inspection_limits(req.limits.timeout_ms);
         let deadline = goose_vector::QueryDeadline::current();
         if deadline.remaining_ms() == Some(0) {
@@ -1970,6 +1991,7 @@ impl JobManager {
     ) -> exn::Result<JobRecord, ControlError> {
         let _context = control.global.enter();
         let control = Self::session_for_request(&control, &mut req);
+        let _tenant = control.enter_tenant();
         let (bound, checks) = self.check_request(&control, &req)?;
         let capture_final_read =
             req.result_mode.as_deref() != Some("stream_arrow") && checks.last() == Some(&true);
@@ -2014,6 +2036,7 @@ impl JobManager {
     ) -> exn::Result<QueryExecutionResponse, ControlError> {
         let mut req = JobRequest::sql(sql);
         req.tenant = control.tenant();
+        let _tenant = req.tenant.enter();
         let (record, _reservation) = self.reserve(control, &req, |job| {
             job.stage_execution_mode = Some(
                 control
@@ -2171,11 +2194,7 @@ impl JobManager {
             }
             let mut q = execute(last, max_rows, id)?;
             q.referenced_tables.get_or_insert_default().extend(sources);
-            let attempt = self
-                .active
-                .lock()
-                .get_mut(id)
-                .and_then(|a| a.attempt.take());
+            let attempt = self.take_attempt(id);
             let mut bytes = q.batches.iter().map(|b| b.logical_byte_size()).sum();
             let uri = if let Some(stream) = &live {
                 for batch in &q.batches {

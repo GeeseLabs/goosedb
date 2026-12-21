@@ -254,15 +254,15 @@ impl ControlPlane {
                     | SqlStatement::CreateTable { name, .. } => Some(name.clone()),
                     _ => None,
                 };
-                let label = match &direct {
-                    SqlStatement::CreateTable { .. } => "CreateTable",
-                    SqlStatement::DropTable { .. } => "DropTable",
-                    SqlStatement::CreateView { .. } => "CreateView",
-                    SqlStatement::DropView { .. } => "DropView",
-                    SqlStatement::ShowViews => "ShowViews",
-                    SqlStatement::ShowTables => "ShowTables",
-                    SqlStatement::DescribeTable { .. } => "DescribeTable",
-                    _ => "NoOp",
+                let (label, mutates_catalog) = match &direct {
+                    SqlStatement::CreateTable { .. } => ("CreateTable", true),
+                    SqlStatement::DropTable { .. } => ("DropTable", true),
+                    SqlStatement::CreateView { .. } => ("CreateView", true),
+                    SqlStatement::DropView { .. } => ("DropView", true),
+                    SqlStatement::ShowViews => ("ShowViews", false),
+                    SqlStatement::ShowTables => ("ShowTables", false),
+                    SqlStatement::DescribeTable { .. } => ("DescribeTable", false),
+                    _ => ("NoOp", false),
                 };
                 self.validate_purge(&state, &direct)?;
                 let (output, paths) = state.session.track_storage_commits(|session| {
@@ -273,10 +273,7 @@ impl ControlPlane {
                         // Registration stamps belong to the previous source.
                         state.registrations.remove(name);
                     }
-                    if matches!(
-                        label,
-                        "CreateTable" | "DropTable" | "CreateView" | "DropView"
-                    ) {
+                    if mutates_catalog {
                         state.memory_epoch = state.memory_epoch.wrapping_add(1);
                     }
                 }
@@ -291,7 +288,7 @@ impl ControlPlane {
                 else {
                     unreachable!("Direct DDL and metadata return rows");
                 };
-                (schema, batches, label, 0, false)
+                (schema, batches, label, 0, mutates_catalog)
             }
         };
         let (mut response, update) = self.finish_direct_response(

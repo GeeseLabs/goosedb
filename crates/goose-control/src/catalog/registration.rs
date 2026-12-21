@@ -286,7 +286,10 @@ impl ControlCatalog {
             )
             .map_err(ControlError::from_io)?,
         );
-        let metadata = metadata_stamp_location(location, src.object_store(), &credentials)?;
+        let metadata = match src.metadata_location() {
+            Some(path) => metadata_stamp_location(path, src.object_store(), &credentials)?,
+            None => None,
+        };
         self.commit_iceberg_source(
             name_s,
             location.to_owned(),
@@ -357,6 +360,9 @@ impl ControlCatalog {
     ) -> exn::Result<TableRecord, ControlError> {
         self.check_read_location(location)?;
         let credentials = self.scope_credentials(credentials);
+        // Pin the local generation before opening. A replacement during or after open
+        // must never let a pinned reader populate the replacement's cache entry.
+        let revision = crate::result_cache::local_goose_revision(location);
         let source = goose_io::BuiltinFileFormat::Goose
             .open(
                 &name,
@@ -378,6 +384,7 @@ impl ControlCatalog {
             Arc::clone(&source),
             goose,
             credentials,
+            revision,
         ))
     }
 
@@ -388,8 +395,9 @@ impl ControlCatalog {
         source_arc: Arc<dyn goose_io::TableSource>,
         source: &goose_io::GooseTableSource,
         credentials: goose_io::credentials::StorageCredentials,
+        revision: Option<String>,
     ) -> TableRecord {
-        let record = TableRecord::new(
+        let mut record = TableRecord::new(
             name.clone(),
             TableKind::Goose,
             location.to_owned(),
@@ -398,6 +406,9 @@ impl ControlCatalog {
             source.schema(),
         )
         .with_source_stats(source);
+        if let Some(revision) = revision {
+            record.revision = revision;
+        }
         let options = source.write_options().to_sink_options();
         state.session.register_table_with_sink_target(
             &name,

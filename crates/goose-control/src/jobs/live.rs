@@ -175,15 +175,18 @@ impl LiveArrow {
             cancel,
         }
     }
+    pub(super) async fn wait_ready(&self) {
+        self.ready.wait().await;
+    }
     pub async fn wait(&self, timeout: Duration) {
-        let _ = tokio::time::timeout(timeout, self.ready.wait()).await;
+        let _ = tokio::time::timeout(timeout, self.wait_ready()).await;
     }
     pub fn may_retry(&self) -> bool {
         !self.published.load(Ordering::Acquire) && matches!(*self.cursor.lock(), Cursor::Pending(_))
     }
     pub fn cancel_unattached(&self) -> bool {
-        let _cursor = self.cursor.lock();
-        if self.published.load(Ordering::Acquire) {
+        let cursor = self.cursor.lock();
+        if !matches!(*cursor, Cursor::Ready(_)) {
             return false;
         }
         self.cancel.store(true, Ordering::Release);

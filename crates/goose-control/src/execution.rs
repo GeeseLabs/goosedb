@@ -250,6 +250,13 @@ impl ControlPlane {
         let read_only = goose_sql::validate_read_only_sql(sql).is_ok();
         let evicted_workers = std::cell::Cell::new(0);
         let checkpoint = scan_budget.checkpoint();
+        let prepare_retry = || {
+            // A cache hit can complete the retry without ever installing a new root output.
+            if track_job {
+                self.jobs.discard_attempt(job_id);
+            }
+            scan_budget.restore_checkpoint(&checkpoint);
+        };
         let previous_stages = scan_budget.stage_progress().1;
         let stage_mode = self.catalog.read_session().config().stage_execution_mode;
         // An attached cursor may already have delivered rows from this attempt.
@@ -375,7 +382,7 @@ impl ControlPlane {
                             "job_id":job_id,"decision":"retry_transport"
                         })
                     });
-                    scan_budget.restore_checkpoint(&checkpoint);
+                    prepare_retry();
                     return attempt(ExecutionDispatch::Auto, None, None, &mut chosen_route);
                 }
                 return result;
@@ -564,7 +571,7 @@ impl ControlPlane {
                             "job_id":job_id,"decision":"retry_with_pool","error_code":err.code.as_str(),"requested_workers":next
                         })
                     });
-                    scan_budget.restore_checkpoint(&checkpoint);
+                    prepare_retry();
                     let (_, retry_res) = acquire_fixed(
                         next,
                         None,
@@ -1703,8 +1710,11 @@ impl ControlPlane {
                 } else {
                     Some(batches.clone())
                 };
-                if let Some(cb) = cache_batches {
-                    let approx_bytes = crate::result_cache::batches_approx_bytes(&cb);
+                if let Some(cb) = cache_batches
+                    && let approx_bytes =
+                        crate::result_cache::entry_approx_bytes(&cb, &out_schema, &response)
+                    && approx_bytes <= self.result_cache.max_entry_bytes()
+                {
                     self.result_cache.insert(
                         key,
                         crate::result_cache::CachedQueryResult {
@@ -1720,20 +1730,7 @@ impl ControlPlane {
                         },
                     );
                 } else {
-                    self.result_cache.insert(
-                        key,
-                        crate::result_cache::CachedQueryResult {
-                            schema: out_schema.clone(),
-                            batches: Vec::new(),
-                            total_rows: response.total_rows,
-                            approx_bytes: self.result_cache.max_entry_bytes().saturating_add(1),
-                            referenced_tables: response.referenced_tables.clone(),
-                            logical_plan: String::new(),
-                            optimized_plan: String::new(),
-                            physical_plan: String::new(),
-                            profile: None,
-                        },
-                    );
+                    self.result_cache.record_oversized_skip();
                 }
             }
             response.schema = out_schema;
