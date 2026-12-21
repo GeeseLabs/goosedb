@@ -542,8 +542,15 @@ pub(super) fn join_edge(
         join_type,
         JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
     );
+    let broadcast_limit = goose_ir::stats::effective_broadcast_threshold(
+        env.config.aqe_broadcast_join_threshold_bytes,
+        env.effective_worker_memory_limit_bytes(),
+        env.worker_addrs.len(),
+    )
+    .min(env.replication_budget());
     let can_broadcast = env.config.aqe_enabled && env.worker_addrs.len() > 1 && !keep;
     let left_can_broadcast = can_broadcast
+        && broadcast_limit > 0
         && matches!(
             join_type,
             JoinType::Inner | JoinType::Right | JoinType::RightSemi
@@ -628,18 +635,21 @@ pub(super) fn join_edge(
     // Symmetric left-side runtime broadcast promotion for `Right`, `RightSemi`, and left-smaller
     // `Inner` joins when both inputs are hash exchanges.
     if lh && rh && left_can_broadcast {
+        let left_filtered = crate::planner::cardinality::plan_has_filter_or_reduction(left);
+        let right_filtered = crate::planner::cardinality::plan_has_filter_or_reduction(right);
         let prefer_left = matches!(join_type, JoinType::Right | JoinType::RightSemi) || {
-            let l_est =
-                crate::planner::cardinality::estimated_filter_rows(left, env.stages.catalog)
-                    .map(|r| r * left.schema().nominal_row_bytes().max(1) as f64);
-            let r_est =
-                crate::planner::cardinality::estimated_filter_rows(right, env.stages.catalog)
-                    .map(|r| r * right.schema().nominal_row_bytes().max(1) as f64);
-            match (l_est, r_est) {
-                (Some(lb), Some(rb)) => lb < rb,
-                _ => {
-                    crate::planner::cardinality::plan_has_filter_or_reduction(left)
-                        && !crate::planner::cardinality::plan_has_filter_or_reduction(right)
+            if right_filtered && !left_filtered {
+                false
+            } else {
+                let l_est =
+                    crate::planner::cardinality::estimated_filter_rows(left, env.stages.catalog)
+                        .map(|r| r * left.schema().nominal_row_bytes().max(1) as f64);
+                let r_est =
+                    crate::planner::cardinality::estimated_filter_rows(right, env.stages.catalog)
+                        .map(|r| r * right.schema().nominal_row_bytes().max(1) as f64);
+                match (l_est, r_est) {
+                    (Some(lb), Some(rb)) => lb < rb && lb <= broadcast_limit as f64,
+                    _ => left_filtered && !right_filtered,
                 }
             }
         };
@@ -686,18 +696,39 @@ pub(super) fn join_edge(
             .then_some(edge);
     }
 
-    let broadcast_limit = goose_ir::stats::effective_broadcast_threshold(
-        env.config.aqe_broadcast_join_threshold_bytes,
-        env.effective_worker_memory_limit_bytes(),
-        env.worker_addrs.len(),
-    )
-    .min(env.replication_budget());
+    // Let a tiny selective probe prune a nested broadcast build before considering
+    // low-confidence broadcast-to-hash fallback.
+    if is_broadcast(right)
+        && !keep
+        && env.worker_addrs.len() > 1
+        && (preserved || *join_type == JoinType::Inner)
+    {
+        let threshold = env
+            .config
+            .aqe_target_stage_bytes_per_worker
+            .saturating_mul(env.worker_addrs.len() as u64);
+        if let Some((slot, keys, targets)) = join_filter::reversed_broadcast_targets(
+            left,
+            right,
+            on,
+            null_equals_null,
+            filter.as_ref(),
+            env.stages.catalog,
+            threshold,
+        ) {
+            let key = goose_ir::col_ref(left.schema().field(slot as usize));
+            let mut edge = JoinEdge::new(true, keys, targets, false, false);
+            edge.partition = Some(Partitioning::Hash(vec![key], env.worker_addrs.len()));
+            return Some(edge);
+        }
+    }
 
     // Low-confidence static broadcast on the right side: run the build as a hash exchange on the
     // join keys and either promote back to broadcast (inlining the probe) when small, or keep
     // partitioned hash shuffle in-place when runtime output exceeds the broadcast threshold.
     if is_broadcast(right)
         && can_broadcast
+        && broadcast_limit > 0
         && !is_broadcast(left)
         && !plan_has_single_or_ordered(left)
         && !crate::operators::hash_join::emits_build_after_probe(*join_type)
@@ -819,26 +850,6 @@ pub(super) fn join_edge(
 
     if !is_broadcast(right) {
         return None;
-    }
-    if !keep && env.worker_addrs.len() > 1 && (preserved || *join_type == JoinType::Inner) {
-        let threshold = env
-            .config
-            .aqe_target_stage_bytes_per_worker
-            .saturating_mul(env.worker_addrs.len() as u64);
-        if let Some((slot, keys, targets)) = join_filter::reversed_broadcast_targets(
-            left,
-            right,
-            on,
-            null_equals_null,
-            filter.as_ref(),
-            env.stages.catalog,
-            threshold,
-        ) {
-            let key = goose_ir::col_ref(left.schema().field(slot as usize));
-            let mut edge = JoinEdge::new(true, keys, targets, false, false);
-            edge.partition = Some(Partitioning::Hash(vec![key], env.worker_addrs.len()));
-            return Some(edge);
-        }
     }
     if right_can_filter
         && let Some((keys, targets)) = join_filter::broadcast_targets(
