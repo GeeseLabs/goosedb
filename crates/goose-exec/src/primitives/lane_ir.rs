@@ -517,6 +517,7 @@ pub unsafe fn eval_tile(
     regs: &mut TileRegisterFile,
 ) -> TileOutcome {
     debug_assert!(tile_len <= TILE_LANES);
+    let tile_len = tile_len.min(TILE_LANES);
     let mut active_mask = tile_mask_for_len(tile_len);
     let mut mask_stack = [0u64; MAX_MASK_STACK];
     let mut mask_sp = 0usize;
@@ -610,54 +611,77 @@ pub unsafe fn eval_tile(
                 regs.valid[d] = vmask;
                 match ty {
                     LaneType::I64 => {
+                        let al = regs.lo[l];
+                        let ar = regs.lo[r];
+                        let dst = &mut regs.lo[d];
                         if !checked {
                             for i in 0..tile_len {
-                                regs.lo[d][i] = (regs.lo[l][i] as i64)
-                                    .wrapping_add(regs.lo[r][i] as i64)
-                                    as u64;
+                                dst[i] = (al[i] as i64).wrapping_add(ar[i] as i64) as u64;
                             }
                         } else {
+                            // Two's-complement bitmask overflow accumulation unlocks SIMD vpaddq.
+                            let mut ov_sign = 0u64;
                             for i in 0..tile_len {
-                                let (res, ov) =
-                                    (regs.lo[l][i] as i64).overflowing_add(regs.lo[r][i] as i64);
-                                regs.lo[d][i] = res as u64;
-                                if ov {
-                                    record_err(
-                                        &mut err_mask,
-                                        &mut err_kind,
-                                        i,
-                                        vmask,
-                                        KernelErrorKind::Overflow,
-                                    );
+                                let a = al[i];
+                                let b = ar[i];
+                                let s = a.wrapping_add(b);
+                                dst[i] = s;
+                                ov_sign |= (s ^ a) & (s ^ b);
+                            }
+                            if (ov_sign as i64) < 0 {
+                                for i in 0..tile_len {
+                                    if (al[i] as i64).overflowing_add(ar[i] as i64).1 {
+                                        record_err(
+                                            &mut err_mask,
+                                            &mut err_kind,
+                                            i,
+                                            vmask,
+                                            KernelErrorKind::Overflow,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                     LaneType::U64 => {
+                        let al = regs.lo[l];
+                        let ar = regs.lo[r];
+                        let dst = &mut regs.lo[d];
                         if !checked {
                             for i in 0..tile_len {
-                                regs.lo[d][i] = regs.lo[l][i].wrapping_add(regs.lo[r][i]);
+                                dst[i] = al[i].wrapping_add(ar[i]);
                             }
                         } else {
+                            let mut ov_carry = 0u64;
                             for i in 0..tile_len {
-                                let (res, ov) = regs.lo[l][i].overflowing_add(regs.lo[r][i]);
-                                regs.lo[d][i] = res;
-                                if ov {
-                                    record_err(
-                                        &mut err_mask,
-                                        &mut err_kind,
-                                        i,
-                                        vmask,
-                                        KernelErrorKind::Overflow,
-                                    );
+                                let a = al[i];
+                                let b = ar[i];
+                                let s = a.wrapping_add(b);
+                                dst[i] = s;
+                                ov_carry |= (a & b) | ((a | b) & !s);
+                            }
+                            if (ov_carry as i64) < 0 {
+                                for i in 0..tile_len {
+                                    if al[i].overflowing_add(ar[i]).1 {
+                                        record_err(
+                                            &mut err_mask,
+                                            &mut err_kind,
+                                            i,
+                                            vmask,
+                                            KernelErrorKind::Overflow,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                     LaneType::F64 => {
+                        let al = regs.lo[l];
+                        let ar = regs.lo[r];
+                        let dst = &mut regs.lo[d];
                         for i in 0..tile_len {
-                            let res = f64::from_bits(regs.lo[l][i]) + f64::from_bits(regs.lo[r][i]);
-                            regs.lo[d][i] = res.to_bits();
+                            let res = f64::from_bits(al[i]) + f64::from_bits(ar[i]);
+                            dst[i] = res.to_bits();
                         }
                     }
                     _ => {}
@@ -675,54 +699,76 @@ pub unsafe fn eval_tile(
                 regs.valid[d] = vmask;
                 match ty {
                     LaneType::I64 => {
+                        let al = regs.lo[l];
+                        let ar = regs.lo[r];
+                        let dst = &mut regs.lo[d];
                         if !checked {
                             for i in 0..tile_len {
-                                regs.lo[d][i] = (regs.lo[l][i] as i64)
-                                    .wrapping_sub(regs.lo[r][i] as i64)
-                                    as u64;
+                                dst[i] = (al[i] as i64).wrapping_sub(ar[i] as i64) as u64;
                             }
                         } else {
+                            let mut ov_sign = 0u64;
                             for i in 0..tile_len {
-                                let (res, ov) =
-                                    (regs.lo[l][i] as i64).overflowing_sub(regs.lo[r][i] as i64);
-                                regs.lo[d][i] = res as u64;
-                                if ov {
-                                    record_err(
-                                        &mut err_mask,
-                                        &mut err_kind,
-                                        i,
-                                        vmask,
-                                        KernelErrorKind::Overflow,
-                                    );
+                                let a = al[i];
+                                let b = ar[i];
+                                let s = a.wrapping_sub(b);
+                                dst[i] = s;
+                                ov_sign |= (a ^ b) & (a ^ s);
+                            }
+                            if (ov_sign as i64) < 0 {
+                                for i in 0..tile_len {
+                                    if (al[i] as i64).overflowing_sub(ar[i] as i64).1 {
+                                        record_err(
+                                            &mut err_mask,
+                                            &mut err_kind,
+                                            i,
+                                            vmask,
+                                            KernelErrorKind::Overflow,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                     LaneType::U64 => {
+                        let al = regs.lo[l];
+                        let ar = regs.lo[r];
+                        let dst = &mut regs.lo[d];
                         if !checked {
                             for i in 0..tile_len {
-                                regs.lo[d][i] = regs.lo[l][i].wrapping_sub(regs.lo[r][i]);
+                                dst[i] = al[i].wrapping_sub(ar[i]);
                             }
                         } else {
+                            let mut ov_borrow = 0u64;
                             for i in 0..tile_len {
-                                let (res, ov) = regs.lo[l][i].overflowing_sub(regs.lo[r][i]);
-                                regs.lo[d][i] = res;
-                                if ov {
-                                    record_err(
-                                        &mut err_mask,
-                                        &mut err_kind,
-                                        i,
-                                        vmask,
-                                        KernelErrorKind::Overflow,
-                                    );
+                                let a = al[i];
+                                let b = ar[i];
+                                let s = a.wrapping_sub(b);
+                                dst[i] = s;
+                                ov_borrow |= (!a & b) | ((!a | b) & s);
+                            }
+                            if (ov_borrow as i64) < 0 {
+                                for i in 0..tile_len {
+                                    if al[i].overflowing_sub(ar[i]).1 {
+                                        record_err(
+                                            &mut err_mask,
+                                            &mut err_kind,
+                                            i,
+                                            vmask,
+                                            KernelErrorKind::Overflow,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                     LaneType::F64 => {
+                        let al = regs.lo[l];
+                        let ar = regs.lo[r];
+                        let dst = &mut regs.lo[d];
                         for i in 0..tile_len {
-                            let res = f64::from_bits(regs.lo[l][i]) - f64::from_bits(regs.lo[r][i]);
-                            regs.lo[d][i] = res.to_bits();
+                            let res = f64::from_bits(al[i]) - f64::from_bits(ar[i]);
+                            dst[i] = res.to_bits();
                         }
                     }
                     _ => {}
@@ -1342,48 +1388,123 @@ pub unsafe fn eval_tile(
                         } & tile_mask_for_len(tile_len);
                     }
                     LaneType::I64 => {
-                        for i in 0..tile_len {
-                            let a = regs.lo[l][i] as i64;
-                            let b = regs.lo[r][i] as i64;
-                            let pass = match op {
-                                CmpOp::Eq => a == b,
-                                CmpOp::NotEq => a != b,
-                                CmpOp::Lt => a < b,
-                                CmpOp::LtEq => a <= b,
-                                CmpOp::Gt => a > b,
-                                CmpOp::GtEq => a >= b,
-                            };
-                            bits |= u64::from(pass) << i;
+                        let al = regs.lo[l];
+                        let ar = regs.lo[r];
+                        match op {
+                            CmpOp::Eq => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from((al[i] as i64) == (ar[i] as i64)) << i;
+                                }
+                            }
+                            CmpOp::NotEq => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from((al[i] as i64) != (ar[i] as i64)) << i;
+                                }
+                            }
+                            CmpOp::Lt => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from((al[i] as i64) < (ar[i] as i64)) << i;
+                                }
+                            }
+                            CmpOp::LtEq => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from((al[i] as i64) <= (ar[i] as i64)) << i;
+                                }
+                            }
+                            CmpOp::Gt => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from((al[i] as i64) > (ar[i] as i64)) << i;
+                                }
+                            }
+                            CmpOp::GtEq => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from((al[i] as i64) >= (ar[i] as i64)) << i;
+                                }
+                            }
                         }
                     }
                     LaneType::U64 => {
-                        for i in 0..tile_len {
-                            let a = regs.lo[l][i];
-                            let b = regs.lo[r][i];
-                            let pass = match op {
-                                CmpOp::Eq => a == b,
-                                CmpOp::NotEq => a != b,
-                                CmpOp::Lt => a < b,
-                                CmpOp::LtEq => a <= b,
-                                CmpOp::Gt => a > b,
-                                CmpOp::GtEq => a >= b,
-                            };
-                            bits |= u64::from(pass) << i;
+                        let al = regs.lo[l];
+                        let ar = regs.lo[r];
+                        match op {
+                            CmpOp::Eq => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from(al[i] == ar[i]) << i;
+                                }
+                            }
+                            CmpOp::NotEq => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from(al[i] != ar[i]) << i;
+                                }
+                            }
+                            CmpOp::Lt => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from(al[i] < ar[i]) << i;
+                                }
+                            }
+                            CmpOp::LtEq => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from(al[i] <= ar[i]) << i;
+                                }
+                            }
+                            CmpOp::Gt => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from(al[i] > ar[i]) << i;
+                                }
+                            }
+                            CmpOp::GtEq => {
+                                for i in 0..tile_len {
+                                    bits |= u64::from(al[i] >= ar[i]) << i;
+                                }
+                            }
                         }
                     }
                     LaneType::F64 => {
-                        for i in 0..tile_len {
-                            let a = f64::from_bits(regs.lo[l][i]);
-                            let b = f64::from_bits(regs.lo[r][i]);
-                            let pass = match op {
-                                CmpOp::Eq => a == b,
-                                CmpOp::NotEq => a != b,
-                                CmpOp::Lt => a < b,
-                                CmpOp::LtEq => a <= b,
-                                CmpOp::Gt => a > b,
-                                CmpOp::GtEq => a >= b,
-                            };
-                            bits |= u64::from(pass) << i;
+                        let al = regs.lo[l];
+                        let ar = regs.lo[r];
+                        match op {
+                            CmpOp::Eq => {
+                                for i in 0..tile_len {
+                                    let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
+                                    let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
+                                    bits |= u64::from(a == b) << i;
+                                }
+                            }
+                            CmpOp::NotEq => {
+                                for i in 0..tile_len {
+                                    let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
+                                    let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
+                                    bits |= u64::from(a != b) << i;
+                                }
+                            }
+                            CmpOp::Lt => {
+                                for i in 0..tile_len {
+                                    let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
+                                    let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
+                                    bits |= u64::from(a < b) << i;
+                                }
+                            }
+                            CmpOp::LtEq => {
+                                for i in 0..tile_len {
+                                    let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
+                                    let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
+                                    bits |= u64::from(a <= b) << i;
+                                }
+                            }
+                            CmpOp::Gt => {
+                                for i in 0..tile_len {
+                                    let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
+                                    let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
+                                    bits |= u64::from(a > b) << i;
+                                }
+                            }
+                            CmpOp::GtEq => {
+                                for i in 0..tile_len {
+                                    let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
+                                    let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
+                                    bits |= u64::from(a >= b) << i;
+                                }
+                            }
                         }
                     }
                     LaneType::Wide128 => {}
@@ -1494,19 +1615,20 @@ pub unsafe fn eval_tile(
                 if ty == LaneType::Bool {
                     regs.lo[d][0] = (take_then & regs.lo[t][0]) | (take_else & regs.lo[e][0]);
                 } else {
+                    let tl = regs.lo[t];
+                    let el = regs.lo[e];
+                    let dl = &mut regs.lo[d];
                     for i in 0..tile_len {
-                        let use_then = ((take_then >> i) & 1) != 0;
-                        regs.lo[d][i] = if use_then {
-                            regs.lo[t][i]
-                        } else {
-                            regs.lo[e][i]
-                        };
-                        if ty == LaneType::Wide128 {
-                            regs.hi[d][i] = if use_then {
-                                regs.hi[t][i]
-                            } else {
-                                regs.hi[e][i]
-                            };
+                        let mask = 0u64.wrapping_sub((take_then >> i) & 1);
+                        dl[i] = (tl[i] & mask) | (el[i] & !mask);
+                    }
+                    if ty == LaneType::Wide128 {
+                        let th = regs.hi[t];
+                        let eh = regs.hi[e];
+                        let dh = &mut regs.hi[d];
+                        for i in 0..tile_len {
+                            let mask = 0i64.wrapping_sub(((take_then >> i) & 1) as i64);
+                            dh[i] = (th[i] & mask) | (eh[i] & !mask);
                         }
                     }
                 }
@@ -3437,7 +3559,7 @@ impl LaneLowerer {
                         lhs: lc.reg,
                         rhs: rc.reg,
                         ty,
-                        check_div_zero: false,
+                        check_div_zero: lv.data_type.is_integer() && rv.data_type.is_integer(),
                     },
                     BinaryOp::IntDiv if matches!(ty, LaneType::I64 | LaneType::U64) => {
                         LaneInst::Div64 {

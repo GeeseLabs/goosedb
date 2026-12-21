@@ -665,6 +665,13 @@ impl HostBatchView {
     /// stay identical to `batch.schema`.
     pub fn from_row_vector(batch: &RowVector, needed_cols: Option<&[bool]>) -> Option<Self> {
         let num_cols = batch.columns.len();
+        if needed_cols.is_some_and(|need| {
+            need.iter()
+                .enumerate()
+                .any(|(ci, &used)| used && ci >= num_cols)
+        }) {
+            return None;
+        }
         let num_rows = u32::try_from(batch.num_rows).ok()?;
         let mut spans = Vec::with_capacity(num_cols);
         let mut backings = Vec::with_capacity(num_cols);

@@ -80,6 +80,7 @@ pub fn emit_cuda_c_named(program: &LaneProgram, kernel_name: &str) -> String {
         "    bool active_stack[{MAX_MASK_STACK}]; int mask_sp = 0;"
     );
     out.push_str("    bool lane_err = false;\n");
+    out.push_str("    (void)cols; (void)outs; (void)row; (void)active_stack; (void)mask_sp;\n");
 
     // Declare every SSA register and its validity flag upfront.
     for (idx, ty) in program.reg_types.iter().enumerate() {
@@ -96,7 +97,10 @@ pub fn emit_cuda_c_named(program: &LaneProgram, kernel_name: &str) -> String {
             LaneType::F64 => "0.0",
             LaneType::Wide128 => "{0ULL, 0LL}",
         };
-        let _ = writeln!(out, "    {c_ty} r{idx} = {init}; bool v{idx} = false;");
+        let _ = writeln!(
+            out,
+            "    {c_ty} r{idx} = {init}; bool v{idx} = false; (void)r{idx}; (void)v{idx};"
+        );
     }
 
     for inst in &program.insts {
@@ -439,14 +443,25 @@ fn emit_inst(out: &mut String, inst: &LaneInst, reg_types: &[LaneType]) {
             );
         }
         LaneInst::Cmp64 {
-            dst, op, lhs, rhs, ..
+            dst,
+            op,
+            lhs,
+            rhs,
+            ty,
         } => {
             let (d, l, r) = (dst.0, lhs.0, rhs.0);
             let sym = cmp_symbol(op);
-            let _ = writeln!(
-                out,
-                "    v{d} = active && v{l} && v{r}; r{d} = v{d} && (r{l} {sym} r{r});"
-            );
+            if ty == LaneType::F64 {
+                let _ = writeln!(
+                    out,
+                    "    v{d} = active && v{l} && v{r}; r{d} = v{d} && (cmp_f64_total(r{l}, r{r}) {sym} 0);"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    v{d} = active && v{l} && v{r}; r{d} = v{d} && (r{l} {sym} r{r});"
+                );
+            }
         }
         LaneInst::Cmp128 { dst, op, lhs, rhs } => {
             let (d, l, r) = (dst.0, lhs.0, rhs.0);
@@ -921,6 +936,16 @@ __device__ __forceinline__ double wide128_to_f64(Wide128 v, int scale) {
     double d = (double)x;
     for (int i = 0; i < scale; ++i) d *= 0.1;
     return d;
+}
+
+__device__ __forceinline__ int cmp_f64_total(double a, double b) {
+    bool na = isnan(a);
+    bool nb = isnan(b);
+    if (na && nb) return 0;
+    if (na) return 1;
+    if (nb) return -1;
+    if (a == b) return 0;
+    return (a < b) ? -1 : 1;
 }
 
 __device__ __forceinline__ uint32_t canonical_f32_bits(float v) {

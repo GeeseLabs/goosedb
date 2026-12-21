@@ -88,7 +88,7 @@ pub(crate) enum FusedTailStep {
 
 /// Maximum number of groups emitted per partial-state chunk during fallback or spill migration
 /// so a tight `MemoryPool` never needs to materialize an entire hash table in one `RowVector`.
-const PARTIAL_CHUNK_GROUPS: usize = 4_096;
+const PARTIAL_CHUNK_GROUPS: usize = 512;
 
 /// Per-driver L2 cardinality watermark for handing high-cardinality multi-driver grouping
 /// over to `HashAggExec`'s lock-free radix partitioner.
@@ -278,9 +278,7 @@ pub(crate) fn prefix_steps_schema(
             StreamStep::RuntimeFilter { .. }
             | StreamStep::UnionSemiFilter { .. }
             | StreamStep::Filter { .. }
-            | StreamStep::Limit { .. }
-            | StreamStep::NotIn(_)
-            | StreamStep::CandidateJoin(_) => {}
+            | StreamStep::Limit { .. } => {}
             StreamStep::Project { op, .. } => {
                 cur = op.output_schema.as_ref().clone();
             }
@@ -727,12 +725,16 @@ impl FusedAggDriver {
         }
 
         // Hand off high-cardinality multi-driver grouping to `HashAggExec`'s lock-free radix
-        // partitioner once per-driver groups cross the L2 watermark with high uniqueness.
+        // partitioner once per-driver groups cross the L2 watermark with >= 75% uniqueness
+        // (matching `HashAggExec::Radix` so moderate-cardinality groups stay in L2 primitive
+        // tables).
         if self.plan.radix_fallback_enabled
             && let DriverStateKind::Primitive(inner) = &self.state
         {
             let ng = inner.mode.num_groups();
-            if ng >= RADIX_HANDOFF_MIN_GROUPS && (ng as u64).saturating_mul(4) >= self.rows_seen {
+            if ng >= RADIX_HANDOFF_MIN_GROUPS
+                && (ng as u64).saturating_mul(4) >= self.rows_seen.saturating_mul(3)
+            {
                 return self.transition_to_fallback();
             }
         }
@@ -752,9 +754,18 @@ impl FusedAggDriver {
     }
 
     /// Migrates accumulated primitive state into an unregistered `AggregateSink` in bounded
-    /// 4096-group chunks. Uses `AggregateSink::new_unregistered` so `FusedAggDriver` retains
-    /// a single `SpillRegistration` and never re-enters `SpillArbiter::arbitration.lock()`.
+    /// chunks (or streams directly into `AggSpillCoordinator` if `work` is provided or memory
+    /// admission fails under tight pools). Uses `AggregateSink::new_unregistered` so
+    /// `FusedAggDriver` retains a single `SpillRegistration` and never re-enters
+    /// `SpillArbiter::arbitration.lock()`.
     fn transition_to_fallback(&mut self) -> exn::Result<(), ExecError> {
+        self.transition_to_fallback_inner(None)
+    }
+
+    fn transition_to_fallback_inner(
+        &mut self,
+        mut spill_work: Option<&mut SpillWork>,
+    ) -> exn::Result<(), ExecError> {
         if matches!(self.state, DriverStateKind::Fallback(_)) {
             return Ok(());
         }
@@ -773,9 +784,32 @@ impl FusedAggDriver {
         let DriverStateKind::Fallback(agg_sink) = &mut self.state else {
             unreachable!()
         };
-        inner
-            .mode
-            .for_each_partial_chunk(&self.plan, |chunk| agg_sink.ingest_partial(&chunk))?;
+        let spill = self.spill.as_ref();
+        let mut direct_spill = spill_work.is_some() && spill.is_some();
+        let mut hash_buf = Vec::new();
+        inner.mode.for_each_partial_chunk(&self.plan, |chunk| {
+            if direct_spill {
+                let sp = spill.expect("direct_spill requires spill coordinator");
+                return sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut());
+            }
+            match agg_sink.ingest_partial(&chunk) {
+                Ok(()) => Ok(()),
+                Err(err) if err.code == ErrorCode::MemoryLimitExceeded && spill.is_some() => {
+                    let sp = spill.unwrap();
+                    let _ = agg_sink.flush_memory();
+                    direct_spill = true;
+                    sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut())
+                }
+                Err(err) => Err(err),
+            }
+        })?;
+        if direct_spill && let Some(sp) = spill {
+            if spill_work.is_some() {
+                sp.flush_staged_with(spill_work)?;
+            } else {
+                sp.flush_staged()?;
+            }
+        }
         drop(inner);
         Ok(())
     }
@@ -835,10 +869,9 @@ impl SpillConsumer for Mutex<FusedAggDriver> {
                 if freed == 0 {
                     return Ok(0);
                 }
-                driver.transition_to_fallback()?;
-                if let DriverStateKind::Fallback(agg_sink) = &mut driver.state {
-                    let _ = agg_sink.spill_with_work(work)?;
-                }
+                // Stream primitive state straight to radix spill files without building an
+                // intermediate `DriverAggState` hash table while the pool is already full.
+                driver.transition_to_fallback_inner(Some(work))?;
                 Ok(freed)
             }
             DriverStateKind::Fallback(agg_sink) => agg_sink.spill_with_work(work),
@@ -933,32 +966,37 @@ fn ingest_partial_chunk_with_spill(
     spill_coord: Option<&Arc<AggSpillCoordinator>>,
     st: &mut DriverAggState,
     res: &mut MemoryReservation,
-    chunk: &RowVector,
+    chunk: RowVector,
 ) -> exn::Result<(), ExecError> {
-    let mut attempt = agg_exec.ingest_partial_batch(st, chunk, Some(res));
-    if let Err(err) = &attempt
-        && err.code == ErrorCode::MemoryLimitExceeded
-        && let Some(spill) = spill_coord
-        && st.has_groups()
-    {
-        let prev = std::mem::replace(st, agg_exec.new_driver_state());
-        spill.spill_driver_state(prev, res, None)?;
-        res.clear();
-        attempt = agg_exec.ingest_partial_batch(st, chunk, Some(res));
-    }
-    attempt?;
-    match st.charge_to(res) {
-        Err(err)
-            if err.code == ErrorCode::MemoryLimitExceeded
-                && let Some(spill) = spill_coord
-                && st.has_groups() =>
-        {
-            let prev = std::mem::replace(st, agg_exec.new_driver_state());
-            spill.spill_driver_state(prev, res, None)?;
-            res.clear();
+    match agg_exec.ingest_partial_batch(st, &chunk, Some(res)) {
+        Ok(()) => match st.charge_to(res) {
+            Err(err)
+                if err.code == ErrorCode::MemoryLimitExceeded
+                    && let Some(spill) = spill_coord
+                    && st.has_groups() =>
+            {
+                let prev = std::mem::replace(st, agg_exec.new_driver_state());
+                spill.spill_driver_state(prev, res, None)?;
+                res.clear();
+                Ok(())
+            }
+            other => other,
+        },
+        Err(err) if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() => {
+            let spill = spill_coord.unwrap();
+            if st.has_groups() {
+                let prev = std::mem::replace(st, agg_exec.new_driver_state());
+                spill.spill_driver_state(prev, res, None)?;
+                res.clear();
+            }
+            // Stream the overflowing partial chunk straight to radix spill files with zero
+            // intermediate hash-table admission spike.
+            let mut hash_buf = Vec::new();
+            spill.spill_partial_batch(chunk, &mut hash_buf, None)?;
+            spill.flush_staged()?;
             Ok(())
         }
-        other => other,
+        Err(err) => Err(err),
     }
 }
 
@@ -973,16 +1011,30 @@ fn finalize_tables_64_via_fallback(
 ) -> exn::Result<BatchStream, ExecError> {
     let partial_schema = plan.agg_exec.partial_state_schema();
     let mut pairs = Vec::with_capacity(tables.len());
+    let mut hash_buf = Vec::new();
     for (table, accs) in tables {
         let mut st = plan.agg_exec.new_driver_state();
         let mut res = MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesFallback");
         emit_grouped_64_partial_chunks(&table, &accs, plan, &partial_schema, &mut |chunk| {
-            ingest_partial_chunk_with_spill(&plan.agg_exec, spill_coord, &mut st, &mut res, &chunk)
+            if let Some(spill) = spill_coord {
+                spill.spill_partial_batch(chunk, &mut hash_buf, None)
+            } else {
+                ingest_partial_chunk_with_spill(
+                    &plan.agg_exec,
+                    spill_coord,
+                    &mut st,
+                    &mut res,
+                    chunk,
+                )
+            }
         })?;
         drop(table);
         drop(accs);
         st.finish_ingest(&mut res)?;
         pairs.push((st, res));
+    }
+    if let Some(spill) = spill_coord {
+        spill.flush_staged()?;
     }
     finalize_standard_grouping_states(
         &plan.agg_exec,
@@ -1006,16 +1058,30 @@ fn finalize_tables_128_via_fallback(
 ) -> exn::Result<BatchStream, ExecError> {
     let partial_schema = plan.agg_exec.partial_state_schema();
     let mut pairs = Vec::with_capacity(tables.len());
+    let mut hash_buf = Vec::new();
     for (table, accs) in tables {
         let mut st = plan.agg_exec.new_driver_state();
         let mut res = MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesFallback");
         emit_grouped_128_partial_chunks(&table, &accs, plan, &partial_schema, &mut |chunk| {
-            ingest_partial_chunk_with_spill(&plan.agg_exec, spill_coord, &mut st, &mut res, &chunk)
+            if let Some(spill) = spill_coord {
+                spill.spill_partial_batch(chunk, &mut hash_buf, None)
+            } else {
+                ingest_partial_chunk_with_spill(
+                    &plan.agg_exec,
+                    spill_coord,
+                    &mut st,
+                    &mut res,
+                    chunk,
+                )
+            }
         })?;
         drop(table);
         drop(accs);
         st.finish_ingest(&mut res)?;
         pairs.push((st, res));
+    }
+    if let Some(spill) = spill_coord {
+        spill.flush_staged()?;
     }
     finalize_standard_grouping_states(
         &plan.agg_exec,
@@ -1028,27 +1094,60 @@ fn finalize_tables_128_via_fallback(
     )
 }
 
-fn insert_one_64_reserved(
-    table: &mut OpenAddrTable64,
-    accs: &PrimitiveAccTable,
+fn merge_bucket_64_batched(
+    merged_t: &mut OpenAddrTable64,
+    merged_a: &mut PrimitiveAccTable,
     est_acc_bytes: usize,
-    res: &mut MemoryReservation,
-    key: u64,
-    hash: u64,
-    is_null: bool,
-) -> exn::Result<usize, ExecError> {
-    if table.num_groups().saturating_add(1) > table.max_groups as usize {
-        let delta = table
-            .next_grow_delta_bytes()
-            .saturating_add((table.max_groups as usize).saturating_mul(est_acc_bytes));
-        let target = table
-            .approx_memory_bytes()
-            .saturating_add(accs.approx_memory_bytes())
-            .saturating_add(delta);
-        res.try_resize(target)?;
-        table.grow();
+    merge_res: &mut MemoryReservation,
+    src_t: &OpenAddrTable64,
+    src_a: &PrimitiveAccTable,
+    src_gids: &[u32],
+) -> exn::Result<(), ExecError> {
+    let mut keys = [0u64; TILE_LANES];
+    let mut hashes = [0u64; TILE_LANES];
+    let mut dst_gids = [0u32; TILE_LANES];
+    for chunk in src_gids.chunks(TILE_LANES) {
+        let cnt = chunk.len();
+        let mut valid_mask = u64::MAX;
+        for (i, &gid_u32) in chunk.iter().enumerate() {
+            let gid = gid_u32 as usize;
+            keys[i] = src_t.keys[gid];
+            hashes[i] = src_t.hashes[gid];
+            if src_t.null_group == Some(gid_u32) {
+                valid_mask &= !(1u64 << i);
+            }
+        }
+        let vmask_opt = (valid_mask != u64::MAX).then_some(valid_mask);
+        let mut off = 0usize;
+        while off < cnt {
+            let sub_vmask = vmask_opt.map(|m| m >> off);
+            let out = merged_t.probe_bounded(
+                &keys[off..cnt],
+                &hashes[off..cnt],
+                sub_vmask,
+                &mut dst_gids[off..cnt],
+            );
+            off += out.processed;
+            if out.needs_grow {
+                let delta = merged_t
+                    .next_grow_delta_bytes()
+                    .saturating_add((merged_t.max_groups as usize).saturating_mul(est_acc_bytes));
+                let target = merged_t
+                    .approx_memory_bytes()
+                    .saturating_add(merged_a.approx_memory_bytes())
+                    .saturating_add(delta);
+                merge_res.try_resize(target)?;
+                merged_t.grow();
+            }
+        }
+        if merged_t.num_groups() > merged_a.num_groups {
+            merged_a.resize_groups(merged_t.num_groups());
+        }
+        for (i, &gid_u32) in chunk.iter().enumerate() {
+            merged_a.merge_group_from(dst_gids[i] as usize, src_a, gid_u32 as usize);
+        }
     }
-    Ok(table.insert_one(key, hash, is_null) as usize)
+    Ok(())
 }
 
 fn insert_one_128_reserved(
@@ -1103,7 +1202,7 @@ pub(crate) fn finalize_fused_primitives(
                             spill_coord,
                             &mut st,
                             &mut res,
-                            &chunk,
+                            chunk,
                         )
                     })?;
                     drop(inner);
@@ -1218,23 +1317,15 @@ pub(crate) fn finalize_fused_primitives(
                             let mut merged_t = OpenAddrTable64::with_slot_capacity(init_slots);
                             let mut merged_a = PrimitiveAccTable::new(&plan.agg_specs, est_groups);
                             for (src_idx, (src_t, src_a, _)) in tables_ref.iter().enumerate() {
-                                for &gid_u32 in &per_src_buckets[src_idx][p] {
-                                    let gid = gid_u32 as usize;
-                                    let is_null = src_t.null_group == Some(gid_u32);
-                                    let dst_gid = insert_one_64_reserved(
-                                        &mut merged_t,
-                                        &merged_a,
-                                        plan.est_acc_bytes_per_group,
-                                        &mut merge_res,
-                                        src_t.keys[gid],
-                                        src_t.hashes[gid],
-                                        is_null,
-                                    )?;
-                                    if dst_gid >= merged_a.num_groups {
-                                        merged_a.resize_groups(merged_t.num_groups());
-                                    }
-                                    merged_a.merge_group_from(dst_gid, src_a, gid);
-                                }
+                                merge_bucket_64_batched(
+                                    &mut merged_t,
+                                    &mut merged_a,
+                                    plan.est_acc_bytes_per_group,
+                                    &mut merge_res,
+                                    src_t,
+                                    src_a,
+                                    &per_src_buckets[src_idx][p],
+                                )?;
                             }
                             let _ = merge_res.try_resize(
                                 merged_t
@@ -1330,15 +1421,28 @@ pub(crate) fn finalize_fused_primitives(
                         while (dst_t.max_groups as usize) < needed_groups {
                             dst_t.grow();
                         }
-                        for gid in 0..ng {
-                            let is_null = src_t.null_group == Some(gid as u32);
-                            let dst_gid =
-                                dst_t.insert_one(src_t.keys[gid], src_t.hashes[gid], is_null)
-                                    as usize;
-                            if dst_gid >= dst_a.num_groups {
+                        let mut dst_gids = [0u32; TILE_LANES];
+                        let mut base = 0usize;
+                        while base < ng {
+                            let cnt = (ng - base).min(TILE_LANES);
+                            let vmask_opt = src_t.null_group.and_then(|ng_id| {
+                                let idx = ng_id as usize;
+                                (idx >= base && idx < base + cnt).then(|| !(1u64 << (idx - base)))
+                            });
+                            let out = dst_t.probe_bounded(
+                                &src_t.keys[base..base + cnt],
+                                &src_t.hashes[base..base + cnt],
+                                vmask_opt,
+                                &mut dst_gids[..cnt],
+                            );
+                            debug_assert!(!out.needs_grow && out.processed == cnt);
+                            if dst_t.num_groups() > dst_a.num_groups {
                                 dst_a.resize_groups(dst_t.num_groups());
                             }
-                            dst_a.merge_group_from(dst_gid, &src_a, gid);
+                            for (i, &dst_gid) in dst_gids[..cnt].iter().enumerate() {
+                                dst_a.merge_group_from(dst_gid as usize, &src_a, base + i);
+                            }
+                            base += cnt;
                         }
                         drop(src_t);
                         drop(src_a);
@@ -1550,15 +1654,28 @@ pub(crate) fn finalize_fused_primitives(
                         while (dst_t.max_groups as usize) < needed_groups {
                             dst_t.grow();
                         }
-                        for gid in 0..ng {
-                            let is_null = src_t.null_group == Some(gid as u32);
-                            let dst_gid =
-                                dst_t.insert_one(src_t.keys[gid], src_t.hashes[gid], is_null)
-                                    as usize;
-                            if dst_gid >= dst_a.num_groups {
+                        let mut dst_gids = [0u32; TILE_LANES];
+                        let mut base = 0usize;
+                        while base < ng {
+                            let cnt = (ng - base).min(TILE_LANES);
+                            let vmask_opt = src_t.null_group.and_then(|ng_id| {
+                                let idx = ng_id as usize;
+                                (idx >= base && idx < base + cnt).then(|| !(1u64 << (idx - base)))
+                            });
+                            let out = dst_t.probe_bounded(
+                                &src_t.keys[base..base + cnt],
+                                &src_t.hashes[base..base + cnt],
+                                vmask_opt,
+                                &mut dst_gids[..cnt],
+                            );
+                            debug_assert!(!out.needs_grow && out.processed == cnt);
+                            if dst_t.num_groups() > dst_a.num_groups {
                                 dst_a.resize_groups(dst_t.num_groups());
                             }
-                            dst_a.merge_group_from(dst_gid, &src_a, gid);
+                            for (i, &dst_gid) in dst_gids[..cnt].iter().enumerate() {
+                                dst_a.merge_group_from(dst_gid as usize, &src_a, base + i);
+                            }
+                            base += cnt;
                         }
                         drop(src_t);
                         drop(src_a);
