@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod behavior {
+    mod cgroup_and_simd;
     mod clock;
     mod duration;
     mod entropy;

@@ -138,8 +138,10 @@ impl ExecGlobalContext {
             .get_or_init(|| {
                 let process = Self::process();
                 if std::ptr::eq(self, process.as_ref()) {
-                    let warm = GlobalContext::global().available_parallelism().clamp(2, 4);
-                    StageSessions::new(256, warm, |job: PullPrefetchTask| job(true))
+                    let cpus = GlobalContext::global().available_parallelism();
+                    let warm = cpus.clamp(1, 32);
+                    let max_sessions = cpus.saturating_mul(16).clamp(64, 2048);
+                    StageSessions::new(max_sessions, warm, |job: PullPrefetchTask| job(true))
                 } else {
                     process.pull_prefetch_pool()
                 }

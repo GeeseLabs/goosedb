@@ -95,6 +95,7 @@ impl DriverShuffleWriter<'_> {
         );
         if s.exchange.stream_overlap
             || s.num_buckets <= 8
+            || s.exchange.range_partition.is_some()
             || !matches!(s.exchange.partitioning, Partitioning::Hash(_, _))
             || batch.active_rows() >= target
         {
@@ -442,7 +443,19 @@ impl DriverShuffleWriter<'_> {
                 );
             }
         }
-        if matches!(s.exchange.partitioning, Partitioning::Broadcast) {
+        if let Some(sampler) = &mut self.sort_sampler
+            && !s.exchange.sort_sample_exprs.is_empty()
+        {
+            sampler.observe_batch(&b, &s.exchange.sort_sample_exprs)?;
+        }
+        if let Some(range_spec) = &s.exchange.range_partition {
+            crate::distributed::range_sort::scatter_range_batch(
+                b,
+                range_spec,
+                &|| check_shuffle(s.cancelled, s.failed),
+                |bucket, rows| self.push_bucket(bucket, rows),
+            )?;
+        } else if matches!(s.exchange.partitioning, Partitioning::Broadcast) {
             let b = b.into_compact();
             if b.num_rows == 0 {
                 return Ok(());
@@ -469,10 +482,12 @@ impl DriverShuffleWriter<'_> {
                 }
             }
             self.append(0, b)?;
-        } else if s.exchange.exchange_id & crate::distributed::cluster::SHARED_EXCHANGE != 0
+        } else if (s.exchange.exchange_id & crate::distributed::cluster::SHARED_EXCHANGE != 0
+            || !s.exchange.sort_sample_exprs.is_empty())
             && matches!(s.exchange.partitioning, Partitioning::RoundRobin(_))
         {
-            // A shared CTE without explicit repartitioning preserves its producer partition.
+            // A shared CTE or sort-sampled upstream without explicit repartitioning
+            // preserves its local producer partition to avoid unnecessary network transfer.
             self.push_bucket(s.producer_worker_id % s.num_buckets, b.into_compact())?;
         } else {
             // flush_scatter keeps the staged 16 bytes per row live through
@@ -512,6 +527,8 @@ impl DriverShuffleWriter<'_> {
                 // A remote reader of this raw frame must fit the same decode window as
                 // a normally encoded chunk. Oversized rows take the normal split path.
                 let bound = goose_vector::GooseFrame::encoded_size_bound(&pb).saturating_add(8);
+                // Avoid pinning a large multi-bucket permuted slab via one tiny local slice.
+                let pins_large_slab = pb.approx_memory_bytes() > bound.saturating_mul(4);
                 // The first shard can be handed off without copying. Repeated small
                 // shards in the same hash bucket share an encoded replay chunk.
                 let coalesce = s.num_buckets > 1
@@ -520,6 +537,7 @@ impl DriverShuffleWriter<'_> {
                     && pb.num_rows < s.chunk_max_rows / 2
                     && bound < s.chunk_max_bytes / 8;
                 if !coalesce
+                    && !pins_large_slab
                     && bound <= COMMITTED_CHUNK_TARGET_BYTES
                     && s.decode_budget.is_none_or(|limit| {
                         // Lazy remote replay always writes one uncompressed frame.
@@ -722,6 +740,11 @@ impl DriverShuffleWriter<'_> {
             {
                 dst.merge(src, Some(self.shuffle.pool));
             }
+        }
+        if let Some(sampler) = self.sort_sampler.take()
+            && let Some(shared) = self.shuffle.sort_sampler.lock().as_mut()
+        {
+            shared.merge(sampler);
         }
         for i in 0..self.chunks.len() {
             if let Err(e) = self.flush(i) {

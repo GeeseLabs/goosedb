@@ -771,6 +771,7 @@ impl<'a> StageRoster<'a> {
                     .map(|s| BucketStat {
                         key_ranges: Vec::new(),
                         composite_key_blooms: Vec::new(),
+                        sort_samples: Vec::new(),
                         ..*s
                     })
                     .collect(),

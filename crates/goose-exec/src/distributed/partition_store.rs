@@ -2196,7 +2196,10 @@ impl ShufflePartitionStore {
             .map_err(|e| DistributedError::from_vector_value(&e))?;
         let bytes = Arc::new(encoder.finish_maybe_compressed(false));
         let cap = bytes.capacity();
-        if let Err(err) = wire_charge.lock().try_resize(cap) {
+        // Release `wire_charge` lock before entering the error branch so eviction/retry paths
+        // can re-acquire it without self-deadlocking under Rust 2024 temporary drop rules.
+        let resize_res = { wire_charge.lock().try_resize(cap) };
+        if let Err(err) = resize_res {
             if non_blocking && err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
                 return Ok(None);
             }

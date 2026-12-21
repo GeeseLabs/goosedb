@@ -31,6 +31,7 @@ pub mod event_dag;
 pub mod partition_store;
 pub mod protocol;
 pub mod pull_stream;
+pub mod range_sort;
 pub(crate) mod result_stream;
 pub mod runtime_filter_codec;
 pub(crate) mod slots;

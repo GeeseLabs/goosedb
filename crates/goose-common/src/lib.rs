@@ -22,6 +22,7 @@ pub mod error;
 mod global;
 pub mod hash;
 pub mod rkyv_ext;
+pub mod simd;
 mod stage_mode;
 pub mod task_path;
 pub mod tenant;
@@ -49,6 +50,7 @@ pub fn parse_cgroup_limit(raw: &str) -> Option<usize> {
 }
 pub use global::runtime;
 pub use global::sample_bits;
+pub use simd::SimdKernel;
 pub use stage_mode::StageExecutionMode;
 pub use tenant::TenantScope;
 pub use tenant::TenantTag;

@@ -124,6 +124,7 @@ fn resolve_pool_config(
 ) -> exn::Result<goose_control::PoolConfig, CliError> {
     let mut pool = goose_control::PoolConfig {
         prewarm_enabled: !args.no_prewarm,
+        auto_slots_per_worker: true,
         ..Default::default()
     };
     if let Some(v) = resolve_usize(args.min_workers, "GOOSE_MIN_WORKERS", file.pool.min_workers)? {
@@ -294,11 +295,10 @@ pub fn resolve_serve_config(
 
     let common_threads = resolve_optional_threads(args.common.threads, file.execution.threads)?;
     let pool = resolve_pool_config(args, file)?;
-    let memory_limit_bytes = resolve_memory_limit_bytes(
-        args.common.memory_limit,
-        file.execution.memory_limit,
-        pool.slots_per_worker,
-    )?;
+    // Coordinator local execution uses its own memory envelope rather than dividing by
+    // remote workers' slot concurrency.
+    let memory_limit_bytes =
+        resolve_memory_limit_bytes(args.common.memory_limit, file.execution.memory_limit, 1)?;
     let cache = resolve_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
 
     let provisioner = match args.provisioner {

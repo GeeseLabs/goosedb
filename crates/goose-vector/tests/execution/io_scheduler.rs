@@ -92,14 +92,15 @@ fn interruptible_admission_rechecks_the_interrupt_when_granted() {
 #[test]
 fn host_io_scheduler_scales_object_capacity_by_cores_and_keeps_disk_low() {
     let cases = [
-        (1, 32, 16, 32),
-        (2, 32, 16, 32),
+        (1, 16, 4, 8),
+        (2, 32, 8, 16),
         (4, 64, 16, 32),
         (8, 128, 32, 64),
         (16, 256, 64, 128),
         (32, 512, 128, 256),
-        (64, 1024, 128, 512),
-        (128, 1024, 128, 512),
+        (64, 1024, 256, 512),
+        (128, 2048, 512, 1024),
+        (256, 4096, 512, 2048),
     ];
     for (cores, exp_obj, exp_disk, exp_net) in cases {
         let s = HostIoScheduler::for_cores(cores);

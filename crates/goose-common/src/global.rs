@@ -119,22 +119,204 @@ impl HostMode {
             .read_to_end(&mut bytes)?;
         Ok(bytes)
     }
+}
 
-    fn cgroup_memory_limit(self) -> Option<usize> {
-        if matches!(self, Self::Hermetic) || !cfg!(target_os = "linux") {
-            return None;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CgroupMount {
+    mount_root: String,
+    mount_point: String,
+}
+
+#[derive(Default)]
+struct CgroupMounts {
+    v2: Vec<CgroupMount>,
+    v1_cpu: Vec<CgroupMount>,
+    v1_memory: Vec<CgroupMount>,
+}
+
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        [
-            "/sys/fs/cgroup/memory.max",
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-        ]
-        .iter()
-        .filter_map(|path| {
-            let bytes = self.read(Path::new(path)).ok()?;
-            parse_cgroup_limit(std::str::from_utf8(&bytes).ok()?)
-        })
-        .min()
     }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_proc_mountinfo_cgroups(raw: &str) -> CgroupMounts {
+    let mut mounts = CgroupMounts::default();
+    for line in raw.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut left_fields = left.split_whitespace();
+        let Some(_) = left_fields.next() else {
+            continue;
+        };
+        let Some(_) = left_fields.next() else {
+            continue;
+        };
+        let Some(_) = left_fields.next() else {
+            continue;
+        };
+        let Some(mount_root_raw) = left_fields.next() else {
+            continue;
+        };
+        let Some(mount_point_raw) = left_fields.next() else {
+            continue;
+        };
+
+        let mut right_fields = right.split_whitespace();
+        let Some(fs_type) = right_fields.next() else {
+            continue;
+        };
+        let Some(_) = right_fields.next() else {
+            continue;
+        };
+        let super_opts = right_fields.next().unwrap_or("");
+
+        let mount = CgroupMount {
+            mount_root: unescape_mountinfo_field(mount_root_raw),
+            mount_point: unescape_mountinfo_field(mount_point_raw),
+        };
+        if fs_type == "cgroup2" {
+            mounts.v2.push(mount);
+        } else if fs_type == "cgroup" {
+            let mut has_cpu = false;
+            let mut has_mem = false;
+            for opt in super_opts.split(',') {
+                match opt {
+                    "cpu" => has_cpu = true,
+                    "memory" => has_mem = true,
+                    _ => {}
+                }
+            }
+            if has_cpu {
+                mounts.v1_cpu.push(mount.clone());
+            }
+            if has_mem {
+                mounts.v1_memory.push(mount);
+            }
+        }
+    }
+    mounts
+}
+
+fn split_cgroup_segments(path: &str) -> Vec<&str> {
+    path.trim()
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .collect()
+}
+
+fn cgroup_ancestor_dirs_from_segments(mount_point: &str, rel_parts: &[&str]) -> Vec<PathBuf> {
+    let base = PathBuf::from(mount_point);
+    let mut dirs = Vec::with_capacity(rel_parts.len() + 1);
+    for depth in (0..=rel_parts.len()).rev() {
+        let mut dir = base.clone();
+        for seg in &rel_parts[..depth] {
+            dir.push(seg);
+        }
+        dirs.push(dir);
+    }
+    dirs
+}
+
+/// Candidate ancestor chains (leaf-first up to `mount_point`) for a `/proc/self/cgroup`
+/// entry against one `/proc/self/mountinfo` cgroup mount.
+///
+/// When `rel` starts with `mount_root` (standard host root `"/"` or `--cgroupns=host`
+/// bind-mounted subtree), strip `mount_root` first. If `mount_root` is non-root and
+/// `rel` is already namespace-relative (container cgroup namespace), also allow probing
+/// `rel` under `mount_point`, guarded by leaf existence and exact PID membership.
+fn candidate_cgroup_ancestors(mount: &CgroupMount, rel: &str) -> Vec<Vec<PathBuf>> {
+    let root_parts = split_cgroup_segments(&mount.mount_root);
+    let rel_parts = split_cgroup_segments(rel);
+    if rel_parts.starts_with(&root_parts) {
+        vec![cgroup_ancestor_dirs_from_segments(
+            &mount.mount_point,
+            &rel_parts[root_parts.len()..],
+        )]
+    } else if !root_parts.is_empty() {
+        vec![cgroup_ancestor_dirs_from_segments(
+            &mount.mount_point,
+            &rel_parts,
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Parses `/proc/self/cgroup` into `(v2_unified_rel, v1_memory_rel, v1_cpu_rel)`.
+fn parse_proc_cgroup_paths(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut v2 = None;
+    let mut v1_mem = None;
+    let mut v1_cpu = None;
+    for line in raw.lines() {
+        let mut fields = line.splitn(3, ':');
+        let Some(id) = fields.next() else {
+            continue;
+        };
+        let Some(controllers) = fields.next() else {
+            continue;
+        };
+        let Some(path) = fields.next() else {
+            continue;
+        };
+        if id == "0" && controllers.is_empty() {
+            v2 = Some(path.trim().to_owned());
+        } else {
+            for ctrl in controllers.split(',') {
+                match ctrl {
+                    "memory" => v1_mem = Some(path.trim().to_owned()),
+                    "cpu" => v1_cpu = Some(path.trim().to_owned()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (v2, v1_mem, v1_cpu)
+}
+
+/// Parses a Linux cgroup v2 `cpu.max` file (`"$MAX $PERIOD"`), rounding fractional cores up.
+pub fn parse_cgroup_v2_cpu_max(raw: &str) -> Option<usize> {
+    let mut parts = raw.split_whitespace();
+    let quota_str = parts.next()?;
+    if quota_str.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let quota = quota_str.parse::<u64>().ok()?;
+    let period = parts.next()?.parse::<u64>().ok()?;
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    let cores = quota.div_ceil(period).max(1);
+    usize::try_from(cores).ok()
+}
+
+/// Parses Linux cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us`, rounding fractional cores up.
+pub fn parse_cgroup_v1_cpu_quota(quota_raw: &str, period_raw: &str) -> Option<usize> {
+    let quota = quota_raw.trim().parse::<i64>().ok()?;
+    let period = period_raw.trim().parse::<i64>().ok()?;
+    if quota <= 0 || period <= 0 {
+        return None;
+    }
+    let cores = (quota as u64).div_ceil(period as u64).max(1);
+    usize::try_from(cores).ok()
 }
 
 // Linux and Darwin's 64-bit POSIX ABIs use two consecutive signed longs for timespec.
@@ -479,18 +661,212 @@ impl GlobalContext {
         native_thread_cpu_ns()
     }
 
+    fn host_dir_exists(&self, dir: &Path) -> bool {
+        let norm = normalized_path(dir);
+        if self
+            .files
+            .keys()
+            .any(|k| k != &norm && k.starts_with(&norm))
+        {
+            return true;
+        }
+        matches!(self.host, HostMode::System) && norm.is_dir()
+    }
+
+    fn pid_listed_in_file(&self, path: &Path, pid_str: &str) -> bool {
+        self.read_host_to_string(path)
+            .is_ok_and(|raw| raw.lines().any(|line| line.trim() == pid_str))
+    }
+
+    fn verify_v2_pid_membership(&self, ancestors: &[PathBuf], pid_str: &str) -> bool {
+        let Some(leaf) = ancestors.first() else {
+            return false;
+        };
+        if !self.host_dir_exists(leaf) {
+            return false;
+        }
+        if self.pid_listed_in_file(&leaf.join("cgroup.procs"), pid_str) {
+            return true;
+        }
+        if self
+            .read_host_to_string(leaf.join("cgroup.type"))
+            .is_ok_and(|raw| raw.trim() == "threaded")
+        {
+            for ancestor in ancestors.iter().skip(1) {
+                if self
+                    .read_host_to_string(ancestor.join("cgroup.type"))
+                    .is_ok_and(|raw| raw.trim() == "threaded")
+                {
+                    continue;
+                }
+                return self.pid_listed_in_file(&ancestor.join("cgroup.procs"), pid_str);
+            }
+        }
+        false
+    }
+
+    fn verify_v1_pid_membership(&self, ancestors: &[PathBuf], pid_str: &str) -> bool {
+        let Some(leaf) = ancestors.first() else {
+            return false;
+        };
+        if !self.host_dir_exists(leaf) {
+            return false;
+        }
+        self.pid_listed_in_file(&leaf.join("cgroup.procs"), pid_str)
+            || self.pid_listed_in_file(&leaf.join("tasks"), pid_str)
+    }
+
+    fn resolve_cgroup_mounts(&self) -> CgroupMounts {
+        if let Ok(raw) = self.read_host_to_string("/proc/self/mountinfo") {
+            return parse_proc_mountinfo_cgroups(&raw);
+        }
+        CgroupMounts {
+            v2: vec![CgroupMount {
+                mount_root: "/".to_owned(),
+                mount_point: "/sys/fs/cgroup".to_owned(),
+            }],
+            v1_cpu: vec![
+                CgroupMount {
+                    mount_root: "/".to_owned(),
+                    mount_point: "/sys/fs/cgroup/cpu".to_owned(),
+                },
+                CgroupMount {
+                    mount_root: "/".to_owned(),
+                    mount_point: "/sys/fs/cgroup/cpu,cpuacct".to_owned(),
+                },
+            ],
+            v1_memory: vec![CgroupMount {
+                mount_root: "/".to_owned(),
+                mount_point: "/sys/fs/cgroup/memory".to_owned(),
+            }],
+        }
+    }
+
+    fn probe_cgroup_cpu_limit(&self) -> Option<usize> {
+        let has_override = !self.files.is_empty();
+        if !has_override && (matches!(self.host, HostMode::Hermetic) || !cfg!(target_os = "linux"))
+        {
+            return None;
+        }
+        let cgroup_raw = self.read_host_to_string("/proc/self/cgroup").ok()?;
+        let (v2_rel, _, v1_cpu_rel) = parse_proc_cgroup_paths(&cgroup_raw);
+        if v2_rel.is_none() && v1_cpu_rel.is_none() {
+            return None;
+        }
+        let mounts = self.resolve_cgroup_mounts();
+        let pid_str = std::process::id().to_string();
+
+        let mut min_cores: Option<usize> = None;
+        let mut observe = |limit: Option<usize>| {
+            if let Some(v) = limit.filter(|&n| n > 0) {
+                min_cores = Some(min_cores.map_or(v, |prev| prev.min(v)));
+            }
+        };
+
+        if let Some(rel) = v2_rel.as_deref() {
+            for mount in &mounts.v2 {
+                for ancestors in candidate_cgroup_ancestors(mount, rel) {
+                    if !self.verify_v2_pid_membership(&ancestors, &pid_str) {
+                        continue;
+                    }
+                    for dir in &ancestors {
+                        if let Ok(raw) = self.read_host_to_string(dir.join("cpu.max")) {
+                            observe(parse_cgroup_v2_cpu_max(&raw));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rel) = v1_cpu_rel.as_deref() {
+            for mount in &mounts.v1_cpu {
+                for ancestors in candidate_cgroup_ancestors(mount, rel) {
+                    if !self.verify_v1_pid_membership(&ancestors, &pid_str) {
+                        continue;
+                    }
+                    for dir in &ancestors {
+                        if let (Ok(q), Ok(p)) = (
+                            self.read_host_to_string(dir.join("cpu.cfs_quota_us")),
+                            self.read_host_to_string(dir.join("cpu.cfs_period_us")),
+                        ) {
+                            observe(parse_cgroup_v1_cpu_quota(&q, &p));
+                        }
+                    }
+                }
+            }
+        }
+        min_cores
+    }
+
+    fn probe_cgroup_memory_limit(&self) -> Option<usize> {
+        let has_override = !self.files.is_empty();
+        if !has_override && (matches!(self.host, HostMode::Hermetic) || !cfg!(target_os = "linux"))
+        {
+            return None;
+        }
+        let cgroup_raw = self.read_host_to_string("/proc/self/cgroup").ok()?;
+        let (v2_rel, v1_mem_rel, _) = parse_proc_cgroup_paths(&cgroup_raw);
+        if v2_rel.is_none() && v1_mem_rel.is_none() {
+            return None;
+        }
+        let mounts = self.resolve_cgroup_mounts();
+        let pid_str = std::process::id().to_string();
+
+        let mut min_bytes: Option<usize> = None;
+        let mut observe = |limit: Option<usize>| {
+            if let Some(v) = limit {
+                min_bytes = Some(min_bytes.map_or(v, |prev| prev.min(v)));
+            }
+        };
+
+        if let Some(rel) = v2_rel.as_deref() {
+            for mount in &mounts.v2 {
+                for ancestors in candidate_cgroup_ancestors(mount, rel) {
+                    if !self.verify_v2_pid_membership(&ancestors, &pid_str) {
+                        continue;
+                    }
+                    for dir in &ancestors {
+                        if let Ok(raw) = self.read_host_to_string(dir.join("memory.max")) {
+                            observe(parse_cgroup_limit(&raw));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rel) = v1_mem_rel.as_deref() {
+            for mount in &mounts.v1_memory {
+                for ancestors in candidate_cgroup_ancestors(mount, rel) {
+                    if !self.verify_v1_pid_membership(&ancestors, &pid_str) {
+                        continue;
+                    }
+                    for dir in &ancestors {
+                        if let Ok(raw) = self.read_host_to_string(dir.join("memory.limit_in_bytes"))
+                        {
+                            observe(parse_cgroup_limit(&raw));
+                        }
+                    }
+                }
+            }
+        }
+        min_bytes
+    }
+
     pub fn available_parallelism(&self) -> usize {
         *self.cached_parallelism.get_or_init(|| {
-            self.parallelism
+            let base = self
+                .parallelism
                 .unwrap_or_else(|| self.host.parallelism())
-                .max(1)
+                .max(1);
+            match self.probe_cgroup_cpu_limit() {
+                Some(quota) => base.min(quota).max(1),
+                None => base,
+            }
         })
     }
 
     pub fn cgroup_memory_limit_bytes(&self) -> Option<usize> {
         *self.cached_cgroup_limit.get_or_init(|| {
             self.cgroup_limit
-                .unwrap_or_else(|| self.host.cgroup_memory_limit())
+                .unwrap_or_else(|| self.probe_cgroup_memory_limit())
         })
     }
 

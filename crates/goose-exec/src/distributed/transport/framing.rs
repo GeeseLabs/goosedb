@@ -36,14 +36,17 @@ use crate::distributed::DistributedError;
 use crate::distributed::protocol::WireMessage;
 
 /// RPC/stage threads and bulk transfer threads for a host with `cpus` threads.
+/// Scales down cleanly on 1-2 vCPU containers without oversubscription and scales up on
+/// high-core hosts.
 pub fn pool_sizes(cpus: usize) -> (usize, usize) {
-    (cpus.saturating_mul(2).clamp(4, 32), cpus.clamp(4, 32))
+    let cpus = cpus.max(1);
+    (cpus.saturating_mul(2).clamp(2, 256), cpus.clamp(1, 128))
 }
 
 /// Request threads of a scan-credit listener. Credit RPCs are small and short, so they do
 /// not grow with the shuffle transfer pool.
 pub fn credit_pool_size(cpus: usize) -> usize {
-    cpus.clamp(4, 16)
+    cpus.clamp(1, 64)
 }
 
 /// A shuffle transfer frame may wait behind spill I/O, so it gets `TRANSFER_TIMEOUT`.

@@ -1508,7 +1508,7 @@ fn execute_worker_stage(
             incoming_object_store_exchanges: &incoming_object_store_exchanges,
             incoming_exchanges: &incoming_exchanges,
             stage_memory_limit_bytes: memory_limit_bytes,
-            outgoing: outgoing.as_ref(),
+            outgoing: outgoing.as_deref(),
             sink_stage: sink.is_some(),
             replay_off_owner: split_policy.as_ref().is_some_and(|p| p.replay_off_owner),
             stage_ttff_ns: stage_ttff_ns.clone(),

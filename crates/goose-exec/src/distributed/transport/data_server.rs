@@ -47,9 +47,17 @@ use crate::distributed::partition_store::ShufflePartitionStore;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::stage_sessions::StageSessions;
 
-const MAX_DATA_CONNECTIONS: usize = 256;
 const DATA_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DATA_IDLE_TIMEOUT_NS: u64 = 60_000_000_000;
+
+/// Scales maximum concurrent data-plane connections with host CPU count and `RLIMIT_NOFILE`.
+pub(crate) fn data_connection_limit(cpus: usize, open_file_limit: Option<usize>) -> usize {
+    let by_cpus = cpus.max(1).saturating_mul(16).clamp(32, 4096);
+    match open_file_limit {
+        Some(nofile) => by_cpus.min((nofile / 4).max(32)).min(nofile.max(1)),
+        None => by_cpus,
+    }
+}
 
 struct ActiveConnection {
     id: u64,
@@ -70,15 +78,17 @@ impl DataFetchServer {
         store: Arc<ShufflePartitionStore>,
         inbox: Arc<WorkerInbox>,
     ) -> Arc<Self> {
-        let warm = host_cpus().clamp(4, 16);
+        let cpus = host_cpus();
+        let warm = cpus.clamp(1, 64);
+        let max_conns =
+            data_connection_limit(cpus, goose_ir::GlobalContext::current().open_file_limit());
         let active_sockets: Arc<Mutex<HashMap<u64, TcpStream>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let sockets_ref = Arc::clone(&active_sockets);
-        let sessions =
-            StageSessions::new(MAX_DATA_CONNECTIONS, warm, move |conn: ActiveConnection| {
-                serve_data_connection(&store, &inbox, conn.socket, &conn.shutdown);
-                sockets_ref.lock().remove(&conn.id);
-            });
+        let sessions = StageSessions::new(max_conns, warm, move |conn: ActiveConnection| {
+            serve_data_connection(&store, &inbox, conn.socket, &conn.shutdown);
+            sockets_ref.lock().remove(&conn.id);
+        });
         Arc::new(Self {
             next_conn_id: AtomicU64::new(1),
             active_sockets,

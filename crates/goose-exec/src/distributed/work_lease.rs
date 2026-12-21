@@ -796,7 +796,8 @@ impl<T: Send + 'static> Drop for DynamicWorkLeaseClient<T> {
 /// [`PullShuffleConfig::max_inflight_fetch_bytes`], ensuring the coordinator never materializes
 /// or proxies the entire query result set in memory.
 pub struct ResultPartitionPager {
-    stream: PullShuffleStream,
+    streams: Mutex<std::collections::VecDeque<PullShuffleStream>>,
+    completed_stats: Mutex<PullShuffleStats>,
     carry: Mutex<Option<RowVector>>,
 }
 
@@ -815,9 +816,78 @@ impl ResultPartitionPager {
         let slices = directory.plan_worker_slices(&all_parts, 0, false);
         let stream =
             PullShuffleStream::new(job_id, slices, pool, fetcher, local, cancelled, config);
+        let mut streams = std::collections::VecDeque::with_capacity(1);
+        streams.push_back(stream);
         Self {
-            stream,
+            streams: Mutex::new(streams),
+            completed_stats: Mutex::new(PullShuffleStats::default()),
             carry: Mutex::new(None),
+        }
+    }
+
+    /// Opens a paged reader that drains `directory` one producer slice at a time in strict
+    /// producer order (`0..W`), preserving global ordering across range-sorted worker outputs.
+    pub fn open_ordered(
+        job_id: u64,
+        directory: &ExchangeDirectory,
+        pool: Arc<MemoryPool>,
+        fetcher: Arc<dyn ShuffleChunkFetcher>,
+        local: Option<(String, Arc<ShufflePartitionStore>)>,
+        cancelled: Arc<AtomicBool>,
+        config: PullShuffleConfig,
+    ) -> Self {
+        let all_parts: Vec<u16> = (0..directory.num_partitions).collect();
+        let mut slices = directory.plan_worker_slices(&all_parts, 0, false);
+        slices.sort_by_key(|s| (s.producer_id, s.partition_id));
+        let mut streams = std::collections::VecDeque::with_capacity(slices.len());
+        for slice in slices {
+            streams.push_back(PullShuffleStream::new(
+                job_id,
+                vec![slice],
+                Arc::clone(&pool),
+                Arc::clone(&fetcher),
+                local.clone(),
+                Arc::clone(&cancelled),
+                config,
+            ));
+        }
+        Self {
+            streams: Mutex::new(streams),
+            completed_stats: Mutex::new(PullShuffleStats::default()),
+            carry: Mutex::new(None),
+        }
+    }
+
+    fn next_stream_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
+        loop {
+            let next = {
+                let mut streams = self.streams.lock();
+                let Some(front) = streams.front() else {
+                    return Ok(None);
+                };
+                match front.next_batch()? {
+                    Some(batch) => return Ok(Some(batch)),
+                    None => {
+                        let done = streams.pop_front().expect("front exists");
+                        let st = done.stats();
+                        let mut acc = self.completed_stats.lock();
+                        acc.remote_fetches = acc.remote_fetches.saturating_add(st.remote_fetches);
+                        acc.local_fetches = acc.local_fetches.saturating_add(st.local_fetches);
+                        acc.wire_bytes_fetched =
+                            acc.wire_bytes_fetched.saturating_add(st.wire_bytes_fetched);
+                        acc.local_zero_copy_batches = acc
+                            .local_zero_copy_batches
+                            .saturating_add(st.local_zero_copy_batches);
+                        acc.pending_polls = acc.pending_polls.saturating_add(st.pending_polls);
+                        acc.peak_inflight_bytes =
+                            acc.peak_inflight_bytes.max(st.peak_inflight_bytes);
+                        None
+                    }
+                }
+            };
+            if next.is_some() {
+                return Ok(next);
+            }
         }
     }
 
@@ -826,13 +896,14 @@ impl ResultPartitionPager {
         if max_rows == 0 {
             return Ok(Vec::new());
         }
+        let mut carry = self.carry.lock();
         let mut out = Vec::new();
         let mut remaining = max_rows;
         while remaining > 0 {
-            let batch = if let Some(pending) = self.carry.lock().take() {
+            let batch = if let Some(pending) = carry.take() {
                 pending
             } else {
-                let Some(next) = self.stream.next_batch()? else {
+                let Some(next) = self.next_stream_batch()? else {
                     break;
                 };
                 next
@@ -848,7 +919,7 @@ impl ResultPartitionPager {
                 let compact = batch.into_compact();
                 let head = compact.slice(0, remaining);
                 let tail = compact.slice(remaining, compact.num_rows - remaining);
-                *self.carry.lock() = Some(tail);
+                *carry = Some(tail);
                 out.push(head);
                 break;
             }
@@ -858,6 +929,19 @@ impl ResultPartitionPager {
 
     /// Returns underlying pull-shuffle diagnostics (including peak in-flight bytes).
     pub fn stats(&self) -> PullShuffleStats {
-        self.stream.stats()
+        let mut acc = *self.completed_stats.lock();
+        let streams = self.streams.lock();
+        for s in streams.iter() {
+            let st = s.stats();
+            acc.remote_fetches = acc.remote_fetches.saturating_add(st.remote_fetches);
+            acc.local_fetches = acc.local_fetches.saturating_add(st.local_fetches);
+            acc.wire_bytes_fetched = acc.wire_bytes_fetched.saturating_add(st.wire_bytes_fetched);
+            acc.local_zero_copy_batches = acc
+                .local_zero_copy_batches
+                .saturating_add(st.local_zero_copy_batches);
+            acc.pending_polls = acc.pending_polls.saturating_add(st.pending_polls);
+            acc.peak_inflight_bytes = acc.peak_inflight_bytes.max(st.peak_inflight_bytes);
+        }
+        acc
     }
 }
