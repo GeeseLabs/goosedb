@@ -458,7 +458,7 @@ impl PreparedStatement {
 }
 pub struct AdmissionPlan {
     pub prepared: PreparedStatement,
-    sources: std::collections::HashMap<String, Arc<dyn goose_io::TableSource>>,
+    pub(crate) sources: std::collections::HashMap<String, Arc<dyn goose_io::TableSource>>,
 }
 impl AdmissionPlan {
     pub(super) fn valid_for(&self, session: &SessionContext) -> bool {
@@ -532,6 +532,7 @@ impl ControlPlane {
             adhoc_epoch: self
                 .adhoc_write_epoch
                 .load(std::sync::atomic::Ordering::Acquire),
+            memory_epoch: state.memory_epoch,
         }
     }
 
@@ -850,6 +851,7 @@ impl ControlPlane {
             session: state.session.fork_for_inspection(),
             registrations: state.registrations.clone(),
             adhoc_epoch: state.adhoc_epoch,
+            memory_epoch: state.memory_epoch,
         };
         drop(state);
         drop(gate);

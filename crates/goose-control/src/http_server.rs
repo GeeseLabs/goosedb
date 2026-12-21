@@ -382,6 +382,8 @@ struct RegisterWorkerRequest {
     http_addr: Option<String>,
     #[serde(default = "default_cores")]
     cpu_cores: usize,
+    #[serde(default)]
+    memory_budget_bytes: Option<u64>,
 }
 
 fn default_cores() -> usize {
@@ -398,6 +400,8 @@ struct HeartbeatRequest {
     active_tasks: usize,
     #[serde(default)]
     cpu_cores: Option<usize>,
+    #[serde(default)]
+    memory_budget_bytes: Option<u64>,
 }
 
 pub(crate) async fn route_request(
@@ -786,14 +790,21 @@ async fn route_authorized_request(
             let ctrl = control.clone();
             let worker_id = parsed.worker_id;
             let log_id = worker_id.clone();
+            let memory_budget_bytes = parsed.memory_budget_bytes;
             let res = spawn_checked("Join error", move || {
-                ctrl.register_worker_instance(
-                    worker_id,
+                let mut entry = ctrl.register_worker_instance(
+                    worker_id.clone(),
                     parsed.rpc_addr,
                     parsed.http_addr,
                     parsed.cpu_cores,
                     parsed.instance_id,
-                )
+                )?;
+                if memory_budget_bytes.is_some() {
+                    ctrl.cluster
+                        .set_worker_memory_budget(&worker_id, memory_budget_bytes);
+                    entry.memory_budget_bytes = memory_budget_bytes;
+                }
+                Ok(entry)
             })
             .await;
             match res {
@@ -815,12 +826,13 @@ async fn route_authorized_request(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            match control.cluster.heartbeat_with_cache(
+            match control.cluster.heartbeat_with_cache_and_memory(
                 &parsed.worker_id,
                 Some(parsed.generation),
                 parsed.active_tasks,
                 parsed.cpu_cores,
                 parsed.cache,
+                parsed.memory_budget_bytes,
             ) {
                 Ok(entry) => HttpOut::json(200, &entry),
                 Err(e) => HttpOut::error(&e),
