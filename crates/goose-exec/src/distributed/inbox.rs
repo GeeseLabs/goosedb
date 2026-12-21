@@ -425,6 +425,15 @@ impl WorkerInbox {
         self.inner.lock().pipeline_flag(job_id)
     }
 
+    /// Marks every currently open job cancelled and wakes any stage-drain waiters.
+    pub fn cancel_all(&self) {
+        let inner = self.inner.lock();
+        for job in inner.jobs.values() {
+            job.cancelled.store(true, Ordering::Release);
+        }
+        self.stage_done_cv.notify_all();
+    }
+
     pub fn clear(&self, job_id: u64) -> Result<(), DistributedError> {
         self.clear_with_timeout(job_id, Duration::from_secs(5))
     }

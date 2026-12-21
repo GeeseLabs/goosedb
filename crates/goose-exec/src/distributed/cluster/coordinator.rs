@@ -363,6 +363,32 @@ impl ResolvedShuffleSpec {
     }
 }
 
+fn open_shuffle_cleanup_store(
+    resolved: &ResolvedShuffleSpec,
+    sink_runtime: Option<&Arc<dyn SinkRuntime>>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> exn::Result<Option<Arc<dyn goose_vector::ShuffleStore>>, DistributedError> {
+    let Some(spec) = resolved.spec() else {
+        return Ok(None);
+    };
+    let Some(rt) = sink_runtime else {
+        exn::bail!(DistributedError::new(
+            ErrorCode::Internal,
+            "Object-store shuffle requires a coordinator SinkRuntime with ShuffleStore cleanup support",
+        ));
+    };
+    let store = rt
+        .open_query_shuffle_store(&spec.shuffle_uri, spec.credentials.clone(), cancel)
+        .map_err(DistributedError::from_io)?;
+    if store.is_none() {
+        exn::bail!(DistributedError::new(
+            ErrorCode::Internal,
+            "Object-store shuffle requires a SinkRuntime that provides a ShuffleStore for cleanup",
+        ));
+    }
+    Ok(store)
+}
+
 fn resolve_object_store_shuffle(
     config: &ExecutionConfig,
     worker_addrs: &[String],
@@ -754,16 +780,11 @@ impl Coordinator {
         paged_cfg.result_page_inline_threshold_bytes = Some(0);
         let resolved_shuffle = resolve_object_store_shuffle(&paged_cfg, worker_addrs)?;
         let shuffle_used = Arc::new(AtomicBool::new(resolved_shuffle.always().is_some()));
-        let shuffle_cleanup_store = match (resolved_shuffle.spec(), &self.sink_runtime) {
-            (Some(spec), Some(rt)) => rt
-                .open_query_shuffle_store(
-                    &spec.shuffle_uri,
-                    spec.credentials.clone(),
-                    cancel.clone(),
-                )
-                .map_err(DistributedError::from_io)?,
-            _ => None,
-        };
+        let shuffle_cleanup_store = open_shuffle_cleanup_store(
+            &resolved_shuffle,
+            self.sink_runtime.as_ref(),
+            cancel.clone(),
+        )?;
         let shuffle_cleanup = ShuffleJobCleanupGuard {
             store: shuffle_cleanup_store,
             job_id,
@@ -1153,17 +1174,11 @@ impl Coordinator {
                 }
                 let resolved_shuffle = resolve_object_store_shuffle(config, worker_addrs)?;
                 let shuffle_used = Arc::new(AtomicBool::new(resolved_shuffle.always().is_some()));
-                let shuffle_cleanup_store = match (resolved_shuffle.spec(), &effective_sink_runtime)
-                {
-                    (Some(spec), Some(rt)) => rt
-                        .open_query_shuffle_store(
-                            &spec.shuffle_uri,
-                            spec.credentials.clone(),
-                            cancel.clone(),
-                        )
-                        .map_err(DistributedError::from_io)?,
-                    _ => None,
-                };
+                let shuffle_cleanup_store = open_shuffle_cleanup_store(
+                    &resolved_shuffle,
+                    effective_sink_runtime.as_ref(),
+                    cancel.clone(),
+                )?;
                 let _shuffle_cleanup = ShuffleJobCleanupGuard {
                     store: shuffle_cleanup_store,
                     job_id,

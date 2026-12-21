@@ -81,48 +81,137 @@ pub fn decode_tunnel_frame(frame: &[u8]) -> exn::Result<(u64, u8, &[u8]), Distri
 /// Callback pushing an encoded tunnel frame onto the underlying async transport writer.
 pub type TunnelSender = Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>;
 
+struct AdmittedFrame {
+    payload: Vec<u8>,
+    reservation: Option<crate::MemoryReservation>,
+}
+
 #[derive(Default)]
 struct PendingState {
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<Result<AdmittedFrame, DistributedError>>,
     closed: Option<String>,
 }
 
 /// Synchronization cell for one logical in-flight tunnel RPC or streaming call.
 #[derive(Default)]
 pub struct PendingCall {
+    admission_pool: Option<Arc<crate::MemoryPool>>,
     state: Mutex<PendingState>,
     wake: Condvar,
 }
 
 impl PendingCall {
+    /// Creates a pending call that reserves inbound reply bytes against `admission_pool`
+    /// at tunnel ingress before enqueueing any payload.
+    pub fn with_pool(admission_pool: Option<Arc<crate::MemoryPool>>) -> Self {
+        Self {
+            admission_pool,
+            state: Mutex::default(),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn reserve_ingress(
+        &self,
+        len: usize,
+    ) -> Result<Option<crate::MemoryReservation>, DistributedError> {
+        if len > MAX_FRAME_BYTES {
+            return Err(DistributedError::transport(format!(
+                "Tunnel reply exceeds {MAX_FRAME_BYTES} bytes"
+            )));
+        }
+        let Some(pool) = &self.admission_pool else {
+            return Ok(None);
+        };
+        let mut res = crate::MemoryReservation::new(Some(Arc::clone(pool)), "Tunnel RPC reply");
+        res.try_grow(len)
+            .map_err(|e| DistributedError::from_exec_value(&e))?;
+        Ok(Some(res))
+    }
+
     pub fn push(&self, payload: Vec<u8>) {
-        let mut state = self.state.lock();
-        if state.closed.is_none() {
-            state.queue.push_back(payload);
-            self.wake.notify_one();
+        match self.reserve_ingress(payload.len()) {
+            Ok(reservation) => {
+                let mut state = self.state.lock();
+                if state.closed.is_none() {
+                    state.queue.push_back(Ok(AdmittedFrame {
+                        payload,
+                        reservation,
+                    }));
+                    self.wake.notify_one();
+                } else {
+                    drop(state);
+                    drop(payload);
+                    drop(reservation);
+                }
+            }
+            Err(err) => {
+                drop(payload);
+                let mut state = self.state.lock();
+                if state.closed.is_none() {
+                    state.queue.push_back(Err(err));
+                    self.wake.notify_one();
+                }
+            }
+        }
+    }
+
+    /// Reserves receive-pool budget from `payload.len()` before allocating a heap copy
+    /// or enqueuing it on this call.
+    pub fn push_slice(&self, payload: &[u8]) {
+        match self.reserve_ingress(payload.len()) {
+            Ok(reservation) => {
+                let owned = payload.to_vec();
+                let mut state = self.state.lock();
+                if state.closed.is_none() {
+                    state.queue.push_back(Ok(AdmittedFrame {
+                        payload: owned,
+                        reservation,
+                    }));
+                    self.wake.notify_one();
+                } else {
+                    drop(state);
+                    drop(owned);
+                    drop(reservation);
+                }
+            }
+            Err(err) => {
+                let mut state = self.state.lock();
+                if state.closed.is_none() {
+                    state.queue.push_back(Err(err));
+                    self.wake.notify_one();
+                }
+            }
         }
     }
 
     pub fn close(&self, reason: String) {
-        let mut state = self.state.lock();
-        state.closed.get_or_insert(reason);
-        self.wake.notify_all();
+        let dropped = {
+            let mut state = self.state.lock();
+            state.closed.get_or_insert(reason);
+            let dropped = std::mem::take(&mut state.queue);
+            self.wake.notify_all();
+            dropped
+        };
+        drop(dropped);
     }
 
     fn recv_before(
         &self,
         deadline: Instant,
         cancelled: Option<&AtomicBool>,
-    ) -> exn::Result<Vec<u8>, DistributedError> {
+        shutdown: Option<&AtomicBool>,
+    ) -> exn::Result<AdmittedFrame, DistributedError> {
         let mut state = self.state.lock();
         loop {
-            if let Some(payload) = state.queue.pop_front() {
-                return Ok(payload);
+            if let Some(entry) = state.queue.pop_front() {
+                return entry.map_err(exn::Exn::new);
             }
             if let Some(reason) = &state.closed {
                 exn::bail!(DistributedError::transport(reason.clone()));
             }
             if cancelled.is_some_and(|c| c.load(Ordering::Acquire))
+                || shutdown.is_some_and(|s| s.load(Ordering::Acquire))
                 || QueryDeadline::current().remaining_ms() == Some(0)
             {
                 exn::bail!(DistributedError::cancelled("Control tunnel call cancelled"));
@@ -172,10 +261,14 @@ impl TunnelResultChannel {
         Ok(())
     }
 
-    pub(crate) fn wait_credit(&self, cancelled: &AtomicBool) -> exn::Result<(), DistributedError> {
+    pub(crate) fn wait_credit(
+        &self,
+        cancelled: &AtomicBool,
+        shutdown: Option<&AtomicBool>,
+    ) -> exn::Result<(), DistributedError> {
         let deadline = Instant::now() + Duration::from_secs(30);
-        let bytes = self.rx.recv_before(deadline, Some(cancelled))?;
-        match WireMessage::decode(&bytes)? {
+        let frame = self.rx.recv_before(deadline, Some(cancelled), shutdown)?;
+        match WireMessage::decode(&frame.payload)? {
             WireMessage::ResultCredit => Ok(()),
             WireMessage::StopResultStream => {
                 exn::bail!(DistributedError::cancelled("Root result consumer stopped"))
@@ -238,6 +331,15 @@ impl TunnelSession {
         }
     }
 
+    /// Delivers a reply or streaming frame from a borrowed buffer, admitting memory budget
+    /// against the pending call's receive pool before allocating or enqueueing a copy.
+    pub fn deliver_reply_slice(&self, call_id: u64, payload: &[u8]) {
+        let target = self.state.lock().pending.get(&call_id).cloned();
+        if let Some(call) = target {
+            call.push_slice(payload);
+        }
+    }
+
     /// Closes this session and wakes every in-flight RPC immediately.
     pub fn close(&self, reason: impl Into<String>) {
         let reason = reason.into();
@@ -292,7 +394,10 @@ impl TunnelSession {
             )));
         }
         let call_id = self.next_call_id.fetch_add(2, Ordering::Relaxed);
-        let pending = Arc::new(PendingCall::default());
+        let admission_pool = receive_pool
+            .or_else(|| output.as_ref().map(|receiver| &receiver.pool))
+            .cloned();
+        let pending = Arc::new(PendingCall::with_pool(admission_pool));
         {
             let mut state = self.state.lock();
             if let Some(reason) = &state.closed {
@@ -330,28 +435,21 @@ impl TunnelSession {
         let deadline = Instant::now() + effective_timeout;
 
         loop {
-            let raw = pending
-                .recv_before(deadline, None)
+            let AdmittedFrame {
+                payload: raw,
+                reservation,
+            } = pending
+                .recv_before(deadline, None, None)
                 .map_err(|e| super::client::prefix_worker_error(addr, e))?;
             if raw.len() > MAX_FRAME_BYTES {
                 exn::bail!(DistributedError::transport(format!(
                     "Worker {addr}: tunnel reply exceeds {MAX_FRAME_BYTES} bytes"
                 )));
             }
-            let _reservation = if let Some(pool) =
-                receive_pool.or_else(|| output.as_ref().map(|receiver| &receiver.pool))
-            {
-                let mut res =
-                    crate::MemoryReservation::new(Some(Arc::clone(pool)), "Tunnel RPC reply");
-                let tag = raw.first().copied().unwrap_or(0);
-                super::framing::admit_receive(&mut res, raw.len(), tag, receive_pool, deadline)
-                    .map_err(DistributedError::from_exec)?;
-                Some(res)
-            } else {
-                None
-            };
             let reply = WireMessage::decode(&raw)
                 .map_err(|e| super::client::prefix_worker_error(addr, e))?;
+            drop(raw);
+            drop(reservation);
             let WireMessage::StageResultBatch { bytes } = reply else {
                 return Ok(reply);
             };

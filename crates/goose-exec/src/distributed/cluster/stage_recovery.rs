@@ -105,6 +105,7 @@ pub struct Fragment {
     instance: u64,
     output: Vec<BucketStat>,
     partition_table: Option<CompactPartitionTable>,
+    replayed: bool,
 }
 
 impl Fragment {
@@ -389,12 +390,28 @@ impl<'a> StageRoster<'a> {
                             .get(&source.holder)
                             .is_some_and(|id| *id != source.instance)
                 };
-                if env.shuffle_spec.is_none() && lost {
-                    let skew_striped = spec
-                        .skew_slices
+                let skew_striped = spec
+                    .skew_slices
+                    .iter()
+                    .any(|slice| buckets.contains(&slice.bucket_id));
+                let attempt_replaced = source.replayed
+                    || source
+                        .output
                         .iter()
-                        .any(|slice| buckets.contains(&slice.bucket_id));
-                    if skew_striped || !source.permits_local_replay() {
+                        .filter_map(|s| s.output)
+                        .any(|r| buckets.contains(&r.bucket) && r.attempt != attempt)
+                    || source
+                        .partition_table
+                        .as_ref()
+                        .is_some_and(|t| t.attempt_id != attempt);
+                if env.shuffle_spec.is_none() && skew_striped && (lost || attempt_replaced) {
+                    self.restart_required.store(true, Ordering::Release);
+                    return Err(DistributedError::transport(
+                        "Lost a committed fragment that requires a fresh execution",
+                    ));
+                }
+                if env.shuffle_spec.is_none() && lost {
+                    if !source.permits_local_replay() {
                         self.restart_required.store(true, Ordering::Release);
                         return Err(DistributedError::transport(
                             "Lost a committed fragment that requires a fresh execution",
@@ -460,6 +477,7 @@ impl<'a> StageRoster<'a> {
                     source.partition_table = partition_table;
                     source.holder = holder;
                     source.instance = instance;
+                    source.replayed = true;
                 }
                 if let Some(table) = source.partition_table.clone() {
                     updated_tables.push((source.holder.clone(), table));
@@ -776,6 +794,7 @@ impl<'a> StageRoster<'a> {
                     })
                     .collect(),
                 partition_table: partition_table.clone(),
+                replayed: false,
             };
             self.fragments
                 .lock()
