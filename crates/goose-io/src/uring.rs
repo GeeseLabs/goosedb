@@ -180,6 +180,7 @@ pub mod imp {
     use std::sync::Arc;
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -621,7 +622,13 @@ pub mod imp {
 
     /// Identifier for one submitted batch of spans on a [`LocalUring`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub(crate) struct BatchId(u64);
+    pub(crate) struct BatchId {
+        ring_id: u64,
+        sequence: u64,
+    }
+
+    // A handle can outlive the checkout, even when the same kernel ring is reused.
+    static NEXT_RING_ID: AtomicU64 = AtomicU64::new(1);
 
     /// Handle returned by [`PooledUring::submit_batch`] to reap or discard the batch later.
     pub struct UringBatchHandle {
@@ -695,6 +702,7 @@ pub mod imp {
         slots: Vec<SlotEntry>,
         in_flight: usize,
         poisoned: bool,
+        ring_id: u64,
         next_batch_id: u64,
         mode: LocalIoMode,
         /// Per-file `(dev, ino)` I/O strategy cached for this ring's scan checkout.
@@ -743,6 +751,7 @@ pub mod imp {
                         slots,
                         in_flight: 0,
                         poisoned: false,
+                        ring_id: NEXT_RING_ID.fetch_add(1, Ordering::Relaxed),
                         next_batch_id: 1,
                         mode,
                         strategy_cache: HashMap::new(),
@@ -771,6 +780,8 @@ pub mod imp {
             shared_strategy_cache: Option<ScanStrategyCache>,
         ) {
             debug_assert_eq!(self.in_flight, 0);
+            self.ring_id = NEXT_RING_ID.fetch_add(1, Ordering::Relaxed);
+            self.next_batch_id = 1;
             self.mode = mode;
             self.strategy_cache.clear();
             self.shared_strategy_cache = shared_strategy_cache;
@@ -1105,7 +1116,10 @@ pub mod imp {
             self.reap_ready_cqes();
             let file_len = parquet::file::reader::Length::len(file);
             let (spans, mut deferred) = coalesce_column_ranges(reqs, COALESCE_MAX_GAP_BYTES);
-            let batch_id = BatchId(self.next_batch_id);
+            let batch_id = BatchId {
+                ring_id: self.ring_id,
+                sequence: self.next_batch_id,
+            };
             self.next_batch_id = self.next_batch_id.wrapping_add(1).max(1);
 
             if self.poisoned {
@@ -1352,6 +1366,16 @@ pub mod imp {
             }
         }
 
+        fn owns_batch(&self, handle: &UringBatchHandle) -> bool {
+            handle.batch_id.ring_id == self.ring_id
+                && handle.slot_indices.iter().all(|&idx| {
+                    self.slots[idx]
+                        .op
+                        .as_ref()
+                        .is_some_and(|op| op.batch_id == handle.batch_id)
+                })
+        }
+
         /// Waits for every span in `handle` to complete and slices out each column chunk with
         /// zero copies. If `include_deferred` is `true`, any deferred ranges are loaded via
         /// `PreadFile` so all originally requested columns are guaranteed present.
@@ -1362,6 +1386,11 @@ pub mod imp {
         ) -> exn::Result<HashMap<usize, ColumnChunkSlice>, IoError> {
             let _io = goose_ir::task_path::wait_if_running(goose_ir::task_path::Wait::ScanIo);
             let deadline = crate::object_store::io_deadline();
+            if !self.owns_batch(&handle) {
+                exn::bail!(IoError::internal(
+                    "io_uring batch does not belong to this driver"
+                ));
+            }
             let UringBatchHandle {
                 batch_id,
                 file,
@@ -1376,7 +1405,7 @@ pub mod imp {
                     self.slots[idx]
                         .op
                         .as_ref()
-                        .is_some_and(|op| op.batch_id == batch_id && op.outcome.is_none())
+                        .is_some_and(|op| op.kernel_in_flight)
                 });
                 if !pending {
                     break;
@@ -1397,11 +1426,11 @@ pub mod imp {
             let mut first_err: Option<exn::Exn<IoError>> = None;
 
             for idx in slot_indices {
-                let Some(op) = self.slots[idx].op.take() else {
-                    continue;
+                let Some(op) = self.slots[idx].op.take_if(|op| {
+                    op.batch_id == batch_id && !op.kernel_in_flight && op.outcome.is_some()
+                }) else {
+                    exn::bail!(IoError::internal("io_uring batch slot is not complete"));
                 };
-                debug_assert_eq!(op.batch_id, batch_id);
-                debug_assert!(!op.kernel_in_flight);
                 if first_err.is_some() {
                     continue;
                 }
@@ -1486,7 +1515,10 @@ pub mod imp {
         /// Cancels and drains any still-in-flight SQEs belonging to `handle` so its DMA buffers
         /// and file descriptors are released only after the kernel is finished with them.
         pub fn discard_batch(&mut self, handle: UringBatchHandle) {
-            self.cancel_and_drain_slots(&handle.slot_indices, handle.batch_id);
+            // A foreign handle leaves its slots pinned until the owner drains them.
+            if self.owns_batch(&handle) {
+                self.cancel_and_drain_slots(&handle.slot_indices, handle.batch_id);
+            }
         }
 
         fn cancel_and_drain_slots(&mut self, slot_indices: &[usize], batch_id: BatchId) {
@@ -1551,7 +1583,8 @@ pub mod imp {
                         // than risking a use-after-free.
                         self.poisoned = true;
                         for &idx in slot_indices {
-                            if let Some(op) = self.slots[idx].op.take()
+                            if let Some(op) =
+                                self.slots[idx].op.take_if(|op| op.batch_id == batch_id)
                                 && op.kernel_in_flight
                             {
                                 self.in_flight = self.in_flight.saturating_sub(1);
@@ -1565,13 +1598,9 @@ pub mod imp {
             }
 
             for &idx in slot_indices {
-                if self.slots[idx]
+                self.slots[idx]
                     .op
-                    .as_ref()
-                    .is_some_and(|op| op.batch_id == batch_id)
-                {
-                    self.slots[idx].op = None;
-                }
+                    .take_if(|op| op.batch_id == batch_id && !op.kernel_in_flight);
             }
         }
 
@@ -1612,6 +1641,12 @@ pub mod imp {
         #[cfg(feature = "test-utils")]
         pub fn acquire_with_mode(mode: LocalIoMode) -> Option<Self> {
             Self::acquire_with_mode_and_cache(mode, None)
+        }
+
+        #[cfg(feature = "test-utils")]
+        pub fn slot_counts(&self) -> (usize, usize) {
+            let ring = self.inner.as_ref().expect("PooledUring active");
+            (ring.active_slots(), ring.in_flight)
         }
 
         pub fn acquire_with_mode_and_cache(

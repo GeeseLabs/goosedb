@@ -132,6 +132,57 @@ fn uring_reads_unaligned_and_eof_slices_in_buffered_and_direct_modes() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn uring_rejects_foreign_reap_and_discard_with_identical_batch_and_slot_numbers() {
+    use std::io::Write;
+
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    host.set_extension(std::sync::Arc::new(
+        goose_io::IoGlobalContext::default().with_local_io_concurrency(4),
+    ));
+    let _host = host.enter();
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(&[0xAA; 4096]).unwrap();
+    tmp.write_all(&[0xBB; 4096]).unwrap();
+    let file = PreadFile::open(tmp.path()).unwrap();
+
+    for discard in [false, true] {
+        let acquire = || PooledUring::acquire_with_mode(LocalIoMode::UringBuffered);
+        let (Some(mut owner), Some(mut other)) = (acquire(), acquire()) else {
+            eprintln!("Skipping cross-driver test: io_uring unavailable");
+            return;
+        };
+        // Each checkout starts at batch 1, slot 0. No CQEs have been reaped yet.
+        let submit = |ring: &mut PooledUring, start| {
+            let req = ColumnRangeReq {
+                col_idx: 0,
+                start,
+                len: 4096,
+            };
+            ring.submit_batch(&file, vec![req], false, 0).unwrap()
+        };
+        let foreign = submit(&mut owner, 0);
+        let local = submit(&mut other, 4096);
+        assert_eq!(owner.slot_counts(), (1, 1));
+        assert_eq!(other.slot_counts(), (1, 1));
+
+        if discard {
+            other.discard_batch(foreign);
+        } else {
+            let err = other.reap_batch(foreign, true).unwrap_err();
+            assert_eq!(err.code, goose_ir::ErrorCode::Internal);
+        }
+        assert_eq!(owner.slot_counts(), (1, 1));
+        assert_eq!(other.slot_counts(), (1, 1));
+        let chunks = other.reap_batch(local, false).unwrap();
+        assert_eq!(chunks[&0].data().as_ref(), &[0xBB; 4096]);
+        assert_eq!(other.slot_counts(), (0, 0));
+        // The owner drains the orphaned read on return to the pool.
+        drop(owner);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn uring_discard_and_drop_are_cancellation_safe() {
     use std::io::Write;
 
@@ -159,11 +210,13 @@ fn uring_discard_and_drop_are_cancellation_safe() {
                     len: 65536,
                 },
             ],
-            true,
+            false,
             0,
         )
         .unwrap();
+    assert_eq!(ring.slot_counts(), (2, 2));
     ring.discard_batch(handle);
+    assert_eq!(ring.slot_counts(), (0, 0));
     // Ring must remain completely reusable after discarding an in-flight batch.
     let chunks = ring
         .read_ranges_blocking(
