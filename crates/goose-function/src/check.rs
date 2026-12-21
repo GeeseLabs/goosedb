@@ -1278,7 +1278,7 @@ fn check_scalar_function(
                 let (id, help) = if ty == DataType::Variant {
                     (
                         goose_ir::TypeDiagnostic::VariantExtractionRequired,
-                        "Extract the string with ->> or use an explicit CAST to VARCHAR",
+                        "Extract the string with an explicit CAST to VARCHAR",
                     )
                 } else {
                     (

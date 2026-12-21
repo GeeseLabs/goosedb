@@ -132,7 +132,7 @@ dataset="market""#,
             .unwrap();
         let url = format!("{}/api/v1/jobs", coordinator.http_url);
         for with_workspace in [true, false] {
-            let mut request = json!({"sql":"SHOW DATABASES"});
+            let mut request = json!({"sql":"SHOW CATALOGS"});
             if with_workspace {
                 request["workspace"] = json!({"auth":{"isolated":{"type":"bearer","token":{"literal":"sample-value"}}},"catalogs":{"private_data":{"type":"sample","dataset":"tpch"}}});
             }
@@ -179,7 +179,7 @@ dataset="market""#,
     assert!(
         a.control
             .session_overlay()
-            .execute_sql("SHOW DATABASES", Some(10))
+            .execute_sql("SHOW CATALOGS", Some(10))
             .unwrap()
             .rows
             .iter()
@@ -452,7 +452,7 @@ read_only=false"#,
     for (sql, col, expected) in [
         ("SHOW CATALOGS", 0, "sample"),
         ("SHOW SCHEMAS IN sample", 1, "tpch"),
-        ("SHOW NAMESPACES FROM reachable", 1, "empty"),
+        ("SHOW SCHEMAS FROM reachable", 1, "empty"),
         (
             "SELECT * FROM information_schema.tables WHERE table_catalog = 'sample' AND table_name = 'nation'",
             0,

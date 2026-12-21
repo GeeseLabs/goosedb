@@ -464,16 +464,16 @@ pub(super) const TELEMETRY_QUERIES: &[(&str, &str)] = &[
     ),
     (
         "Response bytes by route",
-        "SELECT payload -> 'request' ->> 'route' AS route,
-                 SUM(CAST(payload -> 'response' ->> 'bytes' AS BIGINT)) AS response_bytes
+        "SELECT CAST(payload['request']['route'] AS VARCHAR) AS route,
+                 SUM(CAST(payload['response']['bytes'] AS BIGINT)) AS response_bytes
          FROM events WHERE status_code < 500
-         GROUP BY payload -> 'request' ->> 'route'
+         GROUP BY CAST(payload['request']['route'] AS VARCHAR)
          ORDER BY route",
     ),
     (
         "Most common event tags",
         "SELECT CAST(t.tag AS VARCHAR) AS tag, COUNT(*) AS events
-         FROM events CROSS JOIN UNNEST(payload -> 'tags') AS t(tag)
+         FROM events CROSS JOIN UNNEST(payload['tags']) AS t(tag)
          GROUP BY CAST(t.tag AS VARCHAR)
          ORDER BY events DESC, tag",
     ),

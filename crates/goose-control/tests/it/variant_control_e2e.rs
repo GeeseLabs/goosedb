@@ -19,10 +19,9 @@
 //!    orders, `#[stacksafe]` 2,000-deep nested JSON, sparse `< 50%` arena repacking, wire codec
 //!    validation).
 //! 2. Zero-ETL SQL queries over nested `.jsonl` AND nested Parquet (`STRUCT`, `LIST`, `MAP`) files
-//!    covering subscript (`v['user']['id']`), arrow (`->` / `->>`), `CAST` / `TRY_CAST`,
-//!    `PARSE_JSON` / `TRY_PARSE_JSON` / `TO_JSON`, `VARIANT_GET` / `VARIANT_GET_STR`,
-//!    `JSON_EXTRACT` / `JSON_EXTRACT_STRING`, `VARIANT_TYPEOF`, `OBJECT_KEYS`, `ARRAY_LENGTH`,
-//!    `IS_NULL_VALUE`, mixed-type JSONL inference, and structured JSON result rendering.
+//!    covering subscript (`v['user']['id']`), `CAST` / `TRY_CAST`, `PARSE_JSON` / `TRY_PARSE_JSON`
+//!    / `TO_JSON`, `JSON_EXTRACT`, `VARIANT_TYPEOF`, `OBJECT_KEYS`, `ARRAY_LENGTH`, mixed-type
+//!    JSONL inference, and structured JSON result rendering.
 //! 3. Distributed 2-worker `GROUP BY`, `COUNT(DISTINCT)`, `MIN`/`MAX`, `HashJoin`, `ORDER BY`, and
 //!    remote S3 Iceberg v3 `CTAS` + metadata verification + readback on `VARIANT` columns.
 
@@ -225,7 +224,7 @@ async fn distributed_two_worker_variant_groupby_join_order_and_iceberg_v3_ctas_e
             "SELECT \
                 id, \
                 CAST(doc['a'] AS BIGINT) AS a_val, \
-                k ->> 'org' AS org_name, \
+                CAST(k['org'] AS VARCHAR) AS org_name, \
                 VARIANT_TYPEOF(doc) AS doc_ty, \
                 doc \
              FROM variant_events \
