@@ -1687,7 +1687,6 @@ impl DriverSinkWriter {
         batch: &RowVector,
     ) -> exn::Result<Option<goose_vector::SinkEncodeTask>, IoError> {
         if self.memory_reservations.is_some()
-            || self.remote_store.is_some()
             || self.custom_driver.is_some()
             || !self.config.is_single_parquet_file()
         {
@@ -1707,7 +1706,7 @@ impl DriverSinkWriter {
         else {
             unreachable!("single Parquet target uses a Parquet writer");
         };
-        writer.prepare_shared_batch(batch)
+        writer.prepare_shared_batch_with_wait(batch, self.io_wait)
     }
 
     fn extract_partition_key(
@@ -2072,12 +2071,7 @@ impl DriverSinkWriter {
         relative_path: &str,
     ) -> exn::Result<crate::parquet_writer::Upload, IoError> {
         let (uri, exclusive) = self.upload_destination(relative_path)?;
-        // One buffered part, one in flight and the encoder's output buffer.
-        let reservation = self.with_eviction(|make| {
-            let mut charge = (make.create)();
-            charge(crate::parquet_writer::UPLOAD_BYTES)?;
-            Ok(charge)
-        })?;
+        let reservation = self.with_eviction(crate::parquet_writer::reserve_upload)?;
         crate::parquet_writer::ObjectWriter::open(
             self.remote_store.clone().expect("remote part"),
             uri,

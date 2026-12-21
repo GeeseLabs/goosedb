@@ -324,7 +324,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
             {
                 continue;
             }
-            if package.name == "goose-parquet" && matches!(io_only, "snap" | "zstd") {
+            if package.name == "goose-parquet" && matches!(io_only, "lz4_flex" | "snap" | "zstd") {
                 continue;
             }
             if normal.contains(io_only) {

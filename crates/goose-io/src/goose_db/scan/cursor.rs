@@ -41,6 +41,9 @@ pub mod aggregate {
     use super::V2ColMeta;
     use crate::IoError;
     use crate::goose_db::paged::PageDecodeScratch;
+    use crate::goose_db::paged::PageEncoding;
+    use crate::goose_db::paged::PageEntry;
+    use crate::goose_db::paged::PageMinMax;
     use crate::goose_db::paged::V2StripeDecomp;
     use crate::goose_db::scan::GoosePushedAggPlan;
 
@@ -161,6 +164,47 @@ pub mod aggregate {
         Ok(())
     }
 
+    // The range planner and accumulator must agree before we omit a page read.
+    // Only integral bounds (including unscaled decimals) are exact partial states.
+    fn partial(op: &ScanAggOp, entry: &PageEntry) -> Option<(u64, Option<i128>)> {
+        let n = u64::from(entry.num_rows.checked_sub(entry.null_count)?);
+        if n == 0 || matches!(op, ScanAggOp::CountCol { .. }) {
+            return Some((n, None));
+        }
+        let (min, max) = match entry.min_max {
+            PageMinMax::I64(a, b) => (i128::from(a), i128::from(b)),
+            PageMinMax::U64(a, b) => (i128::from(a), i128::from(b)),
+            PageMinMax::I128(a, b) => (a, b),
+            _ => return None,
+        };
+        let value = match op {
+            ScanAggOp::MinCol { .. } => min,
+            ScanAggOp::MaxCol { .. } => max,
+            ScanAggOp::SumCol { .. } if entry.encoding == PageEncoding::Constant && min == max => {
+                min.checked_mul(i128::from(n))?
+            }
+            _ => return None,
+        };
+        Some((n, Some(value)))
+    }
+
+    pub(super) fn needs_payload(plan: &GoosePushedAggPlan, col: usize, entry: &PageEntry) -> bool {
+        plan.aggs.iter().any(|spec| match spec.op {
+            ScanAggOp::CountStar => false,
+            ScanAggOp::CountCol { output_slot }
+            | ScanAggOp::SumCol { output_slot }
+            | ScanAggOp::MinCol { output_slot }
+            | ScanAggOp::MaxCol { output_slot } => {
+                output_slot == col && partial(&spec.op, entry).is_none()
+            }
+            ScanAggOp::SumAdjustedProduct {
+                left_slot,
+                right_slot,
+                ..
+            } => left_slot == col || right_slot == col,
+        })
+    }
+
     impl GooseMorselCursor {
         pub(super) fn compute_pushed_agg_batch(
             &mut self,
@@ -198,17 +242,32 @@ pub mod aggregate {
                         agg_handled[agg_i] = true;
                         continue;
                     }
-                    if matches!(spec.op, ScanAggOp::CountCol { .. }) && sel.is_none() {
-                        let ScanAggOp::CountCol { output_slot } = spec.op else {
-                            unreachable!()
-                        };
-                        if let Some(meta) = self.col_metas[output_slot].as_ref() {
-                            let entry = &meta.shared.index.pages[p_idx];
-                            counts[agg_i] +=
-                                u64::from(entry.num_rows.saturating_sub(entry.null_count));
-                            agg_handled[agg_i] = true;
-                            continue;
+                    if sel.is_some() {
+                        continue;
+                    }
+                    let col = match spec.op {
+                        ScanAggOp::CountCol { output_slot }
+                        | ScanAggOp::SumCol { output_slot }
+                        | ScanAggOp::MinCol { output_slot }
+                        | ScanAggOp::MaxCol { output_slot } => output_slot,
+                        _ => continue,
+                    };
+                    if let Some(meta) = &self.col_metas[col]
+                        && let Some((count, value)) =
+                            partial(&spec.op, &meta.shared.index.pages[p_idx])
+                    {
+                        counts[agg_i] += count;
+                        if let Some(v) = value {
+                            vals[agg_i] = Some(match (&spec.op, vals[agg_i]) {
+                                (_, None) => v,
+                                (ScanAggOp::MinCol { .. }, Some(old)) => old.min(v),
+                                (ScanAggOp::MaxCol { .. }, Some(old)) => old.max(v),
+                                (_, Some(old)) => old
+                                    .checked_add(v)
+                                    .ok_or_else(|| IoError::overflow("SUM accumulator overflow"))?,
+                            });
                         }
+                        agg_handled[agg_i] = true;
                     }
                 }
 
@@ -1338,6 +1397,7 @@ impl GooseMorselCursor {
                 continue;
             }
             let can_whole = allow_whole_coalesce
+                && self.morsel.pushed_agg.is_none()
                 && !is_layout_only
                 && (self.morsel.page_range.is_none() || has_shared)
                 && p.data_len <= (4 << 20);
@@ -2367,6 +2427,14 @@ impl MorselBatchCursor for GooseMorselCursor {
                                         self.active_pages.iter().enumerate()
                                     {
                                         let e = &meta.shared.index.pages[*p_idx];
+                                        if sel.is_none()
+                                            && self.morsel.pushed_agg.as_ref().is_some_and(|plan| {
+                                                !aggregate::needs_payload(plan, col_idx, e)
+                                            })
+                                        {
+                                            slots.push(PayloadSlotData::FullPage(Bytes::new()));
+                                            continue;
+                                        }
                                         let use_selective_sb = e.encoding
                                             == PageEncoding::SubBlocks
                                             && sel.as_ref().is_some_and(|s| {

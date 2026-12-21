@@ -20,6 +20,7 @@ mod dictionary_bytes;
 pub mod fallback;
 mod filter;
 mod gather;
+mod packed;
 mod page_cursor;
 mod sink;
 pub(crate) mod thrift_scan;
@@ -497,6 +498,7 @@ struct DecoderScratch {
     /// Reusable high-water-mark initialized data-page decompression buffer
     /// (eliminates per-page large-heap malloc/free/__bzero contention across threads).
     page_buf: Vec<u8>,
+    plain_buf: Vec<u8>,
     /// Reusable high-water-mark initialized dictionary-page decompression buffer.
     dict_buf: Vec<u8>,
 }
@@ -538,6 +540,9 @@ impl Drop for ScratchGuard {
         if s.page_buf.capacity() > MAX_SCRATCH_BYTE_CAP {
             s.page_buf = Vec::new();
         }
+        if s.plain_buf.capacity() > MAX_SCRATCH_BYTE_CAP {
+            s.plain_buf = Vec::new();
+        }
         if s.dict_buf.capacity() > MAX_SCRATCH_BYTE_CAP {
             s.dict_buf = Vec::new();
         }
@@ -549,6 +554,7 @@ impl Drop for ScratchGuard {
                     * 4
                     + s.dict_pass_words.capacity() * 8
                     + s.page_buf.capacity()
+                    + s.plain_buf.capacity()
                     + s.dict_buf.capacity();
                 if let Some(charge) =
                     goose_vector::ContainerMemory::try_retain_buffer(self.1.take(), bytes)
@@ -677,16 +683,17 @@ pub fn supports_native_col(rg_meta: &RowGroupMetaData, col_idx: usize, dt: &Data
     let col_meta = rg_meta.column(col_idx);
     if !matches!(
         col_meta.compression(),
-        Compression::UNCOMPRESSED | Compression::SNAPPY | Compression::ZSTD(_)
+        Compression::UNCOMPRESSED
+            | Compression::SNAPPY
+            | Compression::LZ4_RAW
+            | Compression::ZSTD(_)
     ) {
         return false;
     }
-    if col_meta.encodings().any(|enc| {
-        !matches!(
-            enc,
-            Encoding::PLAIN | Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY | Encoding::RLE
-        )
-    }) {
+    if !col_meta
+        .encodings()
+        .all(|enc| packed::supported(enc, col_meta.column_type()))
+    {
         return false;
     }
     let descr = col_meta.column_descr();

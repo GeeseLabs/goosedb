@@ -42,7 +42,6 @@ use crate::decoder::shared_reader_properties;
 use crate::decoder::thrift_scan::FastPageError;
 use crate::decoder::thrift_scan::FastPageScanner;
 use crate::decoder::thrift_scan::RawPageKind;
-use crate::decoder::thrift_scan::read_thrift_varint_u64;
 use crate::metadata::row_group_rows;
 use crate::schema::ScalarEncoding;
 use crate::schema::int96_to_micros;
@@ -283,112 +282,14 @@ fn validate_fallback_chunk(
     Ok(())
 }
 
-fn decode_zigzag_i64(v: u64) -> i64 {
-    ((v >> 1) as i64) ^ -((v & 1) as i64)
-}
-
 fn scan_delta_bitpack_i32(
     buf: &[u8],
     max_values: usize,
     mut on_value: impl FnMut(i32) -> exn::Result<(), IoError>,
 ) -> exn::Result<usize, IoError> {
-    let mut pos = 0usize;
-    let read_u64 = |pos: &mut usize| -> exn::Result<u64, IoError> {
-        read_thrift_varint_u64(buf, pos).map_err(|_| {
-            exn::Exn::new(IoError::data_corruption(
-                "Truncated or invalid DELTA_BINARY_PACKED header",
-            ))
-        })
-    };
-    let block_size = usize::try_from(read_u64(&mut pos)?)
-        .map_err(|_| IoError::data_corruption("Invalid DELTA_BINARY_PACKED block_size"))?;
-    let miniblocks = usize::try_from(read_u64(&mut pos)?)
-        .map_err(|_| IoError::data_corruption("Invalid DELTA_BINARY_PACKED miniblocks"))?;
-    let total_values = usize::try_from(read_u64(&mut pos)?)
-        .map_err(|_| IoError::data_corruption("Invalid DELTA_BINARY_PACKED total_values"))?;
-    let first_value = decode_zigzag_i64(read_u64(&mut pos)?);
-
-    if block_size == 0
-        || !block_size.is_multiple_of(128)
-        || miniblocks == 0
-        || !block_size.is_multiple_of(miniblocks)
-        || total_values > max_values
-    {
-        exn::bail!(IoError::data_corruption(
-            "Invalid DELTA_BINARY_PACKED block geometry or value count"
-        ));
-    }
-    if total_values == 0 {
-        return Ok(pos);
-    }
-    let mut current = i32::try_from(first_value).map_err(|_| {
-        IoError::data_corruption("DELTA_BINARY_PACKED first_value out of i32 range")
-    })?;
-    on_value(current)?;
-    let mut emitted = 1usize;
-    let vals_per_mb = block_size / miniblocks;
-
-    while emitted < total_values {
-        let min_delta = decode_zigzag_i64(read_u64(&mut pos)?);
-        let min_delta_i32 = min_delta as i32;
-        if buf.len().saturating_sub(pos) < miniblocks {
-            exn::bail!(IoError::data_corruption(
-                "Truncated DELTA_BINARY_PACKED bit widths"
-            ));
-        }
-        let bw_start = pos;
-        pos += miniblocks;
-        for mb in 0..miniblocks {
-            if emitted >= total_values {
-                break;
-            }
-            let bw = buf[bw_start + mb] as usize;
-            if bw > 32 {
-                exn::bail!(IoError::data_corruption(
-                    "Invalid DELTA_BINARY_PACKED bit width"
-                ));
-            }
-            let mb_bytes = vals_per_mb.saturating_mul(bw).div_ceil(8);
-            if buf.len().saturating_sub(pos) < mb_bytes {
-                exn::bail!(IoError::data_corruption(
-                    "Truncated DELTA_BINARY_PACKED miniblock data"
-                ));
-            }
-            let mb_slice = &buf[pos..pos + mb_bytes];
-            let count = (total_values - emitted).min(vals_per_mb);
-            if bw == 0 {
-                for _ in 0..count {
-                    current = current.wrapping_add(min_delta_i32);
-                    on_value(current)?;
-                }
-            } else {
-                let mask = if bw == 32 {
-                    u64::from(u32::MAX)
-                } else {
-                    (1u64 << bw) - 1
-                };
-                let mut bit_pos = 0usize;
-                for _ in 0..count {
-                    let byte_idx = bit_pos / 8;
-                    let bit_off = bit_pos % 8;
-                    let mut raw = 0u64;
-                    let take = (mb_slice.len().saturating_sub(byte_idx)).min(8);
-                    for j in 0..take {
-                        raw |= u64::from(mb_slice[byte_idx + j]) << (j * 8);
-                    }
-                    let delta = ((raw >> bit_off) & mask) as u32;
-                    current = current
-                        .wrapping_add(min_delta_i32)
-                        .wrapping_add(delta as i32);
-                    on_value(current)?;
-                    bit_pos += bw;
-                }
-            }
-            emitted += count;
-            pos += mb_bytes;
-        }
-    }
-    Ok(pos)
+    let mut remaining = buf;
+    super::packed::deltas(&mut remaining, 0..=max_values, 32, |v| on_value(v as i32))?;
+    Ok(buf.len() - remaining.len())
 }
 
 fn validate_delta_byte_array_page(

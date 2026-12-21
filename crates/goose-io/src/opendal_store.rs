@@ -1292,11 +1292,15 @@ impl OpenDalObjectStore {
         &self,
         key: &str,
         part_bytes: usize,
+        concurrent: usize,
         exclusive: bool,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> exn::Result<opendal::Writer, IoError> {
         transport::STAGED_UPLOAD
-            .scope(cancelled, self.sink_writer(key, part_bytes, 1, exclusive))
+            .scope(
+                cancelled,
+                self.sink_writer(key, part_bytes, concurrent, exclusive),
+            )
             .await
     }
 

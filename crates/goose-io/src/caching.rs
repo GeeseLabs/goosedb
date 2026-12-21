@@ -139,7 +139,8 @@ impl CacheSettings {
             }),
             cache_memory_bytes: memory,
             cache_l1_bytes: memory / 8,
-            cache_block_bytes: 256 << 10,
+            // L1 entries include key and allocation overhead under a 256 KiB cap.
+            cache_block_bytes: 128 << 10,
         };
         // In a tiny container even one worker per cache I/O queue may not fit.
         // Keep ordinary scans available without installing the optional object cache.
@@ -193,8 +194,8 @@ impl CacheSettings {
         &self,
         parallelism: usize,
     ) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
-        // cache2 promotes successful L2 reads. Isolate scan pages in a zero-L1 cache
-        // so even reused small blocks and EOF tails cannot evict hot metadata.
+        // Keep the full metadata L1 and give scans a separate S3-FIFO within
+        // their own memory limit. Leave room for region buffers on small hosts.
         let overhead = self
             .cache_memory_bytes
             .checked_sub(self.cache_l1_bytes)
@@ -207,13 +208,22 @@ impl CacheSettings {
             cache_memory_bytes: self.cache_l1_bytes + overhead / 2,
             ..self.clone()
         };
+        let scan_memory = overhead - overhead / 2;
+        let scan_l1 = (scan_memory / 8).min(self.cache_l1_bytes);
         let scan = Self {
             cache_disk_bytes: self
                 .cache_disk_bytes
                 .checked_sub(hot_disk)
                 .ok_or_else(|| IoError::transport("Disk budget too small for cache regions"))?,
-            cache_memory_bytes: overhead - overhead / 2,
-            cache_l1_bytes: 0,
+            cache_memory_bytes: scan_memory,
+            // The 256 KiB entry limit includes the key and metadata.
+            cache_l1_bytes: if self.cache_block_bytes <= 128 << 10
+                && scan_l1 >= self.cache_block_bytes.saturating_mul(2)
+            {
+                scan_l1
+            } else {
+                0
+            },
             ..self.clone()
         };
         Ok((

@@ -16,8 +16,10 @@ use std::io::Write;
 use std::sync::Arc;
 
 use arrow_schema::Schema as ArrowSchema;
+use goose_vector::IoWakeSignal;
 use goose_vector::RowVector;
 use goose_vector::SinkEncodeTask;
+use goose_vector::source::SinkIoWait;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use parquet::arrow::arrow_writer::ArrowColumnChunk;
@@ -26,14 +28,17 @@ use parquet::arrow::arrow_writer::compute_leaves;
 use parquet::file::writer::SerializedFileWriter;
 
 use super::*;
+use crate::io_channel::AsyncIoSignal;
 use crate::local_io::AdmittedFile;
 
 pub(super) enum Output {
+    Remote(Box<SerializedFileWriter<crate::parquet_writer::Upload>>),
     File(AdmittedFile),
     Memory(Vec<u8>),
 }
 
 enum GroupFile {
+    Remote(SerializedFileWriter<crate::parquet_writer::Upload>),
     File(SerializedFileWriter<AdmittedFile>),
     Memory(SerializedFileWriter<Vec<u8>>),
 }
@@ -57,7 +62,7 @@ fn parquet_error(error: parquet::errors::ParquetError) -> IoError {
 }
 
 struct OrderedOutput {
-    file: GroupFile,
+    file: Option<GroupFile>,
     next: usize,
     failed: bool,
 }
@@ -65,6 +70,18 @@ struct OrderedOutput {
 struct GroupCommit {
     state: Mutex<OrderedOutput>,
     ready: Condvar,
+    wait: Option<SinkIoWait>,
+    signal: Arc<AsyncIoSignal>,
+}
+
+impl GroupCommit {
+    fn notify(&self) {
+        if self.wait.is_some() {
+            self.signal.notify();
+        } else {
+            self.ready.notify_all();
+        }
+    }
 }
 
 struct Ticket {
@@ -78,30 +95,45 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         if !self.complete {
             self.commit.state.lock().failed = true;
-            self.commit.ready.notify_all();
+            self.commit.notify();
         }
     }
 }
 
 impl Ticket {
     fn append(&mut self, chunks: Vec<ArrowColumnChunk>) -> exn::Result<(), IoError> {
-        let mut state = self.commit.state.lock();
-        self.commit
-            .ready
-            .wait_while(&mut state, |s| !s.failed && s.next != self.index);
-        if state.failed {
-            exn::bail!(IoError::data_corruption(
-                "An earlier Parquet row group failed"
-            ));
-        }
-        match &mut state.file {
+        // Only the current ticket may take the file. Never hold the
+        // ordering mutex across a driver suspension, including upload I/O.
+        let mut file = loop {
+            let mut state = self.commit.state.lock();
+            if state.failed {
+                exn::bail!(IoError::data_corruption(
+                    "Parquet row group producer failed"
+                ));
+            }
+            if state.next == self.index {
+                break state.file.take().expect("current ticket owns the file");
+            }
+            if let Some(wait) = self.commit.wait {
+                let observed = self.commit.signal.generation();
+                drop(state);
+                wait(self.commit.signal.clone(), observed)?;
+            } else {
+                self.commit.ready.wait(&mut state);
+            }
+        };
+        let result = match &mut file {
+            GroupFile::Remote(f) => append(f, chunks),
             GroupFile::File(f) => append(f, chunks),
             GroupFile::Memory(f) => append(f, chunks),
-        }
-        .map_err(parquet_error)?;
+        };
+        let mut state = self.commit.state.lock();
+        state.file = Some(file);
+        result.map_err(parquet_error)?;
         state.next += 1;
+        drop(state);
         self.index += 1;
-        self.commit.ready.notify_all();
+        self.commit.notify();
         Ok(())
     }
 }
@@ -119,10 +151,12 @@ impl ParallelGroups {
         schema: Arc<ArrowSchema>,
         writer: ActiveAdaptiveArrowWriter,
         rows_per_group: usize,
+        wait: Option<SinkIoWait>,
     ) -> exn::Result<Self, IoError> {
         let (file, factory) = match writer {
-            ActiveAdaptiveArrowWriter::Remote(_) => {
-                unreachable!("remote uploads serialize row groups")
+            ActiveAdaptiveArrowWriter::Remote(w) => {
+                let (w, f) = w.into_serialized_writer().map_err(parquet_error)?;
+                (GroupFile::Remote(w), f)
             }
             ActiveAdaptiveArrowWriter::File(w) => {
                 let (w, f) = w.into_serialized_writer().map_err(parquet_error)?;
@@ -138,11 +172,13 @@ impl ParallelGroups {
             factory: Arc::new(factory),
             commit: Arc::new(GroupCommit {
                 state: Mutex::new(OrderedOutput {
-                    file,
+                    file: Some(file),
                     next: 0,
                     failed: false,
                 }),
                 ready: Condvar::new(),
+                wait,
+                signal: Arc::default(),
             }),
             assigned: 0,
             rows_per_group,
@@ -209,6 +245,14 @@ impl AdaptiveParquetWriter {
         &mut self,
         batch: &RowVector,
     ) -> exn::Result<Option<SinkEncodeTask>, IoError> {
+        self.prepare_shared_batch_with_wait(batch, None)
+    }
+
+    pub(crate) fn prepare_shared_batch_with_wait(
+        &mut self,
+        batch: &RowVector,
+        wait: Option<SinkIoWait>,
+    ) -> exn::Result<Option<SinkEncodeTask>, IoError> {
         let bytes = estimate_batch_bytes(batch);
         self.total_rows += batch.num_rows as u64;
         self.total_uncomp_est_bytes = self.total_uncomp_est_bytes.saturating_add(bytes as u64);
@@ -227,8 +271,9 @@ impl AdaptiveParquetWriter {
             }
             self.parallel = Some(ParallelGroups::new(
                 self.arrow_schema.clone(),
-                self.open_writer(self.plan.to_writer_properties()?)?,
+                self.open_writer(self.properties_for(Some(batch))?)?,
                 self.plan.chosen_row_group_rows,
+                wait,
             )?);
         }
         let groups = self.parallel.as_mut().expect("initialized");
@@ -277,7 +322,8 @@ impl AdaptiveParquetWriter {
         if state.failed || state.next != groups.assigned {
             exn::bail!(IoError::data_corruption("Incomplete Parquet row groups"));
         }
-        match state.file {
+        match state.file.expect("all producers finished") {
+            GroupFile::Remote(f) => Ok(Output::Remote(Box::new(f))),
             GroupFile::File(f) => f.into_inner().map(Output::File),
             GroupFile::Memory(f) => f.into_inner().map(Output::Memory),
         }

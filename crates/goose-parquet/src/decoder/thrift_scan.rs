@@ -630,6 +630,25 @@ pub fn decompress_raw_page<'a>(
         return Ok(compressed);
     }
     let body_uncomp = uncompressed_size - v2_prefix;
+    if compression == Compression::LZ4_RAW {
+        let body = &compressed[v2_prefix..];
+        if body_uncomp == 0 && body.is_empty() {
+            return Ok(compressed);
+        }
+        if dst_buf.len() < uncompressed_size {
+            dst_buf.resize(uncompressed_size, 0);
+        }
+        dst_buf[..v2_prefix].copy_from_slice(&compressed[..v2_prefix]);
+        let written =
+            lz4_flex::block::decompress_into(body, &mut dst_buf[v2_prefix..uncompressed_size])
+                .map_err(|e| {
+                    IoError::data_corruption(format!("LZ4_RAW decompression failed: {e}"))
+                })?;
+        if written != body_uncomp {
+            exn::bail!(IoError::data_corruption("LZ4_RAW output size mismatch"));
+        }
+        return Ok(&dst_buf[..uncompressed_size]);
+    }
     if compression == Compression::SNAPPY {
         let body = &compressed[v2_prefix..];
         if body_uncomp == 0 && body.is_empty() {

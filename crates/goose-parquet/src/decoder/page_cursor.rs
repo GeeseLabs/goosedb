@@ -246,7 +246,10 @@ impl<'a> ChunkPageCursor<'a> {
         let compression = col_meta.compression();
         if !matches!(
             compression,
-            Compression::UNCOMPRESSED | Compression::SNAPPY | Compression::ZSTD(_)
+            Compression::UNCOMPRESSED
+                | Compression::SNAPPY
+                | Compression::LZ4_RAW
+                | Compression::ZSTD(_)
         ) {
             return Ok(None);
         }
