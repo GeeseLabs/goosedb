@@ -20,6 +20,7 @@ use goose_control::ControlPlaneConfig;
 use goose_control::JobOptions;
 use goose_control::JobRequest;
 use goose_control::JobState;
+use goose_control::JobStoreTier;
 use goose_control::MemoryJobStore;
 use goose_control::ResultCacheConfig;
 use goose_control::http_protocol::ParsedHttpRequest;
@@ -168,10 +169,19 @@ fn replaced_file_cannot_inherit_pinned_reader_results() {
             .unwrap()
     };
     register();
-    std::fs::rename(replacement, &path).unwrap();
     let sql = "SELECT id FROM items";
+    for _ in 0..2 {
+        assert_eq!(
+            control.execute_sql(sql, Some(1)).unwrap().rows,
+            vec![vec![json!(1)]]
+        );
+    }
+    let before = control.result_cache_stats();
+    assert_eq!(before.hits, 1);
+    std::fs::rename(replacement, &path).unwrap();
     control.execute_sql(sql, Some(1)).unwrap();
-    assert_eq!(control.result_cache_stats().entries, 0);
+    let after = control.result_cache_stats();
+    assert_eq!((after.hits, after.entries), (before.hits, before.entries));
     register();
     assert_eq!(
         control.execute_sql(sql, Some(1)).unwrap().rows,
@@ -333,10 +343,30 @@ fn eviction_charges_retained_plans_and_profiles() {
     let stats = control.result_cache_stats();
     assert_eq!((stats.entries, stats.evictions, stats.hits), (1, 1, 1));
     assert!(stats.bytes <= budget);
+    let oversized = format!("SELECT 1 AS \"{}\"", "x".repeat(budget));
+    control.execute_sql(&oversized, None).unwrap();
+    let after = control.result_cache_stats();
+    assert_eq!(after.oversized_skips, stats.oversized_skips + 1);
+    assert_eq!(
+        (after.bytes, after.evictions),
+        (stats.bytes, stats.evictions)
+    );
+    control.clear_result_cache();
+    assert_eq!(control.result_cache_stats().bytes, 0);
 }
 
 #[tokio::test]
 async fn retry_cache_hit_discards_partial_writer() {
+    partial_result(None, false).await;
+    partial_result(Some("spill_parquet"), false).await;
+}
+
+#[tokio::test]
+async fn concurrent_cancellation_discards_partial_spill() {
+    partial_result(Some("spill_parquet"), true).await;
+}
+
+async fn partial_result(mode: Option<&str>, cancel: bool) {
     use goose_exec::distributed::protocol::WireMessage;
     use goose_exec::distributed::transport::read_frame;
     use goose_exec::distributed::transport::write_frame;
@@ -350,10 +380,22 @@ async fn retry_cache_hit_discards_partial_writer() {
         let socket = socket.into_std().unwrap();
         socket.set_nonblocking(false).unwrap();
         socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        socket
     }
 
-    let control = cached_control();
     let dir = tempfile::tempdir().unwrap();
+    let control = cached_control()
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(4)),
+            JobOptions {
+                job_store_tier: JobStoreTier::Scratch,
+                scratch_dir: Some(dir.path().join("scratch")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let path = dir.path().join("items.parquet");
     let row = control.execute_sql("SELECT 1 AS id", None).unwrap();
     let batch = &row.batches[0];
@@ -376,6 +418,7 @@ async fn retry_cache_hit_discards_partial_writer() {
     control.cluster.set_scale_out_threshold_bytes(0);
     let mut request = JobRequest::sql("SELECT id FROM items");
     request.stage_execution_mode = Some(goose_ir::StageExecutionMode::Interactive);
+    request.result_mode = mode.map(str::to_owned);
     let job = control
         .jobs
         .submit(control.clone(), request.clone())
@@ -408,6 +451,38 @@ async fn retry_cache_hit_discards_partial_writer() {
         WireMessage::ResultCredit
     ));
 
+    let files = || {
+        std::fs::read_dir(dir.path().join("scratch/results"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&job.job_id))
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(files().len(), usize::from(mode.is_some()));
+    if cancel {
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    control.jobs.cancel_job(&job.job_id).unwrap();
+                });
+            }
+        });
+        drop((listener, setup, stage));
+        let done = control
+            .jobs
+            .wait(&job.job_id, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(done.state, JobState::Cancelled);
+        assert!(done.result_uri.is_none());
+        assert!(files().is_empty());
+        assert_eq!(control.jobs.active_job_count(), 0);
+        return;
+    }
+
     // Populate the cache locally before the transport failure triggers a retry.
     control.cluster.set_scale_out_threshold_bytes(u64::MAX);
     let local = control.jobs.submit(control.clone(), request).unwrap();
@@ -432,6 +507,12 @@ async fn retry_cache_hit_discards_partial_writer() {
         Some("result_cache")
     );
     assert_eq!(done.total_rows, 2);
+    if mode.is_some() {
+        assert_eq!(
+            files(),
+            [std::path::PathBuf::from(done.result_uri.as_ref().unwrap())]
+        );
+    }
     assert_eq!(
         control.jobs.page(&done, 0, 10).unwrap(),
         control.jobs.page(&local, 0, 10).unwrap()

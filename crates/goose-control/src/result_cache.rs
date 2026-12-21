@@ -293,10 +293,9 @@ impl ResultCache {
             inner.bytes = inner.bytes.saturating_sub(existing.value.approx_bytes);
         }
         while inner.bytes.saturating_add(entry_bytes) > self.cfg.max_bytes {
-            let Some((oldest_tick, oldest_key)) = inner.lru.pop_first() else {
+            let Some((_, oldest_key)) = inner.lru.pop_first() else {
                 break;
             };
-            let _ = oldest_tick;
             if let Some(evicted) = inner.entries.remove(&oldest_key) {
                 inner.bytes = inner.bytes.saturating_sub(evicted.value.approx_bytes);
                 inner.evictions = inner.evictions.saturating_add(1);
@@ -511,35 +510,16 @@ pub fn sql_contains_nondeterministic_token(sql: &str) -> bool {
             i = (i + 2).min(len);
             continue;
         }
-        // Single-quoted string literal `'...'`
-        if b == b'\'' {
+        // Both strings and quoted identifiers escape the delimiter by doubling it.
+        if matches!(b, b'\'' | b'"') {
             i += 1;
             while i < len {
-                if bytes[i] == b'\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
-                        i += 2;
-                    } else {
-                        i += 1;
+                let current = bytes[i];
+                i += 1;
+                if current == b {
+                    if bytes.get(i) != Some(&b) {
                         break;
                     }
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // Double-quoted identifier `"..."`
-        if b == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'"' {
-                    if i + 1 < len && bytes[i + 1] == b'"' {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        break;
-                    }
-                } else {
                     i += 1;
                 }
             }
@@ -1453,9 +1433,7 @@ pub(crate) fn extract_cache_probe(ctx: &CacheProbeContext<'_>) -> Option<CachePr
     if !plan_is_deterministic(ctx.plan) {
         return None;
     }
-    let mut table_names = ctx.plan.referenced_tables();
-    table_names.sort();
-    table_names.dedup();
+    let table_names = ctx.plan.referenced_tables();
     let mut sources = Vec::with_capacity(table_names.len());
     for name in table_names {
         let source = ctx.catalog_snapshot.get(&name)?;

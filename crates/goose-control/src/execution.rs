@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
+
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
 use goose_sql::ExplainOptions;
@@ -1706,9 +1708,9 @@ impl ControlPlane {
             }
             if let Some(key) = cache_key {
                 let cache_batches = if emitted_rows.is_some() {
-                    streamed_cache_batches
+                    streamed_cache_batches.map(Cow::Owned)
                 } else {
-                    Some(batches.clone())
+                    Some(Cow::Borrowed(batches.as_slice()))
                 };
                 if let Some(cb) = cache_batches
                     && let approx_bytes =
@@ -1719,7 +1721,7 @@ impl ControlPlane {
                         key,
                         crate::result_cache::CachedQueryResult {
                             schema: out_schema.clone(),
-                            batches: cb,
+                            batches: cb.into_owned(),
                             total_rows: response.total_rows,
                             approx_bytes,
                             referenced_tables: response.referenced_tables.clone(),

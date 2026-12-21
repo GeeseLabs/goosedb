@@ -40,6 +40,7 @@ use goose_vector::VectorView;
 use crate::cast::eval_cast;
 use crate::error::FunctionError;
 use crate::eval_extract_year as vec_eval_extract_year;
+use crate::temporal_format::FormatStyle;
 use crate::vectorize::vectorize_1;
 use crate::vectorize::vectorize_1_fallible;
 use crate::vectorize::vectorize_2_fallible;
@@ -701,26 +702,7 @@ pub fn eval_strptime(
     out: &DataType,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
-    if null_input(args, active, len) {
-        return Ok(Vector::new_null(out.clone(), len));
-    }
-    let text = typed::<Utf8Type>(args[0])?;
-    let fmt = typed::<Utf8Type>(args[1])?;
-    vectorize_2_fallible::<Utf8Type, Utf8Type, TimestampMicrosType, _>(
-        text,
-        fmt,
-        active,
-        (),
-        |text, fmt| {
-            crate::temporal_format::parse(text, fmt, crate::temporal_format::FormatStyle::Posix)
-                .ok_or_else(|| {
-                    FunctionError::invalid_sql(
-                        "STRPTIME could not parse input with the supplied format",
-                    )
-                    .into()
-                })
-        },
-    )
+    parse_timestamps(args, active, out, len, FormatStyle::Posix)
 }
 
 pub fn eval_date_parse(
@@ -728,6 +710,16 @@ pub fn eval_date_parse(
     active: Option<&SelectivityVector>,
     out: &DataType,
     len: usize,
+) -> exn::Result<Vector, FunctionError> {
+    parse_timestamps(args, active, out, len, FormatStyle::DateParse)
+}
+
+fn parse_timestamps(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    out: &DataType,
+    len: usize,
+    style: FormatStyle,
 ) -> exn::Result<Vector, FunctionError> {
     if null_input(args, active, len) {
         return Ok(Vector::new_null(out.clone(), len));
@@ -740,13 +732,15 @@ pub fn eval_date_parse(
         active,
         (),
         |text, fmt| {
-            crate::temporal_format::parse(text, fmt, crate::temporal_format::FormatStyle::DateParse)
-                .ok_or_else(|| {
-                    FunctionError::invalid_sql(
-                        "DATE_PARSE could not parse input with the supplied format",
-                    )
-                    .into()
+            crate::temporal_format::parse(text, fmt, style).ok_or_else(|| {
+                FunctionError::invalid_sql(match style {
+                    FormatStyle::Posix => "STRPTIME could not parse input with the supplied format",
+                    FormatStyle::DateParse => {
+                        "DATE_PARSE could not parse input with the supplied format"
+                    }
                 })
+                .into()
+            })
         },
     )
 }

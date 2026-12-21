@@ -1094,33 +1094,23 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         let val = eval_scalar_arith(lc.value(), op, rc.value())?;
         return Ok(Vector::new_constant(val, len));
     }
-    let lhs_cast = if lhs.data_type() != target_dt {
-        cast_vector(lhs, &target_dt)?
+    let lhs_cast = if lhs.data_type() == target_dt {
+        lhs
     } else {
-        lhs.clone()
+        &cast_vector(lhs, &target_dt)?
     };
-    let rhs_cast = if rhs.data_type() != target_dt {
-        cast_vector(rhs, &target_dt)?
+    let rhs_cast = if rhs.data_type() == target_dt {
+        rhs
     } else {
-        rhs.clone()
+        &cast_vector(rhs, &target_dt)?
     };
 
     macro_rules! flat_prim_pair {
-        ($variant:ident, $lvec:expr) => {{
-            let l_holder;
-            let (l_vals, l_nulls) = match &$lvec {
-                Vector::Flat(FlatVector::$variant { values, nulls }) => {
-                    (values.clone(), nulls.clone())
-                }
-                _ => {
-                    l_holder = $lvec.to_flat();
-                    let FlatVector::$variant { values, nulls } = l_holder else {
-                        unreachable!()
-                    };
-                    (values, nulls)
-                }
+        ($variant:ident, $vector:expr) => {{
+            let FlatVector::$variant { values, nulls } = $vector.to_flat() else {
+                unreachable!()
             };
-            (l_vals, l_nulls)
+            (values, nulls)
         }};
     }
 
@@ -1450,7 +1440,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
     macro_rules! integer_arith_lanes {
         ($kind:ident, $ty:ty, $signed:expr) => {{
             let mut out = MutableBuffer::<$ty>::with_capacity(len);
-            let nulls = match (&lhs_cast, &rhs_cast) {
+            let nulls = match (lhs_cast, rhs_cast) {
                 (Vector::Constant(c), _) => {
                     let ScalarValue::$kind(left) = *c.value() else {
                         return Ok(Vector::new_null(target_dt, len));
@@ -1616,7 +1606,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
     macro_rules! arithmetic_lanes {
         ($kind:ident, $ty:ty, $kernel:ident) => {{
             let mut out = MutableBuffer::<$ty>::with_capacity(len);
-            let nulls = match (&lhs_cast, &rhs_cast) {
+            let nulls = match (lhs_cast, rhs_cast) {
                 (Vector::Constant(c), _) => {
                     let ScalarValue::$kind(left) = *c.value() else {
                         return Ok(Vector::new_null(target_dt, len));

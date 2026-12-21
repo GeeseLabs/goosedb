@@ -1539,3 +1539,44 @@ fn explain_formats_and_option_spans() {
         assert_eq!(&sql[span.start..span.end], token);
     }
 }
+
+#[test]
+fn nearest_relation_alias_owns_correlated_names() {
+    assert_eq!(
+        columns(
+            "SELECT s.k, (SELECT x.k FROM u x(a, k)) AS inner_key
+                 FROM t x(k, b, c), LATERAL (SELECT x.k) s"
+        ),
+        [
+            ("k".into(), DataType::Int64),
+            ("inner_key".into(), DataType::Date32)
+        ]
+    );
+    assert_rejected(
+        "SELECT (SELECT x.b FROM u x WHERE x.a = t.a) FROM t, t x",
+        "Column 'x.b' not found",
+    );
+    for path in ["b.field", "x.b.field"] {
+        assert_rejected(&format!("SELECT {path} FROM t x"), "Dot field access");
+    }
+}
+
+#[test]
+fn grouped_window_aliases_resolve_to_the_same_plan() {
+    let plan = |sql| {
+        let SqlStatement::Query(query) = bind(sql).unwrap() else {
+            panic!("expected query")
+        };
+        query.display_tree()
+    };
+    assert_eq!(
+        plan(
+            "SELECT a AS k, count(*) AS n, row_number() OVER w AS rn FROM t
+              GROUP BY k HAVING n > 1 WINDOW w AS (ORDER BY a) QUALIFY rn = 1"
+        ),
+        plan(
+            "SELECT a AS k, count(*) AS n, row_number() OVER (ORDER BY a) AS rn FROM t
+              GROUP BY a HAVING count(*) > 1 QUALIFY row_number() OVER (ORDER BY a) = 1"
+        )
+    );
+}

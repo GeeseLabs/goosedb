@@ -457,11 +457,26 @@ impl SqlBinder<'_> {
         alias: Option<&ast::TableAlias>,
         qualifier: String,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
-        let visible_len = resolved.schema.len();
-        let schema = resolved.scan_schema.with_global_ids();
+        Self::bind_scan(
+            resolved.table_name,
+            resolved.scan_schema,
+            resolved.schema.len(),
+            alias,
+            qualifier,
+        )
+    }
+
+    fn bind_scan(
+        name: String,
+        schema: Schema,
+        visible_len: usize,
+        alias: Option<&ast::TableAlias>,
+        qualifier: String,
+    ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
+        let schema = schema.with_global_ids();
         let aliases = alias.map_or(&[][..], |a| a.columns.as_slice());
         validate_column_aliases(aliases, visible_len)?;
-        let scan = LogicalPlan::TableScan(TableScanSpec::new(resolved.table_name, schema));
+        let scan = LogicalPlan::TableScan(TableScanSpec::new(name, schema));
         let scan = rename_table_columns(scan, aliases)?;
         let (plan, qualifier) = if let Some(alias) = alias {
             let name = declared_name(&alias.name);
@@ -486,23 +501,8 @@ impl SqlBinder<'_> {
         let schema = self
             .provider
             .table_scan_schema_checked(&name)?
-            .ok_or_else(|| SqlError::table_not_found(self.provider.missing_table_message(&name)))?
-            .with_global_ids();
-        let aliases = alias.map_or(&[][..], |a| a.columns.as_slice());
-        validate_column_aliases(aliases, visible_len)?;
-        let scan = LogicalPlan::TableScan(TableScanSpec::new(name, schema));
-        let scan = rename_table_columns(scan, aliases)?;
-        let (plan, qualifier) = if let Some(alias) = alias {
-            let name = declared_name(&alias.name);
-            (apply_relation_alias(scan, &name), name)
-        } else {
-            (scan, qualifier)
-        };
-        let schema = plan.schema();
-        Ok((
-            plan,
-            BindScope::from_scan_schema(Some(qualifier), &schema, visible_len),
-        ))
+            .ok_or_else(|| SqlError::table_not_found(self.provider.missing_table_message(&name)))?;
+        Self::bind_scan(name, schema, visible_len, alias, qualifier)
     }
 
     fn table_sample(
@@ -1520,7 +1520,7 @@ pub(super) fn rename_table_columns(
     }
     let input = plan.schema();
     validate_column_aliases(names, input.len())?;
-    let mut fields = input.fields.clone();
+    let mut fields = input.fields;
     let mut exprs = Vec::with_capacity(fields.len());
     for (i, f) in fields.iter_mut().enumerate() {
         let expr = col_ref(f);

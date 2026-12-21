@@ -149,19 +149,15 @@ pub fn eval_binary_arith(
         return eval_fixed_decimal(lhs, op, rhs, active, p, s);
     }
     // Cast operands lazily on active lanes only if types differ.
-    let l_cast;
     let l_ref = if lhs.data_type() == target_dt {
         lhs
     } else {
-        l_cast = eval_cast(lhs, active, &target_dt)?;
-        &l_cast
+        &eval_cast(lhs, active, &target_dt)?
     };
-    let r_cast;
     let r_ref = if rhs.data_type() == target_dt {
         rhs
     } else {
-        r_cast = eval_cast(rhs, active, &target_dt)?;
-        &r_cast
+        &eval_cast(rhs, active, &target_dt)?
     };
 
     // Evaluate constant-pair arithmetic once as a scalar and mask only the result.
@@ -712,25 +708,25 @@ pub fn eval_round(
     }
     let constant = args.iter().all(|arg| matches!(arg, Vector::Constant(_)));
     let first = if constant {
-        args[0].slice(0, 1)
+        &args[0].slice(0, 1)
     } else {
-        args[0].clone()
+        args[0]
     };
     let source = first.try_to_flat().map_err(FunctionError::from_vector)?;
     let valid = merge_validity(source.nulls(), if constant { None } else { active });
     if valid.as_ref().is_some_and(|valid| !valid.any_set()) {
         return Ok(Vector::new_null(dt, len));
     }
-    let digits = if let Some(digits) = args.get(1) {
+    let digits = if let Some(&digits) = args.get(1) {
         let digits = if constant {
-            digits.slice(0, 1)
+            &digits.slice(0, 1)
         } else {
-            (*digits).clone()
+            digits
         };
         let digits = if digits.data_type() == DataType::Int64 {
             digits
         } else {
-            crate::cast_vector_with_active(&digits, valid.as_ref(), &DataType::Int64, false)
+            &crate::cast_vector_with_active(digits, valid.as_ref(), &DataType::Int64, false)
                 .map_err(FunctionError::from_vector)?
         };
         match digits {
