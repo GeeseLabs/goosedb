@@ -182,6 +182,115 @@ pub fn broadcast_exchange_cost(
     (allowed && eligible_tie).then_some(cost)
 }
 
+/// Combine conjunctive predicate selectivities with exponential correlation backoff
+/// (`s_0 * s_1^(1/2) * s_2^(1/4) * ...`, ordered most-selective first).
+///
+/// Single-predicate inputs keep their exact selectivity, and any proven-zero factor
+/// short-circuits to `0.0`.
+pub fn combine_conjunctive_selectivities(rates: &mut [f64]) -> f64 {
+    if rates.is_empty() {
+        return 1.0;
+    }
+    if rates.iter().any(|&r| r <= 0.0) {
+        return 0.0;
+    }
+    rates.sort_by(|a, b| a.total_cmp(b));
+    let mut acc = 1.0_f64;
+    for (idx, &rate) in rates.iter().enumerate() {
+        let exp = 0.5_f64.powi(idx.min(4) as i32);
+        acc *= rate.clamp(0.0, 1.0).powf(exp);
+    }
+    acc.clamp(0.0, 1.0)
+}
+
+/// Decay a column's distinct value count after filtering to `selected_rows` out of `total_rows`
+/// (and optional direct range selectivity `col_selectivity` on the column itself) using the
+/// Cardenas / Yao occupancy model.
+///
+/// - When `col_selectivity` is provided (`0.0 < s <= 1.0`), the column's own value domain first
+///   contracts proportionally to `s` (`d_eff = (d * s).clamp(1.0, d)`).
+/// - Then Cardenas / Yao occupancy computes the expected surviving distinct values when
+///   `selected_rows` tuples are drawn from the remaining domain.
+pub fn cardenas_distinct_count(
+    distinct: u64,
+    total_rows: Option<f64>,
+    selected_rows: Option<f64>,
+    col_selectivity: Option<f64>,
+) -> u64 {
+    if distinct == 0 {
+        return 0;
+    }
+    if distinct == 1 {
+        return 1;
+    }
+    let d_base = distinct as f64;
+    let d_domain = match col_selectivity {
+        Some(s) if s.is_finite() => {
+            if s <= 0.0 {
+                return 1;
+            }
+            (d_base * s.min(1.0)).clamp(1.0, d_base)
+        }
+        _ => d_base,
+    };
+    let Some(k_raw) = selected_rows.filter(|k| k.is_finite()) else {
+        return (d_domain.round() as u64).clamp(1, distinct);
+    };
+    if k_raw <= 0.0 {
+        return 1;
+    }
+    let k = k_raw.max(1.0);
+    let expected = if let Some(n_raw) = total_rows.filter(|n| n.is_finite() && *n > 0.0) {
+        let n_eff = match col_selectivity {
+            Some(s) if s.is_finite() && s > 0.0 => (n_raw * s.min(1.0)).max(1.0),
+            _ => n_raw,
+        };
+        if k >= n_eff {
+            d_domain
+        } else if d_domain <= 1.0 {
+            1.0
+        } else {
+            // Yao without-replacement occupancy when bucket size `b = n_eff / d_domain >= 1`,
+            // falling back smoothly to Cardenas occupancy `d * (1 - (1 - 1/d)^k)`.
+            let b = n_eff / d_domain;
+            if b >= 1.0 {
+                if k >= n_eff - b {
+                    d_domain
+                } else {
+                    let frac = (k / n_eff).clamp(0.0, 1.0 - f64::EPSILON);
+                    let hit = -(b * (-frac).ln_1p()).exp_m1();
+                    d_domain * hit.clamp(0.0, 1.0)
+                }
+            } else {
+                let hit = -(k * (-1.0 / d_domain).ln_1p()).exp_m1();
+                d_domain * hit.clamp(0.0, 1.0)
+            }
+        }
+    } else if d_domain <= 1.0 {
+        1.0
+    } else {
+        let hit = -(k * (-1.0 / d_domain).ln_1p()).exp_m1();
+        d_domain * hit.clamp(0.0, 1.0)
+    };
+    (expected.min(k).round() as u64).clamp(1, distinct)
+}
+
+#[stacksafe]
+fn collect_and_selectivities(expr: &Expr, out: &mut Vec<f64>) {
+    if let Expr::BinaryExpr {
+        left,
+        op: BinaryOp::And,
+        right,
+        ..
+    } = expr
+    {
+        collect_and_selectivities(left, out);
+        collect_and_selectivities(right, out);
+    } else {
+        out.push(estimate_predicate_selectivity(expr));
+    }
+}
+
 #[stacksafe]
 pub fn estimate_predicate_selectivity(expr: &Expr) -> f64 {
     match expr {
@@ -213,9 +322,12 @@ pub fn estimate_predicate_selectivity(expr: &Expr) -> f64 {
         Expr::BinaryExpr {
             left, op, right, ..
         } => match op {
-            BinaryOp::And => (estimate_predicate_selectivity(left)
-                * estimate_predicate_selectivity(right))
-            .clamp(1e-6, 1.0),
+            BinaryOp::And => {
+                let mut sels = Vec::new();
+                collect_and_selectivities(left, &mut sels);
+                collect_and_selectivities(right, &mut sels);
+                combine_conjunctive_selectivities(&mut sels).clamp(1e-6, 1.0)
+            }
             BinaryOp::Or => {
                 let s1 = estimate_predicate_selectivity(left);
                 let s2 = estimate_predicate_selectivity(right);
@@ -237,10 +349,14 @@ pub fn estimate_predicate_selectivity(expr: &Expr) -> f64 {
                             0.95
                         } else if !pat.contains('%') && !pat.contains('_') {
                             0.05
+                        } else if !pat.starts_with('%') && !pat.starts_with('_') {
+                            let prefix_len =
+                                pat.chars().take_while(|&c| c != '%' && c != '_').count();
+                            0.05 + 0.10 * 0.5_f64.powi(prefix_len.saturating_sub(1).min(8) as i32)
                         } else if pat.starts_with('%') && pat.ends_with('%') && pat.len() > 2 {
                             0.20
                         } else {
-                            0.50
+                            0.25
                         }
                     }
                     _ => 0.50,

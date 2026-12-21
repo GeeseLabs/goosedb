@@ -189,6 +189,27 @@ fn push_node(
                     let right_changed = bound_branch(right, bound, None, memo, scope);
                     left_changed || right_changed
                 }
+                LogicalPlan::Join {
+                    left,
+                    right,
+                    kind: JoinKind::Regular(join_type @ (JoinType::Left | JoinType::Right)),
+                    condition,
+                    schema,
+                } if bound > 0 => {
+                    let (preserved, nullable) = match join_type {
+                        JoinType::Left => (left, right),
+                        JoinType::Right => (right, left),
+                        _ => unreachable!(),
+                    };
+                    let cond_infallible = condition
+                        .as_ref()
+                        .is_none_or(|c| goose_function::expr_is_infallible(c, Some(schema)));
+                    if cond_infallible && memo.properties(nullable, scope).infallible {
+                        bound_branch(preserved, bound, None, memo, scope)
+                    } else {
+                        false
+                    }
+                }
                 _ => false,
             }
         }
@@ -270,6 +291,61 @@ fn push_order(
                     return false;
                 };
                 return bound_branches(inputs, fetch, Some(orders), memo, scope);
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                kind: JoinKind::Regular(join_type @ (JoinType::Left | JoinType::Right)),
+                condition,
+                schema,
+            } => {
+                let preserve_left = *join_type == JoinType::Left;
+                let ls = left.schema_ref();
+                let rs = right.schema_ref();
+                let left_len = ls.len();
+                let (preserved_schema, nullable_schema, preserved_offset) = if preserve_left {
+                    (&ls, &rs, 0usize)
+                } else {
+                    (&rs, &ls, left_len)
+                };
+                let preserved_len = preserved_schema.len();
+                let Some(mapped_keys) = remap(&keys, schema, preserved_schema, |i| {
+                    (i >= preserved_offset && i < preserved_offset + preserved_len)
+                        .then(|| i - preserved_offset)
+                }) else {
+                    return false;
+                };
+                if !condition
+                    .as_ref()
+                    .is_none_or(|c| goose_function::expr_is_infallible(c, Some(schema)))
+                {
+                    return false;
+                }
+                let (on, _) =
+                    super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs);
+                let nullable_keys: Vec<usize> = on
+                    .iter()
+                    .filter_map(|(l, r)| {
+                        let (p_expr, n_expr) = if preserve_left { (l, r) } else { (r, l) };
+                        (p_expr.data_type(preserved_schema).ok()?
+                            == n_expr.data_type(nullable_schema).ok()?)
+                        .then(|| slot(n_expr, nullable_schema))?
+                    })
+                    .collect();
+                drop(ls);
+                drop(rs);
+                let (preserved, nullable) = if preserve_left {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                let nullable_props = memo.properties(nullable, scope);
+                if (fetch == 0 && !nullable_props.infallible)
+                    || !nullable_props.unique_on(&nullable_keys)
+                {
+                    return false;
+                }
+                return bound_branch(preserved, fetch, Some(mapped_keys), memo, scope);
             }
             _ => return false,
         };

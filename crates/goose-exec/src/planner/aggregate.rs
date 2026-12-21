@@ -412,22 +412,60 @@ impl PhysicalPlanner<'_> {
             }
         }
         if multi_phase
-            && num_workers > 1
             && grouping_sets.is_empty()
             && default_groups.is_empty()
             && !already_partitioned
             && let Some(spec) =
                 analyze_distributed_distinct(group_exprs, aggr_exprs, &inp.schema(), schema)?
-            && self
-                .config
-                .fast_paths
-                .select(FastPath::AggDistributedDistinct)
         {
-            return Ok((
-                plan_distributed_distinct(inp, group_exprs, spec, schema, num_workers, &positions)?,
-                inp_cost,
-                partial_exch_est,
-            ));
+            let use_expand_distinct = if num_workers > 1 {
+                true
+            } else if spec.distinct_exprs.len() >= 2 || !spec.non_distinct.is_empty() {
+                // Single-node multi-distinct / mixed-distinct aggregates otherwise fall back
+                // to unspillable single-stage per-group hash sets. Expand decomposition lets
+                // them run in parallel with spillable hash deduplication on high-cardinality
+                // or memory-bounded inputs.
+                let input_size = sizes.size(input);
+                let max_distinct_ndv = spec
+                    .distinct_exprs
+                    .iter()
+                    .map(|e| {
+                        sizes
+                            .ndv(input, e)
+                            .map_or(input_size.est_rows, |n| n as f64)
+                    })
+                    .fold(0.0_f64, f64::max);
+                let high_card = max_distinct_ndv >= UNGROUPED_PAIR_COUNT_MIN_KEYS
+                    || input_size.est_rows >= UNGROUPED_PAIR_COUNT_MIN_KEYS;
+                let tight_mem = self.config.memory_limit_bytes.is_some_and(|limit| {
+                    input_size
+                        .est_bytes
+                        .saturating_mul(spec.distinct_exprs.len() as u64)
+                        >= (limit / 2) as u64
+                });
+                high_card || tight_mem
+            } else {
+                false
+            };
+            if use_expand_distinct
+                && self
+                    .config
+                    .fast_paths
+                    .select(FastPath::AggDistributedDistinct)
+            {
+                return Ok((
+                    plan_distributed_distinct(
+                        inp,
+                        group_exprs,
+                        spec,
+                        schema,
+                        num_workers,
+                        &positions,
+                    )?,
+                    inp_cost,
+                    partial_exch_est,
+                ));
+            }
         }
         let requires_single_phase = aggr_exprs.iter().any(|expression| {
             matches!(expression, Expr::Aggregate { func, distinct, .. }
@@ -1242,20 +1280,6 @@ fn plan_distributed_distinct(
         })
         .collect();
 
-    let (stage1_partial, _) = partial(filtered, stage1_keys, &stage1_aggs, None)?;
-    let stage1_out_schema = stage1_partial.schema();
-    let stage2_keys: Vec<Expr> = stage1_out_schema.fields[..stage1_key_count]
-        .iter()
-        .map(col_ref)
-        .collect();
-    let stage2_input = Required::partition(
-        Partitioning::Hash(stage2_keys.clone(), num_workers),
-        num_workers,
-        true,
-    )
-    .enforce(stage1_partial);
-
-    let mut stage2_fields: Vec<Field> = stage1_out_schema.fields[..stage1_key_count].to_vec();
     let mut stage2_plain_fields = Vec::with_capacity(spec.non_distinct.len());
     for (plain_idx, plain) in spec.non_distinct.iter().enumerate() {
         let f = Field::new(
@@ -1264,17 +1288,48 @@ fn plan_distributed_distinct(
             true,
         )
         .with_id(next_column_id());
-        stage2_plain_fields.push(f.clone());
-        stage2_fields.push(f);
+        stage2_plain_fields.push(f);
     }
-    let stage2 = PhysicalPlan::HashAgg {
-        input: Box::new(stage2_input),
-        group_exprs: stage2_keys,
-        aggr_exprs: stage1_aggs,
-        mode: HashAggMode::Final,
-        default_groups: vec![],
-        default_key_positions: vec![],
-        schema: Schema::new(stage2_fields.clone()),
+
+    let (stage2_fields, stage2) = if num_workers > 1 {
+        let (stage1_partial, _) = partial(filtered, stage1_keys, &stage1_aggs, None)?;
+        let stage1_out_schema = stage1_partial.schema();
+        let stage2_keys: Vec<Expr> = stage1_out_schema.fields[..stage1_key_count]
+            .iter()
+            .map(col_ref)
+            .collect();
+        let stage2_input = Required::partition(
+            Partitioning::Hash(stage2_keys.clone(), num_workers),
+            num_workers,
+            true,
+        )
+        .enforce(stage1_partial);
+
+        let mut fields: Vec<Field> = stage1_out_schema.fields[..stage1_key_count].to_vec();
+        fields.extend(stage2_plain_fields.iter().cloned());
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(stage2_input),
+            group_exprs: stage2_keys,
+            aggr_exprs: stage1_aggs,
+            mode: HashAggMode::Final,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: Schema::new(fields.clone()),
+        };
+        (fields, plan)
+    } else {
+        let mut fields: Vec<Field> = expand_fields[..stage1_key_count].to_vec();
+        fields.extend(stage2_plain_fields.iter().cloned());
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(filtered),
+            group_exprs: stage1_keys,
+            aggr_exprs: stage1_aggs,
+            mode: HashAggMode::Single,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: Schema::new(fields.clone()),
+        };
+        (fields, plan)
     };
 
     // 4. Stage 3: aggregate deduplicated distinct rows and pass through branch `m`'s exact
@@ -1356,21 +1411,34 @@ fn plan_distributed_distinct(
         }
     }
 
-    let (stage3_partial, _) = partial(stage2, stage3_group_cols, &stage3_aggs, None)?;
-    let stage3_final_keys: Vec<Expr> = stage3_partial.schema().fields[..num_groups]
-        .iter()
-        .map(col_ref)
-        .collect();
-    let stage3_part = hash_or_single_partitioning(&stage3_final_keys, positions, num_workers);
-    let stage3_input = Required::partition(stage3_part, num_workers, true).enforce(stage3_partial);
-    let stage3_final = PhysicalPlan::HashAgg {
-        input: Box::new(stage3_input),
-        group_exprs: stage3_final_keys,
-        aggr_exprs: stage3_aggs,
-        mode: HashAggMode::Final,
-        default_groups: vec![],
-        default_key_positions: vec![],
-        schema: Schema::new(stage3_final_fields),
+    let stage3_final = if num_workers > 1 {
+        let (stage3_partial, _) = partial(stage2, stage3_group_cols, &stage3_aggs, None)?;
+        let stage3_final_keys: Vec<Expr> = stage3_partial.schema().fields[..num_groups]
+            .iter()
+            .map(col_ref)
+            .collect();
+        let stage3_part = hash_or_single_partitioning(&stage3_final_keys, positions, num_workers);
+        let stage3_input =
+            Required::partition(stage3_part, num_workers, true).enforce(stage3_partial);
+        PhysicalPlan::HashAgg {
+            input: Box::new(stage3_input),
+            group_exprs: stage3_final_keys,
+            aggr_exprs: stage3_aggs,
+            mode: HashAggMode::Final,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: Schema::new(stage3_final_fields),
+        }
+    } else {
+        PhysicalPlan::HashAgg {
+            input: Box::new(stage2),
+            group_exprs: stage3_group_cols,
+            aggr_exprs: stage3_aggs,
+            mode: HashAggMode::Single,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: Schema::new(stage3_final_fields),
+        }
     };
 
     if coalesce_count_slots.iter().any(Option::is_some) {

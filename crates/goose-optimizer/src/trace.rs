@@ -965,6 +965,13 @@ pub fn diagnose_why_not(
                 )
             }
         }
+        "PruneGroupByKeys" => {
+            if inv.aggregates == 0 {
+                "no Aggregate nodes in plan".to_owned()
+            } else {
+                "no functionally determined GROUP BY keys found".to_owned()
+            }
+        }
         "RedundantElimination" => {
             if inv.sorts == 0 && inv.aggregates == 0 && !root_props.is_contradictory() {
                 "no Sort, Aggregate, or empty-subtree simplification targets".to_owned()

@@ -156,7 +156,7 @@ pub(super) fn conjunction_fraction(
         .filter(|id| id.is_bound())
         .collect();
     let mut used_stats = !columns.is_empty();
-    let mut other = 1.0;
+    let mut factors = Vec::with_capacity(remaining.len() + columns.len());
     let mut source = None;
     for term in &remaining {
         let mut refs = HashSet::new();
@@ -168,12 +168,12 @@ pub(super) fn conjunction_fraction(
         {
             covered.extend(refs);
             source = Some(origin.combine(source));
-            other *= fraction;
+            factors.push(fraction);
             used_stats = true;
         } else {
             let (rate, origin) = fallback(term);
             source = Some(origin.combine(source));
-            other *= rate;
+            factors.push(rate);
         }
     }
     if !used_stats {
@@ -181,10 +181,13 @@ pub(super) fn conjunction_fraction(
     }
     for (index, (dist, condition)) in columns {
         let (rate, origin) = dist.selectivity(&condition, |v| frequency(schema.field(index), v));
-        other *= rate;
+        factors.push(rate);
         source = Some(origin.combine(source));
     }
-    Some((other.clamp(0.0, 1.0), source?))
+    Some((
+        super::combine_conjunctive_selectivities(&mut factors),
+        source?,
+    ))
 }
 
 /// Fold a union of two overlapping closed numeric intervals using the same
@@ -281,7 +284,7 @@ impl ColumnDistribution {
         }
     }
 
-    fn supports(&self, d: &ProvenDomain) -> bool {
+    pub(super) fn supports(&self, d: &ProvenDomain) -> bool {
         self.bounds.is_some()
             || self.observed.ranges().is_empty()
             || d.ranges().is_empty()
@@ -325,7 +328,7 @@ impl ColumnDistribution {
         (ratio(end) - ratio(start)).max(f64::MIN_POSITIVE)
     }
 
-    fn selectivity(
+    pub(super) fn selectivity(
         &self,
         condition: &ProvenDomain,
         frequency: impl Fn(&ScalarValue) -> Option<f64>,

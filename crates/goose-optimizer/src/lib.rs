@@ -49,6 +49,7 @@ use crate::rules::JoinReorder;
 use crate::rules::LimitPushdown;
 use crate::rules::PredicatePushdown;
 use crate::rules::ProjectionPruning;
+use crate::rules::PruneGroupByKeys;
 use crate::rules::RedundantElimination;
 use crate::verify::Phase;
 use crate::verify::RuleChecks;
@@ -69,6 +70,7 @@ pub(crate) const SUBTREE_PRUNE_ALL_NORMAL: u8 = 11;
 pub(crate) const SUBTREE_PRUNE_ALL_PAYLOAD: u8 = 12;
 pub(crate) const SUBTREE_SHARED_CTE_FILTERS: u8 = 13;
 pub(crate) const SUBTREE_FUSE_AGGREGATES: u8 = 14;
+pub(crate) const SUBTREE_PRUNE_GROUP_KEYS: u8 = 15;
 
 pub(crate) const FACT_INFALLIBLE: u8 = 1;
 pub(crate) const FACT_STRUCT_INFALLIBLE: u8 = 2;
@@ -103,7 +105,9 @@ fn builtin_rule_can_apply(rule_name: &str, features: PlanFeatures) -> bool {
         "PredicatePushdown" => {
             features.intersects(PlanFeatures::HAS_FILTER.union(PlanFeatures::HAS_JOIN_CONDITION))
         }
-        "GroupedMembership" => features.intersects(PlanFeatures::HAS_AGGREGATE),
+        "GroupedMembership" | "PruneGroupByKeys" => {
+            features.intersects(PlanFeatures::HAS_AGGREGATE)
+        }
         "EagerDistinctPushdown" => {
             features.contains(PlanFeatures::HAS_AGGREGATE)
                 && features.contains(PlanFeatures::HAS_INNER_OR_CROSS_JOIN)
@@ -137,6 +141,7 @@ fn builtin_rule_cache_key(stage: OptimizerStage, rule_name: &str) -> Option<u16>
         (_, "NarrowJoinProject") => 21,
         (_, "EagerDistinctPushdown") => 22,
         (_, "JoinReorder") => RULE_KEY_JOIN_REORDER,
+        (_, "PruneGroupByKeys") => 24,
         _ => return None,
     })
 }
@@ -344,6 +349,7 @@ impl Optimizer {
                 Box::new(ProjectionPruning),
                 Box::new(rules::existential::ExistentialSelfJoin),
                 Box::new(LimitPushdown),
+                Box::new(PruneGroupByKeys),
                 Box::new(RedundantElimination),
             ],
             max_iterations: 8,

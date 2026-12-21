@@ -30,6 +30,7 @@ WithCtes
 [main iter 0] ProjectionPruning (unchanged)
 [main iter 0] ExistentialSelfJoin (unchanged)
 [main iter 0] LimitPushdown (unchanged)
+[main iter 0] PruneGroupByKeys (unchanged)
 [main iter 0] RedundantElimination (unchanged)
 [pre-reorder iter 1] GroupedMembership (unchanged)
 [pre-reorder iter 1] IntersectInputs (unchanged)

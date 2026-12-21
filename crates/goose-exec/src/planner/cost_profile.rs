@@ -39,6 +39,18 @@ use super::prop_model::PhysicalCost;
 /// Fixed-point denominator for [`CostProfile`] weights (`1_000 = 1.000x`).
 pub const COST_SCALE_MILLI: u64 = 1_000;
 
+/// Unified scalar cost weight converting wire exchange bytes to baseline scan-work units.
+///
+/// Derived from the empirical calibration above (~800 us/MiB for 10 Gbps wire + IPC
+/// encode/decode vs `262.7 / 8 ≈ 33 us/MiB` for 8-core local scan throughput => `~24x`),
+/// while staying finite so disk-spill penalties (`spill_state_penalty_milli`) and large
+/// compute differences can still outweigh small exchanges.
+pub const PHYSICAL_EXCHANGE_WEIGHT: u128 = 24;
+/// Unified scalar cost weight for operator work bytes (baseline scan-equivalent units).
+pub const PHYSICAL_WORK_WEIGHT: u128 = 1;
+/// Unified scalar cost weight for retained operator state bytes (memory pressure tie-breaker).
+pub const PHYSICAL_STATE_WEIGHT: u128 = 1;
+
 /// Empirically calibrated physical cost model weights.
 ///
 /// Exposed on [`crate::ExecutionConfig::cost_profile`] so workloads, benchmarks, or

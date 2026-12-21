@@ -62,7 +62,12 @@ mod domain_tests {
         assert_eq!(estimate_predicate_selectivity(&like_expr("exact")), 0.05);
         assert_eq!(estimate_predicate_selectivity(&like_expr("")), 0.05);
         assert_eq!(estimate_predicate_selectivity(&like_expr("%")), 0.95);
-        assert_eq!(estimate_predicate_selectivity(&like_expr("Unknown%")), 0.50);
+        // Anchored prefix patterns are strictly more selective than unanchored substring matches.
+        let prefix_long = estimate_predicate_selectivity(&like_expr("Unknown%"));
+        let prefix_med = estimate_predicate_selectivity(&like_expr("abc%"));
+        let prefix_short = estimate_predicate_selectivity(&like_expr("a%"));
+        assert!(prefix_long > 0.05 && prefix_long < prefix_med);
+        assert!(prefix_med < prefix_short && prefix_short < 0.20);
         assert_eq!(
             estimate_predicate_selectivity(&Expr::ScalarFunction {
                 func: ScalarFunc::Contains,

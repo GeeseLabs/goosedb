@@ -317,7 +317,7 @@ fn key_domains() -> MockStats {
 }
 
 #[test]
-fn column_origin_stops_at_a_filter_on_its_key() {
+fn column_origin_decays_ndv_across_range_filter_on_key() {
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::col_ref;
@@ -340,17 +340,17 @@ fn column_origin_stops_at_a_filter_on_its_key() {
         predicate,
     };
     let definitions = HashMap::new();
-    assert_eq!(
-        key_ndv_expr_with_ctes(&scan, &expr, &key_domains(), &definitions),
-        Some(10)
-    );
-    assert_eq!(
-        key_ndv_expr_with_ctes(&unrelated, &expr, &key_domains(), &definitions),
-        Some(10)
-    );
-    assert_eq!(
-        key_ndv_expr_with_ctes(&related, &expr, &key_domains(), &definitions),
-        None
+    let scan_ndv = key_ndv_expr_with_ctes(&scan, &expr, &key_domains(), &definitions).unwrap();
+    let unrelated_ndv =
+        key_ndv_expr_with_ctes(&unrelated, &expr, &key_domains(), &definitions).unwrap();
+    let related_ndv =
+        key_ndv_expr_with_ctes(&related, &expr, &key_domains(), &definitions).unwrap();
+    // Range filters decay the base NDV (10) via Cardenas/Yao rather than dropping it to None.
+    assert!((1..10).contains(&scan_ndv), "scan_ndv={scan_ndv}");
+    assert_eq!(unrelated_ndv, scan_ndv);
+    assert!(
+        (1..=scan_ndv).contains(&related_ndv),
+        "related_ndv={related_ndv}, scan_ndv={scan_ndv}"
     );
 }
 
