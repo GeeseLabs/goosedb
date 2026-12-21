@@ -42,8 +42,12 @@ use goose_exec::test_utils::operators::hash_join::spill::GraceJoinParams;
 use goose_exec::test_utils::operators::hash_join::spill::GracePartitionWriters;
 use goose_exec::test_utils::operators::hash_join::spill::GraceSource;
 use goose_exec::test_utils::operators::hash_join::spill::SubqueryGraceFacts;
+use goose_exec::test_utils::operators::hash_join::spill::can_grace_spill;
 use goose_exec::test_utils::operators::hash_join::spill::chunked_subquery_join;
+use goose_exec::test_utils::operators::hash_join::spill::execute_single_partition;
 use goose_exec::test_utils::operators::hash_join::spill::grace_partition_keys;
+use goose_exec::test_utils::operators::hash_join::spill::level2_in_memory_join_count;
+use goose_exec::test_utils::operators::hash_join::spill::reset_level2_in_memory_join_count;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
@@ -472,6 +476,7 @@ fn grace_two_level_radix_skew_all_standard_joins_and_cancellation_cleanup() {
         null_equals_null: vec![false],
         residual_filter: None,
         output_projection: None,
+        subquery_facts: None,
         metrics: OperatorMetrics::new_arc(),
         spill_runtime: spill_rt,
     };
@@ -557,18 +562,20 @@ fn run_subquery_grace_spill(
         null_equals_null: vec![false; 2],
         residual_filter,
         output_projection: None,
+        subquery_facts: Some(facts),
         metrics,
         spill_runtime: spill_rt,
     };
 
     let mut out = Vec::new();
+    // Pass `None` as override so the test verifies `GraceSource.subquery_facts` persistence.
     let res = source.execute_all_with_facts(
         64,
         2,
         Some(Arc::clone(&pool)),
         None,
         &FastPathSwitches::default(),
-        Some(facts),
+        None,
         &mut |b| {
             out.push(b);
             Ok(())
@@ -1004,6 +1011,78 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         "Correlated LeftMarkIn Grace spill mismatch"
     );
 
+    // 2e. Uncorrelated LeftMarkIn with a residual filter (`a.z < b.w`) MUST be rejected by
+    //     both `can_grace_spill` and the defensive guard inside `SubqueryPartitionTable` /
+    //     `execute_subquery_partition` so three-valued NULL/FALSE semantics are never miscomputed.
+    let res_pred = Expr::BinaryExpr {
+        left: Box::new(col("pid")),
+        op: BinaryOp::Lt,
+        right: Box::new(col("bval")),
+        data_type: DataType::Boolean,
+    };
+    let on_uncorr = vec![(col("pk"), col("bk"))];
+    let on_corr = vec![(col("pk"), col("bk")), (col("pid"), col("bval"))];
+    assert!(
+        can_grace_spill(
+            JoinType::LeftMarkIn,
+            &on_uncorr,
+            None,
+            &probe_schema,
+            &build_schema,
+            &[col("pk")],
+            &[col("bk")],
+        ),
+        "uncorrelated LeftMarkIn without residual filter must be eligible for Grace spill"
+    );
+    assert!(
+        !can_grace_spill(
+            JoinType::LeftMarkIn,
+            &on_uncorr,
+            Some(&res_pred),
+            &probe_schema,
+            &build_schema,
+            &[col("pk")],
+            &[col("bk")],
+        ),
+        "uncorrelated LeftMarkIn WITH residual filter must be rejected by can_grace_spill"
+    );
+    assert!(
+        can_grace_spill(
+            JoinType::LeftMarkIn,
+            &on_corr,
+            Some(&res_pred),
+            &probe_schema,
+            &build_schema,
+            &[col("pk"), col("pid")],
+            &[col("bk"), col("bval")],
+        ),
+        "correlated LeftMarkIn with residual filter remains eligible (partitioned on domain key)"
+    );
+    let build_in_res = make_i64_opt_batch(
+        Arc::clone(&build_schema),
+        vec![vec![Some(10), None], vec![Some(100), Some(200)]],
+    );
+    let uncorr_res_err = run_subquery_grace_spill(
+        JoinType::LeftMarkIn,
+        vec![probe_batch.clone()],
+        vec![build_in_res],
+        Arc::clone(&probe_schema),
+        Arc::clone(&build_schema),
+        Arc::clone(&mark_out_schema),
+        vec![col("pk")],
+        vec![col("bk")],
+        Some(res_pred),
+        8,
+        16 * 1024 * 1024,
+    )
+    .expect_err("direct Grace spill of uncorrelated LeftMarkIn + residual filter must error");
+    assert!(
+        uncorr_res_err
+            .to_string()
+            .contains("Uncorrelated LeftMarkIn with residual filter"),
+        "unexpected error for uncorrelated LeftMarkIn + residual: {uncorr_res_err}"
+    );
+
     // 3a. Single join (scalar subquery) with <= 1 match per probe key (including NULLs & misses).
     let single_build_schema = Arc::new(Schema::new(vec![
         Field::new("bval", DataType::Int64, true),
@@ -1149,6 +1228,10 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         null_equals_null: vec![false],
         residual_filter: None,
         output_projection: None,
+        subquery_facts: Some(SubqueryGraceFacts {
+            build_is_empty: false,
+            build_has_null: false,
+        }),
         metrics: OperatorMetrics::new_arc(),
         spill_runtime: spill_rt,
     };
@@ -1177,6 +1260,127 @@ fn subquery_grace_spill_left_mark_left_mark_in_and_single_full_semantics() {
         "unexpected cross-chunk Single error: {chunk_err}"
     );
     assert_eq!(chunk_pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn level2_uniform_repartition_runs_in_memory_hash_join_not_chunked_fallback() {
+    // Construct a single Level-1 partition whose uniform build rows (~700 KiB) exceed the
+    // 480 KiB pool budget (forcing Level-2 radix repartitioning at depth=1), while every
+    // Level-2 sub-partition fits comfortably in RAM and must execute via in-memory Level-2
+    // hash joins rather than falling back to chunked_join.
+    let dir = tempfile::tempdir().unwrap();
+    let spill_rt: Arc<dyn SpillRuntime> =
+        Arc::new(goose_io::DiskSpillRuntime::new(dir.path().to_path_buf()));
+
+    let build_schema = Arc::new(Schema::new(vec![
+        Field::new("bk", DataType::Int64, false),
+        Field::new("bpad", DataType::Utf8, false),
+    ]));
+    let probe_schema = Arc::new(Schema::new(vec![
+        Field::new("pk", DataType::Int64, false),
+        Field::new("pv", DataType::Int64, false),
+    ]));
+    let out_schema = Arc::new(probe_schema.merge(&build_schema));
+
+    let pad = "u".repeat(300);
+    let mut bw = spill_rt.create_spill_file("l1_uniform_build").unwrap();
+    let build_rows = 2_000usize;
+    for chunk in (0..build_rows).step_by(200) {
+        let len = (build_rows - chunk).min(200);
+        let mut bk = Vec::with_capacity(len);
+        let mut sv = StringViewBuilder::with_capacity(len);
+        for i in chunk..chunk + len {
+            bk.push((i as i64) * 1009 + 7);
+            sv.append_str(&format!("{pad}_{i:05}"));
+        }
+        let batch = RowVector::new_with_rows(
+            Arc::clone(&build_schema),
+            vec![
+                Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(&bk),
+                    nulls: None,
+                }),
+                Vector::Flat(sv.finish()),
+            ],
+            len,
+        )
+        .unwrap();
+        bw.write_batch(&batch).unwrap();
+    }
+    let build_reader = bw.finish().unwrap();
+
+    let mut pw = spill_rt.create_spill_file("l1_uniform_probe").unwrap();
+    let probe_rows = 400usize;
+    let pk: Vec<i64> = (0..probe_rows as i64).map(|i| (i * 5) * 1009 + 7).collect();
+    let pv: Vec<i64> = (0..probe_rows as i64).collect();
+    let probe_batch = RowVector::new_with_rows(
+        Arc::clone(&probe_schema),
+        vec![
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&pk),
+                nulls: None,
+            }),
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&pv),
+                nulls: None,
+            }),
+        ],
+        probe_rows,
+    )
+    .unwrap();
+    pw.write_batch(&probe_batch).unwrap();
+    let probe_reader = pw.finish().unwrap();
+
+    // 480 KiB pool: smaller than the ~700 KiB Level-1 build partition, but plenty for each
+    // Level-2 child to build an in-memory HashJoinTable.
+    let pool = MemoryPool::new(480 * 1024);
+    let source = GraceSource {
+        partitions: vec![],
+        join_type: JoinType::Inner,
+        probe_schema: Arc::clone(&probe_schema),
+        build_schema: Arc::clone(&build_schema),
+        output_schema: out_schema,
+        probe_keys: vec![col("pk")].into(),
+        build_keys: vec![col("bk")].into(),
+        null_equals_null: vec![false],
+        residual_filter: None,
+        output_projection: None,
+        subquery_facts: None,
+        metrics: OperatorMetrics::new_arc(),
+        spill_runtime: spill_rt,
+    };
+    let params = GraceJoinParams {
+        plan: &source,
+        batch_size: 256,
+        drivers: 1,
+        memory_pool: Some(Arc::clone(&pool)),
+        cancelled: None,
+        parent_cancelled: None,
+        fast_paths: &FastPathSwitches::default(),
+    };
+
+    reset_level2_in_memory_join_count();
+    let mut matched_rows = 0usize;
+    execute_single_partition(
+        Some(build_reader),
+        Some(probe_reader),
+        0,
+        false,
+        &params,
+        &mut |b| {
+            matched_rows += b.active_rows();
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(matched_rows, probe_rows);
+    assert!(
+        level2_in_memory_join_count() >= 2,
+        "uniform Level-1 overflow must execute Level-2 sub-partitions in memory (got {} Level-2 in-memory joins)",
+        level2_in_memory_join_count()
+    );
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 
 #[test]

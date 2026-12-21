@@ -772,6 +772,11 @@ const COMPOSITE_BLOOM_SEED: u64 = 0xd6e8_feb8_6659_fd93;
 /// Number of probe rows evaluated before the adaptive low-selectivity bypass can trip.
 pub const COMPOSITE_BLOOM_WARMUP_ROWS: u64 = 16_384;
 
+/// Ceiling on packed 32-bit `probes_seen` counter (`2^30`, well above
+/// `COMPOSITE_BLOOM_WARMUP_ROWS`) so the upper/lower 32-bit counters in `probes_packed` can never
+/// carry across bit 32.
+const COMPOSITE_BLOOM_COUNTER_CAP: u64 = 1u64 << 30;
+
 /// Local multi-column composite-key split-block Bloom pre-filter attached to a
 /// [`HashJoinTable`] for equijoins with `>= 2` keys.
 ///
@@ -782,8 +787,9 @@ pub const COMPOSITE_BLOOM_WARMUP_ROWS: u64 = 16_384;
 pub struct CompositeBloomFilter {
     words: Vec<u64>,
     mask: usize,
-    probes_seen: AtomicU64,
-    probes_passed: AtomicU64,
+    /// Packed `(probes_seen: u32 << 32) | (probes_passed: u32)` updated in a single atomic
+    /// `fetch_add` so concurrent drivers can never observe `passed > seen`.
+    probes_packed: AtomicU64,
     bypassed: AtomicBool,
 }
 
@@ -803,8 +809,7 @@ impl CompositeBloomFilter {
         Self {
             words,
             mask,
-            probes_seen: AtomicU64::new(0),
-            probes_passed: AtomicU64::new(0),
+            probes_packed: AtomicU64::new(0),
             bypassed: AtomicBool::new(false),
         }
     }
@@ -851,8 +856,7 @@ impl CompositeBloomFilter {
         Some(Self {
             words,
             mask,
-            probes_seen: AtomicU64::new(0),
-            probes_passed: AtomicU64::new(0),
+            probes_packed: AtomicU64::new(0),
             bypassed: AtomicBool::new(false),
         })
     }
@@ -880,8 +884,17 @@ impl CompositeBloomFilter {
         if seen == 0 || self.is_bypassed() {
             return;
         }
-        let total_seen = self.probes_seen.fetch_add(seen, Ordering::Relaxed) + seen;
-        let total_passed = self.probes_passed.fetch_add(passed, Ordering::Relaxed) + passed;
+        debug_assert!(passed <= seen);
+        let cur = self.probes_packed.load(Ordering::Relaxed);
+        if (cur >> 32) >= COMPOSITE_BLOOM_COUNTER_CAP {
+            return;
+        }
+        let s = seen.min(u32::MAX as u64);
+        let p = passed.min(s);
+        let delta = (s << 32) | p;
+        let prev = self.probes_packed.fetch_add(delta, Ordering::Relaxed);
+        let total_seen = (prev >> 32) + s;
+        let total_passed = (prev & 0xFFFF_FFFF) + p;
         if total_seen >= COMPOSITE_BLOOM_WARMUP_ROWS
             && total_passed.saturating_mul(4) > total_seen.saturating_mul(3)
         {
@@ -892,13 +905,13 @@ impl CompositeBloomFilter {
     /// Total probe rows evaluated against this Bloom filter before any bypass.
     #[cfg(feature = "test-utils")]
     pub fn probes_seen(&self) -> u64 {
-        self.probes_seen.load(Ordering::Relaxed)
+        self.probes_packed.load(Ordering::Relaxed) >> 32
     }
 
     /// Total probe rows that passed this Bloom filter before any bypass.
     #[cfg(feature = "test-utils")]
     pub fn probes_passed(&self) -> u64 {
-        self.probes_passed.load(Ordering::Relaxed)
+        self.probes_packed.load(Ordering::Relaxed) & 0xFFFF_FFFF
     }
 
     /// Heap bytes allocated by this Bloom filter's word array.

@@ -181,6 +181,7 @@ pub fn build_one_join(
         can_grace_spill(
             *join_type,
             on,
+            filter.as_ref(),
             &left_schema,
             &right_schema,
             &probe_keys,
@@ -646,6 +647,7 @@ pub(super) fn execute_grace_join_step(
         null_equals_null: null_equals_null.clone(),
         residual_filter: filter.clone(),
         output_projection: output_projection.clone(),
+        subquery_facts: None,
         metrics: spilled.metrics.clone(),
         spill_runtime: spill_rt,
     };

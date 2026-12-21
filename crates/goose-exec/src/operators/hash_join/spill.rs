@@ -159,15 +159,21 @@ pub fn check_cancelled(
 /// `LeftMark`, `LeftMarkIn`, and `Single`, excluding `Cross`), and hash-compatible coerced
 /// key types on every join pair so build and probe rows with equal keys always map to the
 /// same radix partition.
-pub(crate) fn can_grace_spill(
+///
+/// Uncorrelated `LeftMarkIn` (`on.len() == 1`) with a `residual_filter` is explicitly
+/// excluded because a residual predicate can reference non-key columns and interact with
+/// `NULL` build rows across partitions, breaking hash-partitioned three-valued semantics.
+pub fn can_grace_spill(
     join_type: JoinType,
     on: &[(Expr, Expr)],
+    residual_filter: Option<&Expr>,
     left_schema: &Schema,
     right_schema: &Schema,
     probe_keys: &[Expr],
     build_keys: &[Expr],
 ) -> bool {
     if on.is_empty()
+        || (join_type == JoinType::LeftMarkIn && on.len() == 1 && residual_filter.is_some())
         || !matches!(
             join_type,
             JoinType::Inner
@@ -192,6 +198,31 @@ pub(crate) fn can_grace_spill(
             _ => false,
         }
     })
+}
+
+fn ensure_subquery_spill_supported(params: &GraceJoinParams<'_>) -> exn::Result<(), ExecError> {
+    if params.join_type == JoinType::LeftMarkIn
+        && params.build_keys.len() == 1
+        && params.residual_filter.is_some()
+    {
+        exn::bail!(ExecError::internal(
+            "Uncorrelated LeftMarkIn with residual filter cannot use Grace hash spill"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-utils")]
+static LEVEL2_IN_MEMORY_JOINS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "test-utils")]
+pub fn reset_level2_in_memory_join_count() {
+    LEVEL2_IN_MEMORY_JOINS.store(0, Ordering::SeqCst);
+}
+
+#[cfg(feature = "test-utils")]
+pub fn level2_in_memory_join_count() -> usize {
+    LEVEL2_IN_MEMORY_JOINS.load(Ordering::SeqCst)
 }
 
 /// Observed only while partitioning a spilled build. The range becomes usable
@@ -1177,6 +1208,7 @@ pub struct GraceSource {
     pub null_equals_null: Vec<bool>,
     pub residual_filter: Option<Expr>,
     pub output_projection: Option<(Vec<usize>, Vec<usize>)>,
+    pub subquery_facts: Option<SubqueryGraceFacts>,
     pub metrics: Arc<OperatorMetrics>,
     pub spill_runtime: Arc<dyn SpillRuntime>,
 }
@@ -1224,7 +1256,15 @@ impl GraceSource {
             fast_paths: ctx.fast_paths,
         };
         check_cancelled(params.cancelled, params.parent_cancelled)?;
-        execute_single_partition_with_facts(build, probe, 0, parallel, &params, None, emit)
+        execute_single_partition_with_facts(
+            build,
+            probe,
+            0,
+            parallel,
+            &params,
+            self.subquery_facts,
+            emit,
+        )
     }
 
     /// Executes every sealed partition in `self` with optional global [`SubqueryGraceFacts`],
@@ -1244,6 +1284,7 @@ impl GraceSource {
         facts: Option<SubqueryGraceFacts>,
         emit: &mut Emit<'_>,
     ) -> exn::Result<(), ExecError> {
+        let effective_facts = facts.or(self.subquery_facts);
         let partitions = std::mem::take(&mut self.partitions);
         let params = GraceJoinParams {
             plan: &self,
@@ -1256,7 +1297,15 @@ impl GraceSource {
         };
         for (build, probe) in partitions {
             check_cancelled(params.cancelled, params.parent_cancelled)?;
-            execute_single_partition_with_facts(build, probe, 0, false, &params, facts, emit)?;
+            execute_single_partition_with_facts(
+                build,
+                probe,
+                0,
+                false,
+                &params,
+                effective_facts,
+                emit,
+            )?;
         }
         Ok(())
     }
@@ -1609,6 +1658,10 @@ pub fn execute_single_partition_with_facts(
             };
             drop(load_res);
             drop(build_reader);
+            #[cfg(feature = "test-utils")]
+            if depth >= 1 {
+                LEVEL2_IN_MEMORY_JOINS.fetch_add(1, Ordering::Relaxed);
+            }
             params.probe_partition(&table, probe_reader, out_batches)?;
             Ok(None)
         }
@@ -1673,6 +1726,15 @@ fn repartition_partition_with_facts(
     let total_rows = build_readers.iter().map(|(_, rows)| rows).sum::<usize>();
     let no_progress = build_readers.iter().filter(|(r, _)| r.is_some()).count() <= 1
         || next_depth >= MAX_RADIX_DEPTH;
+    // Do not call `build_skew.decide(next_depth, ...)` here: at `next_depth == 1`, `decide`
+    // checks whether *another* split (`next_depth + 1 >= MAX_RADIX_DEPTH`) is allowed, which
+    // would skip in-memory execution of newly split Level-2 sub-partitions! Only force
+    // `chunked_join` upfront when this split itself made no progress or detected extreme skew;
+    // otherwise try the in-memory hash join first and fall back to chunked only on overflow.
+    let sample_skewed = (build_skew.sample_rows >= 64 && build_skew.max_key_freq >= 0.50)
+        || (build_skew.sample_rows >= 256
+            && build_skew.chao1_distinct <= 2.0
+            && build_skew.max_key_freq >= 0.35);
     for ((b_opt, rows), p_opt) in build_readers.into_iter().zip(probe_readers) {
         check_cancelled(params.cancelled, params.parent_cancelled)?;
         let share = if total_rows > 1 {
@@ -1680,12 +1742,7 @@ fn repartition_partition_with_facts(
         } else {
             None
         };
-        let force_chunked = no_progress
-            || matches!(
-                build_skew.decide(next_depth, 0, params.memory_pool.as_deref(), share),
-                SkewDecision::ChunkedFallback(_)
-            )
-            || share.is_some_and(|s| s >= 0.85);
+        let force_chunked = no_progress || sample_skewed || share.is_some_and(|s| s >= 0.85);
         match (b_opt, p_opt) {
             (Some(build), Some(probe)) if force_chunked => {
                 if is_subquery_join(params.join_type) {
@@ -2215,6 +2272,7 @@ impl SubqueryPartitionTable {
         params: &GraceJoinParams<'_>,
         load_res: &mut MemoryReservation,
     ) -> exn::Result<Self, ExecError> {
+        ensure_subquery_spill_supported(params)?;
         let mut charge = MemoryReservation::new(params.memory_pool.clone(), "GraceSubqueryBuild");
         let build = match batches.len() {
             0 => RowVector::empty(Arc::clone(&params.build_schema)),
@@ -2555,6 +2613,7 @@ fn execute_subquery_partition(
     facts: Option<SubqueryGraceFacts>,
     out_batches: &mut Emit<'_>,
 ) -> exn::Result<Option<JoinPartition>, ExecError> {
+    ensure_subquery_spill_supported(params)?;
     match (build_opt, probe_opt) {
         (None, None) | (Some(_), None) => Ok(None),
         (None, Some(probe_reader)) => {
@@ -2598,6 +2657,7 @@ fn execute_subquery_partition(
                             ErrorCode::MemoryLimitExceeded | ErrorCode::Overflow
                         ) =>
                     {
+                        load_res.clear();
                         overflow_next_idx = Some(0);
                         None
                     }
@@ -2729,6 +2789,7 @@ pub fn chunked_subquery_join(
     facts: Option<SubqueryGraceFacts>,
     out: &mut Emit<'_>,
 ) -> exn::Result<(), ExecError> {
+    ensure_subquery_spill_supported(params)?;
     let scalar_dt = (params.join_type == JoinType::Single)
         .then(|| single_scalar_type(params))
         .transpose()?;
