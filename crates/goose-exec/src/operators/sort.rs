@@ -2250,6 +2250,56 @@ pub fn merge_topn_states(
     }
 }
 
+fn spill_topn_states(
+    states: Vec<LocalTopNState>,
+    params: &FinishSortParams<'_>,
+    runtime: Option<&Arc<dyn SpillRuntime>>,
+    compiled: &Arc<SortPrograms>,
+    check: &impl Fn() -> exn::Result<(), ExecError>,
+) -> exn::Result<MergedTopN, ExecError> {
+    let mut sort_states = Vec::with_capacity(states.len());
+    for state in states {
+        let LocalTopNState {
+            heap,
+            mut columnar,
+            fallback,
+            mut reservation,
+            mut slots,
+            headroom,
+            ..
+        } = state;
+        let mut sort = match fallback {
+            Some(sort) => *sort,
+            None => {
+                let runtime = runtime.expect("spilling TopN states requires a spill runtime");
+                topn_sort_fallback(params, Arc::clone(runtime), Arc::clone(compiled))
+            }
+        };
+        if let Some(col) = &mut columnar {
+            col.drain_to_sort(
+                &mut sort,
+                &mut reservation,
+                params.cancelled,
+                params.parent_cancelled,
+            )?;
+            drop(headroom);
+        } else {
+            spill_topn_candidates(
+                &mut sort,
+                &params.schema,
+                sort_candidates(heap, check)?,
+                &mut reservation,
+                headroom,
+                params.cancelled,
+                params.parent_cancelled,
+            )?;
+        }
+        slots.clear();
+        sort_states.push(sort);
+    }
+    Ok(MergedTopN::Spilled(sort_states))
+}
+
 fn merge_topn_candidates(
     states: Vec<LocalTopNState>,
     params: &FinishSortParams<'_>,
@@ -2260,46 +2310,18 @@ fn merge_topn_candidates(
         return Ok(MergedTopN::Done(BatchStream::default()));
     }
     let check = || merge::check_sort_cancelled(params.cancelled, params.parent_cancelled);
+    let compiled = states[0].compiled.clone();
     if states.iter().any(|state| state.sorting) {
-        let mut sort_states = Vec::with_capacity(states.len());
-        for state in states {
-            let LocalTopNState {
-                heap,
-                mut columnar,
-                fallback,
-                mut reservation,
-                mut slots,
-                headroom,
-                ..
-            } = state;
-            let mut sort = *fallback.expect("every driver shares the spill runtime");
-            if let Some(col) = &mut columnar {
-                col.drain_to_sort(
-                    &mut sort,
-                    &mut reservation,
-                    params.cancelled,
-                    params.parent_cancelled,
-                )?;
-                drop(headroom);
-            } else {
-                spill_topn_candidates(
-                    &mut sort,
-                    &params.schema,
-                    sort_candidates(heap, &check)?,
-                    &mut reservation,
-                    headroom,
-                    params.cancelled,
-                    params.parent_cancelled,
-                )?;
-            }
-            slots.clear();
-            sort_states.push(sort);
-        }
-        return Ok(MergedTopN::Spilled(sort_states));
+        return spill_topn_states(
+            states,
+            params,
+            params.spill_runtime.as_ref(),
+            &compiled,
+            &check,
+        );
     }
 
     if states.iter().all(|state| state.columnar.is_some()) {
-        let compiled = states[0].compiled.clone();
         let mut charge = MemoryReservation::new(params.memory_pool.clone(), "TopNMerge");
         let mut chunks = Vec::new();
         for mut state in states {
@@ -2314,54 +2336,92 @@ fn merge_topn_candidates(
         return topn::merge_columnar_chunks(chunks, charge, compiled, params, counters, &check);
     }
 
-    let compiled = states[0].compiled.clone();
-    // `charge` holds the merged heap's whole allocation, charged before it exists, plus
-    // each merged candidate's bytes apart from its slot.
-    let capacity = states
-        .iter()
-        .map(|state| state.heap.len())
-        .fold(0usize, usize::saturating_add)
-        .min(fetch);
-    let mut charge = MemoryReservation::new(params.memory_pool.clone(), "TopNMerge");
-    charge.try_grow(capacity.saturating_mul(HEAP_SLOT))?;
-    let mut combined: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(capacity);
-    let mut steps = 0usize;
-    // The largest driver headroom covers converting any one candidate.
-    let mut headroom = MemoryReservation::new(params.memory_pool.clone(), "TopN spill headroom");
-    for state in states {
-        // A driver heap's allocation lives until all its candidates have moved out, so each
-        // candidate's slot there stays charged to `reservation` and the free ones to `_slots`.
+    // Release empty driver states before charging merge memory so their free heap slots
+    // and headroom cannot crowd out a tight query memory pool.
+    let mut non_empty: Vec<LocalTopNState> = states
+        .into_iter()
+        .filter(|state| !state.heap.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Ok(MergedTopN::Done(BatchStream::default()));
+    }
+
+    let (combined, mut charge, headroom) = if non_empty.len() == 1 {
+        // Single non-empty driver heap: reuse its backing allocation in place instead of
+        // allocating a duplicate `capacity * HEAP_SLOT` merge heap.
+        check()?;
         let LocalTopNState {
             heap,
             mut reservation,
-            slots: _slots,
-            headroom: driver_headroom,
+            mut slots,
+            headroom,
             ..
-        } = state;
-        if driver_headroom.bytes() > headroom.bytes() {
-            headroom = driver_headroom;
-        }
-        for item in heap {
-            steps += 1;
-            if steps.is_multiple_of(256) {
-                check()?;
+        } = non_empty.pop().expect("single non-empty driver state");
+        let mut charge = MemoryReservation::new(params.memory_pool.clone(), "TopNMerge");
+        let res_bytes = reservation.bytes();
+        let slot_bytes = slots.bytes();
+        charge.take_charge(&mut reservation, res_bytes)?;
+        charge.take_charge(&mut slots, slot_bytes)?;
+        (heap, charge, headroom)
+    } else {
+        // `charge` holds the merged heap's whole allocation, charged before it exists, plus
+        // each merged candidate's bytes apart from its slot.
+        let capacity = non_empty
+            .iter()
+            .map(|state| state.heap.len())
+            .fold(0usize, usize::saturating_add)
+            .min(fetch);
+        let mut charge = MemoryReservation::new(params.memory_pool.clone(), "TopNMerge");
+        if let Err(error) = charge.try_grow(capacity.saturating_mul(HEAP_SLOT)) {
+            if error.code == ErrorCode::MemoryLimitExceeded
+                && let Some(runtime) = params.spill_runtime.as_ref()
+            {
+                drop(charge);
+                return spill_topn_states(non_empty, params, Some(runtime), &compiled, &check);
             }
-            let payload = item.bytes - HEAP_SLOT;
-            if combined.len() == fetch {
-                let worst = combined.peek().expect("full TopN heap");
-                counters.comparisons = counters.comparisons.saturating_add(1);
-                if !item.cmp(worst).is_lt() {
-                    reservation.shrink(payload);
-                    continue;
+            return Err(error);
+        }
+        let mut combined: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(capacity);
+        let mut steps = 0usize;
+        // The largest driver headroom covers converting any one candidate.
+        let mut headroom =
+            MemoryReservation::new(params.memory_pool.clone(), "TopN spill headroom");
+        for state in non_empty {
+            // A driver heap's allocation lives until all its candidates have moved out, so each
+            // candidate's slot there stays charged to `reservation` and the free ones to `_slots`.
+            let LocalTopNState {
+                heap,
+                mut reservation,
+                slots: _slots,
+                headroom: driver_headroom,
+                ..
+            } = state;
+            if driver_headroom.bytes() > headroom.bytes() {
+                headroom = driver_headroom;
+            }
+            for item in heap {
+                steps += 1;
+                if steps.is_multiple_of(256) {
+                    check()?;
                 }
-                counters.replacements = counters.replacements.saturating_add(1);
-                let worst = combined.pop().expect("full TopN heap");
-                charge.shrink(worst.bytes - HEAP_SLOT);
+                let payload = item.bytes - HEAP_SLOT;
+                if combined.len() == fetch {
+                    let worst = combined.peek().expect("full TopN heap");
+                    counters.comparisons = counters.comparisons.saturating_add(1);
+                    if !item.cmp(worst).is_lt() {
+                        reservation.shrink(payload);
+                        continue;
+                    }
+                    counters.replacements = counters.replacements.saturating_add(1);
+                    let worst = combined.pop().expect("full TopN heap");
+                    charge.shrink(worst.bytes - HEAP_SLOT);
+                }
+                charge.take_charge(&mut reservation, payload)?;
+                combined.push(item);
             }
-            charge.take_charge(&mut reservation, payload)?;
-            combined.push(item);
         }
-    }
+        (combined, charge, headroom)
+    };
 
     let sorted = sort_candidates(combined, &check)?;
     let chunk_rows = params.batch_size.max(1);
