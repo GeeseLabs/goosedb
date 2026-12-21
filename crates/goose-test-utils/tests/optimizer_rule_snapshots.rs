@@ -2381,6 +2381,54 @@ ORDER BY d.id NULLS LAST, d.region NULLS LAST",
     );
 }
 
+#[test]
+fn rule_reorder_windows() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "ReorderWindows",
+        "reorder_windows",
+        &[
+            RuleCase {
+                name: "positive_folds_order_free_partition_agg_and_orders_prefix_chain_finest_first",
+                sql: "SELECT
+    k,
+    k2,
+    qty,
+    SUM(qty) OVER (PARTITION BY k) AS part_sum,
+    SUM(qty) OVER (PARTITION BY k ORDER BY k2 NULLS FIRST) AS running_k2,
+    ROW_NUMBER() OVER (PARTITION BY k ORDER BY k2 NULLS FIRST, qty ASC NULLS LAST) AS rn_k2_qty
+FROM fact
+ORDER BY k NULLS LAST, k2 NULLS FIRST, qty ASC NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_groups_interleaved_prefix_compatible_stages_finest_first",
+                sql: "SELECT
+    k,
+    k2,
+    qty,
+    SUM(qty) OVER (PARTITION BY k ORDER BY k2 NULLS FIRST) AS s1,
+    SUM(qty) OVER (PARTITION BY k ORDER BY qty DESC NULLS LAST) AS s_desc,
+    ROW_NUMBER() OVER (PARTITION BY k ORDER BY k2 NULLS FIRST, qty ASC NULLS LAST) AS rn_finer
+FROM fact
+ORDER BY k NULLS LAST, k2 NULLS FIRST, qty ASC NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_single_ordered_window_unchanged",
+                sql: "SELECT
+    k,
+    qty,
+    ROW_NUMBER() OVER (PARTITION BY k ORDER BY qty ASC NULLS LAST) AS rn
+FROM fact
+ORDER BY k NULLS LAST, qty ASC NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
 const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("SubqueryDecorrelation", "subquery_decorrelation"),
     ("InlineCte", "inline_cte"),
@@ -2393,6 +2441,7 @@ const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("PredicatePushdown", "predicate_pushdown"),
     ("SharedCteFilters", "shared_cte_filters"),
     ("WindowTopNPushdown", "window_topn_pushdown"),
+    ("ReorderWindows", "reorder_windows"),
     ("ProjectionPruning", "projection_pruning"),
     ("ExistentialSelfJoin", "existential_self_join"),
     ("LimitPushdown", "limit_pushdown"),

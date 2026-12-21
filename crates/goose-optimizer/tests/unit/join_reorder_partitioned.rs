@@ -1107,6 +1107,10 @@ fn leaf_hints_and_root_target_drive_left_semi_anti_colocation_in_join_reorder() 
     let d1 = scan_plan("d1", &[("d1_k", DataType::Int64)]);
     let d2 = scan_plan("d2", &[("d2_k", DataType::Int64)]);
     let r_left = scan_plan("r_left", &[("rl_k", DataType::Int64)]);
+    // Low-NDV right side for LeftAnti so anti-join keeps ~99% of rows (stays above the inner
+    // component rather than being pushed down by hypergraph L-Asscom as a 99.99% filter),
+    // exercising top-down desired-key propagation directly.
+    let r_anti = scan_plan("r_anti", &[("ra_k", DataType::Int64)]);
     let tiny = scan_plan("tiny", &[("t_k", DataType::Int64)]);
 
     let stats = MapStats::new(&[
@@ -1114,6 +1118,7 @@ fn leaf_hints_and_root_target_drive_left_semi_anti_colocation_in_join_reorder() 
         ("d1", 10_000, &[("d1_k", 10_000)]),
         ("d2", 10_000, &[("d2_k", 10_000)]),
         ("r_left", 10_000, &[("rl_k", 10_000)]),
+        ("r_anti", 10_000, &[("ra_k", 100)]),
         ("tiny", 8, &[("t_k", 8)]),
     ]);
     let rule_no_bcast = JoinReorder {
@@ -1131,16 +1136,21 @@ fn leaf_hints_and_root_target_drive_left_semi_anti_colocation_in_join_reorder() 
         "d2_k",
     );
     for parent_kind in [JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti] {
+        let (rhs, rhs_key) = if parent_kind == JoinType::LeftAnti {
+            (r_anti.clone(), "ra_k")
+        } else {
+            (r_left.clone(), "rl_k")
+        };
         let parent_schema = if parent_kind == JoinType::Left {
-            inner_bad_order.schema().merge(&r_left.schema())
+            inner_bad_order.schema().merge(&rhs.schema())
         } else {
             inner_bad_order.schema()
         };
         let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(inner_bad_order.clone()),
-            right: Box::new(r_left.clone()),
+            right: Box::new(rhs),
             kind: goose_ir::JoinKind::Regular(parent_kind),
-            condition: Some(col("k1").eq(col("rl_k"))),
+            condition: Some(col("k1").eq(col(rhs_key))),
             schema: parent_schema,
         });
         let (reordered, _) = rule_no_bcast.search(plan, Some(&stats), None).unwrap();
@@ -1190,9 +1200,9 @@ fn leaf_hints_and_root_target_drive_left_semi_anti_colocation_in_join_reorder() 
     };
     let wrapped_anti = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
         left: Box::new(through_tiny),
-        right: Box::new(r_left.clone()),
+        right: Box::new(r_anti),
         kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
-        condition: Some(col("k1").eq(col("rl_k"))),
+        condition: Some(col("k1").eq(col("ra_k"))),
         schema: through_tiny_schema,
     });
     let (reordered_through, _) = rule_with_bcast

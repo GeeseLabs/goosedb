@@ -16,6 +16,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+use super::ColumnHistogram;
 use super::ColumnStatistics;
 use super::Estimate;
 use super::Provenance;
@@ -58,10 +59,21 @@ pub fn with_frequency(
 /// Add branch estimates only when a common column equals a different non-NULL
 /// literal in every arm. Disjointness is proven; selectivity inside each arm
 /// still uses the existing estimates for conjunctions.
+#[cfg(feature = "test-utils")]
 pub fn disjoint_branch_fraction(
     term: &Expr,
     schema: &Schema,
     column_stats: &impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
+    frequency: &impl Fn(&Field, &ScalarValue) -> Option<f64>,
+) -> Option<(f64, Provenance)> {
+    disjoint_branch_fraction_with_histogram(term, schema, column_stats, &|_| None, frequency)
+}
+
+fn disjoint_branch_fraction_with_histogram(
+    term: &Expr,
+    schema: &Schema,
+    column_stats: &impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
+    column_histogram: &impl Fn(&Field) -> Option<ColumnHistogram>,
     frequency: &impl Fn(&Field, &ScalarValue) -> Option<f64>,
 ) -> Option<(f64, Provenance)> {
     let arms = super::bounds::disjunction_arms(term);
@@ -91,10 +103,11 @@ pub fn disjoint_branch_fraction(
     let mut source = None;
     for arm in arms {
         let mut missing = false;
-        let (fraction, origin) = conjunction_fraction(
+        let (fraction, origin) = conjunction_fraction_with_histogram(
             std::slice::from_ref(arm),
             schema,
             column_stats,
+            column_histogram,
             frequency,
             |_| {
                 missing = true;
@@ -114,6 +127,24 @@ pub(super) fn conjunction_fraction(
     filters: &[Expr],
     schema: &Schema,
     column_stats: &impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
+    frequency: &impl Fn(&Field, &ScalarValue) -> Option<f64>,
+    fallback: impl FnMut(&Expr) -> (f64, Provenance),
+) -> Option<(f64, Provenance)> {
+    conjunction_fraction_with_histogram(
+        filters,
+        schema,
+        column_stats,
+        &|_| None,
+        frequency,
+        fallback,
+    )
+}
+
+pub(super) fn conjunction_fraction_with_histogram(
+    filters: &[Expr],
+    schema: &Schema,
+    column_stats: &impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
+    column_histogram: &impl Fn(&Field) -> Option<ColumnHistogram>,
     frequency: &impl Fn(&Field, &ScalarValue) -> Option<f64>,
     mut fallback: impl FnMut(&Expr) -> (f64, Provenance),
 ) -> Option<(f64, Provenance)> {
@@ -138,6 +169,9 @@ pub(super) fn conjunction_fraction(
                 } else {
                     let (stats, rows) = column_stats(field)?;
                     let mut dist = ColumnDistribution::new(stats, rows, field);
+                    if let Some(hist) = column_histogram(field) {
+                        dist = dist.with_histogram(hist);
+                    }
                     dist.literal = literal;
                     if !dist.supports(&condition) {
                         return None;
@@ -163,7 +197,15 @@ pub(super) fn conjunction_fraction(
         term.referenced_ids_in(schema, &mut refs);
         if let Some((fraction, origin)) = refs
             .is_disjoint(&covered)
-            .then(|| disjoint_branch_fraction(term, schema, column_stats, frequency))
+            .then(|| {
+                disjoint_branch_fraction_with_histogram(
+                    term,
+                    schema,
+                    column_stats,
+                    column_histogram,
+                    frequency,
+                )
+            })
             .flatten()
         {
             covered.extend(refs);
@@ -250,6 +292,7 @@ pub struct ColumnDistribution {
     default_nulls: bool,
     literal: bool,
     null_fraction: f64,
+    histogram: Option<ColumnHistogram>,
 }
 
 impl ColumnDistribution {
@@ -281,11 +324,18 @@ impl ColumnDistribution {
             default_nulls: field.nullable && stats.null_count.is_none(),
             literal: false,
             null_fraction,
+            histogram: None,
         }
+    }
+
+    pub fn with_histogram(mut self, histogram: ColumnHistogram) -> Self {
+        self.histogram = Some(histogram);
+        self
     }
 
     pub(super) fn supports(&self, d: &ProvenDomain) -> bool {
         self.bounds.is_some()
+            || self.histogram.is_some()
             || self.observed.ranges().is_empty()
             || d.ranges().is_empty()
             || d.ranges() == ProvenDomain::all(d.data_type().clone()).ranges()
@@ -344,8 +394,23 @@ impl ColumnDistribution {
         let ordinary_fraction =
             (1.0 - self.null_fraction - self.nan_fraction.unwrap_or(0.0)).max(0.0);
         for r in selected.ranges() {
-            if let Some(v) = r.exact_point()
-                && let Some(f) = frequency(v)
+            if let Some(v) = r.exact_point() {
+                if let Some(f) = frequency(v) {
+                    source = Some(Provenance::Distribution.combine(source));
+                    mass += f;
+                    continue;
+                }
+                if let Some(hist) = &self.histogram
+                    && let Some(f) = hist.point_selectivity(v)
+                {
+                    source = Some(Provenance::Distribution.combine(source));
+                    mass += f;
+                    continue;
+                }
+            }
+            if r.exact_point().is_none()
+                && let Some(hist) = &self.histogram
+                && let Some(f) = hist.range_selectivity(r.start(), r.end())
             {
                 source = Some(Provenance::Distribution.combine(source));
                 mass += f;
@@ -399,6 +464,18 @@ impl ColumnDistribution {
             source,
         )
     }
+}
+
+pub(super) fn discrete_value(value: &ScalarValue) -> Option<i128> {
+    discrete(value)
+}
+
+pub(super) fn scalar_position(
+    value: &ScalarValue,
+    lo: &ScalarValue,
+    hi: &ScalarValue,
+) -> Option<f64> {
+    position(value, lo, hi)
 }
 
 fn discrete(value: &ScalarValue) -> Option<i128> {

@@ -27,6 +27,7 @@ WithCtes
 [main iter 0] PredicatePushdown (unchanged) -- why-not: 1 Filter(s) and 0 residual Join filter(s) already at lowest valid boundary
 [main iter 0] SharedCteFilters (unchanged)
 [main iter 0] WindowTopNPushdown (unchanged)
+[main iter 0] ReorderWindows (unchanged)
 [main iter 0] ProjectionPruning (unchanged)
 [main iter 0] ExistentialSelfJoin (unchanged)
 [main iter 0] LimitPushdown (unchanged)

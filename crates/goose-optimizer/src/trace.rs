@@ -942,6 +942,16 @@ pub fn diagnose_why_not(
                 )
             }
         }
+        "ReorderWindows" => {
+            if inv.windows < 2 {
+                "fewer than 2 Window nodes in plan".to_owned()
+            } else {
+                format!(
+                    "{} Window node(s) present, already in canonical prefix/partition order",
+                    inv.windows
+                )
+            }
+        }
         "ProjectionPruning" | "FinalProjectionPruning" => {
             "all projected and scanned columns are referenced or schemas already minimal".to_owned()
         }

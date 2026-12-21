@@ -90,7 +90,7 @@ fn builtin_rule_can_apply(rule_name: &str, features: PlanFeatures) -> bool {
     }
     match rule_name {
         "InlineCte" | "SharedCteFilters" => features.intersects(PlanFeatures::HAS_CTE),
-        "WindowTopNPushdown" => features.intersects(PlanFeatures::HAS_WINDOW),
+        "WindowTopNPushdown" | "ReorderWindows" => features.intersects(PlanFeatures::HAS_WINDOW),
         "MergeSameTableAggregates" => {
             features.contains(PlanFeatures::HAS_AGGREGATE)
                 && features.contains(PlanFeatures::HAS_JOIN)
@@ -142,6 +142,7 @@ fn builtin_rule_cache_key(stage: OptimizerStage, rule_name: &str) -> Option<u16>
         (_, "EagerDistinctPushdown") => 22,
         (_, "JoinReorder") => RULE_KEY_JOIN_REORDER,
         (_, "PruneGroupByKeys") => 24,
+        (_, "ReorderWindows") => 25,
         _ => return None,
     })
 }
@@ -346,6 +347,7 @@ impl Optimizer {
                 Box::new(PredicatePushdown),
                 Box::new(rules::cte::SharedCteFilters),
                 Box::new(rules::WindowTopNPushdown),
+                Box::new(rules::ReorderWindows),
                 Box::new(ProjectionPruning),
                 Box::new(rules::existential::ExistentialSelfJoin),
                 Box::new(LimitPushdown),
@@ -1034,7 +1036,7 @@ impl Optimizer {
                     && (memo.is_rule_fixed(current_id, RULE_KEY_JOIN_REORDER)
                         || !memo
                             .features_of(current_id)
-                            .intersects(PlanFeatures::HAS_INNER_OR_CROSS_JOIN))
+                            .intersects(PlanFeatures::HAS_JOIN))
                 {
                     memo.record_rule_fixpoint_skip();
                     let halt = observe(RuleEvent {
