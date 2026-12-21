@@ -15,6 +15,8 @@
 pub mod cutoff;
 pub mod merge;
 pub mod merge_ranges;
+pub mod radix;
+pub mod topn;
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -374,49 +376,195 @@ pub fn sort_batches_parallel(
     )
 }
 
-/// A monotone prefix narrows most comparisons to one machine word. Prefix ties still
-/// use the full SQL ordering, including explicit NULL placement and stable input order.
-fn sort_prefixes(key: &FlatVector, spec: &SortExpr) -> Option<Vec<u64>> {
-    let valid = key.nulls();
-    let normalize = |row: usize, value: u64| {
-        if valid.is_some_and(|mask| !mask.is_set(row)) {
-            if spec.nulls_first { 0 } else { u64::MAX }
-        } else if spec.asc {
-            value
-        } else {
-            !value
-        }
-    };
-    macro_rules! prefixes {
-        ($items:expr, $encode:expr) => {
-            $items
-                .iter()
-                .enumerate()
-                .map(|(i, v)| normalize(i, ($encode)(*v)))
-                .collect()
-        };
+pub(super) fn gather_chunk_from_batches(
+    batches: &[RowVector],
+    schema: &Arc<Schema>,
+    batch_offsets: &[usize],
+    batch_selections: &[Option<Vec<u32>>],
+    selected: &[u32],
+) -> exn::Result<RowVector, ExecError> {
+    let n = selected.len();
+    if n == 0 {
+        return Ok(RowVector::empty(Arc::clone(schema)));
     }
-    const SIGN: u64 = 1 << 63;
-    Some(match key {
-        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-            prefixes!(values.as_slice(), |v: i32| (i64::from(v) as u64) ^ SIGN)
-        }
-        FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-            prefixes!(values.as_slice(), |v: i64| (v as u64) ^ SIGN)
-        }
-        FlatVector::UInt64 { values, .. } => prefixes!(values.as_slice(), |v| v),
-        FlatVector::Utf8 { views, .. } => prefixes!(
-            views.as_slice(),
-            |v: goose_vector::StringView| u64::from(v.prefix_u32_be())
-        ),
-        FlatVector::Binary { views, .. } => views
-            .as_slice()
+    let uniform_stride = (batches.len() > 1
+        && batch_selections.iter().all(Option::is_none)
+        && batches[0].num_rows > 0
+        && batches[..batches.len() - 1]
             .iter()
-            .enumerate()
-            .map(|(i, v)| normalize(i, u64::from(v.0.prefix_u32_be())))
-            .collect(),
-        _ => return None,
-    })
+            .all(|b| b.num_rows == batches[0].num_rows))
+    .then_some(batches[0].num_rows);
+    let mut coords: Vec<(u32, u32)> = Vec::with_capacity(n);
+    if let Some(stride) = uniform_stride {
+        if stride.is_power_of_two() {
+            let shift = stride.trailing_zeros();
+            let mask = (stride - 1) as u32;
+            for &g in selected {
+                coords.push((g >> shift, g & mask));
+            }
+        } else {
+            let s = stride as u32;
+            for &g in selected {
+                coords.push((g / s, g % s));
+            }
+        }
+    } else {
+        for &g in selected {
+            let (bi, local) = radix::locate_global_row(g, batch_offsets, batch_selections);
+            coords.push((bi as u32, local as u32));
+        }
+    }
+    let mut columns = Vec::with_capacity(schema.len());
+    for (col_idx, field) in schema.fields.iter().enumerate() {
+        let all_flat = batches
+            .iter()
+            .all(|b| matches!(b.column(col_idx), Vector::Flat(_)));
+        let gathered = if all_flat {
+            gather_flat_column(batches, col_idx, &coords, &field.data_type)?
+        } else {
+            gather_generic_column(batches, col_idx, &coords, &field.data_type)?
+        };
+        columns.push(gathered);
+    }
+    RowVector::new_with_rows(Arc::clone(schema), columns, n).map_err(ExecError::from_vector)
+}
+
+fn gather_flat_column(
+    batches: &[RowVector],
+    col_idx: usize,
+    coords: &[(u32, u32)],
+    dt: &goose_ir::DataType,
+) -> exn::Result<Vector, ExecError> {
+    let n = coords.len();
+    let any_null = batches.iter().any(|b| b.column(col_idx).may_have_nulls());
+    macro_rules! gather_prim {
+        ($variant:ident, $ty:ty) => {{
+            let slices: Vec<(&[$ty], Option<&goose_vector::Bitmap>)> = batches
+                .iter()
+                .map(|b| {
+                    let Vector::Flat(FlatVector::$variant { values, nulls, .. }) =
+                        b.column(col_idx)
+                    else {
+                        unreachable!()
+                    };
+                    (values.as_slice(), nulls.as_ref())
+                })
+                .collect();
+            let mut values = goose_vector::MutableBuffer::<$ty>::with_capacity(n);
+            if !any_null {
+                for &(bi, local) in coords {
+                    values.push(slices[bi as usize].0[local as usize]);
+                }
+                Ok(Vector::Flat(FlatVector::$variant {
+                    values: values.freeze(),
+                    nulls: None,
+                }))
+            } else {
+                let mut valid = goose_vector::MutableBitmap::with_capacity(n);
+                for &(bi, local) in coords {
+                    let (src, nulls) = slices[bi as usize];
+                    let r = local as usize;
+                    values.push(src[r]);
+                    valid.push(nulls.is_none_or(|m| m.is_set(r)));
+                }
+                Ok(Vector::Flat(FlatVector::$variant {
+                    values: values.freeze(),
+                    nulls: Some(valid.freeze()),
+                }))
+            }
+        }};
+    }
+    match dt {
+        goose_ir::DataType::Int8 => gather_prim!(Int8, i8),
+        goose_ir::DataType::Int16 => gather_prim!(Int16, i16),
+        goose_ir::DataType::Int32 => gather_prim!(Int32, i32),
+        goose_ir::DataType::Int64 => gather_prim!(Int64, i64),
+        goose_ir::DataType::UInt8 => gather_prim!(UInt8, u8),
+        goose_ir::DataType::UInt16 => gather_prim!(UInt16, u16),
+        goose_ir::DataType::UInt32 => gather_prim!(UInt32, u32),
+        goose_ir::DataType::UInt64 => gather_prim!(UInt64, u64),
+        goose_ir::DataType::Float32 => gather_prim!(Float32, f32),
+        goose_ir::DataType::Float64 => gather_prim!(Float64, f64),
+        goose_ir::DataType::Date32 => gather_prim!(Date32, i32),
+        goose_ir::DataType::TimestampMicros => gather_prim!(TimestampMicros, i64),
+        goose_ir::DataType::Decimal(p, s) => {
+            let mut values = goose_vector::MutableBuffer::<i128>::with_capacity(n);
+            let mut valid = any_null.then(|| goose_vector::MutableBitmap::with_capacity(n));
+            for &(bi, local) in coords {
+                let Vector::Flat(FlatVector::Decimal128 {
+                    values: src, nulls, ..
+                }) = batches[bi as usize].column(col_idx)
+                else {
+                    unreachable!()
+                };
+                let r = local as usize;
+                values.push(src[r]);
+                if let Some(bm) = &mut valid {
+                    bm.push(nulls.as_ref().is_none_or(|m| m.is_set(r)));
+                }
+            }
+            Ok(Vector::Flat(FlatVector::Decimal128 {
+                values: values.freeze(),
+                precision: *p,
+                scale: *s,
+                nulls: valid.map(goose_vector::MutableBitmap::freeze),
+            }))
+        }
+        goose_ir::DataType::Boolean => {
+            let mut values = goose_vector::MutableBitmap::with_capacity(n);
+            let mut valid = any_null.then(|| goose_vector::MutableBitmap::with_capacity(n));
+            for &(bi, local) in coords {
+                let Vector::Flat(FlatVector::Boolean {
+                    values: src, nulls, ..
+                }) = batches[bi as usize].column(col_idx)
+                else {
+                    unreachable!()
+                };
+                let r = local as usize;
+                values.push(src.is_set(r));
+                if let Some(bm) = &mut valid {
+                    bm.push(nulls.as_ref().is_none_or(|m| m.is_set(r)));
+                }
+            }
+            Ok(Vector::Flat(FlatVector::Boolean {
+                values: values.freeze(),
+                nulls: valid.map(goose_vector::MutableBitmap::freeze),
+                len: n,
+            }))
+        }
+        _ => gather_generic_column(batches, col_idx, coords, dt),
+    }
+}
+
+fn gather_generic_column(
+    batches: &[RowVector],
+    col_idx: usize,
+    coords: &[(u32, u32)],
+    dt: &goose_ir::DataType,
+) -> exn::Result<Vector, ExecError> {
+    let n = coords.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by_key(|&i| coords[i].0);
+    let mut inverse = vec![0u32; n];
+    let mut pieces: Vec<Vector> = Vec::new();
+    let mut pos = 0;
+    while pos < n {
+        let bi = coords[order[pos]].0;
+        let mut end = pos + 1;
+        while end < n && coords[order[end]].0 == bi {
+            end += 1;
+        }
+        let mut take = Vec::with_capacity(end - pos);
+        for (j, &orig_idx) in order[pos..end].iter().enumerate() {
+            inverse[orig_idx] = (pos + j) as u32;
+            take.push(coords[orig_idx].1);
+        }
+        pieces.push(batches[bi as usize].column(col_idx).take_shared(&take));
+        pos = end;
+    }
+    let refs: Vec<&Vector> = pieces.iter().collect();
+    let joined = Vector::concat(dt, &refs).map_err(ExecError::from_vector)?;
+    Ok(joined.take_shared(&inverse))
 }
 
 fn sort_range<T: Copy + Send + Sync>(
@@ -434,6 +582,166 @@ fn sort_range<T: Copy + Send + Sync>(
         tail.select_nth_unstable_by(end - start, &cmp);
     }
     super::ordering::sort_row_indices(&mut tail[..end - start], drivers, cmp);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Direct multi-batch sort coordinates input batches, schema, programs, range, and memory reservation"
+)]
+fn try_sort_multi_batch_direct(
+    batches: &[RowVector],
+    schema: &Arc<Schema>,
+    compiled: &SortPrograms,
+    total_rows: usize,
+    batch_size: usize,
+    drivers: usize,
+    start: usize,
+    end: usize,
+    input_bytes: usize,
+    reservation: &mut MemoryReservation,
+) -> exn::Result<Option<Vec<RowVector>>, ExecError> {
+    let sort_exprs = &compiled.exprs;
+    if batches.len() <= 1
+        || total_rows < 256
+        || sort_exprs.is_empty()
+        || sort_exprs
+            .iter()
+            .any(|s| count_fallible_ops(&s.expr, schema) > 0)
+    {
+        return Ok(None);
+    }
+    let mut seen = goose_ir::hash::TableSet::default();
+    for b in batches {
+        b.visit_allocations(|id, _| {
+            seen.insert(id);
+        });
+    }
+    let mut batch_offsets = Vec::with_capacity(batches.len() + 1);
+    batch_offsets.push(0usize);
+    let mut batch_selections = Vec::with_capacity(batches.len());
+    let mut total_sel_bytes = 0usize;
+    for b in batches {
+        let active = b.active_rows();
+        batch_offsets.push(batch_offsets.last().unwrap() + active);
+        let sel = b.selection.as_ref().map(|s| {
+            let idx = s.to_indices();
+            total_sel_bytes = total_sel_bytes.saturating_add(idx.len() * size_of::<u32>());
+            idx
+        });
+        batch_selections.push(sel);
+    }
+    let mut live = input_bytes.saturating_add(total_sel_bytes);
+    if reservation.try_resize(live).is_err() {
+        return Ok(None);
+    }
+
+    let bounded = reservation.pool().is_some_and(|p| p.is_bounded());
+    let mut batch_keys: Vec<Vec<FlatVector>> = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let mut keys = Vec::with_capacity(sort_exprs.len());
+        for i in 0..sort_exprs.len() {
+            let val = if bounded {
+                let scope = reservation
+                    .pool()
+                    .and_then(MemoryPool::enter_eval_memory_scope);
+                let v = match compiled.eval_one(i, batch, true) {
+                    Ok(v) => v,
+                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded => return Ok(None),
+                    Err(err) => return Err(err),
+                };
+                let mut tmp = goose_ir::hash::TableSet::default();
+                let mut peak = live;
+                v.visit_allocations(&mut |id, bytes| {
+                    if !seen.contains(&id) && tmp.insert(id) {
+                        peak = peak.saturating_add(bytes);
+                    }
+                });
+                if reservation.absorb_eval_scope_resize(scope, peak).is_err() {
+                    return Ok(None);
+                }
+                if reservation
+                    .try_grow(super::window::flatten_workspace_bytes(&v))
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                v
+            } else {
+                compiled.eval_one(i, batch, false)?
+            };
+            let flat = val.try_to_flat_shared().map_err(ExecError::from_vector)?;
+            drop(val);
+            flat.visit_allocations(&mut |id, bytes| {
+                if seen.insert(id) {
+                    live = live.saturating_add(bytes);
+                }
+            });
+            if reservation.try_resize(live).is_err() {
+                return Ok(None);
+            }
+            keys.push(flat);
+        }
+        batch_keys.push(keys);
+    }
+
+    let eff = MorselThreadPool::effective_workers(total_rows, 32, drivers);
+    let tie_cmp = |a: u32, b: u32| {
+        let (ba, la) = radix::locate_global_row(a, &batch_offsets, &batch_selections);
+        let (bb, lb) = radix::locate_global_row(b, &batch_offsets, &batch_selections);
+        for (i, spec) in sort_exprs.iter().enumerate() {
+            let ord =
+                merge::compare_flat_rows(&batch_keys[ba][i], la, &batch_keys[bb][i], lb, spec);
+            if !ord.is_eq() {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    };
+    let Some(selected) = radix::try_radix_sort_multi_batch(
+        &batch_keys,
+        &batch_selections,
+        &batch_offsets,
+        total_rows,
+        sort_exprs,
+        start,
+        end,
+        eff,
+        reservation,
+        &tie_cmp,
+    ) else {
+        return Ok(None);
+    };
+    drop(batch_keys);
+    let output_rows = selected.len();
+    let copied_bytes = batches
+        .iter()
+        .map(RowVector::decoded_bytes)
+        .sum::<usize>()
+        .max(total_rows.saturating_mul(schema.nominal_row_bytes()));
+    let out_est = if total_rows == 0 {
+        0
+    } else {
+        copied_bytes
+            .saturating_mul(output_rows)
+            .div_ceil(total_rows)
+    };
+    reservation.try_resize(
+        input_bytes
+            .saturating_add(out_est)
+            .saturating_add(output_rows.saturating_mul(size_of::<u32>()))
+            .saturating_add(total_sel_bytes),
+    )?;
+    let size = batch_size.max(1);
+    let pool = MorselThreadPool::global();
+    let num_chunks = output_rows.div_ceil(size);
+    let out = pool
+        .map(num_chunks, eff, |i| {
+            let chunk = &selected[i * size..((i + 1) * size).min(output_rows)];
+            gather_chunk_from_batches(batches, schema, &batch_offsets, &batch_selections, chunk)
+        })
+        .into_iter()
+        .collect::<exn::Result<Vec<_>, _>>()?;
+    Ok(Some(out))
 }
 
 fn sort_batches_parallel_with_reservation(
@@ -454,7 +762,29 @@ fn sort_batches_parallel_with_reservation(
             "Sort run of {total_rows} rows exceeds the u32 row index limit"
         )));
     }
+    let end = output.end.min(total_rows);
+    let start = output.start.min(end);
+    if total_rows == 0 {
+        return Ok(vec![]);
+    }
     let input_bytes = estimate_batches_bytes(batches);
+    if start < end
+        && let Some(out) = try_sort_multi_batch_direct(
+            batches,
+            &schema,
+            compiled,
+            total_rows,
+            batch_size,
+            drivers,
+            start,
+            end,
+            input_bytes,
+            reservation,
+        )?
+    {
+        return Ok(out);
+    }
+
     let copied_bytes = batches
         .iter()
         .map(RowVector::decoded_bytes)
@@ -475,8 +805,6 @@ fn sort_batches_parallel_with_reservation(
             .saturating_add(merged_bytes)
             .saturating_add(workspace),
     )?;
-    let end = output.end.min(n);
-    let start = output.start.min(end);
     if n == 0 {
         return Ok(vec![]);
     }
@@ -499,32 +827,18 @@ fn sort_batches_parallel_with_reservation(
     }
     let key_order = comparator(&keys, sort_exprs);
     let cmp = |a: &u32, b: &u32| key_order(*a as usize, *b as usize).then_with(|| a.cmp(b));
-    // Keep the index-only path when the pool cannot admit two 64-bit packed runs.
-    let prefix_bytes = n.saturating_mul(std::mem::size_of::<u64>());
-    let prefix = match (keys.first(), sort_exprs.first()) {
-        (Some(key), Some(spec)) if n >= 4096 && reservation.try_grow(prefix_bytes).is_ok() => {
-            sort_prefixes(key, spec)
-        }
-        _ => None,
-    };
     let mut indices;
-    let selected = if let Some(mut packed) = prefix {
-        let (first, rest) = packed.split_first().expect("nonempty sort");
-        let differing = rest.iter().fold(0, |bits, value| bits | (first ^ value));
-        // Skip common leading bits so narrow numeric ranges retain useful low bits.
-        let shift = 32u32.saturating_sub(differing.leading_zeros());
-        for (row, word) in packed.iter_mut().enumerate() {
-            *word = ((*word >> shift) << 32) | row as u64;
-        }
-        sort_range(&mut packed, start, end, drivers, |a, b| {
-            (a >> 32)
-                .cmp(&(b >> 32))
-                .then_with(|| cmp(&(*a as u32), &(*b as u32)))
-        });
-        indices = packed[start..end]
-            .iter()
-            .map(|word| *word as u32)
-            .collect::<Vec<_>>();
+    let selected = if let Some(sorted_indices) = radix::try_radix_sort_single_batch(
+        &keys,
+        sort_exprs,
+        n,
+        start,
+        end,
+        drivers,
+        reservation,
+        &|a, b| key_order(a as usize, b as usize),
+    ) {
+        indices = sorted_indices;
         &indices[..]
     } else {
         indices = (0..n as u32).collect::<Vec<_>>();
@@ -705,6 +1019,7 @@ pub struct LocalTopNState {
     compiled: Arc<SortPrograms>,
     fetch: usize,
     pub heap: BinaryHeap<HeapItem>,
+    columnar: Option<topn::ColumnarTopN>,
     /// Every retained candidate's `bytes`, its heap slot included.
     pub reservation: MemoryReservation,
     /// The heap allocation's unused slots.
@@ -1168,7 +1483,7 @@ fn validate_fallible_keys_in_order(
 impl LocalTopNState {
     #[cfg(feature = "test-utils")]
     pub fn new(fetch: usize, sort_exprs: Arc<Vec<SortExpr>>) -> Self {
-        Self::new_with_pool(fetch, SortPrograms::new(sort_exprs), None)
+        Self::new_inner(fetch, SortPrograms::new(sort_exprs), None, false)
     }
 
     pub fn new_with_pool(
@@ -1176,10 +1491,36 @@ impl LocalTopNState {
         compiled: Arc<SortPrograms>,
         memory_pool: Option<Arc<MemoryPool>>,
     ) -> Self {
+        let use_columnar = fetch > 64
+            && !compiled.exprs.is_empty()
+            && memory_pool
+                .as_ref()
+                .is_none_or(|p| !p.is_bounded() || p.limit_bytes() >= 256 << 10);
+        Self::new_inner(fetch, compiled, memory_pool, use_columnar)
+    }
+
+    /// Creates a `LocalTopNState` backed by the unboxed columnar candidate buffer regardless of
+    /// `fetch` size.
+    pub fn new_columnar_with_pool(
+        fetch: usize,
+        compiled: Arc<SortPrograms>,
+        memory_pool: Option<Arc<MemoryPool>>,
+    ) -> Self {
+        let use_columnar = !compiled.exprs.is_empty();
+        Self::new_inner(fetch, compiled, memory_pool, use_columnar)
+    }
+
+    fn new_inner(
+        fetch: usize,
+        compiled: Arc<SortPrograms>,
+        memory_pool: Option<Arc<MemoryPool>>,
+        use_columnar: bool,
+    ) -> Self {
         Self {
             fetch,
             compiled,
             heap: BinaryHeap::new(),
+            columnar: use_columnar.then(topn::ColumnarTopN::new),
             slots: MemoryReservation::new(memory_pool.clone(), "TopN heap slots"),
             headroom: MemoryReservation::new(memory_pool.clone(), "TopN spill headroom"),
             reservation: MemoryReservation::new(memory_pool, "TopNExec"),
@@ -1547,6 +1888,13 @@ impl LocalTopNState {
         parent_cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> exn::Result<(), ExecError> {
         let sort = self.fallback.as_mut().expect("spill fallback");
+        if let Some(columnar) = &mut self.columnar {
+            columnar.drain_to_sort(sort, &mut self.reservation, cancelled, parent_cancelled)?;
+            self.headroom.clear();
+            self.slots.clear();
+            self.sorting = true;
+            return Ok(());
+        }
         let candidates = sort_candidates(std::mem::take(&mut self.heap), &|| {
             merge::check_sort_cancelled(cancelled, parent_cancelled)
         })?;
@@ -1611,13 +1959,36 @@ impl LocalTopNState {
             let mut evaluated_keys = 0;
             let mut key_oom = false;
             // A refused slice leaves the heap as it was, so the fallback resumes at `start`.
-            match self.ingest_heap(
-                (batch, start, len),
-                bounded || !is_full,
-                &referenced,
-                &mut evaluated_keys,
-                &mut key_oom,
-            ) {
+            let slice_result = if self.columnar.is_some() {
+                self.refresh_global_cutoff();
+                let global = self.global.clone();
+                let cutoff_out = self.cutoff.clone();
+                let compiled = Arc::clone(&self.compiled);
+                let fetch = self.fetch;
+                let columnar = self.columnar.as_mut().expect("checked columnar");
+                columnar.ingest_slice(
+                    (batch, start, len),
+                    fetch,
+                    &compiled,
+                    bounded || !is_full,
+                    &referenced,
+                    &mut self.reservation,
+                    global.as_deref(),
+                    cutoff_out.as_ref(),
+                    &mut self.counters,
+                    &mut evaluated_keys,
+                    &mut key_oom,
+                )
+            } else {
+                self.ingest_heap(
+                    (batch, start, len),
+                    bounded || !is_full,
+                    &referenced,
+                    &mut evaluated_keys,
+                    &mut key_oom,
+                )
+            };
+            match slice_result {
                 Ok(()) => {
                     start += len;
                     step = len;
@@ -1840,7 +2211,7 @@ fn topn_sort_fallback(
 }
 
 /// The merged candidates, or sorts that finish a merge that spilled.
-enum MergedTopN {
+pub(super) enum MergedTopN {
     Done(BatchStream),
     Spilled(Vec<LocalSortState>),
 }
@@ -1886,6 +2257,7 @@ fn merge_topn_candidates(
         for state in states {
             let LocalTopNState {
                 heap,
+                mut columnar,
                 fallback,
                 mut reservation,
                 mut slots,
@@ -1893,19 +2265,45 @@ fn merge_topn_candidates(
                 ..
             } = state;
             let mut sort = *fallback.expect("every driver shares the spill runtime");
-            spill_topn_candidates(
-                &mut sort,
-                &params.schema,
-                sort_candidates(heap, &check)?,
-                &mut reservation,
-                headroom,
-                params.cancelled,
-                params.parent_cancelled,
-            )?;
+            if let Some(col) = &mut columnar {
+                col.drain_to_sort(
+                    &mut sort,
+                    &mut reservation,
+                    params.cancelled,
+                    params.parent_cancelled,
+                )?;
+                drop(headroom);
+            } else {
+                spill_topn_candidates(
+                    &mut sort,
+                    &params.schema,
+                    sort_candidates(heap, &check)?,
+                    &mut reservation,
+                    headroom,
+                    params.cancelled,
+                    params.parent_cancelled,
+                )?;
+            }
             slots.clear();
             sort_states.push(sort);
         }
         return Ok(MergedTopN::Spilled(sort_states));
+    }
+
+    if states.iter().all(|state| state.columnar.is_some()) {
+        let compiled = states[0].compiled.clone();
+        let mut charge = MemoryReservation::new(params.memory_pool.clone(), "TopNMerge");
+        let mut chunks = Vec::new();
+        for mut state in states {
+            let bytes = state.reservation.bytes();
+            charge.take_charge(&mut state.reservation, bytes)?;
+            if let Some(col) = &mut state.columnar
+                && !col.is_empty()
+            {
+                chunks.extend(col.take_chunks());
+            }
+        }
+        return topn::merge_columnar_chunks(chunks, charge, compiled, params, counters, &check);
     }
 
     let compiled = states[0].compiled.clone();

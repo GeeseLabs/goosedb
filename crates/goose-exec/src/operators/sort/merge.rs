@@ -933,9 +933,24 @@ impl LocalSortState {
             };
             let n = u32::try_from(len)
                 .map_err(|_| ExecError::internal("Sort input exceeds vector row limit"))?;
-            let mut order: Vec<_> = (0..n).collect();
             let compare = comparator(&keys, &self.compiled.exprs);
-            order.sort_unstable_by(|a, b| compare(*a as usize, *b as usize).then_with(|| a.cmp(b)));
+            let order = super::radix::try_radix_sort_single_batch(
+                &keys,
+                &self.compiled.exprs,
+                len,
+                0,
+                len,
+                1,
+                &mut self.reservation,
+                &|a, b| compare(a as usize, b as usize),
+            )
+            .unwrap_or_else(|| {
+                let mut order: Vec<u32> = (0..n).collect();
+                order.sort_unstable_by(|a, b| {
+                    compare(*a as usize, *b as usize).then_with(|| a.cmp(b))
+                });
+                order
+            });
             drop(compare);
             drop(keys);
             // Keep the gathered columns and writer workspace admitted until
