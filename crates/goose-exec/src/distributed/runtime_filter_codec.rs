@@ -51,7 +51,9 @@ pub const MAX_TYPED_BOUND_BYTES: usize = 1024;
 const FLAG_IS_BLOOM: u8 = 0x01;
 const FLAG_COMPRESSED: u8 = 0x02;
 const FLAG_TYPED_BOUNDS: u8 = 0x04;
-const KNOWN_FLAGS_MASK: u8 = FLAG_IS_BLOOM | FLAG_COMPRESSED | FLAG_TYPED_BOUNDS;
+const FLAG_TYPED_BOUNDS_DROPPED: u8 = 0x08;
+const KNOWN_FLAGS_MASK: u8 =
+    FLAG_IS_BLOOM | FLAG_COMPRESSED | FLAG_TYPED_BOUNDS | FLAG_TYPED_BOUNDS_DROPPED;
 
 const BOUND_TAG_I8: u8 = 1;
 const BOUND_TAG_I16: u8 = 2;
@@ -329,11 +331,15 @@ pub fn encode_bounded_key_range(range: &KeyRange, max_bytes: usize, w: &mut BufW
         capacity,
         compacted.is_bloom,
     );
-    let typed_flag = if compacted.typed_bounds.is_some() {
+    let typed_flag = (if compacted.typed_bounds.is_some() {
         FLAG_TYPED_BOUNDS
     } else {
         0
-    };
+    }) | (if compacted.typed_bounds_dropped {
+        FLAG_TYPED_BOUNDS_DROPPED
+    } else {
+        0
+    });
     if count == 0 {
         let mut flags = if compacted.is_bloom { FLAG_IS_BLOOM } else { 0 };
         flags |= typed_flag;
@@ -392,6 +398,13 @@ pub fn decode_bounded_key_range(
     let is_bloom = (flags & FLAG_IS_BLOOM) != 0;
     let is_compressed = (flags & FLAG_COMPRESSED) != 0;
     let has_typed_bounds = (flags & FLAG_TYPED_BOUNDS) != 0;
+    let typed_bounds_dropped = (flags & FLAG_TYPED_BOUNDS_DROPPED) != 0;
+    if has_typed_bounds && typed_bounds_dropped {
+        return Err(DistributedError::data_corruption(
+            "Conflicting typed bounds flags in runtime filter",
+        )
+        .into());
+    }
 
     let max_words = (max_bytes / 8).min(KeyRange::MAX_WORDS);
     if (mask != 0 && min > max)
@@ -480,7 +493,7 @@ pub fn decode_bounded_key_range(
             is_bloom,
             words,
             typed_bounds,
-            typed_bounds_dropped: false,
+            typed_bounds_dropped,
         },
         reservation,
     ))

@@ -843,3 +843,207 @@ fn aqe_symmetric_left_broadcast_and_low_confidence_broadcast_fallback_tcp() {
     w1.stop();
     w2.stop();
 }
+
+#[test]
+fn work_lease_morsels_single_file_multi_rg_local_broadcast_rf_resubdivision_parity() {
+    // Regression for P0-1: single local Parquet file with 12 row groups (so Mode B `Morsels`
+    // triggers because 1 file <= threshold while 12+ morsels > threshold) joined in the SAME stage
+    // with a Broadcast build that prunes 11/12 RGs, causing `plan_morsels_for_drivers` to
+    // re-subdivide the single surviving RG into multiple sub-morsels with non-zero offsets.
+    // Also exercises folded scan projection (`output_projection` eliding the join key).
+    let w_cfg = ExecutionConfig::default().with_num_drivers(4);
+    let mut w1 = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        w_cfg.clone(),
+        goose_io::io_storage_provider(),
+    )
+    .unwrap();
+    let mut w2 =
+        WorkerNode::start_with_storage("127.0.0.1:0", w_cfg, goose_io::io_storage_provider())
+            .unwrap();
+    let addrs = vec![w1.addr(), w2.addr()];
+
+    let fact_schema = Schema::new(vec![
+        Field::new("fk", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]);
+    let dim_schema = Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("tag", DataType::Int64, false),
+    ]);
+
+    let rg_rows = 2_048i64;
+    let num_rgs = 12i64;
+    let mut fact_batches = Vec::new();
+    for rg in 0..num_rgs {
+        let mut rows = Vec::with_capacity(rg_rows as usize);
+        for i in 0..rg_rows {
+            let k = rg * rg_rows + i;
+            rows.push(vec![
+                ScalarValue::Int64(k),
+                ScalarValue::Int64((k % 97) + 1),
+            ]);
+        }
+        fact_batches.push(batch_from_rows(&fact_schema, &rows));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fact_path = dir.path().join("single_multi_rg.parquet");
+    goose_io::write_parquet_file(&fact_path, &fact_schema, &fact_batches, rg_rows as usize)
+        .unwrap();
+    let fact_src = Arc::new(goose_io::ParquetTableSource::open("fact", vec![fact_path]).unwrap());
+
+    // Build matches every row of RG #5 only (2048 rows -> surviving RG re-subdivides across 4
+    // drivers).
+    let target_rg = 5i64;
+    let dim_rows: Vec<Vec<ScalarValue>> = (0..rg_rows)
+        .map(|i| {
+            let k = target_rg * rg_rows + i;
+            vec![ScalarValue::Int64(k), ScalarValue::Int64(i)]
+        })
+        .collect();
+    let dim_src = Arc::new(MemoryTableSource::new(
+        "dim",
+        dim_schema.clone(),
+        vec![batch_from_rows(&dim_schema, &dim_rows)],
+    ));
+
+    let mut cat: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    cat.insert("fact".into(), fact_src);
+    cat.insert("dim".into(), dim_src);
+
+    // Output only `val` and `tag` via `output_projection` so `fk` is elided from output.
+    let join_schema = Schema::new(vec![
+        Field::new("val", DataType::Int64, false),
+        Field::new("tag", DataType::Int64, false),
+    ]);
+    let local_plan = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("fact", fact_schema.clone()),
+        }),
+        right: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("dim", dim_schema.clone()),
+        }),
+        join_type: JoinType::Inner,
+        on: vec![(col("fk"), col("dk"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: join_schema.clone(),
+        build_side: BuildSide::Right,
+        output_projection: Some((vec![1], vec![1])),
+    };
+    let dist_plan = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("fact", fact_schema),
+        }),
+        right: Box::new(PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("dim", dim_schema),
+            }),
+            partitioning: Partitioning::Broadcast,
+        }),
+        join_type: JoinType::Inner,
+        on: vec![(col("fk"), col("dk"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: join_schema.clone(),
+        build_side: BuildSide::Right,
+        output_projection: Some((vec![1], vec![1])),
+    };
+
+    let coord = Coordinator::default();
+    let cfg_local = ExecutionConfig::default()
+        .with_num_drivers(4)
+        .with_morsel_size(512);
+    let mut cfg_tcp = ExecutionConfig::default()
+        .with_num_drivers(4)
+        .with_morsel_size(512)
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: addrs,
+        });
+    cfg_tcp.dynamic_work_lease_threshold = 4;
+    // Keep the static Broadcast colocated in the scan stage so local Broadcast RF fires during scan
+    // planning.
+    cfg_tcp.aqe_broadcast_join_threshold_bytes = 0;
+
+    let (local_b, _) = coord.execute_plan(&local_plan, &cfg_local, &cat).unwrap();
+    let (tcp_b, _) = coord.execute_plan(&dist_plan, &cfg_tcp, &cat).unwrap();
+    let expected = collect_sorted_rows(&join_schema, &local_b);
+    let actual = collect_sorted_rows(&join_schema, &tcp_b);
+    assert_eq!(expected.len(), rg_rows as usize);
+    assert_eq!(
+        actual, expected,
+        "LeasedMorselCursor must not drop re-subdivided sub-morsels under local Broadcast RF"
+    );
+
+    w1.stop();
+    w2.stop();
+}
+
+#[test]
+fn execute_plan_paged_cancels_and_clears_workers_on_error() {
+    use std::sync::atomic::AtomicBool;
+
+    let (mut w1, mut w2, addrs) = start_two_workers();
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let rows: Vec<Vec<ScalarValue>> = (0..500i64).map(|i| vec![ScalarValue::Int64(i)]).collect();
+    let mut cat: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    cat.insert(
+        "nums".into(),
+        Arc::new(MemoryTableSource::new(
+            "nums",
+            schema.clone(),
+            vec![batch_from_rows(&schema, &rows)],
+        )),
+    );
+
+    let coord = Coordinator::default();
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: addrs,
+        });
+
+    // 1. Pre-cancelled execution fails immediately with ErrorCode::Cancelled.
+    let pre_cancel = Arc::new(AtomicBool::new(true));
+    let scan_plan = PhysicalPlan::Scan {
+        spec: TableScanSpec::new("nums", schema.clone()),
+    };
+    let err = coord
+        .execute_plan_paged(&scan_plan, &cfg, &cat, Some(pre_cancel), None)
+        .err()
+        .expect("cancelled paged query must fail");
+    assert_eq!(err.code, goose_ir::ErrorCode::Cancelled);
+
+    // 2. Failing stage (division by zero) cleans up opened workers via PagedTcpJobGuard so a
+    //    subsequent paged query on the same workers succeeds cleanly.
+    let bad_plan = PhysicalPlan::Filter {
+        input: Box::new(scan_plan.clone()),
+        predicate: binary(
+            binary(lit(ScalarValue::Int64(1)), BinaryOp::IntDiv, col("x")),
+            BinaryOp::Gt,
+            lit(ScalarValue::Int64(0)),
+        ),
+    };
+    assert!(
+        coord
+            .execute_plan_paged(&bad_plan, &cfg, &cat, None, None)
+            .is_err()
+    );
+
+    let ok_paged = coord
+        .execute_plan_paged(&scan_plan, &cfg, &cat, None, None)
+        .unwrap();
+    let mut recovered = Vec::new();
+    loop {
+        let page = ok_paged.next_page(128).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        recovered.extend(page);
+    }
+    assert_eq!(collect_sorted_rows(&schema, &recovered).len(), 500);
+    drop(ok_paged);
+
+    w1.stop();
+    w2.stop();
+}

@@ -1016,8 +1016,9 @@ impl TableSource for BloomFilteredTableSource {
 
 struct LeasedMorselCursor {
     source: Arc<dyn TableSource>,
-    slots: Vec<Mutex<Option<IoMorsel>>>,
+    slots: Vec<Mutex<Vec<IoMorsel>>>,
     client: DynamicWorkLeaseClient<u32>,
+    buffered: Mutex<VecDeque<IoMorsel>>,
     estimated: usize,
 }
 
@@ -1039,6 +1040,9 @@ impl MorselCursor for LeasedMorselCursor {
                     "Dynamic scan cancelled",
                 )));
             }
+            if let Some(morsel) = self.buffered.lock().pop_front() {
+                return Ok(Some((morsel, 0)));
+            }
             let Some(unit_id) = self
                 .client
                 .next_unit()
@@ -1049,9 +1053,17 @@ impl MorselCursor for LeasedMorselCursor {
             let Some(slot) = self.slots.get(unit_id as usize) else {
                 continue;
             };
-            if let Some(morsel) = slot.lock().take() {
-                self.source.arm_morsels(std::slice::from_ref(&morsel));
-                return Ok(Some((morsel, 0)));
+            let mut unit_morsels = std::mem::take(&mut *slot.lock());
+            if !unit_morsels.is_empty() {
+                self.source.arm_morsels(&unit_morsels);
+                let mut iter = unit_morsels.drain(..);
+                if let Some(first) = iter.next() {
+                    let mut buf = self.buffered.lock();
+                    for rest in iter {
+                        buf.push_back(rest);
+                    }
+                    return Ok(Some((first, 0)));
+                }
             }
         }
     }
@@ -1316,7 +1328,7 @@ pub fn build_scan_source(
             cancelled,
         );
         let is_memory_source = ts.as_any().is::<goose_vector::MemoryTableSource>();
-        let needs_stream_rf =
+        let mut needs_stream_rf =
             !runtime_filters.is_empty() && (!ts.supports_unprojected_filters() || is_memory_source);
         let (morsels, scan_stats) = match lease.unit_kind {
             WorkLeaseUnitKind::Files => {
@@ -1339,57 +1351,111 @@ pub fn build_scan_source(
                 )
             }
             WorkLeaseUnitKind::Morsels => {
-                let (pruned, mut stats) = ts
-                    .plan_morsels_for_drivers(
-                        projection,
-                        &spec.filters,
-                        &runtime_filters,
-                        morsel_size,
-                        target_drivers,
-                    )
-                    .map_err(ExecError::from_io)?;
+                let total = lease.total_units as usize;
+                let has_local_change =
+                    runtime_filters.len() > shared_count || projection != shared_projection;
+                let (slots, mut stats): (Vec<Mutex<Vec<IoMorsel>>>, goose_vector::ScanPlanStats) =
+                    if !has_local_change {
+                        let (planned, stats) = ts
+                            .plan_morsels_for_drivers(
+                                projection,
+                                &spec.filters,
+                                &runtime_filters,
+                                morsel_size,
+                                target_drivers,
+                            )
+                            .map_err(ExecError::from_io)?;
+                        let mut grouped: Vec<Vec<IoMorsel>> =
+                            (0..total).map(|_| Vec::new()).collect();
+                        for (idx, m) in planned.into_iter().enumerate() {
+                            grouped[idx % total].push(m);
+                        }
+                        (grouped.into_iter().map(Mutex::new).collect(), stats)
+                    } else {
+                        let (shared_inv, _) = ts
+                            .plan_morsels_for_drivers(
+                                shared_projection,
+                                &spec.filters,
+                                shared_filters,
+                                morsel_size,
+                                target_drivers,
+                            )
+                            .map_err(ExecError::from_io)?;
+                        let (pruned, pruned_stats) = ts
+                            .plan_morsels_for_drivers(
+                                projection,
+                                &spec.filters,
+                                &runtime_filters,
+                                morsel_size,
+                                target_drivers,
+                            )
+                            .map_err(ExecError::from_io)?;
+                        // Group pruned morsels by storage-group key (excluding `locality_offset`)
+                        // so re-subdivided sub-morsels of a surviving row group stay together
+                        // inside that group's leased unit with zero silent drops.
+                        let can_group_map = shared_inv.len() == total
+                            && shared_inv
+                                .iter()
+                                .all(|m| crate::engine::affinity::key(m, false).is_some())
+                            && pruned
+                                .iter()
+                                .all(|m| crate::engine::affinity::key(m, false).is_some());
+                        let mapped = if can_group_map {
+                            let mut by_group: std::collections::HashMap<u64, Vec<IoMorsel>> =
+                                std::collections::HashMap::new();
+                            for m in pruned {
+                                let k = crate::engine::affinity::key(&m, false)
+                                    .expect("checked is_some");
+                                by_group.entry(k).or_default().push(m);
+                            }
+                            let mut grouped: Vec<Vec<IoMorsel>> =
+                                Vec::with_capacity(shared_inv.len());
+                            for sm in &shared_inv {
+                                let k = crate::engine::affinity::key(sm, false)
+                                    .expect("checked is_some");
+                                grouped.push(by_group.remove(&k).unwrap_or_default());
+                            }
+                            by_group.is_empty().then_some(grouped)
+                        } else {
+                            None
+                        };
+                        if let Some(grouped) = mapped {
+                            (grouped.into_iter().map(Mutex::new).collect(), pruned_stats)
+                        } else {
+                            // Safe fallback: plan under coordinator-shared filters so 0..total
+                            // maps deterministically without dropping re-split morsels, and
+                            // evaluate worker-local runtime filters in `StreamStep::RuntimeFilter`.
+                            let (fallback, fallback_stats) = ts
+                                .plan_morsels_for_drivers(
+                                    projection,
+                                    &spec.filters,
+                                    shared_filters,
+                                    morsel_size,
+                                    target_drivers,
+                                )
+                                .map_err(ExecError::from_io)?;
+                            if runtime_filters.len() > shared_count {
+                                needs_stream_rf = true;
+                            }
+                            let mut grouped: Vec<Vec<IoMorsel>> =
+                                (0..total).map(|_| Vec::new()).collect();
+                            for (idx, m) in fallback.into_iter().enumerate() {
+                                grouped[idx % total].push(m);
+                            }
+                            (
+                                grouped.into_iter().map(Mutex::new).collect(),
+                                fallback_stats,
+                            )
+                        }
+                    };
                 if shard != 0 {
                     stats = Default::default();
                 }
-                let total = lease.total_units as usize;
-                let slots: Vec<Mutex<Option<IoMorsel>>> = if pruned.len() == total {
-                    pruned.into_iter().map(|m| Mutex::new(Some(m))).collect()
-                } else {
-                    let (shared_inv, _) = ts
-                        .plan_morsels_for_drivers(
-                            shared_projection,
-                            &spec.filters,
-                            shared_filters,
-                            morsel_size,
-                            target_drivers,
-                        )
-                        .map_err(ExecError::from_io)?;
-                    if shared_inv.len() == total {
-                        let mut by_key: std::collections::HashMap<Option<u64>, VecDeque<IoMorsel>> =
-                            std::collections::HashMap::new();
-                        for m in pruned {
-                            let k = crate::engine::affinity::key(&m, true);
-                            by_key.entry(k).or_default().push_back(m);
-                        }
-                        shared_inv
-                            .iter()
-                            .map(|sm| {
-                                let k = crate::engine::affinity::key(sm, true);
-                                let matched = by_key.get_mut(&k).and_then(VecDeque::pop_front);
-                                Mutex::new(matched)
-                            })
-                            .collect()
-                    } else {
-                        let mut out: Vec<Mutex<Option<IoMorsel>>> =
-                            pruned.into_iter().map(|m| Mutex::new(Some(m))).collect();
-                        out.resize_with(total, || Mutex::new(None));
-                        out
-                    }
-                };
                 let cursor = LeasedMorselCursor {
                     source: Arc::clone(ts),
                     slots,
                     client,
+                    buffered: Mutex::new(VecDeque::new()),
                     estimated: lease.initial_units.len().max(1),
                 };
                 (ScanMorsels::Deferred(Box::new(cursor)), stats)

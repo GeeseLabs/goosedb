@@ -660,6 +660,54 @@ fn bloom_words_pass_rate(words: &[u64], target_ndv: Option<u64>) -> (f64, bool) 
     )
 }
 
+/// Deduplicates and caps `extended_scan_blooms` to the wire limits enforced by
+/// `validate_split_policy` (`<= KeyRange::MAX_FILTER_KEYS * 2` entries and
+/// `sum(words.len()) <= KeyRange::MAX_WORDS`), keeping the most selective filters.
+pub fn cap_extended_scan_blooms(blooms: &mut Vec<crate::config::StageScanBloom>) {
+    if blooms.is_empty() {
+        return;
+    }
+    let score = |b: &crate::config::StageScanBloom| -> (u8, f64, usize) {
+        if b.is_empty {
+            (0, 0.0, 0)
+        } else {
+            let (rate, _) = bloom_words_pass_rate(&b.words, None);
+            (1, rate, b.words.len())
+        }
+    };
+    let cmp_score = |a: &(u8, f64, usize), b: &(u8, f64, usize)| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    };
+    // Keep the most selective bloom per `(table_name, col_slots)` key.
+    let mut deduped: Vec<crate::config::StageScanBloom> = Vec::with_capacity(blooms.len());
+    for candidate in blooms.drain(..) {
+        if let Some(existing) = deduped.iter_mut().find(|old| {
+            old.table_name == candidate.table_name && old.col_slots == candidate.col_slots
+        }) {
+            if cmp_score(&score(&candidate), &score(existing)).is_lt() {
+                *existing = candidate;
+            }
+        } else {
+            deduped.push(candidate);
+        }
+    }
+    let max_entries = KeyRange::MAX_FILTER_KEYS * 2;
+    let total_words = |items: &[crate::config::StageScanBloom]| -> usize {
+        items
+            .iter()
+            .fold(0usize, |acc, b| acc.saturating_add(b.words.len()))
+    };
+    while deduped.len() > max_entries || total_words(&deduped) > KeyRange::MAX_WORDS {
+        let worst = (0..deduped.len())
+            .max_by(|&a, &b| cmp_score(&score(&deduped[a]), &score(&deduped[b])))
+            .expect("over a limit implies at least one bloom");
+        deduped.swap_remove(worst);
+    }
+    *blooms = deduped;
+}
+
 /// Estimated fraction of target rows a membership passes, and whether it is worth
 /// probing. `target_ndv` is the distinct count of the scanned column, when known.
 pub fn pass_rate(set: &goose_ir::ScanKeySet, target_ndv: Option<u64>) -> (f64, bool) {
@@ -1006,6 +1054,190 @@ pub fn apply(spec: &mut TableScanSpec, slot: usize, min: i64, max: i64, mask: u6
     spec.filters.push(predicate);
 }
 
+fn apply_typed_range_bound(
+    spec: &mut TableScanSpec,
+    slot: usize,
+    op: BinaryOp,
+    lo: &ScalarValue,
+    hi: &ScalarValue,
+) {
+    let field = spec.schema.field(slot);
+    let target = &field.data_type;
+    let bound = match op {
+        BinaryOp::Lt | BinaryOp::LtEq => hi,
+        BinaryOp::Gt | BinaryOp::GtEq => lo,
+        _ => return,
+    };
+    let column = col_ref(field);
+    if bound.data_type() == *target {
+        spec.filters.push(binary(column, op, lit(bound.clone())));
+        return;
+    }
+    if target.is_signed_integer() {
+        let to_i128 = |sv: &ScalarValue| match *sv {
+            ScalarValue::Int8(v) => Some(i128::from(v)),
+            ScalarValue::Int16(v) => Some(i128::from(v)),
+            ScalarValue::Int32(v) => Some(i128::from(v)),
+            ScalarValue::Int64(v) => Some(i128::from(v)),
+            _ => None,
+        };
+        let (Some(b), Some((dom_min_64, dom_max_64))) =
+            (to_i128(bound), signed_domain_bounds(target))
+        else {
+            return;
+        };
+        let (dom_min, dom_max) = (i128::from(dom_min_64), i128::from(dom_max_64));
+        let (valid_lo, valid_hi) = match op {
+            BinaryOp::Lt => (dom_min, b - 1),
+            BinaryOp::LtEq => (dom_min, b),
+            BinaryOp::Gt => (b + 1, dom_max),
+            BinaryOp::GtEq => (b, dom_max),
+            _ => return,
+        };
+        let c_lo = valid_lo.max(dom_min);
+        let c_hi = valid_hi.min(dom_max);
+        if c_lo > c_hi {
+            spec.filters.push(lit(false));
+            return;
+        }
+        if c_lo == dom_min && c_hi == dom_max {
+            return;
+        }
+        let predicate = match op {
+            BinaryOp::Lt | BinaryOp::LtEq => binary(
+                column,
+                BinaryOp::LtEq,
+                lit(signed_scalar(target, c_hi as i64)),
+            ),
+            BinaryOp::Gt | BinaryOp::GtEq => binary(
+                column,
+                BinaryOp::GtEq,
+                lit(signed_scalar(target, c_lo as i64)),
+            ),
+            _ => return,
+        };
+        spec.filters.push(predicate);
+        return;
+    }
+    if target.is_unsigned_integer() {
+        let to_i128 = |sv: &ScalarValue| match *sv {
+            ScalarValue::UInt8(v) => Some(i128::from(v)),
+            ScalarValue::UInt16(v) => Some(i128::from(v)),
+            ScalarValue::UInt32(v) => Some(i128::from(v)),
+            ScalarValue::UInt64(v) => Some(i128::from(v)),
+            _ => None,
+        };
+        let Some(b) = to_i128(bound) else {
+            return;
+        };
+        let dom_min = 0i128;
+        let dom_max = match target {
+            DataType::UInt8 => i128::from(u8::MAX),
+            DataType::UInt16 => i128::from(u16::MAX),
+            DataType::UInt32 => i128::from(u32::MAX),
+            DataType::UInt64 => i128::from(u64::MAX),
+            _ => return,
+        };
+        let (valid_lo, valid_hi) = match op {
+            BinaryOp::Lt => (dom_min, b - 1),
+            BinaryOp::LtEq => (dom_min, b),
+            BinaryOp::Gt => (b + 1, dom_max),
+            BinaryOp::GtEq => (b, dom_max),
+            _ => return,
+        };
+        let c_lo = valid_lo.max(dom_min);
+        let c_hi = valid_hi.min(dom_max);
+        if c_lo > c_hi {
+            spec.filters.push(lit(false));
+            return;
+        }
+        if c_lo == dom_min && c_hi == dom_max {
+            return;
+        }
+        let mk = |n: u64| match target {
+            DataType::UInt8 => ScalarValue::UInt8(n as u8),
+            DataType::UInt16 => ScalarValue::UInt16(n as u16),
+            DataType::UInt32 => ScalarValue::UInt32(n as u32),
+            DataType::UInt64 => ScalarValue::UInt64(n),
+            _ => unreachable!(),
+        };
+        let predicate = match op {
+            BinaryOp::Lt | BinaryOp::LtEq => binary(column, BinaryOp::LtEq, lit(mk(c_hi as u64))),
+            BinaryOp::Gt | BinaryOp::GtEq => binary(column, BinaryOp::GtEq, lit(mk(c_lo as u64))),
+            _ => return,
+        };
+        spec.filters.push(predicate);
+        return;
+    }
+    if let (DataType::Decimal(tp, ts), ScalarValue::Decimal128(bv, _, bs)) = (target, bound)
+        && bs == ts
+        && let Some(limit) = 10i128
+            .checked_pow(u32::from(*tp))
+            .map(|p| p.saturating_sub(1))
+    {
+        let (dom_min, dom_max) = (-limit, limit);
+        match op {
+            BinaryOp::Lt => {
+                if *bv > dom_max {
+                    return;
+                }
+                if *bv <= dom_min {
+                    spec.filters.push(lit(false));
+                    return;
+                }
+                spec.filters.push(binary(
+                    column,
+                    BinaryOp::Lt,
+                    lit(ScalarValue::Decimal128(*bv, *tp, *ts)),
+                ));
+            }
+            BinaryOp::LtEq => {
+                if *bv >= dom_max {
+                    return;
+                }
+                if *bv < dom_min {
+                    spec.filters.push(lit(false));
+                    return;
+                }
+                spec.filters.push(binary(
+                    column,
+                    BinaryOp::LtEq,
+                    lit(ScalarValue::Decimal128(*bv, *tp, *ts)),
+                ));
+            }
+            BinaryOp::Gt => {
+                if *bv < dom_min {
+                    return;
+                }
+                if *bv >= dom_max {
+                    spec.filters.push(lit(false));
+                    return;
+                }
+                spec.filters.push(binary(
+                    column,
+                    BinaryOp::Gt,
+                    lit(ScalarValue::Decimal128(*bv, *tp, *ts)),
+                ));
+            }
+            BinaryOp::GtEq => {
+                if *bv <= dom_min {
+                    return;
+                }
+                if *bv > dom_max {
+                    spec.filters.push(lit(false));
+                    return;
+                }
+                spec.filters.push(binary(
+                    column,
+                    BinaryOp::GtEq,
+                    lit(ScalarValue::Decimal128(*bv, *tp, *ts)),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
 fn apply_range_bound(
     spec: &mut TableScanSpec,
     slot: usize,
@@ -1019,29 +1251,11 @@ fn apply_range_bound(
         spec.filters.push(lit(false));
         return;
     }
-    let field = spec.schema.field(slot);
     if let Some((lo, hi)) = typed_bounds {
-        let Some(clamped) = clamp_scalar_range_to_target(lo, hi, &field.data_type) else {
-            return;
-        };
-        let (lo, hi) = match clamped {
-            Ok(pair) => pair,
-            Err(()) => {
-                // Entire producer domain lies outside target column domain: handle conservatively.
-                return;
-            }
-        };
-        let column = col_ref(field);
-        let predicate = match op {
-            BinaryOp::Lt => binary(column, BinaryOp::Lt, lit(hi)),
-            BinaryOp::LtEq => binary(column, BinaryOp::LtEq, lit(hi)),
-            BinaryOp::Gt => binary(column, BinaryOp::Gt, lit(lo)),
-            BinaryOp::GtEq => binary(column, BinaryOp::GtEq, lit(lo)),
-            _ => return,
-        };
-        spec.filters.push(predicate);
+        apply_typed_range_bound(spec, slot, op, lo, hi);
         return;
     }
+    let field = spec.schema.field(slot);
     let Some((dom_min_64, dom_max_64)) = signed_domain_bounds(&field.data_type) else {
         return;
     };

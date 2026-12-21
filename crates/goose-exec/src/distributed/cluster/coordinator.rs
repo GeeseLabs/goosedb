@@ -586,6 +586,48 @@ pub fn filter_summary_budget(config: &ExecutionConfig) -> usize {
         / 4
 }
 
+/// Runs `run` while forwarding cooperative cancellation to `CancelJob` RPCs on opened workers.
+fn run_with_cancel_watcher<T>(
+    job_id: u64,
+    cancel: Option<&AtomicBool>,
+    stages: &StageExchanges<'_>,
+    roster: &super::stage_recovery::StageRoster<'_>,
+    run: impl FnOnce() -> Result<T, DistributedError>,
+) -> Result<T, DistributedError> {
+    let Some(cancel_flag) = cancel else {
+        return run();
+    };
+    let is_cancelled = || cancel_flag.load(Ordering::Acquire);
+    std::thread::scope(|scope| {
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        // OpenJob has completed. A cancellation cannot arrive before
+        // the workers have installed their per-job flags.
+        spawn_rpc(scope, move || {
+            loop {
+                if is_cancelled() {
+                    stages.record_failure(DistributedError::cancelled("Job cancelled"));
+                    broadcast_job_control(&roster.opened(), &WireMessage::CancelJob { job_id });
+                    break;
+                }
+                if finished.recv_timeout(std::time::Duration::from_millis(10))
+                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    break;
+                }
+            }
+        });
+        let result = run();
+        drop(done);
+        result.map_err(|e| {
+            if is_cancelled() {
+                DistributedError::cancelled("Job cancelled")
+            } else {
+                e
+            }
+        })
+    })
+}
+
 type StageFilterSummaries = (Vec<(u32, KeyRange)>, Vec<(Vec<u32>, KeyRange)>);
 
 impl Coordinator {
@@ -754,27 +796,50 @@ impl Coordinator {
             },
         );
         let roster = super::stage_recovery::StageRoster::new(worker_addrs, None);
-        let output_started = AtomicBool::new(false);
-        let live_pair = AtomicBool::new(false);
-        let mark_live_query = || live_pair.store(true, Ordering::Release);
-        let tcp_env = TcpExecEnv {
-            mark_live_query: &mark_live_query,
-            output: None,
-            output_started: &output_started,
-            roster: &roster,
+        // Install `PagedTcpJobGuard` immediately so any error or unwind during stage execution
+        // or directory construction always broadcasts `ClearJob` to every opened worker.
+        let mut guard = PagedTcpJobGuard {
             job_id,
-            worker_addrs,
-            stages: &stages,
-            config: &paged_cfg,
-            credit_job: credit_server.as_ref(),
-            lease_server: lease_server.as_deref(),
-            auth: auth_snapshot.as_ref(),
-            shuffle_spec: resolved_shuffle.always(),
-            shuffle_store: shuffle_cleanup.store.as_ref(),
-            memory_limit_bytes: paged_cfg.memory_limit_bytes.map(|n| n as u64),
+            workers: Vec::new(),
+            auth: auth_snapshot.clone(),
+            worker_activity: self.worker_activity.clone(),
+            _credit_server: credit_server,
+            _shuffle_cleanup: shuffle_cleanup,
         };
-        let run_res =
-            (|| -> Result<(Vec<RowVector>, ExecutionProfileNode, PullTables), DistributedError> {
+        struct SyncOpenedOnDrop<'a, 'b> {
+            workers: &'a mut Vec<String>,
+            roster: &'a super::stage_recovery::StageRoster<'b>,
+        }
+        impl Drop for SyncOpenedOnDrop<'_, '_> {
+            fn drop(&mut self) {
+                *self.workers = self.roster.opened();
+            }
+        }
+        let run_res = {
+            let _sync_opened = SyncOpenedOnDrop {
+                workers: &mut guard.workers,
+                roster: &roster,
+            };
+            let output_started = AtomicBool::new(false);
+            let live_pair = AtomicBool::new(false);
+            let mark_live_query = || live_pair.store(true, Ordering::Release);
+            let tcp_env = TcpExecEnv {
+                mark_live_query: &mark_live_query,
+                output: None,
+                output_started: &output_started,
+                roster: &roster,
+                job_id,
+                worker_addrs,
+                stages: &stages,
+                config: &paged_cfg,
+                credit_job: guard._credit_server.as_ref(),
+                lease_server: lease_server.as_deref(),
+                auth: auth_snapshot.as_ref(),
+                shuffle_spec: resolved_shuffle.always(),
+                shuffle_store: guard._shuffle_cleanup.store.as_ref(),
+                memory_limit_bytes: paged_cfg.memory_limit_bytes.map(|n| n as u64),
+            };
+            run_with_cancel_watcher(job_id, cancel.as_deref(), &stages, &roster, || {
                 start?;
                 let root = super::stage_dag::StageDag::resolve_tcp(
                     plan,
@@ -791,20 +856,9 @@ impl Coordinator {
                     false,
                 )?;
                 Ok((rows, prof, pull_tables))
-            })();
-        let opened = roster.opened();
-        let (inline_batches, prof_root, pull_tables) = match run_res {
-            Ok(ok) => ok,
-            Err(err) => {
-                super::broadcast_job_control_observed(
-                    &opened,
-                    &WireMessage::ClearJob { job_id },
-                    self.worker_activity.as_deref(),
-                    |_, _| {},
-                );
-                return Err(Exn::new(err));
-            }
+            })
         };
+        let (inline_batches, prof_root, pull_tables) = run_res.map_err(Exn::new)?;
         let pool = stages.coordinator_pool.clone();
         let cancelled_arc = cancel
             .as_ref()
@@ -816,7 +870,7 @@ impl Coordinator {
             job_id,
             &dir,
             pool.clone(),
-            DataLaneShuffleFetcher::new(auth_snapshot.clone(), Some(pool)),
+            DataLaneShuffleFetcher::new(auth_snapshot, Some(pool)),
             None,
             cancelled_arc,
             pull_cfg,
@@ -825,14 +879,6 @@ impl Coordinator {
             .monotonic_ns()
             .saturating_sub(start_ns);
         let profile = finalize_execution_profile_ns(wall_ns, prof_root, None, stages);
-        let guard = PagedTcpJobGuard {
-            job_id,
-            workers: opened,
-            auth: auth_snapshot,
-            worker_activity: self.worker_activity.clone(),
-            _credit_server: credit_server,
-            _shuffle_cleanup: shuffle_cleanup,
-        };
         Ok(PagedQueryResult {
             inner: PagedResultInner::Distributed {
                 pager: Box::new(pager),
@@ -1277,45 +1323,7 @@ impl Coordinator {
                         result
                     })
                 };
-                let res = if cancel.is_some() {
-                    std::thread::scope(|scope| {
-                        let (done, finished) = std::sync::mpsc::channel::<()>();
-                        // OpenJob has completed. A cancellation cannot arrive before
-                        // the workers have installed their per-job flags.
-                        let stages = &stages;
-                        let roster = &roster;
-                        spawn_rpc(scope, move || {
-                            loop {
-                                if is_cancelled() {
-                                    stages.record_failure(DistributedError::cancelled(
-                                        "Job cancelled",
-                                    ));
-                                    broadcast_job_control(
-                                        &roster.opened(),
-                                        &WireMessage::CancelJob { job_id },
-                                    );
-                                    break;
-                                }
-                                if finished.recv_timeout(std::time::Duration::from_millis(10))
-                                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                                {
-                                    break;
-                                }
-                            }
-                        });
-                        let result = run();
-                        drop(done);
-                        result.map_err(|e| {
-                            if is_cancelled() {
-                                DistributedError::cancelled("Job cancelled")
-                            } else {
-                                e
-                            }
-                        })
-                    })
-                } else {
-                    run()
-                };
+                let res = run_with_cancel_watcher(job_id, cancel.as_deref(), &stages, &roster, run);
                 if let Some(sampler) = &mut flow_sampler {
                     sampler.finish();
                 }
@@ -2141,6 +2149,7 @@ impl Coordinator {
                 .affinity_ring(&env.worker_addrs[..active_workers]);
         }
         split_policy.extended_scan_blooms = scan_blooms.to_vec();
+        super::join_filter::cap_extended_scan_blooms(&mut split_policy.extended_scan_blooms);
         let stream_results = sink.is_none() && outgoing.is_none() && env.output.is_some();
         if outgoing.is_none() && sink.is_none() && !stream_results {
             split_policy.result_page_inline_threshold_bytes =

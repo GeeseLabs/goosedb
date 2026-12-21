@@ -638,6 +638,7 @@ impl Inputs {
                 }
             });
             blooms.retain(|b| counts.get(&b.table_name).copied() == Some(1));
+            super::join_filter::cap_extended_scan_blooms(&mut blooms);
         }
         blooms
     }

@@ -2534,4 +2534,31 @@ fn typed_key_range_and_composite_bloom_wire_roundtrip_and_compaction() {
         WireMessage::decode(&bad_msg.encode()).unwrap_err().code,
         goose_ir::ErrorCode::DataCorruption
     );
+
+    // 3. Oversized (>1024B) variable-width build sets `typed_bounds_dropped` which must survive
+    //    wire roundtrip so Bloom words are preserved instead of falling into the integer path.
+    let mut dropped = KeyRange::with_words(vec![0u64; 8], true);
+    let long_str = "x".repeat(2048);
+    dropped.insert_typed_scalar(
+        ScalarValue::Utf8(long_str.clone()),
+        hash_bytes(long_str.as_bytes()),
+    );
+    assert!(dropped.typed_bounds().is_none());
+    let mut bw = goose_exec::distributed::protocol::BufWriter::new();
+    goose_exec::distributed::runtime_filter_codec::encode_bounded_key_range(
+        &dropped, 4096, &mut bw,
+    );
+    let mut br = goose_exec::distributed::protocol::BufReader::new(&bw.buf);
+    let (decoded, _res) = goose_exec::distributed::runtime_filter_codec::decode_bounded_key_range(
+        &mut br, 4096, None,
+    )
+    .unwrap();
+    assert!(decoded.typed_bounds().is_none());
+    assert!(decoded.is_bloom());
+    assert_eq!(decoded.words(), dropped.words());
+    let domain = crate::distributed::cluster::join_filter::ScanDomain::from(decoded);
+    assert!(
+        domain.bloom_words.is_some(),
+        "oversized Utf8 build must retain Bloom words across wire roundtrip"
+    );
 }
