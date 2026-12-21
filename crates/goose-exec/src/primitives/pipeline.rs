@@ -1140,16 +1140,18 @@ pub(crate) fn finalize_fused_primitives(
     if let Some(layout) = &plan.key_layout {
         match layout.width {
             PackedKeyWidth::U64 => {
-                let mut tables: Vec<(OpenAddrTable64, PrimitiveAccTable)> = drivers
-                    .into_iter()
-                    .filter_map(|d| match d.mode {
-                        PrimitiveMode::Grouped64 { table, accs } if table.num_groups() > 0 => {
-                            Some((table, accs))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let total_groups: usize = tables.iter().map(|(t, _)| t.num_groups()).sum();
+                let mut tables: Vec<(OpenAddrTable64, PrimitiveAccTable, MemoryReservation)> =
+                    drivers
+                        .into_iter()
+                        .zip(reservations)
+                        .filter_map(|(d, res)| match d.mode {
+                            PrimitiveMode::Grouped64 { table, accs } if table.num_groups() > 0 => {
+                                Some((table, accs, res))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                let total_groups: usize = tables.iter().map(|(t, _, _)| t.num_groups()).sum();
                 let num_drivers = ctx.config.num_drivers.max(1);
                 if tables.len() > 1 && num_drivers > 1 && total_groups > 8_192 {
                     // Single-pass `O(D * G)` bucketing per source table, followed by parallel
@@ -1161,11 +1163,11 @@ pub(crate) fn finalize_fused_primitives(
                         MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesBuckets");
                     if let Err(err) = bucket_res.try_resize(bucket_bytes) {
                         if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() {
-                            drop(reservations);
+                            let bare: Vec<_> = tables.into_iter().map(|(t, a, _)| (t, a)).collect();
                             return finalize_tables_64_via_fallback(
                                 plan,
                                 spill_coord,
-                                tables,
+                                bare,
                                 final_filter,
                                 ownership,
                                 nonowner_global,
@@ -1177,7 +1179,7 @@ pub(crate) fn finalize_fused_primitives(
                     let tables_ref = &tables;
                     let per_src_buckets: Vec<Vec<Vec<u32>>> =
                         MorselThreadPool::global().map(tables_ref.len(), num_drivers, |src_idx| {
-                            let (src_t, _) = &tables_ref[src_idx];
+                            let (src_t, _, _) = &tables_ref[src_idx];
                             let ng = src_t.num_groups();
                             let est = (ng / num_parts).saturating_add(16);
                             let mut buckets: Vec<Vec<u32>> =
@@ -1215,7 +1217,7 @@ pub(crate) fn finalize_fused_primitives(
                             merge_res.try_resize(init_bytes)?;
                             let mut merged_t = OpenAddrTable64::with_slot_capacity(init_slots);
                             let mut merged_a = PrimitiveAccTable::new(&plan.agg_specs, est_groups);
-                            for (src_idx, (src_t, src_a)) in tables_ref.iter().enumerate() {
+                            for (src_idx, (src_t, src_a, _)) in tables_ref.iter().enumerate() {
                                 for &gid_u32 in &per_src_buckets[src_idx][p] {
                                     let gid = gid_u32 as usize;
                                     let is_null = src_t.null_group == Some(gid_u32);
@@ -1261,11 +1263,12 @@ pub(crate) fn finalize_fused_primitives(
                                     && spill_coord.is_some() =>
                             {
                                 drop(out_batches);
-                                drop(reservations);
+                                let bare: Vec<_> =
+                                    tables.into_iter().map(|(t, a, _)| (t, a)).collect();
                                 return finalize_tables_64_via_fallback(
                                     plan,
                                     spill_coord,
-                                    tables,
+                                    bare,
                                     final_filter,
                                     ownership,
                                     nonowner_global,
@@ -1276,26 +1279,46 @@ pub(crate) fn finalize_fused_primitives(
                         }
                     }
                 } else if !tables.is_empty() {
-                    // Reuse the largest driver's table as merge target under `MemoryPool`.
+                    // Reuse the largest driver's table AND its existing `MemoryReservation`
+                    // so `dst_t + dst_a` is never double-charged during sequential merge.
                     let max_idx = tables
                         .iter()
                         .enumerate()
-                        .max_by_key(|(_, (t, _))| t.num_groups())
+                        .max_by_key(|(_, (t, _, _))| t.num_groups())
                         .map_or(0, |(i, _)| i);
-                    let mut merge_res =
-                        MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesMerge");
-                    if tables.len() > 1 {
-                        let extra_groups =
-                            total_groups.saturating_sub(tables[max_idx].0.num_groups());
-                        let est_extra =
-                            extra_groups.saturating_mul(24 + plan.est_acc_bytes_per_group);
-                        if let Err(err) = merge_res.try_resize(est_extra) {
+                    let (mut dst_t, mut dst_a, mut dst_res) = tables.swap_remove(max_idx);
+                    let mut remaining = tables.into_iter();
+                    while let Some((src_t, src_a, src_res)) = remaining.next() {
+                        let ng = src_t.num_groups();
+                        let needed_groups = dst_t.num_groups().saturating_add(ng);
+                        let mut target_slots = dst_t.slots.len();
+                        while (crate::primitives::open_addr::max_groups_for_slots(target_slots)
+                            as usize)
+                            < needed_groups
+                        {
+                            target_slots = target_slots.saturating_mul(2);
+                        }
+                        let target_max =
+                            crate::primitives::open_addr::max_groups_for_slots(target_slots)
+                                as usize;
+                        let target_bytes = target_slots
+                            .saturating_mul(size_of::<u32>())
+                            .saturating_add(target_max.saturating_mul(size_of::<u64>() * 2))
+                            .saturating_add(
+                                needed_groups.saturating_mul(plan.est_acc_bytes_per_group),
+                            );
+                        if let Err(err) = dst_res.try_resize(target_bytes) {
                             if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() {
-                                drop(reservations);
+                                drop(dst_res);
+                                drop(src_res);
+                                let mut all = Vec::with_capacity(2 + remaining.len());
+                                all.push((dst_t, dst_a));
+                                all.push((src_t, src_a));
+                                all.extend(remaining.map(|(t, a, _)| (t, a)));
                                 return finalize_tables_64_via_fallback(
                                     plan,
                                     spill_coord,
-                                    tables,
+                                    all,
                                     final_filter,
                                     ownership,
                                     nonowner_global,
@@ -1304,26 +1327,27 @@ pub(crate) fn finalize_fused_primitives(
                             }
                             return Err(err);
                         }
-                    }
-                    let (mut dst_t, mut dst_a) = tables.swap_remove(max_idx);
-                    for (src_t, src_a) in tables {
-                        let ng = src_t.num_groups();
+                        while (dst_t.max_groups as usize) < needed_groups {
+                            dst_t.grow();
+                        }
                         for gid in 0..ng {
                             let is_null = src_t.null_group == Some(gid as u32);
-                            let dst_gid = insert_one_64_reserved(
-                                &mut dst_t,
-                                &dst_a,
-                                plan.est_acc_bytes_per_group,
-                                &mut merge_res,
-                                src_t.keys[gid],
-                                src_t.hashes[gid],
-                                is_null,
-                            )?;
+                            let dst_gid =
+                                dst_t.insert_one(src_t.keys[gid], src_t.hashes[gid], is_null)
+                                    as usize;
                             if dst_gid >= dst_a.num_groups {
                                 dst_a.resize_groups(dst_t.num_groups());
                             }
                             dst_a.merge_group_from(dst_gid, &src_a, gid);
                         }
+                        drop(src_t);
+                        drop(src_a);
+                        drop(src_res);
+                        let _ = dst_res.try_resize(
+                            dst_t
+                                .approx_memory_bytes()
+                                .saturating_add(dst_a.approx_memory_bytes()),
+                        );
                     }
                     out_batches = emit_grouped_64_batches(
                         &dst_t,
@@ -1338,16 +1362,18 @@ pub(crate) fn finalize_fused_primitives(
                 }
             }
             PackedKeyWidth::W128 => {
-                let mut tables: Vec<(OpenAddrTable128, PrimitiveAccTable)> = drivers
-                    .into_iter()
-                    .filter_map(|d| match d.mode {
-                        PrimitiveMode::Grouped128 { table, accs } if table.num_groups() > 0 => {
-                            Some((table, accs))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let total_groups: usize = tables.iter().map(|(t, _)| t.num_groups()).sum();
+                let mut tables: Vec<(OpenAddrTable128, PrimitiveAccTable, MemoryReservation)> =
+                    drivers
+                        .into_iter()
+                        .zip(reservations)
+                        .filter_map(|(d, res)| match d.mode {
+                            PrimitiveMode::Grouped128 { table, accs } if table.num_groups() > 0 => {
+                                Some((table, accs, res))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                let total_groups: usize = tables.iter().map(|(t, _, _)| t.num_groups()).sum();
                 let num_drivers = ctx.config.num_drivers.max(1);
                 if tables.len() > 1 && num_drivers > 1 && total_groups > 8_192 {
                     let num_parts = num_drivers.next_power_of_two().min(32);
@@ -1357,11 +1383,11 @@ pub(crate) fn finalize_fused_primitives(
                         MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesBuckets");
                     if let Err(err) = bucket_res.try_resize(bucket_bytes) {
                         if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() {
-                            drop(reservations);
+                            let bare: Vec<_> = tables.into_iter().map(|(t, a, _)| (t, a)).collect();
                             return finalize_tables_128_via_fallback(
                                 plan,
                                 spill_coord,
-                                tables,
+                                bare,
                                 final_filter,
                                 ownership,
                                 nonowner_global,
@@ -1373,7 +1399,7 @@ pub(crate) fn finalize_fused_primitives(
                     let tables_ref = &tables;
                     let per_src_buckets: Vec<Vec<Vec<u32>>> =
                         MorselThreadPool::global().map(tables_ref.len(), num_drivers, |src_idx| {
-                            let (src_t, _) = &tables_ref[src_idx];
+                            let (src_t, _, _) = &tables_ref[src_idx];
                             let ng = src_t.num_groups();
                             let est = (ng / num_parts).saturating_add(16);
                             let mut buckets: Vec<Vec<u32>> =
@@ -1411,7 +1437,7 @@ pub(crate) fn finalize_fused_primitives(
                             merge_res.try_resize(init_bytes)?;
                             let mut merged_t = OpenAddrTable128::with_slot_capacity(init_slots);
                             let mut merged_a = PrimitiveAccTable::new(&plan.agg_specs, est_groups);
-                            for (src_idx, (src_t, src_a)) in tables_ref.iter().enumerate() {
+                            for (src_idx, (src_t, src_a, _)) in tables_ref.iter().enumerate() {
                                 for &gid_u32 in &per_src_buckets[src_idx][p] {
                                     let gid = gid_u32 as usize;
                                     let is_null = src_t.null_group == Some(gid_u32);
@@ -1457,11 +1483,12 @@ pub(crate) fn finalize_fused_primitives(
                                     && spill_coord.is_some() =>
                             {
                                 drop(out_batches);
-                                drop(reservations);
+                                let bare: Vec<_> =
+                                    tables.into_iter().map(|(t, a, _)| (t, a)).collect();
                                 return finalize_tables_128_via_fallback(
                                     plan,
                                     spill_coord,
-                                    tables,
+                                    bare,
                                     final_filter,
                                     ownership,
                                     nonowner_global,
@@ -1475,22 +1502,43 @@ pub(crate) fn finalize_fused_primitives(
                     let max_idx = tables
                         .iter()
                         .enumerate()
-                        .max_by_key(|(_, (t, _))| t.num_groups())
+                        .max_by_key(|(_, (t, _, _))| t.num_groups())
                         .map_or(0, |(i, _)| i);
-                    let mut merge_res =
-                        MemoryReservation::new(ctx.memory_pool.clone(), "FusedPrimitivesMerge");
-                    if tables.len() > 1 {
-                        let extra_groups =
-                            total_groups.saturating_sub(tables[max_idx].0.num_groups());
-                        let est_extra =
-                            extra_groups.saturating_mul(32 + plan.est_acc_bytes_per_group);
-                        if let Err(err) = merge_res.try_resize(est_extra) {
+                    let (mut dst_t, mut dst_a, mut dst_res) = tables.swap_remove(max_idx);
+                    let mut remaining = tables.into_iter();
+                    while let Some((src_t, src_a, src_res)) = remaining.next() {
+                        let ng = src_t.num_groups();
+                        let needed_groups = dst_t.num_groups().saturating_add(ng);
+                        let mut target_slots = dst_t.slots.len();
+                        while (crate::primitives::open_addr::max_groups_for_slots(target_slots)
+                            as usize)
+                            < needed_groups
+                        {
+                            target_slots = target_slots.saturating_mul(2);
+                        }
+                        let target_max =
+                            crate::primitives::open_addr::max_groups_for_slots(target_slots)
+                                as usize;
+                        let target_bytes = target_slots
+                            .saturating_mul(size_of::<u32>())
+                            .saturating_add(target_max.saturating_mul(
+                                size_of::<crate::primitives::span::Wide128>() + size_of::<u64>(),
+                            ))
+                            .saturating_add(
+                                needed_groups.saturating_mul(plan.est_acc_bytes_per_group),
+                            );
+                        if let Err(err) = dst_res.try_resize(target_bytes) {
                             if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() {
-                                drop(reservations);
+                                drop(dst_res);
+                                drop(src_res);
+                                let mut all = Vec::with_capacity(2 + remaining.len());
+                                all.push((dst_t, dst_a));
+                                all.push((src_t, src_a));
+                                all.extend(remaining.map(|(t, a, _)| (t, a)));
                                 return finalize_tables_128_via_fallback(
                                     plan,
                                     spill_coord,
-                                    tables,
+                                    all,
                                     final_filter,
                                     ownership,
                                     nonowner_global,
@@ -1499,26 +1547,27 @@ pub(crate) fn finalize_fused_primitives(
                             }
                             return Err(err);
                         }
-                    }
-                    let (mut dst_t, mut dst_a) = tables.swap_remove(max_idx);
-                    for (src_t, src_a) in tables {
-                        let ng = src_t.num_groups();
+                        while (dst_t.max_groups as usize) < needed_groups {
+                            dst_t.grow();
+                        }
                         for gid in 0..ng {
                             let is_null = src_t.null_group == Some(gid as u32);
-                            let dst_gid = insert_one_128_reserved(
-                                &mut dst_t,
-                                &dst_a,
-                                plan.est_acc_bytes_per_group,
-                                &mut merge_res,
-                                src_t.keys[gid],
-                                src_t.hashes[gid],
-                                is_null,
-                            )?;
+                            let dst_gid =
+                                dst_t.insert_one(src_t.keys[gid], src_t.hashes[gid], is_null)
+                                    as usize;
                             if dst_gid >= dst_a.num_groups {
                                 dst_a.resize_groups(dst_t.num_groups());
                             }
                             dst_a.merge_group_from(dst_gid, &src_a, gid);
                         }
+                        drop(src_t);
+                        drop(src_a);
+                        drop(src_res);
+                        let _ = dst_res.try_resize(
+                            dst_t
+                                .approx_memory_bytes()
+                                .saturating_add(dst_a.approx_memory_bytes()),
+                        );
                     }
                     out_batches = emit_grouped_128_batches(
                         &dst_t,
@@ -1546,6 +1595,7 @@ pub(crate) fn finalize_fused_primitives(
                 }
             }
         }
+        drop(reservations);
         if let Some(accs) = merged_accs {
             let mut cols = Vec::with_capacity(output_schema.len());
             for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
@@ -1580,7 +1630,6 @@ pub(crate) fn finalize_fused_primitives(
         }
     }
 
-    drop(reservations);
     plan.agg_exec.metrics.add_wall_ns(
         goose_ir::GlobalContext::current()
             .monotonic_ns()

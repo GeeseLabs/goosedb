@@ -1742,30 +1742,38 @@ pub unsafe fn eval_tile(
                     let is_bool_reg = program.reg_types[src_r] == LaneType::Bool;
                     if is_bool_reg {
                         let bbits = regs.lo[src_r][0];
-                        for i in 0..tile_len {
+                        for (i, dst_slot) in regs.lo[d][..tile_len].iter_mut().enumerate() {
                             if ((sv >> i) & 1) != 0 {
                                 let v = ((bbits >> i) & 1) | nbit;
-                                regs.lo[d][i] |= v << shift;
+                                *dst_slot |= v << shift;
                             }
                         }
                     } else if (sv & active_mask) == active_mask && fmode == 0 {
-                        for i in 0..tile_len {
-                            let v = (regs.lo[src_r][i] & pmask) | nbit;
-                            regs.lo[d][i] |= v << shift;
+                        let src_lanes = regs.lo[src_r];
+                        for (dst_slot, &src_val) in regs.lo[d][..tile_len]
+                            .iter_mut()
+                            .zip(&src_lanes[..tile_len])
+                        {
+                            let v = (src_val & pmask) | nbit;
+                            *dst_slot |= v << shift;
                         }
                     } else {
-                        for i in 0..tile_len {
+                        let src_lanes = regs.lo[src_r];
+                        for (i, (dst_slot, &src_val)) in regs.lo[d][..tile_len]
+                            .iter_mut()
+                            .zip(&src_lanes[..tile_len])
+                            .enumerate()
+                        {
                             if ((sv >> i) & 1) != 0 {
                                 let raw = match fmode {
-                                    1 => u64::from(canonical_f32_bits(f64::from_bits(
-                                        regs.lo[src_r][i],
-                                    )
-                                        as f32)),
-                                    2 => canonical_f64_bits(f64::from_bits(regs.lo[src_r][i])),
-                                    _ => regs.lo[src_r][i],
+                                    1 => u64::from(canonical_f32_bits(
+                                        f64::from_bits(src_val) as f32
+                                    )),
+                                    2 => canonical_f64_bits(f64::from_bits(src_val)),
+                                    _ => src_val,
                                 };
                                 let v = (raw & pmask) | nbit;
-                                regs.lo[d][i] |= v << shift;
+                                *dst_slot |= v << shift;
                             }
                         }
                     }
