@@ -272,6 +272,7 @@ pub(super) fn try_push_simple_step(
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<bool, ExecError> {
     if let Some(spec) = super::not_in::Spec::new(node)
+        && spec.admitted(ctx)
         && ctx.config.fast_paths.select(FastPath::JoinNotInFused)
     {
         steps.push(StreamStep::NotIn(Box::new(spec.build(ctx)?)));

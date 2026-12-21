@@ -17,6 +17,7 @@
 use super::*;
 use crate::error::ExecError;
 pub(super) use crate::operators::not_in::Membership;
+use crate::planner::cardinality::plan_base_rows;
 use crate::planner::filter_lineage::FusedNotInPlan;
 
 pub(super) struct Spec<'a> {
@@ -39,6 +40,20 @@ impl<'a> Spec<'a> {
             member: matched.member,
             schema: matched.schema,
         })
+    }
+
+    /// Rejects in-memory `NOT IN` fusion when a spill runtime is active under a bounded memory
+    /// pool that cannot comfortably fit the membership build, allowing execution to fall through
+    /// to `execute_subquery_join` Grace spill.
+    pub(super) fn admitted(&self, ctx: &ExecutionContext<'_>) -> bool {
+        if ctx.spill_runtime.is_none() {
+            return true;
+        }
+        let Some(pool) = ctx.memory_pool.as_ref() else {
+            return true;
+        };
+        plan_base_rows(self.right, ctx.catalog)
+            .is_some_and(|rows| (rows as usize).saturating_mul(64) <= pool.available_bytes() / 2)
     }
 
     pub(super) fn build(self, ctx: &ExecutionContext<'_>) -> exn::Result<Membership, ExecError> {
