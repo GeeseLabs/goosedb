@@ -302,9 +302,10 @@ fn write_build_swap_inputs(dir: &Path) -> (PathBuf, PathBuf) {
         &[make_batch(&p_schema, vec![p_k, p_id, p_dkey, p_tag])],
     );
 
-    // c1 == c2 == c3 so `c1 = 1 AND c2 = 1 AND c3 = 1` keeps 1/10 of rows (~2,000 wide rows,
-    // ~170 KiB) while static independence estimates 1/1000 (~20 rows, smaller in both rows and
-    // bytes than `p_side`), leaving `b` on the build side until AQE observes the real size.
+    // c1 == c2 == c3 with heavy value skew on `1`: 1/10 of rows have c1 == 1 (~2,000 wide rows,
+    // ~170 KiB), while the remaining rows span 2..=1001 so static min/max/NDV estimates ~1-20 rows
+    // (smaller in both rows and bytes than `p_side` even with conjunctive correlation backoff),
+    // leaving `b` on the build side until AQE observes the real runtime size.
     let b_schema = Schema::new(vec![
         Field::new("k", DataType::Int64, true),
         Field::new("id", DataType::Int64, false),
@@ -336,7 +337,13 @@ fn write_build_swap_inputs(dir: &Path) -> (PathBuf, PathBuf) {
             .map(|i| ScalarValue::Utf8(format!("b_{i:05}")))
             .collect();
         let c1: Vec<ScalarValue> = (off..off + len)
-            .map(|i| ScalarValue::Int64((i % 10) as i64))
+            .map(|i| {
+                ScalarValue::Int64(if i % 10 == 1 {
+                    1
+                } else {
+                    2 + (i % 1_000) as i64
+                })
+            })
             .collect();
         let c2 = c1.clone();
         let c3 = c1.clone();
