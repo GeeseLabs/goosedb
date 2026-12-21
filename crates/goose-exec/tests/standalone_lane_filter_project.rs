@@ -336,6 +336,105 @@ fn compact_tile_mask_and_selection_compact_lut_match_scalar_reference() {
 }
 
 #[test]
+fn standalone_lane_expr_cache_distinguishes_qualified_and_distinct_column_ids() {
+    // 1. Qualified `a.b` vs unqualified `"a.b"` share identical `Display` text (`(a.b + 1)`),
+    // yet must never collide in `LaneLowerer::expr_cache`.
+    let dummy_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let dummy_batch = RowVector::new(
+        dummy_schema,
+        vec![Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[1i64]),
+            nulls: None,
+        })],
+    )
+    .unwrap();
+    let sql = r#"SELECT a.b + 1, "a.b" + 1 FROM (SELECT 10 AS b, 20 AS "a.b") AS a"#;
+    let prim = run_sql_mode(sql, "dummy", dummy_batch.clone(), 64, 0.0, true).unwrap();
+    let base = run_sql_mode(sql, "dummy", dummy_batch, 64, 0.0, false).unwrap();
+    assert_eq!(prim, base);
+    assert_eq!(
+        prim,
+        vec![vec![(V::Int64(11), false), (V::Int64(21), false)]]
+    );
+
+    // 2. Two columns with the exact same name `"x"` and distinct `ColumnId`s must not collide.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Int64, false).with_id(goose_ir::ColumnId(10)),
+        Field::new("x", DataType::Int64, false).with_id(goose_ir::ColumnId(20)),
+    ]));
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&[100i64, 200]),
+                nulls: None,
+            }),
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&[5i64, 6]),
+                nulls: None,
+            }),
+        ],
+    )
+    .unwrap();
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("c1", DataType::Int64, false),
+        Field::new("c2", DataType::Int64, false),
+    ]));
+    let exprs = vec![
+        Expr::BinaryExpr {
+            left: Box::new(goose_ir::col_ref(schema.field(0))),
+            op: BinaryOp::Add,
+            right: Box::new(Expr::Literal(V::Int64(1))),
+            data_type: DataType::Int64,
+        },
+        Expr::BinaryExpr {
+            left: Box::new(goose_ir::col_ref(schema.field(1))),
+            op: BinaryOp::Add,
+            right: Box::new(Expr::Literal(V::Int64(1))),
+            data_type: DataType::Int64,
+        },
+    ];
+    let project_op =
+        ProjectOp::new_compiled(exprs, &schema, out_schema, OperatorMetrics::new_arc());
+    let projected = project_op.process(batch).unwrap();
+    assert_eq!(projected.columns[0].get_scalar(0), V::Int64(101));
+    assert_eq!(projected.columns[0].get_scalar(1), V::Int64(201));
+    assert_eq!(projected.columns[1].get_scalar(0), V::Int64(6));
+    assert_eq!(projected.columns[1].get_scalar(1), V::Int64(7));
+}
+
+#[test]
+fn standalone_lane_cast_bigint_to_decimal38_high_scale_overflows() {
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    // 1.5e13 * 10^25 = 1.5e38 < i128::MAX (~1.7014e38), yet exceeds DECIMAL(38, 25) max (< 10^38).
+    let overflow_batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[15_000_000_000_000i64]),
+            nulls: None,
+        })],
+    )
+    .unwrap();
+    let sql = "SELECT CAST(v AS DECIMAL(38, 25)) FROM t";
+    let prim_err = run_sql_mode(sql, "t", overflow_batch.clone(), 64, 0.0, true).unwrap_err();
+    let base_err = run_sql_mode(sql, "t", overflow_batch, 64, 0.0, false).unwrap_err();
+    assert_eq!(prim_err, base_err);
+
+    // Boundary just below 10^38 (`9_999_999_999_999 * 10^25`) must succeed identically.
+    let ok_batch = RowVector::new(
+        schema,
+        vec![Vector::Flat(FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[9_999_999_999_999i64, -9_999_999_999_999]),
+            nulls: None,
+        })],
+    )
+    .unwrap();
+    let prim_ok = run_sql_mode(sql, "t", ok_batch.clone(), 64, 0.0, true).unwrap();
+    let base_ok = run_sql_mode(sql, "t", ok_batch, 64, 0.0, false).unwrap();
+    assert_eq!(prim_ok, base_ok);
+}
+
+#[test]
 #[ignore = "Release A/B benchmark for standalone Filter+Project LaneProgram throughput"]
 fn bench_standalone_lane_filter_project_ab() {
     let n = 1_000_000usize;

@@ -606,7 +606,7 @@ fn round_float(x: f64, digits: i64) -> f64 {
         } else {
             frac_scaled.round()
         };
-        return (int_part + frac_rounded / factor).copysign(x);
+        return (int_part.mul_add(factor, frac_rounded) / factor).copysign(x);
     }
     let rounded = if scaled.fract() == 0.5 {
         let below = if digits > 0 {

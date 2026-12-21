@@ -533,34 +533,42 @@ fn record_err(
 /// Returns disjoint references `(lhs, rhs, dst)` into a register-file lane array without
 /// copying 512-byte `[T; 64]` tiles onto the stack.
 ///
-/// # Safety
-/// Caller guarantees `d != l`, `d != r`, and `d, l, r < slice.len()`.
+/// Enforces SSA disjointness (`d != l && d != r`) and bounds checks at runtime so even
+/// hand-constructed non-SSA programs cannot trigger mutable aliasing UB in release builds.
 #[inline(always)]
-unsafe fn reg_bin_refs<T>(
+fn reg_bin_refs<T>(
     slice: &mut [[T; TILE_LANES]],
     d: usize,
     l: usize,
     r: usize,
 ) -> (&[T; TILE_LANES], &[T; TILE_LANES], &mut [T; TILE_LANES]) {
-    debug_assert!(d != l && d != r && d < slice.len() && l < slice.len() && r < slice.len());
+    assert!(
+        d != l && d != r && d < slice.len() && l < slice.len() && r < slice.len(),
+        "LaneProgram SSA invariant violated: dst={d} lhs={l} rhs={r} len={}",
+        slice.len()
+    );
     let p = slice.as_mut_ptr();
-    // SAFETY: Caller guarantees `d` is distinct from `l` and `r` and all indices are in bounds.
+    // SAFETY: The runtime assert above guarantees `d` is distinct from `l` and `r` and all
+    // three indices are strictly within `slice`.
     unsafe { (&*p.add(l), &*p.add(r), &mut *p.add(d)) }
 }
 
 /// Returns disjoint references `(src, dst)` into a register-file lane array without copying.
 ///
-/// # Safety
-/// Caller guarantees `d != s` and `d, s < slice.len()`.
+/// Enforces SSA disjointness (`d != s`) and bounds checks at runtime.
 #[inline(always)]
-unsafe fn reg_un_refs<T>(
+fn reg_un_refs<T>(
     slice: &mut [[T; TILE_LANES]],
     d: usize,
     s: usize,
 ) -> (&[T; TILE_LANES], &mut [T; TILE_LANES]) {
-    debug_assert!(d != s && d < slice.len() && s < slice.len());
+    assert!(
+        d != s && d < slice.len() && s < slice.len(),
+        "LaneProgram SSA invariant violated: dst={d} src={s} len={}",
+        slice.len()
+    );
     let p = slice.as_mut_ptr();
-    // SAFETY: Caller guarantees `d != s` and both indices are in bounds.
+    // SAFETY: The runtime assert above guarantees `d != s` and both indices are within `slice`.
     unsafe { (&*p.add(s), &mut *p.add(d)) }
 }
 
@@ -568,8 +576,10 @@ unsafe fn reg_un_refs<T>(
 /// rows).
 ///
 /// # Safety
-/// All `ColumnSpan` pointers referenced by `program` and `MutColumnSpan` pointers in `outs`
-/// must be valid for the row indices in `base_idx..base_idx+tile_len`.
+/// - All `ColumnSpan` pointers referenced by `program` and `MutColumnSpan` pointers in `outs` must
+///   be valid for the row indices in `base_idx..base_idx+tile_len`.
+/// - Every instruction in `program` must satisfy SSA register disjointness (`dst != lhs`, `dst !=
+///   rhs`, `dst != src`), as enforced by [`LaneLowerer`].
 #[inline]
 pub unsafe fn eval_tile(
     program: &LaneProgram,
@@ -710,8 +720,7 @@ pub(crate) unsafe fn eval_tile_masked(
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 let vmask = regs.valid[l] & regs.valid[r] & active_mask;
                 regs.valid[d] = vmask;
-                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
-                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
+                let (al, ar, dst) = reg_bin_refs(&mut regs.lo, d, l, r);
                 match ty {
                     LaneType::I64 => {
                         if !checked {
@@ -791,8 +800,7 @@ pub(crate) unsafe fn eval_tile_masked(
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 let vmask = regs.valid[l] & regs.valid[r] & active_mask;
                 regs.valid[d] = vmask;
-                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
-                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
+                let (al, ar, dst) = reg_bin_refs(&mut regs.lo, d, l, r);
                 match ty {
                     LaneType::I64 => {
                         if !checked {
@@ -871,8 +879,7 @@ pub(crate) unsafe fn eval_tile_masked(
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 let vmask = regs.valid[l] & regs.valid[r] & active_mask;
                 regs.valid[d] = vmask;
-                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
-                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
+                let (al, ar, dst) = reg_bin_refs(&mut regs.lo, d, l, r);
                 match ty {
                     LaneType::I64 => {
                         if !checked {
@@ -997,8 +1004,7 @@ pub(crate) unsafe fn eval_tile_masked(
                         }
                     }
                     LaneType::F64 => {
-                        // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
-                        let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
+                        let (al, ar, dst) = reg_bin_refs(&mut regs.lo, d, l, r);
                         if check_div_zero {
                             let mut any_dz = 0u8;
                             for i in 0..TILE_LANES {
@@ -1086,8 +1092,7 @@ pub(crate) unsafe fn eval_tile_masked(
                 let (d, s) = (dst.0 as usize, src.0 as usize);
                 let vmask = regs.valid[s] & active_mask;
                 regs.valid[d] = vmask;
-                // SAFETY: SSA guarantees `dst != src`.
-                let (src_lo, dst) = unsafe { reg_un_refs(&mut regs.lo, d, s) };
+                let (src_lo, dst) = reg_un_refs(&mut regs.lo, d, s);
                 match ty {
                     LaneType::I64 => {
                         if !checked {
@@ -1681,8 +1686,7 @@ pub(crate) unsafe fn eval_tile_masked(
             LaneInst::BitAnd { dst, lhs, rhs } => {
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 regs.valid[d] = regs.valid[l] & regs.valid[r] & active_mask;
-                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
-                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
+                let (al, ar, dst) = reg_bin_refs(&mut regs.lo, d, l, r);
                 for i in 0..TILE_LANES {
                     dst[i] = al[i] & ar[i];
                 }
@@ -1690,8 +1694,7 @@ pub(crate) unsafe fn eval_tile_masked(
             LaneInst::BitOr { dst, lhs, rhs } => {
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 regs.valid[d] = regs.valid[l] & regs.valid[r] & active_mask;
-                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
-                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
+                let (al, ar, dst) = reg_bin_refs(&mut regs.lo, d, l, r);
                 for i in 0..TILE_LANES {
                     dst[i] = al[i] | ar[i];
                 }
@@ -1699,8 +1702,7 @@ pub(crate) unsafe fn eval_tile_masked(
             LaneInst::BitXor { dst, lhs, rhs } => {
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 regs.valid[d] = regs.valid[l] & regs.valid[r] & active_mask;
-                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
-                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
+                let (al, ar, dst) = reg_bin_refs(&mut regs.lo, d, l, r);
                 for i in 0..TILE_LANES {
                     dst[i] = al[i] ^ ar[i];
                 }
@@ -1708,8 +1710,7 @@ pub(crate) unsafe fn eval_tile_masked(
             LaneInst::BitNot { dst, src } => {
                 let (d, s) = (dst.0 as usize, src.0 as usize);
                 regs.valid[d] = regs.valid[s] & active_mask;
-                // SAFETY: SSA guarantees `dst != src`.
-                let (src_lo, dst) = unsafe { reg_un_refs(&mut regs.lo, d, s) };
+                let (src_lo, dst) = reg_un_refs(&mut regs.lo, d, s);
                 for i in 0..TILE_LANES {
                     dst[i] = !src_lo[i];
                 }
@@ -1763,15 +1764,13 @@ pub(crate) unsafe fn eval_tile_masked(
                 if ty == LaneType::Bool {
                     regs.lo[d][0] = (take_then & regs.lo[t][0]) | (take_else & regs.lo[e][0]);
                 } else {
-                    // SAFETY: SSA guarantees `dst != then_val` and `dst != else_val`.
-                    let (tl, el, dl) = unsafe { reg_bin_refs(&mut regs.lo, d, t, e) };
+                    let (tl, el, dl) = reg_bin_refs(&mut regs.lo, d, t, e);
                     for i in 0..TILE_LANES {
                         let mask = 0u64.wrapping_sub((take_then >> i) & 1);
                         dl[i] = (tl[i] & mask) | (el[i] & !mask);
                     }
                     if ty == LaneType::Wide128 {
-                        // SAFETY: SSA guarantees `dst != then_val` and `dst != else_val`.
-                        let (th, eh, dh) = unsafe { reg_bin_refs(&mut regs.hi, d, t, e) };
+                        let (th, eh, dh) = reg_bin_refs(&mut regs.hi, d, t, e);
                         for i in 0..TILE_LANES {
                             let mask = 0i64.wrapping_sub(((take_then >> i) & 1) as i64);
                             dh[i] = (th[i] & mask) | (eh[i] & !mask);
@@ -1900,12 +1899,12 @@ pub(crate) unsafe fn eval_tile_masked(
                             i128::from(regs.lo[s][i])
                         };
                         match rescale_i128(base, i16::from(scale_pow10)) {
-                            Some(v) => {
+                            Some(v) if v.unsigned_abs() < pow10_u128(38) => {
                                 let w = Wide128::from_i128(v);
                                 regs.lo[d][i] = w.lo;
                                 regs.hi[d][i] = w.hi;
                             }
-                            None => {
+                            _ => {
                                 regs.lo[d][i] = 0;
                                 regs.hi[d][i] = 0;
                                 record_err(
@@ -2864,7 +2863,7 @@ pub struct LaneLowerer {
     str_pack_cache: HashMap<(u16, u8), Reg>,
     const64_cache: HashMap<(u64, LaneType), Reg>,
     const128_cache: HashMap<Wide128, Reg>,
-    expr_cache: HashMap<(String, DataType), LoweredVal>,
+    expr_cache: HashMap<(Expr, DataType), LoweredVal>,
     /// Incremented whenever `EmitMask` narrows the active lane set so fallible subexpressions
     /// are never hoisted across a filter boundary.
     filter_epoch: u32,
@@ -3071,7 +3070,7 @@ impl LaneLowerer {
     pub fn lower_expr(&mut self, expr: &Expr, schema: &Schema) -> Option<LoweredVal> {
         let dt = expr.data_type(schema).ok()?;
         let cacheable = !matches!(expr, Expr::Column { .. });
-        let cache_key = cacheable.then(|| (format!("{expr}"), dt.clone()));
+        let cache_key = cacheable.then(|| (expr.clone(), dt.clone()));
         if let Some(key) = &cache_key
             && let Some(hit) = self.expr_cache.get(key)
         {
@@ -3484,7 +3483,7 @@ impl LaneLowerer {
                     signed: v.lane_ty == LaneType::I64,
                     scale_pow10: *s2,
                 });
-                if *p2 < 38 {
+                if *p2 < 38 || *s2 > 18 {
                     let checked = self.alloc_reg(LaneType::Wide128)?;
                     self.emit(LaneInst::Scale128 {
                         dst: checked,
