@@ -130,11 +130,11 @@ goose inspect lake.orders -w Goosefile.toml --format agent
 
 ```sh
 goose sql --scratch-dir ./drafts --input sales=sales.csv --format agent \
-  --param floor=10 -c 'SELECT id, amount FROM sales WHERE amount >= :floor'
+  --param floor=10 -c 'SELECT id, amount FROM sales WHERE amount >= $floor'
 # 将上一步的 summary.scratch_id 赋给 RESULT_ID 后继续查询
 goose sql --scratch-dir ./drafts --input prior="$RESULT_ID" \
   -c 'SELECT sum(amount) AS total FROM prior'
-goose sql --format agent --param n=10 -c 'SELECT :n AS n; SELECT $n + 1 AS next_n'
+goose sql --format agent --param n=10 -c 'SELECT $n AS n; SELECT $n + 1 AS next_n'
 ```
 
 显式传入 `--scratch-dir` 时，客户端把每个前台查询的完整表格结果写到 `<查询 ID>.goose`，表名为 `result`。其他输出格式会在标准错误中显示文件名。仅设置环境变量或配置文件不会开启结果留存。请在已有父目录下选用私有目录，用完后自行清理。保存时会检查可识别的凭据标记，请勿传入或查询机密数据。
