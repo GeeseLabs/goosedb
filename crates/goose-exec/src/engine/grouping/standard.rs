@@ -283,6 +283,127 @@ pub fn certified_single_int_group_domain(
     usize::try_from(max_groups).ok()
 }
 
+/// Traces each bare group key column in `group_exprs` backward through strictly domain-preserving
+/// pipeline steps to a base `TableSource`, returning optional `(min, max)` integer bounds for
+/// multi-column perfect-hash domain sizing.
+pub fn certified_multi_int_group_bounds(
+    source: &PipelineSource<'_>,
+    steps: &[StreamStep],
+    eff_input_schema: &Schema,
+    group_exprs: &[Expr],
+) -> Vec<Option<(i128, i128)>> {
+    let mut out = vec![None; group_exprs.len()];
+    let PipelineSource::Table {
+        source: table_source,
+        output_schema,
+        ..
+    } = source
+    else {
+        return out;
+    };
+    let mut schemas = Vec::with_capacity(steps.len() + 1);
+    schemas.push(output_schema.as_ref().clone());
+    for step in steps {
+        let next = match step {
+            StreamStep::RuntimeFilter { .. }
+            | StreamStep::Filter { .. }
+            | StreamStep::UnionSemiFilter { .. }
+            | StreamStep::NotIn(_)
+            | StreamStep::CandidateJoin(_) => schemas.last().unwrap().clone(),
+            StreamStep::Project { op, .. } => op.output_schema.as_ref().clone(),
+            StreamStep::ElidedJoinProject { output_schema, .. } => output_schema.as_ref().clone(),
+            StreamStep::HashJoinProbe {
+                table,
+                output_schema,
+                ..
+            } if matches!(
+                table.join_type,
+                JoinType::Inner
+                    | JoinType::Left
+                    | JoinType::Right
+                    | JoinType::Full
+                    | JoinType::LeftSemi
+                    | JoinType::LeftAnti
+            ) =>
+            {
+                output_schema.as_ref().clone()
+            }
+            _ => return out,
+        };
+        schemas.push(next);
+    }
+    if schemas.last().unwrap().len() != eff_input_schema.len() {
+        return out;
+    }
+    for (gi, expr) in group_exprs.iter().enumerate() {
+        let Some(final_slot) = bare_column_index(expr, eff_input_schema) else {
+            continue;
+        };
+        let mut slot = Some(final_slot);
+        for idx in (0..steps.len()).rev() {
+            let Some(cur_slot) = slot else {
+                break;
+            };
+            let prev_schema = &schemas[idx];
+            slot = match &steps[idx] {
+                StreamStep::RuntimeFilter { .. }
+                | StreamStep::Filter { .. }
+                | StreamStep::UnionSemiFilter { .. }
+                | StreamStep::NotIn(_)
+                | StreamStep::CandidateJoin(_) => Some(cur_slot),
+                StreamStep::Project { op, .. } => op
+                    .exprs
+                    .get(cur_slot)
+                    .and_then(|e| bare_column_index(e, prev_schema)),
+                StreamStep::ElidedJoinProject { left_indices, .. } => match left_indices {
+                    Some(indices) => indices.get(cur_slot).copied(),
+                    None => Some(cur_slot),
+                },
+                StreamStep::HashJoinProbe {
+                    probe_schema,
+                    output_projection,
+                    ..
+                } => {
+                    crate::planner::properties::join_input_slots(
+                        cur_slot,
+                        probe_schema.len(),
+                        output_projection.as_ref(),
+                    )
+                    .0
+                }
+                _ => None,
+            };
+        }
+        let Some(base_slot) = slot else {
+            continue;
+        };
+        let base_field = output_schema.field(base_slot);
+        if base_field.data_type != eff_input_schema.field(final_slot).data_type
+            || !matches!(
+                base_field.data_type,
+                DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Date32
+                    | DataType::TimestampMicros
+            )
+        {
+            continue;
+        }
+        if let Some((lo, hi)) = table_source.integer_bounds(&base_field.name)
+            && hi >= lo
+        {
+            out[gi] = Some((lo, hi));
+        }
+    }
+    out
+}
+
 pub(in crate::engine) fn aggregate_spill_coordinator(
     agg_exec: &Arc<HashAggExec>,
     ctx: &ExecutionContext<'_>,
@@ -350,6 +471,7 @@ pub(super) fn execute_standard_grouping(
         );
     let skip_primitives = ownership.is_some()
         || (tail_empty && single_bare_int_key)
+        || (tail_empty && agg_exec.allows_perfect_hash())
         || (tail_empty && agg_exec.has_grouped_fused_decimal_fast_path());
     let fused_plan = if skip_primitives {
         None

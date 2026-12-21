@@ -163,6 +163,13 @@ pub(super) fn decompose_for_sink<'plan>(
                 left, join_type, ..
             } if !join_type.appends_subquery_value() => {
                 if runtime_filters.is_empty()
+                    && !crossed_mark
+                    && (plan.ie_join_plan().is_some()
+                        || plan.compatible_merge_join_order().is_some())
+                {
+                    break;
+                }
+                if runtime_filters.is_empty()
                     && rank.is_none()
                     && !crossed_mark
                     && !rev_nodes

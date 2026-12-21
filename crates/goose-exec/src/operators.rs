@@ -23,7 +23,10 @@ pub mod sort;
 
 pub mod asof_join;
 pub(crate) mod copartition_join;
+pub mod ie_join;
+pub mod merge_join;
 pub(crate) mod not_in;
+pub mod ordered_agg;
 pub mod semi_filter;
 pub mod subquery_join;
 pub mod witness;

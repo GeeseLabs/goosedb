@@ -331,7 +331,7 @@ impl PhysicalPlan {
     /// Order delivered by each executing stream. A sorted stream may expose no
     /// direct keys (e.g. ORDER BY a+b or a projection dropping its sort key).
     #[stacksafe::stacksafe]
-    pub(super) fn delivered_ordering(&self) -> Option<Vec<OrderKey>> {
+    pub(crate) fn delivered_ordering(&self) -> Option<Vec<OrderKey>> {
         match self {
             Self::Sort { input, exprs } | Self::TopN { input, exprs, .. } => {
                 Some(OrderKey::prefix(exprs, &input.schema()))
@@ -390,6 +390,173 @@ impl PhysicalPlan {
     pub(crate) fn ordered_on(&self, keys: &[SortExpr]) -> bool {
         self.delivered_ordering()
             .is_some_and(|order| OrderKey::satisfies(&order, keys, &self.schema()))
+    }
+
+    /// True when this node already delivers rows ordered on every column in `group_exprs`
+    /// (in any permutation forming a prefix of `delivered_ordering`), enabling `O(1)`-memory
+    /// streaming `OrderedAgg` without a hash table.
+    pub(crate) fn ordered_for_group_by(&self, group_exprs: &[Expr]) -> bool {
+        if group_exprs.is_empty() {
+            return false;
+        }
+        let Some(order) = self.delivered_ordering() else {
+            return false;
+        };
+        let schema = self.schema();
+        let mut group_slots: Vec<usize> = Vec::with_capacity(group_exprs.len());
+        for expr in group_exprs {
+            let Some(slot) = goose_ir::properties::direct_slot(expr, &schema) else {
+                return false;
+            };
+            if !group_slots.contains(&slot) {
+                group_slots.push(slot);
+            }
+        }
+        let needed = group_slots.len();
+        if order.len() < needed {
+            return false;
+        }
+        // Every column in the first `needed` positions of `delivered_ordering` must belong to
+        // `group_slots` (and be distinct), proving every equal-key group is contiguous.
+        let mut covered = vec![false; needed];
+        for key in order.iter().take(needed) {
+            let Some(pos) = group_slots.iter().position(|&s| s == key.slot) else {
+                return false;
+            };
+            if covered[pos] {
+                return false;
+            }
+            covered[pos] = true;
+        }
+        covered.into_iter().all(|c| c)
+    }
+
+    /// Extracts an `IEJoin` / `PiecewiseMergeJoin` plan when this `HashJoin` represents an
+    /// eligible non-equi or equi-partitioned multi-inequality interval/range join.
+    pub(crate) fn ie_join_plan(&self) -> Option<crate::operators::ie_join::IeJoinPlan> {
+        let Self::HashJoin {
+            left,
+            right,
+            join_type,
+            on,
+            null_equals_null,
+            filter,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        crate::operators::ie_join::IeJoinPlan::try_extract(
+            &left.schema(),
+            &right.schema(),
+            *join_type,
+            on,
+            null_equals_null,
+            filter.as_ref(),
+        )
+    }
+
+    /// Checks whether both children of a `PhysicalPlan::HashJoin` already satisfy a compatible
+    /// physical ordering (matching `(asc, nulls_first)` across the same permutation of equi-join
+    /// keys), enabling streaming `SortMergeJoin` without building a hash table.
+    pub(crate) fn compatible_merge_join_order(
+        &self,
+    ) -> Option<(
+        Vec<Expr>,
+        Vec<Expr>,
+        Vec<crate::operators::merge_join::MergeKeyOrder>,
+    )> {
+        let Self::HashJoin {
+            left,
+            right,
+            join_type,
+            on,
+            null_equals_null,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if !matches!(
+            join_type,
+            JoinType::Inner
+                | JoinType::Left
+                | JoinType::Right
+                | JoinType::Full
+                | JoinType::LeftSemi
+                | JoinType::LeftAnti
+        ) || on.is_empty()
+        {
+            return None;
+        }
+        let l_order = left.delivered_ordering()?;
+        let r_order = right.delivered_ordering()?;
+        let l_schema = left.schema();
+        let r_schema = right.schema();
+
+        let mut pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(on.len());
+        for (idx, (le, re)) in on.iter().enumerate() {
+            let l_dt = le.get_type();
+            let r_dt = re.get_type();
+            if l_dt != r_dt
+                || !matches!(
+                    l_dt,
+                    DataType::Boolean
+                        | DataType::Int8
+                        | DataType::Int16
+                        | DataType::Int32
+                        | DataType::Int64
+                        | DataType::UInt8
+                        | DataType::UInt16
+                        | DataType::UInt32
+                        | DataType::UInt64
+                        | DataType::Float32
+                        | DataType::Float64
+                        | DataType::Date32
+                        | DataType::TimestampMicros
+                        | DataType::Decimal(..)
+                        | DataType::Utf8
+                        | DataType::Binary
+                )
+            {
+                return None;
+            }
+            let ls = goose_ir::properties::direct_slot(le, &l_schema)?;
+            let rs = goose_ir::properties::direct_slot(re, &r_schema)?;
+            pairs.push((ls, rs, idx));
+        }
+
+        // Deduplicate identical `(l_slot, r_slot)` pairs while preserving strictest
+        // `null_equals_null`.
+        let k = pairs.len();
+        if l_order.len() < k || r_order.len() < k {
+            return None;
+        }
+        let mut used = vec![false; k];
+        let mut ordered_l = Vec::with_capacity(k);
+        let mut ordered_r = Vec::with_capacity(k);
+        let mut key_orders = Vec::with_capacity(k);
+        for pos in 0..k {
+            let lk = &l_order[pos];
+            let rk = &r_order[pos];
+            if lk.ascending != rk.ascending || lk.nulls_first != rk.nulls_first {
+                return None;
+            }
+            let found = pairs
+                .iter()
+                .enumerate()
+                .find(|&(pi, &(ls, rs, _))| !used[pi] && ls == lk.slot && rs == rk.slot);
+            let (pi, &(_, _, orig_idx)) = found?;
+            used[pi] = true;
+            ordered_l.push(on[orig_idx].0.clone());
+            ordered_r.push(on[orig_idx].1.clone());
+            key_orders.push(crate::operators::merge_join::MergeKeyOrder {
+                asc: lk.ascending,
+                nulls_first: lk.nulls_first,
+                null_equals_null: null_equals_null.get(orig_idx).copied().unwrap_or(false),
+            });
+        }
+        Some((ordered_l, ordered_r, key_orders))
     }
 
     pub(crate) fn require_order(self, keys: &[SortExpr]) -> Self {

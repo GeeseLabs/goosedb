@@ -537,7 +537,7 @@ impl AggSpillCoordinator {
         emit: &mut EmitPartition<'_>,
     ) -> exn::Result<Option<Box<dyn SpillFileReader>>, ExecError> {
         let attempt = || -> exn::Result<_, ExecError> {
-            let mut state = self.exec.new_driver_state();
+            let mut state = self.exec.new_spill_partition_state();
             let mut reservation =
                 MemoryReservation::new(memory_pool.clone(), "HashAggSpillPartition");
             for index in 0..reader.num_batches() {
@@ -739,7 +739,7 @@ impl DistinctAggregation<'_> {
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         let count = drivers.min(batches.len());
         let work = crate::pool::MorselThreadPool::global().map(count, count, |i| {
-            let mut state = self.exec.new_driver_state();
+            let mut state = self.exec.new_spill_partition_state();
             let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
             for batch in &batches[i * batches.len() / count..(i + 1) * batches.len() / count] {
                 check_cancelled(self.cancelled, self.parent_cancelled)?;
@@ -776,7 +776,7 @@ impl DistinctAggregation<'_> {
         depth: u32,
         out: &mut SpillableBatchBuffer,
     ) -> exn::Result<(), ExecError> {
-        let mut state = self.exec.new_driver_state();
+        let mut state = self.exec.new_spill_partition_state();
         let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
         let attempt = input.visit_batches(self.resources.pool.as_ref(), |batch| {
             check_cancelled(self.cancelled, self.parent_cancelled)?;

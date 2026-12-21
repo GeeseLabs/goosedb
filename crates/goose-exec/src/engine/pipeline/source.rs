@@ -1828,6 +1828,12 @@ pub(super) fn build_pipeline_source<'plan>(
             Ok(PipelineSource::replay(batches, schema.clone(), profile))
         }
         PhysicalPlan::AsofJoin { .. } => build_asof_source(plan, ctx),
+        PhysicalPlan::HashJoin { .. } if plan.ie_join_plan().is_some() => {
+            build_ie_join_source(plan, ctx)
+        }
+        PhysicalPlan::HashJoin { .. } if plan.compatible_merge_join_order().is_some() => {
+            build_merge_join_source(plan, ctx)
+        }
         other => {
             let (batches, child_prof) = match other {
                 PhysicalPlan::HashAgg {
@@ -1992,6 +1998,153 @@ fn build_asof_source(
         rf_meta: Default::default(),
         preserved_metrics: None,
         name: format!("AsofJoinExec ({join_type:?})"),
+        children_profiles: vec![lp, rp],
+    })
+}
+
+fn build_ie_join_source(
+    plan: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<PipelineSource<'static>, ExecError> {
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        join_type,
+        schema,
+        output_projection,
+        ..
+    } = plan
+    else {
+        unreachable!("IEJoin source requires HashJoin")
+    };
+    let ie_plan = plan.ie_join_plan().expect("verified IEJoin plan");
+    let left_sort = ie_plan.left_sort_order();
+    let right_sort = ie_plan.right_sort_order();
+    let (sorted_left, lp) =
+        crate::engine::execute_sort_node_with_spill_output(left, &left_sort, ctx, true)?;
+    let (sorted_right, rp) =
+        crate::engine::execute_sort_node_with_spill_output(right, &right_sort, ctx, true)?;
+    let metrics = OperatorMetrics::new_join();
+    ctx.register_flow_plan(plan, &metrics);
+    let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
+    metrics.add_rows_in(
+        sorted_left
+            .num_rows()
+            .saturating_add(sorted_right.num_rows()) as u64,
+    );
+    metrics.add_batches_in(
+        sorted_left
+            .num_batches()
+            .saturating_add(sorted_right.num_batches()) as u64,
+    );
+
+    let batches = crate::operators::ie_join::execute_ie_join(
+        crate::operators::ie_join::IeJoinExecSpec {
+            plan: ie_plan,
+            sorted_left,
+            sorted_right,
+            left_schema: Arc::new(left.schema()),
+            right_schema: Arc::new(right.schema()),
+            output_schema: Arc::new(schema.clone()),
+            output_projection: output_projection.clone(),
+            join_type: *join_type,
+            batch_size: ctx.config.batch_size,
+            drivers: ctx.config.num_drivers,
+            pool: ctx.memory_pool.clone(),
+            spill: ctx.spill_runtime.clone(),
+            metrics: Arc::clone(&metrics),
+        },
+        &|| ctx.check_cancelled(),
+    )?;
+    metrics.add_rows_out(batches.num_rows() as u64);
+    metrics.add_batches_out(batches.num_batches() as u64);
+    metrics.add_wall_ns(
+        goose_ir::GlobalContext::current()
+            .monotonic_ns()
+            .saturating_sub(start_ns),
+    );
+    Ok(PipelineSource::Materialized {
+        batches,
+        schema: schema.clone(),
+        metrics,
+        profile_kind: crate::ProfileOperatorKind::HashJoin,
+        rf_meta: Default::default(),
+        preserved_metrics: None,
+        name: format!("IEJoinExec ({join_type})"),
+        children_profiles: vec![lp, rp],
+    })
+}
+
+fn build_merge_join_source(
+    plan: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<PipelineSource<'static>, ExecError> {
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        join_type,
+        filter,
+        schema,
+        output_projection,
+        ..
+    } = plan
+    else {
+        unreachable!("SortMergeJoin source requires HashJoin")
+    };
+    let (left_keys, right_keys, key_orders) = plan
+        .compatible_merge_join_order()
+        .expect("verified SortMergeJoin order");
+    let (left_stream, lp) = crate::engine::execute_node_stream(left, ctx, &mut None)?;
+    let (right_stream, rp) = crate::engine::execute_node_stream(right, ctx, &mut None)?;
+    let metrics = OperatorMetrics::new_join();
+    ctx.register_flow_plan(plan, &metrics);
+    let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
+    metrics.add_rows_in(
+        left_stream
+            .num_rows()
+            .saturating_add(right_stream.num_rows()) as u64,
+    );
+    metrics.add_batches_in(
+        left_stream
+            .num_batches()
+            .saturating_add(right_stream.num_batches()) as u64,
+    );
+
+    let batches = crate::operators::merge_join::execute_merge_join(
+        crate::operators::merge_join::MergeJoinSpec {
+            left: left_stream,
+            right: right_stream,
+            left_keys,
+            right_keys,
+            key_orders,
+            residual: filter.clone(),
+            left_schema: Arc::new(left.schema()),
+            right_schema: Arc::new(right.schema()),
+            output_schema: Arc::new(schema.clone()),
+            output_projection: output_projection.clone(),
+            join_type: *join_type,
+            batch_size: ctx.config.batch_size,
+            pool: ctx.memory_pool.clone(),
+            spill: ctx.spill_runtime.clone(),
+            metrics: Arc::clone(&metrics),
+        },
+        &|| ctx.check_cancelled(),
+    )?;
+    metrics.add_rows_out(batches.num_rows() as u64);
+    metrics.add_batches_out(batches.num_batches() as u64);
+    metrics.add_wall_ns(
+        goose_ir::GlobalContext::current()
+            .monotonic_ns()
+            .saturating_sub(start_ns),
+    );
+    Ok(PipelineSource::Materialized {
+        batches,
+        schema: schema.clone(),
+        metrics,
+        profile_kind: crate::ProfileOperatorKind::HashJoin,
+        rf_meta: Default::default(),
+        preserved_metrics: None,
+        name: format!("SortMergeJoinExec ({join_type})"),
         children_profiles: vec![lp, rp],
     })
 }

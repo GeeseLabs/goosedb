@@ -25,6 +25,7 @@ pub mod moments;
 pub mod numeric;
 pub mod ordered;
 pub mod packed;
+pub mod perfect;
 pub mod probe;
 pub mod rollup;
 mod run_collapse;

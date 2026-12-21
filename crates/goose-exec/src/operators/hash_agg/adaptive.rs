@@ -554,6 +554,7 @@ pub enum DriverAggState {
     I64(AdaptiveState<I64KeyStore>),
     Utf8(AdaptiveState<Utf8KeyStore>),
     Row(AdaptiveState<RowKeyStore>),
+    Perfect(Box<super::perfect::PerfectAggState>),
     Radix(Box<shared::DriverRadixStage>),
 }
 
@@ -578,6 +579,7 @@ impl DriverAggState {
         match self {
             Self::Radix(s) => return s.finish_ingest(driver),
             Self::Global { .. } => return Ok(()),
+            Self::Perfect(p) => p.release_probe_scratch(),
             _ => on_adaptive!(self, s => s.release_probe_scratch()),
         }
         if driver.pool().is_some() {
@@ -601,6 +603,7 @@ impl DriverAggState {
     pub fn approx_memory_bytes(&self) -> usize {
         match self {
             Self::Global { accs, .. } => accs.approx_memory_bytes(),
+            Self::Perfect(p) => p.approx_memory_bytes(),
             Self::Radix(s) => s.approx_memory_bytes(),
             _ => on_adaptive!(self, s => s.approx_memory_bytes()),
         }
@@ -609,6 +612,7 @@ impl DriverAggState {
     pub fn has_groups(&self) -> bool {
         match self {
             Self::Global { has_rows, .. } => *has_rows,
+            Self::Perfect(p) => p.has_groups(),
             Self::Radix(s) => s.has_groups(),
             _ => on_adaptive!(self, s => s.has_groups()),
         }
@@ -659,6 +663,12 @@ impl DriverAggState {
                 }
                 Ok(())
             }
+            Self::Perfect(p) => {
+                for batch in p.emit_batches(schema, mode, batch_size)? {
+                    on_batch(batch, reservation)?;
+                }
+                Ok(())
+            }
             other => {
                 on_adaptive!(other, s => s.for_each_batch(schema, mode, batch_size, reservation, on_batch))
             }
@@ -673,6 +683,7 @@ impl DriverAggState {
     ) -> exn::Result<Vec<RowVector>, ExecError> {
         match self {
             Self::Global { .. } | Self::Radix(_) => Ok(Vec::new()),
+            Self::Perfect(p) => p.emit_batches(output_schema, mode, batch_size),
             other => {
                 on_adaptive!(other, s => s.emit_final_batches(output_schema, mode, batch_size))
             }
@@ -681,28 +692,28 @@ impl DriverAggState {
 
     pub fn promote_if_needed(&mut self, num_partitions: usize, threshold: usize) {
         match self {
-            Self::Global { .. } | Self::Radix(_) => {}
+            Self::Global { .. } | Self::Perfect(_) | Self::Radix(_) => {}
             other => on_adaptive!(other, s => s.promote_if_needed(num_partitions, threshold)),
         }
     }
 
     pub fn force_promote(&mut self, num_partitions: usize) {
         match self {
-            Self::Global { .. } | Self::Radix(_) => {}
+            Self::Global { .. } | Self::Perfect(_) | Self::Radix(_) => {}
             other => on_adaptive!(other, s => s.force_promote(num_partitions)),
         }
     }
 
     pub fn repartition_to(&mut self, target_partitions: usize) {
         match self {
-            Self::Global { .. } | Self::Radix(_) => {}
+            Self::Global { .. } | Self::Perfect(_) | Self::Radix(_) => {}
             other => on_adaptive!(other, s => s.repartition_to(target_partitions)),
         }
     }
 
     pub fn mark_radix_decided(&mut self) {
         match self {
-            Self::Global { .. } | Self::Radix(_) => {}
+            Self::Global { .. } | Self::Perfect(_) | Self::Radix(_) => {}
             other => on_adaptive!(other, s => s.mark_radix_decided()),
         }
     }
