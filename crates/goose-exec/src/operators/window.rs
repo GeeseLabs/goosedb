@@ -244,7 +244,7 @@ impl RankPrefix {
 
 pub struct DriverRankPrefix {
     prefix: RankPrefix,
-    cutoffs: Option<Box<rank_cutoffs::PartitionCutoffs>>,
+    cutoffs: Option<Box<rank_cutoffs::GeneralPartitionCutoffs>>,
 }
 
 impl DriverRankPrefix {
@@ -257,20 +257,25 @@ impl DriverRankPrefix {
         if competing_partition_keys(&prefix.exprs[0].partition_by, &batch.schema) {
             return Ok(batch);
         }
-        let batch = if prefix.exprs.len() == 1 && prefix.function == WindowFunc::Rank {
-            rank_cutoffs::filter_compiled(
+        let shared_spec = prefix.exprs.iter().all(|w| {
+            w.partition_by == prefix.exprs[0].partition_by && w.order_by == prefix.exprs[0].order_by
+        });
+        let (batch, all_tracked) = if shared_spec {
+            rank_cutoffs::filter_general(
                 batch,
                 &prefix.exprs[0],
                 &prefix.keys,
                 prefix.limit,
+                prefix.function,
                 pool,
                 &mut self.cutoffs,
             )?
         } else {
-            batch
+            (batch, false)
         };
-        // A batch with at most `k` active rows cannot drop any row in any partition.
-        if batch.active_rows() <= prefix.limit {
+        // When every partition in this batch was pruned against its persistent top-K cutoff,
+        // the batch already holds at most K (or K + ties) rows per partition.
+        if all_tracked || batch.active_rows() <= prefix.limit {
             return Ok(batch);
         }
         let candidates = prefilter_with_keys(
@@ -1966,17 +1971,15 @@ fn order_partition(
     packed_scratch: &mut MemoryReservation,
     radix_sort: bool,
 ) -> usize {
-    let tiny_bounded_topk = limit.is_some_and(|k| {
-        matches!(bound_func, Some(WindowFunc::RowNumber | WindowFunc::Rank))
-            && k > 0
-            && k.saturating_mul(4) < rows.len()
-    });
-    if rows.len() >= 512
-        && !tiny_bounded_topk
+    if rows.len() >= 16
         && !first.order_by.is_empty()
         && let Some(order) = packed
     {
-        let scratch_factor = if workers > 1 { 2 } else { 1 };
+        let scratch_factor = if workers > 1 && rows.len() >= 512 {
+            2
+        } else {
+            1
+        };
         match order {
             PackedOrder::One(c0) => {
                 let bytes = rows
@@ -1984,9 +1987,9 @@ fn order_partition(
                     .saturating_mul(size_of::<(u64, u32)>())
                     .saturating_mul(scratch_factor);
                 if packed_scratch.try_resize(bytes).is_ok() {
-                    let (buf, min_key, max_key, is_sorted, rows_asc) =
-                        ordered_prefix::build_packed_one(rows, c0, workers);
-                    if radix_sort && limit.is_none() {
+                    if rows.len() >= 512 && radix_sort && limit.is_none() {
+                        let (buf, min_key, max_key, is_sorted, rows_asc) =
+                            ordered_prefix::build_packed_one(rows, c0, workers);
                         let sorted = ordered_prefix::radix_sort_packed(
                             buf, min_key, max_key, is_sorted, rows_asc, workers,
                         );
@@ -2004,6 +2007,8 @@ fn order_partition(
                         ordered_prefix::scatter_packed_rows(&sorted, rows, workers);
                         return sorted.len();
                     }
+                    let buf: Vec<(u64, u32)> =
+                        rows.iter().map(|&r| (c0.key(r as usize), r)).collect();
                     return order_partition_packed(rows, buf, bound_func, limit, peers, workers);
                 }
             }
@@ -2013,11 +2018,13 @@ fn order_partition(
                     .saturating_mul(size_of::<((u64, u64), u32)>())
                     .saturating_mul(scratch_factor);
                 if packed_scratch.try_resize(bytes).is_ok() {
-                    let mut buf = Vec::with_capacity(rows.len());
-                    for &r in rows.iter() {
-                        let ru = r as usize;
-                        buf.push(((c0.key(ru), c1.key(ru)), r));
-                    }
+                    let buf: Vec<((u64, u64), u32)> = rows
+                        .iter()
+                        .map(|&r| {
+                            let ru = r as usize;
+                            ((c0.key(ru), c1.key(ru)), r)
+                        })
+                        .collect();
                     return order_partition_packed(rows, buf, bound_func, limit, peers, workers);
                 }
             }

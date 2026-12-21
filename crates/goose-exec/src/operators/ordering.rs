@@ -51,7 +51,7 @@ pub fn concat_batches(
 
 /// Sort row indices using the supplied total order. Parallel runs and merge
 /// stripes use one scratch index per row; a single run sorts in place.
-pub(super) fn sort_row_indices<T: Copy + Send + Sync>(
+pub fn sort_row_indices<T: Copy + Send + Sync>(
     rows: &mut [T],
     drivers: usize,
     cmp: impl Fn(&T, &T) -> Ordering + Sync,
@@ -130,6 +130,30 @@ pub fn sql_cmp_f64(a: f64, b: f64) -> Ordering {
 #[inline]
 pub fn sql_cmp_f32(a: f32, b: f32) -> Ordering {
     goose_ir::types::OrderedF32(a).cmp(&goose_ir::types::OrderedF32(b))
+}
+
+/// Order-preserving big-endian `u32` encoding of `f32` matching [`sql_cmp_f32`]:
+/// `-inf < negative < -0.0 == +0.0 < positive < +inf < NaN`.
+#[inline]
+pub fn encode_f32_ord(v: f32) -> u32 {
+    let bits = goose_ir::types::canonical_f32_bits(v);
+    if (bits >> 31) != 0 {
+        !bits
+    } else {
+        bits ^ (1u32 << 31)
+    }
+}
+
+/// Order-preserving big-endian `u64` encoding of `f64` matching [`sql_cmp_f64`]:
+/// `-inf < negative < -0.0 == +0.0 < positive < +inf < NaN`.
+#[inline]
+pub fn encode_f64_ord(v: f64) -> u64 {
+    let bits = goose_ir::types::canonical_f64_bits(v);
+    if (bits >> 63) != 0 {
+        !bits
+    } else {
+        bits ^ (1u64 << 63)
+    }
 }
 
 // Resolve the physical type once per key. Use the canonical SQL float contract:

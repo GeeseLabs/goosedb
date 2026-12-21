@@ -490,7 +490,10 @@ impl<'a> WindowPartitionWriters<'a> {
         depth: usize,
     ) -> exn::Result<(), ExecError> {
         let parts = self.writers.len();
-        let shift = depth * parts.ilog2() as usize;
+        // Mix the partition hash with a depth-dependent seed rather than masking raw low bits,
+        // so upstream `Exchange(Hash)` routing on `hash & (W - 1)` cannot collapse `depth == 0`
+        // spill buckets onto a single partition file.
+        let seed_mix = (depth as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let workers = batch
             .num_rows
             .div_ceil(256)
@@ -520,7 +523,8 @@ impl<'a> WindowPartitionWriters<'a> {
             let mut buckets = vec![Vec::new(); parts];
             for (row, hash) in hashes.into_iter().enumerate() {
                 mixed |= hash != first;
-                buckets[((hash >> shift) as usize) & (parts - 1)].push((start + row) as u32);
+                let part = (goose_ir::hash::hash_u64(hash ^ seed_mix) as usize) & (parts - 1);
+                buckets[part].push((start + row) as u32);
             }
             Ok((first, mixed, buckets))
         };
