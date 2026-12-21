@@ -129,7 +129,7 @@ fn filter_domains(
     }
     let mut source = None;
     let mut rates = HashMap::<String, f64>::new();
-    let mut other = 1.0;
+    let mut other = Vec::new();
     for term in &terms {
         let (name, (rate, origin)) = fallback(term);
         source = Some(origin.combine(source));
@@ -137,11 +137,12 @@ fn filter_domains(
             (Some(name), r) => {
                 rates.entry(name).and_modify(|x| *x = x.min(r)).or_insert(r);
             }
-            (None, r) => other *= r,
+            (None, r) => other.push(r),
         }
     }
+    other.extend(rates.into_values());
     (
-        (other * rates.values().product::<f64>()).clamp(1e-5, 1.0),
+        super::combine_conjunctive_selectivities(&mut other).clamp(1e-5, 1.0),
         source.unwrap_or(Provenance::PredicateDefault),
     )
 }

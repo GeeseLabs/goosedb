@@ -448,7 +448,7 @@ pub fn singleton_aggregate_expr(agg: &Expr, schema: &Schema) -> Option<Expr> {
             else_expr: Some(Box::new(crate::lit(1_i64))),
             data_type: DataType::Int64,
         },
-        (AggFunc::Min | AggFunc::Max, [col])
+        (AggFunc::Min | AggFunc::Max | AggFunc::AnyValue, [col])
             if column_slot(col, schema).is_some() && is_substitutable_eq_type(data_type) =>
         {
             col.clone()
@@ -1491,12 +1491,17 @@ impl LogicalProperties {
                         (crate::AggFunc::Count, _) if *dt == DataType::Int64 => {
                             p.record_domain(slot, count_domain(0, child.max_rows));
                         }
-                        (crate::AggFunc::Min | crate::AggFunc::Max, [arg]) => {
+                        (
+                            crate::AggFunc::Min | crate::AggFunc::Max | crate::AggFunc::AnyValue,
+                            [arg],
+                        ) => {
                             let (nn, d) = derive_expr_domain(arg, &input, &child, &|e| {
                                 column_slot(e, &input)
                             });
                             if let Some(d) = d.filter(|d| d.data_type() == dt) {
-                                let nullable = child.min_rows == 0 || !nn || filter.is_some();
+                                let nullable = (group_exprs.is_empty() && child.min_rows == 0)
+                                    || !nn
+                                    || filter.is_some();
                                 p.record_domain(
                                     slot,
                                     if nullable { nullable_domain(&d) } else { d },
@@ -1812,8 +1817,28 @@ fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
             default_groups,
             schema,
         } => {
+            let agg_infallible = |e: &Expr| match e {
+                Expr::Aggregate {
+                    func:
+                        crate::AggFunc::Count
+                        | crate::AggFunc::Min
+                        | crate::AggFunc::Max
+                        | crate::AggFunc::AnyValue
+                        | crate::AggFunc::BoolAnd
+                        | crate::AggFunc::BoolOr,
+                    args,
+                    filter,
+                    order_by,
+                    ..
+                } => {
+                    order_by.is_empty()
+                        && args.iter().all(Expr::is_infallible)
+                        && filter.as_deref().is_none_or(Expr::is_infallible)
+                }
+                _ => false,
+            };
             if !default_groups.is_empty()
-                || !aggr_exprs.iter().all(|e| e == &crate::count_star())
+                || !aggr_exprs.iter().all(agg_infallible)
                 || !group_exprs.iter().all(Expr::is_infallible)
             {
                 return false;

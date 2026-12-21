@@ -464,9 +464,25 @@ fn physical_cost_arithmetic_budget_and_human_display() {
     assert!(sum.exceeds(sum));
     assert!(!PhysicalCost::MAX.exceeds(PhysicalCost::MAX));
     assert_eq!(sum.remaining_budget(a), None);
+
+    // Weighted scalar comparison lets a large spill/compute penalty outweigh a small exchange.
+    let small_net_clean = PhysicalCost::new(1024 * 1024, 2 * 1024 * 1024, 1024 * 1024);
+    let zero_net_spill = PhysicalCost::new(0, 350 * 1024 * 1024, 100 * 1024 * 1024);
+    assert!(
+        small_net_clean < zero_net_spill,
+        "clean plan with small exchange must beat spilling zero-exchange plan"
+    );
+
+    // `remaining_budget` stays strictly sound for branch-and-bound pruning.
     let rem = b.remaining_budget(a).unwrap();
-    assert_eq!(rem.exchange_bytes, 512 * 1024);
-    assert_eq!(rem.work_bytes, u64::MAX);
+    let slack = a.weighted_total() - b.weighted_total();
+    assert_eq!(rem.weighted_total(), slack + 1);
+    let fits = PhysicalCost::new(0, (slack - 1) as u64, 0);
+    assert!(!fits.exceeds(rem));
+    assert!(b.saturating_add(fits) < a);
+    let over = PhysicalCost::new(0, (slack + 1) as u64, 0);
+    assert!(over.exceeds(rem));
+    assert!(b.saturating_add(over) > a);
 }
 
 #[test]

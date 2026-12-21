@@ -277,12 +277,12 @@ pub(super) fn join(
                 result.propagate_equivalences();
             }
         }
-        Left if one_right && residual.is_none() && !rs.is_empty() => {
+        Left if one_right && lk.len() == on.len() && residual.is_none() && !rs.is_empty() => {
             result
                 .functional_deps
                 .insert(lk, (ls.len()..ls.len() + rs.len()).collect());
         }
-        Right if one_left && residual.is_none() && !ls.is_empty() => {
+        Right if one_left && rk.len() == on.len() && residual.is_none() && !ls.is_empty() => {
             result.functional_deps.insert(
                 rk.iter().map(|&i| ls.len() + i).collect(),
                 (0..ls.len()).collect(),

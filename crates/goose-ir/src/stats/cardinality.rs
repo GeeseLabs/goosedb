@@ -33,20 +33,22 @@ pub use super::join_risk::JoinEstimate;
 pub use super::join_risk::price_join_uncertainty;
 pub use super::join_risk::uncertain_join;
 
-/// Marginal key domain through direct projections only. Derived expressions
-/// need their own statistics.
+/// Marginal key domain through direct projections, or parent-column NDV upper bound
+/// for single-input-column deterministic expressions (e.g. `DATE_TRUNC('month', d)`).
 pub fn key_ndv_expr_with_ctes(
     p: &LogicalPlan,
     expr: &Expr,
     stats: &dyn StatisticsProvider,
     ctes: &HashMap<u64, &LogicalPlan>,
 ) -> Option<u64> {
-    key_domain(p, expr, ctes, |t, c| stats.distinct_estimate(t, c))
+    group_key_domain_with_stats(p, expr, ctes, stats, |t, c| stats.distinct_estimate(t, c))
         .map(super::Estimate::costing_value)
 }
 
 /// Propagate NDV evidence through direct column lineage. A literal predicate
 /// gives a hard cap even when the source only supplied a statistical interval.
+/// Range or non-equality filters decay the source NDV via the Cardenas/Yao model
+/// rather than discarding the estimate.
 pub fn key_domain(
     p: &LogicalPlan,
     expr: &Expr,
@@ -54,23 +56,99 @@ pub fn key_domain(
     base: impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
 ) -> Option<super::Estimate<u64>> {
     let origin = expression_origin(p, expr, ctes)?;
-    if origin.filtered && origin.domain.is_none() {
-        return None;
-    }
-    let source = base(origin.table, &origin.column);
-    match origin.domain {
-        None => source,
-        Some(cap) => {
-            let source_kind = super::Provenance::LiteralDomain;
-            Some(source.map_or(
-                super::Estimate::Upper {
-                    limit: cap,
-                    source: source_kind,
-                },
-                |value| value.restricted_to(cap, source_kind),
-            ))
+    domain_from_origin(&origin, None, &base)
+}
+
+fn key_domain_with_stats(
+    p: &LogicalPlan,
+    expr: &Expr,
+    ctes: &HashMap<u64, &LogicalPlan>,
+    stats: &dyn StatisticsProvider,
+    base: impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
+) -> Option<super::Estimate<u64>> {
+    let origin = expression_origin(p, expr, ctes)?;
+    domain_from_origin(&origin, Some(stats), &base)
+}
+
+fn group_key_domain_with_stats(
+    p: &LogicalPlan,
+    expr: &Expr,
+    ctes: &HashMap<u64, &LogicalPlan>,
+    stats: &dyn StatisticsProvider,
+    base: impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
+) -> Option<super::Estimate<u64>> {
+    match group_expression_origin(p, expr, ctes) {
+        GroupKeyOrigin::Constant => Some(Estimate::Upper {
+            limit: 1,
+            source: Provenance::Logical,
+        }),
+        GroupKeyOrigin::Direct(origin) => domain_from_origin(&origin, Some(stats), &base),
+        GroupKeyOrigin::Derived(origin) => {
+            let parent = domain_from_origin(&origin, Some(stats), &base)?;
+            let bound = parent.costing_value().max(1);
+            Some(Estimate::Upper {
+                limit: bound,
+                source: parent.source(),
+            })
         }
+        GroupKeyOrigin::Unknown => None,
     }
+}
+
+fn decay_ndv_estimate(
+    source: Estimate<u64>,
+    total_rows: Option<f64>,
+    selected_rows: Option<f64>,
+    col_selectivity: f64,
+) -> Estimate<u64> {
+    let decayed = super::cardenas_distinct_count(
+        source.costing_value(),
+        total_rows,
+        selected_rows,
+        Some(col_selectivity),
+    );
+    match source.upper_bound() {
+        Some(limit) => Estimate::Capped {
+            point: decayed.min(limit),
+            point_source: Provenance::Logical,
+            limit,
+            limit_source: source.source(),
+        },
+        None => Estimate::Point {
+            value: decayed,
+            source: Provenance::Logical,
+        },
+    }
+}
+
+fn domain_from_origin(
+    origin: &ColumnOrigin<'_>,
+    stats: Option<&dyn StatisticsProvider>,
+    base: &impl Fn(&str, &str) -> Option<Estimate<u64>>,
+) -> Option<Estimate<u64>> {
+    let source = base(origin.table, &origin.column);
+    if let Some(cap) = origin.domain {
+        let source_kind = Provenance::LiteralDomain;
+        return Some(source.map_or(
+            Estimate::Upper {
+                limit: cap,
+                source: source_kind,
+            },
+            |value| value.restricted_to(cap, source_kind),
+        ));
+    }
+    if origin.filtered || !origin.col_filters.is_empty() {
+        let source = source?;
+        let (col_sel, total_rows) = origin.filter_selectivity_and_rows(stats);
+        let selected_rows = total_rows.map(|n| (n * col_sel).max(1.0));
+        return Some(decay_ndv_estimate(
+            source,
+            total_rows,
+            selected_rows,
+            col_sel,
+        ));
+    }
+    source
 }
 
 /// Storage origin of a direct output column, including passthrough aliases and inner joins.
@@ -136,6 +214,157 @@ pub fn distinct_tuple_bound(plan: &LogicalPlan, stats: &dyn StatisticsProvider) 
     group_bound(plan, &keys, stats, &HashMap::new())
 }
 
+enum SingleColumnExpr<'a> {
+    Constant,
+    Direct(&'a Expr),
+    Derived(&'a Expr),
+    Other,
+}
+
+fn classify_single_column_expr(expr: &Expr) -> SingleColumnExpr<'_> {
+    if matches!(expr, Expr::Column { .. }) {
+        return SingleColumnExpr::Direct(expr);
+    }
+    if !expr.is_deterministic_scalar() {
+        return SingleColumnExpr::Other;
+    }
+    let mut found: Option<&Expr> = None;
+    let mut multiple = false;
+    expr.any_expr(&mut |node| {
+        if let Expr::Column {
+            id,
+            qualifier,
+            name,
+            ..
+        } = node
+        {
+            match found {
+                None => found = Some(node),
+                Some(Expr::Column {
+                    id: prev_id,
+                    qualifier: prev_q,
+                    name: prev_name,
+                    ..
+                }) if prev_id == id && prev_q == qualifier && prev_name == name => {}
+                _ => {
+                    multiple = true;
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    if multiple {
+        SingleColumnExpr::Other
+    } else if let Some(col) = found {
+        SingleColumnExpr::Derived(col)
+    } else {
+        SingleColumnExpr::Constant
+    }
+}
+
+enum GroupKeyOrigin<'a> {
+    Constant,
+    Direct(ColumnOrigin<'a>),
+    Derived(ColumnOrigin<'a>),
+    Unknown,
+}
+
+#[stacksafe::stacksafe]
+fn group_expression_origin<'a>(
+    p: &'a LogicalPlan,
+    expr: &Expr,
+    ctes: &HashMap<u64, &'a LogicalPlan>,
+) -> GroupKeyOrigin<'a> {
+    match classify_single_column_expr(expr) {
+        SingleColumnExpr::Constant => GroupKeyOrigin::Constant,
+        SingleColumnExpr::Direct(col) => {
+            if let Some(origin) = expression_origin(p, col, ctes) {
+                return GroupKeyOrigin::Direct(origin);
+            }
+            // Trace through Projections that produce a single-column deterministic expression
+            // (e.g. `SELECT DATE_TRUNC('month', d) AS m ... GROUP BY m`).
+            let Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } = col
+            else {
+                return GroupKeyOrigin::Unknown;
+            };
+            resolve_group_column_origin(p, *id, qualifier.as_deref(), name, ctes)
+        }
+        SingleColumnExpr::Derived(col) => match group_expression_origin(p, col, ctes) {
+            GroupKeyOrigin::Constant => GroupKeyOrigin::Constant,
+            GroupKeyOrigin::Direct(origin) | GroupKeyOrigin::Derived(origin) => {
+                GroupKeyOrigin::Derived(origin)
+            }
+            GroupKeyOrigin::Unknown => GroupKeyOrigin::Unknown,
+        },
+        SingleColumnExpr::Other => GroupKeyOrigin::Unknown,
+    }
+}
+
+#[stacksafe::stacksafe]
+fn resolve_group_column_origin<'a>(
+    p: &'a LogicalPlan,
+    id: ColumnId,
+    qualifier: Option<&str>,
+    name: &str,
+    ctes: &HashMap<u64, &'a LogicalPlan>,
+) -> GroupKeyOrigin<'a> {
+    match p {
+        LogicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => {
+            let Some(i) = schema.resolve_column(id, qualifier, name) else {
+                return GroupKeyOrigin::Unknown;
+            };
+            let Some(expr) = exprs.get(i) else {
+                return GroupKeyOrigin::Unknown;
+            };
+            group_expression_origin(input, expr, ctes)
+        }
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => {
+            resolve_group_column_origin(input, id, qualifier, name, ctes)
+        }
+        LogicalPlan::WithCtes { ctes: defs, body } => {
+            let mut scoped = ctes.clone();
+            for def in defs {
+                scoped.insert(def.id, &def.plan);
+            }
+            resolve_group_column_origin(body, id, qualifier, name, &scoped)
+        }
+        LogicalPlan::CteRef { id: cte_id, schema } => {
+            let mut scope = ctes.clone();
+            let Some(def) = scope.remove(cte_id) else {
+                return GroupKeyOrigin::Unknown;
+            };
+            let Some(pos) = schema.resolve_column(id, qualifier, name) else {
+                return GroupKeyOrigin::Unknown;
+            };
+            let def_schema = def.schema_ref();
+            let Some(field) = def_schema.fields.get(pos) else {
+                return GroupKeyOrigin::Unknown;
+            };
+            resolve_group_column_origin(
+                def,
+                field.column_id(),
+                field.qualifier.as_deref(),
+                &field.name,
+                &scope,
+            )
+        }
+        _ => resolve_column_origin(p, id, qualifier, name, ctes)
+            .map_or(GroupKeyOrigin::Unknown, GroupKeyOrigin::Direct),
+    }
+}
+
 fn expression_origin<'a>(
     p: &'a LogicalPlan,
     expr: &Expr,
@@ -160,6 +389,135 @@ struct ColumnOrigin<'a> {
     null_padded: bool,
     filtered: bool,
     domain: Option<u64>,
+    col_filters: Vec<(Expr, crate::Schema)>,
+}
+
+impl ColumnOrigin<'_> {
+    fn filter_selectivity_and_rows(
+        &self,
+        stats: Option<&dyn StatisticsProvider>,
+    ) -> (f64, Option<f64>) {
+        let total_rows = stats
+            .and_then(|s| s.table_stats(self.table))
+            .and_then(|t| t.num_rows)
+            .map(|n| n.costing_value() as f64);
+        if self.col_filters.is_empty() {
+            return (1.0, total_rows);
+        }
+        if let Some(stats) = stats
+            && let Some(col_stats) = stats.column_stats(self.table, &self.column)
+        {
+            let rows = total_rows.unwrap_or(DEFAULT_BASE_ROWS);
+            let mut combined: Option<(crate::Field, crate::domain::ProvenDomain)> = None;
+            let mut fallback_rates = Vec::new();
+            for (pred, schema) in &self.col_filters {
+                if let Some((idx, dom)) = crate::domain::ProvenDomain::from_predicate(pred, schema)
+                {
+                    let field = schema.field(idx);
+                    match &mut combined {
+                        Some((_, acc)) if acc.data_type() == dom.data_type() => {
+                            *acc = crate::properties::widen_domain(
+                                acc.intersect(&dom),
+                                crate::properties::MAX_DOMAIN_RANGES,
+                            );
+                        }
+                        None => {
+                            combined = Some((
+                                field.clone(),
+                                crate::properties::widen_domain(
+                                    dom,
+                                    crate::properties::MAX_DOMAIN_RANGES,
+                                ),
+                            ));
+                        }
+                        _ => fallback_rates.push(estimate_predicate_selectivity(pred)),
+                    }
+                } else {
+                    fallback_rates.push(estimate_predicate_selectivity(pred));
+                }
+            }
+            if let Some((field, dom)) = combined {
+                let dist =
+                    super::range_selectivity::ColumnDistribution::new(col_stats, rows, &field);
+                let mut dist_rates = Vec::new();
+                if dist.supports(&dom) {
+                    let (rate, _) = dist.selectivity(&dom, |v| {
+                        (rows > 0.0).then_some(())?;
+                        Some(stats.equality_rows(self.table, &self.column, v)? / rows)
+                    });
+                    dist_rates.push(rate);
+                } else {
+                    for (pred, s) in &self.col_filters {
+                        if crate::domain::ProvenDomain::from_predicate(pred, s).is_some() {
+                            dist_rates.push(estimate_predicate_selectivity(pred));
+                        }
+                    }
+                }
+                dist_rates.extend(fallback_rates);
+                let sel =
+                    super::combine_conjunctive_selectivities(&mut dist_rates).clamp(1e-6, 1.0);
+                return (sel, total_rows);
+            }
+        }
+        let mut sels: Vec<f64> = self
+            .col_filters
+            .iter()
+            .map(|(pred, _)| estimate_predicate_selectivity(pred))
+            .collect();
+        (
+            super::combine_conjunctive_selectivities(&mut sels).clamp(1e-6, 1.0),
+            total_rows,
+        )
+    }
+
+    fn decayed_column_stats(
+        &self,
+        mut column: super::ColumnStatistics,
+        rows: f64,
+        stats: &dyn StatisticsProvider,
+    ) -> (super::ColumnStatistics, f64) {
+        let (sel, total_rows) = self.filter_selectivity_and_rows(Some(stats));
+        let surviving = (rows * sel).max(1.0);
+        if let Some(ndv) = column.distinct_count {
+            column.distinct_count = Some(decay_ndv_estimate(
+                ndv,
+                total_rows.or(Some(rows)),
+                Some(surviving),
+                sel,
+            ));
+        }
+        // Tighten column min/max bounds and null_count when lower filters directly bound it.
+        for (pred, schema) in &self.col_filters {
+            if let Some((_, dom)) = crate::domain::ProvenDomain::from_predicate(pred, schema) {
+                if !dom.may_be_null() {
+                    column.null_count = Some(0);
+                }
+                if let (Some(first), Some(last)) = (dom.ranges().first(), dom.ranges().last()) {
+                    if let Some(lo) = first.start().value()
+                        && column.min_value.as_ref().is_none_or(|cur| {
+                            lo.data_type() == cur.data_type()
+                                && lo
+                                    .sql_partial_cmp(cur)
+                                    .is_some_and(std::cmp::Ordering::is_gt)
+                        })
+                    {
+                        column.min_value = Some(lo.clone());
+                    }
+                    if let Some(hi) = last.end().value()
+                        && column.max_value.as_ref().is_none_or(|cur| {
+                            hi.data_type() == cur.data_type()
+                                && hi
+                                    .sql_partial_cmp(cur)
+                                    .is_some_and(std::cmp::Ordering::is_lt)
+                        })
+                    {
+                        column.max_value = Some(hi.clone());
+                    }
+                }
+            }
+        }
+        (column, surviving)
+    }
 }
 
 #[stacksafe::stacksafe]
@@ -173,21 +531,38 @@ fn resolve_column_origin<'a>(
     match p {
         LogicalPlan::TableScan(spec) => {
             let proj = spec.projected_schema();
-            let col_name = proj
-                .resolve_column(id, qualifier, name)
+            let resolved_idx = proj.resolve_column(id, qualifier, name);
+            let col_name = resolved_idx
                 .map(|i| proj.field(i).name.as_str())
                 .unwrap_or(name);
+            let target_id = resolved_idx.map(|i| proj.field(i).column_id());
+            let mut col_filters = Vec::new();
+            for f in &spec.filters {
+                for conjunct in split_conjunction(f.clone()) {
+                    let mut refs = HashSet::new();
+                    conjunct.referenced_ids_in(&spec.schema, &mut refs);
+                    let mut names = HashSet::new();
+                    conjunct.referenced_columns(&mut names);
+                    if target_id.is_some_and(|tid| tid.is_bound() && refs.contains(&tid))
+                        || names.contains(col_name)
+                    {
+                        col_filters.push((conjunct, spec.schema.clone()));
+                    }
+                }
+            }
+            let domain = spec
+                .filters
+                .iter()
+                .filter_map(|f| super::literal_domain(f, col_name))
+                .min();
             Some(ColumnOrigin {
                 tuple_scan: Some(spec),
                 table: &spec.table_name,
                 column: col_name.to_owned(),
                 null_padded: false,
-                filtered: false,
-                domain: spec
-                    .filters
-                    .iter()
-                    .filter_map(|f| super::literal_domain(f, col_name))
-                    .min(),
+                filtered: !col_filters.is_empty(),
+                domain,
+                col_filters,
             })
         }
         LogicalPlan::Project {
@@ -234,6 +609,13 @@ fn resolve_column_origin<'a>(
             let mut origin = resolve_column_origin(input, id, qualifier, name, ctes)?;
             if referenced.contains(&key) {
                 origin.filtered = true;
+                for conjunct in split_conjunction(predicate.clone()) {
+                    let mut refs = HashSet::new();
+                    conjunct.referenced_ids_in(&schema, &mut refs);
+                    if refs.contains(&key) {
+                        origin.col_filters.push((conjunct, schema.as_ref().clone()));
+                    }
+                }
                 origin.domain = origin
                     .domain
                     .into_iter()
@@ -440,7 +822,7 @@ fn resolved_filter_evidence(
                 ctes,
             )?;
             // Base-table NULL counts cannot describe rows added by outer joins.
-            if origin.null_padded || origin.filtered {
+            if origin.null_padded {
                 return None;
             }
             let column = stats.column_stats(origin.table, &origin.column)?;
@@ -457,7 +839,13 @@ fn resolved_filter_evidence(
                         n.costing_value() as f64
                     },
                 );
-            Some((column, rows))
+            if origin.filtered || !origin.col_filters.is_empty() {
+                let (decayed_col, surviving_rows) =
+                    origin.decayed_column_stats(column, rows, stats);
+                Some((decayed_col, surviving_rows))
+            } else {
+                Some((column, rows))
+            }
         },
         &|_, _| None,
         |e| {
@@ -705,14 +1093,14 @@ fn estimate_node<'a>(
 ) -> RowEstimate {
     let definitions = std::cell::OnceCell::new();
     let mut ndv_source = None;
-    let mut ndv = |input: &LogicalPlan, key: &Expr| {
+    let mut ndv = |input: &LogicalPlan, key: &Expr, allow_derived: bool| {
         let domain = stats.and_then(|s| {
-            key_domain(
-                input,
-                key,
-                definitions.get_or_init(|| cte_definitions(ctes)),
-                |t, c| s.distinct_estimate(t, c),
-            )
+            let defs = definitions.get_or_init(|| cte_definitions(ctes));
+            if allow_derived {
+                group_key_domain_with_stats(input, key, defs, s, |t, c| s.distinct_estimate(t, c))
+            } else {
+                key_domain_with_stats(input, key, defs, s, |t, c| s.distinct_estimate(t, c))
+            }
         });
         let source = match domain {
             None | Some(Estimate::Upper { .. }) => Provenance::MixedDefault,
@@ -786,11 +1174,14 @@ fn estimate_node<'a>(
             }
             let child = assess(input, ctes);
             let sel = match input.as_ref() {
-                LogicalPlan::TableScan(spec) => split_conjunction(predicate.clone())
-                    .iter()
-                    .filter(|c| !spec.filters.contains(c))
-                    .map(estimate_predicate_selectivity)
-                    .product::<f64>(),
+                LogicalPlan::TableScan(spec) => {
+                    let mut sels: Vec<f64> = split_conjunction(predicate.clone())
+                        .iter()
+                        .filter(|c| !spec.filters.contains(c))
+                        .map(estimate_predicate_selectivity)
+                        .collect();
+                    super::combine_conjunctive_selectivities(&mut sels)
+                }
                 _ => estimate_predicate_selectivity(predicate),
             }
             .clamp(1e-5, 1.0);
@@ -811,7 +1202,7 @@ fn estimate_node<'a>(
             let input_estimate = assess(input, ctes);
             used_default = input_estimate.uses_default();
             let child = input_estimate.cardinality();
-            let est_rows = unary_rows(plan, child.est_rows, |key| ndv(input, key));
+            let est_rows = unary_rows(plan, child.est_rows, |key| ndv(input, key, true));
             if let LogicalPlan::Limit {
                 fetch: Some(fetch), ..
             } = plan
@@ -899,7 +1290,7 @@ fn estimate_node<'a>(
         }
         LogicalPlan::Join { left, right, .. } => {
             let (l, r) = (child_estimate(left, ctes), child_estimate(right, ctes));
-            join_rows(plan, l, r, ndv)
+            join_rows(plan, l, r, |side, key| ndv(side, key, false))
         }
     };
     RowEstimate::modeled(

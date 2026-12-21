@@ -96,9 +96,9 @@ Project: [o_id, 42 AS c_id]
 == Join Search Trace ==
 join component=0 path=two-table leaves=2
 leaf id=0 table=orders base=10000 rows=500 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:predicate-selectivity):point=500
-leaf id=1 table=customers base=10000 rows=165 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:predicate-selectivity):point=165
+leaf id=1 table=customers base=10000 rows=287.22813232690146 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:predicate-selectivity):point=287.22813232690146
 edge left=0 right=1 keys=o_cust=c_id
-join estimate basis=0 mask=3 assumed_domain=10000 capped_floor=8.25 floor_source=default:max-base-selectivity risk=80.74774979736615 risk_source=risk:unknown-key-multiplicity upper=unknown
+join estimate basis=0 mask=3 assumed_domain=10000 capped_floor=14.361406616345073 floor_source=default:max-base-selectivity risk=140.56379008422678 risk_source=risk:unknown-key-multiplicity upper=unknown
 chosen tree=(0,1)
 
 == Final Logical Plan == [verify: ok]

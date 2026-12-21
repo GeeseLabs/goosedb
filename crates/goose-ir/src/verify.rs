@@ -485,7 +485,12 @@ impl<'a> Verifier<'a> {
                     && grouping_sets.iter().all(|s| !s.keys.is_empty());
                 let nullable = |e: &Expr| match e {
                     Expr::Aggregate {
-                        func: AggFunc::Sum | AggFunc::Min | AggFunc::Max | AggFunc::Avg,
+                        func:
+                            AggFunc::Sum
+                            | AggFunc::Min
+                            | AggFunc::Max
+                            | AggFunc::Avg
+                            | AggFunc::AnyValue,
                         args,
                         filter: None,
                         ..

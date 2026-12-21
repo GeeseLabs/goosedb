@@ -71,8 +71,10 @@ mod tests {
         let frequencies = |_: &Field, _: &ScalarValue| Some(0.1);
         let (fraction, _) =
             disjoint_branch_fraction(&expr(2), &schema, &column, &frequencies).unwrap();
-        // P(a = 1) + P(a = 2) * P(b = 1) over disjoint arms: 0.1 + 0.1 * 0.1.
-        assert_eq!(fraction, 0.11000000000000001);
+        // P(a = 1) + backoff(P(a = 2), P(b = 1)) over disjoint arms: 0.1 + 0.1 * sqrt(0.1).
+        let expected_arm2 = 0.1_f64 * 0.1_f64.sqrt();
+        let expected_or = 0.1_f64 + expected_arm2;
+        assert_eq!(fraction, expected_or);
         assert_eq!(
             disjoint_branch_fraction(&expr(1), &schema, &column, &frequencies),
             None
@@ -97,7 +99,7 @@ mod tests {
             |_| 0.5,
         )
         .unwrap();
-        assert_eq!(combined, 0.011000000000000003);
+        assert_eq!(combined, 0.1_f64 * expected_or.sqrt());
         // Overlapping outer column does not double-count via disjoint_branch_fraction.
         let overlapping = with_frequency(
             &[eq(&a, 1), expr(2)],
@@ -107,7 +109,7 @@ mod tests {
             |_| 0.5,
         )
         .unwrap();
-        assert_eq!(overlapping, 0.05);
+        assert_eq!(overlapping, 0.1_f64 * 0.5_f64.sqrt());
         // Two disjoint OR terms sharing a column do not multiply both via
         // disjoint_branch_fraction; the second falls back to avoid double-counting `a`.
         let second_or = binary(
@@ -123,7 +125,7 @@ mod tests {
             |_| 0.5,
         )
         .unwrap();
-        assert_eq!(shared_ors, 0.05500000000000001);
+        assert_eq!(shared_ors, expected_or * 0.5_f64.sqrt());
         // Nullable OR arm (a = 1 OR a IS NULL) cannot prove disjointness.
         let nullable_arm = binary(eq(&a, 1), BinaryOp::Or, Expr::IsNull(Box::new(col_ref(&a))));
         let with_nullable = binary(nullable_arm, BinaryOp::Or, arm(2));

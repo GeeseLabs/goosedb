@@ -1,0 +1,61 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+assertion_line: 491
+---
+== positive_prunes_fd_dependent_columns_from_unique_subquery_join
+WITH u_dim AS (
+    SELECT id, MIN(region) AS region, MAX(tag) AS tag
+    FROM dim
+    GROUP BY id
+)
+SELECT u.id, u.region, u.tag, SUM(f.qty) AS total_qty
+FROM fact f
+INNER JOIN u_dim u ON f.k = u.id
+GROUP BY u.id, u.region, u.tag
+ORDER BY u.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, region, tag, SUM(qty) AS total_qty]
+   └─ Aggregate: groupBy=[[id]], aggr=[[SUM(qty), ANY_VALUE(region) AS region, ANY_VALUE(tag) AS tag]]
+      └─ Join (Inner): on=[k = id]
+         ├─ TableScan: fact projection=[k, qty]
+         └─ Project: [id, MIN(region) AS region, MAX(tag) AS tag]
+            └─ Aggregate: groupBy=[[id]], aggr=[[MIN(region), MAX(tag)]]
+               └─ TableScan: dim projection=[id, region, tag]
+
+
+== positive_prunes_equivalent_join_key_into_any_value
+WITH u_dim AS (
+    SELECT id, MIN(region) AS region
+    FROM dim
+    GROUP BY id
+)
+SELECT f.k, u.id, u.region, COUNT(*) AS cnt
+FROM fact f
+INNER JOIN u_dim u ON f.k = u.id
+GROUP BY f.k, u.id, u.region
+ORDER BY f.k NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ Project: [k, id, region, COUNT(*) AS cnt]
+   └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*), ANY_VALUE(id) AS id, ANY_VALUE(region) AS region]]
+      └─ Join (Inner): on=[k = id]
+         ├─ TableScan: fact projection=[k]
+         └─ Project: [id, MIN(region) AS region]
+            └─ Aggregate: groupBy=[[id]], aggr=[[MIN(region)]]
+               └─ TableScan: dim projection=[id, region]
+
+
+== negative_non_unique_dim_keeps_all_group_keys
+SELECT d.id, d.region, SUM(f.qty) AS total_qty
+FROM fact f
+INNER JOIN dim d ON f.k = d.id
+GROUP BY d.id, d.region
+ORDER BY d.id NULLS LAST, d.region NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, region ASC NULLS LAST]
+└─ Project: [id, region, SUM(qty) AS total_qty]
+   └─ Aggregate: groupBy=[[id, region]], aggr=[[SUM(qty)]]
+      └─ Join (Inner): on=[k = id]
+         ├─ TableScan: fact projection=[k, qty]
+         └─ TableScan: dim projection=[id, region]

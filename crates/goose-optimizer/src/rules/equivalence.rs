@@ -402,7 +402,71 @@ fn transfer_indexed(
     if from.data_type != to.data_type {
         return None;
     }
-    let (op, value) = literal_comparison(p, &from.data_type)?;
+    transfer_directed_bound(p, edge, &from.data_type, target)
+}
+
+fn transfer_directed_bound(p: &Expr, edge: BinaryOp, dt: &DataType, target: Expr) -> Option<Expr> {
+    use BinaryOp::*;
+    if let Expr::Between {
+        low,
+        high,
+        negated: false,
+        ..
+    } = p
+    {
+        let (endpoint_op, bound) = if matches!(edge, Lt | LtEq) {
+            (LtEq, high.as_ref())
+        } else {
+            (GtEq, low.as_ref())
+        };
+        if let Expr::Literal(v) = bound
+            && !v.is_null()
+            && v.data_type() == *dt
+        {
+            let op = match (edge, endpoint_op) {
+                (LtEq, LtEq) => LtEq,
+                (GtEq, GtEq) => GtEq,
+                (Lt | LtEq, Lt | LtEq) => Lt,
+                (Gt | GtEq, Gt | GtEq) => Gt,
+                _ => return None,
+            };
+            return Some(goose_ir::binary(target, op, bound.clone()));
+        }
+        return None;
+    }
+    if let Expr::InList {
+        list,
+        negated: false,
+        ..
+    } = p
+        && matches!(edge, Lt | LtEq | Gt | GtEq)
+    {
+        let want_max = matches!(edge, Lt | LtEq);
+        let mut extremum: Option<&ScalarValue> = None;
+        for item in list {
+            let Expr::Literal(v) = item else {
+                return None;
+            };
+            if v.is_null() {
+                continue;
+            }
+            if v.data_type() != *dt {
+                return None;
+            }
+            match extremum {
+                None => extremum = Some(v),
+                Some(cur) => {
+                    let ord = v.sql_partial_cmp(cur)?;
+                    if (want_max && ord.is_gt()) || (!want_max && ord.is_lt()) {
+                        extremum = Some(v);
+                    }
+                }
+            }
+        }
+        let v = extremum?;
+        return Some(goose_ir::binary(target, edge, lit(v.clone())));
+    }
+    let (op, value) = literal_comparison(p, dt)?;
     let op = match (edge, op) {
         (_, Eq) => edge,
         (LtEq, LtEq) => LtEq,
@@ -1727,14 +1791,26 @@ fn apply_constant_rewrites(
     }
 }
 
+#[derive(Clone, Copy)]
+struct KeyBoundFlags {
+    reverse: bool,
+    allow_ineq: bool,
+    target_infallible: bool,
+}
+
 fn propagate_key_bounds(
     (source, source_props): (&LogicalPlan, &LogicalProperties),
     (target, target_props): (&mut LogicalPlan, &mut LogicalProperties),
     condition: Option<&Expr>,
-    reverse: bool,
+    asof_edge: Option<(&Expr, &Expr, BinaryOp)>,
+    flags: KeyBoundFlags,
     scope: &mut Scope,
-    target_infallible: bool,
 ) -> Result<bool, goose_ir::IrError> {
+    let KeyBoundFlags {
+        reverse,
+        allow_ineq,
+        target_infallible,
+    } = flags;
     let mut pending = Vec::new();
     let mut seen = HashSet::new();
     let mut keys = HashSet::new();
@@ -1750,19 +1826,64 @@ fn propagate_key_bounds(
     if !join_exprs_safe(l, r, condition) {
         return Ok(false);
     }
-    let (on, _) = super::bindings::split_join_condition_infallible(condition, l, r);
-    'keys: for (a, b) in &on {
+    let (on, residual) = super::bindings::split_join_condition_infallible(condition, l, r);
+    // Collect `(src_slot, dst_slot, edge_op)` where `edge_op` relates `dst <edge_op> src`.
+    let mut edges: Vec<(usize, usize, BinaryOp)> = Vec::with_capacity(on.len() + 2);
+    for (a, b) in &on {
         let (from, to) = if reverse { (b, a) } else { (a, b) };
-        let (Some(li), Some(ri)) = (
+        if let (Some(li), Some(ri)) = (
             resolved_slot(from, &src_schema),
             resolved_slot(to, &dst_schema),
-        ) else {
-            continue;
-        };
+        ) {
+            edges.push((li, ri, BinaryOp::Eq));
+        }
+    }
+    if allow_ineq && target_infallible {
+        if let Some(res) = residual {
+            for term in split_conjunction(res) {
+                if let Expr::BinaryExpr {
+                    left,
+                    op: op @ (BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq),
+                    right,
+                    ..
+                } = &term
+                {
+                    if let (Some(li), Some(ri)) = (
+                        resolved_slot(left, &src_schema),
+                        resolved_slot(right, &dst_schema),
+                    ) {
+                        if let Some(flipped) = op.flip_comparison() {
+                            edges.push((li, ri, flipped));
+                        }
+                    } else if let (Some(ri), Some(li)) = (
+                        resolved_slot(left, &dst_schema),
+                        resolved_slot(right, &src_schema),
+                    ) {
+                        edges.push((li, ri, *op));
+                    }
+                }
+            }
+        }
+        if let Some((left_time, right_time, op)) = asof_edge
+            && !reverse
+            && let (Some(li), Some(ri)) = (
+                resolved_slot(left_time, &src_schema),
+                resolved_slot(right_time, &dst_schema),
+            )
+            && let Some(flipped) = op.flip_comparison()
+        {
+            edges.push((li, ri, flipped));
+        }
+    }
+    'keys: for (li, ri, edge_op) in edges {
         let (lf, rf) = (src_schema.field(li), dst_schema.field(ri));
         if lf.data_type != rf.data_type
-            || (!is_substitutable_eq_type(&lf.data_type) && lf.data_type != DataType::Variant)
+            || (!is_substitutable_eq_type(&lf.data_type)
+                && !(edge_op == BinaryOp::Eq && lf.data_type == DataType::Variant))
         {
+            continue;
+        }
+        if edge_op != BinaryOp::Eq && matches!(lf.data_type, DataType::Boolean | DataType::Null) {
             continue;
         }
         if !target_infallible
@@ -1770,7 +1891,7 @@ fn propagate_key_bounds(
         {
             continue;
         }
-        if !keys.insert((li, ri)) {
+        if !keys.insert((li, ri, edge_op)) {
             continue;
         }
         if keys.len() > MAX_SUBSTITUTED_PREDICATE_NODES {
@@ -1789,7 +1910,16 @@ fn propagate_key_bounds(
                 break 'keys;
             }
             budget -= cost;
-            let implied = rename_constraint(predicate, &column);
+            let implied = if edge_op == BinaryOp::Eq {
+                rename_constraint(predicate, &column)
+            } else {
+                let Some(transferred) =
+                    transfer_directed_bound(&predicate, edge_op, &lf.data_type, column.clone())
+                else {
+                    continue;
+                };
+                transferred
+            };
             if !goose_function::expr_is_infallible(&implied, Some(&dst_schema))
                 || !ExprKey::new(&implied, &dst_schema).is_some_and(|key| seen.insert(key))
             {
@@ -4608,7 +4738,7 @@ fn rewrite_equivalence_node(
             right,
             condition,
             ..
-        } => Some((left, right, condition, true)),
+        } => Some((left, right, condition, None, true)),
         LogicalPlan::Join {
             kind:
                 goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti),
@@ -4616,7 +4746,7 @@ fn rewrite_equivalence_node(
             right,
             condition,
             ..
-        } => Some((left, right, condition, false)),
+        } => Some((left, right, condition, None, false)),
         LogicalPlan::Join {
             left,
             right,
@@ -4626,11 +4756,23 @@ fn rewrite_equivalence_node(
         } if expr_is_infallible(&asof.left_time, Some(&left.schema_ref()))
             && expr_is_infallible(&asof.right_time, Some(&right.schema_ref())) =>
         {
-            Some((left, right, condition, false))
+            let asof_op = match asof.match_op {
+                goose_ir::AsofMatchOp::GtEq => BinaryOp::GtEq,
+                goose_ir::AsofMatchOp::Gt => BinaryOp::Gt,
+                goose_ir::AsofMatchOp::LtEq => BinaryOp::LtEq,
+                goose_ir::AsofMatchOp::Lt => BinaryOp::Lt,
+            };
+            Some((
+                left,
+                right,
+                condition,
+                Some((&asof.left_time, &asof.right_time, asof_op)),
+                false,
+            ))
         }
         _ => None,
     };
-    if let Some((left, right, condition, reverse)) = key_bounds {
+    if let Some((left, right, condition, asof_edge, reverse)) = key_bounds {
         let [left_props, right_props] = ctx.child_props else {
             unreachable!("join requires two child property entries");
         };
@@ -4639,18 +4781,26 @@ fn rewrite_equivalence_node(
                 (right, right_props),
                 (left, left_props),
                 condition.as_ref(),
-                true,
+                asof_edge,
+                KeyBoundFlags {
+                    reverse: true,
+                    allow_ineq,
+                    target_infallible: inputs[0],
+                },
                 scope,
-                inputs[0],
             )?
         } else {
             propagate_key_bounds(
                 (left, left_props),
                 (right, right_props),
                 condition.as_ref(),
-                false,
+                asof_edge,
+                KeyBoundFlags {
+                    reverse: false,
+                    allow_ineq,
+                    target_infallible: inputs[1],
+                },
                 scope,
-                inputs[1],
             )?
         };
         return Ok(Transformed {

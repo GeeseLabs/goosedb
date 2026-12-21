@@ -572,8 +572,8 @@ fn offline_versioned_filter_samples_accelerate_planning_and_invalidate_on_versio
     assert_eq!(store.total_reads(), 0);
     assert_ne!(cold_est.output.source(), Provenance::SampledFilter);
     assert!(
-        cold_est.output.costing_value() < 5_000.0,
-        "marginal independence should underestimate correlated 10% selectivity: {cold_est:?}"
+        cold_est.output.costing_value() < 10_000.0,
+        "marginal conjunctive backoff should still underestimate correlated 10% selectivity (~20k rows): {cold_est:?}"
     );
 
     // 2. Explicit offline collection populates the versioned cache (reads storage offline).
