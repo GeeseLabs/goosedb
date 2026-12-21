@@ -1,0 +1,243 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use goose_ir::BinaryOp;
+use goose_ir::ColumnId;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::LogicalPlan;
+use goose_ir::ScalarFunc;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_ir::SortExpr;
+use goose_ir::TableScanSpec;
+use goose_ir::binary;
+use goose_ir::col_ref;
+use goose_ir::lit;
+use goose_ir::next_column_id;
+use goose_ir::scalar_fn;
+use goose_ir::sum;
+use goose_optimizer::Optimizer;
+use goose_optimizer::TraceOptions;
+use goose_optimizer::rules::LimitPushdown;
+use goose_optimizer::rules::SubqueryDecorrelation;
+
+fn union_trace(volatile: bool) -> String {
+    let field = Field::new("x", DataType::Int64, false).with_id(ColumnId(3));
+    let key = if volatile {
+        scalar_fn(ScalarFunc::Random, vec![])
+    } else {
+        col_ref(&field)
+    };
+    let input = LogicalPlan::Union {
+        inputs: ["l", "r"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let field = Field::new("x", DataType::Int64, false).with_id(ColumnId(i as u32 + 1));
+                LogicalPlan::TableScan(TableScanSpec::new(name, Schema::new(vec![field])))
+            })
+            .collect(),
+        schema: Schema::new(vec![field]),
+    };
+    let plan = LogicalPlan::Limit {
+        input: Box::new(LogicalPlan::Sort {
+            input: Box::new(input),
+            exprs: vec![SortExpr::new(key, true, false)],
+        }),
+        skip: 0,
+        fetch: Some(1),
+    };
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("LimitPushdown");
+    let result = Optimizer::with_rules(vec![Box::new(LimitPushdown)], 1)
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors());
+    let pass = result
+        .trace
+        .iter()
+        .find(|p| p.rule_name == "LimitPushdown")
+        .unwrap();
+    let detail = pass.why_not.as_ref().unwrap_or(&pass.root_facts);
+    format!(
+        "{}{} changed={} {detail}\n{}",
+        result.initial_plan_tree, pass.rule_name, pass.changed, result.final_plan_tree
+    )
+}
+
+#[test]
+fn top_n_only_repeats_deterministic_keys() {
+    insta::assert_snapshot!(union_trace(false), @r"
+    Limit: skip=0, fetch=Some(1)
+    └─ Sort: [x ASC NULLS LAST]
+       └─ UnionAll
+          ├─ TableScan: l projection=[*]
+          └─ TableScan: r projection=[*]
+    LimitPushdown changed=true rows=0..=1, order=[x ASC NULLS LAST]
+    Limit: skip=0, fetch=Some(1)
+    └─ Sort: [x ASC NULLS LAST]
+       └─ UnionAll
+          ├─ Limit: skip=0, fetch=Some(1)
+          │  └─ Sort: [x ASC NULLS LAST]
+          │     └─ TableScan: l projection=[*]
+          └─ Limit: skip=0, fetch=Some(1)
+             └─ Sort: [x ASC NULLS LAST]
+                └─ TableScan: r projection=[*]
+    ");
+    insta::assert_snapshot!(union_trace(true), @r"
+    Limit: skip=0, fetch=Some(1)
+    └─ Sort: [RANDOM() ASC NULLS LAST]
+       └─ UnionAll
+          ├─ TableScan: l projection=[*]
+          └─ TableScan: r projection=[*]
+    LimitPushdown changed=false 1 Limit node(s) already at lowest valid pushdown boundary
+    Limit: skip=0, fetch=Some(1)
+    └─ Sort: [RANDOM() ASC NULLS LAST]
+       └─ UnionAll
+          ├─ TableScan: l projection=[*]
+          └─ TableScan: r projection=[*]
+    ");
+}
+
+fn correlated_sum_subquery_plan(inner_source: LogicalPlan, divide_sum: bool) -> LogicalPlan {
+    let outer_id = Field::new("id", DataType::Int64, false).with_id(next_column_id());
+    let outer = LogicalPlan::TableScan(TableScanSpec::new(
+        "dim",
+        Schema::new(vec![outer_id.clone()]),
+    ));
+
+    let inner_schema = inner_source.schema();
+    let k_field = inner_schema.field(0).clone();
+    let v_field = inner_schema.field(1).clone();
+
+    let filtered = LogicalPlan::Filter {
+        input: Box::new(inner_source),
+        predicate: binary(
+            col_ref(&k_field),
+            BinaryOp::Eq,
+            Expr::OuterColumn {
+                id: outer_id.column_id(),
+                qualifier: None,
+                name: outer_id.name.clone(),
+                data_type: DataType::Int64,
+                nullable: false,
+                depth: 1,
+            },
+        ),
+    };
+    let sum_field = Field::new("s", DataType::Int64, true).with_id(next_column_id());
+    let agg = LogicalPlan::Aggregate {
+        input: Box::new(filtered),
+        group_exprs: vec![],
+        aggr_exprs: vec![sum(col_ref(&v_field))],
+        grouping_sets: vec![],
+        default_groups: vec![],
+        schema: Schema::new(vec![sum_field.clone()]),
+    };
+    let sub_plan = if divide_sum {
+        let div_field = Field::new("q", DataType::Float64, true).with_id(next_column_id());
+        LogicalPlan::Project {
+            input: Box::new(agg),
+            exprs: vec![binary(lit(10.0_f64), BinaryOp::Div, col_ref(&sum_field))],
+            schema: Schema::new(vec![div_field]),
+        }
+    } else {
+        agg
+    };
+    let out_sub_field = Field::new("res", sub_plan.schema().field(0).data_type.clone(), true)
+        .with_id(next_column_id());
+    LogicalPlan::Project {
+        input: Box::new(outer),
+        exprs: vec![col_ref(&outer_id), Expr::ScalarSubquery(Box::new(sub_plan))],
+        schema: Schema::new(vec![outer_id, out_sub_field]),
+    }
+}
+
+fn decorrelate(plan: LogicalPlan) -> LogicalPlan {
+    Optimizer::with_rules(vec![Box::new(SubqueryDecorrelation)], 1)
+        .optimize(plan)
+        .unwrap()
+}
+
+#[test]
+fn table_scan_sum_subquery_decorrelates_without_guarded_domain() {
+    let fact = LogicalPlan::TableScan(TableScanSpec::new(
+        "fact",
+        Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(next_column_id()),
+            Field::new("qty", DataType::Int64, false).with_id(next_column_id()),
+        ]),
+    ));
+    let optimized = decorrelate(correlated_sum_subquery_plan(fact, false));
+    let tree = optimized.display_tree();
+    assert!(
+        !tree.contains("WithCtes"),
+        "ordinary TableScan SUM(int64) subquery must not force guarded domain CTE:\n{tree}"
+    );
+}
+
+#[test]
+fn table_scan_post_agg_fallible_keeps_guarded_domain() {
+    let fact = LogicalPlan::TableScan(TableScanSpec::new(
+        "fact",
+        Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(next_column_id()),
+            Field::new("qty", DataType::Int64, false).with_id(next_column_id()),
+        ]),
+    ));
+    let optimized = decorrelate(correlated_sum_subquery_plan(fact, true));
+    let tree = optimized.display_tree();
+    assert!(
+        tree.contains("WithCtes"),
+        "post-aggregate fallible expression `10 / SUM(qty)` must keep guarded domain CTE:\n{tree}"
+    );
+}
+
+#[test]
+fn values_sum_overflow_guards_domain_while_safe_values_skips_guard() {
+    let make_values = |rows: Vec<Vec<ScalarValue>>| LogicalPlan::Values {
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(next_column_id()),
+            Field::new("v", DataType::Int64, false).with_id(next_column_id()),
+        ]),
+        rows,
+    };
+
+    let overflowing = make_values(vec![
+        vec![ScalarValue::Int64(1), ScalarValue::Int64(1)],
+        vec![ScalarValue::Int64(2), ScalarValue::Int64(i64::MAX)],
+        vec![ScalarValue::Int64(2), ScalarValue::Int64(1)],
+    ]);
+    let overflow_tree =
+        decorrelate(correlated_sum_subquery_plan(overflowing, false)).display_tree();
+    assert!(
+        overflow_tree.contains("WithCtes"),
+        "Values literal SUM exceeding i64::MAX must keep guarded domain CTE:\n{overflow_tree}"
+    );
+
+    let safe = make_values(vec![
+        vec![ScalarValue::Int64(1), ScalarValue::Int64(1)],
+        vec![ScalarValue::Int64(2), ScalarValue::Int64(2)],
+    ]);
+    let safe_tree = decorrelate(correlated_sum_subquery_plan(safe, false)).display_tree();
+    assert!(
+        !safe_tree.contains("WithCtes"),
+        "Values literal SUM statically bounded within i64 must skip guarded domain CTE:\n{safe_tree}"
+    );
+}

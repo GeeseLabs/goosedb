@@ -181,6 +181,10 @@ fn push(
             exprs,
             schema,
         } => {
+            let source = input.schema_ref();
+            if !exprs.iter().all(|e| total(e, &source)) {
+                return None;
+            }
             let keys = translate(schema, &|i| {
                 let src = exprs.get(i)?;
                 matches!(src, Expr::Column { .. }).then(|| src.clone())
@@ -191,7 +195,7 @@ fn push(
             // Pulling a non-widening column-only projection above a membership join never
             // avoids expression computation and widens the probe payload (fighting
             // `FinalProjectionPruning`).
-            let pure_columns = exprs.len() <= input.schema_ref().len()
+            let pure_columns = exprs.len() <= source.len()
                 && exprs.iter().all(|e| matches!(e, Expr::Column { .. }));
             if pure_columns {
                 return None;

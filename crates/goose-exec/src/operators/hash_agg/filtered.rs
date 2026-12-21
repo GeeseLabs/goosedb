@@ -473,7 +473,8 @@ fn predicate_mask<'a>(
         (Some(a), Some(b)) => std::ptr::eq(a, b),
         _ => false,
     };
-    if same_mask
+    let cacheable = same_mask && expr.is_deterministic_scalar();
+    if cacheable
         && let Some((_, mask)) = ctx
             .masks
             .iter()
@@ -503,7 +504,7 @@ fn predicate_mask<'a>(
         } else {
             predicate_mask(right, Some(&left_mask), ctx, cr)?
         };
-        if same_mask {
+        if cacheable {
             ctx.masks.push((expr, mask.clone()));
         }
         return Ok(mask);
@@ -523,7 +524,7 @@ fn predicate_mask<'a>(
         };
         if let Some(result) = evaluated {
             let mask = result?;
-            if same_mask {
+            if cacheable {
                 ctx.masks.push((expr, mask.clone()));
             }
             return Ok(mask);
@@ -537,7 +538,7 @@ fn predicate_mask<'a>(
     } else {
         strict_selection_with_active(expr, ctx.batch, active)?
     };
-    if same_mask {
+    if cacheable {
         ctx.masks.push((expr, mask.clone()));
     }
     Ok(mask)
@@ -551,6 +552,9 @@ fn eval_cached_arg<'a>(
     specs: &'a [AggSpec],
     earlier: &[Argument],
 ) -> exn::Result<Vector, ExecError> {
+    if !e.is_deterministic_scalar() {
+        return crate::expr_eval::eval_expr_with_active(e, batch, active);
+    }
     if let Some((_, value)) = cache.iter().find(|(key, _)| same_physical_expr(key, e)) {
         return Ok(value.clone());
     }

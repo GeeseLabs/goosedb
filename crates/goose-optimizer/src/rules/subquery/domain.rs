@@ -17,12 +17,15 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::CteDef;
+use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::binary;
@@ -54,80 +57,293 @@ pub fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
     }
 }
 
-/// Whether the subquery can fail while reading an inner row before aggregation
-/// reduces the rows to groups. Only the inputs of an aggregate function count, and
-/// constant subexpressions are folded first. Expressions on the unary operators
-/// directly above an aggregate see finished groups and are not checked. The
-/// cardinality check of a nested scalar subquery can fail for any probe row.
-fn reads_rows_fallibly(plan: &LogicalPlan) -> bool {
-    /// Returns whether `plan` reads rows fallibly and whether its output rows are
-    /// the groups of an aggregate.
-    #[stacksafe::stacksafe]
-    fn walk(plan: &LogicalPlan) -> (bool, bool) {
-        let children = plan.children();
-        let results: Vec<_> = children.iter().map(|child| walk(child)).collect();
-        let below = results.iter().any(|(fallible, _)| *fallible);
-        let schema = match children.as_slice() {
-            [one] => one.schema(),
-            [left, right] => left.schema().merge(&right.schema()),
-            _ => plan.schema(),
+// A narrow decimal SUM can fit even at the maximum row count. Keep the
+// proven bound for arithmetic on the result when evaluating post-aggregate expressions.
+fn sum_bound(expr: &Expr, max_rows: u64) -> Option<goose_ir::properties::NumericBound> {
+    let Expr::Aggregate {
+        func: AggFunc::Sum,
+        args,
+        data_type,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    goose_ir::properties::sum_bound(&args.first()?.get_type(), data_type, max_rows)
+}
+
+/// Returns a statically proven finite upper bound on the number of rows produced by
+/// `plan` when the subtree is backed by literal `Values` relations. Unknown-cardinality
+/// scans (`TableScan`, `CteRef`, joins over unknown inputs) return `None`.
+#[stacksafe::stacksafe]
+fn static_row_upper_bound(plan: &LogicalPlan) -> Option<u64> {
+    match plan {
+        LogicalPlan::Values { rows, .. } => Some(rows.len() as u64),
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Sort { input, .. } => static_row_upper_bound(input),
+        LogicalPlan::Limit { input, fetch, .. } => {
+            let base = static_row_upper_bound(input)?;
+            Some(fetch.map_or(base, |f| base.min(f as u64)))
+        }
+        LogicalPlan::Union { inputs, .. } => inputs.iter().try_fold(0u64, |acc, child| {
+            acc.checked_add(static_row_upper_bound(child)?)
+        }),
+        LogicalPlan::Aggregate {
+            input, group_exprs, ..
+        } => {
+            if group_exprs.is_empty() {
+                Some(1)
+            } else {
+                static_row_upper_bound(input)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Resolves an expression over a `Values`-backed unary chain to its exact literal values.
+#[stacksafe::stacksafe]
+fn resolve_values_literals(plan: &LogicalPlan, expr: &Expr) -> Option<Vec<ScalarValue>> {
+    match plan {
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. } => resolve_values_literals(input, expr),
+        LogicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => match expr {
+            Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } => {
+                let slot = schema.resolve_column(*id, qualifier.as_deref(), name)?;
+                resolve_values_literals(input, exprs.get(slot)?)
+            }
+            Expr::Literal(val) => Some(vec![val.clone(); static_row_upper_bound(input)? as usize]),
+            Expr::Cast {
+                expr: inner,
+                data_type,
+            } => resolve_values_literals(input, inner)?
+                .into_iter()
+                .map(|v| v.cast_to(data_type).ok())
+                .collect(),
+            _ => None,
+        },
+        LogicalPlan::Values { schema, rows } => match expr {
+            Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } => {
+                let slot = schema.resolve_column(*id, qualifier.as_deref(), name)?;
+                rows.iter().map(|row| row.get(slot).cloned()).collect()
+            }
+            Expr::Literal(val) => Some(vec![val.clone(); rows.len()]),
+            Expr::Cast {
+                expr: inner,
+                data_type,
+            } => resolve_values_literals(plan, inner)?
+                .into_iter()
+                .map(|v| v.cast_to(data_type).ok())
+                .collect(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn literal_values_sum_may_overflow(values: &[ScalarValue], output_type: &DataType) -> bool {
+    match output_type {
+        DataType::Float64 => false,
+        DataType::Int64 => {
+            let (mut pos, mut neg) = (0_i128, 0_i128);
+            for v in values {
+                let n = match v {
+                    ScalarValue::Null(_) => continue,
+                    ScalarValue::Int8(x) => i128::from(*x),
+                    ScalarValue::Int16(x) => i128::from(*x),
+                    ScalarValue::Int32(x) => i128::from(*x),
+                    ScalarValue::Int64(x) => i128::from(*x),
+                    _ => return true,
+                };
+                if n > 0 {
+                    pos = pos.saturating_add(n);
+                } else {
+                    neg = neg.saturating_add(n);
+                }
+            }
+            pos > i128::from(i64::MAX) || neg < i128::from(i64::MIN)
+        }
+        DataType::UInt64 => {
+            let mut pos = 0_u128;
+            for v in values {
+                let n = match v {
+                    ScalarValue::Null(_) => continue,
+                    ScalarValue::UInt8(x) => u128::from(*x),
+                    ScalarValue::UInt16(x) => u128::from(*x),
+                    ScalarValue::UInt32(x) => u128::from(*x),
+                    ScalarValue::UInt64(x) => u128::from(*x),
+                    _ => return true,
+                };
+                pos = pos.saturating_add(n);
+            }
+            pos > u128::from(u64::MAX)
+        }
+        DataType::Decimal(out_p, out_s) => {
+            let Some(max_mag) = 10_i128.checked_pow(u32::from(*out_p)).map(|v| v - 1) else {
+                return true;
+            };
+            let (mut pos, mut neg) = (0_i128, 0_i128);
+            for v in values {
+                let n = match v {
+                    ScalarValue::Null(_) => continue,
+                    ScalarValue::Decimal128(x, _, s) if s == out_s => *x,
+                    _ => return true,
+                };
+                if n > 0 {
+                    pos = pos.saturating_add(n);
+                } else {
+                    neg = neg.saturating_add(n);
+                }
+            }
+            pos > max_mag || neg < -max_mag
+        }
+        _ => true,
+    }
+}
+
+/// Returns `true` only when a `SUM` aggregate over a statically bounded input (such as a
+/// `Values` literal relation) has concrete static evidence that finalizing the sum can
+/// overflow its output type. Unknown-cardinality scans (`TableScan`) return `false` so
+/// standard correlated `SUM` subqueries keep direct equi-join decorrelation and
+/// `GroupedMembership` rewrites.
+fn sum_may_overflow_statically(agg: &Expr, input: &LogicalPlan, input_schema: &Schema) -> bool {
+    let Expr::Aggregate {
+        func: AggFunc::Sum,
+        args,
+        data_type,
+        ..
+    } = agg
+    else {
+        return false;
+    };
+    if *data_type == DataType::Float64 {
+        return false;
+    }
+    let Some(max_rows) = static_row_upper_bound(input) else {
+        return false;
+    };
+    if max_rows <= 1 {
+        return false;
+    }
+    let Some(arg) = args.first() else {
+        return false;
+    };
+    let arg_ty = arg
+        .data_type(input_schema)
+        .unwrap_or_else(|_| arg.get_type());
+    if goose_ir::properties::sum_bound(&arg_ty, data_type, max_rows).is_some() {
+        return false;
+    }
+    match resolve_values_literals(input, arg) {
+        Some(values) => literal_values_sum_may_overflow(&values, data_type),
+        None => true,
+    }
+}
+
+/// Extra bindings can fail while reading rows, finalizing a statically overflow-prone
+/// aggregate (e.g. a `Values` literal `SUM` exceeding `i64::MAX`), or evaluating fallible
+/// expressions on the finished groups (e.g. `10 / SUM(v)` or narrowing `CAST`).
+#[stacksafe::stacksafe]
+fn requires_guarded_domain(plan: &LogicalPlan) -> bool {
+    let children = plan.children();
+    if children.iter().any(|child| requires_guarded_domain(child)) {
+        return true;
+    }
+    let schema = match children.as_slice() {
+        [one] => one.schema(),
+        [left, right] => left.schema().merge(&right.schema()),
+        _ => plan.schema(),
+    };
+    let column_bound = |slot: usize| {
+        let [
+            LogicalPlan::Aggregate {
+                input, aggr_exprs, ..
+            },
+        ] = children.as_slice()
+        else {
+            return None;
         };
-        let fallible = |e: &Expr| {
-            let folded = crate::rules::constant_folding::fold_expr(e.clone(), &schema)
-                .map_or_else(|_| e.clone(), |folded| folded.data);
-            !folded.is_infallible_with(Some(&schema), true, &goose_function::scalar_is_total, None)
-        };
-        if let LogicalPlan::Aggregate {
+        let index = slot.checked_sub(schema.len() - aggr_exprs.len())?;
+        let max_rows = static_row_upper_bound(input).unwrap_or(u64::MAX);
+        sum_bound(aggr_exprs.get(index)?, max_rows)
+    };
+    let fallible = |e: &Expr| {
+        let folded = crate::rules::constant_folding::fold_expr(e.clone(), &schema)
+            .map_or_else(|_| e.clone(), |folded| folded.data);
+        !folded.is_infallible_with(
+            Some(&schema),
+            true,
+            &goose_function::scalar_is_total,
+            Some((true, Some(&column_bound))),
+        )
+    };
+    match plan {
+        LogicalPlan::Aggregate {
+            input,
             group_exprs,
             aggr_exprs,
             ..
-        } = plan
-        {
-            let own = group_exprs.iter().any(fallible)
-                || aggr_exprs.iter().any(|agg| match agg {
-                    Expr::Aggregate {
-                        args,
-                        filter,
-                        order_by,
-                        ..
-                    } => args
-                        .iter()
-                        .chain(filter.as_deref())
-                        .chain(order_by.iter().map(|key| &key.expr))
-                        .any(fallible),
-                    other => fallible(other),
-                });
-            return (below || own, true);
+        } => {
+            group_exprs.iter().any(fallible)
+                || aggr_exprs.iter().any(|agg| {
+                    if matches!(
+                        agg,
+                        Expr::Aggregate {
+                            func: AggFunc::Avg,
+                            ..
+                        }
+                    ) || (matches!(
+                        agg,
+                        Expr::Aggregate {
+                            func: AggFunc::Sum,
+                            ..
+                        }
+                    ) && !sum_may_overflow_statically(agg, input, &schema))
+                    {
+                        agg.any_child(fallible)
+                    } else {
+                        fallible(agg)
+                    }
+                })
         }
-        if let [(_, true)] = results.as_slice() {
-            return (below, true);
+        LogicalPlan::Filter { predicate, .. } => fallible(predicate),
+        LogicalPlan::Project { exprs, .. } => exprs.iter().any(fallible),
+        LogicalPlan::Join {
+            kind, condition, ..
+        } => {
+            kind.schema_join_type() == JoinType::Single
+                || condition.as_ref().is_some_and(fallible)
+                || kind
+                    .as_mark_in()
+                    .is_some_and(|s| fallible(&s.left_expr) || fallible(&s.right_expr))
+                || kind
+                    .as_asof()
+                    .is_some_and(|s| fallible(&s.left_time) || fallible(&s.right_time))
         }
-        let own = match plan {
-            LogicalPlan::Filter { predicate, .. } => fallible(predicate),
-            LogicalPlan::Project { exprs, .. } => exprs.iter().any(fallible),
-            LogicalPlan::Join {
-                kind, condition, ..
-            } => {
-                kind.schema_join_type() == JoinType::Single
-                    || condition.as_ref().is_some_and(fallible)
-                    || kind
-                        .as_mark_in()
-                        .is_some_and(|s| fallible(&s.left_expr) || fallible(&s.right_expr))
-                    || kind
-                        .as_asof()
-                        .is_some_and(|s| fallible(&s.left_time) || fallible(&s.right_time))
-            }
-            LogicalPlan::Sort { exprs, .. } => exprs.iter().any(|key| fallible(&key.expr)),
-            LogicalPlan::TableScan(spec) => spec.filters.iter().any(fallible),
-            LogicalPlan::Window { window_exprs, .. } => window_exprs
-                .iter()
-                .flat_map(|w| w.expressions())
-                .any(fallible),
-            other => other.any_direct_expr(&mut |e| fallible(e)),
-        };
-        (below || own, false)
+        LogicalPlan::Sort { exprs, .. } => exprs.iter().any(|key| fallible(&key.expr)),
+        LogicalPlan::TableScan(spec) => spec.filters.iter().any(fallible),
+        LogicalPlan::Window { window_exprs, .. } => window_exprs
+            .iter()
+            .flat_map(|w| w.expressions())
+            .any(fallible),
+        other => other.any_direct_expr(&mut |e| fallible(e)),
     }
-    walk(plan).0
 }
 
 #[stacksafe::stacksafe]
@@ -200,9 +416,7 @@ impl Rewrite {
             return super::dependent::DependentJoin::new(source, &inner, self)?
                 .eliminate(inner, self);
         }
-        // Restricting fallible row-level work to the outer bindings keeps an inner
-        // row or group that no outer row selects from raising an error.
-        let fallible = reads_rows_fallibly(&inner);
+        let fallible = requires_guarded_domain(&inner);
         if guard.is_none() && !fallible && !needs_domain(&inner, false) {
             return self.pull(inner, outputs);
         }

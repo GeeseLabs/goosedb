@@ -1257,7 +1257,7 @@ impl NumericAcc {
                         if counts[i] == 0 {
                             0.0
                         } else {
-                            sums[i] as f64 / counts[i] as f64
+                            DecimalAverage::int_value(sums[i], counts[i])
                         }
                     })
                     .collect();

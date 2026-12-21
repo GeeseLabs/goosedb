@@ -55,11 +55,70 @@ impl DecimalAverage {
             .map_or(ScalarValue::Null(DataType::Float64), ScalarValue::Float64)
     }
 
+    /// Single-rounded average of a nonempty integer group.
+    #[inline]
+    pub fn int_value(sum: i128, count: u64) -> f64 {
+        let magnitude = sum.unsigned_abs();
+        if magnitude <= (1u128 << f64::MANTISSA_DIGITS) && count <= (1u64 << f64::MANTISSA_DIGITS) {
+            return sum as f64 / count as f64;
+        }
+        let count = u128::from(count);
+        let value = Self::rounded_magnitude(magnitude / count, magnitude % count, count, 1);
+        if sum < 0 { -value } else { value }
+    }
+
     pub fn value(&self) -> Option<f64> {
         if self.count == 0 {
             return None;
         }
-        Some(self.total.coefficient() / (self.count as f64 * 10f64.powi(self.scale.into())))
+        // Divide the two radix limbs by count, retaining the fractional
+        // coefficient. The carried remainder times 10^19 fits in u128.
+        let (low, high) = self.total.parts();
+        let negative = low < 0 || high < 0;
+        let count = u128::from(self.count);
+        let radix = WideDecimal::RADIX;
+        let high = high.unsigned_abs();
+        let tail = (high % count) * radix + low.unsigned_abs();
+        let whole = (high / count) * radix + tail / count;
+        let fraction = tail % count;
+        if fraction == 0 {
+            let coefficient = whole as i128;
+            return Some(goose_ir::decimal::to_f64(
+                if negative { -coefficient } else { coefficient },
+                self.scale,
+            ));
+        }
+
+        let scale = 10u128.pow(self.scale as u32);
+        let value = Self::rounded_magnitude(whole, fraction, count, scale);
+        Some(if negative { -value } else { value })
+    }
+
+    // Binary long division with the remainder stored as two digits,
+    // (rest + fraction / count) / scale. Each digit fits even doubled.
+    fn rounded_magnitude(whole: u128, mut fraction: u128, count: u128, scale: u128) -> f64 {
+        let mut bits = whole / scale;
+        let mut rest = whole % scale;
+        if rest == 0 && fraction == 0 {
+            return bits as f64;
+        }
+        let mut shift = 0;
+        while bits < 1 << (f64::MANTISSA_DIGITS + 1) {
+            fraction *= 2;
+            rest = rest * 2 + u128::from(fraction >= count);
+            if fraction >= count {
+                fraction -= count;
+            }
+            bits = bits * 2 + u128::from(rest >= scale);
+            if rest >= scale {
+                rest -= scale;
+            }
+            shift += 1;
+        }
+        // Keep a guard bit and a sticky bit so the integer conversion rounds
+        // ties to even exactly once. Scaling by a power of two is exact.
+        bits |= u128::from(rest != 0 || fraction != 0);
+        bits as f64 * 2f64.powi(-shift)
     }
 }
 
@@ -533,7 +592,7 @@ impl AggSlot {
                 if *count == 0 {
                     ScalarValue::Null(DataType::Float64)
                 } else {
-                    ScalarValue::Float64(*sum as f64 / (*count as f64))
+                    ScalarValue::Float64(DecimalAverage::int_value(*sum, *count))
                 }
             }
             Self::Avg { sum, count } => {

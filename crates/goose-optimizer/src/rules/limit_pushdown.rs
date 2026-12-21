@@ -261,6 +261,9 @@ fn push_order(
     memo: &mut PlanMemo,
     scope: ScopeId,
 ) -> bool {
+    if keys.iter().any(|key| !key.expr.is_deterministic_scalar()) {
+        return false;
+    }
     let mut keys = std::borrow::Cow::Borrowed(keys);
     loop {
         let mapped = match child {

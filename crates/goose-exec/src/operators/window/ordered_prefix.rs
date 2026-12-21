@@ -48,6 +48,7 @@ use super::PreparedWindow;
 use super::frames;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
+use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::WideDecimal;
 use crate::pool::MorselThreadPool;
 
@@ -469,10 +470,13 @@ fn finalize_f64_exact(acc: ExactAcc, kind: PrefixKind) -> Option<f64> {
         return None;
     }
     match kind {
-        PrefixKind::AvgInt => Some(acc.integer as f64 / acc.count as f64),
-        PrefixKind::AvgDecimal { scale } => {
-            Some(acc.decimal.coefficient() / (acc.count as f64 * 10f64.powi(i32::from(scale))))
+        PrefixKind::AvgInt => Some(DecimalAverage::int_value(acc.integer, acc.count as u64)),
+        PrefixKind::AvgDecimal { scale } => DecimalAverage {
+            total: acc.decimal,
+            count: acc.count as u64,
+            scale,
         }
+        .value(),
         _ => unreachable!("finalize_f64_exact called for {kind:?}"),
     }
 }
