@@ -13,6 +13,10 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::hash::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -654,8 +658,22 @@ impl AdaptiveParquetWriter {
                 "Cannot finish a failed Parquet upload"
             ))
         }
+        if self.parallel.is_some() {
+            let parallel::Output::Remote(mut writer) = self.finish_parallel()? else {
+                unreachable!("remote upload")
+            };
+            let metadata = writer
+                .finish()
+                .map_err(crate::parquet_writer::write_error)?;
+            let uri = crate::parquet_writer::ObjectWriter::complete(writer.inner_mut())?;
+            return Ok((
+                uri,
+                self.build_summary(PathBuf::new(), writer.bytes_written() as u64),
+                metadata,
+            ));
+        }
         if self.writer.is_none() {
-            self.initialize_writer()?;
+            self.initialize_writer(None)?;
         }
         let Some(ActiveAdaptiveArrowWriter::Remote(mut writer)) = self.writer.take() else {
             unreachable!("remote upload")
@@ -765,7 +783,7 @@ impl AdaptiveParquetWriter {
         let rb = to_record_batch(&self.arrow_schema, &compact)?;
         let res = (|| {
             if self.writer.is_none() {
-                self.initialize_writer()?;
+                self.initialize_writer(Some(&compact))?;
             }
             let writer = self.writer.as_mut().expect("writer initialized");
             // The native byte limit learns the row width from buffered rows. A leading
@@ -815,7 +833,53 @@ impl AdaptiveParquetWriter {
         }
     }
 
-    fn initialize_writer(&mut self) -> exn::Result<(), IoError> {
+    // Sample once, before the file properties are frozen. Keep only hashes,
+    // so a batch with large binary keys cannot pin a second copy of its data.
+    fn properties_for(&self, sample: Option<&RowVector>) -> exn::Result<WriterProperties, IoError> {
+        let props = self.plan.to_writer_properties()?;
+        let Some(batch) =
+            sample.filter(|b| b.num_rows >= 64 && self.plan.profile != EncoderProfile::FastQuery)
+        else {
+            return Ok(props);
+        };
+        let rows = batch.num_rows.min(256);
+        // At the default 5% error rate the bitset takes at most two bytes
+        // per key after rounding. Bound total filter space across wide schemas.
+        let budget = self.bounded_work_bytes.map_or(8 << 20, |n| n / 16);
+        let ndv = self
+            .plan
+            .chosen_row_group_rows
+            .min(budget / self.schema.len().max(1) / 2);
+        if ndv < 64 {
+            return Ok(props);
+        }
+        let mut builder = parquet::file::properties::WriterPropertiesBuilder::from(props)
+            .set_bloom_filter_for_dictionary_encoded_chunks(true);
+        let mut seen = HashSet::with_capacity(rows);
+        for (field, column) in self.schema.fields.iter().zip(&batch.columns) {
+            if !field.data_type.is_integer()
+                && !matches!(field.data_type, DataType::Utf8 | DataType::Binary)
+            {
+                continue;
+            }
+            seen.clear();
+            for i in 0..rows {
+                let row = i * batch.num_rows / rows;
+                if !column.is_null(row) {
+                    let mut h = DefaultHasher::new();
+                    column.get_scalar(row).hash(&mut h);
+                    seen.insert(h.finish());
+                }
+            }
+            if seen.len() * 2 >= rows {
+                let path = ColumnPath::from(field.name.clone());
+                builder = builder.set_column_bloom_filter_max_ndv(path, ndv as u64);
+            }
+        }
+        Ok(builder.build())
+    }
+
+    fn initialize_writer(&mut self, sample: Option<&RowVector>) -> exn::Result<(), IoError> {
         if let Some(work_bytes) = self.bounded_work_bytes {
             // Page indexes can retain one more set of variable statistics per page until
             // close. Bounded writers keep row-group pruning and use bounded footer statistics.
@@ -839,7 +903,7 @@ impl AdaptiveParquetWriter {
                 }
             }
         }
-        let mut props = self.plan.to_writer_properties()?;
+        let mut props = self.properties_for(sample)?;
         if self.bounded_work_bytes.is_none() && self.config.row_group_rows_override.is_none() {
             // Actual variable-width values can exceed the nominal schema width by orders of
             // magnitude.
@@ -960,11 +1024,12 @@ impl AdaptiveParquetWriter {
                     .map_err(|e| IoError::transport(format!("Cannot stat Parquet output: {e}")))?
                     .len(),
                 parallel::Output::Memory(data) => data.len() as u64,
+                parallel::Output::Remote(_) => unreachable!("remote uploads use finish_remote"),
             };
             return Ok(self.build_summary(self.path().to_owned(), bytes));
         }
         if self.writer.is_none() {
-            self.initialize_writer()?;
+            self.initialize_writer(None)?;
         }
         let writer = self.writer.take().expect("writer initialized");
         let (path, bytes_written) = match (writer, &self.target) {
@@ -1018,7 +1083,7 @@ impl AdaptiveParquetWriter {
             return Ok((data, summary));
         }
         if self.writer.is_none() {
-            self.initialize_writer()?;
+            self.initialize_writer(None)?;
         }
         let ActiveAdaptiveArrowWriter::Memory(w) = self.writer.take().expect("writer initialized")
         else {

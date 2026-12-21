@@ -1687,7 +1687,6 @@ impl DriverSinkWriter {
         batch: &RowVector,
     ) -> exn::Result<Option<goose_vector::SinkEncodeTask>, IoError> {
         if self.memory_reservations.is_some()
-            || self.remote_store.is_some()
             || self.custom_driver.is_some()
             || !self.config.is_single_parquet_file()
         {

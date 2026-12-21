@@ -29,11 +29,13 @@ use super::*;
 use crate::local_io::AdmittedFile;
 
 pub(super) enum Output {
+    Remote(Box<SerializedFileWriter<crate::parquet_writer::Upload>>),
     File(AdmittedFile),
     Memory(Vec<u8>),
 }
 
 enum GroupFile {
+    Remote(SerializedFileWriter<crate::parquet_writer::Upload>),
     File(SerializedFileWriter<AdmittedFile>),
     Memory(SerializedFileWriter<Vec<u8>>),
 }
@@ -95,6 +97,7 @@ impl Ticket {
             ));
         }
         match &mut state.file {
+            GroupFile::Remote(f) => append(f, chunks),
             GroupFile::File(f) => append(f, chunks),
             GroupFile::Memory(f) => append(f, chunks),
         }
@@ -121,8 +124,9 @@ impl ParallelGroups {
         rows_per_group: usize,
     ) -> exn::Result<Self, IoError> {
         let (file, factory) = match writer {
-            ActiveAdaptiveArrowWriter::Remote(_) => {
-                unreachable!("remote uploads serialize row groups")
+            ActiveAdaptiveArrowWriter::Remote(w) => {
+                let (w, f) = w.into_serialized_writer().map_err(parquet_error)?;
+                (GroupFile::Remote(w), f)
             }
             ActiveAdaptiveArrowWriter::File(w) => {
                 let (w, f) = w.into_serialized_writer().map_err(parquet_error)?;
@@ -227,7 +231,7 @@ impl AdaptiveParquetWriter {
             }
             self.parallel = Some(ParallelGroups::new(
                 self.arrow_schema.clone(),
-                self.open_writer(self.plan.to_writer_properties()?)?,
+                self.open_writer(self.properties_for(Some(batch))?)?,
                 self.plan.chosen_row_group_rows,
             )?);
         }
@@ -278,6 +282,7 @@ impl AdaptiveParquetWriter {
             exn::bail!(IoError::data_corruption("Incomplete Parquet row groups"));
         }
         match state.file {
+            GroupFile::Remote(f) => Ok(Output::Remote(Box::new(f))),
             GroupFile::File(f) => f.into_inner().map(Output::File),
             GroupFile::Memory(f) => f.into_inner().map(Output::Memory),
         }

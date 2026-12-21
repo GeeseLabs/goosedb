@@ -54,10 +54,11 @@ pub(crate) fn write_error(error: parquet::errors::ParquetError) -> IoError {
 
 pub(crate) const PART_BYTES: usize = 8 << 20;
 const OUTPUT_BUFFER: usize = 64 << 10;
-/// One part retained for a possible single PUT, one being assembled, and the encoder buffer.
-pub(crate) const UPLOAD_BYTES: usize = 2 * PART_BYTES + OUTPUT_BUFFER;
+const UPLOAD_CONCURRENCY: usize = 4;
+/// In-flight parts, a pending part, the next input slice and the encoder buffer.
+pub(crate) const UPLOAD_BYTES: usize = (UPLOAD_CONCURRENCY + 2) * PART_BYTES + OUTPUT_BUFFER;
 
-/// Keep at most one part in flight. Dropping an unfinished attempt aborts multipart uploads.
+/// Dropping an unfinished attempt aborts multipart uploads.
 pub(crate) struct ObjectWriter {
     wait: Option<goose_vector::source::SinkIoWait>,
     _reservation: Option<goose_vector::SinkMemoryReservation>,
@@ -103,7 +104,7 @@ impl ObjectWriter {
         let st = store.clone();
         let uri = key.clone();
         let writer = wait_for_upload(wait, async move {
-            st.staged_writer(&uri, PART_BYTES, exclusive, cancelled)
+            st.staged_writer(&uri, PART_BYTES, UPLOAD_CONCURRENCY, exclusive, cancelled)
                 .await
         })?;
         Ok(Self::buffered(store, key, writer, wait, reservation))
@@ -263,7 +264,10 @@ impl StreamingParquetWriter {
             .build();
         let st = store.clone();
         let uri = key.clone();
-        let writer = crate::run_io(async move { st.segment_writer(&uri, PART_BYTES, 1).await })?;
+        let writer = crate::run_io(async move {
+            st.segment_writer(&uri, PART_BYTES, UPLOAD_CONCURRENCY)
+                .await
+        })?;
         let upload = ObjectWriter::buffered(store, key, writer, None, None);
         let writer =
             ArrowWriter::try_new(upload, arrow_schema.clone(), Some(props)).map_err(write_error)?;

@@ -1044,6 +1044,7 @@ fn gather_payload_column_from_chunk(
             return Ok(None);
         };
 
+        let parsed = super::packed::unpack(parsed, col_meta, &mut scratch.plain_buf)?;
         match parsed.encoding {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                 let (bit_width, rle_data) = match parsed.values_buf.split_first() {
@@ -1429,7 +1430,8 @@ fn gather_payload_column_from_chunk(
                         continue;
                     }
                     if *dt == DataType::Utf8
-                        && parsed.encoding == Encoding::PLAIN
+                        && col_meta.column_type() == PhysicalType::BYTE_ARRAY
+                        && page.page_enc == Encoding::PLAIN
                         && compression != Compression::UNCOMPRESSED
                         && page.is_comp
                         && subset.is_none()

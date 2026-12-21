@@ -1116,7 +1116,10 @@ pub fn dictionary_may_match(
     let mut guard = ScratchGuard::acquire();
     if !matches!(
         col_meta.compression(),
-        Compression::UNCOMPRESSED | Compression::SNAPPY | Compression::ZSTD(_)
+        Compression::UNCOMPRESSED
+            | Compression::SNAPPY
+            | Compression::LZ4_RAW
+            | Compression::ZSTD(_)
     ) {
         return Ok(true);
     }
@@ -1728,6 +1731,7 @@ fn filter_column_morsel_from_chunk(
             }
             continue;
         }
+        let parsed = super::packed::unpack(parsed, col_meta, &mut scratch.plain_buf)?;
         match parsed.encoding {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
                 if parsed.non_null_count == 0 {
