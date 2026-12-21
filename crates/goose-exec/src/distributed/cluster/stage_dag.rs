@@ -1275,6 +1275,7 @@ impl StageDag {
             if let PhysicalPlan::HashJoin {
                 left,
                 right,
+                join_type,
                 build_side,
                 ..
             } = plan
@@ -1284,11 +1285,36 @@ impl StageDag {
                     crate::planner::BuildSide::Right => (left.as_ref(), right.as_ref()),
                     crate::planner::BuildSide::Left(_) => (right.as_ref(), left.as_ref()),
                 };
+                // A build side that emits unmatched rows cannot be broadcast-replicated across
+                // pipelined probe workers without duplicating unmatched build output.
+                let build_emits_unmatched = match build_side {
+                    crate::planner::BuildSide::Right => {
+                        crate::operators::hash_join::emits_build_after_probe(*join_type)
+                    }
+                    crate::planner::BuildSide::Left(_) => matches!(
+                        join_type,
+                        goose_ir::JoinType::Left
+                            | goose_ir::JoinType::Full
+                            | goose_ir::JoinType::LeftSemi
+                            | goose_ir::JoinType::LeftAnti
+                            | goose_ir::JoinType::LeftMarkIn
+                    ),
+                };
+                let mut has_bcast_build = false;
                 build.visit(&mut |n| {
                     if let PhysicalPlan::ExchangeSource { exchange_id, .. } = n {
                         build_eids.push(*exchange_id);
+                        if self.stages.iter().any(|s| {
+                            s.exchange == *exchange_id
+                                && matches!(s.partitioning, Partitioning::Broadcast)
+                        }) {
+                            has_bcast_build = true;
+                        }
                     }
                 });
+                if build_emits_unmatched && has_bcast_build {
+                    return None;
+                }
                 plan = probe;
                 continue;
             }

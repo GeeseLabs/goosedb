@@ -619,7 +619,7 @@ pub fn scatter(
             // the spill arbiter can reclaim, so retry admission through it before failing.
             let bounded = |input: &RowVector| {
                 pool.spill_arbiter.retry(
-                    || prepare_bounded(input, compiled, pool, prepaid, check),
+                    || prepare_bounded(input, compiled, num_partitions, pool, prepaid, check),
                     check,
                 )
             };
@@ -759,6 +759,7 @@ pub fn scatter(
 struct BoundedScatter {
     keys: Vec<Vector>,
     gather_capacity: Option<usize>,
+    hashed_partitions: usize,
     bucket_ids: Option<Vec<u16>>,
     non_empty_buckets: Vec<u64>,
     _charge: MemoryReservation,
@@ -769,11 +770,12 @@ struct BoundedScatter {
 fn prepare_bounded(
     batch: &RowVector,
     compiled: &CompiledPartitioning<'_>,
+    num_partitions: usize,
     pool: &Arc<MemoryPool>,
     prepaid: usize,
     check: CheckCancelled<'_>,
 ) -> exn::Result<BoundedScatter, ExecError> {
-    let Partitioning::Hash(exprs, partitions) = compiled.partitioning else {
+    let Partitioning::Hash(exprs, _) = compiled.partitioning else {
         unreachable!("only hash partitioning needs bounded scatter");
     };
     check()?;
@@ -799,16 +801,16 @@ fn prepare_bounded(
         charge.try_grow((capacity * size_of::<u32>()).saturating_sub(prepaid))?;
         Some(capacity)
     };
+    let n = num_partitions.max(1);
     let mut bucket_ids = None;
     let mut non_empty_buckets = Vec::new();
     if gather_capacity.is_some()
-        && *partitions <= usize::from(u16::MAX)
+        && n <= usize::from(u16::MAX)
         && active_rows > 0
         && charge
             .try_grow(active_rows.saturating_mul(size_of::<u16>()))
             .is_ok()
     {
-        let n = (*partitions).max(1);
         let mask = n.is_power_of_two().then_some(n - 1);
         let mut ids = Vec::with_capacity(active_rows);
         let mut mask_bits = vec![0u64; n.div_ceil(64)];
@@ -830,6 +832,7 @@ fn prepare_bounded(
     Ok(BoundedScatter {
         keys,
         gather_capacity,
+        hashed_partitions: n,
         bucket_ids,
         non_empty_buckets,
         _charge: charge,
@@ -857,38 +860,32 @@ fn scatter_bounded(
         return emit(bucket_of(0), batch.clone().into_compact());
     };
     let mut indices = Vec::with_capacity(capacity);
-    if let Some(bucket_ids) = &plan.bucket_ids {
-        // Check if `partitions` passed at scatter time matches the partition count hashed
-        // during `prepare_bounded`. If so, reuse the single-pass `bucket_ids` table (`O(N)`
-        // hashing instead of `O(B * N)`).
-        let exact_buckets = plan.non_empty_buckets.len() == partitions.div_ceil(64)
-            && bucket_ids.iter().all(|&b| (b as usize) < partitions);
-        if exact_buckets {
-            for bucket in 0..partitions {
-                if (plan.non_empty_buckets[bucket >> 6] & (1u64 << (bucket & 63))) == 0 {
-                    continue;
+    if let Some(bucket_ids) = &plan.bucket_ids
+        && plan.hashed_partitions == partitions
+    {
+        for bucket in 0..partitions {
+            if (plan.non_empty_buckets[bucket >> 6] & (1u64 << (bucket & 63))) == 0 {
+                continue;
+            }
+            check()?;
+            for (offset, (row, &b)) in batch.active_indices().zip(bucket_ids.iter()).enumerate() {
+                if offset != 0 && offset.is_multiple_of(4096) {
+                    check()?;
                 }
-                check()?;
-                for (offset, (row, &b)) in batch.active_indices().zip(bucket_ids.iter()).enumerate()
-                {
-                    if offset != 0 && offset.is_multiple_of(4096) {
-                        check()?;
+                if usize::from(b) == bucket {
+                    indices.push(row as u32);
+                    if indices.len() == capacity {
+                        emit(bucket, batch.take_shared(&indices))?;
+                        indices.clear();
                     }
-                    if usize::from(b) == bucket {
-                        indices.push(row as u32);
-                        if indices.len() == capacity {
-                            emit(bucket, batch.take_shared(&indices))?;
-                            indices.clear();
-                        }
-                    }
-                }
-                if !indices.is_empty() {
-                    emit(bucket, batch.take_shared(&indices))?;
-                    indices.clear();
                 }
             }
-            return Ok(());
+            if !indices.is_empty() {
+                emit(bucket, batch.take_shared(&indices))?;
+                indices.clear();
+            }
         }
+        return Ok(());
     }
     for bucket in 0..partitions {
         check()?;

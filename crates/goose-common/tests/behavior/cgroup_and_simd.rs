@@ -20,8 +20,14 @@ fn cg_path(rel: &str) -> String {
     format!("{root}/{rel}")
 }
 
+fn self_pid_bytes() -> Vec<u8> {
+    format!("{}\n", std::process::id()).into_bytes()
+}
+
 #[test]
 fn cgroup_v2_and_v1_ancestor_cpu_and_memory_limits() {
+    let pid = self_pid_bytes();
+
     // 1. Cgroup v2 nested slice: child allows 4 cores / 8 GiB, parent restricts to 2 cores / 2 GiB,
     //    host has 128 CPUs -> effective parallelism must clamp to 2 and memory limit to 2 GiB.
     let v2 = GlobalContext::isolated()
@@ -29,6 +35,18 @@ fn cgroup_v2_and_v1_ancestor_cpu_and_memory_limits() {
         .host_file(
             "/proc/self/cgroup",
             b"0::/kubepods.slice/pod-123/cri-abc\n".to_vec(),
+        )
+        .host_file(
+            "/proc/self/mountinfo",
+            format!(
+                "29 22 0:26 / {} rw,nosuid - cgroup2 cgroup2 rw\n",
+                cg_path("")
+            )
+            .into_bytes(),
+        )
+        .host_file(
+            cg_path("kubepods.slice/pod-123/cri-abc/cgroup.procs"),
+            pid.clone(),
         )
         .host_file(
             cg_path("kubepods.slice/pod-123/cri-abc/cpu.max"),
@@ -55,10 +73,11 @@ fn cgroup_v2_and_v1_ancestor_cpu_and_memory_limits() {
     assert_eq!(v2.available_parallelism(), 2);
     assert_eq!(v2.cgroup_memory_limit_bytes(), Some(2usize << 30));
 
-    // Fractional quota rounds up (`150000 / 100000` => 2 cores, `50000 / 100000` => 1 core).
+    // Fractional quota rounds up (`50000 / 100000` => 1 core) even when mountinfo falls back.
     let frac = GlobalContext::isolated()
         .parallelism(64)
         .host_file("/proc/self/cgroup", b"0::/app\n".to_vec())
+        .host_file(cg_path("app/cgroup.procs"), pid.clone())
         .host_file(cg_path("app/cpu.max"), b"50000 100000\n".to_vec())
         .build();
     assert_eq!(frac.available_parallelism(), 1);
@@ -69,6 +88,19 @@ fn cgroup_v2_and_v1_ancestor_cpu_and_memory_limits() {
         .host_file(
             "/proc/self/cgroup",
             b"5:cpu,cpuacct:/docker/parent/leaf\n3:memory:/docker/parent/leaf\n".to_vec(),
+        )
+        .host_file(
+            "/proc/self/mountinfo",
+            format!(
+                "30 22 0:27 / {} rw - cgroup cgroup rw,cpu,cpuacct\n31 22 0:28 / {} rw - cgroup cgroup rw,memory\n",
+                cg_path("cpu,cpuacct"),
+                cg_path("memory")
+            )
+            .into_bytes(),
+        )
+        .host_file(
+            cg_path("cpu,cpuacct/docker/parent/leaf/cgroup.procs"),
+            pid.clone(),
         )
         .host_file(
             cg_path("cpu,cpuacct/docker/parent/leaf/cpu.cfs_quota_us"),
@@ -86,6 +118,7 @@ fn cgroup_v2_and_v1_ancestor_cpu_and_memory_limits() {
             cg_path("cpu,cpuacct/docker/parent/cpu.cfs_period_us"),
             b"100000\n".to_vec(),
         )
+        .host_file(cg_path("memory/docker/parent/leaf/tasks"), pid)
         .host_file(
             cg_path("memory/docker/parent/leaf/memory.limit_in_bytes"),
             format!("{}\n", 16usize << 30).into_bytes(),
@@ -97,6 +130,107 @@ fn cgroup_v2_and_v1_ancestor_cpu_and_memory_limits() {
         .build();
     assert_eq!(v1.available_parallelism(), 3);
     assert_eq!(v1.cgroup_memory_limit_bytes(), Some(4usize << 30));
+}
+
+#[test]
+fn cgroup_mountinfo_root_stripping_threaded_and_foreign_rejection() {
+    let pid = self_pid_bytes();
+
+    // 1. `--cgroupns=host` bind-mounted subtree (`mount_root != "/"` and custom mount point with
+    //    octal-escaped space `\040`): strips `mount_root` before walking leaf-to-mountpoint.
+    let bind_mount = GlobalContext::isolated()
+        .parallelism(64)
+        .host_file(
+            "/proc/self/cgroup",
+            b"0::/kubepods.slice/pod-1/cri-xyz\n".to_vec(),
+        )
+        .host_file(
+            "/proc/self/mountinfo",
+            b"41 22 0:26 /kubepods.slice/pod-1 /mnt/cg\\040v2 rw - cgroup2 cgroup2 rw\n".to_vec(),
+        )
+        .host_file("/mnt/cg v2/cri-xyz/cgroup.procs", pid.clone())
+        .host_file("/mnt/cg v2/cri-xyz/cpu.max", b"max 100000\n".to_vec())
+        .host_file("/mnt/cg v2/cpu.max", b"400000 100000\n".to_vec())
+        .host_file(
+            "/mnt/cg v2/memory.max",
+            format!("{}\n", 3usize << 30).into_bytes(),
+        )
+        .build();
+    assert_eq!(bind_mount.available_parallelism(), 4);
+    assert_eq!(bind_mount.cgroup_memory_limit_bytes(), Some(3usize << 30));
+
+    // 2. Cgroup v2 `threaded` leaf & intermediate slice: PID lives in nearest domain ancestor's
+    //    `cgroup.procs`, while limits still walk from the threaded leaf upward.
+    let threaded = GlobalContext::isolated()
+        .parallelism(32)
+        .host_file(
+            "/proc/self/cgroup",
+            b"0::/domain/thr-mid/thr-leaf\n".to_vec(),
+        )
+        .host_file(
+            "/proc/self/mountinfo",
+            b"42 22 0:26 / /mnt/cg2 rw - cgroup2 cgroup2 rw\n".to_vec(),
+        )
+        .host_file(
+            "/mnt/cg2/domain/thr-mid/thr-leaf/cgroup.type",
+            b"threaded\n".to_vec(),
+        )
+        .host_file(
+            "/mnt/cg2/domain/thr-mid/thr-leaf/cgroup.procs",
+            b"\n".to_vec(),
+        )
+        .host_file(
+            "/mnt/cg2/domain/thr-mid/thr-leaf/cpu.max",
+            b"200000 100000\n".to_vec(),
+        )
+        .host_file(
+            "/mnt/cg2/domain/thr-mid/cgroup.type",
+            b"threaded\n".to_vec(),
+        )
+        .host_file("/mnt/cg2/domain/cgroup.type", b"domain threaded\n".to_vec())
+        .host_file("/mnt/cg2/domain/cgroup.procs", pid.clone())
+        .host_file(
+            "/mnt/cg2/domain/memory.max",
+            format!("{}\n", 512usize << 20).into_bytes(),
+        )
+        .build();
+    assert_eq!(threaded.available_parallelism(), 2);
+    assert_eq!(threaded.cgroup_memory_limit_bytes(), Some(512usize << 20));
+
+    // 3. Foreign mount / non-matching PID must be ignored (no false clamping from another container
+    //    or stale mount, and prefix PID `123` must not match `1234`).
+    let wrong_pid = format!("{}0\n99999999\n", std::process::id()).into_bytes();
+    let foreign = GlobalContext::isolated()
+        .parallelism(48)
+        .host_file("/proc/self/cgroup", b"0::/app\n".to_vec())
+        .host_file(
+            "/proc/self/mountinfo",
+            b"43 22 0:26 / /mnt/foreign-cg rw - cgroup2 cgroup2 rw\n".to_vec(),
+        )
+        .host_file("/mnt/foreign-cg/app/cgroup.procs", wrong_pid)
+        .host_file("/mnt/foreign-cg/app/cpu.max", b"100000 100000\n".to_vec())
+        .host_file(
+            "/mnt/foreign-cg/app/memory.max",
+            format!("{}\n", 128usize << 20).into_bytes(),
+        )
+        .build();
+    assert_eq!(foreign.available_parallelism(), 48);
+    assert_eq!(foreign.cgroup_memory_limit_bytes(), None);
+
+    // 4. Unlisted hierarchy: `/proc/self/cgroup` only lists v1 memory (not v2), so stale v2 limits
+    //    under the default path must not be read.
+    let v1_only = GlobalContext::isolated()
+        .parallelism(24)
+        .host_file("/proc/self/cgroup", b"3:memory:/svc\n".to_vec())
+        .host_file(cg_path("cgroup.procs"), pid)
+        .host_file(cg_path("cpu.max"), b"100000 100000\n".to_vec())
+        .host_file(
+            cg_path("memory.max"),
+            format!("{}\n", 64usize << 20).into_bytes(),
+        )
+        .build();
+    assert_eq!(v1_only.available_parallelism(), 24);
+    assert_eq!(v1_only.cgroup_memory_limit_bytes(), None);
 }
 
 #[test]

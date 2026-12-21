@@ -54,7 +54,7 @@ const DATA_IDLE_TIMEOUT_NS: u64 = 60_000_000_000;
 pub(crate) fn data_connection_limit(cpus: usize, open_file_limit: Option<usize>) -> usize {
     let by_cpus = cpus.max(1).saturating_mul(16).clamp(32, 4096);
     match open_file_limit {
-        Some(nofile) => by_cpus.min((nofile / 4).max(32)),
+        Some(nofile) => by_cpus.min((nofile / 4).max(32)).min(nofile.max(1)),
         None => by_cpus,
     }
 }

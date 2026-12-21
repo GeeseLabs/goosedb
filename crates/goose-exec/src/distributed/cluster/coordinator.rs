@@ -2504,10 +2504,16 @@ impl Coordinator {
         }
         split_policy.extended_scan_blooms = scan_blooms.to_vec();
         super::join_filter::cap_extended_scan_blooms(&mut split_policy.extended_scan_blooms);
-        let stream_results = sink.is_none() && outgoing.is_none() && env.output.is_some();
+        let stream_results =
+            !ordered_workers && sink.is_none() && outgoing.is_none() && env.output.is_some();
         if outgoing.is_none() && sink.is_none() && !stream_results {
-            split_policy.result_page_inline_threshold_bytes =
-                env.config.result_page_inline_threshold_bytes;
+            split_policy.result_page_inline_threshold_bytes = if ordered_workers {
+                // Keep all ordered range-sort workers on the uniform paged path so a smaller
+                // later worker's inline batches can never overtake an earlier paged worker.
+                Some(0)
+            } else {
+                env.config.result_page_inline_threshold_bytes
+            };
         }
         let stage_work_lease = if active_workers > 1 && sink.is_none() {
             maybe_build_stage_work_lease(stage_plan, stage_id, active_workers, &split_policy, env)
@@ -2877,12 +2883,56 @@ impl Coordinator {
         let mut outcomes = Vec::new();
         for (bs, bstats, ptable, outcome, p, sample) in responses {
             outcomes.extend(outcome);
-            pull_tables.extend(ptable);
-            all_batches
-                .extend(bs)
-                .map_err(|e| DistributedError::from_exec_value(&e))?;
             all_bucket_stats.extend(bstats);
             profiles.merge(p, sample);
+            if outgoing.is_none() && sink.is_none() && drain_paged_root && ordered_workers {
+                let mut emit_ordered = |batches: Vec<RowVector>| -> Result<(), DistributedError> {
+                    if let Some(output) = env.output {
+                        for batch in batches {
+                            if batch.active_rows() == 0 {
+                                continue;
+                            }
+                            env.output_started.store(true, Ordering::Release);
+                            output(batch).map_err(|e| DistributedError::from_exec_value(&e))?;
+                        }
+                        Ok(())
+                    } else {
+                        all_batches
+                            .extend(batches)
+                            .map_err(|e| DistributedError::from_exec_value(&e))
+                    }
+                };
+                emit_ordered(bs)?;
+                if let Some(table) = ptable {
+                    let dir = ExchangeDirectory::from_tables(0, 1, vec![table])?;
+                    let pool = env.stages.coordinator_pool.clone();
+                    let pull_cfg = PullShuffleConfig::for_pool(&pool, 2, false);
+                    let pager = ResultPartitionPager::open_ordered(
+                        env.job_id,
+                        &dir,
+                        pool.clone(),
+                        DataLaneShuffleFetcher::new(env.auth.cloned(), Some(pool)),
+                        None,
+                        env.stages.cancelled.clone(),
+                        pull_cfg,
+                    );
+                    let page_rows = env.config.batch_size.max(4_096);
+                    loop {
+                        let page = pager
+                            .next_page(page_rows)
+                            .map_err(|e| DistributedError::from_exec_value(&e))?;
+                        if page.is_empty() {
+                            break;
+                        }
+                        emit_ordered(page)?;
+                    }
+                }
+            } else {
+                pull_tables.extend(ptable);
+                all_batches
+                    .extend(bs)
+                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+            }
         }
         if outgoing.is_none() && sink.is_none() && drain_paged_root && !pull_tables.is_empty() {
             let dir = ExchangeDirectory::from_tables(0, 1, std::mem::take(&mut pull_tables))?;

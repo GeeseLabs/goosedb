@@ -731,6 +731,199 @@ fn c3_exchange_scatter_bounded_and_single_gather_parity() {
         .unwrap();
     assert_eq!(act_bounded, exp_by_bucket);
     assert!(tight_pool.peak_bytes() <= 48 * 1024);
+
+    // 3. Virtual bucketing: plan carries `plan_parts = 4` while runtime scatters into `16` buckets
+    //    under a tight pool forcing `scatter_bounded`. Buckets `4..16` must match
+    //    `partition_batch(..., 16)` exactly.
+    let virtual_part = Partitioning::Hash(vec![col("k")], 4);
+    let batch_v = batch_from_rows(&schema, &rows);
+    let exp_v = partition_batch(batch_v.clone(), &virtual_part, 16, &Default::default()).unwrap();
+    let mut exp_v_buckets: Vec<Vec<i64>> = vec![Vec::new(); 16];
+    for (b, shard) in exp_v {
+        for r in 0..shard.num_rows {
+            let ScalarValue::Int64(v) = shard.columns[0].get_scalar(r) else {
+                unreachable!();
+            };
+            exp_v_buckets[b].push(v);
+        }
+    }
+    assert!(
+        exp_v_buckets[4..].iter().any(|b| !b.is_empty()),
+        "virtual bucketing must populate buckets beyond plan_parts=4"
+    );
+    let tight_v_pool = MemoryPool::new(48 * 1024);
+    let bounded_v = CompiledPartitioning::new(&virtual_part).with_pool(Some(&tight_v_pool));
+    let mut act_v_buckets: Vec<Vec<i64>> = vec![Vec::new(); 16];
+    bounded_v
+        .scatter_batch_compiled(
+            batch_v,
+            16,
+            &Default::default(),
+            0,
+            &|| Ok(()),
+            |b, shard| {
+                for r in 0..shard.num_rows {
+                    let ScalarValue::Int64(v) = shard.columns[0].get_scalar(r) else {
+                        unreachable!();
+                    };
+                    act_v_buckets[b].push(v);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(act_v_buckets, exp_v_buckets);
+    assert!(tight_v_pool.peak_bytes() <= 48 * 1024);
+}
+
+#[test]
+fn c3_sampled_range_global_sort_mixed_inline_paged_order_tcp() {
+    use parking_lot::Mutex;
+
+    let (mut workers, addrs) = start_workers(2);
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]);
+
+    // 15,000 wide rows with k = 1 (~2 MiB -> Worker 0 exceeds 64 KiB inline threshold)
+    // + 1,384 narrow rows with k = 1000..2384 (~16 KiB -> Worker 1 would inline if threshold
+    // were not forced to 0 for ordered range-sort workers).
+    let wide = "A".repeat(128);
+    let mut batches = Vec::new();
+    for chunk in 0..16i64 {
+        let mut rows = Vec::with_capacity(1024);
+        for i in 0..1024i64 {
+            let g = chunk * 1024 + i;
+            if g < 15_000 {
+                rows.push(vec![ScalarValue::Int64(1), ScalarValue::Utf8(wide.clone())]);
+            } else {
+                rows.push(vec![
+                    ScalarValue::Int64(1000 + (g - 15_000)),
+                    ScalarValue::Utf8(String::new()),
+                ]);
+            }
+        }
+        batches.push(batch_from_rows(&schema, &rows));
+    }
+
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert(
+        "skew_sort_t".to_owned(),
+        Arc::new(MemoryTableSource::new(
+            "skew_sort_t",
+            schema.clone(),
+            batches,
+        )),
+    );
+
+    let sort_exprs = vec![SortExpr {
+        expr: col("k"),
+        asc: true,
+        nulls_first: false,
+    }];
+    let plan = PhysicalPlan::Sort {
+        input: Box::new(PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("skew_sort_t", schema.clone()),
+            }),
+            partitioning: Partitioning::Single,
+        }),
+        exprs: sort_exprs.clone(),
+    };
+
+    let coord = Coordinator::default();
+    let local_cfg = ExecutionConfig::default().with_num_drivers(2);
+    let (exp_batches, _) = coord.execute_plan(&plan, &local_cfg, &catalog).unwrap();
+    let exp_keys: Vec<i64> = collect_rows_in_order(&schema, &exp_batches)
+        .into_iter()
+        .map(|r| match r[0] {
+            ScalarValue::Int64(v) => v,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(exp_keys.len(), 16_384);
+    assert_eq!(exp_keys[0], 1);
+    assert_eq!(exp_keys[14_999], 1);
+    assert_eq!(exp_keys[15_000], 1000);
+    assert_eq!(exp_keys[16_383], 2383);
+
+    let mut tcp_cfg = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: addrs,
+        });
+    tcp_cfg.result_page_inline_threshold_bytes = Some(64 * 1024);
+
+    // 1. Standard `execute_plan` must preserve strict Worker 0 -> Worker 1 global order.
+    let (act_batches, profile) = coord.execute_plan(&plan, &tcp_cfg, &catalog).unwrap();
+    assert!(
+        profile
+            .exchange_profiles
+            .values()
+            .any(|p| p.operator.contains("[range-partitioned sort")),
+        "expected range-partitioned parallel sort to activate"
+    );
+    let act_keys: Vec<i64> = collect_rows_in_order(&schema, &act_batches)
+        .into_iter()
+        .map(|r| match r[0] {
+            ScalarValue::Int64(v) => v,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(
+        act_keys, exp_keys,
+        "mixed-size range-sort workers must not reorder inline vs paged output"
+    );
+
+    // 2. `execute_plan_paged` must preserve strict Worker 0 -> Worker 1 global order.
+    let paged = coord
+        .execute_plan_paged(&plan, &tcp_cfg, &catalog, None, None)
+        .unwrap();
+    let mut paged_batches = Vec::new();
+    loop {
+        let page = paged.next_page(2048).unwrap();
+        if page.is_empty() {
+            break;
+        }
+        paged_batches.extend(page);
+    }
+    let paged_keys: Vec<i64> = collect_rows_in_order(&schema, &paged_batches)
+        .into_iter()
+        .map(|r| match r[0] {
+            ScalarValue::Int64(v) => v,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(paged_keys, exp_keys, "paged mixed-size range sort mismatch");
+
+    // 3. `execute_plan_with_output` streaming callback must also receive strict 0..W order.
+    let streamed = Arc::new(Mutex::new(Vec::<RowVector>::new()));
+    let streamed_cb = Arc::clone(&streamed);
+    let output: goose_exec::engine::RootOutput = Arc::new(move |batch| {
+        streamed_cb.lock().push(batch);
+        Ok(())
+    });
+    let (ret_batches, _) = coord
+        .execute_plan_with_output(&plan, &tcp_cfg, &catalog, None, None, None, Some(&output))
+        .unwrap();
+    assert!(ret_batches.is_empty());
+    let streamed_guard = streamed.lock();
+    let streamed_keys: Vec<i64> = collect_rows_in_order(&schema, &streamed_guard)
+        .into_iter()
+        .map(|r| match r[0] {
+            ScalarValue::Int64(v) => v,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(
+        streamed_keys, exp_keys,
+        "streamed mixed-size range sort mismatch"
+    );
+
+    for w in &mut workers {
+        w.stop();
+    }
 }
 
 #[test]
