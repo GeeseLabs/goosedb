@@ -685,6 +685,23 @@ fn eval_sparse_mask_bits(mut mask: u64, mut pred: impl FnMut(usize) -> bool) -> 
     out
 }
 
+/// Packs 64 `{0, 1}` bytes into a 64-bit word (lane `i` -> bit `i`) without branches or
+/// variable shifts, allowing LLVM to auto-vectorize the upstream 64-lane comparison loop.
+#[inline(always)]
+fn pack_bool64(flags: &[u8; 64]) -> u64 {
+    const PACK_MUL: u64 = 0x0102_0408_1020_4080;
+    let chunks = flags.as_chunks::<8>().0;
+    let b0 = u64::from_le_bytes(chunks[0]).wrapping_mul(PACK_MUL) >> 56;
+    let b1 = u64::from_le_bytes(chunks[1]).wrapping_mul(PACK_MUL) >> 56;
+    let b2 = u64::from_le_bytes(chunks[2]).wrapping_mul(PACK_MUL) >> 56;
+    let b3 = u64::from_le_bytes(chunks[3]).wrapping_mul(PACK_MUL) >> 56;
+    let b4 = u64::from_le_bytes(chunks[4]).wrapping_mul(PACK_MUL) >> 56;
+    let b5 = u64::from_le_bytes(chunks[5]).wrapping_mul(PACK_MUL) >> 56;
+    let b6 = u64::from_le_bytes(chunks[6]).wrapping_mul(PACK_MUL) >> 56;
+    let b7 = u64::from_le_bytes(chunks[7]).wrapping_mul(PACK_MUL) >> 56;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+}
+
 #[inline]
 fn eval_prim_slice_words<T: Copy>(
     vals: &[T],
@@ -699,8 +716,16 @@ fn eval_prim_slice_words<T: Copy>(
         if fuse_nulls { nulls_bm } else { None },
         None,
         |start, end, _| {
+            let slice = &vals[start..end];
+            if let Ok(chunk) = <&[T; 64]>::try_from(slice) {
+                let mut flags = [0u8; 64];
+                for i in 0..64 {
+                    flags[i] = u8::from(pred(chunk[i]));
+                }
+                return pack_bool64(&flags);
+            }
             let mut word = 0u64;
-            for (bit, &v) in vals[start..end].iter().enumerate() {
+            for (bit, &v) in slice.iter().enumerate() {
                 word |= u64::from(pred(v)) << bit;
             }
             word
@@ -718,12 +743,17 @@ fn eval_prim_pair_words<T: Copy>(
     mut pred: impl FnMut(T, T) -> bool,
 ) -> Bitmap {
     eval_masked_words(l_vals.len(), active_bm, left, right, |start, end, _| {
+        let ls = &l_vals[start..end];
+        let rs = &r_vals[start..end];
+        if let (Ok(lc), Ok(rc)) = (<&[T; 64]>::try_from(ls), <&[T; 64]>::try_from(rs)) {
+            let mut flags = [0u8; 64];
+            for i in 0..64 {
+                flags[i] = u8::from(pred(lc[i], rc[i]));
+            }
+            return pack_bool64(&flags);
+        }
         let mut word = 0u64;
-        for (bit, (&lv, &rv)) in l_vals[start..end]
-            .iter()
-            .zip(r_vals[start..end].iter())
-            .enumerate()
-        {
+        for (bit, (&lv, &rv)) in ls.iter().zip(rs.iter()).enumerate() {
             word |= u64::from(pred(lv, rv)) << bit;
         }
         word

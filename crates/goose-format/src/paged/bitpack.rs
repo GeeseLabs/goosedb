@@ -139,13 +139,30 @@ pub(super) fn unpack_bits_with(src: &[u8], count: usize, bw: u8, mut put: impl F
             } else {
                 0
             };
-            for i in 0..fast {
-                let bit = i * bw;
-                let word = u64::from_le_bytes(*src[bit >> 3..].first_chunk::<8>().unwrap());
-                put(i, (word >> (bit & 7)) & mask);
+            let fast8 = fast & !7;
+            let mut i = 0usize;
+            while i < fast8 {
+                let mut tmp = [0u64; 8];
+                let base_bit = i * bw;
+                for (lane, dst_slot) in tmp.iter_mut().enumerate() {
+                    let bit = base_bit + lane * bw;
+                    let at = bit >> 3;
+                    let bytes: [u8; 8] = src[at..at + 8].try_into().unwrap();
+                    *dst_slot = (u64::from_le_bytes(bytes) >> (bit & 7)) & mask;
+                }
+                for (lane, val) in tmp.into_iter().enumerate() {
+                    put(i + lane, val);
+                }
+                i += 8;
             }
-            for i in fast..count {
-                put(i, read_packed_bits(src, i * bw, mask));
+            for idx in fast8..fast {
+                let bit = idx * bw;
+                let at = bit >> 3;
+                let bytes: [u8; 8] = src[at..at + 8].try_into().unwrap();
+                put(idx, (u64::from_le_bytes(bytes) >> (bit & 7)) & mask);
+            }
+            for idx in fast..count {
+                put(idx, read_packed_bits(src, idx * bw, mask));
             }
         }
     }

@@ -1139,21 +1139,21 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
             let b_s = $b;
             $out.resize(len, 0);
             let dst = $out.as_mut_slice();
-            let a_chunks = a_s.chunks_exact(64);
-            let b_chunks = b_s.chunks_exact(64);
-            let d_chunks = dst.chunks_exact_mut(64);
-            let a_rem = a_chunks.remainder();
-            let b_rem = b_chunks.remainder();
+            let (a_chunks, a_rem) = a_s.as_chunks::<64>();
+            let (b_chunks, b_rem) = b_s.as_chunks::<64>();
+            let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
             let full = a_chunks.len();
-            for (chunk, ((aa, bb), dd)) in a_chunks.zip(b_chunks).zip(d_chunks).enumerate() {
+            for (chunk, ((aa, bb), dd)) in a_chunks.iter().zip(b_chunks).zip(d_chunks).enumerate() {
                 let mut ov_acc: $ty = 0;
-                for ((&a, &b), d) in aa.iter().zip(bb).zip(dd.iter_mut()) {
+                for i in 0..64 {
+                    let a = aa[i];
+                    let b = bb[i];
                     let s = if $is_add {
                         a.wrapping_add(b)
                     } else {
                         a.wrapping_sub(b)
                     };
-                    *d = s;
+                    dd[i] = s;
                     ov_acc |= if $signed {
                         if $is_add {
                             (s ^ a) & (s ^ b)
@@ -1191,7 +1191,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
             let base = full * 64;
             if let Some(valid) = $nulls {
                 for (offset, ((&a, &b), d)) in
-                    a_rem.iter().zip(b_rem).zip(&mut dst[base..]).enumerate()
+                    a_rem.iter().zip(b_rem).zip(d_rem.iter_mut()).enumerate()
                 {
                     if valid.is_set(base + offset) {
                         let (v, ov) = if $is_add {
@@ -1206,7 +1206,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                     }
                 }
             } else {
-                for ((&a, &b), d) in a_rem.iter().zip(b_rem).zip(&mut dst[base..]) {
+                for ((&a, &b), d) in a_rem.iter().zip(b_rem).zip(d_rem.iter_mut()) {
                     let (v, ov) = if $is_add {
                         a.overflowing_add(b)
                     } else {
@@ -1232,20 +1232,20 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
             let c_val = $c;
             $out.resize(len, 0);
             let dst = $out.as_mut_slice();
-            let a_chunks = a_s.chunks_exact(64);
-            let d_chunks = dst.chunks_exact_mut(64);
-            let a_rem = a_chunks.remainder();
+            let (a_chunks, a_rem) = a_s.as_chunks::<64>();
+            let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
             let full = a_chunks.len();
-            for (chunk, (aa, dd)) in a_chunks.zip(d_chunks).enumerate() {
+            for (chunk, (aa, dd)) in a_chunks.iter().zip(d_chunks).enumerate() {
                 let mut ov_acc: $ty = 0;
-                for (&a, d) in aa.iter().zip(dd.iter_mut()) {
+                for i in 0..64 {
+                    let a = aa[i];
                     let (lhs_v, rhs_v) = if $const_left { (c_val, a) } else { (a, c_val) };
                     let s = if $is_add {
                         lhs_v.wrapping_add(rhs_v)
                     } else {
                         lhs_v.wrapping_sub(rhs_v)
                     };
-                    *d = s;
+                    dd[i] = s;
                     ov_acc |= if $signed {
                         if $is_add {
                             (s ^ lhs_v) & (s ^ rhs_v)
@@ -1284,7 +1284,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
             }
             let base = full * 64;
             if let Some(valid) = $nulls {
-                for (offset, (&a, d)) in a_rem.iter().zip(&mut dst[base..]).enumerate() {
+                for (offset, (&a, d)) in a_rem.iter().zip(d_rem.iter_mut()).enumerate() {
                     if valid.is_set(base + offset) {
                         let (lhs_v, rhs_v) = if $const_left { (c_val, a) } else { (a, c_val) };
                         let (v, ov) = if $is_add {
@@ -1299,7 +1299,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                     }
                 }
             } else {
-                for (&a, d) in a_rem.iter().zip(&mut dst[base..]) {
+                for (&a, d) in a_rem.iter().zip(d_rem.iter_mut()) {
                     let (lhs_v, rhs_v) = if $const_left { (c_val, a) } else { (a, c_val) };
                     let (v, ov) = if $is_add {
                         lhs_v.overflowing_add(rhs_v)
@@ -1322,20 +1322,20 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
             let b_s = $b;
             $out.resize(len, 0);
             let dst = $out.as_mut_slice();
-            let a_chunks = a_s.chunks_exact(64);
-            let b_chunks = b_s.chunks_exact(64);
-            let d_chunks = dst.chunks_exact_mut(64);
-            let a_rem = a_chunks.remainder();
-            let b_rem = b_chunks.remainder();
+            let (a_chunks, a_rem) = a_s.as_chunks::<64>();
+            let (b_chunks, b_rem) = b_s.as_chunks::<64>();
+            let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
             let full = a_chunks.len();
             if let Some(valid) = $nulls {
-                for (chunk, ((aa, bb), dd)) in a_chunks.zip(b_chunks).zip(d_chunks).enumerate() {
+                for (chunk, ((aa, bb), dd)) in
+                    a_chunks.iter().zip(b_chunks).zip(d_chunks).enumerate()
+                {
                     let word = valid.get_word(chunk);
                     let mut ov_bits = 0u64;
-                    for (lane, ((&a, &b), d)) in aa.iter().zip(bb).zip(dd.iter_mut()).enumerate() {
-                        let (v, ov) = a.$method(b);
-                        *d = v;
-                        ov_bits |= u64::from(ov) << lane;
+                    for i in 0..64 {
+                        let (v, ov) = aa[i].$method(bb[i]);
+                        dd[i] = v;
+                        ov_bits |= u64::from(ov) << i;
                     }
                     if (ov_bits & word) != 0 {
                         exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
@@ -1343,7 +1343,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                 }
                 let base = full * 64;
                 for (offset, ((&a, &b), d)) in
-                    a_rem.iter().zip(b_rem).zip(&mut dst[base..]).enumerate()
+                    a_rem.iter().zip(b_rem).zip(d_rem.iter_mut()).enumerate()
                 {
                     if valid.is_set(base + offset) {
                         let (v, ov) = a.$method(b);
@@ -1354,19 +1354,18 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                     }
                 }
             } else {
-                for ((aa, bb), dd) in a_chunks.zip(b_chunks).zip(d_chunks) {
+                for ((aa, bb), dd) in a_chunks.iter().zip(b_chunks).zip(d_chunks) {
                     let mut any_ov = 0u8;
-                    for ((&a, &b), d) in aa.iter().zip(bb).zip(dd.iter_mut()) {
-                        let (v, ov) = a.$method(b);
-                        *d = v;
+                    for i in 0..64 {
+                        let (v, ov) = aa[i].$method(bb[i]);
+                        dd[i] = v;
                         any_ov |= u8::from(ov);
                     }
                     if any_ov != 0 {
                         exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
                     }
                 }
-                let base = full * 64;
-                for ((&a, &b), d) in a_rem.iter().zip(b_rem).zip(&mut dst[base..]) {
+                for ((&a, &b), d) in a_rem.iter().zip(b_rem).zip(d_rem.iter_mut()) {
                     let (v, ov) = a.$method(b);
                     if ov {
                         exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
@@ -1383,29 +1382,28 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
             let c_val = $c;
             $out.resize(len, 0);
             let dst = $out.as_mut_slice();
-            let a_chunks = a_s.chunks_exact(64);
-            let d_chunks = dst.chunks_exact_mut(64);
-            let a_rem = a_chunks.remainder();
+            let (a_chunks, a_rem) = a_s.as_chunks::<64>();
+            let (d_chunks, d_rem) = dst.as_chunks_mut::<64>();
             let full = a_chunks.len();
             if let Some(valid) = $nulls {
-                for (chunk, (aa, dd)) in a_chunks.zip(d_chunks).enumerate() {
+                for (chunk, (aa, dd)) in a_chunks.iter().zip(d_chunks).enumerate() {
                     let word = valid.get_word(chunk);
                     let mut ov_bits = 0u64;
-                    for (lane, (&a, d)) in aa.iter().zip(dd.iter_mut()).enumerate() {
+                    for i in 0..64 {
                         let (v, ov) = if $const_left {
-                            c_val.$method(a)
+                            c_val.$method(aa[i])
                         } else {
-                            a.$method(c_val)
+                            aa[i].$method(c_val)
                         };
-                        *d = v;
-                        ov_bits |= u64::from(ov) << lane;
+                        dd[i] = v;
+                        ov_bits |= u64::from(ov) << i;
                     }
                     if (ov_bits & word) != 0 {
                         exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
                     }
                 }
                 let base = full * 64;
-                for (offset, (&a, d)) in a_rem.iter().zip(&mut dst[base..]).enumerate() {
+                for (offset, (&a, d)) in a_rem.iter().zip(d_rem.iter_mut()).enumerate() {
                     if valid.is_set(base + offset) {
                         let (v, ov) = if $const_left {
                             c_val.$method(a)
@@ -1419,23 +1417,22 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                     }
                 }
             } else {
-                for (aa, dd) in a_chunks.zip(d_chunks) {
+                for (aa, dd) in a_chunks.iter().zip(d_chunks) {
                     let mut any_ov = 0u8;
-                    for (&a, d) in aa.iter().zip(dd.iter_mut()) {
+                    for i in 0..64 {
                         let (v, ov) = if $const_left {
-                            c_val.$method(a)
+                            c_val.$method(aa[i])
                         } else {
-                            a.$method(c_val)
+                            aa[i].$method(c_val)
                         };
-                        *d = v;
+                        dd[i] = v;
                         any_ov |= u8::from(ov);
                     }
                     if any_ov != 0 {
                         exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
                     }
                 }
-                let base = full * 64;
-                for (&a, d) in a_rem.iter().zip(&mut dst[base..]) {
+                for (&a, d) in a_rem.iter().zip(d_rem.iter_mut()) {
                     let (v, ov) = if $const_left {
                         c_val.$method(a)
                     } else {

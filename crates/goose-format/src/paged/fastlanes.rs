@@ -101,17 +101,19 @@ fn lane_row(words: &[[u8; 8]], bw: usize, mask: u64, r: usize) -> [u64; FL_LANES
     let bit = r * bw;
     let k = bit / 64 * FL_LANES;
     let off = (bit % 64) as u32;
+    let lo: &[[u8; 8]; FL_LANES] = (&words[k..k + FL_LANES]).try_into().unwrap();
     let mut row = [0u64; FL_LANES];
-    for (d, w) in row.iter_mut().zip(&words[k..k + FL_LANES]) {
-        *d = u64::from_le_bytes(*w) >> off;
-    }
-    if off as usize + bw > 64 {
-        for (d, w) in row.iter_mut().zip(&words[k + FL_LANES..k + 2 * FL_LANES]) {
-            *d |= u64::from_le_bytes(*w) << (64 - off);
+    if off as usize + bw <= 64 {
+        for i in 0..FL_LANES {
+            row[i] = (u64::from_le_bytes(lo[i]) >> off) & mask;
         }
-    }
-    for d in &mut row {
-        *d &= mask;
+    } else {
+        let hi: &[[u8; 8]; FL_LANES] = (&words[k + FL_LANES..k + 2 * FL_LANES]).try_into().unwrap();
+        let spill = 64 - off;
+        for i in 0..FL_LANES {
+            row[i] =
+                ((u64::from_le_bytes(lo[i]) >> off) | (u64::from_le_bytes(hi[i]) << spill)) & mask;
+        }
     }
     row
 }
@@ -388,12 +390,22 @@ impl DeltaTest {
     }
 }
 
+#[inline(always)]
+fn pack_bool16(flags: &[u8; FL_LANES]) -> u64 {
+    const PACK_MUL: u64 = 0x0102_0408_1020_4080;
+    let chunks = flags.as_chunks::<8>().0;
+    let lo = u64::from_le_bytes(chunks[0]).wrapping_mul(PACK_MUL) >> 56;
+    let hi = u64::from_le_bytes(chunks[1]).wrapping_mul(PACK_MUL) >> 56;
+    lo | (hi << 8)
+}
+
 fn eval_into_words(lanes: PackedLanes<'_>, words: &mut [u64], test: impl Fn(u64) -> bool) {
     lanes.for_each_run(|start, row| {
-        let mut bits = 0u64;
-        for (l, &d) in row.iter().enumerate() {
-            bits |= u64::from(test(d)) << l;
+        let mut flags = [0u8; FL_LANES];
+        for l in 0..FL_LANES {
+            flags[l] = u8::from(test(row[l]));
         }
+        let bits = pack_bool16(&flags);
         // A lane row starts at a multiple of 16, so its 16 bits never straddle a word.
         words[start / 64] |= bits << (start % 64);
     });

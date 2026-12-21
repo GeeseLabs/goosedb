@@ -512,3 +512,144 @@ fn xxhash64_normalizes_equal_decimals_and_constant_fast_paths_respect_active_mas
             .unwrap(),
     );
 }
+
+#[test]
+fn round_large_float_and_width_bucket_exact_boundary_regressions() {
+    // Large exact integer floats must not lose low significand bits when scaled by 10^digits.
+    for (val, digits, expected) in [
+        (9_007_199_254_740_991.0f64, 1i64, 9_007_199_254_740_991.0f64),
+        (-9_007_199_254_740_991.0, 2, -9_007_199_254_740_991.0),
+        (4_503_599_627_370_496.0, 3, 4_503_599_627_370_496.0),
+        (1_234_567_890_123_456.5, 1, 1_234_567_890_123_456.5),
+        (500_000_000_000_000.25, 1, 500_000_000_000_000.0 + 0.3125),
+    ] {
+        assert_eq!(
+            eval1(
+                ScalarFunc::Round,
+                &[ScalarValue::Float64(val), ScalarValue::Int64(digits)],
+                &DataType::Float64
+            ),
+            ScalarValue::Float64(expected),
+            "ROUND({val}, {digits}) mismatch"
+        );
+    }
+    let neg_zero = eval1(
+        ScalarFunc::Round,
+        &[ScalarValue::Float64(-0.0), ScalarValue::Int64(2)],
+        &DataType::Float64,
+    );
+    assert!(matches!(neg_zero, ScalarValue::Float64(f) if f == 0.0 && f.is_sign_negative()));
+
+    // Exact WIDTH_BUCKET boundaries (ascending & descending) must never fall off by one due
+    // to intermediate division rounding (`(29.0 / 100.0) * 100.0 == 28.999999999999996`).
+    assert_eq!(
+        eval1(
+            ScalarFunc::WidthBucket,
+            &[
+                ScalarValue::Float64(29.0),
+                ScalarValue::Float64(0.0),
+                ScalarValue::Float64(100.0),
+                ScalarValue::Int64(100),
+            ],
+            &DataType::Int64
+        ),
+        ScalarValue::Int64(30)
+    );
+    assert_eq!(
+        eval1(
+            ScalarFunc::WidthBucket,
+            &[
+                ScalarValue::Float64(71.0),
+                ScalarValue::Float64(100.0),
+                ScalarValue::Float64(0.0),
+                ScalarValue::Int64(100),
+            ],
+            &DataType::Int64
+        ),
+        ScalarValue::Int64(30)
+    );
+    for k in 0..100i64 {
+        assert_eq!(
+            eval1(
+                ScalarFunc::WidthBucket,
+                &[
+                    ScalarValue::Float64(k as f64),
+                    ScalarValue::Float64(0.0),
+                    ScalarValue::Float64(100.0),
+                    ScalarValue::Int64(100),
+                ],
+                &DataType::Int64
+            ),
+            ScalarValue::Int64(k + 1),
+            "ascending boundary k={k}"
+        );
+        assert_eq!(
+            eval1(
+                ScalarFunc::WidthBucket,
+                &[
+                    ScalarValue::Float64((100 - k) as f64),
+                    ScalarValue::Float64(100.0),
+                    ScalarValue::Float64(0.0),
+                    ScalarValue::Int64(100),
+                ],
+                &DataType::Int64
+            ),
+            ScalarValue::Int64(k + 1),
+            "descending boundary k={k}"
+        );
+    }
+    assert_eq!(
+        eval1(
+            ScalarFunc::WidthBucket,
+            &[
+                ScalarValue::Float64(100.0),
+                ScalarValue::Float64(0.0),
+                ScalarValue::Float64(100.0),
+                ScalarValue::Int64(100),
+            ],
+            &DataType::Int64
+        ),
+        ScalarValue::Int64(101)
+    );
+    assert_eq!(
+        eval1(
+            ScalarFunc::WidthBucket,
+            &[
+                ScalarValue::Float64(0.0),
+                ScalarValue::Float64(100.0),
+                ScalarValue::Float64(0.0),
+                ScalarValue::Int64(100),
+            ],
+            &DataType::Int64
+        ),
+        ScalarValue::Int64(101)
+    );
+    // Tiny exponent range and near-i64::MAX count must stay finite and accurate.
+    let tiny = 2.0f64.powi(-990);
+    assert_eq!(
+        eval1(
+            ScalarFunc::WidthBucket,
+            &[
+                ScalarValue::Float64(29.0 * tiny),
+                ScalarValue::Float64(0.0),
+                ScalarValue::Float64(100.0 * tiny),
+                ScalarValue::Int64(100),
+            ],
+            &DataType::Int64
+        ),
+        ScalarValue::Int64(30)
+    );
+    assert_eq!(
+        eval1(
+            ScalarFunc::WidthBucket,
+            &[
+                ScalarValue::Float64(0.5),
+                ScalarValue::Float64(0.0),
+                ScalarValue::Float64(1.0),
+                ScalarValue::Int64(i64::MAX - 1),
+            ],
+            &DataType::Int64
+        ),
+        ScalarValue::Int64((i64::MAX - 1) / 2 + 1)
+    );
+}

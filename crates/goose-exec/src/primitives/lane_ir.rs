@@ -20,9 +20,12 @@
 //! is carried as a 64-bit validity bitmask per SSA register and runtime arithmetic/cast
 //! errors are recorded into a 64-byte-aligned `err_bits` bitmap for host inspection.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use goose_ir::BinaryOp;
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
@@ -30,9 +33,18 @@ use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
+use goose_vector::Bitmap;
+use goose_vector::FlatVector;
+use goose_vector::MutableBuffer;
+use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
 use goose_vector::StringView;
+use goose_vector::Vector;
+use goose_vector::eval_memory::EvalScratchGuard;
 
 use crate::error::ExecError;
+use crate::expr_compile::CompiledProgram;
+use crate::expr_compile::ExprCompiler;
 use crate::primitives::hash::DEFAULT_HASH_SEED;
 use crate::primitives::hash::hash_mix64;
 use crate::primitives::hash::hash_mix128;
@@ -40,6 +52,7 @@ use crate::primitives::key_pack::KeyPackLayout;
 use crate::primitives::key_pack::PackedKeyWidth;
 use crate::primitives::span::ColumnKind;
 use crate::primitives::span::ColumnSpan;
+use crate::primitives::span::HostBatchView;
 use crate::primitives::span::MutColumnSpan;
 use crate::primitives::span::Wide128;
 
@@ -483,6 +496,23 @@ fn tile_mask_for_len(tile_len: usize) -> u64 {
     }
 }
 
+/// Packs 64 `{0, 1}` bytes into a 64-bit word (lane `i` -> bit `i`) without branches or
+/// variable shifts, allowing LLVM to auto-vectorize fixed-64 comparison loops cleanly.
+#[inline(always)]
+fn pack_bool64(flags: &[u8; TILE_LANES]) -> u64 {
+    const PACK_MUL: u64 = 0x0102_0408_1020_4080;
+    let chunks = flags.as_chunks::<8>().0;
+    let b0 = u64::from_le_bytes(chunks[0]).wrapping_mul(PACK_MUL) >> 56;
+    let b1 = u64::from_le_bytes(chunks[1]).wrapping_mul(PACK_MUL) >> 56;
+    let b2 = u64::from_le_bytes(chunks[2]).wrapping_mul(PACK_MUL) >> 56;
+    let b3 = u64::from_le_bytes(chunks[3]).wrapping_mul(PACK_MUL) >> 56;
+    let b4 = u64::from_le_bytes(chunks[4]).wrapping_mul(PACK_MUL) >> 56;
+    let b5 = u64::from_le_bytes(chunks[5]).wrapping_mul(PACK_MUL) >> 56;
+    let b6 = u64::from_le_bytes(chunks[6]).wrapping_mul(PACK_MUL) >> 56;
+    let b7 = u64::from_le_bytes(chunks[7]).wrapping_mul(PACK_MUL) >> 56;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+}
+
 #[inline(always)]
 fn record_err(
     err_mask: &mut u64,
@@ -498,6 +528,40 @@ fn record_err(
             *err_kind = kind;
         }
     }
+}
+
+/// Returns disjoint references `(lhs, rhs, dst)` into a register-file lane array without
+/// copying 512-byte `[T; 64]` tiles onto the stack.
+///
+/// # Safety
+/// Caller guarantees `d != l`, `d != r`, and `d, l, r < slice.len()`.
+#[inline(always)]
+unsafe fn reg_bin_refs<T>(
+    slice: &mut [[T; TILE_LANES]],
+    d: usize,
+    l: usize,
+    r: usize,
+) -> (&[T; TILE_LANES], &[T; TILE_LANES], &mut [T; TILE_LANES]) {
+    debug_assert!(d != l && d != r && d < slice.len() && l < slice.len() && r < slice.len());
+    let p = slice.as_mut_ptr();
+    // SAFETY: Caller guarantees `d` is distinct from `l` and `r` and all indices are in bounds.
+    unsafe { (&*p.add(l), &*p.add(r), &mut *p.add(d)) }
+}
+
+/// Returns disjoint references `(src, dst)` into a register-file lane array without copying.
+///
+/// # Safety
+/// Caller guarantees `d != s` and `d, s < slice.len()`.
+#[inline(always)]
+unsafe fn reg_un_refs<T>(
+    slice: &mut [[T; TILE_LANES]],
+    d: usize,
+    s: usize,
+) -> (&[T; TILE_LANES], &mut [T; TILE_LANES]) {
+    debug_assert!(d != s && d < slice.len() && s < slice.len());
+    let p = slice.as_mut_ptr();
+    // SAFETY: Caller guarantees `d != s` and both indices are in bounds.
+    unsafe { (&*p.add(s), &mut *p.add(d)) }
 }
 
 /// Evaluates `program` over one 64-lane tile (`base_idx..base_idx+tile_len` in `sel` or dense
@@ -516,15 +580,52 @@ pub unsafe fn eval_tile(
     tile_len: usize,
     regs: &mut TileRegisterFile,
 ) -> TileOutcome {
+    let tile_len = tile_len.min(TILE_LANES);
+    // SAFETY: Caller satisfies `eval_tile_masked` preconditions.
+    unsafe {
+        eval_tile_masked(
+            program,
+            cols,
+            outs,
+            sel,
+            base_idx,
+            tile_len,
+            tile_mask_for_len(tile_len),
+            regs,
+        )
+    }
+}
+
+/// Evaluates `program` over one 64-lane tile with an explicit initial `init_active_mask`
+/// (allowing dense contiguous loads/stores while isolating dead lanes from error masks).
+///
+/// # Safety
+/// All `ColumnSpan` pointers referenced by `program` and `MutColumnSpan` pointers in `outs`
+/// must be valid for the row indices in `base_idx..base_idx+tile_len`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Hot tile interpreter accepts raw batch spans, selection, initial active mask, and register file without intermediate wrapper overhead"
+)]
+#[inline]
+pub(crate) unsafe fn eval_tile_masked(
+    program: &LaneProgram,
+    cols: &[ColumnSpan],
+    outs: &mut [MutColumnSpan],
+    sel: Option<&[u32]>,
+    base_idx: usize,
+    tile_len: usize,
+    init_active_mask: u64,
+    regs: &mut TileRegisterFile,
+) -> TileOutcome {
     debug_assert!(tile_len <= TILE_LANES);
     let tile_len = tile_len.min(TILE_LANES);
-    let mut active_mask = tile_mask_for_len(tile_len);
+    let mut active_mask = init_active_mask & tile_mask_for_len(tile_len);
     let mut mask_stack = [0u64; MAX_MASK_STACK];
     let mut mask_sp = 0usize;
     let mut err_mask = 0u64;
     let mut err_kind = KernelErrorKind::None;
 
-    if tile_len == 0 {
+    if tile_len == 0 || active_mask == 0 {
         return TileOutcome {
             active_mask: 0,
             error_mask: 0,
@@ -584,14 +685,14 @@ pub unsafe fn eval_tile(
                         0
                     };
                 } else {
-                    regs.lo[d][..tile_len].fill(bits);
+                    regs.lo[d].fill(bits);
                 }
                 regs.valid[d] = tile_mask_for_len(tile_len);
             }
             LaneInst::Const128 { dst, value } => {
                 let d = dst.0 as usize;
-                regs.lo[d][..tile_len].fill(value.lo);
-                regs.hi[d][..tile_len].fill(value.hi);
+                regs.lo[d].fill(value.lo);
+                regs.hi[d].fill(value.hi);
                 regs.valid[d] = tile_mask_for_len(tile_len);
             }
             LaneInst::ConstNull { dst, .. } => {
@@ -609,19 +710,18 @@ pub unsafe fn eval_tile(
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 let vmask = regs.valid[l] & regs.valid[r] & active_mask;
                 regs.valid[d] = vmask;
+                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
+                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
                 match ty {
                     LaneType::I64 => {
-                        let al = regs.lo[l];
-                        let ar = regs.lo[r];
-                        let dst = &mut regs.lo[d];
                         if !checked {
-                            for i in 0..tile_len {
+                            for i in 0..TILE_LANES {
                                 dst[i] = (al[i] as i64).wrapping_add(ar[i] as i64) as u64;
                             }
                         } else {
                             // Two's-complement bitmask overflow accumulation unlocks SIMD vpaddq.
                             let mut ov_sign = 0u64;
-                            for i in 0..tile_len {
+                            for i in 0..TILE_LANES {
                                 let a = al[i];
                                 let b = ar[i];
                                 let s = a.wrapping_add(b);
@@ -644,16 +744,13 @@ pub unsafe fn eval_tile(
                         }
                     }
                     LaneType::U64 => {
-                        let al = regs.lo[l];
-                        let ar = regs.lo[r];
-                        let dst = &mut regs.lo[d];
                         if !checked {
-                            for i in 0..tile_len {
+                            for i in 0..TILE_LANES {
                                 dst[i] = al[i].wrapping_add(ar[i]);
                             }
                         } else {
                             let mut ov_carry = 0u64;
-                            for i in 0..tile_len {
+                            for i in 0..TILE_LANES {
                                 let a = al[i];
                                 let b = ar[i];
                                 let s = a.wrapping_add(b);
@@ -676,10 +773,7 @@ pub unsafe fn eval_tile(
                         }
                     }
                     LaneType::F64 => {
-                        let al = regs.lo[l];
-                        let ar = regs.lo[r];
-                        let dst = &mut regs.lo[d];
-                        for i in 0..tile_len {
+                        for i in 0..TILE_LANES {
                             let res = f64::from_bits(al[i]) + f64::from_bits(ar[i]);
                             dst[i] = res.to_bits();
                         }
@@ -697,18 +791,17 @@ pub unsafe fn eval_tile(
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 let vmask = regs.valid[l] & regs.valid[r] & active_mask;
                 regs.valid[d] = vmask;
+                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
+                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
                 match ty {
                     LaneType::I64 => {
-                        let al = regs.lo[l];
-                        let ar = regs.lo[r];
-                        let dst = &mut regs.lo[d];
                         if !checked {
-                            for i in 0..tile_len {
+                            for i in 0..TILE_LANES {
                                 dst[i] = (al[i] as i64).wrapping_sub(ar[i] as i64) as u64;
                             }
                         } else {
                             let mut ov_sign = 0u64;
-                            for i in 0..tile_len {
+                            for i in 0..TILE_LANES {
                                 let a = al[i];
                                 let b = ar[i];
                                 let s = a.wrapping_sub(b);
@@ -731,16 +824,13 @@ pub unsafe fn eval_tile(
                         }
                     }
                     LaneType::U64 => {
-                        let al = regs.lo[l];
-                        let ar = regs.lo[r];
-                        let dst = &mut regs.lo[d];
                         if !checked {
-                            for i in 0..tile_len {
+                            for i in 0..TILE_LANES {
                                 dst[i] = al[i].wrapping_sub(ar[i]);
                             }
                         } else {
                             let mut ov_borrow = 0u64;
-                            for i in 0..tile_len {
+                            for i in 0..TILE_LANES {
                                 let a = al[i];
                                 let b = ar[i];
                                 let s = a.wrapping_sub(b);
@@ -763,10 +853,7 @@ pub unsafe fn eval_tile(
                         }
                     }
                     LaneType::F64 => {
-                        let al = regs.lo[l];
-                        let ar = regs.lo[r];
-                        let dst = &mut regs.lo[d];
-                        for i in 0..tile_len {
+                        for i in 0..TILE_LANES {
                             let res = f64::from_bits(al[i]) - f64::from_bits(ar[i]);
                             dst[i] = res.to_bits();
                         }
@@ -784,56 +871,67 @@ pub unsafe fn eval_tile(
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 let vmask = regs.valid[l] & regs.valid[r] & active_mask;
                 regs.valid[d] = vmask;
+                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
+                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
                 match ty {
                     LaneType::I64 => {
                         if !checked {
-                            for i in 0..tile_len {
-                                regs.lo[d][i] = (regs.lo[l][i] as i64)
-                                    .wrapping_mul(regs.lo[r][i] as i64)
-                                    as u64;
+                            for i in 0..TILE_LANES {
+                                dst[i] = (al[i] as i64).wrapping_mul(ar[i] as i64) as u64;
                             }
                         } else {
-                            for i in 0..tile_len {
-                                let (res, ov) =
-                                    (regs.lo[l][i] as i64).overflowing_mul(regs.lo[r][i] as i64);
-                                regs.lo[d][i] = res as u64;
-                                if ov {
-                                    record_err(
-                                        &mut err_mask,
-                                        &mut err_kind,
-                                        i,
-                                        vmask,
-                                        KernelErrorKind::Overflow,
-                                    );
+                            let mut any_ov = 0u8;
+                            for i in 0..TILE_LANES {
+                                let (res, ov) = (al[i] as i64).overflowing_mul(ar[i] as i64);
+                                dst[i] = res as u64;
+                                any_ov |= u8::from(ov);
+                            }
+                            if any_ov != 0 {
+                                for i in 0..tile_len {
+                                    if (al[i] as i64).overflowing_mul(ar[i] as i64).1 {
+                                        record_err(
+                                            &mut err_mask,
+                                            &mut err_kind,
+                                            i,
+                                            vmask,
+                                            KernelErrorKind::Overflow,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                     LaneType::U64 => {
                         if !checked {
-                            for i in 0..tile_len {
-                                regs.lo[d][i] = regs.lo[l][i].wrapping_mul(regs.lo[r][i]);
+                            for i in 0..TILE_LANES {
+                                dst[i] = al[i].wrapping_mul(ar[i]);
                             }
                         } else {
-                            for i in 0..tile_len {
-                                let (res, ov) = regs.lo[l][i].overflowing_mul(regs.lo[r][i]);
-                                regs.lo[d][i] = res;
-                                if ov {
-                                    record_err(
-                                        &mut err_mask,
-                                        &mut err_kind,
-                                        i,
-                                        vmask,
-                                        KernelErrorKind::Overflow,
-                                    );
+                            let mut any_ov = 0u8;
+                            for i in 0..TILE_LANES {
+                                let (res, ov) = al[i].overflowing_mul(ar[i]);
+                                dst[i] = res;
+                                any_ov |= u8::from(ov);
+                            }
+                            if any_ov != 0 {
+                                for i in 0..tile_len {
+                                    if al[i].overflowing_mul(ar[i]).1 {
+                                        record_err(
+                                            &mut err_mask,
+                                            &mut err_kind,
+                                            i,
+                                            vmask,
+                                            KernelErrorKind::Overflow,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                     LaneType::F64 => {
-                        for i in 0..tile_len {
-                            let res = f64::from_bits(regs.lo[l][i]) * f64::from_bits(regs.lo[r][i]);
-                            regs.lo[d][i] = res.to_bits();
+                        for i in 0..TILE_LANES {
+                            let res = f64::from_bits(al[i]) * f64::from_bits(ar[i]);
+                            dst[i] = res.to_bits();
                         }
                     }
                     _ => {}
@@ -899,27 +997,37 @@ pub unsafe fn eval_tile(
                         }
                     }
                     LaneType::F64 => {
+                        // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
+                        let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
                         if check_div_zero {
-                            for i in 0..tile_len {
-                                let b = f64::from_bits(regs.lo[r][i]);
-                                if b == 0.0 {
-                                    regs.lo[d][i] = 0;
-                                    record_err(
-                                        &mut err_mask,
-                                        &mut err_kind,
-                                        i,
-                                        vmask,
-                                        KernelErrorKind::DivisionByZero,
-                                    );
+                            let mut any_dz = 0u8;
+                            for i in 0..TILE_LANES {
+                                let b = f64::from_bits(ar[i]);
+                                let is_zero = b == 0.0;
+                                any_dz |= u8::from(is_zero);
+                                dst[i] = if is_zero {
+                                    0
                                 } else {
-                                    regs.lo[d][i] = (f64::from_bits(regs.lo[l][i]) / b).to_bits();
+                                    (f64::from_bits(al[i]) / b).to_bits()
+                                };
+                            }
+                            if any_dz != 0 {
+                                for (i, &bits) in ar.iter().enumerate().take(tile_len) {
+                                    if f64::from_bits(bits) == 0.0 {
+                                        record_err(
+                                            &mut err_mask,
+                                            &mut err_kind,
+                                            i,
+                                            vmask,
+                                            KernelErrorKind::DivisionByZero,
+                                        );
+                                    }
                                 }
                             }
                         } else {
-                            for i in 0..tile_len {
-                                let res =
-                                    f64::from_bits(regs.lo[l][i]) / f64::from_bits(regs.lo[r][i]);
-                                regs.lo[d][i] = res.to_bits();
+                            for i in 0..TILE_LANES {
+                                let res = f64::from_bits(al[i]) / f64::from_bits(ar[i]);
+                                dst[i] = res.to_bits();
                             }
                         }
                     }
@@ -978,25 +1086,39 @@ pub unsafe fn eval_tile(
                 let (d, s) = (dst.0 as usize, src.0 as usize);
                 let vmask = regs.valid[s] & active_mask;
                 regs.valid[d] = vmask;
+                // SAFETY: SSA guarantees `dst != src`.
+                let (src_lo, dst) = unsafe { reg_un_refs(&mut regs.lo, d, s) };
                 match ty {
                     LaneType::I64 => {
-                        for i in 0..tile_len {
-                            let (res, ov) = (regs.lo[s][i] as i64).overflowing_neg();
-                            regs.lo[d][i] = res as u64;
-                            if checked && ov {
-                                record_err(
-                                    &mut err_mask,
-                                    &mut err_kind,
-                                    i,
-                                    vmask,
-                                    KernelErrorKind::Overflow,
-                                );
+                        if !checked {
+                            for i in 0..TILE_LANES {
+                                dst[i] = (src_lo[i] as i64).wrapping_neg() as u64;
+                            }
+                        } else {
+                            let mut any_ov = 0u8;
+                            for i in 0..TILE_LANES {
+                                let a = src_lo[i];
+                                dst[i] = (a as i64).wrapping_neg() as u64;
+                                any_ov |= u8::from(a == (i64::MIN as u64));
+                            }
+                            if any_ov != 0 {
+                                for (i, &bits) in src_lo.iter().enumerate().take(tile_len) {
+                                    if bits == (i64::MIN as u64) {
+                                        record_err(
+                                            &mut err_mask,
+                                            &mut err_kind,
+                                            i,
+                                            vmask,
+                                            KernelErrorKind::Overflow,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
                     LaneType::F64 => {
-                        for i in 0..tile_len {
-                            regs.lo[d][i] = (-f64::from_bits(regs.lo[s][i])).to_bits();
+                        for i in 0..TILE_LANES {
+                            dst[i] = (-f64::from_bits(src_lo[i])).to_bits();
                         }
                     }
                     _ => {}
@@ -1019,17 +1141,23 @@ pub unsafe fn eval_tile(
                     } else {
                         0
                     };
+                    let al = regs.lo[l];
+                    let ar = regs.lo[r];
+                    let dl = &mut regs.lo[d];
+                    let dh = &mut regs.hi[d];
                     let mut mag_or = 0u64;
-                    let mut any_ov = false;
+                    let mut ov_sign = 0u64;
                     for i in 0..tile_len {
-                        let (sum, ov) =
-                            (regs.lo[l][i] as i64).overflowing_add(regs.lo[r][i] as i64);
-                        regs.lo[d][i] = sum as u64;
-                        regs.hi[d][i] = sum >> 63;
-                        mag_or |= sum.unsigned_abs();
-                        any_ov |= ov;
+                        let a = al[i];
+                        let b = ar[i];
+                        let s = a.wrapping_add(b);
+                        let si = s as i64;
+                        dl[i] = s;
+                        dh[i] = si >> 63;
+                        mag_or |= si.unsigned_abs();
+                        ov_sign |= (s ^ a) & (s ^ b);
                     }
-                    if any_ov || (limit != 0 && mag_or >= limit) {
+                    if (ov_sign as i64) < 0 || (limit != 0 && mag_or >= limit) {
                         let wide_limit = if max_precision > 0 {
                             pow10_u128(max_precision)
                         } else {
@@ -1115,17 +1243,23 @@ pub unsafe fn eval_tile(
                     } else {
                         0
                     };
+                    let al = regs.lo[l];
+                    let ar = regs.lo[r];
+                    let dl = &mut regs.lo[d];
+                    let dh = &mut regs.hi[d];
                     let mut mag_or = 0u64;
-                    let mut any_ov = false;
+                    let mut ov_sign = 0u64;
                     for i in 0..tile_len {
-                        let (diff, ov) =
-                            (regs.lo[l][i] as i64).overflowing_sub(regs.lo[r][i] as i64);
-                        regs.lo[d][i] = diff as u64;
-                        regs.hi[d][i] = diff >> 63;
-                        mag_or |= diff.unsigned_abs();
-                        any_ov |= ov;
+                        let a = al[i];
+                        let b = ar[i];
+                        let s = a.wrapping_sub(b);
+                        let si = s as i64;
+                        dl[i] = s;
+                        dh[i] = si >> 63;
+                        mag_or |= si.unsigned_abs();
+                        ov_sign |= (a ^ b) & (a ^ s);
                     }
-                    if any_ov || (limit != 0 && mag_or >= limit) {
+                    if (ov_sign as i64) < 0 || (limit != 0 && mag_or >= limit) {
                         let wide_limit = if max_precision > 0 {
                             pow10_u128(max_precision)
                         } else {
@@ -1388,124 +1522,130 @@ pub unsafe fn eval_tile(
                         } & tile_mask_for_len(tile_len);
                     }
                     LaneType::I64 => {
-                        let al = regs.lo[l];
-                        let ar = regs.lo[r];
+                        let al = &regs.lo[l];
+                        let ar = &regs.lo[r];
+                        let mut flags = [0u8; TILE_LANES];
                         match op {
                             CmpOp::Eq => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from((al[i] as i64) == (ar[i] as i64)) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from((al[i] as i64) == (ar[i] as i64));
                                 }
                             }
                             CmpOp::NotEq => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from((al[i] as i64) != (ar[i] as i64)) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from((al[i] as i64) != (ar[i] as i64));
                                 }
                             }
                             CmpOp::Lt => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from((al[i] as i64) < (ar[i] as i64)) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from((al[i] as i64) < (ar[i] as i64));
                                 }
                             }
                             CmpOp::LtEq => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from((al[i] as i64) <= (ar[i] as i64)) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from((al[i] as i64) <= (ar[i] as i64));
                                 }
                             }
                             CmpOp::Gt => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from((al[i] as i64) > (ar[i] as i64)) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from((al[i] as i64) > (ar[i] as i64));
                                 }
                             }
                             CmpOp::GtEq => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from((al[i] as i64) >= (ar[i] as i64)) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from((al[i] as i64) >= (ar[i] as i64));
                                 }
                             }
                         }
+                        bits = pack_bool64(&flags);
                     }
                     LaneType::U64 => {
-                        let al = regs.lo[l];
-                        let ar = regs.lo[r];
+                        let al = &regs.lo[l];
+                        let ar = &regs.lo[r];
+                        let mut flags = [0u8; TILE_LANES];
                         match op {
                             CmpOp::Eq => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from(al[i] == ar[i]) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from(al[i] == ar[i]);
                                 }
                             }
                             CmpOp::NotEq => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from(al[i] != ar[i]) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from(al[i] != ar[i]);
                                 }
                             }
                             CmpOp::Lt => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from(al[i] < ar[i]) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from(al[i] < ar[i]);
                                 }
                             }
                             CmpOp::LtEq => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from(al[i] <= ar[i]) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from(al[i] <= ar[i]);
                                 }
                             }
                             CmpOp::Gt => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from(al[i] > ar[i]) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from(al[i] > ar[i]);
                                 }
                             }
                             CmpOp::GtEq => {
-                                for i in 0..tile_len {
-                                    bits |= u64::from(al[i] >= ar[i]) << i;
+                                for i in 0..TILE_LANES {
+                                    flags[i] = u8::from(al[i] >= ar[i]);
                                 }
                             }
                         }
+                        bits = pack_bool64(&flags);
                     }
                     LaneType::F64 => {
-                        let al = regs.lo[l];
-                        let ar = regs.lo[r];
+                        let al = &regs.lo[l];
+                        let ar = &regs.lo[r];
+                        let mut flags = [0u8; TILE_LANES];
                         match op {
                             CmpOp::Eq => {
-                                for i in 0..tile_len {
+                                for i in 0..TILE_LANES {
                                     let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
                                     let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
-                                    bits |= u64::from(a == b) << i;
+                                    flags[i] = u8::from(a == b);
                                 }
                             }
                             CmpOp::NotEq => {
-                                for i in 0..tile_len {
+                                for i in 0..TILE_LANES {
                                     let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
                                     let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
-                                    bits |= u64::from(a != b) << i;
+                                    flags[i] = u8::from(a != b);
                                 }
                             }
                             CmpOp::Lt => {
-                                for i in 0..tile_len {
+                                for i in 0..TILE_LANES {
                                     let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
                                     let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
-                                    bits |= u64::from(a < b) << i;
+                                    flags[i] = u8::from(a < b);
                                 }
                             }
                             CmpOp::LtEq => {
-                                for i in 0..tile_len {
+                                for i in 0..TILE_LANES {
                                     let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
                                     let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
-                                    bits |= u64::from(a <= b) << i;
+                                    flags[i] = u8::from(a <= b);
                                 }
                             }
                             CmpOp::Gt => {
-                                for i in 0..tile_len {
+                                for i in 0..TILE_LANES {
                                     let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
                                     let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
-                                    bits |= u64::from(a > b) << i;
+                                    flags[i] = u8::from(a > b);
                                 }
                             }
                             CmpOp::GtEq => {
-                                for i in 0..tile_len {
+                                for i in 0..TILE_LANES {
                                     let a = goose_vector::OrderedF64(f64::from_bits(al[i]));
                                     let b = goose_vector::OrderedF64(f64::from_bits(ar[i]));
-                                    bits |= u64::from(a >= b) << i;
+                                    flags[i] = u8::from(a >= b);
                                 }
                             }
                         }
+                        bits = pack_bool64(&flags);
                     }
                     LaneType::Wide128 => {}
                 }
@@ -1541,29 +1681,37 @@ pub unsafe fn eval_tile(
             LaneInst::BitAnd { dst, lhs, rhs } => {
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 regs.valid[d] = regs.valid[l] & regs.valid[r] & active_mask;
-                for i in 0..tile_len {
-                    regs.lo[d][i] = regs.lo[l][i] & regs.lo[r][i];
+                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
+                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
+                for i in 0..TILE_LANES {
+                    dst[i] = al[i] & ar[i];
                 }
             }
             LaneInst::BitOr { dst, lhs, rhs } => {
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 regs.valid[d] = regs.valid[l] & regs.valid[r] & active_mask;
-                for i in 0..tile_len {
-                    regs.lo[d][i] = regs.lo[l][i] | regs.lo[r][i];
+                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
+                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
+                for i in 0..TILE_LANES {
+                    dst[i] = al[i] | ar[i];
                 }
             }
             LaneInst::BitXor { dst, lhs, rhs } => {
                 let (d, l, r) = (dst.0 as usize, lhs.0 as usize, rhs.0 as usize);
                 regs.valid[d] = regs.valid[l] & regs.valid[r] & active_mask;
-                for i in 0..tile_len {
-                    regs.lo[d][i] = regs.lo[l][i] ^ regs.lo[r][i];
+                // SAFETY: SSA guarantees `dst != lhs` and `dst != rhs`.
+                let (al, ar, dst) = unsafe { reg_bin_refs(&mut regs.lo, d, l, r) };
+                for i in 0..TILE_LANES {
+                    dst[i] = al[i] ^ ar[i];
                 }
             }
             LaneInst::BitNot { dst, src } => {
                 let (d, s) = (dst.0 as usize, src.0 as usize);
                 regs.valid[d] = regs.valid[s] & active_mask;
-                for i in 0..tile_len {
-                    regs.lo[d][i] = !regs.lo[s][i];
+                // SAFETY: SSA guarantees `dst != src`.
+                let (src_lo, dst) = unsafe { reg_un_refs(&mut regs.lo, d, s) };
+                for i in 0..TILE_LANES {
+                    dst[i] = !src_lo[i];
                 }
             }
             LaneInst::BoolAnd { dst, lhs, rhs } => {
@@ -1615,18 +1763,16 @@ pub unsafe fn eval_tile(
                 if ty == LaneType::Bool {
                     regs.lo[d][0] = (take_then & regs.lo[t][0]) | (take_else & regs.lo[e][0]);
                 } else {
-                    let tl = regs.lo[t];
-                    let el = regs.lo[e];
-                    let dl = &mut regs.lo[d];
-                    for i in 0..tile_len {
+                    // SAFETY: SSA guarantees `dst != then_val` and `dst != else_val`.
+                    let (tl, el, dl) = unsafe { reg_bin_refs(&mut regs.lo, d, t, e) };
+                    for i in 0..TILE_LANES {
                         let mask = 0u64.wrapping_sub((take_then >> i) & 1);
                         dl[i] = (tl[i] & mask) | (el[i] & !mask);
                     }
                     if ty == LaneType::Wide128 {
-                        let th = regs.hi[t];
-                        let eh = regs.hi[e];
-                        let dh = &mut regs.hi[d];
-                        for i in 0..tile_len {
+                        // SAFETY: SSA guarantees `dst != then_val` and `dst != else_val`.
+                        let (th, eh, dh) = unsafe { reg_bin_refs(&mut regs.hi, d, t, e) };
+                        for i in 0..TILE_LANES {
                             let mask = 0i64.wrapping_sub(((take_then >> i) & 1) as i64);
                             dh[i] = (th[i] & mask) | (eh[i] & !mask);
                         }
@@ -2254,13 +2400,40 @@ unsafe fn load_col_tile(
         (
             ColumnKind::Int64 | ColumnKind::TimestampMicros | ColumnKind::Decimal64,
             LaneType::I64,
-        ) => load_typed!(i64, |v| v as u64),
+        )
+        | (ColumnKind::UInt64, LaneType::U64)
+        | (ColumnKind::Float64, LaneType::F64) => {
+            let base_ptr = span.data as *const u64;
+            if let Some(indices) = sel {
+                for i in 0..tile_len {
+                    let row = indices[base_idx + i] as usize;
+                    // SAFETY: Caller guarantees `row < span.len`.
+                    dst_lo[i] = unsafe { *base_ptr.add(row) };
+                }
+            } else if tile_len == TILE_LANES {
+                // SAFETY: Caller guarantees `base_idx + TILE_LANES <= span.len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        base_ptr.add(base_idx),
+                        dst_lo.as_mut_ptr(),
+                        TILE_LANES,
+                    );
+                }
+            } else {
+                // SAFETY: Caller guarantees `base_idx + tile_len <= span.len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        base_ptr.add(base_idx),
+                        dst_lo.as_mut_ptr(),
+                        tile_len,
+                    );
+                }
+            }
+        }
         (ColumnKind::UInt8, LaneType::U64) => load_typed!(u8, |v| u64::from(v)),
         (ColumnKind::UInt16, LaneType::U64) => load_typed!(u16, |v| u64::from(v)),
         (ColumnKind::UInt32, LaneType::U64) => load_typed!(u32, |v| u64::from(v)),
-        (ColumnKind::UInt64, LaneType::U64) => load_typed!(u64, |v| v),
         (ColumnKind::Float32, LaneType::F64) => load_typed!(f32, |v| (v as f64).to_bits()),
-        (ColumnKind::Float64, LaneType::F64) => load_typed!(u64, |v| v),
         (ColumnKind::Decimal64 | ColumnKind::Int64, LaneType::Wide128) => {
             let base_ptr = span.data as *const i64;
             if let Some(indices) = sel {
@@ -2674,6 +2847,7 @@ pub struct LoweredVal {
 
 /// Lowers `Filter* -> Project* -> (GroupExprs, AggArgExprs)` from `goose_ir::Expr` into
 /// a single deduplicated [`LaneProgram`] with automatic CSE.
+#[derive(Clone)]
 pub struct LaneLowerer {
     insts: Vec<LaneInst>,
     reg_types: Vec<LaneType>,
@@ -3863,5 +4037,1007 @@ impl LaneLowerer {
             used_cols: self.used_cols,
             num_outputs,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone FilterOp & ProjectOp 64-lane L1 Tile Evaluators
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static STANDALONE_LANE_REGS: RefCell<TileRegisterFile> = const {
+        RefCell::new(TileRegisterFile {
+            lo: Vec::new(),
+            hi: Vec::new(),
+            valid: Vec::new(),
+        })
+    };
+}
+
+#[inline]
+fn with_lane_regs<R>(num_regs: usize, f: impl FnOnce(&mut TileRegisterFile) -> R) -> R {
+    let mut f = Some(f);
+    let reused = STANDALONE_LANE_REGS.try_with(|cell| {
+        cell.try_borrow_mut().ok().map(|mut regs| {
+            regs.ensure_regs(num_regs);
+            (f.take().unwrap())(&mut regs)
+        })
+    });
+    if let Ok(Some(result)) = reused {
+        return result;
+    }
+    let mut fallback = TileRegisterFile {
+        lo: vec![[0u64; TILE_LANES]; num_regs.max(1)],
+        hi: vec![[0i64; TILE_LANES]; num_regs.max(1)],
+        valid: vec![0u64; num_regs.max(1)],
+    };
+    (f.take().unwrap())(&mut fallback)
+}
+
+#[derive(Clone, Debug)]
+struct UsedFieldSpec {
+    index: usize,
+    id: Option<ColumnId>,
+    name: String,
+    data_type: DataType,
+}
+
+fn collect_used_field_specs(schema: &Schema, used_cols: &[bool]) -> Vec<UsedFieldSpec> {
+    used_cols
+        .iter()
+        .enumerate()
+        .filter(|&(_, &used)| used)
+        .map(|(index, _)| {
+            let f = schema.field(index);
+            UsedFieldSpec {
+                index,
+                id: f.id,
+                name: f.name.clone(),
+                data_type: f.data_type.clone(),
+            }
+        })
+        .collect()
+}
+
+#[inline]
+fn matches_used_fields(
+    input_schema: &Arc<Schema>,
+    used_fields: &[UsedFieldSpec],
+    batch: &RowVector,
+) -> bool {
+    if Arc::ptr_eq(input_schema, &batch.schema) {
+        return true;
+    }
+    if batch.schema.len() != input_schema.len() {
+        return false;
+    }
+    used_fields.iter().all(|spec| {
+        let f = batch.schema.field(spec.index);
+        f.id == spec.id && f.name == spec.name && f.data_type == spec.data_type
+    })
+}
+
+/// Compiled 64-lane register-tile evaluator for standalone [`crate::operators::filter::FilterOp`].
+#[derive(Clone, Debug)]
+pub(crate) struct LaneFilterEval {
+    input_schema: Arc<Schema>,
+    used_fields: Vec<UsedFieldSpec>,
+    used_col_indices: Vec<usize>,
+    program: LaneProgram,
+    /// Single-column simple comparisons keep `CompiledFilter`'s `O(dict_size)` fast path when
+    /// the column is dictionary-encoded.
+    simple_single_col: bool,
+}
+
+impl LaneFilterEval {
+    pub(crate) fn try_compile(predicate: &Expr, input_schema: Arc<Schema>) -> Option<Self> {
+        let mut lowerer = LaneLowerer::new(&input_schema);
+        lowerer.lower_filter(predicate, &input_schema)?;
+        let program = lowerer.finish(0);
+        if program.insts.is_empty() {
+            return None;
+        }
+        let used_fields = collect_used_field_specs(&input_schema, &program.used_cols);
+        let used_col_indices: Vec<usize> = used_fields.iter().map(|f| f.index).collect();
+        let simple_single_col = used_col_indices.len() == 1 && program.insts.len() <= 5;
+        Some(Self {
+            input_schema,
+            used_fields,
+            used_col_indices,
+            program,
+            simple_single_col,
+        })
+    }
+
+    pub(crate) fn try_eval(
+        &self,
+        batch: &RowVector,
+        active: Option<&SelectivityVector>,
+    ) -> Option<exn::Result<SelectivityVector, ExecError>> {
+        if !crate::primitives::pipeline::primitives_enabled() {
+            return None;
+        }
+        if !matches_used_fields(&self.input_schema, &self.used_fields, batch) {
+            return None;
+        }
+        if self.simple_single_col
+            && matches!(
+                batch.columns[self.used_col_indices[0]],
+                Vector::Dictionary(_)
+            )
+        {
+            return None;
+        }
+        if active.is_some_and(SelectivityVector::is_empty_selection) {
+            return Some(Ok(SelectivityVector::empty(batch.num_rows)));
+        }
+
+        let n = batch.num_rows;
+        let num_regs = self.program.num_regs();
+        let dense_active_bm = active.and_then(|sel| {
+            if sel.active_count().saturating_mul(4) >= n {
+                sel.as_bitmap()
+            } else {
+                None
+            }
+        });
+        let use_dense = active.is_none() || dense_active_bm.is_some();
+
+        let scoped_holder;
+        let view_batch = if use_dense {
+            if batch.selection.is_none() {
+                batch
+            } else {
+                let mut cloned = batch.clone();
+                cloned.selection = None;
+                scoped_holder = cloned;
+                &scoped_holder
+            }
+        } else {
+            let same_selection = match (active, batch.selection.as_ref()) {
+                (Some(a), Some(b)) => std::ptr::eq(a, b),
+                _ => false,
+            };
+            if same_selection {
+                batch
+            } else {
+                let mut cloned = batch.clone();
+                cloned.selection = active.cloned();
+                scoped_holder = cloned;
+                &scoped_holder
+            }
+        };
+        let view = HostBatchView::from_row_vector(view_batch, Some(&self.program.used_cols))?;
+
+        if let Some(sel_indices) = view.sel_slice() {
+            let active_n = sel_indices.len();
+            let mut scratch = EvalScratchGuard::default();
+            if let Err(err) = scratch.try_reserve_total(active_n.saturating_mul(size_of::<u32>())) {
+                return Some(Err(ExecError::from_vector(err)));
+            }
+            let mut out_indices = vec![0u32; active_n];
+            let mut out_pos = 0usize;
+            let had_error = with_lane_regs(num_regs, |regs| {
+                let mut base = 0usize;
+                while base < active_n {
+                    let tile_len = (active_n - base).min(TILE_LANES);
+                    // SAFETY: `view` borrows live column and selection slices for `0..active_n`.
+                    let out = unsafe {
+                        eval_tile(
+                            &self.program,
+                            view.cols_slice(),
+                            &mut [],
+                            Some(sel_indices),
+                            base,
+                            tile_len,
+                            regs,
+                        )
+                    };
+                    if out.error_mask != 0 {
+                        return true;
+                    }
+                    let mask = out.active_mask;
+                    if mask == u64::MAX && tile_len == TILE_LANES {
+                        out_indices[out_pos..out_pos + TILE_LANES]
+                            .copy_from_slice(&sel_indices[base..base + TILE_LANES]);
+                        out_pos += TILE_LANES;
+                    } else if mask != 0 {
+                        let mut m = mask;
+                        while m != 0 {
+                            let tz = m.trailing_zeros() as usize;
+                            out_indices[out_pos] = sel_indices[base + tz];
+                            out_pos += 1;
+                            m &= m - 1;
+                        }
+                    }
+                    base += tile_len;
+                }
+                false
+            });
+            if had_error {
+                // Fall back to `CompiledFilter` so error code, formatted message, and error
+                // precedence remain bit-for-bit identical to the canonical evaluator.
+                return None;
+            }
+            out_indices.truncate(out_pos);
+            Some(Ok(SelectivityVector::from_sorted_u32_indices(
+                n,
+                &out_indices,
+            )))
+        } else {
+            let num_words = n.div_ceil(64);
+            let mut scratch = EvalScratchGuard::default();
+            if let Err(err) = scratch.try_reserve_total(num_words.saturating_mul(size_of::<u64>()))
+            {
+                return Some(Err(ExecError::from_vector(err)));
+            }
+            let mut words = MutableBuffer::<u64>::zeroed(num_words);
+            let had_error = with_lane_regs(num_regs, |regs| {
+                let mut base = 0usize;
+                let mut word_idx = 0usize;
+                while base < n {
+                    let tile_len = (n - base).min(TILE_LANES);
+                    let init_mask = match dense_active_bm {
+                        Some(bm) => bm.get_word(word_idx) & tile_mask_for_len(tile_len),
+                        None => tile_mask_for_len(tile_len),
+                    };
+                    if init_mask != 0 {
+                        // SAFETY: `view` borrows live dense column slices for `0..n`.
+                        let out = unsafe {
+                            eval_tile_masked(
+                                &self.program,
+                                view.cols_slice(),
+                                &mut [],
+                                None,
+                                base,
+                                tile_len,
+                                init_mask,
+                                regs,
+                            )
+                        };
+                        if out.error_mask != 0 {
+                            return true;
+                        }
+                        words[word_idx] = out.active_mask;
+                    }
+                    base += tile_len;
+                    word_idx += 1;
+                }
+                false
+            });
+            if had_error {
+                return None;
+            }
+            let bm = Bitmap::from_raw_words(words.freeze(), n);
+            Some(Ok(SelectivityVector::from_bitmap(bm)))
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ProjectSlot {
+    PassThrough(usize),
+    Constant(ScalarValue),
+    LaneOut(usize),
+    Fallback(usize),
+}
+
+#[derive(Clone, Debug)]
+struct LaneOutSpec {
+    reg: Reg,
+    data_type: DataType,
+}
+
+fn supports_lane_materialization(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Date32
+            | DataType::TimestampMicros
+            | DataType::Decimal(1..=38, _)
+    )
+}
+
+enum LaneOutBuf {
+    Boolean(MutableBuffer<u64>),
+    Int8(MutableBuffer<i8>),
+    Int16(MutableBuffer<i16>),
+    Int32(MutableBuffer<i32>),
+    Int64(MutableBuffer<i64>),
+    UInt8(MutableBuffer<u8>),
+    UInt16(MutableBuffer<u16>),
+    UInt32(MutableBuffer<u32>),
+    UInt64(MutableBuffer<u64>),
+    Float32(MutableBuffer<f32>),
+    Float64(MutableBuffer<f64>),
+    Date32(MutableBuffer<i32>),
+    TimestampMicros(MutableBuffer<i64>),
+    Decimal128 {
+        values: MutableBuffer<i128>,
+        precision: u8,
+        scale: i8,
+    },
+}
+
+struct MaterializedLaneOut {
+    buf: LaneOutBuf,
+    /// Lazily allocated only when at least one active lane produces NULL.
+    valid: Option<MutableBuffer<u64>>,
+    num_words: usize,
+}
+
+impl MaterializedLaneOut {
+    fn new(dt: &DataType, num_rows: usize) -> Self {
+        let num_words = num_rows.div_ceil(64);
+        let buf = match *dt {
+            DataType::Boolean => LaneOutBuf::Boolean(MutableBuffer::<u64>::zeroed(num_words)),
+            DataType::Int8 => LaneOutBuf::Int8(MutableBuffer::<i8>::zeroed(num_rows)),
+            DataType::Int16 => LaneOutBuf::Int16(MutableBuffer::<i16>::zeroed(num_rows)),
+            DataType::Int32 => LaneOutBuf::Int32(MutableBuffer::<i32>::zeroed(num_rows)),
+            DataType::Int64 => LaneOutBuf::Int64(MutableBuffer::<i64>::zeroed(num_rows)),
+            DataType::UInt8 => LaneOutBuf::UInt8(MutableBuffer::<u8>::zeroed(num_rows)),
+            DataType::UInt16 => LaneOutBuf::UInt16(MutableBuffer::<u16>::zeroed(num_rows)),
+            DataType::UInt32 => LaneOutBuf::UInt32(MutableBuffer::<u32>::zeroed(num_rows)),
+            DataType::UInt64 => LaneOutBuf::UInt64(MutableBuffer::<u64>::zeroed(num_rows)),
+            DataType::Float32 => LaneOutBuf::Float32(MutableBuffer::<f32>::zeroed(num_rows)),
+            DataType::Float64 => LaneOutBuf::Float64(MutableBuffer::<f64>::zeroed(num_rows)),
+            DataType::Date32 => LaneOutBuf::Date32(MutableBuffer::<i32>::zeroed(num_rows)),
+            DataType::TimestampMicros => {
+                LaneOutBuf::TimestampMicros(MutableBuffer::<i64>::zeroed(num_rows))
+            }
+            DataType::Decimal(precision, scale) => LaneOutBuf::Decimal128 {
+                values: MutableBuffer::<i128>::zeroed(num_rows),
+                precision,
+                scale,
+            },
+            _ => unreachable!("checked by supports_lane_materialization"),
+        };
+        Self {
+            buf,
+            valid: None,
+            num_words,
+        }
+    }
+
+    #[inline]
+    fn write_dense_tile(
+        &mut self,
+        base: usize,
+        word_idx: usize,
+        tile_len: usize,
+        active_mask: u64,
+        regs: &TileRegisterFile,
+        reg: usize,
+    ) {
+        let src_lo = &regs.lo[reg];
+        let src_hi = &regs.hi[reg];
+        let vmask = regs.valid[reg];
+        let masked_valid = vmask & active_mask;
+        if let Some(valid) = &mut self.valid {
+            valid[word_idx] = masked_valid;
+        } else if masked_valid != active_mask {
+            let mut valid = MutableBuffer::<u64>::zeroed(self.num_words);
+            valid.as_mut_slice()[..word_idx].fill(u64::MAX);
+            valid[word_idx] = masked_valid;
+            self.valid = Some(valid);
+        }
+        match &mut self.buf {
+            LaneOutBuf::Boolean(words) => {
+                words[word_idx] = src_lo[0] & masked_valid;
+            }
+            LaneOutBuf::Int8(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as i8;
+                }
+            }
+            LaneOutBuf::Int16(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as i16;
+                }
+            }
+            LaneOutBuf::Int32(vals) | LaneOutBuf::Date32(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as i32;
+                }
+            }
+            LaneOutBuf::Int64(vals) | LaneOutBuf::TimestampMicros(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                if tile_len == TILE_LANES {
+                    // SAFETY: `u64` and `i64` have identical size and alignment; `dst` has 64
+                    // elems.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_lo.as_ptr() as *const i64,
+                            dst.as_mut_ptr(),
+                            TILE_LANES,
+                        );
+                    }
+                } else {
+                    // SAFETY: `u64` and `i64` have identical size and alignment; `dst` has
+                    // `tile_len`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_lo.as_ptr() as *const i64,
+                            dst.as_mut_ptr(),
+                            tile_len,
+                        );
+                    }
+                }
+            }
+            LaneOutBuf::UInt8(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as u8;
+                }
+            }
+            LaneOutBuf::UInt16(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as u16;
+                }
+            }
+            LaneOutBuf::UInt32(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = src_lo[i] as u32;
+                }
+            }
+            LaneOutBuf::UInt64(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                if tile_len == TILE_LANES {
+                    dst.copy_from_slice(src_lo);
+                } else {
+                    dst.copy_from_slice(&src_lo[..tile_len]);
+                }
+            }
+            LaneOutBuf::Float32(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = f64::from_bits(src_lo[i]) as f32;
+                }
+            }
+            LaneOutBuf::Float64(vals) => {
+                let dst = &mut vals.as_mut_slice()[base..base + tile_len];
+                if tile_len == TILE_LANES {
+                    // SAFETY: `u64` and `f64` have identical size and alignment; `dst` has 64
+                    // elems.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_lo.as_ptr() as *const f64,
+                            dst.as_mut_ptr(),
+                            TILE_LANES,
+                        );
+                    }
+                } else {
+                    // SAFETY: `u64` and `f64` have identical size and alignment; `dst` has
+                    // `tile_len`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_lo.as_ptr() as *const f64,
+                            dst.as_mut_ptr(),
+                            tile_len,
+                        );
+                    }
+                }
+            }
+            LaneOutBuf::Decimal128 { values, .. } => {
+                let dst = &mut values.as_mut_slice()[base..base + tile_len];
+                for i in 0..tile_len {
+                    dst[i] = Wide128 {
+                        lo: src_lo[i],
+                        hi: src_hi[i],
+                    }
+                    .to_i128();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn write_sparse_tile(
+        &mut self,
+        sel_indices: &[u32],
+        base: usize,
+        tile_len: usize,
+        full_mask: u64,
+        regs: &TileRegisterFile,
+        reg: usize,
+    ) {
+        let src_lo = &regs.lo[reg];
+        let src_hi = &regs.hi[reg];
+        let vmask = regs.valid[reg];
+        let masked_valid = vmask & full_mask;
+        if self.valid.is_some() || masked_valid != full_mask {
+            let valid = self.valid.get_or_insert_with(|| {
+                let mut buf = MutableBuffer::<u64>::zeroed(self.num_words);
+                let s = buf.as_mut_slice();
+                for &prev_row in &sel_indices[..base] {
+                    let row = prev_row as usize;
+                    s[row >> 6] |= 1u64 << (row & 63);
+                }
+                buf
+            });
+            let valid_slice = valid.as_mut_slice();
+            let mut m = masked_valid;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                let row = sel_indices[base + tz] as usize;
+                valid_slice[row >> 6] |= 1u64 << (row & 63);
+                m &= m - 1;
+            }
+        }
+        match &mut self.buf {
+            LaneOutBuf::Boolean(words) => {
+                let mut m = src_lo[0] & masked_valid;
+                let dst = words.as_mut_slice();
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    let row = sel_indices[base + tz] as usize;
+                    dst[row >> 6] |= 1u64 << (row & 63);
+                    m &= m - 1;
+                }
+            }
+            LaneOutBuf::Int8(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as i8;
+                }
+            }
+            LaneOutBuf::Int16(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as i16;
+                }
+            }
+            LaneOutBuf::Int32(vals) | LaneOutBuf::Date32(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as i32;
+                }
+            }
+            LaneOutBuf::Int64(vals) | LaneOutBuf::TimestampMicros(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as i64;
+                }
+            }
+            LaneOutBuf::UInt8(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as u8;
+                }
+            }
+            LaneOutBuf::UInt16(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as u16;
+                }
+            }
+            LaneOutBuf::UInt32(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i] as u32;
+                }
+            }
+            LaneOutBuf::UInt64(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = src_lo[i];
+                }
+            }
+            LaneOutBuf::Float32(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = f64::from_bits(src_lo[i]) as f32;
+                }
+            }
+            LaneOutBuf::Float64(vals) => {
+                let dst = vals.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = f64::from_bits(src_lo[i]);
+                }
+            }
+            LaneOutBuf::Decimal128 { values, .. } => {
+                let dst = values.as_mut_slice();
+                for i in 0..tile_len {
+                    dst[sel_indices[base + i] as usize] = Wide128 {
+                        lo: src_lo[i],
+                        hi: src_hi[i],
+                    }
+                    .to_i128();
+                }
+            }
+        }
+    }
+
+    fn into_vector(self, num_rows: usize) -> Vector {
+        let nulls = self
+            .valid
+            .map(|v| Bitmap::from_raw_words(v.freeze(), num_rows));
+        match self.buf {
+            LaneOutBuf::Boolean(words) => Vector::Flat(FlatVector::Boolean {
+                values: Bitmap::from_raw_words(words.freeze(), num_rows),
+                nulls,
+                len: num_rows,
+            }),
+            LaneOutBuf::Int8(values) => Vector::Flat(FlatVector::Int8 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Int16(values) => Vector::Flat(FlatVector::Int16 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Int32(values) => Vector::Flat(FlatVector::Int32 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Int64(values) => Vector::Flat(FlatVector::Int64 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::UInt8(values) => Vector::Flat(FlatVector::UInt8 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::UInt16(values) => Vector::Flat(FlatVector::UInt16 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::UInt32(values) => Vector::Flat(FlatVector::UInt32 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::UInt64(values) => Vector::Flat(FlatVector::UInt64 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Float32(values) => Vector::Flat(FlatVector::Float32 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Float64(values) => Vector::Flat(FlatVector::Float64 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Date32(values) => Vector::Flat(FlatVector::Date32 {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::TimestampMicros(values) => Vector::Flat(FlatVector::TimestampMicros {
+                values: values.freeze(),
+                nulls,
+            }),
+            LaneOutBuf::Decimal128 {
+                values,
+                precision,
+                scale,
+            } => Vector::Flat(FlatVector::Decimal128 {
+                values: values.freeze(),
+                precision,
+                scale,
+                nulls,
+            }),
+        }
+    }
+}
+
+/// Compiled 64-lane register-tile evaluator for standalone
+/// [`crate::operators::project::ProjectOp`], combining zero-copy pass-through columns, constant
+/// literals, fused cross-column CSE `LaneProgram` evaluation, and seamless `CompiledProgram`
+/// fallback for unsupported expressions.
+#[derive(Clone, Debug)]
+pub(crate) struct LaneProjectEval {
+    input_schema: Arc<Schema>,
+    used_fields: Vec<UsedFieldSpec>,
+    used_col_indices: Vec<usize>,
+    program: LaneProgram,
+    lane_outputs: Vec<LaneOutSpec>,
+    slots: Vec<ProjectSlot>,
+    fallback_program: Option<CompiledProgram>,
+    simple_single_dict_arith: bool,
+}
+
+impl LaneProjectEval {
+    pub(crate) fn try_compile(
+        exprs: &[Expr],
+        input_schema: Arc<Schema>,
+        output_schema: &Schema,
+    ) -> Option<Self> {
+        if exprs.len() != output_schema.fields.len() {
+            return None;
+        }
+        let mut lowerer = LaneLowerer::new(&input_schema);
+        let mut slots = Vec::with_capacity(exprs.len());
+        let mut lane_outputs = Vec::new();
+        let mut fallback_exprs = Vec::new();
+        let mut checked_cols = vec![false; input_schema.len()];
+
+        for (i, expr) in exprs.iter().enumerate() {
+            let out_dt = &output_schema.field(i).data_type;
+            if let Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } = expr
+                && let Some(col_idx) = input_schema.resolve_column(*id, qualifier.as_deref(), name)
+                && input_schema.field(col_idx).data_type == *out_dt
+            {
+                checked_cols[col_idx] = true;
+                slots.push(ProjectSlot::PassThrough(col_idx));
+                continue;
+            }
+            if let Expr::Literal(sv) = expr {
+                if sv.is_null() {
+                    slots.push(ProjectSlot::Constant(ScalarValue::Null(out_dt.clone())));
+                    continue;
+                }
+                if sv.data_type() == *out_dt {
+                    slots.push(ProjectSlot::Constant(sv.clone()));
+                    continue;
+                }
+            }
+            let checkpoint = lowerer.clone();
+            if supports_lane_materialization(out_dt)
+                && let Some(val) = lowerer.lower_expr(expr, &input_schema)
+                && val.data_type == *out_dt
+            {
+                let idx = lane_outputs.len();
+                lane_outputs.push(LaneOutSpec {
+                    reg: val.reg,
+                    data_type: out_dt.clone(),
+                });
+                slots.push(ProjectSlot::LaneOut(idx));
+            } else {
+                lowerer = checkpoint;
+                let fb_idx = fallback_exprs.len();
+                fallback_exprs.push(expr.clone());
+                slots.push(ProjectSlot::Fallback(fb_idx));
+            }
+        }
+
+        if lane_outputs.is_empty() {
+            return None;
+        }
+        let program = lowerer.finish(0);
+        for (idx, &used) in program.used_cols.iter().enumerate() {
+            if used {
+                checked_cols[idx] = true;
+            }
+        }
+        let fallback_program = if fallback_exprs.is_empty() {
+            None
+        } else {
+            checked_cols.fill(true);
+            Some(ExprCompiler::compile_arc(&fallback_exprs, Arc::clone(&input_schema), None).ok()?)
+        };
+        let used_fields = collect_used_field_specs(&input_schema, &checked_cols);
+        let used_col_indices: Vec<usize> = program
+            .used_cols
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &u)| u.then_some(idx))
+            .collect();
+        let simple_single_dict_arith = lane_outputs.len() == 1 && program.insts.len() <= 5;
+        Some(Self {
+            input_schema,
+            used_fields,
+            used_col_indices,
+            program,
+            lane_outputs,
+            slots,
+            fallback_program,
+            simple_single_dict_arith,
+        })
+    }
+
+    pub(crate) fn try_eval(
+        &self,
+        batch: &RowVector,
+    ) -> Option<exn::Result<Vec<Vector>, ExecError>> {
+        if !crate::primitives::pipeline::primitives_enabled() {
+            return None;
+        }
+        if !matches_used_fields(&self.input_schema, &self.used_fields, batch) {
+            return None;
+        }
+        if self.simple_single_dict_arith
+            && self
+                .used_col_indices
+                .iter()
+                .any(|&c| matches!(batch.columns[c], Vector::Dictionary(_)))
+        {
+            return None;
+        }
+
+        let num_rows = batch.num_rows;
+        let num_regs = self.program.num_regs();
+        let dense_sel_bm = batch.selection.as_ref().and_then(|sel| {
+            if sel.active_count().saturating_mul(4) >= num_rows {
+                sel.as_bitmap()
+            } else {
+                None
+            }
+        });
+        let dense_holder;
+        let view_batch = if dense_sel_bm.is_some() {
+            let mut cloned = batch.clone();
+            cloned.selection = None;
+            dense_holder = cloned;
+            &dense_holder
+        } else {
+            batch
+        };
+        let view = HostBatchView::from_row_vector(view_batch, Some(&self.program.used_cols))?;
+
+        let num_words = num_rows.div_ceil(64);
+        let mut est_bytes = 0usize;
+        for spec in &self.lane_outputs {
+            let val_bytes = match spec.data_type {
+                DataType::Boolean => num_words.saturating_mul(size_of::<u64>()),
+                DataType::Int8 | DataType::UInt8 => num_rows,
+                DataType::Int16 | DataType::UInt16 => num_rows.saturating_mul(2),
+                DataType::Int32 | DataType::UInt32 | DataType::Float32 | DataType::Date32 => {
+                    num_rows.saturating_mul(4)
+                }
+                DataType::Int64
+                | DataType::UInt64
+                | DataType::Float64
+                | DataType::TimestampMicros => num_rows.saturating_mul(8),
+                DataType::Decimal(..) => num_rows.saturating_mul(16),
+                _ => 0,
+            };
+            est_bytes = est_bytes
+                .saturating_add(val_bytes)
+                .saturating_add(num_words.saturating_mul(size_of::<u64>()));
+        }
+        let mut scratch = EvalScratchGuard::default();
+        if let Err(err) = scratch.try_reserve_total(est_bytes) {
+            return Some(Err(ExecError::from_vector(err)));
+        }
+
+        let mut mats: Vec<MaterializedLaneOut> = self
+            .lane_outputs
+            .iter()
+            .map(|spec| MaterializedLaneOut::new(&spec.data_type, num_rows))
+            .collect();
+
+        let had_error = with_lane_regs(num_regs, |regs| {
+            if let Some(sel_indices) = view.sel_slice() {
+                let active_n = sel_indices.len();
+                let mut base = 0usize;
+                while base < active_n {
+                    let tile_len = (active_n - base).min(TILE_LANES);
+                    let full_mask = tile_mask_for_len(tile_len);
+                    // SAFETY: `view` borrows live column and selection slices for `0..active_n`.
+                    let out = unsafe {
+                        eval_tile(
+                            &self.program,
+                            view.cols_slice(),
+                            &mut [],
+                            Some(sel_indices),
+                            base,
+                            tile_len,
+                            regs,
+                        )
+                    };
+                    if out.error_mask != 0 {
+                        return true;
+                    }
+                    for (spec, mat) in self.lane_outputs.iter().zip(mats.iter_mut()) {
+                        mat.write_sparse_tile(
+                            sel_indices,
+                            base,
+                            tile_len,
+                            full_mask,
+                            regs,
+                            spec.reg.0 as usize,
+                        );
+                    }
+                    base += tile_len;
+                }
+            } else {
+                let mut base = 0usize;
+                let mut word_idx = 0usize;
+                while base < num_rows {
+                    let tile_len = (num_rows - base).min(TILE_LANES);
+                    let full_mask = tile_mask_for_len(tile_len);
+                    let init_mask = match dense_sel_bm {
+                        Some(bm) => bm.get_word(word_idx) & full_mask,
+                        None => full_mask,
+                    };
+                    if init_mask != 0 {
+                        // SAFETY: `view` borrows live dense column slices for `0..num_rows`.
+                        let out = unsafe {
+                            eval_tile_masked(
+                                &self.program,
+                                view.cols_slice(),
+                                &mut [],
+                                None,
+                                base,
+                                tile_len,
+                                init_mask,
+                                regs,
+                            )
+                        };
+                        if out.error_mask != 0 {
+                            return true;
+                        }
+                        for (spec, mat) in self.lane_outputs.iter().zip(mats.iter_mut()) {
+                            mat.write_dense_tile(
+                                base,
+                                word_idx,
+                                tile_len,
+                                init_mask,
+                                regs,
+                                spec.reg.0 as usize,
+                            );
+                        }
+                    }
+                    base += tile_len;
+                    word_idx += 1;
+                }
+            }
+            false
+        });
+        if had_error {
+            // Fall back to `ProjectOp`'s `CompiledProgram` so error code, formatted message,
+            // and lazy compact retry semantics stay 100% canonical.
+            return None;
+        }
+
+        let mut fb_cols: Vec<Option<Vector>> = if let Some(fb) = &self.fallback_program {
+            match fb.eval_checked_active(batch, batch.selection.as_ref()) {
+                Ok(cols) => cols.into_iter().map(Some).collect(),
+                Err(err)
+                    if batch.selection.is_some()
+                        && !fb.is_infallible()
+                        && !matches!(
+                            err.code,
+                            goose_ir::ErrorCode::Cancelled
+                                | goose_ir::ErrorCode::MemoryLimitExceeded
+                        ) =>
+                {
+                    return None;
+                }
+                Err(err) => return Some(Err(err)),
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut lane_vecs: Vec<Option<Vector>> = mats
+            .into_iter()
+            .map(|m| Some(m.into_vector(num_rows)))
+            .collect();
+
+        let mut cols = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            match slot {
+                ProjectSlot::PassThrough(col_idx) => cols.push(batch.columns[*col_idx].clone()),
+                ProjectSlot::Constant(sv) => cols.push(Vector::new_constant(sv.clone(), num_rows)),
+                ProjectSlot::LaneOut(idx) => {
+                    cols.push(lane_vecs[*idx].take().expect("lane output slot used once"));
+                }
+                ProjectSlot::Fallback(idx) => {
+                    cols.push(fb_cols[*idx].take().expect("fallback slot used once"));
+                }
+            }
+        }
+        Some(Ok(cols))
     }
 }
