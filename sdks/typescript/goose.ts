@@ -218,7 +218,10 @@ export class Client {
       idempotency_key: opts.idempotencyKey ?? crypto.randomUUID(),
     }, (_k, v) => {
       if (typeof v === "number" && !Number.isFinite(v)) throw new RangeError("Non-finite numeric parameter");
-      return typeof v === "bigint" ? JSON.rawJSON(v.toString()) : v;
+      if (typeof v !== "bigint") return v;
+      if (v < -(1n << 63n) || v >= (1n << 64n))
+        throw new RangeError("BigInt parameter must fit a signed or unsigned 64-bit integer");
+      return JSON.rawJSON(v.toString());
     });
     // The acknowledgement outlives the caller's signal so that an abort during submission can
     // still learn the job ID and cancel the remote job. The caller does not wait for it.
@@ -337,10 +340,17 @@ export class JobHandle {
         if (done) break;
         const lines = (pending + value).split("\n");
         pending = lines.pop()!;
-        for (const line of lines) if (line.trim()) yield decodeRow(line, types);
+        for (const line of lines) {
+          effective?.throwIfAborted();
+          if (line.trim()) yield decodeRow(line, types);
+        }
         if (pending.length > 64 << 20) throw new Error("NDJSON row is too large");
       }
-      if (pending.trim()) yield decodeRow(pending, types);
+      effective?.throwIfAborted();
+      if (pending.trim()) {
+        yield decodeRow(pending, types);
+        effective?.throwIfAborted();
+      }
     } finally {
       await reader.cancel().catch(() => {});
       reader.releaseLock();

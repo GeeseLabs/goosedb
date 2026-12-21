@@ -298,17 +298,11 @@ export function useSqlNotebook({
         cellAbortsRef.current[targetCell.id]?.abort();
         const ctrl = new AbortController();
         cellAbortsRef.current[targetCell.id] = ctrl;
-        updateCellState(targetCell.id, (p) => ({
-          ...p,
-          running: true,
-          runError: null,
-          runErrorCode: null,
-          issue: null,
-        }));
+        updateCellState(targetCell.id, () => ({ ...defaultCellState(), running: true }));
         const wsTrim = workspace.trim();
         const startOffset = cellSql.indexOf(trimmed);
         try {
-          let job = await api.submitJob(
+          const submitted = await api.submitJob(
             {
               sql: trimmed,
               workspace: wsTrim ? wsTrim : undefined,
@@ -318,7 +312,16 @@ export function useSqlNotebook({
             },
             ctrl.signal,
           );
-          while (!isTerminalJobState(job.state)) {
+          if (!isTerminalJobState(submitted.state)) {
+            const cancel = () => void api.cancelJob(submitted.job_id).catch(() => {});
+            if (ctrl.signal.aborted) cancel();
+            else {
+              ctrl.signal.addEventListener("abort", cancel, { once: true });
+              updateCellState(targetCell.id, (p) => ({ ...p, job: submitted }));
+            }
+          }
+          let job = submitted;
+          while (!ctrl.signal.aborted && !isTerminalJobState(job.state)) {
             job = await api.pollJob(job.job_id, 1000, ctrl.signal);
           }
           if (ctrl.signal.aborted) {
@@ -367,8 +370,8 @@ export function useSqlNotebook({
           const msg = err instanceof Error ? err.message : String(err);
           const errCode = err instanceof ApiError ? err.code ?? (err.status === 410 ? "EXPIRED" : null) : null;
           const errState: NotebookCellState = {
-            ...(liveStates[targetCell.id] ?? defaultCellState()),
             running: false,
+            job: null,
             runError: msg,
             runErrorCode: errCode,
             issue: makeEditorIssue(cellSql, trimmed, startOffset, 0, msg, err instanceof ApiError ? err.location : null),
@@ -380,6 +383,8 @@ export function useSqlNotebook({
           updateCellState(targetCell.id, () => errState);
           allSucceeded = false;
           break;
+        } finally {
+          if (cellAbortsRef.current[targetCell.id] === ctrl) delete cellAbortsRef.current[targetCell.id];
         }
       }
 
@@ -542,12 +547,8 @@ export function useSqlNotebook({
   }
 
   function handleCancelNotebookCell(cellId: string) {
-    const job = cellStates[cellId]?.job;
     cellAbortsRef.current[cellId]?.abort();
-    if (job && !isTerminalJobState(job.state)) {
-      void api.cancelJob(job.job_id).catch(() => {});
-    }
-    updateCellState(cellId, (p) => ({ ...p, running: false }));
+    updateCellState(cellId, (p) => p.running ? defaultCellState() : p);
   }
 
   return {

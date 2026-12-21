@@ -345,18 +345,28 @@ class QueryResult:
         self._lock = Lock()
         self._prefix = deque()
         self._prefix_rows = 0
+        self._preview_error: str | None = None
         self._eof = False
         self._cursor = None
 
-    def __del__(self, byref=C.byref) -> None:
-        for batch in getattr(self, "_prefix", ()):
+    def __del__(self) -> None:
+        self._release()
+
+    def _release(self, byref=C.byref) -> None:
+        prefix = getattr(self, "_prefix", None)
+        while prefix:
+            batch = prefix.popleft()
             if batch.release:
                 batch.release(byref(batch))
+        self._prefix_rows = 0
         stream = getattr(self, "_stream", None)
+        self._stream = None
         if stream is not None and stream.release:
             stream.release(byref(stream))
 
     def _require_stream(self) -> ArrowArrayStream:
+        if self._preview_error is not None:
+            raise GooseError(self._preview_error)
         if self._stream is None:
             raise GooseError("Query result was already consumed")
         return self._stream
@@ -473,20 +483,25 @@ class QueryResult:
             raise ValueError("max_rows must be non-negative")
         with self._lock:
             stream = self._require_stream()
-            schema = self._cached_schema()
-            while self._prefix_rows <= max_rows and not self._eof:
-                batch = ArrowArray()
-                if stream.get_next(C.byref(stream), C.byref(batch)):
-                    raise _stream_error(stream, "Could not preview the next Arrow batch")
-                if not batch.release:
-                    self._eof = True
-                elif batch.length:
-                    self._prefix.append(batch)
-                    self._prefix_rows += batch.length
-                else:
-                    batch.release(C.byref(batch))
-            rows = (row for batch in self._prefix for row in self._batch_rows(batch, schema))
-            return list(islice(rows, max_rows)), self._prefix_rows > max_rows
+            try:
+                schema = self._cached_schema()
+                while self._prefix_rows <= max_rows and not self._eof:
+                    batch = ArrowArray()
+                    if stream.get_next(C.byref(stream), C.byref(batch)):
+                        raise _stream_error(stream, "Could not preview the next Arrow batch")
+                    if not batch.release:
+                        self._eof = True
+                    elif batch.length:
+                        self._prefix.append(batch)
+                        self._prefix_rows += batch.length
+                    else:
+                        batch.release(C.byref(batch))
+                rows = (row for batch in self._prefix for row in self._batch_rows(batch, schema))
+                return list(islice(rows, max_rows)), self._prefix_rows > max_rows
+            except GooseError as exc:
+                self._preview_error = str(exc)
+                self._release()
+                raise
 
     def format_table(self, max_rows: int = 20) -> str:
         """Format a bounded preview without consuming the result."""

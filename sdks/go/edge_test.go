@@ -348,6 +348,48 @@ func TestCancelDuringSubmission(t *testing.T) {
 	}
 }
 
+func TestLargeJobRecord(t *testing.T) {
+	sql := "SELECT 1 /*" + strings.Repeat("x", 15<<20) + "*/"
+	client := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		state := "SUCCEEDED"
+		if r.Method == http.MethodPost {
+			io.Copy(io.Discard, r.Body)
+			state = "RUNNING"
+		}
+		fmt.Fprintf(w, `{"job_id":"job_3","state":"%s","sql":"%s"}`, state, sql)
+	}))
+	ctx := context.Background()
+	job, err := client.Submit(ctx, sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := job.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCancelBufferedResults(t *testing.T) {
+	for name, body := range map[string]string{"row": "{}\n{}\n", "eof": "{}\n"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			client := serve(t, &fixture{schema: "[]", results: ndjson(body)})
+			rows, err := client.Query(ctx, "select")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			if !rows.Next() {
+				t.Fatal(rows.Err())
+			}
+			cancel()
+			if rows.Next() || !errors.Is(rows.Err(), context.Canceled) {
+				t.Fatalf("expected cancellation, got %v", rows.Err())
+			}
+		})
+	}
+}
+
 func TestCancelMidStream(t *testing.T) {
 	handlerDone := make(chan struct{})
 	f := &fixture{schema: `[{"name":"n","data_type":"INT32"}]`}

@@ -35,6 +35,9 @@ import (
 // Bound the diagnostic JSON read from a peer. Read one extra byte to detect truncation.
 const maxErrorBodyBytes = 64 * 1024
 
+// Job records can echo a 16 MiB request alongside status and schema metadata.
+const maxJobRecordBytes = 32 << 20
+
 // Error reports a non-2xx coordinator response. Code and Message are empty when the
 // body is not a JSON error document within maxErrorBodyBytes.
 type Error struct {
@@ -239,7 +242,7 @@ func (c *Client) record(ctx context.Context, method, path string, body []byte, c
 		return r, err
 	}
 	defer res.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(res.Body, 8<<20))
+	dec := json.NewDecoder(io.LimitReader(res.Body, maxJobRecordBytes))
 	dec.UseNumber()
 	err = dec.Decode(&r)
 	if err == nil && !jobIDText.MatchString(r.JobID) {
@@ -451,7 +454,9 @@ func (r *Rows) Next() bool {
 		return false
 	}
 	var row map[string]any
-	r.err = r.dec.Decode(&row)
+	if r.err = r.ctx.Err(); r.err == nil {
+		r.err = r.dec.Decode(&row)
+	}
 	if r.err == nil && row == nil {
 		r.err = errors.New("invalid NDJSON row")
 	}
@@ -485,6 +490,9 @@ func (r *Rows) Next() bool {
 				break
 			}
 		}
+	}
+	if err := r.ctx.Err(); err != nil {
+		r.err = err
 	}
 	if r.err != nil {
 		if r.err == io.EOF {
