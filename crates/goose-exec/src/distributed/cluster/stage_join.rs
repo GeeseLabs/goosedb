@@ -45,6 +45,13 @@ pub struct ScanTarget {
     pub kind: join_filter::FilterKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositeScanTarget {
+    pub scan_id: usize,
+    pub columns: Vec<usize>,
+    pub producer_slots: Vec<u32>,
+}
+
 pub(super) fn register_filter_key(
     keys: &mut Vec<FilterKeySpec>,
     slot: u32,
@@ -64,6 +71,57 @@ pub(super) fn register_filter_key(
     true
 }
 
+fn collect_composite_targets(
+    consumer: &mut P,
+    eq_slots: &[(usize, usize)],
+    catalog: &std::collections::HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
+) -> (Vec<Vec<u32>>, Vec<CompositeScanTarget>) {
+    if eq_slots.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut per_scan: std::collections::HashMap<usize, Vec<(usize, u32)>> =
+        std::collections::HashMap::new();
+    for &(consumer_slot, producer_slot) in eq_slots {
+        let Ok(prod) = u32::try_from(producer_slot) else {
+            continue;
+        };
+        let found = probe_columns(consumer, consumer_slot, true, false, catalog);
+        for (spec, column) in found {
+            let sid = scan_id(spec);
+            let entry = per_scan.entry(sid).or_default();
+            if !entry.iter().any(|&(c, p)| c == column || p == prod)
+                && entry.len() < KeyRange::MAX_COMPOSITE_KEY_COLS
+            {
+                entry.push((column, prod));
+            }
+        }
+    }
+    let mut composite_keys: Vec<Vec<u32>> = Vec::new();
+    let mut composite_targets: Vec<CompositeScanTarget> = Vec::new();
+    let mut scan_ids: Vec<usize> = per_scan.keys().copied().collect();
+    scan_ids.sort_unstable();
+    for sid in scan_ids {
+        let pairs = &per_scan[&sid];
+        if pairs.len() < 2 {
+            continue;
+        }
+        let columns: Vec<usize> = pairs.iter().map(|&(c, _)| c).collect();
+        let producer_slots: Vec<u32> = pairs.iter().map(|&(_, p)| p).collect();
+        if !composite_keys.contains(&producer_slots) {
+            if composite_keys.len() >= KeyRange::MAX_FILTER_KEYS {
+                continue;
+            }
+            composite_keys.push(producer_slots.clone());
+        }
+        composite_targets.push(CompositeScanTarget {
+            scan_id: sid,
+            columns,
+            producer_slots,
+        });
+    }
+    (composite_keys, composite_targets)
+}
+
 fn collect_targets(
     consumer: &mut P,
     eq_slots: &[(usize, usize)],
@@ -71,7 +129,12 @@ fn collect_targets(
     unfiltered_rows: Option<f64>,
     allow_bounds_without_eq: bool,
     catalog: &std::collections::HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
-) -> (Vec<FilterKeySpec>, Vec<ScanTarget>) {
+) -> (
+    Vec<FilterKeySpec>,
+    Vec<ScanTarget>,
+    Vec<Vec<u32>>,
+    Vec<CompositeScanTarget>,
+) {
     let mut keys = Vec::new();
     let mut targets = Vec::new();
     for &(consumer_slot, producer_slot) in eq_slots {
@@ -93,6 +156,11 @@ fn collect_targets(
             }
         }
     }
+    let (composite_keys, composite_targets) = if unfiltered_rows.is_none() || !targets.is_empty() {
+        collect_composite_targets(consumer, eq_slots, catalog)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     if allow_bounds_without_eq || !targets.is_empty() {
         for &(consumer_slot, producer_slot, op) in bounds {
             let Ok(prod) = u32::try_from(producer_slot) else {
@@ -111,14 +179,17 @@ fn collect_targets(
             }
         }
     }
-    (keys, targets)
+    (keys, targets, composite_keys, composite_targets)
 }
 
 pub struct JoinEdge {
     pub from_left: bool,
     pub keys: Vec<FilterKeySpec>,
     pub targets: Vec<ScanTarget>,
+    pub composite_keys: Vec<Vec<u32>>,
+    pub composite_targets: Vec<CompositeScanTarget>,
     pub partition: Option<Partitioning>,
+    pub peer_partition: Option<Partitioning>,
     pub promote: bool,
     pub keep_peer: bool,
     pub observed_limit: Option<f64>,
@@ -139,7 +210,7 @@ impl RightBuild {
         if self.eq_slots.is_empty() && self.bounds.is_empty() {
             return JoinEdge::new(false, Vec::new(), Vec::new(), self.promote, true);
         }
-        let (keys, targets) = collect_targets(
+        let (keys, targets, composite_keys, composite_targets) = collect_targets(
             probe,
             &self.eq_slots,
             &self.bounds,
@@ -147,7 +218,10 @@ impl RightBuild {
             self.unfiltered_rows.is_none() || self.promote,
             env.stages.catalog,
         );
-        JoinEdge::new(false, keys, targets, self.promote, true)
+        let mut edge = JoinEdge::new(false, keys, targets, self.promote, true);
+        edge.composite_keys = composite_keys;
+        edge.composite_targets = composite_targets;
+        edge
     }
 }
 
@@ -163,7 +237,10 @@ impl JoinEdge {
             from_left,
             keys,
             targets,
+            composite_keys: Vec::new(),
+            composite_targets: Vec::new(),
             partition: None,
+            peer_partition: None,
             promote,
             keep_peer,
             observed_limit: None,
@@ -179,6 +256,125 @@ fn is_hash(p: &P) -> bool {
             partitioning: Partitioning::Hash(..),
             ..
         }
+    )
+}
+
+fn is_broadcast(p: &P) -> bool {
+    matches!(
+        p,
+        P::Exchange {
+            partitioning: Partitioning::Broadcast,
+            ..
+        }
+    )
+}
+
+fn plan_has_single_or_ordered(plan: &P) -> bool {
+    let mut found = false;
+    plan.visit(&mut |n| {
+        found |= matches!(
+            n,
+            P::OrderedProducer { .. }
+                | P::Exchange {
+                    partitioning: Partitioning::Single,
+                    ..
+                }
+        );
+    });
+    found
+}
+
+fn is_low_confidence_broadcast_build(
+    build_input: &P,
+    broadcast_limit: u64,
+    workers: usize,
+    catalog: &std::collections::HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
+) -> bool {
+    if broadcast_limit == 0 {
+        return false;
+    }
+    let est = super::stage_dag::estimate_plan_memory(
+        build_input,
+        workers,
+        catalog,
+        &std::collections::HashMap::new(),
+    );
+    if est.low_confidence || est.output_bytes.is_none_or(|b| b > broadcast_limit) {
+        return true;
+    }
+    if crate::planner::cardinality::plan_has_filter_or_reduction(build_input) {
+        let row_bytes = build_input.schema().nominal_row_bytes().max(1) as u64;
+        let base_bytes = crate::planner::cardinality::plan_base_rows(build_input, catalog)
+            .map(|r| r.saturating_mul(row_bytes));
+        if base_bytes.is_none_or(|b| b > broadcast_limit) {
+            return true;
+        }
+    }
+    false
+}
+
+fn compatible_hash_fallback_keys(
+    join_type: JoinType,
+    left: &P,
+    right: &P,
+    on: &[(Expr, Expr)],
+    filter: Option<&Expr>,
+    null_equals_null: &[bool],
+) -> Option<(Vec<Expr>, Vec<Expr>)> {
+    let join_keys = crate::planner::distribution_keys(join_type, on, filter, null_equals_null);
+    if join_keys.is_empty() {
+        return None;
+    }
+    if join_type == JoinType::LeftMarkIn
+        && !crate::planner::can_partition_uncorrelated_mark_in(
+            join_type,
+            on,
+            filter,
+            null_equals_null,
+        )
+    {
+        return None;
+    }
+    let exact_key_types = join_type == JoinType::LeftMarkIn;
+    let ls = left.schema();
+    let rs = right.schema();
+    let mut left_keys = Vec::with_capacity(join_keys.len());
+    let mut right_keys = Vec::with_capacity(join_keys.len());
+    for (lk, rk) in join_keys {
+        if !lk.is_infallible() || !rk.is_infallible() {
+            return None;
+        }
+        let lt = lk.data_type(&ls).ok()?;
+        let rt = rk.data_type(&rs).ok()?;
+        let compat = if exact_key_types {
+            lt == rt
+        } else {
+            lt == rt
+                || (lt.is_integer() && rt.is_integer())
+                || matches!(
+                    (&lt, &rt),
+                    (
+                        goose_ir::DataType::Decimal(..),
+                        goose_ir::DataType::Decimal(..)
+                    )
+                )
+        };
+        if !compat {
+            return None;
+        }
+        left_keys.push(lk.clone());
+        right_keys.push(rk.clone());
+    }
+    Some((left_keys, right_keys))
+}
+
+fn matches_hash_exchange(plan: &P, keys: &[Expr], width: usize) -> bool {
+    matches!(
+        plan,
+        P::Exchange {
+            partitioning: Partitioning::Hash(existing, w),
+            ..
+        } if *w == width && existing == keys
     )
 }
 
@@ -205,7 +401,7 @@ fn is_filtered_final_agg(mut plan: &P) -> bool {
 }
 
 pub enum Producer {
-    Left { preserved: bool },
+    Left { preserved: bool, promote: bool },
     Right { promote: bool },
 }
 
@@ -236,7 +432,15 @@ fn selective(
     let prior = join_filter::committed_scan_rows(producer, catalog);
     // A prior edge can install a scan membership before these stages run.
     let pending = matches!(&*producer,P::Exchange{input,..} if matches!(&**input,P::Scan{spec} if incoming(spec)));
-    if matches!(side, Producer::Left { preserved: true }) || prior.is_some() || pending {
+    if matches!(
+        side,
+        Producer::Left {
+            preserved: true,
+            ..
+        }
+    ) || prior.is_some()
+        || pending
+    {
         if target_rows < 4096.
             || (!pending
                 && !crate::planner::build_side::small_preserved(
@@ -291,17 +495,25 @@ fn selective(
         }
         Some(part)
     };
-    let (keys, targets) = collect_targets(consumer, eq_slots, bounds, None, true, catalog);
-    if targets.is_empty() {
+    let (keys, targets, composite_keys, composite_targets) =
+        collect_targets(consumer, eq_slots, bounds, None, true, catalog);
+    if targets.is_empty() && composite_targets.is_empty() {
         return None;
     }
+    let promote = observed_limit.is_none()
+        && matches!(
+            side,
+            Producer::Right { promote: true } | Producer::Left { promote: true, .. }
+        );
     let mut edge = JoinEdge::new(
         matches!(side, Producer::Left { .. }),
         keys,
         targets,
-        matches!(side, Producer::Right { promote: true }),
+        promote,
         true,
     );
+    edge.composite_keys = composite_keys;
+    edge.composite_targets = composite_targets;
     edge.partition = partition;
     edge.observed_limit = observed_limit;
     Some(edge)
@@ -331,6 +543,12 @@ pub(super) fn join_edge(
         JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
     );
     let can_broadcast = env.config.aqe_enabled && env.worker_addrs.len() > 1 && !keep;
+    let left_can_broadcast = can_broadcast
+        && matches!(
+            join_type,
+            JoinType::Inner | JoinType::Right | JoinType::RightSemi
+        );
+    let left_can_filter = matches!(join_type, JoinType::Inner | JoinType::RightSemi);
     if lh
         && !rh
         && (preserved || *join_type == JoinType::Inner)
@@ -364,7 +582,7 @@ pub(super) fn join_edge(
         },
     };
     if !eq_slots.is_empty() || !bounds.is_empty() {
-        if rh && (preserved || *join_type == JoinType::Inner) {
+        if rh && (preserved || left_can_filter) {
             let flipped_eq: Vec<_> = eq_slots.iter().map(|&(l, r)| (r, l)).collect();
             let flipped_bounds: Vec<_> = bounds
                 .iter()
@@ -375,7 +593,10 @@ pub(super) fn join_edge(
                 right,
                 &flipped_eq,
                 &flipped_bounds,
-                Producer::Left { preserved },
+                Producer::Left {
+                    preserved,
+                    promote: left_can_broadcast && lh,
+                },
                 incoming,
                 env,
             ) {
@@ -404,6 +625,56 @@ pub(super) fn join_edge(
             return Some(edge);
         }
     }
+    // Symmetric left-side runtime broadcast promotion for `Right`, `RightSemi`, and left-smaller
+    // `Inner` joins when both inputs are hash exchanges.
+    if lh && rh && left_can_broadcast {
+        let prefer_left = matches!(join_type, JoinType::Right | JoinType::RightSemi) || {
+            let l_est =
+                crate::planner::cardinality::estimated_filter_rows(left, env.stages.catalog)
+                    .map(|r| r * left.schema().nominal_row_bytes().max(1) as f64);
+            let r_est =
+                crate::planner::cardinality::estimated_filter_rows(right, env.stages.catalog)
+                    .map(|r| r * right.schema().nominal_row_bytes().max(1) as f64);
+            match (l_est, r_est) {
+                (Some(lb), Some(rb)) => lb < rb,
+                _ => {
+                    crate::planner::cardinality::plan_has_filter_or_reduction(left)
+                        && !crate::planner::cardinality::plan_has_filter_or_reduction(right)
+                }
+            }
+        };
+        if prefer_left {
+            let (keys, targets, composite_keys, composite_targets) = if left_can_filter
+                && (!eq_slots.is_empty() || !bounds.is_empty())
+            {
+                let flipped_eq: Vec<_> = eq_slots.iter().map(|&(l, r)| (r, l)).collect();
+                let flipped_bounds: Vec<_> = bounds
+                    .iter()
+                    .map(|&(l, r, op)| (r, l, op.flip_comparison().expect("inequality")))
+                    .collect();
+                let unfiltered = if crate::planner::cardinality::plan_has_filter_or_reduction(left)
+                {
+                    None
+                } else {
+                    crate::planner::cardinality::estimated_filter_rows(left, env.stages.catalog)
+                };
+                collect_targets(
+                    right,
+                    &flipped_eq,
+                    &flipped_bounds,
+                    unfiltered,
+                    true,
+                    env.stages.catalog,
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
+            let mut edge = JoinEdge::new(true, keys, targets, true, true);
+            edge.composite_keys = composite_keys;
+            edge.composite_targets = composite_targets;
+            return Some(edge);
+        }
+    }
     // The right exchange is cut before the left side, so its committed keys reach
     // left scans in the same or later stages. A co-partitioned left side has no
     // top-level exchange to inline, so it only consumes the keys.
@@ -411,15 +682,142 @@ pub(super) fn join_edge(
         let mut build = right_build(right);
         build.promote &= lh;
         let edge = build.route(left, env);
-        return (edge.promote || !edge.keys.is_empty()).then_some(edge);
+        return (edge.promote || !edge.keys.is_empty() || !edge.composite_keys.is_empty())
+            .then_some(edge);
     }
-    if !matches!(
-        right.as_ref(),
-        P::Exchange {
-            partitioning: Partitioning::Broadcast,
-            ..
+
+    let broadcast_limit = goose_ir::stats::effective_broadcast_threshold(
+        env.config.aqe_broadcast_join_threshold_bytes,
+        env.effective_worker_memory_limit_bytes(),
+        env.worker_addrs.len(),
+    )
+    .min(env.replication_budget());
+
+    // Low-confidence static broadcast on the right side: run the build as a hash exchange on the
+    // join keys and either promote back to broadcast (inlining the probe) when small, or keep
+    // partitioned hash shuffle in-place when runtime output exceeds the broadcast threshold.
+    if is_broadcast(right)
+        && can_broadcast
+        && !is_broadcast(left)
+        && !plan_has_single_or_ordered(left)
+        && !crate::operators::hash_join::emits_build_after_probe(*join_type)
+        && let Some((left_keys, right_keys)) = compatible_hash_fallback_keys(
+            *join_type,
+            left,
+            right,
+            on,
+            filter.as_ref(),
+            null_equals_null,
+        )
+    {
+        let low_conf = match right.as_ref() {
+            P::Exchange { input, .. } => is_low_confidence_broadcast_build(
+                input,
+                broadcast_limit,
+                env.worker_addrs.len(),
+                env.stages.catalog,
+            ),
+            _ => false,
+        };
+        if low_conf {
+            let workers = env.worker_addrs.len();
+            if let P::Exchange { partitioning, .. } = right.as_mut() {
+                *partitioning = Partitioning::Hash(right_keys, workers);
+            }
+            let (keys, targets, composite_keys, composite_targets) = if right_can_filter
+                && (!eq_slots.is_empty() || !bounds.is_empty())
+            {
+                let unfiltered = if crate::planner::cardinality::plan_has_filter_or_reduction(right)
+                {
+                    None
+                } else {
+                    crate::planner::cardinality::estimated_filter_rows(right, env.stages.catalog)
+                };
+                collect_targets(
+                    left,
+                    &eq_slots,
+                    &bounds,
+                    unfiltered,
+                    true,
+                    env.stages.catalog,
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
+            let mut edge = JoinEdge::new(false, keys, targets, true, true);
+            edge.composite_keys = composite_keys;
+            edge.composite_targets = composite_targets;
+            if !matches_hash_exchange(left, &left_keys, workers) {
+                edge.peer_partition = Some(Partitioning::Hash(left_keys, workers));
+            }
+            return Some(edge);
         }
-    ) {
+    }
+
+    // Symmetric low-confidence static broadcast on the left side (`Inner`, `Right`, `RightSemi`).
+    if is_broadcast(left)
+        && left_can_broadcast
+        && !is_broadcast(right)
+        && !plan_has_single_or_ordered(right)
+        && let Some((left_keys, right_keys)) = compatible_hash_fallback_keys(
+            *join_type,
+            left,
+            right,
+            on,
+            filter.as_ref(),
+            null_equals_null,
+        )
+    {
+        let low_conf = match left.as_ref() {
+            P::Exchange { input, .. } => is_low_confidence_broadcast_build(
+                input,
+                broadcast_limit,
+                env.worker_addrs.len(),
+                env.stages.catalog,
+            ),
+            _ => false,
+        };
+        if low_conf {
+            let workers = env.worker_addrs.len();
+            if let P::Exchange { partitioning, .. } = left.as_mut() {
+                *partitioning = Partitioning::Hash(left_keys, workers);
+            }
+            let (keys, targets, composite_keys, composite_targets) = if left_can_filter
+                && (!eq_slots.is_empty() || !bounds.is_empty())
+            {
+                let flipped_eq: Vec<_> = eq_slots.iter().map(|&(l, r)| (r, l)).collect();
+                let flipped_bounds: Vec<_> = bounds
+                    .iter()
+                    .map(|&(l, r, op)| (r, l, op.flip_comparison().expect("inequality")))
+                    .collect();
+                let unfiltered = if crate::planner::cardinality::plan_has_filter_or_reduction(left)
+                {
+                    None
+                } else {
+                    crate::planner::cardinality::estimated_filter_rows(left, env.stages.catalog)
+                };
+                collect_targets(
+                    right,
+                    &flipped_eq,
+                    &flipped_bounds,
+                    unfiltered,
+                    true,
+                    env.stages.catalog,
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
+            let mut edge = JoinEdge::new(true, keys, targets, true, true);
+            edge.composite_keys = composite_keys;
+            edge.composite_targets = composite_targets;
+            if !matches_hash_exchange(right, &right_keys, workers) {
+                edge.peer_partition = Some(Partitioning::Hash(right_keys, workers));
+            }
+            return Some(edge);
+        }
+    }
+
+    if !is_broadcast(right) {
         return None;
     }
     if !keep && env.worker_addrs.len() > 1 && (preserved || *join_type == JoinType::Inner) {
@@ -452,7 +850,12 @@ pub(super) fn join_edge(
             env.stages.catalog,
         )
     {
-        return Some(JoinEdge::new(false, keys, targets, false, keep));
+        let (composite_keys, composite_targets) =
+            collect_composite_targets(left, &eq_slots, env.stages.catalog);
+        let mut edge = JoinEdge::new(false, keys, targets, false, keep);
+        edge.composite_keys = composite_keys;
+        edge.composite_targets = composite_targets;
+        return Some(edge);
     }
     None
 }

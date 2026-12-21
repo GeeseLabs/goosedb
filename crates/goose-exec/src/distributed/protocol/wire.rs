@@ -103,6 +103,9 @@ pub struct ObjectStoreShuffleSpec {
 #[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct BucketStat {
     pub key_ranges: Vec<(u32, KeyRange)>,
+    /// Multi-column composite equality key 64-bit hash Bloom summaries, emitted once per
+    /// producer stage (aligned with `OutgoingExchange::composite_filter_keys`).
+    pub composite_key_blooms: Vec<(Vec<u32>, KeyRange)>,
     pub bucket_id: u16,
     pub rows: u64,
     pub bytes: u64,
@@ -111,9 +114,12 @@ pub struct BucketStat {
     pub output: Option<ChunkRun>,
 }
 
-/// Mergeable statistics for an ordinary signed integer equality key. The fixed mask
-/// is an exact set when the total range spans at most 64 values. The words hold an
-/// exact ring while the observed range fits it, and a blocked Bloom once `is_bloom`.
+/// Mergeable statistics for an equality or range filter key (signed/unsigned integers, dates,
+/// timestamps, decimals, strings, binary values, or multi-column composite hash keys).
+/// For signed integer keys, `mask` is an exact set when the total range spans at most 64 values,
+/// and `words` holds an exact ring while the observed range fits it, promoting to a blocked
+/// Bloom once `is_bloom`. Non-integer scalar keys store typed `(min, max)` in `typed_bounds`
+/// alongside a 64-bit hashed blocked Bloom in `words`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRange {
     pub min: i64,
@@ -121,6 +127,8 @@ pub struct KeyRange {
     pub mask: u64,
     pub(crate) is_bloom: bool,
     pub(crate) words: Vec<u64>,
+    pub(crate) typed_bounds: Option<(goose_ir::ScalarValue, goose_ir::ScalarValue)>,
+    pub(crate) typed_bounds_dropped: bool,
 }
 
 impl rkyv::Archive for KeyRange {
@@ -175,6 +183,8 @@ impl Default for KeyRange {
             mask: 0,
             is_bloom: false,
             words: Vec::new(),
+            typed_bounds: None,
+            typed_bounds_dropped: false,
         }
     }
 }
@@ -182,6 +192,8 @@ impl Default for KeyRange {
 impl KeyRange {
     /// Maximum number of cross-stage filter columns summarized per exchange.
     pub(crate) const MAX_FILTER_KEYS: usize = 8;
+    /// Maximum number of columns in one composite equality filter key.
+    pub(crate) const MAX_COMPOSITE_KEY_COLS: usize = 8;
     /// A producer and its consumers agree on one bounded power-of-two word count.
     /// 16M 64-bit words (128 MiB, 1G bits) keep a Bloom over ~268M distinct keys at
     /// 4 bits per key, below the saturation cutoff, and fit one 256 MiB frame.
@@ -195,6 +207,8 @@ impl KeyRange {
             mask: 0,
             is_bloom,
             words,
+            typed_bounds: None,
+            typed_bounds_dropped: false,
         }
     }
 
@@ -208,9 +222,111 @@ impl KeyRange {
         &self.words
     }
 
+    /// Returns typed `(min, max)` scalar bounds when summarized for non-i64 scalar types.
+    pub fn typed_bounds(&self) -> Option<&(goose_ir::ScalarValue, goose_ir::ScalarValue)> {
+        self.typed_bounds.as_ref()
+    }
+
     /// Inserts one integer equality key into this range summary.
     pub fn insert_key(&mut self, value: i64, pool: Option<&std::sync::Arc<MemoryPool>>) {
         self.insert(value, pool);
+    }
+
+    /// Inserts one non-null typed scalar value alongside its canonical 64-bit hash.
+    pub fn insert_typed_scalar(&mut self, value: goose_ir::ScalarValue, hash: u64) {
+        if self.mask == 0 {
+            self.min = 0;
+            self.max = 0;
+        }
+        self.mask |= 1;
+        self.is_bloom = true;
+        if !self.words.is_empty() {
+            goose_vector::BloomFilter::insert_block_hash(&mut self.words, hash);
+        }
+        if !self.typed_bounds_dropped {
+            let oversized = match &value {
+                goose_ir::ScalarValue::Utf8(s) => {
+                    s.len() > crate::distributed::runtime_filter_codec::MAX_TYPED_BOUND_BYTES
+                }
+                goose_ir::ScalarValue::Binary(b) => {
+                    b.len() > crate::distributed::runtime_filter_codec::MAX_TYPED_BOUND_BYTES
+                }
+                _ => false,
+            };
+            if oversized {
+                self.typed_bounds = None;
+                self.typed_bounds_dropped = true;
+            } else {
+                match &mut self.typed_bounds {
+                    None => self.typed_bounds = Some((value.clone(), value)),
+                    Some((lo, hi)) => {
+                        if value
+                            .sql_partial_cmp(lo)
+                            .is_some_and(|ord| ord == std::cmp::Ordering::Less)
+                        {
+                            *lo = value.clone();
+                        }
+                        if value
+                            .sql_partial_cmp(hi)
+                            .is_some_and(|ord| ord == std::cmp::Ordering::Greater)
+                        {
+                            *hi = value;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Inserts one canonical 64-bit composite-key hash (without scalar bounds).
+    pub fn insert_hash_only(&mut self, hash: u64) {
+        if self.mask == 0 {
+            self.min = 0;
+            self.max = 0;
+        }
+        self.mask |= 1;
+        self.is_bloom = true;
+        if !self.words.is_empty() {
+            goose_vector::BloomFilter::insert_block_hash(&mut self.words, hash);
+        }
+    }
+
+    /// Concurrent hash insert into a Bloom ring shared by a producer's drivers.
+    pub(crate) fn insert_shared_hash(words: &[std::sync::atomic::AtomicU64], hash: u64) {
+        goose_vector::BloomFilter::insert_block_hash_atomic(words, hash);
+    }
+
+    /// Finalizes a typed/composite Bloom filter built in shared atomic words.
+    pub(crate) fn from_shared_typed(
+        mask: u64,
+        words: Vec<u64>,
+        typed_bounds: Option<(goose_ir::ScalarValue, goose_ir::ScalarValue)>,
+        typed_bounds_dropped: bool,
+    ) -> Self {
+        Self {
+            min: if mask == 0 { i64::MAX } else { 0 },
+            max: if mask == 0 { i64::MIN } else { 0 },
+            mask,
+            is_bloom: true,
+            words,
+            typed_bounds,
+            typed_bounds_dropped,
+        }
+    }
+
+    /// Returns the blocked Bloom words for a typed scalar or composite key if non-empty and
+    /// below the saturation cutoff.
+    pub(crate) fn into_bloom_words(self) -> Option<Arc<Vec<u64>>> {
+        if self.mask == 0 || self.words.is_empty() || !self.is_bloom {
+            return None;
+        }
+        let len = self.words.len();
+        let sum: u64 = self
+            .words
+            .iter()
+            .map(|word| u64::from(word.count_ones()).pow(3))
+            .sum();
+        (sum * 4 <= len as u64 * 64u64.pow(3) * 3).then(|| Arc::new(self.words))
     }
 
     /// Power-of-two word count for `rows` distinct keys, at most `MAX_WORDS`.
@@ -263,6 +379,8 @@ impl KeyRange {
             mask,
             is_bloom: true,
             words,
+            typed_bounds: None,
+            typed_bounds_dropped: false,
         }
     }
 
@@ -328,6 +446,37 @@ impl KeyRange {
         if self.mask == 0 {
             *self = other;
             return;
+        }
+        if self.typed_bounds_dropped || other.typed_bounds_dropped {
+            self.typed_bounds = None;
+            self.typed_bounds_dropped = true;
+        } else {
+            match (&mut self.typed_bounds, other.typed_bounds.take()) {
+                (Some((s_lo, s_hi)), Some((o_lo, o_hi))) => {
+                    if s_lo.data_type() != o_lo.data_type() {
+                        self.typed_bounds = None;
+                        self.typed_bounds_dropped = true;
+                    } else {
+                        if o_lo
+                            .sql_partial_cmp(s_lo)
+                            .is_some_and(|ord| ord == std::cmp::Ordering::Less)
+                        {
+                            *s_lo = o_lo;
+                        }
+                        if o_hi
+                            .sql_partial_cmp(s_hi)
+                            .is_some_and(|ord| ord == std::cmp::Ordering::Greater)
+                        {
+                            *s_hi = o_hi;
+                        }
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    self.typed_bounds = None;
+                    self.typed_bounds_dropped = true;
+                }
+            }
         }
         let (min, max) = (self.min.min(other.min), self.max.max(other.max));
         if self.words.len() != other.words.len() {
@@ -442,6 +591,9 @@ pub struct OutgoingExchange {
     /// Columns to summarize during shuffle: `(column_slot, membership_words)`.
     /// `membership_words == 0` tracks only `min`/`max`/presence for range bounds.
     pub filter_keys: Vec<(u32, u32)>,
+    /// Multi-column composite equality keys to summarize into 64-bit hash Blooms:
+    /// `(column_slots, membership_words)`.
+    pub composite_filter_keys: Vec<(Vec<u32>, u32)>,
     /// True when producers must track whether any active row has a NULL hash key 0.
     pub track_null_key: bool,
     pub attempt: Option<u64>,
@@ -493,6 +645,7 @@ impl OutgoingExchange {
             };
         Self {
             filter_keys: Vec::new(),
+            composite_filter_keys: Vec::new(),
             track_null_key: false,
             attempt: None,
             local_target_idx: None,
@@ -856,7 +1009,9 @@ fn validate_incoming_exchanges(
 }
 
 fn validate_outgoing_exchange(out: &OutgoingExchange) -> exn::Result<(), DistributedError> {
-    if out.filter_keys.len() > KeyRange::MAX_FILTER_KEYS {
+    if out.filter_keys.len() > KeyRange::MAX_FILTER_KEYS
+        || out.composite_filter_keys.len() > KeyRange::MAX_FILTER_KEYS
+    {
         exn::bail!(DistributedError::data_corruption(
             "Too many exchange filter keys"
         ));
@@ -874,6 +1029,29 @@ fn validate_outgoing_exchange(out: &OutgoingExchange) -> exn::Result<(), Distrib
             ));
         }
         total_words = total_words.saturating_add(words as usize);
+        if total_words > KeyRange::MAX_WORDS {
+            exn::bail!(DistributedError::data_corruption(
+                "Excessive exchange filter capacity"
+            ));
+        }
+    }
+    for (idx, (slots, words)) in out.composite_filter_keys.iter().enumerate() {
+        if slots.len() < 2
+            || slots.len() > KeyRange::MAX_COMPOSITE_KEY_COLS
+            || out.composite_filter_keys[..idx]
+                .iter()
+                .any(|(seen, _)| seen == slots)
+        {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid composite exchange filter key"
+            ));
+        }
+        if *words != 0 && (!words.is_power_of_two() || *words as usize > KeyRange::MAX_WORDS) {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid composite exchange filter capacity"
+            ));
+        }
+        total_words = total_words.saturating_add(*words as usize);
         if total_words > KeyRange::MAX_WORDS {
             exn::bail!(DistributedError::data_corruption(
                 "Excessive exchange filter capacity"
@@ -910,6 +1088,7 @@ fn validate_outgoing_exchange(out: &OutgoingExchange) -> exn::Result<(), Distrib
 fn validate_bucket_stats(stats: &[BucketStat]) -> exn::Result<(), DistributedError> {
     // Each producer summarizes its stage once across all virtual buckets.
     let mut have_summary = false;
+    let mut have_composite = false;
     for stat in stats {
         if stat.has_null_key && stat.rows == 0 {
             exn::bail!(DistributedError::data_corruption(
@@ -926,6 +1105,16 @@ fn validate_bucket_stats(stats: &[BucketStat]) -> exn::Result<(), DistributedErr
         if !stat.key_ranges.is_empty() {
             have_summary = true;
         }
+        if stat.composite_key_blooms.len() > KeyRange::MAX_FILTER_KEYS
+            || (!stat.composite_key_blooms.is_empty() && have_composite)
+        {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid composite membership range"
+            ));
+        }
+        if !stat.composite_key_blooms.is_empty() {
+            have_composite = true;
+        }
         let mut total_capacity = 0usize;
         for (idx, (slot, range)) in stat.key_ranges.iter().enumerate() {
             if stat.key_ranges[..idx].iter().any(|(seen, _)| seen == slot) {
@@ -941,6 +1130,63 @@ fn validate_bucket_stats(stats: &[BucketStat]) -> exn::Result<(), DistributedErr
                     ));
                 }
             }
+        }
+        for (idx, (slots, range)) in stat.composite_key_blooms.iter().enumerate() {
+            if slots.len() < 2
+                || slots.len() > KeyRange::MAX_COMPOSITE_KEY_COLS
+                || stat.composite_key_blooms[..idx]
+                    .iter()
+                    .any(|(seen, _)| seen == slots)
+            {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid composite membership key"
+                ));
+            }
+            if range.mask != 0 {
+                total_capacity = total_capacity.saturating_add(range.words.len());
+                if total_capacity > KeyRange::MAX_WORDS {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Excessive composite membership range"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_split_policy(policy: &StageSplitPolicy) -> exn::Result<(), DistributedError> {
+    if let Some(lease) = &policy.work_lease
+        && (lease.server_addr.is_empty()
+            || lease.total_units == 0
+            || lease.initial_units.iter().any(|&u| u >= lease.total_units))
+    {
+        exn::bail!(DistributedError::data_corruption(
+            "Invalid work lease specification"
+        ));
+    }
+    if policy.extended_scan_blooms.len() > KeyRange::MAX_FILTER_KEYS * 2 {
+        exn::bail!(DistributedError::data_corruption(
+            "Too many extended scan bloom filters"
+        ));
+    }
+    let mut total_words = 0usize;
+    for bloom in &policy.extended_scan_blooms {
+        if bloom.col_slots.is_empty() || bloom.col_slots.len() > KeyRange::MAX_COMPOSITE_KEY_COLS {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid extended scan bloom column slots"
+            ));
+        }
+        if !bloom.words.is_empty() && !bloom.words.len().is_power_of_two() {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid extended scan bloom word count"
+            ));
+        }
+        total_words = total_words.saturating_add(bloom.words.len());
+        if total_words > KeyRange::MAX_WORDS {
+            exn::bail!(DistributedError::data_corruption(
+                "Excessive extended scan bloom memory"
+            ));
         }
     }
     Ok(())
@@ -969,6 +1215,7 @@ fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), DistributedEr
             stage_scans,
             outgoing,
             incoming_exchanges,
+            split_policy,
             tenant,
             ..
         } => {
@@ -985,12 +1232,16 @@ fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), DistributedEr
                 validate_outgoing_exchange(out)?;
             }
             validate_incoming_exchanges(incoming_exchanges)?;
+            if let Some(policy) = split_policy {
+                validate_split_policy(policy)?;
+            }
             validate_tenant(tenant)?;
         }
         WireMessage::RunSinkStage {
             plan,
             stage_scans,
             incoming_exchanges,
+            split_policy,
             tenant,
             ..
         } => {
@@ -999,6 +1250,9 @@ fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), DistributedEr
                 validate_schema(&scan.schema)?;
             }
             validate_incoming_exchanges(incoming_exchanges)?;
+            if let Some(policy) = split_policy {
+                validate_split_policy(policy)?;
+            }
             validate_tenant(tenant)?;
         }
         WireMessage::PreparePipelineStage { tenant, .. } => {

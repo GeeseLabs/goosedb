@@ -40,6 +40,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 pub use coordinator::Coordinator;
+pub use coordinator::PagedQueryResult;
 pub use coordinator::StageMembership;
 use exchange_stream::StageExchanges;
 use goose_ir::ErrorCode;
@@ -108,6 +109,8 @@ pub(crate) mod context {
         pub stages: &'a StageExchanges<'a>,
         pub config: &'a ExecutionConfig,
         pub credit_job: Option<&'a scan_credit::CreditJob>,
+        pub lease_server: Option<&'a crate::distributed::work_lease::WorkLeaseServer>,
+        pub auth: Option<&'a crate::distributed::transport::RpcAuthToken>,
         pub shuffle_spec: Option<&'a ObjectStoreShuffleSpec>,
         pub shuffle_store: Option<&'a Arc<dyn goose_vector::ShuffleStore>>,
         pub memory_limit_bytes: Option<u64>,

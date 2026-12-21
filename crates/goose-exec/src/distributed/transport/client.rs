@@ -134,6 +134,10 @@ thread_local! {
     static RPC_AUTH: std::cell::RefCell<Option<RpcAuthToken>> = const { std::cell::RefCell::new(None) };
 }
 
+pub(crate) fn current_rpc_auth() -> Option<RpcAuthToken> {
+    RPC_AUTH.with(|auth| auth.borrow().clone())
+}
+
 pub struct RpcAuthScope(Option<RpcAuthToken>, std::marker::PhantomData<*mut ()>);
 
 impl RpcAuthScope {

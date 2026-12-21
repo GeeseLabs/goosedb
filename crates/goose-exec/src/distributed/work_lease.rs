@@ -398,17 +398,39 @@ impl WorkLeaseServer {
         bind_addr: &str,
         auth: Option<RpcAuthToken>,
     ) -> exn::Result<Self, DistributedError> {
+        Self::start_inner(bind_addr, None, auth)
+    }
+
+    /// Starts a control-lane work-lease callback listener bound to `bind_addr` and advertising
+    /// `advertise_host` to remote workers.
+    pub fn start_advertised(
+        bind_addr: &str,
+        advertise_host: &str,
+        auth: Option<RpcAuthToken>,
+    ) -> exn::Result<Self, DistributedError> {
+        Self::start_inner(bind_addr, Some(advertise_host), auth)
+    }
+
+    fn start_inner(
+        bind_addr: &str,
+        advertise_host: Option<&str>,
+        auth: Option<RpcAuthToken>,
+    ) -> exn::Result<Self, DistributedError> {
         let listener = TcpListener::bind(bind_addr).map_err(|e| {
             DistributedError::transport(format!(
                 "Failed to bind work lease listener on {bind_addr}: {e}"
             ))
         })?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| {
-                DistributedError::transport(format!("Failed to inspect work lease address: {e}"))
-            })?
-            .to_string();
+        let local = listener.local_addr().map_err(|e| {
+            DistributedError::transport(format!("Failed to inspect work lease address: {e}"))
+        })?;
+        let addr = match advertise_host {
+            Some(host) => match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+                Ok(ip) => std::net::SocketAddr::new(ip, local.port()).to_string(),
+                Err(_) => format!("{host}:{}", local.port()),
+            },
+            None => local.to_string(),
+        };
         let registry = WorkLeaseRegistry::new();
         let reg_ref = Arc::clone(&registry);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -624,6 +646,50 @@ impl<T: Send + 'static> DynamicWorkLeaseClient<T> {
         let client = Self { inner, prefetcher };
         client.maybe_trigger_prefetch();
         client
+    }
+
+    /// Pops up to `max_units` currently available units (blocking once if local queue is empty
+    /// and more units may remain), triggering 30% async prefetch automatically.
+    pub fn next_batch(&self, max_units: usize) -> exn::Result<Vec<T>, ExecError> {
+        if max_units == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(first) = self.next_unit()? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(max_units.min(64));
+        out.push(first);
+        if max_units == 1 {
+            return Ok(out);
+        }
+        let should_prefetch = {
+            let mut st = self.inner.state.lock();
+            while out.len() < max_units {
+                let Some(unit) = st.local.pop_front() else {
+                    break;
+                };
+                out.push(unit);
+            }
+            let extra = (out.len() - 1) as u64;
+            if extra > 0 {
+                self.inner
+                    .units_consumed
+                    .fetch_add(extra, Ordering::Relaxed);
+            }
+            let trigger = self.inner.config.prefetch_trigger(st.last_grant_len);
+            let prefetch = !st.exhausted
+                && !st.prefetch_in_flight
+                && st.local.len() <= trigger
+                && self.prefetcher.is_some();
+            if prefetch {
+                st.prefetch_in_flight = true;
+            }
+            prefetch
+        };
+        if should_prefetch {
+            self.submit_prefetch();
+        }
+        Ok(out)
     }
 
     /// Pops the next work unit, asynchronously prefetching the next lease at `<= 30%` remaining.

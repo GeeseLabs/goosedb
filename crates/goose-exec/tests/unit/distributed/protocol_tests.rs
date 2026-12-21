@@ -459,6 +459,9 @@ mod scan_projection_tests {
                 base_morsel_size: 3072,
                 target_morsel_bytes: 7 << 20,
                 target_drivers: 6,
+                work_lease: None,
+                extended_scan_blooms: Vec::new(),
+                result_page_inline_threshold_bytes: None,
             })
         };
         for split_policy in [
@@ -1011,6 +1014,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
         }
         let stats = vec![BucketStat {
             key_ranges: vec![(0, key.clone())],
+            composite_key_blooms: Vec::new(),
             bucket_id: 0,
             rows: 3,
             bytes: 24,
@@ -1236,6 +1240,7 @@ fn empty_membership_range_ignores_a_forged_ring_capacity() {
         effective_memory_limit_bytes: None,
         bucket_stats: vec![BucketStat {
             key_ranges: vec![(0, KeyRange::default().with_words(vec![0; 64], false))],
+            composite_key_blooms: Vec::new(),
             bucket_id: 0,
             rows: 0,
             bytes: 0,
@@ -1437,6 +1442,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         effective_memory_limit_bytes: None,
         bucket_stats: vec![BucketStat {
             key_ranges: vec![(0, k0.clone()), (2, k2.clone()), (5, k5.clone())],
+            composite_key_blooms: Vec::new(),
             bucket_id: 0,
             rows: 2,
             bytes: 32,
@@ -1481,6 +1487,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         WireMessage::decode(
             &wrap_stats(vec![BucketStat {
                 key_ranges: too_many_ranges,
+                composite_key_blooms: Vec::new(),
                 bucket_id: 0,
                 rows: 1,
                 bytes: 8,
@@ -1498,6 +1505,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         WireMessage::decode(
             &wrap_stats(vec![BucketStat {
                 key_ranges: vec![(0, k5.clone()), (0, k5.clone())],
+                composite_key_blooms: Vec::new(),
                 bucket_id: 0,
                 rows: 1,
                 bytes: 8,
@@ -1517,6 +1525,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         WireMessage::decode(
             &wrap_stats(vec![BucketStat {
                 key_ranges: vec![(0, big.clone()), (1, big)],
+                composite_key_blooms: Vec::new(),
                 bucket_id: 0,
                 rows: 1,
                 bytes: 8,
@@ -1535,6 +1544,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             &wrap_stats(vec![
                 BucketStat {
                     key_ranges: vec![(0, k0)],
+                    composite_key_blooms: Vec::new(),
                     bucket_id: 0,
                     rows: 1,
                     bytes: 8,
@@ -1544,6 +1554,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
                 },
                 BucketStat {
                     key_ranges: vec![(1, k5)],
+                    composite_key_blooms: Vec::new(),
                     bucket_id: 1,
                     rows: 1,
                     bytes: 8,
@@ -1844,6 +1855,7 @@ fn explicit_bloom_memberships_round_trip_untruncated_with_several_scan_sets() {
         effective_memory_limit_bytes: None,
         bucket_stats: vec![BucketStat {
             key_ranges: vec![(0, bloom.clone()), (1, exact.clone())],
+            composite_key_blooms: Vec::new(),
             bucket_id: 0,
             rows: keys.len() as u64,
             bytes: 8,
@@ -2316,6 +2328,7 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
         effective_memory_limit_bytes: None,
         bucket_stats: vec![BucketStat {
             key_ranges: vec![],
+            composite_key_blooms: Vec::new(),
             bucket_id: 0,
             rows: 0,
             bytes: 0,
@@ -2327,6 +2340,198 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
     };
     assert_eq!(
         WireMessage::decode(&bad_result.encode()).unwrap_err().code,
+        goose_ir::ErrorCode::DataCorruption
+    );
+}
+
+#[test]
+fn typed_key_range_and_composite_bloom_wire_roundtrip_and_compaction() {
+    use goose_exec::config::StageScanBloom;
+    use goose_exec::config::WorkLeaseSpec;
+    use goose_exec::config::WorkLeaseUnitKind;
+    use goose_exec::distributed::runtime_filter_codec::compact_key_range_for_wire;
+    use goose_ir::ScalarValue;
+    use goose_ir::hash::hash_bytes;
+
+    // 1. Typed KeyRange across Utf8, Binary, UInt64, Decimal128, Int16.
+    let cases: Vec<(Vec<ScalarValue>, usize)> = vec![
+        (
+            vec![
+                ScalarValue::Utf8("banana".into()),
+                ScalarValue::Utf8("apple".into()),
+                ScalarValue::Utf8("cherry".into()),
+            ],
+            8,
+        ),
+        (
+            vec![
+                ScalarValue::Binary(vec![0x02, 0x10]),
+                ScalarValue::Binary(vec![0x01, 0xFF]),
+                ScalarValue::Binary(vec![0x03, 0x00]),
+            ],
+            8,
+        ),
+        (
+            vec![
+                ScalarValue::UInt64(u64::MAX),
+                ScalarValue::UInt64(42),
+                ScalarValue::UInt64(1_000_000),
+            ],
+            8,
+        ),
+        (
+            vec![
+                ScalarValue::Decimal128(12_345, 18, 2),
+                ScalarValue::Decimal128(-5_000, 18, 2),
+                ScalarValue::Decimal128(99_999, 18, 2),
+            ],
+            8,
+        ),
+        (
+            vec![
+                ScalarValue::Int16(-100),
+                ScalarValue::Int16(0),
+                ScalarValue::Int16(250),
+            ],
+            8,
+        ),
+    ];
+
+    for (vals, words) in cases {
+        let mut r1 = KeyRange::with_words(vec![0u64; words], true);
+        let mut r2 = KeyRange::with_words(vec![0u64; words], true);
+        for (i, v) in vals.iter().enumerate() {
+            let h = hash_bytes(format!("{v:?}").as_bytes());
+            if i % 2 == 0 {
+                r1.insert_typed_scalar(v.clone(), h);
+            } else {
+                r2.insert_typed_scalar(v.clone(), h);
+            }
+        }
+        r1.merge(r2, None);
+        assert!(r1.is_bloom());
+        let expected_lo = vals
+            .iter()
+            .min_by(|a, b| a.sql_partial_cmp(b).unwrap())
+            .unwrap()
+            .clone();
+        let expected_hi = vals
+            .iter()
+            .max_by(|a, b| a.sql_partial_cmp(b).unwrap())
+            .unwrap()
+            .clone();
+        assert_eq!(
+            r1.typed_bounds(),
+            Some(&(expected_lo.clone(), expected_hi.clone()))
+        );
+
+        let msg = WireMessage::StageResult {
+            task_path: None,
+            progress: Default::default(),
+            batches_bytes: vec![],
+            profile: goose_exec::ExecutionProfileNode {
+                kind: goose_exec::ProfileOperatorKind::Other,
+                operator: "TypedRF".into(),
+                rf_meta: Default::default(),
+                metrics: Default::default(),
+                children: vec![],
+            },
+            peak_memory_bytes: 0,
+            effective_memory_limit_bytes: None,
+            bucket_stats: vec![BucketStat {
+                bucket_id: 0,
+                rows: vals.len() as u64,
+                bytes: 128,
+                digest: 1,
+                has_null_key: false,
+                key_ranges: vec![(0, r1.clone())],
+                composite_key_blooms: vec![(vec![0, 1], r1.clone())],
+                output: None,
+            }],
+            partition_table: None,
+        };
+        let WireMessage::StageResult { bucket_stats, .. } =
+            WireMessage::decode(&msg.encode()).unwrap()
+        else {
+            panic!("expected StageResult");
+        };
+        assert_eq!(
+            bucket_stats[0].key_ranges[0].1.typed_bounds(),
+            Some(&(expected_lo.clone(), expected_hi.clone()))
+        );
+        assert_eq!(bucket_stats[0].key_ranges[0].1.words(), r1.words());
+        assert_eq!(bucket_stats[0].composite_key_blooms[0].0, vec![0, 1]);
+        assert_eq!(
+            bucket_stats[0].composite_key_blooms[0].1.words(),
+            r1.words()
+        );
+
+        // Compaction folds Bloom words while preserving typed bounds.
+        let compacted = compact_key_range_for_wire(&r1, 32);
+        assert!(compacted.words().len() <= 4);
+        assert_eq!(compacted.typed_bounds(), Some(&(expected_lo, expected_hi)));
+    }
+
+    // 2. StageSplitPolicy validation rejects invalid work_lease / extended_scan_blooms.
+    let bad_policy = StageSplitPolicy {
+        replay_off_owner: false,
+        base_morsel_size: 1024,
+        target_morsel_bytes: 0,
+        target_drivers: 2,
+        worker_ring: std::sync::Arc::from([1u64]),
+        all_loopback: true,
+        work_lease: Some(WorkLeaseSpec {
+            server_addr: "127.0.0.1:9999".into(),
+            job_id: 1,
+            stage_id: 1,
+            unit_kind: WorkLeaseUnitKind::Morsels,
+            initial_units: vec![5],
+            total_units: 4, // out of bounds
+            is_static: false,
+        }),
+        extended_scan_blooms: Vec::new(),
+        result_page_inline_threshold_bytes: None,
+    };
+    let mut bad_msg = WireMessage::RunStage {
+        job_id: 1,
+        stage_id: 1,
+        worker_id: 0,
+        num_workers: 1,
+        plan: goose_exec::PhysicalPlan::Values {
+            schema: goose_ir::Schema::empty(),
+            rows: vec![],
+        },
+        stage_scans: vec![],
+        outgoing: None,
+        incoming_shuffle: None,
+        incoming_object_store_exchanges: vec![],
+        incoming_exchanges: vec![],
+        split_policy: Some(bad_policy),
+        memory_limit_bytes: None,
+        deadline: goose_vector::QueryDeadline::after_ms(None),
+        query_deadline: goose_vector::QueryDeadline::after_ms(None),
+        tenant: goose_ir::TenantTag::current(),
+        max_scan_bytes: None,
+        stream_results: false,
+    };
+    assert_eq!(
+        WireMessage::decode(&bad_msg.encode()).unwrap_err().code,
+        goose_ir::ErrorCode::DataCorruption
+    );
+
+    if let WireMessage::RunStage { split_policy, .. } = &mut bad_msg {
+        let p = split_policy.as_mut().unwrap();
+        p.work_lease = None;
+        p.extended_scan_blooms.push(StageScanBloom {
+            table_name: "t".into(),
+            col_slots: vec![0, 1],
+            utf8_bounds: None,
+            is_empty: false,
+            words: std::sync::Arc::new(vec![1, 2, 3]), // not power of two
+        });
+    }
+    assert_eq!(
+        WireMessage::decode(&bad_msg.encode()).unwrap_err().code,
         goose_ir::ErrorCode::DataCorruption
     );
 }

@@ -1595,22 +1595,50 @@ fn execute_worker_stage(
                 out.partition_table,
             )
         } else {
-            let (rows, profile) = if let Some(socket) = socket {
+            let paged_threshold = ctx
+                .stage_split_policy
+                .as_ref()
+                .and_then(|p| p.result_page_inline_threshold_bytes);
+            if let Some(socket) = socket {
                 let output = super::super::result_stream::sender(
                     socket,
                     env.cancelled.clone(),
                     env.operator_pool.clone(),
                 );
-                crate::engine::execute_to_output(&plan, &ctx, &output)
+                let (rows, profile) = crate::engine::execute_to_output(&plan, &ctx, &output)
+                    .map_err(|e| DistributedError::from_exec_exn(&e))?;
+                let peak = profile.peak_memory_bytes.max(env.pool.peak_bytes() as u64);
+                let root = profile
+                    .root
+                    .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
+                (rows, root, peak, Vec::new(), None, None)
+            } else if let Some(threshold) = paged_threshold.filter(|&threshold| {
+                let store_limit = state
+                    .config
+                    .worker_inbox_limit_bytes
+                    .min(env.pool.limit_bytes());
+                cleanup.is_none()
+                    && (threshold == 0
+                        || ctx.spill_runtime.is_some()
+                        || (store_limit as u64) >= threshold.saturating_mul(4))
+            }) {
+                let (rows, profile, ptable) = execute_paged_root_stage(
+                    state, job_id, worker_id, threshold, &plan, &ctx, &env,
+                )?;
+                let peak = profile.peak_memory_bytes.max(env.pool.peak_bytes() as u64);
+                let root = profile
+                    .root
+                    .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
+                (rows, root, peak, Vec::new(), None, ptable)
             } else {
-                execute_physical_plan(&plan, &ctx)
+                let (rows, profile) = execute_physical_plan(&plan, &ctx)
+                    .map_err(|e| DistributedError::from_exec_exn(&e))?;
+                let peak = profile.peak_memory_bytes.max(env.pool.peak_bytes() as u64);
+                let root = profile
+                    .root
+                    .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
+                (rows, root, peak, Vec::new(), None, None)
             }
-            .map_err(|e| DistributedError::from_exec_exn(&e))?;
-            let peak = profile.peak_memory_bytes.max(env.pool.peak_bytes() as u64);
-            let root = profile
-                .root
-                .ok_or_else(|| DistributedError::internal("Stage returned no profile"))?;
-            (rows, root, peak, Vec::new(), None, None)
         };
     let mut profile = profile;
     if env.replay_spill_bytes > 0 {
@@ -1655,7 +1683,7 @@ fn execute_worker_stage(
             peak_memory_bytes,
         });
     }
-    let batches_bytes = if stream_results {
+    let batches_bytes = if stream_results || (outgoing.is_none() && partition_table.is_some()) {
         Vec::new()
     } else {
         try_encode_row_vector_chunk_compressed(&batches)
@@ -1688,6 +1716,164 @@ impl Drop for UncommittedAttempt<'_> {
     fn drop(&mut self) {
         if let Some(attempt) = self.attempt {
             self.partition_store.discard_attempt(self.job, attempt);
+        }
+    }
+}
+
+fn execute_paged_root_stage(
+    state: &WorkerState,
+    job_id: u64,
+    worker_id: usize,
+    inline_threshold_bytes: u64,
+    plan: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+    env: &PreparedWorkerStageEnv,
+) -> Result<
+    (
+        Vec<goose_vector::RowVector>,
+        crate::metrics::ExecutionProfile,
+        Option<CompactPartitionTable>,
+    ),
+    DistributedError,
+> {
+    let store_limit = state
+        .config
+        .worker_inbox_limit_bytes
+        .min(env.pool.limit_bytes());
+    let chunk_target_bytes = if store_limit < usize::MAX {
+        crate::distributed::shuffle::COMMITTED_CHUNK_TARGET_BYTES
+            .min((store_limit / 4).max(16 * 1024))
+    } else {
+        crate::distributed::shuffle::COMMITTED_CHUNK_TARGET_BYTES
+    };
+    struct PagedSinkState {
+        inline_batches: Vec<goose_vector::RowVector>,
+        inline_bytes: u64,
+        writer: Option<crate::distributed::partition_store::ShuffleAttemptWriter>,
+        encoder: goose_vector::RowVectorChunkEncoder,
+        chunk_rows: usize,
+        chunk_target_bytes: usize,
+        total_rows: u64,
+        spilled_bytes: u64,
+        spill_files: u64,
+    }
+
+    impl PagedSinkState {
+        fn flush_chunk(&mut self) -> Result<(), DistributedError> {
+            if self.chunk_rows == 0 {
+                return Ok(());
+            }
+            let encoder = std::mem::take(&mut self.encoder);
+            self.chunk_rows = 0;
+            let bytes = Arc::new(encoder.finish_maybe_compressed(true));
+            if let Some(writer) = &self.writer {
+                let outcome = writer.append_wire_outcome(0, bytes)?;
+                self.spilled_bytes = self.spilled_bytes.saturating_add(outcome.spilled_bytes);
+                if outcome.created_file {
+                    self.spill_files = self.spill_files.saturating_add(1);
+                }
+            }
+            Ok(())
+        }
+
+        fn push_to_writer(
+            &mut self,
+            batch: &goose_vector::RowVector,
+        ) -> Result<(), DistributedError> {
+            let active = batch.active_rows();
+            if active == 0 {
+                return Ok(());
+            }
+            self.total_rows = self.total_rows.saturating_add(active as u64);
+            self.encoder
+                .try_push(batch)
+                .map_err(|e| DistributedError::from_vector_value(&e))?;
+            self.chunk_rows += active;
+            if self.chunk_rows >= 16_384 || self.encoder.encoded_bytes() >= self.chunk_target_bytes
+            {
+                self.flush_chunk()?;
+            }
+            Ok(())
+        }
+    }
+
+    let sink_state = Arc::new(Mutex::new(PagedSinkState {
+        inline_batches: Vec::new(),
+        inline_bytes: 0,
+        writer: None,
+        encoder: goose_vector::RowVectorChunkEncoder::default(),
+        chunk_rows: 0,
+        chunk_target_bytes,
+        total_rows: 0,
+        spilled_bytes: 0,
+        spill_files: 0,
+    }));
+    let sink_ref = Arc::clone(&sink_state);
+    let partition_store = Arc::clone(&state.partition_store);
+    let spill_runtime = ctx.spill_runtime.clone();
+    let cancelled = Arc::clone(&env.cancelled);
+    let output: crate::engine::RootOutput = Arc::new(move |batch| {
+        if batch.active_rows() == 0 {
+            return Ok(());
+        }
+        let mut st = sink_ref.lock();
+        if st.writer.is_none() {
+            let batch_bytes = batch.logical_byte_size() as u64;
+            let next_bytes = st.inline_bytes.saturating_add(batch_bytes);
+            if inline_threshold_bytes > 0 && next_bytes <= inline_threshold_bytes {
+                st.inline_bytes = next_bytes;
+                st.inline_batches.push(batch);
+                return Ok(());
+            }
+            let attempt = super::next_distributed_job_id();
+            let writer = partition_store
+                .begin_attempt(
+                    job_id,
+                    attempt,
+                    worker_id as u32,
+                    1,
+                    spill_runtime.clone(),
+                    Arc::clone(&cancelled),
+                )
+                .map_err(crate::error::ExecError::from)?;
+            st.writer = Some(writer);
+            let prior = std::mem::take(&mut st.inline_batches);
+            for prev in &prior {
+                st.push_to_writer(prev)
+                    .map_err(crate::error::ExecError::from)?;
+            }
+        }
+        st.push_to_writer(&batch)
+            .map_err(crate::error::ExecError::from)?;
+        Ok(())
+    });
+
+    let exec_result = crate::engine::execute_to_output(plan, ctx, &output);
+    let mut st = sink_state.lock();
+    match exec_result {
+        Ok((_, mut profile)) => {
+            if st.writer.is_some() {
+                st.flush_chunk()?;
+                let writer = st.writer.take().expect("checked is_some");
+                writer.add_rows(st.total_rows);
+                let table = writer.seal()?;
+                if let Some(root) = &mut profile.root {
+                    root.metrics.spilled_bytes =
+                        root.metrics.spilled_bytes.saturating_add(st.spilled_bytes);
+                    root.metrics.spill_files =
+                        root.metrics.spill_files.saturating_add(st.spill_files);
+                }
+                Ok((Vec::new(), profile, Some(table)))
+            } else {
+                Ok((std::mem::take(&mut st.inline_batches), profile, None))
+            }
+        }
+        Err(err) => {
+            let dist_err = DistributedError::from_exec_exn(&err);
+            if let Some(writer) = st.writer.take() {
+                writer.abort(dist_err.clone());
+            }
+            Err(dist_err)
         }
     }
 }

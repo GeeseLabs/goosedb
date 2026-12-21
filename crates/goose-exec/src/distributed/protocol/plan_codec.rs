@@ -331,10 +331,10 @@ fn validate_scan_key_sets(
                 .fields
                 .get(set.slot)
                 .is_some_and(|f| match f.data_type {
-                    DataType::Int32 => {
+                    DataType::Int32 | DataType::Date32 => {
                         i32::try_from(set.base).is_ok() && i32::try_from(set.max).is_ok()
                     }
-                    DataType::Int64 => true,
+                    DataType::Int64 | DataType::TimestampMicros | DataType::Decimal(..) => true,
                     _ => false,
                 })
         {

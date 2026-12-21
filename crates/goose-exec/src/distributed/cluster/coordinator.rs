@@ -55,7 +55,11 @@ use super::worker_stage_sample;
 use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
 use crate::config::StageExecutionMode;
+use crate::config::StageScanBloom;
+use crate::config::WorkLeaseSpec;
+use crate::config::WorkLeaseUnitKind;
 use crate::distributed::DistributedError;
+use crate::distributed::partition_store::ExchangeDirectory;
 use crate::distributed::protocol::BucketStat;
 use crate::distributed::protocol::ChunkPayload;
 use crate::distributed::protocol::EncodedStageScan;
@@ -64,12 +68,21 @@ use crate::distributed::protocol::KeyRange;
 use crate::distributed::protocol::ObjectStoreShuffleSpec;
 use crate::distributed::protocol::OutgoingExchange;
 use crate::distributed::protocol::WireMessage;
+use crate::distributed::pull_stream::PullShuffleConfig;
+use crate::distributed::pull_stream::PullShuffleStats;
 use crate::distributed::shuffle::DIRECT_BLOOM_MIN_WORDS;
+use crate::distributed::transport::DataLaneShuffleFetcher;
 use crate::distributed::transport::RpcAuthScope;
 use crate::distributed::transport::RpcAuthToken;
+use crate::distributed::transport::is_tunnel_addr;
 use crate::distributed::transport::send_rpc_typed;
 use crate::distributed::transport::send_rpc_typed_in_pool;
 use crate::distributed::transport::spawn_rpc;
+use crate::distributed::work_lease::LeaseConfig;
+use crate::distributed::work_lease::ResultPartitionPager;
+use crate::distributed::work_lease::WorkLeaseGuard;
+use crate::distributed::work_lease::WorkLeaseQueue;
+use crate::distributed::work_lease::WorkLeaseServer;
 use crate::engine::BoundedBatchCollector;
 use crate::engine::ExchangeOverride;
 use crate::engine::ExecutionContext;
@@ -115,7 +128,130 @@ pub struct Coordinator {
     pub(super) advertise_host: Option<String>,
     pub(super) auth: Mutex<Option<RpcAuthToken>>,
     pub(super) credit_servers: Mutex<HashMap<String, Arc<super::scan_credit::CreditServer>>>,
+    pub(super) lease_servers: Mutex<HashMap<String, Arc<WorkLeaseServer>>>,
     pub(super) sink_runtime: Option<Arc<dyn SinkRuntime>>,
+}
+
+struct PagedTcpJobGuard {
+    job_id: u64,
+    workers: Vec<String>,
+    auth: Option<RpcAuthToken>,
+    worker_activity: Option<Arc<dyn super::WorkerActivityObserver>>,
+    _credit_server: Option<super::scan_credit::CreditJob>,
+    _shuffle_cleanup: ShuffleJobCleanupGuard,
+}
+
+impl Drop for PagedTcpJobGuard {
+    fn drop(&mut self) {
+        let _auth = RpcAuthScope::enter(self.auth.as_ref());
+        super::broadcast_job_control_observed(
+            &self.workers,
+            &WireMessage::ClearJob {
+                job_id: self.job_id,
+            },
+            self.worker_activity.as_deref(),
+            |_, _| {},
+        );
+    }
+}
+
+enum PagedResultInner {
+    Local {
+        batches: Mutex<std::collections::VecDeque<RowVector>>,
+        carry: Mutex<Option<RowVector>>,
+    },
+    Distributed {
+        pager: Box<ResultPartitionPager>,
+        inline_batches: Mutex<std::collections::VecDeque<RowVector>>,
+        inline_carry: Mutex<Option<RowVector>>,
+        _guard: Box<PagedTcpJobGuard>,
+    },
+}
+
+/// Lazy, bounded-memory paged handle over a distributed (or local) query's terminal result.
+///
+/// For `DistributedTcp` queries, terminal result chunks remain stored in worker
+/// `ShufflePartitionStore`s and are pulled on demand via [`ResultPartitionPager`] under a
+/// strictly bounded coordinator memory budget. Dropping the handle automatically sends
+/// `ClearJob` to release worker partition buffers.
+pub struct PagedQueryResult {
+    inner: PagedResultInner,
+    profile: ExecutionProfile,
+}
+
+impl PagedQueryResult {
+    /// Returns the execution profile recorded when the root stage completed.
+    pub fn profile(&self) -> &ExecutionProfile {
+        &self.profile
+    }
+
+    /// Returns pull-shuffle diagnostics (including peak in-flight bytes) when backed by
+    /// [`ResultPartitionPager`].
+    pub fn pull_stats(&self) -> Option<PullShuffleStats> {
+        match &self.inner {
+            PagedResultInner::Distributed { pager, .. } => Some(pager.stats()),
+            PagedResultInner::Local { .. } => None,
+        }
+    }
+
+    /// Reads the next page containing at most `max_rows` rows (`Ok(Vec::new())` at EOF).
+    pub fn next_page(&self, max_rows: usize) -> exn::Result<Vec<RowVector>, ExecError> {
+        if max_rows == 0 {
+            return Ok(Vec::new());
+        }
+        fn drain_local(
+            batches: &Mutex<std::collections::VecDeque<RowVector>>,
+            carry: &Mutex<Option<RowVector>>,
+            max_rows: usize,
+        ) -> (Vec<RowVector>, usize) {
+            let mut out = Vec::new();
+            let mut remaining = max_rows;
+            while remaining > 0 {
+                let batch = if let Some(pending) = carry.lock().take() {
+                    pending
+                } else {
+                    let Some(next) = batches.lock().pop_front() else {
+                        break;
+                    };
+                    next
+                };
+                let active = batch.active_rows();
+                if active == 0 {
+                    continue;
+                }
+                if active <= remaining {
+                    remaining -= active;
+                    out.push(batch);
+                } else {
+                    let compact = batch.into_compact();
+                    let head = compact.slice(0, remaining);
+                    let tail = compact.slice(remaining, compact.num_rows - remaining);
+                    *carry.lock() = Some(tail);
+                    out.push(head);
+                    remaining = 0;
+                    break;
+                }
+            }
+            (out, remaining)
+        }
+        match &self.inner {
+            PagedResultInner::Local { batches, carry } => {
+                Ok(drain_local(batches, carry, max_rows).0)
+            }
+            PagedResultInner::Distributed {
+                pager,
+                inline_batches,
+                inline_carry,
+                ..
+            } => {
+                let (mut out, remaining) = drain_local(inline_batches, inline_carry, max_rows);
+                if remaining > 0 {
+                    out.extend(pager.next_page(remaining)?);
+                }
+                Ok(out)
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -299,6 +435,15 @@ fn finalize_execution_profile(
     sink_summary: Option<SinkCommitInfo>,
     stages: StageExchanges<'_>,
 ) -> ExecutionProfile {
+    finalize_execution_profile_ns(t0.elapsed().as_nanos() as u64, root, sink_summary, stages)
+}
+
+fn finalize_execution_profile_ns(
+    total_wall_ns: u64,
+    root: ExecutionProfileNode,
+    sink_summary: Option<SinkCommitInfo>,
+    stages: StageExchanges<'_>,
+) -> ExecutionProfile {
     let task_tails = stages.task_tails.map(|tails| {
         let mut tails = tails.into_inner();
         let completed = stages.completed_exchanges.lock();
@@ -318,7 +463,7 @@ fn finalize_execution_profile(
         task_tails,
         shuffle: None,
         missing_shuffle_workers: Vec::new(),
-        total_wall_ns: t0.elapsed().as_nanos() as u64,
+        total_wall_ns,
         query_timing: None,
         root: Some(root),
         sink_summary,
@@ -441,6 +586,8 @@ pub fn filter_summary_budget(config: &ExecutionConfig) -> usize {
         / 4
 }
 
+type StageFilterSummaries = (Vec<(u32, KeyRange)>, Vec<(Vec<u32>, KeyRange)>);
+
 impl Coordinator {
     pub fn with_worker_activity(
         mut self,
@@ -462,11 +609,239 @@ impl Coordinator {
 
     pub fn set_rpc_auth(&self, auth: Option<RpcAuthToken>) {
         let mut servers = self.credit_servers.lock();
+        let mut leases = self.lease_servers.lock();
         let mut current = self.auth.lock();
         if *current != auth {
             *current = auth;
             servers.clear();
+            leases.clear();
         }
+    }
+
+    fn lease_server(
+        &self,
+        worker_addrs: &[String],
+    ) -> exn::Result<Option<Arc<WorkLeaseServer>>, DistributedError> {
+        if worker_addrs.len() <= 1 || worker_addrs.iter().any(|a| is_tunnel_addr(a)) {
+            return Ok(None);
+        }
+        let is_loopback = |addr: &str| {
+            addr.starts_with("127.0.0.1:")
+                || addr.starts_with("localhost:")
+                || addr.starts_with("[::1]:")
+        };
+        let needs_advertise = worker_addrs.iter().any(|a| !is_loopback(a));
+        let host = if !needs_advertise {
+            "127.0.0.1"
+        } else {
+            let Some(host) = self.advertise_host.as_deref() else {
+                return Ok(None);
+            };
+            host
+        };
+        let bind = if !needs_advertise {
+            "127.0.0.1:0"
+        } else if host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok()
+        {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let auth = self.auth.lock().clone();
+        let mut servers = self.lease_servers.lock();
+        let key = format!("{bind}|{host}");
+        let server = match servers.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let created = WorkLeaseServer::start_advertised(bind, host, auth)?;
+                Arc::clone(e.insert(Arc::new(created)))
+            }
+        };
+        Ok(Some(server))
+    }
+
+    /// Executes `plan` and returns a bounded-memory [`PagedQueryResult`] backed by
+    /// [`ResultPartitionPager`] for `DistributedTcp` queries, avoiding full result
+    /// materialization on the coordinator.
+    pub fn execute_plan_paged(
+        &self,
+        plan: &PhysicalPlan,
+        config: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+        cancel: Option<Arc<AtomicBool>>,
+        pull_config: Option<PullShuffleConfig>,
+    ) -> exn::Result<PagedQueryResult, DistributedError> {
+        if !matches!(config.execution_mode, ExecutionMode::DistributedTcp { .. })
+            || matches!(plan, PhysicalPlan::Sink { .. })
+        {
+            let (batches, profile) =
+                self.execute_plan_cancellable(plan, config, catalog, cancel)?;
+            return Ok(PagedQueryResult {
+                inner: PagedResultInner::Local {
+                    batches: Mutex::new(batches.into()),
+                    carry: Mutex::new(None),
+                },
+                profile,
+            });
+        }
+        let auth_snapshot = self.auth.lock().clone();
+        let _auth = RpcAuthScope::enter(auth_snapshot.as_ref());
+        let is_cancelled = || {
+            cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        };
+        if is_cancelled() {
+            exn::bail!(DistributedError::cancelled("Job cancelled"));
+        }
+        let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
+        let job_id = NEXT_DISTRIBUTED_ID.fetch_add(1, Ordering::Relaxed);
+        let ExecutionMode::DistributedTcp { worker_addrs } = &config.execution_mode else {
+            unreachable!()
+        };
+        if worker_addrs.is_empty() {
+            exn::bail!(DistributedError::internal(
+                "DistributedTcp requires at least one worker address"
+            ));
+        }
+        let mut paged_cfg = config.clone();
+        paged_cfg.result_page_inline_threshold_bytes = Some(0);
+        let resolved_shuffle = resolve_object_store_shuffle(&paged_cfg, worker_addrs)?;
+        let shuffle_used = Arc::new(AtomicBool::new(resolved_shuffle.always().is_some()));
+        let shuffle_cleanup_store = match (resolved_shuffle.spec(), &self.sink_runtime) {
+            (Some(spec), Some(rt)) => rt
+                .open_query_shuffle_store(
+                    &spec.shuffle_uri,
+                    spec.credentials.clone(),
+                    cancel.clone(),
+                )
+                .map_err(DistributedError::from_io)?,
+            _ => None,
+        };
+        let shuffle_cleanup = ShuffleJobCleanupGuard {
+            store: shuffle_cleanup_store,
+            job_id,
+            used: shuffle_used.clone(),
+        };
+        let mut stages =
+            StageExchanges::with_workers(catalog, paged_cfg.memory_limit_bytes, worker_addrs.len());
+        stages.auto_shuffle_spec = resolved_shuffle.auto_offload().cloned();
+        stages.shuffle_used = shuffle_used;
+        stages.parent_cancelled = cancel.as_deref();
+
+        let credit_server = if goose_vector::ScanByteBudget::current().requires_scan_credit() {
+            self.register_credit_job(job_id, worker_addrs)?
+        } else {
+            None
+        };
+        let lease_server = self.lease_server(worker_addrs)?;
+        let start = run_workers(
+            &stages.failure,
+            job_id,
+            worker_addrs,
+            worker_addrs.len(),
+            |_, addr| match send_rpc_typed(
+                addr,
+                &super::scan_credit::CreditJob::open_message(job_id, credit_server.as_ref(), addr)?,
+            )
+            .map_err(|e| (*e).clone())?
+            {
+                WireMessage::Ack => Ok(()),
+                _ => Err(DistributedError::transport("Unexpected OpenJob response")),
+            },
+        );
+        let roster = super::stage_recovery::StageRoster::new(worker_addrs, None);
+        let output_started = AtomicBool::new(false);
+        let live_pair = AtomicBool::new(false);
+        let mark_live_query = || live_pair.store(true, Ordering::Release);
+        let tcp_env = TcpExecEnv {
+            mark_live_query: &mark_live_query,
+            output: None,
+            output_started: &output_started,
+            roster: &roster,
+            job_id,
+            worker_addrs,
+            stages: &stages,
+            config: &paged_cfg,
+            credit_job: credit_server.as_ref(),
+            lease_server: lease_server.as_deref(),
+            auth: auth_snapshot.as_ref(),
+            shuffle_spec: resolved_shuffle.always(),
+            shuffle_store: shuffle_cleanup.store.as_ref(),
+            memory_limit_bytes: paged_cfg.memory_limit_bytes.map(|n| n as u64),
+        };
+        let run_res =
+            (|| -> Result<(Vec<RowVector>, ExecutionProfileNode, PullTables), DistributedError> {
+                start?;
+                let root = super::stage_dag::StageDag::resolve_tcp(
+                    plan,
+                    &tcp_env,
+                    Self::can_overlap_pipeline(&tcp_env),
+                )?;
+                let ((rows, prof, _), _, pull_tables) = Self::run_tcp_fragment_raw(
+                    &root.plan,
+                    root.pipeline,
+                    &tcp_env,
+                    None,
+                    None,
+                    &root.scan_blooms,
+                    false,
+                )?;
+                Ok((rows, prof, pull_tables))
+            })();
+        let opened = roster.opened();
+        let (inline_batches, prof_root, pull_tables) = match run_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                super::broadcast_job_control_observed(
+                    &opened,
+                    &WireMessage::ClearJob { job_id },
+                    self.worker_activity.as_deref(),
+                    |_, _| {},
+                );
+                return Err(Exn::new(err));
+            }
+        };
+        let pool = stages.coordinator_pool.clone();
+        let cancelled_arc = cancel
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| stages.cancelled.clone());
+        let dir = ExchangeDirectory::from_tables(0, 1, pull_tables).map_err(Exn::new)?;
+        let pull_cfg = pull_config.unwrap_or_else(|| PullShuffleConfig::for_pool(&pool, 2, false));
+        let pager = ResultPartitionPager::open(
+            job_id,
+            &dir,
+            pool.clone(),
+            DataLaneShuffleFetcher::new(auth_snapshot.clone(), Some(pool)),
+            None,
+            cancelled_arc,
+            pull_cfg,
+        );
+        let wall_ns = goose_ir::GlobalContext::current()
+            .monotonic_ns()
+            .saturating_sub(start_ns);
+        let profile = finalize_execution_profile_ns(wall_ns, prof_root, None, stages);
+        let guard = PagedTcpJobGuard {
+            job_id,
+            workers: opened,
+            auth: auth_snapshot,
+            worker_activity: self.worker_activity.clone(),
+            _credit_server: credit_server,
+            _shuffle_cleanup: shuffle_cleanup,
+        };
+        Ok(PagedQueryResult {
+            inner: PagedResultInner::Distributed {
+                pager: Box::new(pager),
+                inline_batches: Mutex::new(inline_batches.into()),
+                inline_carry: Mutex::new(None),
+                _guard: Box::new(guard),
+            },
+            profile,
+        })
     }
 
     pub fn with_sink_runtime(sink_runtime: Arc<dyn SinkRuntime>) -> Self {
@@ -638,7 +1013,8 @@ impl Coordinator {
         output: Option<&crate::engine::RootOutput>,
         allow_restart: bool,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
-        let _auth = RpcAuthScope::enter(self.auth.lock().as_ref());
+        let auth_snapshot = self.auth.lock().clone();
+        let _auth = RpcAuthScope::enter(auth_snapshot.as_ref());
         let effective_sink_runtime = sink_runtime_override.or_else(|| self.sink_runtime.clone());
         let is_cancelled = || {
             cancel
@@ -747,6 +1123,7 @@ impl Coordinator {
                     } else {
                         None
                     };
+                let lease_server = self.lease_server(worker_addrs)?;
                 let open_job_t0 = Instant::now();
                 let start = run_workers(
                     &stages.failure,
@@ -801,6 +1178,8 @@ impl Coordinator {
                     stages: &stages,
                     config,
                     credit_job: credit_server.as_ref(),
+                    lease_server: lease_server.as_deref(),
+                    auth: auth_snapshot.as_ref(),
                     shuffle_spec: resolved_shuffle.always(),
                     shuffle_store: _shuffle_cleanup.store.as_ref(),
                     memory_limit_bytes,
@@ -822,8 +1201,15 @@ impl Coordinator {
                             &tcp_env,
                             Self::can_overlap_pipeline(&tcp_env),
                         )?;
-                        Self::run_tcp_fragment(&root.plan, root.pipeline, &tcp_env, None, None)
-                            .map(|((rows, profile, _), _, _)| (rows, profile, None))
+                        Self::run_tcp_fragment(
+                            &root.plan,
+                            root.pipeline,
+                            &tcp_env,
+                            None,
+                            None,
+                            &root.scan_blooms,
+                        )
+                        .map(|((rows, profile, _), _, _)| (rows, profile, None))
                     }
                 };
                 // A static partition has no split-claim RPC. Sample its cumulative counters
@@ -1160,15 +1546,21 @@ impl Coordinator {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Exchange execution carries partitioning, filter keys, composite keys, pipeline edge, and pushed scan blooms"
+    )]
     pub(super) fn run_and_record_exchange(
         input: &PhysicalPlan,
         eid: u64,
         part: Partitioning,
         filter_keys: &[(u32, bool)],
+        composite_keys: &[Vec<u32>],
         track_null_key: bool,
         pipeline: Option<super::stage_dag::PipelineEdge>,
+        scan_blooms: &[StageScanBloom],
         env: &TcpExecEnv<'_>,
-    ) -> Result<Vec<(u32, KeyRange)>, DistributedError> {
+    ) -> Result<StageFilterSummaries, DistributedError> {
         let auto_offload = should_auto_offload_to_object_store(input, &part, None, env);
         let object_store_override = auto_offload
             .then(|| env.stages.auto_shuffle_spec.clone())
@@ -1186,14 +1578,15 @@ impl Coordinator {
             env.stages.shuffle_used.store(true, Ordering::Release);
             env.stages.record_object_store_exchange(eid);
         }
+        let est_rows = (!filter_keys.is_empty() || !composite_keys.is_empty())
+            .then(|| crate::planner::cardinality::estimated_filter_rows(input, env.stages.catalog))
+            .flatten();
         if !filter_keys.is_empty() {
-            let rows =
-                crate::planner::cardinality::estimated_filter_rows(input, env.stages.catalog);
             out.filter_keys = filter_keys
                 .iter()
                 .map(|&(slot, want_membership)| {
                     let words = if want_membership {
-                        key_words(input, slot, rows, env.stages.catalog)
+                        key_words(input, slot, est_rows, env.stages.catalog)
                     } else {
                         0
                     };
@@ -1201,8 +1594,15 @@ impl Coordinator {
                 })
                 .collect();
         }
+        if !composite_keys.is_empty() {
+            let cap = KeyRange::capacity(est_rows) as u32;
+            out.composite_filter_keys = composite_keys
+                .iter()
+                .map(|slots| (slots.clone(), cap))
+                .collect();
+        }
         let ((_, mut prof, mut bucket_stats), _, pull_tables) =
-            Self::run_tcp_fragment(input, pipeline, env, Some(out.clone()), None)?;
+            Self::run_tcp_fragment(input, pipeline, env, Some(out.clone()), None, scan_blooms)?;
         let key_ranges = bucket_stats
             .iter_mut()
             .find_map(|s| (!s.key_ranges.is_empty()).then(|| std::mem::take(&mut s.key_ranges)))
@@ -1210,6 +1610,18 @@ impl Coordinator {
                 filter_keys
                     .iter()
                     .map(|&(slot, _)| (slot, KeyRange::default()))
+                    .collect()
+            });
+        let composite_blooms = bucket_stats
+            .iter_mut()
+            .find_map(|s| {
+                (!s.composite_key_blooms.is_empty())
+                    .then(|| std::mem::take(&mut s.composite_key_blooms))
+            })
+            .unwrap_or_else(|| {
+                composite_keys
+                    .iter()
+                    .map(|slots| (slots.clone(), KeyRange::default()))
                     .collect()
             });
         let pull_directory = if out.object_store.is_none() {
@@ -1244,7 +1656,7 @@ impl Coordinator {
         )?;
         env.stages.record_exchange_profile(eid, prof);
         env.stages.record_completed_exchange(eid, completed);
-        Ok(key_ranges)
+        Ok((key_ranges, composite_blooms))
     }
 
     fn can_overlap_pipeline(env: &TcpExecEnv<'_>) -> bool {
@@ -1263,6 +1675,8 @@ impl Coordinator {
         outgoing: Option<OutgoingExchange>,
         env: &TcpExecEnv<'_>,
         sink: Option<TcpSink<'_>>,
+        cons_scan_blooms: &[StageScanBloom],
+        drain_paged_root: bool,
     ) -> Result<TcpStageResult, DistributedError> {
         let single_file_consumer = sink.is_some_and(|s| s.single_file);
         let terminal = outgoing.is_none();
@@ -1270,6 +1684,7 @@ impl Coordinator {
             plan: resolved_prod,
             partition: part,
             exchange: eid,
+            scan_blooms: prod_scan_blooms,
         } = producer;
         // The live edge starts at this producer; its own inputs are already committed.
         let resolved_prod =
@@ -1294,7 +1709,16 @@ impl Coordinator {
             .as_ref()
             .is_some_and(|out| matches!(out.partitioning, Partitioning::Broadcast));
         let run_consumer = |inputs| {
-            Self::dispatch_tcp(cons_plan, env, outgoing, inputs, Some(consumer_scans), sink)
+            Self::dispatch_tcp(
+                cons_plan,
+                env,
+                outgoing,
+                inputs,
+                Some(consumer_scans),
+                sink,
+                cons_scan_blooms,
+                drain_paged_root,
+            )
         };
         // Repair lost committed predecessors before either half takes its seat. Replay
         // needs an ordinary worker slot and could otherwise wait behind both halves.
@@ -1404,6 +1828,8 @@ impl Coordinator {
                 prod_inputs,
                 Some(producer_scans),
                 None,
+                &prod_scan_blooms,
+                true,
             )?;
             let pull_directory = if prod_out.object_store.is_none() {
                 let num_parts = if matches!(part, Partitioning::Broadcast) {
@@ -1510,6 +1936,7 @@ impl Coordinator {
         let (prod_res, cons_res, stopped) = std::thread::scope(|scope| {
             let prod_out_ref = &prod_out;
             let resolved_prod_ref = &resolved_prod;
+            let prod_blooms_ref = &prod_scan_blooms;
             let h_prod = spawn_rpc(scope, move || {
                 OverlapStageGuard::run(env, || {
                     // Record a panic as a stage failure so the consumer stops promptly.
@@ -1521,6 +1948,8 @@ impl Coordinator {
                             prod_inputs,
                             Some(producer_scans),
                             None,
+                            prod_blooms_ref,
+                            true,
                         )
                     }))
                     .unwrap_or_else(|_| Err(overlap_producer_panicked()))
@@ -1596,11 +2025,32 @@ impl Coordinator {
         env: &TcpExecEnv<'_>,
         outgoing: Option<OutgoingExchange>,
         sink: Option<TcpSink<'_>>,
+        scan_blooms: &[StageScanBloom],
+    ) -> Result<TcpStageResult, DistributedError> {
+        Self::run_tcp_fragment_raw(plan, pipeline, env, outgoing, sink, scan_blooms, true)
+    }
+
+    fn run_tcp_fragment_raw(
+        plan: &PhysicalPlan,
+        pipeline: Option<super::stage_dag::PipelineEdge>,
+        env: &TcpExecEnv<'_>,
+        outgoing: Option<OutgoingExchange>,
+        sink: Option<TcpSink<'_>>,
+        scan_blooms: &[StageScanBloom],
+        drain_paged_root: bool,
     ) -> Result<TcpStageResult, DistributedError> {
         let mut workers = env.roster.workers(env.job_id, env.credit_job)?;
         if let Some(producer) = pipeline {
             if workers == env.worker_addrs {
-                return Self::run_with_overlap_producer(producer, plan, outgoing, env, sink);
+                return Self::run_with_overlap_producer(
+                    producer,
+                    plan,
+                    outgoing,
+                    env,
+                    sink,
+                    scan_blooms,
+                    drain_paged_root,
+                );
             }
             // A completed dependency may have replayed on a survivor. The initial
             // reservation pair is stale; dispatch both stages at normal boundaries.
@@ -1613,8 +2063,10 @@ impl Coordinator {
                 producer.exchange,
                 producer.partition,
                 &[],
+                &[],
                 false,
                 None,
+                &producer.scan_blooms,
                 &live,
             )?;
             workers = env.roster.workers(env.job_id, env.credit_job)?;
@@ -1644,9 +2096,22 @@ impl Coordinator {
                 .is_some_and(|out| matches!(out.partitioning, Partitioning::Broadcast)),
             &env,
         )?;
-        Self::dispatch_tcp(plan, &env, outgoing, inputs, None, sink)
+        Self::dispatch_tcp(
+            plan,
+            &env,
+            outgoing,
+            inputs,
+            None,
+            sink,
+            scan_blooms,
+            drain_paged_root,
+        )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Stage dispatch carries plan, env, outgoing exchange, inputs, scans, sink, scan blooms, and paging mode"
+    )]
     fn dispatch_tcp(
         stage_plan: &PhysicalPlan,
         env: &TcpExecEnv<'_>,
@@ -1654,6 +2119,8 @@ impl Coordinator {
         input_plan: StageInputPlan,
         stage_scans: Option<Vec<EncodedStageScan>>,
         sink: Option<TcpSink<'_>>,
+        scan_blooms: &[StageScanBloom],
+        drain_paged_root: bool,
     ) -> Result<TcpStageResult, DistributedError> {
         let stage_scans = match stage_scans {
             Some(scans) => scans,
@@ -1673,10 +2140,24 @@ impl Coordinator {
                 .roster
                 .affinity_ring(&env.worker_addrs[..active_workers]);
         }
+        split_policy.extended_scan_blooms = scan_blooms.to_vec();
+        let stream_results = sink.is_none() && outgoing.is_none() && env.output.is_some();
+        if outgoing.is_none() && sink.is_none() && !stream_results {
+            split_policy.result_page_inline_threshold_bytes =
+                env.config.result_page_inline_threshold_bytes;
+        }
+        let stage_work_lease = if active_workers > 1 && sink.is_none() {
+            maybe_build_stage_work_lease(stage_plan, stage_id, active_workers, &split_policy, env)
+        } else {
+            None
+        };
 
         let pool = env.stages.filter_state.lock().pool().cloned();
         let mut response_charge = MemoryReservation::new(pool, "Exchange filter responses");
-        if let Some(out) = outgoing.as_mut().filter(|out| !out.filter_keys.is_empty()) {
+        if let Some(out) = outgoing
+            .as_mut()
+            .filter(|out| !out.filter_keys.is_empty() || !out.composite_filter_keys.is_empty())
+        {
             for (slot, words) in &mut out.filter_keys {
                 if *words == 0 {
                     continue;
@@ -1689,32 +2170,60 @@ impl Coordinator {
                     *words = key_words(stage_plan, *slot, rows, env.stages.catalog);
                 }
             }
-            let total_words =
-                |keys: &[(u32, u32)]| -> usize { keys.iter().map(|&(_, w)| w as usize).sum() };
-            let shrink_largest = |keys: &mut [(u32, u32)]| -> bool {
-                if let Some((_, w)) = keys
-                    .iter_mut()
-                    .filter(|(_, w)| *w > 0)
-                    .max_by_key(|(_, w)| *w)
-                {
-                    *w /= 2;
-                    true
-                } else {
-                    false
+            let total_words = |keys: &[(u32, u32)], comp: &[(Vec<u32>, u32)]| -> usize {
+                keys.iter()
+                    .map(|&(_, w)| w as usize)
+                    .chain(comp.iter().map(|(_, w)| *w as usize))
+                    .sum()
+            };
+            let shrink_largest = |keys: &mut [(u32, u32)], comp: &mut [(Vec<u32>, u32)]| -> bool {
+                let best_single = keys
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, w))| *w > 0)
+                    .max_by_key(|(_, (_, w))| *w)
+                    .map(|(i, (_, w))| (i, *w));
+                let best_comp = comp
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, w))| *w > 0)
+                    .max_by_key(|(_, (_, w))| *w)
+                    .map(|(i, (_, w))| (i, *w));
+                match (best_single, best_comp) {
+                    (Some((si, sw)), Some((ci, cw))) => {
+                        if sw >= cw {
+                            keys[si].1 /= 2;
+                        } else {
+                            comp[ci].1 /= 2;
+                        }
+                        true
+                    }
+                    (Some((si, _)), None) => {
+                        keys[si].1 /= 2;
+                        true
+                    }
+                    (None, Some((ci, _))) => {
+                        comp[ci].1 /= 2;
+                        true
+                    }
+                    (None, None) => false,
                 }
             };
-            while total_words(&out.filter_keys) > KeyRange::MAX_WORDS
-                && shrink_largest(&mut out.filter_keys)
-            {}
+            while total_words(&out.filter_keys, &out.composite_filter_keys) > KeyRange::MAX_WORDS
+                && shrink_largest(&mut out.filter_keys, &mut out.composite_filter_keys)
+            {
+            }
             // Filter summaries are allocated from the stage pool and returned
             // by RPC. Inbox credits bound queued data, not this allocation.
             let worker_budget = filter_summary_budget(env.config);
             // A large key is one Bloom shared by a worker's drivers. Each driver
             // keeps its own copy of a small exact ring.
             let drivers = env.config.num_drivers.max(1);
-            let worker_bytes = |keys: &[(u32, u32)]| -> usize {
+            let worker_bytes = |keys: &[(u32, u32)], comp: &[(Vec<u32>, u32)]| -> usize {
                 keys.iter()
-                    .map(|&(_, w)| {
+                    .map(|&(_, w)| w)
+                    .chain(comp.iter().map(|(_, w)| *w))
+                    .map(|w| {
                         let copies = if w as usize > DIRECT_BLOOM_MIN_WORDS {
                             1
                         } else {
@@ -1724,14 +2233,15 @@ impl Coordinator {
                     })
                     .fold(0, usize::saturating_add)
             };
-            while worker_bytes(&out.filter_keys) > worker_budget
-                && shrink_largest(&mut out.filter_keys)
-            {}
+            while worker_bytes(&out.filter_keys, &out.composite_filter_keys) > worker_budget
+                && shrink_largest(&mut out.filter_keys, &mut out.composite_filter_keys)
+            {
+            }
             // Each response can overlap its encoded frame. Merging two exact rings
             // may need a scratch ring to convert the observed keys to Bloom form.
             let copies = active_workers.saturating_mul(2).saturating_add(2);
             loop {
-                let tw = total_words(&out.filter_keys);
+                let tw = total_words(&out.filter_keys, &out.composite_filter_keys);
                 if tw == 0
                     || response_charge
                         .try_grow(tw.saturating_mul(8).saturating_mul(copies))
@@ -1739,7 +2249,7 @@ impl Coordinator {
                 {
                     break;
                 }
-                if !shrink_largest(&mut out.filter_keys) {
+                if !shrink_largest(&mut out.filter_keys, &mut out.composite_filter_keys) {
                     break;
                 }
             }
@@ -1748,7 +2258,6 @@ impl Coordinator {
         // Pipelined streams are consumed once. Stages with pipelined input cannot be
         // retried independently of their producers.
         let mut inputs = input_plan.per_worker_specs.iter().flatten();
-        let stream_results = sink.is_none() && outgoing.is_none() && env.output.is_some();
         let materialized = sink.is_none()
             && outgoing.as_ref().is_none_or(|out| !out.stream_overlap)
             && (inputs.all(|spec| !spec.pipelined)
@@ -1766,7 +2275,18 @@ impl Coordinator {
                 })
                 .unwrap_or_default(),
         );
-        let run = |wid, addr: &str| {
+        let merged_composites = Mutex::new(
+            outgoing
+                .as_ref()
+                .map(|out| {
+                    out.composite_filter_keys
+                        .iter()
+                        .map(|(slots, _)| (slots.clone(), KeyRange::default()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        );
+        let run = |wid: usize, addr: &str| {
             let wt0 = Instant::now();
             let mut out_opt = outgoing.clone();
             if let Some(out) = &mut out_opt {
@@ -1831,6 +2351,18 @@ impl Coordinator {
                 } else {
                     (None, Vec::new())
                 };
+            let mut worker_split_policy = split_policy.clone();
+            if let Some(lease) = &stage_work_lease {
+                worker_split_policy.work_lease = Some(WorkLeaseSpec {
+                    server_addr: lease.server_addr.clone(),
+                    job_id: env.job_id,
+                    stage_id,
+                    unit_kind: lease.unit_kind,
+                    initial_units: lease.initial_grants.get(wid).cloned().unwrap_or_default(),
+                    total_units: lease.total_units,
+                    is_static: lease.is_static,
+                });
+            }
             // These messages have the same stage envelope and distinct output
             // payloads. A write stage is always sent once to its assigned worker.
             macro_rules! request {
@@ -1845,7 +2377,7 @@ impl Coordinator {
                 incoming_shuffle,
                 incoming_object_store_exchanges,
                 incoming_exchanges,
-                split_policy: Some(split_policy.clone()),
+                split_policy: Some(worker_split_policy),
                 deadline: env.config.query_deadline,
                 tenant: goose_ir::TenantTag::current(),
                 // Keep readers metered even when earlier stages leased the entire balance.
@@ -1886,6 +2418,8 @@ impl Coordinator {
                                     "Unexpected materialized rows after result stream",
                                 ));
                             }
+                            Vec::new()
+                        } else if outgoing.is_none() && partition_table.is_some() {
                             Vec::new()
                         } else {
                             let decode_t0 = outgoing.is_none().then(Instant::now);
@@ -1930,15 +2464,27 @@ impl Coordinator {
                     }
                 };
             let mut worker_ranges = Vec::new();
+            let mut worker_composites = Vec::new();
             for stat in &mut stats {
                 if !stat.key_ranges.is_empty() {
                     worker_ranges.extend(std::mem::take(&mut stat.key_ranges));
+                }
+                if !stat.composite_key_blooms.is_empty() {
+                    worker_composites.extend(std::mem::take(&mut stat.composite_key_blooms));
                 }
             }
             if !worker_ranges.is_empty() {
                 let mut merged = merged_keys.lock();
                 for (slot, key) in worker_ranges {
                     if let Some((_, dst)) = merged.iter_mut().find(|(s, _)| *s == slot) {
+                        dst.merge(key, None);
+                    }
+                }
+            }
+            if !worker_composites.is_empty() {
+                let mut merged = merged_composites.lock();
+                for (slots, key) in worker_composites {
+                    if let Some((_, dst)) = merged.iter_mut().find(|(s, _)| *s == slots) {
                         dst.merge(key, None);
                     }
                 }
@@ -1956,6 +2502,7 @@ impl Coordinator {
             env.worker_addrs.iter().take(active_workers).enumerate(),
             |(wid, addr)| run(wid, addr),
         )?;
+        drop(stage_work_lease);
 
         let collect_t0 = outgoing.is_none().then(Instant::now);
         let mut all_batches = BoundedBatchCollector::new(env.stages.coordinator_pool.clone());
@@ -1963,6 +2510,7 @@ impl Coordinator {
         let mut all_bucket_stats = Vec::new();
         let mut pull_tables = Vec::new();
         let summary = merged_keys.into_inner();
+        let composite_summary = merged_composites.into_inner();
         let mut outcomes = Vec::new();
         for (bs, bstats, ptable, outcome, p, sample) in responses {
             outcomes.extend(outcome);
@@ -1972,6 +2520,32 @@ impl Coordinator {
                 .map_err(|e| DistributedError::from_exec_value(&e))?;
             all_bucket_stats.extend(bstats);
             profiles.merge(p, sample);
+        }
+        if outgoing.is_none() && sink.is_none() && drain_paged_root && !pull_tables.is_empty() {
+            let dir = ExchangeDirectory::from_tables(0, 1, std::mem::take(&mut pull_tables))?;
+            let pool = env.stages.coordinator_pool.clone();
+            let pull_cfg = PullShuffleConfig::for_pool(&pool, 2, false);
+            let pager = ResultPartitionPager::open(
+                env.job_id,
+                &dir,
+                pool.clone(),
+                DataLaneShuffleFetcher::new(env.auth.cloned(), Some(pool)),
+                None,
+                env.stages.cancelled.clone(),
+                pull_cfg,
+            );
+            let page_rows = env.config.batch_size.max(4_096);
+            loop {
+                let page = pager
+                    .next_page(page_rows)
+                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+                if page.is_empty() {
+                    break;
+                }
+                all_batches
+                    .extend(page)
+                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+            }
         }
         if let Some(t0) = collect_t0 {
             env.stages
@@ -1984,16 +2558,25 @@ impl Coordinator {
                 .store(stage_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         if let Some(first) = all_bucket_stats.first_mut().filter(|_| {
-            outgoing
-                .as_ref()
-                .is_some_and(|out| !out.filter_keys.is_empty())
+            outgoing.as_ref().is_some_and(|out| {
+                !out.filter_keys.is_empty() || !out.composite_filter_keys.is_empty()
+            })
         }) {
-            let bytes: usize = summary.iter().map(|(_, k)| k.words.capacity() * 8).sum();
+            let bytes: usize = summary
+                .iter()
+                .map(|(_, k)| k.words.capacity() * 8)
+                .chain(
+                    composite_summary
+                        .iter()
+                        .map(|(_, k)| k.words.capacity() * 8),
+                )
+                .sum();
             let mut state = env.stages.filter_state.lock();
             state
                 .take_charge(&mut response_charge, bytes)
                 .map_err(|e| DistributedError::from_exec_value(&e))?;
             first.key_ranges = summary;
+            first.composite_key_blooms = composite_summary;
         }
         Ok((
             (
@@ -2015,6 +2598,7 @@ impl Coordinator {
         let super::stage_dag::ResolvedRoot {
             plan: stage_plan,
             pipeline,
+            scan_blooms,
         } = super::stage_dag::StageDag::resolve_tcp(&plan, env, Self::can_overlap_pipeline(env))?;
         run_staged_sink(&stage_plan, sink_runtime, env.stages, |spec, run_id| {
             let credentials = sink_runtime
@@ -2030,8 +2614,222 @@ impl Coordinator {
                     credentials: &credentials,
                     single_file: sink_runtime.is_single_file_target(spec),
                 }),
+                &scan_blooms,
             )?;
             Ok((profile, StagedOutcomes::Remote(outcomes)))
         })
     }
+}
+
+struct ActiveStageWorkLease {
+    _guard: WorkLeaseGuard,
+    server_addr: String,
+    unit_kind: WorkLeaseUnitKind,
+    total_units: u32,
+    initial_grants: Vec<Vec<u32>>,
+    is_static: bool,
+}
+
+fn maybe_build_stage_work_lease(
+    stage_plan: &PhysicalPlan,
+    stage_id: u64,
+    active_workers: usize,
+    split_policy: &crate::config::StageSplitPolicy,
+    env: &TcpExecEnv<'_>,
+) -> Option<ActiveStageWorkLease> {
+    let server = env.lease_server?;
+    let threshold = env.config.dynamic_work_lease_threshold;
+    if active_workers <= 1 || threshold == usize::MAX {
+        return None;
+    }
+    let mut scan_count = 0usize;
+    let mut single_scan: Option<&goose_ir::TableScanSpec> = None;
+    let mut disallowed = false;
+    stage_plan.visit(&mut |node| match node {
+        PhysicalPlan::Scan { spec } => {
+            scan_count += 1;
+            single_scan = Some(spec);
+        }
+        PhysicalPlan::OrderedProducer { .. } | PhysicalPlan::TopN { .. } => {
+            disallowed = true;
+        }
+        _ => {}
+    });
+    if disallowed || scan_count != 1 {
+        return None;
+    }
+    let spec = single_scan?;
+    if spec.limit.is_some() {
+        return None;
+    }
+    let ts = env.stages.catalog.get(&spec.table_name)?;
+    let visible = (ts.schema().len() != spec.schema.len())
+        .then(|| (0..spec.schema.len()).collect::<Vec<_>>());
+    let shared_projection = spec.projection.as_deref().or(visible.as_deref());
+
+    let mut shared_filters: Vec<goose_vector::RuntimeFilter> = spec
+        .key_sets
+        .iter()
+        .filter_map(|set| {
+            crate::engine::pipeline::source::runtime_filter_from_scan_key_set(
+                spec.schema.field(set.slot),
+                set,
+            )
+            .map(|rf| rf.with_producer_join_id(0).advisory())
+        })
+        .collect();
+    for bloom in &split_policy.extended_scan_blooms {
+        if bloom.table_name == spec.table_name
+            && bloom.col_slots.len() == 1
+            && let Some(field) = spec.schema.fields.get(bloom.col_slots[0] as usize)
+            && let Some(rf) =
+                crate::engine::pipeline::source::utf8_runtime_filter_from_scan_bloom(field, bloom)
+        {
+            shared_filters.push(rf.with_producer_join_id(0).advisory());
+        }
+    }
+    let morsel_size = ExecutionConfig::morsel_size_for_policy(
+        split_policy,
+        &spec.schema,
+        shared_projection,
+        !spec.filters.is_empty() || !shared_filters.is_empty(),
+    );
+    let target_drivers = split_policy.target_drivers.max(1);
+    let ring = split_policy.worker_ring.as_ref();
+    let shared_cache = split_policy.all_loopback && ts.host_page_cache();
+    let lease_cfg = LeaseConfig {
+        static_threshold: threshold,
+        ..LeaseConfig::default()
+    };
+
+    // Mode A: zero-footer-IO file/stripe dynamic work leasing when `plan_worker_files` lists
+    // more than `threshold` files/stripes.
+    let mut listed_files: Vec<(u64, u128)> = Vec::new();
+    let _ = ts.plan_worker_files(
+        shared_projection,
+        &spec.filters,
+        &shared_filters,
+        shared_filters.len(),
+        morsel_size,
+        target_drivers,
+        &mut |files| {
+            listed_files.clear();
+            listed_files.extend(files.iter().map(|&(name, bytes)| {
+                (
+                    crate::engine::affinity::path_hash(name),
+                    u128::from(bytes.max(1)),
+                )
+            }));
+            None
+        },
+    );
+    if listed_files.len() > threshold
+        && let Ok(total_units) = u32::try_from(listed_files.len())
+    {
+        let units: Vec<(usize, u32)> = if ring.len() == active_workers {
+            let mut ranked: Vec<(u64, u128)> = listed_files.clone();
+            crate::engine::affinity::assign(&mut ranked, ring, shared_cache);
+            ranked.sort_unstable_by_key(|&(k, _)| k);
+            listed_files
+                .iter()
+                .enumerate()
+                .map(|(idx, &(key, _))| {
+                    let owner = ranked
+                        .binary_search_by_key(&key, |&(k, _)| k)
+                        .map_or(idx % active_workers, |pos| ranked[pos].1 as usize);
+                    (owner % active_workers, idx as u32)
+                })
+                .collect()
+        } else {
+            (0..listed_files.len())
+                .map(|idx| (idx % active_workers, idx as u32))
+                .collect()
+        };
+        let queue = WorkLeaseQueue::new(units, active_workers, lease_cfg);
+        if !queue.should_assign_statically() {
+            let (initial_grants, is_static) = queue.take_initial_assignments();
+            let guard = server.registry().register(env.job_id, stage_id, queue);
+            return Some(ActiveStageWorkLease {
+                _guard: guard,
+                server_addr: server.addr().to_owned(),
+                unit_kind: WorkLeaseUnitKind::Files,
+                total_units,
+                initial_grants,
+                is_static,
+            });
+        }
+    }
+
+    // Mode B: morsel-level dynamic work leasing for in-memory or local-disk tables without
+    // triggering remote object-store footer reads on the coordinator.
+    let can_plan_morsels_locally =
+        ts.as_any().is::<goose_vector::MemoryTableSource>() || ts.host_page_cache();
+    if !can_plan_morsels_locally {
+        return None;
+    }
+    let Ok((morsels, _)) = ts.plan_morsels_for_drivers(
+        shared_projection,
+        &spec.filters,
+        &shared_filters,
+        morsel_size,
+        target_drivers,
+    ) else {
+        return None;
+    };
+    if morsels.len() <= threshold {
+        return None;
+    }
+    let total_units = u32::try_from(morsels.len()).ok()?;
+    let units: Vec<(usize, u32)> = if ring.len() == active_workers && ts.prefers_cache_affinity() {
+        let mut ranges: Vec<(u64, u128)> = morsels
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let key = crate::engine::affinity::key(m, false).unwrap_or(idx as u64);
+                let bytes = m
+                    .planned_scan_bytes()
+                    .unwrap_or_else(|| m.estimated_rows().max(1) as u64);
+                (key, u128::from(bytes.max(1)))
+            })
+            .collect();
+        let original_keys: Vec<u64> = ranges.iter().map(|&(k, _)| k).collect();
+        ranges.sort_unstable_by_key(|&(k, _)| k);
+        ranges.dedup_by(|next, first| {
+            if next.0 != first.0 {
+                return false;
+            }
+            first.1 += next.1;
+            true
+        });
+        crate::engine::affinity::assign(&mut ranges, ring, shared_cache);
+        ranges.sort_unstable_by_key(|&(k, _)| k);
+        original_keys
+            .into_iter()
+            .enumerate()
+            .map(|(idx, key)| {
+                let owner = ranges
+                    .binary_search_by_key(&key, |&(k, _)| k)
+                    .map_or(idx % active_workers, |pos| ranges[pos].1 as usize);
+                (owner % active_workers, idx as u32)
+            })
+            .collect()
+    } else {
+        (0..morsels.len())
+            .map(|idx| (idx % active_workers, idx as u32))
+            .collect()
+    };
+    let queue = WorkLeaseQueue::new(units, active_workers, lease_cfg);
+    if queue.should_assign_statically() {
+        return None;
+    }
+    let (initial_grants, is_static) = queue.take_initial_assignments();
+    let guard = server.registry().register(env.job_id, stage_id, queue);
+    Some(ActiveStageWorkLease {
+        _guard: guard,
+        server_addr: server.addr().to_owned(),
+        unit_kind: WorkLeaseUnitKind::Morsels,
+        total_units,
+        initial_grants,
+        is_static,
+    })
 }

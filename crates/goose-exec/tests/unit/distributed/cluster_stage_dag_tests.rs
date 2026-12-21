@@ -97,6 +97,7 @@ fn empty_stage(exchange: u64) -> StageSpec {
         pipeline_source: None,
         pipeline: None,
         key_slots: Vec::new(),
+        composite_key_slots: Vec::new(),
         track_null_key: false,
         observed_limit: None,
         promote_from: None,
@@ -112,8 +113,10 @@ fn release_trace_follows_filter_decline_and_inlined_build() {
     stages[1].on_decline = Some(Alternate {
         build: 2,
         keys: vec![],
+        composite_keys: vec![],
         promote: true,
         filters: vec![],
+        composite_filters: vec![],
     });
     stages[2].inputs.filter_edges.push(FilterEdge {
         producer: 1,
@@ -134,9 +137,9 @@ fn release_trace_follows_filter_decline_and_inlined_build() {
         &HashMap::new(),
         2,
         &|stage, _| stage.observed_limit.is_none(),
-        &|stage, _| {
+        &|stage, _, _| {
             Ok(if stage.exchange == 11 {
-                Output::Inline(stage.plan)
+                Output::Inline(stage.plan, Vec::new())
             } else {
                 Output::Materialized
             })
@@ -162,8 +165,10 @@ fn alternate_build_keeps_its_committed_filter_boundary() {
             slot: 2,
             want_membership: true,
         }],
+        composite_keys: vec![],
         promote: true,
         filters: vec![],
+        composite_filters: vec![],
     });
     assert_eq!(graph.pipeline_candidates(), [false, false, true]);
     graph.stages[1].on_decline = None;
@@ -255,6 +260,7 @@ fn stage_dag_enforces_heavy_cap_allows_lightweight_overlap_and_never_deadlocks()
         pipeline_source: None,
         pipeline: None,
         key_slots: Vec::new(),
+        composite_key_slots: Vec::new(),
         track_null_key: false,
         observed_limit: None,
         promote_from: None,
@@ -289,7 +295,7 @@ fn stage_dag_enforces_heavy_cap_allows_lightweight_overlap_and_never_deadlocks()
                 &HashMap::new(),
                 max_heavy,
                 &|_, _| true,
-                &|stage, _| {
+                &|stage, _, _| {
                     let is_heavy = !matches!(
                         stage.partitioning,
                         Partitioning::Broadcast | Partitioning::Single

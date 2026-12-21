@@ -83,6 +83,9 @@ pub struct StreamingShuffle<'a> {
     shared_blooms: Vec<&'a [AtomicU64]>,
     /// Keys observed for each shared Bloom until they exceed `EXACT_REPLAY_KEYS`.
     observed_keys: Mutex<Vec<Option<Vec<i64>>>>,
+    composite_key_blooms: Mutex<Vec<(Vec<u32>, KeyRange)>>,
+    composite_membership_words: Vec<usize>,
+    composite_shared_blooms: Vec<&'a [AtomicU64]>,
     exchange: &'a OutgoingExchange,
     producer_worker_id: usize,
     num_buckets: usize,
@@ -118,6 +121,7 @@ pub struct DriverShuffleWriter<'a> {
     scatter_col_sharing: Vec<ScatterColSharing>,
     key_ranges: Vec<KeyRange>,
     observed_keys: Vec<Option<Vec<i64>>>,
+    composite_key_blooms: Vec<KeyRange>,
     _key_charge: MemoryReservation,
     shuffle: &'a StreamingShuffle<'a>,
     pub chunks: Vec<Chunk>,
@@ -251,6 +255,37 @@ pub fn with_streaming_shuffle_with_transport<T>(
         .iter()
         .map(|&(slot, _)| (slot, KeyRange::default()))
         .collect();
+    let composite_granted: Vec<usize> = exchange
+        .composite_filter_keys
+        .iter()
+        .map(|&(_, words)| {
+            let w = words as usize;
+            if w > 0 && summary_charge.try_grow(w * 8).is_ok() {
+                w
+            } else {
+                0
+            }
+        })
+        .collect();
+    let mut composite_shared_words: Vec<Vec<u64>> = composite_granted
+        .iter()
+        .map(|&w| {
+            if w > DIRECT_BLOOM_MIN_WORDS {
+                vec![0; w]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+    let composite_membership_words: Vec<usize> = composite_granted
+        .iter()
+        .map(|&w| if w > DIRECT_BLOOM_MIN_WORDS { 0 } else { w })
+        .collect();
+    let initial_composites: Vec<(Vec<u32>, KeyRange)> = exchange
+        .composite_filter_keys
+        .iter()
+        .map(|(slots, _)| (slots.clone(), KeyRange::default()))
+        .collect();
 
     let emit_segment = |bucket: u16, seq: u64, bytes: Arc<Vec<u8>>| {
         segment
@@ -305,6 +340,12 @@ pub fn with_streaming_shuffle_with_transport<T>(
                 .map(|words| AtomicU64::from_mut_slice(words) as &[AtomicU64])
                 .collect(),
             observed_keys: Mutex::new(observed_keys),
+            composite_key_blooms: Mutex::new(initial_composites),
+            composite_membership_words,
+            composite_shared_blooms: composite_shared_words
+                .iter_mut()
+                .map(|words| AtomicU64::from_mut_slice(words) as &[AtomicU64])
+                .collect(),
             exchange,
             producer_worker_id,
             num_buckets,
@@ -336,6 +377,7 @@ pub fn with_streaming_shuffle_with_transport<T>(
                     bucket_id: b as u16,
                     output: None,
                     key_ranges: Vec::new(),
+                    composite_key_blooms: Vec::new(),
                     digest: shuffle.bucket_digest[b].load(Ordering::Relaxed),
                     rows,
                     bytes,
@@ -356,6 +398,12 @@ pub fn with_streaming_shuffle_with_transport<T>(
         {
             stat.key_ranges = std::mem::take(&mut *shuffle.key_ranges.lock());
         }
+        if let Some(stat) = stats
+            .first_mut()
+            .filter(|_| !exchange.composite_filter_keys.is_empty())
+        {
+            stat.composite_key_blooms = std::mem::take(&mut *shuffle.composite_key_blooms.lock());
+        }
         let observed = std::mem::take(&mut *shuffle.observed_keys.lock());
         (r.map(|val| (val, stats, observed)), finish_wait)
     };
@@ -371,7 +419,30 @@ pub fn with_streaming_shuffle_with_transport<T>(
             stat.key_ranges.iter_mut().zip(shared_words).zip(observed)
         {
             if !words.is_empty() && range.mask != 0 {
-                *range = KeyRange::from_shared(range.min, range.max, range.mask, words, keys);
+                if range.typed_bounds.is_some() || range.typed_bounds_dropped {
+                    *range = KeyRange::from_shared_typed(
+                        range.mask,
+                        words,
+                        range.typed_bounds.take(),
+                        range.typed_bounds_dropped,
+                    );
+                } else {
+                    *range = KeyRange::from_shared(range.min, range.max, range.mask, words, keys);
+                }
+            }
+        }
+    }
+    if let Some(stat) = stats
+        .iter_mut()
+        .find(|stat| !stat.composite_key_blooms.is_empty())
+    {
+        for ((_, range), words) in stat
+            .composite_key_blooms
+            .iter_mut()
+            .zip(composite_shared_words)
+        {
+            if !words.is_empty() && range.mask != 0 {
+                *range = KeyRange::from_shared_typed(range.mask, words, None, false);
             }
         }
     }
@@ -416,9 +487,13 @@ impl StreamingShuffle<'_> {
     pub fn writer_capacity(&self) -> usize {
         // Allow a chunk per bucket plus staging and encoding space. Actual
         // allocations are still subject to the shared pool's reservations.
-        let keys = self.membership_words.iter().fold(0usize, |n, &words| {
-            n.saturating_add(words.saturating_mul(8))
-        });
+        let keys = self
+            .membership_words
+            .iter()
+            .chain(&self.composite_membership_words)
+            .fold(0usize, |n, &words| {
+                n.saturating_add(words.saturating_mul(8))
+            });
         let bytes = self
             .chunk_max_bytes
             .saturating_mul(self.num_buckets.saturating_add(2))
@@ -479,6 +554,18 @@ impl StreamingShuffle<'_> {
                     .then(Vec::new)
             })
             .collect();
+        let composite_key_blooms: Vec<KeyRange> = self
+            .composite_membership_words
+            .iter()
+            .map(|&words| {
+                let mut range = KeyRange::default();
+                if words > 0 && key_charge.try_grow(words * 8).is_ok() {
+                    range.words = vec![0; words];
+                    range.is_bloom = true;
+                }
+                range
+            })
+            .collect();
         DriverShuffleWriter {
             pending: Vec::new(),
             pending_rows: 0,
@@ -492,6 +579,7 @@ impl StreamingShuffle<'_> {
             scatter_col_sharing: Vec::new(),
             key_ranges,
             observed_keys,
+            composite_key_blooms,
             _key_charge: key_charge,
             shuffle: self,
             hash_scratch: None,

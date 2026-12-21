@@ -46,6 +46,7 @@ pub use client::DataLaneShuffleFetcher;
 pub use client::RpcAuthScope;
 pub use client::RpcAuthToken;
 pub(super) use client::clear_credit_connections;
+pub(crate) use client::current_rpc_auth;
 pub use client::probe_worker;
 pub(super) use client::read_static_progress;
 pub use client::send_control_rpc;
