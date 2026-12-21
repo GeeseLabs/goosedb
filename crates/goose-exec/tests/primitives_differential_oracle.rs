@@ -709,9 +709,9 @@ fn scalar_bit_equal(a: &V, b: &V) -> bool {
     }
 }
 
-fn assert_expr_parity(expr: &Expr, schema: &Schema, batch: &RowVector, label: &str) {
+fn assert_expr_parity(expr: &Expr, schema: &Schema, batch: &RowVector, label: &str) -> bool {
     let Some(prim_res) = eval_primitive_expr(expr, schema, batch) else {
-        return;
+        return false;
     };
     let compiled = ExprCompiler::compile(std::slice::from_ref(expr), schema, None).unwrap();
     let base_res = compiled
@@ -752,6 +752,7 @@ fn assert_expr_parity(expr: &Expr, schema: &Schema, batch: &RowVector, label: &s
         }
         (p, b) => panic!("{label}: outcome mismatch: prim={p:?} vs base={b:?}\nexpr={expr:?}"),
     }
+    true
 }
 
 #[test]
@@ -787,7 +788,7 @@ fn expr_1000_randomized_differential_oracle() {
             })
             .collect();
 
-        for iter in 0..240 {
+        for iter in 0..280 {
             let depth = 1 + rng.gen_range(3);
             let expr = match iter % 4 {
                 0 => gen_i64_expr(&schema, &mut rng, depth),
@@ -796,13 +797,14 @@ fn expr_1000_randomized_differential_oracle() {
                 _ => gen_dec_expr(&schema, &mut rng, depth.min(1)),
             };
             let batch = &batches[iter % batches.len()];
-            assert_expr_parity(
+            if assert_expr_parity(
                 &expr,
                 &schema,
                 batch,
                 &format!("seed={seed_idx} iter={iter} rows={}", batch.num_rows),
-            );
-            compared += 1;
+            ) {
+                compared += 1;
+            }
         }
     }
     assert!(
@@ -904,7 +906,7 @@ fn expr_1000_randomized_differential_oracle() {
 
     // 5. Decimal(38,2) overflow beyond 38 digits -> Overflow
     let dec_ov = Expr::BinaryExpr {
-        left: Box::new(c_d),
+        left: Box::new(c_d.clone()),
         op: BinaryOp::Add,
         right: Box::new(Expr::Literal(V::Decimal128(100, 38, 2))),
         data_type: DataType::Decimal(38, 2),
@@ -913,6 +915,34 @@ fn expr_1000_randomized_differential_oracle() {
         .unwrap()
         .unwrap_err();
     assert_eq!(prim_dec_ov.0, ErrorCode::Overflow);
+
+    // 6. Decimal true division by zero (Decimal / Int64(0) and Decimal / Decimal(0)) ->
+    //    DivisionByZero
+    for dec_div in [
+        Expr::BinaryExpr {
+            left: Box::new(c_d.clone()),
+            op: BinaryOp::Div,
+            right: Box::new(c_b.clone()),
+            data_type: DataType::Float64,
+        },
+        Expr::BinaryExpr {
+            left: Box::new(c_d),
+            op: BinaryOp::Div,
+            right: Box::new(Expr::Literal(V::Decimal128(0, 38, 2))),
+            data_type: DataType::Float64,
+        },
+    ] {
+        let prim_ddiv = eval_primitive_expr(&dec_div, &schema, &batch_row1)
+            .unwrap()
+            .unwrap_err();
+        let base_ddiv = ExprCompiler::compile(std::slice::from_ref(&dec_div), &schema, None)
+            .unwrap()
+            .eval_one(&batch_row1, batch_row1.selection.as_ref())
+            .unwrap_err();
+        assert_eq!(prim_ddiv.0, ErrorCode::DivisionByZero);
+        assert_eq!(prim_ddiv.0, base_ddiv.code);
+        assert_eq!(prim_ddiv.1, base_ddiv.message);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1176,19 +1206,42 @@ fn fused_agg_chaos_spill_mixed_fallback_and_cancel_oracle() {
         drop(local);
         assert_eq!(pool.reserved_bytes(), 0, "pool leak on mid-query error");
 
-        // Early cancellation via AtomicBool flag
+        // Mid-stream cancellation with active SpillRuntime: start uncancelled, pull at least one
+        // output batch under a tight memory pool (triggering spill), flip `cancelled` mid-stream,
+        // drop the stream early, and verify zero leaked memory pool bytes.
+        let cfg_cancel = ExecutionConfig::default()
+            .with_num_drivers(4)
+            .with_batch_size(64)
+            .with_morsel_size(256);
+        let mut ctx_cancel = SessionContext::with_config(cfg_cancel.clone());
+        ctx_cancel.register_memory("t", (*schema).clone(), morsels.clone());
         let cancel_sql =
             "SELECT k_i64, k_i32, COUNT(*) FROM t WHERE k_u16 >= 0 GROUP BY k_i64, k_i32";
-        let logical2 = ctx.query_logical_plan(cancel_sql).unwrap();
-        let physical2 = PhysicalPlanner::new(&cfg, ctx.catalog())
+        let logical2 = ctx_cancel.query_logical_plan(cancel_sql).unwrap();
+        let physical2 = PhysicalPlanner::new(&cfg_cancel, ctx_cancel.catalog())
             .plan(&logical2)
             .unwrap();
-        let pool2 = MemoryPool::new(512 * 1024);
-        let cancelled = std::sync::atomic::AtomicBool::new(true);
-        let local2 = ExecutionContext::local(&cfg, ctx.catalog())
+        let dir2 = tempfile::tempdir().unwrap();
+        let runtime2 = Arc::new(goose_io::spill::DiskSpillRuntime::new(dir2.path()));
+        let pool2 = MemoryPool::new(160 * 1024);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let local2 = ExecutionContext::local(&cfg_cancel, ctx_cancel.catalog())
+            .with_spill_runtime(runtime2.clone())
             .with_memory_pool(pool2.clone())
             .with_cancelled(&cancelled);
-        let _ = execute_physical_plan_stream(&physical2, &local2);
+        let mut stream = execute_physical_plan_stream(&physical2, &local2).unwrap();
+        let first_batch = stream
+            .next()
+            .expect("expected at least one output batch before mid-stream cancel")
+            .expect("first batch before cancellation should succeed");
+        assert!(first_batch.num_rows > 0);
+        assert!(
+            runtime2.bytes_spilled() > 0,
+            "expected tight memory pool to trigger spill during mid-stream cancel test"
+        );
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = stream.next();
+        drop(stream);
         drop(local2);
         assert_eq!(pool2.reserved_bytes(), 0, "pool leak on mid-query cancel");
     }
@@ -1608,7 +1661,7 @@ fn cuda_codegen_host_cc_compile_and_lane_by_lane_parity() {
     ]));
     // Reuse cols[0], cols[1], cols[3], cols[4], cols[5] as schema indices via direct exprs on
     // `schema`:
-    let rand_exprs: Vec<Expr> = (0..10)
+    let mut rand_exprs: Vec<Expr> = (0..10)
         .map(|k| {
             let mut e = col(&schema, 0);
             for step in 0..(2 + (k % 3)) {
@@ -1642,7 +1695,45 @@ fn cuda_codegen_host_cc_compile_and_lane_by_lane_parity() {
             e
         })
         .collect();
+    // Append dedicated F64 `Cmp64` kernels (comparing col 3 containing `-0.0`, `+0.0`, `NaN`,
+    // positive and negative floats against `0.0` and `NaN`) so `cmp_f64_total` is compiled and
+    // verified lane-by-lane against Rust `OrderedF64` under `-Wall -Wextra -Werror`.
+    for rhs_val in [0.0f64, f64::NAN] {
+        let mut bitmask = Expr::Literal(V::Int64(0));
+        for (bit, op) in [
+            BinaryOp::Lt,
+            BinaryOp::LtEq,
+            BinaryOp::Eq,
+            BinaryOp::GtEq,
+            BinaryOp::Gt,
+            BinaryOp::NotEq,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cmp = Expr::BinaryExpr {
+                left: Box::new(col(&schema, 3)),
+                op,
+                right: Box::new(Expr::Literal(V::Float64(rhs_val))),
+                data_type: DataType::Boolean,
+            };
+            let term = Expr::Case {
+                operand: None,
+                when_then: vec![(cmp, Expr::Literal(V::Int64(1i64 << bit)))],
+                else_expr: Some(Box::new(Expr::Literal(V::Int64(0)))),
+                data_type: DataType::Int64,
+            };
+            bitmask = Expr::BinaryExpr {
+                left: Box::new(bitmask),
+                op: BinaryOp::Add,
+                right: Box::new(term),
+                data_type: DataType::Int64,
+            };
+        }
+        rand_exprs.push(bitmask);
+    }
     let _ = rand_schema;
+    let mut saw_cmp_f64_total = false;
     for (k, expr) in rand_exprs.iter().enumerate() {
         let mut lr = LaneLowerer::new(&schema);
         let lv = lr.lower_expr(expr, &schema).unwrap();
@@ -1654,6 +1745,9 @@ fn cuda_codegen_host_cc_compile_and_lane_by_lane_parity() {
             .split_once("extern \"C\" __global__")
             .map(|(_, rest)| format!("extern \"C\" __global__{rest}"))
             .unwrap();
+        if body.contains("cmp_f64_total") {
+            saw_cmp_f64_total = true;
+        }
         rand_kernels_cpp.push_str(&body);
         rand_kernels_cpp.push('\n');
 
@@ -1726,6 +1820,10 @@ fn cuda_codegen_host_cc_compile_and_lane_by_lane_parity() {
             k_i64 = ColumnKind::Int64 as u8,
         );
     }
+    assert!(
+        saw_cmp_f64_total,
+        "expected F64 Cmp64 kernel body to call cmp_f64_total"
+    );
 
     // Generate C++ host harness that embeds `cuda1` + `cuda2_body` verbatim and checks every lane.
     let mut cpp = String::with_capacity(32 * 1024);

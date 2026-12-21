@@ -796,7 +796,7 @@ impl FusedAggDriver {
                 Ok(()) => Ok(()),
                 Err(err) if err.code == ErrorCode::MemoryLimitExceeded && spill.is_some() => {
                     let sp = spill.unwrap();
-                    let _ = agg_sink.flush_memory();
+                    agg_sink.flush_memory()?;
                     direct_spill = true;
                     sp.spill_partial_batch(chunk, &mut hash_buf, spill_work.as_deref_mut())
                 }

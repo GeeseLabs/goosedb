@@ -3559,7 +3559,7 @@ impl LaneLowerer {
                         lhs: lc.reg,
                         rhs: rc.reg,
                         ty,
-                        check_div_zero: lv.data_type.is_integer() && rv.data_type.is_integer(),
+                        check_div_zero: !lv.data_type.is_float() && !rv.data_type.is_float(),
                     },
                     BinaryOp::IntDiv if matches!(ty, LaneType::I64 | LaneType::U64) => {
                         LaneInst::Div64 {
