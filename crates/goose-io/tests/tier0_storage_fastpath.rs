@@ -201,7 +201,8 @@ fn unordered_filter_fetches_sparse_payloads_in_one_round() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wide.parquet");
     let schema = write_wide(&path);
-    let table = dir.path().join("ice");
+    // Match the canonical file URIs in the manifest even when TMPDIR is a symlink.
+    let table = dir.path().canonicalize().unwrap().join("ice");
     let file = IcebergStagedFile {
         staged_path: path.clone(),
         relative_name: "wide.parquet".into(),
