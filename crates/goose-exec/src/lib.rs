@@ -31,6 +31,7 @@ pub(crate) mod morsel;
 pub(crate) mod operators;
 pub mod planner;
 pub mod pool;
+pub mod primitives;
 mod spill_arbiter;
 pub(crate) mod spill_buffer;
 #[doc(hidden)]

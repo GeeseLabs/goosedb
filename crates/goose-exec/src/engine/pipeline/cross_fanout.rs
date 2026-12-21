@@ -141,6 +141,7 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
             && matches!(
                 sink_kind.target(),
                 PipelineSinkKind::HashAgg(..)
+                    | PipelineSinkKind::FusedPrimitives(..)
                     | PipelineSinkKind::HashAggStreamingPartial(..)
                     | PipelineSinkKind::Sort(..)
                     | PipelineSinkKind::TopN(..)

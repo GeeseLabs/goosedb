@@ -106,6 +106,10 @@ pub enum PipelineSinkKind<'a> {
         Option<crate::operators::window::RankPrefix>,
     ),
     HashAgg(Arc<HashAggExec>, Option<Arc<AggSpillCoordinator>>),
+    FusedPrimitives(
+        Arc<crate::primitives::pipeline::FusedAggPlan>,
+        Option<Arc<AggSpillCoordinator>>,
+    ),
     HashAggStreamingPartial(Arc<HashAggExec>, PartialSink<'a>),
     TopN(
         usize,
@@ -158,6 +162,11 @@ impl PipelineSinkKind<'_> {
                 .agg_specs
                 .iter()
                 .all(|spec| spec.capabilities().radix_stage_final),
+            Self::FusedPrimitives(plan, _) => plan
+                .agg_exec
+                .agg_specs
+                .iter()
+                .all(|spec| spec.capabilities().radix_stage_final),
             Self::Collect
             | Self::SpillBoundary
             | Self::WindowInput(..)
@@ -174,7 +183,9 @@ impl PipelineSinkKind<'_> {
     fn can_flush_memory(&self) -> bool {
         matches!(
             self.target(),
-            Self::HashAggStreamingPartial(..) | Self::HashAgg(_, Some(_))
+            Self::HashAggStreamingPartial(..)
+                | Self::HashAgg(_, Some(_))
+                | Self::FusedPrimitives(_, Some(_))
         )
     }
 }

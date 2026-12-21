@@ -79,13 +79,13 @@ fn components(
         .then_some(result)
 }
 
-pub(in crate::engine) struct Ownership<'a> {
+pub(crate) struct Ownership<'a> {
     component: &'a Component,
     contradicted: &'a AtomicBool,
 }
 
 impl Ownership<'_> {
-    pub(super) fn accepts(&self, batch: &RowVector) -> bool {
+    pub(crate) fn accepts(&self, batch: &RowVector) -> bool {
         let range = self.component.low..=self.component.high;
         let ok = match batch.column(0) {
             Vector::Flat(FlatVector::Int32 { values, nulls }) => {

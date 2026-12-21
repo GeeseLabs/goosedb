@@ -318,6 +318,52 @@ pub(super) fn execute_standard_grouping(
     } else {
         run_decomposed_pipeline
     };
+
+    // Attempt single-pipeline fused primitive execution (`Filter* -> Project* -> Aggregate`).
+    let tail_start = steps
+        .iter()
+        .rposition(|s| !matches!(s, StreamStep::Filter { .. } | StreamStep::Project { .. }))
+        .map_or(0, |i| i + 1);
+    let fused_plan = crate::primitives::pipeline::pipeline_source_schema(&source)
+        .and_then(|base| {
+            crate::primitives::pipeline::prefix_steps_schema(&base, &steps[..tail_start])
+        })
+        .and_then(|tail_schema| {
+            crate::primitives::pipeline::FusedAggPlan::try_compile(
+                &agg_exec,
+                &tail_schema,
+                &steps[tail_start..],
+            )
+        });
+    if let Some(plan) = fused_plan {
+        let mut prefix_steps = steps;
+        let tail_steps = prefix_steps.split_off(tail_start);
+        let pipe_res = run(
+            source,
+            prefix_steps,
+            false,
+            PipelineSinkKind::FusedPrimitives(Arc::clone(&plan), spill_coord.clone()),
+            ctx,
+        )?;
+        let GlobalSinkResult::FusedPrimitives(outcomes) = pipe_res.sink_result else {
+            unreachable!()
+        };
+        let out_batches = crate::primitives::pipeline::finalize_fused_primitives(
+            &plan,
+            spill_coord.as_ref(),
+            outcomes,
+            final_filter,
+            ownership,
+            nonowner_global,
+            ctx,
+        )?;
+        let mut profile = pipe_res.profile;
+        for step in &tail_steps {
+            profile = crate::engine::steps::step_profile_node(step, profile);
+        }
+        return Ok((profile, out_batches, agg_exec));
+    }
+
     let pipe_res = run(
         source,
         steps,
@@ -340,7 +386,7 @@ pub(super) fn execute_standard_grouping(
     Ok((pipe_res.profile, out_batches, agg_exec))
 }
 
-pub(in crate::engine) fn finalize_standard_grouping_states(
+pub(crate) fn finalize_standard_grouping_states(
     agg_exec: &Arc<HashAggExec>,
     spill_coord: Option<&Arc<AggSpillCoordinator>>,
     state_pairs: Vec<(DriverAggState, MemoryReservation)>,

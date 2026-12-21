@@ -93,6 +93,22 @@ impl AggregateDriver {
         }
     }
 
+    fn ingest_partial_batch(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
+        let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
+        self.exec
+            .ingest_partial_batch(state, batch, Some(&mut self.reservation))?;
+        match state.charge_to(&mut self.reservation) {
+            Err(err)
+                if err.code == ErrorCode::MemoryLimitExceeded
+                    && self.spill.is_some()
+                    && state.has_groups() =>
+            {
+                self.spill_groups(None)
+            }
+            result => result,
+        }
+    }
+
     fn spill_groups(&mut self, work: Option<&mut SpillWork>) -> exn::Result<(), ExecError> {
         let spill = self.spill.as_ref().expect("registered aggregate can spill");
         let current = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
@@ -171,6 +187,13 @@ impl AggregateSink {
         match self {
             Self::Local(state) => state.ingest(batch, flow_bytes),
             Self::Spillable(state, _) => state.lock().ingest(batch, flow_bytes),
+        }
+    }
+
+    pub fn ingest_partial(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
+        match self {
+            Self::Local(state) => state.ingest_partial_batch(batch),
+            Self::Spillable(state, _) => state.lock().ingest_partial_batch(batch),
         }
     }
 

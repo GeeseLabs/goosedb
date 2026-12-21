@@ -233,6 +233,7 @@ pub enum DriverSink<'a> {
         Option<crate::operators::window::DriverRankPrefix>,
     ),
     HashAgg(AggregateSink),
+    FusedPrimitives(crate::primitives::pipeline::FusedAggSink),
     HashAggStreamingPartial(Box<DriverPartialAgg<'a>>),
     TopN(LocalTopNState, Arc<OperatorMetrics>),
     Sort(LocalSortState),
@@ -252,6 +253,7 @@ pub enum GlobalSinkResult {
     Batches(BatchStream),
     SetInput(BatchStream),
     AggStates(Vec<(DriverAggState, MemoryReservation)>),
+    FusedPrimitives(Vec<crate::primitives::pipeline::FusedDriverOutcome>),
     TopNStates(Vec<LocalTopNState>),
     SortStates(Vec<LocalSortState>),
     SinkOutcomes(Vec<Vec<u8>>),
@@ -916,6 +918,7 @@ pub(super) fn feed_sink_with_bytes(
             DriverSink::Collect(_) | DriverSink::CollectVec(_) => "Collect",
             DriverSink::WindowInput(..) => "WindowInput",
             DriverSink::HashAgg(_) => "AggregateDispatch",
+            DriverSink::FusedPrimitives(_) => "FusedPrimitivesAgg",
             DriverSink::HashAggStreamingPartial(_) => "HashAggregate",
             DriverSink::TopN(..) => "TopN",
             DriverSink::Sort(_) | DriverSink::SpillableSort(..) => "Sort",
@@ -984,6 +987,7 @@ pub(super) fn feed_sink_with_bytes(
             buffer.push_with_charge(batch, donor)?;
         }
         DriverSink::HashAgg(agg) => agg.ingest(&batch, in_bytes)?,
+        DriverSink::FusedPrimitives(agg) => agg.ingest(batch, in_bytes)?,
         DriverSink::HashAggStreamingPartial(agg) => agg.ingest(&batch, ctx)?,
         DriverSink::TopN(st, topn_m) => {
             topn_m.add_rows_in(batch.active_rows() as u64);
