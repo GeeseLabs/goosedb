@@ -681,17 +681,44 @@ pub struct GooseFileWriteReceipt {
     pub column_summaries: Vec<MergedColumnSummary>,
 }
 
+/// The stripe encoder only queries the current position. Keep that offset for
+/// append-only outputs, including short writes from multipart uploads.
+struct CountingWriter<W> {
+    inner: W,
+    offset: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.offset += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W> Seek for CountingWriter<W> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        match pos {
+            std::io::SeekFrom::Current(0) => Ok(self.offset),
+            _ => Err(std::io::ErrorKind::Unsupported.into()),
+        }
+    }
+}
+
 /// Pure sequential streaming writer for an immutable single-table `.goose` v3 file.
 ///
 /// Writes the 12-byte [`FileHeader`] at offset 0 on creation, streams immutable stripes without
 /// ever seeking back to offset 0, and terminates with a single [`GooseFileFooter`] + 56-byte
 /// [`FileTrailer`].
 pub struct GooseFileWriter<W> {
-    out: W,
+    out: CountingWriter<W>,
     ir_schema: Schema,
     table: OwnedTableEntry,
     stripes: StripeWriter,
-    bytes_written: u64,
 }
 
 impl<W> GooseFileWriter<W> {
@@ -700,7 +727,8 @@ impl<W> GooseFileWriter<W> {
     }
 
     pub fn estimated_bytes_written(&self) -> u64 {
-        self.bytes_written
+        self.out
+            .offset
             .saturating_add(self.stripes.pending_bytes() as u64)
     }
 
@@ -713,7 +741,7 @@ impl<W> GooseFileWriter<W> {
     }
 
     pub fn output(&self) -> &W {
-        &self.out
+        &self.out.inner
     }
 }
 
@@ -730,6 +758,23 @@ impl<W: Seek + Write> GooseFileWriter<W> {
                 "GooseFileWriter requires output positioned at offset 0"
             ));
         }
+        Self::new_stream(out, schema, options, sort_keys, metadata)
+    }
+}
+
+impl<W: Write> GooseFileWriter<W> {
+    /// Start a fresh stream. The first byte written must be byte zero of the object.
+    pub fn new_stream(
+        out: W,
+        schema: &Schema,
+        options: WriteOptions,
+        sort_keys: Vec<SortKey>,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<Self, IoError> {
+        let mut out = CountingWriter {
+            inner: out,
+            offset: 0,
+        };
         let stripe_opts = options.prepare(schema)?;
         let header = FileHeader::v1().encode();
         out.write_all(&header).map_err(io_error)?;
@@ -741,7 +786,6 @@ impl<W: Seek + Write> GooseFileWriter<W> {
             ir_schema: schema.clone(),
             table,
             stripes: StripeWriter::new(schema, stripe_opts),
-            bytes_written: FILE_HEADER_BYTES as u64,
         })
     }
 
@@ -754,23 +798,18 @@ impl<W: Seek + Write> GooseFileWriter<W> {
     }
 
     pub fn flush_stripe(&mut self) -> Result<(), IoError> {
-        self.stripes
-            .flush_to_table(&mut self.out, &mut self.table)?;
-        self.bytes_written = self.out.stream_position().map_err(io_error)?;
-        Ok(())
+        self.stripes.flush_to_table(&mut self.out, &mut self.table)
     }
 
     pub fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
         self.stripes
-            .push_to_table(&mut self.out, &mut self.table, batch)?;
-        self.bytes_written = self.out.stream_position().map_err(io_error)?;
-        Ok(())
+            .push_to_table(&mut self.out, &mut self.table, batch)
     }
 
     pub fn finish(mut self) -> Result<(W, GooseFileWriteReceipt), IoError> {
         self.stripes
             .flush_to_table(&mut self.out, &mut self.table)?;
-        let footer_offset = self.out.stream_position().map_err(io_error)?;
+        let footer_offset = self.out.offset;
         let column_summaries = self.table.column_summaries;
         let encoded_summaries = column_summaries
             .iter()
@@ -805,9 +844,9 @@ impl<W: Seek + Write> GooseFileWriter<W> {
         };
         self.out.write_all(&trailer.encode()).map_err(io_error)?;
         self.out.flush().map_err(io_error)?;
-        let file_bytes = self.out.stream_position().map_err(io_error)?;
+        let file_bytes = self.out.offset;
         Ok((
-            self.out,
+            self.out.inner,
             GooseFileWriteReceipt {
                 schema,
                 rows: self.table.total_rows,

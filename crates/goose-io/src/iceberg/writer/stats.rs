@@ -110,19 +110,6 @@ pub(crate) fn compute_parquet_footer_stats(
     compute_parquet_footer_stats_from_metadata(reader.metadata(), schema, ice_schema)
 }
 
-pub(crate) fn compute_parquet_footer_stats_from_bytes(
-    bytes: &[u8],
-    schema: &Schema,
-    ice_schema: &IcebergSchema,
-) -> exn::Result<ParquetFooterStats, IoError> {
-    let reader = SerializedFileReader::new(bytes::Bytes::copy_from_slice(bytes)).map_err(|e| {
-        IoError::data_corruption(format!(
-            "Failed to read in-memory Parquet footer for Iceberg stats: {e}"
-        ))
-    })?;
-    compute_parquet_footer_stats_from_metadata(reader.metadata(), schema, ice_schema)
-}
-
 pub(crate) fn compute_parquet_footer_stats_from_metadata(
     meta: &parquet::file::metadata::ParquetMetaData,
     schema: &Schema,

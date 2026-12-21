@@ -27,7 +27,6 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Cursor;
-use std::io::Seek;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -1153,7 +1152,7 @@ enum PartWriterInner {
     Parquet(Box<AdaptiveParquetWriter>),
     Text(TextPartWriter),
     GooseFile(GooseFragment<File>, PathBuf),
-    GooseBytes(GooseFragment<Cursor<Vec<u8>>>),
+    GooseUpload(GooseFragment<crate::parquet_writer::Upload>),
     Custom(Box<dyn crate::FormatSinkWriter>),
 }
 
@@ -1186,6 +1185,13 @@ pub(crate) mod test_internal {
 
     impl RetainedOutput for File {
         fn retained_bytes(&self) -> usize {
+            0
+        }
+    }
+
+    impl RetainedOutput for crate::parquet_writer::Upload {
+        fn retained_bytes(&self) -> usize {
+            // open_upload reserves the multipart buffers separately.
             0
         }
     }
@@ -1281,7 +1287,7 @@ impl GooseMemory {
     /// part, then stops early so the caller rolls the part when `allow_roll`, and finally
     /// narrows the rows written at once before failing with the pool's error. With
     /// `allow_roll` it also stops once `should_roll` holds.
-    pub fn write<W: Seek + Write + RetainedOutput>(
+    pub fn write<W: Write + RetainedOutput>(
         &mut self,
         fragment: &mut GooseFragment<W>,
         batch: &RowVector,
@@ -1364,7 +1370,7 @@ impl GooseMemory {
         Ok(offset)
     }
 
-    pub fn flush<W: Seek + Write + RetainedOutput>(
+    pub fn flush<W: Write + RetainedOutput>(
         &mut self,
         fragment: &mut GooseFragment<W>,
         allow_roll: bool,
@@ -1789,11 +1795,11 @@ impl DriverSinkWriter {
                 w.write_batch(batch)?;
                 w.estimated_bytes_written()
             }
-            (PartWriterInner::GooseBytes(w), Some(PartMemory::Goose(memory))) => {
+            (PartWriterInner::GooseUpload(w), Some(PartMemory::Goose(memory))) => {
                 consumed = memory.write(w, batch, allow_roll, &mut relieve)?;
                 w.estimated_bytes_written()
             }
-            (PartWriterInner::GooseBytes(w), _) => {
+            (PartWriterInner::GooseUpload(w), _) => {
                 w.write_batch(batch)?;
                 w.estimated_bytes_written()
             }
@@ -1817,7 +1823,7 @@ impl DriverSinkWriter {
             (Some(PartMemory::Goose(memory)), PartWriterInner::GooseFile(w, _)) => {
                 memory.should_roll(w)
             }
-            (Some(PartMemory::Goose(memory)), PartWriterInner::GooseBytes(w)) => {
+            (Some(PartMemory::Goose(memory)), PartWriterInner::GooseUpload(w)) => {
                 memory.should_roll(w)
             }
             _ => false,
@@ -1931,36 +1937,34 @@ impl DriverSinkWriter {
                 destination,
             )?)
         } else if self.remote_store.is_some() {
+            let upload = self.open_upload(&relative_path)?;
             if self.config.format == SinkFormat::Goose {
-                PartWriterInner::GooseBytes(GooseFragment::new(
-                    Cursor::new(Vec::new()),
+                PartWriterInner::GooseUpload(GooseFragment::new(
+                    upload,
                     &self.schema,
                     &self.config.goose_write_options(),
                 )?)
             } else if let Some(ids) = self.iceberg_goose_field_ids() {
-                PartWriterInner::GooseBytes(GooseFragment::new_with_field_ids(
-                    Cursor::new(Vec::new()),
+                PartWriterInner::GooseUpload(GooseFragment::new_with_field_ids(
+                    upload,
                     &self.schema,
                     &self.config.goose_write_options(),
                     ids,
                 )?)
+            } else if self.config.is_text_format() {
+                PartWriterInner::Text(TextPartWriter::new_remote(
+                    upload,
+                    &self.schema,
+                    self.config.format,
+                    self.config.csv_write_options()?,
+                )?)
             } else {
-                let upload = self.open_upload(&relative_path)?;
-                if self.config.is_text_format() {
-                    PartWriterInner::Text(TextPartWriter::new_remote(
-                        upload,
-                        &self.schema,
-                        self.config.format,
-                        self.config.csv_write_options()?,
-                    )?)
-                } else {
-                    PartWriterInner::Parquet(Box::new(AdaptiveParquetWriter::new_remote(
-                        upload,
-                        &self.schema,
-                        self.config.encoder.clone(),
-                        self.iceberg_field_ids.as_deref(),
-                    )?))
-                }
+                PartWriterInner::Parquet(Box::new(AdaptiveParquetWriter::new_remote(
+                    upload,
+                    &self.schema,
+                    self.config.encoder.clone(),
+                    self.iceberg_field_ids.as_deref(),
+                )?))
             }
         } else {
             let staged_path = self.prepare_local_part(Path::new(&relative_path))?;
@@ -2178,8 +2182,8 @@ impl DriverSinkWriter {
                         None,
                     )
                 }
-                PartWriterInner::GooseBytes(w) => {
-                    let (cursor, rows, bytes, columns) = w.finish_with_columns()?;
+                PartWriterInner::GooseUpload(w) => {
+                    let (mut upload, rows, bytes, columns) = w.finish_with_columns()?;
                     // Iceberg statistics come from the catalog summary just written, so the
                     // coordinator commits this file without reading it back.
                     let ice_stats = match &self.iceberg_write_schema {
@@ -2192,8 +2196,10 @@ impl DriverSinkWriter {
                         )?),
                         None => None,
                     };
+                    let uri = crate::parquet_writer::ObjectWriter::complete(&mut upload)?;
+                    self.remote_uploaded_uris.push(uri.clone());
                     (
-                        self.upload_part(&active.relative_path, cursor.into_inner())?,
+                        uri,
                         bytes,
                         rows,
                         empty_text_encode_report(rows, bytes),
@@ -2202,7 +2208,7 @@ impl DriverSinkWriter {
                 }
                 PartWriterInner::Custom(_) => unreachable!("already closed custom part"),
                 PartWriterInner::GooseFile(_, _) => {
-                    exn::bail!(IoError::internal("Expected an in-memory Goose fragment"));
+                    exn::bail!(IoError::internal("Expected a remote Goose fragment"));
                 }
             };
 
@@ -2252,7 +2258,7 @@ impl DriverSinkWriter {
                     )
                 }
                 PartWriterInner::Custom(_) => unreachable!("already closed custom part"),
-                PartWriterInner::GooseBytes(_) => {
+                PartWriterInner::GooseUpload(_) => {
                     exn::bail!(IoError::internal("Expected a local Goose fragment"));
                 }
             }
