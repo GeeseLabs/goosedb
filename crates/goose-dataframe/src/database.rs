@@ -850,7 +850,7 @@ impl Session {
                     plan,
                     sink: None,
                 }
-                .execute_stream()?;
+                .prepare_lazy_stream()?;
                 Ok((stream, None, false))
             }
             statement => {

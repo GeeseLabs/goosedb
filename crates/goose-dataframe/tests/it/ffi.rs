@@ -1068,7 +1068,8 @@ fn c_zero_init_db_options_permits_local_paths_and_arrow_stream_is_lazy_cancellab
             ),
             0
         );
-        // Output schema is immediately available without pulling any morsel.
+        // Output schema is immediately available without starting background reads.
+        std::thread::sleep(std::time::Duration::from_millis(10));
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         let mut c_schema = ArrowSchema::empty();
         assert_eq!((out.get_schema.unwrap())(&mut out, &mut c_schema), 0);
