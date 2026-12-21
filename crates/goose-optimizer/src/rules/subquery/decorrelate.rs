@@ -571,7 +571,9 @@ impl Rewrite {
             ));
         }
         child.predicates.extend(lift);
-        if self.guarded_domain && !child.predicates.is_empty() {
+        // A scalar aggregate has already restricted its input. Joining again
+        // above it would add binding columns without empty-group defaults.
+        if self.guarded_domain && child.empty.is_none() && !child.predicates.is_empty() {
             let matches = self.join_binding_domain(&mut child)?;
             // These predicates may fail for an inner row that matches no active
             // binding. Keep evaluation above the matching join even after pushdown.
@@ -602,6 +604,24 @@ impl Rewrite {
         }
         let mut exprs = std::mem::take(exprs);
         let mut child = self.pull(input.take(), Some(exprs.iter().collect()))?;
+        // HAVING is carried as a validity column so a missing group can still
+        // supply its defaults. Evaluate it once before any fallible select item.
+        if let Some(guard) = &mut child.valid
+            && exprs.iter().any(|e| !e.is_infallible())
+        {
+            if let Some(defaults) = &mut child.empty {
+                let schema = child.plan.schema();
+                defaults.push(InnerColumns::new(&schema).on_empty(guard.clone(), defaults)?);
+            }
+            *guard = self.guard_slot(&mut child.plan, guard.take())?;
+            for (expr, field) in exprs.iter_mut().zip(&mut schema.fields) {
+                if !expr.is_infallible() {
+                    let null = lit(ScalarValue::Null(field.data_type.clone()));
+                    *expr = conditional(guard.clone(), expr.take(), null);
+                    field.nullable = true;
+                }
+            }
+        }
         let child_schema = child.plan.schema();
         let mut rename = InnerColumns::new(&child_schema);
         let mut fields = std::mem::take(&mut schema.fields);

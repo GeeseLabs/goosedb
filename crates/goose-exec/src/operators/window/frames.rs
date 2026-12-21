@@ -22,6 +22,7 @@ use goose_vector::MutableBuffer;
 
 use super::*;
 use crate::error::ExecError;
+use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::WideDecimal;
 
 pub enum Output {
@@ -417,9 +418,12 @@ impl SlidingNumericAcc {
                 }
                 Ok(ScalarValue::Decimal128(sum, prec, *scale))
             }
-            (WindowFunc::Avg, DataType::Decimal(_, scale)) => Ok(ScalarValue::Float64(
-                self.decimal.coefficient() / (self.count as f64 * 10f64.powi(i32::from(*scale))),
-            )),
+            (WindowFunc::Avg, DataType::Decimal(_, scale)) => Ok(DecimalAverage {
+                total: self.decimal,
+                count: self.count as u64,
+                scale: *scale,
+            }
+            .finish()),
             (WindowFunc::Sum, dt) if dt.is_float() => Ok(ScalarValue::Float64(self.float.sum())),
             (WindowFunc::Sum, dt) if dt.is_unsigned_integer() => Ok(ScalarValue::UInt64(
                 u64::try_from(self.integer)
@@ -429,14 +433,13 @@ impl SlidingNumericAcc {
                 i64::try_from(self.integer)
                     .map_err(|_| ExecError::overflow("Window integer SUM overflow"))?,
             )),
-            (WindowFunc::Avg, dt) => {
-                let num = if dt.is_float() {
-                    self.float.sum()
-                } else {
-                    self.integer as f64
-                };
-                Ok(ScalarValue::Float64(num / self.count as f64))
+            (WindowFunc::Avg, dt) if dt.is_float() => {
+                Ok(ScalarValue::Float64(self.float.sum() / self.count as f64))
             }
+            (WindowFunc::Avg, _) => Ok(ScalarValue::Float64(DecimalAverage::int_value(
+                self.integer,
+                self.count as u64,
+            ))),
             _ => Err(ExecError::internal("Unsupported sliding window aggregate").into()),
         }
     }

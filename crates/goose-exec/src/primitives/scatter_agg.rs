@@ -975,7 +975,7 @@ impl PrimitiveAccCol {
                             b.push(false);
                         }
                     } else {
-                        buf.push((s.to_i128() as f64) / (c as f64));
+                        buf.push(DecimalAverage::int_value(s.to_i128(), c));
                         if let Some(b) = bm.as_mut() {
                             b.push(true);
                         }

@@ -851,7 +851,15 @@ impl Rewrite {
                 comparison,
             } => {
                 if *comparison == goose_ir::BinaryOp::Eq {
-                    (subquery.take(), Kind::In, *negated, Some(expr.take()))
+                    // Mark joins evaluate probe keys before the residual guard.
+                    let mut probe = expr.take();
+                    if let Some(mask) = guard
+                        && !probe.is_infallible()
+                    {
+                        let null = lit(ScalarValue::Null(probe.get_type()));
+                        probe = conditional(mask.clone(), probe, null);
+                    }
+                    (subquery.take(), Kind::In, *negated, Some(probe))
                 } else if !has_parent_reference(subquery) {
                     return self.summarize_quantified(
                         input,
@@ -939,11 +947,17 @@ impl Rewrite {
     ) -> Result<(LogicalPlan, Expr), IrError> {
         let (top, guard) = usage;
         let mut inner = self.lift_subquery_ctes(inner, &mut left, guard)?;
-        // EXISTS observes only row existence. Do not evaluate an unused select-list subquery.
-        let inner = match (kind, &mut inner) {
-            (Kind::Exists, LogicalPlan::Project { input, .. }) => input.take(),
-            _ => inner,
-        };
+        // LIMIT and OFFSET observe row counts only. Drop the select list before
+        // lifting any nested scalar subqueries or their cardinality checks.
+        if kind == Kind::Exists {
+            let mut node = &mut inner;
+            while let LogicalPlan::Limit { input, .. } = node {
+                node = input;
+            }
+            if let LogicalPlan::Project { input, .. } = node {
+                *node = input.take();
+            }
+        }
         let original = inner.schema();
         let (inner, deep_keys) = if super::dependent::has_deep_binding(&inner, &left.schema()) {
             self.share_outer(&mut left);

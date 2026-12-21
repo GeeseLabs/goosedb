@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::CteDef;
 use goose_ir::Expr;
@@ -54,80 +55,95 @@ pub fn reserve_cte_ids(plan: &LogicalPlan, ids: &mut HashSet<u64>) {
     }
 }
 
-/// Whether the subquery can fail while reading an inner row before aggregation
-/// reduces the rows to groups. Only the inputs of an aggregate function count, and
-/// constant subexpressions are folded first. Expressions on the unary operators
-/// directly above an aggregate see finished groups and are not checked. The
-/// cardinality check of a nested scalar subquery can fail for any probe row.
-fn reads_rows_fallibly(plan: &LogicalPlan) -> bool {
-    /// Returns whether `plan` reads rows fallibly and whether its output rows are
-    /// the groups of an aggregate.
-    #[stacksafe::stacksafe]
-    fn walk(plan: &LogicalPlan) -> (bool, bool) {
-        let children = plan.children();
-        let results: Vec<_> = children.iter().map(|child| walk(child)).collect();
-        let below = results.iter().any(|(fallible, _)| *fallible);
-        let schema = match children.as_slice() {
-            [one] => one.schema(),
-            [left, right] => left.schema().merge(&right.schema()),
-            _ => plan.schema(),
+// A narrow decimal SUM can fit even at the maximum row count. Keep the
+// proven bound for arithmetic on the result as well as finalization itself.
+fn sum_bound(expr: &Expr) -> Option<goose_ir::properties::NumericBound> {
+    let Expr::Aggregate {
+        func: AggFunc::Sum,
+        args,
+        data_type,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    goose_ir::properties::sum_bound(&args.first()?.get_type(), data_type, u64::MAX)
+}
+
+/// Extra bindings can fail while reading rows, finalizing an aggregate (e.g.
+/// integer SUM), or evaluating expressions on the finished groups.
+#[stacksafe::stacksafe]
+fn requires_guarded_domain(plan: &LogicalPlan) -> bool {
+    let children = plan.children();
+    if children.iter().any(|child| requires_guarded_domain(child)) {
+        return true;
+    }
+    let schema = match children.as_slice() {
+        [one] => one.schema(),
+        [left, right] => left.schema().merge(&right.schema()),
+        _ => plan.schema(),
+    };
+    let column_bound = |slot: usize| {
+        let [LogicalPlan::Aggregate { aggr_exprs, .. }] = children.as_slice() else {
+            return None;
         };
-        let fallible = |e: &Expr| {
-            let folded = crate::rules::constant_folding::fold_expr(e.clone(), &schema)
-                .map_or_else(|_| e.clone(), |folded| folded.data);
-            !folded.is_infallible_with(Some(&schema), true, &goose_function::scalar_is_total, None)
-        };
-        if let LogicalPlan::Aggregate {
+        let index = slot.checked_sub(schema.len() - aggr_exprs.len())?;
+        sum_bound(aggr_exprs.get(index)?)
+    };
+    let fallible = |e: &Expr| {
+        let folded = crate::rules::constant_folding::fold_expr(e.clone(), &schema)
+            .map_or_else(|_| e.clone(), |folded| folded.data);
+        !folded.is_infallible_with(
+            Some(&schema),
+            true,
+            &goose_function::scalar_is_total,
+            Some((true, Some(&column_bound))),
+        )
+    };
+    match plan {
+        LogicalPlan::Aggregate {
             group_exprs,
             aggr_exprs,
             ..
-        } = plan
-        {
-            let own = group_exprs.iter().any(fallible)
-                || aggr_exprs.iter().any(|agg| match agg {
-                    Expr::Aggregate {
-                        args,
-                        filter,
-                        order_by,
-                        ..
-                    } => args
-                        .iter()
-                        .chain(filter.as_deref())
-                        .chain(order_by.iter().map(|key| &key.expr))
-                        .any(fallible),
-                    other => fallible(other),
-                });
-            return (below || own, true);
+        } => {
+            group_exprs.iter().any(fallible)
+                || aggr_exprs.iter().any(|agg| {
+                    if matches!(
+                        agg,
+                        Expr::Aggregate {
+                            func: AggFunc::Avg,
+                            ..
+                        }
+                    ) || sum_bound(agg).is_some()
+                    {
+                        agg.any_child(fallible)
+                    } else {
+                        fallible(agg)
+                    }
+                })
         }
-        if let [(_, true)] = results.as_slice() {
-            return (below, true);
+        LogicalPlan::Filter { predicate, .. } => fallible(predicate),
+        LogicalPlan::Project { exprs, .. } => exprs.iter().any(fallible),
+        LogicalPlan::Join {
+            kind, condition, ..
+        } => {
+            kind.schema_join_type() == JoinType::Single
+                || condition.as_ref().is_some_and(fallible)
+                || kind
+                    .as_mark_in()
+                    .is_some_and(|s| fallible(&s.left_expr) || fallible(&s.right_expr))
+                || kind
+                    .as_asof()
+                    .is_some_and(|s| fallible(&s.left_time) || fallible(&s.right_time))
         }
-        let own = match plan {
-            LogicalPlan::Filter { predicate, .. } => fallible(predicate),
-            LogicalPlan::Project { exprs, .. } => exprs.iter().any(fallible),
-            LogicalPlan::Join {
-                kind, condition, ..
-            } => {
-                kind.schema_join_type() == JoinType::Single
-                    || condition.as_ref().is_some_and(fallible)
-                    || kind
-                        .as_mark_in()
-                        .is_some_and(|s| fallible(&s.left_expr) || fallible(&s.right_expr))
-                    || kind
-                        .as_asof()
-                        .is_some_and(|s| fallible(&s.left_time) || fallible(&s.right_time))
-            }
-            LogicalPlan::Sort { exprs, .. } => exprs.iter().any(|key| fallible(&key.expr)),
-            LogicalPlan::TableScan(spec) => spec.filters.iter().any(fallible),
-            LogicalPlan::Window { window_exprs, .. } => window_exprs
-                .iter()
-                .flat_map(|w| w.expressions())
-                .any(fallible),
-            other => other.any_direct_expr(&mut |e| fallible(e)),
-        };
-        (below || own, false)
+        LogicalPlan::Sort { exprs, .. } => exprs.iter().any(|key| fallible(&key.expr)),
+        LogicalPlan::TableScan(spec) => spec.filters.iter().any(fallible),
+        LogicalPlan::Window { window_exprs, .. } => window_exprs
+            .iter()
+            .flat_map(|w| w.expressions())
+            .any(fallible),
+        other => other.any_direct_expr(&mut |e| fallible(e)),
     }
-    walk(plan).0
 }
 
 #[stacksafe::stacksafe]
@@ -200,9 +216,7 @@ impl Rewrite {
             return super::dependent::DependentJoin::new(source, &inner, self)?
                 .eliminate(inner, self);
         }
-        // Restricting fallible row-level work to the outer bindings keeps an inner
-        // row or group that no outer row selects from raising an error.
-        let fallible = reads_rows_fallibly(&inner);
+        let fallible = requires_guarded_domain(&inner);
         if guard.is_none() && !fallible && !needs_domain(&inner, false) {
             return self.pull(inner, outputs);
         }

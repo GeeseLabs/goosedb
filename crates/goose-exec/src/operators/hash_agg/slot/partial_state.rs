@@ -456,7 +456,10 @@ impl AggSpec {
             ) => (
                 AlignedBuffer::from_fn(count.len(), |i| {
                     if count[i] > 0 {
-                        signed_sum_from_parts(low[i], high[i]) as f64 / count[i] as f64
+                        DecimalAverage::int_value(
+                            signed_sum_from_parts(low[i], high[i]),
+                            count[i] as u64,
+                        )
                     } else {
                         0.0
                     }

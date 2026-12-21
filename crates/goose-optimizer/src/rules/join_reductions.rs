@@ -255,7 +255,7 @@ fn pull_scalar_cross_above_aggregate(
             else {
                 return None;
             };
-            if args.len() != 1 || args[0].contains_aggregate() {
+            if args.len() != 1 || !args[0].is_deterministic_scalar() {
                 return None;
             }
             if args[0].data_type(&ss).ok().as_ref() != Some(&out_field.data_type) {

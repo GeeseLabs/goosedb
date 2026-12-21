@@ -26,6 +26,7 @@ use goose_vector::MutableBuffer;
 use parking_lot::Mutex;
 
 use super::*;
+use crate::operators::hash_agg::DecimalAverage;
 use crate::operators::hash_agg::WideDecimal;
 
 const PARALLEL_MIN_ROWS: usize = 32_768;
@@ -101,13 +102,17 @@ impl DecimalGroup {
         ty: &DataType,
         scale: i8,
     ) -> exn::Result<FinalValue, ExecError> {
+        if func == WindowFunc::Avg {
+            return Ok(DecimalAverage {
+                total: self.total,
+                count: self.count as u64,
+                scale,
+            }
+            .value()
+            .map_or(FinalValue::Null, FinalValue::Float));
+        }
         if self.count == 0 {
             return Ok(FinalValue::Null);
-        }
-        if func == WindowFunc::Avg {
-            return Ok(FinalValue::Float(
-                self.total.coefficient() / (self.count as f64 * 10f64.powi(scale.into())),
-            ));
         }
         let DataType::Decimal(precision, _) = ty else {
             return Err(ExecError::internal("Invalid decimal window result type").into());
