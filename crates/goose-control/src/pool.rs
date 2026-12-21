@@ -246,6 +246,10 @@ impl State {
     }
 
     pub fn demand(&self, limits: &PoolConfig) -> usize {
+        self.demand_with_workers(limits, &[])
+    }
+
+    fn demand_with_workers(&self, limits: &PoolConfig, workers: &[WorkerEntry]) -> usize {
         let max_single_job_need = self
             .active_leases
             .values()
@@ -265,23 +269,35 @@ impl State {
             .fold(0usize, usize::saturating_add);
         let total_slot_demand = active_demand.saturating_add(pending_slots);
         let slot_workers = total_slot_demand.div_ceil(limits.slots_per_worker.max(1));
-        let mem_workers = limits
+        let effective_budget = limits
             .default_worker_memory_bytes
             .filter(|&budget| budget > 0)
-            .map_or(0, |budget| {
-                let active_mem = self
-                    .active_leases
-                    .values()
-                    .map(|lease| lease.total_reserved_memory)
-                    .fold(0u64, u64::saturating_add);
-                let pending_mem = self
-                    .pending_memory
-                    .values()
-                    .copied()
-                    .fold(0u64, u64::saturating_add);
-                usize::try_from(active_mem.saturating_add(pending_mem).div_ceil(budget))
-                    .unwrap_or(usize::MAX)
+            .or_else(|| {
+                workers
+                    .iter()
+                    .filter(|w| {
+                        matches!(
+                            w.state,
+                            WorkerLifecycleState::Joining | WorkerLifecycleState::Healthy
+                        )
+                    })
+                    .filter_map(|w| w.memory_budget_bytes.filter(|&b| b > 0))
+                    .min()
             });
+        let mem_workers = effective_budget.map_or(0, |budget| {
+            let active_mem = self
+                .active_leases
+                .values()
+                .map(|lease| lease.total_reserved_memory)
+                .fold(0u64, u64::saturating_add);
+            let pending_mem = self
+                .pending_memory
+                .values()
+                .copied()
+                .fold(0u64, u64::saturating_add);
+            usize::try_from(active_mem.saturating_add(pending_mem).div_ceil(budget))
+                .unwrap_or(usize::MAX)
+        });
         let prewarm_workers = self.active_prewarm_workers();
         max_single_job_need
             .max(slot_workers)
@@ -797,7 +813,7 @@ impl Pool {
         coordinator_http_url: Option<String>,
         shuffle_uri: Option<String>,
     ) -> PoolMetrics {
-        let demand = state.demand(&self.cfg);
+        let demand = state.demand_with_workers(&self.cfg, workers);
         let mut draining: Vec<_> = workers
             .iter()
             .filter(|w| w.state == WorkerLifecycleState::Draining)
@@ -913,7 +929,8 @@ impl Pool {
                     {
                         state.prewarm = None;
                     }
-                    let demand = state.demand(&self.cfg);
+                    let all_workers = cluster.list_workers();
+                    let demand = state.demand_with_workers(&self.cfg, &all_workers);
                     healthy.sort_by_key(|w| (w.registered_at_ms, w.generation));
                     let excess = healthy.len().saturating_sub(demand);
                     let mut excess_now = BTreeSet::new();
@@ -1142,12 +1159,16 @@ impl Pool {
                         && first_available.get_or_insert_with(Instant::now).elapsed()
                             >= Duration::from_secs(self.cfg.provision_grace_secs)
                     {
-                        let partial_mem =
-                            per_worker_memory_bytes(estimated_memory_bytes, free.len());
-                        let partial: Vec<_> = free
-                            .into_iter()
-                            .filter(|w| self.worker_fits_memory(&state, w, partial_mem))
-                            .collect();
+                        let mut partial = free;
+                        let partial_mem = loop {
+                            let mem =
+                                per_worker_memory_bytes(estimated_memory_bytes, partial.len());
+                            let before = partial.len();
+                            partial.retain(|w| self.worker_fits_memory(&state, w, mem));
+                            if partial.is_empty() || partial.len() == before {
+                                break mem;
+                            }
+                        };
                         if !partial.is_empty() {
                             break Ok(AcquireOutcome::Leased(self.grant(
                                 &mut state,

@@ -16,6 +16,8 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use goose_io::GooseTableSource;
@@ -38,6 +40,7 @@ use serde::Serialize;
 use crate::catalog::CatalogState;
 use crate::catalog::Registration;
 use crate::catalog_refresh::FileStamp;
+use crate::catalog_refresh::file_stamp;
 use crate::catalog_refresh::location_stamps;
 use crate::catalog_refresh::parquet_location_stamps;
 
@@ -319,7 +322,10 @@ pub fn batches_approx_bytes(batches: &[RowVector]) -> usize {
 enum SourceFingerprint {
     Iceberg {
         location: String,
-        snapshot_id: Option<i64>,
+        metadata_location: Option<String>,
+        active_snapshot_id: Option<i64>,
+        current_snapshot_id: Option<i64>,
+        pinned: Option<i64>,
         format_version: i32,
         metadata: Option<FileStamp>,
     },
@@ -358,6 +364,18 @@ fn hash_opt_str(h: &mut blake3::Hasher, value: Option<&str>) {
     }
 }
 
+fn hash_opt_i64(h: &mut blake3::Hasher, value: Option<i64>) {
+    match value {
+        Some(v) => {
+            h.update(&[1]);
+            h.update(&v.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+}
+
 fn hash_stamp(h: &mut blake3::Hasher, stamp: &FileStamp) {
     hash_str(h, &stamp.0);
     h.update(&stamp.1.to_le_bytes());
@@ -369,21 +387,19 @@ fn hash_source_fingerprint(h: &mut blake3::Hasher, name: &str, fp: &SourceFinger
     match fp {
         SourceFingerprint::Iceberg {
             location,
-            snapshot_id,
+            metadata_location,
+            active_snapshot_id,
+            current_snapshot_id,
+            pinned,
             format_version,
             metadata,
         } => {
             h.update(&[1]);
             hash_str(h, location);
-            match snapshot_id {
-                Some(id) => {
-                    h.update(&[1]);
-                    h.update(&id.to_le_bytes());
-                }
-                None => {
-                    h.update(&[0]);
-                }
-            }
+            hash_opt_str(h, metadata_location.as_deref());
+            hash_opt_i64(h, *active_snapshot_id);
+            hash_opt_i64(h, *current_snapshot_id);
+            hash_opt_i64(h, *pinned);
             h.update(&format_version.to_le_bytes());
             match metadata {
                 Some(stamp) => {
@@ -534,11 +550,15 @@ fn expr_is_deterministic(expr: &Expr) -> bool {
                     | ScalarFunc::SamplePriority
             ) || (!func.is_deterministic() && *func != ScalarFunc::Unnest)
         }
+        Expr::ScalarSubquery(sub)
+        | Expr::Exists { subquery: sub, .. }
+        | Expr::InSubquery { subquery: sub, .. } => !plan_is_deterministic(sub),
         _ => false,
     })
 }
 
-/// Returns `true` when every expression in `plan` is deterministic.
+/// Returns `true` when every expression in `plan` (including nested subqueries and CTEs) is
+/// deterministic.
 pub fn plan_is_deterministic(plan: &LogicalPlan) -> bool {
     let mut deterministic = true;
     let _ = plan.try_visit(&mut |node| -> Result<(), ()> {
@@ -570,8 +590,10 @@ pub fn plan_is_deterministic(plan: &LogicalPlan) -> bool {
                 outer_on.as_ref().is_none_or(expr_is_deterministic)
                     && exprs.iter().all(expr_is_deterministic)
             }
-            LogicalPlan::WithCtes { .. }
-            | LogicalPlan::CteRef { .. }
+            LogicalPlan::WithCtes { ctes, .. } => {
+                ctes.iter().all(|cte| plan_is_deterministic(&cte.plan))
+            }
+            LogicalPlan::CteRef { .. }
             | LogicalPlan::Limit { .. }
             | LogicalPlan::Union { .. }
             | LogicalPlan::Values { .. } => true,
@@ -601,37 +623,126 @@ fn source_credentials(
         .with_location_policy(state.session.location_policy().clone())
 }
 
-fn stamp_source(
+#[derive(Clone)]
+enum SourceProbe {
+    Iceberg {
+        location: String,
+        metadata_location: Option<String>,
+        active_snapshot_id: Option<i64>,
+        current_snapshot_id: Option<i64>,
+        pinned: Option<i64>,
+        format_version: i32,
+        metadata: Option<FileStamp>,
+    },
+    ParquetReady {
+        stamps: Vec<FileStamp>,
+    },
+    ParquetPending {
+        keys: Vec<String>,
+        creds: StorageCredentials,
+    },
+    TextPending {
+        keys: Vec<String>,
+        registered_location: Option<String>,
+        creds: StorageCredentials,
+    },
+    GoosePending {
+        keys: Vec<String>,
+        registered_location: Option<String>,
+        creds: StorageCredentials,
+    },
+    Memory {
+        name: String,
+        revision: String,
+        catalog_revision: u64,
+        rows: Option<u64>,
+        bytes: Option<u64>,
+    },
+    Sample {
+        name: String,
+        rows: Option<u64>,
+        bytes: Option<u64>,
+    },
+}
+
+fn discover_local_goose_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                walk(&path, out)?;
+            } else if ft.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("goose"))
+            {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn normalize_local_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn extract_source_probe(
     table_name: &str,
     source: &Arc<dyn TableSource>,
     state: &CatalogState,
-) -> Option<SourceFingerprint> {
+) -> Option<SourceProbe> {
     let any = source.as_any();
+    let matches_catalog = state
+        .session
+        .catalog()
+        .get(table_name)
+        .is_some_and(|registered| Arc::ptr_eq(registered, source));
+    let reg_stamp = matches_catalog
+        .then(|| state.registrations.get(table_name))
+        .flatten();
     if let Some(iceberg) = any.downcast_ref::<IcebergTableSource>() {
-        let metadata = state
-            .table_record(table_name)
-            .and_then(|r| match r.registration {
-                Registration::Iceberg { metadata, .. } => metadata,
-                _ => None,
-            });
-        return Some(SourceFingerprint::Iceberg {
+        let (pinned, metadata) = match reg_stamp.map(|s| &s.registration) {
+            Some(Registration::Iceberg {
+                pinned, metadata, ..
+            }) => (*pinned, metadata.clone()),
+            _ => (None, None),
+        };
+        let active_snapshot_id = iceberg.active_snapshot_id();
+        let metadata_location = iceberg.metadata_location().map(str::to_owned);
+        if active_snapshot_id.is_none() && metadata_location.is_none() && metadata.is_none() {
+            return None;
+        }
+        return Some(SourceProbe::Iceberg {
             location: iceberg.table_location().to_owned(),
-            snapshot_id: iceberg.current_snapshot_id(),
+            metadata_location,
+            active_snapshot_id,
+            current_snapshot_id: iceberg.current_snapshot_id(),
+            pinned,
             format_version: iceberg.format_version(),
             metadata,
         });
     }
     if let Some(pq) = any.downcast_ref::<ParquetTableSource>() {
-        if let Some(rec) = state.table_record(table_name)
-            && let Registration::Parquet {
-                files: Some(stamps),
-                ..
-            } = rec.registration
+        if let Some(Registration::Parquet {
+            files: Some(stamps),
+            ..
+        }) = reg_stamp.map(|s| &s.registration)
             && !stamps.is_empty()
         {
-            return Some(SourceFingerprint::Files {
-                kind: "parquet",
-                stamps,
+            return Some(SourceProbe::ParquetReady {
+                stamps: stamps.clone(),
             });
         }
         let keys = pq.keys();
@@ -639,63 +750,74 @@ fn stamp_source(
             return None;
         }
         let creds = source_credentials(state, table_name, source.as_ref());
-        let stamps = parquet_location_stamps(keys, &creds).ok().flatten()?;
-        if stamps.is_empty() {
-            return None;
-        }
-        return Some(SourceFingerprint::Files {
-            kind: "parquet",
-            stamps,
+        return Some(SourceProbe::ParquetPending {
+            keys: keys.to_vec(),
+            creds,
         });
     }
     if let Some(text) = any.downcast_ref::<TextTableSource>() {
         let keys = text.keys();
-        if keys.is_empty() {
+        // Only cache explicit single-file text sources; bypass multi-file/glob/directory datasets.
+        if keys.len() != 1 || goose_io::contains_glob(&keys[0]) {
+            return None;
+        }
+        let registered_location = reg_stamp.map(|s| s.location.clone()).or_else(|| {
+            state
+                .session
+                .registered_table_location(table_name)
+                .map(str::to_owned)
+        });
+        if registered_location
+            .as_deref()
+            .is_some_and(|loc| goose_io::contains_glob(loc) || loc.ends_with('/'))
+        {
             return None;
         }
         let creds = source_credentials(state, table_name, source.as_ref());
-        let stamps = location_stamps(keys, |first| {
-            goose_io::open_store_for_location(first, creds.clone())
-                .map_err(crate::ControlError::from_io)
-        })
-        .ok()
-        .flatten()?;
-        if stamps.is_empty() {
-            return None;
-        }
-        return Some(SourceFingerprint::Files {
-            kind: "text",
-            stamps,
+        return Some(SourceProbe::TextPending {
+            keys: keys.to_vec(),
+            registered_location,
+            creds,
         });
     }
     if let Some(goose) = any.downcast_ref::<GooseTableSource>() {
         let keys = goose.keys();
-        if keys.is_empty() {
+        if keys.is_empty() || keys.iter().any(|k| goose_io::contains_glob(k)) {
+            return None;
+        }
+        let registered_location = reg_stamp.map(|s| s.location.clone()).or_else(|| {
+            state
+                .session
+                .registered_table_location(table_name)
+                .map(str::to_owned)
+        });
+        if registered_location
+            .as_deref()
+            .is_some_and(goose_io::contains_glob)
+        {
             return None;
         }
         let creds = source_credentials(state, table_name, source.as_ref());
-        let stamps = location_stamps(keys, |first| {
-            goose_io::open_store_for_location(first, creds.clone())
-                .map_err(crate::ControlError::from_io)
-        })
-        .ok()
-        .flatten()?;
-        if stamps.is_empty() {
-            return None;
-        }
-        return Some(SourceFingerprint::Files {
-            kind: "goose",
-            stamps,
+        return Some(SourceProbe::GoosePending {
+            keys: keys.to_vec(),
+            registered_location,
+            creds,
         });
     }
     if any.is::<MemoryTableSource>() {
-        let revision = state
-            .table_record(table_name)
-            .map(|r| r.fingerprint_revision())
-            .unwrap_or_default();
-        return Some(SourceFingerprint::Memory {
+        // Bypass virtual/metadata scans and unregistered per-job or ad-hoc memory sources.
+        if (table_name.len() >= 19 && table_name[..19].eq_ignore_ascii_case("information_schema."))
+            || table_name.starts_with("goose_scan://")
+        {
+            return None;
+        }
+        let stamp = reg_stamp?;
+        if stamp.revision.is_empty() {
+            return None;
+        }
+        return Some(SourceProbe::Memory {
             name: table_name.to_owned(),
-            revision,
+            revision: stamp.revision.clone(),
             catalog_revision: state.memory_epoch,
             rows: source
                 .estimated_row_count()
@@ -705,7 +827,7 @@ fn stamp_source(
     }
     if any.is::<goose_sample::SampleTableSource>() || any.is::<goose_sample::SampleMetadataSource>()
     {
-        return Some(SourceFingerprint::Sample {
+        return Some(SourceProbe::Sample {
             name: table_name.to_owned(),
             rows: source
                 .estimated_row_count()
@@ -716,15 +838,197 @@ fn stamp_source(
     None
 }
 
-pub(crate) struct CacheKeyContext<'a> {
+fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerprint> {
+    match probe {
+        SourceProbe::Iceberg {
+            location,
+            metadata_location,
+            active_snapshot_id,
+            current_snapshot_id,
+            pinned,
+            format_version,
+            metadata,
+        } => Some(SourceFingerprint::Iceberg {
+            location,
+            metadata_location,
+            active_snapshot_id,
+            current_snapshot_id,
+            pinned,
+            format_version,
+            metadata,
+        }),
+        SourceProbe::ParquetReady { stamps } => Some(SourceFingerprint::Files {
+            kind: "parquet",
+            stamps,
+        }),
+        SourceProbe::ParquetPending { keys, creds } => {
+            let stamps = parquet_location_stamps(&keys, &creds).ok().flatten()?;
+            if stamps.is_empty() {
+                return None;
+            }
+            Some(SourceFingerprint::Files {
+                kind: "parquet",
+                stamps,
+            })
+        }
+        SourceProbe::TextPending {
+            keys,
+            registered_location,
+            creds,
+        } => {
+            if let Some(loc) = registered_location.as_deref() {
+                if goose_io::is_remote_uri(loc) {
+                    if !goose_io::same_storage_location(loc, &keys[0]) {
+                        return None;
+                    }
+                } else {
+                    let path = goose_io::local_path_from_location(loc).ok()?;
+                    if path.is_dir() {
+                        return None;
+                    }
+                }
+            } else if !goose_io::is_remote_uri(&keys[0]) {
+                let path = goose_io::local_path_from_location(&keys[0]).ok()?;
+                if path.is_dir() {
+                    return None;
+                }
+            }
+            let stamps = location_stamps(&keys, |first| {
+                goose_io::open_store_for_location(first, creds.clone())
+                    .map_err(crate::ControlError::from_io)
+            })
+            .ok()
+            .flatten()?;
+            if stamps.is_empty() {
+                return None;
+            }
+            Some(SourceFingerprint::Files {
+                kind: "text",
+                stamps,
+            })
+        }
+        SourceProbe::GoosePending {
+            keys,
+            registered_location,
+            creds,
+        } => {
+            if let Some(loc) = registered_location.as_deref() {
+                if goose_io::is_remote_uri(loc) {
+                    if keys.len() != 1 || !goose_io::same_storage_location(loc, &keys[0]) {
+                        return None;
+                    }
+                } else {
+                    let path = goose_io::local_path_from_location(loc).ok()?;
+                    if path.is_dir() {
+                        let discovered = discover_local_goose_files(&path).ok()?;
+                        if discovered.is_empty() || discovered.len() != keys.len() {
+                            return None;
+                        }
+                        let mut live_norm: Vec<PathBuf> =
+                            discovered.iter().map(|p| normalize_local_path(p)).collect();
+                        live_norm.sort();
+                        let mut bound_norm: Vec<PathBuf> = keys
+                            .iter()
+                            .map(|k| {
+                                goose_io::local_path_from_location(k)
+                                    .ok()
+                                    .map(|p| normalize_local_path(&p))
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        bound_norm.sort();
+                        if live_norm != bound_norm {
+                            return None;
+                        }
+                        let mut stamps: Vec<FileStamp> = discovered
+                            .into_iter()
+                            .map(|p| file_stamp(p).ok())
+                            .collect::<Option<Vec<_>>>()?;
+                        stamps.sort();
+                        return Some(SourceFingerprint::Files {
+                            kind: "goose",
+                            stamps,
+                        });
+                    }
+                    if keys.len() != 1 {
+                        return None;
+                    }
+                }
+            } else {
+                if keys.len() != 1 {
+                    return None;
+                }
+                if !goose_io::is_remote_uri(&keys[0]) {
+                    let path = goose_io::local_path_from_location(&keys[0]).ok()?;
+                    if path.is_dir() {
+                        return None;
+                    }
+                }
+            }
+            let stamps = location_stamps(&keys, |first| {
+                goose_io::open_store_for_location(first, creds.clone())
+                    .map_err(crate::ControlError::from_io)
+            })
+            .ok()
+            .flatten()?;
+            if stamps.is_empty() {
+                return None;
+            }
+            Some(SourceFingerprint::Files {
+                kind: "goose",
+                stamps,
+            })
+        }
+        SourceProbe::Memory {
+            name,
+            revision,
+            catalog_revision,
+            rows,
+            bytes,
+        } => Some(SourceFingerprint::Memory {
+            name,
+            revision,
+            catalog_revision,
+            rows,
+            bytes,
+        }),
+        SourceProbe::Sample { name, rows, bytes } => {
+            Some(SourceFingerprint::Sample { name, rows, bytes })
+        }
+    }
+}
+
+pub(crate) struct CacheProbeContext<'a> {
     pub sql: &'a str,
     pub plan: &'a LogicalPlan,
     pub out_schema: &'a Schema,
     pub tenant_id: &'a str,
     pub principal: &'a goose_io::auth::Principal,
     pub caller: Option<&'a goose_io::auth::CallerIdentity>,
+    pub access_policy: Option<Arc<crate::CatalogAccessPolicy>>,
+    pub has_custom_authorizer: bool,
     pub state: &'a CatalogState,
     pub catalog_snapshot: &'a HashMap<String, Arc<dyn TableSource>>,
+}
+
+/// Lock-free snapshot of cache-key inputs captured while holding the catalog read lock.
+/// All filesystem/object-store stamp probes execute inside [`CacheProbe::compute_key`]
+/// after releasing the catalog lock.
+#[derive(Clone)]
+pub(crate) struct CacheProbe {
+    tenant_id: String,
+    principal_subject: String,
+    principal_scopes: Vec<String>,
+    principal_roles: Vec<String>,
+    caller_debug: Option<String>,
+    location_policy: goose_io::LocationPolicy,
+    access_policy: Option<Arc<crate::CatalogAccessPolicy>>,
+    database: Option<String>,
+    namespace: Option<String>,
+    workspace_digest: Option<String>,
+    stage_execution_mode: String,
+    out_schema: Schema,
+    plan: LogicalPlan,
+    sources: Vec<(String, SourceProbe)>,
 }
 
 struct PlanNormalizer {
@@ -990,10 +1294,64 @@ fn hash_schema_semantic(h: &mut blake3::Hasher, schema: &Schema) {
     }
 }
 
-/// Computes a deterministic cache key if the query and all referenced sources are
-/// cache-eligible. Returns `None` when the query contains non-deterministic
-/// functions/clauses or references any source lacking a deterministic version fingerprint.
-pub(crate) fn compute_cache_key(ctx: &CacheKeyContext<'_>) -> Option<ResultCacheKey> {
+fn hash_location_policy(h: &mut blake3::Hasher, policy: &goose_io::LocationPolicy) {
+    match &policy.local {
+        goose_io::LocalPathPolicy::Unrestricted => {
+            h.update(&[0]);
+        }
+        goose_io::LocalPathPolicy::Confined { roots } => {
+            h.update(&[1]);
+            let mut root_strs: Vec<String> = roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            root_strs.sort();
+            root_strs.dedup();
+            h.update(&(root_strs.len() as u64).to_le_bytes());
+            for root in root_strs {
+                hash_str(h, &root);
+            }
+        }
+    }
+    hash_str(h, &format!("{:?}", policy.http));
+}
+
+fn hash_access_policy(h: &mut blake3::Hasher, policy: Option<&crate::CatalogAccessPolicy>) {
+    match policy {
+        None => {
+            h.update(&[0]);
+        }
+        Some(policy) => {
+            h.update(&[1, u8::from(policy.default_deny)]);
+            h.update(&(policy.catalogs.len() as u64).to_le_bytes());
+            for (name, rule) in &policy.catalogs {
+                hash_str(h, name);
+                h.update(&[u8::from(rule.public)]);
+                let mut allow: Vec<&str> = rule.allow_roles.iter().map(String::as_str).collect();
+                allow.sort_unstable();
+                allow.dedup();
+                h.update(&(allow.len() as u64).to_le_bytes());
+                for r in allow {
+                    hash_str(h, r);
+                }
+                let mut write: Vec<&str> = rule.write_roles.iter().map(String::as_str).collect();
+                write.sort_unstable();
+                write.dedup();
+                h.update(&(write.len() as u64).to_le_bytes());
+                for r in write {
+                    hash_str(h, r);
+                }
+            }
+        }
+    }
+}
+
+/// Phase 1 (lock-held, zero I/O): validates determinism and captures lightweight
+/// metadata needed to compute a cache key after releasing the catalog read lock.
+pub(crate) fn extract_cache_probe(ctx: &CacheProbeContext<'_>) -> Option<CacheProbe> {
+    if ctx.has_custom_authorizer {
+        return None;
+    }
     if sql_contains_nondeterministic_token(ctx.sql) {
         return None;
     }
@@ -1013,48 +1371,80 @@ pub(crate) fn compute_cache_key(ctx: &CacheKeyContext<'_>) -> Option<ResultCache
     let mut table_names = ctx.plan.referenced_tables();
     table_names.sort();
     table_names.dedup();
-    let mut source_fps = Vec::with_capacity(table_names.len());
-    for name in &table_names {
-        let source = ctx.catalog_snapshot.get(name)?;
-        let fp = stamp_source(name, source, ctx.state)?;
-        source_fps.push((name.as_str(), fp));
+    let mut sources = Vec::with_capacity(table_names.len());
+    for name in table_names {
+        let source = ctx.catalog_snapshot.get(&name)?;
+        let probe = extract_source_probe(&name, source, ctx.state)?;
+        sources.push((name, probe));
     }
 
-    let mut hasher = blake3::Hasher::new();
-    hash_str(&mut hasher, "goosedb-result-cache-v1");
-    // 1. Tenant & permission domain
-    hash_str(&mut hasher, ctx.tenant_id);
-    hash_str(&mut hasher, &ctx.principal.subject);
-    let mut scopes: Vec<&str> = ctx.principal.scopes.iter().map(String::as_str).collect();
-    scopes.sort_unstable();
-    hasher.update(&(scopes.len() as u64).to_le_bytes());
-    for scope in scopes {
-        hash_str(&mut hasher, scope);
-    }
-    if let Some(caller) = ctx.caller {
-        hasher.update(&[1]);
-        hash_str(&mut hasher, &format!("{caller:?}"));
-    } else {
-        hasher.update(&[0]);
-    }
-    // 2. Current catalog / schema & session execution context
+    let mut principal_scopes: Vec<String> = ctx.principal.scopes.iter().cloned().collect();
+    principal_scopes.sort();
+    principal_scopes.dedup();
+    let mut principal_roles: Vec<String> = ctx.principal.roles.clone();
+    principal_roles.sort();
+    principal_roles.dedup();
+
     let runtime = ctx.state.session.runtime_context();
-    hash_opt_str(&mut hasher, runtime.database());
-    hash_opt_str(&mut hasher, runtime.namespace());
-    hash_opt_str(&mut hasher, ctx.state.session.workspace_digest());
-    hash_str(
-        &mut hasher,
-        &format!("{:?}", ctx.state.session.config().stage_execution_mode),
-    );
-    // 3. Normalized output schema & alpha-normalized logical plan fingerprint
-    hash_schema_semantic(&mut hasher, ctx.out_schema);
-    let mut normalized_plan = ctx.plan.clone();
-    PlanNormalizer::new().normalize_plan(&mut normalized_plan);
-    hash_str(&mut hasher, &format!("{normalized_plan:?}"));
-    // 4. Deterministic referenced source version fingerprints
-    hasher.update(&(source_fps.len() as u64).to_le_bytes());
-    for (name, fp) in &source_fps {
-        hash_source_fingerprint(&mut hasher, name, fp);
+    Some(CacheProbe {
+        tenant_id: ctx.tenant_id.to_owned(),
+        principal_subject: ctx.principal.subject.clone(),
+        principal_scopes,
+        principal_roles,
+        caller_debug: ctx.caller.map(|c| format!("{c:?}")),
+        location_policy: ctx.state.session.location_policy().clone(),
+        access_policy: ctx.access_policy.clone(),
+        database: runtime.database().map(str::to_owned),
+        namespace: runtime.namespace().map(str::to_owned),
+        workspace_digest: ctx.state.session.workspace_digest().map(str::to_owned),
+        stage_execution_mode: format!("{:?}", ctx.state.session.config().stage_execution_mode),
+        out_schema: ctx.out_schema.clone(),
+        plan: ctx.plan.clone(),
+        sources,
+    })
+}
+
+impl CacheProbe {
+    /// Phase 2 (lock-free): resolves any pending filesystem/object-store stamps
+    /// and hashes all identity, policy, session, plan, and source fingerprints.
+    pub(crate) fn compute_key(self) -> Option<ResultCacheKey> {
+        let mut source_fps = Vec::with_capacity(self.sources.len());
+        for (name, probe) in self.sources {
+            let fp = resolve_source_probe(probe)?;
+            source_fps.push((name, fp));
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        hash_str(&mut hasher, "goosedb-result-cache-v2");
+        // 1. Tenant, principal & policy domain
+        hash_str(&mut hasher, &self.tenant_id);
+        hash_str(&mut hasher, &self.principal_subject);
+        hasher.update(&(self.principal_scopes.len() as u64).to_le_bytes());
+        for scope in &self.principal_scopes {
+            hash_str(&mut hasher, scope);
+        }
+        hasher.update(&(self.principal_roles.len() as u64).to_le_bytes());
+        for role in &self.principal_roles {
+            hash_str(&mut hasher, role);
+        }
+        hash_opt_str(&mut hasher, self.caller_debug.as_deref());
+        hash_location_policy(&mut hasher, &self.location_policy);
+        hash_access_policy(&mut hasher, self.access_policy.as_deref());
+        // 2. Current catalog / schema & session execution context
+        hash_opt_str(&mut hasher, self.database.as_deref());
+        hash_opt_str(&mut hasher, self.namespace.as_deref());
+        hash_opt_str(&mut hasher, self.workspace_digest.as_deref());
+        hash_str(&mut hasher, &self.stage_execution_mode);
+        // 3. Normalized output schema & alpha-normalized logical plan fingerprint
+        hash_schema_semantic(&mut hasher, &self.out_schema);
+        let mut normalized_plan = self.plan;
+        PlanNormalizer::new().normalize_plan(&mut normalized_plan);
+        hash_str(&mut hasher, &format!("{normalized_plan:?}"));
+        // 4. Deterministic referenced source version fingerprints
+        hasher.update(&(source_fps.len() as u64).to_le_bytes());
+        for (name, fp) in &source_fps {
+            hash_source_fingerprint(&mut hasher, name, fp);
+        }
+        Some(ResultCacheKey(*hasher.finalize().as_bytes()))
     }
-    Some(ResultCacheKey(*hasher.finalize().as_bytes()))
 }

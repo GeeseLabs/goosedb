@@ -459,10 +459,16 @@ impl PreparedStatement {
 pub struct AdmissionPlan {
     pub prepared: PreparedStatement,
     pub(crate) sources: std::collections::HashMap<String, Arc<dyn goose_io::TableSource>>,
+    pub(crate) memory_epoch: u64,
+    pub(crate) adhoc_epoch: u64,
+    pub(crate) cache_probe: Option<crate::result_cache::CacheProbe>,
 }
 impl AdmissionPlan {
-    pub(super) fn valid_for(&self, session: &SessionContext) -> bool {
-        let effective = session.effective_catalog();
+    pub(super) fn valid_for(&self, state: &CatalogState) -> bool {
+        if self.memory_epoch != state.memory_epoch || self.adhoc_epoch != state.adhoc_epoch {
+            return false;
+        }
+        let effective = state.session.effective_catalog();
         self.sources.len() == effective.len()
             && self.sources.iter().all(|(name, source)| {
                 effective
@@ -1198,16 +1204,17 @@ impl ControlPlane {
         self.sync_adhoc_epoch()?;
         let live = self.catalog.read_state();
         if let Some(prepared) = self.try_prepare_sql(sql, &live, PlanCapture::Trees, false)? {
-            return self.route_admission(&live, prepared, cfg, cap);
+            return self.route_admission(sql, &live, prepared, cfg, cap);
         }
         drop(live);
         drop(gate);
         let (snapshot, prepared) = self.prepare_discovered_sql(sql, cancel)?;
-        self.route_admission(&snapshot, prepared, cfg, cap)
+        self.route_admission(sql, &snapshot, prepared, cfg, cap)
     }
 
     fn route_admission(
         &self,
+        sql: &str,
         state: &CatalogState,
         mut prepared: PreparedStatement,
         cfg: &PoolConfig,
@@ -1221,6 +1228,17 @@ impl ControlPlane {
             ));
         }
         let sources = state.session.effective_catalog();
+        let cache_probe = if self.result_cache.is_active()
+            && let PreparedStatement::Plan(p) = &prepared
+            && p.sink.is_none()
+            && p.explain.is_none()
+            && p.discovery_snapshot.is_none()
+        {
+            let out_schema = p.optimized.plan.schema();
+            self.extract_result_cache_probe(sql, &p.optimized.plan, &out_schema, state, &sources)
+        } else {
+            None
+        };
         let need = match &mut prepared {
             PreparedStatement::Plan(p) if !p.explain.is_some_and(|options| !options.analyze) => {
                 let trace = p.admission_trace.take().map(std::cell::RefCell::new);
@@ -1238,7 +1256,16 @@ impl ControlPlane {
             }
             _ => Default::default(),
         };
-        Ok((AdmissionPlan { prepared, sources }, need))
+        Ok((
+            AdmissionPlan {
+                prepared,
+                sources,
+                memory_epoch: state.memory_epoch,
+                adhoc_epoch: state.adhoc_epoch,
+                cache_probe,
+            },
+            need,
+        ))
     }
 }
 

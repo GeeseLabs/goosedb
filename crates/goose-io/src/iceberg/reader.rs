@@ -267,6 +267,7 @@ pub struct IcebergTableSource {
     table_uuid: Option<Box<str>>,
     format_version: i32,
     current_snapshot_id: Option<i64>,
+    active_snapshot_id: Option<i64>,
     pub(crate) snapshots: Vec<IcebergSnapshot>,
     pub(crate) active_snapshot_summary: HashMap<String, String>,
     next_row_id: Option<i64>,
@@ -510,6 +511,7 @@ impl IcebergTableSource {
             table_uuid: None,
             format_version: scan.format_version,
             current_snapshot_id: scan.current_snapshot_id,
+            active_snapshot_id: scan.current_snapshot_id,
             snapshots: Vec::new(),
             active_snapshot_summary,
             next_row_id: scan.next_row_id,
@@ -960,6 +962,7 @@ impl IcebergTableSource {
             }
         }
 
+        let active_snapshot_id = snapshot.map(|s| s.snapshot_id);
         let statistics = snapshot
             .filter(|_| allowed_keys.is_none() && !for_compaction)
             .map(|snapshot| statistics::SnapshotStatistics::new(snapshot.snapshot_id, &metadata));
@@ -977,6 +980,7 @@ impl IcebergTableSource {
                 .then(|| metadata.table_uuid.into_boxed_str()),
             format_version: metadata.format_version,
             current_snapshot_id: metadata.current_snapshot_id,
+            active_snapshot_id,
             snapshots: metadata.snapshots,
             active_snapshot_summary,
             next_row_id: metadata.next_row_id,
@@ -1061,6 +1065,10 @@ impl IcebergTableSource {
 
     pub fn current_snapshot_id(&self) -> Option<i64> {
         self.current_snapshot_id
+    }
+
+    pub fn active_snapshot_id(&self) -> Option<i64> {
+        self.active_snapshot_id
     }
 
     pub fn snapshots(&self) -> &[IcebergSnapshot] {

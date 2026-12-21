@@ -523,17 +523,17 @@ fn table_affinity_rendezvous_selection_pins_subcluster_and_overflows_under_load(
     }
 
     // 2. Order-independent multi-table affinity keys produce the exact same subcluster.
-    let join_ab = WorkerDemand::new(2, 512 << 20, Some(8), 4, 1).with_affinity_keys(vec![
+    let join_order_1 = WorkerDemand::new(2, 512 << 20, Some(8), 4, 1).with_affinity_keys(vec![
         "s3://lake/orders".into(),
         "s3://lake/customers".into(),
     ]);
-    let join_ba = WorkerDemand::new(2, 512 << 20, Some(8), 4, 1).with_affinity_keys(vec![
+    let join_order_2 = WorkerDemand::new(2, 512 << 20, Some(8), 4, 1).with_affinity_keys(vec![
         "s3://lake/customers".into(),
         "s3://lake/orders".into(),
     ]);
     assert_eq!(
-        pool.select_workers_preview(&cluster, 2, &join_ab.affinity_keys, 0),
-        pool.select_workers_preview(&cluster, 2, &join_ba.affinity_keys, 0),
+        pool.select_workers_preview(&cluster, 2, &join_order_1.affinity_keys, 0),
+        pool.select_workers_preview(&cluster, 2, &join_order_2.affinity_keys, 0),
     );
 
     // 3. Different tables spread across multiple distinct worker subsets in the 8-node cluster.
@@ -727,4 +727,646 @@ fn memory_aware_admission_queues_heavy_queries_and_prevents_oversubscription() {
     drop(solo);
     assert_eq!(pool.worker_reserved_memory("w0"), 0);
     assert_eq!(pool.worker_reserved_memory("w1"), 0);
+}
+
+#[test]
+fn result_cache_discards_stale_admission_hint_when_catalog_mutates_while_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let v1_pq = dir.path().join("v1.parquet");
+    let v2_pq = dir.path().join("v2.parquet");
+
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        mode: "coordinator".into(),
+        scale_out_threshold_bytes: 1,
+        num_threads: 2,
+        result_cache: ResultCacheConfig::enabled(),
+        ..Default::default()
+    });
+    control
+        .execute_sql(
+            &format!(
+                "COPY (SELECT 10 AS v UNION ALL SELECT 20 AS v) TO '{}' (FORMAT PARQUET)",
+                v1_pq.display()
+            ),
+            None,
+        )
+        .unwrap();
+    control
+        .execute_sql(
+            &format!(
+                "COPY (SELECT 999 AS v) TO '{}' (FORMAT PARQUET)",
+                v2_pq.display()
+            ),
+            None,
+        )
+        .unwrap();
+    control
+        .catalog
+        .register_parquet("race_t", vec![v1_pq.clone()])
+        .unwrap();
+
+    // Start a pool with 0 workers and a 1s provision timeout falling back locally so the
+    // query pauses between admission_plan (snapshot S1) and attempt execution (snapshot S2).
+    let _guard = control
+        .cluster
+        .start_pool(
+            PoolConfig {
+                min_workers: 0,
+                max_workers: 2,
+                scale_out_threshold_bytes: 1,
+                cold_scale_out_threshold_bytes: 1,
+                target_bytes_per_worker: 1,
+                provision_timeout_secs: 1,
+                local_fallback_on_timeout: true,
+                prewarm_enabled: false,
+                ..Default::default()
+            },
+            "http://127.0.0.1:0".into(),
+            Box::new(ManualProvisioner),
+        )
+        .unwrap();
+
+    let sql = "SELECT SUM(v) AS total FROM race_t";
+    let control_bg = control.clone();
+    let handle = std::thread::spawn(move || control_bg.execute_sql(sql, Some(10)).unwrap());
+
+    // Wait briefly so the worker thread finishes admission_plan on S1 and waits in the pool.
+    std::thread::sleep(Duration::from_millis(250));
+    control
+        .catalog
+        .register_parquet("race_t", vec![v2_pq.clone()])
+        .unwrap();
+
+    let res = handle.join().unwrap();
+    assert_eq!(res.rows, vec![vec![json!(999)]]);
+
+    // Switching back to S1 must NOT read a poisoned S2 result from Key(S1).
+    control
+        .catalog
+        .register_parquet("race_t", vec![v1_pq.clone()])
+        .unwrap();
+    let check = control.execute_sql(sql, Some(10)).unwrap();
+    assert_eq!(
+        check.rows,
+        vec![vec![json!(30)]],
+        "S2 execution after admission invalidation must never poison Key(S1)"
+    );
+}
+
+#[tokio::test]
+async fn result_cache_isolates_job_inputs_roles_policies_authorizer_and_information_schema() {
+    struct AllowAllAuthorizer;
+    impl goose_control::TableAuthorizer for AllowAllAuthorizer {
+        fn authorize(
+            &self,
+            _principal: &goose_io::auth::Principal,
+            _access: goose_control::TableAccess,
+            _resource: &goose_control::TableResource<'_>,
+        ) -> exn::Result<(), goose_control::ControlError> {
+            Ok(())
+        }
+    }
+
+    let control = ControlPlane::new(ControlPlaneConfig {
+        result_cache: ResultCacheConfig::enabled(),
+        ..Default::default()
+    });
+    control
+        .catalog
+        .register_custom_table("base_t", int_table("base_t", &[1, 2, 3]));
+
+    // 1. Two jobs with different `req.inputs` under the exact same alias must never collide.
+    let up_a = control
+        .jobs
+        .submit(control.clone(), JobRequest::sql("SELECT 11 AS x"))
+        .unwrap();
+    let up_a = control
+        .jobs
+        .wait(&up_a.job_id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(up_a.state, JobState::Succeeded);
+
+    let up_b = control
+        .jobs
+        .submit(control.clone(), JobRequest::sql("SELECT 22 AS x"))
+        .unwrap();
+    let up_b = control
+        .jobs
+        .wait(&up_b.job_id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(up_b.state, JobState::Succeeded);
+
+    let mut req_a = JobRequest::sql("SELECT SUM(x) AS s FROM cell_in");
+    req_a.inputs.insert("cell_in".into(), up_a.job_id.clone());
+    let down_a = control.jobs.submit(control.clone(), req_a).unwrap();
+    let down_a = control
+        .jobs
+        .wait(&down_a.job_id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(down_a.state, JobState::Succeeded);
+    let rows_a = control.jobs.page(&down_a, 0, 10).unwrap();
+    assert_eq!(rows_a, vec![vec![json!(11)]]);
+
+    let mut req_b = JobRequest::sql("SELECT SUM(x) AS s FROM cell_in");
+    req_b.inputs.insert("cell_in".into(), up_b.job_id.clone());
+    let down_b = control.jobs.submit(control.clone(), req_b).unwrap();
+    let down_b = control
+        .jobs
+        .wait(&down_b.job_id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(down_b.state, JobState::Succeeded);
+    let rows_b = control.jobs.page(&down_b, 0, 10).unwrap();
+    assert_eq!(
+        rows_b,
+        vec![vec![json!(22)]],
+        "job-private req.inputs under the same alias must bypass cache and never collide"
+    );
+
+    // 2. information_schema virtual tables always bypass the cache.
+    let hits_before_info = control.result_cache_stats().hits;
+    let info1 = control
+        .execute_sql(
+            "SELECT COUNT(*) AS c FROM information_schema.tables",
+            Some(10),
+        )
+        .unwrap();
+    control
+        .catalog
+        .register_custom_table("extra_t", int_table("extra_t", &[9]));
+    let info2 = control
+        .execute_sql(
+            "SELECT COUNT(*) AS c FROM information_schema.tables",
+            Some(10),
+        )
+        .unwrap();
+    assert_ne!(info1.rows, info2.rows);
+    assert_eq!(control.result_cache_stats().hits, hits_before_info);
+
+    // 3. Distinct principal roles must never share cache entries.
+    let mut role_a = control.clone();
+    let mut principal_a = (*role_a.principal_mut_for_test()).as_ref().clone();
+    principal_a.roles = vec!["analyst".into()];
+    *role_a.principal_mut_for_test() = Arc::new(principal_a);
+
+    let mut role_b = control.clone();
+    let mut principal_b = (*role_b.principal_mut_for_test()).as_ref().clone();
+    principal_b.roles = vec!["finance".into()];
+    *role_b.principal_mut_for_test() = Arc::new(principal_b);
+
+    let hits_roles = control.result_cache_stats().hits;
+    role_a
+        .execute_sql("SELECT SUM(id) AS s FROM base_t", Some(10))
+        .unwrap();
+    role_b
+        .execute_sql("SELECT SUM(id) AS s FROM base_t", Some(10))
+        .unwrap();
+    assert_eq!(
+        control.result_cache_stats().hits,
+        hits_roles,
+        "different principal roles must produce distinct cache keys"
+    );
+    role_a
+        .execute_sql("SELECT SUM(id) AS s FROM base_t", Some(10))
+        .unwrap();
+    assert_eq!(control.result_cache_stats().hits, hits_roles + 1);
+
+    // 4. Changing CatalogAccessPolicy invalidates / separates the cache domain.
+    let hits_policy = control.result_cache_stats().hits;
+    let mut rules = std::collections::BTreeMap::new();
+    rules.insert(
+        "lake".to_owned(),
+        goose_control::CatalogAccessRule {
+            public: false,
+            allow_roles: vec!["analyst".into()],
+            write_roles: Vec::new(),
+        },
+    );
+    control.set_access_policy(Some(goose_control::CatalogAccessPolicy::deny_by_default(
+        rules,
+    )));
+    role_a
+        .execute_sql("SELECT SUM(id) AS s FROM base_t", Some(10))
+        .unwrap();
+    assert_eq!(
+        control.result_cache_stats().hits,
+        hits_policy,
+        "changed CatalogAccessPolicy must not hit prior cache entries"
+    );
+
+    // 5. Custom TableAuthorizer strictly bypasses the cache.
+    let custom_auth = control
+        .clone()
+        .with_table_authorizer(Arc::new(AllowAllAuthorizer));
+    let hits_auth = control.result_cache_stats().hits;
+    let bypass_auth = control.result_cache_stats().bypasses;
+    custom_auth
+        .execute_sql("SELECT SUM(id) AS s FROM base_t", Some(10))
+        .unwrap();
+    custom_auth
+        .execute_sql("SELECT SUM(id) AS s FROM base_t", Some(10))
+        .unwrap();
+    assert_eq!(control.result_cache_stats().hits, hits_auth);
+    assert!(control.result_cache_stats().bypasses >= bypass_auth + 2);
+}
+
+#[test]
+fn result_cache_distinguishes_pinned_and_time_travel_iceberg_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        warehouse_dir: Some(dir.path().to_path_buf()),
+        warehouse_location: Some(dir.path().to_string_lossy().into_owned()),
+        result_cache: ResultCacheConfig::enabled(),
+        ..Default::default()
+    });
+
+    control
+        .execute_sql(
+            "CREATE TABLE ic_tt USING ICEBERG AS SELECT 10 AS v UNION ALL SELECT 15 AS v",
+            None,
+        )
+        .unwrap();
+    let s1 = control
+        .catalog
+        .get_table("ic_tt")
+        .unwrap()
+        .snapshot_id
+        .expect("initial snapshot id");
+
+    control
+        .execute_sql("INSERT INTO ic_tt SELECT 75 AS v", None)
+        .unwrap();
+    let s2 = control
+        .catalog
+        .get_table("ic_tt")
+        .unwrap()
+        .snapshot_id
+        .expect("second snapshot id");
+    assert_ne!(s1, s2);
+    let ic_location = control.catalog.get_table("ic_tt").unwrap().location;
+
+    // Register pinned at S1 -> 25 (miss then hit), then re-pin to S2 on the SAME metadata file ->
+    // 100.
+    control
+        .catalog
+        .register_iceberg_location("ic_pin", &ic_location, Some(s1), Default::default())
+        .unwrap();
+    let r_s1 = control
+        .execute_sql("SELECT SUM(v) AS total FROM ic_pin", Some(10))
+        .unwrap();
+    assert_eq!(r_s1.rows, vec![vec![json!(25)]]);
+    let hits = control.result_cache_stats().hits;
+    let r_s1_hit = control
+        .execute_sql("SELECT SUM(v) AS total FROM ic_pin", Some(10))
+        .unwrap();
+    assert_eq!(r_s1_hit.rows, vec![vec![json!(25)]]);
+    assert_eq!(control.result_cache_stats().hits, hits + 1);
+
+    control
+        .catalog
+        .register_iceberg_location("ic_pin", &ic_location, Some(s2), Default::default())
+        .unwrap();
+    let r_s2 = control
+        .execute_sql("SELECT SUM(v) AS total FROM ic_pin", Some(10))
+        .unwrap();
+    assert_eq!(
+        r_s2.rows,
+        vec![vec![json!(100)]],
+        "re-pinning to a different snapshot in the same Iceberg metadata file must not serve stale S1 result"
+    );
+    assert_eq!(control.result_cache_stats().hits, hits + 1);
+
+    // SQL time travel (VERSION AS OF) on two snapshots also produces distinct cached results.
+    let tt1 = control
+        .execute_sql(
+            &format!("SELECT SUM(v) AS total FROM ic_tt VERSION AS OF {s1}"),
+            Some(10),
+        )
+        .unwrap();
+    assert_eq!(tt1.rows, vec![vec![json!(25)]]);
+    let tt2 = control
+        .execute_sql(
+            &format!("SELECT SUM(v) AS total FROM ic_tt VERSION AS OF {s2}"),
+            Some(10),
+        )
+        .unwrap();
+    assert_eq!(tt2.rows, vec![vec![json!(100)]]);
+}
+
+#[test]
+fn result_cache_bypasses_nondeterministic_subqueries_and_handles_directory_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        warehouse_dir: Some(dir.path().to_path_buf()),
+        warehouse_location: Some(dir.path().to_string_lossy().into_owned()),
+        result_cache: ResultCacheConfig::enabled(),
+        ..Default::default()
+    });
+    control
+        .catalog
+        .register_custom_table("sub_t", int_table("sub_t", &[1, 2, 3, 4, 5]));
+
+    // 1. P1-5: Non-deterministic ScalarSubquery and EXISTS must bypass cache, including plan check.
+    let hits_sub = control.result_cache_stats().hits;
+    control
+        .execute_sql(
+            "SELECT COUNT(*) FROM sub_t WHERE id >= (SELECT CAST(RANDOM() * 1 AS BIGINT))",
+            Some(10),
+        )
+        .unwrap();
+    control
+        .execute_sql(
+            "SELECT COUNT(*) FROM sub_t WHERE id >= (SELECT CAST(RANDOM() * 1 AS BIGINT))",
+            Some(10),
+        )
+        .unwrap();
+    control
+        .execute_sql(
+            "SELECT COUNT(*) FROM sub_t WHERE EXISTS (SELECT 1 WHERE RANDOM() >= 0.0)",
+            Some(10),
+        )
+        .unwrap();
+    control
+        .execute_sql(
+            "SELECT COUNT(*) FROM sub_t WHERE EXISTS (SELECT 1 WHERE RANDOM() >= 0.0)",
+            Some(10),
+        )
+        .unwrap();
+    assert_eq!(control.result_cache_stats().hits, hits_sub);
+
+    let nondet_subplan = goose_ir::LogicalPlan::Project {
+        input: Box::new(goose_ir::LogicalPlan::Values {
+            schema: Schema::empty(),
+            rows: vec![vec![]],
+        }),
+        exprs: vec![Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::Random,
+            args: vec![],
+            data_type: DataType::Float64,
+        }],
+        schema: Schema::new(vec![Field::new("r", DataType::Float64, false)]),
+    };
+    let outer_plan = goose_ir::LogicalPlan::Filter {
+        input: Box::new(goose_ir::LogicalPlan::Values {
+            schema: Schema::new(vec![Field::new("id", DataType::Int64, false)]),
+            rows: vec![vec![ScalarValue::Int64(1)]],
+        }),
+        predicate: Expr::Exists {
+            subquery: Box::new(nondet_subplan),
+            negated: false,
+        },
+    };
+    assert!(
+        !goose_control::result_cache::plan_is_deterministic(&outer_plan),
+        "plan_is_deterministic must inspect nested subqueries"
+    );
+
+    // 2. P1-3: Local directory TextTableSource & glob TextTableSource bypass cache.
+    let csv_dir = dir.path().join("csv_ds");
+    std::fs::create_dir_all(&csv_dir).unwrap();
+    std::fs::write(csv_dir.join("a.csv"), "v\n10\n20\n").unwrap();
+    control
+        .catalog
+        .register_text_locations(
+            "csv_dir_t",
+            vec![csv_dir.to_string_lossy().into_owned()],
+            Default::default(),
+        )
+        .unwrap();
+    let hits_csv = control.result_cache_stats().hits;
+    control
+        .execute_sql("SELECT SUM(v) FROM csv_dir_t", Some(10))
+        .unwrap();
+    control
+        .execute_sql("SELECT SUM(v) FROM csv_dir_t", Some(10))
+        .unwrap();
+    assert_eq!(
+        control.result_cache_stats().hits,
+        hits_csv,
+        "directory TextTableSource must bypass cache"
+    );
+
+    control
+        .catalog
+        .register_text_locations(
+            "csv_glob_t",
+            vec![format!("{}/*.csv", csv_dir.display())],
+            Default::default(),
+        )
+        .unwrap();
+    control
+        .execute_sql("SELECT SUM(v) FROM csv_glob_t", Some(10))
+        .unwrap();
+    control
+        .execute_sql("SELECT SUM(v) FROM csv_glob_t", Some(10))
+        .unwrap();
+    assert_eq!(
+        control.result_cache_stats().hits,
+        hits_csv,
+        "glob TextTableSource must bypass cache"
+    );
+
+    // 3. P1-3: Externally adding a .goose file into a local directory invalidates/bypasses cache.
+    let goose_dir = dir.path().join("goose_ds");
+    let g_part2 = goose_dir.join("part2.goose");
+    control
+        .execute_sql(
+            &format!(
+                "CREATE TABLE goose_dir_t USING GOOSE LOCATION '{}' AS SELECT 10 AS v",
+                goose_dir.display()
+            ),
+            None,
+        )
+        .unwrap();
+    let g1 = control
+        .execute_sql("SELECT SUM(v) AS s FROM goose_dir_t", Some(10))
+        .unwrap();
+    assert_eq!(g1.rows, vec![vec![json!(10)]]);
+    let hits_g = control.result_cache_stats().hits;
+    let g2 = control
+        .execute_sql("SELECT SUM(v) AS s FROM goose_dir_t", Some(10))
+        .unwrap();
+    assert_eq!(g2.rows, vec![vec![json!(10)]]);
+    assert_eq!(control.result_cache_stats().hits, hits_g + 1);
+
+    // Drop a second .goose file into the directory externally: cache must NOT hit.
+    control
+        .execute_sql(
+            &format!(
+                "COPY (SELECT 25 AS v) TO '{}' (FORMAT GOOSE)",
+                g_part2.display()
+            ),
+            None,
+        )
+        .unwrap();
+    let hits_after_ext = control.result_cache_stats().hits;
+    control
+        .execute_sql("SELECT SUM(v) AS s FROM goose_dir_t", Some(10))
+        .unwrap();
+    assert_eq!(
+        control.result_cache_stats().hits,
+        hits_after_ext,
+        "externally added .goose file in directory must bypass stale cache entry"
+    );
+    // Inserting into the table refreshes the directory reader and caches the updated snapshot.
+    control
+        .execute_sql("INSERT INTO goose_dir_t SELECT 5 AS v", None)
+        .unwrap();
+    let g3 = control
+        .execute_sql("SELECT SUM(v) AS s FROM goose_dir_t", Some(10))
+        .unwrap();
+    assert_eq!(g3.rows, vec![vec![json!(40)]]);
+    let hits_new = control.result_cache_stats().hits;
+    let g4 = control
+        .execute_sql("SELECT SUM(v) AS s FROM goose_dir_t", Some(10))
+        .unwrap();
+    assert_eq!(g4.rows, vec![vec![json!(40)]]);
+    assert_eq!(control.result_cache_stats().hits, hits_new + 1);
+}
+
+#[test]
+fn partial_grant_recalculates_memory_to_fixed_point_and_demand_uses_worker_budget() {
+    const MIB: u64 = 1024 * 1024;
+
+    // 1. P1-1: Partial grant shrinks candidate set and recalculates per-worker memory to fixed
+    //    point.
+    let cluster = Arc::new(ClusterState::new(1));
+    let cfg = PoolConfig {
+        max_workers: 4,
+        slots_per_worker: 4,
+        scale_out_threshold_bytes: 1,
+        cold_scale_out_threshold_bytes: 1,
+        default_worker_memory_bytes: Some(100 * MIB),
+        provision_grace_secs: 0,
+        provision_timeout_secs: 2,
+        ..Default::default()
+    };
+    let guard = cluster
+        .start_pool(
+            cfg,
+            "http://127.0.0.1:0".into(),
+            Box::new(ManualProvisioner),
+        )
+        .unwrap();
+    let pool = guard.pool_for_test();
+    register_test_worker(&cluster, "w0", "127.0.0.1:19200", Some(100 * MIB));
+    register_test_worker(&cluster, "w1", "127.0.0.1:19201", Some(100 * MIB));
+    register_test_worker(&cluster, "w2", "127.0.0.1:19202", Some(100 * MIB));
+
+    // Occupy 45 MiB on w2 so it has 55 MiB free (fits 45 MiB at need=4, fails 60 MiB at width=3).
+    let hold_w2 = pool
+        .acquire_with_demand(
+            &cluster,
+            "hold_w2",
+            1,
+            10 * MIB,
+            &[],
+            45 * MIB,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+    let held_id = hold_w2.worker_ids()[0].clone();
+    assert_eq!(pool.worker_reserved_memory(&held_id), 45 * MIB);
+
+    // Request need=4 workers with 180 MiB total:
+    //   free = 3 workers (100, 100, 55 free) -> initial partial_mem = 60 MiB drops the 55-free
+    // worker   -> shrinks to 2 workers -> fixed-point recalculates partial_mem = 90 MiB/worker
+    // (not 60 MiB!).
+    let partial = pool
+        .acquire_with_demand(
+            &cluster,
+            "partial_q",
+            4,
+            180 * MIB,
+            &[],
+            180 * MIB,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+    let partial_ids = partial.worker_ids();
+    assert_eq!(partial_ids.len(), 2);
+    assert!(!partial_ids.contains(&held_id));
+    for wid in &partial_ids {
+        assert_eq!(
+            pool.worker_reserved_memory(wid),
+            90 * MIB,
+            "shrunk partial grant must reserve 180/2 = 90 MiB per worker at fixed point"
+        );
+    }
+    drop((partial, hold_w2));
+
+    // 2. P1-2: State::demand derives memory scale-out from worker-advertised budget when default is
+    //    None.
+    let cluster2 = Arc::new(ClusterState::new(1));
+    let cfg2 = PoolConfig {
+        max_workers: 4,
+        slots_per_worker: 4,
+        scale_out_threshold_bytes: 1,
+        cold_scale_out_threshold_bytes: 1,
+        default_worker_memory_bytes: None,
+        provision_grace_secs: 10,
+        provision_timeout_secs: 2,
+        ..Default::default()
+    };
+    let guard2 = cluster2
+        .start_pool(
+            cfg2,
+            "http://127.0.0.1:0".into(),
+            Box::new(ManualProvisioner),
+        )
+        .unwrap();
+    let pool2 = guard2.pool_for_test();
+    register_test_worker(&cluster2, "m0", "127.0.0.1:19210", Some(100 * MIB));
+
+    let active = pool2
+        .acquire_with_demand(
+            &cluster2,
+            "m_active",
+            1,
+            100 * MIB,
+            &[],
+            80 * MIB,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(pool2.worker_reserved_memory("m0"), 80 * MIB);
+
+    // Queue a second 80 MiB query while m0 only has 20 MiB left (total 160 MiB across 100 MiB
+    // worker).
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let pool2_bg = Arc::clone(pool2);
+    let cluster2_bg = Arc::clone(&cluster2);
+    let waiter = std::thread::spawn(move || {
+        let _ = pool2_bg.acquire_with_demand(
+            &cluster2_bg,
+            "m_pending",
+            1,
+            100 * MIB,
+            &[],
+            80 * MIB,
+            Some(&cancel_bg),
+            |_| Ok(()),
+        );
+    });
+
+    std::thread::sleep(Duration::from_millis(120));
+    let metrics = pool2.metrics_for(&cluster2, &cluster2.list_workers());
+    assert!(
+        metrics.plan.desired_workers >= 2,
+        "memory-saturated pool with worker-advertised budget must scale desired_workers >= 2 even when default_worker_memory_bytes is None: {:?}",
+        metrics.plan
+    );
+    cancel.store(true, Ordering::SeqCst);
+    drop(active);
+    waiter.join().unwrap();
 }

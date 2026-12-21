@@ -268,9 +268,17 @@ impl ControlPlane {
                 let (output, paths) = state.session.track_storage_commits(|session| {
                     session.execute_direct_ddl_or_metadata(direct, |_| None)
                 });
-                if let Some(name) = changed.as_ref().filter(|_| output.is_ok()) {
-                    // Registration stamps belong to the previous source.
-                    state.registrations.remove(name);
+                if output.is_ok() {
+                    if let Some(name) = changed.as_ref() {
+                        // Registration stamps belong to the previous source.
+                        state.registrations.remove(name);
+                    }
+                    if matches!(
+                        label,
+                        "CreateTable" | "DropTable" | "CreateView" | "DropView"
+                    ) {
+                        state.memory_epoch = state.memory_epoch.wrapping_add(1);
+                    }
                 }
                 drop(state);
                 if changed.is_some() {

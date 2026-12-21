@@ -877,7 +877,11 @@ fn pool_retries_evicted_read_at_same_capacity_and_never_replays_sink() {
         };
         let _guard = control
             .cluster
-            .start_pool(pool, "http://localhost".into(), Box::new(ManualProvisioner))
+            .start_pool(
+                pool.clone(),
+                "http://localhost".into(),
+                Box::new(ManualProvisioner),
+            )
             .unwrap();
         let mut workers = Vec::new();
         for i in 0..3 {
@@ -887,7 +891,6 @@ fn pool_retries_evicted_read_at_same_capacity_and_never_replays_sink() {
                 .unwrap();
             workers.push(worker);
         }
-        workers[0].stop();
         let path = dir.join("copy_out");
         let sql = if write {
             format!(
@@ -897,6 +900,20 @@ fn pool_retries_evicted_read_at_same_capacity_and_never_replays_sink() {
         } else {
             "SELECT COUNT(o_id) AS n FROM orders".into()
         };
+        let (_, demand) = control
+            .admission_plan_for_test(&sql, &pool, None, None)
+            .unwrap();
+        let preferred_id = _guard
+            .pool_for_test()
+            .select_workers_preview(&control.cluster, 1, &demand.affinity_keys, 0)
+            .into_iter()
+            .next()
+            .expect("at least one worker");
+        let preferred_idx: usize = preferred_id
+            .strip_prefix('w')
+            .and_then(|s| s.parse().ok())
+            .unwrap();
+        workers[preferred_idx].stop();
         let req = JobRequest {
             idempotency_key: Some("once".into()),
             result_mode: stream.then(|| "stream_arrow".into()),
@@ -927,7 +944,7 @@ fn pool_retries_evicted_read_at_same_capacity_and_never_replays_sink() {
                     .cluster
                     .list_workers()
                     .iter()
-                    .find(|w| w.worker_id == "w0")
+                    .find(|w| w.worker_id == preferred_id)
                     .unwrap()
                     .state,
                 goose_control::WorkerLifecycleState::Offline

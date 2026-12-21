@@ -277,18 +277,21 @@ impl ControlPlane {
             };
             let guards = lock_catalog();
             self.sync_adhoc_epoch()?;
-            let candidate = {
+            let (reused_admission, candidate) = {
                 let live = self.catalog.read_state();
                 match prepared {
                     // Admission already ran any data-dependent binding. Its own
                     // source snapshot is checked below, after worker acquisition.
-                    Some(admission)
-                        if matches!(&admission.prepared, PreparedStatement::Plan(p) if p.discovery_snapshot.is_some())
-                            || admission.valid_for(&live.session) =>
-                    {
-                        Some(admission.prepared)
+                    Some(admission) if matches!(&admission.prepared, PreparedStatement::Plan(p) if p.discovery_snapshot.is_some()) => {
+                        (false, Some(admission.prepared))
                     }
-                    _ => self.try_prepare_sql(sql, &live, PlanCapture::Trees, false)?,
+                    Some(admission) if admission.valid_for(&live) => {
+                        (true, Some(admission.prepared))
+                    }
+                    _ => (
+                        false,
+                        self.try_prepare_sql(sql, &live, PlanCapture::Trees, false)?,
+                    ),
                 }
             };
             let (_guards, prepared) = match candidate {
@@ -299,6 +302,7 @@ impl ControlPlane {
                     (lock_catalog(), prepared)
                 }
             };
+            let effective_cache_hint = if reused_admission { cache_hint } else { None };
             if let PreparedStatement::Plan(plan) = &prepared
                 && let Some(snapshot) = &plan.discovery_snapshot
             {
@@ -321,7 +325,7 @@ impl ControlPlane {
                 stage_create,
                 max_scan_bytes,
                 &evicted_workers,
-                cache_hint,
+                effective_cache_hint,
             )?;
             if let Some(update) = post_commit {
                 self.register_committed_sink(*update)?;
@@ -377,36 +381,22 @@ impl ControlPlane {
                 return result;
             };
             // Release catalog locks before admission so cold workers can synchronize.
-            let (prepared, demand) =
+            let (mut prepared, demand) =
                 self.admission_plan(sql, &pool.cfg, max_scan_bytes, cancel.clone())?;
-            // Check the snapshot-keyed result cache before leasing any distributed workers.
+            // Check the snapshot-keyed result cache completely lock-free before leasing any
+            // workers.
             let mut prechecked_cache: Option<Option<crate::result_cache::ResultCacheKey>> = None;
             if read_only
                 && self.result_cache.is_active()
                 && let PreparedStatement::Plan(plan) = &prepared.prepared
                 && plan.sink.is_none()
                 && plan.explain.is_none()
+                && plan.discovery_snapshot.is_none()
                 && !goose_vector::ScanByteBudget::current()
                     .remaining()
                     .is_some_and(|rem| plan.bytes > rem)
             {
-                let live = plan
-                    .discovery_snapshot
-                    .is_none()
-                    .then(|| self.catalog.read_state());
-                let state = plan
-                    .discovery_snapshot
-                    .as_deref()
-                    .or(live.as_deref())
-                    .expect("admission catalog");
-                let out_schema = plan.optimized.plan.schema();
-                let key = self.build_result_cache_key(
-                    sql,
-                    &plan.optimized.plan,
-                    &out_schema,
-                    state,
-                    &prepared.sources,
-                );
+                let key = prepared.cache_probe.take().and_then(|p| p.compute_key());
                 if let Some(cache_key) = key {
                     if let Some(cached) = self.result_cache.get(&cache_key) {
                         chosen_route = RoutingMode::LocalScaleUp;
@@ -578,7 +568,7 @@ impl ControlPlane {
                     let (_, retry_res) = acquire_fixed(
                         next,
                         None,
-                        prechecked_cache,
+                        None,
                         true,
                         err.code == ErrorCode::MemoryLimitExceeded,
                         &mut chosen_route,
@@ -645,22 +635,24 @@ impl ControlPlane {
         res
     }
 
-    fn build_result_cache_key(
+    pub(super) fn extract_result_cache_probe(
         &self,
         sql: &str,
         plan: &LogicalPlan,
         out_schema: &Schema,
         state: &catalog::CatalogState,
         catalog_snapshot: &std::collections::HashMap<String, Arc<dyn goose_io::TableSource>>,
-    ) -> Option<crate::result_cache::ResultCacheKey> {
+    ) -> Option<crate::result_cache::CacheProbe> {
         let tenant = self.tenant();
-        crate::result_cache::compute_cache_key(&crate::result_cache::CacheKeyContext {
+        crate::result_cache::extract_cache_probe(&crate::result_cache::CacheProbeContext {
             sql,
             plan,
             out_schema,
             tenant_id: tenant.id(),
             principal: &self.principal,
             caller: self.caller.as_ref(),
+            access_policy: self.access_policy(),
+            has_custom_authorizer: self.table_authorizer.is_some(),
             state,
             catalog_snapshot,
         })
@@ -968,6 +960,84 @@ impl ControlPlane {
             _ => 1,
         };
         let estimated_scan_bytes = prepared.bytes;
+        if max_scan_bytes.is_some_and(|cap| estimated_scan_bytes > cap) {
+            exn::bail!(ControlError::new(
+                ErrorCode::QuotaExceeded,
+                format!(
+                    "Estimated scan of {estimated_scan_bytes} bytes exceeds max_scan_bytes {}",
+                    max_scan_bytes.unwrap()
+                )
+            ));
+        }
+
+        // Resolve the cache key completely outside the CatalogState read lock so
+        // filesystem/object-store stamp probes never block concurrent catalog writers.
+        struct CacheCatalogStamp {
+            memory_epoch: u64,
+            adhoc_epoch: u64,
+            sources: std::collections::HashMap<String, Arc<dyn goose_io::TableSource>>,
+        }
+        let mut pre_resolved_cache_key: Option<crate::result_cache::ResultCacheKey> = None;
+        let mut cache_validation: Option<CacheCatalogStamp> = None;
+        let ambient_exceeded = goose_vector::ScanByteBudget::current()
+            .remaining()
+            .is_some_and(|rem| estimated_scan_bytes > rem);
+        if self.result_cache.is_active()
+            && prepared.sink.is_none()
+            && prepared.explain.is_none()
+            && !ambient_exceeded
+        {
+            match cache_hint {
+                Some(key) => {
+                    pre_resolved_cache_key = key;
+                }
+                None => {
+                    let (probe, validation) = {
+                        let live = prepared
+                            .discovery_snapshot
+                            .is_none()
+                            .then(|| self.catalog.read_state());
+                        let state = prepared
+                            .discovery_snapshot
+                            .as_deref()
+                            .or(live.as_deref())
+                            .expect("execution catalog");
+                        let pre_schema = prepared.optimized.plan.schema();
+                        let pre_catalog =
+                            self.catalog_for_plan(&state.session, &prepared.optimized.plan, false)?;
+                        let probe = self.extract_result_cache_probe(
+                            sql,
+                            &prepared.optimized.plan,
+                            &pre_schema,
+                            state,
+                            &pre_catalog,
+                        );
+                        let validation = CacheCatalogStamp {
+                            memory_epoch: state.memory_epoch,
+                            adhoc_epoch: state.adhoc_epoch,
+                            sources: pre_catalog,
+                        };
+                        (probe, validation)
+                    };
+                    if let Some(key) = probe.and_then(|p| p.compute_key()) {
+                        if let Some(cached) = self.result_cache.get(&key) {
+                            *chosen_route = RoutingMode::LocalScaleUp;
+                            return Ok((
+                                self.finish_cached_response(
+                                    query_id, &cached, max_rows, t0, track_job,
+                                )?,
+                                None,
+                            ));
+                        }
+                        pre_resolved_cache_key = Some(key);
+                        cache_validation = Some(validation);
+                    } else {
+                        self.result_cache.record_bypass();
+                    }
+                }
+            }
+        }
+
         let (
             explain_mode,
             logical_tree,
@@ -998,6 +1068,19 @@ impl ControlPlane {
                 .or(live.as_deref())
                 .expect("execution catalog");
             let guard = &state.session;
+            let resolved_cache_key = match (pre_resolved_cache_key, cache_validation) {
+                (Some(key), Some(stamp)) => {
+                    let effective = guard.effective_catalog();
+                    let still_valid = state.memory_epoch == stamp.memory_epoch
+                        && state.adhoc_epoch == stamp.adhoc_epoch
+                        && stamp.sources.iter().all(|(name, src)| {
+                            effective.get(name).is_some_and(|cur| Arc::ptr_eq(cur, src))
+                        });
+                    still_valid.then_some(key)
+                }
+                (key, None) => key,
+                (None, Some(_)) => None,
+            };
             let PreparedSql {
                 admission_trace,
                 discovery_snapshot: _,
@@ -1013,15 +1096,6 @@ impl ControlPlane {
             let routing_sink = sink
                 .as_deref()
                 .filter(|spec| spec.format != SinkFormat::Memory);
-            if max_scan_bytes.is_some_and(|cap| est_bytes > cap) {
-                exn::bail!(ControlError::new(
-                    ErrorCode::QuotaExceeded,
-                    format!(
-                        "Estimated scan of {est_bytes} bytes exceeds max_scan_bytes {}",
-                        max_scan_bytes.unwrap()
-                    )
-                ));
-            }
             if self.mode == "serve"
                 && sink
                     .as_ref()
@@ -1029,42 +1103,6 @@ impl ControlPlane {
                 && !dry_run
             {
                 exn::bail!(stateless_temp_error());
-            }
-
-            let mut resolved_cache_key: Option<crate::result_cache::ResultCacheKey> = None;
-            let ambient_exceeded = goose_vector::ScanByteBudget::current()
-                .remaining()
-                .is_some_and(|rem| est_bytes > rem);
-            if self.result_cache.is_active()
-                && sink.is_none()
-                && explain_mode.is_none()
-                && !ambient_exceeded
-            {
-                match cache_hint {
-                    Some(key) => {
-                        resolved_cache_key = key;
-                    }
-                    None => {
-                        let pre_schema = plan.schema();
-                        let pre_catalog = self.catalog_for_plan(guard, plan, false)?;
-                        if let Some(key) =
-                            self.build_result_cache_key(sql, plan, &pre_schema, state, &pre_catalog)
-                        {
-                            if let Some(cached) = self.result_cache.get(&key) {
-                                *chosen_route = RoutingMode::LocalScaleUp;
-                                return Ok((
-                                    self.finish_cached_response(
-                                        query_id, &cached, max_rows, t0, track_job,
-                                    )?,
-                                    None,
-                                ));
-                            }
-                            resolved_cache_key = Some(key);
-                        } else {
-                            self.result_cache.record_bypass();
-                        }
-                    }
-                }
             }
 
             let admission_trace = admission_trace.map(std::cell::RefCell::new);
