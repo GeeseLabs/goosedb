@@ -303,7 +303,6 @@ pub struct ReplSection {
     pub show_types: Option<bool>,
     pub max_col_width: Option<usize>,
     pub float_digits: Option<usize>,
-    pub pager: Option<PagerMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, clap::ValueEnum)]
@@ -360,36 +359,6 @@ impl ExpandedMode {
             Self::Off => "off",
             Self::On => "on",
             Self::Auto => "auto",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum PagerMode {
-    #[default]
-    Off,
-    Auto,
-    On,
-}
-
-impl<'de> Deserialize<'de> for PagerMode {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(d)?;
-        Self::parse(&text).map_err(|_| serde::de::Error::custom("invalid pager mode"))
-    }
-}
-
-impl PagerMode {
-    pub fn parse(value: &str) -> exn::Result<Self, CliError> {
-        <Self as clap::ValueEnum>::from_str(value, true)
-            .map_err(|_| CliError::invalid_arg("pager expects off, auto, or on").into())
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Auto => "auto",
-            Self::On => "on",
         }
     }
 }
@@ -461,13 +430,13 @@ pub struct ServerSection {
     pub state_uri: Option<String>,
     pub job_store_tier: Option<String>,
     pub worker_transport: Option<WorkerTransportArg>,
-    pub default_timeout_secs: Option<DurationSecs>,
+    pub default_timeout: Option<DurationSecs>,
     pub default_max_scan: Option<ByteSize>,
     pub max_cell_input_rows: Option<usize>,
-    pub max_cell_input_bytes: Option<ByteSize>,
+    pub max_cell_input: Option<ByteSize>,
     pub notebooks_dir: Option<PathBuf>,
-    pub drain_timeout_secs: Option<DurationSecs>,
-    pub idle_exit_secs: Option<DurationSecs>,
+    pub drain_timeout: Option<DurationSecs>,
+    pub idle_exit: Option<DurationSecs>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -526,7 +495,7 @@ pub struct PoolSection {
     pub provisioner: Option<ProvisionerKind>,
     pub min_workers: Option<usize>,
     pub max_workers: Option<usize>,
-    pub idle_ttl_secs: Option<DurationSecs>,
+    pub idle_ttl: Option<DurationSecs>,
     pub scale_out_threshold: Option<ByteSize>,
     pub max_local_scan: Option<ByteSize>,
     pub provisioner_webhook: Option<String>,

@@ -95,7 +95,7 @@ spec:
             - "/etc/goose-auth/cluster-token"
             - "--scratch-dir"
             - "/scratch"
-            - "--idle-exit-secs"
+            - "--idle-exit"
             - "120"
             - "--id"
             - "$(POD_NAME)"

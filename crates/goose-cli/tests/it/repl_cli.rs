@@ -1092,14 +1092,14 @@ fn ux_eval_polish_drop_view_if_exists_repl_hints_and_online_check() {
         .unwrap();
     let typo_out = typo.wait_with_output().unwrap();
     let typo_err = String::from_utf8_lossy(&typo_out.stderr);
-    assert!(typo_err.contains("Did you mean '.mode'?"), "{typo_err}");
+    assert!(typo_err.contains("Did you mean '.format'?"), "{typo_err}");
 
-    // 3. `goose config show` includes repl.expanded and repl.pager.
+    // 3. `goose config show` includes repl.expanded and omits removed repl.pager.
     let cfg_show = command(&home.0).args(["config", "show"]).output().unwrap();
     assert!(cfg_show.status.success());
     let cfg_stdout = String::from_utf8_lossy(&cfg_show.stdout);
     assert!(cfg_stdout.contains("repl.expanded ="), "{cfg_stdout}");
-    assert!(cfg_stdout.contains("repl.pager ="), "{cfg_stdout}");
+    assert!(!cfg_stdout.contains("repl.pager"), "{cfg_stdout}");
 
     // 4. `--profile` without Goosefile gives an actionable hint.
     let no_gf = command(&home.0)

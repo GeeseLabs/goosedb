@@ -37,7 +37,7 @@ fn help_lists_backslash_question_and_expanded_terminator() {
 #[test]
 fn every_command_spec_and_alias_resolves_through_registry_help() {
     assert!(!COMMANDS.is_empty());
-    assert_eq!(SETTINGS.len(), 18);
+    assert_eq!(SETTINGS.len(), 17);
     for spec in COMMANDS {
         // Canonical name lookup + help
         assert_eq!(lookup_command(spec.name).map(|s| s.id), Some(spec.id));

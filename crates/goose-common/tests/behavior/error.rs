@@ -29,6 +29,7 @@ fn error_code_roundtrip_http() {
         (ErrorCode::QuotaExceeded, 16, 429),
         (ErrorCode::Timeout, 17, 504),
         (ErrorCode::InvalidRequest, 18, 400),
+        (ErrorCode::Conflict, 19, 409),
         (ErrorCode::CasConflict, 8, 409),
         (ErrorCode::Cancelled, 9, 409),
         (ErrorCode::MemoryLimitExceeded, 10, 507),
@@ -44,7 +45,7 @@ fn error_code_roundtrip_http() {
         assert_eq!(ErrorCode::from_str_name(code.as_str()), Some(code));
     }
     assert_eq!(ErrorCode::from_u8(0), None);
-    assert_eq!(ErrorCode::from_u8(19), None);
+    assert_eq!(ErrorCode::from_u8(20), None);
     assert_eq!(
         IrError::ambiguous_column("x").code(),
         ErrorCode::AmbiguousColumn
@@ -85,6 +86,10 @@ fn error_category_and_retryability_cover_all_codes() {
     assert!(!ErrorCode::MemoryLimitExceeded.is_retryable());
     assert_eq!(ErrorCode::CasConflict.category(), ErrorCategory::Transient);
     assert!(ErrorCode::CasConflict.is_retryable());
+    assert_eq!(ErrorCode::Conflict.category(), ErrorCategory::User);
+    assert_eq!(ErrorCode::Conflict.as_str(), "conflict");
+    assert_eq!(ErrorCode::Conflict.http_status(), 409);
+    assert!(!ErrorCode::Conflict.is_retryable());
     assert_eq!(ErrorCode::Transport.category(), ErrorCategory::Transient);
     assert!(ErrorCode::Transport.is_retryable());
     assert_eq!(ErrorCode::Cancelled.category(), ErrorCategory::Transient);

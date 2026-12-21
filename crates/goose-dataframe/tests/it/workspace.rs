@@ -258,7 +258,7 @@ fn scan_ceiling_applies_to_view_execution() {
         goose_io::open_any_location("events", path.to_str().unwrap(), Default::default()).unwrap();
     ctx.register_table("events", source);
     ctx.apply_workspace(
-        &spec("limits: {max_scan_bytes: 8}\nviews: {v: {sql: 'select * from events'}}"),
+        &spec("limits: {max_scan: 8}\nviews: {v: {sql: 'select * from events'}}"),
         TrustedHost,
     )
     .unwrap();
@@ -1017,7 +1017,7 @@ fn workspace_scans_debit_configured_host_and_each_distinct_caller_once() {
             goose_io::open_any_location("events", path.to_str().unwrap(), Default::default())
                 .unwrap();
         ctx.register_table("events", source);
-        ctx.apply_workspace(&spec("limits: {max_scan_bytes: 4000}"), TrustedHost)
+        ctx.apply_workspace(&spec("limits: {max_scan: 4000}"), TrustedHost)
             .unwrap();
         let ambient = ScanByteBudget::tracked(Some(7000));
         let _scope = match caller {
@@ -1302,7 +1302,7 @@ fn csv_scan_context(path: &Path, host: ScanByteBudget) -> SessionContext {
         goose_io::open_any_location("events", path.to_str().unwrap(), Default::default()).unwrap(),
     );
     ctx.apply_workspace(
-        &spec("limits: {max_scan_bytes: 4000}\nviews: {v: {sql: 'SELECT * FROM events'}}"),
+        &spec("limits: {max_scan: 4000}\nviews: {v: {sql: 'SELECT * FROM events'}}"),
         TrustedHost,
     )
     .unwrap();
@@ -1680,7 +1680,7 @@ fn external_scan_bytes_are_enforced_locally_and_on_tcp_workers() {
                     ..Default::default()
                 });
                 ctx.apply_workspace(&spec(&format!(
-                    "limits: {{max_scan_bytes: {limit}}}\ntables: {{events: {{uri: '{}/events.{format}', format: {format}}}}}\nviews: {{v: {{sql: 'SELECT * FROM events'}}}}",
+                    "limits: {{max_scan: {limit}}}\ntables: {{events: {{uri: '{}/events.{format}', format: {format}}}}}\nviews: {{v: {{sql: 'SELECT * FROM events'}}}}",
                     root.display()
                 )), TrustedHost).unwrap();
                 if limit == 4 || remote_limit.is_some() {
@@ -2078,7 +2078,7 @@ fn header_only_csv_files_are_charged_once_locally_and_on_workers() {
                     ..Default::default()
                 });
                 ctx.apply_workspace(&spec(&format!(
-                    "limits: {{max_scan_bytes: {limit}}}\ntables: {{events: {{uri: ['{0}/small.csv', '{0}/header.csv'], format: csv}}}}",
+                    "limits: {{max_scan: {limit}}}\ntables: {{events: {{uri: ['{0}/small.csv', '{0}/header.csv'], format: csv}}}}",
                     dir.path().display()
                 )), TrustedHost).unwrap();
                 let sql = "SELECT sum(id) FROM events";
@@ -2109,10 +2109,14 @@ fn two_workers_scan_csv_at_the_exact_byte_ceiling() {
             scan_byte_budget: budget.clone(),
             ..Default::default()
         });
-        ctx.apply_workspace(&spec(&format!(
-            "limits: {{max_scan_bytes: 3000003}}\ntables: {{events: {{uri: '{}', format: csv}}}}",
-            path.display()
-        )), TrustedHost).unwrap();
+        ctx.apply_workspace(
+            &spec(&format!(
+                "limits: {{max_scan: 3000003}}\ntables: {{events: {{uri: '{}', format: csv}}}}",
+                path.display()
+            )),
+            TrustedHost,
+        )
+        .unwrap();
         for round in 1..=5 {
             assert_eq!(
                 first(&mut ctx, "SELECT sum(id) FROM events"),

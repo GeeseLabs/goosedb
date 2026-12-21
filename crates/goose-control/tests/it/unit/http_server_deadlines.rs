@@ -618,8 +618,122 @@ async fn coordinator_affinity_is_checked_before_accessing_job_ids() {
         r.headers
             .insert("x-goose-coordinator-id".into(), "other".into());
         r.body = body;
-        assert_eq!(test_request(r, &control).await.status, 409);
+        let resp = test_request(r, &control).await;
+        assert_eq!(resp.status, 409);
+        let parsed: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(parsed["error"]["code"], "conflict", "{parsed}");
+        assert_eq!(parsed["error"]["retryable"], false, "{parsed}");
     }
+}
+
+#[tokio::test]
+async fn http_409_conflict_404_not_found_and_canonical_sql_types_are_consistent() {
+    let control = ControlPlane::new(Default::default());
+
+    // 1. Inactive autoscaler returns 409 with code="conflict", retryable=false.
+    let autoscaler = test_request(req("GET", "/api/v1/cluster/autoscaler"), &control).await;
+    assert_eq!(autoscaler.status, 409);
+    let body: serde_json::Value = serde_json::from_slice(&autoscaler.body).unwrap();
+    assert_eq!(body["error"]["code"], "conflict", "{body}");
+    assert_eq!(body["error"]["retryable"], false, "{body}");
+
+    // 2. Unknown worker (GET slots & PATCH drain) and disabled notebooks return 404
+    //    code="not_found".
+    let unknown_worker = test_request(req("GET", "/api/v1/workers/missing-w"), &control).await;
+    assert_eq!(unknown_worker.status, 404);
+    let body: serde_json::Value = serde_json::from_slice(&unknown_worker.body).unwrap();
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+
+    let mut patch_unknown = req("PATCH", "/api/v1/workers/missing-w");
+    patch_unknown.body = br#"{"state":"draining"}"#.to_vec();
+    let patch_resp = test_request(patch_unknown, &control).await;
+    assert_eq!(patch_resp.status, 404);
+    let body: serde_json::Value = serde_json::from_slice(&patch_resp.body).unwrap();
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+
+    let disabled_nb = test_request(req("GET", "/api/v1/notebooks/demo.goose.sql"), &control).await;
+    assert_eq!(disabled_nb.status, 404);
+    let body: serde_json::Value = serde_json::from_slice(&disabled_nb.body).unwrap();
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+
+    // 3. Canonical SQL types across JobRecord.schema, GET /api/v1/tables/{name}, and /sample.
+    let typed_schema = goose_ir::Schema::new(vec![
+        goose_ir::Field::new("id", goose_ir::DataType::Int64, false),
+        goose_ir::Field::new("name", goose_ir::DataType::Utf8, false),
+        goose_ir::Field::new("score", goose_ir::DataType::Float64, false),
+        goose_ir::Field::new("cnt", goose_ir::DataType::Int32, false),
+    ]);
+    let batch = goose_vector::RowVector::new(
+        std::sync::Arc::new(typed_schema.clone()),
+        vec![
+            goose_vector::Vector::from_scalars(
+                &goose_ir::DataType::Int64,
+                &[goose_ir::ScalarValue::Int64(1)],
+            )
+            .unwrap(),
+            goose_vector::Vector::from_scalars(
+                &goose_ir::DataType::Utf8,
+                &[goose_ir::ScalarValue::Utf8("abc".into())],
+            )
+            .unwrap(),
+            goose_vector::Vector::from_scalars(
+                &goose_ir::DataType::Float64,
+                &[goose_ir::ScalarValue::Float64(1.5)],
+            )
+            .unwrap(),
+            goose_vector::Vector::from_scalars(
+                &goose_ir::DataType::Int32,
+                &[goose_ir::ScalarValue::Int32(2)],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    control.catalog.register_custom_table(
+        "typed_t",
+        std::sync::Arc::new(goose_io::MemoryTableSource::new(
+            "typed_t",
+            typed_schema,
+            vec![batch],
+        )),
+    );
+
+    let mut query_job = req("POST", "/api/v1/jobs");
+    query_job.body =
+        br#"{"sql":"SELECT id, name, score, cnt FROM typed_t","wait_ms":5000}"#.to_vec();
+    let job_resp = test_request(query_job, &control).await;
+    assert_eq!(job_resp.status, 200);
+    let job_json: serde_json::Value = serde_json::from_slice(&job_resp.body).unwrap();
+    assert_eq!(job_json["state"], "SUCCEEDED", "{job_json}");
+    let job_types: Vec<&str> = job_json["schema"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["data_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(job_types, vec!["BIGINT", "VARCHAR", "DOUBLE", "INTEGER"]);
+
+    let desc_resp = test_request(req("GET", "/api/v1/tables/typed_t"), &control).await;
+    assert_eq!(desc_resp.status, 200);
+    let desc_json: serde_json::Value = serde_json::from_slice(&desc_resp.body).unwrap();
+    let desc_types: Vec<&str> = desc_json["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["data_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(desc_types, vec!["BIGINT", "VARCHAR", "DOUBLE", "INTEGER"]);
+
+    let sample_resp = test_request(req("GET", "/api/v1/tables/typed_t/sample"), &control).await;
+    assert_eq!(sample_resp.status, 200);
+    let sample_json: serde_json::Value = serde_json::from_slice(&sample_resp.body).unwrap();
+    let sample_types: Vec<&str> = sample_json["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(sample_types, vec!["BIGINT", "VARCHAR", "DOUBLE", "INTEGER"]);
 }
 
 #[tokio::test]

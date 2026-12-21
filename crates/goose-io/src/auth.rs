@@ -35,11 +35,67 @@ use serde_json::Value;
 
 use crate::error::IoError;
 
+fn deserialize_opt_byte_size<'de, D>(de: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(value) = Option::<Value>::deserialize(de)? else {
+        return Ok(None);
+    };
+    let parsed = match value {
+        Value::Number(n) => n.as_u64(),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                None
+            } else {
+                trimmed
+                    .parse::<bsize::BSize64>()
+                    .ok()
+                    .map(bsize::BSize64::bytes)
+            }
+        }
+        _ => None,
+    };
+    parsed.map(Some).ok_or_else(|| {
+        serde::de::Error::custom(
+            "invalid byte size; expected integer bytes or a size such as 512MiB",
+        )
+    })
+}
+
+fn deserialize_opt_duration_ms<'de, D>(de: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(value) = Option::<Value>::deserialize(de)? else {
+        return Ok(None);
+    };
+    let parsed = match value {
+        Value::Number(n) => n.as_u64(),
+        Value::String(text) => goose_ir::DurationSpec::parse_millis(&text)
+            .ok()
+            .and_then(goose_ir::DurationSpec::checked_millis),
+        _ => None,
+    };
+    parsed.map(Some).ok_or_else(|| {
+        serde::de::Error::custom(
+            "invalid duration; expected integer milliseconds or a duration such as 500ms, 30s, or 5m",
+        )
+    })
+}
+
 #[derive(Default, Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PrincipalQuota {
+    #[serde(rename = "max_memory", deserialize_with = "deserialize_opt_byte_size")]
     pub max_memory_bytes: Option<u64>,
+    #[serde(
+        rename = "max_timeout",
+        deserialize_with = "deserialize_opt_duration_ms"
+    )]
     pub max_timeout_ms: Option<u64>,
+    #[serde(rename = "max_scan", deserialize_with = "deserialize_opt_byte_size")]
     pub max_scan_bytes: Option<u64>,
     pub max_concurrency: Option<u32>,
 }

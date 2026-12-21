@@ -53,7 +53,10 @@ pub struct RecordBatchStream {
 
 type SourceCatalog = HashMap<String, Arc<dyn TableSource>>;
 
+type LazyStreamStart = Box<dyn FnOnce() -> exn::Result<RecordBatchStream, DataFrameError> + Send>;
+
 enum RecordBatchSource {
+    Lazy(Option<LazyStreamStart>),
     Pull(goose_exec::PhysicalPlanStream),
     Distributed(DistributedPull),
     Collected {
@@ -103,6 +106,16 @@ impl Iterator for DistributedPull {
 }
 
 impl RecordBatchStream {
+    pub(crate) fn lazy(
+        schema: Schema,
+        start: impl FnOnce() -> exn::Result<Self, DataFrameError> + Send + 'static,
+    ) -> Self {
+        Self {
+            schema,
+            batches: RecordBatchSource::Lazy(Some(Box::new(start))),
+        }
+    }
+
     pub(crate) fn pull(schema: Schema, stream: goose_exec::PhysicalPlanStream) -> Self {
         Self {
             schema,
@@ -184,6 +197,7 @@ impl RecordBatchStream {
     /// Returns the profile after the result has been consumed to completion.
     pub fn profile(&self) -> Option<&ExecutionProfile> {
         match &self.batches {
+            RecordBatchSource::Lazy(_) => None,
             RecordBatchSource::Distributed(stream) => stream.profile.as_deref(),
             RecordBatchSource::Pull(stream) => stream.profile(),
             RecordBatchSource::Collected { batches, profile } if batches.as_slice().is_empty() => {
@@ -198,7 +212,15 @@ impl Iterator for RecordBatchStream {
     type Item = exn::Result<RowVector, DataFrameError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let RecordBatchSource::Lazy(starter) = &mut self.batches {
+            let start = starter.take()?;
+            match start() {
+                Ok(stream) => self.batches = stream.batches,
+                Err(error) => return Some(Err(error)),
+            }
+        }
         match &mut self.batches {
+            RecordBatchSource::Lazy(_) => None,
             RecordBatchSource::Distributed(stream) => stream.next(),
             RecordBatchSource::Pull(stream) => stream
                 .next()
@@ -380,6 +402,32 @@ impl PlannedQuery<'_> {
             self.ctx
                 .execute_physical_with_catalog(config, &phys, catalog)
         })
+    }
+
+    /// Optimizes and physically plans the query immediately, deferring execution startup
+    /// (and background producer threads) until the returned stream is first polled.
+    pub(crate) fn prepare_lazy_stream(self) -> exn::Result<RecordBatchStream, DataFrameError> {
+        let _context = self.ctx.enter_context();
+        let (exec_config, schema, physical, catalog) =
+            self.ctx.with_execution_config(None, |config| {
+                let (opt, mut memo) = self.ctx.optimize_owned_plan_with_memo(self.plan)?;
+                let schema = opt.schema();
+                let (physical, catalog) = self
+                    .ctx
+                    .plan_optimized_with_sink_and_memo(&opt, None, &mut memo, false)?;
+                Ok((config.clone(), schema, physical, catalog))
+            })?;
+        let mut exec_ctx = self.ctx.fork();
+        exec_ctx.cancel_flag = self.ctx.cancel_flag.clone();
+        exec_ctx.query_pool = self.ctx.query_pool.clone();
+        exec_ctx.config = exec_config;
+        let exec_schema = schema.clone();
+        Ok(RecordBatchStream::lazy(schema, move || {
+            let _context = exec_ctx.enter_context();
+            let _deadline = exec_ctx.config.query_deadline.enter();
+            let _budget = exec_ctx.config.scan_byte_budget.enter();
+            exec_ctx.execute_physical_stream(&exec_ctx.config, physical, exec_schema, catalog)
+        }))
     }
 
     /// Executes the query and pulls output batches from the physical plan.

@@ -325,6 +325,102 @@ impl OutputFile {
     }
 }
 
+pub(crate) enum ScriptEntry {
+    Meta(String),
+    Sql {
+        range: std::ops::Range<usize>,
+        expanded: bool,
+    },
+}
+
+/// Splits a script into ordered dot-command lines and SQL statements, preserving exact byte
+/// ranges into `script` for SQL statements so error diagnostics point at the source file.
+pub(crate) fn split_script_entries(script: &str) -> Vec<ScriptEntry> {
+    let mut entries = Vec::new();
+    let mut pending_start: Option<usize> = None;
+    let mut pos = 0usize;
+    let total_len = script.len();
+    for line in script.split_inclusive('\n') {
+        let line_start = pos;
+        pos += line.len();
+        let eof = pos == total_len;
+        if pending_start.is_none() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("--") {
+                continue;
+            }
+            if registry::is_meta(trimmed) {
+                entries.push(ScriptEntry::Meta(trimmed.to_owned()));
+                continue;
+            }
+            pending_start = Some(line_start);
+        }
+        let start = pending_start.unwrap();
+        let mut cursor = start;
+        let window = &script[cursor..pos];
+        if crate::workspace::is_declaration(window) {
+            let consumed = lexer::declaration_prefix(window, eof);
+            if consumed > 0 {
+                let raw = &script[cursor..cursor + consumed];
+                let lead = raw.len() - raw.trim_start().len();
+                let trim_len = raw.trim().len();
+                if trim_len > 0 {
+                    entries.push(ScriptEntry::Sql {
+                        range: cursor + lead..cursor + lead + trim_len,
+                        expanded: false,
+                    });
+                }
+                cursor += consumed;
+            }
+        }
+        if cursor == start || !crate::workspace::is_declaration(&script[cursor..pos]) {
+            let rest = &script[cursor..pos];
+            if lexer::ends_with_expanded_terminator(rest) {
+                let lead = rest.len() - rest.trim_start().len();
+                let trimmed = rest.trim();
+                let (sql, _) = lexer::strip_expanded_terminator(trimmed);
+                let sql_len = sql.trim_end().len();
+                if sql_len > 0 {
+                    entries.push(ScriptEntry::Sql {
+                        range: cursor + lead..cursor + lead + sql_len,
+                        expanded: true,
+                    });
+                }
+                cursor = pos;
+            } else {
+                let (stmts, consumed) = split_sql_prefix(rest, eof);
+                if consumed > 0 {
+                    let consumed_slice = &script[cursor..cursor + consumed];
+                    for range in split_sql_statement_ranges(consumed_slice) {
+                        entries.push(ScriptEntry::Sql {
+                            range: cursor + range.start..cursor + range.end,
+                            expanded: false,
+                        });
+                    }
+                    let _ = stmts;
+                    cursor += consumed;
+                }
+            }
+        }
+        let remaining = &script[cursor..pos];
+        if remaining.trim().is_empty() {
+            pending_start = None;
+        } else {
+            pending_start = Some(cursor);
+        }
+    }
+    if let Some(start) = pending_start {
+        let rest = &script[start..total_len];
+        for slice in lexer::split_statements(rest) {
+            entries.push(ScriptEntry::Sql {
+                range: start + slice.range.start..start + slice.range.end,
+                expanded: slice.expanded,
+            });
+        }
+    }
+    entries
+}
+
 pub struct Session {
     pub(crate) settings: ReplSettings,
     pub(crate) history_path: Option<PathBuf>,
@@ -340,6 +436,41 @@ impl Session {
             output: None,
             once: None,
         }
+    }
+
+    /// Writes `output` to the active `.once` or `.output` file when output redirection is active,
+    /// returning the destination path so callers (e.g. TUI) can report the write instead of
+    /// rendering an inline table.
+    pub(crate) fn write_output_if_redirected(
+        &mut self,
+        output: &crate::output::QueryOutput,
+        render_opts: &RenderOptions,
+        explain: bool,
+        profile: bool,
+    ) -> exn::Result<Option<PathBuf>, CliError> {
+        let mut once = self.once.take();
+        let Some(file) = once.as_mut().or(self.output.as_mut()) else {
+            return Ok(None);
+        };
+        let mut opts = render_opts.clone();
+        opts.terminal = false;
+        opts.color = false;
+        opts.agent_table = false;
+        let path = file.path.clone();
+        with_buffer(&mut file.file, |out| {
+            let mut sink = io::sink();
+            crate::output::render_sql_output(output, &opts, explain, profile, out, &mut sink)
+                .map_err(|err| output_error(err).into())
+        })
+        .map_err(|error| {
+            if error.is_output_error() {
+                let message = format!("{error} ({})", path.display());
+                error.raise(CliError::transport(message))
+            } else {
+                error
+            }
+        })?;
+        Ok(Some(path))
     }
 
     pub fn execute(
@@ -543,9 +674,6 @@ impl Session {
                     self.dispatch_setting("expanded", value, output, history)?;
                 }
             }
-            registry::CommandId::Pager => {
-                self.dispatch_setting("pager", value, output, history)?;
-            }
             registry::CommandId::NullValue => {
                 self.dispatch_setting("null_value", value, output, history)?;
             }
@@ -663,20 +791,29 @@ impl Session {
                 }
                 let path = registry::expand_path(value);
                 let script = read_script(&path)?;
-                for slice in lexer::split_statements(&script) {
-                    let saved_expanded = self.settings.render.expanded;
-                    if slice.expanded {
-                        self.settings.render.expanded = crate::config::ExpandedMode::On;
+                for entry in split_script_entries(&script) {
+                    match entry {
+                        ScriptEntry::Meta(line) => {
+                            if self.submit(&line, output, history, execute)? {
+                                return Ok(true);
+                            }
+                        }
+                        ScriptEntry::Sql { range, expanded } => {
+                            let saved_expanded = self.settings.render.expanded;
+                            if expanded {
+                                self.settings.render.expanded = crate::config::ExpandedMode::On;
+                            }
+                            let result = self.execute_statement(
+                                &script,
+                                range,
+                                &path.to_string_lossy(),
+                                output,
+                                execute,
+                            );
+                            self.settings.render.expanded = saved_expanded;
+                            result?;
+                        }
                     }
-                    let result = self.execute_statement(
-                        &script,
-                        slice.range,
-                        &path.to_string_lossy(),
-                        output,
-                        execute,
-                    );
-                    self.settings.render.expanded = saved_expanded;
-                    result?;
                 }
             }
             registry::CommandId::Clear => {

@@ -24,7 +24,7 @@ use tempfile::tempdir;
 
 const WORKSPACE: &str = r#"version: 1
 defaults: {catalog: lake, timezone: UTC, stage_execution_mode: auto, read_only: true}
-limits: {max_scan_bytes: 50 GiB, timeout_ms: 1000, max_inflight_reads: 3}
+limits: {max_scan: 50 GiB, timeout: 1000, max_inflight_reads: 3}
 auth:
   store:
     type: s3
@@ -43,7 +43,7 @@ auth:
     token_url: https://id.example/token
   pass: {type: passthrough}
 catalogs:
-  lake: {type: iceberg_rest, uri: https://lake.example, auth: api, limits: {max_scan_bytes: 512 MiB}}
+  lake: {type: iceberg_rest, uri: https://lake.example, auth: api, limits: {max_scan: 512 MiB}}
   local: {type: directory, uri: data}
   demo: {type: sample, dataset: market, sf: 0.5, seed: 22}
 tables:
@@ -104,10 +104,10 @@ fn tagged_secret_maps_and_normalized_bytes_have_a_single_digest() {
 type = "bearer"
 token = {env = "TOKEN"}
 [limits]
-max_scan_bytes = "512 MiB"
+max_scan = "512 MiB"
 "#;
-    let yaml = "version: 1\nlimits: {max_scan_bytes: 536870912}\nauth:\n  key:\n    type: bearer\n    token:\n      env: TOKEN\n";
-    let json = r#"{"version":1,"auth":{"key":{"token":{"env":"TOKEN"},"type":"bearer"}},"limits":{"max_scan_bytes":"512MiB"}}"#;
+    let yaml = "version: 1\nlimits: {max_scan: 536870912}\nauth:\n  key:\n    type: bearer\n    token:\n      env: TOKEN\n";
+    let json = r#"{"version":1,"auth":{"key":{"token":{"env":"TOKEN"},"type":"bearer"}},"limits":{"max_scan":"512MiB"}}"#;
     let spec = parse(yaml);
     for (text, format) in [(toml, Toml), (json, Json)] {
         let other = parse_str(text, format).unwrap();
@@ -143,7 +143,7 @@ fn rejects_unknown_keys_versions_and_invalid_values() {
         );
     }
     for body in [
-        "limits: {max_scan_bytes: 18446744073709551615 GiB}",
+        "limits: {max_scan: 18446744073709551615 GiB}",
         "defaults: {use: x}",
         "defaults: {database: y}",
         "auth: {k: {type: aws_chain, sources: []}}",
@@ -159,8 +159,8 @@ fn rejects_unknown_keys_versions_and_invalid_values() {
         );
     }
     for body in [
-        "limits: {timeout_ms: 0}",
-        "tables: {t: {uri: p, limits: {max_scan_bytes: 0}}}",
+        "limits: {timeout: 0}",
+        "tables: {t: {uri: p, limits: {max_scan: 0}}}",
         "catalogs: {c: {type: directory, uri: p, limits: {max_inflight_reads: 0}}}",
         "tables: {t: {uri: p, auth: missing}}",
         "tables: {t: {uri: []}}",
@@ -229,7 +229,7 @@ profiles:
     catalogs: {local: {auth: none}}
     views: {v: null}
     auth: {api: {remove: true}}
-    limits: {timeout_ms: 10}
+    limits: {timeout: 10}
 "#,
     )
     .unwrap();
@@ -458,7 +458,7 @@ fn literal_warnings_redaction_and_diffs_do_not_disclose_values() {
     let display = changes.to_string();
     for line in [
         "- defaults.read_only",
-        "~ limits.timeout_ms",
+        "~ limits.timeout",
         "~ auth.store",
         "- catalogs.demo",
         "+ tables.extra",
@@ -540,9 +540,9 @@ fn draft_schema_is_closed_and_all_references_resolve() {
 #[test]
 fn rejects_duplicate_keys_non_finite_floats_and_inactive_profile_typos() {
     // Nested duplicate keys in JSON and YAML must fail rather than silently overwrite.
-    let dup_json = r#"{"version":1,"limits":{"timeout_ms":10,"timeout_ms":20}}"#;
+    let dup_json = r#"{"version":1,"limits":{"timeout":10,"timeout":20}}"#;
     assert!(parse_str(dup_json, Json).is_err());
-    let dup_yaml = "version: 1\nlimits:\n  timeout_ms: 10\n  timeout_ms: 20\n";
+    let dup_yaml = "version: 1\nlimits:\n  timeout: 10\n  timeout: 20\n";
     assert!(parse_str(dup_yaml, Yaml).is_err());
 
     // Non-finite TOML/YAML floats must fail rather than turning into JSON null (None).
@@ -992,7 +992,7 @@ auth = "s3_prod"
 #[test]
 fn limits_use_bsize64_si_vs_iec_and_duration_spec() {
     let si = parse_str(
-        "version = 1\n[limits]\nmax_scan_bytes = \"100 KB\"\nmax_cell_input_bytes = \"2 MB\"\ntimeout_ms = \"30s\"\n",
+        "version = 1\n[limits]\nmax_scan = \"100 KB\"\nmax_cell_input = \"2 MB\"\ntimeout = \"30s\"\n",
         Toml,
     )
     .unwrap();
@@ -1001,7 +1001,7 @@ fn limits_use_bsize64_si_vs_iec_and_duration_spec() {
     assert_eq!(si.limits.timeout_ms, Some(30_000));
 
     let iec = parse_str(
-        "version = 1\n[limits]\nmax_scan_bytes = \"1.5 GiB\"\nmax_cell_input_bytes = \"64 MiB\"\ntimeout_ms = \"5m\"\n",
+        "version = 1\n[limits]\nmax_scan = \"1.5 GiB\"\nmax_cell_input = \"64 MiB\"\ntimeout = \"5m\"\n",
         Toml,
     )
     .unwrap();
@@ -1010,21 +1010,23 @@ fn limits_use_bsize64_si_vs_iec_and_duration_spec() {
     assert_eq!(iec.limits.timeout_ms, Some(300_000));
 
     let ms_and_hours = parse_str(
-        r#"{"version":1,"limits":{"max_scan_bytes":4096,"timeout_ms":"500ms"}}"#,
+        r#"{"version":1,"limits":{"max_scan":4096,"timeout":"500ms"}}"#,
         Json,
     )
     .unwrap();
     assert_eq!(ms_and_hours.limits.max_scan_bytes, Some(4096));
     assert_eq!(ms_and_hours.limits.timeout_ms, Some(500));
 
-    let day = parse_str("version: 1\nlimits:\n  timeout_ms: 24h\n", Yaml).unwrap();
+    let day = parse_str("version: 1\nlimits:\n  timeout: 24h\n", Yaml).unwrap();
     assert_eq!(day.limits.timeout_ms, Some(86_400_000));
 
     for bad in [
-        "version = 1\n[limits]\nmax_scan_bytes = \"-5 MiB\"\n",
-        "version = 1\n[limits]\ntimeout_ms = \"-10s\"\n",
-        "version = 1\n[limits]\ntimeout_ms = \"10ns\"\n",
-        "version = 1\n[limits]\nmax_cell_input_bytes = \"12XB\"\n",
+        "version = 1\n[limits]\nmax_scan = \"-5 MiB\"\n",
+        "version = 1\n[limits]\ntimeout = \"-10s\"\n",
+        "version = 1\n[limits]\ntimeout = \"10ns\"\n",
+        "version = 1\n[limits]\nmax_cell_input = \"12XB\"\n",
+        "version = 1\n[limits]\nmax_scan_bytes = 100\n",
+        "version = 1\n[limits]\ntimeout_ms = 100\n",
     ] {
         assert!(parse_str(bad, Toml).is_err(), "expected error for: {bad}");
     }

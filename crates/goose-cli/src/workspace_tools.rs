@@ -71,13 +71,23 @@ pub enum Tools {
 
 #[derive(Debug, Args)]
 pub struct Inspect {
+    #[arg(conflicts_with = "workspace")]
     file: Option<PathBuf>,
+    /// Goosefile path to inspect (equivalent to the positional FILE argument)
+    #[arg(short = 'w', long, value_name = "FILE", conflicts_with = "file")]
+    workspace: Option<PathBuf>,
     #[arg(long)]
     profile: Option<String>,
     #[arg(long, value_enum, default_value = "trusted")]
     posture: Posture,
     #[arg(long, value_enum, default_value = "text")]
     format: Format,
+}
+
+impl Inspect {
+    fn explicit_file(&self) -> Option<&PathBuf> {
+        self.workspace.as_ref().or(self.file.as_ref())
+    }
 }
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Posture {
@@ -264,7 +274,8 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
             Ok(workspace::diff(&read(old)?.spec, &read(new)?.spec).to_string())
         }
         Tools::Plan(opts) | Tools::Check { inspect: opts, .. } => {
-            let path = match &opts.file {
+            let explicit = opts.explicit_file();
+            let path = match explicit {
                 Some(p) => p.clone(),
                 None => workspace::discover_in_dir(".")
                     .map_err(CliError::from_io)?
@@ -279,7 +290,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
                 let loaded = workspace::load_from_path(&path, profile, posture.clone())
                     .map_err(CliError::from_io)?;
                 if *probe {
-                    online(&loaded.spec, opts.file.as_deref(), posture)?;
+                    online(&loaded.spec, explicit.map(PathBuf::as_path), posture)?;
                 }
                 return Ok(match opts.format {
                     Format::Text => format!("{}: OK", path.display()),
@@ -320,7 +331,7 @@ pub fn run(args: &Tools) -> i32 {
                 && matches!(opts.format, Format::Json)
             {
                 (
-                    json!({"file":opts.file,"valid":false,"diagnostics":[{"message":e.message}]})
+                    json!({"file":opts.explicit_file(),"valid":false,"diagnostics":[{"message":e.message}]})
                         .to_string(),
                     1,
                 )

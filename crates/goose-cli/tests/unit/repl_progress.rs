@@ -19,19 +19,16 @@ use goose_cli::test_utils as api;
 use goose_dataframe::ExecutionProgressSnapshot;
 
 fn snapshot(bytes: u64, total: Option<u64>) -> ExecutionProgressSnapshot {
-    ExecutionProgressSnapshot {
-        cpu: None,
-        phase: "running".into(),
-        current_stage: 2,
-        total_stages: 3,
-        splits_done: 1,
-        splits_total: 4,
-        rows_scanned: bytes / 1_000,
-        bytes_scanned: bytes,
-        completed_scan_bytes: bytes / 100,
-        planned_scan_bytes: total,
-        spilled_bytes: 0,
-    }
+    let mut s = ExecutionProgressSnapshot::new("running".into());
+    s.current_stage = 2;
+    s.total_stages = 3;
+    s.splits_done = 1;
+    s.splits_total = 4;
+    s.rows_scanned = bytes / 1_000;
+    s.bytes_scanned = bytes;
+    s.completed_scan_bytes = bytes / 100;
+    s.planned_scan_bytes = total;
+    s
 }
 
 #[test]

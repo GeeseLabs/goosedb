@@ -105,7 +105,8 @@ typedef struct GooseDbOptions {
   const char *scratch_dir;
   /* Inline TOML, YAML, JSON or {"dsl":"...","base_dir":"/absolute/parent"} for a Goosefile. */
   const char *workspace_dsl;
-  int allow_local_paths;
+  /* 0 permits local filesystem paths (default); non-zero confines local paths. */
+  int disallow_local_paths;
 } GooseDbOptions;
 
 typedef struct GooseSessionOptions {
@@ -120,7 +121,7 @@ typedef struct GooseSessionOptions {
  * the populated prefix length and any trailing caller bytes are zeroed.
  * Phases: 0 idle, 1 planning, 2 running, 3 succeeded, 4 failed, 5 cancelled. */
 typedef struct GooseProgress {
-  uint32_t struct_size;
+  size_t struct_size;
   uint32_t phase;
   uint64_t current_stage, total_stages, splits_done, splits_total;
   uint64_t rows_scanned, bytes_scanned, spilled_bytes;

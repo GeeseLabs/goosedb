@@ -194,7 +194,8 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
         )
         .await;
         assert_eq!(conflict, 409);
-        assert_eq!(error["error"]["code"], "cas_conflict");
+        assert_eq!(error["error"]["code"], "conflict");
+        assert_eq!(error["error"]["retryable"], false);
         // Verify Idempotency-Key header deduplication, conflict (409), and header/body mismatch
         // (400).
         let hdr_body = serde_json::to_vec(&json!({"sql": "select 17"})).unwrap();

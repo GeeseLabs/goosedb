@@ -64,10 +64,7 @@ fn minimal_facade_is_self_contained_with_params_arrow_and_errors() {
     }
 
     let ro = db
-        .session(SessionOptions {
-            read_only: true,
-            ..Default::default()
-        })
+        .session(SessionOptions::new().with_read_only(true))
         .unwrap();
     let err: Exn<Error> = ro
         .query("CREATE TEMP TABLE blocked AS SELECT 1 AS x", &[])

@@ -12,14 +12,14 @@ Include `goose.h` in C11 or C++ callers (`extern "C"` guards and `ARROW_C_DATA_I
 
 ## Options, Progress & `struct_size` Compatibility Rule
 
-Every non-opaque C struct begins with a `struct_size` field (`size_t` on options structs, `uint32_t` on `GooseProgress`). Zero-initialize the struct and set `struct_size = sizeof(...)` before every call so newer `libgoose_dataframe` builds can append trailing fields without breaking compiled binaries:
+Every non-opaque C struct begins with a `size_t struct_size` field. Zero-initialize the struct and set `struct_size = sizeof(...)` before every call so newer `libgoose_dataframe` builds can append trailing fields without breaking compiled binaries:
 
 ```c
 GooseDbOptions db_opts = {0};
 db_opts.struct_size = sizeof(GooseDbOptions);
 db_opts.memory_limit_bytes = 512ULL * 1024 * 1024;
 db_opts.num_threads = 4;
-db_opts.allow_local_paths = 1;
+/* disallow_local_paths defaults to 0 (local filesystem paths permitted). */
 ```
 
 Passing a non-`NULL` struct whose `struct_size` is smaller than the library's `v1.0` baseline size fails cleanly (`NULL` handle from `goose_*_open`, or `-1` from `goose_session_progress`) instead of reading uninitialized memory. Newer `1.x` libraries accept older `1.0` prefixes and zero-extend missing trailing fields; older libraries reject a larger caller struct if any trailing byte past `sizeof(T)` is non-zero so unsupported options are never silently ignored. `goose_session_progress` writes the supported prefix, sets `out_progress->struct_size` to the populated byte length, and zeroes any extra caller tail bytes. Passing `NULL` for `options` in `goose_db_open` or `goose_session_open` uses engine defaults.
@@ -33,7 +33,7 @@ Passing a non-`NULL` struct whose `struct_size` is smaller than the library's `v
 | `num_threads` | `size_t` | `0` (host CPU count) | Morsel worker thread count. |
 | `scratch_dir` | `const char*` | `NULL` (zero disk writes) | UTF-8 directory path enabling `<dir>/spill` and `<dir>/cache`. |
 | `workspace_dsl` | `const char*` | `NULL` | Initial [Goosefile](../workspace-dsl.md) text applied at open time. |
-| `allow_local_paths` | `int` | `0` (disabled) | Non-zero permits ad-hoc local filesystem paths in SQL and workspace mounts. |
+| `disallow_local_paths` | `int` | `0` (permitted) | Non-zero confines SQL and workspace mounts so ad-hoc local filesystem paths are rejected. |
 
 ### `GooseSessionOptions`
 
@@ -49,7 +49,7 @@ Passing a non-`NULL` struct whose `struct_size` is smaller than the library's `v
 
 | Field | C Type | Description |
 | --- | --- | --- |
-| `struct_size` | `uint32_t` | Caller initializes to `sizeof(GooseProgress)` before calling `goose_session_progress`. |
+| `struct_size` | `size_t` | Caller initializes to `sizeof(GooseProgress)` before calling `goose_session_progress`. |
 | `phase` | `uint32_t` | `0` idle, `1` planning, `2` running, `3` succeeded, `4` failed, `5` cancelled. |
 | `current_stage`, `total_stages` | `uint64_t` | Active and discovered stage counters. |
 | `splits_done`, `splits_total` | `uint64_t` | Completed and scheduled scan splits. |
@@ -94,7 +94,7 @@ When a session call returns `-1`, `goose_session_last_error_json(session)` seria
 
 1. **`goose_session_import_arrow_stream` (caller → GooseDB transfer)**: Ownership of `*stream` transfers unconditionally to GooseDB on entry. GooseDB invokes `stream->release(stream)` whether the import succeeds or fails; the caller must not invoke `release` again.
 2. **`goose_session_query_arrow_stream` parameters (borrowed)**: `params_schema` and `params_row` must either both be `NULL` (unparameterized SQL) or describe a one-row Arrow `Struct` array (`+s`) whose child field names match `$param` (or positional) placeholders. GooseDB borrows both pointers only until `goose_session_query_arrow_stream` returns; the caller retains ownership and is responsible for releasing them.
-3. **`goose_session_query_arrow_stream` output (GooseDB → caller transfer)**: On a `0` return, `*out_stream` holds a live `ArrowArrayStream`. Pull batches via `out_stream->get_next(out_stream, &batch)` until `batch.release == NULL` (end-of-stream), release each non-empty `ArrowArray` and `ArrowSchema`, and always call `out_stream->release(out_stream)` when finished. On a `-1` return, `*out_stream` is untouched.
+3. **`goose_session_query_arrow_stream` output (GooseDB → caller transfer)**: On a `0` return, `*out_stream` holds a live, lazy `ArrowArrayStream` initialized with the planned output schema without blocking on the first result batch. Call `out_stream->get_schema` immediately, or call `goose_session_cancel` before pulling. Pull batches on demand via `out_stream->get_next(out_stream, &batch)` until `batch.release == NULL` (end-of-stream), release each non-empty `ArrowArray` and `ArrowSchema`, and always call `out_stream->release(out_stream)` when finished. On a `-1` return, `*out_stream` is untouched.
 
 ## Thread-Local Error Lifetime & Concurrency
 

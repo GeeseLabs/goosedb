@@ -455,7 +455,7 @@ class Database(_Handle):
                             _limit("num_threads", num_threads, _C.sizeof(_C.c_size_t) * 8),
                             _encode(self._scratch_dir, "scratch_dir") if self._scratch_dir is not None else None,
                             _encode(_workspace(workspace), "workspace") if workspace is not None else None,
-                            int(allow_local_paths))
+                            int(not allow_local_paths))
         lib, error = _ffi.library(), _C.c_char_p()
         handle = lib.goose_db_open(_encode(_os.fspath(uri), "uri"), _C.byref(options), _C.byref(error))
         if not handle:

@@ -127,7 +127,7 @@ fn imported_stream_stops_at_the_first_over_budget_batch() {
         num_threads: 1,
         scratch_dir: ptr::null(),
         workspace_dsl: ptr::null(),
-        allow_local_paths: 0,
+        disallow_local_paths: 1,
     };
     // SAFETY: All borrowed options and string literals remain live through the calls.
     // The import consumes the exported stream even when it rejects the first batch.
@@ -263,7 +263,7 @@ unsafe fn query(
 #[test]
 fn every_entrypoint_rejects_hostile_handles_strings_and_sizes() {
     let invalid = c"SELECT \xff\xfe";
-    let progress_size = std::mem::size_of::<GooseProgress>() as u32;
+    let progress_size = std::mem::size_of::<GooseProgress>();
     let mut progress = GooseProgress {
         struct_size: progress_size,
         phase: u32::MAX,
@@ -305,7 +305,7 @@ fn every_entrypoint_rejects_hostile_handles_strings_and_sizes() {
             num_threads: 0,
             scratch_dir: ptr::null(),
             workspace_dsl: invalid.as_ptr(),
-            allow_local_paths: 1,
+            disallow_local_paths: 0,
         };
         assert!(goose_db_open(ptr::null(), &db_options, &mut error).is_null());
         assert!(!error.is_null());
@@ -513,7 +513,7 @@ fn ffi_session_last_error_json_preserves_structured_report_and_clears_on_success
         let mut stream = std::mem::MaybeUninit::<ArrowArrayStream>::uninit();
         let rc = goose_session_query_arrow_stream(
             session,
-            c"SELECT 1 / 0".as_ptr(),
+            c"SELECT * FROM nonexistent_table".as_ptr(),
             ptr::null(),
             ptr::null(),
             stream.as_mut_ptr(),
@@ -526,9 +526,9 @@ fn ffi_session_last_error_json_preserves_structured_report_and_clears_on_success
         assert!(!json_ptr.is_null());
         let plain = CStr::from_ptr(plain_ptr).to_str().unwrap();
         let json_text = CStr::from_ptr(json_ptr).to_str().unwrap();
-        assert!(plain.contains("Division by zero"), "plain={plain}");
+        assert!(plain.contains("nonexistent_table"), "plain={plain}");
         assert!(
-            json_text.contains("\"error_code\":\"division_by_zero\""),
+            json_text.contains("\"error_code\":\"table_not_found\""),
             "json={json_text}"
         );
         assert!(
@@ -540,6 +540,29 @@ fn ffi_session_last_error_json_preserves_structured_report_and_clears_on_success
             "json={json_text}"
         );
         assert!(json_text.contains("\"causes\":["), "json={json_text}");
+
+        // Runtime errors such as division by zero surface lazily during get_next().
+        let mut div_stream = ArrowArrayStream::empty();
+        assert_eq!(
+            goose_session_query_arrow_stream(
+                session,
+                c"SELECT 1 / 0".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut div_stream,
+            ),
+            0
+        );
+        let mut div_batch = ArrowArray::empty();
+        assert_ne!(
+            (div_stream.get_next.unwrap())(&mut div_stream, &mut div_batch),
+            0
+        );
+        let div_err = CStr::from_ptr((div_stream.get_last_error.unwrap())(&mut div_stream))
+            .to_str()
+            .unwrap();
+        assert!(div_err.contains("Division by zero"), "div_err={div_err}");
+        drop(div_stream);
 
         // Next successful query clears both last_error and last_error_json.
         let mut ok_stream = std::mem::MaybeUninit::<ArrowArrayStream>::uninit();
@@ -726,7 +749,7 @@ fn progress_never_waits_for_a_statement_that_holds_the_catalog() {
     };
     let read = |handle: *const GooseSession| {
         let mut out = GooseProgress {
-            struct_size: std::mem::size_of::<GooseProgress>() as u32,
+            struct_size: std::mem::size_of::<GooseProgress>(),
             phase: u32::MAX,
             current_stage: 0,
             total_stages: 0,
@@ -890,7 +913,7 @@ fn options_and_progress_support_prefix_compatible_abi_evolution() {
     //    tail.
     let mut ext_progress = ExtendedProgress {
         base: GooseProgress {
-            struct_size: std::mem::size_of::<ExtendedProgress>() as u32,
+            struct_size: std::mem::size_of::<ExtendedProgress>(),
             phase: u32::MAX,
             current_stage: 0,
             total_stages: 0,
@@ -908,7 +931,7 @@ fn options_and_progress_support_prefix_compatible_abi_evolution() {
         unsafe { goose_session_progress(session, (&raw mut ext_progress).cast::<GooseProgress>()) };
     assert_eq!(rc, 0);
     assert_eq!(
-        ext_progress.base.struct_size as usize,
+        ext_progress.base.struct_size,
         std::mem::size_of::<GooseProgress>()
     );
     assert_eq!(ext_progress.base.phase, 0);
@@ -916,4 +939,158 @@ fn options_and_progress_support_prefix_compatible_abi_evolution() {
 
     // SAFETY: session is live and closed once here.
     unsafe { goose_session_close(session) };
+}
+
+#[test]
+fn c_zero_init_db_options_permits_local_paths_and_arrow_stream_is_lazy_cancellable() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_io::IoMorsel;
+    use goose_io::MemoryTableSource;
+    use goose_io::ScanPlanStats;
+    use goose_io::TableSource;
+    use goose_io::workspace::TrustPosture;
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+
+    // 1. Zero-initialized GooseDbOptions (disallow_local_paths = 0) matches default posture
+    //    (TrustedHost, local paths allowed); disallow_local_paths = 1 confines local paths.
+    let zero_opts = GooseDbOptions {
+        struct_size: std::mem::size_of::<GooseDbOptions>(),
+        memory_limit_bytes: 0,
+        num_threads: 0,
+        scratch_dir: ptr::null(),
+        workspace_dsl: ptr::null(),
+        disallow_local_paths: 0,
+    };
+    let confined_opts = GooseDbOptions {
+        disallow_local_paths: 1,
+        ..zero_opts
+    };
+    // SAFETY: Options structs are initialized and handles are closed once.
+    unsafe {
+        let mut err = ptr::null();
+        let db_open = goose_db_open(c":memory:".as_ptr(), &zero_opts, &mut err);
+        assert!(!db_open.is_null() && err.is_null());
+        let s_open = goose_session_open(db_open, ptr::null(), &mut err);
+        assert!(!s_open.is_null());
+        assert!(matches!(
+            (*s_open).session_for_test().posture_for_test(),
+            TrustPosture::TrustedHost
+        ));
+        goose_session_close(s_open);
+        goose_db_close(db_open);
+
+        let db_confined = goose_db_open(c":memory:".as_ptr(), &confined_opts, &mut err);
+        assert!(!db_confined.is_null() && err.is_null());
+        let s_confined = goose_session_open(db_confined, ptr::null(), &mut err);
+        assert!(!s_confined.is_null());
+        assert!(matches!(
+            (*s_confined).session_for_test().posture_for_test(),
+            TrustPosture::RemoteUntrusted
+        ));
+        goose_session_close(s_confined);
+        goose_db_close(db_confined);
+    }
+
+    // 2. Truly lazy Arrow C Stream: goose_session_query_arrow_stream returns before any morsel is
+    //    read, and single-threaded goose_session_cancel aborts the stream before get_next pulls.
+    struct CountingSource {
+        inner: MemoryTableSource,
+        reads: Arc<AtomicUsize>,
+    }
+    impl TableSource for CountingSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn plan_morsels(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
+            self.inner.plan_morsels(projection, filters, morsel_size)
+        }
+        fn read_morsel(
+            &self,
+            morsel: &IoMorsel,
+            batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, goose_io::IoError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_morsel(morsel, batch_size)
+        }
+    }
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+    let values = (0..16).map(ScalarValue::Int64).collect::<Vec<_>>();
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
+    )
+    .unwrap();
+    let mut ctx = SessionContext::new();
+    ctx.register_table(
+        "counting",
+        Arc::new(CountingSource {
+            inner: MemoryTableSource::new("counting", schema, vec![batch]),
+            reads: reads.clone(),
+        }),
+    );
+    let mut db = GooseDatabase::from_database_for_test(Database::from_context(ctx));
+    let mut out = ArrowArrayStream::empty();
+    // SAFETY: Handle and stream descriptors are valid for the call lifetimes.
+    unsafe {
+        let session = goose_session_open(&mut db, ptr::null(), ptr::null_mut());
+        assert!(!session.is_null());
+        assert_eq!(
+            goose_session_query_arrow_stream(
+                session,
+                c"SELECT n FROM counting".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut out,
+            ),
+            0
+        );
+        // Output schema is immediately available without starting background reads.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        let mut c_schema = ArrowSchema::empty();
+        assert_eq!((out.get_schema.unwrap())(&mut out, &mut c_schema), 0);
+        assert_eq!(c_schema.n_children, 1);
+        drop(c_schema);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+        // Single-threaded cancel before get_next must fail the pull with a cancellation error.
+        assert_eq!(goose_session_cancel(session), 0);
+        let mut c_batch = ArrowArray::empty();
+        let rc = (out.get_next.unwrap())(&mut out, &mut c_batch);
+        assert_ne!(rc, 0, "cancelled stream must fail get_next");
+        let err_ptr = (out.get_last_error.unwrap())(&mut out);
+        assert!(!err_ptr.is_null());
+        let err_text = CStr::from_ptr(err_ptr).to_string_lossy();
+        assert!(
+            err_text.to_ascii_lowercase().contains("cancel"),
+            "unexpected error: {err_text}"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        drop(out);
+        goose_session_close(session);
+    }
 }

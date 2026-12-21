@@ -95,15 +95,21 @@ fn check(index: &Index, job: &JobRecord, create: bool) -> exn::Result<(), Contro
         return Err(exn::Exn::new(ControlError::cas_conflict("Job ID conflict")));
     }
     if create
-        && job.idempotency_key.as_deref().is_some_and(|k| {
-            keyed(index, &job.tenant_id, Some(&job.owner_subject), k).is_some_and(|prior| {
-                !prior.state.retryable() || prior.payload_hash != job.payload_hash
-            })
-        })
+        && let Some(prior) = job
+            .idempotency_key
+            .as_deref()
+            .and_then(|k| keyed(index, &job.tenant_id, Some(&job.owner_subject), k))
     {
-        return Err(exn::Exn::new(ControlError::cas_conflict(
-            "Job idempotency key already exists",
-        )));
+        if prior.payload_hash != job.payload_hash {
+            return Err(exn::Exn::new(ControlError::conflict(
+                "Idempotency key already binds a different request",
+            )));
+        }
+        if !prior.state.retryable() {
+            return Err(exn::Exn::new(ControlError::cas_conflict(
+                "Job idempotency key already exists",
+            )));
+        }
     }
     Ok(())
 }
@@ -256,6 +262,19 @@ impl ObjectStoreJobStore {
                     exn::bail!(ControlError::internal("Invalid bound job ID"));
                 }
                 let prior = self.read::<JobRecord>(self.job_path(&binding.job_id))?;
+                if binding.payload_hash != job.payload_hash
+                    && prior.as_ref().is_some_and(|p| {
+                        p.job_id == binding.job_id
+                            && p.tenant_id == job.tenant_id
+                            && p.owner_subject == job.owner_subject
+                            && p.idempotency_key == job.idempotency_key
+                    })
+                {
+                    return Err(ControlError::conflict(
+                        "Idempotency key already binds a different request",
+                    )
+                    .into());
+                }
                 if !prior.is_some_and(|prior| {
                     prior.job_id == binding.job_id
                         && prior.tenant_id == job.tenant_id

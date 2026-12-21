@@ -71,12 +71,14 @@ pub struct Args {
     /// (http(s)://URL, flock://<name>, or [connection.<name>]).
     #[arg(long, value_name = "TARGET", conflicts_with_all = ["threads", "memory_limit", "scratch_dir", "svg"])]
     connect: Option<String>,
-    #[arg(long)]
-    workspace: Option<PathBuf>,
+    /// Read a declarative workspace from a file or URI
+    #[arg(short = 'w', long, value_name = "PATH_OR_URI")]
+    workspace: Option<String>,
     #[arg(long)]
     threads: Option<usize>,
-    #[arg(long)]
-    memory_limit: Option<String>,
+    /// Per-query execution memory limit (e.g. 512MiB, 4GiB)
+    #[arg(long, value_name = "SIZE")]
+    memory_limit: Option<crate::config::ByteSize>,
     #[arg(long)]
     scratch_dir: Option<PathBuf>,
 }
@@ -146,8 +148,8 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
     if let Some(count) = args.threads {
         sql_args.extend(["--threads".into(), count.to_string().into()]);
     }
-    if let Some(limit) = &args.memory_limit {
-        sql_args.extend(["--memory-limit".into(), limit.into()]);
+    if let Some(limit) = args.memory_limit {
+        sql_args.extend(["--memory-limit".into(), limit.to_string().into()]);
     }
     if let Some(scratch) = &args.scratch_dir {
         sql_args.extend(["--scratch-dir".into(), scratch.into()]);

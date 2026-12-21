@@ -1183,7 +1183,7 @@ impl JobManager {
             control.query_read_limits(req.workspace.as_ref(), req.limits.max_inflight_reads)?;
         let replay = |existing: JobRecord| {
             if existing.payload_hash != hash {
-                exn::bail!(ControlError::cas_conflict(
+                exn::bail!(ControlError::conflict(
                     "Idempotency key already binds a different request"
                 ));
             }

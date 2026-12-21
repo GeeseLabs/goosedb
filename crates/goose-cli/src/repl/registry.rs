@@ -24,7 +24,6 @@ use crate::cli::OutputFormat;
 use crate::config::CompletionStyle;
 use crate::config::EditMode;
 use crate::config::ExpandedMode;
-use crate::config::PagerMode;
 use crate::error::CliError;
 use crate::repl::ReplSettings;
 
@@ -92,7 +91,6 @@ pub enum CommandId {
     Expanded,
     Headers,
     Timer,
-    Pager,
     MaxRows,
     NullValue,
     Set,
@@ -148,7 +146,6 @@ const fn cmd(
 
 const ON_OFF: &[&str] = &["on", "off"];
 const EXPANDED_CHOICES: &[&str] = &["off", "on", "auto"];
-const PAGER_CHOICES: &[&str] = &["off", "auto", "on"];
 
 /// Single source of truth for all REPL meta-commands.
 pub const COMMANDS: &[CommandSpec] = &[
@@ -295,11 +292,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     // Display quick-toggles (delegating to ReplSettings)
     cmd(
         CommandId::Mode,
-        ".mode",
-        &[],
+        ".format",
+        &[".mode"],
         CommandCategory::Display,
-        ".mode [format]",
-        "Set or show the output format (`.set format`)",
+        ".format [format]",
+        "Set or show the output format (`.set format`, alias `.mode`)",
         ArgCompleter::Format,
     ),
     cmd(
@@ -322,21 +319,12 @@ pub const COMMANDS: &[CommandSpec] = &[
     ),
     cmd(
         CommandId::Timer,
-        ".timer",
-        &["\\timing"],
+        ".timing",
+        &[".timer", "\\timing"],
         CommandCategory::Display,
-        ".timer [on|off]",
-        "Show or hide statement timing (`.set timing`)",
+        ".timing [on|off]",
+        "Show or hide statement timing (`.set timing`, alias `.timer`)",
         ArgCompleter::Values(ON_OFF),
-    ),
-    cmd(
-        CommandId::Pager,
-        ".pager",
-        &[],
-        CommandCategory::Display,
-        ".pager [off|auto|on]",
-        "Set or show terminal pager mode (`.set pager`)",
-        ArgCompleter::Values(PAGER_CHOICES),
     ),
     cmd(
         CommandId::MaxRows,
@@ -468,7 +456,6 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Decimal precision for floating-point values (auto or 0..=15)",
         &["auto"],
     ),
-    setting("pager", "Terminal pager mode", PAGER_CHOICES),
     setting("timing", "Print elapsed time after each statement", ON_OFF),
     setting("echo", "Echo SQL statements before executing them", ON_OFF),
     setting("color", "Enable or disable colored terminal output", ON_OFF),
@@ -713,7 +700,6 @@ pub fn format_setting(settings: &ReplSettings, key: &str) -> Option<String> {
         "float_digits" => r
             .float_digits
             .map_or_else(|| "auto".to_owned(), |n| n.to_string()),
-        "pager" => r.pager.name().to_owned(),
         "timing" => on_off(settings.timer),
         "echo" => on_off(settings.echo),
         "color" => on_off(e.color),
@@ -766,6 +752,7 @@ pub(crate) fn apply_setting(
         }
         "max_rows" => {
             settings.render.max_rows = parse_limit(value, &["off", "unlimited"])?;
+            settings.render.max_rows_explicit = true;
         }
         "max_width" => {
             settings.render.max_width = parse_limit(value, &["auto"])?;
@@ -801,9 +788,6 @@ pub(crate) fn apply_setting(
                 }
                 settings.render.float_digits = Some(d);
             }
-        }
-        "pager" => {
-            settings.render.pager = PagerMode::parse(value)?;
         }
         "timing" => {
             settings.timer = parse_bool(value)?;

@@ -65,7 +65,6 @@ pub struct ClientSettings {
     pub show_types: bool,
     pub max_col_width: Option<usize>,
     pub float_digits: Option<usize>,
-    pub pager: crate::config::PagerMode,
     pub timing: bool,
     endpoint: Option<String>,
     credential: Option<Credential>,
@@ -313,13 +312,6 @@ impl ClientSettings {
         let show_types = file.repl.show_types.unwrap_or(true);
         let max_col_width = file.repl.max_col_width.filter(|&n| n > 0);
         let float_digits = file.repl.float_digits.map(|n| n.min(15));
-        let pager = file.repl.pager.unwrap_or_else(|| {
-            if non_empty_env("GOOSE_PAGER").is_some() {
-                crate::config::PagerMode::Auto
-            } else {
-                crate::config::PagerMode::Off
-            }
-        });
         let threads = platform::resolve_threads(opts.common.threads, file.execution.threads)?;
         let memory_limit = platform::resolve_memory_limit_bytes(
             opts.common.memory_limit,
@@ -484,11 +476,6 @@ impl ClientSettings {
                 configured("repl", "expanded"),
             );
             add(
-                "repl.pager",
-                pager.name().to_owned(),
-                source(false, "GOOSE_PAGER", "repl", "pager"),
-            );
-            add(
                 "threads",
                 threads.to_string(),
                 source(
@@ -586,7 +573,6 @@ impl ClientSettings {
             show_types,
             max_col_width,
             float_digits,
-            pager,
             timing,
             endpoint: endpoint.map(|v| v.value),
             credential: credential.map(|v| v.value),

@@ -93,14 +93,37 @@ pub struct FieldDto {
 
 pub use goose_dataframe::internal::format_ir_data_type as format_data_type;
 
+/// Canonical SQL type name used across all HTTP v1 responses (`/api/v1/query`,
+/// `/api/v1/tables/{name}`, `/api/v1/tables/{name}/sample`, and `JobRecord.schema`).
+pub fn sql_type(name: &str) -> &str {
+    match name {
+        "INT8" => "TINYINT",
+        "INT16" => "SMALLINT",
+        "INT32" => "INTEGER",
+        "INT64" => "BIGINT",
+        "FLOAT32" => "REAL",
+        "FLOAT64" => "DOUBLE",
+        "UTF8" => "VARCHAR",
+        other => other,
+    }
+}
+
 pub fn schema_to_field_dtos(schema: &Schema) -> Vec<FieldDto> {
     schema
         .fields()
         .iter()
-        .map(|f| FieldDto {
-            name: f.name.clone(),
-            data_type: format_data_type(&f.data_type),
-            nullable: f.nullable,
+        .map(|f| {
+            let formatted = format_data_type(&f.data_type);
+            let canonical = sql_type(&formatted);
+            FieldDto {
+                name: f.name.clone(),
+                data_type: if canonical == formatted {
+                    formatted
+                } else {
+                    canonical.to_owned()
+                },
+                nullable: f.nullable,
+            }
         })
         .collect()
 }

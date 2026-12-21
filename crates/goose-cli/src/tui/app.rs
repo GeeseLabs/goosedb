@@ -186,6 +186,11 @@ pub(crate) struct LayoutHitbox {
     pub(crate) inspector_body: Rect,
 }
 
+enum ScriptQueueItem {
+    Entry(String),
+    PopDepth,
+}
+
 pub struct WorkbenchApp {
     pub connection_label: String,
     pub catalogs: Vec<String>,
@@ -208,6 +213,9 @@ pub struct WorkbenchApp {
     pub(crate) last_sql: String,
     pub should_quit: bool,
     pending_requests: Vec<BackendRequest>,
+    script_queue: std::collections::VecDeque<ScriptQueueItem>,
+    script_depth: usize,
+    pending_force_expanded: bool,
     cancel_requested: bool,
     run_started_ns: Option<u64>,
     last_interrupt_empty: bool,
@@ -291,6 +299,9 @@ impl WorkbenchApp {
             last_sql: String::new(),
             should_quit: false,
             pending_requests: Vec::new(),
+            script_queue: std::collections::VecDeque::new(),
+            script_depth: 0,
+            pending_force_expanded: false,
             cancel_requested: false,
             run_started_ns: None,
             last_interrupt_empty: false,
@@ -562,8 +573,12 @@ impl WorkbenchApp {
                 self.live.stop();
                 self.run_started_ns = None;
                 self.sync_catalog(connection_label, catalogs, catalog);
+                let force_expanded = std::mem::take(&mut self.pending_force_expanded);
                 let mut render_opts = self.session.settings.render.clone();
                 render_opts.table_pattern = table_pattern;
+                if force_expanded {
+                    render_opts.expanded = crate::config::ExpandedMode::On;
+                }
                 if let Err(err) =
                     render_opts.export_artifacts(&output, &sql, self.session.settings.profile)
                 {
@@ -579,31 +594,69 @@ impl WorkbenchApp {
                 self.last_sql = sql.clone();
 
                 let is_explain_stmt = plan_only || output.explain_text.is_some();
-                if is_explain_stmt {
-                    let plan_text = output
-                        .explain_text
-                        .clone()
-                        .unwrap_or_else(|| output.plans.clone());
-                    self.status = StatusKind::Ready;
-                    self.status_detail = format!("Plan · {:.2} ms", output.wall_ms);
-                    self.transcript.finish_running(TurnBody::Plan {
-                        wall_ms: output.wall_ms,
-                        text: plan_text,
-                    });
-                } else {
-                    let rows = output.total_rows;
-                    let wall_ms = output.wall_ms;
-                    let inline = InlineTable::from_output(
-                        &output,
-                        &render_opts,
-                        self.session.settings.explain,
-                        self.session.settings.profile,
-                    );
-                    self.grid = ResultGrid::from_output(output, &render_opts);
-                    self.status = StatusKind::Ready;
-                    self.status_detail = format!("{rows} rows · {wall_ms:.2} ms");
-                    self.transcript
-                        .finish_running(TurnBody::Table(Box::new(inline)));
+                match self.session.write_output_if_redirected(
+                    &output,
+                    &render_opts,
+                    self.session.settings.explain,
+                    self.session.settings.profile,
+                ) {
+                    Ok(Some(path)) => {
+                        let rows = output.total_rows;
+                        let wall_ms = output.wall_ms;
+                        self.grid = ResultGrid::from_output(output, &render_opts);
+                        self.status = StatusKind::Ready;
+                        let timing = if self.session.settings.timer {
+                            format!(" · {wall_ms:.2} ms")
+                        } else {
+                            String::new()
+                        };
+                        let msg = format!(
+                            "Wrote {rows} rows ({}) to {}{timing}",
+                            render_opts.format.name(),
+                            path.display()
+                        );
+                        self.status_detail = msg.clone();
+                        self.transcript.finish_running(TurnBody::Message(msg));
+                        self.pump_script_queue(now_ns);
+                    }
+                    Err(err) => {
+                        self.status = StatusKind::Error;
+                        self.status_detail = "Error".to_owned();
+                        self.transcript
+                            .finish_running(TurnBody::Error(err.to_string()));
+                        self.script_queue.clear();
+                        self.script_depth = 0;
+                    }
+                    Ok(None) if is_explain_stmt => {
+                        let plan_text = output
+                            .explain_text
+                            .clone()
+                            .unwrap_or_else(|| output.plans.clone());
+                        self.status = StatusKind::Ready;
+                        self.status_detail = format!("Plan · {:.2} ms", output.wall_ms);
+                        self.transcript.finish_running(TurnBody::Plan {
+                            wall_ms: output.wall_ms,
+                            text: plan_text,
+                        });
+                        self.pump_script_queue(now_ns);
+                    }
+                    Ok(None) => {
+                        let rows = output.total_rows;
+                        let wall_ms = output.wall_ms;
+                        let inline = InlineTable::from_output(
+                            &output,
+                            &render_opts,
+                            self.session.settings.explain,
+                            self.session.settings.profile,
+                            self.session.settings.timer,
+                        );
+                        self.grid = ResultGrid::from_output(output, &render_opts);
+                        self.status = StatusKind::Ready;
+                        self.status_detail = format!("{rows} rows · {wall_ms:.2} ms");
+                        self.transcript
+                            .finish_running(TurnBody::Table(Box::new(inline)));
+                        self.pump_script_queue(now_ns);
+                    }
                 }
             }
             BackendEvent::Message {
@@ -614,6 +667,8 @@ impl WorkbenchApp {
             } => {
                 self.live.stop();
                 self.run_started_ns = None;
+                self.pending_force_expanded = false;
+                self.session.once = None;
                 self.sync_catalog(connection_label, catalogs, catalog);
                 self.status = StatusKind::Ready;
                 self.status_detail = "OK".to_owned();
@@ -624,6 +679,7 @@ impl WorkbenchApp {
                     } else {
                         trimmed.to_owned()
                     }));
+                self.pump_script_queue(now_ns);
             }
             BackendEvent::Error {
                 message,
@@ -631,6 +687,10 @@ impl WorkbenchApp {
             } => {
                 self.live.stop();
                 self.run_started_ns = None;
+                self.pending_force_expanded = false;
+                self.session.once = None;
+                self.script_queue.clear();
+                self.script_depth = 0;
                 if interrupted {
                     self.status = StatusKind::Cancelled;
                     self.status_detail = "Cancelled".to_owned();
@@ -1559,9 +1619,46 @@ impl WorkbenchApp {
                     self.push_meta_error(text, ".read requires an argument");
                     return;
                 }
+                if self.script_depth >= 16 {
+                    self.push_meta_error(text, ".read nesting depth exceeded (max 16)");
+                    self.script_queue.clear();
+                    self.script_depth = 0;
+                    return;
+                }
                 match crate::repl::read_script(&registry::expand_path(value)) {
-                    Ok(script) => self.dispatch_sql_with_echo(text, &script, None, false, now_ns),
-                    Err(err) => self.push_meta_error(text, err.to_string()),
+                    Ok(script) => {
+                        let items: Vec<String> = crate::repl::split_script_entries(&script)
+                            .into_iter()
+                            .filter_map(|entry| match entry {
+                                crate::repl::ScriptEntry::Meta(line) => Some(line),
+                                crate::repl::ScriptEntry::Sql { range, expanded } => {
+                                    let stmt = script[range].trim();
+                                    if stmt.is_empty() {
+                                        None
+                                    } else if expanded {
+                                        Some(format!("{stmt}\\G"))
+                                    } else {
+                                        Some(stmt.to_owned())
+                                    }
+                                }
+                            })
+                            .collect();
+                        self.transcript.push_completed(
+                            text.to_owned(),
+                            TurnBody::Message(format!("Reading {}", value)),
+                        );
+                        self.script_depth += 1;
+                        self.script_queue.push_front(ScriptQueueItem::PopDepth);
+                        for item in items.into_iter().rev() {
+                            self.script_queue.push_front(ScriptQueueItem::Entry(item));
+                        }
+                        self.pump_script_queue(now_ns);
+                    }
+                    Err(err) => {
+                        self.push_meta_error(text, err.to_string());
+                        self.script_queue.clear();
+                        self.script_depth = 0;
+                    }
                 }
                 return;
             }
@@ -1616,6 +1713,32 @@ impl WorkbenchApp {
         self.dispatch_sql_with_echo(sql, sql, table_pattern, plan_only, now_ns);
     }
 
+    fn pump_script_queue(&mut self, now_ns: u64) {
+        while !self.has_inflight_request() && !self.should_quit {
+            let Some(item) = self.script_queue.pop_front() else {
+                self.script_depth = 0;
+                return;
+            };
+            match item {
+                ScriptQueueItem::PopDepth => {
+                    self.script_depth = self.script_depth.saturating_sub(1);
+                }
+                ScriptQueueItem::Entry(next) => {
+                    if registry::is_meta(&next) {
+                        self.handle_meta_command(&next, now_ns);
+                        if self.status == StatusKind::Error {
+                            self.script_queue.clear();
+                            self.script_depth = 0;
+                            return;
+                        }
+                    } else {
+                        self.dispatch_sql(&next, None, false, now_ns);
+                    }
+                }
+            }
+        }
+    }
+
     fn dispatch_sql_with_echo(
         &mut self,
         echo: &str,
@@ -1628,6 +1751,7 @@ impl WorkbenchApp {
             self.status_detail = "Query already running (Ctrl+C to cancel)".to_owned();
             return;
         }
+        self.pending_force_expanded = crate::repl::lexer::ends_with_expanded_terminator(sql);
         self.transcript.push_running(echo.to_owned());
         self.start_running(
             now_ns,

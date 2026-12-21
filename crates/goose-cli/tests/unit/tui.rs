@@ -195,40 +195,37 @@ fn inline_transcript_result_and_ctrl_o_inspector_cell_and_export_work() {
 
     // Live 2-line telemetry instrument renders determinate bar, ETA, splits, CPU %, MB/s, rows/s,
     // and spill.
+    let mut snap1 = ExecutionProgressSnapshot::new("running".into());
+    snap1.cpu = Some((500_000_000, 4));
+    snap1.current_stage = 1;
+    snap1.total_stages = 1;
+    snap1.splits_done = 1;
+    snap1.splits_total = 2;
+    snap1.rows_scanned = 50_000;
+    snap1.bytes_scanned = 2_000_000;
+    snap1.completed_scan_bytes = 400;
+    snap1.planned_scan_bytes = Some(1_000);
     app.handle_backend_event(
         BackendEvent::Progress {
-            snapshot: ExecutionProgressSnapshot {
-                cpu: Some((500_000_000, 4)),
-                phase: "running".into(),
-                current_stage: 1,
-                total_stages: 1,
-                splits_done: 1,
-                splits_total: 2,
-                rows_scanned: 50_000,
-                bytes_scanned: 2_000_000,
-                completed_scan_bytes: 400,
-                planned_scan_bytes: Some(1_000),
-                spilled_bytes: 0,
-            },
+            snapshot: snap1,
             requested_workers: 0,
         },
         2_000_000_000,
     );
+    let mut snap2 = ExecutionProgressSnapshot::new("running".into());
+    snap2.cpu = Some((2_500_000_000, 4));
+    snap2.current_stage = 1;
+    snap2.total_stages = 1;
+    snap2.splits_done = 1;
+    snap2.splits_total = 2;
+    snap2.rows_scanned = 150_000;
+    snap2.bytes_scanned = 12_000_000;
+    snap2.completed_scan_bytes = 500;
+    snap2.planned_scan_bytes = Some(1_000);
+    snap2.spilled_bytes = 8 * 1024 * 1024;
     app.handle_backend_event(
         BackendEvent::Progress {
-            snapshot: ExecutionProgressSnapshot {
-                cpu: Some((2_500_000_000, 4)),
-                phase: "running".into(),
-                current_stage: 1,
-                total_stages: 1,
-                splits_done: 1,
-                splits_total: 2,
-                rows_scanned: 150_000,
-                bytes_scanned: 12_000_000,
-                completed_scan_bytes: 500,
-                planned_scan_bytes: Some(1_000),
-                spilled_bytes: 8 * 1024 * 1024,
-            },
+            snapshot: snap2,
             requested_workers: 0,
         },
         3_000_000_000,
@@ -999,4 +996,205 @@ fn catalog_actions_while_running_do_not_orphan_running_turn_or_stall_scrollback(
             .any(|l| l.to_string().contains("SELECT 2;")),
         "scrollback stalled after running turn completed"
     );
+}
+
+#[test]
+fn tui_dot_commands_control_format_headers_timing_expanded_maxrows_output_once_and_read() {
+    let (mut app, local) = sample_app();
+    let _ = app.take_pending_scrollback(120);
+    let cancel = AtomicBool::new(false);
+
+    let drive = |app: &mut WorkbenchApp, mut tick: u64| -> String {
+        while let Some(req) = app.drain_requests().into_iter().next() {
+            tick += 10;
+            match req {
+                BackendRequest::Execute {
+                    sql,
+                    explain,
+                    table_pattern,
+                    plan_only,
+                } => {
+                    let clean = sql
+                        .trim()
+                        .trim_end_matches("\\G")
+                        .trim_end_matches("\\g")
+                        .trim_end_matches(';');
+                    let event = match local.execute(clean, explain, &cancel) {
+                        Ok(out) if out.schema.is_empty() => BackendEvent::Message {
+                            text: "OK".to_owned(),
+                            catalog: None,
+                            connection_label: app.connection_label.clone(),
+                            catalogs: app.catalogs.clone(),
+                        },
+                        Ok(out) => BackendEvent::QueryFinished {
+                            sql,
+                            output: Arc::new(out),
+                            table_pattern,
+                            plan_only,
+                            catalog: None,
+                            connection_label: app.connection_label.clone(),
+                            catalogs: app.catalogs.clone(),
+                        },
+                        Err(err) => BackendEvent::Error {
+                            message: err.to_string(),
+                            interrupted: false,
+                        },
+                    };
+                    app.handle_backend_event(event, tick);
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+        app.take_pending_scrollback(120)
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 1. `.maxrows 0` / `.maxrows off` disables truncation (all 25 rows rendered).
+    app.editor.set_text(".maxrows 0");
+    app.handle_key(key(KeyCode::Enter), 10);
+    let _ = app.take_pending_scrollback(120);
+    app.editor
+        .set_text("SELECT i AS id FROM generate_series(1, 25) s(i) ORDER BY i;");
+    app.handle_key(key(KeyCode::Enter), 20);
+    let all_rows = drive(&mut app, 30);
+    assert!(all_rows.contains("25 rows"), "{all_rows}");
+    assert!(!all_rows.contains("(showing "), "{all_rows}");
+    assert!(all_rows.contains("15"), "{all_rows}");
+
+    // 2. `.headers off` omits column header names in box mode, and `.timing on` shows elapsed ms.
+    app.editor.set_text(".headers off");
+    app.handle_key(key(KeyCode::Enter), 40);
+    app.editor.set_text(".timing on");
+    app.handle_key(key(KeyCode::Enter), 50);
+    let _ = app.take_pending_scrollback(120);
+    app.editor.set_text("SELECT 99 AS hidden_col_header;");
+    app.handle_key(key(KeyCode::Enter), 60);
+    let no_hdr = drive(&mut app, 70);
+    assert!(no_hdr.contains("99"), "{no_hdr}");
+    assert!(!no_hdr.contains("hidden_col_header\n"), "{no_hdr}");
+    assert!(no_hdr.contains(" ms"), "{no_hdr}");
+
+    // 3. `.format csv` (canonical name) + `.headers on` renders CSV directly in transcript.
+    app.editor.set_text(".headers on");
+    app.handle_key(key(KeyCode::Enter), 80);
+    app.editor.set_text(".format csv");
+    app.handle_key(key(KeyCode::Enter), 90);
+    app.editor.set_text(".timing off");
+    app.handle_key(key(KeyCode::Enter), 100);
+    let _ = app.take_pending_scrollback(120);
+    app.editor.set_text("SELECT 1 AS a, 'hello' AS b;");
+    app.handle_key(key(KeyCode::Enter), 110);
+    let csv_out = drive(&mut app, 120);
+    assert!(csv_out.contains("a,b"), "{csv_out}");
+    assert!(csv_out.contains("1,hello"), "{csv_out}");
+    assert!(!csv_out.contains("Time:"), "{csv_out}");
+
+    // 4. `.mode box` alias + `.expanded on` renders expanded record cards.
+    app.editor.set_text(".mode box");
+    app.handle_key(key(KeyCode::Enter), 130);
+    app.editor.set_text(".expanded on");
+    app.handle_key(key(KeyCode::Enter), 140);
+    let _ = app.take_pending_scrollback(120);
+    app.editor.set_text("SELECT 7 AS answer, 'ok' AS status;");
+    app.handle_key(key(KeyCode::Enter), 150);
+    let exp_out = drive(&mut app, 160);
+    assert!(exp_out.contains("Row 1"), "{exp_out}");
+    assert!(exp_out.contains("answer"), "{exp_out}");
+    assert!(exp_out.contains("7"), "{exp_out}");
+
+    // 5. `.once <path>` writes the next query result to file and reverts; `.output <path>` persists
+    //    until `.output stdout`.
+    let dir = std::env::temp_dir().join(format!("goose-tui-dots-{}", goose_io::new_run_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let once_file = dir.join("once.csv");
+    let out_file = dir.join("out.csv");
+    app.editor.set_text(".expanded off");
+    app.handle_key(key(KeyCode::Enter), 170);
+    app.editor.set_text(".format csv");
+    app.handle_key(key(KeyCode::Enter), 180);
+    app.editor
+        .set_text(&format!(".once {}", once_file.display()));
+    app.handle_key(key(KeyCode::Enter), 190);
+    let _ = app.take_pending_scrollback(120);
+    app.editor.set_text("SELECT 11 AS x;");
+    app.handle_key(key(KeyCode::Enter), 200);
+    let once_msg = drive(&mut app, 210);
+    assert!(once_msg.contains("Wrote 1 rows"), "{once_msg}");
+    assert_eq!(std::fs::read_to_string(&once_file).unwrap().trim(), "x\n11");
+
+    // 5b. `.once <path>` is cleared on statement error and on message-only DDL statements so
+    //     subsequent queries never leak into the one-shot file.
+    let once_err_file = dir.join("once_err.csv");
+    app.editor
+        .set_text(&format!(".once {}", once_err_file.display()));
+    app.handle_key(key(KeyCode::Enter), 212);
+    let _ = app.take_pending_scrollback(120);
+    app.editor.set_text("SELECT * FROM no_such_table_xyz;");
+    app.handle_key(key(KeyCode::Enter), 213);
+    let _ = drive(&mut app, 214);
+    assert!(app.session.once.is_none(), "once must clear on SQL error");
+    app.editor.set_text("SELECT 12 AS after_err;");
+    app.handle_key(key(KeyCode::Enter), 215);
+    let after_err = drive(&mut app, 216);
+    assert!(after_err.contains("after_err"), "{after_err}");
+    assert!(!after_err.contains("Wrote "), "{after_err}");
+
+    let once_ddl_file = dir.join("once_ddl.csv");
+    app.editor
+        .set_text(&format!(".once {}", once_ddl_file.display()));
+    app.handle_key(key(KeyCode::Enter), 217);
+    let _ = app.take_pending_scrollback(120);
+    app.editor
+        .set_text("CREATE TABLE tui_once_ddl AS SELECT 1 AS n;");
+    app.handle_key(key(KeyCode::Enter), 218);
+    let _ = drive(&mut app, 219);
+    assert!(
+        app.session.once.is_none(),
+        "once must clear on DDL/message result"
+    );
+
+    // 6. `.read <script>` skips leading `--` comments before dot commands, executes embedded dot
+    //    commands + SQL in order, and pops script nesting depth so >16 sequential `.read` calls
+    //    succeed.
+    let sub_file = dir.join("sub.sql");
+    std::fs::write(&sub_file, "-- tiny sub-script\n.headers off\n").unwrap();
+    let seq_reads: String = (0..18)
+        .map(|_| format!(".read {}\n", sub_file.display()))
+        .collect();
+    let script_file = dir.join("script.sql");
+    std::fs::write(
+        &script_file,
+        format!(
+            "-- Leading comment before dot command\n.format csv\n{seq_reads}.output {}\nSELECT 21 AS a, 22 AS b;\n.output stdout\n.format box\nSELECT 33 AS final_val;\n",
+            out_file.display()
+        ),
+    )
+    .unwrap();
+    let _ = app.take_pending_scrollback(120);
+    app.editor
+        .set_text(&format!(".read {}", script_file.display()));
+    app.handle_key(key(KeyCode::Enter), 220);
+    let read_out = drive(&mut app, 230);
+    assert_eq!(std::fs::read_to_string(&out_file).unwrap().trim(), "21,22");
+    assert!(read_out.contains("final_val"), "{read_out}");
+    assert!(read_out.contains("33"), "{read_out}");
+
+    // 7. `.pager` is completely removed.
+    app.editor.set_text(".pager on");
+    app.handle_key(key(KeyCode::Enter), 240);
+    let pager_err = app
+        .take_pending_scrollback(120)
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        pager_err.contains("Unknown command '.pager'"),
+        "{pager_err}"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
 }

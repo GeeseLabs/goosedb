@@ -13,7 +13,7 @@ source: /reference/stability
 所有 `1.x` 版本严格遵守以下五项核心不变量：
 
 1. **一套引擎，零客户端 Sizing**：客户端只连接逻辑端点或 Flock（`--connect` 或 `pygoose.connect(...)`），绝不在查询侧传 `XS`/`S`/`M`/`L` 或节点数。
-2. **双轴物理运维模型**：运维只在启动/编排层声明两个正交轴——单节点物理规格（`--threads`、`--memory-limit` 或推荐预设 `--profile`）× 弹性池边界（`--min-workers`..`--max-workers`、`--idle-ttl-secs`、`--idle-exit-secs`）。
+2. **双轴物理运维模型**：运维只在启动/编排层声明两个正交轴——单节点物理规格（`--threads`、`--memory-limit` 或推荐预设 `--profile`）× 弹性池边界（`--min-workers`..`--max-workers`、`--idle-ttl-secs`、`--idle-exit`）。
 3. **单 Flock 轻控制面**：GooseDB 核心严格止步于“1 个无外部数据库依赖的轻量 Coordinator + 弹性 Worker 池”；多 Flock 舰队编排、计费与控制面留在外部平台层。
 4. **本地暂存与远端对象存储严格解耦**：`--scratch-dir` 仅用于单节点本地易失状态（对象缓存、算子溢写、本地模式结果）；远端 Shuffle 走 `--shuffle-uri`，跨重启作业状态与结果持久化走 `--state-uri`（`--job-store-tier object-store`）。
 5. **三层凭据与路径隔离**：只读或非受信远端客户端无法触碰宿主机路径及服务端 `Goosefile` 中的 `internal = true` 运营密钥；Coordinator 与外部编排器只通过 `ProvisioningPlan` + `--transport direct|tunnel` 窄腰衔接。

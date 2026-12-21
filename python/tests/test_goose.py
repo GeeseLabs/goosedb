@@ -733,7 +733,9 @@ class DatabaseTest(unittest.TestCase):
                 sandbox.sql("SELECT 1")
         with goose.Database(memory_limit_bytes=1024) as sandbox:
             with self.assertRaisesRegex(goose.GooseError, "(?i)memory"):
-                sandbox.sql("SELECT REPEAT('x', 8192) AS x FROM generate_series(1, 32) ORDER BY x")
+                sandbox.sql(
+                    "SELECT REPEAT('x', 8192) AS x FROM generate_series(1, 32) ORDER BY x"
+                ).fetchall()
         with self.assertRaises(ValueError):
             goose.Database(num_threads=-1)
         with self.assertRaises(ValueError):

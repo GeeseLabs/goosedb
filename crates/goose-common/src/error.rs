@@ -415,6 +415,7 @@ pub enum ErrorCode {
     QuotaExceeded = 16,
     Timeout = 17,
     InvalidRequest = 18,
+    Conflict = 19,
 }
 
 impl ErrorCode {
@@ -444,6 +445,7 @@ impl ErrorCode {
             16 => Some(Self::QuotaExceeded),
             17 => Some(Self::Timeout),
             18 => Some(Self::InvalidRequest),
+            19 => Some(Self::Conflict),
             _ => None,
         }
     }
@@ -460,7 +462,8 @@ impl ErrorCode {
             | Self::DivisionByZero
             | Self::AuthRequired
             | Self::AccessDenied
-            | Self::Expired => ErrorCategory::User,
+            | Self::Expired
+            | Self::Conflict => ErrorCategory::User,
             Self::MemoryLimitExceeded | Self::QuotaExceeded | Self::Timeout => {
                 ErrorCategory::Resource
             }
@@ -498,7 +501,7 @@ impl ErrorCode {
             Self::AccessDenied => 403,
             Self::QuotaExceeded => 429,
             Self::TableNotFound => 404,
-            Self::CasConflict | Self::Cancelled => 409,
+            Self::CasConflict | Self::Conflict | Self::Cancelled => 409,
             Self::Expired => 410,
             Self::Transport => 503,
             Self::Timeout => 504,
@@ -522,6 +525,7 @@ impl ErrorCode {
             Self::AccessDenied => "access_denied",
             Self::QuotaExceeded => "quota_exceeded",
             Self::CasConflict => "cas_conflict",
+            Self::Conflict => "conflict",
             Self::Cancelled => "cancelled",
             Self::Timeout => "timeout",
             Self::MemoryLimitExceeded => "memory_limit_exceeded",
@@ -533,7 +537,7 @@ impl ErrorCode {
     }
 
     pub fn from_str_name(name: &str) -> Option<Self> {
-        (1..=Self::InvalidRequest.as_u8())
+        (1..=Self::Conflict.as_u8())
             .filter_map(Self::from_u8)
             .find(|code| code.as_str() == name)
     }

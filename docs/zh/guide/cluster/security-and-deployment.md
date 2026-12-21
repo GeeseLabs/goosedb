@@ -59,7 +59,7 @@ sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 subject = "svc:analytics-reader"
 tenant = "acme"
 scopes = ["query:read"]
-quota = { max_memory_bytes = 1073741824, max_timeout_ms = 30000, max_scan_bytes = 5368709120, max_concurrency = 4 }
+quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concurrency = 4 }
 
 # 方式 B：OIDC JWKS 验签
 # oidc_jwks_uri = "https://idp.example.com/.well-known/jwks.json"

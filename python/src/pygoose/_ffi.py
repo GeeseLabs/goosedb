@@ -121,7 +121,7 @@ class DbOptions(C.Structure):
     _fields_ = [
         ("struct_size", C.c_size_t), ("memory_limit_bytes", C.c_uint64),
         ("num_threads", C.c_size_t), ("scratch_dir", C.c_char_p),
-        ("workspace_dsl", C.c_char_p), ("allow_local_paths", C.c_int),
+        ("workspace_dsl", C.c_char_p), ("disallow_local_paths", C.c_int),
     ]
 
 
@@ -134,7 +134,7 @@ class SessionOptions(C.Structure):
 
 
 class Progress(C.Structure):
-    _fields_ = [("struct_size", C.c_uint32), ("phase", C.c_uint32)] + [
+    _fields_ = [("struct_size", C.c_size_t), ("phase", C.c_uint32)] + [
         (key, C.c_uint64) for key in (
             "current_stage", "total_stages", "splits_done", "splits_total",
             "rows_scanned", "bytes_scanned", "spilled_bytes", "remaining_table_bytes",

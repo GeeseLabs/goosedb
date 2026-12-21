@@ -32,7 +32,7 @@ goose serve -w /etc/goose/Goosefile --http 127.0.0.1:8080 \
 
 goose worker --join http://127.0.0.1:8080 \
   --cluster-token-file /etc/goose-auth/cluster-token \
-  --threads 4 --scratch-dir /var/tmp/goose-worker --idle-exit-secs 120
+  --threads 4 --scratch-dir /var/tmp/goose-worker --idle-exit 120
 ```
 
 - **Shared write targets**: `goose serve` rejects relative local sink paths (`COPY ... TO './out.parquet'`). Write distributed outputs to object-store URIs, mounted catalogs, or absolute shared paths.
@@ -119,7 +119,7 @@ Configure elastic worker scaling via CLI flags, environment variables, or `[pool
 | `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | unset | Require workers above this estimated scan size |
 | `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `64MiB` | Scan estimate at which to consider warm workers |
 | `--drain-timeout-secs <N>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `25` | Graceful drain window on `SIGTERM` / `SIGINT` |
-| `--idle-exit-secs <N>` | `GOOSE_IDLE_EXIT_SECS` | none | Optional self-exit timeout when a coordinator or worker is completely idle |
+| `--idle-exit <N>` | `GOOSE_IDLE_EXIT_SECS` | none | Optional self-exit timeout when a coordinator or worker is completely idle |
 
 ## Server TOML & `SIGHUP` Reload
 
@@ -131,7 +131,7 @@ http = "0.0.0.0:8080"
 workspace = "/etc/goose/Goosefile"
 scratch_dir = "/scratch"
 shuffle_mode = "auto"
-drain_timeout_secs = 25
+drain_timeout = "25s"
 
 [auth]
 cluster_token_file = "/etc/goose-auth/cluster-token"
@@ -147,7 +147,7 @@ cache_disk = "4GiB"
 provisioner = "manual"
 min_workers = 0
 max_workers = 16
-idle_ttl_secs = 120
+idle_ttl = "120s"
 ```
 
 - **Atomic `Goosefile` reload**: Sending `SIGHUP` to `goose serve` on Unix re-validates `-w` / `workspace` and swaps mounts and secrets atomically for new jobs while in-flight queries finish undisturbed.

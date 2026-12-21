@@ -46,7 +46,7 @@ goose serve -w /etc/goose/Goosefile --http 127.0.0.1:8080 \
 # 启动 Direct-TCP Worker（默认绑定 0.0.0.0:0 并自动探测朝向 Coordinator 的本地 IP；
 # 防火墙或 NetworkPolicy 固定端口环境请传 --direct-bind 0.0.0.0:9001 或 --advertise <HOST:PORT>）
 goose worker --join http://127.0.0.1:8080 \
-  --cluster-token-file /etc/goose-auth/cluster-token --threads 4 --idle-exit-secs 120
+  --cluster-token-file /etc/goose-auth/cluster-token --threads 4 --idle-exit 120
 ```
 
 客户端通过 HTTP `/api/v1/jobs` 连接 Coordinator，认证时使用 `--token` 或 `--token-file`（环境变量 `GOOSE_TOKEN` / `GOOSE_TOKEN_FILE`）：
@@ -169,7 +169,7 @@ curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 | `--max-local-scan` | 无 | 预计扫描量超过此值时必须使用 Worker，可通过 `[pool].max_local_scan` 或 `GOOSE_MAX_LOCAL_SCAN` 配置 |
 | `--scale-out-threshold` | `64MiB` | 开始考虑使用热备 Worker 的扫描估算阈值 |
 | `--drain-timeout-secs` | `25` | 收到 `SIGTERM` / `SIGINT` 时的优雅排空超时秒数 |
-| `--idle-exit-secs` | 无 | `serve` 或 `worker` 空闲达到指定秒数后以状态码 `0` 自动退出 |
+| `--idle-exit` | 无 | `serve` 或 `worker` 空闲达到指定秒数后以状态码 `0` 自动退出 |
 
 默认配置同时控制冷集群外扩阈值（`1 GiB`）、单 Worker 估算容量（`256 MiB`/Worker，每 Worker `4` 个并发槽位）以及扩容宽限与超时窗口（`3s` / `60s`）。
 
@@ -183,7 +183,7 @@ http = "0.0.0.0:8080"
 workspace = "/etc/goose/Goosefile"
 scratch_dir = "/scratch"
 shuffle_mode = "auto"
-drain_timeout_secs = 25
+drain_timeout = "25s"
 
 [auth]
 cluster_token_file = "/etc/goose-auth/cluster-token"
@@ -200,7 +200,7 @@ cache_disk = "4GiB"
 provisioner = "manual"
 min_workers = 0
 max_workers = 16
-idle_ttl_secs = 120
+idle_ttl = "120s"
 ```
 
 在 Unix 系统上向 `goose serve` 发送 `SIGHUP` 会重新校验 `-w` / `--workspace` 指定的 `Goosefile`，校验通过后原子切换至新配置，不中断正在运行的查询；若新文件校验失败则保留原配置不变。

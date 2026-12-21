@@ -89,7 +89,6 @@ int main(void) {
     .struct_size = sizeof(GooseDbOptions),
     .memory_limit_bytes = 256ULL * 1024 * 1024,
     .num_threads = 4,
-    .allow_local_paths = 1,
   };
   GooseDatabase* db = goose_db_open(":memory:", &db_opts, &err);
   if (!db) {

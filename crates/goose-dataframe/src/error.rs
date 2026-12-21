@@ -27,16 +27,20 @@ use goose_vector::VectorError;
 use goose_vector::report_from_exn_frame;
 
 /// Structured DataFrame / SessionContext error carrying a typed `ErrorCode`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataFrameError {
     pub code: ErrorCode,
     pub message: String,
+    #[doc(hidden)]
     pub sql_error: Option<Box<SqlError>>,
+    #[doc(hidden)]
     pub report: Option<Box<ErrorReport>>,
 }
 
 macro_rules! from_crate_error {
     ($fn_name:ident, $err_ty:ty) => {
+        #[doc(hidden)]
         pub fn $fn_name(err: Exn<$err_ty>) -> Exn<Self> {
             let code = err.code;
             let message = err.message.clone();
@@ -56,12 +60,14 @@ impl DataFrameError {
         }
     }
 
+    #[doc(hidden)]
     pub fn with_report(mut self, mut report: ErrorReport) -> Self {
         report.enforce_bounds();
         self.report = Some(Box::new(report));
         self
     }
 
+    #[doc(hidden)]
     pub fn error_report(&self) -> ErrorReport {
         self.report
             .as_deref()
@@ -89,6 +95,7 @@ impl DataFrameError {
         Self::new(ErrorCode::Internal, message)
     }
 
+    #[doc(hidden)]
     pub fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
         let sql = (*err).clone();
         let message = sql.to_string();
@@ -119,6 +126,7 @@ impl DataFrameError {
         })
     }
 
+    #[doc(hidden)]
     pub fn from_exec(err: Exn<ExecError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
@@ -130,6 +138,7 @@ impl DataFrameError {
         err.raise(Self::new(code, message).with_report(report))
     }
 
+    #[doc(hidden)]
     pub fn from_distributed(err: Exn<DistributedError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
@@ -146,6 +155,7 @@ impl DataFrameError {
     from_crate_error!(from_function, FunctionError);
 }
 
+#[doc(hidden)]
 impl From<IrError> for DataFrameError {
     fn from(err: IrError) -> Self {
         Self::new(err.code(), err.to_string())

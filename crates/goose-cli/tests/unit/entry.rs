@@ -108,7 +108,7 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
                 "s3://example/tmp",
                 "--drain-timeout-secs",
                 "3",
-                "--idle-exit-secs",
+                "--idle-exit",
                 "5",
             ],
         ),
@@ -119,7 +119,7 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
                 "tunnel",
                 "--drain-timeout-secs",
                 "2",
-                "--idle-exit-secs",
+                "--idle-exit",
                 "3",
             ],
         ),
@@ -481,7 +481,7 @@ fn server_toml_denies_unknown_fields_and_respects_cli_env_toml_precedence() {
 [server]
 http = "0.0.0.0:9080"
 default_max_scan = "2GiB"
-idle_exit_secs = 90
+idle_exit = 90
 
 [auth]
 token = "toml-secret"
@@ -623,16 +623,12 @@ max_local_scan = "48MiB"
     drop(_ui_ctx);
 
     let worker_no_cfg =
-        api::cli::parse_cli_from(["goose", "worker", "--no-config", "--idle-exit-secs", "5m"])
-            .unwrap();
+        api::cli::parse_cli_from(["goose", "worker", "--no-config", "--idle-exit", "5m"]).unwrap();
     let Command::Worker(worker_no_cfg_args) = worker_no_cfg.command else {
         panic!("expected worker");
     };
     assert!(worker_no_cfg_args.files.no_config);
-    assert_eq!(
-        worker_no_cfg_args.idle_exit_secs.map(|d| d.as_secs()),
-        Some(300)
-    );
+    assert_eq!(worker_no_cfg_args.idle_exit.map(|d| d.as_secs()), Some(300));
 
     // Human-readable durations in TOML and GOOSE_* env vars resolve via DurationSpec.
     let dur_toml = dir.join("dur.toml");
@@ -640,11 +636,17 @@ max_local_scan = "48MiB"
         &dur_toml,
         r#"
 [server]
-default_timeout_secs = "5m"
-drain_timeout_secs = "1000ms"
-idle_exit_secs = "24h"
+default_timeout = "5m"
+drain_timeout = "1000ms"
+idle_exit = "24h"
+max_cell_input = "64MiB"
 [pool]
-idle_ttl_secs = "10m"
+idle_ttl = "10m"
+[[auth.tokens]]
+subject = "alice"
+tenant = "default"
+token = "tok"
+quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_concurrency = 4 }
 "#,
     )
     .unwrap();
@@ -652,26 +654,33 @@ idle_ttl_secs = "10m"
     assert_eq!(
         dur_file
             .server
-            .default_timeout_secs
+            .default_timeout
             .and_then(|d| d.checked_millis()),
         Some(300_000)
     );
     assert_eq!(
         dur_file
             .server
-            .drain_timeout_secs
+            .drain_timeout
             .and_then(|d| d.checked_millis()),
         Some(1_000)
     );
+    assert_eq!(dur_file.server.idle_exit.map(|d| d.as_secs()), Some(86_400));
     assert_eq!(
-        dur_file.server.idle_exit_secs.map(|d| d.as_secs()),
-        Some(86_400)
+        dur_file.server.max_cell_input.map(|s| s.as_u64()),
+        Some(64 << 20)
     );
-    assert_eq!(dur_file.pool.idle_ttl_secs.map(|d| d.as_secs()), Some(600));
+    assert_eq!(dur_file.pool.idle_ttl.map(|d| d.as_secs()), Some(600));
+    assert_eq!(
+        dur_file.auth.tokens[0].quota.max_memory_bytes,
+        Some(512 << 20)
+    );
+    assert_eq!(dur_file.auth.tokens[0].quota.max_timeout_ms, Some(30_000));
+    assert_eq!(dur_file.auth.tokens[0].quota.max_scan_bytes, Some(2 << 30));
 
     // Sub-second values must be rejected in TOML and env vars rather than truncating to 0s.
     let subsec_toml = dir.join("subsec.toml");
-    std::fs::write(&subsec_toml, "[pool]\nidle_ttl_secs = \"500ms\"\n").unwrap();
+    std::fs::write(&subsec_toml, "[pool]\nidle_ttl = \"500ms\"\n").unwrap();
     assert!(ServerConfigFile::load_from_path(&subsec_toml).is_err());
 
     let host_subsec = goose_ir::GlobalContext::isolated()

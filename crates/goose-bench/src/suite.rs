@@ -1413,10 +1413,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
             .query_logical_plan(wl.sql)
             .map_err(BenchError::from_dataframe)?;
         let session = Database::from_context(ctx.fork())
-            .session(goose_dataframe::SessionOptions {
-                read_only: external.is_some(),
-                ..Default::default()
-            })
+            .session(goose_dataframe::SessionOptions::new().with_read_only(external.is_some()))
             .map_err(BenchError::from_dataframe)?;
         let tolerance = tolerance_for(tolerances, wl.name);
         let comparison = tolerance.map(|t| t.comparison);

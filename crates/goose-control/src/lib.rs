@@ -604,7 +604,7 @@ impl ControlPlane {
         let reload = self
             .reloader
             .as_ref()
-            .ok_or_else(|| ControlError::cas_conflict("Server reload is not configured"))?;
+            .ok_or_else(|| ControlError::conflict("Server reload is not configured"))?;
         let _lock = self.reload_lock.lock();
         reload()
     }

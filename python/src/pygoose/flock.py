@@ -35,7 +35,7 @@ from typing import Protocol
 
 from ._ffi import GooseError
 from ._local_workers import LocalWorkers, node_args, stop
-from ._remote import RemoteSession
+from ._remote import RemoteSession, _HttpError
 from .compute import _flocks
 from .provisioning import WorkerController
 
@@ -221,7 +221,7 @@ class _Pool:
                     "--http", "127.0.0.1:0", "--min-workers", str(spec.min_workers),
                     "--max-workers", str(max_workers)]
             if spec.idle_secs > 0:
-                args.extend(["--idle-ttl-secs", str(spec.idle_secs), "--idle-exit-secs", str(spec.idle_secs)])
+                args.extend(["--idle-ttl-secs", str(spec.idle_secs), "--idle-exit", str(spec.idle_secs)])
             limits = node_args(spec.threads, spec.memory_limit)
             if limits:
                 args.extend(["--no-prewarm", *limits])
@@ -277,6 +277,15 @@ class _Pool:
                     # A missed poll says nothing about demand. Keep the pool and
                     # read a fresh plan unless the coordinator has exited.
                     continue
+                except _HttpError as exc:
+                    if exc.status == 409 and exc.code in ("conflict", "cas_conflict") and (
+                        exc.reason is None or "inactive" in exc.reason.lower()
+                    ):
+                        # Coordinator entered drain/shutdown and stopped pool
+                        # reconciliation; wait for the process to finish exiting.
+                        continue
+                    self.error = exc
+                    return
                 except Exception as exc:
                     self.error = exc
                     return

@@ -48,16 +48,72 @@ use crate::context::SqlOutput;
 use crate::stream::PlannedQuery;
 use crate::stream::RecordBatchStream;
 
+#[non_exhaustive]
 pub struct DatabaseOptions {
+    #[doc(hidden)]
     pub workspace: Option<WorkspaceSpec>,
     pub workspace_dsl: Option<String>,
     pub scratch_dir: Option<PathBuf>,
+    #[doc(hidden)]
     pub cache_settings: Option<goose_io::CacheSettings>,
     pub num_threads: Option<usize>,
     pub memory_limit_bytes: Option<usize>,
     pub allow_local_paths: bool,
     pub allowed_local_roots: Vec<PathBuf>,
     pub location_policy: Option<LocationPolicy>,
+}
+
+impl DatabaseOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[doc(hidden)]
+    pub fn with_workspace(mut self, workspace: WorkspaceSpec) -> Self {
+        self.workspace = Some(workspace);
+        self
+    }
+
+    pub fn with_workspace_dsl(mut self, dsl: impl Into<String>) -> Self {
+        self.workspace_dsl = Some(dsl.into());
+        self
+    }
+
+    pub fn with_scratch_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.scratch_dir = Some(dir.into());
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_cache_settings(mut self, settings: goose_io::CacheSettings) -> Self {
+        self.cache_settings = Some(settings);
+        self
+    }
+
+    pub fn with_num_threads(mut self, num_threads: usize) -> Self {
+        self.num_threads = Some(num_threads);
+        self
+    }
+
+    pub fn with_memory_limit_bytes(mut self, bytes: usize) -> Self {
+        self.memory_limit_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_allow_local_paths(mut self, allow: bool) -> Self {
+        self.allow_local_paths = allow;
+        self
+    }
+
+    pub fn with_allowed_local_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.allowed_local_roots = roots;
+        self
+    }
+
+    pub fn with_location_policy(mut self, policy: LocationPolicy) -> Self {
+        self.location_policy = Some(policy);
+        self
+    }
 }
 
 impl Default for DatabaseOptions {
@@ -76,12 +132,39 @@ impl Default for DatabaseOptions {
     }
 }
 
+#[non_exhaustive]
 #[derive(Default)]
 pub struct SessionOptions {
     pub memory_limit_bytes: Option<usize>,
     pub num_threads: Option<usize>,
     pub read_only: bool,
     pub tenant_id: Option<String>,
+}
+
+impl SessionOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_memory_limit_bytes(mut self, bytes: usize) -> Self {
+        self.memory_limit_bytes = Some(bytes);
+        self
+    }
+
+    pub fn with_num_threads(mut self, num_threads: usize) -> Self {
+        self.num_threads = Some(num_threads);
+        self
+    }
+
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
+        self.tenant_id = Some(tenant_id.into());
+        self
+    }
 }
 
 /// Names and schemas for local catalog completion. Each name retains its SQL identifier components.
@@ -305,6 +388,7 @@ impl Drop for Database {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionProgressSnapshot<P = String> {
     pub phase: P,
@@ -321,6 +405,30 @@ pub struct ExecutionProgressSnapshot<P = String> {
     pub cpu: Option<(u64, u64)>,
 
     pub spilled_bytes: u64,
+}
+
+impl<P> ExecutionProgressSnapshot<P> {
+    pub fn new(phase: P) -> Self {
+        Self {
+            phase,
+            current_stage: 0,
+            total_stages: 0,
+            splits_done: 0,
+            splits_total: 0,
+            rows_scanned: 0,
+            bytes_scanned: 0,
+            completed_scan_bytes: 0,
+            planned_scan_bytes: None,
+            cpu: None,
+            spilled_bytes: 0,
+        }
+    }
+}
+
+impl Default for ExecutionProgressSnapshot<String> {
+    fn default() -> Self {
+        Self::new("idle".to_owned())
+    }
 }
 
 const PHASES: [&str; 6] = [
@@ -742,7 +850,7 @@ impl Session {
                     plan,
                     sink: None,
                 }
-                .execute_stream()?;
+                .prepare_lazy_stream()?;
                 Ok((stream, None, false))
             }
             statement => {
@@ -969,17 +1077,15 @@ impl QueryStream {
         let batches = collector.into_batches();
         Ok((batches, self.profile.take().unwrap_or_default()))
     }
-    pub fn into_arrow_c_stream(mut self) -> exn::Result<ArrowArrayStream, DataFrameError> {
+    pub fn into_arrow_c_stream(self) -> exn::Result<ArrowArrayStream, DataFrameError> {
         let schema = self.schema.clone();
-        let first = self
-            .by_ref()
-            .find(|b| b.as_ref().is_ok_and(|b| b.active_rows() != 0) || b.is_err())
-            .transpose()?;
-        let batches = first.into_iter().map(Ok).chain(self).map(|r| {
-            r.map_err(|e| {
+        let batches = self.filter_map(|r| match r {
+            Ok(batch) if batch.active_rows() == 0 => None,
+            Ok(batch) => Some(Ok(batch)),
+            Err(e) => {
                 let error = goose_io::IoError::new(e.code, e.message.clone());
-                e.raise(error)
-            })
+                Some(Err(e.raise(error)))
+            }
         });
         Ok(goose_io::arrow_ffi::export_arrow_stream_from_iter(
             schema, batches,
