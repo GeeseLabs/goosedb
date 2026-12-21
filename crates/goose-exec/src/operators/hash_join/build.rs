@@ -47,7 +47,15 @@ use super::filter::fill_exact_bitset_chunks;
 use super::filter::visit_int_chunk;
 use super::lookup::Lookup;
 use super::rf_memory_budget_from_pool;
+use super::tuple_store::TupleContainer;
+use super::tuple_store::TupleLayout;
+use super::tuple_store::estimate_tuple_container_bytes;
 use crate::config::FastPath;
+
+/// Minimum single-batch row count before packing a multi-column build payload into
+/// `TupleContainer` (smaller single-batch tables stay zero-copy in L2 cache and remain
+/// eligible for downstream build-side dictionary encoding / natural-key uniqueness proofs).
+const TUPLE_STORE_SINGLE_BATCH_MIN_ROWS: usize = 16_384;
 use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
@@ -1043,6 +1051,7 @@ fn try_build_existence_int_bitset(
         };
         return Ok(Some(HashJoinTable {
             build_batch: empty_batch,
+            tuple_store: None,
             right_col_map: None,
             index: Some(index),
             probe_programs: Default::default(),
@@ -1092,6 +1101,7 @@ fn try_build_existence_int_bitset(
     metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
     Ok(Some(HashJoinTable {
         build_batch: empty_batch,
+        tuple_store: None,
         right_col_map: None,
         index: Some(Lookup::from_int_bitset(
             min_k,
@@ -1355,48 +1365,6 @@ impl HashJoinTable {
             )));
         }
         let needs_compact = batches.iter().any(|b| b.selection.is_some());
-        let compacted_extra_bytes = if needs_compact && reservation.retains_input() {
-            let est: usize = batches
-                .iter()
-                .filter(|b| b.selection.is_some())
-                .map(|b| {
-                    let active = b.active_rows();
-                    if b.num_rows == 0 || active == 0 {
-                        0
-                    } else {
-                        b.approx_memory_bytes()
-                            .saturating_mul(active)
-                            .div_ceil(b.num_rows)
-                    }
-                })
-                .sum();
-            reservation.resize(input_bytes.saturating_add(est))?;
-            est
-        } else {
-            0
-        };
-        // Only original allocations can offset the Grace loan. Fresh computed
-        // buffers must not hide unrelated pinned input of the same size.
-        let mut pinned = TableMap::default();
-        if reservation.retains_input()
-            && (build_key_exprs
-                .iter()
-                .any(|e| !matches!(e, Expr::Column { .. }))
-                || batches
-                    .iter()
-                    .any(|batch| batch.columns.iter().any(|v| !matches!(v, Vector::Flat(_)))))
-        {
-            for batch in &batches {
-                batch.visit_allocations(|id, bytes| {
-                    pinned.insert(id, bytes);
-                });
-            }
-        }
-        let compacted = {
-            let _phase = goose_ir::timeline::phase("compact input");
-            compact_batches_fast(batches, drivers)
-        };
-
         let key_ordinal = |expr: &Expr| {
             if let Expr::Column {
                 id,
@@ -1427,236 +1395,449 @@ impl HashJoinTable {
             Vec::new()
         };
 
-        // Pre-evaluate only non-column key expressions (rare) before draining `compacted`
-        // column-by-column. Bare-column keys either reuse `build_batch` or drain directly
-        // from `col_vecs` without keeping the full `compacted` table alive.
+        let non_empty_batches = batches.iter().filter(|b| b.active_rows() > 0).count();
+        let use_tuple_store = n > 0
+            && kept_orig.len() >= 2
+            && (non_empty_batches >= 2 || needs_compact || n > TUPLE_STORE_SINGLE_BATCH_MIN_ROWS);
+
         let mut pre_eval_keys: Vec<Option<Vector>> = vec![None; key_ordinals.len()];
         let mut pre_eval_bytes = 0usize;
-        if needs_keys && key_ordinals.iter().any(Option::is_none) {
-            let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
-            let pool = MorselThreadPool::global();
-            let key_drivers = MorselThreadPool::effective_workers(n, 8, drivers);
-            let computed = key_ordinals
-                .iter()
-                .enumerate()
-                .filter_map(|(i, slot)| slot.is_none().then_some(i))
-                .collect::<Vec<_>>();
-            let mut seen = goose_ir::hash::TableSet::default();
-            for batch in &compacted {
-                batch.visit_allocations(|id, _| {
-                    seen.insert(id);
-                });
-            }
-            let keys =
-                KeyPrograms::new(build_key_exprs, &build_schema).with_pool(memory_pool.as_ref());
-            // With a pool, admit each concatenated key before evaluating the next.
-            let mut shared = if memory_pool.is_none()
-                && computed.len() == build_key_exprs.len()
-                && let Some(program) = keys.shared_for_batches(build_key_exprs, &compacted)?
-            {
-                Some(
-                    pool.map(compacted.len(), key_drivers, |i| {
-                        program
-                            .eval_checked_active(&compacted[i], None)
-                            .map(Vec::into_iter)
-                    })
+
+        let (build_batch, tuple_store_opt, extra_key_map, num_batches, mut pinned) =
+            if use_tuple_store {
+                // Stream input batches directly into paged row-store blocks without full-table
+                // `compact_batches_fast` or columnar `concat_projected_columns_owned`.
+                let non_empty: Vec<RowVector> = batches
                     .into_iter()
-                    .collect::<Result<Vec<_>, _>>()?,
+                    .filter(|b| b.active_rows() > 0)
+                    .collect();
+                let num_batches = non_empty.len();
+                if needs_keys && key_ordinals.iter().any(Option::is_none) {
+                    let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
+                    let pool = MorselThreadPool::global();
+                    let key_drivers = MorselThreadPool::effective_workers(n, 8, drivers);
+                    let computed = key_ordinals
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, slot)| slot.is_none().then_some(i))
+                        .collect::<Vec<_>>();
+                    let mut seen = goose_ir::hash::TableSet::default();
+                    for batch in &non_empty {
+                        batch.visit_allocations(|id, _| {
+                            seen.insert(id);
+                        });
+                    }
+                    let keys = KeyPrograms::new(build_key_exprs, &build_schema)
+                        .with_pool(memory_pool.as_ref());
+                    for ki in computed {
+                        let memory = KeyMemory::new(memory_pool.as_ref());
+                        let mut parts = pool
+                            .map(non_empty.len(), key_drivers, |i| {
+                                let b = &non_empty[i];
+                                if b.selection.is_some() {
+                                    let c = b.compact();
+                                    memory.eval(&c, || keys.eval_one(ki, &build_key_exprs[ki], &c))
+                                } else {
+                                    memory.eval(b, || keys.eval_one(ki, &build_key_exprs[ki], b))
+                                }
+                            })
+                            .into_iter()
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let vec = if parts.len() == 1 {
+                            parts.pop().unwrap()
+                        } else {
+                            let dt = parts[0].data_type();
+                            let workspace = estimate_column_concat_bytes(&dt, &parts, n);
+                            memory.charge.lock().try_grow(workspace)?;
+                            let refs: Vec<&Vector> = parts.iter().collect();
+                            concat_column_fast(&dt, &refs, n, drivers)?
+                        };
+                        drop(parts);
+                        let mut charge = memory.charge.into_inner();
+                        let held = charge.bytes();
+                        reservation
+                            .reservation
+                            .as_mut()
+                            .expect("build charge")
+                            .take_charge(&mut charge, held)?;
+                        vec.visit_allocations(&mut |id, bytes| {
+                            if seen.insert(id) {
+                                pre_eval_bytes = pre_eval_bytes.saturating_add(bytes);
+                            }
+                        });
+                        reservation.resize(input_bytes.saturating_add(pre_eval_bytes))?;
+                        pre_eval_keys[ki] = Some(vec);
+                    }
+                }
+
+                // Collect deduplicated bare-column join keys to extract alongside tuple packing.
+                let mut unique_key_origs: Vec<usize> = Vec::new();
+                for &ord in &key_ordinals {
+                    if let Some(orig) = ord
+                        && !unique_key_origs.contains(&orig)
+                    {
+                        unique_key_origs.push(orig);
+                    }
+                }
+
+                let layout_est = TupleLayout::new(Arc::clone(&kept_schema));
+                let tuple_new_est =
+                    estimate_tuple_container_bytes(&non_empty, &kept_orig, &layout_est, n, true);
+                let tuple_full_est =
+                    estimate_tuple_container_bytes(&non_empty, &kept_orig, &layout_est, n, false);
+                let mut key_est = 0usize;
+                for &orig in &unique_key_origs {
+                    let col_slices: Vec<Vector> =
+                        non_empty.iter().map(|b| b.columns[orig].clone()).collect();
+                    key_est = key_est.saturating_add(estimate_column_concat_bytes(
+                        &build_schema.field(orig).data_type,
+                        &col_slices,
+                        n,
+                    ));
+                }
+                let max_batch_bytes = non_empty
+                    .iter()
+                    .map(RowVector::approx_memory_bytes)
+                    .max()
+                    .unwrap_or(0);
+                let in_flight = max_batch_bytes.saturating_mul(drivers.min(num_batches));
+                let pack_peak = if reservation.retains_input() {
+                    // Zero-copy shared `StringBuffer`s are already charged inside `input_bytes`.
+                    input_bytes
+                        .saturating_add(tuple_new_est)
+                        .saturating_add(key_est)
+                        .saturating_add(pre_eval_bytes)
+                } else {
+                    input_bytes
+                        .max(tuple_full_est)
+                        .saturating_add(in_flight)
+                        .saturating_add(key_est)
+                        .saturating_add(pre_eval_bytes)
+                };
+                reservation.resize(pack_peak)?;
+
+                let (tuple_store, raw_key_cols) = TupleContainer::build_from_batches(
+                    non_empty,
+                    &kept_orig,
+                    Arc::clone(&kept_schema),
+                    &unique_key_origs,
+                    drivers,
+                )?;
+
+                let mut extra =
+                    TableMap::with_capacity_and_hasher(unique_key_origs.len(), Default::default());
+                if !unique_key_origs.is_empty() {
+                    let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
+                    let key_drivers = if MorselThreadPool::effective_workers(n, 8, drivers) > 1 {
+                        drivers
+                    } else {
+                        1
+                    };
+                    for (orig, mut parts) in unique_key_origs.into_iter().zip(raw_key_cols) {
+                        let vec = if parts.len() == 1 {
+                            parts.pop().unwrap()
+                        } else {
+                            let dt = &build_schema.field(orig).data_type;
+                            let refs: Vec<&Vector> = parts.iter().collect();
+                            concat_column_fast(dt, &refs, n, key_drivers)?
+                        };
+                        drop(parts);
+                        extra.insert(orig, vec);
+                    }
+                }
+
+                // Metadata shell preserves `schema`, `columns.len()`, and `num_rows` for
+                // external pipeline inspectors with zero heap allocation or input retention.
+                let shell_cols = kept_schema
+                    .fields
+                    .iter()
+                    .map(|f| Vector::new_null(f.data_type.clone(), n))
+                    .collect();
+                let build_batch = RowVector::new_with_rows(kept_schema, shell_cols, n)
+                    .map_err(ExecError::from_vector)?;
+                (
+                    build_batch,
+                    Some(tuple_store),
+                    extra,
+                    num_batches,
+                    TableMap::default(),
                 )
             } else {
-                None
-            };
-            for ki in computed {
-                let memory = KeyMemory::new(memory_pool.as_ref());
-                let mut parts = if let Some(rows) = &mut shared {
-                    rows.iter_mut()
-                        .map(|row| row.next().expect("one output per key"))
-                        .collect()
-                } else {
-                    pool.map(compacted.len(), key_drivers, |i| {
-                        memory.eval(&compacted[i], || {
-                            keys.eval_one(ki, &build_key_exprs[ki], &compacted[i])
+                let compacted_extra_bytes = if needs_compact && reservation.retains_input() {
+                    let est: usize = batches
+                        .iter()
+                        .filter(|b| b.selection.is_some())
+                        .map(|b| {
+                            let active = b.active_rows();
+                            if b.num_rows == 0 || active == 0 {
+                                0
+                            } else {
+                                b.approx_memory_bytes()
+                                    .saturating_mul(active)
+                                    .div_ceil(b.num_rows)
+                            }
                         })
-                    })
-                    .into_iter()
-                    .collect::<Result<Vec<_>, _>>()?
-                };
-                let vec = if parts.len() == 1 {
-                    parts.pop().unwrap()
+                        .sum();
+                    reservation.resize(input_bytes.saturating_add(est))?;
+                    est
                 } else {
-                    let dt = parts[0].data_type();
-                    let workspace = estimate_column_concat_bytes(&dt, &parts, n);
-                    memory.charge.lock().try_grow(workspace)?;
-                    let refs: Vec<&Vector> = parts.iter().collect();
-                    concat_column_fast(&dt, &refs, n, drivers)?
+                    0
                 };
-                drop(parts);
-                let mut charge = memory.charge.into_inner();
-                let held = charge.bytes();
-                reservation
-                    .reservation
-                    .as_mut()
-                    .expect("build charge")
-                    .take_charge(&mut charge, held)?;
-                vec.visit_allocations(&mut |id, bytes| {
-                    if seen.insert(id) {
-                        pre_eval_bytes = pre_eval_bytes.saturating_add(bytes);
+                // Only original allocations can offset the Grace loan. Fresh computed
+                // buffers must not hide unrelated pinned input of the same size.
+                let mut pinned = TableMap::default();
+                if reservation.retains_input()
+                    && (build_key_exprs
+                        .iter()
+                        .any(|e| !matches!(e, Expr::Column { .. }))
+                        || batches.iter().any(|batch| {
+                            batch.columns.iter().any(|v| !matches!(v, Vector::Flat(_)))
+                        }))
+                {
+                    for batch in &batches {
+                        batch.visit_allocations(|id, bytes| {
+                            pinned.insert(id, bytes);
+                        });
                     }
-                });
-                reservation.resize(
-                    input_bytes
-                        .saturating_add(compacted_extra_bytes)
-                        .saturating_add(pre_eval_bytes),
-                )?;
-                pre_eval_keys[ki] = Some(vec);
-            }
-        }
-
-        // Bare-column build keys not retained in `build_batch` (pruned from output).
-        let mut extra_key_cols: Vec<usize> = Vec::new();
-        for &ord in &key_ordinals {
-            if let Some(orig) = ord {
-                let in_output = right_col_map
-                    .as_ref()
-                    .map_or(orig < build_schema.len(), |map| map[orig] != usize::MAX);
-                if !in_output && !extra_key_cols.contains(&orig) {
-                    extra_key_cols.push(orig);
                 }
-            }
-        }
-
-        let num_batches = compacted.len();
-        let (build_batch, extra_key_map) = if n == 0 {
-            drop(compacted);
-            (RowVector::empty(kept_schema), TableMap::default())
-        } else if num_batches == 1 {
-            let single = compacted.into_iter().next().expect("single batch");
-            let build_batch = if right_col_map.is_none() {
-                single.clone()
-            } else if kept_orig.is_empty() {
-                RowVector::new_with_rows(kept_schema, vec![], n).map_err(ExecError::from_vector)?
-            } else {
-                let cols: Vec<Vector> = kept_orig
-                    .iter()
-                    .map(|&ci| single.columns[ci].clone())
-                    .collect();
-                RowVector::new_with_rows(kept_schema, cols, n).map_err(ExecError::from_vector)?
-            };
-            let mut extra =
-                TableMap::with_capacity_and_hasher(extra_key_cols.len(), Default::default());
-            for orig in extra_key_cols {
-                extra.insert(orig, single.columns[orig].clone());
-            }
-            (build_batch, extra)
-        } else {
-            // Consume `compacted` into independent column vectors, immediately dropping unused
-            // columns, then drain each output and pruned-key column one at a time so input
-            // buffers are freed column-by-column instead of holding two full table copies.
-            let mut col_vecs = transpose_needed_columns(
-                compacted,
-                build_schema.len(),
-                &kept_orig,
-                &extra_key_cols,
-            );
-            // Reserve transient concatenation buffers before allocating so bounded pools fail
-            // cleanly into Grace spill instead of overshooting physical RAM.
-            let mut concat_bytes = 0usize;
-            let mut max_col_bytes = 0usize;
-            for &orig in kept_orig.iter().chain(extra_key_cols.iter()) {
-                let col_bytes = estimate_column_concat_bytes(
-                    &build_schema.field(orig).data_type,
-                    &col_vecs[orig],
-                    n,
-                );
-                concat_bytes = concat_bytes.saturating_add(col_bytes);
-                max_col_bytes = max_col_bytes.max(col_bytes);
-            }
-            let use_col_parallel = !kept_orig.is_empty()
-                && should_use_column_parallel(
-                    &col_vecs,
-                    &kept_schema,
-                    &kept_orig,
-                    num_batches,
-                    n,
-                    drivers,
-                );
-            let concat_peak = if reservation.retains_input() {
-                // Caller retains `batches` (`input_bytes`), so every concatenated output and
-                // pruned-key column co-exists with the raw input until `build_with_input_charge`
-                // returns `Ok` and the caller drops `build_batches`.
-                let active_copy = if compacted_extra_bytes == 0 {
-                    concat_bytes
-                } else if use_col_parallel {
-                    compacted_extra_bytes.saturating_add(concat_bytes)
-                } else {
-                    compacted_extra_bytes
-                        .max(concat_bytes)
-                        .saturating_add(max_col_bytes)
+                let compacted = {
+                    let _phase = goose_ir::timeline::phase("compact input");
+                    compact_batches_fast(batches, drivers)
                 };
-                input_bytes
-                    .saturating_add(active_copy)
-                    .saturating_add(pre_eval_bytes)
-            } else if use_col_parallel {
-                input_bytes
-                    .saturating_add(concat_bytes)
-                    .saturating_add(pre_eval_bytes)
-            } else {
-                input_bytes
-                    .max(concat_bytes)
-                    .saturating_add(max_col_bytes)
-                    .saturating_add(pre_eval_bytes)
-            };
-            reservation.resize(concat_peak)?;
-            let build_batch = {
-                let _phase = goose_ir::timeline::phase("copy build columns");
-                if kept_orig.is_empty() {
-                    RowVector::new_with_rows(kept_schema, vec![], n)
-                        .map_err(ExecError::from_vector)?
+
+                if needs_keys && key_ordinals.iter().any(Option::is_none) {
+                    let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
+                    let pool = MorselThreadPool::global();
+                    let key_drivers = MorselThreadPool::effective_workers(n, 8, drivers);
+                    let computed = key_ordinals
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, slot)| slot.is_none().then_some(i))
+                        .collect::<Vec<_>>();
+                    let mut seen = goose_ir::hash::TableSet::default();
+                    for batch in &compacted {
+                        batch.visit_allocations(|id, _| {
+                            seen.insert(id);
+                        });
+                    }
+                    let keys = KeyPrograms::new(build_key_exprs, &build_schema)
+                        .with_pool(memory_pool.as_ref());
+                    let mut shared = if memory_pool.is_none()
+                        && computed.len() == build_key_exprs.len()
+                        && let Some(program) =
+                            keys.shared_for_batches(build_key_exprs, &compacted)?
+                    {
+                        Some(
+                            pool.map(compacted.len(), key_drivers, |i| {
+                                program
+                                    .eval_checked_active(&compacted[i], None)
+                                    .map(Vec::into_iter)
+                            })
+                            .into_iter()
+                            .collect::<Result<Vec<_>, _>>()?,
+                        )
+                    } else {
+                        None
+                    };
+                    for ki in computed {
+                        let memory = KeyMemory::new(memory_pool.as_ref());
+                        let mut parts = if let Some(rows) = &mut shared {
+                            rows.iter_mut()
+                                .map(|row| row.next().expect("one output per key"))
+                                .collect()
+                        } else {
+                            pool.map(compacted.len(), key_drivers, |i| {
+                                memory.eval(&compacted[i], || {
+                                    keys.eval_one(ki, &build_key_exprs[ki], &compacted[i])
+                                })
+                            })
+                            .into_iter()
+                            .collect::<Result<Vec<_>, _>>()?
+                        };
+                        let vec = if parts.len() == 1 {
+                            parts.pop().unwrap()
+                        } else {
+                            let dt = parts[0].data_type();
+                            let workspace = estimate_column_concat_bytes(&dt, &parts, n);
+                            memory.charge.lock().try_grow(workspace)?;
+                            let refs: Vec<&Vector> = parts.iter().collect();
+                            concat_column_fast(&dt, &refs, n, drivers)?
+                        };
+                        drop(parts);
+                        let mut charge = memory.charge.into_inner();
+                        let held = charge.bytes();
+                        reservation
+                            .reservation
+                            .as_mut()
+                            .expect("build charge")
+                            .take_charge(&mut charge, held)?;
+                        vec.visit_allocations(&mut |id, bytes| {
+                            if seen.insert(id) {
+                                pre_eval_bytes = pre_eval_bytes.saturating_add(bytes);
+                            }
+                        });
+                        reservation.resize(
+                            input_bytes
+                                .saturating_add(compacted_extra_bytes)
+                                .saturating_add(pre_eval_bytes),
+                        )?;
+                        pre_eval_keys[ki] = Some(vec);
+                    }
+                }
+
+                let mut extra_key_cols: Vec<usize> = Vec::new();
+                for &ord in &key_ordinals {
+                    if let Some(orig) = ord {
+                        let in_output = right_col_map
+                            .as_ref()
+                            .map_or(orig < build_schema.len(), |map| map[orig] != usize::MAX);
+                        if !in_output && !extra_key_cols.contains(&orig) {
+                            extra_key_cols.push(orig);
+                        }
+                    }
+                }
+
+                let num_batches = compacted.len();
+                let (build_batch, extra_key_map) = if n == 0 {
+                    drop(compacted);
+                    (RowVector::empty(kept_schema), TableMap::default())
+                } else if num_batches == 1 {
+                    let single = compacted.into_iter().next().expect("single batch");
+                    let build_batch = if right_col_map.is_none() {
+                        single.clone()
+                    } else if kept_orig.is_empty() {
+                        RowVector::new_with_rows(kept_schema, vec![], n)
+                            .map_err(ExecError::from_vector)?
+                    } else {
+                        let cols: Vec<Vector> = kept_orig
+                            .iter()
+                            .map(|&ci| single.columns[ci].clone())
+                            .collect();
+                        RowVector::new_with_rows(kept_schema, cols, n)
+                            .map_err(ExecError::from_vector)?
+                    };
+                    let mut extra = TableMap::with_capacity_and_hasher(
+                        extra_key_cols.len(),
+                        Default::default(),
+                    );
+                    for orig in extra_key_cols {
+                        extra.insert(orig, single.columns[orig].clone());
+                    }
+                    (build_batch, extra)
                 } else {
-                    concat_projected_columns_owned(
-                        &mut col_vecs,
-                        kept_schema,
+                    let mut col_vecs = transpose_needed_columns(
+                        compacted,
+                        build_schema.len(),
                         &kept_orig,
-                        num_batches,
-                        n,
-                        drivers,
-                    )?
-                }
-            };
-            let mut extra =
-                TableMap::with_capacity_and_hasher(extra_key_cols.len(), Default::default());
-            if !extra_key_cols.is_empty() {
-                let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
-                let key_drivers = if MorselThreadPool::effective_workers(n, 8, drivers) > 1 {
-                    drivers
-                } else {
-                    1
+                        &extra_key_cols,
+                    );
+                    let mut concat_bytes = 0usize;
+                    let mut max_col_bytes = 0usize;
+                    for &orig in kept_orig.iter().chain(extra_key_cols.iter()) {
+                        let col_bytes = estimate_column_concat_bytes(
+                            &build_schema.field(orig).data_type,
+                            &col_vecs[orig],
+                            n,
+                        );
+                        concat_bytes = concat_bytes.saturating_add(col_bytes);
+                        max_col_bytes = max_col_bytes.max(col_bytes);
+                    }
+                    let use_col_parallel = !kept_orig.is_empty()
+                        && should_use_column_parallel(
+                            &col_vecs,
+                            &kept_schema,
+                            &kept_orig,
+                            num_batches,
+                            n,
+                            drivers,
+                        );
+                    let concat_peak = if reservation.retains_input() {
+                        let active_copy = if compacted_extra_bytes == 0 {
+                            concat_bytes
+                        } else if use_col_parallel {
+                            compacted_extra_bytes.saturating_add(concat_bytes)
+                        } else {
+                            compacted_extra_bytes
+                                .max(concat_bytes)
+                                .saturating_add(max_col_bytes)
+                        };
+                        input_bytes
+                            .saturating_add(active_copy)
+                            .saturating_add(pre_eval_bytes)
+                    } else if use_col_parallel {
+                        input_bytes
+                            .saturating_add(concat_bytes)
+                            .saturating_add(pre_eval_bytes)
+                    } else {
+                        input_bytes
+                            .max(concat_bytes)
+                            .saturating_add(max_col_bytes)
+                            .saturating_add(pre_eval_bytes)
+                    };
+                    reservation.resize(concat_peak)?;
+                    let build_batch = {
+                        let _phase = goose_ir::timeline::phase("copy build columns");
+                        if kept_orig.is_empty() {
+                            RowVector::new_with_rows(kept_schema, vec![], n)
+                                .map_err(ExecError::from_vector)?
+                        } else {
+                            concat_projected_columns_owned(
+                                &mut col_vecs,
+                                kept_schema,
+                                &kept_orig,
+                                num_batches,
+                                n,
+                                drivers,
+                            )?
+                        }
+                    };
+                    let mut extra = TableMap::with_capacity_and_hasher(
+                        extra_key_cols.len(),
+                        Default::default(),
+                    );
+                    if !extra_key_cols.is_empty() {
+                        let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
+                        let key_drivers = if MorselThreadPool::effective_workers(n, 8, drivers) > 1
+                        {
+                            drivers
+                        } else {
+                            1
+                        };
+                        for orig in extra_key_cols {
+                            let dt = &build_schema.field(orig).data_type;
+                            let inputs = std::mem::take(&mut col_vecs[orig]);
+                            let refs: Vec<&Vector> = inputs.iter().collect();
+                            let out = concat_column_fast(dt, &refs, n, key_drivers)?;
+                            drop(refs);
+                            drop(inputs);
+                            extra.insert(orig, out);
+                        }
+                    }
+                    drop(col_vecs);
+                    (build_batch, extra)
                 };
-                for orig in extra_key_cols {
-                    let dt = &build_schema.field(orig).data_type;
-                    let inputs = std::mem::take(&mut col_vecs[orig]);
-                    let refs: Vec<&Vector> = inputs.iter().collect();
-                    let out = concat_column_fast(dt, &refs, n, key_drivers)?;
-                    drop(refs);
-                    drop(inputs);
-                    extra.insert(orig, out);
-                }
-            }
-            drop(col_vecs);
-            (build_batch, extra)
-        };
+                (build_batch, None, extra_key_map, num_batches, pinned)
+            };
 
         let matched_bytes = if super::emits_build_after_probe(join_type) {
             n
         } else {
             0
         };
-        let payload_bytes = build_batch
-            .approx_memory_bytes()
+        let payload_bytes = tuple_store_opt
+            .as_ref()
+            .map_or_else(
+                || build_batch.approx_memory_bytes(),
+                TupleContainer::approx_memory_bytes,
+            )
             .saturating_add(matched_bytes);
         let mut payload_ids = goose_ir::hash::TableSet::default();
         let computed_keys = pre_eval_keys.iter().any(Option::is_some);
-        if computed_keys || !pinned.is_empty() {
+        if let Some(tc) = &tuple_store_opt {
+            tc.visit_shared_string_buffers(&mut |id, _| {
+                payload_ids.insert(id);
+            });
+        } else if computed_keys || !pinned.is_empty() {
             build_batch.visit_allocations(|id, _| {
                 payload_ids.insert(id);
             });
@@ -1671,10 +1852,33 @@ impl HashJoinTable {
             });
         }
         // When the caller retains `batches` for Grace-spill fallback, input buffers not shared
-        // with `build_batch` / `extra_key_map` remain pinned in RAM through
+        // with `build_batch` / `tuple_store` / `extra_key_map` remain pinned in RAM through
         // `Lookup::build_reserved`.
         let mut pinned_input_bytes = if !reservation.retains_input() {
             0
+        } else if let Some(tc) = &tuple_store_opt {
+            let mut shared_ids = goose_ir::hash::TableSet::default();
+            let mut shared_strings = 0usize;
+            tc.visit_shared_string_buffers(&mut |id, bytes| {
+                if shared_ids.insert(id) {
+                    shared_strings = shared_strings.saturating_add(bytes);
+                }
+            });
+            for vec in extra_key_map.values() {
+                if let Vector::Flat(
+                    FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. },
+                ) = vec
+                {
+                    for buf in buffers.iter() {
+                        buf.visit_allocation(&mut |id, bytes| {
+                            if shared_ids.insert(id) {
+                                shared_strings = shared_strings.saturating_add(bytes);
+                            }
+                        });
+                    }
+                }
+            }
+            input_bytes.saturating_sub(shared_strings)
         } else if !pinned.is_empty() {
             pinned
                 .iter()
@@ -1712,6 +1916,7 @@ impl HashJoinTable {
             metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             return Ok(Self {
                 build_batch,
+                tuple_store: tuple_store_opt,
                 right_col_map,
                 index: None,
                 probe_programs: Default::default(),
@@ -1740,14 +1945,11 @@ impl HashJoinTable {
                 build_keys.push(vec);
             } else {
                 let orig = ord.expect("column key ordinal");
-                let slot = right_col_map.as_ref().map_or(orig, |map| map[orig]);
-                if let Some(col) = build_batch.columns.get(slot) {
+                if let Some(col) = extra_key_map.get(&orig) {
                     build_keys.push(col.clone());
                 } else {
-                    let col = extra_key_map
-                        .get(&orig)
-                        .expect("pruned key column concatenated");
-                    build_keys.push(col.clone());
+                    let slot = right_col_map.as_ref().map_or(orig, |map| map[orig]);
+                    build_keys.push(build_batch.columns[slot].clone());
                 }
             }
         }
@@ -1775,7 +1977,7 @@ impl HashJoinTable {
                 }
                 pinned_input_bytes = pinned.values().sum();
             }
-            if computed_keys {
+            if computed_keys || tuple_store_opt.is_some() {
                 for key in &keys {
                     key.visit_allocations(&mut |id, bytes| {
                         if payload_ids.remove(&id) {
@@ -1804,14 +2006,11 @@ impl HashJoinTable {
         let matchable = index.as_ref().map_or(0, Lookup::matchable_rows);
         let unmatched_build =
             (join_type == JoinType::RightSemi).then(|| AtomicUsize::new(matchable));
-        let total_table_bytes = build_batch
-            .approx_memory_bytes()
-            .saturating_add(matched_bytes)
-            .saturating_add(
-                index
-                    .as_ref()
-                    .map_or(0, |i| i.approx_memory_bytes().saturating_sub(shared)),
-            );
+        let total_table_bytes = payload_bytes.saturating_add(
+            index
+                .as_ref()
+                .map_or(0, |i| i.approx_memory_bytes().saturating_sub(shared)),
+        );
         let reservation = reservation.finish(total_table_bytes)?;
         if flow_build_bytes != 0 {
             metrics.add_bytes_in(flow_build_bytes);
@@ -1820,6 +2019,7 @@ impl HashJoinTable {
         metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
         Ok(Self {
             build_batch,
+            tuple_store: tuple_store_opt,
             right_col_map,
             probe_programs: Default::default(),
             probe_pool: memory_pool.clone(),
@@ -1853,11 +2053,11 @@ impl HashJoinTable {
         if !index.release_redundant_keys(probe_types) {
             return;
         }
+        let index_bytes = index.approx_memory_bytes();
         let next = self
-            .build_batch
-            .approx_memory_bytes()
+            .payload_memory_bytes()
             .saturating_add(self.matched_build.len())
-            .saturating_add(index.approx_memory_bytes());
+            .saturating_add(index_bytes);
         let cur = self._reservation.bytes();
         self._reservation.shrink(cur.saturating_sub(next));
     }
@@ -2126,13 +2326,18 @@ impl HashJoinTable {
             Some(map) => *map.get(build_col_idx)?,
             None => build_col_idx,
         };
-        let col = self.build_batch.columns.get(phys_idx)?;
+        let col_dt = self
+            .build_batch
+            .schema
+            .fields
+            .get(phys_idx)?
+            .data_type
+            .clone();
         let n = self.build_batch.num_rows;
         if n == 0 {
             return Some(RuntimeFilter::empty(probe_col_name));
         }
 
-        let col_dt = col.data_type();
         let probe_is_i32 = match (probe_col_type, &col_dt) {
             (DataType::Int32, DataType::Int32 | DataType::Int64)
             | (DataType::Date32, DataType::Date32) => true,
@@ -2141,39 +2346,44 @@ impl HashJoinTable {
             _ => return None,
         };
 
-        let scan_bounds = |start: usize, end: usize| -> (i64, i64, usize) {
-            let (mut min_b, mut max_b, mut cnt) = (i64::MAX, i64::MIN, 0usize);
-            let chunk = IntKeyChunk::new(IntKeySource::Vector(col), None, start..end);
-            visit_int_chunk(&chunk, false, |v| {
-                min_b = min_b.min(v);
-                max_b = max_b.max(v);
-                cnt += 1;
-                true
-            });
-            (min_b, max_b, cnt)
-        };
-
-        let bound_workers = MorselThreadPool::effective_workers(n, 8, self.drivers);
-        let (min_b, max_b, valid_cnt) = if bound_workers > 1 {
-            let chunk = n.div_ceil(bound_workers);
-            let tasks = n.div_ceil(chunk);
-            let parts = MorselThreadPool::global().map(tasks, bound_workers, |tid| {
-                let start = tid * chunk;
-                let end = (start + chunk).min(n);
-                scan_bounds(start, end)
-            });
-            parts.into_iter().fold(
-                (i64::MAX, i64::MIN, 0usize),
-                |(lo, hi, c), (plo, phi, pc)| {
-                    if pc == 0 {
-                        (lo, hi, c)
-                    } else {
-                        (lo.min(plo), hi.max(phi), c + pc)
-                    }
-                },
-            )
+        let (min_b, max_b, valid_cnt) = if let Some(tc) = &self.tuple_store {
+            tc.int_column_min_max(phys_idx)?
         } else {
-            scan_bounds(0, n)
+            let col = self.build_batch.columns.get(phys_idx)?;
+            let scan_bounds = |start: usize, end: usize| -> (i64, i64, usize) {
+                let (mut min_b, mut max_b, mut cnt) = (i64::MAX, i64::MIN, 0usize);
+                let chunk = IntKeyChunk::new(IntKeySource::Vector(col), None, start..end);
+                visit_int_chunk(&chunk, false, |v| {
+                    min_b = min_b.min(v);
+                    max_b = max_b.max(v);
+                    cnt += 1;
+                    true
+                });
+                (min_b, max_b, cnt)
+            };
+
+            let bound_workers = MorselThreadPool::effective_workers(n, 8, self.drivers);
+            if bound_workers > 1 {
+                let chunk = n.div_ceil(bound_workers);
+                let tasks = n.div_ceil(chunk);
+                let parts = MorselThreadPool::global().map(tasks, bound_workers, |tid| {
+                    let start = tid * chunk;
+                    let end = (start + chunk).min(n);
+                    scan_bounds(start, end)
+                });
+                parts.into_iter().fold(
+                    (i64::MAX, i64::MIN, 0usize),
+                    |(lo, hi, c), (plo, phi, pc)| {
+                        if pc == 0 {
+                            (lo, hi, c)
+                        } else {
+                            (lo.min(plo), hi.max(phi), c + pc)
+                        }
+                    },
+                )
+            } else {
+                scan_bounds(0, n)
+            }
         };
 
         if valid_cnt == 0 {

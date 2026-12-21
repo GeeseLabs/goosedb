@@ -19,6 +19,7 @@ pub mod lookup;
 pub(crate) mod lookup_pack;
 pub mod probe;
 pub mod spill;
+pub(crate) mod tuple_store;
 
 use std::mem::MaybeUninit;
 use std::sync::Arc;
@@ -97,12 +98,12 @@ pub fn emits_build_after_probe(join_type: JoinType) -> bool {
 /// same floor when deciding whether to move replayable exchange frames.
 pub(crate) const REPLAY_HEADROOM_DIVISOR: usize = 10;
 
-/// Estimate a regular chained lookup, excluding optional parallel scratch.
+/// Estimate a regular salted-directory lookup, excluding optional parallel scratch.
 /// Direct and bitset lookups can be smaller. This only guides cache eviction.
 pub fn estimated_replay_join_bytes(rows: usize, row_width: usize) -> Option<usize> {
-    let slots = hash_bucket_count(rows).ok()?;
-    let index = slots.checked_mul(size_of::<u32>())?;
-    let entry = row_width.checked_add(size_of::<u64>() + size_of::<u32>())?;
+    let slots = lookup::salted_bucket_count(rows).ok()?;
+    let index = slots.checked_mul(size_of::<u64>())?;
+    let entry = row_width.checked_add(size_of::<lookup::EntryU64>())?;
     let table = rows.checked_mul(entry)?.checked_add(index)?;
     table.checked_add(table.div_ceil(REPLAY_HEADROOM_DIVISOR - 1))
 }
@@ -225,9 +226,11 @@ impl From<Vec<Expr>> for JoinKeys {
 }
 
 /// Compact, lock-free read-only join index backed by `Lookup` (supporting direct-mapped
-/// integer keys, hashed packed 64/128-bit keys, and generic multi-column / string keys).
+/// integer keys, chainless salted-tag hashed packed 64/128-bit keys, and generic
+/// multi-column / string keys) with paged row-store build tuple payload storage.
 pub struct HashJoinTable {
     pub build_batch: RowVector,
+    pub(super) tuple_store: Option<tuple_store::TupleContainer>,
     probe_programs: std::sync::OnceLock<crate::operators::exchange::KeyPrograms>,
     probe_pool: Option<Arc<MemoryPool>>,
     residual: crate::operators::exchange::PreparedFilter,
@@ -247,6 +250,18 @@ pub struct HashJoinTable {
 }
 
 impl HashJoinTable {
+    #[cfg(feature = "test-utils")]
+    pub fn uses_tuple_store(&self) -> bool {
+        self.tuple_store.is_some()
+    }
+
+    pub(super) fn payload_memory_bytes(&self) -> usize {
+        self.tuple_store.as_ref().map_or_else(
+            || self.build_batch.approx_memory_bytes(),
+            tuple_store::TupleContainer::approx_memory_bytes,
+        )
+    }
+
     pub fn set_probe_pool(&mut self, pool: Option<&Arc<MemoryPool>>) {
         self.probe_pool = pool.cloned();
         self.residual = crate::operators::exchange::PreparedFilter::new(pool);
