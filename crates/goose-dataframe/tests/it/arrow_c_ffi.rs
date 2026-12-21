@@ -383,7 +383,7 @@ fn arrow_c_exports_native_integer_and_binary_columns() {
         })
         .collect();
     let expected = RowVector::new(schema, columns).unwrap();
-    let (mut arrow_schema, mut array) = export_arrow_batch(&expected).unwrap();
+    let (arrow_schema, array) = export_arrow_batch(&expected).unwrap();
     // SAFETY: Both structs and their children are owned by the matching Arrow export.
     unsafe {
         for (i, (_, format)) in cells.iter().enumerate() {
@@ -394,8 +394,6 @@ fn arrow_c_exports_native_integer_and_binary_columns() {
         assert_eq!(actual.schema.as_ref(), expected.schema.as_ref());
         assert_eq!(actual.get_row(0), expected.get_row(0));
         assert_eq!(actual.get_row(1), expected.get_row(1));
-        (array.release.unwrap())(&mut array);
-        (arrow_schema.release.unwrap())(&mut arrow_schema);
     }
     assert_eq!(expected.schema.field(6).data_type, DataType::Binary);
 }

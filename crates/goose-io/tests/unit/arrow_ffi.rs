@@ -124,21 +124,19 @@ fn arrow_array_release_catches_panicking_owned_buffer() {
             panic!("panicking buffer destructor");
         }
     }
-    let mut array = ArrowArray {
-        release: Some(release_arrow_array),
-        private_data: Box::into_raw(Box::new(ArrayPrivateData {
-            _kept_alive: vec![Box::new(PanicOnDrop)],
-            _buffer_ptrs: Vec::new(),
-            _children_ptrs: Vec::new(),
-            _children: Box::default(),
-        }))
-        .cast(),
-        ..ArrowArray::empty()
-    };
+    let data = Box::new(ArrayPrivateData {
+        _kept_alive: vec![Box::new(PanicOnDrop)],
+        _buffer_ptrs: Vec::new(),
+        _children_ptrs: Vec::new(),
+        _children: Box::default(),
+    });
+    // SAFETY: The callback takes sole ownership of this boxed ArrayPrivateData.
+    let mut array =
+        unsafe { ArrowArray::from_raw_for_test(release_arrow_array, Box::into_raw(data).cast()) };
     // SAFETY: The array owns a matching private state and release callback.
     unsafe { release_arrow_array(&mut array) };
     assert!(array.is_released());
-    assert!(array.private_data.is_null());
+    drop(array);
 }
 
 #[test]
@@ -301,17 +299,14 @@ fn arrow_c_stream_release_callback_always_fires() {
     }
     unsafe extern "C" fn dummy_release(s: *mut ArrowArrayStream) {
         RELEASED.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: `s` is non-null.
-        unsafe { (*s).release = None };
+        // SAFETY: The callback owns this slot and has no private data.
+        unsafe { s.write(ArrowArrayStream::empty()) };
     }
 
-    let mut st = ArrowArrayStream {
-        get_schema: Some(dummy_get_schema),
-        get_next: Some(dummy_get_next),
-        get_last_error: None,
-        release: Some(dummy_release),
-        private_data: ptr::null_mut(),
-    };
+    // SAFETY: The dummy release callback requires no private state.
+    let mut st = unsafe { ArrowArrayStream::from_raw_for_test(dummy_release, ptr::null_mut()) };
+    st.get_schema = Some(dummy_get_schema);
+    st.get_next = Some(dummy_get_next);
     let before = RELEASED.load(Ordering::SeqCst);
     // SAFETY: `st` is a valid ArrowArrayStream.
     let (schema, batches) = unsafe { import_arrow_stream(&mut st) }.unwrap();
@@ -773,11 +768,8 @@ fn exported_descriptors_survive_moves_and_reimport() {
         assert_eq!(imported.get_row(row), batch.get_row(row));
     }
     let (mut schema, mut array) = (schema, array);
-    // SAFETY: Each descriptor is released exactly once and then marked released.
-    unsafe {
-        schema.release.unwrap()(&mut schema);
-        array.release.unwrap()(&mut array);
-    }
+    drop(std::mem::take(&mut schema));
+    drop(std::mem::take(&mut array));
     assert!(schema.is_released() && array.is_released());
 }
 

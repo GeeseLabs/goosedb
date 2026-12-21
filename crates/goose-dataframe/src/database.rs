@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionProfile;
+use goose_exec::StreamCancelHandle;
 use goose_io::ArrowArrayStream;
 use goose_io::LocationPolicy;
 use goose_io::caching::CachingObjectStore;
@@ -370,6 +371,7 @@ impl Database {
             table_budget: TableBudget::new(&ctx),
             ctx: Mutex::new(ctx),
             state: Mutex::new(state),
+            cancel_epoch: AtomicU64::new(0),
             posture: if restricted {
                 TrustPosture::RemoteUntrusted
             } else {
@@ -483,6 +485,7 @@ impl TableBudget {
 
 struct QueryState {
     stream: Mutex<Option<RecordBatchStream>>,
+    active: Arc<Mutex<Option<StreamCancelHandle>>>,
     phase: AtomicU8,
     cancel: Arc<AtomicBool>,
     scans: ScanByteBudget,
@@ -495,6 +498,7 @@ impl Default for QueryState {
         let cancel = Arc::<AtomicBool>::default();
         Self {
             stream: Mutex::new(None),
+            active: Arc::default(),
             phase: 0.into(),
             scans: ScanByteBudget::tracked_with_cancellation(None, Some(cancel.clone())),
             cancel,
@@ -509,13 +513,24 @@ pub struct Session {
     db: Arc<Database>,
     ctx: Mutex<SessionContext>,
     state: Mutex<Arc<QueryState>>,
+    cancel_epoch: AtomicU64,
     table_budget: TableBudget,
 }
 
 impl Session {
     pub fn cancel(&self) {
-        self.state.lock().cancel.store(true, Ordering::Release);
+        let state = {
+            let current = self.state.lock();
+            self.cancel_epoch.fetch_add(1, Ordering::Release);
+            current.clone()
+        };
+        state.cancel();
     }
+
+    pub(crate) fn cancel_epoch(&self) -> u64 {
+        self.cancel_epoch.load(Ordering::Acquire)
+    }
+
     /// Reports the current query without waiting for the statement that runs it.
     pub fn progress(&self) -> ExecutionProgressSnapshot {
         let state = self.current_query();
@@ -652,7 +667,7 @@ impl Session {
         sql: &str,
         params: &[(&str, ScalarValue)],
     ) -> exn::Result<QueryStream, DataFrameError> {
-        self.query_with_tables(sql, params, Vec::new())
+        self.query_with_tables(sql, params, Vec::new(), self.cancel_epoch())
     }
 
     /// Returns the memory-table budget published when the session catalog last changed.
@@ -671,12 +686,19 @@ impl Session {
         sql: &str,
         params: &[(&str, ScalarValue)],
         tables: Vec<goose_io::arrow_ffi::ArrowTableArgument>,
+        epoch: u64,
     ) -> exn::Result<QueryStream, DataFrameError> {
-        self.run_statements(sql, params, tables, "Expected a SQL statement")
+        self.run_statements(sql, params, tables, "Expected a SQL statement", epoch)
     }
 
     pub fn execute_sql_script(&self, script: &str) -> exn::Result<QueryStream, DataFrameError> {
-        self.run_statements(script, &[], Vec::new(), "Expected a SQL script")
+        self.run_statements(
+            script,
+            &[],
+            Vec::new(),
+            "Expected a SQL script",
+            self.cancel_epoch(),
+        )
     }
 
     fn run_statements(
@@ -685,6 +707,7 @@ impl Session {
         params: &[(&str, ScalarValue)],
         tables: Vec<goose_io::arrow_ffi::ArrowTableArgument>,
         empty_error: &'static str,
+        epoch: u64,
     ) -> exn::Result<QueryStream, DataFrameError> {
         let mut prior = goose_sql::split_sql_statement_ranges(sql).into_iter();
         let Some(last) = prior.next_back() else {
@@ -731,11 +754,16 @@ impl Session {
         if prior.len() > 0 {
             state.scans.register_scan_plan(|| None);
         }
-        let previous = std::mem::replace(&mut *self.state.lock(), state.clone());
+        let previous = {
+            let mut current = self.state.lock();
+            if self.cancel_epoch() != epoch {
+                exn::bail!(DataFrameError::new(ErrorCode::Cancelled, "Query cancelled"));
+            }
+            std::mem::replace(&mut *current, state.clone())
+        };
         if matches!(previous.phase.load(Ordering::Acquire), 1 | 2) {
-            previous.cancel.store(true, Ordering::Release);
+            previous.cancel();
             previous.stream.lock().take();
-            previous.phase.store(5, Ordering::Release);
         }
         let old_cancel = ctx.cancel_flag.replace(state.cancel.clone());
         let tenant = ctx.tenant().clone();
@@ -786,10 +814,8 @@ impl Session {
                 })
         };
         for range in prior {
-            let (stream, _, _) = execute(range, false)?;
-            for batch in stream {
-                batch?;
-            }
+            let (mut stream, _, _) = execute(range, false)?;
+            state.start_pull(|| stream.try_for_each(|batch| batch.map(drop)))?;
         }
         let (stream, explain, eager) = execute(last, scoped)?;
         if eager {
@@ -842,6 +868,9 @@ impl Session {
         }
         state.stages.store(1, Ordering::Release);
         state.phase.store(2, Ordering::Release);
+        if state.cancel.load(Ordering::Acquire) {
+            exn::bail!(DataFrameError::new(ErrorCode::Cancelled, "Query cancelled"));
+        }
         match statement {
             SqlStatement::Query(plan) => {
                 drop(shared);
@@ -912,6 +941,21 @@ impl Drop for QuerySetup<'_> {
 }
 
 impl QueryState {
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+        let active = self.active.lock().clone();
+        if let Some(handle) = active {
+            handle.request_cancel();
+        }
+        let _ = self
+            .phase
+            .compare_exchange(2, 5, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn start_pull<T>(&self, pull: impl FnOnce() -> T) -> T {
+        StreamCancelHandle::with_registration(self.cancel.clone(), self.active.clone(), pull)
+    }
+
     fn counters(&self) -> ProgressCounters {
         let (splits_total, splits_done, rows_scanned, bytes_scanned) =
             self.scans.progress().unwrap_or_default();
@@ -1022,6 +1066,13 @@ pub struct QueryStream {
 }
 
 impl QueryStream {
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_locked_stream_for_test(&self, check: impl FnOnce(&goose_exec::MemoryPool)) {
+        let _stream = self.state.stream.lock();
+        check(&self.pool);
+    }
+
     #[doc(hidden)]
     pub fn profile(&self) -> Option<&ExecutionProfile> {
         self.profile.as_ref()
@@ -1101,7 +1152,15 @@ impl Iterator for QueryStream {
         if self.finished {
             return None;
         }
-        if self.tracks_progress && self.state.cancel.load(Ordering::Acquire) {
+        let cancelled = || self.tracks_progress && self.state.cancel.load(Ordering::Acquire);
+        let item = if cancelled() {
+            None
+        } else {
+            self.state
+                .start_pull(|| self.state.stream.lock().as_mut().and_then(Iterator::next))
+        };
+        // A replacement sets the flag before removing the stream under the lock.
+        if cancelled() {
             self.finish(5);
             return Some(Err(DataFrameError::new(
                 ErrorCode::Cancelled,
@@ -1109,7 +1168,6 @@ impl Iterator for QueryStream {
             )
             .into()));
         }
-        let item = self.state.stream.lock().as_mut()?.next();
         match &item {
             None => self.finish(3),
             Some(Err(e)) => self.finish(if e.code == ErrorCode::Cancelled { 5 } else { 4 }),

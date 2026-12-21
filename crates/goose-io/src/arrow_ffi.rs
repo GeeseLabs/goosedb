@@ -65,8 +65,8 @@ pub struct ArrowSchema {
     pub n_children: i64,
     pub children: *mut *mut ArrowSchema,
     pub dictionary: *mut ArrowSchema,
-    pub release: Option<unsafe extern "C" fn(*mut ArrowSchema)>,
-    pub private_data: *mut c_void,
+    release: Option<unsafe extern "C" fn(*mut ArrowSchema)>,
+    private_data: *mut c_void,
 }
 
 impl ArrowSchema {
@@ -116,11 +116,26 @@ pub struct ArrowArray {
     pub buffers: *mut *const c_void,
     pub children: *mut *mut ArrowArray,
     pub dictionary: *mut ArrowArray,
-    pub release: Option<unsafe extern "C" fn(*mut ArrowArray)>,
-    pub private_data: *mut c_void,
+    release: Option<unsafe extern "C" fn(*mut ArrowArray)>,
+    private_data: *mut c_void,
 }
 
 impl ArrowArray {
+    /// # Safety
+    /// The fixture transfers exclusive ownership of `private_data` to a matching
+    /// callback that accepts this descriptor and marks it released.
+    #[cfg(feature = "test-utils")]
+    pub unsafe fn from_raw_for_test(
+        release: unsafe extern "C" fn(*mut Self),
+        private_data: *mut c_void,
+    ) -> Self {
+        Self {
+            release: Some(release),
+            private_data,
+            ..Self::empty()
+        }
+    }
+
     pub const fn empty() -> Self {
         Self {
             length: 0,
@@ -163,11 +178,26 @@ pub struct ArrowArrayStream {
     pub get_schema: Option<unsafe extern "C" fn(*mut ArrowArrayStream, *mut ArrowSchema) -> c_int>,
     pub get_next: Option<unsafe extern "C" fn(*mut ArrowArrayStream, *mut ArrowArray) -> c_int>,
     pub get_last_error: Option<unsafe extern "C" fn(*mut ArrowArrayStream) -> *const c_char>,
-    pub release: Option<unsafe extern "C" fn(*mut ArrowArrayStream)>,
-    pub private_data: *mut c_void,
+    release: Option<unsafe extern "C" fn(*mut ArrowArrayStream)>,
+    private_data: *mut c_void,
 }
 
 impl ArrowArrayStream {
+    /// # Safety
+    /// The fixture transfers exclusive ownership of `private_data` to a matching
+    /// callback that accepts this descriptor and marks it released.
+    #[cfg(feature = "test-utils")]
+    pub unsafe fn from_raw_for_test(
+        release: unsafe extern "C" fn(*mut Self),
+        private_data: *mut c_void,
+    ) -> Self {
+        Self {
+            release: Some(release),
+            private_data,
+            ..Self::empty()
+        }
+    }
+
     pub const fn empty() -> Self {
         Self {
             get_schema: None,

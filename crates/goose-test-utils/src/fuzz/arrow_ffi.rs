@@ -527,21 +527,18 @@ impl OwnedSchema {
             None => (child_ptrs.len() as i64, child_ptrs.as_mut_ptr()),
         };
         let metadata = spec.metadata.clone();
-        let raw = Box::new(ArrowSchema {
-            format: format.as_ptr(),
-            name: name.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
-            metadata: metadata
-                .as_ref()
-                .map_or(ptr::null(), |bytes| bytes.as_ptr().cast()),
-            flags: spec.flags,
-            n_children,
-            children: children_ptr,
-            dictionary: dictionary
-                .as_mut()
-                .map_or(ptr::null_mut(), |d| ptr::from_mut(d.raw.as_mut())),
-            release: None,
-            private_data: ptr::null_mut(),
-        });
+        let mut raw = Box::new(ArrowSchema::empty());
+        raw.format = format.as_ptr();
+        raw.name = name.as_ref().map_or(ptr::null(), |name| name.as_ptr());
+        raw.metadata = metadata
+            .as_ref()
+            .map_or(ptr::null(), |bytes| bytes.as_ptr().cast());
+        raw.flags = spec.flags;
+        raw.n_children = n_children;
+        raw.children = children_ptr;
+        raw.dictionary = dictionary
+            .as_mut()
+            .map_or(ptr::null_mut(), |d| ptr::from_mut(d.raw.as_mut()));
         Self {
             raw,
             _strings: [Some(format), name].into_iter().flatten().collect(),
@@ -610,20 +607,17 @@ impl OwnedArray {
         } else {
             buffer_ptrs.len() as i64
         };
-        let raw = Box::new(ArrowArray {
-            length: spec.length,
-            null_count: spec.null_count,
-            offset: spec.offset,
-            n_buffers,
-            n_children: child_ptrs.len() as i64,
-            buffers: buffer_ptrs.as_mut_ptr(),
-            children: child_ptrs.as_mut_ptr(),
-            dictionary: dictionary
-                .as_mut()
-                .map_or(ptr::null_mut(), |d| ptr::from_mut(d.raw.as_mut())),
-            release: None,
-            private_data: ptr::null_mut(),
-        });
+        let mut raw = Box::new(ArrowArray::empty());
+        raw.length = spec.length;
+        raw.null_count = spec.null_count;
+        raw.offset = spec.offset;
+        raw.n_buffers = n_buffers;
+        raw.n_children = child_ptrs.len() as i64;
+        raw.buffers = buffer_ptrs.as_mut_ptr();
+        raw.children = child_ptrs.as_mut_ptr();
+        raw.dictionary = dictionary
+            .as_mut()
+            .map_or(ptr::null_mut(), |d| ptr::from_mut(d.raw.as_mut()));
         Self {
             raw,
             _buffers: buffers,

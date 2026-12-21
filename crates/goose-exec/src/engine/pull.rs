@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -58,13 +59,16 @@ use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::charge_batch;
 
 type ChargedBatch = (RowVector, MemoryReservation);
-pub type PullItem = exn::Result<ChargedBatch, ExecError>;
+// The channel signals availability. The slot owns the data so cancellation
+// can release the charge even if the reader never polls the channel again.
+pub type PullItem = exn::Result<(), ExecError>;
 
 pub struct PullSlotState {
     #[cfg(feature = "test-utils")]
     pub before_wait: Option<mpsc::Sender<()>>,
     pub available: bool,
     closed: Option<ExecError>,
+    batch: Option<ChargedBatch>,
 }
 
 pub struct PullSlot {
@@ -85,6 +89,7 @@ impl PullSlot {
                 before_wait: None,
                 available: true,
                 closed: None,
+                batch: None,
             }),
             cvar: Condvar::new(),
         }
@@ -94,6 +99,12 @@ impl PullSlot {
         let mut state = self.state.lock();
         state.available = true;
         self.cvar.notify_one();
+    }
+
+    fn take_batch(&self) -> Option<RowVector> {
+        let batch = self.state.lock().batch.take();
+        // Return memory credit before waking a producer that may need the full budget.
+        batch.map(|(batch, _charge)| batch)
     }
 
     fn close(&self) {
@@ -136,11 +147,18 @@ impl PullSlotPermit<'_> {
             return deliver_root_chunks(batch.0, sink, || self.sink.check_interrupted())
                 .inspect_err(|e| self.sink.slot.fail((**e).clone()));
         }
+        {
+            let mut state = self.sink.slot.state.lock();
+            if let Some(error) = &state.closed {
+                return Err(error.clone().into());
+            }
+            state.batch = Some(batch);
+        }
         self.committed = true;
         let PullTarget::Channel(sender) = &self.sink.target else {
             unreachable!()
         };
-        if sender.send(Ok(batch)).is_err() {
+        if sender.send(Ok(())).is_err() {
             self.sink.slot.close();
             return Err(ExecError::cancelled("Result stream was released").into());
         }
@@ -239,19 +257,51 @@ pub struct StreamCancelHandle {
     pub(crate) resume: Option<Arc<PullResume>>,
 }
 
+type Registration = (Arc<AtomicBool>, Arc<Mutex<Option<StreamCancelHandle>>>);
+
+thread_local! {
+    static REGISTRATION: RefCell<Option<Registration>> = const { RefCell::new(None) };
+}
+
 impl StreamCancelHandle {
+    /// Publish a lazy stream's handle as soon as it opens, before its first blocking pull.
+    /// Nested queries on this thread have their own parent cancellation flags.
+    pub fn with_registration<T>(
+        parent: Arc<AtomicBool>,
+        handle: Arc<Mutex<Option<Self>>>,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        struct Restore(Option<Registration>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                REGISTRATION.set(self.0.take());
+            }
+        }
+        let _restore = Restore(REGISTRATION.replace(Some((parent, handle))));
+        run()
+    }
+
+    /// Signal cancellation without waiting for producer teardown.
+    pub fn request_cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(slot) = &self.slot {
+            slot.fail(ExecError::cancelled("Result stream was cancelled"));
+            drop(slot.take_batch());
+        }
+        if let Some(resume) = &self.resume {
+            let _ = resume.grants.send(Grant::Stop);
+        }
+    }
+
     /// Stops the stream's producer. A producer waiting for the consumer to take its
     /// previous batch wakes immediately, and the next pull reports cancellation. Under
     /// a simulation, the suspended producer resumes only to release its plan, catalog
     /// and reservations, and this call returns after it has finished. Do not call it
     /// from inside the stream's own producer.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        if let Some(slot) = &self.slot {
-            slot.fail(ExecError::cancelled("Result stream was cancelled"));
-        }
+        self.request_cancel();
         if let Some(resume) = &self.resume {
-            resume.retire();
+            let _ = resume.finished.lock().recv();
         }
     }
 
@@ -313,7 +363,7 @@ impl PhysicalPlanStream {
             resume.retire();
         }
         slot.close();
-        // Dropping the receiver releases any batch still charged in the channel.
+        drop(slot.take_batch());
         drop(receiver);
         match producer.finish() {
             Ok(profile) => {
@@ -380,10 +430,12 @@ impl Iterator for PhysicalPlanStream {
                     resume.grant();
                 }
                 match receiver.recv() {
-                    Ok(item) => item.map(|(batch, charge)| {
-                        drop(charge);
+                    Ok(item) => item.and_then(|()| {
+                        let batch = slot.take_batch();
                         slot.release();
-                        PullStep::Batch(batch)
+                        batch.map(PullStep::Batch).ok_or_else(|| {
+                            ExecError::cancelled("Result stream was cancelled").into()
+                        })
                     }),
                     Err(_) => {
                         if let Some(error) = self.interrupted() {
@@ -496,7 +548,8 @@ impl PhysicalPullSink {
             return Err(ExecError::cancelled("Result stream was cancelled").into());
         }
         let mut state = self.slot.state.lock();
-        while !state.available && state.closed.is_none() {
+        while !state.available && state.closed.is_none() && !self.cancelled.load(Ordering::Acquire)
+        {
             let _wait =
                 goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Wait("downstream"));
             #[cfg(feature = "test-utils")]
@@ -921,7 +974,9 @@ impl LocalStreamContext {
                 })
             }))
         } else {
-            let (sender, receiver) = mpsc::sync_channel(1);
+            // One batch notification plus a possible terminal error. Reporting an
+            // error must never block behind an unread batch during cancellation.
+            let (sender, receiver) = mpsc::sync_channel(2);
             let slot = Arc::new(PullSlot::new());
             // A simulated producer is a coroutine: it waits for the consumer's first
             // pull, and again after every batch it delivers.
@@ -977,13 +1032,7 @@ impl LocalStreamContext {
                     Ok(profile) => Some(profile),
                     Err(error) => {
                         sink.slot.close();
-                        // A cancelled consumer reports the cancellation itself and may
-                        // never drain a full channel.
-                        if sink.cancelled.load(Ordering::Acquire) {
-                            let _ = sender.try_send(Err(error));
-                        } else {
-                            let _ = sender.send(Err(error));
-                        }
+                        let _ = sender.send(Err(error));
                         None
                     }
                 }
@@ -1004,14 +1053,30 @@ impl LocalStreamContext {
                 resume,
             }
         };
-        Ok(PhysicalPlanStream {
+        let stream = PhysicalPlanStream {
             source: Some(source),
             profile: None,
             cancelled,
             parent_cancelled: guard.parent_cancelled,
             deadline: guard.deadline,
             global: guard.global,
-        })
+        };
+        REGISTRATION.with_borrow(|registration| {
+            if let Some((parent, target)) = registration
+                && stream
+                    .parent_cancelled
+                    .as_ref()
+                    .is_some_and(|flag| Arc::ptr_eq(flag, parent))
+            {
+                let handle = stream.cancel_handle();
+                *target.lock() = Some(handle.clone());
+                // A cancel before publication could only signal the parent.
+                if parent.load(Ordering::Acquire) {
+                    handle.request_cancel();
+                }
+            }
+        });
+        Ok(stream)
     }
 }
 

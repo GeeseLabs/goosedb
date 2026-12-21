@@ -20,7 +20,7 @@ import traceback
 import uuid
 from collections import deque
 
-from ._ffi import ArrowArray, GooseError
+from ._ffi import ArrowArray, GooseError, Progress
 from ._ipc import Reader, _copy_out
 from ._remote import Job
 from ._stream import _stream_error
@@ -51,6 +51,10 @@ class BufferedReader(Reader):
         self.close()
 
 
+class _JobProgress(Progress):
+    _fields_ = [("abi_version", C.c_uint64), ("cancel_epoch", C.c_uint64)]
+
+
 class LocalJob(Job):
     def __init__(self, session):
         self.job_id = str(uuid.uuid4())
@@ -63,6 +67,19 @@ class LocalJob(Job):
     def _start(self, sql, params, scope):
         threading.Thread(target=self._run, args=(sql, params, scope), daemon=True).start()
 
+    def _cancel_epoch(self):
+        from . import Session
+
+        if not isinstance(self._session, Session):
+            return None
+        data = _JobProgress(struct_size=C.sizeof(_JobProgress))
+        with self._session._borrow() as handle:
+            self._session._check(
+                self._session._lib.goose_session_progress(handle, C.byref(data)), handle)
+        if data.abi_version != 1 or data.struct_size != C.sizeof(data):
+            raise GooseError("Native library does not support cancellable job submission")
+        return data.cancel_epoch
+
     def _run(self, sql, params, scope):
         stream = reader = None
         try:
@@ -70,7 +87,10 @@ class LocalJob(Job):
                 if self._cancelled.is_set():
                     self._state = "CANCELLED"
                     return
+                self._epoch = self._cancel_epoch()
                 self._state = "RUNNING"
+            if self._cancelled.is_set():
+                raise GooseError("Query cancelled")
             # An empty scope is still the submitter's resolved scope; falling back
             # would search this worker thread's stack for tables instead.
             result = (self._session._query(sql, params, scope=scope) if scope is not None

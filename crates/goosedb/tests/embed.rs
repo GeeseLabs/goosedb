@@ -53,15 +53,12 @@ fn minimal_facade_is_self_contained_with_params_arrow_and_errors() {
     assert_eq!(batches.iter().map(RowVector::active_rows).sum::<usize>(), 1);
     assert_eq!(snapshot.phase, "succeeded");
 
-    let mut arrow_stream: ArrowArrayStream = session
+    let arrow_stream: ArrowArrayStream = session
         .query("SELECT 7 AS n", &[])
         .unwrap()
         .into_arrow_c_stream()
         .unwrap();
-    if let Some(release) = arrow_stream.release {
-        // SAFETY: `arrow_stream` was freshly exported by `into_arrow_c_stream` and is owned here.
-        unsafe { release(&mut arrow_stream) };
-    }
+    drop(arrow_stream);
 
     let ro = db
         .session(SessionOptions::new().with_read_only(true))

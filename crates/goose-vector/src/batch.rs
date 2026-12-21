@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 
@@ -47,43 +48,66 @@ impl Eq for RowVector {}
 
 impl RowVector {
     pub fn new(schema: Arc<Schema>, columns: Vec<Vector>) -> exn::Result<Self, VectorError> {
-        if schema.len() != columns.len() {
-            exn::bail!(VectorError::type_mismatch(format!(
-                "Schema column count ({}) != vector count ({})",
-                schema.len(),
-                columns.len()
-            )));
-        }
-        let num_rows = columns.first().map(|c| c.len()).unwrap_or(0);
-        for (i, col) in columns.iter().enumerate() {
-            if col.len() != num_rows {
-                exn::bail!(VectorError::internal(format!(
-                    "Column {i} has {} rows, expected {num_rows}",
-                    col.len()
-                )));
-            }
-        }
-        Ok(Self {
-            schema,
-            columns,
-            num_rows,
-            selection: None,
-        })
+        let num_rows = columns.first().map_or(0, Vector::len);
+        Self::new_with_rows(schema, columns, num_rows)
     }
 
     pub fn new_with_rows(
         schema: Arc<Schema>,
-        columns: Vec<Vector>,
+        mut columns: Vec<Vector>,
         num_rows: usize,
     ) -> exn::Result<Self, VectorError> {
-        if schema.len() != columns.len() {
+        // Aggregates over an untyped NULL can return a typed all-null result.
+        for (column, field) in columns.iter_mut().zip(&schema.fields) {
+            if field.data_type == DataType::Null
+                && column.data_type() != DataType::Null
+                && column.may_have_nulls()
+                && (column.broadcast_value().is_some()
+                    || (0..column.len()).all(|i| column.is_null(i)))
+            {
+                *column = Vector::new_null(DataType::Null, column.len());
+            }
+        }
+        let batch = Self {
+            schema,
+            columns,
+            num_rows,
+            selection: None,
+        };
+        batch.validate_columns(&batch.schema, true)?;
+        Ok(batch)
+    }
+
+    /// Check the physical column layout before exposing buffers under a schema.
+    pub fn validate_schema(&self, schema: &Schema) -> exn::Result<(), VectorError> {
+        self.validate_columns(schema, false)
+    }
+
+    fn validate_columns(
+        &self,
+        schema: &Schema,
+        allow_narrow_decimal: bool,
+    ) -> exn::Result<(), VectorError> {
+        let num_rows = self.num_rows;
+        if schema.len() != self.columns.len() {
             exn::bail!(VectorError::type_mismatch(format!(
                 "Schema column count ({}) != vector count ({})",
                 schema.len(),
-                columns.len()
+                self.columns.len()
             )));
         }
-        for (i, col) in columns.iter().enumerate() {
+        for (i, col) in self.columns.iter().enumerate() {
+            let physical = col.data_type();
+            let declared = &schema.fields[i].data_type;
+            // The executor can widen narrow coefficients. Arrow decimals require all 128 bits.
+            let narrow = allow_narrow_decimal
+                && physical == DataType::Int64
+                && matches!(declared, DataType::Decimal(1..=18, _));
+            if physical != *declared && !narrow {
+                exn::bail!(VectorError::type_mismatch(format!(
+                    "Column {i} has type {physical}, expected {declared}"
+                )));
+            }
             if col.len() != num_rows {
                 exn::bail!(VectorError::internal(format!(
                     "Column {i} has {} rows, expected {num_rows}",
@@ -91,12 +115,7 @@ impl RowVector {
                 )));
             }
         }
-        Ok(Self {
-            schema,
-            columns,
-            num_rows,
-            selection: None,
-        })
+        Ok(())
     }
 
     pub fn empty(schema: Arc<Schema>) -> Self {

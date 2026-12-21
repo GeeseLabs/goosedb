@@ -31,6 +31,7 @@ use std::sync::Arc;
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Field;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::hash::TableMap;
 
@@ -43,6 +44,7 @@ use crate::buffer::MutableAlignedSlab;
 use crate::buffer::MutableBuffer;
 use crate::error::VectorError;
 use crate::vector::BinaryView;
+use crate::vector::DecodedRow;
 use crate::vector::DictionaryVector;
 use crate::vector::FlatVector;
 use crate::vector::StringBuffer;
@@ -891,6 +893,10 @@ fn encode_dictionary_or_flat(
     }
 
     if aborted || used_old.is_empty() {
+        // Flattening can repeat a large payload beyond the reserved dictionary bound.
+        if dict_len <= num_rows {
+            return encode_raw_dict(meta, body);
+        }
         write_u8(meta, COL_ENC_FLAT);
         return encode_flat_meta_and_body(meta, body, &col.try_to_flat_shared()?);
     }
@@ -924,6 +930,43 @@ fn encode_dictionary_or_flat(
 pub struct GooseFrame;
 
 impl GooseFrame {
+    /// Match the untrusted reader's charges, including inline and repeated payloads.
+    pub(crate) fn fits_decode_limits(batch: &RowVector) -> bool {
+        let rows = batch.active_rows();
+        if rows > MAX_FRAME_ROWS {
+            return false;
+        }
+        let mut bytes = rows.saturating_mul(batch.schema.nominal_row_bytes());
+        for column in &batch.columns {
+            if !column.data_type().is_variable_width() {
+                continue;
+            }
+            let payload = match column.broadcast_value() {
+                Some(value) => rows.saturating_mul(match value {
+                    ScalarValue::Utf8(text) => text.len(),
+                    ScalarValue::Binary(data) => data.len(),
+                    ScalarValue::Variant(data) => data.as_bytes().len(),
+                    _ => 0,
+                }),
+                None => batch.active_indices().fold(0usize, |total, row| {
+                    let len = match column.decoded_row(row) {
+                        Some(DecodedRow::Flat(FlatVector::Utf8 { views, .. }, i)) => views[i].len,
+                        Some(DecodedRow::Flat(FlatVector::Binary { views, .. }, i)) => {
+                            views[i].0.len
+                        }
+                        Some(DecodedRow::Flat(FlatVector::Variant { slices, .. }, i)) => {
+                            slices[i].len
+                        }
+                        _ => 0,
+                    };
+                    total.saturating_add(len as usize)
+                }),
+            };
+            bytes = bytes.saturating_add(payload);
+        }
+        bytes <= MAX_FRAME_LOGICAL_BYTES
+    }
+
     /// Conservative peak workspace for gathering columns, packing the aligned body,
     /// and copying the finished frame into an initially empty destination buffer.
     pub fn encode_workspace_bound(batch: &RowVector) -> usize {

@@ -574,10 +574,7 @@ fn ffi_session_last_error_json_preserves_structured_report_and_clears_on_success
             ok_stream.as_mut_ptr(),
         );
         assert_eq!(ok_rc, 0);
-        let ok_stream = ok_stream.assume_init();
-        if let Some(release) = ok_stream.release {
-            release(&ok_stream as *const ArrowArrayStream as *mut ArrowArrayStream);
-        }
+        drop(ok_stream.assume_init());
         assert!(goose_session_last_error(session).is_null());
         assert!(goose_session_last_error_json(session).is_null());
         goose_session_close(session);

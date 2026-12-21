@@ -189,7 +189,11 @@ pub unsafe extern "C" fn stream_get_next(
                 // A released empty array signals end of stream.
                 return Ok(ArrowArray::empty());
             };
-            data.pending = split_arrow_batch(batch?, i32::MAX as usize)?;
+            let batch = batch?;
+            batch
+                .validate_schema(&data.schema)
+                .map_err(IoError::from_vector)?;
+            data.pending = split_arrow_batch(batch, i32::MAX as usize)?;
             let head = data
                 .pending
                 .pop_front()
@@ -749,6 +753,9 @@ fn export_flat_column(
 
 /// Exports a Goose [`RowVector`] as an Apache Arrow C Data Interface struct [`ArrowArray`].
 pub fn export_arrow_array(batch: &RowVector) -> exn::Result<ArrowArray, IoError> {
+    batch
+        .validate_schema(&batch.schema)
+        .map_err(IoError::from_vector)?;
     let compact = batch.compact();
     let len = compact.num_rows;
     let mut children = Vec::with_capacity(compact.columns.len());
@@ -771,6 +778,9 @@ pub fn export_arrow_array(batch: &RowVector) -> exn::Result<ArrowArray, IoError>
 
 /// Exports both schema and batch into a paired `(ArrowSchema, ArrowArray)`.
 pub fn export_arrow_batch(batch: &RowVector) -> exn::Result<(ArrowSchema, ArrowArray), IoError> {
+    batch
+        .validate_schema(&batch.schema)
+        .map_err(IoError::from_vector)?;
     let compact = batch.compact();
     let len = compact.num_rows;
     let mut large_flags = vec![false; compact.columns.len()];
