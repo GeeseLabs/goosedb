@@ -191,7 +191,8 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     let _flow_op = crate::flow::enter_op(&metrics);
 
     // Streaming O(1)-memory OrderedAgg when upstream already delivers rows ordered on GROUP BY
-    // keys (or any permutation prefix): zero hash table, zero spill.
+    // keys (or any permutation prefix): zero hash table, zero spill. Outlined (`#[inline(never)]`)
+    // so its locals never bloat recursive debug stack frames when OrderedAgg is not taken.
     if filters.is_empty()
         && req.default_groups.is_empty()
         && req.positional_input.is_none()
@@ -203,44 +204,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         )
         && req.input.ordered_for_group_by(&req.group_exprs)
     {
-        let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
-        let ordered_ctx = ctx.with_require_merge_join_order(true);
-        let (input_stream, child_prof) =
-            crate::engine::execute_node_stream(req.input, &ordered_ctx, &mut None)?;
-        let input_schema = req.input.schema();
-        let exec = HashAggExec::new(
-            req.group_exprs.clone(),
-            req.aggr_exprs,
-            &input_schema,
-            req.mode.clone(),
-            Arc::new(req.schema.clone()),
-            1,
-            Arc::clone(&metrics),
-        )?
-        .with_memory_pool(ctx.memory_pool.as_ref())
-        .with_fast_paths(&ctx.config.fast_paths);
-        let out = crate::operators::ordered_agg::execute_ordered_agg(
-            &exec,
-            input_stream,
-            ctx.config.batch_size,
-            ctx.memory_pool.clone(),
-            ctx.spill_runtime.clone(),
-            Arc::clone(&metrics),
-            &|| ctx.check_cancelled(),
-        )?;
-        metrics.add_wall_ns(
-            goose_ir::GlobalContext::current()
-                .monotonic_ns()
-                .saturating_sub(start_ns),
-        );
-        let node = ExecutionProfileNode {
-            kind: agg_kind,
-            rf_meta: Default::default(),
-            operator: format!("OrderedAggExec ({:?})", req.mode),
-            metrics: metrics.snapshot(),
-            children: vec![child_prof],
-        };
-        return Ok(GroupingOutput::Complete(out, node));
+        return execute_ordered_agg_branch(req, agg_kind, metrics, ctx);
     }
 
     let final_unique_eligible = req.mode == HashAggMode::Final
@@ -571,48 +535,18 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     } else {
         None
     };
-    let mut static_perfect_enabled = false;
-    if dictionaries.is_empty()
+    let static_perfect_enabled = if dictionaries.is_empty()
         && deferred_fd.is_none()
         && agg_exec_inner.group_exprs.len() >= 2
         && !agg_exec_inner.needs_raw_spill()
         && matches!(
             agg_exec_inner.mode,
             HashAggMode::Single | HashAggMode::Partial | HashAggMode::Final
-        )
-    {
-        let multi_bounds = certified_multi_int_group_bounds(
-            &source,
-            &steps,
-            &eff_input_schema,
-            &agg_exec_inner.group_exprs,
-        );
-        let memory_limit = ctx
-            .memory_pool
-            .as_ref()
-            .map(|pool| pool.limit_bytes())
-            .or(ctx.config.memory_limit_bytes);
-        let static_perfect =
-            crate::operators::hash_agg::perfect::PerfectDomainSpec::from_static_bounds(
-                &agg_exec_inner.key_types,
-                &multi_bounds,
-            )
-            .filter(|spec| {
-                let per_driver = spec.domain_size.saturating_mul(size_of::<u32>());
-                let total = per_driver.saturating_mul(ctx.config.num_drivers.max(1));
-                memory_limit
-                    .filter(|&l| l < usize::MAX)
-                    .is_none_or(|limit| total <= limit / 4)
-            });
-        static_perfect_enabled = static_perfect.is_some();
-        let allow_dynamic_dict =
-            agg_exec_inner.mode != HashAggMode::Final && !agg_exec_inner.positional_groups;
-        agg_exec_inner = agg_exec_inner.with_perfect_domain(
-            static_perfect,
-            Some(multi_bounds),
-            allow_dynamic_dict,
-        );
-    }
+        ) {
+        configure_perfect_hash_domain(&mut agg_exec_inner, &source, &steps, &eff_input_schema, ctx)
+    } else {
+        false
+    };
     if !static_perfect_enabled {
         configure_parallel_groups_with_domain(
             &mut agg_exec_inner,
@@ -899,6 +833,86 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
 
 /// Bucket ownership of the exchanges read by one aggregate input. Another input of
 /// the same stage, such as a union branch, can read an exchange with other owners.
+#[inline(never)]
+fn execute_ordered_agg_branch<'plan>(
+    req: GroupingRequest<'plan, '_>,
+    agg_kind: crate::ProfileOperatorKind,
+    metrics: Arc<OperatorMetrics>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<GroupingOutput<'plan>, ExecError> {
+    let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
+    let ordered_ctx = ctx.with_require_merge_join_order(true);
+    let (input_stream, child_prof) =
+        crate::engine::execute_node_stream(req.input, &ordered_ctx, &mut None)?;
+    let input_schema = req.input.schema();
+    let exec = HashAggExec::new(
+        req.group_exprs.clone(),
+        req.aggr_exprs,
+        &input_schema,
+        req.mode.clone(),
+        Arc::new(req.schema.clone()),
+        1,
+        Arc::clone(&metrics),
+    )?
+    .with_memory_pool(ctx.memory_pool.as_ref())
+    .with_fast_paths(&ctx.config.fast_paths);
+    let out = crate::operators::ordered_agg::execute_ordered_agg(
+        &exec,
+        input_stream,
+        ctx.config.batch_size,
+        ctx.memory_pool.clone(),
+        ctx.spill_runtime.clone(),
+        Arc::clone(&metrics),
+        &|| ctx.check_cancelled(),
+    )?;
+    metrics.add_wall_ns(
+        goose_ir::GlobalContext::current()
+            .monotonic_ns()
+            .saturating_sub(start_ns),
+    );
+    let node = ExecutionProfileNode {
+        kind: agg_kind,
+        rf_meta: Default::default(),
+        operator: format!("OrderedAggExec ({:?})", req.mode),
+        metrics: metrics.snapshot(),
+        children: vec![child_prof],
+    };
+    Ok(GroupingOutput::Complete(out, node))
+}
+
+#[inline(never)]
+fn configure_perfect_hash_domain(
+    agg_exec: &mut HashAggExec,
+    source: &PipelineSource<'_>,
+    steps: &[StreamStep],
+    eff_input_schema: &Schema,
+    ctx: &ExecutionContext<'_>,
+) -> bool {
+    let multi_bounds =
+        certified_multi_int_group_bounds(source, steps, eff_input_schema, &agg_exec.group_exprs);
+    let memory_limit = ctx
+        .memory_pool
+        .as_ref()
+        .map(|pool| pool.limit_bytes())
+        .or(ctx.config.memory_limit_bytes);
+    let static_perfect =
+        crate::operators::hash_agg::perfect::PerfectDomainSpec::from_static_bounds(
+            &agg_exec.key_types,
+            &multi_bounds,
+        )
+        .filter(|spec| {
+            let per_driver = spec.domain_size.saturating_mul(size_of::<u32>());
+            let total = per_driver.saturating_mul(ctx.config.num_drivers.max(1));
+            memory_limit
+                .filter(|&l| l < usize::MAX)
+                .is_none_or(|limit| total <= limit / 4)
+        });
+    let enabled = static_perfect.is_some();
+    let allow_dynamic_dict = agg_exec.mode != HashAggMode::Final && !agg_exec.positional_groups;
+    agg_exec.set_perfect_domain(static_perfect, Some(multi_bounds), allow_dynamic_dict);
+    enabled
+}
+
 fn input_bucket_owner<'c>(
     input: &PhysicalPlan,
     ctx: &'c ExecutionContext<'_>,

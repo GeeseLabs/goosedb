@@ -637,16 +637,15 @@ impl HashAggExec {
     }
 
     /// Configures multi-column small-domain perfect-hash aggregation (`domain_size <= 65,536`).
-    pub(crate) fn with_perfect_domain(
-        mut self,
+    pub(crate) fn set_perfect_domain(
+        &mut self,
         static_domain: Option<super::perfect::PerfectDomainSpec>,
         int_bounds: Option<Vec<Option<(i128, i128)>>>,
         allow_dynamic_dict: bool,
-    ) -> Self {
+    ) {
         self.perfect_domain = static_domain;
         self.perfect_int_bounds = int_bounds;
         self.allow_dynamic_perfect_dict = allow_dynamic_dict;
-        self
     }
 
     /// Evaluates group keys and aggregate inputs for streaming operators like `OrderedAgg`.

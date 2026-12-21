@@ -369,6 +369,7 @@ impl PhysicalPlan {
     /// `Inner`, `Left`, `LeftSemi`, and `LeftAnti` preserve left-stream order; for `Inner` joins,
     /// if a left join-key column is projected away, its equivalent right join-key column carries
     /// the same ordering.
+    #[stacksafe::stacksafe]
     pub(crate) fn merge_join_delivered_ordering(&self) -> Option<Vec<OrderKey>> {
         self.merge_join_equivalent_orderings()
             .into_iter()
@@ -408,6 +409,7 @@ impl PhysicalPlan {
         }
     }
 
+    #[stacksafe::stacksafe]
     fn merge_join_equivalent_orderings(&self) -> Vec<Vec<OrderKey>> {
         let Self::HashJoin {
             left,
@@ -426,10 +428,7 @@ impl PhysicalPlan {
         ) {
             return Vec::new();
         }
-        let Some((_, _, key_orders)) = self.compatible_merge_join_order() else {
-            return Vec::new();
-        };
-        let Some(l_order) = left.delivered_ordering() else {
+        let Some((_, _, key_orders, l_order)) = self.compatible_merge_join_order_with_left() else {
             return Vec::new();
         };
         // For `Inner` and `Left`, multi-batch right-group replay and residual-filter splitting
@@ -553,6 +552,7 @@ impl PhysicalPlan {
         }
     }
 
+    #[stacksafe::stacksafe]
     pub(crate) fn produces_ordered_rows(&self) -> bool {
         self.delivered_ordering().is_some()
     }
@@ -576,6 +576,7 @@ impl PhysicalPlan {
         )
     }
 
+    #[stacksafe::stacksafe]
     pub(crate) fn ordered_on(&self, keys: &[SortExpr]) -> bool {
         let schema = self.schema();
         self.delivered_orderings_with_equivalences()
@@ -586,6 +587,7 @@ impl PhysicalPlan {
     /// True when this node already delivers rows ordered on every column in `group_exprs`
     /// (in any permutation forming a prefix of `delivered_ordering`), enabling `O(1)`-memory
     /// streaming `OrderedAgg` without a hash table.
+    #[stacksafe::stacksafe]
     pub(crate) fn ordered_for_group_by(&self, group_exprs: &[Expr]) -> bool {
         if group_exprs.is_empty() {
             return false;
@@ -627,6 +629,7 @@ impl PhysicalPlan {
 
     /// Extracts an `IEJoin` / `PiecewiseMergeJoin` plan when this `HashJoin` represents an
     /// eligible non-equi or equi-partitioned multi-inequality interval/range join.
+    #[stacksafe::stacksafe]
     pub(crate) fn ie_join_plan(&self) -> Option<crate::operators::ie_join::IeJoinPlan> {
         let Self::HashJoin {
             left,
@@ -640,25 +643,46 @@ impl PhysicalPlan {
         else {
             return None;
         };
+        let filter = filter.as_ref()?;
         crate::operators::ie_join::IeJoinPlan::try_extract(
             &left.schema(),
             &right.schema(),
             *join_type,
             on,
             null_equals_null,
-            filter.as_ref(),
+            Some(filter),
         )
     }
 
     /// Checks whether both children of a `PhysicalPlan::HashJoin` already satisfy a compatible
     /// physical ordering (matching `(asc, nulls_first)` across the same permutation of equi-join
     /// keys), enabling streaming `SortMergeJoin` without building a hash table.
+    #[stacksafe::stacksafe]
     pub(crate) fn compatible_merge_join_order(
         &self,
     ) -> Option<(
         Vec<Expr>,
         Vec<Expr>,
         Vec<crate::operators::merge_join::MergeKeyOrder>,
+    )> {
+        let (ordered_l, ordered_r, key_orders, _) = self.compatible_merge_join_order_with_left()?;
+        Some((ordered_l, ordered_r, key_orders))
+    }
+
+    /// Same as [`Self::compatible_merge_join_order`], also returning `left`'s delivered ordering
+    /// computed once so callers never re-traverse the left subtree exponentially.
+    #[stacksafe::stacksafe]
+    #[expect(
+        clippy::type_complexity,
+        reason = "Internal helper returns aligned key expressions, key orders, and left ordering"
+    )]
+    fn compatible_merge_join_order_with_left(
+        &self,
+    ) -> Option<(
+        Vec<Expr>,
+        Vec<Expr>,
+        Vec<crate::operators::merge_join::MergeKeyOrder>,
+        Vec<OrderKey>,
     )> {
         let Self::HashJoin {
             build_side,
@@ -753,7 +777,7 @@ impl PhysicalPlan {
                 null_equals_null: null_equals_null.get(orig_idx).copied().unwrap_or(false),
             });
         }
-        Some((ordered_l, ordered_r, key_orders))
+        Some((ordered_l, ordered_r, key_orders, l_order))
     }
 
     pub(crate) fn require_order(self, keys: &[SortExpr]) -> Self {

@@ -1438,13 +1438,7 @@ impl RootBatches {
     ) -> exn::Result<Self, ExecError> {
         if let PhysicalPlan::Sort { input, exprs } = plan {
             if input.ordered_on(exprs) {
-                let ordered_ctx = ctx.with_require_merge_join_order(true);
-                let (rows, profile) = execute_node_stream(input, &ordered_ctx, summary)?;
-                return Ok(Self {
-                    rows,
-                    profile,
-                    sort_metrics: None,
-                });
+                return open_ordered_sort_bypass(input, ctx, summary);
             }
             let metrics = OperatorMetrics::new_arc();
             ctx.register_flow_plan(plan, &metrics);
@@ -1527,6 +1521,30 @@ fn execute_ordered_sort(
     )
 }
 
+#[inline(never)]
+fn open_ordered_sort_bypass(
+    input: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+    summary: &mut Option<SinkCommitInfo>,
+) -> exn::Result<RootBatches, ExecError> {
+    let ordered_ctx = ctx.with_require_merge_join_order(true);
+    let (rows, profile) = execute_node_stream(input, &ordered_ctx, summary)?;
+    Ok(RootBatches {
+        rows,
+        profile,
+        sort_metrics: None,
+    })
+}
+
+#[inline(never)]
+fn execute_ordered_sort_bypass(
+    input: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
+    let ordered_ctx = ctx.with_require_merge_join_order(true);
+    execute_node_stream(input, &ordered_ctx, &mut None)
+}
+
 fn run_sort(
     input: &PhysicalPlan,
     exprs: &[SortExpr],
@@ -1537,8 +1555,7 @@ fn run_sort(
     metrics: Arc<OperatorMetrics>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
     if !stable_ties && rows.start == 0 && rows.end == usize::MAX && input.ordered_on(exprs) {
-        let ordered_ctx = ctx.with_require_merge_join_order(true);
-        return execute_node_stream(input, &ordered_ctx, &mut None);
+        return execute_ordered_sort_bypass(input, ctx);
     }
     let programs = SortPrograms::new(Arc::new(exprs.to_vec()));
     let schema = Arc::new(input.schema());
