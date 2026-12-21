@@ -146,7 +146,8 @@ impl ColumnarTopN {
             None => select_multi_fallback(&keys_vec, &offsets, total, keep, exprs, counters),
         };
         let compacted_rows =
-            gather_chunk_from_batches(&rows_vec, &schema, &offsets, &selections, &selected)?;
+            gather_chunk_from_batches(&rows_vec, &schema, &offsets, &selections, &selected)?
+                .into_compact();
         let compacted_keys = gather_keys_from_chunks(&keys_vec, &offsets, &selected)?;
         let new_bytes = RetainedChunk::unique_bytes(&compacted_rows, &compacted_keys);
         // Both old and new chunks are live briefly while replacing; charge `new_bytes` before
@@ -449,18 +450,20 @@ impl ColumnarTopN {
         }
 
         let kept_rows = if kept_len == source.num_rows && source.selection.is_none() {
-            source.clone()
+            source.clone().into_compact()
         } else if start == 0 {
-            source.take(&candidates)
+            source.take(&candidates).into_compact()
         } else {
             let source_indices: Vec<u32> = candidates.iter().map(|&r| r + start as u32).collect();
-            source.take(&source_indices)
+            source.take(&source_indices).into_compact()
         };
         let kept_keys: Vec<FlatVector> = if kept_len == batch.num_rows && batch.selection.is_none()
         {
-            flat
+            flat.into_iter()
+                .map(|k| k.repack_sparse_slabs_opt().unwrap_or(k))
+                .collect()
         } else {
-            flat.iter().map(|k| k.take_shared(&candidates)).collect()
+            flat.iter().map(|k| k.take(&candidates)).collect()
         };
         let exact_bytes = RetainedChunk::unique_bytes(&kept_rows, &kept_keys);
         if exact_bytes > est_chunk_bytes
@@ -489,10 +492,27 @@ impl ColumnarTopN {
             || self.chunks.len() >= 16;
         if should_compact {
             drop(scratch);
-            if let Some(primary) = self.compact(fetch, &exprs, reservation, counters)?
-                && let Some(cutoff) = cutoff_out
-            {
-                cutoff.publish(&primary);
+            match self.compact(fetch, &exprs, reservation, counters) {
+                Ok(primary) => {
+                    if let Some(primary) = primary
+                        && let Some(cutoff) = cutoff_out
+                    {
+                        cutoff.publish(&primary);
+                    }
+                }
+                Err(err) => {
+                    // Roll back the just-appended chunk so `LocalTopNState`'s external-sort
+                    // fallback re-ingests `source[start..]` without duplicating rows or leaking
+                    // reserved bytes.
+                    if let Some(rolled_back) = self.chunks.pop() {
+                        let dropped = rolled_back.rows.num_rows;
+                        self.total_rows = self.total_rows.saturating_sub(dropped);
+                        counters.payload_copies =
+                            counters.payload_copies.saturating_sub(dropped as u64);
+                        reservation.shrink(reservation.bytes().saturating_sub(before));
+                    }
+                    return Err(err);
+                }
             }
         }
         Ok(())
@@ -603,11 +623,12 @@ fn gather_keys_from_chunks(
         let dt = first_key.data_type();
         let pieces: Vec<Vector> = runs
             .iter()
-            .map(|(bi, take)| Vector::Flat(keys_vec[*bi][k].take_shared(take)))
+            .map(|(bi, take)| Vector::Flat(keys_vec[*bi][k].take(take)))
             .collect();
         let refs: Vec<&Vector> = pieces.iter().collect();
         let joined = Vector::concat(&dt, &refs).map_err(ExecError::from_vector)?;
-        out.push(joined.take_shared(&inverse).to_flat());
+        let flat_out = joined.take(&inverse).to_flat();
+        out.push(flat_out.repack_sparse_slabs_opt().unwrap_or(flat_out));
     }
     Ok(out)
 }

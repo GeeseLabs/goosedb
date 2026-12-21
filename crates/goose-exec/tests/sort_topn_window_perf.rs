@@ -1251,6 +1251,445 @@ fn window_spill_depth0_avoids_exchange_hash_low_bit_collision() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn sort_uneven_tail_larger_than_first_batch_no_panic() {
+    let mut rng = Rng::new(0x5050_0001);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+        Field::new("id", DataType::Int64, false),
+    ]));
+    let specs = Arc::new(vec![SortExpr::new(col("k"), true, false)]);
+
+    for shape in [&[10usize, 50][..], &[16usize, 16, 100][..]] {
+        let mut batches = Vec::with_capacity(shape.len());
+        let mut id = 0i64;
+        for &rows in shape {
+            let mut ks = Vec::with_capacity(rows);
+            let mut ss = Vec::with_capacity(rows);
+            let mut ids = Vec::with_capacity(rows);
+            for _ in 0..rows {
+                let r = rng.next_u64();
+                ks.push(ScalarValue::Int64((r % 1_000) as i64));
+                ss.push(ScalarValue::Utf8(format!(
+                    "row_payload_value_{:012x}",
+                    r ^ 0xDEAD_BEEF
+                )));
+                ids.push(ScalarValue::Int64(id));
+                id += 1;
+            }
+            batches.push(
+                RowVector::new(
+                    Arc::clone(&schema),
+                    vec![
+                        Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                        Vector::from_scalars(&DataType::Utf8, &ss).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+
+        let mut expected = collect_rows(&batches);
+        expected.sort_by(|a, b| {
+            compare_scalars_with_sort(&a[0], &b[0], &specs[0]).then_with(|| a[2].cmp(&b[2]))
+        });
+
+        // 1. Multi-batch SortExec direct gather path.
+        let sorted = sort_batches_parallel(
+            batches.clone(),
+            Arc::clone(&schema),
+            &specs,
+            32,
+            2,
+            0..usize::MAX,
+        )
+        .unwrap();
+        assert_eq!(collect_rows(&sorted), expected, "sort shape={shape:?}");
+
+        // 2. ColumnarTopN compact + merge_columnar_chunks path.
+        let fetch = 25usize;
+        let programs = SortPrograms::new(Arc::clone(&specs));
+        let mut s1 = LocalTopNState::new_columnar_with_pool(fetch, Arc::clone(&programs), None);
+        let mut s2 = LocalTopNState::new_columnar_with_pool(fetch, Arc::clone(&programs), None);
+        for (idx, b) in batches.iter().enumerate() {
+            if idx.is_multiple_of(2) {
+                s1.ingest(b).unwrap();
+            } else {
+                s2.ingest(b).unwrap();
+            }
+        }
+        let metrics = OperatorMetrics::new_arc();
+        let stream = merge_topn_states(
+            vec![s1, s2],
+            FinishSortParams {
+                schema: Arc::clone(&schema),
+                sort_exprs: &specs,
+                batch_size: 16,
+                drivers: 2,
+                fetch: Some(fetch),
+                skip: 0,
+                memory_pool: None,
+                spill_runtime: None,
+                metrics: &metrics,
+                cancelled: None,
+                parent_cancelled: None,
+            },
+        )
+        .unwrap();
+        let got = collect_stream(stream);
+        assert_eq!(got, expected[..fetch].to_vec(), "topn shape={shape:?}");
+    }
+}
+
+#[test]
+fn columnar_topn_compact_oom_fallback_no_duplicates() {
+    let mut rng = Rng::new(0x5050_0002);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("id", DataType::Int64, false),
+        Field::new("pad", DataType::Utf8, false),
+    ]));
+    let specs = Arc::new(vec![
+        SortExpr::new(col("k"), true, false),
+        SortExpr::new(col("id"), true, false),
+    ]);
+    let fetch = 128usize;
+    let mut batches = Vec::new();
+    let mut id = 0i64;
+    // Feed batches of 64 rows; batch 0 keeps 64 rows (< fetch, no compact), batch 1 reaches
+    // `total_rows == 128 == fetch` and triggers `compact()` where `new_bytes` crosses the tight
+    // pool limit, forcing external-sort fallback mid-ingest.
+    for _ in 0..16 {
+        let mut ks = Vec::with_capacity(64);
+        let mut ids = Vec::with_capacity(64);
+        let mut pads = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let r = rng.next_u64();
+            ks.push(ScalarValue::Int64((r % 100_000) as i64));
+            ids.push(ScalarValue::Int64(id));
+            pads.push(ScalarValue::Utf8(format!(
+                "compact_oom_payload_{:04}_{}",
+                id,
+                "x".repeat(512)
+            )));
+            id += 1;
+        }
+        batches.push(
+            RowVector::new(
+                Arc::clone(&schema),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &pads).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+
+    let mut expected = collect_rows(&batches);
+    expected.sort_by(|a, b| {
+        compare_scalars_with_sort(&a[0], &b[0], &specs[0])
+            .then_with(|| compare_scalars_with_sort(&a[1], &b[1], &specs[1]))
+    });
+    let expected_top = expected[..fetch].to_vec();
+
+    // Sweep several tight pool budgets so at least one triggers OOM specifically during
+    // `ColumnarTopN::compact()` and falls back to disk sort with zero duplicate/missing rows.
+    let mut triggered_spill = false;
+    for limit in [96 * 1024usize, 128 * 1024, 160 * 1024, 256 * 1024] {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime: Arc<dyn SpillRuntime> =
+            Arc::new(DiskSpillRuntime::new(dir.path().to_path_buf()));
+        let pool = MemoryPool::new(limit);
+        let programs = SortPrograms::new(Arc::clone(&specs));
+        let metrics = OperatorMetrics::new_arc();
+        let fallback = LocalSortState::with_programs(
+            Arc::clone(&schema),
+            Arc::clone(&programs),
+            64,
+            Some(Arc::clone(&pool)),
+            Some(Arc::clone(&runtime)),
+            Arc::clone(&metrics),
+        );
+        let mut topn = LocalTopNState::new_columnar_with_pool(
+            fetch,
+            Arc::clone(&programs),
+            Some(Arc::clone(&pool)),
+        )
+        .with_fallback(Some(fallback));
+        for b in &batches {
+            topn.ingest(b).unwrap();
+        }
+        if topn.sorting {
+            triggered_spill = true;
+        }
+        let stream = merge_topn_states(
+            vec![topn],
+            FinishSortParams {
+                schema: Arc::clone(&schema),
+                sort_exprs: &specs,
+                batch_size: 64,
+                drivers: 1,
+                fetch: Some(fetch),
+                skip: 0,
+                memory_pool: Some(Arc::clone(&pool)),
+                spill_runtime: Some(Arc::clone(&runtime)),
+                metrics: &metrics,
+                cancelled: None,
+                parent_cancelled: None,
+            },
+        )
+        .unwrap();
+        let got = collect_stream(stream);
+        assert_eq!(got.len(), fetch, "limit={limit} must emit exact fetch rows");
+        assert_eq!(
+            got, expected_top,
+            "limit={limit} must have zero duplicate or missing rows after compact OOM fallback"
+        );
+        drop(programs);
+        drop(runtime);
+        assert_eq!(pool.reserved_bytes(), 0, "limit={limit} leaked pool bytes");
+    }
+    assert!(
+        triggered_spill,
+        "expected at least one tight pool limit to spill from ColumnarTopN::compact()"
+    );
+}
+
+#[test]
+fn columnar_topn_sparse_large_strings_repacks_bounded_memory() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, false),
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, false),
+    ]));
+    let specs = Arc::new(vec![
+        SortExpr::new(col("k"), true, false),
+        SortExpr::new(col("id"), true, false),
+    ]);
+    let fetch = 80usize;
+    let num_batches = 64usize;
+    let batch_rows = 512usize;
+    let mut batches = Vec::with_capacity(num_batches);
+    let mut id = 0i64;
+    // Each batch has ~192 KiB of non-inline Utf8 buffers (~12 MiB total across 64 batches).
+    // Only 2 rows per batch have small keys that beat the TopN cutoff; without repacking sparse
+    // StringBuffers, retained memory would grow O(M * batch_bytes) (~12 MiB) and OOM a 4 MiB pool.
+    for bi in 0..num_batches {
+        let mut ks = Vec::with_capacity(batch_rows);
+        let mut ids = Vec::with_capacity(batch_rows);
+        let mut bodies = Vec::with_capacity(batch_rows);
+        for ri in 0..batch_rows {
+            let key_rank = if ri < 2 {
+                (num_batches - bi) * 10 + ri
+            } else {
+                100_000 + bi * batch_rows + ri
+            };
+            ks.push(ScalarValue::Utf8(format!(
+                "key_{key_rank:08}_{}",
+                "k".repeat(112)
+            )));
+            ids.push(ScalarValue::Int64(id));
+            bodies.push(ScalarValue::Utf8(format!(
+                "body_{id:08}_{}",
+                "b".repeat(240)
+            )));
+            id += 1;
+        }
+        batches.push(
+            RowVector::new(
+                Arc::clone(&schema),
+                vec![
+                    Vector::from_scalars(&DataType::Utf8, &ks).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &bodies).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+
+    let pool = MemoryPool::new(4 * 1024 * 1024);
+    let programs = SortPrograms::new(Arc::clone(&specs));
+    let mut topn =
+        LocalTopNState::new_with_pool(fetch, Arc::clone(&programs), Some(Arc::clone(&pool)));
+    for b in &batches {
+        topn.ingest(b).unwrap();
+    }
+    let retained_after_ingest = pool.reserved_bytes();
+    assert!(
+        retained_after_ingest < 1024 * 1024,
+        "sparse StringBuffer repacking should keep retained memory O(K) (< 1 MiB), got {retained_after_ingest} bytes"
+    );
+
+    let metrics = OperatorMetrics::new_arc();
+    let stream = merge_topn_states(
+        vec![topn],
+        FinishSortParams {
+            schema: Arc::clone(&schema),
+            sort_exprs: &specs,
+            batch_size: 64,
+            drivers: 1,
+            fetch: Some(fetch),
+            skip: 0,
+            memory_pool: Some(Arc::clone(&pool)),
+            spill_runtime: None,
+            metrics: &metrics,
+            cancelled: None,
+            parent_cancelled: None,
+        },
+    )
+    .unwrap();
+    let got = collect_stream(stream);
+    let mut expected = collect_rows(&batches);
+    expected.sort_by(|a, b| {
+        compare_scalars_with_sort(&a[0], &b[0], &specs[0])
+            .then_with(|| compare_scalars_with_sort(&a[1], &b[1], &specs[1]))
+    });
+    assert_eq!(got, expected[..fetch].to_vec());
+    drop(programs);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn sliding_segment_tree_large_int64_and_decimal_origin_centering() {
+    let base_i64 = 1i64 << 53;
+    let i64_vals: Vec<ScalarValue> = (0..5i64)
+        .map(|d| ScalarValue::Int64(base_i64 + d))
+        .collect();
+    let i64_flat = Vector::from_scalars(&DataType::Int64, &i64_vals)
+        .unwrap()
+        .to_flat();
+    let i64_schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+    let rows: Vec<u32> = (0..5).collect();
+
+    for (func, expected) in [
+        (AggFunc::VarSamp, 1.0f64),
+        (AggFunc::StddevSamp, 1.0f64),
+        (AggFunc::StddevSampCentered, 1.0f64),
+        (AggFunc::VarPop, 2.0f64 / 3.0f64),
+        (AggFunc::StddevPop, (2.0f64 / 3.0f64).sqrt()),
+    ] {
+        let spec = AggSpec::from_expr(
+            &Expr::Aggregate {
+                func,
+                args: vec![col("v")],
+                order_by: vec![],
+                distinct: false,
+                ignore_nulls: false,
+                limit: None,
+                filter: None,
+                data_type: DataType::Float64,
+            },
+            &i64_schema,
+        )
+        .unwrap();
+        let tree = SlidingSegmentTree::try_new(&spec, &i64_flat, &rows, None)
+            .expect("origin-centered Int64 near 2^53 should use segment tree");
+        for start in 0..=2 {
+            let ScalarValue::Float64(got) = tree.query_scalar(start, start + 3, &spec).unwrap()
+            else {
+                panic!("expected Float64");
+            };
+            assert!(
+                (got - expected).abs() < 1e-12,
+                "Int64 2^53 {func:?} window [{start}, {}): got {got}, expected {expected}",
+                start + 3
+            );
+        }
+    }
+
+    // Large UInt64 near u64::MAX.
+    let u64_vals: Vec<ScalarValue> = (0..5u64)
+        .map(|d| ScalarValue::UInt64(u64::MAX - 4 + d))
+        .collect();
+    let u64_flat = Vector::from_scalars(&DataType::UInt64, &u64_vals)
+        .unwrap()
+        .to_flat();
+    let u64_schema = Schema::new(vec![Field::new("v", DataType::UInt64, false)]);
+    let u64_spec = AggSpec::from_expr(
+        &Expr::Aggregate {
+            func: AggFunc::VarSamp,
+            args: vec![col("v")],
+            order_by: vec![],
+            distinct: false,
+            ignore_nulls: false,
+            limit: None,
+            filter: None,
+            data_type: DataType::Float64,
+        },
+        &u64_schema,
+    )
+    .unwrap();
+    let u64_tree = SlidingSegmentTree::try_new(&u64_spec, &u64_flat, &rows, None)
+        .expect("origin-centered UInt64 near u64::MAX should use segment tree");
+    let ScalarValue::Float64(u64_var) = u64_tree.query_scalar(0, 3, &u64_spec).unwrap() else {
+        panic!("expected Float64");
+    };
+    assert!((u64_var - 1.0).abs() < 1e-12, "UInt64 VAR_SAMP={u64_var}");
+
+    // Decimal(38, 0) near 10^20 and Decimal(38, 2) near 10^18.00.
+    let base_dec = 100_000_000_000_000_000_000i128; // 10^20
+    for (scale, step) in [(0i8, 1i128), (2i8, 100i128)] {
+        let dec_dt = DataType::Decimal(38, scale);
+        let dec_vals: Vec<ScalarValue> = (0..5i128)
+            .map(|d| ScalarValue::Decimal128(base_dec + d * step, 38, scale))
+            .collect();
+        let dec_flat = Vector::from_scalars(&dec_dt, &dec_vals).unwrap().to_flat();
+        let dec_schema = Schema::new(vec![Field::new("v", dec_dt, false)]);
+        let dec_spec = AggSpec::from_expr(
+            &Expr::Aggregate {
+                func: AggFunc::VarSamp,
+                args: vec![col("v")],
+                order_by: vec![],
+                distinct: false,
+                ignore_nulls: false,
+                limit: None,
+                filter: None,
+                data_type: DataType::Float64,
+            },
+            &dec_schema,
+        )
+        .unwrap();
+        let dec_tree = SlidingSegmentTree::try_new(&dec_spec, &dec_flat, &rows, None)
+            .expect("origin-centered Decimal(38, s) near 10^20 should use segment tree");
+        let ScalarValue::Float64(dec_var) = dec_tree.query_scalar(1, 4, &dec_spec).unwrap() else {
+            panic!("expected Float64");
+        };
+        assert!(
+            (dec_var - 1.0).abs() < 1e-12,
+            "Decimal(38,{scale}) VAR_SAMP={dec_var}"
+        );
+    }
+
+    // Wide spread exceeding 2^53 must decline segment tree and fall back to exact AggSlot.
+    let wide_vals = vec![ScalarValue::Int64(0), ScalarValue::Int64(i64::MAX)];
+    let wide_flat = Vector::from_scalars(&DataType::Int64, &wide_vals)
+        .unwrap()
+        .to_flat();
+    let wide_spec = AggSpec::from_expr(
+        &Expr::Aggregate {
+            func: AggFunc::VarSamp,
+            args: vec![col("v")],
+            order_by: vec![],
+            distinct: false,
+            ignore_nulls: false,
+            limit: None,
+            filter: None,
+            data_type: DataType::Float64,
+        },
+        &i64_schema,
+    )
+    .unwrap();
+    assert!(
+        SlidingSegmentTree::try_new(&wide_spec, &wide_flat, &[0, 1], None).is_none(),
+        "span > 2^53 must fall back to exact AggSlot"
+    );
+}
+
 // =============================================================================
 // 5. Release Performance Benchmarks (`cargo test --release -- --ignored --nocapture`)
 // =============================================================================

@@ -1195,7 +1195,10 @@ enum SegTreeStorage {
         is_and: bool,
         nodes: Vec<u8>,
     },
-    Moments(Vec<MomentsNode>),
+    Moments {
+        nodes: Vec<MomentsNode>,
+        scale: i8,
+    },
     FloatSum(Vec<FloatSumNode>),
 }
 
@@ -1280,19 +1283,80 @@ impl SlidingSegmentTree {
             | AggFunc::StddevSampCentered
             | AggFunc::VarPop
             | AggFunc::VarSamp => {
+                // Exact `i128` origin-centering preserves full 53-bit significand precision for
+                // large `Int64`/`UInt64`/`Decimal128` inputs (e.g. `2^53 + {0, 1, 2}` or
+                // `Decimal(38, 0)` around `10^20`). When the partition span exceeds `2^53`,
+                // fall back to exact `AggSlot`.
+                const EXACT_F64_INT_LIMIT: u128 = 1u128 << 53;
                 let mut nodes = vec![MomentsNode::default(); size * 2];
-                for (i, &row) in rows.iter().enumerate() {
-                    let r = row as usize;
-                    if !is_valid(r) {
-                        continue;
+                let scale = match vals {
+                    FlatVector::Decimal128 { scale, .. } => *scale,
+                    _ => 0,
+                };
+                match vals {
+                    FlatVector::Int64 { values, .. } => {
+                        let mut origin: Option<i128> = None;
+                        for (i, &row) in rows.iter().enumerate() {
+                            let r = row as usize;
+                            if !is_valid(r) {
+                                continue;
+                            }
+                            let v = i128::from(values[r]);
+                            let base = *origin.get_or_insert(v);
+                            let diff = v.checked_sub(base)?;
+                            if diff.unsigned_abs() > EXACT_F64_INT_LIMIT {
+                                return None;
+                            }
+                            nodes[size + i] = MomentsNode::single(diff as f64);
+                        }
                     }
-                    let x = flat_value_as_f64(vals, r)?;
-                    nodes[size + i] = MomentsNode::single(x);
+                    FlatVector::UInt64 { values, .. } => {
+                        let mut origin: Option<i128> = None;
+                        for (i, &row) in rows.iter().enumerate() {
+                            let r = row as usize;
+                            if !is_valid(r) {
+                                continue;
+                            }
+                            let v = i128::from(values[r]);
+                            let base = *origin.get_or_insert(v);
+                            let diff = v.checked_sub(base)?;
+                            if diff.unsigned_abs() > EXACT_F64_INT_LIMIT {
+                                return None;
+                            }
+                            nodes[size + i] = MomentsNode::single(diff as f64);
+                        }
+                    }
+                    FlatVector::Decimal128 { values, .. } => {
+                        let mut origin: Option<i128> = None;
+                        for (i, &row) in rows.iter().enumerate() {
+                            let r = row as usize;
+                            if !is_valid(r) {
+                                continue;
+                            }
+                            let v = values[r];
+                            let base = *origin.get_or_insert(v);
+                            let diff = v.checked_sub(base)?;
+                            if diff.unsigned_abs() > EXACT_F64_INT_LIMIT {
+                                return None;
+                            }
+                            nodes[size + i] = MomentsNode::single(diff as f64);
+                        }
+                    }
+                    _ => {
+                        for (i, &row) in rows.iter().enumerate() {
+                            let r = row as usize;
+                            if !is_valid(r) {
+                                continue;
+                            }
+                            let x = flat_value_as_f64(vals, r)?;
+                            nodes[size + i] = MomentsNode::single(x);
+                        }
+                    }
                 }
                 for i in (1..size).rev() {
                     nodes[i] = MomentsNode::combine(nodes[i * 2], nodes[i * 2 + 1]);
                 }
-                SegTreeStorage::Moments(nodes)
+                SegTreeStorage::Moments { nodes, scale }
             }
             AggFunc::Sum | AggFunc::Avg if spec.input_type.is_float() => {
                 let mut nodes = vec![FloatSumNode::default(); size * 2];
@@ -1384,7 +1448,7 @@ impl SlidingSegmentTree {
                     _ => ScalarValue::Boolean(true),
                 })
             }
-            SegTreeStorage::Moments(nodes) => {
+            SegTreeStorage::Moments { nodes, scale } => {
                 let mut acc_l = MomentsNode::default();
                 let mut acc_r = MomentsNode::default();
                 while l < r {
@@ -1400,18 +1464,20 @@ impl SlidingSegmentTree {
                     r >>= 1;
                 }
                 let res = MomentsNode::combine(acc_l, acc_r);
+                let factor = if *scale == 0 {
+                    1.0
+                } else {
+                    10f64.powi(i32::from(*scale))
+                };
                 let out = match spec.func {
-                    AggFunc::VarPop => {
-                        (res.count >= 1).then(|| clamp_nonneg(res.m2 / res.count as f64))
-                    }
-                    AggFunc::VarSamp => {
-                        (res.count >= 2).then(|| clamp_nonneg(res.m2 / (res.count - 1) as f64))
-                    }
-                    AggFunc::StddevPop => {
-                        (res.count >= 1).then(|| clamp_nonneg(res.m2 / res.count as f64).sqrt())
-                    }
+                    AggFunc::VarPop => (res.count >= 1)
+                        .then(|| clamp_nonneg(res.m2 / res.count as f64) / (factor * factor)),
+                    AggFunc::VarSamp => (res.count >= 2)
+                        .then(|| clamp_nonneg(res.m2 / (res.count - 1) as f64) / (factor * factor)),
+                    AggFunc::StddevPop => (res.count >= 1)
+                        .then(|| clamp_nonneg(res.m2 / res.count as f64).sqrt() / factor),
                     AggFunc::StddevSamp | AggFunc::StddevSampCentered => (res.count >= 2)
-                        .then(|| clamp_nonneg(res.m2 / (res.count - 1) as f64).sqrt()),
+                        .then(|| clamp_nonneg(res.m2 / (res.count - 1) as f64).sqrt() / factor),
                     _ => None,
                 };
                 Ok(out.map_or(ScalarValue::Null(DataType::Float64), ScalarValue::Float64))

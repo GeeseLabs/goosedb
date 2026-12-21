@@ -392,7 +392,10 @@ pub(super) fn gather_chunk_from_batches(
         && batches[0].num_rows > 0
         && batches[..batches.len() - 1]
             .iter()
-            .all(|b| b.num_rows == batches[0].num_rows))
+            .all(|b| b.num_rows == batches[0].num_rows)
+        && batches
+            .last()
+            .is_some_and(|b| b.num_rows <= batches[0].num_rows))
     .then_some(batches[0].num_rows);
     let mut coords: Vec<(u32, u32)> = Vec::with_capacity(n);
     if let Some(stride) = uniform_stride {
@@ -559,12 +562,12 @@ fn gather_generic_column(
             inverse[orig_idx] = (pos + j) as u32;
             take.push(coords[orig_idx].1);
         }
-        pieces.push(batches[bi as usize].column(col_idx).take_shared(&take));
+        pieces.push(batches[bi as usize].column(col_idx).take(&take));
         pos = end;
     }
     let refs: Vec<&Vector> = pieces.iter().collect();
     let joined = Vector::concat(dt, &refs).map_err(ExecError::from_vector)?;
-    Ok(joined.take_shared(&inverse))
+    Ok(joined.take(&inverse))
 }
 
 fn sort_range<T: Copy + Send + Sync>(
