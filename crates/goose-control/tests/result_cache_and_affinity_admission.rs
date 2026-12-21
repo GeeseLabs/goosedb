@@ -374,31 +374,36 @@ fn result_cache_isolates_tenants_and_bypasses_nondeterministic_or_unversioned_so
 
 #[test]
 fn result_cache_enforces_lru_eviction_and_max_entry_bounds() {
-    // Allow ~2 small entries at a time and reject large entries > max_entry_bytes.
-    let control = ControlPlane::new(ControlPlaneConfig {
-        result_cache: ResultCacheConfig {
-            enabled: true,
-            max_bytes: 512,
-            max_entry_bytes: 256,
-        },
-        ..Default::default()
-    });
-    control
-        .catalog
-        .register_custom_table("nums", int_table("nums", &(1..=200).collect::<Vec<_>>()));
-
-    // Oversized result (> 256 bytes) is skipped rather than cached.
-    let big = control
-        .execute_sql("SELECT id FROM nums ORDER BY id", Some(250))
-        .unwrap();
-    assert_eq!(big.total_rows, 200);
-    assert_eq!(control.result_cache_stats().entries, 0);
-    assert!(control.result_cache_stats().oversized_skips >= 1);
-
-    // Insert Q1 and Q2 (each ~128-192 bytes, fitting 2 entries inside 512 bytes).
     let q1 = "SELECT SUM(id) AS s FROM nums WHERE id <= 50";
     let q2 = "SELECT SUM(id) AS s FROM nums WHERE id <= 100";
     let q3 = "SELECT SUM(id) AS s FROM nums WHERE id <= 150";
+    let nums = int_table("nums", &(1..=16_384).collect::<Vec<_>>());
+    let make_control = |result_cache| {
+        let control = ControlPlane::new(ControlPlaneConfig {
+            result_cache,
+            ..Default::default()
+        });
+        control.catalog.register_custom_table("nums", nums.clone());
+        control
+    };
+
+    // Measure a complete entry and leave room for profile timing variations.
+    let probe = make_control(ResultCacheConfig::enabled());
+    probe.execute_sql(q1, Some(10)).unwrap();
+    let bytes = probe.result_cache_stats().bytes;
+    assert!(bytes > 0);
+    let max_entry_bytes = bytes + bytes / 4;
+    let max_bytes = 2 * max_entry_bytes;
+    let control = make_control(ResultCacheConfig::bounded(max_bytes, max_entry_bytes));
+
+    let big = control
+        .execute_sql("SELECT id FROM nums ORDER BY id", Some(16_384))
+        .unwrap();
+    assert_eq!(big.total_rows, 16_384);
+    assert!(goose_control::result_cache::batches_approx_bytes(&big.batches) > max_entry_bytes);
+    assert_eq!(control.result_cache_stats().entries, 0);
+    assert_eq!(control.result_cache_stats().oversized_skips, 1);
+
     control.execute_sql(q1, Some(10)).unwrap();
     control.execute_sql(q2, Some(10)).unwrap();
     assert_eq!(control.result_cache_stats().entries, 2);
@@ -408,11 +413,14 @@ fn result_cache_enforces_lru_eviction_and_max_entry_bounds() {
     let hits_after_touch = control.result_cache_stats().hits;
     assert_eq!(hits_after_touch, 1);
 
-    // Inserting Q3 exceeds 512 bytes and must evict Q2 while keeping Q1 resident.
+    // Inserting Q3 exceeds the budget and must evict Q2 while keeping Q1 resident.
     control.execute_sql(q3, Some(10)).unwrap();
     let stats = control.result_cache_stats();
-    assert!(stats.bytes <= 512, "cache exceeded max_bytes: {stats:?}");
-    assert!(stats.evictions >= 1, "expected LRU eviction: {stats:?}");
+    assert!(
+        stats.bytes <= max_bytes,
+        "cache exceeded max_bytes: {stats:?}"
+    );
+    assert_eq!((stats.entries, stats.evictions), (2, 1));
 
     // Q1 is still cached (hit), while Q2 was evicted (miss).
     control.execute_sql(q1, Some(10)).unwrap();

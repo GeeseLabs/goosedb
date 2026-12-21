@@ -67,7 +67,7 @@ fn open_notebooks_dir_fd(dir: &Path, create: bool) -> exn::Result<Option<OwnedFd
 
 fn open_file_at(dir_fd: &OwnedFd, name: &str) -> exn::Result<File, ControlError> {
     let cname = c_name(name)?;
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `dir_fd` is a valid open directory fd and `cname` is a valid flat filename.
     let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), cname.as_ptr(), flags) };
     if fd < 0 {

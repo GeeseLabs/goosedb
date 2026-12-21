@@ -31,6 +31,7 @@ use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
@@ -40,7 +41,6 @@ use serde::Serialize;
 use crate::catalog::CatalogState;
 use crate::catalog::Registration;
 use crate::catalog_refresh::FileStamp;
-use crate::catalog_refresh::file_stamp;
 use crate::catalog_refresh::location_stamps;
 use crate::catalog_refresh::parquet_location_stamps;
 
@@ -174,6 +174,44 @@ pub struct CachedQueryResult {
     pub profile: Option<crate::ProfileNodeDto>,
 }
 
+pub(crate) fn entry_approx_bytes(
+    batches: &[RowVector],
+    schema: &Schema,
+    response: &crate::QueryExecutionResponse,
+) -> usize {
+    let mut bytes = batches_approx_bytes(batches)
+        .saturating_add(response.logical_plan.len())
+        .saturating_add(response.optimized_plan.len())
+        .saturating_add(response.physical_plan.len());
+    for field in schema.fields() {
+        bytes = bytes
+            .saturating_add(size_of_val(field))
+            .saturating_add(field.name.len())
+            .saturating_add(field.qualifier.as_ref().map_or(0, String::len));
+    }
+    for table in response.referenced_tables.iter().flatten() {
+        bytes = bytes
+            .saturating_add(size_of_val(table))
+            .saturating_add(table.len());
+    }
+    if let Some(profile) = &response.profile {
+        // Estimate nested operators, stage memory and shuffle diagnostics without a second buffer.
+        struct Count(usize);
+        impl std::io::Write for Count {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.saturating_add(buf.len());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut count = Count(bytes);
+        return serde_json::to_writer(&mut count, profile).map_or(usize::MAX, |()| count.0);
+    }
+    bytes
+}
+
 struct CacheEntry {
     value: Arc<CachedQueryResult>,
     access_tick: u64,
@@ -245,11 +283,11 @@ impl ResultCache {
         }
         let entry_bytes = value.approx_bytes;
         let max_entry = self.max_entry_bytes();
-        let mut inner = self.inner.lock();
-        if entry_bytes > max_entry || entry_bytes > self.cfg.max_bytes {
-            inner.oversized_skips = inner.oversized_skips.saturating_add(1);
+        if entry_bytes > max_entry {
+            self.record_oversized_skip();
             return;
         }
+        let mut inner = self.inner.lock();
         if let Some(existing) = inner.entries.remove(&key) {
             inner.lru.remove(&(existing.access_tick, key));
             inner.bytes = inner.bytes.saturating_sub(existing.value.approx_bytes);
@@ -275,6 +313,11 @@ impl ResultCache {
             },
         );
         inner.lru.insert((tick, key));
+    }
+
+    pub(crate) fn record_oversized_skip(&self) {
+        let mut inner = self.inner.lock();
+        inner.oversized_skips = inner.oversized_skips.saturating_add(1);
     }
 
     pub fn record_bypass(&self) {
@@ -647,6 +690,7 @@ enum SourceProbe {
         creds: StorageCredentials,
     },
     GoosePending {
+        revision: Option<String>,
         keys: Vec<String>,
         registered_location: Option<String>,
         creds: StorageCredentials,
@@ -692,6 +736,28 @@ fn discover_local_goose_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     walk(dir, &mut files)?;
     files.sort();
     Ok(files)
+}
+
+fn goose_revision(stamps: &[FileStamp]) -> String {
+    let mut hash = blake3::Hasher::new();
+    for stamp in stamps {
+        hash_stamp(&mut hash, stamp);
+    }
+    hash.finalize().to_hex().to_string()
+}
+
+pub(crate) fn local_goose_revision(location: &str) -> Option<String> {
+    if goose_io::is_remote_uri(location) || goose_io::contains_glob(location) {
+        return None;
+    }
+    let path = goose_io::local_path_from_location(location).ok()?;
+    let paths = if path.is_dir() {
+        discover_local_goose_files(&path).ok()?
+    } else {
+        vec![path]
+    };
+    let stamps = crate::catalog_refresh::parquet_stamps(&paths).ok()?;
+    Some(goose_revision(&stamps))
 }
 
 fn normalize_local_path(path: &Path) -> PathBuf {
@@ -799,6 +865,7 @@ fn extract_source_probe(
         }
         let creds = source_credentials(state, table_name, source.as_ref());
         return Some(SourceProbe::GoosePending {
+            revision: reg_stamp.map(|stamp| stamp.revision.clone()),
             keys: keys.to_vec(),
             registered_location,
             creds,
@@ -806,7 +873,9 @@ fn extract_source_probe(
     }
     if any.is::<MemoryTableSource>() {
         // Bypass virtual/metadata scans and unregistered per-job or ad-hoc memory sources.
-        if (table_name.len() >= 19 && table_name[..19].eq_ignore_ascii_case("information_schema."))
+        if table_name
+            .get(.."information_schema.".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("information_schema."))
             || table_name.starts_with("goose_scan://")
         {
             return None;
@@ -908,6 +977,7 @@ fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerprint> {
             })
         }
         SourceProbe::GoosePending {
+            revision,
             keys,
             registered_location,
             creds,
@@ -939,11 +1009,10 @@ fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerprint> {
                         if live_norm != bound_norm {
                             return None;
                         }
-                        let mut stamps: Vec<FileStamp> = discovered
-                            .into_iter()
-                            .map(|p| file_stamp(p).ok())
-                            .collect::<Option<Vec<_>>>()?;
-                        stamps.sort();
+                        let stamps = crate::catalog_refresh::parquet_stamps(&discovered).ok()?;
+                        if revision? != goose_revision(&stamps) {
+                            return None;
+                        }
                         return Some(SourceFingerprint::Files {
                             kind: "goose",
                             stamps,
@@ -970,7 +1039,9 @@ fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerprint> {
             })
             .ok()
             .flatten()?;
-            if stamps.is_empty() {
+            if stamps.is_empty()
+                || (!goose_io::is_remote_uri(&keys[0]) && revision? != goose_revision(&stamps))
+            {
                 return None;
             }
             Some(SourceFingerprint::Files {
@@ -1031,16 +1102,18 @@ pub(crate) struct CacheProbe {
     sources: Vec<(String, SourceProbe)>,
 }
 
-struct PlanNormalizer {
+struct PlanNormalizer<'a> {
+    fingerprint: &'a mut blake3::Hasher,
     col_ids: HashMap<ColumnId, ColumnId>,
     next_col: u32,
     cte_ids: HashMap<u64, u64>,
     next_cte: u64,
 }
 
-impl PlanNormalizer {
-    fn new() -> Self {
+impl<'a> PlanNormalizer<'a> {
+    fn new(fingerprint: &'a mut blake3::Hasher) -> Self {
         Self {
+            fingerprint,
             col_ids: HashMap::new(),
             next_col: 1,
             cte_ids: HashMap::new(),
@@ -1080,12 +1153,21 @@ impl PlanNormalizer {
         *schema = Schema::new(fields);
     }
 
+    fn hash_literal(&mut self, value: &ScalarValue) {
+        // Debug renders variants as JSON. The binary encoding retains nested type tags.
+        if let ScalarValue::Variant(value) = value {
+            let bytes = value.as_bytes();
+            self.fingerprint.update(&(bytes.len() as u64).to_le_bytes());
+            self.fingerprint.update(bytes);
+        }
+    }
+
     fn normalize_expr(&mut self, expr: &mut Expr) {
         match expr {
             Expr::OuterColumn { id, .. } | Expr::Column { id, .. } => {
                 *id = self.map_col(*id);
             }
-            Expr::Literal(_) => {}
+            Expr::Literal(value) => self.hash_literal(value),
             Expr::ScalarSubquery(sub) | Expr::Exists { subquery: sub, .. } => {
                 self.normalize_plan(sub);
             }
@@ -1227,8 +1309,11 @@ impl PlanNormalizer {
                 }
                 self.normalize_schema(schema);
             }
-            LogicalPlan::Values { schema, .. } => {
+            LogicalPlan::Values { schema, rows } => {
                 self.normalize_schema(schema);
+                for value in rows.iter().flatten() {
+                    self.hash_literal(value);
+                }
             }
             LogicalPlan::Window {
                 input,
@@ -1438,7 +1523,7 @@ impl CacheProbe {
         // 3. Normalized output schema & alpha-normalized logical plan fingerprint
         hash_schema_semantic(&mut hasher, &self.out_schema);
         let mut normalized_plan = self.plan;
-        PlanNormalizer::new().normalize_plan(&mut normalized_plan);
+        PlanNormalizer::new(&mut hasher).normalize_plan(&mut normalized_plan);
         hash_str(&mut hasher, &format!("{normalized_plan:?}"));
         // 4. Deterministic referenced source version fingerprints
         hasher.update(&(source_fps.len() as u64).to_le_bytes());

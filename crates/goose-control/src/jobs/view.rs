@@ -252,13 +252,24 @@ fn resolve_column_index(
     Ok(first)
 }
 
-fn decimal_fractional_digits(trimmed: &str) -> u8 {
-    let unsigned = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-    let mantissa = unsigned.split(['e', 'E']).next().unwrap_or(unsigned);
-    let Some((_, frac)) = mantissa.split_once('.') else {
-        return 0;
+fn decimal_fractional_digits(text: &str) -> Option<i8> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exp)) => (mantissa, exp.parse::<i64>().ok()?),
+        None => (text, 0),
     };
-    frac.len().min(18) as u8
+    let fraction = mantissa
+        .split_once('.')
+        .map_or(0, |(_, digits)| digits.len());
+    let trailing = mantissa
+        .bytes()
+        .rev()
+        .filter(|&b| b != b'.')
+        .take_while(|&b| b == b'0')
+        .count();
+    let scale = (fraction as i64 - trailing as i64)
+        .saturating_sub(exponent)
+        .max(0);
+    (scale <= 38).then_some(scale as i8)
 }
 
 fn compile_filter_value(
@@ -325,19 +336,16 @@ fn compile_filter_value(
             }
             CompiledValue::Float(f)
         }
-        DataType::Decimal(_, scale) => {
-            let frac_digits = decimal_fractional_digits(trimmed) as i8;
-            let target_scale = (*scale).max(frac_digits).min(38);
+        DataType::Decimal(..) => {
+            let invalid = || {
+                ControlError::invalid_sql(format!(
+                    "Invalid decimal filter value '{val}' for column \"{col_name}\""
+                ))
+            };
+            let scale = decimal_fractional_digits(trimmed).ok_or_else(invalid)?;
             let coeff =
-                goose_ir::decimal::parse_coefficient(trimmed, 38, target_scale).map_err(|_| {
-                    ControlError::invalid_sql(format!(
-                        "Invalid decimal filter value '{val}' for column \"{col_name}\""
-                    ))
-                })?;
-            CompiledValue::Decimal {
-                coeff,
-                scale: target_scale,
-            }
+                goose_ir::decimal::parse_coefficient(trimmed, 38, scale).map_err(|_| invalid())?;
+            CompiledValue::Decimal { coeff, scale }
         }
         DataType::Date32 => {
             let days = parse_date32(trimmed).map_err(|_| {
