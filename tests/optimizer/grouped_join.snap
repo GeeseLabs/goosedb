@@ -23,11 +23,9 @@ Sort: [total DESC NULLS LAST]
 == Physical Plan ==
 SortExec: [total DESC NULLS LAST]
 └─ ProjectExec: [region, SUM(score) AS total]
-   └─ HashAggExec (Final): keys=[region], aggs=[SUM(score)]
-      └─ ProjectExec: [region, __partial_state_0, __partial_state_1]
-         └─ HashJoinExec (Inner): on=[user_id = id], pruned_cols=(2+1), build=right
-            ├─ HashAggExec (Partial): keys=[user_id], aggs=[SUM(score)]
-            │  └─ ProjectExec: [column1 AS user_id, column2 AS score]
-            │     └─ ValuesExec: 3 rows
-            └─ ProjectExec: [column1 AS id, column2 AS region]
-               └─ ValuesExec: 2 rows
+   └─ HashAggExec (Single): keys=[region], aggs=[SUM(score)]
+      └─ HashJoinExec (Inner): on=[user_id = id], pruned_cols=(1+1), build=right
+         ├─ ProjectExec: [column1 AS user_id, column2 AS score]
+         │  └─ ValuesExec: 3 rows
+         └─ ProjectExec: [column1 AS id, column2 AS region]
+            └─ ValuesExec: 2 rows
