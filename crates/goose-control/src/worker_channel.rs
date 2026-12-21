@@ -344,7 +344,7 @@ pub(crate) async fn accept_worker_channel(
                 };
                 match kind {
                     TUNNEL_FRAME_REPLY => {
-                        session.deliver_reply(call_id, payload.to_vec());
+                        session.deliver_reply_slice(call_id, payload);
                     }
                     TUNNEL_FRAME_REQUEST => {
                         let reply = {
@@ -552,7 +552,7 @@ impl WorkerChannelClient {
                             continue;
                         }
                         if kind == TUNNEL_FRAME_REPLY && call_id.is_multiple_of(2) {
-                            reader_coord.deliver_reply(call_id, payload.to_vec());
+                            reader_coord.deliver_reply_slice(call_id, payload);
                         } else if dispatcher.dispatch_frame(&frame).is_err() {
                             break;
                         }

@@ -1925,24 +1925,15 @@ impl JobManager {
         if let Some(spec) = &req.workspace {
             control.apply_remote_workspace(spec)?;
         }
-        control
-            .catalog
-            .write_state()
-            .session
-            .set_write_origin(req.write_origin.clone());
-        if let Some(mode) = req.stage_execution_mode {
-            control
-                .catalog
-                .write_state()
-                .session
-                .set_stage_execution_mode(mode);
-        }
-        if let Some(memory) = req.limits.memory_limit {
-            control
-                .catalog
-                .write_state()
-                .session
-                .clamp_memory_limit(usize::try_from(memory).unwrap_or(usize::MAX));
+        {
+            let session = &mut control.catalog.write_state().session;
+            session.set_write_origin(req.write_origin.clone());
+            if let Some(mode) = req.stage_execution_mode {
+                session.set_stage_execution_mode(mode);
+            }
+            if let Some(memory) = req.limits.memory_limit {
+                session.clamp_memory_limit(usize::try_from(memory).unwrap_or(usize::MAX));
+            }
         }
         self.bind_job_inputs(control, req)
     }
@@ -2192,9 +2183,11 @@ impl JobManager {
             if capture_final_read && let Some(active) = self.active.lock().get_mut(id) {
                 active.durable_mode = Some(req.result_mode.as_deref() == Some("spill_parquet"));
             }
-            let mut q = execute(last, max_rows, id)?;
-            q.referenced_tables.get_or_insert_default().extend(sources);
+            let result = execute(last, max_rows, id);
+            // Drop an unpublished writer before waiters observe cancellation or failure.
             let attempt = self.take_attempt(id);
+            let mut q = result?;
+            q.referenced_tables.get_or_insert_default().extend(sources);
             let mut bytes = q.batches.iter().map(|b| b.logical_byte_size()).sum();
             let uri = if let Some(stream) = &live {
                 for batch in &q.batches {

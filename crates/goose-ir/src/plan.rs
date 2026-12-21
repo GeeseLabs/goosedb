@@ -1815,25 +1815,7 @@ pub fn validate_default_groups_with_sets(
             "Grouping set key type differs from aggregate output schema",
         ));
     }
-    if defaults.is_empty() {
-        return Ok(());
-    }
-    let mut seen = std::collections::HashSet::new();
-    for row in defaults {
-        if row.len() != key_count
-            || !row.iter().zip(&output.fields).all(|(value, field)| {
-                value.data_type() == field.data_type && (!value.is_null() || field.nullable)
-            })
-        {
-            return Err(IrError::invalid_plan(
-                "Invalid default grouping key width or type",
-            ));
-        }
-        if !seen.insert(row) {
-            return Err(IrError::invalid_plan("Duplicate default grouping key"));
-        }
-    }
-    Ok(())
+    validate_default_rows(defaults, key_count, output)
 }
 
 /// Check typed keys before synthesizing empty grouping-set results.
@@ -1861,10 +1843,18 @@ pub fn validate_default_groups(
             "Default grouping key differs from aggregate output schema",
         ));
     }
+    validate_default_rows(defaults, keys.len(), output)
+}
+
+fn validate_default_rows(
+    defaults: &[Vec<ScalarValue>],
+    key_count: usize,
+    output: &Schema,
+) -> Result<(), IrError> {
     let mut seen = std::collections::HashSet::new();
     for row in defaults {
-        if keys.is_empty()
-            || row.len() != types.len()
+        if key_count == 0
+            || row.len() != key_count
             || !row.iter().zip(&output.fields).all(|(value, field)| {
                 value.data_type() == field.data_type && (!value.is_null() || field.nullable)
             })

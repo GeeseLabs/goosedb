@@ -105,11 +105,7 @@ pub fn eval_hex(
         return Ok(Vector::new_null(DataType::Utf8, len));
     }
     let constant = matches!(arg, Vector::Constant(_));
-    let input = if constant {
-        arg.slice(0, 1)
-    } else {
-        arg.clone()
-    };
+    let input = if constant { &arg.slice(0, 1) } else { arg };
     let source = input.try_to_flat().map_err(FunctionError::from_vector)?;
     let active = if constant {
         None

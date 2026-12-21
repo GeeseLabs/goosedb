@@ -553,16 +553,27 @@ impl Remote {
         out: &mut dyn Write,
         interrupt: Option<&mut repl::Interrupt>,
     ) -> exn::Result<Option<f64>, CliError> {
-        let current = self.workspace.clone();
+        if self.edit_workspace(sql, &mut *out).await? || self.try_handle_use(sql).await?.is_some() {
+            return Ok(None);
+        }
+        self.run_query(sql, settings, out, interrupt).await
+    }
+
+    async fn edit_workspace(
+        &mut self,
+        sql: &str,
+        mut out: impl Write,
+    ) -> exn::Result<bool, CliError> {
+        let current = &self.workspace;
         let mut layers = self.layers.clone();
         let mut proposed = None;
         if crate::workspace::edit(
             sql,
-            &current,
+            current,
             &self.baseline,
             &mut layers,
             WorkspacePosture::RemoteUntrusted,
-            out,
+            &mut out,
             |spec| {
                 proposed = Some(spec);
                 Ok(())
@@ -580,7 +591,7 @@ impl Remote {
                     .call(
                         Method::POST,
                         "/api/v1/workspaces/validate",
-                        Some(&json!(&current)),
+                        Some(&json!(current)),
                     )
                     .await?;
                 let mode = validated["default_stage_execution_mode"]
@@ -607,12 +618,9 @@ impl Remote {
                 self.workspace = spec;
                 self.layers = layers;
             }
-            return Ok(None);
+            return Ok(true);
         }
-        if self.try_handle_use(sql).await?.is_some() {
-            return Ok(None);
-        }
-        self.run_query(sql, settings, out, interrupt).await
+        Ok(false)
     }
 
     pub async fn submit(&self, sql: &str) -> exn::Result<JobRef, CliError> {
@@ -982,60 +990,7 @@ impl Remote {
         on_progress: &mut dyn FnMut(&goose_dataframe::ExecutionProgressSnapshot, u64, bool),
     ) -> exn::Result<RemoteStructuredOutcome, CliError> {
         let mut buf = Vec::new();
-        let current = self.workspace.clone();
-        let mut layers = self.layers.clone();
-        let mut proposed = None;
-        if crate::workspace::edit(
-            sql,
-            &current,
-            &self.baseline,
-            &mut layers,
-            WorkspacePosture::RemoteUntrusted,
-            &mut buf,
-            |spec| {
-                proposed = Some(spec);
-                Ok(())
-            },
-        )? {
-            if let Some(key) = sql
-                .trim()
-                .trim_end_matches(';')
-                .trim_end()
-                .strip_prefix(".settings")
-                && matches!(key.trim(), "" | "stage_execution_mode")
-                && current.defaults.stage_execution_mode.is_none()
-            {
-                let validated = self
-                    .call(
-                        Method::POST,
-                        "/api/v1/workspaces/validate",
-                        Some(&json!(&current)),
-                    )
-                    .await?;
-                let mode = validated["default_stage_execution_mode"]
-                    .as_str()
-                    .unwrap_or("(unspecified)");
-                writeln!(buf, "stage_execution_mode = {mode} (coordinator)")
-                    .map_err(crate::repl::output_error)?;
-            }
-            if let Some(spec) = proposed {
-                self.call(
-                    Method::POST,
-                    "/api/v1/workspaces/validate",
-                    Some(&json!(&spec)),
-                )
-                .await?;
-                if spec.defaults.catalog != self.workspace.defaults.catalog
-                    || sql
-                        .trim_start()
-                        .get(..".workspace".len())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(".workspace"))
-                {
-                    self.sync_active_catalog_from_workspace(&spec);
-                }
-                self.workspace = spec;
-                self.layers = layers;
-            }
+        if self.edit_workspace(sql, &mut buf).await? {
             return Ok(RemoteStructuredOutcome::Message(
                 String::from_utf8_lossy(&buf).into_owned(),
             ));

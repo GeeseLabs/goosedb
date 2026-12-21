@@ -41,7 +41,8 @@ fn ilike_prefix_preserves_scan_predicate() {
 
 #[test]
 fn ilike_counts_characters_after_lowercasing() {
-    let sql = "SELECT 'İ' ILIKE '__', 'İ' ILIKE '_', 'İ' ILIKE 'i', 'Σ' ILIKE 'σ', 'ΟΣ' ILIKE '%Σ'";
+    let sql = "SELECT 'İ' ILIKE '__', 'İ' ILIKE '_', 'İ' ILIKE 'i', 'Σ' ILIKE 'σ', 'ΟΣ' ILIKE '%Σ',
+                      'Σ_' ILIKE 'σ!_' ESCAPE '!', 'σa' ILIKE 'Σ!_' ESCAPE '!'";
     let SqlStatement::Query(LogicalPlan::Project { exprs, .. }) =
         &sql_to_plan(sql, &EmptyCatalog).unwrap()
     else {
@@ -53,7 +54,7 @@ fn ilike_counts_characters_after_lowercasing() {
         .collect();
     assert_eq!(
         results,
-        [true, false, false, true, true].map(|v| Some(ScalarValue::Boolean(v)))
+        [true, false, false, true, true, true, false].map(|v| Some(ScalarValue::Boolean(v)))
     );
 }
 
@@ -61,6 +62,7 @@ fn ilike_counts_characters_after_lowercasing() {
 fn aggregate_reuse_requires_deterministic_inputs() {
     for (call, slots) in [
         ("MAX(UUID())", 2),
+        ("MAX(CASE WHEN TRUE THEN RANDOM() ELSE 0 END)", 2),
         ("COUNT(*) FILTER (WHERE RANDOM() < 0.5)", 2),
         ("COUNT(*) FILTER (WHERE TRUE)", 1),
     ] {

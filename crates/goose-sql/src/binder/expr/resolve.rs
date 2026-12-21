@@ -107,9 +107,9 @@ impl SqlBinder<'_> {
         if let Some(expr) = self.try_resolve_name_untyped(scope, Some(qualifier), *name, aliases)? {
             return Ok(expr);
         }
-        for count in (1..=3.min(parts.len() - 1)).rev() {
-            if let Some((col, _)) =
-                self.find_column(scope, Some(&identifiers[..count]), identifiers[count])?
+        for count in (0..=3.min(parts.len() - 1)).rev() {
+            let prefix = (count > 0).then_some(&identifiers[..count]);
+            if let Some((col, _)) = self.find_column(scope, prefix, identifiers[count])?
                 && count + 1 < parts.len()
             {
                 if col.data_type == DataType::Variant {
@@ -123,18 +123,6 @@ impl SqlBinder<'_> {
                     col.orig_name, col.data_type
                 )));
             }
-        }
-        if let Some((col, _)) = self.find_column(scope, None, identifiers[0])? {
-            if col.data_type == DataType::Variant {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "Dot access on VARIANT column '{}' is not supported; use subscript syntax (e.g. {}['field']) or JSON_EXTRACT",
-                    col.orig_name, col.orig_name
-                )));
-            }
-            exn::bail!(SqlError::invalid_sql(format!(
-                "Dot field access on column '{}' (type {}) is not supported",
-                col.orig_name, col.data_type
-            )));
         }
         self.resolve_name_untyped(scope, Some(qualifier), *name, aliases)
     }

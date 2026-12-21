@@ -438,52 +438,16 @@ impl Expr {
     /// Whether this expression is a pure deterministic scalar function of its input columns
     /// (excluding subqueries, outer references, aggregates, window functions, set-returning
     /// calls, and non-deterministic functions).
-    #[stacksafe]
     pub fn is_deterministic_scalar(&self) -> bool {
-        match self {
-            Expr::Column { .. } | Expr::Literal(_) => true,
-            Expr::UnaryExpr { expr, .. }
-            | Expr::Cast { expr, .. }
-            | Expr::TryCast { expr, .. }
-            | Expr::Try(expr)
-            | Expr::IsNull(expr)
-            | Expr::IsNotNull(expr) => expr.is_deterministic_scalar(),
-            Expr::BinaryExpr { left, right, .. } => {
-                left.is_deterministic_scalar() && right.is_deterministic_scalar()
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                expr.is_deterministic_scalar()
-                    && low.is_deterministic_scalar()
-                    && high.is_deterministic_scalar()
-            }
-            Expr::InList { expr, list, .. } => {
-                expr.is_deterministic_scalar() && list.iter().all(Expr::is_deterministic_scalar)
-            }
-            Expr::Case {
-                operand,
-                when_then,
-                else_expr,
-                ..
-            } => {
-                operand.as_deref().is_none_or(Expr::is_deterministic_scalar)
-                    && when_then
-                        .iter()
-                        .all(|(w, t)| w.is_deterministic_scalar() && t.is_deterministic_scalar())
-                    && else_expr
-                        .as_deref()
-                        .is_none_or(Expr::is_deterministic_scalar)
-            }
-            Expr::ScalarFunction { func, args, .. } => {
-                func.is_deterministic() && args.iter().all(Expr::is_deterministic_scalar)
-            }
+        !self.any_expr(&mut |expr| match expr {
+            Expr::ScalarFunction { func, .. } => !func.is_deterministic(),
             Expr::OuterColumn { .. }
             | Expr::ScalarSubquery(_)
             | Expr::Exists { .. }
             | Expr::InSubquery { .. }
-            | Expr::Aggregate { .. } => false,
-        }
+            | Expr::Aggregate { .. } => true,
+            _ => false,
+        })
     }
 
     /// Whether this bound expression can safely be evaluated on additional rows.

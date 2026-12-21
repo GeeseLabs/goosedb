@@ -272,12 +272,7 @@ async fn results(
     };
     let manager = control.jobs.clone();
     let source = match spawn_checked("Result fetch failed", move || {
-        manager.data(&record).map_err(|e| {
-            exn::Exn::new(match e {
-                PageError::Expired => ControlError::expired("Results expired"),
-                PageError::Io(message) => ControlError::internal(message),
-            })
-        })
+        manager.data(&record).map_err(|e| exn::Exn::new(e.into()))
     })
     .await
     {
@@ -642,11 +637,11 @@ async fn query_column_stats(
         Ok(b) => b,
         Err(response) => return response,
     };
-    let ctrl = control.clone();
+    let manager = control.jobs.clone();
     // Sorting and paging do not change statistics for the full filtered result.
     let filters = body.filters;
     match spawn_checked("Column stats task failed", move || {
-        ctrl.jobs.column_stats_filtered(&record, &filters)
+        manager.column_stats_filtered(&record, &filters)
     })
     .await
     {

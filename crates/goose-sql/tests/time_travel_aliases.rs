@@ -85,3 +85,33 @@ fn time_travel_keywords_remain_identifiers_and_implicit_aliases() {
     validate_sql_syntax("SELECT system_time.id FROM orders system_time").unwrap();
     validate_sql_syntax("SELECT system_version.id FROM orders system_version").unwrap();
 }
+
+#[test]
+fn aliased_snapshot_scans_preserve_extreme_versions_and_floor_negative_times() {
+    for (clause, snapshot_id, timestamp_ms) in [
+        ("VERSION AS OF 9223372036854775807", Some(i64::MAX), None),
+        (
+            "FOR SYSTEM_VERSION AS OF 9223372036854775807",
+            Some(i64::MAX),
+            None,
+        ),
+        (
+            "TIMESTAMP AS OF TIMESTAMP '1969-12-31 23:59:59.999999'",
+            None,
+            Some(-1),
+        ),
+        (
+            "FOR SYSTEM_TIME AS OF TIMESTAMP '1969-12-31 23:59:59.999999'",
+            None,
+            Some(-1),
+        ),
+    ] {
+        let catalog = IcebergCatalog {
+            snapshot_id,
+            timestamp_ms,
+        };
+        let from = format!("FROM orders {clause} AS o(k)");
+        sql_to_plan(&format!("SELECT o.k {from}"), &catalog).unwrap();
+        assert!(sql_to_plan(&format!("SELECT o.id {from}"), &catalog).is_err());
+    }
+}
