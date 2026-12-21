@@ -742,7 +742,9 @@ fn extract_aggregates(
 ) -> exn::Result<Expr, SqlError> {
     let res = transform_expr_up_infallible(expr, &mut |node| match node {
         agg @ Expr::Aggregate { .. } => {
-            if let Some((existing_id, existing)) = out_aggs.iter().find(|(_, e)| e == &agg) {
+            if !agg.any_child(|child| !child.is_deterministic_scalar())
+                && let Some((existing_id, existing)) = out_aggs.iter().find(|(_, e)| e == &agg)
+            {
                 return Transformed::yes(col_with_id(
                     *existing_id,
                     None,

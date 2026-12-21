@@ -526,23 +526,28 @@ impl SqlBinder<'_> {
         (negated, case_insensitive): (bool, bool),
         (scope, aliases): (&BindScope, &SelectAliases),
     ) -> exn::Result<UntypedExpr, SqlError> {
-        let wrap = |inner| {
-            if case_insensitive {
-                UntypedExpr::ScalarFunction {
-                    func: ScalarFunc::Lower,
-                    args: vec![inner],
-                }
-            } else {
-                inner
+        let mut value = self.lower_expr(expr, scope, aliases)?;
+        let mut pattern = self.lower_expr(pattern, scope, aliases)?;
+        let mut escape = escape_char
+            .map(|esc| self.lower_expr(esc, scope, aliases))
+            .transpose()?;
+        if case_insensitive {
+            // Without a literal sigma, wildcards treat both forms alike. Keep
+            // LIKE(LOWER(column), ...) recognizable for scan pushdown.
+            let normalize_sigma = match &pattern {
+                UntypedExpr::Literal(ScalarValue::Utf8(s)) => s.contains(['Σ', 'σ', 'ς']),
+                _ => true,
+            };
+            if let Some(esc) = escape.take() {
+                let (quoted, token) = ilike_pattern(pattern, esc);
+                pattern = quoted;
+                escape = Some(token);
             }
-        };
-        let mut args = vec![
-            wrap(self.lower_expr(expr, scope, aliases)?),
-            wrap(self.lower_expr(pattern, scope, aliases)?),
-        ];
-        if let Some(esc) = escape_char {
-            args.push(wrap(self.lower_expr(esc, scope, aliases)?));
+            value = ilike_fold(value, normalize_sigma);
+            pattern = ilike_fold(pattern, normalize_sigma);
         }
+        let mut args = vec![value, pattern];
+        args.extend(escape);
         Ok(maybe_negate(
             UntypedExpr::ScalarFunction {
                 func: ScalarFunc::Like,
@@ -834,6 +839,52 @@ impl SqlBinder<'_> {
             args: vec![UntypedExpr::Literal(ScalarValue::Utf8(part.into())), value],
         })
     }
+}
+
+fn text(value: &str) -> UntypedExpr {
+    UntypedExpr::Literal(ScalarValue::Utf8(value.into()))
+}
+
+// Wildcards count characters after LOWER, including any expansions. Normalize
+// final sigma because the pattern and input can have different word boundaries.
+fn ilike_fold(value: UntypedExpr, normalize_sigma: bool) -> UntypedExpr {
+    let lower = UntypedExpr::ScalarFunction {
+        func: ScalarFunc::Lower,
+        args: vec![value],
+    };
+    if !normalize_sigma {
+        return lower;
+    }
+    UntypedExpr::ScalarFunction {
+        func: ScalarFunc::Replace,
+        args: vec![lower, text("ς"), text("σ")],
+    }
+}
+
+// Re-quote escape pairs before folding so an ordinary letter cannot turn
+// into an escape. A trailing escape stays unpaired for LIKE to diagnose.
+fn ilike_pattern(pattern: UntypedExpr, escape: UntypedExpr) -> (UntypedExpr, UntypedExpr) {
+    if let UntypedExpr::Literal(ScalarValue::Utf8(token)) = &escape
+        && token.chars().all(|c| !c.is_alphabetic())
+    {
+        return (pattern, escape);
+    }
+    let rewrite = |input, regex, replacement| UntypedExpr::ScalarFunction {
+        func: ScalarFunc::RegexpReplace,
+        args: vec![input, regex, text(replacement), text("g")],
+    };
+    // Quote the user-supplied character in the matcher. With an empty
+    // escape only literal backslashes need quoting.
+    let quoted = rewrite(escape.clone(), text(r"([\\.^$|?*+(){}\[\]])"), r"\\$1");
+    let pairs = rewrite(quoted, text("(?s)^(.+)$"), "(?s)$1(.?)|");
+    let matcher = UntypedExpr::ScalarFunction {
+        func: ScalarFunc::ConcatStrict,
+        args: vec![pairs, text(r"(\\)")],
+    };
+    let pattern = rewrite(pattern, matcher, r"\\$1$2");
+    // Preserve invalid multi-character tokens for LIKE's length check.
+    let token = rewrite(escape, text("(?s)^.?$"), r"\\");
+    (pattern, token)
 }
 
 fn maybe_negate(expr: UntypedExpr, negated: bool) -> UntypedExpr {
