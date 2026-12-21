@@ -2332,6 +2332,55 @@ ORDER BY k NULLS LAST, qty NULLS LAST",
     );
 }
 
+#[test]
+fn rule_prune_group_by_keys() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "PruneGroupByKeys",
+        "prune_group_by_keys",
+        &[
+            RuleCase {
+                name: "positive_prunes_fd_dependent_columns_from_unique_subquery_join",
+                sql: "WITH u_dim AS (
+    SELECT id, MIN(region) AS region, MAX(tag) AS tag
+    FROM dim
+    GROUP BY id
+)
+SELECT u.id, u.region, u.tag, SUM(f.qty) AS total_qty
+FROM fact f
+INNER JOIN u_dim u ON f.k = u.id
+GROUP BY u.id, u.region, u.tag
+ORDER BY u.id NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_prunes_equivalent_join_key_into_any_value",
+                sql: "WITH u_dim AS (
+    SELECT id, MIN(region) AS region
+    FROM dim
+    GROUP BY id
+)
+SELECT f.k, u.id, u.region, COUNT(*) AS cnt
+FROM fact f
+INNER JOIN u_dim u ON f.k = u.id
+GROUP BY f.k, u.id, u.region
+ORDER BY f.k NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_non_unique_dim_keeps_all_group_keys",
+                sql: "SELECT d.id, d.region, SUM(f.qty) AS total_qty
+FROM fact f
+INNER JOIN dim d ON f.k = d.id
+GROUP BY d.id, d.region
+ORDER BY d.id NULLS LAST, d.region NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
 const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("SubqueryDecorrelation", "subquery_decorrelation"),
     ("InlineCte", "inline_cte"),
@@ -2348,6 +2397,7 @@ const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("ExistentialSelfJoin", "existential_self_join"),
     ("LimitPushdown", "limit_pushdown"),
     ("RedundantElimination", "redundant_elimination"),
+    ("PruneGroupByKeys", "prune_group_by_keys"),
     ("GroupedMembership", "grouped_membership"),
     ("IntersectInputs", "intersect_inputs"),
     ("CommonSubplans", "common_subplans"),

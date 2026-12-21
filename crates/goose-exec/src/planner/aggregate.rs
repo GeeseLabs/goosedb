@@ -420,11 +420,19 @@ impl PhysicalPlanner<'_> {
         {
             let use_expand_distinct = if num_workers > 1 {
                 true
-            } else if spec.distinct_exprs.len() >= 2 || !spec.non_distinct.is_empty() {
+            } else if (spec.distinct_exprs.len() >= 2 || !spec.non_distinct.is_empty())
+                && spec
+                    .non_distinct
+                    .iter()
+                    .all(|plain| is_lightweight_expand_plain_func(plain.func))
+            {
                 // Single-node multi-distinct / mixed-distinct aggregates otherwise fall back
                 // to unspillable single-stage per-group hash sets. Expand decomposition lets
                 // them run in parallel with spillable hash deduplication on high-cardinality
-                // or memory-bounded inputs.
+                // or memory-bounded inputs. Heavy sketch/collection plain aggregates (such as
+                // HLL or T-Digest) stay on the single-stage path because Stage 2 groups by
+                // `(group_keys, gid, distinct_val)` and would multiply per-group sketch state
+                // by distinct-value cardinality.
                 let input_size = sizes.size(input);
                 let max_distinct_ndv = spec
                     .distinct_exprs
@@ -900,6 +908,28 @@ fn is_decomposable_distinct_func(func: AggFunc) -> bool {
             | AggFunc::VarPop
             | AggFunc::BoolAnd
             | AggFunc::BoolOr
+    )
+}
+
+fn is_lightweight_expand_plain_func(func: AggFunc) -> bool {
+    matches!(
+        func,
+        AggFunc::Count
+            | AggFunc::Sum
+            | AggFunc::Avg
+            | AggFunc::Min
+            | AggFunc::Max
+            | AggFunc::StddevSamp
+            | AggFunc::StddevSampCentered
+            | AggFunc::StddevPop
+            | AggFunc::VarSamp
+            | AggFunc::VarPop
+            | AggFunc::BoolAnd
+            | AggFunc::BoolOr
+            | AggFunc::BitAndAgg
+            | AggFunc::BitOrAgg
+            | AggFunc::BitXorAgg
+            | AggFunc::AnyValue
     )
 }
 
