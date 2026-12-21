@@ -68,6 +68,7 @@ pub enum KernelErrorKind {
     Overflow = 2,
     InvalidCast = 3,
     InlineStringTooLong = 4,
+    DecimalOverflow = 5,
 }
 
 impl KernelErrorKind {
@@ -75,7 +76,8 @@ impl KernelErrorKind {
         match self {
             Self::None => ExecError::internal("No kernel error recorded"),
             Self::DivisionByZero => ExecError::division_by_zero("Division by zero"),
-            Self::Overflow => ExecError::overflow("Arithmetic overflow"),
+            Self::Overflow => ExecError::overflow("Integer arithmetic overflow"),
+            Self::DecimalOverflow => ExecError::overflow("Decimal arithmetic overflow"),
             Self::InvalidCast => ExecError::type_mismatch("Invalid numeric cast"),
             Self::InlineStringTooLong => {
                 ExecError::internal("String key exceeded inline packing width")
@@ -1009,7 +1011,7 @@ pub unsafe fn eval_tile(
                                         &mut err_kind,
                                         i,
                                         vmask,
-                                        KernelErrorKind::Overflow,
+                                        KernelErrorKind::DecimalOverflow,
                                     );
                                 }
                             }
@@ -1043,7 +1045,7 @@ pub unsafe fn eval_tile(
                                     &mut err_kind,
                                     i,
                                     vmask,
-                                    KernelErrorKind::Overflow,
+                                    KernelErrorKind::DecimalOverflow,
                                 );
                             }
                         }
@@ -1105,7 +1107,7 @@ pub unsafe fn eval_tile(
                                         &mut err_kind,
                                         i,
                                         vmask,
-                                        KernelErrorKind::Overflow,
+                                        KernelErrorKind::DecimalOverflow,
                                     );
                                 }
                             }
@@ -1139,7 +1141,7 @@ pub unsafe fn eval_tile(
                                     &mut err_kind,
                                     i,
                                     vmask,
-                                    KernelErrorKind::Overflow,
+                                    KernelErrorKind::DecimalOverflow,
                                 );
                             }
                         }
@@ -1205,7 +1207,7 @@ pub unsafe fn eval_tile(
                                     &mut err_kind,
                                     i,
                                     vmask,
-                                    KernelErrorKind::Overflow,
+                                    KernelErrorKind::DecimalOverflow,
                                 );
                             }
                         }
@@ -1238,7 +1240,7 @@ pub unsafe fn eval_tile(
                                     &mut err_kind,
                                     i,
                                     vmask,
-                                    KernelErrorKind::Overflow,
+                                    KernelErrorKind::DecimalOverflow,
                                 );
                             }
                         }
@@ -1281,7 +1283,7 @@ pub unsafe fn eval_tile(
                                 &mut err_kind,
                                 i,
                                 vmask,
-                                KernelErrorKind::Overflow,
+                                KernelErrorKind::DecimalOverflow,
                             );
                         }
                     }
@@ -1309,7 +1311,7 @@ pub unsafe fn eval_tile(
                                 &mut err_kind,
                                 i,
                                 vmask,
-                                KernelErrorKind::Overflow,
+                                KernelErrorKind::DecimalOverflow,
                             );
                         }
                     }
@@ -1643,7 +1645,7 @@ pub unsafe fn eval_tile(
                                     &mut err_kind,
                                     i,
                                     vmask,
-                                    KernelErrorKind::Overflow,
+                                    KernelErrorKind::DecimalOverflow,
                                 );
                             }
                         }
