@@ -123,10 +123,9 @@ fn disk_spill_runtime_lz4_compression_crc32_and_raii_cleanup() {
             .path();
         let spill_file = std::fs::read_dir(&run_dir)
             .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().and_then(|e| e.to_str()) == Some("gsf"))
+            .unwrap();
         let mut bytes = std::fs::read(&spill_file).unwrap();
         let mid = bytes.len() / 2;
         bytes[mid] ^= 0x5A;
@@ -433,6 +432,7 @@ fn orphan_lease_recovery_preserves_live_and_unrelated_directories() {
     // Abandoned directory with a valid run-id pattern and no active flock lease.
     let abandoned = root.join(format!(".goose-spill-{}", goose_io::new_run_id()));
     std::fs::create_dir(&abandoned).unwrap();
+    std::fs::write(abandoned.join(".goose-spill-owner"), []).unwrap();
     std::fs::write(abandoned.join("stale_1.gsf"), b"abandoned").unwrap();
 
     // Unrecognized directory name must never be touched.

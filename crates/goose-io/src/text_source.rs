@@ -235,7 +235,15 @@ pub enum TextFormat {
 
 impl TextFormat {
     pub fn from_location(location: &str) -> Option<Self> {
-        let (clean, _) = TextCompression::location(location);
+        let clean = crate::glob_hive::data_path(location);
+        let clean = match clean.rsplit_once('.') {
+            Some((stem, ext))
+                if ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("zst") =>
+            {
+                stem
+            }
+            _ => clean,
+        };
         let (stem, ext) = clean.rsplit_once('.')?;
         if ext.eq_ignore_ascii_case("json")
             && stem
@@ -1779,7 +1787,7 @@ impl<'a> TextOutput<'a> {
         bytes: usize,
     ) -> exn::Result<bool, IoError> {
         let opts = &self.morsel.options;
-        if count == 1 && columns.count > 1 && field(0)?.0.is_empty() {
+        if count == 1 && columns.count > 1 && field(0)? == ("", false) {
             return Ok(true);
         }
         if count > columns.count || (!opts.null_padding && count < columns.count) {

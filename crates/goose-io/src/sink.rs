@@ -60,7 +60,6 @@ pub use lock::new_run_id;
 pub use lock::open_lock_file;
 use lock::remote_single_file_staging_prefix;
 pub use lock::staging_dir_for;
-pub use lock::staging_dir_for_location;
 pub(crate) use lock::validate_relative_file;
 pub use lock::validate_sink_run_id;
 pub(crate) use lock::validate_staging_dir;
@@ -79,6 +78,7 @@ use crate::adaptive_encoder::ParquetMemory;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
+use crate::glob_hive::absolute_local_path;
 use crate::goose_db::GooseFragment;
 use crate::goose_db::GooseWriteOptions;
 use crate::iceberg::metadata::IcebergDataFormat;
@@ -94,7 +94,6 @@ use crate::iceberg::writer::resolve_iceberg_write_layout_location;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
 use crate::opendal_store::is_remote_uri;
-use crate::opendal_store::local_path_from_location;
 use crate::opendal_store::redact_uri;
 
 const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 128 * 1024 * 1024;
@@ -523,7 +522,7 @@ impl SinkConfig {
             policy.check_write_path(location)?;
         }
         if !remote {
-            policy.check_contained_write_path(&local_path_from_location(location)?)?;
+            policy.check_contained_write_path(&absolute_local_path(location)?)?;
         }
         Ok(())
     }
@@ -677,9 +676,25 @@ pub struct SinkCommitSummary {
     pub encode_reports: Vec<ParquetEncodeReport>,
 }
 
+// Resolve the staging sibling and the destination in the same session directory.
+// Path validation in check_target_write reports resolution errors before any writes.
+fn sink_target(location: &str) -> PathBuf {
+    if !location.contains("://")
+        && Path::new(location).is_relative()
+        && let Ok(path) = absolute_local_path(location)
+    {
+        return path;
+    }
+    PathBuf::from(location)
+}
+
+pub fn staging_dir_for_location(location: &str, run_id: &str) -> PathBuf {
+    staging_dir_for(&sink_target(location), run_id)
+}
+
 /// Converts a pure-IR [`SinkSpec`] into a [`SinkConfig`].
 pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
-    let mut cfg = SinkConfig::new(&spec.target_path);
+    let mut cfg = SinkConfig::new(sink_target(&spec.target_path));
     cfg.format = match &spec.format {
         IrSinkFormat::Parquet => SinkFormat::Parquet,
         IrSinkFormat::Iceberg => {
@@ -2392,9 +2407,9 @@ pub fn commit_sink(
         commit_sink_remote(config, &target_loc, schema, outcomes)?
     } else {
         let mut local = config.clone();
-        local.target_path = local_path_from_location(&target_loc)?;
+        local.target_path = absolute_local_path(&target_loc)?;
         let _lock = lock::lock_dataset_target(&local)?;
-        commit_sink_inner(&local, schema, outcomes)?
+        commit_sink_inner(&local, &target_loc, schema, outcomes)?
     };
     if remote {
         committed_uris.extend(
@@ -2463,7 +2478,7 @@ fn commit_custom(
         config.target_path = PathBuf::from(target_location);
         driver.commit_sink(&config, schema, files)
     } else {
-        config.target_path = local_path_from_location(target_location)?;
+        config.target_path = absolute_local_path(target_location)?;
         let _lock = lock::lock_dataset_target(&config)?;
         driver.commit_sink(&config, schema, files)
     }
@@ -2572,12 +2587,12 @@ fn commit_sink_remote(
 
 fn commit_sink_inner(
     config: &SinkConfig,
+    target_location: &str,
     schema: &Schema,
     outcomes: Vec<DriverSinkOutcome>,
 ) -> exn::Result<SinkCommitSummary, IoError> {
     validate_partition_columns(config, schema)?;
-    let staged_files =
-        collect_and_validate_staged_files(config, &config.target_location(), outcomes)?;
+    let staged_files = collect_and_validate_staged_files(config, target_location, outcomes)?;
 
     match config.format {
         SinkFormat::Custom => exn::bail!(IoError::internal("Missing custom sink driver")),

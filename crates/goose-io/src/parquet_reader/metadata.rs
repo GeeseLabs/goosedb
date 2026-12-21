@@ -339,21 +339,22 @@ pub(crate) fn read_local_with_exactness(
     let tail = len.min(LOCAL_FOOTER_PREFETCH_BYTES as u64) as usize;
     scratch.resize(tail, 0);
     pread.read_exact_at(len - tail as u64, scratch)?;
-    let total = goose_parquet::metadata::footer_length(scratch, len, || path.display().to_string());
+    let total =
+        goose_parquet::metadata::footer_length(scratch, len, || path.display().to_string())?;
     let map_err = |err| {
         IoError::data_corruption(format!(
             "Failed to read parquet metadata {}: {err}",
             path.display()
         ))
     };
-    // Retain the general reader for unusual trailers and oversized footers.
+    // Use the general reader for valid footers too large to cache.
     const MAX_BUFFERED: u64 = (64 << 20) + PARQUET_TRAILER_BYTES;
-    let Ok(total @ ..=MAX_BUFFERED) = total else {
+    if total > MAX_BUFFERED {
         let meta = ParquetMetaDataReader::new()
             .parse_and_finish(pread)
             .map_err(map_err)?;
         return Ok((Arc::new(meta), None));
-    };
+    }
     if total > tail as u64 {
         let prefix = total as usize - tail;
         scratch.resize(total as usize, 0);

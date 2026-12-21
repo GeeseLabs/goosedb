@@ -217,7 +217,7 @@ pub fn write_metadata_and_hint(
     let meta_tmp = meta_dir.join(format!(".metadata-{run}.tmp"));
     let hint_path = meta_dir.join("version-hint.text");
     let hint_tmp = meta_dir.join(format!(".version-hint-{run}.tmp"));
-    let mut pending = CommitArtifacts {
+    let _pending = CommitArtifacts {
         paths: vec![meta_tmp.clone(), hint_tmp.clone()],
     };
     crate::local_io::AdmittedFile::write_file(&meta_tmp, meta_json)
@@ -233,11 +233,8 @@ pub fn write_metadata_and_hint(
     std::fs::hard_link(&meta_tmp, &meta_path).map_err(|e| {
         IoError::internal(format!("Failed to publish {}: {e}", meta_path.display()))
     })?;
-    pending.paths.push(meta_path);
-    std::fs::rename(&hint_tmp, &hint_path).map_err(|e| {
-        IoError::internal(format!("Failed to publish {}: {e}", hint_path.display()))
-    })?;
-    pending.paths.pop();
+    // Readers discover numbered metadata directly. The link committed the snapshot.
+    let _ = std::fs::rename(&hint_tmp, &hint_path);
     // Persist the new metadata entry and hint. The commit is already visible here, so a failed
     // directory sync is not reported: callers would otherwise delete the files it references.
     // Every referenced file is durable, so a crash can at worst roll back to the prior version.

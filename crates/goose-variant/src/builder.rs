@@ -32,6 +32,7 @@ pub struct VariantBuilder {
     pointers: Vec<Entry>,
     container_starts: Vec<(usize, usize)>,
     indices: Vec<usize>,
+    invalid_decimal: bool,
 }
 
 pub(crate) fn checked_payload_len(start: usize, added: usize) -> Result<u32, IrError> {
@@ -52,6 +53,7 @@ impl VariantBuilder {
             pointers: Vec::with_capacity(4),
             container_starts: Vec::new(),
             indices: Vec::new(),
+            invalid_decimal: false,
         }
     }
 
@@ -81,6 +83,7 @@ impl VariantBuilder {
         self.pointers.clear();
         self.container_starts.clear();
         self.indices.clear();
+        self.invalid_decimal = false;
     }
 
     #[inline]
@@ -181,6 +184,12 @@ impl VariantBuilder {
     #[inline]
     pub fn add_decimal128(&mut self, value: i128, scale: i8) {
         let off = self.offset();
+        // Keep the infallible append API and reject the entire value at finalization.
+        if goose_types::decimal::check_unbounded(value, scale).is_err() {
+            self.invalid_decimal = true;
+            self.pointers.push(Entry::json_null());
+            return;
+        }
         self.pointers.push(Entry::decimal128(off));
         self.buffer.push(scale as u8);
         self.buffer.extend_from_slice(&value.to_le_bytes());
@@ -453,6 +462,11 @@ impl VariantBuilder {
     }
 
     fn checked_root(&mut self) -> Result<Entry, IrError> {
+        if self.invalid_decimal {
+            return Err(IrError::invalid_sql(
+                "Invalid Variant decimal scale or coefficient",
+            ));
+        }
         if !self.container_starts.is_empty() || self.pointers.len() != 1 {
             return Err(IrError::invalid_sql("Expected one complete Variant value"));
         }

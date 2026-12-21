@@ -577,6 +577,7 @@ pub(super) fn plain_records<E>(
 pub(super) struct CsvCursor<'a> {
     data: &'a [u8],
     pub(super) pos: usize,
+    skip_blank: bool,
     delim: u8,
     options: &'a TextScanOptions,
 }
@@ -591,6 +592,7 @@ impl<'a> CsvCursor<'a> {
         Self {
             data,
             pos,
+            skip_blank: false,
             delim,
             options,
         }
@@ -634,6 +636,9 @@ impl<'a> CsvCursor<'a> {
         loop {
             let start = self.pos;
             match self.next_record(row) {
+                Ok(true) if self.skip_blank && matches!(self.data[start], b'\r' | b'\n') => {
+                    continue;
+                }
                 Err(_) if ignore_errors => {
                     self.recover_record(start);
                 }
@@ -809,6 +814,8 @@ pub(super) fn csv_columns(
     {
         exn::bail!(IoError::data_corruption("CSV/TSV file has no header row"));
     }
+    // Skip physical blank lines before inference loses quoting information.
+    cursor.skip_blank = names.len() > 1;
     if !options.has_header() {
         cursor.pos = start;
         return Ok((0..names.len()).map(|i| format!("column{i}")).collect());
@@ -865,9 +872,6 @@ pub(super) fn valid_csv_width(
     count: usize,
     options: &TextScanOptions,
 ) -> exn::Result<bool, IoError> {
-    if row.len() == 1 && row[0].is_empty() && count > 1 {
-        return Ok(false);
-    }
     if row.len() > count || (!options.null_padding && row.len() < count) {
         if options.ignore_errors {
             return Ok(false);

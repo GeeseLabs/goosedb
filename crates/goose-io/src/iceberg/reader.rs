@@ -2654,15 +2654,16 @@ fn same_partition(
     a: &HashMap<String, Option<ScalarValue>>,
     b: &HashMap<String, Option<ScalarValue>>,
 ) -> bool {
+    use deletes::CanonicalPartitionValue as PartitionValue;
     a.len() == b.len()
         && a.iter().all(|(name, x)| {
-            b.get(name).is_some_and(|y| match (x, y) {
-                (Some(ScalarValue::Int32(n)), Some(ScalarValue::Int64(w)))
-                | (Some(ScalarValue::Int64(w)), Some(ScalarValue::Int32(n))) => i64::from(*n) == *w,
-                (Some(ScalarValue::Float32(n)), Some(ScalarValue::Float64(w)))
-                | (Some(ScalarValue::Float64(w)), Some(ScalarValue::Float32(n))) => {
-                    ScalarValue::Float64(f64::from(*n)) == ScalarValue::Float64(*w)
-                }
+            b.get(name).is_some_and(|y| match x {
+                Some(
+                    ScalarValue::Int32(_)
+                    | ScalarValue::Int64(_)
+                    | ScalarValue::Float32(_)
+                    | ScalarValue::Float64(_),
+                ) => PartitionValue::from_opt_scalar(x) == PartitionValue::from_opt_scalar(y),
                 _ => x == y,
             })
         })

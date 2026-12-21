@@ -88,7 +88,7 @@ pub fn footer_length(
 }
 
 /// Parse a prefetched footer in a reusable buffer. Read only the missing prefix
-/// for large footers and leave unusual trailers to the general metadata reader.
+/// for large footers and validate the size before using the general metadata reader.
 pub fn read_with_scratch(
     reader: &impl parquet::file::reader::ChunkReader,
     label: impl std::fmt::Display,
@@ -140,9 +140,8 @@ fn read_footer(
         let tail_len = file_size.min(prefetch_bytes.max(trailer) as u64) as usize;
         scratch.resize(tail_len, 0);
         read_exact(file_size - tail_len as u64, scratch)?;
-        if let Ok(total) = footer_length(scratch, file_size, || label.to_string())
-            && total <= MAX_REUSED_FOOTER_BYTES + PARQUET_TRAILER_BYTES
-        {
+        let total = footer_length(scratch, file_size, || label.to_string())?;
+        if total <= MAX_REUSED_FOOTER_BYTES + PARQUET_TRAILER_BYTES {
             let footer_len = total as usize - trailer;
             let already = tail_len - trailer;
             let start = already.saturating_sub(footer_len);

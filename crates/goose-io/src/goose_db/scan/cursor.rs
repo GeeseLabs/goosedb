@@ -258,6 +258,15 @@ pub mod aggregate {
                     {
                         counts[agg_i] += count;
                         if let Some(v) = value {
+                            // Page bounds use physical nanoseconds. Decoded rows already
+                            // contribute microseconds to this same accumulator.
+                            let v = if self.morsel.schema.field(col).data_type
+                                == DataType::TimestampMicros
+                            {
+                                i128::from(goose_format::schema::nanos_to_micros(v as i64))
+                            } else {
+                                v
+                            };
                             vals[agg_i] = Some(match (&spec.op, vals[agg_i]) {
                                 (_, None) => v,
                                 (ScanAggOp::MinCol { .. }, Some(old)) => old.min(v),
@@ -1115,10 +1124,25 @@ impl GooseMorselCursor {
                 .min(eff),
             None => eff,
         };
-        let total_need = usize::try_from(total_need_u64)
+        // The logical estimate still covers compact encodings. A skewed page can
+        // require a larger decode buffer than the per-page average.
+        let pages = &self.col_metas[local_col]
+            .as_ref()
+            .ok_or_else(|| IoError::internal("Missing column page index"))?
+            .shared
+            .index
+            .pages;
+        let mut largest = per_page;
+        let mut decoded = 0u64;
+        for page in &pages[self.p_start..self.p_end] {
+            let bytes = u64::from(page.uncompressed_len);
+            largest = largest.max(bytes);
+            decoded += bytes;
+        }
+        let total_need = usize::try_from(total_need_u64.max(decoded))
             .ok()
             .ok_or_else(|| IoError::overflow("Goose column exceeds addressable size"))?;
-        let window_need = usize::try_from(per_page)
+        let window_need = usize::try_from(largest)
             .ok()
             .ok_or_else(|| IoError::overflow("Goose column exceeds addressable size"))?;
         if window_need > self.max_window_bytes.saturating_sub(self.charged_window) {
@@ -2371,9 +2395,6 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 payload_cols.push(i);
                             }
                         }
-                        for &col_idx in &payload_cols {
-                            self.charge_col(col_idx)?;
-                        }
                         let page_count = self.page_row_starts.len().max(1);
                         let coalesce_whole = self.morsel.page_range.is_none()
                             && self.active_pages.len().saturating_mul(2) >= page_count;
@@ -2400,6 +2421,9 @@ impl MorselBatchCursor for GooseMorselCursor {
                                     meta_slots,
                                     bytes_list,
                                 )?;
+                            }
+                            for &col_idx in &payload_cols {
+                                self.charge_col(col_idx)?;
                             }
                             self.phase = GooseCursorPhase::LoadPayloadData {
                                 payload_cols,

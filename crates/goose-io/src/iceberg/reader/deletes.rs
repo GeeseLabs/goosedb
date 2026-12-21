@@ -201,13 +201,21 @@ pub enum CanonicalPartitionValue {
 }
 
 impl CanonicalPartitionValue {
-    fn from_opt_scalar(value: &Option<ScalarValue>) -> Self {
+    fn float(value: f64) -> Self {
+        Self::Float64(if value.is_nan() {
+            f64::NAN.to_bits()
+        } else {
+            value.to_bits()
+        })
+    }
+
+    pub(super) fn from_opt_scalar(value: &Option<ScalarValue>) -> Self {
         match value {
             None => Self::None,
             Some(ScalarValue::Int32(n)) => Self::Int64(i64::from(*n)),
             Some(ScalarValue::Int64(n)) => Self::Int64(*n),
-            Some(ScalarValue::Float32(f)) => Self::Float64(canonical_f64_bits(f64::from(*f))),
-            Some(ScalarValue::Float64(f)) => Self::Float64(canonical_f64_bits(*f)),
+            Some(ScalarValue::Float32(f)) => Self::float(f64::from(*f)),
+            Some(ScalarValue::Float64(f)) => Self::float(*f),
             Some(other) => Self::Other(EqKeyValue::from_scalar(other)),
         }
     }

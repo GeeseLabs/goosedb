@@ -31,7 +31,6 @@ use super::commit::validate_claimed_row_count;
 use super::commit::validate_distinct_staged_files;
 use super::commit::validate_format_version;
 use super::prepare::prepare_commit_state;
-use super::prepare::validate_expected_snapshot_id;
 use super::publish::RemoteMetadataPublish;
 use super::publish::current_timestamp_ms;
 use super::publish::publish_remote_metadata_cas;
@@ -217,30 +216,7 @@ impl IcebergTableWriter {
         }
 
         let mut uploaded_data_artifacts = RemoteCommitArtifacts::new(Arc::clone(&store));
-        if options.iceberg_expected_snapshot_id.is_some() {
-            let mut worker_cleanup = RemoteCommitArtifacts::new(Arc::clone(&store));
-            for uri in worker_uris() {
-                worker_cleanup.push(uri.to_owned());
-            }
-            let existing = match &catalog {
-                Some(cat) => cat.existing()?,
-                None => find_latest_metadata_location_in_store(&store, &base_uri)?,
-            };
-            validate_expected_snapshot_id(
-                existing.as_ref().map(|(_, _, meta)| meta),
-                options.iceberg_expected_snapshot_id,
-            )?;
-            worker_cleanup.keys.clear();
-        }
-        // Upload Parquet data files once under a unique commit prefix (or adopt already-uploaded
-        // worker URIs) so optimistic CAS retries only re-build and publish metadata/manifests.
-        let (uploaded_files, committed_files) = upload_staged_files(
-            &store,
-            &base_uri,
-            staged_files,
-            &mut uploaded_data_artifacts,
-        )?;
-
+        let mut uploaded = None;
         let max_attempts = if catalog.is_none()
             && mode == IcebergCommitMode::Append
             && options.iceberg_expected_snapshot_id.is_none()
@@ -275,9 +251,25 @@ impl IcebergTableWriter {
                 mode,
                 options,
                 now_ms,
-            )?;
+            )
+            .inspect_err(|_| {
+                if options.iceberg_expected_snapshot_id.is_some() {
+                    crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
+                }
+            })?;
 
-            let prepared = prepare_uploaded_entries(&uploaded_files, schema, &state.active_schema)?;
+            // Adopt worker files only after checking ownership and the base snapshot.
+            // A stale replay may refer to already published objects. Reuse uploads on retries.
+            let (uploaded_files, committed_files) = match &uploaded {
+                Some(files) => files,
+                None => uploaded.insert(upload_staged_files(
+                    &store,
+                    &base_uri,
+                    staged_files,
+                    &mut uploaded_data_artifacts,
+                )?),
+            };
+            let prepared = prepare_uploaded_entries(uploaded_files, schema, &state.active_schema)?;
 
             let attempt_id = new_run_id();
             let prior_log = state.prior_meta_log_entry.clone();
@@ -327,7 +319,7 @@ impl IcebergTableWriter {
                 }
                 RemoteMetadataPublish::DefiniteConflict(error) => {
                     attempt_artifacts.keys = attempts;
-                    if error_if_exists {
+                    if error_if_exists || options.iceberg_expected_snapshot_id.is_some() {
                         let workers = worker_uris().collect::<HashSet<_>>();
                         crate::IoGlobalContext::current()
                             .retain_uncertain_uploads(workers.iter().copied());

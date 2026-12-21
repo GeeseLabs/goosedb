@@ -472,7 +472,7 @@ fn staged_column_indices(
             ice_schema
                 .fields
                 .get(pos)
-                .filter(|f| f.name == col.name())
+                .filter(|f| f.name == col.name() && i32::try_from(pos + 1).ok() == Some(f.id))
                 .map(|_| pos)
         }
         .ok_or_else(|| {
