@@ -95,14 +95,11 @@ fn replacing_parquet_and_external_iceberg_commit_refresh_executable_inputs() {
 #[test]
 fn iceberg_refresh_replaces_inherited_identity_columns_with_the_active_layout() {
     let root = tempfile::tempdir().unwrap();
-    for (name, layout) in [
-        ("bucketed", "PARTITIONED BY (bucket(4, id))"),
-        ("plain", ""),
-    ] {
+    for (name, layout) in [("bucketed", "PARTITION BY (bucket(4, id))"), ("plain", "")] {
         let table = root.path().join(name);
         let mut writer = SessionContext::new();
         writer.execute_etl_sql(&format!(
-            "CREATE TABLE {name} (id INT) USING ICEBERG LOCATION '{}' PARTITIONED BY (id) AS SELECT 1 AS id",
+            "CREATE TABLE {name} (id INT) USING ICEBERG LOCATION '{}' PARTITION BY (id) AS SELECT 1 AS id",
             table.display()
         )).unwrap();
         let plane = ControlPlane::new(ControlPlaneConfig {

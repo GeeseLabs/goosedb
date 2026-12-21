@@ -114,7 +114,7 @@ Conditional expressions unify branch types according to [SQL Type Rules](./type-
 | `GREATEST(a, b, ...)` | Common argument type | Largest value across arguments (`NULL` rules follow common-type comparisons). |
 | `LEAST(a, b, ...)` | Common argument type | Smallest value across arguments. |
 | `CAST(x AS T)` / `x::T` | `T` | Checked type conversion; raises an error on overflow or invalid text. |
-| `TRY_CAST(x AS T)` / `SAFE_CAST(x AS T)` | `T` | Lossy-safe conversion that returns `NULL` when `CAST` would fail. |
+| `TRY_CAST(x AS T)` | `T` | Lossy-safe conversion that returns `NULL` when `CAST` would fail. |
 | `XXHASH64(x, ...)` | `Int64` | Deterministic 64-bit hash across one or more expressions of any type. |
 | `MD5(x)` / `SHA256(x)` | `Utf8` | Lowercase hexadecimal MD5 / SHA-256 digest of text or binary input. |
 | `BASE64_ENCODE(x)` | `Utf8` | Standard Base64 encoding of text or binary input. |
@@ -229,12 +229,13 @@ Table functions appear in `FROM` clauses and joins. File readers accept local pa
 | `read_parquet(uri[, filename = bool])` | `uri` (`path` / `location`), `filename` | Scans Parquet files, globs, or Hive-partitioned directories with schema unioning and pruning. |
 | `read_iceberg(uri[, snapshot_id = id])` | `uri`, `snapshot_id` (`snapshot`, or 2nd positional arg) | Scans an Apache Iceberg v1–v3 table directory or pinned snapshot (alias: `iceberg_scan`). |
 | `read_goose(uri[, table = name])` | `uri`, `table` (or 2nd positional arg) | Scans a table inside a `.goose` columnar container file. |
-| `read_csv(uri, ...)` | `delim`/`sep`, `quote`, `escape`, `header`, `sample_size`, `all_varchar`, `null_padding`, `nullstr`/`null`, `ignore_errors`, `filename` | Scans plain, `.gz`, or `.zst` CSV files in parallel. |
-| `read_tsv(uri, ...)` | Same options as `read_csv` (default `delim = '\t'`) | Scans tab-separated text files. |
+| `read_csv(uri, ...)` | `delimiter`, `quote`, `escape`, `header`, `sample_size`, `all_varchar`, `null_padding`, `nullstr`/`null`, `ignore_errors`, `filename` | Scans plain, `.gz`, or `.zst` CSV files in parallel. |
+| `read_tsv(uri, ...)` | Same options as `read_csv` (default `delimiter = '\t'`) | Scans tab-separated text files. |
 | `read_json(uri, ...)` | `ignore_errors`, `filename` | Scans JSONL/NDJSON, multiline JSON objects, or JSON object arrays (aliases: `read_jsonl`, `read_ndjson`). |
+| `read_avro(uri[, filename = bool])` | `uri` (`path` / `location`), `filename` | Scans Apache Avro Object Container Files (`.avro`) supporting `null`, `deflate`, `snappy`, and `zstandard` codecs. |
 | `read_<driver>(uri, ...)` | Custom `key = 'value'` options | Invokes a registered custom format plugin. |
 | `range([start, ]stop[, step])` | `Int64`, or `DATE`/`TIMESTAMP` with `INTERVAL` `step` | Emits rows over the half-open interval `[start, stop)` (default `start = 0`, `step = 1`). |
 | `generate_series([start, ]stop[, step])` | `Int64`, or `DATE`/`TIMESTAMP` with `INTERVAL` `step` | Emits rows over the closed interval `[start, stop]` (inclusive of `stop`). |
 | `UNNEST(arr[, ...]) [WITH ORDINALITY]` | One or more `Variant` array expressions | Expands array elements into rows, optionally appending a 1-based `Int64` ordinality column. |
 | `FLATTEN(v[, path])` | `Variant` expression and optional path string | Expands a `Variant` array or object (supporting `FROM FLATTEN(...)` and `LATERAL FLATTEN(t.v)`) into `(key VARCHAR, index BIGINT, value VARIANT)` rows (arrays set `key = NULL` and 0-based `index`; objects set `key` and `index = NULL`; empty containers, scalars, and SQL `NULL` emit 0 rows). |
-| `tpch(query_id[, sf = f])` / `sample(dataset, query_id[, sf = f])` | Built-in `tpch`, `telemetry`, `market` workloads | Executes a built-in benchmark or sample query (`tpch_queries()`, `sample_datasets()`, and `sample_queries()` list catalog metadata). |
+| `sample(dataset, table[, sf, seed])` | Built-in `tpch`, `telemetry`, `market` workloads | Generates a built-in sample table on the fly (`sample_datasets()` and `sample_queries([dataset])` list catalog metadata; `CALL LOAD_SAMPLE(...)` and `CALL SAMPLE_QUERY(...)` materialize tables or execute benchmark queries). |

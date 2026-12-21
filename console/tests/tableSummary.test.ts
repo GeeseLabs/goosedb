@@ -146,7 +146,7 @@ test("storageSchemeForTarget and buildTableDefinitionSql format metadata cleanly
   assert.ok(ddl.includes("CREATE TABLE lake.events ("));
   assert.ok(ddl.includes("id INT64 NOT NULL"));
   assert.ok(ddl.includes("USING ICEBERG"));
-  assert.ok(ddl.includes("PARTITIONED BY (event_date)"));
+  assert.ok(ddl.includes("PARTITION BY (event_date)"));
   assert.ok(ddl.includes("LOCATION 's3://bucket/lake/events';"));
 });
 

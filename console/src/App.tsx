@@ -89,7 +89,7 @@ function readInitialTabs(): SqlWorksheetTab[] {
   } catch {
     // Ignore.
   }
-  return [{ id: "tab-1", title: "Query 1", sql: "CALL tpch(6);" }];
+  return [{ id: "tab-1", title: "Query 1", sql: "CALL sample_query('tpch', 6);" }];
 }
 
 export function App() {

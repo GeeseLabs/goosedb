@@ -38,7 +38,7 @@ CREATE TABLE work.metrics (
   ts TIMESTAMP NOT NULL ENCODING 'for',
   host VARCHAR ENCODING 'dictionary',
   val DOUBLE ENCODING 'byte_stream_split' COMPRESSION 'zstd(6)'
-) WITH (PROFILE = 'balanced', COMPRESSION = 'lz4', TARGET_STRIPE_BYTES = 67108864);
+) WITH (PROFILE = 'balanced', COMPRESSION = 'lz4', ROW_GROUP_SIZE = '64MiB');
 
 COPY (SELECT * FROM raw_orders)
 TO './exports/orders.goose' (FORMAT GOOSE, TABLE 'orders', PROFILE 'compact_archive', COMPRESSION 'zstd(6)');

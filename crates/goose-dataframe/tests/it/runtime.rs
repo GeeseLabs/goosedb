@@ -751,7 +751,7 @@ read_only=false"#,
     assert!(ctx.fixture_output("SELECT * FROM v").is_err());
     ctx.execute_etl_sql("DROP VIEW IF EXISTS v").unwrap();
     ctx.execute_etl_sql(
-        "CREATE TABLE managed_t (id BIGINT) TBLPROPERTIES ('goose.managed_by' = 'gooseflow')",
+        "CREATE TABLE managed_t (id BIGINT) WITH ('goose.managed_by' = 'gooseflow')",
     )
     .unwrap();
     assert!(

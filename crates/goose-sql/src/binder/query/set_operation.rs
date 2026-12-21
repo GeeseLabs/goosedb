@@ -14,6 +14,7 @@
 
 //! Resolve all branch types before constructing the binary set operations.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_function::common_type::TypeInput;
@@ -25,6 +26,7 @@ use goose_ir::Field;
 use goose_ir::JoinKind;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
@@ -47,8 +49,22 @@ enum Step<'a> {
     Combine(SetOperator, bool),
 }
 
+fn quantifier_parts(q: SetQuantifier) -> (bool, bool) {
+    match q {
+        SetQuantifier::All => (true, false),
+        SetQuantifier::Distinct | SetQuantifier::None => (false, false),
+        SetQuantifier::AllByName => (true, true),
+        SetQuantifier::DistinctByName | SetQuantifier::ByName => (false, true),
+    }
+}
+
 #[stacksafe::stacksafe]
-fn steps<'a>(tree: &'a SetExpr, out: &mut Vec<Step<'a>>) -> exn::Result<(), SqlError> {
+fn collect_steps<'a>(
+    tree: &'a SetExpr,
+    expected_by_name: bool,
+    union_only: bool,
+    out: &mut Vec<Step<'a>>,
+) {
     match tree {
         SetExpr::SetOperation {
             left,
@@ -56,23 +72,37 @@ fn steps<'a>(tree: &'a SetExpr, out: &mut Vec<Step<'a>>) -> exn::Result<(), SqlE
             op,
             set_quantifier,
         } => {
-            let all = match set_quantifier {
-                SetQuantifier::All => true,
-                SetQuantifier::Distinct | SetQuantifier::None => false,
-                _ => exn::bail!(SqlError::invalid_sql(format!(
-                    "Unsupported UNION quantifier: {set_quantifier:?}"
-                ))),
-            };
-            steps(left, out)?;
-            steps(right, out)?;
-            out.push(Step::Combine(*op, all));
+            let (all, by_name) = quantifier_parts(*set_quantifier);
+            if by_name == expected_by_name && (!union_only || *op == SetOperator::Union) {
+                collect_steps(left, expected_by_name, union_only, out);
+                collect_steps(right, expected_by_name, union_only, out);
+                out.push(Step::Combine(*op, all));
+            } else {
+                out.push(Step::Input(tree));
+            }
         }
         SetExpr::Query(q) if q.with.is_none() && q.modifiers == QueryModifiers::default() => {
-            steps(&q.body, out)?
+            collect_steps(&q.body, expected_by_name, union_only, out);
         }
         _ => out.push(Step::Input(tree)),
     }
-    Ok(())
+}
+
+fn index_columns_by_name(
+    schema: &Schema,
+    op_label: &str,
+) -> exn::Result<HashMap<String, usize>, SqlError> {
+    let mut map = HashMap::with_capacity(schema.len());
+    for (idx, field) in schema.fields.iter().enumerate() {
+        let key = field.name.to_ascii_lowercase();
+        if map.insert(key, idx).is_some() {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "Duplicate column name '{}' in {op_label} BY NAME",
+                field.name
+            )));
+        }
+    }
+    Ok(map)
 }
 
 impl SqlBinder<'_> {
@@ -81,8 +111,29 @@ impl SqlBinder<'_> {
         tree: &SetExpr,
         output_sites: OutputSites<'_>,
     ) -> exn::Result<LogicalPlan, SqlError> {
+        let SetExpr::SetOperation {
+            op, set_quantifier, ..
+        } = tree
+        else {
+            unreachable!("bind_set_operation expects SetOperation");
+        };
+        let (_, by_name) = quantifier_parts(*set_quantifier);
+        if !by_name {
+            return self.bind_positional_set_operation(tree, output_sites);
+        }
+        if *op == SetOperator::Union {
+            return self.bind_union_by_name(tree, output_sites);
+        }
+        self.bind_binary_by_name(tree, output_sites)
+    }
+
+    fn bind_positional_set_operation(
+        &mut self,
+        tree: &SetExpr,
+        output_sites: OutputSites<'_>,
+    ) -> exn::Result<LogicalPlan, SqlError> {
         let mut order = Vec::new();
-        steps(tree, &mut order)?;
+        collect_steps(tree, false, false, &mut order);
         let mut leaves = Vec::new();
         for step in &order {
             if let Step::Input(branch) = step {
@@ -139,6 +190,235 @@ impl SqlBinder<'_> {
             }
         }
         Ok(stack.pop().expect("nonempty set expression"))
+    }
+
+    fn bind_union_by_name(
+        &mut self,
+        tree: &SetExpr,
+        output_sites: OutputSites<'_>,
+    ) -> exn::Result<LogicalPlan, SqlError> {
+        let mut order = Vec::new();
+        collect_steps(tree, true, true, &mut order);
+        let mut leaves = Vec::new();
+        let mut col_names: Vec<String> = Vec::new();
+        let mut col_lookup: HashMap<String, usize> = HashMap::new();
+        let mut branch_maps: Vec<HashMap<String, usize>> = Vec::new();
+
+        for step in &order {
+            if let Step::Input(branch) = step {
+                let mut sites = Vec::new();
+                let plan = self.bind_set_expr(branch, Some(&mut sites))?;
+                let schema = plan.schema();
+                let map = index_columns_by_name(&schema, "UNION")?;
+                for field in &schema.fields {
+                    let key = field.name.to_ascii_lowercase();
+                    if let std::collections::hash_map::Entry::Vacant(entry) = col_lookup.entry(key)
+                    {
+                        let pos = col_names.len();
+                        entry.insert(pos);
+                        col_names.push(field.name.clone());
+                    }
+                }
+                branch_maps.push(map);
+                leaves.push((plan, schema, sites));
+            }
+        }
+
+        if let Some(sites) = output_sites {
+            sites.resize(col_names.len(), OutputSite::default());
+        }
+
+        let types = col_names
+            .iter()
+            .map(|name| {
+                let key = name.to_ascii_lowercase();
+                let inputs = leaves
+                    .iter()
+                    .zip(&branch_maps)
+                    .map(|((_, schema, sites), map)| match map.get(&key) {
+                        Some(&idx) => {
+                            let site = &sites[idx];
+                            match &site.literal {
+                                Some(value) => TypeInput::literal(value, site.span),
+                                None => TypeInput::typed(
+                                    schema.fields[idx].data_type.clone(),
+                                    site.span,
+                                ),
+                            }
+                        }
+                        None => TypeInput::typed(DataType::Null, None),
+                    })
+                    .collect::<Vec<_>>();
+                common_type(&inputs, "UNION BY NAME").map_err(SqlError::from_function)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut leaves = leaves.into_iter().zip(branch_maps);
+        let mut stack = Vec::new();
+        for step in order {
+            match step {
+                Step::Input(_) => {
+                    let ((plan, schema, sites), map) =
+                        leaves.next().expect("one plan per UNION BY NAME input");
+                    stack.push(align_by_name(
+                        plan, &schema, &sites, &map, &col_names, &types,
+                    ));
+                }
+                Step::Combine(op, all) => {
+                    let right = stack.pop().expect("right set input");
+                    let left = stack.pop().expect("left set input");
+                    stack.push(combine_set_operation(left, right, op, all));
+                }
+            }
+        }
+        Ok(stack.pop().expect("nonempty UNION BY NAME expression"))
+    }
+
+    fn bind_binary_by_name(
+        &mut self,
+        tree: &SetExpr,
+        output_sites: OutputSites<'_>,
+    ) -> exn::Result<LogicalPlan, SqlError> {
+        let SetExpr::SetOperation {
+            left,
+            right,
+            op,
+            set_quantifier,
+        } = tree
+        else {
+            unreachable!("bind_binary_by_name expects SetOperation");
+        };
+        let (all, _) = quantifier_parts(*set_quantifier);
+        let op_label = match op {
+            SetOperator::Intersect => "INTERSECT",
+            SetOperator::Except => "EXCEPT",
+            SetOperator::Union => "UNION",
+        };
+        let mut left_sites = Vec::new();
+        let left_plan = self.bind_set_expr(left, Some(&mut left_sites))?;
+        let left_schema = left_plan.schema();
+        let left_map = index_columns_by_name(&left_schema, op_label)?;
+
+        let mut right_sites = Vec::new();
+        let right_plan = self.bind_set_expr(right, Some(&mut right_sites))?;
+        let right_schema = right_plan.schema();
+        let right_map = index_columns_by_name(&right_schema, op_label)?;
+
+        for field in &left_schema.fields {
+            if !right_map.contains_key(&field.name.to_ascii_lowercase()) {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "{op_label} BY NAME column '{}' is missing from the right input",
+                    field.name
+                )));
+            }
+        }
+        for field in &right_schema.fields {
+            if !left_map.contains_key(&field.name.to_ascii_lowercase()) {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "{op_label} BY NAME column '{}' is missing from the left input",
+                    field.name
+                )));
+            }
+        }
+
+        let col_names: Vec<String> = left_schema.fields.iter().map(|f| f.name.clone()).collect();
+        if let Some(sites) = output_sites {
+            sites.extend(left_sites.iter().map(|s| OutputSite {
+                span: s.span,
+                literal: None,
+            }));
+        }
+
+        let types = col_names
+            .iter()
+            .enumerate()
+            .map(|(l_idx, name)| {
+                let r_idx = right_map[&name.to_ascii_lowercase()];
+                let l_site = &left_sites[l_idx];
+                let r_site = &right_sites[r_idx];
+                let l_in = match &l_site.literal {
+                    Some(v) => TypeInput::literal(v, l_site.span),
+                    None => {
+                        TypeInput::typed(left_schema.fields[l_idx].data_type.clone(), l_site.span)
+                    }
+                };
+                let r_in = match &r_site.literal {
+                    Some(v) => TypeInput::literal(v, r_site.span),
+                    None => {
+                        TypeInput::typed(right_schema.fields[r_idx].data_type.clone(), r_site.span)
+                    }
+                };
+                common_type(&[l_in, r_in], &format!("{op_label} BY NAME"))
+                    .map_err(SqlError::from_function)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let left_aligned = align_by_name(
+            left_plan,
+            &left_schema,
+            &left_sites,
+            &left_map,
+            &col_names,
+            &types,
+        );
+        let right_aligned = align_by_name(
+            right_plan,
+            &right_schema,
+            &right_sites,
+            &right_map,
+            &col_names,
+            &types,
+        );
+        Ok(combine_set_operation(left_aligned, right_aligned, *op, all))
+    }
+}
+
+fn align_by_name(
+    plan: LogicalPlan,
+    schema: &Schema,
+    sites: &[OutputSite],
+    map: &HashMap<String, usize>,
+    col_names: &[String],
+    types: &[DataType],
+) -> LogicalPlan {
+    let mut exprs = Vec::with_capacity(col_names.len());
+    let mut fields = Vec::with_capacity(col_names.len());
+    let mut identity = schema.len() == col_names.len();
+    for (out_idx, (name, ty)) in col_names.iter().zip(types).enumerate() {
+        let key = name.to_ascii_lowercase();
+        if let Some(&src_idx) = map.get(&key) {
+            let field = &schema.fields[src_idx];
+            if src_idx != out_idx || field.data_type != *ty || field.name != *name {
+                identity = false;
+            }
+            let expr = if field.data_type == *ty {
+                col_ref(field)
+            } else if let Some(value) = sites[src_idx]
+                .literal
+                .as_ref()
+                .and_then(|v| goose_function::common_type::coerce_literal(v, ty))
+            {
+                Expr::Literal(value)
+            } else {
+                goose_function::coerce_to(col_ref(field), ty)
+            };
+            exprs.push(expr);
+            fields.push(
+                Field::new(name.clone(), ty.clone(), field.nullable).with_id(next_column_id()),
+            );
+        } else {
+            identity = false;
+            exprs.push(Expr::Literal(ScalarValue::Null(ty.clone())));
+            fields.push(Field::new(name.clone(), ty.clone(), true).with_id(next_column_id()));
+        }
+    }
+    if identity {
+        return plan;
+    }
+    LogicalPlan::Project {
+        input: Box::new(plan),
+        exprs,
+        schema: Schema::new(fields),
     }
 }
 

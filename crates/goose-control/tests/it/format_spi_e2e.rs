@@ -98,7 +98,7 @@ fn sql_format_spi_publishes_locally_and_on_stateless_workers() {
 
     let table_dir = dir.path().join("registered");
     let ctas = format!(
-        "CREATE TABLE copied USING bcol LOCATION '{}' OPTIONS (label 'catalog') AS SELECT * FROM read_bcol('{input}')",
+        "CREATE TABLE copied USING bcol LOCATION '{}' WITH (label 'catalog') AS SELECT * FROM read_bcol('{input}')",
         table_dir.display(),
     );
     control.execute_sql(&ctas, None).unwrap();
@@ -125,7 +125,7 @@ fn sql_format_spi_publishes_locally_and_on_stateless_workers() {
     control
         .execute_sql(
             &format!(
-                "CREATE TABLE empty_bcol (id BIGINT) STORED AS bcol LOCATION '{}'",
+                "CREATE TABLE empty_bcol (id BIGINT) USING bcol LOCATION '{}'",
                 empty.display()
             ),
             None,
@@ -208,7 +208,7 @@ fn inherited_custom_format_table_stays_writable() {
         tables
             .rows
             .iter()
-            .any(|row| row[..2] == [json!("boot"), json!("bcol")])
+            .any(|row| row[..2] == [json!("boot"), json!("default")])
     );
     overlay
         .execute_sql("INSERT INTO boot VALUES (2)", None)

@@ -20,6 +20,7 @@ mod unit {
     mod arrow_ffi;
     mod arrow_ipc;
     mod auth;
+    mod avro_source;
     mod aws_credentials;
     mod cached_reader;
     mod caching;

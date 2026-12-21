@@ -17,12 +17,12 @@ GooseDB uses a typed columnar system with checked arithmetic, `Decimal128`, `Bin
 | `UInt64` | `UBIGINT`, `UINT64`, `BIGINT UNSIGNED`, `INT8 UNSIGNED` | Unsigned 64-bit integer |
 | `Float32` | `REAL`, `FLOAT4`, `FLOAT32`, `FLOAT(p)` for 1–24 bits | IEEE 754 32-bit float |
 | `Float64` | `FLOAT`, `DOUBLE`, `DOUBLE PRECISION`, `FLOAT64`, `FLOAT8`, `FLOAT(p)` for 25–53 bits | IEEE 754 64-bit float |
-| `Decimal(p, s)` | `DECIMAL`, `NUMERIC`, `DEC` | 128-bit scaled integer. Precision is required (`1 <= p <= 38`). Scale defaults to zero (`0 <= s <= p`). |
+| `Decimal(p, s)` | `DECIMAL`, `NUMERIC`, `DEC` | 128-bit scaled integer (`1 <= p <= 38`, `0 <= s <= p`). Bare `DECIMAL` / `NUMERIC` defaults to `DECIMAL(38, 0)`. Scale defaults to zero when omitted. |
 | `Utf8` | `VARCHAR`, `CHAR`, `CHARACTER`, `TEXT`, `STRING` | UTF-8 string (inline `<= 12 B`; `16 MiB` result cap) |
 | `Binary` | `BINARY`, `VARBINARY`, `BYTEA`, `BLOB` | Raw bytes; hex literal `X'...'`, displayed as `\x...` |
 | `Date32` | `DATE` | Signed 32-bit days since `1970-01-01` (`DATE 'YYYY-MM-DD'`) |
 | `TimestampMicros` | `TIMESTAMP`, `TIMESTAMPTZ` | Signed 64-bit UTC microseconds since epoch. Both type names accept an explicit precision of 6. Input accepts up to six fractional digits. An omitted offset means UTC. An explicit offset (`Z`, `±HH`, or `±HH:MM`) is applied on input. Only the resulting UTC instant is stored. |
-| `Variant` | `VARIANT`, `JSON`, `JSONB` | Binary semi-structured value with sorted unique object keys |
+| `Variant` | `VARIANT`, `JSON` | Binary semi-structured value with sorted unique object keys |
 | `Null` | `NULL` literal | Coerces to any type |
 
 Integer literals bind as `Int64`, decimal or >64-bit integer literals as `Decimal(p, s)`, scientific notation (`1e5`, `2.5E-3`) as `Float64`, `X'deadbeef'` as `Binary`, `DATE '2026-01-15'` as `Date32`, and `TIMESTAMP '2026-01-15 09:30:00.123456'` as `TimestampMicros`.
@@ -41,7 +41,7 @@ For `CASE`, `COALESCE`, `IN`, `VALUES`, set operations, and `DIV` vs. `/`, see [
 
 - `+`, `-`, `*`, `/`, `%`, unary `-`, `ABS`, and `ROUND` check overflow (SQLSTATE `22003`) and division by zero (`22012`); unary `-` on unsigned types fails at bind time.
 - Casting a float or decimal to an integer rounds to the nearest integer with ties away from zero, failing if the rounded value exceeds the target range. Use `TRUNC(x)::BIGINT` to truncate toward zero before casting.
-- `CAST` / `::` fails on out-of-range or non-finite inputs, while `TRY_CAST` / `SAFE_CAST` returns `NULL`.
+- `CAST` / `::` fails on out-of-range or non-finite inputs, while `TRY_CAST` returns `NULL`.
 - Dedicated error-tolerant scalar functions handle malformed input or zero divisors without wrapping arbitrary expressions: `TRY_CAST`, `TRY_PARSE_JSON`, `TRY_STRPTIME`, `TRY_BASE64_DECODE`, `DIV0`, `NULLIFZERO`, and `ZEROIFNULL`:
 
 ```sql

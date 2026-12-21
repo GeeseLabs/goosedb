@@ -56,7 +56,7 @@ fn sql_copy_and_ctas_iceberg_cas_and_custom_summary() {
     // 1. COPY initial commit with EXPECTED_SNAPSHOT_ID NULL and dotted summary key.
     ctx.execute_etl_sql(&format!(
         "COPY (SELECT 1::BIGINT AS id UNION ALL SELECT 2::BIGINT) TO '{loc}' \
-         (FORMAT ICEBERG, MODE 'overwrite', EXPECTED_SNAPSHOT_ID NULL, 'summary.watermark.src' '10')"
+         (FORMAT ICEBERG, OVERWRITE TRUE, EXPECTED_SNAPSHOT_ID NULL, 'summary.watermark.src' '10')"
     ))
     .unwrap();
     let meta1 = load_local_metadata(&tbl_dir);
@@ -67,10 +67,14 @@ fn sql_copy_and_ctas_iceberg_cas_and_custom_summary() {
         Some("10")
     );
 
-    // 2. COPY append with matching EXPECTED_SNAPSHOT_ID + both quoted and unquoted summary.* keys.
+    ctx.register_iceberg("events", &tbl_dir, None).unwrap();
+
+    // 2. INSERT append with matching EXPECTED_SNAPSHOT_ID + both quoted and unquoted summary.*
+    //    keys.
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 3::BIGINT AS id) TO '{loc}' \
-         (FORMAT ICEBERG, MODE 'append', EXPECTED_SNAPSHOT_ID {s1}, summary.epoch '2', 'summary.watermark.src' '20')"
+        "INSERT INTO events \
+         WITH (EXPECTED_SNAPSHOT_ID = {s1}, 'summary.epoch' = '2', 'summary.watermark.src' = '20') \
+         SELECT 3::BIGINT AS id"
     ))
     .unwrap();
     let meta2 = load_local_metadata(&tbl_dir);
@@ -87,20 +91,22 @@ fn sql_copy_and_ctas_iceberg_cas_and_custom_summary() {
         vec![1, 2, 3]
     );
 
-    // 3. Stale COPY with s1 fails with CasConflict and leaves s2 untouched.
+    // 3. Stale INSERT with s1 fails with CasConflict and leaves s2 untouched.
     let stale_err = ctx
         .execute_etl_sql(&format!(
-            "COPY (SELECT 4::BIGINT AS id) TO '{loc}' \
-             (FORMAT ICEBERG, MODE 'append', EXPECTED_SNAPSHOT_ID {s1}, 'summary.watermark.src' '30')"
+            "INSERT INTO events \
+             WITH (EXPECTED_SNAPSHOT_ID = {s1}, 'summary.watermark.src' = '30') \
+             SELECT 4::BIGINT AS id"
         ))
         .unwrap_err();
     assert_eq!(stale_err.code, ErrorCode::CasConflict);
     assert_eq!(load_local_metadata(&tbl_dir).current_snapshot_id, Some(s2));
 
-    // 4. 0-row COPY advances snapshot & summary atomically without losing rows.
+    // 4. 0-row INSERT advances snapshot & summary atomically without losing rows.
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 1::BIGINT AS id WHERE 1 = 0) TO '{loc}' \
-         (FORMAT ICEBERG, MODE 'append', EXPECTED_SNAPSHOT_ID {s2}, 'summary.watermark.src' '25')"
+        "INSERT INTO events \
+         WITH (EXPECTED_SNAPSHOT_ID = {s2}, 'summary.watermark.src' = '25') \
+         SELECT 1::BIGINT AS id WHERE 1 = 0"
     ))
     .unwrap();
     let meta3 = load_local_metadata(&tbl_dir);
@@ -179,7 +185,7 @@ fn insert_snapshot_guard_and_replace_properties() {
     let path = dir.path().join("events");
     let loc = path.display();
     let mut ctx = SessionContext::new();
-    ctx.execute_etl_sql(&format!("CREATE TABLE events (id BIGINT, v BIGINT) USING ICEBERG LOCATION '{loc}' TBLPROPERTIES ('keep'='a','change'='b','gone'='c')")).unwrap();
+    ctx.execute_etl_sql(&format!("CREATE TABLE events (id BIGINT, v BIGINT) USING ICEBERG LOCATION '{loc}' WITH ('keep'='a','change'='b','gone'='c')")).unwrap();
     let insert = "INSERT INTO events (id,v) WITH ('expected_snapshot_id'='0','summary.run'='ok') SELECT 1::BIGINT, 2::BIGINT";
     ctx.execute_etl_sql(insert).unwrap();
     let old = load_local_metadata(&path);
@@ -204,7 +210,7 @@ fn insert_snapshot_guard_and_replace_properties() {
     assert_eq!(fields[1].id, old.current_schema().unwrap().fields[0].id);
     assert!(fields[0].id > old.last_column_id);
     assert!(fields[2].id > fields[0].id);
-    ctx.execute_etl_sql(&format!("CREATE OR REPLACE TABLE events USING ICEBERG LOCATION '{loc}' TBLPROPERTIES ('keep'='updated','change'=NULL) AS SELECT 4::BIGINT AS id")).unwrap();
+    ctx.execute_etl_sql(&format!("CREATE OR REPLACE TABLE events USING ICEBERG LOCATION '{loc}' WITH ('keep'='updated','change'=NULL) AS SELECT 4::BIGINT AS id")).unwrap();
     let replaced = load_local_metadata(&path);
     assert_eq!(replaced.properties["keep"], "updated");
     assert!(!replaced.properties.contains_key("change"));

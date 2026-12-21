@@ -425,6 +425,8 @@ pub fn source_format_name(source: &dyn TableSource) -> &'static str {
         "goose"
     } else if source.is::<crate::ParquetTableSource>() {
         "parquet"
+    } else if source.is::<crate::AvroTableSource>() {
+        "avro"
     } else if let Some(text) = source.downcast_ref::<crate::TextTableSource>() {
         match text.format() {
             crate::TextFormat::Csv => "csv",

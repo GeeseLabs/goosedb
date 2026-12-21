@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open(":memory:", DatabaseOptions::default())?;
 
     // One-shot query against built-in or mounted Parquet/Iceberg tables
-    let mut quick = db.query("CALL tpch(6)", &[])?;
+    let mut quick = db.query("CALL sample_query('tpch', 6)", &[])?;
     while let Some(batch) = quick.next_batch()? {
         println!("batch rows: {}", batch.active_rows());
     }

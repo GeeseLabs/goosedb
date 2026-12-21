@@ -14,10 +14,8 @@
 
 use std::sync::Arc;
 
-use goose_io::MemoryTableSource;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::SinkFormat;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
 use goose_vector::RowVector;
@@ -47,10 +45,8 @@ impl SessionContext {
             SqlStatement::DynamicPivot(_) => exn::bail!(DataFrameError::invalid_sql(
                 "The output columns of a dynamic PIVOT require execution"
             )),
-            SqlStatement::ShowViews | SqlStatement::ShowTables => self
-                .current_mount_tables()
-                .map(|statement| statement.result_schema())
-                .unwrap_or_else(show_tables_schema),
+            SqlStatement::ShowViews => show_views_schema(),
+            SqlStatement::ShowTables => show_tables_schema(),
             SqlStatement::DescribeTable { table_name } => self
                 .describe_goose_location(table_name)?
                 .map(|(_, schema)| schema)
@@ -161,6 +157,31 @@ impl SessionContext {
             };
             return Ok((batches, schema));
         }
+        if views_only {
+            let schema = show_views_schema();
+            let mut names: Vec<&String> = self
+                .views()
+                .map(|(name, _)| name)
+                .filter(|name| self.visible_table(name))
+                .collect();
+            names.sort();
+            let rows = names
+                .into_iter()
+                .map(|name| {
+                    vec![
+                        ScalarValue::Utf8(name.clone()),
+                        ScalarValue::Utf8("default".into()),
+                    ]
+                })
+                .collect();
+            let super::SqlOutput::Rows {
+                batches, schema, ..
+            } = super::runtime::context_rows(schema, rows)?
+            else {
+                unreachable!("SHOW VIEWS returns rows")
+            };
+            return Ok((batches, schema));
+        }
         let schema = show_tables_schema();
         let mut names: Vec<&String> = registered
             .keys()
@@ -168,58 +189,23 @@ impl SessionContext {
             .filter(|name| self.visible_table(name))
             .collect();
         names.sort();
-        let mut t_names = Vec::with_capacity(names.len());
-        let mut kinds = Vec::with_capacity(names.len());
-        let mut locs = Vec::with_capacity(names.len());
-        let mut rows_col = Vec::with_capacity(names.len());
-        let mut bytes_col = Vec::with_capacity(names.len());
-        for name in names {
-            if self.view_schema(name).is_some() {
-                t_names.push(ScalarValue::Utf8(name.clone()));
-                kinds.push(ScalarValue::Utf8("view".into()));
-                locs.push(ScalarValue::Utf8(String::new()));
-                rows_col.push(ScalarValue::Null(goose_ir::DataType::Int64));
-                bytes_col.push(ScalarValue::Null(goose_ir::DataType::Int64));
-                continue;
-            }
-            let src = &registered[name];
-            let target = self.registered_target(name);
-            let kind = match target.as_ref().map(|t| &t.format) {
-                Some(SinkFormat::Custom(driver)) => driver.as_ref(),
-                Some(SinkFormat::Memory) if src.as_any().is::<MemoryTableSource>() => "temp",
-                _ => goose_io::source_format_name(src.as_ref()),
-            };
-            let loc = target
-                .as_ref()
-                .map(|t| t.path.as_str())
-                .or_else(|| self.external_locations(name)?.first().map(String::as_str))
-                .map(goose_io::redact_uri)
-                .unwrap_or_else(|| {
-                    if kind == "memory" {
-                        "memory://".into()
-                    } else {
-                        String::new()
-                    }
-                });
-            t_names.push(goose_ir::ScalarValue::Utf8(name.clone()));
-            kinds.push(goose_ir::ScalarValue::Utf8(kind.to_string()));
-            locs.push(goose_ir::ScalarValue::Utf8(loc));
-            rows_col.push(
-                src.estimated_row_count()
-                    .map(goose_ir::stats::Estimate::costing_value)
-                    .map(|v| goose_ir::ScalarValue::Int64(v as i64))
-                    .unwrap_or(goose_ir::ScalarValue::Null(goose_ir::DataType::Int64)),
-            );
-            bytes_col.push(
-                src.estimated_size_bytes()
-                    .map(|v| goose_ir::ScalarValue::Int64(v as i64))
-                    .unwrap_or(goose_ir::ScalarValue::Null(goose_ir::DataType::Int64)),
-            );
-        }
-        let n = t_names.len();
-        let batch =
-            row_vector_from_columns(&schema, &[t_names, kinds, locs, rows_col, bytes_col], n)?;
-        Ok((if n > 0 { vec![batch] } else { Vec::new() }, schema))
+        names.dedup();
+        let rows = names
+            .into_iter()
+            .map(|name| {
+                vec![
+                    ScalarValue::Utf8(name.clone()),
+                    ScalarValue::Utf8("default".into()),
+                ]
+            })
+            .collect();
+        let super::SqlOutput::Rows {
+            batches, schema, ..
+        } = super::runtime::context_rows(schema, rows)?
+        else {
+            unreachable!("SHOW TABLES returns rows")
+        };
+        Ok((batches, schema))
     }
 
     /// Describes the columns in a single-table `.goose` file.
@@ -349,10 +335,14 @@ pub fn format_ir_data_type(dt: &goose_ir::DataType) -> String {
 fn show_tables_schema() -> Schema {
     Schema::new(vec![
         goose_ir::Field::new("table_name", goose_ir::DataType::Utf8, false),
-        goose_ir::Field::new("kind", goose_ir::DataType::Utf8, false),
-        goose_ir::Field::new("location", goose_ir::DataType::Utf8, false),
-        goose_ir::Field::new("estimated_rows", goose_ir::DataType::Int64, true),
-        goose_ir::Field::new("estimated_bytes", goose_ir::DataType::Int64, true),
+        goose_ir::Field::new("namespace", goose_ir::DataType::Utf8, false),
+    ])
+}
+
+fn show_views_schema() -> Schema {
+    Schema::new(vec![
+        goose_ir::Field::new("view_name", goose_ir::DataType::Utf8, false),
+        goose_ir::Field::new("namespace", goose_ir::DataType::Utf8, false),
     ])
 }
 

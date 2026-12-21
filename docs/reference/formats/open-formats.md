@@ -62,7 +62,7 @@ CREATE ICEBERG TABLE lake.analytics.orders (
   order_id BIGINT NOT NULL ENCODING 'delta',
   order_date DATE NOT NULL,
   amount DECIMAL(15, 2) ENCODING 'byte_stream_split' COMPRESSION 'zstd(6)'
-) PARTITIONED BY (order_date)
+) PARTITION BY (order_date)
 WITH (FORMAT_VERSION = 3, COMPRESSION = 'snappy');
 ```
 

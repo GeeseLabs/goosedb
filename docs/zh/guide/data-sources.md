@@ -130,7 +130,7 @@ CREATE ICEBERG TABLE lake.sales.orders (
   order_id BIGINT NOT NULL ENCODING 'delta',
   order_date DATE NOT NULL,
   amount DECIMAL(15, 2) ENCODING 'byte_stream_split' COMPRESSION 'zstd(6)'
-) PARTITIONED BY (order_date)
+) PARTITION BY (order_date)
 WITH (FORMAT_VERSION = 3, COMPRESSION = 'snappy');
 
 INSERT INTO lake.sales.orders VALUES (1001, DATE '2026-03-01', 299.50);
@@ -172,7 +172,7 @@ SELECT region, SUM(amount) FROM prod_lake.mart.revenue GROUP BY 1;
 ```sql
 OPTIMIZE TABLE './warehouse/orders' (
   ALL,
-  TARGET_FILE_SIZE_MB 128,
+  TARGET_FILE_SIZE '128MiB',
   SORT_BY (o_orderdate, o_orderkey),
   RETAIN_LAST 5
 );

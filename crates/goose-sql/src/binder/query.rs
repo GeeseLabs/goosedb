@@ -120,10 +120,24 @@ impl SqlBinder<'_> {
     pub(super) fn validate_query_modifiers(
         modifiers: &ast::QueryModifiers,
     ) -> exn::Result<(), SqlError> {
-        if modifiers.fetch {
-            exn::bail!(SqlError::invalid_sql(
-                "FETCH is not supported; use LIMIT for a fixed row count"
-            ));
+        if let Some(fetch) = &modifiers.fetch {
+            if fetch.percent {
+                exn::bail!(SqlError::invalid_sql("FETCH ... PERCENT is not supported"));
+            }
+            if fetch.with_ties {
+                exn::bail!(SqlError::invalid_sql(
+                    "FETCH ... WITH TIES is not supported"
+                ));
+            }
+            if modifiers
+                .limit_clause
+                .as_ref()
+                .is_some_and(|l| l.limit.is_some())
+            {
+                exn::bail!(SqlError::invalid_sql(
+                    "Cannot combine LIMIT and FETCH clauses"
+                ));
+            }
         }
         Ok(())
     }
@@ -148,29 +162,39 @@ impl SqlBinder<'_> {
             }
         };
 
-        Self::apply_limit(plan, query.modifiers.limit_clause.as_ref())
+        Self::apply_limit(
+            plan,
+            query.modifiers.limit_clause.as_ref(),
+            query.modifiers.fetch.as_ref(),
+        )
     }
 
     pub(super) fn apply_limit(
         mut plan: LogicalPlan,
         limit: Option<&LimitClause>,
+        fetch: Option<&ast::FetchClause>,
     ) -> exn::Result<LogicalPlan, SqlError> {
-        if let Some(limit_clause) = limit {
-            let fetch = limit_clause
-                .limit
-                .as_ref()
-                .map(eval_usize_expr)
-                .transpose()?;
-            let skip = limit_clause
-                .offset
-                .as_ref()
+        if limit.is_some() || fetch.is_some() {
+            let fetch_count = if let Some(fetch_clause) = fetch {
+                Some(match &fetch_clause.quantity {
+                    Some(expr) => eval_usize_expr(expr)?,
+                    None => 1,
+                })
+            } else {
+                limit
+                    .and_then(|l| l.limit.as_ref())
+                    .map(eval_usize_expr)
+                    .transpose()?
+            };
+            let skip = limit
+                .and_then(|l| l.offset.as_ref())
                 .map(eval_usize_expr)
                 .transpose()?
                 .unwrap_or(0);
             plan = LogicalPlan::Limit {
                 input: Box::new(plan),
                 skip,
-                fetch,
+                fetch: fetch_count,
             };
         }
 
@@ -331,7 +355,7 @@ impl SqlBinder<'_> {
         &mut self,
         select: &Select,
         order_by: Option<&ast::OrderBy>,
-        distinct: bool,
+        distinct: SelectDistinct<'_>,
         (mut plan, mut from_scope): BoundSelect,
         sites: OutputSites<'_>,
     ) -> exn::Result<BoundSelect, SqlError> {
@@ -354,12 +378,23 @@ impl SqlBinder<'_> {
         let from_schema = plan.schema();
         let order = self.plan_select_order(
             order_by,
-            distinct,
+            matches!(distinct, SelectDistinct::Rows),
             &select.projection,
             (&from_scope, &from_schema),
             &aliases,
             &mut proj_exprs,
         )?;
+        let distinct_on = match distinct {
+            SelectDistinct::On(on_exprs) => Some(self.plan_distinct_on(
+                on_exprs,
+                &order,
+                &select.projection,
+                (&from_scope, &from_schema),
+                &aliases,
+                &mut proj_exprs,
+            )?),
+            _ => None,
+        };
 
         let bound_having = select
             .having
@@ -430,8 +465,19 @@ impl SqlBinder<'_> {
             exprs: final_exprs,
             schema: final_schema,
         };
-        if distinct {
-            plan = LogicalPlan::distinct(plan);
+        match distinct {
+            SelectDistinct::Rows => {
+                plan = LogicalPlan::distinct(plan);
+            }
+            SelectDistinct::On(_) => {
+                plan = self.apply_distinct_on(
+                    plan,
+                    &out_scope,
+                    distinct_on.expect("planned DISTINCT ON"),
+                    &order,
+                )?;
+            }
+            SelectDistinct::None => {}
         }
 
         self.apply_planned_order(plan, out_scope, order)
@@ -598,12 +644,23 @@ impl SqlBinder<'_> {
     }
 }
 
-fn validate_select_shape(select: &Select) -> exn::Result<bool, SqlError> {
+enum SelectDistinct<'a> {
+    None,
+    Rows,
+    On(&'a [SqlExpr]),
+}
+
+fn validate_select_shape(select: &Select) -> exn::Result<SelectDistinct<'_>, SqlError> {
     let distinct = match &select.distinct {
-        None | Some(ast::Distinct::All) => false,
-        Some(ast::Distinct::Rows) => true,
-        Some(ast::Distinct::On(_)) => {
-            exn::bail!(SqlError::invalid_sql("DISTINCT ON is not supported"));
+        None | Some(ast::Distinct::All) => SelectDistinct::None,
+        Some(ast::Distinct::Rows) => SelectDistinct::Rows,
+        Some(ast::Distinct::On(exprs)) => {
+            if exprs.is_empty() {
+                exn::bail!(SqlError::invalid_sql(
+                    "DISTINCT ON requires at least one expression"
+                ));
+            }
+            SelectDistinct::On(exprs)
         }
     };
     if select.from.is_empty()

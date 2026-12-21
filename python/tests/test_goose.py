@@ -333,7 +333,7 @@ class DatabaseTest(unittest.TestCase):
 
     def test_builtin_sample_load_and_query(self):
         with goose.connect(num_threads=2) as db:
-            result = db.sql("CALL dbgen(sf = 0.01)")
+            result = db.sql("CALL load_sample('tpch', sf = 0.01)")
             self.assertEqual(
                 [field.name for field in result.schema],
                 ["table_name", "rows", "format", "bytes", "status"],
@@ -348,18 +348,18 @@ class DatabaseTest(unittest.TestCase):
                 next(row["rows"] for row in loaded if row["table_name"] == "lineitem"),
                 60_000,
             )
-            rows = db.sql("CALL tpch(6)").fetchall()
+            rows = db.sql("CALL sample_query('tpch', 6)").fetchall()
             self.assertEqual(len(rows), 1)
             self.assertGreater(rows[0][0], 0)
         with goose.connect(read_only=True) as db:
             with self.assertRaisesRegex(goose.GooseError, "(?i)read.only"):
-                db.sql("CALL dbgen(sf = 0.01)")
+                db.sql("CALL load_sample('tpch', sf = 0.01)")
             self.assertEqual(
                 db.sql("SELECT dataset FROM sample_datasets() ORDER BY dataset").fetchall(),
                 [("market",), ("telemetry",), ("tpch",)],
             )
             self.assertEqual(
-                db.sql("SELECT count(*) FROM tpch('lineitem', sf = 0.01)").fetchall(),
+                db.sql("SELECT count(*) FROM sample('tpch', 'lineitem', sf = 0.01)").fetchall(),
                 [(60_000,)],
             )
 
@@ -681,7 +681,7 @@ class DatabaseTest(unittest.TestCase):
                 session.sql("CREATE TEMP TABLE t AS SELECT 42")
 
     def test_concurrent_session_cancel_and_close(self):
-        query = ("SELECT SUM((a.l_orderkey + b.n_nationkey) % 7) FROM tpch('lineitem', sf=2) a "
+        query = ("SELECT SUM((a.l_orderkey + b.n_nationkey) % 7) FROM sample('tpch', 'lineitem', sf=2) a "
                  "CROSS JOIN sample.tpch.nation b")
         with goose.connect(num_threads=2) as db, ThreadPoolExecutor(1) as pool:
             for close in (False, True):

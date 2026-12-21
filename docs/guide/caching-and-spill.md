@@ -31,7 +31,7 @@ with pygoose.connect(
     num_threads=4,
     scratch_dir="/var/tmp/goose-py",
 ) as db:
-    db.sql("CALL tpch(9)").show()
+    db.sql("CALL sample_query('tpch', 9)").show()
 ```
 
 ### Coordinator & Stateless Workers

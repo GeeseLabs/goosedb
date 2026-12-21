@@ -303,7 +303,7 @@ fn many_files_pruning_shuffle_and_partitioned_sink() {
                     .unwrap();
                 } else {
                     dist.execute_etl_sql(&format!(
-                        "CREATE TABLE buckets LOCATION '{}' OPTIONS (FORMAT = 'parquet', PARTITION_BY = 'bucket')
+                        "CREATE TABLE buckets LOCATION '{}' WITH (FORMAT = 'parquet', PARTITION_BY = 'bucket')
                          AS {select} WHERE id % 2 = 0", output.display()
                     )).unwrap();
                     dist.execute_etl_sql(&format!("INSERT INTO buckets {select} WHERE id % 2 = 1"))
@@ -444,7 +444,7 @@ fn wide_projection_and_dictionary_fallback_preserve_predicates() {
     let native = dir.path().join("strings.goose");
     oracle
         .execute_etl_sql(&format!(
-            "COPY (SELECT * FROM src) TO '{}' (FORMAT GOOSE, STRIPE_ROWS 1024)",
+            "COPY (SELECT * FROM src) TO '{}' (FORMAT GOOSE, ROW_GROUP_ROWS 1024)",
             native.display()
         ))
         .unwrap();
@@ -557,18 +557,26 @@ fn add_optional_column(table: &Path) {
     let object = metadata.as_ref().as_object().unwrap();
     let old = object.get("schemas").unwrap().get_index(0).unwrap();
     let new_schema = r#"{"type":"struct","schema-id":1,"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":2,"name":"extra","required":false,"type":"long"}]}"#;
-    let members: Vec<_> = object
+    let mut saw_properties = false;
+    let mut members: Vec<_> = object
         .iter()
         .map(|(key, v)| {
             let value = match key {
                 "schemas" => format!("[{},{new_schema}]", old.to_json_string()),
                 "current-schema-id" => "1".to_owned(),
                 "last-column-id" => "2".to_owned(),
+                "properties" => {
+                    saw_properties = true;
+                    r#"{"write.format.default":"goose"}"#.to_owned()
+                }
                 _ => v.to_json_string(),
             };
             format!("\"{key}\":{value}")
         })
         .collect();
+    if !saw_properties {
+        members.push(r#""properties":{"write.format.default":"goose"}"#.to_owned());
+    }
     let version = version + 1;
     fs::write(
         dir.join(format!("v{version}.metadata.json")),
@@ -589,12 +597,11 @@ fn mixed_iceberg_snapshot_applies_deletes_and_schema_evolution_on_workers() {
         .unwrap();
     add_optional_column(&root);
     let mut oracle = SessionContext::with_config(config(1));
+    oracle.register_iceberg("events", &root, None).unwrap();
     oracle
-        .execute_etl_sql(&format!(
-            "COPY (SELECT range AS id, -range AS extra FROM range(6000,12000)) TO '{}'
-         (FORMAT ICEBERG, MODE APPEND, DATA_FORMAT 'goose')",
-            root.display()
-        ))
+        .execute_etl_sql(
+            "INSERT INTO events SELECT range AS id, -range AS extra FROM range(6000,12000)",
+        )
         .unwrap();
     let source = IcebergTableSource::open("events", &root, None).unwrap();
     let formats: BTreeSet<_> = source

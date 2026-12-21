@@ -81,7 +81,7 @@ impl ContextStatement {
                 flag("read_only"),
                 flag("is_default"),
             ],
-            Self::ShowSchemas { .. } => vec![text("schema_name"), text("catalog_name")],
+            Self::ShowSchemas { .. } => vec![text("catalog_name"), text("schema_name")],
             Self::ShowViewsFrom { .. } => vec![text("view_name"), text("namespace")],
             Self::ShowTablesFrom { .. } => vec![text("table_name"), text("namespace")],
             Self::RegisterTable { .. } => vec![text("table_name"), text("table_uuid")],

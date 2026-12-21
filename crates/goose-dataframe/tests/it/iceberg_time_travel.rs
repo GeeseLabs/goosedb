@@ -81,7 +81,7 @@ fn local_iceberg_for_version_and_timestamp_as_of_boundaries_and_expiry() {
         let mut c1 = fixed_ctx(TS1_MS);
         c1.execute_etl_sql(&format!(
             "COPY (SELECT 1::BIGINT AS id, 10::BIGINT AS val UNION ALL SELECT 2::BIGINT, 20::BIGINT) \
-             TO '{loc}' (FORMAT ICEBERG, MODE 'overwrite')"
+             TO '{loc}' (FORMAT ICEBERG, OVERWRITE TRUE)"
         ))
         .unwrap();
     }
@@ -99,11 +99,9 @@ fn local_iceberg_for_version_and_timestamp_as_of_boundaries_and_expiry() {
     // S2 @ 2026-01-01T00:00:20.000Z: {(1, 10), (2, 20), (3, 30)}
     {
         let mut c2 = fixed_ctx(TS2_MS);
-        c2.execute_etl_sql(&format!(
-            "COPY (SELECT 3::BIGINT AS id, 30::BIGINT AS val) \
-             TO '{loc}' (FORMAT ICEBERG, MODE 'append')"
-        ))
-        .unwrap();
+        c2.register_iceberg("events", &tbl_dir, None).unwrap();
+        c2.execute_etl_sql("INSERT INTO events SELECT 3::BIGINT AS id, 30::BIGINT AS val")
+            .unwrap();
     }
     let meta2 = load_local_metadata(&tbl_dir);
     let s2 = meta2.current_snapshot_id.unwrap();
@@ -122,7 +120,7 @@ fn local_iceberg_for_version_and_timestamp_as_of_boundaries_and_expiry() {
         let mut c3 = fixed_ctx(TS3_MS);
         c3.execute_etl_sql(&format!(
             "COPY (SELECT 1::BIGINT AS id, 100::BIGINT AS val UNION ALL SELECT 4::BIGINT, 40::BIGINT) \
-             TO '{loc}' (FORMAT ICEBERG, MODE 'overwrite')"
+             TO '{loc}' (FORMAT ICEBERG, OVERWRITE TRUE)"
         ))
         .unwrap();
     }

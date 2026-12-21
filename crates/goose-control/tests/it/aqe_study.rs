@@ -143,7 +143,7 @@ fn prepare(warehouse: &Path, sf: f64) {
     let mut local = SessionContext::new();
     attach(&mut local, warehouse);
     local
-        .execute_etl_sql(&format!("CALL dbgen(sf = {sf})"))
+        .execute_etl_sql(&format!("CALL load_sample('tpch', sf = {sf})"))
         .unwrap();
     for (_, sql) in SYNTHETIC_TABLES {
         local.execute_etl_sql(sql).unwrap();

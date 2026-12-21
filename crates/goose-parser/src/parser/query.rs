@@ -92,15 +92,19 @@ fn ordering(i: Grammar<'_>) -> Parsed<'_, OrderBy> {
     Ok((rest, OrderBy { kind }))
 }
 
-fn fetch_clause(i: Grammar<'_>) -> Parsed<'_, ()> {
-    let quantity = rule! { !("ROW" | "ROWS") ~ #expr };
-    let ties = rule! {"WITH" ~ ^"TIES"}.map(|_| ());
-    let only = rule! {"ONLY"}.map(|_| ());
+fn fetch_clause(i: Grammar<'_>) -> Parsed<'_, FetchClause> {
+    let quantity = rule! { !("ROW" | "ROWS" | "PERCENT") ~ #expr }.map(|(_, e)| e);
+    let ties = rule! {"WITH" ~ ^"TIES"}.map(|_| true);
+    let only = rule! {"ONLY"}.map(|_| false);
     rule! {
         "FETCH" ~ ^("FIRST" | "NEXT") ~ #quantity? ~ "PERCENT"?
         ~ ^("ROWS" | "ROW") ~ ^(#ties | #only)
     }
-    .map(|_| ())
+    .map(|(_, _, quantity, percent, _, with_ties)| FetchClause {
+        quantity,
+        percent: percent.is_some(),
+        with_ties,
+    })
     .parse(i)
 }
 
@@ -133,7 +137,7 @@ pub(super) fn modifiers(i: Grammar<'_>) -> Parsed<'_, QueryModifiers> {
         .map(|(order_by, limit_clause, fetch)| QueryModifiers {
             order_by,
             limit_clause,
-            fetch: fetch.is_some(),
+            fetch,
         })
         .parse(i)
 }

@@ -73,11 +73,9 @@ pub(super) fn call(i: Grammar<'_>) -> Parsed<'_, Statement> {
     use crate::sample::SampleCall;
     use crate::sample::SampleProcedure::*;
     let load = rule! {"LOAD_SAMPLE"}.map(|_| LoadSample);
-    let generate = rule! {"DBGEN"}.map(|_| Dbgen);
     let query = rule! {"SAMPLE_QUERY"}.map(|_| SampleQuery);
-    let tpch = rule! {"TPCH"}.map(|_| Tpch);
     let args = spanned(enclosed_list("(", ")", sample_argument, false));
-    rule! {"CALL" ~ ^(#load | #generate | #query | #tpch) ~ ^#args : "CALL"}
+    rule! {"CALL" ~ ^(#load | #query) ~ ^#args : "CALL"}
         .map(|(_, procedure, (arguments, arguments_span))| {
             Statement::Sample(SampleCall {
                 procedure,
@@ -188,7 +186,6 @@ fn column(i: Grammar<'_>) -> Parsed<'_, Column> {
 }
 enum StorageClause {
     OrderBy(Vec<crate::ast::OrderByExpr>),
-    TableProperties(Vec<SqlOption>),
     Options(Vec<SqlOption>),
     Named(SqlOption),
     Partition(Vec<PartitionExpr>, Vec<Column>, SourceSpan),
@@ -266,14 +263,10 @@ fn partition_field(i: Grammar<'_>) -> Parsed<'_, (PartitionExpr, Option<Column>)
     rule! {#transform | #single | #typed}.parse(i)
 }
 fn clause(i: Grammar<'_>) -> Parsed<'_, StorageClause> {
-    let props =
-        rule! {"TBLPROPERTIES" ~ ^#options}.map(|(_, opts)| StorageClause::TableProperties(opts));
-    let opts =
-        rule! {("OPTIONS" | "WITH") ~ ^#options}.map(|(_, opts)| StorageClause::Options(opts));
+    let opts = rule! {"WITH" ~ ^#options}.map(|(_, opts)| StorageClause::Options(opts));
     let location = rule! {"LOCATION" ~ ^#string_atom}.map(|(_, s)| ("location", s));
     let using = rule! {"USING" ~ ^#atom}.map(|(_, v)| ("format", v));
-    let stored = rule! {"STORED" ~ ^"AS" ~ ^#atom}.map(|(_, _, v)| ("format", v));
-    let named = spanned(rule! {#location | #using | #stored}).map(|((key, atom), span)| {
+    let named = spanned(rule! {#location | #using}).map(|((key, atom), span)| {
         StorageClause::Named(SqlOption {
             key: key.into(),
             member: None,
@@ -287,7 +280,7 @@ fn clause(i: Grammar<'_>) -> Parsed<'_, StorageClause> {
         if items.is_empty() {
             return Err(nom::Err::Failure(SyntaxError::at_span(
                 span,
-                "PARTITIONED BY requires at least one partition field",
+                "PARTITION BY requires at least one partition field",
             )));
         }
         let (values, types): (Vec<_>, Vec<_>) = items.into_iter().unzip();
@@ -304,11 +297,10 @@ fn clause(i: Grammar<'_>) -> Parsed<'_, StorageClause> {
             span,
         })
     });
-    let partition = rule! {("PARTITION" | "PARTITIONED") ~ ^"BY" ~ ^(#fields | #single)}
-        .map(|(_, _, clause)| clause);
+    let partition = rule! {"PARTITION" ~ ^"BY" ~ ^(#fields | #single)}.map(|(_, _, clause)| clause);
     let order = rule! {"ORDER" ~ ^"BY" ~ ^#comma1(query::order,false)}
         .map(|(_, _, v)| StorageClause::OrderBy(v));
-    rule! {#order | #props | #opts | #named | #partition}.parse(i)
+    rule! {#order | #opts | #named | #partition}.parse(i)
 }
 
 pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
@@ -320,7 +312,7 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
     if let Some(token) = storage.filter(|t| t.word("EXTERNAL")) {
         return Err(nom::Err::Failure(SyntaxError::at_span(
             token.span,
-            "CREATE EXTERNAL TABLE is not supported; configure a Goosefile.toml source, REGISTER TABLE ... USING ICEBERG LOCATION ..., CREATE VIEW, or read_<format>(...)",
+            "CREATE EXTERNAL TABLE is not supported; configure a Goosefile.toml [tables] entry, REGISTER TABLE ... USING ICEBERG LOCATION ..., CREATE VIEW, or read_<format>(...)",
         )));
     }
     let cols = rule! {"(" ~ ^#comma1(column,true) ~ ^")"}.map(|(_, v, _)| v);
@@ -340,7 +332,6 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
         col
     };
     let columns = declared.map(|cols| cols.into_iter().map(&mut take_column).collect());
-    let mut table_properties = Vec::new();
     let mut order_by = Vec::new();
     for clause in clauses {
         match clause {
@@ -353,7 +344,6 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
                 }
                 order_by = v;
             }
-            StorageClause::TableProperties(opts) => table_properties.extend(opts),
             StorageClause::Options(opts) => options.extend(opts),
             StorageClause::Named(opt) => options.push(opt),
             StorageClause::Partition(fields, cols, span) => {
@@ -380,7 +370,6 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
     Ok((
         rest,
         Statement::Create(Box::new(ParsedCreate {
-            table_properties,
             order_by,
             temporary: temp.is_some(),
             table_name,

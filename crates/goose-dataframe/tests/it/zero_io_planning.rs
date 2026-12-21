@@ -669,11 +669,11 @@ fn iceberg_snapshot_commit_invalidates_cached_filter_samples() {
     assert_eq!(collected.len(), 1);
     assert_eq!(collected[0].table_version, v1);
 
-    // Append a new Iceberg snapshot via SQL COPY and re-open the table.
+    // Commit a new Iceberg snapshot via SQL COPY overwrite and re-open the table.
     let (_, batches_v2) = correlated_batches(10_000, 10_000, 1);
     ctx.register_memory("more_events", schema, batches_v2);
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT * FROM more_events) TO '{}' (FORMAT ICEBERG, MODE APPEND)",
+        "COPY (SELECT * FROM more_events) TO '{}' (FORMAT ICEBERG, OVERWRITE TRUE)",
         table_dir.display()
     ))
     .unwrap();

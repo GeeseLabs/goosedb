@@ -23,7 +23,7 @@ goose sql \
   --scratch-dir /var/tmp/goose \
   --cache-memory 256MiB \
   --cache-disk 4GiB \
-  -c "CALL tpch(9)"
+  -c "CALL sample_query('tpch', 9)"
 ```
 
 如需单独将对象缓存放到高速 NVMe 分区而将落盘放到大容量磁盘，可分别传入 `--scratch-dir /mnt/data/goose-scratch` 与 `--cache-dir /mnt/nvme/goose-cache`。字节容量支持整数搭配 `K`/`KB`、`M`/`MB`、`G`/`GB`、`T`/`TB` 或二进制单位 `KiB`、`MiB`、`GiB`、`TiB`。
@@ -43,7 +43,7 @@ with pygoose.connect(
 ) as db:
     # 为只读交互租户开启更小的 256 MiB 会话级内存上限
     with db.session(read_only=True, memory_limit_bytes=256 * 1024 * 1024) as reader:
-        reader.sql("CALL tpch(9)").show()
+        reader.sql("CALL sample_query('tpch', 9)").show()
 ```
 
 ### 3. 无状态集群节点（`goose serve` 与 `goose worker`）

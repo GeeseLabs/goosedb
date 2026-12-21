@@ -398,7 +398,7 @@ fn numeric_literals_choose_exact_types_and_reject_overflow() {
             "unsigned integer",
         ),
         ("SELECT CAST(1 AS FLOAT(0))", "between 1 and 53"),
-        ("SELECT CAST(1 AS NUMERIC)", "requires precision"),
+        ("SELECT CAST(1 AS JSONB)", "Unsupported SQL type: JSONB"),
         (
             "SELECT CAST(1 AS DATE UNSIGNED)",
             "UNSIGNED requires an integer",
@@ -1247,8 +1247,12 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
             "Duplicate COPY option 'location'",
         ),
         (
-            "COPY t TO 'out.parquet' (MODE 'overwrite', OVERWRITE)",
+            "COPY t TO 'out.parquet' (OVERWRITE TRUE, OVERWRITE FALSE)",
             "Duplicate COPY option 'overwrite'",
+        ),
+        (
+            "COPY t TO 'out.parquet' (MODE 'overwrite')",
+            "Unsupported COPY option 'mode'; use 'overwrite'",
         ),
         (
             "COPY t TO 'out.parquet' (PARTITION_BY (a), PARTITION_BY (b))",
@@ -1272,9 +1276,18 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
         ),
         ("COPY t TO ''", "COPY path cannot be empty"),
         ("COPY t FROM ''", "COPY path cannot be empty"),
+        ("COPY t FROM 'in.unknown'", "could not infer file format"),
         (
-            "COPY t FROM 'in.parquet'",
-            "requires an explicit custom FORMAT",
+            "COPY t FROM 'in.csv' (delim ',')",
+            "Unsupported COPY FROM option 'delim'; use 'delimiter'",
+        ),
+        (
+            "COPY t FROM 'in.csv' (sep ',')",
+            "Unsupported COPY FROM option 'sep'; use 'delimiter'",
+        ),
+        (
+            "COPY t FROM 'in.parquet' (mode 'overwrite')",
+            "Unsupported COPY FROM option 'mode'; use 'overwrite'",
         ),
         (
             "COPY nonexistent TO 'out.parquet'",
@@ -1298,11 +1311,15 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
             "Duplicate CREATE TABLE option 'location'",
         ),
         (
-            "CREATE TABLE x (a INT) WITH (format_version = 2, iceberg_version = 3)",
+            "CREATE TABLE x (a INT) WITH (format_version = 2, format_version = 3)",
             "Duplicate CREATE TABLE option",
         ),
         (
-            "CREATE TABLE x (a INT) WITH (format = 'parquet') STORED AS parquet",
+            "CREATE TABLE x (a INT) WITH (format_version = 2, iceberg_version = 3)",
+            "Unsupported CREATE TABLE option 'iceberg_version'; use 'format_version'",
+        ),
+        (
+            "CREATE TABLE x (a INT) WITH (format = 'parquet') USING parquet",
             "Duplicate CREATE TABLE option 'format'",
         ),
         (
@@ -1311,7 +1328,7 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
         ),
         (
             "CREATE TABLE x (a INT) WITH (a = 1, a = 2)",
-            "Duplicate CREATE TABLE option 'a'",
+            "Duplicate table property 'a'",
         ),
         (
             "CREATE TABLE x (a INT) WITH (format_version = 99999)",

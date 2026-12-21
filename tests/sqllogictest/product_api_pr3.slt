@@ -1,0 +1,219 @@
+# Product API PR-3: removed legacy aliases, bare DECIMAL(38,0), BY NAME set operations,
+# DISTINCT ON, and FETCH FIRST/NEXT ROW[S] ONLY.
+
+# ---------------------------------------------------------------------------
+# 1. Removed legacy SQL aliases & bare DECIMAL/NUMERIC default
+# ---------------------------------------------------------------------------
+
+statement error InvalidSql
+SELECT SAFE_CAST('123' AS BIGINT)
+
+statement error InvalidSql
+SELECT CAST('{"a":1}' AS JSONB)
+
+statement error InvalidSql
+SELECT * FROM tpch('region')
+
+statement error InvalidSql
+SELECT * FROM tpch_queries()
+
+statement error InvalidSql
+CALL DBGEN(0.01)
+
+statement error InvalidSql
+CALL TPCH(6)
+
+query TTTT
+SELECT TYPEOF(CAST(42 AS DECIMAL)),
+       CAST(42 AS DECIMAL),
+       TYPEOF(CAST('12345678901234567890' AS NUMERIC)),
+       CAST('12345678901234567890' AS NUMERIC)
+----
+Decimal(38,0) 42 Decimal(38,0) 12345678901234567890
+
+# ---------------------------------------------------------------------------
+# 2. UNION / INTERSECT / EXCEPT [ALL | DISTINCT] BY NAME
+# ---------------------------------------------------------------------------
+
+# UNION BY NAME aligns by name (case-insensitive), pads missing columns with NULL, and deduplicates.
+query III
+SELECT 1 AS a, 2 AS b
+UNION BY NAME
+SELECT 2 AS B, 1 AS A
+UNION BY NAME
+SELECT 10 AS c, 3 AS a
+ORDER BY a, b, c
+----
+1 2 NULL
+3 NULL 10
+
+# UNION ALL BY NAME preserves duplicates and pads missing columns.
+query III
+SELECT 1 AS a, 2 AS b
+UNION ALL BY NAME
+SELECT 2 AS b, 1 AS a
+UNION ALL BY NAME
+SELECT 9 AS c
+ORDER BY a NULLS LAST, b NULLS LAST, c NULLS LAST
+----
+1 2 NULL
+1 2 NULL
+NULL NULL 9
+
+# UNION DISTINCT BY NAME explicitly deduplicates.
+query II
+SELECT 1 AS x, 'hi' AS y
+UNION DISTINCT BY NAME
+SELECT 'hi' AS Y, 1 AS X
+----
+1 hi
+
+# INTERSECT [ALL | DISTINCT] BY NAME aligns matching columns regardless of order.
+query II
+SELECT * FROM (VALUES (1, 'a'), (1, 'a'), (2, 'b')) t1(id, tag)
+INTERSECT BY NAME
+SELECT * FROM (VALUES ('a', 1), ('a', 1), ('c', 3)) t2(tag, id)
+ORDER BY id
+----
+1 a
+
+query II
+SELECT * FROM (VALUES (1, 'a'), (1, 'a'), (1, 'a'), (2, 'b')) t1(id, tag)
+INTERSECT ALL BY NAME
+SELECT * FROM (VALUES ('a', 1), ('a', 1)) t2(tag, id)
+ORDER BY id
+----
+1 a
+1 a
+
+# EXCEPT [ALL | DISTINCT] BY NAME aligns matching columns regardless of order.
+query II
+SELECT * FROM (VALUES (1, 'a'), (1, 'a'), (2, 'b')) t1(id, tag)
+EXCEPT BY NAME
+SELECT * FROM (VALUES ('a', 1)) t2(tag, id)
+ORDER BY id
+----
+2 b
+
+query II
+SELECT * FROM (VALUES (1, 'a'), (1, 'a'), (2, 'b')) t1(id, tag)
+EXCEPT ALL BY NAME
+SELECT * FROM (VALUES ('a', 1)) t2(tag, id)
+ORDER BY id
+----
+1 a
+2 b
+
+# Negative BY NAME cases: duplicate column names or mismatched column sets on INTERSECT/EXCEPT.
+statement error InvalidSql
+SELECT 1 AS a, 2 AS A UNION BY NAME SELECT 3 AS a
+
+statement error InvalidSql
+SELECT 1 AS a, 2 AS b INTERSECT BY NAME SELECT 1 AS a
+
+statement error InvalidSql
+SELECT 1 AS a EXCEPT BY NAME SELECT 1 AS a, 2 AS b
+
+# ---------------------------------------------------------------------------
+# 3. DISTINCT ON (k1, ...) ... ORDER BY ...
+# ---------------------------------------------------------------------------
+
+# Basic DISTINCT ON picking highest salary per department.
+query TTI
+SELECT DISTINCT ON (dept) dept, name, salary
+FROM (VALUES
+  ('eng', 'alice', 200),
+  ('eng', 'bob', 250),
+  ('sales', 'carol', 180),
+  ('sales', 'dave', 180)
+) emp(dept, name, salary)
+ORDER BY dept ASC, salary DESC, name ASC
+----
+eng bob 250
+sales carol 180
+
+# Multi-key DISTINCT ON with reordered leading ORDER BY keys and NULL key grouping.
+query III
+SELECT DISTINCT ON (a, b) a, b, v
+FROM (VALUES
+  (1, 2, 10),
+  (1, 2, 30),
+  (NULL, 2, 5),
+  (NULL, 2, 9),
+  (1, NULL, 7)
+) t(a, b, v)
+ORDER BY b DESC NULLS LAST, a ASC NULLS FIRST, v DESC
+----
+NULL 2 9
+1 2 30
+1 NULL 7
+
+# Hidden DISTINCT ON key and hidden ORDER BY tie-breaker column not in SELECT list.
+query T
+SELECT DISTINCT ON (dept) name
+FROM (VALUES
+  ('eng', 'alice', 200),
+  ('eng', 'bob', 250),
+  ('ops', 'zoe', 150)
+) emp(dept, name, salary)
+ORDER BY dept ASC, salary DESC
+----
+bob
+zoe
+
+# DISTINCT ON referencing SELECT alias and ordinal.
+query TI
+SELECT DISTINCT ON (1) dept AS d, salary
+FROM (VALUES ('a', 10), ('a', 20), ('b', 5)) t(dept, salary)
+ORDER BY d ASC, salary DESC
+----
+a 20
+b 5
+
+# Negative DISTINCT ON: leading ORDER BY expression does not match DISTINCT ON keys.
+statement error InvalidSql
+SELECT DISTINCT ON (dept) dept, salary
+FROM (VALUES ('eng', 100), ('eng', 200)) t(dept, salary)
+ORDER BY salary DESC, dept ASC
+
+statement error InvalidSql
+SELECT DISTINCT ON (a, b) a, b, c
+FROM (VALUES (1, 2, 3)) t(a, b, c)
+ORDER BY a, c
+
+# ---------------------------------------------------------------------------
+# 4. FETCH FIRST / NEXT [n] ROW[S] ONLY
+# ---------------------------------------------------------------------------
+
+# Default count is 1 when omitted.
+query I
+SELECT n FROM (VALUES (3), (1), (2)) t(n) ORDER BY n FETCH FIRST ROW ONLY
+----
+1
+
+query I
+SELECT n FROM (VALUES (3), (1), (2)) t(n) ORDER BY n FETCH NEXT 2 ROWS ONLY
+----
+1
+2
+
+# OFFSET combined with FETCH NEXT.
+query I
+SELECT n FROM (VALUES (10), (20), (30), (40)) t(n) ORDER BY n OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY
+----
+20
+30
+
+query I
+SELECT n FROM (VALUES (10), (20)) t(n) ORDER BY n FETCH FIRST 0 ROWS ONLY
+----
+
+# Negative FETCH cases: PERCENT, WITH TIES, and combining LIMIT with FETCH.
+statement error InvalidSql
+SELECT n FROM (VALUES (1), (2)) t(n) ORDER BY n FETCH FIRST 50 PERCENT ROWS ONLY
+
+statement error InvalidSql
+SELECT n FROM (VALUES (1), (2)) t(n) ORDER BY n FETCH FIRST 1 ROW WITH TIES
+
+statement error InvalidSql
+SELECT n FROM (VALUES (1), (2)) t(n) ORDER BY n LIMIT 1 FETCH FIRST 1 ROW ONLY

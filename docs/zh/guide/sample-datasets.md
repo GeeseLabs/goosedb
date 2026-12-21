@@ -49,10 +49,10 @@ description: GooseDB 内置只读 sample Catalog（tpch、telemetry、market）�
 无需任何准备工作即可直接查询 `sample.<dataset>.<table>`、调用内置查询过程或使用表函数动态指定 `sf` 与 `seed`：
 
 ```sh
-goose "CALL tpch(6)"
+goose "CALL sample_query('tpch', 6)"
 goose "CALL sample_query('telemetry', 1)"
 goose "CALL sample_query('market', 1)"
-goose "sample://tpch?sf=0.1" "CALL tpch(6)"
+goose "sample://tpch?sf=0.1" "CALL sample_query('tpch', 6)"
 ```
 
 在 SQL 中也可以浏览所有内置查询文本或按需扫描任意比例尺单表：
@@ -60,9 +60,9 @@ goose "sample://tpch?sf=0.1" "CALL tpch(6)"
 ```sql
 SELECT * FROM sample_datasets();
 SELECT dataset, query_nr, title FROM sample_queries('market');
-SELECT query_nr, query FROM tpch_queries() WHERE query_nr = 6;
+SELECT query_nr, query FROM sample_queries('tpch') WHERE query_nr = 6;
 
-SELECT COUNT(*) FROM tpch('lineitem', sf = 0.05);
+SELECT COUNT(*) FROM sample('tpch', 'lineitem', sf = 0.05);
 SELECT symbol, venue FROM sample('market', 'instruments', sf => 0.01, seed => 42) LIMIT 5;
 ```
 
@@ -79,16 +79,16 @@ seed = 42
 catalog = "bench"
 ```
 
-## 物化到本地存储（`CALL dbgen` 与 `CALL load_sample`）
+## 物化到本地存储（`CALL load_sample`）
 
-当你需要测试真实磁盘或对象存储上的 Parquet、Iceberg、CSV、JSONL 或 `.goose` 读写性能时，可使用 `CALL dbgen`（针对 `tpch`）或通用的 `CALL load_sample` 将生成数据物化为物理表，返回 `(table_name, rows, format, bytes, status)` 汇总结果：
+当你需要测试真实磁盘或对象存储上的 Parquet、Iceberg、CSV、JSONL 或 `.goose` 读写性能时，可使用 `CALL load_sample` 将生成数据物化为物理表，返回 `(table_name, rows, format, bytes, status)` 汇总结果：
 
 ```sql
 -- 将 SF0.1 的 TPC-H 八张表写入本地 .goose 数据库
-CALL dbgen(0.1, location = './tpch_sf01.goose');
+CALL load_sample('tpch', 0.1, location = './tpch_sf01.goose');
 
 -- 仅将指定两张表导出为本地 Parquet 文件目录
-CALL dbgen(0.01, tables = ('region', 'nation'), format = 'parquet', location = './out_parquet');
+CALL load_sample('tpch', 0.01, tables = ('region', 'nation'), format = 'parquet', location = './out_parquet');
 
 -- 在本地会话内存中加载临时表（注意：无状态 goose serve 拒绝 temp = true）
 CALL load_sample('telemetry', sf = 0.05, temp = true);

@@ -43,7 +43,7 @@ fn rows(session: &Session, sql: &str) -> Vec<Vec<ScalarValue>> {
 fn binding_errors_locate_the_original_script_after_parameter_substitution() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();
-    let sql = "SELECT 1;\r\n SELECT '市', :value, abs(不存在)";
+    let sql = "SELECT 1;\r\n SELECT '市', $value, abs(不存在)";
     let result = session.query(
         sql,
         &[("value", ScalarValue::Utf8("long parameter value".into()))],
@@ -199,9 +199,9 @@ fn catalog_discovery_across_mounts_and_private_session_tables() {
     let samples = rows(&s, "SHOW SCHEMAS FROM sample");
     assert_eq!(
         samples,
-        ["market", "telemetry", "tpch"].map(|ns| strings(&[ns, "sample"]))
+        ["market", "telemetry", "tpch"].map(|ns| strings(&["sample", ns]))
     );
-    assert!(rows(&s, "SHOW SCHEMAS").contains(&strings(&["default", "main"])));
+    assert!(rows(&s, "SHOW SCHEMAS").contains(&strings(&["main", "default"])));
     assert!(s.query("SHOW NAMESPACES IN missing", &[]).is_err());
     rows(&s, "CREATE TABLE posted AS SELECT 2 AS amount");
     rows(&s, "CREATE TEMP TABLE pending AS SELECT 3 AS amount");
@@ -471,7 +471,7 @@ read_only=false"#,
         "EXPLAIN ANALYZE SELECT * FROM (SELECT * FROM PROD.orders) t WHERE k = ?",
         "SHOW TABLES FROM prod",
         "DESCRIBE prod.orders",
-        "FROM prod.orders WHERE id = :id",
+        "FROM prod.orders WHERE id = $id",
     ] {
         let route = session.remote_route(sql).unwrap().unwrap();
         assert_eq!(route.endpoint, "https://sg.example.com", "{sql}");
@@ -726,14 +726,17 @@ fn parameter_binding_borrows_plain_statements_and_validates_names() {
     ));
     assert!(bind_params_for_test(sql, &[arg.clone(), arg]).is_err());
     assert!(bind_params_for_test(sql, &[("", ScalarValue::Int64(42))]).is_err());
-    for sql in ["SELECT $missing", "SELECT :missing"] {
-        assert!(
-            bind_params_for_test(sql, &[])
-                .unwrap_err()
-                .to_string()
-                .contains("Missing parameter")
-        );
-    }
+    assert!(
+        bind_params_for_test("SELECT $missing", &[])
+            .unwrap_err()
+            .to_string()
+            .contains("Missing parameter")
+    );
+    // Colon-prefixed placeholders are no longer supported SQL parameter syntax.
+    assert!(matches!(
+        bind_params_for_test("SELECT :missing", &[]).unwrap(),
+        std::borrow::Cow::Borrowed("SELECT :missing")
+    ));
     let session = Database::open(":memory:", Default::default())
         .unwrap()
         .session(Default::default())

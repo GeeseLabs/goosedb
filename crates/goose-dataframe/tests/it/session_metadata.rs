@@ -341,7 +341,7 @@ read_only=false"#,
 
     // Write a single Parquet file and an Iceberg v3 table.
     let df_pq_path = dir.join("df_out.parquet");
-    let output = ctx.execute_etl_sql(&format!("COPY (SELECT * FROM sales WHERE yr = 1993) TO '{}' (FORMAT PARQUET, PROFILE 'compact_archive', MODE OVERWRITE)",df_pq_path.display())).unwrap();
+    let output = ctx.execute_etl_sql(&format!("COPY (SELECT * FROM sales WHERE yr = 1993) TO '{}' (FORMAT PARQUET, PROFILE 'compact_archive', OVERWRITE TRUE)",df_pq_path.display())).unwrap();
     let pq_sum = output.sink_summary().unwrap();
 
     assert_eq!(pq_sum.rows_written, 200);
@@ -351,7 +351,7 @@ read_only=false"#,
     let df_ice_dir = dir.join("df_iceberg");
     let output = ctx
         .execute_etl_sql(&format!(
-            "COPY (SELECT * FROM sales WHERE yr = 1993) TO '{}' (FORMAT ICEBERG, MODE OVERWRITE)",
+            "CREATE TABLE df_iceberg USING ICEBERG LOCATION '{}' AS SELECT * FROM sales WHERE yr = 1993",
             df_ice_dir.display()
         ))
         .unwrap();
@@ -363,10 +363,7 @@ read_only=false"#,
 
     // Append a second Iceberg snapshot.
     let output = ctx
-        .execute_etl_sql(&format!(
-            "COPY (SELECT * FROM sales WHERE yr = 1994) TO '{}' (FORMAT ICEBERG, MODE APPEND)",
-            df_ice_dir.display()
-        ))
+        .execute_etl_sql("INSERT INTO df_iceberg SELECT * FROM sales WHERE yr = 1994")
         .unwrap();
     let ice_app = output.sink_summary().unwrap();
 
@@ -394,7 +391,7 @@ read_only=false"#,
     // 2. SessionContext::execute_sql(&self) with COPY (...) TO '<path>' (partitioned!)
     let copy_dir = dir.join("copy_partitioned");
     let copy_sql = format!(
-        "COPY (SELECT id, yr, region, rev FROM sales WHERE yr IN (1993, 1994)) TO '{}' (FORMAT PARQUET, PROFILE 'fast_query', MODE 'overwrite', PARTITION_BY (yr))",
+        "COPY (SELECT id, yr, region, rev FROM sales WHERE yr IN (1993, 1994)) TO '{}' (FORMAT PARQUET, PROFILE 'fast_query', OVERWRITE TRUE, PARTITION_BY (yr))",
         copy_dir.display()
     );
     let copy_out = ctx.fixture_output(&copy_sql).unwrap();
@@ -409,7 +406,7 @@ read_only=false"#,
     //    query!
     let ctas_ice_dir = dir.join("ctas_ice");
     let ctas_sql = format!(
-        "CREATE TABLE etl_ice LOCATION '{}' OPTIONS (FORMAT = 'iceberg', PROFILE = 'balanced') AS SELECT id, yr, region, rev FROM sales WHERE yr = 1993",
+        "CREATE TABLE etl_ice LOCATION '{}' WITH (FORMAT = 'iceberg', PROFILE = 'balanced') AS SELECT id, yr, region, rev FROM sales WHERE yr = 1993",
         ctas_ice_dir.display()
     );
     let ctas_out = ctx.execute_etl_sql(&ctas_sql).unwrap();

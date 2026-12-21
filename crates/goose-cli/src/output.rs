@@ -1895,12 +1895,14 @@ pub fn render_sql_output(
         write_agent_cost_summary(res, shown_rows, total_rows, err)?;
     }
 
-    // With no default catalog SHOW TABLES returns table kinds. A mounted default
-    // returns namespaces, including when the default comes from a remote server.
     if options.terminal
         && options.table_pattern.as_deref() == Some("")
         && res.total_rows == 0
-        && res.schema.fields.iter().any(|field| field.name == "kind")
+        && res
+            .schema
+            .fields
+            .first()
+            .is_some_and(|field| field.name == "table_name")
     {
         out.flush()?;
         writeln!(

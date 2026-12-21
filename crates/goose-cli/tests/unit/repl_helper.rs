@@ -80,12 +80,18 @@ fn completion_uses_context_case_and_the_live_catalog() {
     );
     assert_eq!(replacements(&helper, "sel"), ["select"]);
     assert_eq!(replacements(&helper, "SELECT COAL"), ["COALESCE"]);
-    assert_eq!(replacements(&helper, "CALL DBG"), ["DBGEN"]);
+    assert!(replacements(&helper, "CALL DBG").is_empty());
     assert_eq!(replacements(&helper, "CALL LOAD_S"), ["LOAD_SAMPLE"]);
     assert_eq!(
-        replacements(&helper, "SELECT * FROM TPCH_Q"),
-        ["TPCH_QUERIES"]
+        replacements(&helper, "CALL SAMPLE_Q"),
+        ["SAMPLE_QUERIES", "SAMPLE_QUERY"]
     );
+    assert!(replacements(&helper, "SELECT * FROM TPCH_Q").is_empty());
+    assert_eq!(
+        replacements(&helper, "SELECT * FROM SAMPLE_Q"),
+        ["SAMPLE_QUERIES"]
+    );
+    assert_eq!(replacements(&helper, "SELECT * FROM READ_A"), ["READ_AVRO"]);
     assert_eq!(replacements(&helper, "select coal"), ["coalesce"]);
     assert_eq!(
         replacements(&helper, "SELECT * FROM Cat.M"),

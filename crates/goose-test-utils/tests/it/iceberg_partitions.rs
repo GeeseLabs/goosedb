@@ -57,7 +57,7 @@ pub(super) fn check_transforms(root: &str, credentials: StorageCredentials) {
         "CREATE TABLE events (seq INT, i INT, n BIGINT, d DATE, ts TIMESTAMP, t TIME,
             amount DECIMAL(9,2), label VARCHAR, data BINARY)
          USING ICEBERG LOCATION '{location}' WITH (format_version = 2)
-         PARTITIONED BY (month(d), month(ts), day(d), day(ts),
+         PARTITION BY (month(d), month(ts), day(d), day(ts),
             bucket(31, i), bucket(31, n), bucket(31, d), bucket(31, ts), bucket(31, t),
             bucket(31, amount), bucket(31, label), bucket(31, data),
             truncate(10, i), truncate(10, n), truncate(50, amount),
@@ -219,7 +219,7 @@ pub(super) fn check_transforms(root: &str, credentials: StorageCredentials) {
 
     ctx.execute_etl_sql(&format!(
         "CREATE TABLE copy_events USING ICEBERG LOCATION '{root}/copy_events'
-         PARTITIONED BY (day(ts), bucket(16, i), truncate(2, label))
+         PARTITION BY (day(ts), bucket(16, i), truncate(2, label))
          AS SELECT ts, i, label FROM events"
     ))
     .unwrap();
@@ -268,7 +268,7 @@ fn check_pruning(ctx: &mut SessionContext, root: &str, credentials: &StorageCred
     ctx.execute_etl_sql(&format!(
         r#"CREATE TABLE pruning ("event date" DATE, ts TIMESTAMP, id INT, label VARCHAR)
            USING ICEBERG LOCATION '{location}' WITH (format_version = 2)
-           PARTITIONED BY (month("event date"), day(ts), bucket(31, id), truncate(2, label))"#
+           PARTITION BY (month("event date"), day(ts), bucket(31, id), truncate(2, label))"#
     ))
     .unwrap();
     ctx.execute_etl_sql(
@@ -358,7 +358,7 @@ fn check_hive_values(ctx: &mut SessionContext, root: &str, credentials: &Storage
     let location = format!("{root}/hive_values");
     ctx.execute_etl_sql(&format!(
         "CREATE TABLE hive_values (id INT, label VARCHAR) USING ICEBERG LOCATION '{location}'
-         PARTITIONED BY (identity(label))"
+         PARTITION BY (identity(label))"
     ))
     .unwrap();
     ctx.execute_etl_sql(
@@ -408,7 +408,7 @@ fn explicit_ctas_enforces_not_null_partition_before_publishing() {
     let error = ctx
         .execute_etl_sql(&format!(
             "CREATE TABLE clocks (clock TIME) USING ICEBERG LOCATION '{}'
-             PARTITIONED BY (clock TIME NOT NULL) AS SELECT CAST(NULL AS BIGINT) AS clock",
+             PARTITION BY (clock TIME NOT NULL) AS SELECT CAST(NULL AS BIGINT) AS clock",
             table.display()
         ))
         .unwrap_err();
@@ -427,7 +427,7 @@ fn schema_only_create_keeps_not_null_from_either_declaration() {
         let mut ctx = SessionContext::new();
         ctx.execute_etl_sql(&format!(
             "CREATE TABLE clocks ({column}) USING ICEBERG LOCATION '{}'
-             PARTITIONED BY ({partition})",
+             PARTITION BY ({partition})",
             table.display()
         ))
         .unwrap();
@@ -455,7 +455,7 @@ fn inferred_ctas_enforces_not_null_partition_before_publishing() {
     .unwrap();
     let error = ctx
         .execute_etl_sql(
-            "CREATE TABLE clocks USING ICEBERG PARTITIONED BY (clock TIME NOT NULL)
+            "CREATE TABLE clocks USING ICEBERG PARTITION BY (clock TIME NOT NULL)
              AS SELECT CAST(NULL AS BIGINT) AS clock",
         )
         .unwrap_err();
@@ -465,7 +465,7 @@ fn inferred_ctas_enforces_not_null_partition_before_publishing() {
 
     // A nullable expression can still produce a valid row for a required field.
     ctx.execute_etl_sql(
-        "CREATE TABLE clocks USING ICEBERG PARTITIONED BY (clock TIME NOT NULL)
+        "CREATE TABLE clocks USING ICEBERG PARTITION BY (clock TIME NOT NULL)
          AS SELECT NULLIF(CAST(1 AS BIGINT), CAST(2 AS BIGINT)) AS clock",
     )
     .unwrap();
@@ -483,7 +483,7 @@ fn inferred_ctas_enforces_partition_time_and_rejects_negative_values() {
     let create = |name: &str, value: i64| {
         let path = root.path().join(name);
         format!(
-            "CREATE TABLE {name} USING ICEBERG LOCATION '{}' PARTITIONED BY (clock TIME)
+            "CREATE TABLE {name} USING ICEBERG LOCATION '{}' PARTITION BY (clock TIME)
              AS SELECT CAST({value} AS BIGINT) AS clock",
             path.display()
         )
@@ -600,14 +600,14 @@ fn check_supported_spec_conflict(root: &str) {
     stale
         .execute_etl_sql(&format!(
             "CREATE TABLE changed_buckets (id INT) USING ICEBERG LOCATION '{location}'
-         PARTITIONED BY (bucket(4, id)) AS SELECT 7 AS id"
+         PARTITION BY (bucket(4, id)) AS SELECT 7 AS id"
         ))
         .unwrap();
     let mut current = SessionContext::new();
     current
         .execute_etl_sql(&format!(
             "CREATE OR REPLACE TABLE changed_buckets (id INT) USING ICEBERG LOCATION '{location}'
-         PARTITIONED BY (bucket(8, id)) AS SELECT 8 AS id"
+         PARTITION BY (bucket(8, id)) AS SELECT 8 AS id"
         ))
         .unwrap();
     let metadata = load_metadata(&location, &StorageCredentials::default());
@@ -634,11 +634,7 @@ fn check_supported_spec_conflict(root: &str) {
 fn check_read_only_specs(root: &str) {
     for (name, transform, original_layout) in [
         ("void_spec", "void", ""),
-        (
-            "unknown_spec",
-            "unknown[3]",
-            "PARTITIONED BY (bucket(4, id))",
-        ),
+        ("unknown_spec", "unknown[3]", "PARTITION BY (bucket(4, id))"),
     ] {
         let location = format!("{root}/{name}");
         let mut ctx = SessionContext::new();
@@ -712,7 +708,7 @@ fn unicode_truncate_key_bounds_directory_component_and_explain_shows_transforms(
     let thirty_snow = "雪".repeat(30);
     let ctas = format!(
         "CREATE TABLE uni USING ICEBERG LOCATION '{location}' \
-         PARTITIONED BY (truncate(30, label), bucket(8, id)) \
+         PARTITION BY (truncate(30, label), bucket(8, id)) \
          AS SELECT 1 AS id, '{thirty_snow}' AS label"
     );
     let goose_dataframe::internal::SqlOutput::Explain(plan_text) =

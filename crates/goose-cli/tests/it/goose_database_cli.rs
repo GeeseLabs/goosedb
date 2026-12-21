@@ -55,7 +55,7 @@ fn directory_warehouse_goose_tables_repl_commands_and_scripts_share_storage() {
     let path = warehouse.to_str().unwrap();
     let transcript = pipe(
         &[path, "--format", "jsonl"],
-        "CREATE TABLE t(id BIGINT ENCODING 'for') USING GOOSE WITH (compression = 'lz4', stripe_rows = 2);\nINSERT INTO t VALUES (7);\n.quit\n",
+        "CREATE TABLE t(id BIGINT ENCODING 'for') USING GOOSE WITH (compression = 'lz4', row_group_rows = 2);\nINSERT INTO t VALUES (7);\n.quit\n",
     );
     assert!(transcript.contains("Created table"));
     let script = fixture.0.join("append.sql");
@@ -282,7 +282,12 @@ fn explicit_sql_accepts_the_positional_warehouse_after_options() {
 #[test]
 fn sample_warehouse_and_dbgen_support_positional_query_calls() {
     let sample_uri = "sample://tpch?sf=0.01";
-    let mounted = run(&[sample_uri, "CALL tpch(6)", "--format", "jsonl"]);
+    let mounted = run(&[
+        sample_uri,
+        "CALL sample_query('tpch', 6)",
+        "--format",
+        "jsonl",
+    ]);
     let mounted: Value = serde_json::from_str(&mounted).unwrap();
     assert!(mounted["revenue"].is_number() || mounted["revenue"].is_string());
 
@@ -293,15 +298,20 @@ fn sample_warehouse_and_dbgen_support_positional_query_calls() {
     let loaded = run(&[
         database,
         "-c",
-        "CALL dbgen(sf = 0.01, format = 'goose')",
+        "CALL load_sample('tpch', sf = 0.01, format = 'goose')",
         "--format",
         "jsonl",
     ]);
     assert_eq!(loaded.lines().count(), 8, "{loaded}");
-    let reopened = run(&[database, "CALL tpch(6)", "--format", "jsonl"]);
+    let reopened = run(&[
+        database,
+        "CALL sample_query('tpch', 6)",
+        "--format",
+        "jsonl",
+    ]);
     assert_eq!(serde_json::from_str::<Value>(&reopened).unwrap(), mounted);
 
-    let builtin = run(&["CALL tpch(6)", "--format", "jsonl"]);
+    let builtin = run(&["CALL sample_query('tpch', 6)", "--format", "jsonl"]);
     assert_eq!(serde_json::from_str::<Value>(&builtin).unwrap(), mounted);
 }
 

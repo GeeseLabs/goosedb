@@ -1032,7 +1032,7 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
         fixed_ctx(TS1_MS)
             .execute_etl_sql(&format!(
                 "COPY (SELECT 1::BIGINT AS id, 10::BIGINT AS val) \
-                 TO '{uri}' (FORMAT ICEBERG, MODE 'overwrite')"
+                 TO '{uri}' (FORMAT ICEBERG, OVERWRITE TRUE)"
             ))
             .unwrap();
         let s1 = goose_io::IcebergTableSource::open_location("m1", &uri, None, creds.clone())
@@ -1041,12 +1041,13 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
             .unwrap();
 
         // S2 @ TS2_MS: {(1, 10), (2, 20)}
-        fixed_ctx(TS2_MS)
-            .execute_etl_sql(&format!(
-                "COPY (SELECT 2::BIGINT AS id, 20::BIGINT AS val) \
-                 TO '{uri}' (FORMAT ICEBERG, MODE 'append')"
-            ))
-            .unwrap();
+        {
+            let mut c2 = fixed_ctx(TS2_MS);
+            c2.register_iceberg_location("remote_events", &uri, None, creds.clone())
+                .unwrap();
+            c2.execute_etl_sql("INSERT INTO remote_events SELECT 2::BIGINT AS id, 20::BIGINT AS val")
+                .unwrap();
+        }
         let s2 = goose_io::IcebergTableSource::open_location("m2", &uri, None, creds.clone())
             .unwrap()
             .current_snapshot_id()
@@ -1054,12 +1055,13 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
         assert_ne!(s2, s1);
 
         // S3 @ TS3_MS: {(1, 10), (2, 20), (3, 30)}
-        fixed_ctx(TS3_MS)
-            .execute_etl_sql(&format!(
-                "COPY (SELECT 3::BIGINT AS id, 30::BIGINT AS val) \
-                 TO '{uri}' (FORMAT ICEBERG, MODE 'append')"
-            ))
-            .unwrap();
+        {
+            let mut c3 = fixed_ctx(TS3_MS);
+            c3.register_iceberg_location("remote_events", &uri, None, creds.clone())
+                .unwrap();
+            c3.execute_etl_sql("INSERT INTO remote_events SELECT 3::BIGINT AS id, 30::BIGINT AS val")
+                .unwrap();
+        }
         let s3 = goose_io::IcebergTableSource::open_location("m3", &uri, None, creds.clone())
             .unwrap()
             .current_snapshot_id()
@@ -1224,21 +1226,27 @@ async fn remote_s3_iceberg_metadata_tables_and_maintenance_receipts() {
             .execute_etl_sql(&format!(
                 "COPY (SELECT 1::BIGINT AS id, 'us' AS region, 10::BIGINT AS val \
                        UNION ALL SELECT 2::BIGINT, 'eu', 20::BIGINT) \
-                 TO '{uri}' (FORMAT ICEBERG, MODE 'overwrite', PARTITION_BY (region))"
+                 TO '{uri}' (FORMAT ICEBERG, OVERWRITE TRUE, PARTITION_BY (region))"
             ))
             .unwrap();
-        fixed_ctx(BASE_TS_MS + 20_000)
-            .execute_etl_sql(&format!(
-                "COPY (SELECT 3::BIGINT AS id, 'us' AS region, 30::BIGINT AS val) \
-                 TO '{uri}' (FORMAT ICEBERG, MODE 'append', PARTITION_BY (region))"
-            ))
+        {
+            let mut c2 = fixed_ctx(BASE_TS_MS + 20_000);
+            c2.register_iceberg_location("remote_sales", &uri, None, creds.clone())
+                .unwrap();
+            c2.execute_etl_sql(
+                "INSERT INTO remote_sales SELECT 3::BIGINT AS id, 'us' AS region, 30::BIGINT AS val",
+            )
             .unwrap();
-        fixed_ctx(BASE_TS_MS + 30_000)
-            .execute_etl_sql(&format!(
-                "COPY (SELECT 4::BIGINT AS id, 'eu' AS region, 40::BIGINT AS val) \
-                 TO '{uri}' (FORMAT ICEBERG, MODE 'append', PARTITION_BY (region))"
-            ))
+        }
+        {
+            let mut c3 = fixed_ctx(BASE_TS_MS + 30_000);
+            c3.register_iceberg_location("remote_sales", &uri, None, creds.clone())
+                .unwrap();
+            c3.execute_etl_sql(
+                "INSERT INTO remote_sales SELECT 4::BIGINT AS id, 'eu' AS region, 40::BIGINT AS val",
+            )
             .unwrap();
+        }
 
         let mut ctx = fixed_ctx(BASE_TS_MS + 60_000);
         ctx.register_iceberg_location("remote_sales", &uri, None, creds.clone())

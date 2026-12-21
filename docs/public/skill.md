@@ -83,7 +83,7 @@ To test GooseDB SQL over HTTP against the live read-only TPC-H SF1 (6M-row `line
 ```sh
 curl -sS https://play.goosedb.org/api/v1/jobs \
   -H 'Content-Type: application/json' \
-  -d '{"sql":"CALL tpch(6)","wait_ms":15000}'
+  -d '{"sql":"CALL sample_query('tpch', 6)","wait_ms":15000}'
 ```
 
 ## 3. Agent-Native Workflows

@@ -300,7 +300,7 @@ SELECT CASE WHEN NULL IS DISTINCT FROM TRUE = FALSE THEN 1 ELSE 0 END,
 1 2 1
 
 query TTI
-SELECT PARSE_JSON('[5,6]') ->> 0 + 1, N'naïve', COALESCE(SAFE_CAST('bad' AS BIGINT), 9,)
+SELECT PARSE_JSON('[5,6]') ->> 0 + 1, N'naïve', COALESCE(TRY_CAST('bad' AS BIGINT), 9,)
 ----
 6 naïve 9
 
@@ -359,11 +359,16 @@ SELECT renamed, b FROM (
 ----
 2 7
 
-statement error InvalidSql FETCH is not supported
-SELECT x FROM (VALUES (1)) t(x) FETCH FIRST 1 ROW ONLY
+query I
+SELECT x FROM (VALUES (1),(2)) t(x) ORDER BY x FETCH FIRST 1 ROW ONLY
+----
+1
 
-statement error InvalidSql DISTINCT ON is not supported
-SELECT DISTINCT ON (x) x FROM (VALUES (1)) t(x) ORDER BY x
+query I
+SELECT DISTINCT ON (x) x FROM (VALUES (1),(1),(2)) t(x) ORDER BY x
+----
+1
+2
 
 statement error InvalidSql Row-level DELETE, UPDATE and MERGE are not supported
 DELETE FROM t WHERE a=1

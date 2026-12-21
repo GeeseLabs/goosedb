@@ -34,6 +34,7 @@ mod arrow_batch;
 pub mod arrow_ffi;
 pub mod arrow_ipc;
 pub mod auth;
+pub mod avro_source;
 pub mod aws_credentials;
 mod cached_reader;
 pub mod credentials;
@@ -95,6 +96,7 @@ pub use arrow_ffi::ArrowArrayStream;
 pub use arrow_ffi::ArrowSchema;
 pub use arrow_ffi::export_arrow_stream;
 pub use arrow_ffi::import_arrow_stream;
+pub use avro_source::AvroTableSource;
 pub use bytes::Bytes;
 pub use cached_reader::CachedChunkReader;
 pub use cached_reader::CachedObjectReader;
@@ -359,6 +361,7 @@ pub fn looks_like_data_location_with_registry(name: &str, registry: &FormatRegis
 pub enum BuiltinFileFormat {
     Goose,
     Parquet,
+    Avro,
     Text(Option<TextFormat>),
     Iceberg,
 }
@@ -368,6 +371,7 @@ impl BuiltinFileFormat {
         match name {
             "goose" => Some(Self::Goose),
             "parquet" => Some(Self::Parquet),
+            "avro" => Some(Self::Avro),
             "csv" => Some(Self::Text(Some(TextFormat::Csv))),
             "tsv" => Some(Self::Text(Some(TextFormat::Tsv))),
             "jsonl" | "ndjson" => Some(Self::Text(Some(TextFormat::Jsonl))),
@@ -410,6 +414,12 @@ impl BuiltinFileFormat {
                 parquet_reader::ParquetListing::expand(&[location.to_owned()], &credentials)?
                     .open_shared(name, credentials, options.filename)?
             }
+            Self::Avro => Arc::new(AvroTableSource::open_locations(
+                name,
+                vec![location.to_owned()],
+                credentials,
+                options.filename,
+            )?),
             Self::Text(format) => Arc::new(TextTableSource::open_locations_with_options(
                 name,
                 vec![location.to_owned()],
@@ -475,6 +485,9 @@ pub fn open_any_location_with_registry(
     {
         return open(BuiltinFileFormat::Parquet);
     }
+    if glob_hive::is_avro_extension(clean) {
+        return open(BuiltinFileFormat::Avro);
+    }
     if is_text_data_extension(clean) || text_source::is_stdin_location(trimmed) {
         return open(BuiltinFileFormat::Text(None));
     }
@@ -525,6 +538,7 @@ pub fn open_any_location_with_registry(
         let BuiltinDirectoryFiles {
             text,
             parquet,
+            avro,
             goose,
         } = builtin_directory_files(
             trimmed,
@@ -539,6 +553,13 @@ pub fn open_any_location_with_registry(
                 has_glob_or_dir: true,
             }
             .open_shared(&table_name, credentials, false)?);
+        }
+        if !avro.is_empty() {
+            return Ok(std::sync::Arc::new(AvroTableSource::open_expanded(
+                table_name,
+                avro,
+                credentials,
+            )?));
         }
         if !goose.is_empty() {
             let uris: Vec<String> = goose.into_iter().map(|f| f.uri).collect();
@@ -579,6 +600,7 @@ pub fn open_any_location_with_registry(
 struct BuiltinDirectoryFiles {
     text: Vec<glob_hive::ExpandedFile>,
     parquet: Vec<glob_hive::ExpandedFile>,
+    avro: Vec<glob_hive::ExpandedFile>,
     goose: Vec<glob_hive::ExpandedFile>,
 }
 
@@ -590,7 +612,8 @@ fn builtin_directory_files(
 ) -> exn::Result<BuiltinDirectoryFiles, IoError> {
     let is_data =
         |path: &str| is_supported_data_extension(path) || goose_db::is_goose_location(path);
-    // Plain directory or wildcard glob containing Parquet, Goose, or Text files (incl. Hive k=v/)
+    // Plain directory or wildcard glob containing Parquet, Avro, Goose, or Text files (incl. Hive
+    // k=v/)
     let files = match glob_hive::expand_with_listed_sizes(
         &[trimmed.to_owned()],
         credentials,
@@ -605,6 +628,7 @@ fn builtin_directory_files(
     };
     let mut text = Vec::new();
     let mut parquet = Vec::new();
+    let mut avro = Vec::new();
     let mut goose = Vec::new();
     for f in files {
         let in_metadata_dir = f.scan_root.as_ref().is_some_and(|root| {
@@ -624,6 +648,8 @@ fn builtin_directory_files(
             goose.push(f);
         } else if is_text_data_extension(&f.uri) {
             text.push(f);
+        } else if glob_hive::is_avro_extension(&f.uri) {
+            avro.push(f);
         } else if is_supported_data_extension(&f.uri) {
             parquet.push(f);
         }
@@ -631,6 +657,7 @@ fn builtin_directory_files(
     Ok(BuiltinDirectoryFiles {
         text,
         parquet,
+        avro,
         goose,
     })
 }

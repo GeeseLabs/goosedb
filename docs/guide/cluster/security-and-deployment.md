@@ -66,7 +66,7 @@ JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cl
 
 | Scope | Permitted Operations |
 | --- | --- |
-| `query:read` | Read SQL (`SELECT`, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `CALL tpch` / `sample_query`), `GET /api/v1/tables`, table details, and the caller's own jobs |
+| `query:read` | Read SQL (`SELECT`, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `CALL sample_query`), `GET /api/v1/tables`, table details, and the caller's own jobs |
 | `query:write` | Supported write SQL (`CREATE`, `DROP`, `INSERT`, `COPY`, `REGISTER`, `OPTIMIZE`, `CALL` sample loaders) |
 | `workspace:override` | Supply a non-empty workspace when submitting a job or validating a workspace |
 | `notebook:read` | List and read notebooks and check source versions |

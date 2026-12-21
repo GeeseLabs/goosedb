@@ -54,7 +54,6 @@ pub(crate) struct SampleQueryCall {
 pub(super) fn bind_sample_call(call: &SampleCall) -> exn::Result<BoundSampleCall, SqlError> {
     let args = call.arguments.as_slice();
     let (dataset, rest) = match call.procedure {
-        SampleProcedure::Dbgen | SampleProcedure::Tpch => ("tpch".to_owned(), args),
         SampleProcedure::LoadSample | SampleProcedure::SampleQuery => {
             let (arg, rest) = args.split_first().ok_or_else(|| {
                 SqlError::invalid_sql("Expected sample dataset name").with_span(call.arguments_span)

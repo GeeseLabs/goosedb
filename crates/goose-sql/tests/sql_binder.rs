@@ -100,19 +100,6 @@ fn binding_diagnostics_use_original_expression_ranges() {
             None,
             Some("T0103"),
         ),
-        (
-            "SELECT '雪',\nCAST(1 AS DECIMAL)",
-            "DECIMAL",
-            None,
-            Some("T0107"),
-        ),
-        (
-            "SELECT TRY_CAST(1 AS NUMERIC)",
-            "NUMERIC",
-            None,
-            Some("T0107"),
-        ),
-        ("CREATE TEMP TABLE t (v DEC)", "DEC", None, Some("T0107")),
         ("SELECT abs(\n  \"不存在\")", "\"不存在\"", None, None),
         (
             "CREATE TEMP TABLE x AS\n SELECT abs(缺列)",
@@ -600,16 +587,23 @@ fn test_catalog() -> TestCatalog {
 #[test]
 fn iceberg_properties_survive_ctas_and_reject_duplicates() {
     let catalog = test_catalog();
-    let stmt=sql_to_plan("CREATE TABLE out USING ICEBERG TBLPROPERTIES ('goose.managed_by' = 'team') AS SELECT 1 AS id",&catalog).unwrap();
+    let stmt = sql_to_plan(
+        "CREATE TABLE out USING ICEBERG WITH ('goose.managed_by' = 'team') AS SELECT 1 AS id",
+        &catalog,
+    )
+    .unwrap();
     let (_, spec) = sink(&stmt);
     assert_eq!(
         spec.options.iceberg_table_properties["goose.managed_by"].as_deref(),
         Some("team")
     );
     for sql in [
-        "CREATE TABLE out USING ICEBERG TBLPROPERTIES ('x'='1','x'='2') AS SELECT 1 AS id",
-        "CREATE TABLE out USING PARQUET TBLPROPERTIES ('x'='1') AS SELECT 1 AS id",
-        "CREATE TEMP TABLE out TBLPROPERTIES ('x'='1') AS SELECT 1 AS id",
+        "CREATE TABLE out USING ICEBERG WITH ('x'='1','x'='2') AS SELECT 1 AS id",
+        "CREATE TABLE out USING PARQUET WITH ('x'='1') AS SELECT 1 AS id",
+        "CREATE TEMP TABLE out WITH ('x'='1') AS SELECT 1 AS id",
+        "CREATE TABLE out USING ICEBERG TBLPROPERTIES ('x'='1') AS SELECT 1 AS id",
+        "CREATE TABLE out USING ICEBERG OPTIONS ('x'='1') AS SELECT 1 AS id",
+        "CREATE TABLE out STORED AS ICEBERG AS SELECT 1 AS id",
     ] {
         assert!(sql_to_plan(sql, &catalog).is_err(), "{sql}");
     }
@@ -627,12 +621,6 @@ fn scoped_write_options_use_output_names_and_identifier_quoting() {
         for sql in [
             format!(r#"COPY (SELECT 1 AS "MixedCol") TO 'out.parquet' ({key} = ' DELTA ')"#),
             format!(r#"CREATE TABLE out ("MixedCol" BIGINT) WITH ({key} = ' DELTA ') AS SELECT 1"#),
-            format!(
-                r#"CREATE TABLE out ("MixedCol" BIGINT) OPTIONS ({key} = ' DELTA ') AS SELECT 1"#
-            ),
-            format!(
-                r#"CREATE TABLE out ("MixedCol" BIGINT) TBLPROPERTIES ({key} = ' DELTA ') AS SELECT 1"#
-            ),
         ] {
             let stmt = sql_to_plan(&sql, &catalog).unwrap();
             let (_, spec) = sink(&stmt);
@@ -701,22 +689,24 @@ fn syntax_is_independent_of_catalogs_and_option_support() {
         ("COPY lineitem FROM\n  '  ' (format bcol)", "'  '"),
         ("DESCRIBE\n  ' '", "' '"),
         ("CALL load_sample('dataset?seed=3')", "'dataset?seed=3'"),
-        ("  EXPLAIN CALL dbgen()", "EXPLAIN"),
+        ("  EXPLAIN CALL load_sample('tpch')", "EXPLAIN"),
         ("\nEXPLAIN CREATE TABLE t (x INT)", "EXPLAIN"),
-        ("CALL tpch(0)", "0"),
-        ("CALL tpch()", "()"),
+        ("CALL sample_query('tpch', 0)", "0"),
         ("CALL sample_query()", "()"),
-        ("CALL tpch(1, 3)", "3"),
+        ("CALL sample_query('tpch', 1, 3)", "3"),
         (r#"CREATE TABLE "" (a INT)"#, r#""""#),
         ("CALL sample_query('tpch', 1.25)", "1.25"),
-        ("CREATE TEMP TABLE t (id INT) OPTIONS ()", "OPTIONS ()"),
-        ("CALL dbgen(prefix = 'ok', sf = 1001)", "sf = 1001"),
+        ("CREATE TEMP TABLE t (id INT) WITH ()", "WITH ()"),
+        (
+            "CALL load_sample('tpch', prefix = 'ok', sf = 1001)",
+            "sf = 1001",
+        ),
         (
             "COPY (SELECT '雪') TO 't.parquet' (marker 'x')",
             "marker 'x'",
         ),
         (
-            "CREATE TABLE t (a INT) USING parquet OPTIONS (row_group_rows = 0)",
+            "CREATE TABLE t (a INT) USING parquet WITH (row_group_rows = 0)",
             "row_group_rows = 0",
         ),
         (
@@ -773,8 +763,8 @@ fn syntax_validation_shares_custom_forms_without_catalog_resolution() {
         "SELECT $1::INT + 10 FROM unknown_table",
         "DESCRIBE 'example.csv'",
         "SUMMARIZE SELECT * FROM unknown_table",
-        "EXPLAIN COPY unknown_table TO 'data.parquet' (MODE OVERWRITE)",
-        "CREATE ICEBERG TABLE t LOCATION '/tmp/example' OPTIONS (FORMAT_VERSION 3) AS SELECT * FROM unknown_table",
+        "EXPLAIN COPY unknown_table TO 'data.parquet' (OVERWRITE TRUE)",
+        "CREATE ICEBERG TABLE t LOCATION '/tmp/example' WITH (FORMAT_VERSION 3) AS SELECT * FROM unknown_table",
         "DROP TEMP TABLE t",
     ] {
         validate_sql_syntax(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
@@ -878,14 +868,14 @@ fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
     let catalog = test_catalog();
     for sql in [
         r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' (PARTITION_BY ("Part"))"#,
-        r#"CREATE TABLE parts OPTIONS (PARTITION_BY = "Part") AS SELECT 1 AS "Part", 2 AS "part""#,
+        r#"CREATE TABLE parts WITH (PARTITION_BY = "Part") AS SELECT 1 AS "Part", 2 AS "part""#,
     ] {
         let stmt = sql_to_plan(sql, &catalog).unwrap();
         let (_, spec) = sink(&stmt);
         assert_eq!(spec.partition_by, ["Part"], "{sql}");
     }
     let SqlStatement::CreateTable { partition_by, .. } = sql_to_plan(
-        r#"CREATE TABLE parts ("Part" BIGINT, "part" BIGINT) PARTITIONED BY ("Part" BIGINT)"#,
+        r#"CREATE TABLE parts ("Part" BIGINT, "part" BIGINT) PARTITION BY ("Part" BIGINT)"#,
         &catalog,
     )
     .unwrap() else {
@@ -894,9 +884,9 @@ fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
     assert_eq!(partition_by, ["Part"]);
     for sql in [
         r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' (PARTITION_BY (PART))"#,
-        r#"CREATE TABLE parts OPTIONS (PARTITION_BY = PART) AS SELECT 1 AS "Part", 2 AS "part""#,
-        r#"CREATE TABLE parts ("Part" BIGINT, "part" BIGINT) PARTITIONED BY (PART BIGINT)"#,
-        r#"CREATE TABLE parts PARTITIONED BY (PART BIGINT) AS SELECT 1 AS "Part", 2 AS "part""#,
+        r#"CREATE TABLE parts WITH (PARTITION_BY = PART) AS SELECT 1 AS "Part", 2 AS "part""#,
+        r#"CREATE TABLE parts ("Part" BIGINT, "part" BIGINT) PARTITION BY (PART BIGINT)"#,
+        r#"CREATE TABLE parts PARTITION BY (PART BIGINT) AS SELECT 1 AS "Part", 2 AS "part""#,
     ] {
         let error = sql_to_plan(sql, &catalog).unwrap_err();
         assert_eq!(error.code, ErrorCode::AmbiguousColumn, "{sql}: {error}");
@@ -922,7 +912,7 @@ fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
 fn inferred_ctas_binds_typed_partitions_to_query_output_names() {
     let catalog = test_catalog();
     let statement = sql_to_plan(
-        r#"CREATE TABLE t USING ICEBERG PARTITIONED BY (clock TIME, instant TIMESTAMPTZ)
+        r#"CREATE TABLE t USING ICEBERG PARTITION BY (clock TIME, instant TIMESTAMPTZ)
            AS SELECT TIMESTAMP '1970-01-01 00:00:00' AS instant, CAST(-1 AS BIGINT) AS "Clock""#,
         &catalog,
     )
@@ -958,64 +948,64 @@ fn partition_diagnostics_point_to_the_submitted_expression() {
     };
     let create = |expr: &str| {
         format!(
-            "CREATE TABLE t (id INT, name VARCHAR, d DATE, f FLOAT, b BOOLEAN) USING ICEBERG /* 雪 */\nPARTITIONED BY ({expr})"
+            "CREATE TABLE t (id INT, name VARCHAR, d DATE, f FLOAT, b BOOLEAN) USING ICEBERG /* 雪 */\nPARTITION BY ({expr})"
         )
     };
     check(
-        "CREATE TABLE t (d DATE, d_month INT) USING ICEBERG PARTITIONED BY (month(d))",
+        "CREATE TABLE t (d DATE, d_month INT) USING ICEBERG PARTITION BY (month(d))",
         "month(d)",
         "field 'd_month' conflicts with a schema column",
     );
     check(
-        "CREATE TABLE t USING ICEBERG PARTITIONED BY (clock TIME) AS SELECT 'noon' AS clock",
+        "CREATE TABLE t USING ICEBERG PARTITION BY (clock TIME) AS SELECT 'noon' AS clock",
         "TIME",
         "Conflicting type for partition column 'clock'",
     );
     check(
-        r#"CREATE TABLE t USING ICEBERG PARTITIONED BY ("Clock" TIME, clock BIGINT) AS SELECT CAST(1 AS BIGINT) AS "Clock""#,
+        r#"CREATE TABLE t USING ICEBERG PARTITION BY ("Clock" TIME, clock BIGINT) AS SELECT CAST(1 AS BIGINT) AS "Clock""#,
         "clock",
         "Duplicate partition column 'Clock'",
     );
     check(
-        r#"CREATE TABLE t ("Clock" TIME) USING ICEBERG PARTITIONED BY ("Clock" TIME, clock TIME NOT NULL)"#,
+        r#"CREATE TABLE t ("Clock" TIME) USING ICEBERG PARTITION BY ("Clock" TIME, clock TIME NOT NULL)"#,
         "clock",
         "Duplicate partition column 'Clock'",
     );
     check(
-        r#"CREATE TABLE t ("Clock" TIME) USING ICEBERG PARTITIONED BY ("Clock" TIME, clock TIME NOT NULL) AS SELECT CAST(1 AS BIGINT) AS "Clock""#,
+        r#"CREATE TABLE t ("Clock" TIME) USING ICEBERG PARTITION BY ("Clock" TIME, clock TIME NOT NULL) AS SELECT CAST(1 AS BIGINT) AS "Clock""#,
         "clock",
         "Duplicate partition column 'Clock'",
     );
     for sql in [
-        "CREATE TABLE t (id INT) USING ICEBERG PARTITIONED BY (id INT, ID INT)",
-        "CREATE TABLE t (id INT) USING ICEBERG PARTITIONED BY (id INT, ID INT) AS SELECT 1 AS id",
-        "CREATE TABLE t USING ICEBERG PARTITIONED BY (id BIGINT, ID BIGINT) AS SELECT 1 AS id",
+        "CREATE TABLE t (id INT) USING ICEBERG PARTITION BY (id INT, ID INT)",
+        "CREATE TABLE t (id INT) USING ICEBERG PARTITION BY (id INT, ID INT) AS SELECT 1 AS id",
+        "CREATE TABLE t USING ICEBERG PARTITION BY (id BIGINT, ID BIGINT) AS SELECT 1 AS id",
     ] {
         check(sql, "ID", "Duplicate partition column 'id'");
     }
     for sql in [
-        "CREATE TABLE t (id INT) USING ICEBERG PARTITIONED BY ()",
-        "CREATE TABLE t (id INT) USING ICEBERG PARTITIONED BY () WITH (partition_by = id)",
+        "CREATE TABLE t (id INT) USING ICEBERG PARTITION BY ()",
+        "CREATE TABLE t (id INT) USING ICEBERG PARTITION BY () WITH (partition_by = id)",
     ] {
         check(
             sql,
             "()",
-            "PARTITIONED BY requires at least one partition field",
+            "PARTITION BY requires at least one partition field",
         );
     }
     check(
-        "CREATE TABLE t (id INT) USING ICEBERG PARTITIONED BY (id) WITH (partition_by = id)",
+        "CREATE TABLE t (id INT) USING ICEBERG PARTITION BY (id) WITH (partition_by = id)",
         "partition_by = id",
         "Duplicate CREATE TABLE option 'partition_by'",
     );
     check(
-        "CREATE TABLE t (id INT) USING ICEBERG WITH (partition_by = id) PARTITIONED BY (id)",
+        "CREATE TABLE t (id INT) USING ICEBERG WITH (partition_by = id) PARTITION BY (id)",
         "(id)",
         "Duplicate CREATE TABLE option 'partition_by'",
     );
     for (declared, partition) in [("BIGINT", "TIME"), ("TIMESTAMP", "TIMESTAMPTZ")] {
         check(
-            &format!("CREATE TABLE t (x {declared}) USING ICEBERG PARTITIONED BY (x {partition})"),
+            &format!("CREATE TABLE t (x {declared}) USING ICEBERG PARTITION BY (x {partition})"),
             partition,
             "Conflicting type for partition column 'x'",
         );
@@ -1071,36 +1061,36 @@ fn partition_diagnostics_point_to_the_submitted_expression() {
         check(&create(expr), "missing_col", "not found in table schema");
         check(
             &format!(
-                "CREATE TABLE t USING ICEBERG PARTITIONED BY ({expr}) AS SELECT o_orderkey FROM orders"
+                "CREATE TABLE t USING ICEBERG PARTITION BY ({expr}) AS SELECT o_orderkey FROM orders"
             ),
             "missing_col",
             "not found in query output schema",
         );
     }
     check(
-        r#"CREATE TABLE t (a INT) PARTITIONED BY ("Missing")"#,
+        r#"CREATE TABLE t (a INT) PARTITION BY ("Missing")"#,
         r#""Missing""#,
         "table schema [a]",
     );
     check(
-        "CREATE TABLE t USING PARQUET PARTITIONED BY (bucket(4, id)) AS SELECT 1 AS id",
+        "CREATE TABLE t USING PARQUET PARTITION BY (bucket(4, id)) AS SELECT 1 AS id",
         "bucket(4, id)",
         "require USING ICEBERG",
     );
     check(
-        "CREATE TABLE t USING PARQUET PARTITIONED BY (region, bucket(4, id)) AS SELECT 'a' AS region, 1 AS id",
+        "CREATE TABLE t USING PARQUET PARTITION BY (region, bucket(4, id)) AS SELECT 'a' AS region, 1 AS id",
         "bucket(4, id)",
         "require USING ICEBERG",
     );
     for parts in ["v", "v, bucket(4, id)", "bucket(4, id), v"] {
         check(
-            &format!("CREATE TABLE t (id INT, v VARIANT) USING ICEBERG PARTITIONED BY ({parts})"),
+            &format!("CREATE TABLE t (id INT, v VARIANT) USING ICEBERG PARTITION BY ({parts})"),
             "v",
             "does not support",
         );
     }
     for clause in [
-        "PARTITIONED BY 'missing'",
+        "PARTITION BY 'missing'",
         "WITH (partition_by='id, missing')",
         "WITH (partition_by=('id', 'missing'))",
         "WITH (partition_by='雪,  missing  , id')",
@@ -1208,8 +1198,8 @@ fn copy_and_create_promote_options_only_for_custom_formats() {
     let catalog = custom_catalog();
     for sql in [
         "COPY (SELECT 1 AS n) TO 'fixture.bcol' (marker 'A&B', FORMAT BCOL)",
-        "CREATE TABLE fixture USING BCOL OPTIONS (marker 'A&B') AS SELECT 1 AS n",
-        "CREATE OR REPLACE TABLE fixture STORED AS bcol WITH (marker = 'A&B') AS SELECT 1 AS n",
+        "CREATE TABLE fixture USING BCOL WITH (marker 'A&B') AS SELECT 1 AS n",
+        "CREATE OR REPLACE TABLE fixture USING bcol WITH (marker = 'A&B') AS SELECT 1 AS n",
     ] {
         let stmt = sql_to_plan(sql, &catalog).unwrap();
         let (_, spec) = sink(&stmt);
@@ -1229,7 +1219,7 @@ fn copy_and_create_promote_options_only_for_custom_formats() {
         options,
         ..
     } = sql_to_plan(
-        "CREATE TABLE fixture (n BIGINT) USING bcol OPTIONS (marker 'A&B')",
+        "CREATE TABLE fixture (n BIGINT) USING bcol WITH (marker 'A&B')",
         &catalog,
     )
     .unwrap()
@@ -1251,7 +1241,7 @@ fn copy_and_create_promote_options_only_for_custom_formats() {
             "Unsupported COPY option 'marker'",
         ),
         (
-            "CREATE TABLE fixture USING PARQUET OPTIONS (marker 'x') AS SELECT 1",
+            "CREATE TABLE fixture USING PARQUET WITH (marker 'x') AS SELECT 1",
             "Unsupported CREATE TABLE option 'marker'",
         ),
         (
@@ -1274,7 +1264,7 @@ fn fallback_create_uses_explicit_format_options_over_the_warehouse_default() {
     let mut catalog = custom_catalog();
     catalog.default_format = Some(SinkFormat::Goose);
     let stmt = sql_to_plan(
-        r#"CREATE TABLE fixture OPTIONS ("format" bcol, marker 'kept') AS SELECT 1 AS n"#,
+        r#"CREATE TABLE fixture WITH ("format" bcol, marker 'kept') AS SELECT 1 AS n"#,
         &catalog,
     )
     .unwrap();
@@ -1283,7 +1273,7 @@ fn fallback_create_uses_explicit_format_options_over_the_warehouse_default() {
     assert_eq!(spec.options.format_options.get("marker").unwrap(), "kept");
 
     let stmt = sql_to_plan(
-        "CREATE TABLE fixture OPTIONS (compression format) AS SELECT 1 AS n",
+        "CREATE TABLE fixture WITH (compression format) AS SELECT 1 AS n",
         &catalog,
     )
     .unwrap();
@@ -1296,10 +1286,10 @@ fn fallback_create_uses_explicit_format_options_over_the_warehouse_default() {
 fn create_checks_custom_driver_before_if_not_exists_skips() {
     let catalog = custom_catalog();
     for sql in [
-        "CREATE TABLE IF NOT EXISTS loaded OPTIONS (FORMAT = 'unknown') AS SELECT 1",
-        "CREATE TABLE IF NOT EXISTS loaded OPTIONS (FORMAT unknown) AS SELECT 1",
+        "CREATE TABLE IF NOT EXISTS loaded WITH (FORMAT = 'unknown') AS SELECT 1",
+        "CREATE TABLE IF NOT EXISTS loaded WITH (FORMAT unknown) AS SELECT 1",
         "CREATE TABLE IF NOT EXISTS loaded (n BIGINT) USING unknown",
-        "CREATE TABLE IF NOT EXISTS loaded (n BIGINT) OPTIONS (FORMAT = 'unknown')",
+        "CREATE TABLE IF NOT EXISTS loaded (n BIGINT) WITH (FORMAT = 'unknown')",
     ] {
         let error = sql_to_plan(sql, &catalog).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidSql, "{sql}");
@@ -1331,11 +1321,11 @@ fn create_and_copy_reject_empty_names_and_temp_storage_clauses() {
             "Empty COPY option name",
         ),
         (
-            r#"CREATE TABLE fixture OPTIONS ("" = 'value', FORMAT = 'bcol') AS SELECT 1"#,
+            r#"CREATE TABLE fixture WITH ("" = 'value', FORMAT = 'bcol') AS SELECT 1"#,
             "Empty CREATE TABLE option name",
         ),
         (
-            r#"CREATE TABLE fixture USING bcol OPTIONS ("" 'value') AS SELECT 1"#,
+            r#"CREATE TABLE fixture USING bcol WITH ("" 'value') AS SELECT 1"#,
             "Empty CREATE TABLE option name",
         ),
         (
@@ -1343,15 +1333,15 @@ fn create_and_copy_reject_empty_names_and_temp_storage_clauses() {
             "non-empty table name",
         ),
         (
-            "CREATE TEMP TABLE fixture STORED AS PARQUET AS SELECT 1",
+            "CREATE TEMP TABLE fixture USING PARQUET AS SELECT 1",
             "TEMP tables do not support",
         ),
         (
-            "CREATE TEMP TABLE fixture (n BIGINT) STORED AS ORC",
+            "CREATE TEMP TABLE fixture (n BIGINT) USING ORC",
             "TEMP tables do not support",
         ),
         (
-            "CREATE TEMP TABLE fixture (n BIGINT) STORED AS AVRO",
+            "CREATE TEMP TABLE fixture (n BIGINT) USING AVRO",
             "TEMP tables do not support",
         ),
     ] {
@@ -1401,7 +1391,6 @@ fn copy_from_plans_a_custom_scan_and_appends_to_a_writable_table() {
     for sql in [
         "COPY (SELECT 1) FROM 'fixture.bcol' (FORMAT bcol)",
         "COPY loaded FROM 'fixture.bcol'",
-        "COPY loaded FROM 'fixture.bcol' (FORMAT parquet)",
         "COPY loaded FROM 'fixture.bcol' (FORMAT unknown)",
         "COPY loaded FROM 'fixture.bcol' (FORMAT bcol, URI 'other.bcol')",
         "COPY loaded FROM 'fixture.bcol' (FORMAT bcol, FORMAT bcol)",
@@ -1439,11 +1428,11 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
         ) TO '/tmp/etl_out' (
             FORMAT PARQUET,
             PROFILE 'compact',
-            MODE 'overwrite',
+            OVERWRITE TRUE,
             PARTITION_BY (c_mktsegment),
-            TARGET_ROW_GROUP_BYTES 67108864,
+            ROW_GROUP_SIZE '64MiB',
             TARGET_COLUMN_CHUNK_BYTES 8388608,
-            MAX_FILE_BYTES 134217728,
+            MAX_FILE_SIZE '128MiB',
             ROW_GROUP_ROWS 131072,
             COMPRESSION 'zstd'
         );";
@@ -1477,10 +1466,10 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
     };
     assert!(analyze);
 
-    // 2. CTAS with LOCATION + OPTIONS
+    // 2. CTAS with LOCATION + WITH
     let ctas_sql = "CREATE OR REPLACE TABLE cust_copy
             LOCATION '/tmp/cust_iceberg'
-            OPTIONS (FORMAT = 'iceberg', PROFILE = 'fast_query', PARTITION_BY = 'c_mktsegment')
+            WITH (FORMAT = 'iceberg', PROFILE = 'fast_query', PARTITION_BY = 'c_mktsegment')
             AS SELECT c_custkey, c_mktsegment FROM customer";
     let ctas_stmt = sql_to_plan(ctas_sql, &cat).unwrap();
     let (_, ctas_spec) = sink(&ctas_stmt);
@@ -1552,7 +1541,7 @@ fn test_read_only_guardrail_rejects_etl_writes() {
     // Must strictly reject COPY, CTAS, INSERT, and EXPLAIN-wrapped variants!
     for bad in [
         "COPY (SELECT 1) TO '/tmp/out.parquet'",
-        "COPY (SELECT 1) TO '/tmp/out.parquet' (FORMAT PARQUET, PROFILE 'compact', MODE 'overwrite')",
+        "COPY (SELECT 1) TO '/tmp/out.parquet' (FORMAT PARQUET, PROFILE 'compact', OVERWRITE TRUE)",
         "/* comment */ COPY orders TO '/tmp/orders.parquet'",
         "EXPLAIN COPY (SELECT 1) TO '/tmp/out.parquet'",
         "EXPLAIN ANALYZE COPY (SELECT 1) TO '/tmp/out.parquet' (FORMAT ICEBERG)",
@@ -1576,7 +1565,7 @@ fn test_read_only_guardrail_rejects_etl_writes() {
 fn duplicate_transform_and_empty_partition_options_are_rejected() {
     let cat = test_catalog();
     let dup = "CREATE TABLE t (id BIGINT) LOCATION '/tmp/t' USING ICEBERG \
-               PARTITIONED BY (bucket(8, id), bucket(8, id))";
+               PARTITION BY (bucket(8, id), bucket(8, id))";
     let err = sql_to_plan(dup, &cat).unwrap_err();
     assert!(
         err.to_string()

@@ -112,14 +112,13 @@ async fn anonymous_copy_preserves_remote_iceberg_storage() {
             (bucket, events, "PARQUET, OVERWRITE true", conflict),
             (bucket, events, "CSV, OVERWRITE true", conflict),
             (bucket, events, "JSONL, OVERWRITE true", conflict),
-            (bucket, events, "PARQUET, MODE APPEND", conflict),
-            (bucket, events, "CSV, MODE APPEND", conflict),
-            (bucket, events, "JSONL, MODE APPEND", conflict),
+            (bucket, events, "PARQUET, OVERWRITE false", conflict),
+            (bucket, events, "CSV, OVERWRITE false", conflict),
+            (bucket, events, "JSONL, OVERWRITE false", conflict),
             (bucket, data, "PARQUET, OVERWRITE true", nested),
             (data, data, "PARQUET, OVERWRITE true", nested),
             (bucket, data, "PARQUET, OVERWRITE false", nested),
-            (bucket, data, "PARQUET, MODE APPEND", nested),
-            (extra, extra, "PARQUET, MODE APPEND", nested),
+            (extra, extra, "PARQUET, OVERWRITE true", nested),
             (extra, extra, "PARQUET, OVERWRITE false", nested),
         ] {
             let sql = format!("COPY (SELECT 99 AS id) TO '{target}' (FORMAT {options})");
@@ -228,7 +227,7 @@ async fn mock_s3_remote_warehouse_full_lifecycle_cas_retry_compaction_and_purge(
         // 1. Empty CREATE TABLE defaults to Iceberg v3 under warehouse_location.
         control
             .execute_sql(
-                "CREATE TABLE events (id INT NOT NULL, region VARCHAR, dt DATE) PARTITIONED BY (dt)",
+                "CREATE TABLE events (id INT NOT NULL, region VARCHAR, dt DATE) PARTITION BY (dt)",
                 Some(10),
             )
             .unwrap();
@@ -236,9 +235,7 @@ async fn mock_s3_remote_warehouse_full_lifecycle_cas_retry_compaction_and_purge(
         // 2. SHOW TABLES + DESCRIBE + SHOW COLUMNS.
         let show = control.execute_sql("SHOW TABLES", Some(10)).unwrap();
         assert_eq!(show.total_rows, 1);
-        assert_eq!(show.rows[0][0], json!("events"));
-        assert_eq!(show.rows[0][1], json!("iceberg"));
-        assert_eq!(show.rows[0][2], json!(format!("{warehouse_bg}/events")));
+        assert_eq!(show.rows[0], vec![json!("events"), json!("default")]);
 
         let desc = control.execute_sql("DESCRIBE events", Some(10)).unwrap();
         assert_eq!(desc.total_rows, 3);

@@ -25,7 +25,7 @@ When the first argument is not a subcommand, `goose` defaults to `goose sql`:
 goose "SELECT o_orderstatus, COUNT(*) FROM './orders.parquet' GROUP BY 1"
 goose sql -f report.sql --format markdown
 printf 'id,amount\n1,125\n2,340\n' | goose sql -c "SELECT * FROM read_csv('-')" --format jsonl
-goose --connect http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
+goose --connect http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"
 ```
 
 Local `goose sql` auto-discovers `./Goosefile` or a single TOML, YAML or JSON variant unless `--no-workspace` is passed. Remote runs (`--connect` or `GOOSE_CONNECT`) skip auto-discovery and send `-w` / `GOOSE_WORKSPACE` as a job overlay.
@@ -79,7 +79,7 @@ Submit long-running statements to a coordinator without holding the terminal ope
 
 ```sh
 export GOOSE_CONNECT=http://127.0.0.1:8080 GOOSE_TOKEN=goose-dev-token
-id=$(goose sql --detach "CALL tpch(1)")
+id=$(goose sql --detach "CALL sample_query('tpch', 1)")
 goose job wait "$id"
 goose job result "$id" --format jsonl > result.jsonl
 ```

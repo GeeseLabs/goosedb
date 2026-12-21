@@ -37,7 +37,7 @@ catalog="tpch"
 type="sample"
 dataset="tpch"
 sf=0.01"#;
-const LOAD_TPCH: &str = "CALL dbgen(sf = 0.01)";
+const LOAD_TPCH: &str = "CALL load_sample('tpch', sf = 0.01)";
 
 type QuerySignature = (Vec<FieldDto>, Vec<String>);
 
@@ -83,7 +83,7 @@ fn assert_load_output(output: SqlOutput) {
 fn run_tpch(ctx: &SessionContext, label: &str, expected_workers: &[String]) -> Vec<QuerySignature> {
     (1..=22)
         .map(|number| {
-            let sql = format!("CALL tpch({number})");
+            let sql = format!("CALL sample_query('tpch', {number})");
             let SqlOutput::Rows {
                 schema,
                 batches,
@@ -137,7 +137,8 @@ fn sample_tpch_queries_match_virtual_and_imported_data_in_all_execution_modes() 
 
     let mut local = SessionContext::new();
     let location = goose_dir.to_str().unwrap().replace('\'', "''");
-    let load_goose = format!("CALL dbgen(sf = 0.01, format = 'goose', location = '{location}')");
+    let load_goose =
+        format!("CALL load_sample('tpch', sf = 0.01, format = 'goose', location = '{location}')");
     assert_load_output(local.execute_etl_sql(&load_goose).unwrap());
     let attach_goose_dir = attach_warehouse(&goose_dir);
     let attach_directory = attach_warehouse(&warehouse);
@@ -220,7 +221,7 @@ fn sample_coordinator_commits_durable_and_temp_sinks_and_reports_catalog_kind() 
 
     let import = control
         .execute_sql(
-            "CALL dbgen(sf = 0.02, tables = ('region', 'lineitem'))",
+            "CALL load_sample('tpch', sf = 0.02, tables = ('region', 'lineitem'))",
             Some(10),
         )
         .unwrap();
@@ -249,7 +250,7 @@ fn sample_coordinator_commits_durable_and_temp_sinks_and_reports_catalog_kind() 
     let import = control
         .execute_sql(
             &format!(
-                "CALL dbgen(sf = 0.01, table = 'nation', schema = 'demo', location = '{location}')"
+                "CALL load_sample('tpch', sf = 0.01, table = 'nation', schema = 'demo', location = '{location}')"
             ),
             Some(10),
         )
@@ -311,7 +312,10 @@ fn sample_coordinator_load_after_detaching_virtual_warehouse_uses_temp() {
     let session = control.session_overlay();
     crate::common::edit_workspace(&session, "{}");
     let import = session
-        .execute_sql("CALL dbgen(sf = 0.01, table = 'region')", Some(10))
+        .execute_sql(
+            "CALL load_sample('tpch', sf = 0.01, table = 'region')",
+            Some(10),
+        )
         .unwrap();
     assert_eq!(import.rows[0][4], json!("loaded"));
     let (region, _) = session.describe_catalog_table("region").unwrap();
@@ -331,11 +335,17 @@ fn sample_coordinator_preflights_all_conflicts_before_writing() {
         ..Default::default()
     });
     control
-        .execute_sql("CALL dbgen(sf = 0.01, table = 'nation')", None)
+        .execute_sql(
+            "CALL load_sample('tpch', sf = 0.01, table = 'nation')",
+            None,
+        )
         .unwrap();
 
     let error = control
-        .execute_sql("CALL dbgen(sf = 0.01, tables = ('region', 'nation'))", None)
+        .execute_sql(
+            "CALL load_sample('tpch', sf = 0.01, tables = ('region', 'nation'))",
+            None,
+        )
         .unwrap_err();
     assert!(
         error.message.contains("Table 'nation' already exists"),
@@ -346,7 +356,7 @@ fn sample_coordinator_preflights_all_conflicts_before_writing() {
 
     let report = control
         .execute_sql(
-            "CALL dbgen(sf = 0.01, tables = ('region', 'nation'), if_not_exists = true)",
+            "CALL load_sample('tpch', sf = 0.01, tables = ('region', 'nation'), if_not_exists = true)",
             Some(10),
         )
         .unwrap();
@@ -393,7 +403,7 @@ fn original_tpch_queries_match_independent_answers() {
     )
     .unwrap();
     for number in 1..=22 {
-        let sql = format!("CALL tpch({number})");
+        let sql = format!("CALL sample_query('tpch', {number})");
         let SqlOutput::Rows {
             schema, batches, ..
         } = ctx

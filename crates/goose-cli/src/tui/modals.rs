@@ -403,7 +403,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
         ),
         row(
             "Samples",
-            "SELECT * FROM sample_datasets();   CALL tpch(6);",
+            "SELECT * FROM sample_datasets();   CALL sample_query('tpch', 6);",
         ),
     ];
 

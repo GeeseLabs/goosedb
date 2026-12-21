@@ -18,13 +18,15 @@ use goose_sql::max_positional_parameter;
 use goose_sql::split_sql_statements;
 
 #[test]
-fn array_slice_colons_and_array_literal_parameters_remain_distinct() {
-    let sql = "SELECT [:a, :b][1:stop], v[:stop], arr[(f(:c)):stop], $d";
+fn dollar_named_parameters_bind_while_colon_syntax_is_ignored() {
+    let sql = "SELECT [$a, $b][1:stop], v[:stop], arr[(f($c)):stop], $d, :legacy";
     let bound = bind_named_literals(sql, |s| Ok(format!("bound_{s}"))).unwrap();
     assert_eq!(
         bound,
-        "SELECT [ bound_a ,  bound_b ][1:stop], v[:stop], arr[(f( bound_c )):stop],  bound_d "
+        "SELECT [ bound_a ,  bound_b ][1:stop], v[:stop], arr[(f( bound_c )):stop],  bound_d , :legacy"
     );
+    assert!(goose_sql::validate_sql_syntax("SELECT $a, $1").is_ok());
+    assert!(goose_sql::validate_sql_syntax("SELECT :legacy").is_err());
 }
 
 #[test]

@@ -24,9 +24,9 @@ description: goose 命令行工具的 7 个子命令概览、管道与输出模�
 当第一个参数不是子命令时，`goose` 会自动补入 `sql` 子命令并识别本地 `.goose` 数据库、文件目录、`sample://` 或远端对象存储 URI 简写：
 
 ```sh
-goose "CALL tpch(6)"                                                  # 进程内执行单条 SQL
+goose "CALL sample_query('tpch', 6)"                                                  # 进程内执行单条 SQL
 goose app.goose "SELECT COUNT(*) FROM daily_events"                   # 打开或创建 .goose 数据库后执行
-goose --connect http://127.0.0.1:8080 --token "$TOKEN" "CALL tpch(6)" # 提交至远程 Coordinator
+goose --connect http://127.0.0.1:8080 --token "$TOKEN" "CALL sample_query('tpch', 6)" # 提交至远程 Coordinator
 goose workspace check                  # CI 离线校验 Goosefile
 ```
 
@@ -38,7 +38,7 @@ goose workspace check                  # CI 离线校验 Goosefile
 export GOOSE_CONNECT=http://127.0.0.1:8080
 export GOOSE_TOKEN=goose-dev-token
 
-job_id=$(goose sql --detach "CALL tpch(6)")
+job_id=$(goose sql --detach "CALL sample_query('tpch', 6)")
 goose job wait "$job_id"
 goose job result "$job_id" --format jsonl
 ```

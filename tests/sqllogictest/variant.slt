@@ -558,23 +558,22 @@ FROM (VALUES (false, '{bad')) t(ok, s)
 ----
 NULL skipped
 
-# CAST(utf8 AS JSON/JSONB) parses JSON text (rather than boxing as a string scalar),
+# CAST(utf8 AS JSON) parses JSON text (rather than boxing as a string scalar),
 # TRY_CAST returns NULL on invalid JSON, and Utf8 -> / ->> supports JSONPath expressions.
-query TTTTTT nosort
+query TTTTT nosort
 SELECT VARIANT_TYPEOF(CAST('{"a":1}' AS JSON)),
        CAST('{"a":1}' AS JSON) ->> 'a',
-       CAST('{"a":1}' AS JSONB) ->> '$.a',
        '{"a":1}'::JSON ->> '$.a',
        '{"a":{"b":2}}' ->> '$.a.b',
        TRY_CAST('{not json' AS JSON)
 ----
-object 1 1 1 2 NULL
+object 1 1 2 NULL
 
 statement error InvalidSql
 SELECT CAST('{not json' AS JSON)
 
 statement error InvalidSql
-SELECT CAST('{not json' AS JSONB)
+SELECT CAST('{"a":1}' AS JSONB)
 
 statement error InvalidSql
 SELECT '{not json' ->> '$.a'
@@ -601,7 +600,7 @@ SELECT VARIANT_GET(PARSE_JSON('{"a":1}'), '$."a"b')
 statement error InvalidSql
 SELECT '{"a":1}' ->> '$.'
 
-# Non-Utf8 CAST/TRY_CAST AS JSON/JSONB boxes into Variant without stringifying or failing UTF-8.
+# Non-Utf8 CAST/TRY_CAST AS JSON boxes into Variant without stringifying or failing UTF-8.
 query TTTTTTT nosort
 SELECT VARIANT_TYPEOF(CAST(DATE '2026-01-01' AS JSON)),
        CAST(TRY_CAST(DATE '2026-01-01' AS JSON) AS DATE),

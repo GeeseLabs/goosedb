@@ -243,7 +243,7 @@ Every compressed page must decode to `uncompressed_len` bytes and pass its `PGI1
 
 ## Sizing and scan invariants
 
-Writers target `64 MiB` stripes (`TARGET_STRIPE_BYTES`), `16 MiB` column chunks (`TARGET_COLUMN_CHUNK_BYTES`), `4,096`-row pages (`page_rows`), and `2,048..=131,072` rows per auto-flushed stripe (up to `1,048,576` with explicit `STRIPE_ROWS`). Before allocating decode buffers, scans charge each chunk's `logical_bytes` against `ScanByteBudget` (`max_scan_bytes`) and prune at three levels: catalog stripe zone maps and XXH3-64 Bloom filters, `PGI1` page bounds and `page_dict_mask_spans` bitmaps, and encoded-domain row filters (dictionary masks, FSST byte comparisons, and packed FastLanes/FOR kernels).
+Writers target `64 MiB` stripes (`ROW_GROUP_SIZE`), `16 MiB` column chunks (`TARGET_COLUMN_CHUNK_BYTES`), `4,096`-row pages (`page_rows`), and `2,048..=131,072` rows per auto-flushed stripe (up to `1,048,576` with explicit `ROW_GROUP_ROWS`). Before allocating decode buffers, scans charge each chunk's `logical_bytes` against `ScanByteBudget` (`max_scan_bytes`) and prune at three levels: catalog stripe zone maps and XXH3-64 Bloom filters, `PGI1` page bounds and `page_dict_mask_spans` bitmaps, and encoded-domain row filters (dictionary masks, FSST byte comparisons, and packed FastLanes/FOR kernels).
 
 ## Compatibility corpus
 

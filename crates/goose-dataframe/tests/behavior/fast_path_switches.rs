@@ -47,7 +47,7 @@ fn context(drivers: usize, disabled: FastPathSet) -> SessionContext {
 }
 
 fn run(ctx: &SessionContext, number: i32) -> Rows {
-    let call = format!("CALL tpch({number})");
+    let call = format!("CALL sample_query('tpch', {number})");
     let output = ctx
         .fork()
         .execute_etl_sql(&call)

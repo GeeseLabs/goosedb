@@ -29,7 +29,7 @@ Passing a file path to `connect` or `apply_workspace` resolves local mounts and 
 import pygoose
 
 # One-shot in-memory SQL
-pygoose.sql("CALL tpch(6)").show()
+pygoose.sql("CALL sample_query('tpch', 6)").show()
 
 with pygoose.connect(
     workspace='[defaults]\ntimezone = "UTC"',

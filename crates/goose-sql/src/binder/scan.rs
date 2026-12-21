@@ -1261,6 +1261,7 @@ fn bind_file_table_function(
         "read_json" | "read_ndjson" | "read_jsonl" => "jsonl",
         "read_csv" => "csv",
         "read_tsv" => "tsv",
+        "read_avro" => "avro",
         "iceberg_scan" | "read_iceberg" => "iceberg",
         "iceberg_diff" => "iceberg_diff",
         other => {
@@ -1280,14 +1281,13 @@ fn bind_file_table_function(
                         "read_jsonl",
                         "read_csv",
                         "read_tsv",
+                        "read_avro",
                         "iceberg_scan",
                         "read_iceberg",
                         "iceberg_diff",
                         "range",
                         "generate_series",
-                        "tpch",
                         "sample",
-                        "tpch_queries",
                         "sample_datasets",
                         "sample_queries",
                     ],
@@ -1362,7 +1362,6 @@ fn bind_file_table_function(
             .to_owned()
         };
         let key = match (custom, name.as_str()) {
-            (false, "sep") => "delim",
             (false, "null") => "nullstr",
             (false, "path" | "location") => "uri",
             (false, "snapshot") => "snapshot_id",
@@ -1421,11 +1420,11 @@ fn bind_file_table_function(
                 }
                 options.push((key.to_owned(), count.to_string()));
             }
-            ("csv" | "tsv", "quote" | "delim" | "escape") => {
+            ("csv" | "tsv", "quote" | "delimiter" | "escape") => {
                 let raw = text_option_string(expr, key)?;
                 let value = if raw == r"\\" {
                     "\\"
-                } else if key == "delim" && raw == r"\t" {
+                } else if key == "delimiter" && raw == r"\t" {
                     "\t"
                 } else {
                     raw
@@ -1439,7 +1438,7 @@ fn bind_file_table_function(
             }
             ("csv" | "tsv" | "jsonl", "ignore_errors")
             | ("csv" | "tsv", "header" | "all_varchar" | "null_padding")
-            | ("parquet" | "csv" | "tsv" | "jsonl", "filename") => {
+            | ("parquet" | "avro" | "csv" | "tsv" | "jsonl", "filename") => {
                 let ExprKind::Value(v) = &expr.kind else {
                     exn::bail!(SqlError::invalid_sql(format!("'{key}' requires a boolean")));
                 };

@@ -170,16 +170,16 @@ fn scalar_options_validate_numbers_modes_and_names() {
     let catalog = options_catalog();
     let spec = bind_sink(
         "COPY plain_tbl TO '/tmp/out.goose' (FORMAT GOOSE, TABLE 'events', \
-         ROW_GROUP_ROWS 1024, target_stripe_bytes 4096, max_file_bytes 1, \
-         compression '  ZSTD ', mode ' Append ')",
+         ROW_GROUP_ROWS 1024, row_group_size '4KiB', max_file_size '1MiB', \
+         compression '  ZSTD ', overwrite = true)",
         &catalog,
     );
     assert_eq!(spec.options.row_group_rows, Some(1024));
     assert_eq!(spec.options.target_row_group_bytes, Some(4096));
-    assert_eq!(spec.options.max_file_size_bytes, Some(1));
+    assert_eq!(spec.options.max_file_size_bytes, Some(1 << 20));
     assert_eq!(spec.options.compression.as_deref(), Some("zstd"));
     assert_eq!(spec.options.goose_table.as_deref(), Some("events"));
-    assert_eq!(spec.write_mode, SinkWriteMode::Append);
+    assert_eq!(spec.write_mode, SinkWriteMode::Overwrite);
 
     for (raw, mode) in [
         ("TRUE", SinkWriteMode::Overwrite),
@@ -193,7 +193,7 @@ fn scalar_options_validate_numbers_modes_and_names() {
     }
 
     let ice = bind_sink(
-        "CREATE TABLE ice_out USING ICEBERG WITH (iceberg_version = 3, 'write.format.default' = ' GOOSE ') AS SELECT id FROM plain_tbl",
+        "CREATE TABLE ice_out USING ICEBERG WITH (format_version = 3, 'write.format.default' = ' GOOSE ') AS SELECT id FROM plain_tbl",
         &catalog,
     );
     assert_eq!(ice.options.format_version, Some(3));
@@ -231,8 +231,28 @@ fn scalar_options_validate_numbers_modes_and_names() {
             "OVERWRITE expects true or false",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.parquet' (write_mode 'upsert')",
-            "Unsupported sink write mode 'upsert'",
+            "COPY plain_tbl TO '/tmp/out.parquet' (write_mode 'overwrite')",
+            "Unsupported COPY option 'write_mode'; use 'overwrite'",
+        ),
+        (
+            "COPY plain_tbl TO '/tmp/out.parquet' (mode 'overwrite')",
+            "Unsupported COPY option 'mode'; use 'overwrite'",
+        ),
+        (
+            "COPY plain_tbl TO '/tmp/out.parquet' (max_file_bytes 1024)",
+            "Unsupported COPY option 'max_file_bytes'; use 'max_file_size'",
+        ),
+        (
+            "COPY plain_tbl TO '/tmp/out.parquet' (target_row_group_bytes 4096)",
+            "Unsupported COPY option 'target_row_group_bytes'; use 'row_group_size'",
+        ),
+        (
+            "COPY plain_tbl TO '/tmp/out.parquet' (stripe_rows 1024)",
+            "Unsupported COPY option 'stripe_rows'; use 'row_group_rows'",
+        ),
+        (
+            "CREATE TABLE bad_iv USING ICEBERG WITH (iceberg_version = 3) AS SELECT id FROM plain_tbl",
+            "Unsupported CREATE TABLE option 'iceberg_version'; use 'format_version'",
         ),
         (
             "COPY plain_tbl TO '/tmp/out.parquet' (encoding 'plain')",

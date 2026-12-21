@@ -23,7 +23,13 @@ pub struct Query {
 pub struct QueryModifiers {
     pub order_by: Option<OrderBy>,
     pub limit_clause: Option<LimitClause>,
-    pub fetch: bool,
+    pub fetch: Option<FetchClause>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct FetchClause {
+    pub quantity: Option<Expr>,
+    pub percent: bool,
+    pub with_ties: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct With {

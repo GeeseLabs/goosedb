@@ -3,7 +3,7 @@ The input is GooseDB's deterministic `sample://tpch?sf=0.01` dataset. The GooseD
 To reproduce from the repository root with a fresh output directory, run
 
 ```sh
-cargo run --locked --bin goose -- sql -c "CALL dbgen(0.01, format='parquet', location='./reference_input')"
+cargo run --locked --bin goose -- sql -c "CALL load_sample('tpch', 0.01, format='parquet', location='./reference_input')"
 python3 -m venv /tmp/goose-tpch-reference
 /tmp/goose-tpch-reference/bin/pip install duckdb==1.4.3
 /tmp/goose-tpch-reference/bin/python - <<'PY'

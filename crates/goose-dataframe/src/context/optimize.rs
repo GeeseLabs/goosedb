@@ -95,9 +95,9 @@ impl OptimizeOptions {
         let remove_orphans = read_bool(&mut options, "remove_orphans", all)?;
         let dry_run = read_bool(&mut options, "dry_run", false)?;
         let force_rewrite_all = read_bool(&mut options, "force", false)?;
-        let target_file_size_bytes = read_megabytes(&mut options, "target_file_size_mb")?
+        let target_file_size_bytes = read_byte_size(&mut options, "target_file_size")?
             .unwrap_or(goose_io::iceberg::DEFAULT_COMPACT_TARGET_FILE_BYTES);
-        let min_file_size_bytes = read_megabytes(&mut options, "min_file_size_mb")?
+        let min_file_size_bytes = read_byte_size(&mut options, "min_file_size")?
             .unwrap_or_else(|| (target_file_size_bytes / 2).max(1));
         let profile = options
             .remove("profile")
@@ -117,9 +117,23 @@ impl OptimizeOptions {
             .transpose()
             .map_err(|_| DataFrameError::invalid_sql("Invalid OPTIMIZE retain_last"))?
             .unwrap_or(5);
-        let older_than_secs = read_u64(&mut options, "older_than_secs")?;
-        if !options.is_empty() {
-            exn::bail!(DataFrameError::invalid_sql("Unsupported OPTIMIZE option"));
+        let older_than_secs = read_duration_secs(&mut options, "older_than")?;
+        if let Some((legacy, canonical)) = [
+            ("target_file_size_mb", "target_file_size"),
+            ("min_file_size_mb", "min_file_size"),
+            ("older_than_secs", "older_than"),
+        ]
+        .into_iter()
+        .find(|(k, _)| options.contains_key(*k))
+        {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "Unsupported OPTIMIZE option '{legacy}'; use '{canonical}'"
+            )));
+        }
+        if let Some(unknown) = options.keys().next() {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "Unsupported OPTIMIZE option '{unknown}'"
+            )));
         }
         Ok(Self {
             data,
@@ -175,12 +189,37 @@ fn read_u64(map: &mut ContextOptions, key: &str) -> exn::Result<Option<u64>, Dat
         .transpose()
 }
 
-fn read_megabytes(map: &mut ContextOptions, key: &str) -> exn::Result<Option<u64>, DataFrameError> {
-    read_u64(map, key)?
-        .map(|n| {
-            n.checked_mul(1 << 20).filter(|n| *n > 0).ok_or_else(|| {
-                DataFrameError::invalid_sql(format!("Invalid OPTIMIZE option {key}")).into()
-            })
+fn read_byte_size(map: &mut ContextOptions, key: &str) -> exn::Result<Option<u64>, DataFrameError> {
+    map.remove(key)
+        .map(|value| {
+            let bytes = goose_ir::parse_byte_size(&value).map_err(|e| {
+                DataFrameError::invalid_sql(format!("Invalid OPTIMIZE option {key}: {e}"))
+            })?;
+            if bytes == 0 {
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "OPTIMIZE option {key} must be > 0"
+                )));
+            }
+            Ok(bytes)
+        })
+        .transpose()
+}
+
+fn read_duration_secs(
+    map: &mut ContextOptions,
+    key: &str,
+) -> exn::Result<Option<u64>, DataFrameError> {
+    map.remove(key)
+        .map(|value| {
+            let spec = goose_ir::DurationSpec::parse_secs(&value).map_err(|e| {
+                DataFrameError::invalid_sql(format!("Invalid OPTIMIZE option {key}: {e}"))
+            })?;
+            if !spec.is_whole_secs() {
+                exn::bail!(DataFrameError::invalid_sql(format!(
+                    "OPTIMIZE option {key} requires whole seconds (e.g. '7d', '24h', '30m', '0s')"
+                )));
+            }
+            Ok(spec.as_secs())
         })
         .transpose()
 }

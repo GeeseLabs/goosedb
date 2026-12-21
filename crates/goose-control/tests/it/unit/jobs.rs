@@ -228,7 +228,7 @@ fn failed_jobs_publish_the_original_error_code() {
 #[test]
 fn failed_job_locations_refer_to_the_original_parameterized_script() {
     let control = ControlPlane::new(Default::default());
-    let sql = "SELECT :long;\n SELECT CASE WHEN TRUE THEN 1 ELSE :bad END";
+    let sql = "SELECT $long;\n SELECT CASE WHEN TRUE THEN 1 ELSE $bad END";
     let mut request = JobRequest::sql(sql);
     request
         .params
@@ -249,7 +249,7 @@ fn failed_job_locations_refer_to_the_original_parameterized_script() {
         .unwrap()
         .sql_location
         .unwrap();
-    assert_eq!(&sql[site.primary], ":bad");
+    assert_eq!(&sql[site.primary], "$bad");
     assert_eq!(&sql[site.related.unwrap()], "1");
 }
 
@@ -262,7 +262,7 @@ fn binds_only_parameter_tokens_and_keeps_strings_as_one_value() {
         ("ok".into(), json!(true)),
         ("z".into(), Value::Null),
     ]);
-    let sql = "SELECT 'Qué $s' AS \"col:s\", $s AS name,\n :n AS num, :ok AS ok, :z AS z /* :s */ -- $n\n";
+    let sql = "SELECT 'Qué $s' AS \"col:s\", $s AS name,\n $n AS num, $ok AS ok, $z AS z /* :s */ -- $n\n";
     let bound = bind_params(sql, &params).unwrap();
     assert!(bound.contains("'Qué $s' AS \"col:s\""));
     assert!(bound.contains("/* :s */ -- $n"));
@@ -286,11 +286,11 @@ fn binds_only_parameter_tokens_and_keeps_strings_as_one_value() {
         "😀",
         "",
     ] {
-        let bound = bind_params("SELECT :x", &BTreeMap::from([("x".into(), json!(word))])).unwrap();
+        let bound = bind_params("SELECT $x", &BTreeMap::from([("x".into(), json!(word))])).unwrap();
         assert_eq!(c.execute_sql(&bound, Some(1)).unwrap().rows[0][0], word);
     }
     assert!(bind_params("select $missing", &params).is_err());
-    assert!(bind_params("select :x", &BTreeMap::from([("x".into(), json!([1]))])).is_err());
+    assert!(bind_params("select $x", &BTreeMap::from([("x".into(), json!([1]))])).is_err());
 }
 
 #[test]
