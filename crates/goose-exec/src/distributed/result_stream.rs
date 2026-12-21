@@ -84,19 +84,35 @@ impl ResultChannel {
         }
     }
 
-    fn wait_credit(&mut self, cancelled: &AtomicBool) -> exn::Result<(), DistributedError> {
+    fn wait_credit(
+        &mut self,
+        cancelled: &AtomicBool,
+        shutdown: Option<&AtomicBool>,
+    ) -> exn::Result<(), DistributedError> {
         match self {
-            Self::Tcp(socket) => wait_credit(socket, cancelled),
-            Self::Tunnel(channel) => channel.wait_credit(cancelled),
+            Self::Tcp(socket) => wait_credit(socket, cancelled, shutdown),
+            Self::Tunnel(channel) => channel.wait_credit(cancelled, shutdown),
         }
     }
 }
 
 /// One outstanding packet per root fragment. The response doubles as credit for
 /// its successor, so the worker stops pulling while the consumer processes it.
+#[cfg(feature = "test-utils")]
 pub fn sender(
     channel: ResultChannel,
     cancelled: Arc<AtomicBool>,
+    pool: Arc<MemoryPool>,
+) -> RootOutput {
+    sender_with_shutdown(channel, cancelled, None, pool)
+}
+
+/// Variant of [`sender`] that also observes a worker-wide shutdown flag so
+/// worker shutdown interrupts stalled result credit waits without hanging.
+pub fn sender_with_shutdown(
+    channel: ResultChannel,
+    cancelled: Arc<AtomicBool>,
+    shutdown: Option<Arc<AtomicBool>>,
     pool: Arc<MemoryPool>,
 ) -> RootOutput {
     let channel = Mutex::new(channel);
@@ -148,7 +164,7 @@ pub fn sender(
                 .send_batch(&WireMessage::StageResultBatch {
                     bytes: bytes.into(),
                 })
-                .and_then(|()| channel.wait_credit(&cancelled));
+                .and_then(|()| channel.wait_credit(&cancelled, shutdown.as_deref()));
             if let Err(error) = result {
                 cancelled.store(true, Ordering::Release);
                 return Err(ExecError::from_distributed(error));
@@ -161,9 +177,14 @@ pub fn sender(
 fn wait_credit(
     stream: &mut TcpStream,
     cancelled: &AtomicBool,
+    shutdown: Option<&AtomicBool>,
 ) -> exn::Result<(), DistributedError> {
     loop {
-        if cancelled.load(Ordering::Acquire) || QueryDeadline::current().remaining_ms() == Some(0) {
+        if cancelled.load(Ordering::Acquire)
+            || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire))
+            || QueryDeadline::current().remaining_ms() == Some(0)
+        {
+            let _ = stream.shutdown(Shutdown::Both);
             exn::bail!(DistributedError::cancelled("Root result stream cancelled"));
         }
         stream

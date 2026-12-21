@@ -169,7 +169,7 @@ impl WorkerTunnelDispatcher {
             TUNNEL_FRAME_REPLY => {
                 let target = self.active_streams.lock().get(&call_id).cloned();
                 if let Some(stream) = target {
-                    stream.push(payload.to_vec());
+                    stream.push_slice(payload);
                 }
                 Ok(())
             }
@@ -346,6 +346,8 @@ pub struct WorkerState {
     pub memory: Arc<MemoryPool>,
     active_tasks: AtomicUsize,
     accepting_stages: Mutex<bool>,
+    shutdown: Arc<AtomicBool>,
+    active_result_sockets: Mutex<HashMap<u64, std::net::TcpStream>>,
 }
 
 pub fn shuffle_overlap(root: usize, stage: usize, headroom: usize, reserved: usize) -> usize {
@@ -476,6 +478,23 @@ impl WorkerState {
     pub(crate) fn active_tasks(&self) -> usize {
         self.active_tasks.load(Ordering::Relaxed)
     }
+
+    /// Marks the worker shutting down, cancels active jobs, and closes any in-flight
+    /// root result sockets so blocked credit waits wake immediately before thread join.
+    pub(crate) fn signal_shutdown(&self) {
+        *self.accepting_stages.lock() = false;
+        self.shutdown.store(true, Ordering::Release);
+        self.inbox.cancel_all();
+        let sockets: Vec<std::net::TcpStream> = self
+            .active_result_sockets
+            .lock()
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
+        for sock in sockets {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 impl WorkerNode {
@@ -604,6 +623,8 @@ impl WorkerNode {
             memory,
             active_tasks: AtomicUsize::new(0),
             accepting_stages: Mutex::new(true),
+            shutdown: Arc::clone(&shutdown),
+            active_result_sockets: Mutex::default(),
         });
 
         let handle = match listener {
@@ -664,7 +685,7 @@ impl WorkerNode {
     }
 
     pub fn stop(&mut self) {
-        self.begin_drain();
+        self.state.signal_shutdown();
         self.shutdown.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             h.thread().unpark();
@@ -886,7 +907,7 @@ fn dispatch_worker_request(
             WireMessage::StaticProgress { sample }
         }
         WireMessage::Shutdown => {
-            *state.accepting_stages.lock() = false;
+            state.signal_shutdown();
             shutdown.store(true, Ordering::Release);
             WireMessage::Ack
         }
@@ -1600,9 +1621,35 @@ fn execute_worker_stage(
                 .as_ref()
                 .and_then(|p| p.result_page_inline_threshold_bytes);
             if let Some(socket) = socket {
-                let output = super::super::result_stream::sender(
+                let _result_socket_guard = match &socket {
+                    ResultChannel::Tcp(stream) => stream.try_clone().ok().map(|cloned| {
+                        let id = super::next_distributed_job_id();
+                        state.active_result_sockets.lock().insert(id, cloned);
+                        if state.shutdown.load(Ordering::Acquire)
+                            && let Some(sock) = state.active_result_sockets.lock().remove(&id)
+                        {
+                            let _ = sock.shutdown(std::net::Shutdown::Both);
+                        }
+                        struct LocalSocketGuard<'a> {
+                            sockets: &'a Mutex<HashMap<u64, std::net::TcpStream>>,
+                            id: u64,
+                        }
+                        impl Drop for LocalSocketGuard<'_> {
+                            fn drop(&mut self) {
+                                self.sockets.lock().remove(&self.id);
+                            }
+                        }
+                        LocalSocketGuard {
+                            sockets: &state.active_result_sockets,
+                            id,
+                        }
+                    }),
+                    ResultChannel::Tunnel(_) => None,
+                };
+                let output = super::super::result_stream::sender_with_shutdown(
                     socket,
                     env.cancelled.clone(),
+                    Some(Arc::clone(&state.shutdown)),
                     env.operator_pool.clone(),
                 );
                 let (rows, profile) = crate::engine::execute_to_output(&plan, &ctx, &output)
