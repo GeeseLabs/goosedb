@@ -459,7 +459,7 @@ fn workspace_query_budgets_intersect_the_host_and_ambient_limits() {
     ctx.set_scan_byte_budget_for_test(budget);
     for (requested, expected) in [(200, 100), (50, 50)] {
         let spec = parse_str(
-            &format!("version: 1\nlimits: {{max_scan_bytes: {requested}, max_inflight_reads: 8}}"),
+            &format!("version: 1\nlimits: {{max_scan: {requested}, max_inflight_reads: 8}}"),
             WorkspaceFormat::Yaml,
         )
         .unwrap();

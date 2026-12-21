@@ -86,7 +86,24 @@ struct ResolvedMount {
     focused_file: Option<PathBuf>,
 }
 
-fn resolve_ui_mount(raw_path: Option<PathBuf>) -> exn::Result<ResolvedMount, CliError> {
+fn resolve_ui_mount(
+    raw_path: Option<PathBuf>,
+    raw_catalog: Option<String>,
+) -> exn::Result<ResolvedMount, CliError> {
+    if let Some(catalog) = raw_catalog {
+        if goose_io::is_remote_uri(&catalog) || goose_sample::is_sample_uri(&catalog) {
+            let cwd = std::env::current_dir().map_err(|e| {
+                CliError::invalid_arg(format!("Cannot read current directory: {e}"))
+            })?;
+            let files_root = cwd.canonicalize().unwrap_or(cwd);
+            return Ok(ResolvedMount {
+                files_root,
+                warehouse_location: Some(catalog),
+                focused_file: None,
+            });
+        }
+        return resolve_ui_mount(Some(PathBuf::from(catalog)), None);
+    }
     let target = match raw_path {
         Some(path) => path,
         None => std::env::current_dir()
@@ -217,7 +234,30 @@ fn format_memory_label(bytes: Option<usize>) -> String {
 pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     let file = config::layers::Settings::load(&args.files, false)?.file;
     let resolved = resolve_ui_config(&args, &file)?;
-    let mount = resolve_ui_mount(args.path)?;
+    let mount = resolve_ui_mount(args.path, args.catalog)?;
+    let workspace_arg = args
+        .workspace
+        .or_else(|| config::non_empty_env("GOOSE_WORKSPACE"))
+        .or_else(|| file.server.workspace.clone());
+    let profile_arg = args
+        .profile
+        .or_else(|| config::non_empty_env("GOOSE_PROFILE"));
+    let has_workspace = workspace_arg.is_some();
+    let workspace_spec = if has_workspace {
+        crate::workspace::load_with_profile(
+            workspace_arg.as_deref(),
+            profile_arg.as_deref(),
+            goose_io::workspace::TrustPosture::TrustedHost,
+        )
+        .await?
+    } else {
+        WorkspaceSpec::default()
+    };
+    let notebooks_dir = workspace_arg
+        .as_deref()
+        .filter(|w| !goose_io::is_remote_uri(w))
+        .and_then(|w| Path::new(w).parent())
+        .map(|parent| parent.join("notebooks"));
     let threads = resolved.threads;
     let memory_limit_bytes = resolved.memory_limit_bytes;
     let warehouse_dir = prepare_local_warehouse(mount.warehouse_location.as_deref(), true)?;
@@ -240,11 +280,11 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
         ..Default::default()
     };
     let control = ControlPlane::new(config);
-    if mount.warehouse_location.is_some() {
+    if mount.warehouse_location.is_some() || has_workspace {
         serve::reload_workspace_blocking(
             control.clone(),
             mount.warehouse_location.clone(),
-            WorkspaceSpec::default(),
+            workspace_spec,
         )
         .await?;
     }
@@ -252,6 +292,7 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     let jobs = JobOptions {
         read_only: resolved.read_only,
         scratch_dir: resolved.scratch_dir.clone(),
+        notebooks_dir,
         ..Default::default()
     };
     let control = control

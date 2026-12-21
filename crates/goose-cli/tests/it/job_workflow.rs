@@ -745,7 +745,7 @@ subject = "limited-reader"
 tenant = "team"
 token = "limited-reader-fixture"
 scopes = ["query:read"]
-quota = { max_memory_bytes = 671088640 }
+quota = { max_memory = "640MiB" }
 "#,
     )
     .unwrap();
@@ -918,8 +918,8 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
         "1",
         "--memory-limit",
         "128MiB",
-        "--idle-secs",
-        "30",
+        "--idle-exit-secs",
+        "30s",
         "--format",
         "json",
     ])))

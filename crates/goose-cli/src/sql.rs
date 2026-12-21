@@ -131,14 +131,8 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
                 posture.clone(),
             )
             .await?;
-            let db = Database::open(
-                ":memory:",
-                DatabaseOptions {
-                    workspace: Some(spec),
-                    ..Default::default()
-                },
-            )
-            .map_err(CliError::from_dataframe)?;
+            let db = Database::open(":memory:", DatabaseOptions::new().with_workspace(spec))
+                .map_err(CliError::from_dataframe)?;
             let local = LocalSql::new_with_posture(&db, posture)?;
             local.remote_async(&sql[range.clone()]).await?.ok_or_else(|| {
                 CliError::invalid_arg(
@@ -202,7 +196,9 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     mode.render.show_types = settings.show_types;
     mode.render.max_col_width = settings.max_col_width;
     mode.render.float_digits = settings.float_digits;
-    mode.render.pager = settings.pager;
+    if args.options.max_rows.is_some() {
+        mode.render.max_rows_explicit = true;
+    }
     if let Some(target) = target {
         if crate::profile::capture_path().is_some()
             && script
@@ -455,18 +451,14 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
     cache.cache_dir = cache.cache_dir.map(|path| path.join("sql"));
     spawn_blocking_in_context(move || {
         let global = goose_ir::GlobalContext::current();
-        let db = Database::open(
-            cfg.warehouse.as_deref().unwrap_or(":memory:"),
-            DatabaseOptions {
-                workspace: Some(cfg.spec),
-                scratch_dir,
-                cache_settings: Some(cache),
-                num_threads: Some(num_threads),
-                memory_limit_bytes,
-                ..Default::default()
-            },
-        )
-        .map_err(CliError::from_dataframe)?;
+        let mut db_opts = DatabaseOptions::new()
+            .with_workspace(cfg.spec)
+            .with_cache_settings(cache)
+            .with_num_threads(num_threads);
+        db_opts.scratch_dir = scratch_dir;
+        db_opts.memory_limit_bytes = memory_limit_bytes;
+        let db = Database::open(cfg.warehouse.as_deref().unwrap_or(":memory:"), db_opts)
+            .map_err(CliError::from_dataframe)?;
         let local = LocalSql::new_with_posture(&db, cfg.posture)?;
         local
             .session

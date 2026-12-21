@@ -17,8 +17,8 @@ uri = "./warehouse"
 read_only = false
 
 [limits]
-timeout_ms = 30000
-max_scan_bytes = "2 GiB"
+timeout = "30s"
+max_scan = "2 GiB"
 
 [tables.events]
 uri = "./events.csv"

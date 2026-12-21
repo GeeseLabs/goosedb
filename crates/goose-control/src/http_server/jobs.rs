@@ -41,7 +41,7 @@ fn error(code: u16, message: impl ToString) -> HttpOut {
     let error_code = match code {
         400 | 405 | 406 => goose_ir::ErrorCode::InvalidRequest,
         403 => goose_ir::ErrorCode::AccessDenied,
-        409 => goose_ir::ErrorCode::CasConflict,
+        409 => goose_ir::ErrorCode::Conflict,
         410 => goose_ir::ErrorCode::Expired,
         _ => goose_ir::ErrorCode::Internal,
     };

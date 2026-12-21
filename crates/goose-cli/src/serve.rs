@@ -135,7 +135,7 @@ fn resolve_pool_config(
     if let Some(v) = resolve_duration_secs(
         args.idle_ttl_secs,
         "GOOSE_IDLE_TTL_SECS",
-        file.pool.idle_ttl_secs,
+        file.pool.idle_ttl,
     )? {
         pool.idle_ttl_secs = v.as_secs();
     }
@@ -171,7 +171,7 @@ pub fn resolve_serve_config(
     )?;
     let cors_allow_origins = parse_cors_origins(args, file)?;
     let warehouse = resolve_string(
-        args.catalog.as_deref(),
+        args.effective_catalog(),
         "GOOSE_CATALOG",
         file.server.catalog.as_deref(),
     );
@@ -244,7 +244,7 @@ pub fn resolve_serve_config(
 
     let default_timeout_ms = args
         .default_timeout_secs
-        .or(file.server.default_timeout_secs)
+        .or(file.server.default_timeout)
         .map(|duration| {
             duration
                 .checked_millis()
@@ -270,7 +270,7 @@ pub fn resolve_serve_config(
     let max_cell_input_bytes = resolve_size(
         args.max_cell_input_bytes,
         "GOOSE_MAX_CELL_INPUT_BYTES",
-        file.server.max_cell_input_bytes,
+        file.server.max_cell_input,
     )?
     .map(|b| usize::try_from(b.as_u64()).unwrap_or(usize::MAX));
     if max_cell_input_bytes == Some(0) {
@@ -284,9 +284,8 @@ pub fn resolve_serve_config(
         .or_else(|| config::non_empty_env("GOOSE_NOTEBOOKS_DIR").map(PathBuf::from))
         .or_else(|| file.server.notebooks_dir.clone());
 
-    let drain_timeout =
-        resolve_drain_timeout(args.drain_timeout_secs, file.server.drain_timeout_secs)?;
-    let idle_exit = resolve_idle_exit(args.idle_exit_secs, file.server.idle_exit_secs)?;
+    let drain_timeout = resolve_drain_timeout(args.drain_timeout_secs, file.server.drain_timeout)?;
+    let idle_exit = resolve_idle_exit(args.idle_exit_secs, file.server.idle_exit)?;
     let bearer = config::resolve_bearer_credential(
         args.token.as_deref(),
         args.token_file.as_deref(),

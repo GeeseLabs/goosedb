@@ -16,10 +16,12 @@ pub mod cli {
     pub use crate::cli::Cli;
     pub use crate::cli::Command;
     pub use crate::cli::ConfigFiles;
+    pub use crate::cli::FlockCommand;
     pub use crate::cli::JobCommand;
     pub use crate::cli::OutputFormat;
     pub use crate::cli::ProvisionerKind;
     pub use crate::cli::ShuffleCompressionArg;
+    pub use crate::cli::ShuffleModeArg;
     pub use crate::cli::parse_cli_from;
 }
 pub mod client {
@@ -32,7 +34,6 @@ pub mod config {
     pub use crate::config::ByteSize;
     pub use crate::config::CompletionStyle;
     pub use crate::config::ExpandedMode;
-    pub use crate::config::PagerMode;
     pub use crate::config::ServerConfigFile;
     pub use crate::config::cluster_credentials;
     pub use crate::config::resolve_bool_env;

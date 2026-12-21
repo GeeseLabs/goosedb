@@ -82,38 +82,75 @@ where
         return Cli::try_parse_from(raw);
     }
 
-    // Accept connection and mode flags before an explicit sql subcommand.
+    // Accept connection and mode flags before an explicit subcommand.
     let mut index = 1;
     while let Some(arg) = raw.get(index).and_then(|arg| arg.to_str()) {
         if matches!(
             arg,
-            "--no-config" | "--agent" | "--no-agent" | "--no-header" | "--no-headers"
+            "--no-config"
+                | "--agent"
+                | "--no-agent"
+                | "--no-header"
+                | "--no-headers"
+                | "--timing"
+                | "--no-timing"
+                | "--no-workspace"
+                | "--explain"
+                | "--perf"
+                | "--detach"
+                | "--allow-local-paths"
+                | "--read-only"
+                | "-v"
+                | "--verbose"
         ) {
             index += 1;
         } else if matches!(
             arg,
-            "--connect"
+            "-w" | "--workspace"
+                | "--format"
+                | "--catalog"
+                | "--connect"
                 | "--token"
                 | "--token-file"
                 | "--config"
                 | "--input"
+                | "--param"
                 | "--coordinator-id"
                 | "--max-rows"
                 | "--profile"
+                | "--threads"
+                | "--memory-limit"
+                | "--scratch-dir"
+                | "--cache-dir"
+                | "--cache-disk"
+                | "--cache-memory"
+                | "--tag"
         ) {
             index += 2;
-        } else if [
-            "--connect=",
-            "--token=",
-            "--token-file=",
-            "--config=",
-            "--input=",
-            "--coordinator-id=",
-            "--max-rows=",
-            "--profile=",
-        ]
-        .iter()
-        .any(|flag| arg.starts_with(flag))
+        } else if (arg.starts_with("-w") && arg.len() > 2)
+            || [
+                "--workspace=",
+                "--format=",
+                "--catalog=",
+                "--connect=",
+                "--token=",
+                "--token-file=",
+                "--config=",
+                "--input=",
+                "--param=",
+                "--coordinator-id=",
+                "--max-rows=",
+                "--profile=",
+                "--threads=",
+                "--memory-limit=",
+                "--scratch-dir=",
+                "--cache-dir=",
+                "--cache-disk=",
+                "--cache-memory=",
+                "--tag=",
+            ]
+            .iter()
+            .any(|flag| arg.starts_with(flag))
         {
             index += 1;
         } else {
@@ -126,8 +163,26 @@ where
         .and_then(|arg| arg.to_str())
     {
         let command_len = match subcommand {
-            "sql" | "serve" | "worker" | "job" => 1,
+            "sql" | "serve" | "worker" | "job" | "ui" | "perf" | "inspect" => 1,
             "config" if raw.get(index + 1).is_some_and(|v| v == "show") => 2,
+            "workspace"
+                if raw
+                    .get(index + 1)
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| {
+                        matches!(v, "init" | "check" | "save" | "plan" | "diff" | "schema")
+                    }) =>
+            {
+                2
+            }
+            "flock"
+                if raw
+                    .get(index + 1)
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| matches!(v, "profiles" | "up" | "ls" | "status" | "down")) =>
+            {
+                2
+            }
             _ => 0,
         };
         if command_len > 0 {
@@ -351,9 +406,10 @@ pub enum FlockCommand {
         /// Maximum workers for local elastic scale-out (default 0: coordinator-only pool)
         #[arg(long, default_value_t = 0)]
         max_workers: usize,
-        /// Idle shutdown timeout in seconds (default 300; 0 disables idle auto-exit)
-        #[arg(long, default_value_t = 300)]
-        idle_secs: u64,
+        /// Idle shutdown timeout (default 300s; e.g. 30s, 5m, or integer seconds; 0 disables idle
+        /// auto-exit)
+        #[arg(long, default_value = "300s", value_name = "DURATION")]
+        idle_exit_secs: DurationSecs,
         /// Optional server Goosefile loaded by the coordinator
         #[arg(short = 'w', long, value_name = "PATH_OR_URI")]
         workspace: Option<String>,
@@ -396,7 +452,7 @@ pub enum FlockCommand {
         #[arg(long)]
         max_workers: usize,
         #[arg(long)]
-        idle_secs: u64,
+        idle_exit_secs: u64,
         #[arg(long)]
         state_dir: PathBuf,
         #[arg(long)]
@@ -476,9 +532,11 @@ impl OutputFormat {
 #[serde(rename_all = "kebab-case")]
 pub enum ShuffleModeArg {
     Auto,
-    #[value(name = "direct-tcp")]
+    #[value(name = "direct-tcp", alias = "direct_tcp")]
+    #[serde(alias = "direct_tcp")]
     DirectTcp,
-    #[value(name = "object-store")]
+    #[value(name = "object-store", alias = "object_store")]
+    #[serde(alias = "object_store")]
     ObjectStore,
 }
 
@@ -870,8 +928,17 @@ pub struct SqlArgs {
 #[derive(Debug, Args)]
 pub struct UiArgs {
     /// Local directory or data file to mount in the workbench (defaults to current directory)
-    #[arg(value_name = "PATH")]
+    #[arg(value_name = "PATH", conflicts_with = "catalog")]
     pub path: Option<PathBuf>,
+    /// Local .goose file, local directory, or remote catalog URI to mount in the workbench
+    #[arg(long = "catalog", value_name = "CATALOG", conflicts_with = "path")]
+    pub catalog: Option<String>,
+    /// Read a declarative workspace from a file or URI (env: GOOSE_WORKSPACE)
+    #[arg(short = 'w', long, value_name = "FILE")]
+    pub workspace: Option<String>,
+    /// Select a named workspace profile overlay (env: GOOSE_PROFILE)
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
     /// Loopback TCP port on 127.0.0.1 (defaults to 8080, falling back to a free port)
     #[arg(long, value_name = "PORT")]
     pub port: Option<u16>,
@@ -920,7 +987,15 @@ pub struct ServeArgs {
     /// Optional local .goose file, local directory, or remote catalog URI
     /// to auto-discover on startup and use as the default `CREATE TABLE` location (env:
     /// GOOSE_CATALOG)
-    #[arg(value_name = "CATALOG")]
+    #[arg(
+        help_heading = "Workspace & Data",
+        long = "catalog",
+        value_name = "CATALOG",
+        conflicts_with = "catalog"
+    )]
+    pub catalog_flag: Option<String>,
+    /// Positional catalog path or URI (equivalent to `--catalog <CATALOG>`)
+    #[arg(value_name = "CATALOG", conflicts_with = "catalog_flag")]
     pub catalog: Option<String>,
     /// Permit SQL and API access to all local filesystem paths (env: GOOSE_ALLOW_LOCAL_PATHS).
     #[arg(help_heading = "Workspace & Data", long)]
@@ -1113,6 +1188,12 @@ impl std::fmt::Debug for SqlOptions {
 impl std::fmt::Debug for SqlArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqlArgs").finish_non_exhaustive()
+    }
+}
+
+impl ServeArgs {
+    pub fn effective_catalog(&self) -> Option<&str> {
+        self.catalog_flag.as_deref().or(self.catalog.as_deref())
     }
 }
 

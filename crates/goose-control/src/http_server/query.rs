@@ -31,6 +31,7 @@ use crate::JobLimits;
 use crate::JobRecord;
 use crate::JobRequest;
 use crate::JobState;
+use crate::catalog::sql_type;
 use crate::jobs::PageError;
 use crate::jobs::format::Format;
 
@@ -356,17 +357,4 @@ async fn execute(
         Ok(HttpOut::json(200, &body))
     })
     .await
-}
-
-fn sql_type(name: &str) -> &str {
-    match name {
-        "INT8" => "TINYINT",
-        "INT16" => "SMALLINT",
-        "INT32" => "INTEGER",
-        "INT64" => "BIGINT",
-        "FLOAT32" => "REAL",
-        "FLOAT64" => "DOUBLE",
-        "UTF8" => "VARCHAR",
-        other => other,
-    }
 }

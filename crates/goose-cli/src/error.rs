@@ -225,7 +225,7 @@ impl CliError {
             401 => ErrorCode::AuthRequired,
             403 => ErrorCode::AccessDenied,
             404 => ErrorCode::TableNotFound,
-            409 => ErrorCode::CasConflict,
+            409 => ErrorCode::Conflict,
             410 => ErrorCode::Expired,
             500 => ErrorCode::Internal,
             507 => ErrorCode::MemoryLimitExceeded,

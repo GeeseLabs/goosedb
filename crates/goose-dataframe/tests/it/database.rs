@@ -323,11 +323,11 @@ fn embedded_sessions_share_durable_catalog_and_keep_parameters_and_temp_isolated
 fn read_only_sessions_confine_workspace_and_report_scan_progress() {
     let db = Database::open(":memory:", DatabaseOptions::default()).unwrap();
     let s = db
-        .session(SessionOptions {
-            read_only: true,
-            tenant_id: Some("analytics".into()),
-            ..Default::default()
-        })
+        .session(
+            SessionOptions::new()
+                .with_read_only(true)
+                .with_tenant_id("analytics"),
+        )
         .unwrap();
     assert!(s.query("CREATE TEMP TABLE t AS SELECT 1", &[]).is_err());
     for dsl in [
@@ -649,10 +649,7 @@ read_only=false"#
     );
     assert_eq!(&session.tenant_for_test(), &tenant);
     let other = db
-        .session(SessionOptions {
-            tenant_id: Some("analytics".into()),
-            ..Default::default()
-        })
+        .session(SessionOptions::new().with_tenant_id("analytics"))
         .unwrap();
     assert_eq!(other.tenant_for_test().id(), "analytics");
 }
@@ -669,25 +666,14 @@ fn embedded_open_validates_directory_and_cache_options() {
             ..Default::default()
         },
     ] {
-        assert!(
-            Database::open(
-                "",
-                DatabaseOptions {
-                    cache_settings: Some(settings),
-                    ..Default::default()
-                }
-            )
-            .is_err()
-        );
+        assert!(Database::open("", DatabaseOptions::new().with_cache_settings(settings)).is_err());
     }
     let root = std::env::temp_dir();
     let db = Database::open(
         "",
-        DatabaseOptions {
-            allow_local_paths: false,
-            allowed_local_roots: vec![root.clone()],
-            ..Default::default()
-        },
+        DatabaseOptions::new()
+            .with_allow_local_paths(false)
+            .with_allowed_local_roots(vec![root.clone()]),
     )
     .unwrap();
     assert!(
@@ -698,10 +684,7 @@ fn embedded_open_validates_directory_and_cache_options() {
     );
     let db = Database::open(
         "",
-        DatabaseOptions {
-            allowed_local_roots: vec![root.clone()],
-            ..Default::default()
-        },
+        DatabaseOptions::new().with_allowed_local_roots(vec![root.clone()]),
     )
     .unwrap();
     assert!(
@@ -763,10 +746,7 @@ fn table_budget_follows_catalog_changes() {
     let unlimited = db.session(Default::default()).unwrap();
     assert_eq!(unlimited.remaining_table_bytes_for_test(), None);
     let s = db
-        .session(SessionOptions {
-            memory_limit_bytes: Some(limit),
-            ..Default::default()
-        })
+        .session(SessionOptions::new().with_memory_limit_bytes(limit))
         .unwrap();
     assert_eq!(s.progress().phase, "idle");
     assert_eq!(s.remaining_table_bytes_for_test(), Some(limit));
@@ -788,10 +768,7 @@ fn writable_sessions_inherit_the_database_workspace_posture() {
     for allow_local_paths in [false, true] {
         let db = Database::open(
             ":memory:",
-            DatabaseOptions {
-                allow_local_paths,
-                ..Default::default()
-            },
+            DatabaseOptions::new().with_allow_local_paths(allow_local_paths),
         )
         .unwrap();
         let session = db.session(SessionOptions::default()).unwrap();
@@ -813,14 +790,12 @@ fn instance_cache_records_parquet_hits_and_closes_on_last_handle() {
     std::fs::create_dir_all(&root).unwrap();
     let db = Database::open(
         "",
-        DatabaseOptions {
-            scratch_dir: Some(root.join("scratch")),
-            cache_settings: Some(goose_io::CacheSettings {
+        DatabaseOptions::new()
+            .with_scratch_dir(root.join("scratch"))
+            .with_cache_settings(goose_io::CacheSettings {
                 cache_dir: Some(root.join("scratch").join("cache")),
                 ..Default::default()
             }),
-            ..Default::default()
-        },
     )
     .unwrap();
     let global = db.global_for_test().clone();
@@ -958,14 +933,12 @@ fn database_cache_lifetime_and_query_cancellation_are_instance_local() {
     let open = |name| {
         Database::open(
             "",
-            DatabaseOptions {
-                scratch_dir: Some(dir.join(name)),
-                cache_settings: Some(goose_io::CacheSettings {
+            DatabaseOptions::new()
+                .with_scratch_dir(dir.join(name))
+                .with_cache_settings(goose_io::CacheSettings {
                     cache_dir: Some(dir.join(name).join("cache")),
                     ..Default::default()
                 }),
-                ..Default::default()
-            },
         )
         .unwrap()
     };
@@ -1003,10 +976,7 @@ fn explicit_directory_mount_survives_restricted_workspace_updates() {
     std::fs::write(root.join("orders.csv"), "id\n7\n").unwrap();
     let db = Database::open(
         root.to_str().unwrap(),
-        DatabaseOptions {
-            allowed_local_roots: vec![root.clone()],
-            ..Default::default()
-        },
+        DatabaseOptions::new().with_allowed_local_roots(vec![root.clone()]),
     )
     .unwrap();
     let session = db.session(Default::default()).unwrap();

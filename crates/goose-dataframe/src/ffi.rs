@@ -52,7 +52,7 @@ pub struct GooseDbOptions {
     pub num_threads: usize,
     pub scratch_dir: *const c_char,
     pub workspace_dsl: *const c_char,
-    pub allow_local_paths: c_int,
+    pub disallow_local_paths: c_int,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -66,7 +66,7 @@ pub struct GooseSessionOptions {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GooseProgress {
-    pub struct_size: u32,
+    pub struct_size: usize,
     pub phase: u32,
     pub current_stage: u64,
     pub total_stages: u64,
@@ -207,7 +207,7 @@ unsafe fn options<T: Copy>(
     }
 }
 
-/// Writes a prefix-compatible C output struct whose first field is `struct_size: u32`.
+/// Writes a prefix-compatible C output struct whose first field is `struct_size: usize`.
 ///
 /// # Safety
 /// `out` must be non-null and writable for the caller-declared `struct_size` bytes.
@@ -215,8 +215,8 @@ unsafe fn write_progress_prefix<T: Copy>(out: *mut T, value: T, min_size: usize)
     if out.is_null() {
         return false;
     }
-    // SAFETY: Output progress struct begins with an initialized u32 struct_size.
-    let caller_size = unsafe { out.cast::<u32>().read() } as usize;
+    // SAFETY: Output progress struct begins with an initialized usize struct_size.
+    let caller_size = unsafe { out.cast::<usize>().read() };
     if caller_size < min_size {
         return false;
     }
@@ -225,7 +225,7 @@ unsafe fn write_progress_prefix<T: Copy>(out: *mut T, value: T, min_size: usize)
     // SAFETY: Caller guaranteed caller_size writable bytes at out.
     unsafe {
         ptr::copy_nonoverlapping((&raw const value).cast::<u8>(), out.cast::<u8>(), copy_len);
-        out.cast::<u32>().write(copy_len as u32);
+        out.cast::<usize>().write(copy_len);
         if caller_size > current_size {
             ptr::write_bytes(
                 out.cast::<u8>().add(current_size),
@@ -315,7 +315,7 @@ pub unsafe extern "C" fn goose_db_open(
                 config.num_threads = (opts.num_threads != 0).then_some(opts.num_threads);
                 config.scratch_dir = optional_text(opts.scratch_dir)?.map(Into::into);
                 config.workspace_dsl = optional_text(opts.workspace_dsl)?;
-                config.allow_local_paths = opts.allow_local_paths != 0;
+                config.allow_local_paths = opts.disallow_local_paths == 0;
             }
             let uri = optional_text(uri_or_path)?.unwrap_or_default();
             Ok(GooseDatabase(Database::open(&uri, config)?))
@@ -506,7 +506,7 @@ pub unsafe extern "C" fn goose_session_progress(
                 // session context and may hold the database catalog.
                 let p = s.session.progress_counters();
                 let snapshot = GooseProgress {
-                    struct_size: std::mem::size_of::<GooseProgress>() as u32,
+                    struct_size: std::mem::size_of::<GooseProgress>(),
                     phase: u32::from(p.phase),
                     current_stage: p.current_stage,
                     total_stages: p.total_stages,

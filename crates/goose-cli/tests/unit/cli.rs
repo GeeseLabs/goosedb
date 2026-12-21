@@ -337,3 +337,153 @@ fn bare_goose_enters_sql_repl_and_perf_is_decoupled_from_profile() {
         .is_err()
     );
 }
+
+#[test]
+fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rotation() {
+    // 1. `goose serve --catalog` works and conflicts with positional catalog.
+    let Command::Serve(serve_cat) =
+        parse_cli_from(["goose", "serve", "--catalog", "s3://bucket/wh"])
+            .unwrap()
+            .command
+    else {
+        panic!("expected Serve");
+    };
+    assert_eq!(serve_cat.effective_catalog(), Some("s3://bucket/wh"));
+    assert!(
+        parse_cli_from(["goose", "serve", "--catalog", "./a", "./b"]).is_err(),
+        "both --catalog and positional catalog must conflict"
+    );
+
+    // 2. `--shuffle-mode` accepts both snake_case and kebab-case values.
+    for (raw, expected) in [
+        ("direct-tcp", api::cli::ShuffleModeArg::DirectTcp),
+        ("direct_tcp", api::cli::ShuffleModeArg::DirectTcp),
+        ("object-store", api::cli::ShuffleModeArg::ObjectStore),
+        ("object_store", api::cli::ShuffleModeArg::ObjectStore),
+        ("auto", api::cli::ShuffleModeArg::Auto),
+    ] {
+        let Command::Serve(args) = parse_cli_from(["goose", "serve", "--shuffle-mode", raw])
+            .unwrap()
+            .command
+        else {
+            panic!("expected Serve");
+        };
+        assert_eq!(args.shuffle_mode, Some(expected), "{raw}");
+    }
+
+    // 3. `goose ui` accepts `--catalog` and `-w`/`--workspace`.
+    let Command::Ui(ui_args) = parse_cli_from([
+        "goose",
+        "ui",
+        "--catalog",
+        "sample://tpch",
+        "-w",
+        "Goosefile.toml",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected Ui");
+    };
+    assert_eq!(ui_args.catalog.as_deref(), Some("sample://tpch"));
+    assert_eq!(ui_args.workspace.as_deref(), Some("Goosefile.toml"));
+    assert!(parse_cli_from(["goose", "ui", "--catalog", "./a", "./b"]).is_err());
+
+    // 4. `goose workspace check` and `plan` accept `-w`/`--workspace`.
+    assert!(matches!(
+        parse_cli_from(["goose", "workspace", "check", "-w", "Goosefile.toml"])
+            .unwrap()
+            .command,
+        Command::Workspace(_)
+    ));
+    assert!(matches!(
+        parse_cli_from([
+            "goose",
+            "workspace",
+            "plan",
+            "--workspace",
+            "Goosefile.toml"
+        ])
+        .unwrap()
+        .command,
+        Command::Workspace(_)
+    ));
+
+    // 5. `goose perf` parses `-w <URI>` and `--memory-limit <ByteSize>`.
+    assert!(matches!(
+        parse_cli_from([
+            "goose",
+            "perf",
+            "-w",
+            "s3://bucket/Goosefile.toml",
+            "--memory-limit",
+            "512MiB",
+            "--out",
+            "./cap",
+            "SELECT 1",
+        ])
+        .unwrap()
+        .command,
+        Command::Perf(_)
+    ));
+    assert!(
+        parse_cli_from([
+            "goose",
+            "perf",
+            "--memory-limit",
+            "not-a-size",
+            "--out",
+            "./cap",
+            "SELECT 1",
+        ])
+        .is_err()
+    );
+
+    // 6. `goose flock up` aligns with `serve`'s `--idle-exit-secs` and DurationSpec.
+    let Command::Flock(api::cli::FlockCommand::Up { idle_exit_secs, .. }) =
+        parse_cli_from(["goose", "flock", "up", "dev", "--idle-exit-secs", "5m"])
+            .unwrap()
+            .command
+    else {
+        panic!("expected Flock Up");
+    };
+    assert_eq!(idle_exit_secs.as_secs(), 300);
+    assert!(parse_cli_from(["goose", "flock", "up", "dev", "--idle-secs", "30"]).is_err());
+
+    // 7. Pre-subcommand global flag rotation preserves `-w`, `--format`, `--timing`, etc.
+    let Command::Sql(rot_sql) = parse_cli_from([
+        "goose",
+        "-w",
+        "Goosefile.toml",
+        "--format",
+        "json",
+        "--timing",
+        "sql",
+        "SELECT 1",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected rotated Sql");
+    };
+    assert_eq!(rot_sql.options.workspace.as_deref(), Some("Goosefile.toml"));
+    assert_eq!(rot_sql.options.format, Some(api::cli::OutputFormat::Json));
+    assert!(rot_sql.options.timing);
+    assert_eq!(rot_sql.sql.as_deref(), Some("SELECT 1"));
+
+    let Command::Serve(rot_serve) = parse_cli_from(["goose", "-w", "Goosefile.toml", "serve"])
+        .unwrap()
+        .command
+    else {
+        panic!("expected rotated Serve");
+    };
+    assert_eq!(rot_serve.workspace.as_deref(), Some("Goosefile.toml"));
+
+    let Command::Ui(rot_ui) = parse_cli_from(["goose", "-w", "Goosefile.toml", "ui"])
+        .unwrap()
+        .command
+    else {
+        panic!("expected rotated Ui");
+    };
+    assert_eq!(rot_ui.workspace.as_deref(), Some("Goosefile.toml"));
+}

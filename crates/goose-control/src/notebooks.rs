@@ -870,11 +870,8 @@ pub(crate) async fn route(
     let name = raw_name.to_owned();
 
     let Some(dir) = notebooks_dir else {
-        return HttpOut::error_with_status(
-            404,
-            &ControlError::invalid_sql(
-                "Workspace notebooks directory is not enabled on this server (start with -w Goosefile or --notebooks-dir)",
-            ),
+        return HttpOut::not_found(
+            "Workspace notebooks directory is not enabled on this server (start with -w Goosefile or --notebooks-dir)",
         );
     };
 

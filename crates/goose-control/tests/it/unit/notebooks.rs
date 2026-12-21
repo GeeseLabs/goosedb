@@ -552,7 +552,7 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
         .expect_err("cross-tenant job input must be rejected");
     assert_eq!(err.code, goose_ir::ErrorCode::AccessDenied);
 
-    // Same idempotency_key with different `inputs` -> CasConflict (409).
+    // Same idempotency_key with different `inputs` -> Conflict (409, non-retryable).
     let mut req_idem1 = JobRequest::sql("SELECT * FROM cell_1");
     req_idem1.idempotency_key = Some("nb-idem-1".into());
     req_idem1.inputs.insert("cell_1".into(), ja.job_id);
@@ -572,7 +572,7 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
         .jobs
         .submit(tenant_a, req_idem2)
         .expect_err("changing inputs with same idempotency_key must conflict");
-    assert_eq!(err.code, goose_ir::ErrorCode::CasConflict);
+    assert_eq!(err.code, goose_ir::ErrorCode::Conflict);
 }
 
 #[tokio::test]

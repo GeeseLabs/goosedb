@@ -833,7 +833,7 @@ async fn route_authorized_request(
                 .get("x-goose-coordinator-id")
                 .is_some_and(|v| v != id)
             {
-                return HttpOut::error(&ControlError::cas_conflict(
+                return HttpOut::error(&ControlError::conflict(
                     "Worker pool belongs to another coordinator",
                 ));
             }
@@ -844,7 +844,7 @@ async fn route_authorized_request(
                 .and_then(|pool| pool.provisioning_plan(&control.cluster, id))
             {
                 Some(plan) => HttpOut::json(200, &plan).with_header("Cache-Control", "no-store"),
-                None => HttpOut::error(&ControlError::cas_conflict(
+                None => HttpOut::error(&ControlError::conflict(
                     "Worker pool reconciliation is inactive",
                 )),
             }
@@ -893,10 +893,7 @@ fn request_timeout_ms(req: &ParsedHttpRequest, body: Option<u64>) -> Option<u64>
 
 async fn worker_slots(id: &str, req: &ParsedHttpRequest, control: &ControlPlane) -> HttpOut {
     let Some(worker) = control.cluster.registration_snapshot(id) else {
-        return HttpOut::error(&ControlError::new(
-            goose_ir::ErrorCode::TableNotFound,
-            "Unknown worker",
-        ));
+        return HttpOut::not_found("Unknown worker");
     };
     let after = match req.query.get("after").map(|s| s.parse::<u64>()).transpose() {
         Ok(seq) => seq.unwrap_or(0),
@@ -983,6 +980,7 @@ fn patch_worker(id: &str, body: &[u8], control: &ControlPlane) -> HttpOut {
 fn drain_worker(id: &str, generation: Option<u64>, control: &ControlPlane) -> HttpOut {
     match control.cluster.drain_worker_generation(id, generation) {
         Ok(entry) => HttpOut::json(200, &entry),
+        Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => HttpOut::not_found(&e.message),
         Err(e) => HttpOut::error(&e),
     }
 }

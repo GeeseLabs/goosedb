@@ -362,14 +362,9 @@ pub async fn run(args: Inspect) -> exn::Result<(), CliError> {
         } else {
             None
         };
-        let db = Database::open(
-            ":memory:",
-            DatabaseOptions {
-                workspace: spec,
-                ..Default::default()
-            },
-        )
-        .map_err(CliError::from_dataframe)?;
+        let mut opts = DatabaseOptions::default();
+        opts.workspace = spec;
+        let db = Database::open(":memory:", opts).map_err(CliError::from_dataframe)?;
         let source = if is_remote {
             let quoted = args.target.replace('\'', "''");
             match uri_reader(&args.target) {

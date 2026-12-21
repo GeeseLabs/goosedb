@@ -183,7 +183,7 @@ http = "0.0.0.0:8080"
 workspace = "/etc/goose/Goosefile"
 scratch_dir = "/scratch"
 shuffle_mode = "auto"
-drain_timeout_secs = 25
+drain_timeout = "25s"
 
 [auth]
 cluster_token_file = "/etc/goose-auth/cluster-token"
@@ -200,7 +200,7 @@ cache_disk = "4GiB"
 provisioner = "manual"
 min_workers = 0
 max_workers = 16
-idle_ttl_secs = 120
+idle_ttl = "120s"
 ```
 
 在 Unix 系统上向 `goose serve` 发送 `SIGHUP` 会重新校验 `-w` / `--workspace` 指定的 `Goosefile`，校验通过后原子切换至新配置，不中断正在运行的查询；若新文件校验失败则保留原配置不变。

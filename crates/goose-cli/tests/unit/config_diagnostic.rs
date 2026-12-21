@@ -58,10 +58,7 @@ fn locations_use_key_paths_and_hide_values() {
             "[repl]\nexpanded=true",
             "expected \"auto\", \"on\", or \"off\"",
         ),
-        (
-            "[repl]\npager='always'",
-            "expected \"auto\", \"on\", or \"off\"",
-        ),
+        ("[repl]\npager='always'", "unknown field 'pager'"),
     ] {
         let err = parse(text, path).unwrap_err().to_string();
         assert!(err.contains(want), "{err}");

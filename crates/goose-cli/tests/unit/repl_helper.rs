@@ -267,9 +267,9 @@ fn expanded_terminator_and_context_aware_completion_work() {
     pending.borrow_mut().clear();
 
     assert_eq!(replacements(&helper, ".expanded a"), ["auto"]);
-    assert_eq!(replacements(&helper, ".pager a"), ["auto"]);
+    assert_eq!(replacements(&helper, ".format ma"), ["markdown"]);
+    assert_eq!(replacements(&helper, ".timing o"), ["on", "off"]);
     assert_eq!(replacements(&helper, ".set max_col"), ["max_col_width"]);
-    assert_eq!(replacements(&helper, ".set pager "), ["off", "auto", "on"]);
     assert_eq!(replacements(&helper, ".workspace sh"), ["show"]);
 }
 

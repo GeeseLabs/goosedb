@@ -20,7 +20,7 @@
 int main(int argc, char **argv) {
     assert(argc == 3 && strcmp(goose_version(), GOOSE_VERSION_STRING) == 0);
     GooseDbOptions database_options = {
-        .struct_size = sizeof(GooseDbOptions), .scratch_dir = argv[1], .allow_local_paths = 1,
+        .struct_size = sizeof(GooseDbOptions), .scratch_dir = argv[1],
     };
     const char *diagnostic = "uncleared";
     GooseDatabase *a = goose_db_open(":memory:", &database_options, &diagnostic);

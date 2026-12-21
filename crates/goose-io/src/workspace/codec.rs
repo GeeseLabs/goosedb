@@ -201,7 +201,7 @@ fn stringify_large_byte_sizes_for_toml(value: &mut Value) {
         }
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
-                if key == "max_scan_bytes"
+                if matches!(key.as_str(), "max_scan" | "max_cell_input")
                     && let Some(u) = item.as_u64()
                     && u > i64::MAX as u64
                 {
@@ -369,9 +369,9 @@ pub(super) fn decode_at<T: serde::de::DeserializeOwned>(
         let reason = if message.starts_with("unknown field")
             || message.starts_with("missing field")
             || message.starts_with("duplicate field")
-            || message.starts_with("Invalid max_scan_bytes")
-            || message.starts_with("Invalid max_cell_input_bytes")
-            || message.starts_with("Invalid timeout_ms")
+            || message.starts_with("Invalid max_scan")
+            || message.starts_with("Invalid max_cell_input")
+            || message.starts_with("Invalid timeout")
         {
             &message
         } else {
@@ -472,7 +472,7 @@ pub(super) fn byte_size<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>,
         return Ok(None);
     };
     parse_bsize_value(value).map(Some).ok_or_else(|| {
-        D::Error::custom("Invalid max_scan_bytes, expected bytes or a size such as 50 GiB")
+        D::Error::custom("Invalid max_scan, expected bytes or a size such as 50 GiB")
     })
 }
 
@@ -484,9 +484,7 @@ pub(super) fn byte_size_usize<'de, D: Deserializer<'de>>(de: D) -> Result<Option
         .and_then(|bytes| usize::try_from(bytes).ok())
         .map(Some)
         .ok_or_else(|| {
-            D::Error::custom(
-                "Invalid max_cell_input_bytes, expected bytes or a size such as 128 MiB",
-            )
+            D::Error::custom("Invalid max_cell_input, expected bytes or a size such as 128 MiB")
         })
 }
 
@@ -503,7 +501,7 @@ pub(super) fn duration_ms<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64
     };
     millis.map(Some).ok_or_else(|| {
         D::Error::custom(
-            "Invalid timeout_ms, expected milliseconds or a duration such as 500ms, 30s, or 5m",
+            "Invalid timeout, expected milliseconds or a duration such as 500ms, 30s, or 5m",
         )
     })
 }

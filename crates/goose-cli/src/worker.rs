@@ -82,9 +82,8 @@ pub fn resolve_worker_config(
             "1" | "true" | "yes" | "on"
         )
     });
-    let idle_exit = resolve_idle_exit(args.idle_exit_secs, file.server.idle_exit_secs)?;
-    let drain_timeout =
-        resolve_drain_timeout(args.drain_timeout_secs, file.server.drain_timeout_secs)?;
+    let idle_exit = resolve_idle_exit(args.idle_exit_secs, file.server.idle_exit)?;
+    let drain_timeout = resolve_drain_timeout(args.drain_timeout_secs, file.server.drain_timeout)?;
 
     Ok(ResolvedWorkerConfig {
         scratch_dir,

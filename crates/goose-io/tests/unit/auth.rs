@@ -55,7 +55,7 @@ async fn signed_claims_validate_time_audience_issuer_and_scope() {
         .unix_micros((now * 1_000_000) as i64)
         .build();
     let _clock = clock.enter();
-    let claims = serde_json::json!({"iss":"issuer","aud":["goose"],"exp":now+300,"sub":"reader","organization":"alpha","scp":["query:read"],"quota":{"max_scan_bytes":100}});
+    let claims = serde_json::json!({"iss":"issuer","aud":["goose"],"exp":now+300,"sub":"reader","organization":"alpha","scp":["query:read"],"quota":{"max_scan":"100B","max_memory":"512MiB","max_timeout":"30s"}});
     let sign = |claims: &Value| {
         let data = format!(
             "{}.{}",

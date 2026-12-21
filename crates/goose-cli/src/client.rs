@@ -442,19 +442,20 @@ impl Remote {
 
     fn scan_progress(p: &Value) -> goose_dataframe::ExecutionProgressSnapshot {
         let n = |key: &str| p[key].as_u64().unwrap_or(0);
-        goose_dataframe::ExecutionProgressSnapshot {
-            cpu: p["cpu_ns"].as_u64().zip(p["cpu_capacity"].as_u64()),
-            phase: p["phase"].as_str().unwrap_or("running").to_owned(),
-            current_stage: n("current_stage"),
-            total_stages: n("total_stages"),
-            splits_done: n("splits_done"),
-            splits_total: n("splits_total"),
-            rows_scanned: n("rows_scanned"),
-            bytes_scanned: n("bytes_scanned"),
-            spilled_bytes: n("spilled_bytes"),
-            completed_scan_bytes: n("completed_scan_bytes"),
-            planned_scan_bytes: p["planned_scan_bytes"].as_u64(),
-        }
+        let mut snap = goose_dataframe::ExecutionProgressSnapshot::new(
+            p["phase"].as_str().unwrap_or("running").to_owned(),
+        );
+        snap.cpu = p["cpu_ns"].as_u64().zip(p["cpu_capacity"].as_u64());
+        snap.current_stage = n("current_stage");
+        snap.total_stages = n("total_stages");
+        snap.splits_done = n("splits_done");
+        snap.splits_total = n("splits_total");
+        snap.rows_scanned = n("rows_scanned");
+        snap.bytes_scanned = n("bytes_scanned");
+        snap.spilled_bytes = n("spilled_bytes");
+        snap.completed_scan_bytes = n("completed_scan_bytes");
+        snap.planned_scan_bytes = p["planned_scan_bytes"].as_u64();
+        snap
     }
 
     async fn wait_with_progress(

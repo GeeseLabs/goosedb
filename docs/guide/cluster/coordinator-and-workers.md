@@ -131,7 +131,7 @@ http = "0.0.0.0:8080"
 workspace = "/etc/goose/Goosefile"
 scratch_dir = "/scratch"
 shuffle_mode = "auto"
-drain_timeout_secs = 25
+drain_timeout = "25s"
 
 [auth]
 cluster_token_file = "/etc/goose-auth/cluster-token"
@@ -147,7 +147,7 @@ cache_disk = "4GiB"
 provisioner = "manual"
 min_workers = 0
 max_workers = 16
-idle_ttl_secs = 120
+idle_ttl = "120s"
 ```
 
 - **Atomic `Goosefile` reload**: Sending `SIGHUP` to `goose serve` on Unix re-validates `-w` / `workspace` and swaps mounts and secrets atomically for new jobs while in-flight queries finish undisturbed.

@@ -117,7 +117,7 @@ List recommended physical Flock profiles (`dev`, `small`, `medium`, `large`) alo
 ```sh
 goose flock profiles
 goose flock profiles --profile dev --max-workers 1 --format json
-goose flock up analytics --profile dev --idle-secs 300 --format json
+goose flock up analytics --profile dev --idle-exit-secs 5m --format json
 goose --connect flock://analytics "SELECT 42"
 ```
 
@@ -129,7 +129,7 @@ goose --connect flock://analytics "SELECT 42"
 | --- | --- | --- | --- | --- |
 | `--http <HOST:PORT>` | `--listen`, `--bind` / `GOOSE_HTTP_ADDR` | `[server].http` | `127.0.0.1:8080` | HTTP listener address for `/api/v1/*`, `/metrics`, and the Web Console. |
 | `--workspace <FILE>` | `-w` / `GOOSE_WORKSPACE` | `[server].workspace` | none | Baseline `Goosefile` (`SIGHUP` reloads atomically on Unix). |
-| `[CATALOG]` | `GOOSE_CATALOG` | `[server].catalog` | none | Baseline catalog path or URI. |
+| `--catalog <CATALOG>` / `[CATALOG]` | `GOOSE_CATALOG` | `[server].catalog` | none | Baseline catalog path or URI. |
 | `--token <TOKEN>` / `--token-file <PATH>` | `GOOSE_TOKEN` / `GOOSE_TOKEN_FILE` | `[auth].token_file` | none | Static client Bearer credential. |
 | `--cluster-token-file <PATH>` | `GOOSE_CLUSTER_TOKEN_FILE` | `[auth].cluster_token_file` | Falls back to single static `--token*` | Shared secret authenticating `/api/v1/internal/worker/*` and direct TCP shuffle. |
 | `--dev-token` | — | — | `false` | Generate a one-time 256-bit Bearer token and print it to `stderr`. |
@@ -137,17 +137,17 @@ goose --connect flock://analytics "SELECT 42"
 | `--allow-local-paths` | `GOOSE_ALLOW_LOCAL_PATHS` | `[server].allow_local_paths` | `false` | Permit local filesystem reads outside declared mounts. |
 | `--read-only` | `GOOSE_READ_ONLY` | `[server].read_only` | `false` | Restrict SQL and API access to read-only queries and disable client workspace/notebook writes. |
 | `--cors-allow-origin <ORIGIN>` | `GOOSE_CORS_ALLOW_ORIGIN` | `[server].cors_allow_origins` | `[]` | Allowed cross-origin browser origins (repeatable). |
-| `--shuffle-mode <MODE>` | `GOOSE_SHUFFLE_MODE` | `[server].shuffle_mode` | `auto` | Distributed shuffle transport: `auto` (`direct-tcp` when all workers expose direct TCP, `object-store` automatically for multi-worker tunnel pools), `direct-tcp`, or `object-store`. |
+| `--shuffle-mode <MODE>` | `GOOSE_SHUFFLE_MODE` | `[server].shuffle_mode` | `auto` | Distributed shuffle transport: `auto` (`direct-tcp` when all workers expose direct TCP, `object-store` automatically for multi-worker tunnel pools), `direct-tcp`/`direct_tcp`, or `object-store`/`object_store`. |
 | `--shuffle-uri <URI>` | `GOOSE_SHUFFLE_URI` | `[server].shuffle_uri` | `<warehouse>/_goose_shuffle` (remote warehouse) | Remote object-store URI for `object-store` shuffle mode (local paths are rejected; use `--scratch-dir` for local spill and cache). |
-| `--default-timeout-secs <N>` | — | `[server].default_timeout_secs` | none | Default per-job execution deadline in seconds. |
+| `--default-timeout-secs <DURATION>` | — | `[server].default_timeout` | none | Default per-job execution deadline (e.g. `30s`, `5m`, or integer seconds). |
 | `--default-max-scan <SIZE>` | `GOOSE_DEFAULT_MAX_SCAN` | `[server].default_max_scan` | none | Default per-job scan byte budget. |
 | `--auto-compact` | — | `[server].auto_compact` | `false` | Enable background maintenance checks on writable mounts. |
-| `--drain-timeout-secs <N>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `[server].drain_timeout_secs` | `25` | Grace window for in-flight jobs on `SIGTERM`. |
-| `--idle-exit-secs <N>` | `GOOSE_IDLE_EXIT_SECS` | `[server].idle_exit_secs` | none | Exit cleanly after `N` idle seconds with zero active jobs. |
+| `--drain-timeout-secs <DURATION>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `[server].drain_timeout` | `25s` | Grace window for in-flight jobs on `SIGTERM`. |
+| `--idle-exit-secs <DURATION>` | `GOOSE_IDLE_EXIT_SECS` | `[server].idle_exit` | none | Exit cleanly after being idle with zero active jobs for this duration. |
 | `--provisioner <KIND>` | `GOOSE_PROVISIONER` | `[pool].provisioner` | `manual` | Worker scaling backend (`manual` or `webhook`). |
 | `--no-prewarm` | — | — | `false` | Suppress speculative worker starts for cold queries that execute on the coordinator. Sized local Flocks enable this flag. |
 | `--min-workers <N>` / `--max-workers <N>` | `GOOSE_MIN_WORKERS` / `GOOSE_MAX_WORKERS` | `[pool].min_workers` / `max_workers` | `0` / `16` | Desired worker pool bounds for autoscaling. |
-| `--idle-ttl-secs <N>` | `GOOSE_IDLE_TTL_SECS` | `[pool].idle_ttl_secs` | `120` | Worker idle TTL before scale-in drain recommendation. |
+| `--idle-ttl-secs <DURATION>` | `GOOSE_IDLE_TTL_SECS` | `[pool].idle_ttl` | `120s` | Worker idle TTL before scale-in drain recommendation. |
 | `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | `[pool].max_local_scan` | Unset | Require a worker lease when the estimated scan exceeds this size, including on cold pools and after provisioning timeouts. |
 | `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` | Estimated scan bytes above which queries fan out across workers. |
 
@@ -186,7 +186,7 @@ goose perf export ./capture-dir --out report.html [--no-sql]
 | `--memory` / `--memory-interval-ms <MS>` | Sample process RSS and allocator statistics every `MS` ms (default `15`, clamped `5..=1000`; local only). |
 | `--no-sql` | Redact SQL query text and operator expression labels from the exported report. |
 | `--connect <TARGET>` | Collect operator metrics and per-worker shuffle stats from a remote coordinator (`http(s)://URL`, `flock://<name>`, or `[connection.<name>]`). |
-| `--workspace`, `--threads`, `--memory-limit`, `--scratch-dir` | Local workspace and execution resource overrides for the profiled run. |
+| `-w, --workspace <PATH_OR_URI>`, `--threads`, `--memory-limit <SIZE>`, `--scratch-dir` | Local workspace and execution resource overrides for the profiled run. |
 | `export <CAPTURE> --out <FILE>` | Render a previously saved capture directory to an offline `.html` or `.svg` file. |
 
 ### `goose config`, `goose job` & `goose workspace`
@@ -203,12 +203,12 @@ goose perf export ./capture-dir --out report.html [--no-sql]
 | `goose job sql <REF> <SQL>` | `--alias <NAME>` (default `prior`), `--format <FMT>`, `--coordinator-id` | Runs a read query on the job's coordinator with the retained result bound as `prior`. |
 | `goose job fetch <REF>` | `--cache-dir`, `--cache-disk`, `--coordinator-id` | Downloads the retained result into `<cache_dir>/jobs/<state_id>/<job_id>.goose` and prints `{job_id, ref, path, cached}`. Results larger than `--cache-disk` are refused. |
 | `goose flock profiles` | `--profile`, `--threads`, `--memory-limit`, `--min-workers`, `--max-workers`, `--format <table\|json>` | Lists recommended physical Flock profiles and checks local host capacity without starting compute. |
-| `goose flock up <NAME>` | `--profile`, `--threads`, `--memory-limit`, `--min-workers`, `--max-workers`, `--idle-secs <S>`, `-w <FILE>`, `--format <table\|json>` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_STATE_HOME/goose/flocks`, fallback `~/.local/state/goose/flocks`; auto-exits on idle unless `--idle-secs 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
+| `goose flock up <NAME>` | `--profile`, `--threads`, `--memory-limit`, `--min-workers`, `--max-workers`, `--idle-exit-secs <DURATION>`, `-w <FILE>`, `--format <table\|json>` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_STATE_HOME/goose/flocks`, fallback `~/.local/state/goose/flocks`; auto-exits on idle unless `--idle-exit-secs 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
 | `goose flock ls` | `--format <table\|json>` | Lists running shared local Flocks. |
 | `goose flock status <NAME>` | `--format <table\|json>` | Queries live coordinator and healthy worker counts for a local Flock. |
 | `goose flock down <NAME>` | `--format <table\|json>` | Drains and stops a running local Flock and cleans up its state directory. |
-| `goose workspace check [FILE]` | `--online`, `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Validates offline by default. Add `--online` to check read access. |
-| `goose workspace plan [FILE]` | `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Prints the resolved workspace and field origins with literal credentials masked. |
+| `goose workspace check [FILE]` | `-w/--workspace FILE`, `--online`, `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Validates offline by default. Add `--online` to check read access. |
+| `goose workspace plan [FILE]` | `-w/--workspace FILE`, `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Prints the resolved workspace and field origins with literal credentials masked. |
 | `goose workspace init [FILE]` | Default `Goosefile.toml` | Creates a starter without overwriting existing files. |
 | `goose workspace save [FILE]` | `-w SOURCE`, `--profile NAME`, `-c DECLARATIONS` | Export to a new file (default `Goosefile.toml`). |
 | `goose workspace diff OLD NEW` | `--profile NAME` | Lists changed resources. |
@@ -257,9 +257,9 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `[cache]` | `cache_dir`, `cache_disk`, `cache_memory` |
 | `[output]` | `format`, `timing` |
 | `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `history_file`, `history_size`, `color` |
-| `[server]` | `http`, `workspace`, `warehouse`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `worker_transport`, `auto_compact`, `default_timeout_secs`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input_bytes`, `notebooks_dir`, `drain_timeout_secs`, `idle_exit_secs` |
-| `[auth]` | `token_file`, `cluster_token_file`, `tokens`, `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
-| `[pool]` | `provisioner`, `min_workers`, `max_workers`, `idle_ttl_secs`, `scale_out_threshold`, `max_local_scan`, `provisioner_webhook`, `provisioner_webhook_token` |
+| `[server]` | `http`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
+| `[auth]` | `token_file`, `cluster_token_file`, `tokens` (`quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
+| `[pool]` | `provisioner`, `min_workers`, `max_workers`, `idle_ttl`, `scale_out_threshold`, `max_local_scan`, `provisioner_webhook`, `provisioner_webhook_token` |
 
 ## Output Formats & Exit Codes
 
@@ -294,12 +294,12 @@ Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or position
 | **Catalog** | `.summarize <table>` | — | Run `SUMMARIZE <table>`. |
 | **Settings** | `.settings [key]` | — | Inspect effective SQL session settings (`timezone`, `stage_execution_mode`) and their sources. |
 | **Workspace** | `.workspace [show\|init [path]\|load <file>\|save [path]\|reset]` | — | Show redacted workspace state, scaffold a `Goosefile`, load a file, save the current session, or reset interactive edits. |
-| **Display** | `.mode [format]` | `.format` | Show or change the active output format. |
-| **Display** | `.maxrows [N\|off]` | — | Cap displayed rows in human-formatted modes (default `40` on a TTY). |
+| **Display** | `.format [format]` | `.mode` | Show or change the active output format. |
+| **Display** | `.maxrows [N\|off]` | — | Cap displayed rows in human-formatted modes (default `40` on a TTY; `0`/`off` disables truncation). |
 | **Display** | `.width [cols\|auto]` | — | Override terminal wrap width. |
 | **Display** | `.nullvalue [text]` | — | Set display text for SQL `NULL` (default `"NULL"` in tables, `""` in CSV/TSV). |
-| **Display** | `.headers [on\|off]` | `.header` | Toggle column header rendering. |
-| **Display** | `.timer [on\|off]` | `\timing` | Toggle `Time: <ms> ms` timing lines. |
+| **Display** | `.headers [on\|off]` | — | Toggle column header rendering. |
+| **Display** | `.timing [on\|off]` | `.timer`, `\timing` | Toggle `Time: <ms> ms` timing lines. |
 | **Display** | `.profile [on\|off\|--export FILE]` | — | Toggle operator profile printing or export the next profile to `FILE`. |
 | **Display** | `.explain [on\|off]` | — | Toggle plan printing before query results. |
 | **Display** | `.echo [on\|off]` | — | Echo each SQL statement before execution. |

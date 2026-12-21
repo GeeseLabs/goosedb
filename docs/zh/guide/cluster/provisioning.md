@@ -27,7 +27,7 @@ export PYTHONPATH="$PWD/python/src"
 "$GOOSE_BIN" flock profiles
 
 # 运维侧：按物理资源上限（或推荐 --profile dev）启动共享本地 Flock
-"$GOOSE_BIN" flock up analytics --threads 2 --memory-limit 2GiB --idle-secs 300
+"$GOOSE_BIN" flock up analytics --threads 2 --memory-limit 2GiB --idle-exit-secs 300s
 
 # 用户 / Agent 侧：随时加入、后台提交、分页预览、二次查询，用完直接离开
 ref=$("$GOOSE_BIN" --connect flock://analytics --detach --format json "SELECT x, x * 2 AS d FROM range(0, 20) t(x) ORDER BY x")
@@ -39,7 +39,7 @@ ref=$("$GOOSE_BIN" --connect flock://analytics --detach --format json "SELECT x,
 "$GOOSE_BIN" flock down analytics
 ```
 
-运维侧配置一个 Flock 只需回答两个问题：**物理资源上限**（`--threads`、`--memory-limit`，或选用推荐 `--profile`：`dev`/`small`/`medium`/`large`，以及 `--max-workers`）和**是否弹性扩缩**（固定常驻设 `--min-workers == --max-workers` 与 `--idle-secs 0`；弹性按需扩缩与空闲回收设 `--min-workers < --max-workers` / `--idle-secs > 0`）。客户端永远不传规格参数。本机提供方按 `1 Coordinator + max_workers` 校验宿主机可用 CPU 和可检测内存，执行上限不预留物理资源。
+运维侧配置一个 Flock 只需回答两个问题：**物理资源上限**（`--threads`、`--memory-limit`，或选用推荐 `--profile`：`dev`/`small`/`medium`/`large`，以及 `--max-workers`）和**是否弹性扩缩**（固定常驻设 `--min-workers == --max-workers` 与 `--idle-exit-secs 0`；弹性按需扩缩与空闲回收设 `--min-workers < --max-workers` / `--idle-exit-secs > 0`）。客户端永远不传规格参数。本机提供方按 `1 Coordinator + max_workers` 校验宿主机可用 CPU 和可检测内存，执行上限不预留物理资源。
 
 ```python
 import pygoose

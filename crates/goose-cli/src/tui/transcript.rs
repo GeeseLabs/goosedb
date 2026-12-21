@@ -54,6 +54,10 @@ pub struct InlineTable {
     pub wall_ms: f64,
     pub bytes_scanned: u64,
     pub pruned_row_groups: u64,
+    pub headers: bool,
+    pub expanded: crate::config::ExpandedMode,
+    pub show_timing: bool,
+    pub formatted_text: Option<String>,
     pub plan_text: Option<String>,
     pub profile: Option<ProfileNodeDto>,
     pub sink_summary: Option<String>,
@@ -65,11 +69,30 @@ impl InlineTable {
         options: &RenderOptions,
         include_plan: bool,
         include_profile: bool,
+        show_timing: bool,
     ) -> Self {
-        let cap = if options.max_rows > 0 {
-            options.max_rows.min(DEFAULT_INLINE_ROWS)
+        let cap = if options.max_rows == 0 {
+            0
+        } else if options.max_rows_explicit {
+            options.max_rows
         } else {
-            DEFAULT_INLINE_ROWS
+            options.max_rows.min(DEFAULT_INLINE_ROWS)
+        };
+        let use_formatted = options.format != crate::cli::OutputFormat::Box
+            || options.expanded == crate::config::ExpandedMode::On;
+        let formatted_text = if use_formatted {
+            let mut fmt_opts = options.clone();
+            fmt_opts.terminal = false;
+            fmt_opts.color = false;
+            fmt_opts.agent_table = false;
+            fmt_opts.max_rows = cap;
+            let mut buf = Vec::new();
+            let mut sink = std::io::sink();
+            crate::output::render_sql_output(output, &fmt_opts, false, false, &mut buf, &mut sink)
+                .ok()
+                .map(|()| String::from_utf8_lossy(&buf).into_owned())
+        } else {
+            None
         };
         let preview = output.extract_preview_grid(options, cap);
         let columns = preview.columns;
@@ -102,6 +125,10 @@ impl InlineTable {
             wall_ms: output.wall_ms,
             bytes_scanned: output.bytes_scanned,
             pruned_row_groups: output.pruned_row_groups,
+            headers: options.headers,
+            expanded: options.expanded,
+            show_timing,
+            formatted_text,
             plan_text,
             profile,
             sink_summary,
@@ -482,6 +509,48 @@ fn render_inline_table(
     out: &mut Vec<Line<'static>>,
 ) {
     let indent = "  ";
+    if let Some(formatted) = &table.formatted_text {
+        let trimmed = formatted.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            out.push(Line::from(Span::styled(
+                format!("{indent}(0 rows)"),
+                theme.muted_style(),
+            )));
+        } else {
+            for line in trimmed.lines() {
+                out.push(Line::from(Span::styled(
+                    format!("{indent}{line}"),
+                    Style::default().fg(theme.ink),
+                )));
+            }
+        }
+        if table.show_timing {
+            out.push(Line::from(vec![
+                Span::styled(format!("{indent}✓ "), theme.fg(theme.ok)),
+                Span::styled(
+                    format!("Time: {:.3} ms", table.wall_ms),
+                    theme.secondary_style(),
+                ),
+            ]));
+        }
+        if let Some(sink) = &table.sink_summary {
+            out.push(Line::from(Span::styled(
+                format!("{indent}  {sink}"),
+                theme.fg(theme.ok),
+            )));
+        }
+        if let Some(plan) = &table.plan_text {
+            out.push(Line::raw(""));
+            render_plan_block(plan, width, indent, theme, out);
+        }
+        if let Some(root) = &table.profile {
+            out.push(Line::raw(""));
+            let total_ms = total_operator_ms(root).max(table.wall_ms).max(0.001);
+            render_profile_tree(root, total_ms, "  ", width, theme, out);
+        }
+        return;
+    }
+
     let border_style = theme.rule_style(None);
     let shown_rows = table.rows.len() + table.tail_rows.len();
 
@@ -491,9 +560,28 @@ fn render_inline_table(
             &table.columns,
             &table.rows,
             &table.tail_rows,
-            show_types,
+            show_types && table.headers,
             avail_w,
         );
+        if table.expanded == crate::config::ExpandedMode::Auto && hidden_cols > 0 {
+            render_inline_expanded(table, indent, is_latest, theme, out);
+            if let Some(sink) = &table.sink_summary {
+                out.push(Line::from(Span::styled(
+                    format!("{indent}  {sink}"),
+                    theme.fg(theme.ok),
+                )));
+            }
+            if let Some(plan) = &table.plan_text {
+                out.push(Line::raw(""));
+                render_plan_block(plan, width, indent, theme, out);
+            }
+            if let Some(root) = &table.profile {
+                out.push(Line::raw(""));
+                let total_ms = total_operator_ms(root).max(table.wall_ms).max(0.001);
+                render_profile_tree(root, total_ms, "  ", width, theme, out);
+            }
+            return;
+        }
         let more_label = if hidden_cols > 0 {
             Some(format!("+{hidden_cols}"))
         } else {
@@ -507,60 +595,64 @@ fn render_inline_table(
             border_style,
         )));
 
-        // Column headers.
-        let mut h_spans = vec![Span::raw(indent), Span::styled("│", border_style)];
-        for (i, &(col_idx, col_w)) in vis_cols.iter().enumerate() {
-            if i > 0 {
-                h_spans.push(Span::styled("│", border_style));
-            }
-            let col = &table.columns[col_idx];
-            h_spans.push(Span::styled(
-                format!(" {} ", pad_cell(&col.name, col_w, col.numeric)),
-                theme.fg_bold(theme.ink),
-            ));
-        }
-        if let Some(ref more) = more_label {
-            h_spans.push(Span::styled("│", border_style));
-            h_spans.push(Span::styled(
-                format!(" {} ", pad_cell(more, more_w, true)),
-                theme.muted_style(),
-            ));
-        }
-        h_spans.push(Span::styled("│", border_style));
-        out.push(Line::from(h_spans));
-
-        // Subtle muted column type subtitles.
-        if show_types {
-            let mut t_spans = vec![Span::raw(indent), Span::styled("│", border_style)];
+        if table.headers {
+            // Column headers.
+            let mut h_spans = vec![Span::raw(indent), Span::styled("│", border_style)];
             for (i, &(col_idx, col_w)) in vis_cols.iter().enumerate() {
                 if i > 0 {
-                    t_spans.push(Span::styled("│", border_style));
+                    h_spans.push(Span::styled("│", border_style));
                 }
                 let col = &table.columns[col_idx];
-                t_spans.push(Span::styled(
-                    format!(" {} ", pad_cell(&col.type_label, col_w, col.numeric)),
+                h_spans.push(Span::styled(
+                    format!(" {} ", pad_cell(&col.name, col_w, col.numeric)),
+                    theme.fg_bold(theme.ink),
+                ));
+            }
+            if let Some(ref more) = more_label {
+                h_spans.push(Span::styled("│", border_style));
+                h_spans.push(Span::styled(
+                    format!(" {} ", pad_cell(more, more_w, true)),
                     theme.muted_style(),
                 ));
             }
-            if more_w > 0 {
+            h_spans.push(Span::styled("│", border_style));
+            out.push(Line::from(h_spans));
+
+            // Subtle muted column type subtitles.
+            if show_types {
+                let mut t_spans = vec![Span::raw(indent), Span::styled("│", border_style)];
+                for (i, &(col_idx, col_w)) in vis_cols.iter().enumerate() {
+                    if i > 0 {
+                        t_spans.push(Span::styled("│", border_style));
+                    }
+                    let col = &table.columns[col_idx];
+                    t_spans.push(Span::styled(
+                        format!(" {} ", pad_cell(&col.type_label, col_w, col.numeric)),
+                        theme.muted_style(),
+                    ));
+                }
+                if more_w > 0 {
+                    t_spans.push(Span::styled("│", border_style));
+                    t_spans.push(Span::styled(
+                        format!(" {} ", pad_cell("cols", more_w, true)),
+                        theme.muted_style(),
+                    ));
+                }
                 t_spans.push(Span::styled("│", border_style));
-                t_spans.push(Span::styled(
-                    format!(" {} ", pad_cell("cols", more_w, true)),
-                    theme.muted_style(),
-                ));
+                out.push(Line::from(t_spans));
             }
-            t_spans.push(Span::styled("│", border_style));
-            out.push(Line::from(t_spans));
         }
 
         if table.total_rows == 0 {
             let inner_span: usize = vis_cols.iter().map(|&(_, w)| w + 3).sum::<usize>()
                 + if more_w > 0 { more_w + 3 } else { 0 }
                 - 1;
-            out.push(Line::from(Span::styled(
-                box_border(indent, &vis_cols, more_w, ('├', '┴', '┤')),
-                border_style,
-            )));
+            if table.headers {
+                out.push(Line::from(Span::styled(
+                    box_border(indent, &vis_cols, more_w, ('├', '┴', '┤')),
+                    border_style,
+                )));
+            }
             let empty_msg = "(0 rows)";
             let left_pad = inner_span.saturating_sub(empty_msg.len()) / 2;
             let right_pad = inner_span.saturating_sub(left_pad + empty_msg.len());
@@ -582,11 +674,13 @@ fn render_inline_table(
                 border_style,
             )));
         } else {
-            // Header/body separator: ├───┼───┤
-            out.push(Line::from(Span::styled(
-                box_border(indent, &vis_cols, more_w, ('├', '┼', '┤')),
-                border_style,
-            )));
+            if table.headers {
+                // Header/body separator: ├───┼───┤
+                out.push(Line::from(Span::styled(
+                    box_border(indent, &vis_cols, more_w, ('├', '┼', '┤')),
+                    border_style,
+                )));
+            }
 
             let push_data_rows = |rows: &[Vec<GridCell>], out: &mut Vec<Line<'static>>| {
                 for row in rows {
@@ -652,18 +746,17 @@ fn render_inline_table(
 
         // Compact footer anchored directly beneath the table.
         let mut meta = if shown_rows < table.total_rows {
-            format!(
-                "{} rows (showing {shown_rows}) · {:.2} ms",
-                table.total_rows, table.wall_ms
-            )
+            format!("{} rows (showing {shown_rows})", table.total_rows)
         } else {
             format!(
-                "{} {} · {:.2} ms",
+                "{} {}",
                 table.total_rows,
                 if table.total_rows == 1 { "row" } else { "rows" },
-                table.wall_ms
             )
         };
+        if table.show_timing {
+            meta.push_str(&format!(" · {:.2} ms", table.wall_ms));
+        }
         if hidden_cols > 0 {
             meta.push_str(&format!(" · +{hidden_cols} cols"));
         }
@@ -688,17 +781,17 @@ fn render_inline_table(
         }
         out.push(Line::from(footer));
     } else {
+        let mut meta = format!(
+            "{} {}",
+            table.total_rows,
+            if table.total_rows == 1 { "row" } else { "rows" },
+        );
+        if table.show_timing {
+            meta.push_str(&format!(" · {:.2} ms", table.wall_ms));
+        }
         out.push(Line::from(vec![
             Span::styled(format!("{indent}✓ "), theme.fg(theme.ok)),
-            Span::styled(
-                format!(
-                    "{} {} · {:.2} ms",
-                    table.total_rows,
-                    if table.total_rows == 1 { "row" } else { "rows" },
-                    table.wall_ms
-                ),
-                theme.secondary_style(),
-            ),
+            Span::styled(meta, theme.secondary_style()),
         ]));
     }
 
@@ -719,6 +812,85 @@ fn render_inline_table(
         let total_ms = total_operator_ms(root).max(table.wall_ms).max(0.001);
         render_profile_tree(root, total_ms, "  ", width, theme, out);
     }
+}
+
+fn render_inline_expanded(
+    table: &InlineTable,
+    indent: &str,
+    is_latest: bool,
+    theme: Theme,
+    out: &mut Vec<Line<'static>>,
+) {
+    let label_w = table
+        .columns
+        .iter()
+        .map(|c| c.name.width())
+        .max()
+        .unwrap_or(1);
+    let shown_rows = table.rows.len() + table.tail_rows.len();
+    let emit_row = |rec_num: usize, row: &[GridCell], out: &mut Vec<Line<'static>>| {
+        out.push(Line::from(Span::styled(
+            format!("{indent}─[ RECORD {rec_num} ]─"),
+            theme.rule_style(None),
+        )));
+        for (col, cell) in table.columns.iter().zip(row.iter()) {
+            let mut spans = vec![Span::raw(indent.to_owned())];
+            if table.headers {
+                spans.push(Span::styled(
+                    format!("{} │ ", pad_cell(&col.name, label_w, false)),
+                    theme.fg_bold(theme.ink),
+                ));
+            }
+            spans.push(Span::styled(
+                sanitize_single_line(&cell.text),
+                cell_style(cell.kind, theme),
+            ));
+            out.push(Line::from(spans));
+        }
+    };
+    if table.total_rows == 0 {
+        out.push(Line::from(Span::styled(
+            format!("{indent}(0 rows)"),
+            theme.muted_style(),
+        )));
+    } else {
+        for (idx, row) in table.rows.iter().enumerate() {
+            emit_row(idx + 1, row, out);
+        }
+        if !table.tail_rows.is_empty() {
+            out.push(Line::from(Span::styled(
+                format!("{indent}·"),
+                theme.muted_style(),
+            )));
+            let tail_start = table.total_rows.saturating_sub(table.tail_rows.len());
+            for (idx, row) in table.tail_rows.iter().enumerate() {
+                emit_row(tail_start + idx + 1, row, out);
+            }
+        }
+    }
+    let mut meta = if shown_rows < table.total_rows {
+        format!("{} rows (showing {shown_rows})", table.total_rows)
+    } else {
+        format!(
+            "{} {}",
+            table.total_rows,
+            if table.total_rows == 1 { "row" } else { "rows" },
+        )
+    };
+    if table.show_timing {
+        meta.push_str(&format!(" · {:.2} ms", table.wall_ms));
+    }
+    let mut footer = vec![
+        Span::styled(format!("{indent}✓ "), theme.fg(theme.ok)),
+        Span::styled(meta, theme.secondary_style()),
+    ];
+    if is_latest {
+        footer.push(Span::styled(
+            "   ^O inspect · ^S export",
+            theme.muted_style(),
+        ));
+    }
+    out.push(Line::from(footer));
 }
 
 fn box_border(
