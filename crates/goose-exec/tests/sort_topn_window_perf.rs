@@ -59,6 +59,9 @@ use goose_ir::WindowFrameBound;
 use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
 use goose_ir::col;
+use goose_test_utils::comparison::Comparison;
+use goose_test_utils::comparison::FloatIdentity;
+use goose_test_utils::comparison::compare_values;
 use goose_vector::Bitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
@@ -964,15 +967,16 @@ fn sliding_segment_tree_matches_agg_slot_across_all_combinable_ops() {
                     slot.add_scalar(&flt_vals[r]);
                 }
                 let expected = slot.finalize(&spec.output_type).unwrap();
-                match (&got, &expected) {
-                    (ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
-                        assert!(
-                            (x - y).abs() <= 1e-9 * y.abs().max(1.0),
-                            "{func:?} [{a}..{b}): got {x} vs expected {y}"
-                        );
-                    }
-                    _ => assert_eq!(got, expected, "{func:?} [{a}..{b})"),
-                }
+                compare_values(
+                    &expected,
+                    &got,
+                    Comparison::Relative {
+                        max: 1e-9,
+                        justification: "segment tree pairwise float reduction differs in rounding order from sequential AggSlot",
+                    },
+                    FloatIdentity::Sql,
+                )
+                .unwrap_or_else(|e| panic!("{func:?} [{a}..{b}): {e}"));
             }
         }
     }
@@ -1590,15 +1594,14 @@ fn sliding_segment_tree_large_int64_and_decimal_origin_centering() {
         let tree = SlidingSegmentTree::try_new(&spec, &i64_flat, &rows, None)
             .expect("origin-centered Int64 near 2^53 should use segment tree");
         for start in 0..=2 {
-            let ScalarValue::Float64(got) = tree.query_scalar(start, start + 3, &spec).unwrap()
-            else {
-                panic!("expected Float64");
-            };
-            assert!(
-                (got - expected).abs() < 1e-12,
-                "Int64 2^53 {func:?} window [{start}, {}): got {got}, expected {expected}",
-                start + 3
-            );
+            let got = tree.query_scalar(start, start + 3, &spec).unwrap();
+            compare_values(
+                &ScalarValue::Float64(expected),
+                &got,
+                Comparison::Exact,
+                FloatIdentity::Sql,
+            )
+            .unwrap_or_else(|e| panic!("Int64 2^53 {func:?} window [{start}, {}): {e}", start + 3));
         }
     }
 
@@ -1626,10 +1629,14 @@ fn sliding_segment_tree_large_int64_and_decimal_origin_centering() {
     .unwrap();
     let u64_tree = SlidingSegmentTree::try_new(&u64_spec, &u64_flat, &rows, None)
         .expect("origin-centered UInt64 near u64::MAX should use segment tree");
-    let ScalarValue::Float64(u64_var) = u64_tree.query_scalar(0, 3, &u64_spec).unwrap() else {
-        panic!("expected Float64");
-    };
-    assert!((u64_var - 1.0).abs() < 1e-12, "UInt64 VAR_SAMP={u64_var}");
+    let u64_var = u64_tree.query_scalar(0, 3, &u64_spec).unwrap();
+    compare_values(
+        &ScalarValue::Float64(1.0),
+        &u64_var,
+        Comparison::Exact,
+        FloatIdentity::Sql,
+    )
+    .unwrap_or_else(|e| panic!("UInt64 VAR_SAMP: {e}"));
 
     // Decimal(38, 0) near 10^20 and Decimal(38, 2) near 10^18.00.
     let base_dec = 100_000_000_000_000_000_000i128; // 10^20
@@ -1656,13 +1663,14 @@ fn sliding_segment_tree_large_int64_and_decimal_origin_centering() {
         .unwrap();
         let dec_tree = SlidingSegmentTree::try_new(&dec_spec, &dec_flat, &rows, None)
             .expect("origin-centered Decimal(38, s) near 10^20 should use segment tree");
-        let ScalarValue::Float64(dec_var) = dec_tree.query_scalar(1, 4, &dec_spec).unwrap() else {
-            panic!("expected Float64");
-        };
-        assert!(
-            (dec_var - 1.0).abs() < 1e-12,
-            "Decimal(38,{scale}) VAR_SAMP={dec_var}"
-        );
+        let dec_var = dec_tree.query_scalar(1, 4, &dec_spec).unwrap();
+        compare_values(
+            &ScalarValue::Float64(1.0),
+            &dec_var,
+            Comparison::Exact,
+            FloatIdentity::Sql,
+        )
+        .unwrap_or_else(|e| panic!("Decimal(38,{scale}) VAR_SAMP: {e}"));
     }
 
     // Wide spread exceeding 2^53 must decline segment tree and fall back to exact AggSlot.
@@ -2099,7 +2107,16 @@ fn bench_d2_release_suite() {
         }
     }
     let naive_ms = t3b.elapsed().as_secs_f64() * 1000.0;
-    assert!((sum_seg - sum_naive).abs() <= 1e-6 * sum_naive.abs().max(1.0));
+    compare_values(
+        &ScalarValue::Float64(sum_naive),
+        &ScalarValue::Float64(sum_seg),
+        Comparison::Relative {
+            max: 1e-6,
+            justification: "sum of 50k sliding STDDEV_SAMP results differs in float reduction order between segment tree and sequential AggSlot",
+        },
+        FloatIdentity::Sql,
+    )
+    .unwrap();
     eprintln!(
         "[D2-BENCH] 4. Sliding STDDEV_SAMP (N={nw}, W=1001): segment_tree={seg_ms:.2} ms vs naive_rescan={naive_ms:.2} ms ({:.2}x)",
         naive_ms / seg_ms
