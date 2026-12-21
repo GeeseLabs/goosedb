@@ -606,7 +606,7 @@ fn adapt_window(
             .iter()
             .map(|ci| loaded_cols[ci].clone())
             .collect();
-        if !bound.filter(&eq_vecs, morsel.num_rows, &mut sel) {
+        if !bound.filter(&eq_vecs, morsel.num_rows, &mut sel)? {
             return Ok(None);
         }
     }

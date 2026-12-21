@@ -1026,7 +1026,7 @@ fn adapt_goose_batch(
             .iter()
             .map(|&column| table_column(plan, batch, start, column, &mut columns))
             .collect::<exn::Result<Vec<_>, IoError>>()?;
-        if !delete.filter(&keys, rows, &mut sel) {
+        if !delete.filter(&keys, rows, &mut sel)? {
             return Ok(None);
         }
     }

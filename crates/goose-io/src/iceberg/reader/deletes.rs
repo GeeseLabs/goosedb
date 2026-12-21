@@ -28,12 +28,16 @@ use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::hash::TableSet;
+use goose_ir::hash::hash_bytes;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
 use goose_vector::ContainerMemory;
+use goose_vector::DecodedRow;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
+use goose_vector::SpillFileReader;
+use goose_vector::SpillFileWriter;
 use goose_vector::Vector;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::FileReader;
@@ -141,27 +145,29 @@ impl<'a> EqKeyValue<'a> {
     fn from_row(vector: &'a Vector, row: usize) -> Self {
         #[cfg(feature = "test-utils")]
         ROW_KEY_READS.set(ROW_KEY_READS.get() + 1);
-        if let Vector::Flat(flat) = vector {
-            if flat.is_null(row) {
-                return Self::Null;
-            }
-            match flat {
+        match vector.decoded_row(row) {
+            None => Self::Null,
+            Some(DecodedRow::Constant(value)) => match value {
+                ScalarValue::Utf8(s) => Self::Utf8(Cow::Borrowed(s)),
+                ScalarValue::Binary(b) => Self::Binary(Cow::Borrowed(b)),
+                _ => Self::from_scalar(value),
+            },
+            Some(DecodedRow::Flat(flat, index)) => match flat {
                 FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
-                    return Self::Int32(values[row]);
+                    Self::Int32(values[index])
                 }
                 FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
-                    return Self::Int64(values[row]);
+                    Self::Int64(values[index])
                 }
                 FlatVector::Utf8 { views, buffers, .. } => {
-                    return Self::Utf8(Cow::Borrowed(views[row].as_str(buffers)));
+                    Self::Utf8(Cow::Borrowed(views[index].as_str(buffers)))
                 }
                 FlatVector::Binary { views, buffers, .. } => {
-                    return Self::Binary(Cow::Borrowed(views[row].0.as_bytes(buffers)));
+                    Self::Binary(Cow::Borrowed(views[index].0.as_bytes(buffers)))
                 }
-                _ => {}
-            }
+                _ => Self::from_scalar(&flat.get_scalar(index)),
+            },
         }
-        Self::from_scalar(&vector.get_scalar(row))
     }
 
     pub(super) fn from_scalar(sv: &ScalarValue) -> Self {
@@ -345,10 +351,467 @@ impl<'a> SurvivingDataIndex<'a> {
     }
 }
 
-#[derive(Debug)]
+// The key schema is fixed by the equality field IDs. Flat byte keys live in one
+// allocation; the open-addressed directory stores four-byte arena offsets.
+#[derive(Default)]
+struct ByteKeys {
+    bytes: Vec<u8>,
+    slots: Vec<u32>,
+    count: usize,
+}
+
+fn take_key<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
+    let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let key = &bytes[4..4 + len];
+    *bytes = &bytes[4 + len..];
+    key
+}
+
+impl ByteKeys {
+    fn find(&self, key: &[u8]) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut i = hash_bytes(key) as usize & mask;
+        while self.slots[i] != 0 {
+            let offset = self.slots[i] as usize - 1;
+            if take_key(&mut &self.bytes[offset..]) == key {
+                break;
+            }
+            i = (i + 1) & mask;
+        }
+        i
+    }
+
+    fn insert(&mut self, key: &[u8]) {
+        if self.count * 4 >= self.slots.len() * 3 {
+            let size = (self.slots.len() * 2).max(8);
+            for slot in std::mem::replace(&mut self.slots, vec![0; size]) {
+                if slot != 0 {
+                    let i = self.find(take_key(&mut &self.bytes[slot as usize - 1..]));
+                    self.slots[i] = slot;
+                }
+            }
+        }
+        let i = self.find(key);
+        if self.slots[i] == 0 {
+            // Resident runs are bounded by MAX_DELETE_CACHE_BYTES.
+            self.slots[i] = self.bytes.len() as u32 + 1;
+            self.bytes
+                .extend_from_slice(&(key.len() as u32).to_le_bytes());
+            self.bytes.extend_from_slice(key);
+            self.count += 1;
+        }
+    }
+}
+
+// Record the canonical typed fields, never a digest. Variable values have
+// explicit boundaries, including the nested canonical fields of a Variant.
+#[derive(Default)]
+struct KeyBuffer(Vec<u8>);
+
+impl Hasher for KeyBuffer {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+    fn finish(&self) -> u64 {
+        hash_bytes(&self.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Key<'a> {
+    Integer(i128),
+    Bytes(&'a [u8]),
+}
+
+impl<'a> Key<'a> {
+    fn row(columns: &'a [Vector], row: usize, scratch: &'a mut KeyBuffer) -> Option<Self> {
+        scratch.0.clear();
+        if let [column] = columns {
+            match EqKeyValue::from_row(column, row) {
+                EqKeyValue::Null => return None,
+                EqKeyValue::Int32(v) => return Some(Self::Integer(v.into())),
+                EqKeyValue::Int64(v) => return Some(Self::Integer(v.into())),
+                EqKeyValue::Integer(v) => return Some(Self::Integer(v)),
+                EqKeyValue::Utf8(Cow::Borrowed(s)) => return Some(Self::Bytes(s.as_bytes())),
+                EqKeyValue::Utf8(Cow::Owned(s)) => scratch.0.extend_from_slice(s.as_bytes()),
+                value => value.hash(scratch),
+            }
+        } else {
+            for v in columns {
+                match EqKeyValue::from_row(v, row) {
+                    EqKeyValue::Int32(v) => EqKeyValue::Integer(v.into()),
+                    EqKeyValue::Int64(v) => EqKeyValue::Integer(v.into()),
+                    value => value,
+                }
+                .hash(scratch);
+            }
+        }
+        Some(Self::Bytes(&scratch.0))
+    }
+
+    fn with_bytes<T>(self, f: impl FnOnce(&[u8]) -> T) -> T {
+        match self {
+            Self::Integer(v) => f(&v.to_le_bytes()),
+            Self::Bytes(b) => f(b),
+        }
+    }
+}
+
+enum Keys {
+    Int32(TableSet<i32>),
+    Int64(TableSet<i64>),
+    Integer(TableSet<i128>),
+    Bytes(ByteKeys),
+}
+
+impl Keys {
+    fn new(single: Option<&DataType>) -> Self {
+        match single {
+            Some(DataType::Int32 | DataType::Date32) => Self::Int32(TableSet::default()),
+            Some(DataType::Int64 | DataType::TimestampMicros) => Self::Int64(TableSet::default()),
+            Some(
+                DataType::Int8
+                | DataType::Int16
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64,
+            ) => Self::Integer(TableSet::default()),
+            _ => Self::Bytes(ByteKeys::default()),
+        }
+    }
+
+    fn insert(&mut self, key: Key<'_>) {
+        match (self, key) {
+            (Self::Int32(s), Key::Integer(v)) => {
+                s.insert(v as i32);
+            }
+            (Self::Int64(s), Key::Integer(v)) => {
+                s.insert(v as i64);
+            }
+            (Self::Integer(s), Key::Integer(v)) => {
+                s.insert(v);
+            }
+            (Self::Bytes(s), Key::Bytes(b)) => s.insert(b),
+            _ => unreachable!("delete keys use the promoted column type"),
+        }
+    }
+
+    fn contains(&self, key: Key<'_>) -> bool {
+        match (self, key) {
+            (Self::Int32(s), Key::Integer(v)) => i32::try_from(v).is_ok_and(|i| s.contains(&i)),
+            (Self::Int64(s), Key::Integer(v)) => i64::try_from(v).is_ok_and(|i| s.contains(&i)),
+            (Self::Integer(s), Key::Integer(v)) => s.contains(&v),
+            (Self::Bytes(s), Key::Bytes(b)) => s.count != 0 && s.slots[s.find(b)] != 0,
+            _ => false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Int32(s) => s.len(),
+            Self::Int64(s) => s.len(),
+            Self::Integer(s) => s.len(),
+            Self::Bytes(s) => s.count,
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Int32(s) => s.capacity() * 6,
+            Self::Int64(s) => s.capacity() * 11,
+            Self::Integer(s) => s.capacity() * 20,
+            Self::Bytes(s) => s.bytes.capacity() + s.slots.capacity() * 4,
+        }
+    }
+
+    fn visit<E>(&self, mut f: impl FnMut(Key<'_>) -> Result<(), E>) -> Result<(), E> {
+        match self {
+            Self::Int32(s) => s.iter().try_for_each(|&v| f(Key::Integer(v.into()))),
+            Self::Int64(s) => s.iter().try_for_each(|&v| f(Key::Integer(v.into()))),
+            Self::Integer(s) => s.iter().try_for_each(|&v| f(Key::Integer(v))),
+            Self::Bytes(s) => {
+                let mut bytes = s.bytes.as_slice();
+                while !bytes.is_empty() {
+                    f(Key::Bytes(take_key(&mut bytes)))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+const SPILL_BLOCK: usize = 64 << 10;
+
+struct SpillWriter {
+    writer: crate::spill::DiskSpillFileWriter,
+    root: tempfile::TempDir,
+    chunks: Vec<Vec<usize>>,
+    buffers: Vec<Vec<u8>>,
+    charge: IoMemoryCharge,
+}
+
+struct SpillKeys {
+    reader: crate::spill::DiskSpillFileReader,
+    _root: tempfile::TempDir,
+    chunks: Vec<Vec<usize>>,
+}
+
+fn partition(hash: u64, count: usize) -> usize {
+    (hash >> (64 - count.trailing_zeros())) as usize
+}
+
+impl SpillWriter {
+    fn new() -> exn::Result<Self, IoError> {
+        let budget = ContainerMemory::current();
+        let count = budget.as_ref().map_or(128, |b| {
+            (b.limit() / 32 / SPILL_BLOCK)
+                .clamp(2, 128)
+                .next_power_of_two()
+        });
+        let mut charge = IoMemoryCharge::spill_workspace(budget);
+        charge.grow_to(count * SPILL_BLOCK, "Equality delete spill partitions")?;
+        let root = tempfile::tempdir().map_err(|err| {
+            IoError::internal(format!(
+                "Cannot create equality delete scratch directory: {err}"
+            ))
+        })?;
+        let writer =
+            crate::DiskSpillRuntime::new(root.path()).create_disk_spill_file("equality")?;
+        Ok(Self {
+            writer,
+            root,
+            chunks: vec![Vec::new(); count],
+            buffers: vec![Vec::new(); count],
+            charge,
+        })
+    }
+
+    fn flush(&mut self, part: usize) -> exn::Result<(), IoError> {
+        let buf = &mut self.buffers[part];
+        if !buf.is_empty() {
+            self.chunks[part].push(self.writer.num_batches());
+            self.writer.write_wire_chunk(buf)?;
+            buf.clear();
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> exn::Result<(), IoError> {
+        let part = partition(hash_bytes(bytes), self.chunks.len());
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| IoError::overflow("Equality delete key too large"))?;
+        let size = 4 + bytes.len();
+        if self.buffers[part].len() + size > SPILL_BLOCK {
+            self.flush(part)?;
+        }
+        let capacity = self.chunks.len() * SPILL_BLOCK;
+        if size > SPILL_BLOCK {
+            self.charge
+                .grow_to(capacity + size, "Equality delete spill key")?;
+        }
+        let buf = &mut self.buffers[part];
+        if buf.capacity() < size {
+            *buf = Vec::with_capacity(size.max(SPILL_BLOCK));
+        }
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(bytes);
+        if size > SPILL_BLOCK {
+            self.flush(part)?;
+            self.buffers[part] = Vec::new();
+            self.charge.shrink_to(capacity);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> exn::Result<SpillKeys, IoError> {
+        for part in 0..self.buffers.len() {
+            self.flush(part)?;
+        }
+        Ok(SpillKeys {
+            reader: self.writer.finish_disk()?,
+            _root: self.root,
+            chunks: self.chunks,
+        })
+    }
+}
+
+impl SpillKeys {
+    // Route surviving probes in bounded windows. Read only matching partitions,
+    // one checksummed block at a time, and verify full bytes even on hash ties.
+    fn remove(&self, columns: &[Vector], keep: &mut MutableBitmap) -> exn::Result<bool, IoError> {
+        let mut charge = IoMemoryCharge::spill_workspace(ContainerMemory::current());
+        let window = keep.len().min(4096);
+        let index_bytes = window * std::mem::size_of::<(u64, usize)>();
+        charge.grow_to(index_bytes, "Equality delete probe index")?;
+        let mut probes = Vec::with_capacity(window);
+        let mut scratch = KeyBuffer::default();
+        let mut changed = false;
+        for start in (0..keep.len()).step_by(4096) {
+            probes.clear();
+            for row in start..(start + 4096).min(keep.len()) {
+                if keep.is_set(row)
+                    && let Some(key) = Key::row(columns, row, &mut scratch)
+                {
+                    probes.push((key.with_bytes(hash_bytes), row));
+                }
+            }
+            probes.sort_unstable();
+            let mut pending = probes.as_slice();
+            while let Some(&(first, _)) = pending.first() {
+                let part = partition(first, self.chunks.len());
+                let end =
+                    pending.partition_point(|&(h, _)| partition(h, self.chunks.len()) == part);
+                let (batch, rest) = pending.split_at(end);
+                pending = rest;
+                for &idx in &self.chunks[part] {
+                    let bytes = self
+                        .reader
+                        .read_working_bytes(idx)
+                        .expect("spill block exists");
+                    charge.grow_to(index_bytes + bytes, "Equality delete probe block")?;
+                    let block = self.reader.read_wire_chunk(idx)?;
+                    let mut remaining = block.as_slice();
+                    while !remaining.is_empty() {
+                        let key = take_key(&mut remaining);
+                        let hash = hash_bytes(key);
+                        let at = batch.partition_point(|&(h, _)| h < hash);
+                        for &(h, row) in &batch[at..] {
+                            if h != hash {
+                                break;
+                            }
+                            if keep.is_set(row)
+                                && Key::row(columns, row, &mut scratch)
+                                    .is_some_and(|v| v.with_bytes(|bytes| bytes == key))
+                            {
+                                keep.unset(row);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(changed)
+    }
+}
+
 pub struct EqualityDeleteSet {
     pub equality_ids: Vec<i32>,
-    pub deleted_keys: TableSet<Vec<EqKeyValue<'static>>>,
+    keys: Keys,
+    has_null: bool,
+    spill: Option<Box<SpillKeys>>,
+    charge: IoMemoryCharge,
+}
+
+impl std::fmt::Debug for EqualityDeleteSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EqualityDeleteSet")
+            .field("equality_ids", &self.equality_ids)
+            .field("resident_keys", &self.keys.len())
+            .field("spilled", &self.spill.is_some())
+            .finish()
+    }
+}
+
+fn delete_budget() -> usize {
+    ContainerMemory::current().map_or(MAX_DELETE_CACHE_BYTES, |b| {
+        (b.limit() / 8).min(MAX_DELETE_CACHE_BYTES)
+    })
+}
+
+impl EqualityDeleteSet {
+    fn new(equality_ids: Vec<i32>, keys: Keys) -> Self {
+        Self {
+            equality_ids,
+            keys,
+            has_null: false,
+            spill: None,
+            charge: IoMemoryCharge::new(ContainerMemory::current()),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.has_null && self.keys.len() == 0 && self.spill.is_none()
+    }
+
+    fn append(
+        &mut self,
+        columns: &[Vector],
+        rows: usize,
+        limit: usize,
+        spill: &mut Option<SpillWriter>,
+    ) -> exn::Result<(), IoError> {
+        let mut scratch = KeyBuffer::default();
+        let mut retained = self.keys.retained_bytes();
+        for row in 0..rows {
+            let Some(key) = Key::row(columns, row, &mut scratch) else {
+                self.has_null = true;
+                continue;
+            };
+            if let Some(writer) = spill {
+                key.with_bytes(|b| writer.push(b))?;
+                continue;
+            }
+            let huge = matches!(key, Key::Bytes(bytes) if bytes.len() > limit);
+            if !huge {
+                self.keys.insert(key);
+                let next = self.keys.retained_bytes();
+                if next == retained {
+                    continue;
+                }
+                if next <= limit
+                    && self
+                        .charge
+                        .grow_to(next, "Iceberg equality delete set")
+                        .is_ok()
+                {
+                    retained = next;
+                    continue;
+                }
+            }
+            let mut writer = SpillWriter::new()?;
+            self.keys.visit(|v| v.with_bytes(|b| writer.push(b)))?;
+            self.keys = Keys::new(None);
+            self.charge.shrink_to(0);
+            if huge {
+                key.with_bytes(|b| writer.push(b))?;
+            }
+            *spill = Some(writer);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, writer: Option<SpillWriter>) -> exn::Result<Self, IoError> {
+        if let Some(writer) = writer {
+            self.spill = Some(Box::new(writer.finish()?));
+        }
+        Ok(self)
+    }
+}
+
+#[cfg(feature = "test-utils")]
+impl EqualityDeleteSet {
+    pub fn from_columns(
+        equality_ids: Vec<i32>,
+        columns: &[Vector],
+        limit: usize,
+    ) -> exn::Result<Self, IoError> {
+        let single = (columns.len() == 1).then(|| columns[0].data_type());
+        let mut set = Self::new(equality_ids, Keys::new(single.as_ref()));
+        let mut writer = None;
+        set.append(
+            columns,
+            columns[0].len(),
+            limit.min(MAX_DELETE_CACHE_BYTES),
+            &mut writer,
+        )?;
+        set.finish(writer)
+    }
+
+    pub fn spill_path(&self) -> Option<&Path> {
+        self.spill.as_ref().map(|s| s.reader.file_path())
+    }
 }
 
 #[derive(Debug)]
@@ -358,91 +821,107 @@ pub struct BoundEqualityDelete {
 }
 
 impl BoundEqualityDelete {
-    fn new(table_col_indices: Vec<usize>, sets: Vec<Arc<EqualityDeleteSet>>) -> Self {
+    pub fn new(table_col_indices: Vec<usize>, sets: Vec<Arc<EqualityDeleteSet>>) -> Self {
         Self {
             table_col_indices,
             sets: collapse_same_id_delete_sets(sets),
         }
     }
 
-    pub(super) fn filter(
+    pub fn filter(
         &self,
         columns: &[Vector],
         rows: usize,
         selection: &mut Option<SelectivityVector>,
-    ) -> bool {
+    ) -> exn::Result<bool, IoError> {
         let mut keep = MutableBitmap::with_capacity(rows);
-        let mut key = Vec::with_capacity(columns.len());
+        let mut scratch = KeyBuffer::default();
         let mut changed = false;
         for row in 0..rows {
             if selection.as_ref().is_some_and(|s| !s.is_selected(row)) {
                 keep.push(false);
                 continue;
             }
-            key.clear();
-            key.extend(columns.iter().map(|v| EqKeyValue::from_row(v, row)));
-            let deleted = self
-                .sets
-                .iter()
-                .any(|s| s.deleted_keys.contains(key.as_slice()));
+            let key = Key::row(columns, row, &mut scratch);
+            let deleted = self.sets.iter().any(|s| match key {
+                None => s.has_null,
+                Some(key) => s.keys.contains(key),
+            });
             keep.push(!deleted);
             changed |= deleted;
+        }
+        for spill in self.sets.iter().filter_map(|s| s.spill.as_ref()) {
+            changed |= spill.remove(columns, &mut keep)?;
         }
         if changed {
             *selection = Some(SelectivityVector::from_bitmap(keep.freeze()));
         }
-        selection.as_ref().is_none_or(|s| s.active_count() != 0)
+        Ok(selection.as_ref().is_none_or(|s| s.active_count() != 0))
     }
 }
 
-/// Collapses multiple equality-delete sets sharing identical `equality_ids` into at most two sets:
-/// if one dominant set holds more than twice the remaining keys combined, keep that `Arc`
-/// zero-copy and merge only the smaller trickle sets into one union `EqualityDeleteSet`; otherwise
-/// merge all sets into one union `EqualityDeleteSet`.
+// Preserve a dominant set by reference. Merge only when both the existing
+// sets and the union can be retained, never reading spill files back here.
 fn collapse_same_id_delete_sets(sets: Vec<Arc<EqualityDeleteSet>>) -> Vec<Arc<EqualityDeleteSet>> {
-    if sets.len() <= 1 {
+    if sets.len() <= 1 || sets.iter().any(|s| s.spill.is_some()) {
         return sets;
     }
-    let total_keys: usize = sets.iter().map(|s| s.deleted_keys.len()).sum();
-    let (largest_idx, largest_len) = sets
+    let total: usize = sets.iter().map(|s| s.keys.len()).sum();
+    let (idx, largest) = sets
         .iter()
         .enumerate()
-        .map(|(idx, s)| (idx, s.deleted_keys.len()))
-        .max_by_key(|&(_, len)| len)
-        .unwrap_or((0, 0));
-    let rest_keys = total_keys.saturating_sub(largest_len);
-    let equality_ids = sets[0].equality_ids.clone();
-    if largest_len > rest_keys.saturating_mul(2) {
-        if sets.len() == 2 {
+        .max_by_key(|(_, s)| s.keys.len())
+        .unwrap();
+    let dominant =
+        (largest.keys.len() > (total - largest.keys.len()).saturating_mul(2)).then_some(idx);
+    if dominant.is_some() && sets.len() == 2 {
+        return sets;
+    }
+    if sets
+        .iter()
+        .any(|set| std::mem::discriminant(&set.keys) != std::mem::discriminant(&largest.keys))
+    {
+        return sets;
+    }
+    let keys = match &largest.keys {
+        Keys::Int32(_) => Keys::Int32(TableSet::default()),
+        Keys::Int64(_) => Keys::Int64(TableSet::default()),
+        Keys::Integer(_) => Keys::Integer(TableSet::default()),
+        Keys::Bytes(_) => Keys::Bytes(ByteKeys::default()),
+    };
+    let mut union = EqualityDeleteSet::new(largest.equality_ids.clone(), keys);
+    let limit = delete_budget();
+    for (i, set) in sets.iter().enumerate() {
+        if Some(i) == dominant {
+            continue;
+        }
+        union.has_null |= set.has_null;
+        if set
+            .keys
+            .visit(|key| {
+                union.keys.insert(key);
+                let size = union.keys.retained_bytes();
+                if size > limit {
+                    return Err(());
+                }
+                union
+                    .charge
+                    .grow_to(size, "Iceberg equality delete union")
+                    .map_err(|_| ())
+            })
+            .is_err()
+        {
             return sets;
         }
-        let mut merged = TableSet::default();
-        merged.reserve(rest_keys);
-        for (idx, set) in sets.iter().enumerate() {
-            if idx != largest_idx {
-                merged.extend(set.deleted_keys.iter().cloned());
-            }
-        }
-        let mut out = Vec::with_capacity(2);
-        out.push(Arc::clone(&sets[largest_idx]));
-        if !merged.is_empty() {
-            out.push(Arc::new(EqualityDeleteSet {
-                equality_ids,
-                deleted_keys: merged,
-            }));
-        }
-        out
-    } else {
-        let mut merged = TableSet::default();
-        merged.reserve(total_keys);
-        for set in &sets {
-            merged.extend(set.deleted_keys.iter().cloned());
-        }
-        vec![Arc::new(EqualityDeleteSet {
-            equality_ids,
-            deleted_keys: merged,
-        })]
     }
+    let mut result = Vec::with_capacity(2);
+    if let Some(i) = dominant {
+        result.push(Arc::clone(&sets[i]));
+    }
+    if !union.is_empty() {
+        result.push(Arc::new(union));
+    }
+    result
 }
 
 fn collapse_file_equality_deletes(
@@ -468,12 +947,6 @@ fn collapse_file_equality_deletes(
         .collect()
 }
 
-impl EqualityDeleteSet {
-    fn is_empty(&self) -> bool {
-        self.deleted_keys.is_empty()
-    }
-}
-
 /// Maximum retained decoded delete-set bytes per `IcebergTableSource`.
 const MAX_DELETE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum retained decoded delete-set entries per `IcebergTableSource`.
@@ -494,30 +967,6 @@ fn estimate_pos_delete_map_bytes(map: &HashMap<String, RoaringTreemap>) -> usize
         total = total.saturating_add(estimate_roaring_bytes(v));
     }
     total.max(std::mem::size_of::<HashMap<String, RoaringTreemap>>())
-}
-
-fn estimate_eq_key_bytes(key: &[EqKeyValue<'_>]) -> usize {
-    let mut bytes = std::mem::size_of::<Vec<EqKeyValue<'static>>>().saturating_add(
-        key.len()
-            .saturating_mul(std::mem::size_of::<EqKeyValue<'static>>()),
-    );
-    for v in key {
-        match v {
-            EqKeyValue::Utf8(s) => bytes = bytes.saturating_add(s.len()),
-            EqKeyValue::Binary(b) => bytes = bytes.saturating_add(b.len()),
-            EqKeyValue::Variant(v) => bytes = bytes.saturating_add(v.as_bytes().len()),
-            _ => {}
-        }
-    }
-    bytes
-}
-
-fn estimate_eq_delete_set_bytes(keys: &TableSet<Vec<EqKeyValue<'static>>>) -> usize {
-    let mut total = keys.len().saturating_mul(16);
-    for key in keys {
-        total = total.saturating_add(estimate_eq_key_bytes(key));
-    }
-    total.max(std::mem::size_of::<EqualityDeleteSet>())
 }
 
 #[expect(
@@ -541,6 +990,7 @@ pub(super) struct LazyDeleteCache {
     resident: VecDeque<(ResidentDeleteEntry, usize)>,
     resident_bytes: usize,
     resident_charge: IoMemoryCharge,
+    resident_eq_bytes: usize,
     max_bytes: usize,
     max_entries: usize,
 }
@@ -560,6 +1010,7 @@ impl LazyDeleteCache {
             resident: VecDeque::new(),
             resident_bytes: 0,
             resident_charge: IoMemoryCharge::new(ContainerMemory::current()),
+            resident_eq_bytes: 0,
             max_bytes,
             max_entries,
         }
@@ -603,15 +1054,22 @@ impl LazyDeleteCache {
             && (self.resident.len() >= self.max_entries
                 || self.resident_bytes.saturating_add(bytes) > self.max_bytes)
         {
-            if let Some((_, evicted_bytes)) = self.resident.pop_front() {
+            if let Some((evicted, evicted_bytes)) = self.resident.pop_front() {
+                if matches!(evicted, ResidentDeleteEntry::Eq(_)) {
+                    self.resident_eq_bytes -= evicted_bytes;
+                }
                 self.resident_bytes = self.resident_bytes.saturating_sub(evicted_bytes);
             }
         }
-        self.resident_charge.shrink_to(self.resident_bytes);
+        // Equality sets own their reservation until the final scan drops its Arc.
+        let other = self.resident_bytes - self.resident_eq_bytes;
+        self.resident_charge.shrink_to(other);
         let next_bytes = self.resident_bytes.saturating_add(bytes);
-        if self
+        if matches!(entry, ResidentDeleteEntry::Eq(_)) {
+            self.resident_eq_bytes += bytes;
+        } else if self
             .resident_charge
-            .grow_to(next_bytes, "Iceberg delete cache")
+            .grow_to(other + bytes, "Iceberg delete cache")
             .is_err()
         {
             // Under tight container memory, skip pinning in resident cache; callers still
@@ -669,9 +1127,11 @@ impl LazyDeleteCache {
             self.eq_delete_files
                 .retain(|_, weak| weak.strong_count() > 0);
         }
-        let bytes = estimate_eq_delete_set_bytes(&eq.deleted_keys);
         self.eq_delete_files.insert(key, Arc::downgrade(&eq));
-        self.retain_resident(ResidentDeleteEntry::Eq(Arc::clone(&eq)), bytes);
+        if eq.spill.is_none() {
+            let bytes = eq.keys.retained_bytes() + std::mem::size_of::<EqualityDeleteSet>();
+            self.retain_resident(ResidentDeleteEntry::Eq(Arc::clone(&eq)), bytes);
+        }
         (eq, true)
     }
 }
@@ -902,7 +1362,9 @@ impl IcebergTableSource {
             );
             applicable_eq_files.push((delete, matching_keys, del_key));
         }
-        self.prefetch_eq_delete_parquets(&applicable_eq_files)?;
+        // Spilled files live only in the weak cache. Pin the prefetched sets
+        // until the matching data files have taken ownership of them.
+        let prefetched = self.prefetch_eq_delete_parquets(&applicable_eq_files)?;
 
         let mut eq_per_file: HashMap<String, Vec<Arc<EqualityDeleteSet>>> = HashMap::new();
         for (delete, matching_keys, del_key) in applicable_eq_files {
@@ -917,6 +1379,7 @@ impl IcebergTableSource {
             }
         }
 
+        drop(prefetched);
         let mut collapsed_cache: HashMap<Vec<usize>, Arc<Vec<Arc<EqualityDeleteSet>>>> =
             HashMap::new();
         let eq = eq_per_file
@@ -1041,13 +1504,13 @@ impl IcebergTableSource {
     fn prefetch_eq_delete_parquets(
         &self,
         files: &[(&TrackedFile, Vec<String>, String)],
-    ) -> exn::Result<(), IoError> {
+    ) -> exn::Result<Vec<Arc<EqualityDeleteSet>>, IoError> {
         let Some(ref store) = self.store else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let width = self.delete_io_concurrency();
         if width <= 1 || files.len() <= 1 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut seen = HashSet::new();
         let uncached: Vec<(String, Vec<i32>)> = {
@@ -1061,7 +1524,7 @@ impl IcebergTableSource {
                 .collect()
         };
         if uncached.len() <= 1 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let decoded = run_interleaved_fetch_decode(
             Arc::clone(store),
@@ -1075,14 +1538,16 @@ impl IcebergTableSource {
                 Ok(((del_key.clone(), equality_ids.clone()), Arc::new(eq_set)))
             },
         )?;
+        let mut live = Vec::with_capacity(decoded.len());
         let mut guard = self.delete_cache.write();
         for (key, eq_set) in decoded {
-            let (_, inserted) = guard.insert_eq(key, eq_set);
+            let (set, inserted) = guard.insert_eq(key, eq_set);
+            live.push(set);
             if inserted {
                 self.delete_files_loaded.fetch_add(1, Ordering::Relaxed);
             }
         }
-        Ok(())
+        Ok(live)
     }
 
     fn decode_pos_delete_reader<R: FileReader>(
@@ -1201,9 +1666,10 @@ impl IcebergTableSource {
             col_bindings.push((file_col_idx, file_dt, target_dt));
         }
 
-        let mut deleted_keys = TableSet::default();
-        let mut estimated_bytes = std::mem::size_of::<EqualityDeleteSet>();
-        let mut charge = IoMemoryCharge::new(ContainerMemory::current());
+        let single = (col_bindings.len() == 1).then(|| &col_bindings[0].2);
+        let mut set = EqualityDeleteSet::new(equality_ids.to_vec(), Keys::new(single));
+        let mut writer = None;
+        let limit = delete_budget();
 
         for rg_idx in 0..meta.num_row_groups() {
             let rg_rows = crate::parquet_reader::row_group_rows(meta.row_group(rg_idx))?;
@@ -1211,36 +1677,37 @@ impl IcebergTableSource {
                 continue;
             }
             let rg_reader = get_rg(rg_idx)?;
-            let mut vecs = Vec::with_capacity(col_bindings.len());
-            for (file_col_idx, file_dt, target_dt) in &col_bindings {
-                let raw =
-                    decode_rg_column_slice(rg_reader.as_ref(), *file_col_idx, file_dt, 0, rg_rows)?;
-                let adapted = if file_dt == target_dt {
-                    raw
-                } else {
-                    promote_vector(&raw, target_dt)?
-                };
-                vecs.push(adapted);
+            let mut readers = Vec::with_capacity(col_bindings.len());
+            for &(idx, _, _) in &col_bindings {
+                goose_parquet::decoder::fallback::charge_column(rg_reader.metadata(), idx)?;
+                readers.push(
+                    rg_reader
+                        .get_column_reader(idx)
+                        .map_err(crate::object_store::parquet_error_to_io)?,
+                );
             }
-            for r in 0..rg_rows {
-                let key: Vec<EqKeyValue> = vecs
-                    .iter()
-                    .map(|v| EqKeyValue::from_scalar(&v.get_scalar(r)))
-                    .collect();
-                let key_bytes = estimate_eq_key_bytes(&key).saturating_add(16);
-                if deleted_keys.insert(key) {
-                    estimated_bytes = estimated_bytes.saturating_add(key_bytes);
+            let mut scratch = goose_parquet::decoder::fallback::DecodeScratch::default();
+            for start in (0..rg_rows).step_by(DELETE_DECODE_CHARGE_STRIDE) {
+                let rows = (rg_rows - start).min(DELETE_DECODE_CHARGE_STRIDE);
+                let mut vecs = Vec::with_capacity(col_bindings.len());
+                for (reader, (idx, file_dt, target_dt)) in readers.iter_mut().zip(&col_bindings) {
+                    let raw = goose_parquet::decoder::fallback::decode_column_chunk(
+                        reader,
+                        &pq_cols[*idx],
+                        file_dt,
+                        rows,
+                        &mut scratch,
+                    )?;
+                    vecs.push(if file_dt == target_dt {
+                        raw
+                    } else {
+                        promote_vector(&raw, target_dt)?
+                    });
                 }
-                if (r + 1) % DELETE_DECODE_CHARGE_STRIDE == 0 {
-                    charge.grow_to(estimated_bytes, "Iceberg equality delete set")?;
-                }
+                set.append(&vecs, rows, limit, &mut writer)?;
             }
-            charge.grow_to(estimated_bytes, "Iceberg equality delete set")?;
         }
-        Ok(EqualityDeleteSet {
-            equality_ids: equality_ids.to_vec(),
-            deleted_keys,
-        })
+        set.finish(writer)
     }
 
     fn load_puffin_dv_cached(

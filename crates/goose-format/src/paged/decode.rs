@@ -744,6 +744,9 @@ fn decode_v2_page_inner(
     active_rows: Option<&[u32]>,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
+    if entry.encoding == PageEncoding::VariantShredded {
+        return super::variant::decode(raw, entry, field, active_rows, scratch);
+    }
     let num_rows = entry.num_rows as usize;
     let out_rows = active_rows.map_or(num_rows, <[u32]>::len);
     let (nulls, body_start, all_null) = match active_rows {
@@ -900,7 +903,9 @@ fn decode_v2_page_inner(
             int_kind,
             nulls,
         ),
-        PageEncoding::Frame | PageEncoding::SubBlocks => unreachable!("handled above"),
+        PageEncoding::Frame | PageEncoding::SubBlocks | PageEncoding::VariantShredded => {
+            unreachable!("handled above")
+        }
     }
 }
 
