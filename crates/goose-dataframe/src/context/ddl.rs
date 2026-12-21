@@ -878,6 +878,7 @@ impl SessionContext {
             )
         });
         let aliases = self.detach_committed_readers(location);
+        let canonical_name = named.as_ref().map(|(name, _)| *name);
         if let Some((name, origin)) = named {
             self.pending_tables.write().insert(name.to_owned(), None);
             self.reopen_sink(
@@ -892,7 +893,7 @@ impl SessionContext {
             )?;
         }
         for (alias, target) in aliases {
-            if spec.table_name.as_ref() != Some(&alias) {
+            if canonical_name != Some(alias.as_str()) {
                 self.reopen_sink(&alias, target, SinkOrigin::Explicit)?;
             }
         }

@@ -791,8 +791,7 @@ impl SchemaProvider for SessionContext {
             MountKind::Directory => {
                 let parent = self
                     .resolve_directory_namespace_root(mount, namespace)
-                    .ok()
-                    .flatten()
+                    .ok()?
                     .unwrap_or_else(|| mount.source.clone());
                 safe_child(&parent, table).ok()
             }
