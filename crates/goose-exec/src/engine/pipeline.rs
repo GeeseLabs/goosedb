@@ -231,7 +231,13 @@ pub fn run_pipeline_with_filters(
         rank,
         matches!(sink_kind, PipelineSinkKind::TableSink { .. }),
     )?;
-    let ordered = plan.produces_ordered_rows()
+    // When multi-driver gating declines `SortMergeJoin` and keeps a parallel `HashJoinProbe`,
+    // the pipeline must NOT lock to `ordered = true` (`drivers = 1`).
+    let has_unordered_join_probe = steps
+        .iter()
+        .any(|s| matches!(s, super::steps::StreamStep::HashJoinProbe { .. }));
+    let ordered = !has_unordered_join_probe
+        && plan.produces_ordered_rows()
         && matches!(
             sink_kind,
             PipelineSinkKind::Collect

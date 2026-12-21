@@ -724,13 +724,11 @@ pub(in crate::engine) fn try_execute_partial_for_shuffle(
             Ok(Some(res.profile))
         }
         GroupingOutput::Complete(rows, mut profile) => {
-            profile.metrics.output_schedule =
-                Some(Box::new(crate::engine::pipeline::output::drain(
-                    &rows,
-                    plan.produces_ordered_rows(),
-                    stream,
-                    ctx,
-                )?));
+            let ordered = plan.produces_ordered_rows()
+                && (!plan.order_depends_on_merge_join() || ctx.require_merge_join_order);
+            profile.metrics.output_schedule = Some(Box::new(
+                crate::engine::pipeline::output::drain(&rows, ordered, stream, ctx)?,
+            ));
             Ok(Some(profile))
         }
     }

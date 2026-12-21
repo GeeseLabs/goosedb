@@ -634,8 +634,9 @@ fn execute_streaming_stage_inner(
         return Ok(run_streaming_pipeline(plan, PipelineSinkKind::Stream(stream), &ctx)?.profile);
     }
     let result = RootBatches::open(plan, &ctx, &mut None)?;
-    let schedule =
-        pipeline::output::drain(&result.rows, plan.produces_ordered_rows(), stream, &ctx)?;
+    let ordered = plan.produces_ordered_rows()
+        && (!plan.order_depends_on_merge_join() || ctx.require_merge_join_order);
+    let schedule = pipeline::output::drain(&result.rows, ordered, stream, &ctx)?;
     let mut profile = result.finish();
     profile.metrics.output_schedule = Some(Box::new(schedule));
     Ok(profile)
@@ -732,18 +733,16 @@ fn execute_uncorrelated_single_build(
         return execute_node_stream(right, ctx, sink_summary);
     }
     let (source, mut steps) = decompose_pipeline(right, ctx, vec![])?;
+    let ordered = right.produces_ordered_rows()
+        && !steps
+            .iter()
+            .any(|s| matches!(s, StreamStep::HashJoinProbe { .. }));
     steps.push(StreamStep::Limit {
-        ordered_input: right.produces_ordered_rows(),
+        ordered_input: ordered,
         op: LimitOp::new(0, Some(2), OperatorMetrics::new_arc()),
         name: "LimitExec (skip=0, fetch=Some(2))".to_string(),
     });
-    let pipe_res = run_decomposed_pipeline(
-        source,
-        steps,
-        right.produces_ordered_rows(),
-        PipelineSinkKind::Collect,
-        ctx,
-    )?;
+    let pipe_res = run_decomposed_pipeline(source, steps, ordered, PipelineSinkKind::Collect, ctx)?;
     let GlobalSinkResult::Batches(batches) = pipe_res.sink_result else {
         unreachable!()
     };

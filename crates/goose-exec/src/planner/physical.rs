@@ -423,13 +423,23 @@ impl PhysicalPlan {
         if !matches!(
             join_type,
             JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
-        ) || self.compatible_merge_join_order().is_none()
-        {
+        ) {
             return Vec::new();
         }
+        let Some((_, _, key_orders)) = self.compatible_merge_join_order() else {
+            return Vec::new();
+        };
         let Some(l_order) = left.delivered_ordering() else {
             return Vec::new();
         };
+        // For `Inner` and `Left`, multi-batch right-group replay and residual-filter splitting
+        // only guarantee ordering on the leading `key_orders.len()` equi-join key columns;
+        // trailing sort columns beyond the join keys are only preserved by `LeftSemi`/`LeftAnti`.
+        let preserved_len = match join_type {
+            JoinType::LeftSemi | JoinType::LeftAnti => l_order.len(),
+            _ => key_orders.len().min(l_order.len()),
+        };
+        let l_order = &l_order[..preserved_len];
         let l_schema = left.schema();
         let r_schema = right.schema();
         let l_len = l_schema.len();
@@ -481,7 +491,7 @@ impl PhysicalPlan {
         let mut primary = Vec::with_capacity(l_order.len());
         let mut right_alt = Vec::with_capacity(l_order.len());
         let mut has_alt = false;
-        for key in &l_order {
+        for key in l_order {
             let l_out = left_to_out.get(key.slot).copied().flatten();
             let r_out = inner_equiv_right.get(key.slot).copied().flatten();
             match (l_out, r_out) {
@@ -670,6 +680,7 @@ impl PhysicalPlan {
                 | JoinType::LeftSemi
                 | JoinType::LeftAnti
         ) || on.is_empty()
+            || self.ie_join_plan().is_some()
         {
             return None;
         }

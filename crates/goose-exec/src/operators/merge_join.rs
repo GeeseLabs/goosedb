@@ -599,6 +599,16 @@ pub(crate) fn execute_merge_join(
                             end += 1;
                         }
                         if emit_unmatched_left {
+                            if !l_pairs.is_empty() {
+                                emitter.flush_pairs(
+                                    &lb.batch,
+                                    &rb.batch,
+                                    &mut l_pairs,
+                                    &mut r_pairs,
+                                    None,
+                                    None,
+                                )?;
+                            }
                             l_only.extend(start as u32..end as u32);
                             if l_only.len() >= emitter.batch_size {
                                 emitter.emit_left_only_indices(&lb.batch, &l_only)?;
@@ -651,6 +661,16 @@ pub(crate) fn execute_merge_join(
                         }
                         if !tuple_matches_sql(&lb.keys, l_start, &orders) {
                             if emit_unmatched_left {
+                                if !l_pairs.is_empty() {
+                                    emitter.flush_pairs(
+                                        &lb.batch,
+                                        &rb.batch,
+                                        &mut l_pairs,
+                                        &mut r_pairs,
+                                        None,
+                                        None,
+                                    )?;
+                                }
                                 l_only.extend(l_start as u32..l_end as u32);
                             }
                             if emit_unmatched_right {
@@ -661,6 +681,10 @@ pub(crate) fn execute_merge_join(
                                 l_only.extend(l_start as u32..l_end as u32);
                             }
                         } else {
+                            if emit_unmatched_left && !l_only.is_empty() {
+                                emitter.emit_left_only_indices(&lb.batch, &l_only)?;
+                                l_only.clear();
+                            }
                             for li in l_start..l_end {
                                 for ri in r_start..r_end {
                                     l_pairs.push(li as u32);
