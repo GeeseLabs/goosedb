@@ -728,7 +728,7 @@ impl SessionContext {
         if !temporary && let Some(message) = self.drop_mounted_table(name, if_exists, purge)? {
             return Ok(message);
         }
-        let canonical = self.catalog.get_key_value(name).map(|(key, _)| key.clone());
+        let canonical = self.resolve_registered_key(name).map(str::to_owned);
         let Some(canonical) = canonical else {
             if if_exists {
                 return Ok(format!("Table '{name}' does not exist; skipped"));
@@ -871,9 +871,10 @@ impl SessionContext {
     pub(super) fn record_sink_commit(&self, spec: &SinkSpec) -> exn::Result<(), DataFrameError> {
         let location = &spec.target_path;
         let named = self.sink_registration_name(spec).map(|name| {
+            let canonical = self.resolve_registered_key(name).unwrap_or(name);
             (
-                name,
-                self.sink_owner(name, location, spec.options.explicit_location),
+                canonical,
+                self.sink_owner(canonical, location, spec.options.explicit_location),
             )
         });
         let aliases = self.detach_committed_readers(location);

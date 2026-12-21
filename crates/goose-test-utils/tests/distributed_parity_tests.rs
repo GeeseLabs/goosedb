@@ -1664,7 +1664,7 @@ fn grouped_approx_distinct_preserves_explicit_precision_over_tcp_and_raw_spill()
     let config = ExecutionConfig::default().with_num_drivers(1);
     let mut local = SessionContext::with_config(config.clone());
     local.register_parquet("t", paths.clone()).unwrap();
-    let agg = "SELECT bucket, APPROX_DISTINCT(value, 0.0040625) FROM t GROUP BY bucket";
+    let agg = "SELECT bucket, APPROX_COUNT_DISTINCT(value, 0.0040625) FROM t GROUP BY bucket";
     let expected = collect_formatted(&local, agg);
     assert_eq!(expected.len(), 4);
     for row in &expected {
@@ -1713,7 +1713,7 @@ fn grouped_approx_distinct_preserves_explicit_precision_over_tcp_and_raw_spill()
     let mut spilled = SessionContext::with_config(config.with_memory_limit_bytes(Some(512 * 1024)))
         .with_spill_dir(dir.join("spill"));
     spilled.register_parquet("t", paths).unwrap();
-    let mixed = "SELECT bucket, APPROX_DISTINCT(value, 0.0040625), COUNT(DISTINCT value)
+    let mixed = "SELECT bucket, APPROX_COUNT_DISTINCT(value, 0.0040625), COUNT(DISTINCT value)
                  FROM t GROUP BY bucket";
     let frame = spilled.fixture_query(mixed).unwrap();
     let (batches, profile) = frame.collect_with_profile().unwrap();

@@ -97,6 +97,7 @@ fn copy_targets_infer_the_format_from_the_last_extension() {
         ("out.unknown", None),
         ("x.CSV", Some(SinkFormat::Csv)),
         ("s3://bucket/x.csv?versionId=1", Some(SinkFormat::Csv)),
+        ("s3://b/out.parquet/?v=1", Some(SinkFormat::Parquet)),
         ("file.csv#part", Some(SinkFormat::Csv)),
         ("x.parquet?name=y.csv", Some(SinkFormat::Parquet)),
         ("a.jsonl", Some(SinkFormat::Jsonl)),

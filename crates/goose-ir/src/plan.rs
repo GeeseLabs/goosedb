@@ -90,10 +90,10 @@ impl SinkFormat {
     pub fn infer_from_path(target_path: &str) -> Option<Self> {
         let clean = target_path
             .trim()
-            .trim_end_matches('/')
             .split(['?', '#'])
             .next()
-            .unwrap_or("");
+            .unwrap_or("")
+            .trim_end_matches('/');
         let file_name = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
         let (_, ext) = file_name.rsplit_once('.')?;
         if ext.eq_ignore_ascii_case("parquet") || ext.eq_ignore_ascii_case("pq") {

@@ -202,6 +202,10 @@ impl SessionContext {
                     view.snapshot(self, name)?
                 };
                 catalog.insert(name.clone(), Arc::new(source));
+            } else if !catalog.contains_key(name)
+                && let Some(source) = self.registered_source(name)
+            {
+                catalog.insert(name.clone(), source);
             } else if self.workspace_digest().is_some()
                 && !catalog.contains_key(name)
                 && let Some(source) = self
@@ -284,7 +288,7 @@ impl SessionContext {
                 Err(_) => continue,
             }
         }
-        if database == Some("memory")
+        if database.is_some_and(|db| db.eq_ignore_ascii_case("memory"))
             || (database.is_none()
                 && (self.views().any(|(name, _)| self.visible_table(name))
                     || self.table_storage.iter().any(|(name, storage)| {

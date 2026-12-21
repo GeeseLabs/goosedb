@@ -138,6 +138,78 @@ SHOW VIEWS
 view_name:Utf8:notnull
 schema_name:Utf8:notnull
 
+# Qualified memory.default.<name> and default.<name> addressing across SELECT / INSERT / DESCRIBE / DROP
+statement ok
+CREATE TEMP TABLE mem_items (id BIGINT, label VARCHAR)
+
+statement ok
+INSERT INTO memory.default.mem_items VALUES (1, 'alpha')
+
+statement ok
+INSERT INTO default.mem_items VALUES (2, 'beta')
+
+query IT
+SELECT id, label FROM memory.default.mem_items ORDER BY id
+----
+1 alpha
+2 beta
+
+query IT
+SELECT id, label FROM default.mem_items ORDER BY id
+----
+1 alpha
+2 beta
+
+query TTTT
+DESCRIBE memory.default.mem_items
+----
+id BIGINT true false
+label VARCHAR true false
+
+query TTTT
+DESCRIBE default.mem_items
+----
+id BIGINT true false
+label VARCHAR true false
+
+statement ok
+CREATE TEMP VIEW mem_items_v AS SELECT id, label FROM memory.default.mem_items
+
+query IT
+SELECT id, label FROM memory.default.mem_items_v ORDER BY id
+----
+1 alpha
+2 beta
+
+query IT
+SELECT id, label FROM default.mem_items_v ORDER BY id
+----
+1 alpha
+2 beta
+
+query TTTT
+DESCRIBE memory.default.mem_items_v
+----
+id BIGINT true false
+label VARCHAR true false
+
+statement ok
+DROP VIEW memory.default.mem_items_v
+
+statement ok
+DROP TABLE memory.default.mem_items
+
+statement ok
+CREATE TEMP TABLE default.mem_items_2 AS SELECT 9 AS id
+
+query I
+SELECT id FROM memory.default.mem_items_2
+----
+9
+
+statement ok
+DROP TABLE default.mem_items_2
+
 # 5. Removed semi-structured operators (->, ->>, v.field) and Variant functions
 statement error
 SELECT PARSE_JSON('{"a":1}') -> 'a'

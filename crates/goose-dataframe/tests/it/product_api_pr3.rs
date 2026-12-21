@@ -292,6 +292,14 @@ fn show_tables_and_views_keep_stable_schema_across_mount_states() {
             ScalarValue::Utf8("default".into()),
         ]]
     );
+    assert_eq!(
+        query_rows(&ctx, "SELECT id FROM memory.default.local_v"),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
+    assert_eq!(
+        query_rows(&ctx, "SELECT id FROM default.local_v"),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
 
     // SHOW CATALOGS includes built-in "memory" catalog with is_default = true when unmounted.
     let unmounted_catalogs = query_rows(&ctx, "SHOW CATALOGS");
@@ -376,6 +384,84 @@ read_only = true"#,
             ScalarValue::Utf8("default".into()),
         ]]
     );
+    // Directory mount "default" schema maps to mount root when no physical default/ subdir exists.
+    assert_eq!(
+        query_rows(&ctx, "SHOW TABLES FROM files.default"),
+        vec![vec![
+            ScalarValue::Utf8("items".into()),
+            ScalarValue::Utf8("default".into()),
+        ]]
+    );
+    assert_eq!(
+        query_rows(&ctx, "SELECT id FROM files.default.items"),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
+
+    // Qualified memory.default.<tbl>/<view> works even while mounted on another catalog.
+    assert_eq!(
+        query_rows(&ctx, "SELECT id FROM memory.default.local_t"),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
+    ctx.execute_etl_sql(
+        "CREATE TEMP VIEW local_v_mounted AS SELECT id FROM memory.default.local_t",
+    )
+    .unwrap();
+    assert_eq!(
+        query_rows(&ctx, "SELECT id FROM memory.default.local_v_mounted"),
+        vec![vec![ScalarValue::Int64(1)]]
+    );
+
+    // USE memory / memory.default succeed; USE memory.<unknown> fails; SHOW SCHEMAS FROM MEMORY is
+    // case-insensitive.
+    assert_eq!(
+        query_rows(&ctx, "USE memory.default"),
+        vec![vec![
+            ScalarValue::Utf8("memory".into()),
+            ScalarValue::Utf8("default".into()),
+        ]]
+    );
+    assert!(ctx.execute_etl_sql("USE memory.bogus").is_err());
+    assert_eq!(
+        query_rows(&ctx, "SHOW SCHEMAS FROM MEMORY"),
+        vec![vec![
+            ScalarValue::Utf8("memory".into()),
+            ScalarValue::Utf8("default".into()),
+        ]]
+    );
+
+    // Mounted DDL tables must not leak into SHOW TABLES FROM memory or unmounted SHOW TABLES.
+    let rw_dir = tempfile::tempdir().unwrap();
+    let rw_ws = format!(
+        r#"[catalogs.rwfiles]
+type = "directory"
+uri = "{}"
+read_only = false"#,
+        rw_dir.path().to_string_lossy().replace('\\', "\\\\")
+    );
+    ctx.edit_workspace(&rw_ws).unwrap();
+    ctx.execute_etl_sql("CREATE TABLE rwfiles.events USING GOOSE AS SELECT 7 AS id")
+        .unwrap();
+    let mem_tables = query_rows(&ctx, "SHOW TABLES FROM memory");
+    assert!(
+        !mem_tables
+            .iter()
+            .any(|row| row[0] == ScalarValue::Utf8("rwfiles.events".into())),
+        "mounted table leaked into memory catalog: {mem_tables:?}"
+    );
+    let default_tables = query_rows(&ctx, "SHOW TABLES");
+    assert!(
+        !default_tables
+            .iter()
+            .any(|row| row[0] == ScalarValue::Utf8("rwfiles.events".into())),
+        "mounted table leaked into unmounted SHOW TABLES: {default_tables:?}"
+    );
+    assert_eq!(
+        query_rows(&ctx, "SELECT id FROM rwfiles.default.events"),
+        vec![vec![ScalarValue::Int64(7)]]
+    );
+
+    // Re-apply lake workspace to verify memory catalog has is_default = false when mounted.
+    ctx.edit_workspace(&workspace).unwrap();
     let mounted_catalogs = query_rows(&ctx, "SHOW CATALOGS");
     assert!(
         mounted_catalogs.contains(&vec![

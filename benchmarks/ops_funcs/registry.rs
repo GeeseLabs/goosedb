@@ -194,11 +194,6 @@ fn catalog() -> String {
             50,
         ),
         (
-            "TimeBucket",
-            r#"extract(day FROM time_bucket(INTERVAL '1 day', date_add('day', d, TIMESTAMP '2020-01-01 00:00:00')))"#,
-            55,
-        ),
-        (
             "Strftime",
             r#"CAST(strftime(date_add('day', d, TIMESTAMP '2020-01-01 00:00:00'), '%d') AS BIGINT)"#,
             55,
@@ -206,11 +201,6 @@ fn catalog() -> String {
         (
             "TryStrptime",
             r#"extract(year FROM try_strptime('202' || CAST(d AS VARCHAR) || '-01-01', '%Y-%m-%d'))"#,
-            20245,
-        ),
-        (
-            "DateParse",
-            r#"extract(year FROM date_parse('202' || CAST(d AS VARCHAR) || '-01-01', '%Y-%m-%d'))"#,
             20245,
         ),
     ] {
@@ -240,31 +230,6 @@ fn catalog() -> String {
             10,
         ),
         (
-            "JsonExtractScalar",
-            r#"CAST(json_extract_scalar('{"a":' || CAST(d AS VARCHAR) || '}', '$.a') AS BIGINT)"#,
-            45,
-        ),
-        (
-            "VariantGet",
-            r#"length(to_json(variant_get(parse_json('{"a":' || CAST(d AS VARCHAR) || '}'), 'a')))"#,
-            10,
-        ),
-        (
-            "VariantGetStr",
-            r#"CAST(variant_get_str(parse_json('{"a":' || CAST(d AS VARCHAR) || '}'), 'a') AS BIGINT)"#,
-            45,
-        ),
-        (
-            "VariantGetField",
-            r#"length(to_json(variant_get_field(parse_json('{"a":' || CAST(d AS VARCHAR) || '}'), 'a')))"#,
-            10,
-        ),
-        (
-            "VariantGetFieldStr",
-            r#"CAST(variant_get_field_str(parse_json('{"a":' || CAST(d AS VARCHAR) || '}'), 'a') AS BIGINT)"#,
-            45,
-        ),
-        (
             "VariantTypeof",
             r#"length(variant_typeof(parse_json('{"a":' || CAST(d AS VARCHAR) || '}')))"#,
             60,
@@ -287,11 +252,6 @@ fn catalog() -> String {
         ),
         ("MakeMap", r#"length(to_json(map(['a'], [d])))"#, 70),
         ("MakeArray", r#"length(to_json([d, d]))"#, 50),
-        (
-            "IsNullValue",
-            r#"CASE WHEN is_null_value(parse_json(CASE WHEN d=0 THEN 'null' ELSE CAST(d AS VARCHAR) END)) THEN 1 ELSE 0 END"#,
-            1,
-        ),
         (
             "GenerateSeries",
             r#"array_length(generate_series(0, d))"#,
@@ -549,6 +509,19 @@ mod tests {
             for key in keys.split_whitespace() {
                 assert!(covered.insert((group, key)));
             }
+        }
+        // Internal-only / retired-from-SQL scalar entries still registered in goose-function.
+        for key in [
+            "TimeBucket",
+            "DateParse",
+            "JsonExtractScalar",
+            "VariantGet",
+            "VariantGetStr",
+            "VariantGetField",
+            "VariantGetFieldStr",
+            "IsNullValue",
+        ] {
+            assert!(covered.insert(("scalar", key)));
         }
         assert_eq!(registered, covered);
     }

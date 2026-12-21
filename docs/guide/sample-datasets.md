@@ -52,7 +52,7 @@ catalog = "tpch"
 ```
 
 ```sql
-SHOW DATABASES;
+SHOW CATALOGS;
 SHOW TABLES FROM sample;
 SELECT * FROM sample_datasets();
 SELECT dataset, query_nr, title FROM sample_queries('telemetry');

@@ -440,6 +440,45 @@ impl SessionContext {
         })
     }
 
+    /// Resolves the physical root directory for a `Directory` mount namespace.
+    /// Maps schema `"default"` to the mount root (`Ok(None)`) when no physical
+    /// `<mount.source>/default` directory exists.
+    pub(super) fn resolve_directory_namespace_root(
+        &self,
+        mount: &MountSpec,
+        namespace: Option<&str>,
+    ) -> exn::Result<Option<String>, IoError> {
+        let Some(ns) = namespace else {
+            return Ok(None);
+        };
+        let candidate = namespace_root(&mount.source, ns)?;
+        if ns == "default" && self.active_directory_namespace(mount) != Some("default") {
+            if goose_io::is_remote_uri(&candidate) {
+                let store = goose_io::OpenDalObjectStore::from_uri(
+                    &candidate,
+                    self.mount_credentials(mount, &candidate)?,
+                )?;
+                let candidate_owned = candidate.clone();
+                let entries =
+                    goose_io::run_io(
+                        async move { store.list_entries(&candidate_owned, false).await },
+                    );
+                match entries {
+                    Ok(list) if !list.is_empty() => return Ok(Some(candidate)),
+                    Ok(_) => return Ok(None),
+                    Err(err) if err.code == ErrorCode::TableNotFound => return Ok(None),
+                    Err(err) => return Err(err),
+                }
+            } else {
+                self.location_policy().check_read_path(&candidate)?;
+                if !goose_io::local_path_from_location(&candidate)?.is_dir() {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(candidate))
+    }
+
     pub(super) fn is_active_namespace_root(
         &self,
         mount: &MountSpec,
@@ -448,7 +487,9 @@ impl SessionContext {
         let Some(namespace) = self.active_directory_namespace(mount) else {
             return Ok(false);
         };
-        let root = namespace_root(&mount.source, namespace)?;
+        let Some(root) = self.resolve_directory_namespace_root(mount, Some(namespace))? else {
+            return Ok(false);
+        };
         Ok(location_within_directory(location, &root))
     }
 
@@ -516,9 +557,7 @@ impl SessionContext {
                 credentials,
             })
         };
-        let root = namespace
-            .map(|ns| namespace_root(&mount.source, ns))
-            .transpose()?;
+        let root = self.resolve_directory_namespace_root(mount, namespace)?;
         let location = safe_child(root.as_deref().unwrap_or(&mount.source), table)?;
         let open_dataset = || -> exn::Result<Option<MountedTable>, IoError> {
             if self.is_active_namespace_root(mount, &location)? {
@@ -720,9 +759,7 @@ impl SessionContext {
                 }
             }
             MountKind::Directory => {
-                let root = namespace
-                    .map(|ns| namespace_root(&mount.source, ns))
-                    .transpose()?;
+                let root = self.resolve_directory_namespace_root(mount, namespace)?;
                 let root = root.as_deref().unwrap_or(&mount.source);
                 self.location_policy().check_read_path(root)?;
                 let extensions = self.format_registry.extensions();
@@ -939,6 +976,7 @@ impl SessionContext {
                 let registered = self.registered_catalog();
                 let mut names: Vec<&String> = registered
                     .keys()
+                    .filter(|name| self.is_memory_catalog_table(name))
                     .chain(self.views().map(|(name, _)| name))
                     .filter(|name| self.visible_table(name))
                     .collect();
@@ -1055,10 +1093,16 @@ impl SessionContext {
                     );
                 }
                 if database.eq_ignore_ascii_case("memory") {
-                    let ns = namespace.filter(|ns| !ns.eq_ignore_ascii_case("default"));
+                    if let Some(ns) = namespace.as_deref()
+                        && !ns.eq_ignore_ascii_case("default")
+                    {
+                        exn::bail!(DataFrameError::invalid_sql(format!(
+                            "Unknown schema '{ns}' in catalog 'memory'"
+                        )));
+                    }
                     let runtime = Arc::make_mut(&mut self.runtime);
                     runtime.database = None;
-                    runtime.namespace = ns.clone();
+                    runtime.namespace = None;
                     if let Some(bound) = runtime.bound.as_mut() {
                         Arc::make_mut(bound).set_default_database(None);
                     }
@@ -1066,7 +1110,7 @@ impl SessionContext {
                         schema,
                         vec![vec![
                             ScalarValue::Utf8("memory".to_owned()),
-                            ScalarValue::Utf8(ns.unwrap_or_else(|| "default".to_owned())),
+                            ScalarValue::Utf8("default".to_owned()),
                         ]],
                     );
                 }

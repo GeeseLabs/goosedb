@@ -26,7 +26,7 @@ GROUP BY filename;
 
 -- Parse compressed CSV, TSV, and newline-delimited JSON
 SELECT * FROM read_csv('./raw/*.csv.gz', header = true, nullstr = 'N/A');
-SELECT payload ->> 'service' AS svc, COUNT(*) AS events
+SELECT CAST(payload['service'] AS VARCHAR) AS svc, COUNT(*) AS events
 FROM read_json('./logs/*.jsonl')
 GROUP BY 1;
 ```

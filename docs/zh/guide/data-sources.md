@@ -57,7 +57,7 @@ SELECT *
 FROM read_csv('./raw/*.csv.gz', delim = ',', header = true, nullstr = 'N/A', ignore_errors = true);
 
 -- JSON Lines：嵌套结构自动提升为 Variant 类型
-SELECT payload ->> 'service' AS svc, COUNT(*) AS cnt
+SELECT CAST(payload['service'] AS VARCHAR) AS svc, COUNT(*) AS cnt
 FROM read_json('./logs/events.jsonl')
 GROUP BY ALL;
 

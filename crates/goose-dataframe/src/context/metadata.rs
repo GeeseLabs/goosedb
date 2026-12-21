@@ -187,6 +187,7 @@ impl SessionContext {
         let schema = show_tables_schema();
         let mut names: Vec<&String> = registered
             .keys()
+            .filter(|name| self.is_memory_catalog_table(name))
             .chain(self.views().map(|(name, _)| name))
             .filter(|name| self.visible_table(name))
             .collect();
