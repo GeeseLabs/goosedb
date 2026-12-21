@@ -209,7 +209,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             memory_limit,
             min_workers,
             max_workers,
-            idle_exit_secs,
+            idle_exit,
             workspace,
             format,
         } => {
@@ -220,7 +220,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 memory_limit,
                 min_workers,
                 max_workers,
-                idle_secs: idle_exit_secs.as_secs(),
+                idle_secs: idle_exit.as_secs(),
                 workspace,
                 json: wants_json(format),
             })
@@ -236,7 +236,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             memory_bytes,
             min_workers,
             max_workers,
-            idle_exit_secs,
+            idle_exit,
             state_dir,
             workspace,
         } => {
@@ -247,7 +247,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 memory_bytes,
                 min_workers,
                 max_workers,
-                idle_secs: idle_exit_secs,
+                idle_secs: idle_exit,
                 state_dir,
                 workspace,
             })
@@ -310,7 +310,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
         &spec.min_workers.to_string(),
         "--max-workers",
         &spec.max_workers.to_string(),
-        "--idle-exit-secs",
+        "--idle-exit",
         &idle_secs.to_string(),
         "--state-dir",
     ])

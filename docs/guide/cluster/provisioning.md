@@ -26,7 +26,7 @@ export PYTHONPATH="$PWD/python/src"
 "$GOOSE_BIN" flock profiles
 
 # Operator side: start a shared local Flock with physical limits (or --profile dev)
-"$GOOSE_BIN" flock up analytics --threads 2 --memory-limit 2GiB --idle-exit-secs 300s
+"$GOOSE_BIN" flock up analytics --threads 2 --memory-limit 2GiB --idle-exit 300s
 
 # User / Agent side: join, detach, preview, query retained results, and leave
 ref=$("$GOOSE_BIN" --connect flock://analytics --detach --format json "SELECT x, x * 2 AS d FROM range(0, 20) t(x) ORDER BY x")
@@ -38,7 +38,7 @@ ref=$("$GOOSE_BIN" --connect flock://analytics --detach --format json "SELECT x,
 "$GOOSE_BIN" flock down analytics
 ```
 
-Operators configure only two things on a Flock: **physical resource ceiling** (`--threads`, `--memory-limit`, or a recommended `--profile` such as `dev`, `small`, `medium`, `large`, plus `--max-workers`) and **elasticity** (`--min-workers == --max-workers` with `--idle-exit-secs 0` for a fixed resident pool, or `--min-workers < --max-workers` / `--idle-exit-secs > 0` for elastic scale-out and idle shutdown). Clients never pass sizing options. The local provider checks the full request (`1 coordinator + max_workers`) against available CPUs and detected host or container memory. Execution limits do not reserve physical resources.
+Operators configure only two things on a Flock: **physical resource ceiling** (`--threads`, `--memory-limit`, or a recommended `--profile` such as `dev`, `small`, `medium`, `large`, plus `--max-workers`) and **elasticity** (`--min-workers == --max-workers` with `--idle-exit 0` for a fixed resident pool, or `--min-workers < --max-workers` / `--idle-exit > 0` for elastic scale-out and idle shutdown). Clients never pass sizing options. The local provider checks the full request (`1 coordinator + max_workers`) against available CPUs and detected host or container memory. Execution limits do not reserve physical resources.
 
 ```python
 import pygoose

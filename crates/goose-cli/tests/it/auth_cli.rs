@@ -38,7 +38,7 @@ fn non_loopback_requires_an_explicit_authentication_choice() {
         &["--dev-token", "--token", "test-client"],
     ] {
         let result = goose(&home.0)
-            .args(["serve", "--http", "0.0.0.0:0", "--idle-exit-secs", "1"])
+            .args(["serve", "--http", "0.0.0.0:0", "--idle-exit", "1"])
             .args(flags)
             .output()
             .unwrap();
@@ -53,7 +53,7 @@ fn non_loopback_requires_an_explicit_authentication_choice() {
     }
     let result = goose(&home.0)
         .env("GOOSE_INSECURE_NO_AUTH", "true")
-        .args(["serve", "--http", "0.0.0.0:0", "--idle-exit-secs", "1"])
+        .args(["serve", "--http", "0.0.0.0:0", "--idle-exit", "1"])
         .output()
         .unwrap();
     assert!(result.status.success());
@@ -173,7 +173,7 @@ async fn ephemeral_token_unlocks_sql_and_repl_while_worker_rpc_uses_its_own_file
             &base,
             "--cluster-token-file",
             "cluster-key",
-            "--idle-exit-secs",
+            "--idle-exit",
             "1",
             "--id",
             "test-worker",

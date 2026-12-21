@@ -108,7 +108,7 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
                 "s3://example/tmp",
                 "--drain-timeout-secs",
                 "3",
-                "--idle-exit-secs",
+                "--idle-exit",
                 "5",
             ],
         ),
@@ -119,7 +119,7 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
                 "tunnel",
                 "--drain-timeout-secs",
                 "2",
-                "--idle-exit-secs",
+                "--idle-exit",
                 "3",
             ],
         ),
@@ -623,16 +623,12 @@ max_local_scan = "48MiB"
     drop(_ui_ctx);
 
     let worker_no_cfg =
-        api::cli::parse_cli_from(["goose", "worker", "--no-config", "--idle-exit-secs", "5m"])
-            .unwrap();
+        api::cli::parse_cli_from(["goose", "worker", "--no-config", "--idle-exit", "5m"]).unwrap();
     let Command::Worker(worker_no_cfg_args) = worker_no_cfg.command else {
         panic!("expected worker");
     };
     assert!(worker_no_cfg_args.files.no_config);
-    assert_eq!(
-        worker_no_cfg_args.idle_exit_secs.map(|d| d.as_secs()),
-        Some(300)
-    );
+    assert_eq!(worker_no_cfg_args.idle_exit.map(|d| d.as_secs()), Some(300));
 
     // Human-readable durations in TOML and GOOSE_* env vars resolve via DurationSpec.
     let dur_toml = dir.join("dur.toml");

@@ -564,7 +564,7 @@ read_only=false"#,
     }
     let banner = command(&home.0)
         .current_dir(&home.0)
-        .args(["serve", "--listen", "127.0.0.1:0", "--idle-exit-secs", "1"])
+        .args(["serve", "--listen", "127.0.0.1:0", "--idle-exit", "1"])
         .output()
         .unwrap();
     assert!(banner.status.success());
@@ -918,7 +918,7 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
         "1",
         "--memory-limit",
         "128MiB",
-        "--idle-exit-secs",
+        "--idle-exit",
         "30s",
         "--format",
         "json",

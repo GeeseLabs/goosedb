@@ -91,7 +91,10 @@ fn resolve_ui_mount(
     raw_catalog: Option<String>,
 ) -> exn::Result<ResolvedMount, CliError> {
     if let Some(catalog) = raw_catalog {
-        if goose_io::is_remote_uri(&catalog) || goose_sample::is_sample_uri(&catalog) {
+        if catalog == ":memory:"
+            || goose_io::is_remote_uri(&catalog)
+            || goose_sample::is_sample_uri(&catalog)
+        {
             let cwd = std::env::current_dir().map_err(|e| {
                 CliError::invalid_arg(format!("Cannot read current directory: {e}"))
             })?;
@@ -102,7 +105,15 @@ fn resolve_ui_mount(
                 focused_file: None,
             });
         }
-        return resolve_ui_mount(Some(PathBuf::from(catalog)), None);
+        let dir = prepare_local_warehouse(Some(&catalog), true)?
+            .ok_or_else(|| CliError::invalid_arg(format!("Invalid catalog path: {catalog}")))?;
+        let canonical = dir.canonicalize().unwrap_or(dir);
+        let canon_str = canonical.to_string_lossy().into_owned();
+        return Ok(ResolvedMount {
+            files_root: canonical,
+            warehouse_location: Some(canon_str),
+            focused_file: None,
+        });
     }
     let target = match raw_path {
         Some(path) => path,
@@ -121,14 +132,11 @@ fn resolve_ui_mount(
             target.display()
         ))
     })?;
-    let canon_str = canonical.to_string_lossy().into_owned();
-    let is_goose_db = goose_io::goose_db::is_goose_location(&canon_str);
 
     if canonical.is_dir() {
-        let warehouse_location = is_goose_db.then_some(canon_str);
         Ok(ResolvedMount {
             files_root: canonical,
-            warehouse_location,
+            warehouse_location: None,
             focused_file: None,
         })
     } else {
@@ -136,10 +144,9 @@ fn resolve_ui_mount(
             .parent()
             .map(Path::to_path_buf)
             .ok_or_else(|| CliError::invalid_arg("Cannot determine parent directory for file"))?;
-        let warehouse_location = is_goose_db.then_some(canon_str);
         Ok(ResolvedMount {
             files_root: parent,
-            warehouse_location,
+            warehouse_location: None,
             focused_file: Some(canonical),
         })
     }

@@ -186,6 +186,11 @@ pub(crate) struct LayoutHitbox {
     pub(crate) inspector_body: Rect,
 }
 
+enum ScriptQueueItem {
+    Entry(String),
+    PopDepth,
+}
+
 pub struct WorkbenchApp {
     pub connection_label: String,
     pub catalogs: Vec<String>,
@@ -208,7 +213,7 @@ pub struct WorkbenchApp {
     pub(crate) last_sql: String,
     pub should_quit: bool,
     pending_requests: Vec<BackendRequest>,
-    script_queue: std::collections::VecDeque<String>,
+    script_queue: std::collections::VecDeque<ScriptQueueItem>,
     script_depth: usize,
     pending_force_expanded: bool,
     cancel_requested: bool,
@@ -663,6 +668,7 @@ impl WorkbenchApp {
                 self.live.stop();
                 self.run_started_ns = None;
                 self.pending_force_expanded = false;
+                self.session.once = None;
                 self.sync_catalog(connection_label, catalogs, catalog);
                 self.status = StatusKind::Ready;
                 self.status_detail = "OK".to_owned();
@@ -682,6 +688,7 @@ impl WorkbenchApp {
                 self.live.stop();
                 self.run_started_ns = None;
                 self.pending_force_expanded = false;
+                self.session.once = None;
                 self.script_queue.clear();
                 self.script_depth = 0;
                 if interrupted {
@@ -1641,8 +1648,9 @@ impl WorkbenchApp {
                             TurnBody::Message(format!("Reading {}", value)),
                         );
                         self.script_depth += 1;
+                        self.script_queue.push_front(ScriptQueueItem::PopDepth);
                         for item in items.into_iter().rev() {
-                            self.script_queue.push_front(item);
+                            self.script_queue.push_front(ScriptQueueItem::Entry(item));
                         }
                         self.pump_script_queue(now_ns);
                     }
@@ -1707,19 +1715,26 @@ impl WorkbenchApp {
 
     fn pump_script_queue(&mut self, now_ns: u64) {
         while !self.has_inflight_request() && !self.should_quit {
-            let Some(next) = self.script_queue.pop_front() else {
+            let Some(item) = self.script_queue.pop_front() else {
                 self.script_depth = 0;
                 return;
             };
-            if registry::is_meta(&next) {
-                self.handle_meta_command(&next, now_ns);
-                if self.status == StatusKind::Error {
-                    self.script_queue.clear();
-                    self.script_depth = 0;
-                    return;
+            match item {
+                ScriptQueueItem::PopDepth => {
+                    self.script_depth = self.script_depth.saturating_sub(1);
                 }
-            } else {
-                self.dispatch_sql(&next, None, false, now_ns);
+                ScriptQueueItem::Entry(next) => {
+                    if registry::is_meta(&next) {
+                        self.handle_meta_command(&next, now_ns);
+                        if self.status == StatusKind::Error {
+                            self.script_queue.clear();
+                            self.script_depth = 0;
+                            return;
+                        }
+                    } else {
+                        self.dispatch_sql(&next, None, false, now_ns);
+                    }
+                }
             }
         }
     }

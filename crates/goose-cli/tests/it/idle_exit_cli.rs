@@ -26,13 +26,13 @@ fn cli_idle_exit_secs_exits_cleanly_zero() {
             "serve",
             "--http",
             "127.0.0.1:0",
-            "--idle-exit-secs",
+            "--idle-exit",
             "1",
             "--drain-timeout-secs",
             "5",
         ])
         .output()
-        .expect("spawn goose serve --idle-exit-secs 1");
+        .expect("spawn goose serve --idle-exit 1");
     let startup = String::from_utf8_lossy(&output.stderr)
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -49,7 +49,7 @@ fn cli_idle_exit_secs_exits_cleanly_zero() {
     );
     assert!(
         output.status.success(),
-        "goose serve --idle-exit-secs 1 failed: status={:?}, stderr={}",
+        "goose serve --idle-exit 1 failed: status={:?}, stderr={}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );

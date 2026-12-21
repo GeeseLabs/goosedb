@@ -163,7 +163,27 @@ where
         .and_then(|arg| arg.to_str())
     {
         let command_len = match subcommand {
-            "sql" | "serve" | "worker" | "job" | "ui" | "perf" | "inspect" => 1,
+            "sql" | "serve" | "worker" | "ui" | "perf" | "inspect" => 1,
+            "job"
+                if raw
+                    .get(index + 1)
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| {
+                        matches!(
+                            v,
+                            "ls" | "show"
+                                | "wait"
+                                | "cancel"
+                                | "result"
+                                | "preview"
+                                | "sql"
+                                | "fetch"
+                        )
+                    }) =>
+            {
+                2
+            }
+            "job" => 1,
             "config" if raw.get(index + 1).is_some_and(|v| v == "show") => 2,
             "workspace"
                 if raw
@@ -409,7 +429,7 @@ pub enum FlockCommand {
         /// Idle shutdown timeout (default 300s; e.g. 30s, 5m, or integer seconds; 0 disables idle
         /// auto-exit)
         #[arg(long, default_value = "300s", value_name = "DURATION")]
-        idle_exit_secs: DurationSecs,
+        idle_exit: DurationSecs,
         /// Optional server Goosefile loaded by the coordinator
         #[arg(short = 'w', long, value_name = "PATH_OR_URI")]
         workspace: Option<String>,
@@ -452,7 +472,7 @@ pub enum FlockCommand {
         #[arg(long)]
         max_workers: usize,
         #[arg(long)]
-        idle_exit_secs: u64,
+        idle_exit: u64,
         #[arg(long)]
         state_dir: PathBuf,
         #[arg(long)]
@@ -930,7 +950,7 @@ pub struct UiArgs {
     /// Local directory or data file to mount in the workbench (defaults to current directory)
     #[arg(value_name = "PATH", conflicts_with = "catalog")]
     pub path: Option<PathBuf>,
-    /// Local .goose file, local directory, or remote catalog URI to mount in the workbench
+    /// Local warehouse directory, `:memory:`, or remote catalog URI to mount in the workbench
     #[arg(long = "catalog", value_name = "CATALOG", conflicts_with = "path")]
     pub catalog: Option<String>,
     /// Read a declarative workspace from a file or URI (env: GOOSE_WORKSPACE)
@@ -984,7 +1004,7 @@ pub struct ServeArgs {
     #[arg(help_heading = "Workspace & Data", long, value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Optional local .goose file, local directory, or remote catalog URI
+    /// Optional local warehouse directory, `:memory:`, or remote catalog URI
     /// to auto-discover on startup and use as the default `CREATE TABLE` location (env:
     /// GOOSE_CATALOG)
     #[arg(
@@ -1092,7 +1112,7 @@ pub struct ServeArgs {
     /// Self-exit cleanly with code 0 after being idle (0 active queries and jobs) for this
     /// duration (e.g. 30s, 5m, or integer seconds; env: GOOSE_IDLE_EXIT_SECS)
     #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
-    pub idle_exit_secs: Option<DurationSecs>,
+    pub idle_exit: Option<DurationSecs>,
     /// Skip speculative worker starts for queries that run locally on a cold pool
     #[arg(help_heading = "Worker Pool", long)]
     pub no_prewarm: bool,
@@ -1163,7 +1183,7 @@ pub struct WorkerArgs {
     /// Self-exit cleanly after being idle with 0 active stages for this duration (e.g. 30s, 5m, or
     /// integer seconds; env: GOOSE_IDLE_EXIT_SECS)
     #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
-    pub idle_exit_secs: Option<DurationSecs>,
+    pub idle_exit: Option<DurationSecs>,
     /// Maximum duration to drain in-flight stages on SIGTERM (default: 25s; e.g. 30s, 5m, or
     /// integer seconds; env: GOOSE_DRAIN_TIMEOUT_SECS)
     #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]

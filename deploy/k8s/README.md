@@ -45,14 +45,14 @@ goose serve --http 0.0.0.0:8080 --dev-token
 
 # Stateless direct-TCP workers (default --direct-bind 0.0.0.0:0 with outbound IP auto-detect;
 # set --direct-bind 0.0.0.0:9001 or --advertise <HOST:PORT> for fixed firewall/NetworkPolicy ports)
-goose worker --join http://127.0.0.1:8080 --cluster-token-file /etc/goose-auth/cluster-token --idle-exit-secs 120 --id worker-1
-goose worker --join http://127.0.0.1:8080 --direct-bind 0.0.0.0:9001 --cluster-token-file /etc/goose-auth/cluster-token --idle-exit-secs 120 --id worker-2
+goose worker --join http://127.0.0.1:8080 --cluster-token-file /etc/goose-auth/cluster-token --idle-exit 120 --id worker-1
+goose worker --join http://127.0.0.1:8080 --direct-bind 0.0.0.0:9001 --cluster-token-file /etc/goose-auth/cluster-token --idle-exit 120 --id worker-2
 
 # Query remotely via CLI (stateless per-request workspace JSON + Arrow IPC /results)
 goose --connect http://127.0.0.1:8080 --token-file /etc/goose-auth/token -c "SHOW DATABASES" --format jsonl
 ```
 
-The default `manual` provisioner publishes desired capacity. The `webhook` provisioner posts changes to an external controller. You or the controller start and stop worker processes. To keep a fixed pool, set `--min-workers` to the number you start and omit `--idle-exit-secs` on workers.
+The default `manual` provisioner publishes desired capacity. The `webhook` provisioner posts changes to an external controller. You or the controller start and stop worker processes. To keep a fixed pool, set `--min-workers` to the number you start and omit `--idle-exit` on workers.
 
 ## Docker & Kubernetes
 

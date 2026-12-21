@@ -346,7 +346,7 @@ pub(crate) fn split_script_entries(script: &str) -> Vec<ScriptEntry> {
         let eof = pos == total_len;
         if pending_start.is_none() {
             let trimmed = line.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.starts_with("--") {
                 continue;
             }
             if registry::is_meta(trimmed) {

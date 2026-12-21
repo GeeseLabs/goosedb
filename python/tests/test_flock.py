@@ -330,7 +330,7 @@ class LocalFlockTest(unittest.TestCase):
                     "1",
                     "--memory-limit",
                     "128MiB",
-                    "--idle-exit-secs",
+                    "--idle-exit",
                     "30s",
                     "--format",
                     "json",

@@ -175,6 +175,128 @@ fn goose_ui_starts_loopback_discovers_files_and_runs_queries() {
 }
 
 #[test]
+fn goose_ui_catalog_mounts_existing_and_creates_new_local_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("my_warehouse");
+
+    // 1. Non-existent local directory passed to `--catalog` is created and mounted like `serve`.
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_goose"))
+            .args(["ui", "--catalog"])
+            .arg(&warehouse)
+            .args(["--port", "0", "--no-open"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn goose ui --catalog"),
+    );
+
+    let stderr = child.0.stderr.take().expect("stderr piped");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.trim().strip_prefix("URL        :") {
+                let _ = tx.send(rest.trim().to_owned());
+            }
+            line.clear();
+        }
+    });
+
+    let url = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("timed out waiting for goose ui --catalog startup URL");
+    let base = url.trim_end_matches('/');
+    assert!(
+        warehouse.is_dir(),
+        "new --catalog directory must be created"
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let create: Value = client
+            .post(format!("{base}/api/v1/jobs"))
+            .json(&json!({
+                "sql": "CREATE TABLE catalog_items USING GOOSE AS SELECT 42 AS id",
+                "wait_ms": 5000
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(create["state"], "SUCCEEDED", "{create}");
+    });
+    drop(child);
+    let _ = reader_thread.join();
+
+    // 2. Restarting `goose ui --catalog` on the existing warehouse directory exposes the table.
+    let mut child2 = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_goose"))
+            .args(["ui", "--catalog"])
+            .arg(&warehouse)
+            .args(["--port", "0", "--no-open"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn goose ui --catalog existing"),
+    );
+    let stderr2 = child2.0.stderr.take().expect("stderr piped");
+    let (tx2, rx2) = std::sync::mpsc::channel::<String>();
+    let reader2 = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr2);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.trim().strip_prefix("URL        :") {
+                let _ = tx2.send(rest.trim().to_owned());
+            }
+            line.clear();
+        }
+    });
+    let url2 = rx2
+        .recv_timeout(Duration::from_secs(15))
+        .expect("timed out waiting for second goose ui --catalog URL");
+    let base2 = url2.trim_end_matches('/');
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let tables: Value = client
+            .get(format!("{base2}/api/v1/tables"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let names: Vec<&str> = tables["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|n| *n == "catalog_items" || n.ends_with(".catalog_items")),
+            "mounted --catalog directory must expose catalog_items: {tables}"
+        );
+    });
+    drop(child2);
+    let _ = reader2.join();
+}
+
+#[test]
 fn goose_ui_rejects_external_host_binding_flag() {
     let out = Command::new(env!("CARGO_BIN_EXE_goose"))
         .args(["ui", "--host", "0.0.0.0", "--no-open"])

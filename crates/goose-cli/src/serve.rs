@@ -285,7 +285,7 @@ pub fn resolve_serve_config(
         .or_else(|| file.server.notebooks_dir.clone());
 
     let drain_timeout = resolve_drain_timeout(args.drain_timeout_secs, file.server.drain_timeout)?;
-    let idle_exit = resolve_idle_exit(args.idle_exit_secs, file.server.idle_exit)?;
+    let idle_exit = resolve_idle_exit(args.idle_exit, file.server.idle_exit)?;
     let bearer = config::resolve_bearer_credential(
         args.token.as_deref(),
         args.token_file.as_deref(),

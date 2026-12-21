@@ -202,7 +202,7 @@ fn serve_parses_workspace_profile_flag() {
         "prod",
         "--http",
         "127.0.0.1:0",
-        "--idle-exit-secs",
+        "--idle-exit",
         "300",
     ])
     .unwrap();
@@ -211,7 +211,7 @@ fn serve_parses_workspace_profile_flag() {
     };
     assert_eq!(args.workspace.as_deref(), Some("Goosefile.toml"));
     assert_eq!(args.profile.as_deref(), Some("prod"));
-    assert_eq!(args.idle_exit_secs.map(|d| d.as_secs()), Some(300));
+    assert_eq!(args.idle_exit.map(|d| d.as_secs()), Some(300));
 
     let dur = parse_cli_from([
         "goose",
@@ -221,7 +221,7 @@ fn serve_parses_workspace_profile_flag() {
         "5m",
         "--drain-timeout-secs",
         "1000ms",
-        "--idle-exit-secs",
+        "--idle-exit",
         "30s",
         "--idle-ttl-secs",
         "24h",
@@ -240,7 +240,7 @@ fn serve_parses_workspace_profile_flag() {
         dur_args.drain_timeout_secs.and_then(|d| d.checked_millis()),
         Some(1_000)
     );
-    assert_eq!(dur_args.idle_exit_secs.map(|d| d.as_secs()), Some(30));
+    assert_eq!(dur_args.idle_exit.map(|d| d.as_secs()), Some(30));
     assert_eq!(dur_args.idle_ttl_secs.map(|d| d.as_secs()), Some(86_400));
 
     // Sub-second values must be rejected rather than silently truncated to 0 seconds.
@@ -248,7 +248,7 @@ fn serve_parses_workspace_profile_flag() {
         "--idle-ttl-secs",
         "--default-timeout-secs",
         "--drain-timeout-secs",
-        "--idle-exit-secs",
+        "--idle-exit",
     ] {
         for bad in ["500ms", "1500ms"] {
             assert!(
@@ -439,18 +439,20 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
         .is_err()
     );
 
-    // 6. `goose flock up` aligns with `serve`'s `--idle-exit-secs` and DurationSpec.
-    let Command::Flock(api::cli::FlockCommand::Up { idle_exit_secs, .. }) =
-        parse_cli_from(["goose", "flock", "up", "dev", "--idle-exit-secs", "5m"])
+    // 6. `goose flock up` aligns with `serve`'s `--idle-exit` and DurationSpec.
+    let Command::Flock(api::cli::FlockCommand::Up { idle_exit, .. }) =
+        parse_cli_from(["goose", "flock", "up", "dev", "--idle-exit", "5m"])
             .unwrap()
             .command
     else {
         panic!("expected Flock Up");
     };
-    assert_eq!(idle_exit_secs.as_secs(), 300);
+    assert_eq!(idle_exit.as_secs(), 300);
     assert!(parse_cli_from(["goose", "flock", "up", "dev", "--idle-secs", "30"]).is_err());
+    assert!(parse_cli_from(["goose", "flock", "up", "dev", "--idle-exit-secs", "30"]).is_err());
 
-    // 7. Pre-subcommand global flag rotation preserves `-w`, `--format`, `--timing`, etc.
+    // 7. Pre-subcommand global flag rotation preserves `-w`, `--format`, `--timing`, and two-token
+    //    `job <subcommand>` invocations.
     let Command::Sql(rot_sql) = parse_cli_from([
         "goose",
         "-w",
@@ -486,4 +488,55 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
         panic!("expected rotated Ui");
     };
     assert_eq!(rot_ui.workspace.as_deref(), Some("Goosefile.toml"));
+
+    let Command::Job(rot_job_res) =
+        parse_cli_from(["goose", "--format", "json", "job", "result", "@last"])
+            .unwrap()
+            .command
+    else {
+        panic!("expected rotated Job Result");
+    };
+    let api::cli::JobCommand::Result { reference, format } = rot_job_res.operation else {
+        panic!("expected JobCommand::Result");
+    };
+    assert_eq!(reference, "@last");
+    assert_eq!(format, Some(api::cli::OutputFormat::Json));
+
+    let Command::Job(rot_job_prev) =
+        parse_cli_from(["goose", "--format", "json", "job", "preview", "@last"])
+            .unwrap()
+            .command
+    else {
+        panic!("expected rotated Job Preview");
+    };
+    let api::cli::JobCommand::Preview {
+        reference, format, ..
+    } = rot_job_prev.operation
+    else {
+        panic!("expected JobCommand::Preview");
+    };
+    assert_eq!(reference, "@last");
+    assert_eq!(format, Some(api::cli::OutputFormat::Json));
+
+    let Command::Job(rot_job_fetch) = parse_cli_from([
+        "goose",
+        "--cache-dir",
+        "/tmp/goose-cache",
+        "job",
+        "fetch",
+        "@last",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected rotated Job Fetch");
+    };
+    let api::cli::JobCommand::Fetch { reference, cache } = rot_job_fetch.operation else {
+        panic!("expected JobCommand::Fetch");
+    };
+    assert_eq!(reference, "@last");
+    assert_eq!(
+        cache.cache_dir.as_deref(),
+        Some(std::path::Path::new("/tmp/goose-cache"))
+    );
 }

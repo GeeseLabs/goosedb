@@ -221,7 +221,7 @@ class _Pool:
                     "--http", "127.0.0.1:0", "--min-workers", str(spec.min_workers),
                     "--max-workers", str(max_workers)]
             if spec.idle_secs > 0:
-                args.extend(["--idle-ttl-secs", str(spec.idle_secs), "--idle-exit-secs", str(spec.idle_secs)])
+                args.extend(["--idle-ttl-secs", str(spec.idle_secs), "--idle-exit", str(spec.idle_secs)])
             limits = node_args(spec.threads, spec.memory_limit)
             if limits:
                 args.extend(["--no-prewarm", *limits])

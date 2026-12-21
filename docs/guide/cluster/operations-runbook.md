@@ -51,7 +51,7 @@ Run `docker compose -f deploy/compose.yaml down` when finished. This keeps the c
 
 Both Deployments use `goose:local`. Make that image available to the nodes or set both manifests to a matching image they can pull. The worker Deployment starts at zero replicas. Choose how to manage capacity.
 
-- **Two fixed workers**. Before applying `worker.yaml`, remove `--idle-exit-secs` and its value `120` from the arguments. This avoids repeated idle exits and pod restarts. Set the warm minimum and replica count after applying the manifests.
+- **Two fixed workers**. Before applying `worker.yaml`, remove `--idle-exit` and its value `120` from the arguments. This avoids repeated idle exits and pod restarts. Set the warm minimum and replica count after applying the manifests.
 - **On-demand workers**. Keep the initial zero replicas and prepare KEDA or another controller to read the target count.
 
 Create the client and cluster credentials, then apply the manifests.
@@ -176,7 +176,7 @@ curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
   -d '{"state":"draining"}'
 ```
 
-Include the decimal-string `generation` from `GET /api/v1/cluster` to avoid draining a replacement worker. Drain stops new assignments. Let the active fragments finish, then stop the process or have the controller remove it. The pool's `--idle-ttl-secs` marks excess idle workers for drain. A worker's own `--idle-exit-secs` controls process exit. The `scale_to_zero_ready` flag requires a zero pool target and no active or queued queries. Verify the replica count separately.
+Include the decimal-string `generation` from `GET /api/v1/cluster` to avoid draining a replacement worker. Drain stops new assignments. Let the active fragments finish, then stop the process or have the controller remove it. The pool's `--idle-ttl-secs` marks excess idle workers for drain. A worker's own `--idle-exit` controls process exit. The `scale_to_zero_ready` flag requires a zero pool target and no active or queued queries. Verify the replica count separately.
 
 ## 6. Credential Rotation Without Downtime
 

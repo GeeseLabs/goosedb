@@ -52,7 +52,7 @@ docker compose -f deploy/compose.yaml up -d --scale worker=4
 
 两个 Deployment 默认使用 `goose:local`。先让节点能获取该镜像，或把两个清单改成可访问的同一版本。Worker 初始副本数为零。选择一种容量管理方式。
 
-- **固定两个 Worker**。先在 `worker.yaml` 的 `args` 中移除 `--idle-exit-secs` 及其值 `120`，避免空闲进程退出后被 Deployment 反复重启。应用清单后，按下文设置最小容量和副本数。
+- **固定两个 Worker**。先在 `worker.yaml` 的 `args` 中移除 `--idle-exit` 及其值 `120`，避免空闲进程退出后被 Deployment 反复重启。应用清单后，按下文设置最小容量和副本数。
 - **按需扩缩**。保留默认副本数，并准备好 KEDA 或其他控制器来读取目标容量。
 
 创建客户端和内部集群凭据，然后应用三个清单。
@@ -172,7 +172,7 @@ curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
   -d '{"state":"draining"}'
 ```
 
-在请求体中传入 `GET /api/v1/cluster` 返回的十进制字符串 `generation`，可避免误排空同名的新实例。进入排空状态后，Worker 不再接收新任务。等待活跃分片完成，再停止进程或由控制器删除实例。池的 `--idle-ttl-secs` 负责标记需要排空的空闲 Worker。进程自身的空闲退出由 `--idle-exit-secs` 控制。当池的目标容量为零且没有活跃或排队的查询时，`scale_to_zero_ready` 为真。实际副本数需要另外核对。
+在请求体中传入 `GET /api/v1/cluster` 返回的十进制字符串 `generation`，可避免误排空同名的新实例。进入排空状态后，Worker 不再接收新任务。等待活跃分片完成，再停止进程或由控制器删除实例。池的 `--idle-ttl-secs` 负责标记需要排空的空闲 Worker。进程自身的空闲退出由 `--idle-exit` 控制。当池的目标容量为零且没有活跃或排队的查询时，`scale_to_zero_ready` 为真。实际副本数需要另外核对。
 
 ## 6. 无停机凭据轮换
 

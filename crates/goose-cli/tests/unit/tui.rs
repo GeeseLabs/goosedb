@@ -1019,19 +1019,28 @@ fn tui_dot_commands_control_format_headers_timing_expanded_maxrows_output_once_a
                         .trim_end_matches("\\G")
                         .trim_end_matches("\\g")
                         .trim_end_matches(';');
-                    let out = Arc::new(local.execute(clean, explain, &cancel).unwrap());
-                    app.handle_backend_event(
-                        BackendEvent::QueryFinished {
+                    let event = match local.execute(clean, explain, &cancel) {
+                        Ok(out) if out.schema.is_empty() => BackendEvent::Message {
+                            text: "OK".to_owned(),
+                            catalog: None,
+                            connection_label: app.connection_label.clone(),
+                            catalogs: app.catalogs.clone(),
+                        },
+                        Ok(out) => BackendEvent::QueryFinished {
                             sql,
-                            output: out,
+                            output: Arc::new(out),
                             table_pattern,
                             plan_only,
                             catalog: None,
                             connection_label: app.connection_label.clone(),
                             catalogs: app.catalogs.clone(),
                         },
-                        tick,
-                    );
+                        Err(err) => BackendEvent::Error {
+                            message: err.to_string(),
+                            interrupted: false,
+                        },
+                    };
+                    app.handle_backend_event(event, tick);
                 }
                 other => panic!("unexpected request: {other:?}"),
             }
@@ -1116,12 +1125,50 @@ fn tui_dot_commands_control_format_headers_timing_expanded_maxrows_output_once_a
     assert!(once_msg.contains("Wrote 1 rows"), "{once_msg}");
     assert_eq!(std::fs::read_to_string(&once_file).unwrap().trim(), "x\n11");
 
-    // 6. `.read <script>` executes embedded dot commands and SQL statements in order.
+    // 5b. `.once <path>` is cleared on statement error and on message-only DDL statements so
+    //     subsequent queries never leak into the one-shot file.
+    let once_err_file = dir.join("once_err.csv");
+    app.editor
+        .set_text(&format!(".once {}", once_err_file.display()));
+    app.handle_key(key(KeyCode::Enter), 212);
+    let _ = app.take_pending_scrollback(120);
+    app.editor.set_text("SELECT * FROM no_such_table_xyz;");
+    app.handle_key(key(KeyCode::Enter), 213);
+    let _ = drive(&mut app, 214);
+    assert!(app.session.once.is_none(), "once must clear on SQL error");
+    app.editor.set_text("SELECT 12 AS after_err;");
+    app.handle_key(key(KeyCode::Enter), 215);
+    let after_err = drive(&mut app, 216);
+    assert!(after_err.contains("after_err"), "{after_err}");
+    assert!(!after_err.contains("Wrote "), "{after_err}");
+
+    let once_ddl_file = dir.join("once_ddl.csv");
+    app.editor
+        .set_text(&format!(".once {}", once_ddl_file.display()));
+    app.handle_key(key(KeyCode::Enter), 217);
+    let _ = app.take_pending_scrollback(120);
+    app.editor
+        .set_text("CREATE TABLE tui_once_ddl AS SELECT 1 AS n;");
+    app.handle_key(key(KeyCode::Enter), 218);
+    let _ = drive(&mut app, 219);
+    assert!(
+        app.session.once.is_none(),
+        "once must clear on DDL/message result"
+    );
+
+    // 6. `.read <script>` skips leading `--` comments before dot commands, executes embedded dot
+    //    commands + SQL in order, and pops script nesting depth so >16 sequential `.read` calls
+    //    succeed.
+    let sub_file = dir.join("sub.sql");
+    std::fs::write(&sub_file, "-- tiny sub-script\n.headers off\n").unwrap();
+    let seq_reads: String = (0..18)
+        .map(|_| format!(".read {}\n", sub_file.display()))
+        .collect();
     let script_file = dir.join("script.sql");
     std::fs::write(
         &script_file,
         format!(
-            ".format csv\n.headers off\n.output {}\nSELECT 21 AS a, 22 AS b;\n.output stdout\n.format box\nSELECT 33 AS final_val;\n",
+            "-- Leading comment before dot command\n.format csv\n{seq_reads}.output {}\nSELECT 21 AS a, 22 AS b;\n.output stdout\n.format box\nSELECT 33 AS final_val;\n",
             out_file.display()
         ),
     )
