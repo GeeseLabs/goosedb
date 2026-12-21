@@ -759,3 +759,182 @@ fn adaptive_filter_reordering_preserves_results_and_fallible_barriers() {
     assert_eq!(got, expected);
     assert!(!got.is_empty());
 }
+
+#[test]
+fn swar_like_no_borrow_false_positives_mixed_except_and_concurrent_adaptive_order() {
+    // 1. SWAR zero-byte borrow-propagation regression (`'`' ^ 'a' == 0x01` and `'c' ^ 'b' ==
+    //    0x01`).
+    let s_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let s_batch = RowVector::new(
+        Arc::clone(&s_schema),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[V::Int64(0), V::Int64(1), V::Int64(2), V::Int64(3)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    V::Utf8("a`bxxxxxx".into()),
+                    V::Utf8("xabcxxxxx".into()),
+                    V::Utf8("01234567ab".into()),
+                    V::Utf8("01234567abb".into()),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let like_rows = collect_sorted_rows(
+        &run_sql_batches(
+            "SELECT id, s LIKE '%ab%', s LIKE '%abb%' FROM t",
+            vec![("t", s_batch)],
+            4,
+            0.0,
+        )
+        .unwrap(),
+    );
+    let r = |id: i64| like_rows.iter().find(|row| row[0] == V::Int64(id)).unwrap();
+    assert_eq!(r(0)[1], V::Boolean(false)); // 'a`bxxxxxx' MUST NOT match '%ab%'
+    assert_eq!(r(1)[2], V::Boolean(false)); // 'xabcxxxxx' MUST NOT match '%abb%'
+    assert_eq!(r(2)[1], V::Boolean(true)); // '01234567ab' matches '%ab%'
+    assert_eq!(r(3)[2], V::Boolean(true)); // '01234567abb' matches '%abb%'
+
+    // 2. Mixed Flat + Dictionary left batches in `EXCEPT` must deduplicate across batch encodings.
+    let k_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, true)]));
+    let left_flat = RowVector::new(
+        Arc::clone(&k_schema),
+        vec![
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    V::Utf8("alpha".into()),
+                    V::Utf8("beta".into()),
+                    V::Utf8("alpha".into()),
+                ],
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let dict_vals = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            V::Utf8("alpha".into()),
+            V::Utf8("gamma".into()),
+            V::Utf8("beta".into()),
+        ],
+    )
+    .unwrap();
+    let left_dict = RowVector::new(
+        Arc::clone(&k_schema),
+        vec![dict_vector(dict_vals, vec![0, 1, 2, 0, 1, 0, 2, 1], None)],
+    )
+    .unwrap();
+    let right_batch = RowVector::new(
+        Arc::clone(&k_schema),
+        vec![Vector::from_scalars(&DataType::Utf8, &[V::Utf8("beta".into())]).unwrap()],
+    )
+    .unwrap();
+    let mut cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(64);
+    cfg.compaction_threshold = 0.0;
+    let mut ctx = SessionContext::with_config(cfg);
+    ctx.register_memory("l", (*k_schema).clone(), vec![left_flat, left_dict]);
+    ctx.register_memory("r", (*k_schema).clone(), vec![right_batch]);
+    let bound = ctx
+        .query_logical_plan("SELECT k FROM l EXCEPT SELECT k FROM r")
+        .unwrap();
+    let opt = ctx.optimize_logical(&bound).unwrap();
+    let (batches, _) = ctx.execute_logical_plan(opt).unwrap();
+    let except_rows = collect_sorted_rows(&batches);
+    assert_eq!(
+        except_rows,
+        vec![vec![V::Utf8("alpha".into())], vec![V::Utf8("gamma".into())]],
+        "mixed Flat + Dictionary EXCEPT must deduplicate keys emitted in earlier Flat batches"
+    );
+
+    // 3. Multi-threaded concurrent AdaptiveOrder stress test (8 drivers sharing one FilterOp
+    // across 160+ batches): verify zero torn permutations (exact match on both AND and OR).
+    let mt_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, false),
+    ]));
+    let batches_mt: Vec<RowVector> = (0..160usize)
+        .map(|bi| {
+            let n = 64usize;
+            let base = (bi * n) as i64;
+            RowVector::new(
+                Arc::clone(&mt_schema),
+                vec![
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(0..n)
+                            .map(|i| V::Int64(base + i as i64))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(0..n)
+                            .map(|i| V::Int64(((bi + i) % 10) as i64))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(0..n)
+                            .map(|i| V::Int64(((bi * 3 + i) % 25) as i64))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                    Vector::from_scalars(
+                        &DataType::Utf8,
+                        &(0..n)
+                            .map(|i| V::Utf8(format!("rec_{:03}_mid_end", (bi + i) % 32)))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+
+    for sql in [
+        "SELECT id FROM t WHERE s LIKE '%mid%' AND a >= 2 AND b = 5",
+        "SELECT id FROM t WHERE s LIKE '%nope%' OR a = 9 OR b = 5",
+    ] {
+        let mut cfg_1 = ExecutionConfig::default()
+            .with_num_drivers(1)
+            .with_batch_size(64);
+        cfg_1.compaction_threshold = 0.0;
+        let mut ctx_1 = SessionContext::with_config(cfg_1);
+        ctx_1.register_memory("t", (*mt_schema).clone(), batches_mt.clone());
+        let b1 = ctx_1.query_logical_plan(sql).unwrap();
+        let o1 = ctx_1.optimize_logical(&b1).unwrap();
+        let ref_rows = collect_sorted_rows(&ctx_1.execute_logical_plan(o1).unwrap().0);
+
+        let mut cfg_8 = ExecutionConfig::default()
+            .with_num_drivers(8)
+            .with_batch_size(64);
+        cfg_8.compaction_threshold = 0.0;
+        let mut ctx_8 = SessionContext::with_config(cfg_8);
+        ctx_8.register_memory("t", (*mt_schema).clone(), batches_mt.clone());
+        let b8 = ctx_8.query_logical_plan(sql).unwrap();
+        let o8 = ctx_8.optimize_logical(&b8).unwrap();
+        let par_rows = collect_sorted_rows(&ctx_8.execute_logical_plan(o8).unwrap().0);
+
+        assert_eq!(
+            par_rows, ref_rows,
+            "8-driver concurrent AdaptiveOrder mismatch for {sql}"
+        );
+    }
+}

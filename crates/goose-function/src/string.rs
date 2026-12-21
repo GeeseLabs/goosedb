@@ -396,7 +396,14 @@ fn split_part<'a>(s: &'a str, delim: &str, index: i64) -> &'a str {
 }
 
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
-const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_7F: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+/// Exact per-byte zero test with zero cross-byte borrow/carry propagation:
+/// returns `0x80` in each byte lane that equals `0x00`, and `0x00` in every other lane.
+#[inline]
+fn swar_zero_bytes(w: u64) -> u64 {
+    !(((w & SWAR_7F).wrapping_add(SWAR_7F)) | w | SWAR_7F)
+}
 
 /// Portable 64-bit word-at-a-time single-byte search (8 bytes per step, zero arch gates).
 #[inline]
@@ -406,8 +413,7 @@ pub(crate) fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     let mut i = 0;
     while i + 8 <= len {
         let word = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap());
-        let x = word ^ splat;
-        let m = x.wrapping_sub(SWAR_LO) & !x & SWAR_HI;
+        let m = swar_zero_bytes(word ^ splat);
         if m != 0 {
             return Some(i + (m.trailing_zeros() as usize >> 3));
         }
@@ -423,8 +429,8 @@ pub(crate) fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
 }
 
 /// Portable 64-bit dual-byte SWAR substring search matching the first and last byte of
-/// `needle` simultaneously across 8 candidate offsets per iteration, verifying interior
-/// bytes only on candidate hits.
+/// `needle` simultaneously across 8 candidate offsets per iteration, verifying the full
+/// needle only on candidate hits.
 #[inline]
 pub(crate) fn find_literal_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let nlen = needle.len();
@@ -443,19 +449,17 @@ pub(crate) fn find_literal_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize
     let limit = haystack.len() - span;
     let splat_first = u64::from(first_b).wrapping_mul(SWAR_LO);
     let splat_last = u64::from(last_b).wrapping_mul(SWAR_LO);
-    let mid = &needle[1..span];
 
     let mut i = 0;
     while i + 8 <= limit {
         let w0 = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap()) ^ splat_first;
         let w1 =
             u64::from_le_bytes(haystack[i + span..i + span + 8].try_into().unwrap()) ^ splat_last;
-        let mut m =
-            (w0.wrapping_sub(SWAR_LO) & !w0 & SWAR_HI) & (w1.wrapping_sub(SWAR_LO) & !w1 & SWAR_HI);
+        let mut m = swar_zero_bytes(w0) & swar_zero_bytes(w1);
         while m != 0 {
             let bit = m.trailing_zeros() as usize;
             let pos = i + (bit >> 3);
-            if mid.is_empty() || &haystack[pos + 1..pos + span] == mid {
+            if &haystack[pos..pos + nlen] == needle {
                 return Some(pos);
             }
             m &= m - 1;
@@ -465,7 +469,7 @@ pub(crate) fn find_literal_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize
     while i < limit {
         if haystack[i] == first_b
             && haystack[i + span] == last_b
-            && (mid.is_empty() || &haystack[i + 1..i + span] == mid)
+            && &haystack[i..i + nlen] == needle
         {
             return Some(i);
         }

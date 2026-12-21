@@ -165,28 +165,18 @@ impl SetOperation<'_> {
                 if self.op == SetOp::Except && !self.all {
                     let (code_gids, null_gid) =
                         probe_single_dict_entries::<true>(&mut keys, &b.schema, dict);
-                    let mut emitted = vec![false; counts.len().max(keys.num_groups)];
+                    if counts.len() < keys.num_groups {
+                        counts.resize(keys.num_groups, 0);
+                    }
                     for (row, &code) in indices.iter().enumerate() {
                         let gid = if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
                             null_gid.expect("inserted null key")
                         } else {
                             code_gids[code as usize].expect("inserted dict key")
                         };
-                        if gid >= counts.len() {
-                            counts.resize(gid + 1, 0);
-                            if emitted.len() <= gid {
-                                emitted.resize(gid + 1, false);
-                            }
-                        }
-                        if counts[gid] == 0 && !emitted[gid] {
-                            emitted[gid] = true;
-                            selected.push(row as u32);
-                        }
-                    }
-                    for (gid, &was_emitted) in emitted.iter().enumerate() {
-                        if was_emitted {
-                            // Ensure future batches see this key as already emitted.
+                        if counts[gid] == 0 {
                             counts[gid] = 1;
+                            selected.push(row as u32);
                         }
                     }
                     table.try_resize(
@@ -223,7 +213,7 @@ impl SetOperation<'_> {
                 if self.op == SetOp::Except && !self.all {
                     keys.visit_set_keys::<true>(b, &rows, h, |r, g| {
                         if g == Some(counts.len()) {
-                            counts.push(0);
+                            counts.push(1);
                             selected.push(r);
                         }
                     });

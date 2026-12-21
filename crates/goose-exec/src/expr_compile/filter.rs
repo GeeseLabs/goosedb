@@ -13,9 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use goose_function::eval_between_selection;
@@ -24,6 +22,7 @@ use goose_function::select_boolean;
 use goose_ir::hash::TableMap;
 use goose_vector::MutableBitmap;
 use goose_vector::eval_memory::EvalScratchGuard;
+use parking_lot::RwLock;
 
 use super::dag::Block;
 use super::dag::NodeId;
@@ -69,10 +68,9 @@ impl ArmStats {
 pub(crate) struct AdaptiveOrder {
     runs: Vec<(usize, usize)>,
     static_costs: Vec<usize>,
-    order: Vec<AtomicUsize>,
+    order: RwLock<Vec<usize>>,
     stats: Vec<ArmStats>,
     eval_count: AtomicU64,
-    reordering: AtomicBool,
 }
 
 impl AdaptiveOrder {
@@ -101,7 +99,7 @@ impl AdaptiveOrder {
             return None;
         }
         let static_costs = children.iter().map(|&cid| nodes[cid].cost).collect();
-        let order = (0..len).map(AtomicUsize::new).collect();
+        let order = RwLock::new((0..len).collect());
         let stats = (0..len).map(|_| ArmStats::new()).collect();
         Some(Arc::new(Self {
             runs,
@@ -109,7 +107,6 @@ impl AdaptiveOrder {
             order,
             stats,
             eval_count: AtomicU64::new(0),
-            reordering: AtomicBool::new(false),
         }))
     }
 
@@ -117,7 +114,7 @@ impl AdaptiveOrder {
         size_of::<Self>()
             + self.runs.capacity() * size_of::<(usize, usize)>()
             + self.static_costs.capacity() * size_of::<usize>()
-            + self.order.capacity() * size_of::<AtomicUsize>()
+            + self.order.read().capacity() * size_of::<usize>()
             + self.stats.capacity() * size_of::<ArmStats>()
     }
 
@@ -131,7 +128,8 @@ impl AdaptiveOrder {
     #[inline]
     fn snapshot_order(&self, out: &mut Vec<usize>) {
         out.clear();
-        out.extend(self.order.iter().map(|slot| slot.load(Ordering::Relaxed)));
+        let guard = self.order.read();
+        out.extend_from_slice(&guard);
     }
 
     #[inline]
@@ -144,25 +142,20 @@ impl AdaptiveOrder {
     }
 
     fn maybe_reorder(&self, seq: u64) {
-        if !(seq == 3 || seq == 15 || (seq >= 63 && (seq & 63) == 63)) {
+        // Aligned with `sample = seq < 8 || (seq & 15) == 0` so warmup, post-warmup,
+        // and periodic re-adaptation + decay all fire deterministically.
+        if !(seq == 3 || seq == 16 || (seq >= 64 && (seq & 63) == 0)) {
             return;
         }
-        if self
-            .reordering
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        let Some(mut order_guard) = self.order.try_write() else {
             return;
-        }
-        let decay = seq >= 63;
+        };
+        let decay = seq >= 64;
         for &(lo, hi) in &self.runs {
-            let mut arms: Vec<usize> = (lo..hi)
-                .map(|pos| self.order[pos].load(Ordering::Relaxed))
-                .collect();
             // Rank arms descending by rows eliminated per nanosecond (`elim / ns`).
             // Tie-break zero-elimination arms ascending by per-row cost (`ns / rows_in`),
             // then by compile-time `static_costs`.
-            arms.sort_by(|&a, &b| {
+            order_guard[lo..hi].sort_by(|&a, &b| {
                 let ea = self.stats[a].rows_eliminated.load(Ordering::Relaxed);
                 let eb = self.stats[b].rows_eliminated.load(Ordering::Relaxed);
                 let na = self.stats[a].work_ns.load(Ordering::Relaxed).max(1);
@@ -183,12 +176,8 @@ impl AdaptiveOrder {
                     self.static_costs[a].cmp(&self.static_costs[b])
                 }
             });
-            for (offset, arm) in arms.into_iter().enumerate() {
-                self.order[lo + offset].store(arm, Ordering::Relaxed);
-            }
             if decay {
-                for pos in lo..hi {
-                    let arm = self.order[pos].load(Ordering::Relaxed);
+                for &arm in &order_guard[lo..hi] {
                     let st = &self.stats[arm];
                     let r = st.rows_in.load(Ordering::Relaxed);
                     let e = st.rows_eliminated.load(Ordering::Relaxed);
@@ -199,15 +188,11 @@ impl AdaptiveOrder {
                 }
             }
         }
-        self.reordering.store(false, Ordering::Release);
     }
 
     #[cfg(feature = "test-utils")]
     pub fn current_order(&self) -> Vec<usize> {
-        self.order
-            .iter()
-            .map(|slot| slot.load(Ordering::Relaxed))
-            .collect()
+        self.order.read().clone()
     }
 }
 
