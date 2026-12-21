@@ -76,7 +76,7 @@ pub enum PrimitiveAccSpec {
 }
 
 impl PrimitiveAccSpec {
-    /// Returns the primitive accumulator descriptor for an [`AggSpec`], or `None` if
+    /// Returns the primitive accumulator descriptor for an `AggSpec`, or `None` if
     /// the aggregate requires the general `HashAggExec` path.
     pub fn from_agg_spec(spec: &AggSpec) -> Option<Self> {
         if spec.distinct

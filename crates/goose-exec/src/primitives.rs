@@ -25,7 +25,7 @@
 //! - [`open_addr`]: power-of-two flat linear-probing open-addressing hash tables.
 //! - [`scatter_agg`]: SoA POD accumulators with global, scatter, segmented-run, and fused
 //!   single-pass filter/project/hash/aggregate primitives.
-//! - [`pipeline`]: single-pipeline integration into `goose-exec` with `MemoryPool` accounting and
+//! - `pipeline`: single-pipeline integration into `goose-exec` with `MemoryPool` accounting and
 //!   seamless fallback to general `HashAggExec`.
 
 pub mod compact;
