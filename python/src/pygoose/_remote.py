@@ -32,6 +32,8 @@ from ._workspace import workspace_source
 
 # Bound the diagnostic JSON read from an HTTP peer. One extra byte detects truncation.
 _MAX_ERROR_BODY_BYTES = 64 * 1024
+# Job records can echo a 16 MiB request alongside status and schema metadata.
+_MAX_RESPONSE_BYTES = 32 << 20
 _ARROW = "application/vnd.apache.arrow.stream"
 _DONE = {"SUCCEEDED", "FAILED", "CANCELLED"}
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -288,8 +290,8 @@ class RemoteSession:
                 conn = None
                 return source
             with response:
-                data = response.read((8 << 20) + 1)
-                if len(data) > 8 << 20:
+                data = response.read(_MAX_RESPONSE_BYTES + 1)
+                if len(data) > _MAX_RESPONSE_BYTES:
                     raise GooseError("Coordinator response exceeds the size limit")
                 return decode(data)
         finally:
@@ -384,23 +386,15 @@ class RemoteSession:
             payload["result_mode"] = "stream_arrow"
         affinity = {"coordinator": self._coordinator} if inputs else {}
         try:
-            try:
-                record = self._request("POST", "", payload, **affinity)
-            except _HttpError as exc:
-                # These two preflight failures occur before a job can be enqueued.
-                if (inputs or not stream or exc.status != 400
-                        or exc.code not in ("invalid_sql", "invalid_request") or
-                        exc.reason not in ("Invalid result_mode", "stream_arrow requires a single read-only statement")):
-                    raise
-                del payload["result_mode"]
-                record = self._request("POST", "", payload)
-        except KeyboardInterrupt:
-            # Submission may already have reached the coordinator. Recover its ID.
-            try:
-                RemoteJob(self, self._request("POST", "", payload, **affinity)).cancel()
-            except Exception:
-                pass
-            raise
+            record = self._request("POST", "", payload, **affinity)
+        except _HttpError as exc:
+            # These two preflight failures occur before a job can be enqueued.
+            if (inputs or not stream or exc.status != 400
+                    or exc.code not in ("invalid_sql", "invalid_request") or
+                    exc.reason not in ("Invalid result_mode", "stream_arrow requires a single read-only statement")):
+                raise
+            del payload["result_mode"]
+            record = self._request("POST", "", payload)
         self._last_job = RemoteJob(self, record, stream="result_mode" in payload)
         return self._last_job
 

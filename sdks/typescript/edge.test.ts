@@ -198,6 +198,22 @@ test("rejects malformed job records instead of polling forever", async t => {
   assert.equal(polls, 1);
 });
 
+test("bigint parameters must fit the coordinator's integer range", async t => {
+  const bodies: string[] = [];
+  const client = await serve(t, async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    bodies.push(body);
+    res.end(record([]));
+  });
+  const min = -(1n << 63n), max = (1n << 64n) - 1n;
+  await client.submit("select $min, $max", {params: {min, max}});
+  assert.ok(bodies[0].includes(`"min":${min},"max":${max}`));
+  for (const value of [min - 1n, max + 1n])
+    await assert.rejects(client.submit("select $v", {params: {v: value}}), RangeError);
+  assert.equal(bodies.length, 1);
+});
+
 test("an abort during submission returns at once and cancels the acknowledged job", async t => {
   let release!: () => void;
   const released = new Promise<void>(resolve => { release = resolve; });
@@ -217,6 +233,17 @@ test("an abort during submission returns at once and cancels the acknowledged jo
   assert.equal(getEventListeners(ac.signal, "abort").length, 0);
   release();
   assert.equal(await deletion, "/api/v1/jobs/job_5");
+});
+
+test("abort takes precedence over buffered rows and end of stream", async t => {
+  for (const body of ["{}\n{}\n", "{}\n{}", "{}\n", "{}"]) {
+    const client = await serve(t, job([], res => res.end(body)));
+    const ac = new AbortController();
+    const rows = (await client.submit("select")).result(ac.signal);
+    assert.equal((await rows.next()).done, false);
+    ac.abort();
+    await assert.rejects(rows.next(), {name: "AbortError"});
+  }
 });
 
 test("an abort mid-stream closes the result and cancels the job", async t => {

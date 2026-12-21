@@ -29,6 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
@@ -186,6 +187,21 @@ class RemoteHttpTest(unittest.TestCase):
                     db.submit("SELECT * FROM prod.x")
                 self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
         self.assertEqual(events, ["start", "cleanup", "start", "cleanup"])
+
+    def test_interrupted_token_lookup_never_submits_sql(self):
+        api = self.serve(lambda h, _: send(h, 200, {"job_id": "job_7", "state": "RUNNING"}))
+        token = Mock(side_effect=[KeyboardInterrupt, "ready"])
+        with goose.connect(api.url, token=token) as db, self.assertRaises(KeyboardInterrupt):
+            db.submit("DELETE FROM events")
+        token.assert_called_once()
+        self.assertFalse(api.requests)
+
+    def test_large_sql_in_submission_and_status(self):
+        sql = "SELECT 1 /*" + "x" * (15 << 20) + "*/"
+        record = {"job_id": "job_7", "sql": sql}
+        api = self.serve(lambda h, body: send(h, 200, dict(record, state="RUNNING" if body else "SUCCEEDED")))
+        with goose.connect(api.url) as db:
+            self.assertEqual(db.submit(sql).wait().state, "SUCCEEDED")
 
     def test_token_source_is_per_request_and_auth_failure_never_replays_a_job(self):
         def reply(handler, _):
@@ -523,6 +539,19 @@ class RemoteArrowTest(unittest.TestCase):
         self.assertEqual(rows[2], ((1 << 63) - 1, 0, None, "<b>&amp;</b>", None,
                                    Decimal("12345678901234567890.1234567890"), None,
                                    datetime(1969, 12, 31, 23, 59, 59)))
+
+    def test_failed_preview_discards_partial_batches(self):
+        from pygoose._ipc import Reader
+
+        table = pa.table({"n": [1, 2]})
+        sink = io.BytesIO()
+        with pa.ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table)
+        # Drop the end marker after a complete batch.
+        result = Reader(io.BytesIO(sink.getvalue()[:-8]), lambda: None).result()
+        for read in (result.format_table, result.fetchall, result.__arrow_c_stream__, result.format_table):
+            with self.subTest(read=read.__name__), self.assertRaisesRegex(goose.GooseError, "Arrow IPC"):
+                read()
 
     def test_fetch_methods_after_exhaustion(self):
         table = pa.table({"n": pa.array(range(5), pa.int64())})
