@@ -291,6 +291,163 @@ fn fd_group_by_prunes_equivalent_join_key_and_respects_non_unique_guard() {
 }
 
 #[test]
+fn fd_group_by_does_not_prune_outer_join_with_extra_expression_equality() {
+    // Regression guard: `LEFT JOIN unique_right ON l.k = r.k AND l.x + 1 = r.y` has
+    // `lk.len() < on.len()` because `l.x + 1 = r.y` is an expression equality. Two left rows
+    // with the same `l.k` can produce one matched row (`r.val = 'A'`) and one NULL-padded row
+    // (`r.val = NULL`), so `l.k -> r.val` does NOT hold and `GROUP BY l.k, r.val` must stay intact.
+    for join_type in [JoinType::Left, JoinType::Right] {
+        let l_k = bind("l_k", DataType::Int64, false);
+        let l_x = bind("l_x", DataType::Int64, false);
+        let l_val = bind("l_val", DataType::Utf8, true);
+        let r_k = bind("r_k", DataType::Int64, false);
+        let r_y = bind("r_y", DataType::Int64, false);
+        let r_val = bind("r_val", DataType::Utf8, true);
+
+        let left_scan = LogicalPlan::TableScan(TableScanSpec::new(
+            "left_t",
+            Schema::new(vec![l_k.clone(), l_x.clone(), l_val.clone()]),
+        ));
+        let right_scan = LogicalPlan::TableScan(TableScanSpec::new(
+            "right_t",
+            Schema::new(vec![r_k.clone(), r_y.clone(), r_val.clone()]),
+        ));
+
+        let (left, right, cond_on, group_k, group_dep, join_schema) = if join_type == JoinType::Left
+        {
+            let uk = bind("u_rk", DataType::Int64, false);
+            let uy = bind("u_ry", DataType::Int64, true);
+            let uval = bind("u_rval", DataType::Utf8, true);
+            let unique_right = LogicalPlan::Aggregate {
+                input: Box::new(right_scan),
+                group_exprs: vec![col_ref(&r_k)],
+                grouping_sets: vec![],
+                aggr_exprs: vec![
+                    Expr::Aggregate {
+                        func: AggFunc::Min,
+                        args: vec![col_ref(&r_y)],
+                        distinct: false,
+                        ignore_nulls: false,
+                        limit: None,
+                        filter: None,
+                        order_by: vec![],
+                        data_type: DataType::Int64,
+                    },
+                    Expr::Aggregate {
+                        func: AggFunc::AnyValue,
+                        args: vec![col_ref(&r_val)],
+                        distinct: false,
+                        ignore_nulls: false,
+                        limit: None,
+                        filter: None,
+                        order_by: vec![],
+                        data_type: DataType::Utf8,
+                    },
+                ],
+                default_groups: vec![],
+                schema: Schema::new(vec![uk.clone(), uy.clone(), uval.clone()]),
+            };
+            let mut uk_null = uk.clone();
+            uk_null.nullable = true;
+            let on = vec![
+                (col_ref(&l_k), col_ref(&uk)),
+                (
+                    binary(col_ref(&l_x), BinaryOp::Add, lit(1_i64)),
+                    col_ref(&uy),
+                ),
+            ];
+            let schema = Schema::new(vec![
+                l_k.clone(),
+                l_x.clone(),
+                l_val.clone(),
+                uk_null,
+                uy,
+                uval.clone(),
+            ]);
+            (left_scan, unique_right, on, l_k, uval, schema)
+        } else {
+            let uk = bind("u_lk", DataType::Int64, false);
+            let ux = bind("u_lx", DataType::Int64, true);
+            let uval = bind("u_lval", DataType::Utf8, true);
+            let unique_left = LogicalPlan::Aggregate {
+                input: Box::new(left_scan),
+                group_exprs: vec![col_ref(&l_k)],
+                grouping_sets: vec![],
+                aggr_exprs: vec![
+                    Expr::Aggregate {
+                        func: AggFunc::Min,
+                        args: vec![col_ref(&l_x)],
+                        distinct: false,
+                        ignore_nulls: false,
+                        limit: None,
+                        filter: None,
+                        order_by: vec![],
+                        data_type: DataType::Int64,
+                    },
+                    Expr::Aggregate {
+                        func: AggFunc::AnyValue,
+                        args: vec![col_ref(&l_val)],
+                        distinct: false,
+                        ignore_nulls: false,
+                        limit: None,
+                        filter: None,
+                        order_by: vec![],
+                        data_type: DataType::Utf8,
+                    },
+                ],
+                default_groups: vec![],
+                schema: Schema::new(vec![uk.clone(), ux.clone(), uval.clone()]),
+            };
+            let mut uk_null = uk.clone();
+            uk_null.nullable = true;
+            let on = vec![
+                (col_ref(&uk), col_ref(&r_k)),
+                (
+                    col_ref(&ux),
+                    binary(col_ref(&r_y), BinaryOp::Add, lit(1_i64)),
+                ),
+            ];
+            let schema = Schema::new(vec![
+                uk_null,
+                ux,
+                uval.clone(),
+                r_k.clone(),
+                r_y.clone(),
+                r_val.clone(),
+            ]);
+            (unique_left, right_scan, on, r_k, uval, schema)
+        };
+
+        let joined = LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            kind: JoinKind::Regular(join_type),
+            condition: join_condition(cond_on, None),
+            schema: join_schema,
+        };
+        let agg = LogicalPlan::Aggregate {
+            input: Box::new(joined),
+            group_exprs: vec![col_ref(&group_k), col_ref(&group_dep)],
+            grouping_sets: vec![],
+            aggr_exprs: vec![goose_ir::count_star()],
+            default_groups: vec![],
+            schema: Schema::new(vec![
+                bind("k", DataType::Int64, false),
+                bind("dep", DataType::Utf8, true),
+                bind("cnt", DataType::Int64, false),
+            ]),
+        };
+        verify_plan(&agg, Phase::Bound).unwrap();
+        let (out, changed) = PruneGroupByKeys.optimize(agg).unwrap();
+        assert!(
+            !changed,
+            "{join_type:?} join with extra expression equality must NOT prune nullable-side key:\n{}",
+            out.display_tree()
+        );
+    }
+}
+
+#[test]
 fn limit_and_topn_pushdown_through_left_and_right_join_preserved_side() {
     let l_k = bind("l_k", DataType::Int64, false);
     let l_ts = bind("l_ts", DataType::Int64, false);
@@ -516,9 +673,9 @@ fn limit_and_topn_pushdown_through_left_and_right_join_preserved_side() {
 }
 
 #[test]
-fn directed_inequality_propagates_across_table_scan_filters_outer_and_asof_joins() {
-    // 1. Inner join where `b.ts < 100` is already in `TableScan(b).filters` and `a.ts <= b.ts` is
-    //    in join condition -> derives `a.ts < 100` on TableScan(a).
+fn directed_inequality_propagates_across_filters_outer_and_asof_joins() {
+    // 1. Inner join with enforcing `LogicalPlan::Filter(b.ts < DATE(20000))` and `a.ts <= b.ts` in
+    //    join condition -> derives `a.ts < DATE(20000)` on TableScan(a).
     let a_id = bind("a_id", DataType::Int64, false);
     let a_ts = bind("a_ts", DataType::Date32, false);
     let b_id = bind("b_id", DataType::Int64, false);
@@ -528,17 +685,22 @@ fn directed_inequality_propagates_across_table_scan_filters_outer_and_asof_joins
         "a",
         Schema::new(vec![a_id.clone(), a_ts.clone()]),
     ));
-    let mut b_spec = TableScanSpec::new("b", Schema::new(vec![b_id.clone(), b_ts.clone()]));
-    b_spec.filters.push(binary(
-        col_ref(&b_ts),
-        BinaryOp::Lt,
-        lit(ScalarValue::Date32(20_000)),
+    let b_scan_raw = LogicalPlan::TableScan(TableScanSpec::new(
+        "b",
+        Schema::new(vec![b_id.clone(), b_ts.clone()]),
     ));
-    let b_scan = LogicalPlan::TableScan(b_spec);
+    let b_filtered = LogicalPlan::Filter {
+        input: Box::new(b_scan_raw.clone()),
+        predicate: binary(
+            col_ref(&b_ts),
+            BinaryOp::Lt,
+            lit(ScalarValue::Date32(20_000)),
+        ),
+    };
 
     let inner = LogicalPlan::Join {
         left: Box::new(a_scan.clone()),
-        right: Box::new(b_scan),
+        right: Box::new(b_filtered),
         kind: JoinKind::Regular(JoinType::Inner),
         condition: join_condition(
             vec![(col_ref(&a_id), col_ref(&b_id))],
@@ -564,26 +726,48 @@ fn directed_inequality_propagates_across_table_scan_filters_outer_and_asof_joins
         opt.display_tree()
     );
 
-    // 2. LEFT JOIN with `a.ts >= DATE(19000)` and `ON a.id = b.id AND a.ts <= b.ts` must derive
-    //    `b.ts >= DATE(19000)` on right TableScan `b`.
-    let mut a_filtered_spec =
-        TableScanSpec::new("a", Schema::new(vec![a_id.clone(), a_ts.clone()]));
-    a_filtered_spec.filters.push(binary(
-        col_ref(&a_ts),
-        BinaryOp::GtEq,
-        lit(ScalarValue::Date32(19_000)),
+    // Negative guard: advisory-only `TableScan.filters` without an enforcing `LogicalPlan::Filter`
+    // must NOT be treated as a row-level constraint to derive strong filters on the sibling table.
+    let mut b_advisory_spec =
+        TableScanSpec::new("b", Schema::new(vec![b_id.clone(), b_ts.clone()]));
+    b_advisory_spec.filters.push(binary(
+        col_ref(&b_ts),
+        BinaryOp::Lt,
+        lit(ScalarValue::Date32(20_000)),
     ));
-    let b_unfiltered = LogicalPlan::TableScan(TableScanSpec::new(
-        "b",
-        Schema::new(vec![b_id.clone(), b_ts.clone()]),
-    ));
+    let advisory_inner = LogicalPlan::Join {
+        left: Box::new(a_scan.clone()),
+        right: Box::new(LogicalPlan::TableScan(b_advisory_spec)),
+        kind: JoinKind::Regular(JoinType::Inner),
+        condition: join_condition(
+            vec![(col_ref(&a_id), col_ref(&b_id))],
+            Some(binary(col_ref(&a_ts), BinaryOp::LtEq, col_ref(&b_ts))),
+        ),
+        schema: Schema::new(vec![a_id.clone(), a_ts.clone(), b_id.clone(), b_ts.clone()]),
+    };
+    let (_, advisory_changed) = EquivalencePropagation.optimize(advisory_inner).unwrap();
+    assert!(
+        !advisory_changed,
+        "advisory TableScan.filters must not synthesize row-level filters on sibling table"
+    );
+
+    // 2. LEFT JOIN with enforcing `LogicalPlan::Filter(a.ts >= DATE(19000))` and `ON a.id = b.id
+    //    AND a.ts <= b.ts` must derive `b.ts >= DATE(19000)` on right TableScan `b`.
+    let a_filtered = LogicalPlan::Filter {
+        input: Box::new(a_scan.clone()),
+        predicate: binary(
+            col_ref(&a_ts),
+            BinaryOp::GtEq,
+            lit(ScalarValue::Date32(19_000)),
+        ),
+    };
     let mut b_id_null = b_id.clone();
     b_id_null.nullable = true;
     let mut b_ts_null = b_ts.clone();
     b_ts_null.nullable = true;
     let left_join = LogicalPlan::Join {
-        left: Box::new(LogicalPlan::TableScan(a_filtered_spec.clone())),
-        right: Box::new(b_unfiltered.clone()),
+        left: Box::new(a_filtered),
+        right: Box::new(b_scan_raw.clone()),
         kind: JoinKind::Regular(JoinType::Left),
         condition: join_condition(
             vec![(col_ref(&a_id), col_ref(&b_id))],
@@ -613,16 +797,19 @@ fn directed_inequality_propagates_across_table_scan_filters_outer_and_asof_joins
         lj_opt.display_tree()
     );
 
-    // 3. ASOF JOIN (`a.ts >= b.ts`) with `a.ts < DATE(20000)` derives `b.ts < DATE(20000)`.
-    let mut a_upper_spec = TableScanSpec::new("a", Schema::new(vec![a_id.clone(), a_ts.clone()]));
-    a_upper_spec.filters.push(binary(
-        col_ref(&a_ts),
-        BinaryOp::Lt,
-        lit(ScalarValue::Date32(20_000)),
-    ));
+    // 3. ASOF JOIN (`a.ts >= b.ts`) with enforcing `LogicalPlan::Filter(a.ts < DATE(20000))`
+    //    derives `b.ts < DATE(20000)`.
+    let a_upper = LogicalPlan::Filter {
+        input: Box::new(a_scan),
+        predicate: binary(
+            col_ref(&a_ts),
+            BinaryOp::Lt,
+            lit(ScalarValue::Date32(20_000)),
+        ),
+    };
     let asof = LogicalPlan::Join {
-        left: Box::new(LogicalPlan::TableScan(a_upper_spec)),
-        right: Box::new(b_unfiltered),
+        left: Box::new(a_upper),
+        right: Box::new(b_scan_raw),
         kind: JoinKind::Asof(Box::new(AsofJoinSpec {
             join_type: AsofJoinType::Left,
             left_time: col_ref(&a_ts),

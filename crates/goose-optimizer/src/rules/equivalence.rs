@@ -988,51 +988,6 @@ impl<'a> Facts<'a> {
                 self.collect(left, scope, root_index, true, left_view);
                 self.collect(right, scope, root_index, true, right_view);
             }
-            LogicalPlan::TableScan(spec) => {
-                for filter in &spec.filters {
-                    let mut saw_fallible = false;
-                    for_each_conjunct_ref(filter, &mut |c| {
-                        if !super::predicate_pushdown::expr_is_total_for_filter(c, &spec.schema) {
-                            saw_fallible = true;
-                            return false;
-                        }
-                        if let Some(pred) = bound_in_root_from_schema(c, &spec.schema, root_index) {
-                            self.record(root_index, &pred);
-                        }
-                        if self.allow_ineq {
-                            for box_pred in super::disjunction::scan_bounds(c, &spec.schema) {
-                                if let Some(pred) =
-                                    bound_in_root_from_schema(&box_pred, &spec.schema, root_index)
-                                {
-                                    self.record(root_index, &pred);
-                                }
-                            }
-                        }
-                        true
-                    });
-                    if saw_fallible {
-                        break;
-                    }
-                }
-                let schema = match view.schema() {
-                    Some(s) => Cow::Borrowed(s),
-                    None => p.schema_ref(),
-                };
-                if let Some(props) = view.props() {
-                    for i in 0..schema.len() {
-                        if let Some((output, _)) =
-                            child_slot_in_root_indexed(&schema, i, root_index)
-                            && let Some(d) = props.domain(i)
-                        {
-                            let d = compact(d.clone());
-                            self.domains
-                                .entry(output)
-                                .and_modify(|old| tighten_known(old, &d))
-                                .or_insert(d);
-                        }
-                    }
-                }
-            }
             LogicalPlan::Union { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::Limit { .. }
@@ -1157,19 +1112,6 @@ fn bare_resolves(schema: &Schema, i: usize) -> bool {
 fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Vec<Expr> {
     let mut out = Vec::new();
     match plan {
-        LogicalPlan::TableScan(spec) => {
-            let scan_schema = spec.projected_schema();
-            if !bare_only || bare_resolves(&scan_schema, key) {
-                for filter in &spec.filters {
-                    out.extend(
-                        split_conjunction(filter.clone())
-                            .into_iter()
-                            .filter_map(|p| bound(&p, &scan_schema))
-                            .filter(|p| constrained_column(p, &scan_schema) == Some(key)),
-                    );
-                }
-            }
-        }
         LogicalPlan::Filter { input, predicate } => {
             let input_schema = input.schema_ref();
             if !bare_only || bare_resolves(&input_schema, key) {
@@ -2736,44 +2678,6 @@ fn check_enforced(
             next.extend_from_slice(pending_ctes);
             next.push(ctes.as_slice());
             enforced_in_scope(body, proof, scope, &next, cached_scope, active_layer, state)
-        }
-        LogicalPlan::TableScan(spec) if !spec.filters.is_empty() => {
-            let schema = spec.projected_schema();
-            if !state.reserve_copy(proof.bytes) {
-                return Enforced::Exhausted;
-            }
-            let conjuncts: Vec<Expr> = spec
-                .filters
-                .iter()
-                .cloned()
-                .flat_map(split_conjunction)
-                .collect();
-            if let Some(key) = ExprKey::new(pred, &schema)
-                && conjuncts
-                    .iter()
-                    .any(|e| ExprKey::new(e, &schema).as_ref() == Some(&key))
-            {
-                return Enforced::Yes;
-            }
-            if let Some((target_slot, target_dom)) = ProvenDomain::from_predicate(pred, &schema) {
-                let mut acc = ExactSlotDomain::default();
-                let mut saw = false;
-                for c in &conjuncts {
-                    if let Some((c_slot, c_dom)) = ProvenDomain::from_predicate(c, &schema)
-                        && c_slot == target_slot
-                    {
-                        if c_dom.is_subset_of(&target_dom) {
-                            return Enforced::Yes;
-                        }
-                        acc.record_domain(c_dom);
-                        saw = true;
-                    }
-                }
-                if saw && acc.implies(&target_dom, None) == Some(true) {
-                    return Enforced::Yes;
-                }
-            }
-            Enforced::No
         }
         _ => Enforced::No,
     }

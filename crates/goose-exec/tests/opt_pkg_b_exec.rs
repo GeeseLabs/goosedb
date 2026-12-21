@@ -236,4 +236,68 @@ fn fd_group_by_pruning_and_outer_join_limit_sql_parity() {
             ],
         ]
     );
+
+    // 3. LEFT/RIGHT JOIN with unique nullable side + extra expression equality (`l.x + 1 = r.y`)
+    //    must preserve both matched ('A') and NULL-padded groups without collapsing them.
+    let outer_expr_eq_left_sql = "
+        WITH r AS (
+            SELECT k, MIN(y) AS y, ANY_VALUE(val) AS val
+            FROM (VALUES (1, 10, 'A')) t(k, y, val)
+            GROUP BY k
+        ),
+        l AS (
+            SELECT * FROM (VALUES (1, 9), (1, 99)) t(k, x)
+        )
+        SELECT l.k, r.val, COUNT(*) AS cnt
+        FROM l
+        LEFT JOIN r ON l.k = r.k AND l.x + 1 = r.y
+        GROUP BY l.k, r.val
+        ORDER BY r.val NULLS LAST
+    ";
+    assert_eq!(
+        collect_rows(&cfg, outer_expr_eq_left_sql),
+        vec![
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Utf8("A".into()),
+                ScalarValue::Int64(1),
+            ],
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Null(goose_ir::DataType::Utf8),
+                ScalarValue::Int64(1),
+            ],
+        ]
+    );
+
+    let outer_expr_eq_right_sql = "
+        WITH l AS (
+            SELECT k, MIN(x) AS x, ANY_VALUE(val) AS val
+            FROM (VALUES (1, 10, 'A')) t(k, x, val)
+            GROUP BY k
+        ),
+        r AS (
+            SELECT * FROM (VALUES (1, 9), (1, 99)) t(k, y)
+        )
+        SELECT r.k, l.val, COUNT(*) AS cnt
+        FROM l
+        RIGHT JOIN r ON l.k = r.k AND l.x = r.y + 1
+        GROUP BY r.k, l.val
+        ORDER BY l.val NULLS LAST
+    ";
+    assert_eq!(
+        collect_rows(&cfg, outer_expr_eq_right_sql),
+        vec![
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Utf8("A".into()),
+                ScalarValue::Int64(1),
+            ],
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Null(goose_ir::DataType::Utf8),
+                ScalarValue::Int64(1),
+            ],
+        ]
+    );
 }

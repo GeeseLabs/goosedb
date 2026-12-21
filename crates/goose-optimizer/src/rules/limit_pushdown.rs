@@ -327,8 +327,9 @@ fn push_order(
                     .iter()
                     .filter_map(|(l, r)| {
                         let (p_expr, n_expr) = if preserve_left { (l, r) } else { (r, l) };
-                        (p_expr.data_type(preserved_schema).ok()?
-                            == n_expr.data_type(nullable_schema).ok()?)
+                        (p_expr.is_deterministic_scalar()
+                            && p_expr.data_type(preserved_schema).ok()?
+                                == n_expr.data_type(nullable_schema).ok()?)
                         .then(|| slot(n_expr, nullable_schema))?
                     })
                     .collect();

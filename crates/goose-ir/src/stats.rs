@@ -191,14 +191,19 @@ pub fn combine_conjunctive_selectivities(rates: &mut [f64]) -> f64 {
     if rates.is_empty() {
         return 1.0;
     }
-    if rates.iter().any(|&r| r <= 0.0) {
+    if rates.iter().any(|&r| r.is_finite() && r <= 0.0) {
         return 0.0;
     }
     rates.sort_by(|a, b| a.total_cmp(b));
     let mut acc = 1.0_f64;
-    for (idx, &rate) in rates.iter().enumerate() {
+    let mut idx = 0usize;
+    for &rate in rates.iter() {
+        if !rate.is_finite() {
+            continue;
+        }
         let exp = 0.5_f64.powi(idx.min(4) as i32);
         acc *= rate.clamp(0.0, 1.0).powf(exp);
+        idx += 1;
     }
     acc.clamp(0.0, 1.0)
 }
