@@ -78,6 +78,14 @@ pub struct GooseProgress {
     pub remaining_table_bytes: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GooseJobProgress {
+    progress: GooseProgress,
+    abi_version: u64,
+    cancel_epoch: u64,
+}
+
 /// Minimum accepted v1.0 prefix sizes. Future 1.x versions may append fields to the C structs
 /// without changing these baselines, keeping older compiled callers binary-compatible.
 const V1_DB_OPTIONS_SIZE: usize = std::mem::size_of::<GooseDbOptions>();
@@ -158,13 +166,11 @@ unsafe fn optional_text(pointer: *const c_char) -> exn::Result<Option<String>, D
 /// Reads a prefix-compatible C options struct whose first field is `struct_size: usize`.
 ///
 /// Accepts caller structs with `min_size <= struct_size <= sizeof(T)` by zero-initializing any
-/// trailing fields absent from an older caller. When `struct_size > sizeof(T)`, accepts only if
-/// all trailing bytes past `sizeof(T)` are zero so newer non-zero options are never silently
-/// ignored by an older library.
+/// trailing fields absent from an older caller. Permit only a single zero extension word.
 ///
 /// # Safety
-/// A non-null options pointer must provide an initialized `size_t` followed by at least that many
-/// readable initialized bytes of the corresponding C options layout.
+/// A non-null pointer must provide an initialized size word. For a supported size,
+/// the corresponding options layout and any extension bytes must be readable.
 unsafe fn options<T: Copy>(
     pointer: *const T,
     min_size: usize,
@@ -181,6 +187,11 @@ unsafe fn options<T: Copy>(
     }
     let current_size = std::mem::size_of::<T>();
     if caller_size > current_size {
+        if caller_size - current_size != size_of::<u64>() {
+            exn::bail!(DataFrameError::invalid_sql(
+                "Unsupported options struct_size"
+            ));
+        }
         // SAFETY: Caller declared caller_size readable bytes at pointer.
         let extra = unsafe {
             std::slice::from_raw_parts(
@@ -207,31 +218,34 @@ unsafe fn options<T: Copy>(
     }
 }
 
-/// Writes a prefix-compatible C output struct whose first field is `struct_size: usize`.
-///
 /// # Safety
-/// `out` must be non-null and writable for the caller-declared `struct_size` bytes.
-unsafe fn write_progress_prefix<T: Copy>(out: *mut T, value: T, min_size: usize) -> bool {
+/// The caller initializes struct_size and provides writable storage for supported layouts.
+unsafe fn write_progress_prefix(out: *mut GooseProgress, value: GooseProgress, epoch: u64) -> bool {
     if out.is_null() {
         return false;
     }
-    // SAFETY: Output progress struct begins with an initialized usize struct_size.
-    let caller_size = unsafe { out.cast::<usize>().read() };
-    if caller_size < min_size {
-        return false;
-    }
-    let current_size = std::mem::size_of::<T>();
-    let copy_len = caller_size.min(current_size);
-    // SAFETY: Caller guaranteed caller_size writable bytes at out.
+    // SAFETY: Read only the size word before selecting a supported layout.
+    let size = unsafe { out.cast::<usize>().read() };
+    // SAFETY: Each write is bounded by a known layout of exactly the advertised size.
     unsafe {
-        ptr::copy_nonoverlapping((&raw const value).cast::<u8>(), out.cast::<u8>(), copy_len);
-        out.cast::<usize>().write(copy_len);
-        if caller_size > current_size {
-            ptr::write_bytes(
-                out.cast::<u8>().add(current_size),
-                0,
-                caller_size - current_size,
-            );
+        if size == V1_PROGRESS_SIZE {
+            out.write(value);
+        } else if size == V1_PROGRESS_SIZE + size_of::<u64>() {
+            out.write(value);
+            out.cast::<u8>()
+                .add(V1_PROGRESS_SIZE)
+                .write_bytes(0, size_of::<u64>());
+        } else if size == size_of::<GooseJobProgress>() {
+            out.cast::<GooseJobProgress>().write(GooseJobProgress {
+                progress: GooseProgress {
+                    struct_size: size,
+                    ..value
+                },
+                abi_version: 1,
+                cancel_epoch: epoch,
+            });
+        } else {
+            return false;
         }
     }
     true
@@ -434,6 +448,7 @@ pub unsafe extern "C" fn goose_session_query_arrow_stream(
     // SAFETY: Optional descriptors are borrowed, with live Arrow buffers for this call only.
     unsafe {
         run(session.as_ref(), |s| {
+            let mut epoch = s.cancel_epoch();
             if out_stream.is_null() {
                 exn::bail!(DataFrameError::invalid_sql("Missing Arrow output slot"));
             }
@@ -448,6 +463,19 @@ pub unsafe extern "C" fn goose_session_query_arrow_stream(
                             budget.get_or_insert_with(|| s.query_binding_budget())(batch)
                         })
                         .map_err(DataFrameError::from_io)?;
+                    // The importer validated the bindings container and its scalar child.
+                    let scalars = if tables.is_empty() {
+                        schema
+                    } else {
+                        &**schema.children
+                    };
+                    if let Some(name) = optional_text(scalars.name)?
+                        && let Some(value) = name.strip_prefix("goose.cancel_epoch:")
+                    {
+                        epoch = value.parse().map_err(|_| {
+                            DataFrameError::invalid_sql("Invalid cancellation epoch")
+                        })?;
+                    }
                     (Some(batch), tables)
                 }
                 _ => exn::bail!(DataFrameError::invalid_sql(
@@ -462,7 +490,7 @@ pub unsafe extern "C" fn goose_session_query_arrow_stream(
                 .zip(values)
                 .collect::<Vec<_>>();
             let stream = s
-                .query_with_tables(&sql, &params, tables)?
+                .query_with_tables(&sql, &params, tables, epoch)?
                 .into_arrow_c_stream()?;
             out_stream.write(stream);
             Ok(())
@@ -489,7 +517,7 @@ pub unsafe extern "C" fn goose_session_cancel(session: *mut GooseSession) -> c_i
 
 /// # Safety
 /// session must be null or live. out must point to an initialized GooseProgress
-/// with struct_size set to sizeof(GooseProgress) or larger.
+/// with struct_size set to a supported output size from goose.h.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_progress(
     session: *const GooseSession,
@@ -520,7 +548,7 @@ pub unsafe extern "C" fn goose_session_progress(
                         .remaining_table_bytes()
                         .map_or(u64::MAX, |v| v as u64),
                 };
-                if !write_progress_prefix(out, snapshot, V1_PROGRESS_SIZE) {
+                if !write_progress_prefix(out, snapshot, s.session.cancel_epoch()) {
                     return -1;
                 }
             }

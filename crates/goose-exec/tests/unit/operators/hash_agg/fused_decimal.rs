@@ -579,13 +579,24 @@ fn q01_columns(n: usize) -> [Vec<i128>; 4] {
     [q, ep, d, t]
 }
 
+// Exercise the kernel directly with deliberately wider dictionary entries
+// and out-of-range coefficients that do not match the logical schema.
+fn encoded_batch(schema: Arc<Schema>, columns: Vec<Vector>) -> RowVector {
+    RowVector {
+        schema,
+        num_rows: columns[0].len(),
+        columns,
+        selection: None,
+    }
+}
+
 #[test]
 fn fused_plans_read_narrow_dictionary_and_mixed_encodings_like_decimal128() {
     let schema = q01_schema();
     let n = 5000usize;
     let columns = q01_columns(n);
     let batch = |encs: [Enc; 4]| {
-        RowVector::new(
+        encoded_batch(
             schema.clone(),
             columns
                 .iter()
@@ -593,7 +604,6 @@ fn fused_plans_read_narrow_dictionary_and_mixed_encodings_like_decimal128() {
                 .map(|(values, enc)| encode(values, enc))
                 .collect(),
         )
-        .unwrap()
     };
     let reference = batch([Enc::Dense128; 4]);
     let combos = [
@@ -646,7 +656,7 @@ fn fused_plans_reject_wide_referenced_narrow_values_atomically() {
     let n = 64usize;
     let [q, ep, d, t] = q01_columns(n);
     let attempt = |cols: Vec<Vector>| {
-        let batch = RowVector::new(schema.clone(), cols).unwrap();
+        let batch = encoded_batch(schema.clone(), cols);
         let mut acc = ColumnarAccs::new(specs.clone());
         acc.push_group();
         let before = emit_scalars(&acc, 1);
@@ -711,7 +721,7 @@ fn fused_plans_reject_wide_referenced_narrow_values_atomically() {
         Field::new("d", DataType::Decimal(15, 2), true),
         Field::new("t", DataType::Decimal(19, 2), true),
     ]));
-    let batch = RowVector::new(
+    let batch = encoded_batch(
         wide_schema,
         vec![
             encode(&q, Enc::Dense64),
@@ -719,8 +729,7 @@ fn fused_plans_reject_wide_referenced_narrow_values_atomically() {
             encode(&d, Enc::Dense64),
             encode(&t, Enc::Dense64),
         ],
-    )
-    .unwrap();
+    );
     let mut acc = ColumnarAccs::new(specs.clone());
     acc.push_group();
     assert!(!try_update(&plan, &mut acc, 1, &batch, None, &[], n));

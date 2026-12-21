@@ -479,6 +479,21 @@ impl Vector {
         nulls: Option<Bitmap>,
     ) -> exn::Result<Self, VectorError> {
         let len = indices.len();
+        if nulls.as_ref().is_some_and(|mask| mask.len() != len) {
+            exn::bail!(VectorError::data_corruption(
+                "Dictionary mask length mismatch"
+            ));
+        }
+        if !matches!(values, Self::Dictionary(_)) {
+            let domain = values.len();
+            for (row, &index) in indices.iter().enumerate() {
+                if index as usize >= domain && nulls.as_ref().is_none_or(|mask| mask.is_set(row)) {
+                    exn::bail!(VectorError::data_corruption(
+                        "Dictionary index exceeds value count"
+                    ));
+                }
+            }
+        }
         match values {
             Vector::Flat(flat) => Ok(Self::Dictionary(DictionaryVector {
                 indices,
@@ -486,13 +501,6 @@ impl Vector {
                 nulls,
             })),
             Vector::Constant(c) => {
-                for (row, &idx) in indices.as_slice().iter().enumerate() {
-                    if idx as usize >= c.len && nulls.as_ref().is_none_or(|n| n.is_set(row)) {
-                        exn::bail!(VectorError::data_corruption(
-                            "Dictionary index exceeds constant length"
-                        ));
-                    }
-                }
                 if c.value().is_null() {
                     return Ok(Self::new_null(c.value().data_type(), len));
                 }

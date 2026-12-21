@@ -72,6 +72,15 @@ impl RowVectorChunkEncoder {
     }
 
     pub fn try_push(&mut self, batch: &RowVector) -> exn::Result<(), VectorError> {
+        if !GooseFrame::fits_decode_limits(batch) {
+            exn::bail!(VectorError::overflow(
+                "Wire frame exceeds row or logical byte limit"
+            ));
+        }
+        self.append_frame(batch)
+    }
+
+    fn append_frame(&mut self, batch: &RowVector) -> exn::Result<(), VectorError> {
         if self.batch_count >= COMPRESSED_CHUNK_FLAG - 1 {
             exn::bail!(VectorError::overflow(
                 "Wire chunk batch count exceeds 2^31 - 1"
@@ -107,8 +116,11 @@ impl RowVectorChunkEncoder {
         batch: &RowVector,
         decode_budget: usize,
     ) -> exn::Result<bool, VectorError> {
+        if !GooseFrame::fits_decode_limits(batch) {
+            return Ok(false);
+        }
         let previous = self.buf.len();
-        self.try_push(batch)?;
+        self.append_frame(batch)?;
         let peak = self.buf.len().saturating_mul(5).saturating_add(
             (self.batch_count as usize).saturating_mul(std::mem::size_of::<RowVector>()),
         );

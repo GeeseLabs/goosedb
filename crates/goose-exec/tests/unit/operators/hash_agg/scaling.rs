@@ -2915,11 +2915,11 @@ fn raw_radix_narrow_decimal_flat_dict_constant_and_prepared_args_parity() {
         Field::new("pk", DataType::Int64, false),
         Field::new("sk", DataType::Int64, false),
         Field::new("s_qty", DataType::Decimal(38, 2), true),
-        Field::new("a_qty", DataType::Decimal(38, 6), true),
+        Field::new("a_qty", DataType::Float64, true),
         Field::new("min_qty", DataType::Decimal(15, 2), true),
         Field::new("max_qty", DataType::Decimal(15, 2), true),
         Field::new("c_qty", DataType::Int64, false),
-        Field::new("s_int", DataType::Decimal(38, 0), true),
+        Field::new("s_int", DataType::Int64, true),
     ]));
 
     let mut narrow_batches = Vec::new();

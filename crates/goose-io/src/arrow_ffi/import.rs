@@ -708,7 +708,8 @@ fn import_arrow_schema_internal(
             ));
         }
         let kind = column_kind(child, 0)?;
-        let nullable = (child.flags & ARROW_FLAG_NULLABLE) != 0 || !child.dictionary.is_null();
+        let nullable = ((schema.flags | child.flags) & ARROW_FLAG_NULLABLE) != 0
+            || !child.dictionary.is_null();
         fields.push(Field::new(name, kind.data_type(), nullable));
         kinds.push(kind);
     }
@@ -1775,8 +1776,13 @@ unsafe fn import_arrow_array_with_schema(
             unsafe { import_arrow_column(child, kind, start, num_rows, parent_valid.as_ref())? };
         columns.push(vec);
     }
-    RowVector::new_with_rows(Arc::new(schema.clone()), columns, num_rows)
-        .map_err(IoError::from_vector)
+    let mut schema = schema.clone();
+    if parent_valid.is_some() {
+        for field in &mut schema.fields {
+            field.nullable = true;
+        }
+    }
+    RowVector::new_with_rows(Arc::new(schema), columns, num_rows).map_err(IoError::from_vector)
 }
 
 /// Consumes an external Apache Arrow C [`ArrowArrayStream`], returning the decoded Goose
@@ -1849,10 +1855,10 @@ pub unsafe fn import_arrow_stream_checked(
             read_last_err(&mut owned, rc)
         )));
     }
-    let (schema, kinds) = import_arrow_schema_internal(&c_schema, false)?;
+    let (mut schema, kinds) = import_arrow_schema_internal(&c_schema, false)?;
     drop(c_schema);
 
-    let mut batches = Vec::new();
+    let mut batches: Vec<RowVector> = Vec::new();
     loop {
         let mut c_array = ArrowArray::empty();
         // SAFETY: `owned` is live and `c_array` is an empty stack-allocated slot.
@@ -1869,6 +1875,13 @@ pub unsafe fn import_arrow_stream_checked(
         // SAFETY: `c_array` conforms to `schema` returned by `get_schema`.
         let batch = unsafe { import_arrow_array_with_schema(&schema, &kinds, &c_array)? };
         drop(c_array);
+        if batch.schema.as_ref() != &schema {
+            // A producer may supply a parent validity bitmap only in a later batch.
+            schema = batch.schema.as_ref().clone();
+            for previous in &mut batches {
+                previous.schema = Arc::clone(&batch.schema);
+            }
+        }
         check(&batch)?;
         batches.push(batch);
     }

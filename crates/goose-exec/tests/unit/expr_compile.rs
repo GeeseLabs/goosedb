@@ -2876,7 +2876,14 @@ fn every_evaluation_checks_width_types_physical_vectors_and_bindings() {
     }
     // Physical column vector type mismatch even when schema metadata matches.
     let bad_col = Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("x".into())]).unwrap();
-    let bad_batch = RowVector::new(Arc::clone(schema), vec![bad_col]).unwrap();
+    // Bypass constructor validation to exercise the evaluator's own checks.
+    let malformed = |schema, column| RowVector {
+        schema,
+        columns: vec![column],
+        num_rows: 1,
+        selection: None,
+    };
+    let bad_batch = malformed(Arc::clone(schema), bad_col);
     assert_eq!(
         program.eval(&bad_batch).unwrap_err().code,
         ErrorCode::TypeMismatch
@@ -2903,7 +2910,7 @@ fn every_evaluation_checks_width_types_physical_vectors_and_bindings() {
         }),
         nulls: None,
     });
-    let bad_dict_batch = RowVector::new(Arc::clone(&dec_schema), vec![bad_dict]).unwrap();
+    let bad_dict_batch = malformed(Arc::clone(&dec_schema), bad_dict);
     assert_eq!(
         dec_prog.eval_one(&bad_dict_batch, None).unwrap_err().code,
         ErrorCode::TypeMismatch

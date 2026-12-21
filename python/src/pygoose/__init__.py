@@ -312,11 +312,18 @@ class Session(_Handle):
         return self._query_statement(last, args, scope)
 
     def _query_statement(self, statement, args, scope):
+        job = self._active_job
+        if job is not None:
+            # Bind every statement and table lookup retry to the original submission.
+            args = args or _Parameters({})
+            args.schema.name = f"goose.cancel_epoch:{job._epoch}".encode("ascii")
         query = _encode(statement, "SQL")
         bindings = {}
         sources = None
         try:
             while True:
+                if job is not None and job._cancelled.is_set():
+                    raise GooseError("Query cancelled")
                 try:
                     call_args = _Arguments(args or _Parameters({}), bindings) if bindings else args
                     return self._execute_query(query, call_args)
