@@ -928,6 +928,7 @@ fn computed_join_keys_and_guarded_residual_survive_spill() {
         null_equals_null: vec![false],
         residual_filter: Some(filter),
         output_projection: None,
+        subquery_facts: None,
         metrics: metrics.clone(),
         spill_runtime: runtime.clone(),
     };
@@ -1037,6 +1038,7 @@ fn chunked_join_packs_build_frames_into_few_probe_passes() {
             null_equals_null: vec![false],
             residual_filter: None,
             output_projection: None,
+            subquery_facts: None,
             metrics: metrics.clone(),
             spill_runtime: runtime.clone(),
         };
@@ -1131,6 +1133,7 @@ fn chunked_join_copies_rows_of_a_build_frame_larger_than_the_pool_headroom() {
         null_equals_null: vec![false],
         residual_filter: None,
         output_projection: None,
+        subquery_facts: None,
         metrics: metrics.clone(),
         spill_runtime: runtime.clone(),
     };
@@ -1243,6 +1246,7 @@ fn chunked_join_halves_build_chunk_to_leave_room_for_large_probe_frames() {
         null_equals_null: vec![false],
         residual_filter: None,
         output_projection: None,
+        subquery_facts: None,
         metrics: metrics.clone(),
         spill_runtime: runtime.clone(),
     };

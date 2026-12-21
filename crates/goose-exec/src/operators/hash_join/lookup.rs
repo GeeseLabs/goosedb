@@ -1625,6 +1625,89 @@ impl Lookup {
         }
     }
 
+    /// Number of composite-key entries stored in the salted directory (`0` for non-salted
+    /// or single-key layouts).
+    pub(crate) fn composite_salted_entry_count(&self) -> usize {
+        if self.key_types.len() < 2 {
+            return 0;
+        }
+        match &self.entries {
+            SaltedEntries::U64(e) => e.len(),
+            SaltedEntries::U128(e) => e.len(),
+            SaltedEntries::Generic(e) => e.len(),
+            SaltedEntries::Empty => 0,
+        }
+    }
+
+    /// Populates a 64-bit split-block Bloom word slice directly from the contiguous salted
+    /// entry array without re-evaluating build key expressions or re-hashing generic keys.
+    pub(crate) fn fill_composite_bloom(
+        &self,
+        words: &mut [u64],
+        mask: usize,
+        seed: u64,
+        drivers: usize,
+    ) -> bool {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+
+        use goose_vector::runtime_filter::probe_mask_for_hash;
+
+        use crate::primitives::hash::hash_mix64;
+
+        let n = self.composite_salted_entry_count();
+        if n == 0 || words.is_empty() {
+            return false;
+        }
+        let workers = MorselThreadPool::effective_workers(n, 16, drivers);
+
+        macro_rules! fill_entries {
+            ($slice:expr, $raw_hash:expr) => {{
+                let slice = $slice;
+                let raw_hash = $raw_hash;
+                if workers <= 1 {
+                    for e in slice {
+                        let mh = hash_mix64(raw_hash(e), seed);
+                        let idx = (mh as usize) & mask;
+                        words[idx] |= probe_mask_for_hash(mh.rotate_right(32));
+                    }
+                } else {
+                    let atomics = AtomicU64::from_mut_slice(words);
+                    let chunk = slice.len().div_ceil(workers);
+                    MorselThreadPool::global().scope(workers, &|w| {
+                        let start = (w * chunk).min(slice.len());
+                        let end = (start + chunk).min(slice.len());
+                        for e in &slice[start..end] {
+                            let mh = hash_mix64(raw_hash(e), seed);
+                            let idx = (mh as usize) & mask;
+                            let bits = probe_mask_for_hash(mh.rotate_right(32));
+                            let slot = &atomics[idx];
+                            if (slot.load(Ordering::Relaxed) & bits) != bits {
+                                slot.fetch_or(bits, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            }};
+        }
+
+        match &self.entries {
+            SaltedEntries::U64(entries) => {
+                fill_entries!(entries.as_slice(), |e: &EntryU64| hash_u64(e.key));
+                true
+            }
+            SaltedEntries::U128(entries) => {
+                fill_entries!(entries.as_slice(), |e: &EntryU128| hash_wide(e.key));
+                true
+            }
+            SaltedEntries::Generic(entries) => {
+                fill_entries!(entries.as_slice(), |e: &EntryGeneric| e.hash);
+                true
+            }
+            SaltedEntries::Empty => false,
+        }
+    }
+
     #[cfg(feature = "test-utils")]
     pub fn salted_directory(&self) -> &[u64] {
         &self.directory

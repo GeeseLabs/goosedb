@@ -640,6 +640,7 @@ pub(super) fn build_copartitioned_agg_join<'plan>(
             null_equals_null,
             residual_filter: None,
             output_projection: grace_proj,
+            subquery_facts: None,
             metrics: Arc::clone(&join_metrics),
             spill_runtime: spill_rt,
         };

@@ -23,6 +23,8 @@
 //! - [`hash`]: deterministic 64-bit and 128-bit avalanche hash mixers.
 //! - [`key_pack`]: fixed-width and inline-string key packing into `u64` / `Wide128`.
 //! - [`open_addr`]: power-of-two flat linear-probing open-addressing hash tables.
+//! - [`radix_scatter`]: two-level orthogonal radix partitioning, 64B write-combining staging, 64
+//!   KiB paged row-store scatter with `MemoryPool`/`SpillRuntime` flushing, and Chao1 skew guard.
 //! - [`scatter_agg`]: SoA POD accumulators with global, scatter, segmented-run, and fused
 //!   single-pass filter/project/hash/aggregate primitives.
 //! - `pipeline`: single-pipeline integration into `goose-exec` with `MemoryPool` accounting and
@@ -35,5 +37,6 @@ pub mod key_pack;
 pub mod lane_ir;
 pub mod open_addr;
 pub(crate) mod pipeline;
+pub mod radix_scatter;
 pub mod scatter_agg;
 pub mod span;

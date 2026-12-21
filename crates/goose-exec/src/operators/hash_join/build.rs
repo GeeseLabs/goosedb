@@ -1055,6 +1055,7 @@ fn try_build_existence_int_bitset(
             tuple_store: None,
             right_col_map: None,
             index: Some(index),
+            composite_bloom: None,
             probe_programs: Default::default(),
             probe_pool: memory_pool.clone(),
             residual: PreparedFilter::new(memory_pool.as_ref()),
@@ -1112,6 +1113,7 @@ fn try_build_existence_int_bitset(
             total_active,
             null_matches,
         )),
+        composite_bloom: None,
         probe_programs: Default::default(),
         probe_pool: memory_pool.clone(),
         residual: PreparedFilter::new(memory_pool.as_ref()),
@@ -1917,6 +1919,7 @@ impl HashJoinTable {
                 tuple_store: tuple_store_opt,
                 right_col_map,
                 index: None,
+                composite_bloom: None,
                 probe_programs: Default::default(),
                 probe_pool: memory_pool.clone(),
                 residual: PreparedFilter::new(memory_pool.as_ref()),
@@ -2010,6 +2013,26 @@ impl HashJoinTable {
                 .map_or(0, |i| i.approx_memory_bytes().saturating_sub(shared)),
         );
         let reservation = reservation.finish(total_table_bytes)?;
+        let mut rf_reservation = MemoryReservation::new(memory_pool.clone(), "RuntimeFilter");
+        let composite_bloom = if build_key_exprs.len() >= 2
+            && !null_equals_null.iter().any(|&flag| flag)
+            && join_type != JoinType::Cross
+            && let Some(idx) = index.as_ref()
+        {
+            let bloom_budget = rf_memory_budget.min(
+                memory_pool
+                    .as_ref()
+                    .map_or(usize::MAX, |p| p.available_bytes() / 4),
+            );
+            super::filter::CompositeBloomFilter::try_build_from_lookup(
+                idx,
+                bloom_budget,
+                drivers,
+                &mut rf_reservation,
+            )
+        } else {
+            None
+        };
         if flow_build_bytes != 0 {
             metrics.add_bytes_in(flow_build_bytes);
         }
@@ -2022,13 +2045,11 @@ impl HashJoinTable {
             probe_programs: Default::default(),
             probe_pool: memory_pool.clone(),
             residual: PreparedFilter::new(memory_pool.as_ref()),
-            rf_reservation: Mutex::new(MemoryReservation::new(
-                memory_pool.clone(),
-                "RuntimeFilter",
-            )),
+            rf_reservation: Mutex::new(rf_reservation),
             rf_pool: memory_pool,
             build_key_col,
             index,
+            composite_bloom,
             matched_build,
             unmatched_build,
             drivers,
