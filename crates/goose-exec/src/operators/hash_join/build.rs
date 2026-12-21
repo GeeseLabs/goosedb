@@ -52,10 +52,11 @@ use super::tuple_store::TupleLayout;
 use super::tuple_store::estimate_tuple_container_bytes;
 use crate::config::FastPath;
 
-/// Minimum single-batch row count before packing a multi-column build payload into
-/// `TupleContainer` (smaller single-batch tables stay zero-copy in L2 cache and remain
-/// eligible for downstream build-side dictionary encoding / natural-key uniqueness proofs).
-const TUPLE_STORE_SINGLE_BATCH_MIN_ROWS: usize = 16_384;
+/// Minimum active build row count before packing a multi-column build payload into
+/// `TupleContainer`. Small dimension tables (`<= 16_384` rows, including multi-batch
+/// parallel scans or filtered inputs) remain columnar so downstream build-side
+/// dictionary encoding and natural-key uniqueness fast paths stay active.
+const TUPLE_STORE_MIN_ROWS: usize = 16_384;
 use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
@@ -1395,10 +1396,7 @@ impl HashJoinTable {
             Vec::new()
         };
 
-        let non_empty_batches = batches.iter().filter(|b| b.active_rows() > 0).count();
-        let use_tuple_store = n > 0
-            && kept_orig.len() >= 2
-            && (non_empty_batches >= 2 || needs_compact || n > TUPLE_STORE_SINGLE_BATCH_MIN_ROWS);
+        let use_tuple_store = n > TUPLE_STORE_MIN_ROWS && kept_orig.len() >= 2;
 
         let mut pre_eval_keys: Vec<Option<Vector>> = vec![None; key_ordinals.len()];
         let mut pre_eval_bytes = 0usize;

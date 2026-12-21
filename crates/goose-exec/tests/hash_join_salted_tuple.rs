@@ -267,7 +267,11 @@ fn salted_directory_handles_skewed_bucket_over_u16_max_serial_and_sharded() {
     }
 }
 
-fn make_wide_build_batches() -> (Arc<Schema>, Vec<RowVector>, Vec<Vec<ScalarValue>>) {
+fn make_wide_build_batches(
+    num_batches: usize,
+    rows_per_batch: usize,
+    key_modulus: i64,
+) -> (Arc<Schema>, Vec<RowVector>, Vec<Vec<ScalarValue>>) {
     let schema = Arc::new(Schema::new(vec![
         Field::new("bk", DataType::Int64, true),
         Field::new("c_bool", DataType::Boolean, true),
@@ -300,8 +304,8 @@ fn make_wide_build_batches() -> (Arc<Schema>, Vec<RowVector>, Vec<Vec<ScalarValu
     let mut batches = Vec::new();
     let mut logical_rows = Vec::new();
 
-    for b in 0..4usize {
-        let len = 64usize;
+    for b in 0..num_batches {
+        let len = rows_per_batch;
         let mut bk = Vec::with_capacity(len);
         let mut bk_nulls = MutableBitmap::with_capacity(len);
         let mut c_bool = MutableBitmap::with_capacity(len);
@@ -330,7 +334,7 @@ fn make_wide_build_batches() -> (Arc<Schema>, Vec<RowVector>, Vec<Vec<ScalarValu
             let key_val = if r % 11 == 0 {
                 None
             } else {
-                Some((g % 40) * 100_000)
+                Some((g % key_modulus) * 100_000)
             };
             bk.push(key_val.unwrap_or(0));
             bk_nulls.push(key_val.is_some());
@@ -476,7 +480,29 @@ fn make_wide_build_batches() -> (Arc<Schema>, Vec<RowVector>, Vec<Vec<ScalarValu
 
 #[test]
 fn tuple_container_wide_mixed_types_matches_oracle_across_all_join_types() {
-    let (build_schema, build_batches, build_rows) = make_wide_build_batches();
+    // 1. Small multi-batch / filtered dimension tables (<= 16_384 rows) must remain columnar so
+    //    downstream dictionary-encoding and uniqueness fast paths stay active.
+    let (small_schema, small_batches, _) = make_wide_build_batches(4, 64, 40);
+    let small_table = HashJoinTable::build_with_drivers_and_pool(
+        small_batches,
+        small_schema,
+        &[col("bk")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        4,
+        Some(MemoryPool::new(64 * 1024 * 1024)),
+        &[false],
+    )
+    .unwrap();
+    assert!(
+        !small_table.uses_tuple_store(),
+        "small multi-batch filtered dimension build (<= 16_384 rows) must keep columnar build_batch"
+    );
+
+    // 2. Large multi-batch mixed-type build (> 16_384 active rows) uses paged TupleContainer.
+    let (build_schema, build_batches, build_rows) = make_wide_build_batches(8, 2_560, 4_000);
+    assert!(build_rows.len() > 16_384);
     let probe_schema = Arc::new(Schema::new(vec![
         Field::new("pk", DataType::Int64, true),
         Field::new("pv", DataType::Int32, false),
@@ -522,8 +548,20 @@ fn tuple_container_wide_mixed_types_matches_oracle_across_all_join_types() {
         })
         .collect();
 
+    // Index build rows by key once for fast O(1) oracle lookup across all join types.
+    let mut build_by_key: std::collections::HashMap<Option<i64>, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (bi, br) in build_rows.iter().enumerate() {
+        let k = match br[0] {
+            ScalarValue::Int64(v) => Some(v),
+            ScalarValue::Null(_) => None,
+            ref other => panic!("unexpected key scalar: {other:?}"),
+        };
+        build_by_key.entry(k).or_default().push(bi);
+    }
+
     let combined_schema = Arc::new(probe_schema.merge(&build_schema));
-    let pool = MemoryPool::new(64 * 1024 * 1024);
+    let pool = MemoryPool::new(256 * 1024 * 1024);
 
     for null_eq in [false, true] {
         for join_type in [
@@ -549,7 +587,7 @@ fn tuple_container_wide_mixed_types_matches_oracle_across_all_join_types() {
             .unwrap();
             assert!(
                 table.uses_tuple_store(),
-                "multi-batch wide build must use paged TupleContainer"
+                "multi-batch wide build (> 16_384 rows) must use paged TupleContainer"
             );
 
             let out_schema = match join_type {
@@ -562,7 +600,7 @@ fn tuple_container_wide_mixed_types_matches_oracle_across_all_join_types() {
                 residual_filter: None,
                 output_schema: &out_schema,
                 output_projection: None,
-                batch_size: 19,
+                batch_size: 257,
             };
             let mut out_batches = Vec::new();
             let mut scratch = JoinProbeScratch::default();
@@ -581,7 +619,7 @@ fn tuple_container_wide_mixed_types_matches_oracle_across_all_join_types() {
                         &probe_schema,
                         &out_schema,
                         None,
-                        17,
+                        513,
                         || Ok(()),
                         |b| {
                             out_batches.push(b);
@@ -591,14 +629,7 @@ fn tuple_container_wide_mixed_types_matches_oracle_across_all_join_types() {
                     .unwrap();
             }
 
-            // Build reference oracle rows.
-            let keys_match = |p: &ScalarValue, b: &ScalarValue| {
-                if p.is_null() || b.is_null() {
-                    null_eq && p.is_null() && b.is_null()
-                } else {
-                    p == b
-                }
-            };
+            // Build reference oracle rows using indexed key lookup.
             let null_build: Vec<ScalarValue> = build_schema
                 .fields
                 .iter()
@@ -612,17 +643,26 @@ fn tuple_container_wide_mixed_types_matches_oracle_across_all_join_types() {
             let mut expected = Vec::new();
             let mut build_matched = vec![false; build_rows.len()];
             for pr in &probe_rows {
-                let mut any = false;
-                for (bi, br) in build_rows.iter().enumerate() {
-                    if keys_match(&pr[0], &br[0]) {
-                        any = true;
+                let pk_opt = match pr[0] {
+                    ScalarValue::Int64(v) => Some(v),
+                    ScalarValue::Null(_) => None,
+                    ref other => panic!("unexpected probe key: {other:?}"),
+                };
+                let matched_indices = if pk_opt.is_none() && !null_eq {
+                    None
+                } else {
+                    build_by_key.get(&pk_opt)
+                };
+                let any = matched_indices.is_some_and(|v| !v.is_empty());
+                if let Some(indices) = matched_indices {
+                    for &bi in indices {
                         build_matched[bi] = true;
                         if matches!(
                             join_type,
                             JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
                         ) {
                             let mut row = pr.clone();
-                            row.extend(br.iter().cloned());
+                            row.extend(build_rows[bi].iter().cloned());
                             expected.push(row);
                         }
                     }
@@ -1197,4 +1237,169 @@ fn tight_memory_grace_spill_parity_with_salted_tuple_container() {
         spill_runtime.bytes_spilled() > 0,
         "expected tight memory pool to trigger Grace external spill"
     );
+}
+
+#[test]
+fn salted_serial_fallback_accounts_transient_memory_and_triggers_grace_spill() {
+    // Build > 131_072 sparse Int64 keys so Lookup chooses Storage::DomainU64 (salted
+    // directory, bypassing Direct) and attempts sharded build with 4 workers.
+    let rows = 200_000usize;
+    let keys: Vec<i64> = (0..rows as i64).map(|i| i * 10_007).collect();
+    let vals: Vec<i64> = (0..rows as i64).map(|i| i * 3 + 1).collect();
+    let build_schema = Arc::new(Schema::new(vec![
+        Field::new("bk", DataType::Int64, false),
+        Field::new("bv", DataType::Int64, false),
+    ]));
+    let build_batch = RowVector::new_with_rows(
+        Arc::clone(&build_schema),
+        vec![
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&keys),
+                nulls: None,
+            }),
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&vals),
+                nulls: None,
+            }),
+        ],
+        rows,
+    )
+    .unwrap();
+
+    // 1. Measure steady-state retained bytes with an ample pool.
+    let ample_pool = MemoryPool::new(128 * 1024 * 1024);
+    let ample_table = HashJoinTable::build_with_drivers_and_pool(
+        vec![build_batch.clone()],
+        Arc::clone(&build_schema),
+        &[col("bk")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        4,
+        Some(Arc::clone(&ample_pool)),
+        &[false],
+    )
+    .unwrap();
+    let retained_bytes = ample_pool.reserved_bytes();
+    assert!(retained_bytes > 0);
+    drop(ample_table);
+    assert_eq!(ample_pool.reserved_bytes(), 0);
+
+    // 2. Budget below retained_bytes MUST fail with MemoryLimitExceeded and release all
+    //    reservations (0 leaked bytes), enabling Grace external spill.
+    let too_tight_limit = retained_bytes.saturating_sub(512 * 1024);
+    let tight_pool = MemoryPool::new(too_tight_limit);
+    let err = HashJoinTable::build_with_drivers_and_pool(
+        vec![build_batch.clone()],
+        Arc::clone(&build_schema),
+        &[col("bk")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        4,
+        Some(Arc::clone(&tight_pool)),
+        &[false],
+    )
+    .err()
+    .expect("build below retained footprint must fail with MemoryLimitExceeded");
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(tight_pool.reserved_bytes(), 0);
+
+    // 3. Budget just above retained_bytes (far below sharded workspace ~3.7 MiB): sharded build
+    //    declines cleanly and falls back to zero-temp `build_salted_serial` (0 B/row transient
+    //    heap), succeeding without overshooting the tight budget and settling at `retained_bytes`.
+    let serial_fit_limit = retained_bytes + 256 * 1024;
+    let serial_pool = MemoryPool::new(serial_fit_limit);
+    let serial_table = HashJoinTable::build_with_drivers_and_pool(
+        vec![build_batch],
+        Arc::clone(&build_schema),
+        &[col("bk")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        4,
+        Some(Arc::clone(&serial_pool)),
+        &[false],
+    )
+    .unwrap();
+    assert_eq!(
+        serial_pool.reserved_bytes(),
+        retained_bytes,
+        "serial salted build must release transient source + row_slots reservation after build"
+    );
+    drop(serial_table);
+    assert_eq!(serial_pool.reserved_bytes(), 0);
+
+    // 4. End-to-end physical plan under the same tight serial-fallback budget must seamlessly
+    //    trigger Grace external spill and match the in-memory result.
+    let lk = Field::new("lk", DataType::Int64, false).with_id(ColumnId(1));
+    let rk = Field::new("rk", DataType::Int64, false).with_id(ColumnId(2));
+    let rv = Field::new("rv", DataType::Int64, false).with_id(ColumnId(3));
+    let left_schema = Schema::new(vec![lk.clone()]);
+    let right_schema = Schema::new(vec![rk.clone(), rv.clone()]);
+    let out_schema = Schema::new(vec![lk.clone(), rk.clone(), rv.clone()]);
+
+    let left_rows: Vec<Vec<ScalarValue>> = (0..500i64)
+        .map(|i| vec![ScalarValue::Int64((i * 397) * 10_007)])
+        .collect();
+    let right_rows: Vec<Vec<ScalarValue>> = (0..rows as i64)
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i * 10_007),
+                ScalarValue::Int64(i * 3 + 1),
+            ]
+        })
+        .collect();
+
+    let plan = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(PhysicalPlan::Values {
+            schema: left_schema,
+            rows: left_rows,
+        }),
+        right: Box::new(PhysicalPlan::Values {
+            schema: right_schema,
+            rows: right_rows,
+        }),
+        join_type: JoinType::Inner,
+        on: vec![(col_ref(&lk), col_ref(&rk))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: out_schema,
+        output_projection: None,
+    };
+
+    let catalog_map = std::collections::HashMap::new();
+    let cfg_mem = ExecutionConfig::default().with_num_drivers(4);
+    let ctx_mem = ExecutionContext::local(&cfg_mem, &catalog_map);
+    let (mem_batches, _) = execute_physical_plan(&plan, &ctx_mem).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let spill_runtime: Arc<dyn goose_vector::SpillRuntime> =
+        Arc::new(goose_io::DiskSpillRuntime::new(dir.path().to_path_buf()));
+    let spill_pool = MemoryPool::new(too_tight_limit);
+    let cfg_spill = ExecutionConfig::default()
+        .with_num_drivers(4)
+        .with_batch_size(4096)
+        .with_memory_limit_bytes(Some(too_tight_limit));
+    let ctx_spill = ExecutionContext::local(&cfg_spill, &catalog_map)
+        .with_memory_pool(Arc::clone(&spill_pool))
+        .with_spill_runtime(Arc::clone(&spill_runtime));
+    let mut stream = execute_physical_plan_stream(&plan, &ctx_spill).unwrap();
+    let mut spill_batches = Vec::new();
+    for batch in &mut stream {
+        spill_batches.push(batch.unwrap());
+    }
+    drop(stream);
+
+    assert_eq!(
+        collect_sorted_rows(&spill_batches),
+        collect_sorted_rows(&mem_batches),
+        "Grace spill triggered from salted serial fallback must match in-memory join"
+    );
+    assert!(
+        spill_runtime.bytes_spilled() > 0,
+        "expected tight serial-fallback pool budget to trigger Grace spill"
+    );
+    assert_eq!(spill_pool.reserved_bytes(), 0);
 }
