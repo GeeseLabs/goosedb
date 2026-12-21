@@ -1389,12 +1389,15 @@ impl TableSource for TextTableSource {
         let (files, stats, stripe_bytes) =
             self.plan_stripes(projection, filters, cap, Some(drivers), true)?;
         if drivers > 1
-            && self.store.is_none()
+            && (self.store.is_none()
+                || files
+                    .iter()
+                    .any(|f| f.file_len > CSV_SCAN_CHUNK_BYTES as u64))
             && files.iter().all(|file| {
                 file.format != TextFormat::Jsonl && file.compression == TextCompression::None
             })
         {
-            let cursor = csv_scan::PositionalScan::new(files, stripe_bytes);
+            let cursor = csv_scan::PositionalScan::new(files, stripe_bytes, self.store.clone());
             return Ok((goose_vector::ScanMorsels::Deferred(Box::new(cursor)), stats));
         }
         let scan = csv_scan::CsvScan::new(files, self.store.clone(), stripe_bytes, drivers);

@@ -136,3 +136,23 @@ fn forked_hosts_share_the_executor_but_not_prefetch_state() {
         other_services.io_semaphore_ref()
     ));
 }
+
+#[test]
+fn io_and_upload_concurrency_follow_the_effective_host() {
+    for (cores, memory, workers, workspace) in [
+        (1, 512 << 20, 1, 16 << 20),
+        (64, 256 << 20, 2, 8 << 20),
+        (64, 128 << 30, 32, 512 << 20),
+    ] {
+        let host = GlobalContext::isolated()
+            .parallelism(cores)
+            .cgroup_memory_limit_bytes(Some(memory))
+            .build();
+        let _scope = host.enter();
+        assert_eq!(io_worker_count(&host), workers);
+        let policy = goose_io::SpillUploadPolicy::default();
+        assert_eq!(policy.max_worker_uploads, workers);
+        assert_eq!(policy.max_query_uploads, workers.div_ceil(2));
+        assert_eq!(policy.max_workspace_bytes, workspace);
+    }
+}

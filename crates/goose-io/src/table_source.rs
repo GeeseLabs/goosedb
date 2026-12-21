@@ -101,6 +101,8 @@ pub struct ParquetMorsel {
     pub delete_positions: Option<Arc<RoaringTreemap>>,
     pub cached_reader: Option<Arc<SerializedFileReader<PreadFile>>>,
     pub cached_metadata: Option<Arc<ParquetMetaData>>,
+    /// Original footer flags. Decoded integer statistics do not preserve explicit false flags.
+    pub exactness: Option<Arc<goose_parquet::endpoints::FooterExactness>>,
     pub pread_file: Option<PreadFile>,
     pub runtime_filters: Arc<Vec<RuntimeFilter>>,
     pub scan_filters: Arc<Vec<Expr>>,
@@ -330,6 +332,14 @@ impl ParquetMorsel {
 impl CustomMorsel for ParquetMorsel {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn with_pushed_aggregates(
+        &self,
+        aggs: &[goose_vector::ScanAggSpec],
+        partial_schema: Arc<Schema>,
+    ) -> Option<Arc<dyn CustomMorsel>> {
+        self.footer_aggregate(aggs, partial_schema)
     }
 
     fn project_variant_paths(&mut self, fields: &[(usize, Arc<[Vec<String>]>)]) {

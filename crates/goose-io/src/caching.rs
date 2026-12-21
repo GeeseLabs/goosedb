@@ -58,6 +58,10 @@ use crate::object_store::prepare_coalesced_requests;
 use crate::object_store::reassemble_span_into_outputs;
 use crate::object_store::verify_pinned_metadata;
 use crate::object_store::verify_pinned_ranges;
+use crate::spill::governor::SpillCapacityPolicy;
+use crate::spill::volume::OsVolumeProbe;
+use crate::spill::volume::SpillVolumeProbe;
+use crate::spill::volume::SpillVolumeSnapshot;
 
 pub(crate) mod origins;
 pub(crate) mod refill;
@@ -111,6 +115,7 @@ pub enum CacheHint {
 #[serde(default, deny_unknown_fields)]
 pub struct CacheSettings {
     pub cache_dir: Option<PathBuf>,
+    /// Absolute byte budget or [`Self::AUTO_DISK_BYTES`] for volume-based sizing.
     pub cache_disk_bytes: u64,
     pub cache_memory_bytes: usize,
     pub cache_l1_bytes: usize,
@@ -122,21 +127,16 @@ impl Default for CacheSettings {
     }
 }
 impl CacheSettings {
+    /// Resolve the disk budget when the directory is known. This reserved value
+    /// also gives clients without a volume probe a finite budget just below 4 GiB.
+    pub const AUTO_DISK_BYTES: u64 = u32::MAX as u64;
+
     pub(crate) fn for_container(limit: Option<usize>) -> Self {
-        const FALLBACK_MEMORY_BYTES: usize = 256 << 20;
-        const MAX_AUTO_MEMORY_BYTES: usize = 2 << 30;
-        const FALLBACK_DISK_BYTES: u64 = 1 << 30;
-        const MAX_AUTO_DISK_BYTES: u64 = 8 << 30;
-        let memory = match limit {
-            Some(n) if n <= 1 << 30 => n / 4,
-            Some(n) => (n / 16).clamp(FALLBACK_MEMORY_BYTES, MAX_AUTO_MEMORY_BYTES),
-            None => FALLBACK_MEMORY_BYTES,
-        };
+        // Below 256 MiB allow the two tiers enough room for their worker stacks.
+        let memory = limit.map_or(256 << 20, |n| (n / 8).max((n / 4).min(32 << 20)));
         let mut settings = Self {
             cache_dir: None,
-            cache_disk_bytes: limit.map_or(FALLBACK_DISK_BYTES, |n| {
-                (n as u64 / 8).min(MAX_AUTO_DISK_BYTES)
-            }),
+            cache_disk_bytes: Self::AUTO_DISK_BYTES,
             cache_memory_bytes: memory,
             cache_l1_bytes: memory / 8,
             // L1 entries include key and allocation overhead under a 256 KiB cap.
@@ -144,7 +144,7 @@ impl CacheSettings {
         };
         // In a tiny container even one worker per cache I/O queue may not fit.
         // Keep ordinary scans available without installing the optional object cache.
-        if limit.is_some() && settings.configs().is_err() {
+        if memory < 32 << 20 && settings.configs().is_err() {
             settings.set_memory_budget(0);
         }
         settings
@@ -194,6 +194,54 @@ impl CacheSettings {
         &self,
         parallelism: usize,
     ) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
+        self.configs_at(self.cache_dir.as_deref(), parallelism)
+    }
+
+    fn configs_at(
+        &self,
+        dir: Option<&Path>,
+        parallelism: usize,
+    ) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
+        if self.cache_disk_bytes != Self::AUTO_DISK_BYTES {
+            return self.tier_configs(parallelism);
+        }
+        let volume = dir
+            .map(|path| OsVolumeProbe.snapshot(path))
+            .transpose()?
+            .flatten();
+        self.auto_configs(volume, parallelism)
+    }
+
+    pub(crate) fn auto_configs(
+        &self,
+        volume: Option<SpillVolumeSnapshot>,
+        parallelism: usize,
+    ) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
+        let mut settings = self.clone();
+        if let Some(volume) = volume {
+            let reserve = SpillCapacityPolicy::default().reserve_headroom(&volume);
+            let usable = volume.available_bytes.saturating_sub(reserve);
+            let mut disk = (usable / 2).min(volume.total_bytes / 10 * 7);
+            if volume.memory_backed {
+                disk = disk.min(self.cache_memory_bytes as u64);
+            }
+            // Keep the warm layout stable across small changes in available space.
+            let quantum = (disk / 32).next_power_of_two();
+            settings.cache_disk_bytes = disk / quantum * quantum;
+        }
+        // Large volumes can require more index memory than a small container
+        // owns. Reduce only the automatic disk allocation until both tiers fit.
+        loop {
+            match settings.tier_configs(parallelism) {
+                Err(_) if settings.cache_disk_bytes > MIN_HOT_DISK_BYTES * 2 => {
+                    settings.cache_disk_bytes /= 2;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn tier_configs(&self, parallelism: usize) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
         // Keep the full metadata L1 and give scans a separate S3-FIFO within
         // their own memory limit. Leave room for region buffers on small hosts.
         let overhead = self
@@ -305,8 +353,12 @@ impl CacheSettings {
             .min(shard_room)
             .max(1);
         let mut io = cache2::PosixIoOptions::default();
-        io.read_workers = (parallelism / 8).clamp(io.read_workers, 32);
-        io.write_workers = io.write_workers.max(shards as usize);
+        // Budget at least 16 MiB of managed tier memory per read worker.
+        io.read_workers = parallelism
+            .div_ceil(4)
+            .min(self.cache_memory_bytes / (16 << 20))
+            .max(1);
+        io.write_workers = io.write_workers.min(parallelism).max(shards as usize);
         // Each shard must be able to admit a whole metadata block plus its key.
         runtime.l1_shards = (self.cache_l1_bytes / (2 * block)).clamp(1, 32);
         // Wait for a resident L2 page when concurrent readers occupy the device.
@@ -937,7 +989,13 @@ impl CachingObjectStore {
         settings: &CacheSettings,
         inner: Arc<dyn ObjectStore>,
     ) -> exn::Result<Self, IoError> {
-        Self::open_configured(dir, settings, settings.configs()?, inner)
+        let parallelism = goose_ir::GlobalContext::current().available_parallelism();
+        Self::open_configured(
+            dir,
+            settings,
+            settings.configs_at(Some(dir), parallelism)?,
+            inner,
+        )
     }
 
     /// Opens the tiers with configurations already derived from `settings`, so tests can

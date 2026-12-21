@@ -38,6 +38,7 @@ pub mod avro_source;
 pub mod aws_credentials;
 mod cached_reader;
 pub mod credentials;
+mod decoded_cache;
 mod delegation;
 pub mod error;
 pub mod execution_log;

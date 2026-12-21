@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod aggregates;
 pub(crate) mod bloom;
 pub(crate) mod cursor;
 mod local_snapshot;
@@ -68,6 +69,7 @@ pub(crate) use self::morsel::decode_rg_column_slice;
 pub use self::morsel::read_parquet_morsel;
 pub(crate) use self::morsel::stream_planned_parquet_morsel;
 use self::page_index::PageIndexCache;
+#[cfg(feature = "test-utils")]
 use self::page_index::PageIndexProbeState;
 use self::page_index::PageScanPlan;
 use crate::error::IoError;
@@ -271,6 +273,7 @@ impl CachedParquetFile {
         Ok(())
     }
 
+    #[cfg(feature = "test-utils")]
     pub(crate) fn plan_pages(
         &self,
         rg_idx: usize,
@@ -430,6 +433,17 @@ fn wrap_planned_morsel(morsel: PlannedParquetMorsel) -> IoMorsel {
 impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn with_pushed_aggregates(
+        &self,
+        aggs: &[goose_vector::ScanAggSpec],
+        partial_schema: Arc<Schema>,
+    ) -> Option<Arc<dyn goose_vector::CustomMorsel>> {
+        if self.alignment.is_some() || self.pages.is_some() {
+            return None;
+        }
+        self.inner.footer_aggregate(aggs, partial_schema)
     }
 
     fn project_variant_fields(&mut self, fields: &[(usize, Arc<[String]>)]) {

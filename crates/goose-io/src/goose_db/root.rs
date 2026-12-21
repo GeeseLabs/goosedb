@@ -121,10 +121,38 @@ pub(super) fn remote_file_view_from_tail(
     if tail.len() as u64 != len - start && tail.len() != FILE_TRAILER_BYTES {
         exn::bail!(IoError::data_corruption("Short Goose object tail"));
     }
-    let view = GooseFileView::open_from_tail(len, &tail, |offset, size| {
-        admitted_metadata_range(store, key, offset, size)
-    })?;
-    Ok(Arc::new(view))
+    use goose_format::file::FileTrailer;
+
+    use crate::decoded_cache::Cache;
+    use crate::decoded_cache::Key;
+    // The complete footer, including its trailer and any fetched prefix,
+    // identifies this decode even when the store supplies no version token.
+    let trailer = FileTrailer::decode(&tail, len)?;
+    let offset = trailer.footer_offset;
+    let size = trailer.footer_comp_len as usize;
+    let tail_start = len - tail.len() as u64;
+    let payload = if offset < tail_start {
+        admitted_metadata_range(store, key, offset, size)?
+    } else {
+        tail.slice((offset - tail_start) as usize..tail.len() - FILE_TRAILER_BYTES)
+    };
+    if tail_start == 0 {
+        FileHeader::decode(&tail)?;
+    }
+    let version = Key::new(key, len, &payload, &tail[tail.len() - FILE_TRAILER_BYTES..]);
+    let cache = Cache::<Arc<GooseFileView>>::current();
+    if let Some(view) = cache.get(version) {
+        return Ok(view);
+    }
+    let view = Arc::new(GooseFileView::open_from_tail(len, &tail, |_, _| {
+        Ok(payload.clone())
+    })?);
+    cache.insert(
+        version,
+        view.clone(),
+        view.raw_footer_bytes().len().saturating_mul(2),
+    );
+    Ok(view)
 }
 
 #[derive(Clone)]

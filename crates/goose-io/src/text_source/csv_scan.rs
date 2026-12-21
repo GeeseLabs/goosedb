@@ -16,6 +16,7 @@ use bytes::Buf;
 use bytes::Bytes;
 use bytes::BytesMut;
 
+use super::csv::CsvProbe;
 use super::csv::CsvStripeScanner;
 use super::*;
 
@@ -544,7 +545,7 @@ impl CsvFile {
         &mut self,
         start: u64,
         data: Bytes,
-        summary: Option<super::csv::PlainChunk>,
+        summary: Option<CsvProbe>,
         window: usize,
     ) -> exn::Result<Option<PositionalBlock>, IoError> {
         if self.pending.len().saturating_add(data.len()) > window {
@@ -554,10 +555,7 @@ impl CsvFile {
             ));
         }
         let scanner = self.scanner.as_mut().expect("range precedes final byte");
-        let plain = summary.filter(|s| scanner.feed_plain(&data, s));
-        if plain.is_none() {
-            scanner.feed_checked(&data)?;
-        }
+        let first_end = scanner.feed_probe(&data, summary)?;
         let range = if start + data.len() as u64 == self.template.file_len {
             self.scanner
                 .take()
@@ -582,7 +580,7 @@ impl CsvFile {
             return Ok(Some(PositionalBlock {
                 morsel: self.data_morsel(from, to, data.slice(..cut)),
                 prefix,
-                first_end: plain.and_then(|s| s.first_end).filter(|&end| end <= cut),
+                first_end: first_end.filter(|&end| end <= cut),
             }));
         }
         self.pending.extend_from_slice(&data);
@@ -602,7 +600,9 @@ pub(super) struct PositionalScan {
 
 struct PositionalFile {
     path: String,
-    quote: u8,
+    store: Option<Arc<dyn ObjectStore>>,
+    delimiter: u8,
+    options: Arc<TextScanOptions>,
     len: u64,
     next: std::sync::atomic::AtomicU64,
     reader: OnceLock<Result<crate::PreadFile, IoError>>,
@@ -611,13 +611,19 @@ struct PositionalFile {
 }
 
 impl PositionalScan {
-    pub(super) fn new(files: Vec<TextMorsel>, stripe: u64) -> Self {
+    pub(super) fn new(
+        files: Vec<TextMorsel>,
+        stripe: u64,
+        store: Option<Arc<dyn ObjectStore>>,
+    ) -> Self {
         let splits = estimated_splits(&files, stripe.min(CSV_SCAN_CHUNK_BYTES as u64));
         let files = files
             .into_iter()
             .map(|file| PositionalFile {
                 path: file.file_key.clone(),
-                quote: file.options.quote,
+                store: store.clone().filter(|_| is_remote_uri(&file.file_key)),
+                delimiter: file.options.delimiter_for(file.format),
+                options: file.options.clone(),
                 len: file.file_len,
                 next: Default::default(),
                 reader: Default::default(),
@@ -667,6 +673,14 @@ impl goose_vector::MorselCursor for PositionalScan {
                 let len = (file.len - start).min(size) as usize;
                 let read = || -> exn::Result<Bytes, IoError> {
                     goose_vector::ScanByteBudget::current().charge(len)?;
+                    if let Some(store) = &file.store {
+                        let data =
+                            crate::object_store::admitted_range(store, &file.path, start, len)?;
+                        if data.len() != len {
+                            exn::bail!(IoError::data_corruption("Incomplete CSV range"));
+                        }
+                        return Ok(data);
+                    }
                     let reader = file
                         .reader
                         .get_or_init(|| {
@@ -679,7 +693,12 @@ impl goose_vector::MorselCursor for PositionalScan {
                 // Reads can complete out of order. Frame them in byte order to preserve
                 // multiline quoting and exactly-once record ownership.
                 let data = read().map(|data| {
-                    let summary = super::csv::PlainChunk::inspect(&data, file.quote);
+                    let summary = CsvProbe::inspect(
+                        &data,
+                        file.delimiter,
+                        &file.options,
+                        file.store.is_some(),
+                    );
                     (data, summary)
                 });
                 let mut state = file.state.lock();

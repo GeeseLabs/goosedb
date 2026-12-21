@@ -37,7 +37,6 @@ use crate::object_store::decode_parquet_footer_metadata;
 use crate::object_store::fetch_parquet_footer_bytes;
 use crate::object_store::meta_pipeline::metadata_decode_threads;
 use crate::object_store::meta_pipeline::run_staged_interleaved_pipeline;
-use crate::parquet_reader::page_index::PageIndexCache;
 use crate::prefetch::ObjectStoreScanMode;
 
 impl IcebergTableSource {
@@ -372,15 +371,11 @@ impl IcebergTableSource {
                         },
                         StageRaw::Footer(raw),
                     ) => {
-                        let (file_len, metadata, _raw_footer, tail) =
+                        let (file_len, metadata, raw_footer, tail) =
                             decode_parquet_footer_metadata(&resolved_key, known_len, raw)?;
-                        let footer = Arc::new(CachedIcebergFooter {
-                            indexes: PageIndexCache::default(),
-                            file_len,
-                            metadata,
-                            tail_bytes: Some(tail),
-                            local: None,
-                        });
+                        let footer = Arc::new(CachedIcebergFooter::remote(
+                            file_len, metadata, raw_footer, tail,
+                        )?);
                         let _ = self.store_cached_footer(resolved_key, footer);
                         Ok(())
                     }

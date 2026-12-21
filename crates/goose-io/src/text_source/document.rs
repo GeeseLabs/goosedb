@@ -14,6 +14,7 @@
 
 use std::io::BufRead;
 
+use super::jsonl::line_len;
 use crate::IoError;
 use crate::text_stream::text_read_error;
 
@@ -36,10 +37,6 @@ pub(super) fn detect(sample: &[u8]) -> bool {
         Some(Err(error)) => error.is_eof(),
         None => false,
     }
-}
-
-fn line_len(mut bytes: &[u8]) -> usize {
-    bytes.skip_until(b'\n').expect("slice read")
 }
 
 /// The ordinary newline-delimited layout needs only a delimiter search. Ambiguous

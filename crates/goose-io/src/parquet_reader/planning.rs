@@ -641,6 +641,15 @@ impl ParquetTableSource {
         let file_key: Arc<str> = Arc::from(cf.key.as_str());
         let mut file_row_offset = 0u64;
         let mut file_had_surviving_rg = false;
+        let mut index = IndexFile::from(cf);
+        let remote = self.object_store.as_ref().filter(|_| {
+            cf.arrow_cache.is_none()
+                && !plan.page_predicates.is_empty()
+                && meta.num_row_groups() > 1
+        });
+        let cold = remote.is_some() && cf.index_cache.is_empty();
+        const WAVE: usize = goose_parquet::pruning::page_index::ADAPTIVE_BAILOUT_PROBES;
+        let mut skipped = [false; WAVE];
 
         for rg_idx in 0..meta.num_row_groups() {
             stats.total_row_groups += 1;
@@ -649,9 +658,42 @@ impl ParquetTableSource {
             let rg_offset = file_row_offset;
             file_row_offset += rg_rows as u64;
 
-            if skip_rg(rg_idx)
-                || bloom::excludes(
-                    cf,
+            if let Some(store) = remote
+                && rg_idx.is_multiple_of(WAVE)
+            {
+                let mut ranges = Vec::new();
+                for group in rg_idx..meta.num_row_groups().min(rg_idx + WAVE) {
+                    skipped[group % WAVE] = skip_rg(group);
+                    if skipped[group % WAVE] {
+                        continue;
+                    }
+                    let predicates =
+                        cf.page_predicates_for_group(group, plan.file_schema, plan.page_predicates);
+                    collect_index_ranges(
+                        meta.row_group(group),
+                        &predicates,
+                        plan.planned_columns,
+                        bloom_state,
+                        cold.then_some(&*page_state),
+                        &mut ranges,
+                    );
+                }
+                index.prefetch_regions(
+                    store,
+                    &ranges,
+                    self.object_store_opts.coalesce,
+                    self.object_store_opts.max_prefetch_bytes.min(16 << 20),
+                )?;
+            }
+            let skip = if remote.is_some() {
+                skipped[rg_idx % WAVE]
+            } else {
+                skip_rg(rg_idx)
+            };
+            if skip
+                || bloom::excludes_leaves(
+                    &index,
+                    &cf.root_leaf_ranges,
                     rg_idx,
                     plan.page_predicates,
                     self.object_store.as_ref(),
@@ -673,10 +715,15 @@ impl ParquetTableSource {
                         && rg_meta.column(col).column_index_range().is_some()
                 });
             let pages = if has_page_index {
-                cf.plan_pages(
+                cf.index_cache.plan_probed(
+                    &index,
                     rg_idx,
                     plan.planned_columns,
-                    &cf.page_predicates_for_group(rg_idx, plan.file_schema, plan.page_predicates),
+                    Some(&cf.page_predicates_for_group(
+                        rg_idx,
+                        plan.file_schema,
+                        plan.page_predicates,
+                    )),
                     self.object_store.as_ref(),
                     self.object_store_opts.coalesce,
                     self.object_store.is_some().then_some(&mut *page_state),
@@ -745,6 +792,7 @@ impl ParquetTableSource {
                         delete_positions: None,
                         cached_reader: cf.reader.as_ref().map(Arc::clone),
                         cached_metadata: Some(Arc::clone(&cf.metadata)),
+                        exactness: cf.exactness.clone(),
                         pread_file: cf.pread.clone(),
                         runtime_filters: Arc::clone(plan.runtime_filters),
                         scan_filters: Arc::clone(plan.scan_filters),
@@ -930,4 +978,54 @@ fn make_os_morsel_ctx(
             prefetch_ticket: None,
         })
     })
+}
+
+fn collect_index_ranges(
+    group: &RowGroupMetaData,
+    predicates: &[(usize, Vec<crate::parquet_decoder::EarlyPredicate>)],
+    projection: &[usize],
+    bloom: &bloom::BloomProbeState,
+    pages: Option<&PageIndexProbeState>,
+    ranges: &mut Vec<crate::ByteRange>,
+) {
+    use goose_parquet::pruning::bloom::ADAPTIVE_BAILOUT_PROBES;
+
+    use crate::parquet_decoder::EarlyPredicate;
+    let mut need_offsets = false;
+    for (col, tests) in predicates {
+        let column = group.column(*col);
+        if (bloom.probes(*col) < ADAPTIVE_BAILOUT_PROBES || bloom.pruned(*col) > 0)
+            && tests.iter().any(|pred| {
+                matches!(
+                    pred,
+                    EarlyPredicate::Cmp {
+                        op: goose_ir::BinaryOp::Eq,
+                        ..
+                    } | EarlyPredicate::InSet(_)
+                )
+            })
+            && let (Some(start), Some(len)) =
+                (column.bloom_filter_offset(), column.bloom_filter_length())
+            && start >= 0
+            && (1..=4 << 20).contains(&len)
+        {
+            ranges.push(crate::ByteRange::new(start as u64, len as usize));
+        }
+        if pages.is_some_and(|p| !p.is_disabled(*col))
+            && let Some(r) = column.column_index_range()
+            && let Ok(len) = usize::try_from(r.end.saturating_sub(r.start))
+        {
+            ranges.push(crate::ByteRange::new(r.start, len));
+            need_offsets = true;
+        }
+    }
+    if need_offsets {
+        for &col in projection {
+            if let Some(r) = group.column(col).offset_index_range()
+                && let Ok(len) = usize::try_from(r.end.saturating_sub(r.start))
+            {
+                ranges.push(crate::ByteRange::new(r.start, len));
+            }
+        }
+    }
 }

@@ -25,6 +25,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use goose_ir::ErrorCode;
+use goose_ir::GlobalContext;
 use goose_vector::QueryDeadline;
 use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
@@ -46,11 +47,11 @@ use crate::spill::governor::QuerySpillAccount;
 
 /// Default multipart upload part size (`8 MiB`).
 pub const DEFAULT_REMOTE_SPILL_PART_BYTES: usize = 8 * 1024 * 1024;
-/// Default maximum concurrent physical uploads across all queries on one worker.
+/// Reference worker concurrency for a fixed upload policy.
 pub const DEFAULT_MAX_WORKER_SPILL_UPLOADS: usize = 4;
-/// Default maximum concurrent physical uploads per query.
+/// Reference query concurrency for a fixed upload policy.
 pub const DEFAULT_MAX_QUERY_SPILL_UPLOADS: usize = 2;
-/// Default aggregate staging + active upload workspace budget per query (`64 MiB`).
+/// Fallback upload workspace when host memory capacity is unknown.
 pub const DEFAULT_MAX_REMOTE_SPILL_WORKSPACE_BYTES: usize = 64 * 1024 * 1024;
 /// Default bounded retry count for transient part-write transport failures.
 pub const DEFAULT_MAX_PART_RETRIES: usize = 2;
@@ -254,11 +255,26 @@ pub struct SpillUploadPolicy {
 
 impl Default for SpillUploadPolicy {
     fn default() -> Self {
+        Self::for_host(&GlobalContext::current())
+    }
+}
+
+impl SpillUploadPolicy {
+    pub(crate) fn for_host(host: &GlobalContext) -> Self {
+        let max_worker_uploads = crate::global::io_worker_count(host);
+        let max_query_uploads = max_worker_uploads.div_ceil(2);
+        // Allow independent staging across writers, but cap each query at
+        // one thirty-second of the host memory budget.
+        let workspace = host
+            .memory_capacity_bytes()
+            .map_or(DEFAULT_MAX_REMOTE_SPILL_WORKSPACE_BYTES, |n| n / 32);
         Self {
             part_bytes: DEFAULT_REMOTE_SPILL_PART_BYTES,
-            max_worker_uploads: DEFAULT_MAX_WORKER_SPILL_UPLOADS,
-            max_query_uploads: DEFAULT_MAX_QUERY_SPILL_UPLOADS,
-            max_workspace_bytes: DEFAULT_MAX_REMOTE_SPILL_WORKSPACE_BYTES,
+            max_worker_uploads,
+            max_query_uploads,
+            max_workspace_bytes: workspace
+                .min(max_query_uploads.saturating_mul(4 * DEFAULT_REMOTE_SPILL_PART_BYTES))
+                .max(4096),
             max_part_retries: DEFAULT_MAX_PART_RETRIES,
         }
     }
@@ -278,22 +294,16 @@ pub struct SpillUploadStats {
 
 /// Host-wide concurrent remote upload slot pool (`<= max_worker_uploads` per worker).
 pub(crate) struct WorkerUploadSlots {
-    state: Mutex<SlotState>,
-    cv: Condvar,
-}
-
-struct SlotState {
-    active: usize,
+    active: Mutex<usize>,
     limit: usize,
+    cv: Condvar,
 }
 
 impl WorkerUploadSlots {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
-            state: Mutex::new(SlotState {
-                active: 0,
-                limit: limit.max(1),
-            }),
+            active: Mutex::new(0),
+            limit: limit.max(1),
             cv: Condvar::new(),
         }
     }
@@ -302,8 +312,8 @@ impl WorkerUploadSlots {
         self: &Arc<Self>,
         cancelled: Option<&Arc<AtomicBool>>,
     ) -> exn::Result<WorkerSlotPermit, IoError> {
-        let mut st = self.state.lock();
-        while st.active >= st.limit {
+        let mut active = self.active.lock();
+        while *active >= self.limit {
             if is_cancelled(cancelled) {
                 exn::bail!(IoError::new(
                     ErrorCode::Cancelled,
@@ -318,18 +328,18 @@ impl WorkerUploadSlots {
                     ));
                 }
                 let _ = self.cv.wait_for(
-                    &mut st,
+                    &mut active,
                     std::time::Duration::from_millis(remaining_ms.min(50)),
                 );
             } else if cancelled.is_some() {
                 let _ = self
                     .cv
-                    .wait_for(&mut st, std::time::Duration::from_millis(25));
+                    .wait_for(&mut active, std::time::Duration::from_millis(25));
             } else {
-                self.cv.wait(&mut st);
+                self.cv.wait(&mut active);
             }
         }
-        st.active += 1;
+        *active += 1;
         Ok(WorkerSlotPermit {
             slots: Arc::clone(self),
         })
@@ -342,8 +352,8 @@ struct WorkerSlotPermit {
 
 impl Drop for WorkerSlotPermit {
     fn drop(&mut self) {
-        let mut st = self.slots.state.lock();
-        st.active = st.active.saturating_sub(1);
+        let mut active = self.slots.active.lock();
+        *active = active.saturating_sub(1);
         self.slots.cv.notify_one();
     }
 }
@@ -636,8 +646,9 @@ impl ObjectStoreSpillRuntime {
         let generation = crate::new_run_id();
         let prefix = format!("{trimmed}/spill/v1/{generation}");
         let io = crate::IoGlobalContext::current();
-        let worker_slots = if policy.max_worker_uploads == DEFAULT_MAX_WORKER_SPILL_UPLOADS {
-            io.spill_upload_slots()
+        let shared_slots = io.spill_upload_slots();
+        let worker_slots = if policy.max_worker_uploads == shared_slots.limit {
+            shared_slots
         } else {
             Arc::new(WorkerUploadSlots::new(policy.max_worker_uploads))
         };

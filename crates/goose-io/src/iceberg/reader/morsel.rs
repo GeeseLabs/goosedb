@@ -304,6 +304,7 @@ impl<'a> ParquetTail<'a> {
                 metadata: &footer.metadata,
                 file_schema: &scan.full_schema,
                 pread: scan.pread_file.as_ref(),
+                regions: Default::default(),
                 tail_bytes: footer.tail_bytes.as_ref(),
             };
             let Some(pages) = footer.indexes.plan(

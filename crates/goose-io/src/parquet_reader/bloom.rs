@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 pub use goose_parquet::pruning::bloom::BloomProbeState;
 
+#[cfg(feature = "test-utils")]
 use super::CachedParquetFile;
 use super::page_index::IndexFile;
 use crate::IoError;
@@ -27,6 +28,7 @@ use crate::parquet_decoder::EarlyPredicate;
 /// conjunction of `predicates`. Called only for groups that survive zone maps,
 /// so a filter is fetched for a column only when one of its equality or IN
 /// predicates can be tested. Any failure to obtain a filter keeps the group.
+#[cfg(feature = "test-utils")]
 pub fn excludes(
     file: &CachedParquetFile,
     group: usize,

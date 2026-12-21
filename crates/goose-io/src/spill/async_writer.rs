@@ -42,14 +42,14 @@ struct PoolQueue {
 }
 
 /// Bounded asynchronous spill dispatcher routing per-file write strands onto the
-/// shared `goose-io` blocking I/O pool with at most `clamp(2, 8)` active workers.
+/// shared `goose-io` blocking I/O pool with half the host I/O concurrency.
 pub(crate) struct SpillIoPool {
     state: Arc<Mutex<PoolQueue>>,
 }
 
 impl SpillIoPool {
     pub(crate) fn new() -> Self {
-        let max_workers = GlobalContext::global().available_parallelism().clamp(2, 8);
+        let max_workers = crate::global::io_worker_count(GlobalContext::global()).div_ceil(2);
         Self {
             state: Arc::new(Mutex::new(PoolQueue {
                 strands: VecDeque::new(),

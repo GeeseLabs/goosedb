@@ -41,6 +41,16 @@ pub fn is_io_runtime_thread() -> bool {
     IS_IO_RUNTIME_THREAD.get()
 }
 
+/// One I/O worker per pair of cores on large hosts. Reserve enough room
+/// for in-flight reads and uploads on memory-constrained containers.
+pub(crate) fn io_worker_count(host: &GlobalContext) -> usize {
+    let cores = host.available_parallelism();
+    let memory_slots = host
+        .memory_capacity_bytes()
+        .map_or(32, |bytes| bytes / (128 << 20));
+    cores.div_ceil(2).max(cores.min(4)).min(memory_slots.max(1))
+}
+
 /// Shared I/O executor. A custom executor can be installed on an I/O context.
 pub struct IoRuntime(Option<Runtime>);
 
@@ -123,16 +133,23 @@ pub struct IoGlobalContext {
 
 impl Default for IoGlobalContext {
     fn default() -> Self {
-        Self::from_scheduler(&goose_vector::io_scheduler::HostIoScheduler::default())
+        Self::from_scheduler(
+            &goose_vector::io_scheduler::HostIoScheduler::default(),
+            &GlobalContext::current(),
+        )
     }
 }
 impl IoGlobalContext {
     fn for_host(host: &GlobalContext) -> Self {
         Self::from_scheduler(
             &host.extension_or_init(goose_vector::io_scheduler::HostIoScheduler::for_host),
+            host,
         )
     }
-    fn from_scheduler(scheduler: &goose_vector::io_scheduler::HostIoScheduler) -> Self {
+    fn from_scheduler(
+        scheduler: &goose_vector::io_scheduler::HostIoScheduler,
+        host: &GlobalContext,
+    ) -> Self {
         Self {
             io_runtime: OnceLock::new(),
             shuffle_metrics: Default::default(),
@@ -155,7 +172,7 @@ impl IoGlobalContext {
             spill_governor: Arc::new(crate::spill::governor::SpillGovernor::default()),
             spill_io_pool: OnceLock::new(),
             spill_upload_slots: Arc::new(crate::spill::object::WorkerUploadSlots::new(
-                crate::spill::object::DEFAULT_MAX_WORKER_SPILL_UPLOADS,
+                crate::spill::object::SpillUploadPolicy::for_host(host).max_worker_uploads,
             )),
         }
     }
@@ -357,7 +374,7 @@ impl IoGlobalContext {
                     return process.runtime();
                 }
                 let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(global.available_parallelism().clamp(2, 16))
+                    .worker_threads(io_worker_count(global))
                     .thread_name("goose-io")
                     .on_thread_start(|| IS_IO_RUNTIME_THREAD.set(true))
                     .on_thread_stop(|| IS_IO_RUNTIME_THREAD.set(false))

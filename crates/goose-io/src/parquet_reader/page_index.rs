@@ -45,6 +45,7 @@ pub struct IndexFile<'a> {
     pub file_schema: &'a Schema,
     pub pread: Option<&'a crate::pread::PreadFile>,
     pub tail_bytes: Option<&'a Bytes>,
+    pub(crate) regions: std::collections::BTreeMap<u64, Bytes>,
 }
 
 impl<'a> From<&'a CachedParquetFile> for IndexFile<'a> {
@@ -56,12 +57,12 @@ impl<'a> From<&'a CachedParquetFile> for IndexFile<'a> {
             file_schema: &file.file_schema,
             pread: file.pread.as_ref(),
             tail_bytes: file.tail_bytes.as_ref(),
+            regions: Default::default(),
         }
     }
 }
 
 impl PageIndexCache {
-    #[cfg(feature = "test-utils")]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -130,11 +131,20 @@ pub(super) fn read_metadata_ranges(
             let end = start.checked_add(range.len)?;
             (end <= tail.len()).then(|| tail.slice(start..end))
         });
-        if let Some(bytes) = tail_bytes {
+        let prefetched = tail_bytes.or_else(|| {
+            let (&base, bytes) = file.regions.range(..=range.start).next_back()?;
+            let start = usize::try_from(range.start - base).ok()?;
+            let end = start.checked_add(range.len)?;
+            (end <= bytes.len()).then(|| bytes.slice(start..end))
+        });
+        if let Some(bytes) = prefetched {
             output[index] = bytes;
         } else {
             missing.push((index, range));
         }
+    }
+    if missing.is_empty() {
+        return Ok(output);
     }
     let indexed_ranges = missing.iter().map(|(_, range)| *range).collect::<Vec<_>>();
     let buffers = if let Some(store) = store {
@@ -193,4 +203,61 @@ async fn read_ranges_hot(
         reassemble_span_into_outputs(span, &[(span.start, bytes)], &mut output)?;
     }
     Ok(output)
+}
+
+impl IndexFile<'_> {
+    /// Fetch one bounded wave of surviving groups. Gaps can contain data
+    /// pages or disabled indexes, so only merge touching metadata ranges.
+    pub(super) fn prefetch_regions(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+        ranges: &[ByteRange],
+        mut options: CoalesceOptions,
+        mut budget: usize,
+    ) -> exn::Result<(), IoError> {
+        self.regions.clear();
+        options.max_gap_bytes = 0;
+        let tail_start = self
+            .file_size
+            .saturating_sub(self.tail_bytes.map_or(0, |t| t.len() as u64));
+        let missing = ranges
+            .iter()
+            .copied()
+            .filter(|r| r.start < tail_start)
+            .collect::<Vec<_>>();
+        let (spans, _, _) = plan_coalesced_spans(&missing, options)?;
+        let requests = spans
+            .into_iter()
+            .filter_map(|span| {
+                if span.end > self.file_size {
+                    return None;
+                }
+                let len = usize::try_from(span.end - span.start).ok()?;
+                budget = budget.checked_sub(len)?;
+                Some(ByteRange::new(span.start, len))
+            })
+            .collect::<Vec<_>>();
+        let width = goose_vector::io_scheduler::HostIoScheduler::current()
+            .object_capacity()
+            .clamp(1, 128);
+        for wave in requests.chunks(width) {
+            let store = store.clone();
+            let key = self.key.to_owned();
+            let ranges = wave.to_vec();
+            let fetched =
+                run_io(
+                    async move { read_ranges_hot(store.as_ref(), &key, &ranges, options).await },
+                );
+            match fetched {
+                Ok(buffers) => self
+                    .regions
+                    .extend(wave.iter().map(|r| r.start).zip(buffers)),
+                Err(e) if e.code == goose_ir::ErrorCode::Cancelled => return Err(e),
+                // Fall back to the normal per-index error handling. Bloom
+                // filters in particular are optional even on read errors.
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    }
 }

@@ -297,9 +297,10 @@ fn read_local_parquet_metadata_with_scratch(
     path: &Path,
     scratch: &mut Vec<u8>,
 ) -> exn::Result<Arc<ParquetMetaData>, IoError> {
-    read_local_parquet_metadata_with_prefetch(pread, path, scratch, LOCAL_FOOTER_PREFETCH_BYTES)
+    Ok(read_local_with_exactness(pread, path, scratch, &super::uninterrupted)?.0)
 }
 
+#[cfg(feature = "test-utils")]
 pub fn read_local_parquet_metadata_with_prefetch(
     pread: &PreadFile,
     path: &Path,
@@ -316,6 +317,70 @@ pub fn read_local_parquet_metadata_with_prefetch(
     Ok(Arc::new(metadata))
 }
 
+pub(crate) type ParsedFooter = (
+    Arc<ParquetMetaData>,
+    Option<Arc<goose_parquet::endpoints::FooterExactness>>,
+);
+
+pub(crate) fn read_local_with_exactness(
+    pread: &PreadFile,
+    path: &Path,
+    scratch: &mut Vec<u8>,
+    interrupt: super::Interrupt<'_>,
+) -> exn::Result<ParsedFooter, IoError> {
+    use parquet::file::metadata::ParquetMetaDataReader;
+
+    use crate::decoded_cache::Cache;
+    use crate::decoded_cache::Key;
+
+    // A file can be rewritten in one filesystem timestamp tick. Bind the
+    // metadata to the complete footer even for a still-open descriptor.
+    let len = parquet::file::reader::Length::len(pread);
+    let tail = len.min(LOCAL_FOOTER_PREFETCH_BYTES as u64) as usize;
+    scratch.resize(tail, 0);
+    pread.read_exact_at(len - tail as u64, scratch)?;
+    let total = goose_parquet::metadata::footer_length(scratch, len, || path.display().to_string());
+    let map_err = |err| {
+        IoError::data_corruption(format!(
+            "Failed to read parquet metadata {}: {err}",
+            path.display()
+        ))
+    };
+    // Retain the general reader for unusual trailers and oversized footers.
+    const MAX_BUFFERED: u64 = (64 << 20) + PARQUET_TRAILER_BYTES;
+    let Ok(total @ ..=MAX_BUFFERED) = total else {
+        let meta = ParquetMetaDataReader::new()
+            .parse_and_finish(pread)
+            .map_err(map_err)?;
+        return Ok((Arc::new(meta), None));
+    };
+    if total > tail as u64 {
+        let prefix = total as usize - tail;
+        scratch.resize(total as usize, 0);
+        scratch.copy_within(..tail, prefix);
+        pread.read_exact_at(len - total, &mut scratch[..prefix])?;
+    }
+    let footer =
+        &scratch[scratch.len() - total as usize..scratch.len() - PARQUET_TRAILER_BYTES as usize];
+    let key = Key::new(
+        &path.to_string_lossy(),
+        len,
+        footer,
+        ("local", pread.version().ok()),
+    );
+    let cache = Cache::<Arc<ParquetMetaData>>::current();
+    let meta = if let Some(hit) = cache.get(key) {
+        hit
+    } else {
+        let parsed = Arc::new(ParquetMetaDataReader::decode_metadata(footer).map_err(map_err)?);
+        cache.insert(key, parsed.clone(), parsed.memory_size());
+        parsed
+    };
+    // Preserve interruptible per-group validation even on metadata hits.
+    let flags = goose_parquet::endpoints::FooterExactness::decode_interruptible(footer, interrupt)?;
+    Ok((meta, flags.map(Arc::new)))
+}
+
 fn load_local_parquet_file(
     key: &str,
     table_schema: Option<&Schema>,
@@ -325,26 +390,18 @@ fn load_local_parquet_file(
     let path = crate::local_path_from_location(key)?;
     let pread = PreadFile::open(&path)?;
     let file_size = parquet::file::reader::Length::len(&pread);
-    // The exactness flags come from the same footer bytes as the metadata.
-    let (meta, exactness) = goose_parquet::metadata::read_with_scratch_and_exactness(
-        &pread,
-        path.display(),
-        scratch,
-        LOCAL_FOOTER_PREFETCH_BYTES,
-        |offset, buf| pread.read_exact_at(offset, buf),
-        interrupt,
-    )?;
+    let (meta, exactness) = read_local_with_exactness(&pread, &path, scratch, interrupt)?;
     let mut file = build_cached_parquet_file(
         path,
         key.to_owned(),
         Some(pread),
         None,
-        Arc::new(meta),
+        meta,
         None,
         table_schema,
         file_size,
     )?;
-    file.exactness = exactness.map(Arc::new);
+    file.exactness = exactness;
     Ok(file)
 }
 
@@ -399,7 +456,7 @@ pub(super) fn load_single_parquet_file_with(
 
 /// Statistics exactness flags of the `FileMetaData` that ends `footer`, the bytes the
 /// metadata was decoded from.
-fn footer_exactness(
+pub(crate) fn footer_exactness(
     footer: &[u8],
     interrupt: super::Interrupt<'_>,
 ) -> exn::Result<Option<goose_parquet::endpoints::FooterExactness>, IoError> {

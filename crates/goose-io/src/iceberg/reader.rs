@@ -188,10 +188,31 @@ struct CachedIcebergFooter {
     file_len: u64,
     metadata: Arc<ParquetMetaData>,
     tail_bytes: Option<bytes::Bytes>,
-    local: Option<(PreadFile, Arc<SerializedFileReader<PreadFile>>)>,
+    exactness: Option<Arc<goose_parquet::endpoints::FooterExactness>>,
+    local: Option<PreadFile>,
 }
 
 impl CachedIcebergFooter {
+    fn remote(
+        file_len: u64,
+        metadata: Arc<ParquetMetaData>,
+        raw_footer: bytes::Bytes,
+        tail: bytes::Bytes,
+    ) -> exn::Result<Self, IoError> {
+        let exactness = crate::parquet_reader::metadata::footer_exactness(
+            &raw_footer,
+            &crate::parquet_reader::uninterrupted,
+        )?;
+        Ok(Self {
+            indexes: PageIndexCache::default(),
+            file_len,
+            metadata,
+            exactness: exactness.map(Arc::new),
+            tail_bytes: Some(tail),
+            local: None,
+        })
+    }
+
     fn estimated_bytes(&self) -> usize {
         let tail = self.tail_bytes.as_ref().map_or(0, bytes::Bytes::len);
         let rg_meta = self.metadata.num_row_groups().saturating_mul(4096);
@@ -1395,31 +1416,27 @@ impl IcebergTableSource {
             }
         }
         let footer = if let Some(ref store) = self.store {
-            let (file_len, metadata, _raw_footer, tail) =
+            let (file_len, metadata, raw_footer, tail) =
                 load_parquet_metadata_and_tail_with_len(store, resolved_key, false, known_len)?;
-            Arc::new(CachedIcebergFooter {
-                indexes: PageIndexCache::default(),
-                file_len,
-                metadata,
-                tail_bytes: Some(tail),
-                local: None,
-            })
+            Arc::new(CachedIcebergFooter::remote(
+                file_len, metadata, raw_footer, tail,
+            )?)
         } else {
             let path = Path::new(resolved_key);
             let pread = PreadFile::open(path)?;
-            let file_len = pread.len();
-            let reader = Arc::new(SerializedFileReader::new(pread.clone()).map_err(|e| {
-                IoError::data_corruption(format!(
-                    "Failed to read Parquet footer of {resolved_key}: {e}",
-                ))
-            })?);
-            let metadata = Arc::new(reader.metadata().clone());
+            let (metadata, exactness) = crate::parquet_reader::metadata::read_local_with_exactness(
+                &pread,
+                path,
+                &mut Vec::new(),
+                &crate::parquet_reader::uninterrupted,
+            )?;
             Arc::new(CachedIcebergFooter {
                 indexes: PageIndexCache::default(),
-                file_len,
+                file_len: pread.len(),
                 metadata,
+                exactness,
                 tail_bytes: None,
-                local: Some((pread, reader)),
+                local: Some(pread),
             })
         };
         Ok(self.store_cached_footer(resolved_key.to_owned(), footer))
@@ -2432,7 +2449,7 @@ impl TableSource for IcebergTableSource {
             .collect();
         let local_files = footers
             .iter()
-            .filter_map(|footer| footer.local.as_ref().map(|(pread, _)| pread))
+            .filter_map(|footer| footer.local.as_ref())
             .chain(goose_files.iter().filter_map(|f| f.source.local_file()));
         LocalUringDriver::acquire_for_files(local_files, num_drivers)
             .into_iter()

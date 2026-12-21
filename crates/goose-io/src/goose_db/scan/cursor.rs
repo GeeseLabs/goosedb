@@ -1455,13 +1455,36 @@ impl GooseMorselCursor {
         };
         let index = PageIndex::decode(&idx_bytes, page_count, data_len)?;
         self.register_page_layout(&index)?;
-        let dict = match &dict_bytes {
-            Some(b) => Some(decode_dict_vector(b, &field_dt, narrow_dec)?),
-            None => None,
+        use crate::decoded_cache::Cache;
+        use crate::decoded_cache::Key;
+        let m = &self.morsel;
+        let context = (m.stripe_idx, m.needed_cols[col_i], &field_dt, narrow_dec);
+        let dict = if let Some(bytes) = dict_bytes {
+            let key = Key::new(&m.location, m.file.file_len, &bytes, ("goose", context));
+            Some(match Cache::<Vector>::current().get(key) {
+                Some(hit) => hit,
+                None => {
+                    let values = decode_dict_vector(&bytes, &field_dt, narrow_dec)?;
+                    crate::decoded_cache::insert_dictionary(key, &values);
+                    values
+                }
+            })
+        } else {
+            None
         };
-        let fsst = match &fsst_bytes {
-            Some(b) => Some(Arc::new(FsstTable::deserialize(b)?)),
-            None => None,
+        let fsst = if let Some(bytes) = fsst_bytes {
+            let key = Key::new(&m.location, m.file.file_len, &bytes, context);
+            let cache = Cache::<Arc<FsstTable>>::current();
+            Some(match cache.get(key) {
+                Some(hit) => hit,
+                None => {
+                    let table = Arc::new(FsstTable::deserialize(&bytes)?);
+                    cache.insert(key, table.clone(), size_of::<FsstTable>());
+                    table
+                }
+            })
+        } else {
+            None
         };
         let decomp = V2PageDecompressor::new(zdict_bytes.as_deref())?;
         let shared = Arc::new(SharedColMeta {

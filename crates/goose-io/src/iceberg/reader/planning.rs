@@ -351,9 +351,10 @@ impl IcebergTableSource {
                     struct_leaf_paths: None,
                     full_schema: Arc::new(schema),
                     delete_positions: None,
-                    cached_reader: footer.local.as_ref().map(|(_, r)| r.clone()),
+                    cached_reader: None,
                     cached_metadata: Some(Arc::clone(&footer.metadata)),
-                    pread_file: footer.local.as_ref().map(|(file, _)| file.clone()),
+                    exactness: footer.exactness.clone(),
+                    pread_file: footer.local.clone(),
                     runtime_filters: Arc::default(),
                     scan_filters: Arc::default(),
                     filter_feedback: None,
@@ -430,7 +431,8 @@ impl IcebergTableSource {
                 file_schema: adapted
                     .as_ref()
                     .map_or(&self.schema, |f| &f.template.full_schema),
-                pread: footer.local.as_ref().map(|(file, _)| file),
+                pread: footer.local.as_ref(),
+                regions: Default::default(),
                 tail_bytes: index_region.as_ref().or(footer.tail_bytes.as_ref()),
             };
             // Evolved files can assign different physical ordinals to a predicate.
@@ -554,12 +556,10 @@ impl IcebergTableSource {
                                     struct_leaf_paths: None,
                                     full_schema: Arc::clone(&full_schema_arc),
                                     delete_positions: delete_positions.clone(),
-                                    cached_reader: footer
-                                        .local
-                                        .as_ref()
-                                        .map(|(_, r)| Arc::clone(r)),
+                                    cached_reader: None,
                                     cached_metadata: Some(Arc::clone(&footer.metadata)),
-                                    pread_file: footer.local.as_ref().map(|(p, _)| p.clone()),
+                                    exactness: footer.exactness.clone(),
+                                    pread_file: footer.local.clone(),
                                     runtime_filters: Arc::clone(&rf_arc),
                                     scan_filters: Arc::clone(&sf_arc),
                                     filter_feedback: filter_feedback.as_ref().map(Arc::clone),
