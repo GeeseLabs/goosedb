@@ -392,6 +392,213 @@ fn costed_eager_left_join_multihop_filtered_dim_and_dual_side_split_sql_parity()
         hash_agg_count >= 3,
         "expected DualSideSplit (2 pre-aggs below HashJoin + 1 outer HashAgg), got {hash_agg_count}:\n{phys_str}"
     );
+
+    let exec_and_flatten = |plan: &goose_exec::PhysicalPlan,
+                            cfg: &ExecutionConfig,
+                            cat: &HashMap<String, Arc<dyn goose_vector::TableSource>>|
+     -> Vec<Vec<ScalarValue>> {
+        let exec_ctx = goose_exec::ExecutionContext::local(cfg, cat);
+        let (batches, _) = goose_exec::execute_physical_plan(plan, &exec_ctx).unwrap();
+        batches
+            .iter()
+            .flat_map(|b| {
+                let d = b.compact();
+                (0..d.num_rows)
+                    .map(|r| d.columns.iter().map(|c| c.get_scalar(r)).collect())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+
+    // P0-1a: LEFT JOIN with non-null-preserving expressions on nullable right side (`COALESCE`,
+    // `CASE`, `IS NULL`) must NOT push into DualSideSplit and must match oracle exactly.
+    let left_coalesce_sql = "SELECT
+            l.lg,
+            COALESCE(r.rg, -1) AS rg_c,
+            COUNT(COALESCE(r.y, 1)) AS cnt_c,
+            SUM(COALESCE(r.y, 1)) AS sum_c,
+            MIN(COALESCE(r.y, 1)) AS min_c,
+            COUNT(CASE WHEN r.y IS NULL THEN 1 ELSE r.y END) AS cnt_case
+        FROM left_mn l
+        LEFT JOIN right_mn r ON l.k = r.k
+        GROUP BY l.lg, COALESCE(r.rg, -1)
+        ORDER BY l.lg, rg_c";
+    let lc_logical = (*ctx.query_logical_plan(left_coalesce_sql).unwrap()).clone();
+    let lc_opt = Optimizer::new()
+        .optimize_with_stats(lc_logical, Some(&stats))
+        .unwrap();
+    let lc_phys_on = planner.plan_for_workers(&lc_opt, 1).unwrap();
+    let lc_phys_off = PhysicalPlanner::new_with_stats(&eager_off, &catalog, Some(&stats))
+        .plan_for_workers(&lc_opt, 1)
+        .unwrap();
+    assert_eq!(
+        lc_phys_on.display_tree().matches("HashAggExec").count(),
+        1,
+        "LEFT JOIN with non-null-preserving COALESCE/CASE on nullable side must decline DualSideSplit:\n{}",
+        lc_phys_on.display_tree()
+    );
+    assert_eq!(
+        exec_and_flatten(&lc_phys_on, &eager_on, &catalog),
+        exec_and_flatten(&lc_phys_off, &eager_off, &catalog),
+        "LEFT JOIN COALESCE/CASE parity mismatch"
+    );
+
+    // P0-1b: RIGHT JOIN with column-free constants (`COUNT(1)`, `SUM(1)`, `MIN(42)`, `GROUP BY 1`)
+    // and unmatched right keys (`100`, `101`, `NULL`) must route constants to the preserved Right
+    // side so unmatched right rows contribute `(1, 1, 42)` rather than `(0, NULL, NULL)`.
+    let right_const_sql = "SELECT
+            1 AS c_grp,
+            r.rg,
+            COUNT(1) AS cnt_1,
+            SUM(1) AS sum_1,
+            MIN(42) AS min_42,
+            COUNT(*) AS cnt_star,
+            SUM(r.y) AS sum_y
+        FROM left_mn l
+        RIGHT JOIN right_mn r ON l.k = r.k
+        GROUP BY 1, r.rg
+        ORDER BY r.rg";
+    let rc_logical = (*ctx.query_logical_plan(right_const_sql).unwrap()).clone();
+    let rc_opt = Optimizer::new()
+        .optimize_with_stats(rc_logical, Some(&stats))
+        .unwrap();
+    let rc_phys_on = planner.plan_for_workers(&rc_opt, 1).unwrap();
+    let rc_phys_off = PhysicalPlanner::new_with_stats(&eager_off, &catalog, Some(&stats))
+        .plan_for_workers(&rc_opt, 1)
+        .unwrap();
+    assert!(
+        rc_phys_on.display_tree().matches("HashAggExec").count() >= 3,
+        "RIGHT JOIN with column-free constants on preserved side should allow DualSideSplit:\n{}",
+        rc_phys_on.display_tree()
+    );
+    assert_eq!(
+        exec_and_flatten(&rc_phys_on, &eager_on, &catalog),
+        exec_and_flatten(&rc_phys_off, &eager_off, &catalog),
+        "RIGHT JOIN column-free constants parity mismatch"
+    );
+
+    // P0-2: Distributed (`workers = 4`) guards for duplicate join keys (`ON l.k = r.k AND l.k =
+    // r.k2`) and cross-type join keys (`Int64 = Float64`): DualSideSplit must decline and the
+    // resulting physical plan must pass distributed verification cleanly.
+    let mut r2_k = Vec::with_capacity(2_000);
+    let mut r2_k2 = Vec::with_capacity(2_000);
+    let mut r2_kf = Vec::with_capacity(2_000);
+    let mut r2_rg = Vec::with_capacity(2_000);
+    let mut r2_y = Vec::with_capacity(2_000);
+    for i in 0..2_000_i64 {
+        let key = i % 10;
+        r2_k.push(Some(key));
+        r2_k2.push(Some(key));
+        r2_kf.push(key as f64);
+        r2_rg.push(Some(i % 2));
+        r2_y.push(Some((i % 17) - 3));
+    }
+    let r2_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("k2", DataType::Int64, false),
+        Field::new("kf", DataType::Float64, false),
+        Field::new("rg", DataType::Int64, false),
+        Field::new("y", DataType::Int64, false),
+    ]));
+    let r2_batch = RowVector::new(
+        r2_schema.clone(),
+        vec![
+            Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from_slice(
+                    &r2_k.iter().map(|v| v.unwrap()).collect::<Vec<_>>(),
+                ),
+                nulls: None,
+            }),
+            Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from_slice(
+                    &r2_k2.iter().map(|v| v.unwrap()).collect::<Vec<_>>(),
+                ),
+                nulls: None,
+            }),
+            Vector::Flat(FlatVector::Float64 {
+                values: goose_vector::AlignedBuffer::from_slice(&r2_kf),
+                nulls: None,
+            }),
+            Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from_slice(
+                    &r2_rg.iter().map(|v| v.unwrap()).collect::<Vec<_>>(),
+                ),
+                nulls: None,
+            }),
+            Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from_slice(
+                    &r2_y.iter().map(|v| v.unwrap()).collect::<Vec<_>>(),
+                ),
+                nulls: None,
+            }),
+        ],
+    )
+    .unwrap();
+    let right2_src: Arc<dyn goose_vector::TableSource> = Arc::new(MemoryTableSource::new(
+        "right_mn2",
+        (*r2_schema).clone(),
+        vec![r2_batch],
+    ));
+    let mut dist_catalog = catalog.clone();
+    dist_catalog.insert("right_mn2".into(), right2_src.clone());
+    let mut dist_rows = HashMap::new();
+    dist_rows.insert("left_mn".into(), 2_000);
+    dist_rows.insert("right_mn2".into(), 2_000);
+    let mut dist_ndvs = HashMap::new();
+    dist_ndvs.insert(("left_mn".into(), "k".into()), 10);
+    dist_ndvs.insert(("left_mn".into(), "lg".into()), 2);
+    dist_ndvs.insert(("right_mn2".into(), "k".into()), 10);
+    dist_ndvs.insert(("right_mn2".into(), "k2".into()), 10);
+    dist_ndvs.insert(("right_mn2".into(), "kf".into()), 10);
+    dist_ndvs.insert(("right_mn2".into(), "rg".into()), 2);
+    let dist_stats = SkewSplitStats {
+        rows: dist_rows,
+        ndvs: dist_ndvs,
+    };
+
+    let dist_cfg = ExecutionConfig::default()
+        .with_execution_mode(goose_exec::ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let mut dist_ctx = SessionContext::with_config(dist_cfg.clone());
+    for (name, src) in &dist_catalog {
+        dist_ctx.register_table(name.clone(), src.clone());
+    }
+    let dist_planner = PhysicalPlanner::new_with_stats(&dist_cfg, &dist_catalog, Some(&dist_stats));
+    // Positive distributed M:N case: unique compatible join key `l.k = r.k` allows DualSideSplit
+    // with symmetric `Exchange(Hash)` across 4 workers and passes distributed plan verification.
+    let dist_ok_sql = "SELECT l.lg, r.rg, COUNT(*), SUM(l.x), SUM(r.y)
+                       FROM left_mn l INNER JOIN right_mn2 r ON l.k = r.k
+                       GROUP BY l.lg, r.rg";
+    let d_ok_logical = (*dist_ctx.query_logical_plan(dist_ok_sql).unwrap()).clone();
+    let d_ok_opt = Optimizer::for_worker_pool(4, 0)
+        .optimize_with_stats(d_ok_logical, Some(&dist_stats))
+        .unwrap();
+    let d_ok_phys = dist_planner.plan_for_workers(&d_ok_opt, 4).unwrap();
+    assert!(
+        d_ok_phys.display_tree().matches("HashAggExec").count() >= 5,
+        "workers=4 compatible unique join key should allow distributed DualSideSplit:\n{}",
+        d_ok_phys.display_tree()
+    );
+    for dist_sql in [
+        "SELECT l.lg, r.rg, COUNT(*), SUM(l.x), SUM(r.y)
+         FROM left_mn l INNER JOIN right_mn2 r ON l.k = r.k AND l.k = r.k2
+         GROUP BY l.lg, r.rg",
+        "SELECT l.lg, r.rg, COUNT(*), SUM(l.x), SUM(r.y)
+         FROM left_mn l INNER JOIN right_mn2 r ON l.k = r.kf
+         GROUP BY l.lg, r.rg",
+    ] {
+        let d_logical = (*dist_ctx.query_logical_plan(dist_sql).unwrap()).clone();
+        let d_opt = Optimizer::for_worker_pool(4, 0)
+            .optimize_with_stats(d_logical, Some(&dist_stats))
+            .unwrap();
+        let d_phys = dist_planner.plan_for_workers(&d_opt, 4).unwrap();
+        let d_tree = d_phys.display_tree();
+        // Standard distributed agg has at most 2 HashAggExec (Partial + Final), not DualSideSplit's
+        // 2 pre-agg pairs + outer agg (>= 5 HashAggExec in distributed mode).
+        assert!(
+            d_tree.matches("HashAggExec").count() <= 2,
+            "workers=4 duplicate/cross-type join must decline DualSideSplit:\n{d_tree}"
+        );
+    }
 }
 
 #[test]

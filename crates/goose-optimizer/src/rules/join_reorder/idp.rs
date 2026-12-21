@@ -115,8 +115,7 @@ fn estimate_subset_rows(
 
     // Respect high-risk fanout estimates when pricing unknown M:N joins.
     pricing.risks.iter().fold(point, |largest, risk| {
-        let pair_mask = risk.pair as u64;
-        if (orig_union & pair_mask) == pair_mask {
+        if (orig_union & risk.pair) == risk.pair {
             largest.max(goose_ir::stats::cardinality::price_join_uncertainty(
                 point,
                 std::iter::once(risk.estimate),

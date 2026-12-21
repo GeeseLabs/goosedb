@@ -1286,6 +1286,10 @@ fn estimate_side_groups(
     let mut prod = 1.0_f64;
     let mut known = false;
     for k in keys {
+        if !expr_has_columns(k) {
+            known = true;
+            continue;
+        }
         if let Some(name) = bare(k)
             && let Some(ndv) = side_key_ndv(side, name, catalog, stats)
         {
@@ -1386,6 +1390,76 @@ fn build_side_pre_agg(
     Ok((plan, key_fields, cnt_field, agg_fields))
 }
 
+fn expr_has_columns(expr: &Expr) -> bool {
+    expr.any_expr(&mut |node| matches!(node, Expr::Column { .. }))
+}
+
+/// Returns `true` only when evaluating `expr` with every referenced column set to `NULL`
+/// is guaranteed to produce `NULL`. Used to guard null-padded outer-join side expressions
+/// in `DualSideSplit` against early evaluation of non-null-preserving constructs such as
+/// `COALESCE`, `CASE`, `IS NULL`, or literals.
+fn is_strictly_null_preserving(expr: &Expr) -> bool {
+    use goose_ir::BinaryOp;
+    match expr {
+        Expr::Column { .. } => true,
+        Expr::Cast { expr, .. } | Expr::TryCast { expr, .. } | Expr::UnaryExpr { expr, .. } => {
+            is_strictly_null_preserving(expr)
+        }
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } => {
+            matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::IntDiv
+                    | BinaryOp::Mod
+                    | BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight
+            ) && (is_strictly_null_preserving(left) || is_strictly_null_preserving(right))
+        }
+        _ => false,
+    }
+}
+
+/// Classify an expression in `try_dual_side_split` to either Left (`Some(true)`) or Right
+/// (`Some(false)`), enforcing:
+/// - Column-free constant expressions always route to the preserved side (`Left` for
+///   `Inner`/`Left`, `Right` for `Right`), never to the null-padded side of an outer join.
+/// - Expressions referencing the null-padded side of an outer join must be strictly null-preserving
+///   (`NULL` input => `NULL` output).
+fn classify_split_side(expr: &Expr, join_type: JoinType, ls: &Schema, rs: &Schema) -> Option<bool> {
+    if !expr_has_columns(expr) {
+        let preserved_is_left = join_type != JoinType::Right;
+        let schema = if preserved_is_left { ls } else { rs };
+        return total_argument(expr, schema, None).then_some(preserved_is_left);
+    }
+    if total_argument(expr, ls, None) {
+        if join_type == JoinType::Right && !is_strictly_null_preserving(expr) {
+            return None;
+        }
+        return Some(true);
+    }
+    if total_argument(expr, rs, None) {
+        if join_type == JoinType::Left && !is_strictly_null_preserving(expr) {
+            return None;
+        }
+        return Some(false);
+    }
+    None
+}
+
 /// Build a costed M:N dual-side split pre-aggregation candidate over an `Inner`, `Left`,
 /// or `Right` equi-join: both inputs are independently pre-aggregated by
 /// `(join_keys U side_group_keys)` before joining, and algebraically combined above the join
@@ -1468,6 +1542,22 @@ pub(super) fn try_dual_side_split(
     }
     let l_join_key_count = l_keys.len();
     let r_join_key_count = r_keys.len();
+    if workers > 1 {
+        // Distributed hash repartitioning hashes `fields[..join_key_count]` on each side;
+        // duplicate join keys would make the two hash tuples asymmetric, and incompatible
+        // cross-type join keys (e.g. Int64 = Float64) must not be hash-repartitioned directly.
+        if l_join_key_count != on.len() || r_join_key_count != on.len() {
+            return Ok(None);
+        }
+        for (lk, rk) in on {
+            let (Ok(lt), Ok(rt)) = (lk.data_type(&ls), rk.data_type(&rs)) else {
+                return Ok(None);
+            };
+            if !super::prop_model::hash_types_compatible(&lt, &rt) {
+                return Ok(None);
+            }
+        }
+    }
 
     enum GroupOrigin {
         Left(usize),
@@ -1475,20 +1565,22 @@ pub(super) fn try_dual_side_split(
     }
     let mut group_origins = Vec::with_capacity(groups.len());
     for g in groups {
-        if total_argument(g, &ls, None) {
-            let idx = l_keys.iter().position(|k| k == g).unwrap_or_else(|| {
-                l_keys.push(g.clone());
-                l_keys.len() - 1
-            });
-            group_origins.push(GroupOrigin::Left(idx));
-        } else if total_argument(g, &rs, None) {
-            let idx = r_keys.iter().position(|k| k == g).unwrap_or_else(|| {
-                r_keys.push(g.clone());
-                r_keys.len() - 1
-            });
-            group_origins.push(GroupOrigin::Right(idx));
-        } else {
-            return Ok(None);
+        match classify_split_side(g, join_type, &ls, &rs) {
+            Some(true) => {
+                let idx = l_keys.iter().position(|k| k == g).unwrap_or_else(|| {
+                    l_keys.push(g.clone());
+                    l_keys.len() - 1
+                });
+                group_origins.push(GroupOrigin::Left(idx));
+            }
+            Some(false) => {
+                let idx = r_keys.iter().position(|k| k == g).unwrap_or_else(|| {
+                    r_keys.push(g.clone());
+                    r_keys.len() - 1
+                });
+                group_origins.push(GroupOrigin::Right(idx));
+            }
+            None => return Ok(None),
         }
     }
 
@@ -1525,16 +1617,18 @@ pub(super) fn try_dual_side_split(
             }
             AggFunc::Count if inputs.len() == 1 => {
                 let arg = &inputs[0];
-                if total_argument(arg, &ls, None) {
-                    let idx = l_aggs.len() - 1;
-                    l_aggs.push(agg_expr(AggFunc::Count, vec![arg.clone()], DataType::Int64));
-                    split_aggs.push(SplitAgg::LeftCount(idx));
-                } else if total_argument(arg, &rs, None) {
-                    let idx = r_aggs.len() - 1;
-                    r_aggs.push(agg_expr(AggFunc::Count, vec![arg.clone()], DataType::Int64));
-                    split_aggs.push(SplitAgg::RightCount(idx));
-                } else {
-                    return Ok(None);
+                match classify_split_side(arg, join_type, &ls, &rs) {
+                    Some(true) => {
+                        let idx = l_aggs.len() - 1;
+                        l_aggs.push(agg_expr(AggFunc::Count, vec![arg.clone()], DataType::Int64));
+                        split_aggs.push(SplitAgg::LeftCount(idx));
+                    }
+                    Some(false) => {
+                        let idx = r_aggs.len() - 1;
+                        r_aggs.push(agg_expr(AggFunc::Count, vec![arg.clone()], DataType::Int64));
+                        split_aggs.push(SplitAgg::RightCount(idx));
+                    }
+                    None => return Ok(None),
                 }
             }
             AggFunc::Sum if inputs.len() == 1 => {
@@ -1545,30 +1639,34 @@ pub(super) fn try_dual_side_split(
                     return Ok(None);
                 }
                 let arg = &inputs[0];
-                if total_argument(arg, &ls, None) {
-                    let idx = l_aggs.len() - 1;
-                    l_aggs.push(agg_expr(AggFunc::Sum, vec![arg.clone()], data_type.clone()));
-                    split_aggs.push(SplitAgg::LeftSum(idx, data_type.clone()));
-                } else if total_argument(arg, &rs, None) {
-                    let idx = r_aggs.len() - 1;
-                    r_aggs.push(agg_expr(AggFunc::Sum, vec![arg.clone()], data_type.clone()));
-                    split_aggs.push(SplitAgg::RightSum(idx, data_type.clone()));
-                } else {
-                    return Ok(None);
+                match classify_split_side(arg, join_type, &ls, &rs) {
+                    Some(true) => {
+                        let idx = l_aggs.len() - 1;
+                        l_aggs.push(agg_expr(AggFunc::Sum, vec![arg.clone()], data_type.clone()));
+                        split_aggs.push(SplitAgg::LeftSum(idx, data_type.clone()));
+                    }
+                    Some(false) => {
+                        let idx = r_aggs.len() - 1;
+                        r_aggs.push(agg_expr(AggFunc::Sum, vec![arg.clone()], data_type.clone()));
+                        split_aggs.push(SplitAgg::RightSum(idx, data_type.clone()));
+                    }
+                    None => return Ok(None),
                 }
             }
             AggFunc::Min | AggFunc::Max if inputs.len() == 1 => {
                 let arg = &inputs[0];
-                if total_argument(arg, &ls, None) {
-                    let idx = l_aggs.len() - 1;
-                    l_aggs.push(agg_expr(*func, vec![arg.clone()], data_type.clone()));
-                    split_aggs.push(SplitAgg::LeftMinMax(*func, idx));
-                } else if total_argument(arg, &rs, None) {
-                    let idx = r_aggs.len() - 1;
-                    r_aggs.push(agg_expr(*func, vec![arg.clone()], data_type.clone()));
-                    split_aggs.push(SplitAgg::RightMinMax(*func, idx));
-                } else {
-                    return Ok(None);
+                match classify_split_side(arg, join_type, &ls, &rs) {
+                    Some(true) => {
+                        let idx = l_aggs.len() - 1;
+                        l_aggs.push(agg_expr(*func, vec![arg.clone()], data_type.clone()));
+                        split_aggs.push(SplitAgg::LeftMinMax(*func, idx));
+                    }
+                    Some(false) => {
+                        let idx = r_aggs.len() - 1;
+                        r_aggs.push(agg_expr(*func, vec![arg.clone()], data_type.clone()));
+                        split_aggs.push(SplitAgg::RightMinMax(*func, idx));
+                    }
+                    None => return Ok(None),
                 }
             }
             _ => return Ok(None),

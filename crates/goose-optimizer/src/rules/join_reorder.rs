@@ -136,13 +136,13 @@ pub(crate) mod types {
         pub model: FactorModel,
         // Retain only inputs to an accepted pricing adjustment when verbose output is requested.
         pub inputs: Vec<(String, String, Estimate<u64>, Estimate<u64>)>,
-        pub pair: usize,
+        pub pair: u64,
         pub factor: f64,
         pub edge: FanoutEdge,
     }
 
     pub struct PairRisk {
-        pub pair: usize,
+        pub pair: u64,
         pub input_base: f64,
         pub estimate: JoinEstimate,
         // Present only for a single column pair with an independent path in the component.
@@ -2614,9 +2614,9 @@ pub(crate) fn bare_column_id(expr: &Expr) -> Option<ColumnId> {
 /// Returns `true` when `set` contains an alternative path between `pf.left_leaf` and
 /// `pf.right_leaf` that constrains both endpoints on columns distinct from the single M:N key
 /// `(ki, kj)` — i.e., a true multi-key join cycle rather than a redundant equivalence triangle.
-fn has_independent_cycle(set: usize, pf: &FanoutEdge, edges: &[EquiEdge]) -> bool {
-    let mut visited = 1usize << pf.left_leaf;
-    let target = 1usize << pf.right_leaf;
+fn has_independent_cycle(set: u64, pf: &FanoutEdge, edges: &[EquiEdge]) -> bool {
+    let mut visited = 1u64 << pf.left_leaf;
+    let target = 1u64 << pf.right_leaf;
     let mut changed = true;
     while changed {
         changed = false;
@@ -2626,7 +2626,7 @@ fn has_independent_cycle(set: usize, pf: &FanoutEdge, edges: &[EquiEdge]) -> boo
             {
                 continue;
             }
-            if set & (1 << e.left_leaf) == 0 || set & (1 << e.right_leaf) == 0 {
+            if set & (1u64 << e.left_leaf) == 0 || set & (1u64 << e.right_leaf) == 0 {
                 continue;
             }
             if let Some((ki, kj)) = pf.fanout_key_cols {
@@ -2644,11 +2644,12 @@ fn has_independent_cycle(set: usize, pf: &FanoutEdge, edges: &[EquiEdge]) -> boo
                     continue;
                 }
             }
-            if visited & (1 << e.left_leaf) != 0 && visited & (1 << e.right_leaf) == 0 {
-                visited |= 1 << e.right_leaf;
+            if visited & (1u64 << e.left_leaf) != 0 && visited & (1u64 << e.right_leaf) == 0 {
+                visited |= 1u64 << e.right_leaf;
                 changed = true;
-            } else if visited & (1 << e.right_leaf) != 0 && visited & (1 << e.left_leaf) == 0 {
-                visited |= 1 << e.left_leaf;
+            } else if visited & (1u64 << e.right_leaf) != 0 && visited & (1u64 << e.left_leaf) == 0
+            {
+                visited |= 1u64 << e.left_leaf;
                 changed = true;
             }
         }
@@ -2828,11 +2829,11 @@ fn price_join_pairs(
                     _ => None,
                 };
                 risks.push(PairRisk {
-                    pair: (1 << i) | (1 << j),
+                    pair: (1u64 << i) | (1u64 << j),
                     input_base: ei.base_rows.max(ej.base_rows).max(1.),
                     estimate,
                     cycle_edge: cycle_edge
-                        .filter(|edge| has_independent_cycle(usize::MAX, edge, edges)),
+                        .filter(|edge| has_independent_cycle(u64::MAX, edge, edges)),
                 });
                 return None;
             }
@@ -2922,7 +2923,7 @@ fn price_join_pairs(
             };
             let (factor, model, fanout_key_cols) = measured.or_else(unique_side_bound)?;
             Some(PairFactor {
-                pair: (1 << i) | (1 << j),
+                pair: (1u64 << i) | (1u64 << j),
                 factor,
                 model,
                 inputs,
@@ -3014,9 +3015,10 @@ pub(crate) fn price_subsets_with_residuals(
             .count();
         let extra = internal.saturating_sub(set.count_ones() as usize - 1);
         let mut priced_keys = 0;
+        let set_u64 = set as u64;
         for pf in &pricing.factors {
-            if set & pf.pair == pf.pair {
-                if pf.factor > 1.0 && extra > 0 && has_independent_cycle(set, &pf.edge, edges) {
+            if set_u64 & pf.pair == pf.pair {
+                if pf.factor > 1.0 && extra > 0 && has_independent_cycle(set_u64, &pf.edge, edges) {
                     continue;
                 }
                 sel *= pf.factor;
@@ -3056,14 +3058,14 @@ pub(crate) fn price_subsets_with_residuals(
         // smaller partner. A risk on the smaller partner's other key then
         // describes that pair's population, not every row of the larger input.
         closed_pairs.clear();
-        let mut constrained_inputs = 0;
+        let mut constrained_inputs = 0u64;
         if extra > 0 {
             for risk in &pricing.risks {
-                if set & risk.pair == risk.pair
+                if set_u64 & risk.pair == risk.pair
                     && risk
                         .cycle_edge
                         .as_ref()
-                        .is_some_and(|edge| has_independent_cycle(set, edge, edges))
+                        .is_some_and(|edge| has_independent_cycle(set_u64, edge, edges))
                 {
                     closed_pairs.push(risk.pair);
                     if risk.input_base == base {
@@ -3075,7 +3077,7 @@ pub(crate) fn price_subsets_with_residuals(
         rows[set] = pricing
             .risks
             .iter()
-            .filter(|risk| set & risk.pair == risk.pair && !closed_pairs.contains(&risk.pair))
+            .filter(|risk| set_u64 & risk.pair == risk.pair && !closed_pairs.contains(&risk.pair))
             .fold(point, |largest, risk| {
                 let basis = if risk.pair & constrained_inputs != 0 {
                     point * (risk.input_base / base)
