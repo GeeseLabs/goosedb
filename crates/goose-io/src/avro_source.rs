@@ -49,7 +49,7 @@ const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 256 * 1024 * 1024;
 const MAX_SCHEMA_DEPTH: usize = 64;
 const MAX_ZERO_WIDTH_RECORDS_PER_BLOCK: u64 = 1_048_576;
 const MAX_ZERO_WIDTH_RECORDS_PER_FILE: u64 = 4_194_304;
-const MAX_JSON_ZERO_WIDTH_ITEMS: usize = 65_536;
+const MAX_JSON_ZERO_WIDTH_ITEMS_PER_BLOCK: usize = 1_048_576;
 
 #[derive(Debug, Clone)]
 enum AvroCodec {
@@ -640,6 +640,7 @@ fn format_decimal_i128(unscaled: i128, scale: i8) -> String {
 fn decode_json_value(
     cur: &mut ByteCursor<'_>,
     ty: &AvroType,
+    zero_width_budget: &mut usize,
 ) -> exn::Result<serde_json::Value, IoError> {
     Ok(match ty {
         AvroType::Null => serde_json::Value::Null,
@@ -708,19 +709,20 @@ fn decode_json_value(
                     count as u64
                 };
                 if zero_width_elem {
-                    let max_allowed = MAX_JSON_ZERO_WIDTH_ITEMS as u64;
-                    if n > max_allowed || (items.len() as u64).saturating_add(n) > max_allowed {
+                    let Some(c) = usize::try_from(n).ok().filter(|&c| c <= *zero_width_budget)
+                    else {
                         exn::bail!(IoError::data_corruption(format!(
-                            "Avro zero-width array exceeds maximum item count ({MAX_JSON_ZERO_WIDTH_ITEMS})"
+                            "Avro zero-width array elements exceed block budget ({MAX_JSON_ZERO_WIDTH_ITEMS_PER_BLOCK})"
                         )));
-                    }
+                    };
+                    *zero_width_budget -= c;
                 } else if n > cur.remaining() as u64 {
                     exn::bail!(IoError::data_corruption(
                         "Avro array item count exceeds remaining input bytes"
                     ));
                 }
                 for _ in 0..n {
-                    items.push(decode_json_value(cur, elem)?);
+                    items.push(decode_json_value(cur, elem, zero_width_budget)?);
                 }
             }
             serde_json::Value::Array(items)
@@ -750,7 +752,7 @@ fn decode_json_value(
                 }
                 for _ in 0..n {
                     let k = cur.read_string()?;
-                    let v = decode_json_value(cur, val_ty)?;
+                    let v = decode_json_value(cur, val_ty, zero_width_budget)?;
                     map.insert(k, v);
                 }
             }
@@ -759,7 +761,7 @@ fn decode_json_value(
         AvroType::Record { fields } => {
             let mut map = serde_json::Map::new();
             for field in fields {
-                let v = decode_json_value(cur, &field.ty)?;
+                let v = decode_json_value(cur, &field.ty, zero_width_budget)?;
                 map.insert(field.name.clone(), v);
             }
             serde_json::Value::Object(map)
@@ -769,7 +771,7 @@ fn decode_json_value(
             let branch = branches.get(idx).ok_or_else(|| {
                 IoError::data_corruption(format!("Avro union branch index {idx} out of range"))
             })?;
-            decode_json_value(cur, branch)?
+            decode_json_value(cur, branch, zero_width_budget)?
         }
     })
 }
@@ -778,6 +780,7 @@ fn decode_scalar(
     cur: &mut ByteCursor<'_>,
     ty: &AvroType,
     target_dt: &DataType,
+    zero_width_budget: &mut usize,
 ) -> exn::Result<ScalarValue, IoError> {
     if let AvroType::Union(branches) = ty
         && branches.len() == 2
@@ -790,7 +793,7 @@ fn decode_scalar(
         if matches!(branch, AvroType::Null) {
             return Ok(ScalarValue::Null(target_dt.clone()));
         }
-        return decode_scalar(cur, branch, target_dt);
+        return decode_scalar(cur, branch, target_dt, zero_width_budget);
     }
 
     Ok(match ty {
@@ -838,7 +841,7 @@ fn decode_scalar(
             ScalarValue::Utf8(sym.clone())
         }
         AvroType::Array(_) | AvroType::Map(_) | AvroType::Record { .. } | AvroType::Union(_) => {
-            let json = decode_json_value(cur, ty)?;
+            let json = decode_json_value(cur, ty, zero_width_budget)?;
             let raw = serde_json::to_string(&json).map_err(|e| {
                 IoError::data_corruption(format!("Failed to serialize Avro complex value: {e}"))
             })?;
@@ -1069,14 +1072,21 @@ impl AvroTableSource {
                 ));
             }
             let mut block_cur = ByteCursor::new(&raw_block);
+            let mut zero_width_budget = MAX_JSON_ZERO_WIDTH_ITEMS_PER_BLOCK;
             for _ in 0..record_count {
                 for (avro_idx, field) in header.fields.iter().enumerate() {
                     if let Some((out_pos, ref target_dt)) = file_field_to_out[avro_idx] {
-                        let val = decode_scalar(&mut block_cur, &field.ty, target_dt)?;
+                        let val = decode_scalar(
+                            &mut block_cur,
+                            &field.ty,
+                            target_dt,
+                            &mut zero_width_budget,
+                        )?;
                         columns[out_pos].push(val);
                     } else {
                         let (dt, _) = field.ty.to_goose_type();
-                        let _ = decode_scalar(&mut block_cur, &field.ty, &dt)?;
+                        let _ =
+                            decode_scalar(&mut block_cur, &field.ty, &dt, &mut zero_width_budget)?;
                     }
                 }
                 for (out_pos, &schema_idx) in out_indices.iter().enumerate() {

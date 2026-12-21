@@ -331,6 +331,31 @@ fn avro_ocf_rejects_corrupt_magic_sync_crc_and_amplification() {
         let (morsels, _) = src.plan_morsels(None, &[], 16).unwrap();
         assert!(src.read_morsel(&morsels[0], 16).is_err(), "{fname}");
     }
+
+    // 7. Nested array<array<null>> amplification across block-shared zero-width budget
+    let nested_zw_schema = r#"{"type":"record","name":"r","fields":[{"name":"a","type":{"type":"array","items":{"type":"array","items":"null"}}}]}"#;
+    let mut nested_block = Vec::new();
+    write_zigzag(&mut nested_block, 20);
+    for _ in 0..20 {
+        write_zigzag(&mut nested_block, 65_536);
+        write_zigzag(&mut nested_block, 0);
+    }
+    write_zigzag(&mut nested_block, 0);
+    let nested_path = dir.path().join("nested_zw_arr.avro");
+    std::fs::write(
+        &nested_path,
+        build_ocf(nested_zw_schema, "null", &[(1, nested_block)]),
+    )
+    .unwrap();
+    let src = AvroTableSource::open_locations(
+        "nested_zw_arr",
+        vec![nested_path.to_string_lossy().into_owned()],
+        StorageCredentials::default(),
+        false,
+    )
+    .unwrap();
+    let (morsels, _) = src.plan_morsels(None, &[], 16).unwrap();
+    assert!(src.read_morsel(&morsels[0], 16).is_err());
 }
 
 #[test]
