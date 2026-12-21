@@ -394,17 +394,10 @@ impl SqlBinder<'_> {
             } => {
                 let bound_type = bind_data_type(data_type)?;
                 let bound_expr = self.lower_expr(inner, scope, aliases)?;
-                if data_type.name.as_str() == "JSON" {
-                    Ok(UntypedExpr::JsonCast {
-                        expr: Box::new(bound_expr),
-                        try_cast: false,
-                    })
-                } else {
-                    Ok(UntypedExpr::Cast {
-                        expr: Box::new(bound_expr),
-                        data_type: bound_type,
-                    })
-                }
+                Ok(UntypedExpr::Cast {
+                    expr: Box::new(bound_expr),
+                    data_type: bound_type,
+                })
             }
             ExprKind::Cast {
                 expr: inner,
@@ -414,17 +407,10 @@ impl SqlBinder<'_> {
             } => {
                 let bound_type = bind_data_type(data_type)?;
                 let bound_expr = self.lower_expr(inner, scope, aliases)?;
-                if data_type.name.as_str() == "JSON" {
-                    Ok(UntypedExpr::JsonCast {
-                        expr: Box::new(bound_expr),
-                        try_cast: true,
-                    })
-                } else {
-                    Ok(UntypedExpr::TryCast {
-                        expr: Box::new(bound_expr),
-                        data_type: bound_type,
-                    })
-                }
+                Ok(UntypedExpr::TryCast {
+                    expr: Box::new(bound_expr),
+                    data_type: bound_type,
+                })
             }
             ExprKind::AtTimeZone {
                 timestamp,
@@ -612,29 +598,6 @@ impl SqlBinder<'_> {
                     self.lower_type_operand(right, scope, aliases)?,
                 ],
             }),
-            BinaryOperator::Arrow | BinaryOperator::LongArrow => {
-                let l = self.lower_expr(left, scope, aliases)?;
-                let r = self.lower_expr(right, scope, aliases)?;
-                let is_str = matches!(op, BinaryOperator::LongArrow);
-                let is_path_or_index = matches!(
-                    &r,
-                    UntypedExpr::Literal(ScalarValue::Int32(_) | ScalarValue::Int64(_))
-                ) || matches!(
-                    &r,
-                    UntypedExpr::Literal(ScalarValue::Utf8(s))
-                        if s == "$" || s.starts_with("$.") || s.starts_with("$[")
-                );
-                let func = match (is_str, is_path_or_index) {
-                    (false, false) => ScalarFunc::VariantGetField,
-                    (false, true) => ScalarFunc::VariantGet,
-                    (true, false) => ScalarFunc::VariantGetFieldStr,
-                    (true, true) => ScalarFunc::VariantGetStr,
-                };
-                Ok(UntypedExpr::ScalarFunction {
-                    func,
-                    args: vec![l, r],
-                })
-            }
             _ => {
                 let l = self.lower_type_operand(left, scope, aliases)?;
                 let r = self.lower_type_operand(right, scope, aliases)?;
@@ -708,20 +671,6 @@ impl SqlBinder<'_> {
                     cur = UntypedExpr::ScalarFunction {
                         func: ScalarFunc::ArraySlice,
                         args: vec![cur, bound(lower_bound, 1)?, bound(upper_bound, i64::MAX)?],
-                    };
-                }
-                ast::AccessExpr::Dot(dot_expr) => {
-                    let ExprKind::Identifier(id) = &dot_expr.kind else {
-                        exn::bail!(SqlError::invalid_sql(
-                            "Expected an identifier after the dot"
-                        ));
-                    };
-                    cur = UntypedExpr::ScalarFunction {
-                        func: ScalarFunc::VariantGetField,
-                        args: vec![
-                            cur,
-                            UntypedExpr::Literal(ScalarValue::Utf8(id.value.clone())),
-                        ],
                     };
                 }
                 _ => {
@@ -1101,7 +1050,7 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
         "USMALLINT" | "UINT16" => D::UInt16,
         "UINT" | "UINTEGER" | "UINT32" => D::UInt32,
         "UBIGINT" | "UINT64" => D::UInt64,
-        "BINARY" | "VARBINARY" | "BYTEA" | "BLOB" => D::Binary,
+        "BINARY" | "VARBINARY" => D::Binary,
         "FLOAT" => match dt.precision {
             Some(1..=24) => D::Float32,
             None | Some(25..=53) => D::Float64,
@@ -1132,7 +1081,7 @@ pub(super) fn bind_data_type(dt: &ast::DataType) -> exn::Result<DataType, SqlErr
         "VARCHAR" | "CHAR" | "CHARACTER" | "CHARACTER VARYING" | "TEXT" | "STRING" => D::Utf8,
         "DATE" => D::Date32,
         "TIMESTAMP" | "TIMESTAMPTZ" => bind_timestamp_type(dt)?,
-        "JSON" | "VARIANT" => D::Variant,
+        "VARIANT" => D::Variant,
         _ => return Err(SqlError::invalid_sql(format!("Unsupported SQL type: {dt}")).into()),
     })
 }

@@ -26,7 +26,7 @@ fn show_catalogs_and_schemas() {
     for (sql, expected) in [
         ("SHOW SCHEMAS", None),
         ("SHOW SCHEMAS IN Sample", Some("sample")),
-        ("SHOW NAMESPACES FROM demo", Some("demo")),
+        ("SHOW SCHEMAS FROM demo", Some("demo")),
     ] {
         let Some(ContextStatement::ShowSchemas { database }) = parse_context_sql(sql).unwrap()
         else {
@@ -35,8 +35,17 @@ fn show_catalogs_and_schemas() {
         assert_eq!(database.as_deref(), expected);
         validate_read_only_sql(sql).unwrap();
     }
-    assert!(parse_context_sql("SHOW SCHEMAS FROM").is_err());
-    assert!(parse_context_sql("SHOW SCHEMAS IN a.b").is_err());
+    for rejected in [
+        "SHOW DATABASES",
+        "SHOW NAMESPACES",
+        "SHOW NAMESPACES FROM demo",
+        "SHOW SCHEMAS FROM",
+        "SHOW SCHEMAS IN a.b",
+        "OPTIMIZE DATABASE",
+        "OPTIMIZE DATABASE main",
+    ] {
+        assert!(validate_read_only_sql(rejected).is_err(), "{rejected}");
+    }
 }
 
 #[test]

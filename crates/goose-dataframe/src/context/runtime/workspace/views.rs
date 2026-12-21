@@ -450,6 +450,11 @@ impl SessionContext {
         if let Some(view) = self.runtime.temp_views.get(name) {
             return Some(&view.schema);
         }
+        if let Some(leaf) = self.memory_relation_leaf(name)
+            && let Some(view) = self.runtime.temp_views.get(leaf)
+        {
+            return Some(&view.schema);
+        }
         self.workspace_view_schema(name)
     }
 
@@ -458,7 +463,15 @@ impl SessionContext {
         if self.registered_source(name).is_some() || self.runtime.temp_views.contains_key(name) {
             return None;
         }
-        Some(&self.runtime.bound.as_ref()?.views.get(name)?.schema)
+        let views = &self.runtime.bound.as_ref()?.views;
+        if let Some(view) = views.get(name) {
+            return Some(&view.schema);
+        }
+        let leaf = self.memory_relation_leaf(name)?;
+        if self.runtime.temp_views.contains_key(leaf) {
+            return None;
+        }
+        Some(&views.get(leaf)?.schema)
     }
 
     pub(in crate::context) fn expand_workspace_views(
@@ -471,14 +484,32 @@ impl SessionContext {
         };
         let body = plan;
         let mut pending = body.referenced_tables();
-        let mut needed = BTreeMap::new();
+        let mut needed: BTreeMap<u64, (String, _, Vec<String>)> = BTreeMap::new();
         while let Some(name) = pending.pop() {
-            if self.registered_source(&name).is_none()
-                && !self.runtime.temp_views.contains_key(&name)
-                && let Some(view) = workspace.views.get(&name)
-                && needed.insert(view.id, (name, view)).is_none()
+            let lookup = if workspace.views.contains_key(&name) {
+                name.as_str()
+            } else if let Some(leaf) = self.memory_relation_leaf(&name)
+                && workspace.views.contains_key(leaf)
             {
-                pending.extend(view.dependencies.keys().cloned());
+                leaf
+            } else {
+                continue;
+            };
+            if self.registered_source(&name).is_none()
+                && !self.runtime.temp_views.contains_key(lookup)
+                && let Some(view) = workspace.views.get(lookup)
+            {
+                match needed.entry(view.id) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert((lookup.to_owned(), view, vec![name]));
+                        pending.extend(view.dependencies.keys().cloned());
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        if !slot.get().2.contains(&name) {
+                            slot.get_mut().2.push(name);
+                        }
+                    }
+                }
             }
         }
         if needed.is_empty() {
@@ -488,9 +519,13 @@ impl SessionContext {
         // Resolve dependencies first so every reference uses the current definition's IDs.
         let mut resolved = BTreeMap::new();
         let mut defs = Vec::with_capacity(needed.len());
-        for (id, (name, view)) in needed {
-            let plan = replace_scans(self.current_view_plan(&name, view, binder)?, &resolved);
-            resolved.insert(name, (id, plan.schema()));
+        for (id, (canonical, view, aliases)) in needed {
+            let plan = replace_scans(self.current_view_plan(&canonical, view, binder)?, &resolved);
+            let schema = plan.schema();
+            for alias in aliases {
+                resolved.insert(alias, (id, schema.clone()));
+            }
+            resolved.entry(canonical).or_insert((id, schema));
             defs.push(CteDef {
                 id,
                 plan,

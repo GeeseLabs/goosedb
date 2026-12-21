@@ -505,7 +505,7 @@ pub(super) fn ty(i: Grammar<'_>) -> Parsed<'_, DataType> {
     let decimal = matches!(name.as_str(), "DECIMAL" | "DEC" | "NUMERIC");
     let integer = matches!(
         name.as_str(),
-        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT"
+        "TINYINT" | "SMALLINT" | "INT" | "INTEGER" | "BIGINT"
     );
     let single_precision = matches!(
         name.as_str(),

@@ -44,9 +44,9 @@ NATURAL JOIN (SELECT 1 AS "A", 2 AS "a") r
 1 2
 
 query IIT
-SELECT CAST(date_parse(column1, '%Y/%m/%d') AS BIGINT),
+SELECT CAST(strptime(column1, '%Y/%m/%d') AS BIGINT),
        CAST(from_unixtime(column2) AS BIGINT),
-       VARIANT_GET_STR(column3, '$.answer')
+       CAST(JSON_EXTRACT(column3, '$.answer') AS VARCHAR)
 FROM (VALUES ('1970/01/01', 1, '{"answer":2}'))
 ----
 0 1000000 2
@@ -65,29 +65,17 @@ SELECT 5 AS "Key", 2 AS "key" ORDER BY "Key"
 
 # Date/time functions retain microsecond precision and their own format directives.
 query III
-SELECT CAST(date_parse('2024-02-29 11:59:59.123456 PM', '%Y-%m-%d %h:%i:%S.%f %p') AS BIGINT),
+SELECT CAST(strptime('2024-02-29 11:59:59.123456 PM', '%Y-%m-%d %I:%M:%S.%f %p') AS BIGINT),
        CAST(from_unixtime(1709251199) AS BIGINT),
        CAST(from_unixtime(-0.0000005) AS BIGINT)
 ----
 1709251199123456 1709251199000000 -1
 
-query I
-SELECT CAST(date_parse('2/3', '%c/%e') AS BIGINT)
-----
-2851200000000
-
-query III
-SELECT CAST(date_parse('00:00:01', '%T') AS BIGINT),
-       CAST(date_parse('Jan|january Thu/THURSDAY 01 1970 12:00:02 AM', '%b|%M %a/%W %d %Y %r') AS BIGINT),
-       CAST(date_parse('2020-W53 Sun', '%x-W%v %a') AS BIGINT)
-----
-1000000 2000000 1609632000000000
+statement error InvalidSql Unsupported SQL function: DATE_PARSE
+SELECT date_parse('2024-02-29', '%Y-%m-%d')
 
 statement error InvalidSql
-SELECT date_parse('2021-W53 Sun', '%x-W%v %a')
-
-statement error InvalidSql
-SELECT date_parse('2024-02-30', '%Y-%m-%d')
+SELECT strptime('2024-02-30', '%Y-%m-%d')
 
 statement error InvalidSql
 SELECT from_unixtime()
@@ -131,20 +119,6 @@ SELECT CAST(from_unixtime(CAST(-1 AS TINYINT)) AS BIGINT),
 ----
 -1000000 -1 1234568 -1
 
-# Invariant: named calendar fields, fractional seconds and literal percent retain the DATE_PARSE dialect.
-query I
-SELECT CAST(date_parse(s, fmt) AS BIGINT) FROM (VALUES
-  (1, '00:00:00', '%T'),
-  (2, 'Thu Jan 1 70 12:00:00 AM%', '%a %b %e %y %r%%'),
-  (3, 'thursday January 1 1970 0:00:00.123456789', '%W %M %d %Y %k:%i:%S.%f'),
-  (4, '1970 1 Thu', '%x %v %a')
-) t(id,s,fmt) ORDER BY id
-----
-0
-0
-123456
-0
-
 # Invariant: invalid day, weekday, time or incomplete ISO week fields cannot produce a timestamp.
 query I
 SELECT COUNT(TRY_STRPTIME(s,fmt)) FROM (VALUES
@@ -154,50 +128,50 @@ SELECT COUNT(TRY_STRPTIME(s,fmt)) FROM (VALUES
 ----
 0
 
-# JSON_EXTRACT_SCALAR is removed; JSON_EXTRACT and VARIANT_GET_STR cover extraction.
+# JSON_EXTRACT_SCALAR is removed; JSON_EXTRACT covers extraction.
 statement error InvalidSql Unsupported SQL function: JSON_EXTRACT_SCALAR
 SELECT json_extract_scalar('{"a.b":[17]}', '$[''a.b''][0]')
 
 query TTTT
-SELECT VARIANT_GET_STR('{"a.b":[17]}', '$[''a.b''][0]'),
+SELECT CAST(JSON_EXTRACT('{"a.b":[17]}', '$[''a.b''][0]') AS VARCHAR),
        TO_JSON(JSON_EXTRACT('{"a":["x"]}', '$.a')),
-       VARIANT_GET_STR('{"a":null}', '$.a'),
-       VARIANT_GET_STR('{"a":true}', '$.a')
+       CAST(JSON_EXTRACT('{"a":null}', '$.a') AS VARCHAR),
+       CAST(JSON_EXTRACT('{"a":true}', '$.a') AS VARCHAR)
 ----
 17 ["x"] NULL true
 
 query TT
-SELECT VARIANT_GET_STR(parse_json('{"a":"v"}'), '$.a'),
-       CASE WHEN column2 THEN VARIANT_GET_STR(column1, '$.x') ELSE 'skip' END
+SELECT CAST(JSON_EXTRACT(parse_json('{"a":"v"}'), '$.a') AS VARCHAR),
+       CASE WHEN column2 THEN CAST(JSON_EXTRACT(column1, '$.x') AS VARCHAR) ELSE 'skip' END
 FROM (VALUES ('broken', false))
 ----
 v skip
 
 query TTT
-SELECT VARIANT_GET_STR('{"a.b":17}', '$["a.b"]'),
-       VARIANT_GET_STR('{"a\"b":23}', '$["a\"b"]'),
-       VARIANT_GET_STR('{"a":1}', NULL)
+SELECT CAST(JSON_EXTRACT('{"a.b":17}', '$["a.b"]') AS VARCHAR),
+       CAST(JSON_EXTRACT('{"a\"b":23}', '$["a\"b"]') AS VARCHAR),
+       CAST(JSON_EXTRACT('{"a":1}', NULL) AS VARCHAR)
 ----
 17 23 NULL
 
 statement error InvalidSql
-SELECT VARIANT_GET_STR('{"a":1}', '$["a"]junk')
+SELECT JSON_EXTRACT('{"a":1}', '$["a"]junk')
 
 statement error InvalidSql
 SELECT JSON_EXTRACT('{"a":1,}', '$.a')
 
 query III
-SELECT approx_distinct(column1), approx_distinct(column1, 0.26),
-       approx_distinct(column1, 0.0040625)
+SELECT approx_count_distinct(column1), approx_count_distinct(column1, 0.26),
+       approx_count_distinct(column1, 0.0040625)
 FROM (VALUES (1), (1), (2), (3), (NULL))
 ----
 3 3 3
 
 statement error InvalidSql Approximate distinct error
-SELECT approx_distinct(column1, 0.003) FROM (VALUES (1))
+SELECT approx_count_distinct(column1, 0.003) FROM (VALUES (1))
 
 statement error InvalidSql Approximate distinct error
-SELECT approx_distinct(column1, column2) FROM (VALUES (1, 0.1))
+SELECT approx_count_distinct(column1, column2) FROM (VALUES (1, 0.1))
 
 statement error InvalidSql Configure mounts, settings and defaults in a workspace
 SET tenant = 'other'
@@ -223,7 +197,7 @@ SELECT 'Hello' ~ '^He', 'Hello' ~* '^he', 'Hello' !~ '^he', 'Hello' !~* '^he', r
 true true true false bC
 
 query TTTTT
-SELECT to_json(string_split('a,,b', ',')), to_json(str_split('🙂é', '')), typeof(cast(null as bigint)), typeof(string_to_array(null, ',')), typeof(count(*))
+SELECT to_json(string_split('a,,b', ',')), to_json(string_split('🙂é', '')), typeof(cast(null as bigint)), typeof(string_split(null, ',')), typeof(count(*))
 ----
 ["a","","b"] ["🙂","é"] Int64 Variant Int64
 
@@ -240,21 +214,16 @@ SELECT generate_series(-9223372036854775807, 9223372036854775807)
 
 query TTT
 SELECT strftime(date_bin(INTERVAL '15 minutes', TIMESTAMP '1969-12-31 23:58:03', TIMESTAMP '1970-01-01 00:02:00'), '%H:%M:%S'),
-       strftime(time_bucket(INTERVAL '2 hours', TIMESTAMP '2000-01-03 03:45:01'), '%H:%M:%S'),
+       strftime(date_bin(INTERVAL '2 hours', TIMESTAMP '2000-01-03 03:45:01'), '%H:%M:%S'),
        strftime(INTERVAL '3 seconds' + TIMESTAMP '2000-01-03 03:45:01', '%H:%M:%S')
 ----
 23:47:00 02:00:00 03:45:04
-
-query T
-SELECT time_bucket(INTERVAL '1 month', DATE '2024-02-15', DATE '2024-01-31')
-----
-2024-01-31
 
 statement error
 SELECT date_bin(INTERVAL '1 month', current_timestamp, current_timestamp)
 
 statement error
-SELECT time_bucket(INTERVAL '0 minutes', current_timestamp)
+SELECT date_bin(INTERVAL '0 minutes', current_timestamp)
 
 query TTT
 SELECT strftime(TIMESTAMP '2000-01-01 00:00:00' + INTERVAL '1 hour 2 minutes 3.25 seconds', '%H:%M:%S.%f'),
@@ -264,11 +233,11 @@ SELECT strftime(TIMESTAMP '2000-01-01 00:00:00' + INTERVAL '1 hour 2 minutes 3.2
 01:02:03.250000 02:00 01:30
 
 statement error
-SELECT time_bucket(INTERVAL '0.00000001 seconds', current_timestamp)
+SELECT date_bin(INTERVAL '0.00000001 seconds', current_timestamp)
 
 query TTTT
 SELECT strftime(date_bin(INTERVAL '7 days', DATE '1970-01-07'), '%Y-%m-%d'),
-       strftime(time_bucket(INTERVAL '1 day', DATE '2024-03-01', TIMESTAMP '1970-01-01 12:30:00'), '%Y-%m-%d %H:%M'),
+       strftime(date_bin(INTERVAL '1 day', DATE '2024-03-01', TIMESTAMP '1970-01-01 12:30:00'), '%Y-%m-%d %H:%M'),
        DATE '2024-01-31' + INTERVAL '1 month 2 days',
        DATE '2024-03-31' - (INTERVAL '1 month' + INTERVAL '2 days')
 ----
@@ -276,7 +245,7 @@ SELECT strftime(date_bin(INTERVAL '7 days', DATE '1970-01-07'), '%Y-%m-%d'),
 
 # Invariant: unselected malformed JSON is skipped.
 query T
-SELECT CASE WHEN id < 6 THEN VARIANT_GET_STR(doc,'$.x') END FROM (VALUES
+SELECT CASE WHEN id < 6 THEN CAST(JSON_EXTRACT(doc,'$.x') AS VARCHAR) END FROM (VALUES
   (1,'{"x":"quoted text"}'),(2,'{"x":null}'),
   (3,'{"x":false}'),(4,'{"missing":0}'),(5,'{"x":17}'),(6,'invalid json')) t(id,doc) ORDER BY id
 ----
@@ -288,7 +257,7 @@ NULL
 NULL
 
 query T
-SELECT VARIANT_GET_STR(parse_json('{"x":[1.25,true]}'),'$.x[0]')
+SELECT CAST(JSON_EXTRACT(parse_json('{"x":[1.25,true]}'),'$.x[0]') AS VARCHAR)
 ----
 1.25
 
@@ -299,8 +268,8 @@ SELECT CASE WHEN NULL IS DISTINCT FROM TRUE = FALSE THEN 1 ELSE 0 END,
 ----
 1 2 1
 
-query TTI
-SELECT PARSE_JSON('[5,6]') ->> 0 + 1, N'naïve', COALESCE(TRY_CAST('bad' AS BIGINT), 9,)
+query ITI
+SELECT CAST(PARSE_JSON('[5,6]')[1] AS BIGINT) + 1, N'naïve', COALESCE(TRY_CAST('bad' AS BIGINT), 9,)
 ----
 6 naïve 9
 

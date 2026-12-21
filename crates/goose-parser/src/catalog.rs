@@ -20,7 +20,6 @@ use super::ddl::SqlOption;
 pub enum OptimizeKind {
     Auto,
     Table,
-    Database,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

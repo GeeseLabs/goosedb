@@ -914,7 +914,7 @@ pub fn blindspot_workloads() -> &'static [WorkloadDef<'static>] {
         },
         WorkloadDef {
             name: "f07_json_parse_extract_keys",
-            sql: "SELECT SUM(LENGTH(COALESCE(VARIANT_GET_STR(json_text, '$.user.tier'), ''))),
+            sql: "SELECT SUM(LENGTH(COALESCE(CAST(JSON_EXTRACT(json_text, '$.user.tier') AS VARCHAR), ''))),
                          SUM(ARRAY_LENGTH(OBJECT_KEYS(PARSE_JSON(json_text))))
                   FROM skew_events",
             spill_workload: false,

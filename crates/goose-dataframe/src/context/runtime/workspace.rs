@@ -352,7 +352,7 @@ impl SessionContext {
             let Some(selected) = &spec.defaults.catalog else {
                 return baseline.is_some_and(|runtime| runtime.database().is_some());
             };
-            let (db, ns) = selected.split_once('.').unwrap_or((selected, "main"));
+            let (db, ns) = selected.split_once('.').unwrap_or((selected, "default"));
             match spec.catalogs.get(db) {
                 Some(CatalogSpec::Sample { dataset, .. }) => {
                     matches!(ns, "main" | "default")

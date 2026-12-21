@@ -556,39 +556,33 @@ impl SqlBinder<'_> {
                 ScalarValue::TimestampMicros(time)
             }));
         }
-        if matches!(fname, "DATE_BIN" | "TIME_BUCKET") {
+        if fname == "DATE_BIN" {
             let [
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(interval)),
                 tail @ ..,
             ] = args_list
             else {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "{fname} requires an INTERVAL as its first argument"
-                )));
+                exn::bail!(SqlError::invalid_sql(
+                    "DATE_BIN requires an INTERVAL as its first argument"
+                ));
             };
             if !(1..=2).contains(&tail.len()) {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "Invalid number of arguments to {fname}"
-                )));
+                exn::bail!(SqlError::invalid_sql(
+                    "Invalid number of arguments to DATE_BIN"
+                ));
             }
             let (unit, count) = self
                 .additive_operand(interval, scope, aliases)?
                 .into_width()
-                .ok_or_else(|| {
-                    SqlError::invalid_sql(format!("{fname} requires an interval width"))
-                })?
+                .ok_or_else(|| SqlError::invalid_sql("DATE_BIN requires an interval width"))?
                 .into_parts()?;
             let mut args = vec![UntypedExpr::Literal(ScalarValue::Utf8(unit)), count];
             args.extend(self.lower_fn_args(tail, scope, aliases)?);
-            if fname == "DATE_BIN" && tail.len() == 1 {
+            if tail.len() == 1 {
                 args.push(UntypedExpr::Literal(ScalarValue::TimestampMicros(0)));
             }
             return Ok(UntypedExpr::ScalarFunction {
-                func: if fname == "DATE_BIN" {
-                    ScalarFunc::DateBin
-                } else {
-                    ScalarFunc::TimeBucket
-                },
+                func: ScalarFunc::DateBin,
                 args,
             });
         }
@@ -756,9 +750,9 @@ fn aggregate_func_kind(name: &str) -> Option<AggFunc> {
         "ARG_MAX" | "MAX_BY" => AggFunc::ArgMax,
         "ARG_MIN" | "MIN_BY" => AggFunc::ArgMin,
         "STRING_AGG" | "LISTAGG" => AggFunc::StringAgg,
-        "ARRAY_AGG" | "LIST" => AggFunc::ArrayAgg,
+        "ARRAY_AGG" => AggFunc::ArrayAgg,
         "JSON_OBJECT_AGG" => AggFunc::JsonObjectAgg,
-        "APPROX_COUNT_DISTINCT" | "APPROX_DISTINCT" => AggFunc::ApproxCountDistinct,
+        "APPROX_COUNT_DISTINCT" => AggFunc::ApproxCountDistinct,
         "APPROX_PERCENTILE" => AggFunc::ApproxPercentile,
         "APPROX_QUANTILES" => AggFunc::ApproxQuantiles,
         "BIT_AND_AGG" => AggFunc::BitAndAgg,
@@ -767,7 +761,7 @@ fn aggregate_func_kind(name: &str) -> Option<AggFunc> {
         "MEDIAN" => AggFunc::Median,
         "MODE" => AggFunc::Mode,
         "PERCENTILE_DISC" => AggFunc::PercentileDisc,
-        "PERCENTILE_CONT" | "QUANTILE_CONT" => AggFunc::PercentileCont,
+        "PERCENTILE_CONT" => AggFunc::PercentileCont,
         _ => return None,
     })
 }
@@ -800,29 +794,25 @@ fn scalar_function_spec(name: &str) -> Option<(ScalarFunc, Option<usize>)> {
     let canonical = match name {
         "INSTR" => "STRPOS",
         "REGEXP_LIKE" => "REGEXP_MATCHES",
-        "STR_SPLIT" | "STRING_TO_ARRAY" => "STRING_SPLIT",
-        "LIST_EXTRACT" => "ARRAY_ELEMENT",
-        "LIST_SLICE" => "ARRAY_SLICE",
         "CEILING" => "CEIL",
         "POW" => "POWER",
         "CHAR_LENGTH" => "LENGTH",
-        "STRLEN" => "OCTET_LENGTH",
         other => other,
     };
     let func = ScalarFunc::from_name(canonical)?;
     let arity = match func {
         // These are internal, removed from public SQL, or handled by dedicated syntax above.
         ExtractYear | Substring | ConcatStrict | Like | Round | ExtractMonth | ExtractDay
-        | SamplePriority | MakeArray | DateBin | TimeBucket | ExtractEpoch | JsonExtractString
-        | JsonExtractScalar => return None,
+        | SamplePriority | MakeArray | DateBin | TimeBucket | ExtractEpoch | DateParse
+        | VariantGet | VariantGetStr | VariantGetField | VariantGetFieldStr | IsNullValue
+        | JsonExtractString | JsonExtractScalar => return None,
         Pi | Random | Uuid | UuidV7 => Some(0),
         FromUnixtime | Upper | Lower | Length | OctetLength | Hex | Unhex | Abs | ParseJson
-        | TryParseJson | ToJson | VariantTypeof | ArrayLength | ObjectKeys | IsNullValue
-        | StripNullValues | JsonValid | ArrayCompact | ArrayDistinct | EpochMs | Md5 | Sha256
-        | Base64Encode | Base64Decode | TryBase64Decode | ZeroIfNull | NullIfZero | Cbrt | Sin
-        | Cos | Tan | Asin | Acos | Atan | Degrees | Radians | IsNan | IsInf => Some(1),
-        DateParse | ArrayElement | MakeMap | NullIf | VariantGet | VariantGetStr
-        | VariantGetField | VariantGetFieldStr | JsonExtract | ArrayContains | ArrayPosition
+        | TryParseJson | ToJson | VariantTypeof | ArrayLength | ObjectKeys | StripNullValues
+        | JsonValid | ArrayCompact | ArrayDistinct | EpochMs | Md5 | Sha256 | Base64Encode
+        | Base64Decode | TryBase64Decode | ZeroIfNull | NullIfZero | Cbrt | Sin | Cos | Tan
+        | Asin | Acos | Atan | Degrees | Radians | IsNan | IsInf => Some(1),
+        ArrayElement | MakeMap | NullIf | JsonExtract | ArrayContains | ArrayPosition
         | ArrayToString | ArraysOverlap | Log | Div0 | Atan2 => Some(2),
         ArraySlice | MakeDate => Some(3),
         WidthBucket => Some(4),
@@ -886,14 +876,9 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
         "DATE_TRUNC",
         "INSTR",
         "REGEXP_LIKE",
-        "STR_SPLIT",
-        "STRING_TO_ARRAY",
-        "LIST_EXTRACT",
-        "LIST_SLICE",
         "CEILING",
         "POW",
         "CHAR_LENGTH",
-        "STRLEN",
     ];
     let scalar = ScalarFunc::ALL.iter().filter_map(|func| {
         if matches!(
@@ -906,6 +891,13 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
                 | ScalarFunc::MakeArray
                 | ScalarFunc::ConcatStrict
                 | ScalarFunc::Like
+                | ScalarFunc::TimeBucket
+                | ScalarFunc::DateParse
+                | ScalarFunc::VariantGet
+                | ScalarFunc::VariantGetStr
+                | ScalarFunc::VariantGetField
+                | ScalarFunc::VariantGetFieldStr
+                | ScalarFunc::IsNullValue
                 | ScalarFunc::JsonExtractString
                 | ScalarFunc::JsonExtractScalar
         ) {

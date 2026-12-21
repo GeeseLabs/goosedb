@@ -83,7 +83,7 @@ fn operator(i: Grammar<'_>) -> Option<(Precedence, Operator, usize)> {
         return Some((Precedence::AtTimeZone, Operator::AtTimeZone, 3));
     }
     match op.text {
-        "." | "[" => Some((Precedence::Postfix, Operator::Access, 0)),
+        "[" => Some((Precedence::Postfix, Operator::Access, 0)),
         "::" => Some((Precedence::Postfix, Operator::Cast, 1)),
         text => binary(text).map(|(p, op)| (p, Operator::Binary(op), 1)),
     }
@@ -182,9 +182,7 @@ impl Grammar<'_> {
             Operator::Access => {
                 let subscript = expression::subscript;
                 let index = rule! {"[" ~ ^#subscript}.map(|(_, v)| AccessExpr::Subscript(v));
-                let dot = rule! {"." ~ ^#ident}
-                    .map(|(_, id)| AccessExpr::Dot(ExprKind::Identifier(id).into()));
-                let access_chain = self.accept(rule! {(#index | #dot)+})?;
+                let access_chain = self.accept(rule! {#index+})?;
                 ExprKind::CompoundFieldAccess {
                     root: left,
                     access_chain,
@@ -283,8 +281,6 @@ fn binary(t: &str) -> Option<(Precedence, BinaryOperator)> {
         _ if t.eq_ignore_ascii_case("DIV") => (Product, B::IntegerDivide),
         "%" => (Product, B::Modulo),
         "||" => (Product, B::StringConcat),
-        "->" => (BitOr, B::Arrow),
-        "->>" => (BitOr, B::LongArrow),
         _ => return None,
     })
 }

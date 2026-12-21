@@ -34,7 +34,7 @@ Character positions in `SUBSTR`, `LEFT`, `RIGHT`, and `LENGTH` count Unicode sca
 | `UPPER(s)` | `Utf8` | Converts Unicode characters to uppercase. |
 | `LOWER(s)` | `Utf8` | Converts Unicode characters to lowercase. |
 | `LENGTH(x)` / `CHAR_LENGTH(s)` | `Int64` | Counts Unicode scalar values for text inputs, or byte length for `Binary`. |
-| `OCTET_LENGTH(x)` / `STRLEN(s)` | `Int64` | Counts raw UTF-8 or binary bytes. |
+| `OCTET_LENGTH(x)` | `Int64` | Counts raw UTF-8 or binary bytes. |
 | `LEFT(s, n)` | `Utf8` | First `n` characters (`0` returns `""`; negative `n` drops `\|n\|` trailing characters). |
 | `RIGHT(s, n)` | `Utf8` | Last `n` characters (`0` returns `""`; negative `n` drops `\|n\|` leading characters). |
 | `SUBSTR(s, pos[, len])` / `SUBSTRING(...)` | `Utf8` | Substring clipped to `s`. Position `1` is the first character, `0` is immediately before it, and `-1` is the last character. |
@@ -48,7 +48,7 @@ Character positions in `SUBSTR`, `LEFT`, `RIGHT`, and `LENGTH` count Unicode sca
 | `CONCAT_WS(sep, a, ...)` | `Utf8` | Joins non-`NULL` arguments with `sep` (`NULL` separator returns `NULL`). |
 | `REPLACE(s, from, to)` | `Utf8` | Replaces all non-overlapping occurrences of `from` with `to`. |
 | `SPLIT_PART(s, delim, index)` | `Utf8` | Returns the 1-based token from splitting `s` on `delim` (negative indices count from the end). |
-| `STRING_SPLIT(s, delim)` | `Variant` | Splits `s` on `delim` into a `Variant` array of strings (aliases: `STR_SPLIT`, `STRING_TO_ARRAY`). |
+| `STRING_SPLIT(s, delim)` | `Variant` | Splits `s` on `delim` into a `Variant` array of strings. |
 | `STARTS_WITH(s, prefix)` | `Boolean` | Returns `TRUE` when `s` begins with `prefix`. |
 | `ENDS_WITH(s, suffix)` | `Boolean` | Returns `TRUE` when `s` ends with `suffix`. |
 | `CONTAINS(s, needle)` | `Boolean` | Returns `TRUE` when `needle` occurs anywhere in `s`. |
@@ -83,7 +83,6 @@ All temporal types and functions operate in UTC. Arithmetic accepts compound int
 | `CONVERT_TIMEZONE([src_tz, ]dst_tz, ts)` | `TimestampMicros` | Converts `ts` from `src_tz` (default UTC) to `dst_tz` using IANA names or fixed offsets. |
 | `ts AT TIME ZONE tz` | `TimestampMicros` | Postfix time-zone conversion (single hop converts UTC to `tz`; left-to-right pairs `ts AT TIME ZONE src AT TIME ZONE dst` fold to `CONVERT_TIMEZONE(src, dst, ts)`). |
 | `DATE_BIN(INTERVAL '...', ts[, origin])` | `TimestampMicros` | Bins `ts` into fixed interval strides aligned to `origin` (defaults to the Unix epoch `1970-01-01 00:00:00Z`). |
-| `TIME_BUCKET(INTERVAL '...', ts[, origin])` | `Date32` / `TimestampMicros` | Buckets `ts` by fixed or calendar-month intervals (defaults to Monday `2000-01-03` for fixed durations and `2000-01-01` for month widths). |
 | `DATE_ADD(unit, count, x)` | `Date32` / `TimestampMicros` | Adds `count` units (identifier or string literal) to `x`. |
 | `DATE_DIFF(unit, start, end)` | `Int64` | Signed boundary difference between `start` and `end` in `unit`. |
 | `TO_DATE(s[, fmt])` | `Date32` | Parses an ISO date/timestamp string or formatted string into `Date32`. |
@@ -96,7 +95,6 @@ All temporal types and functions operate in UTC. Arithmetic accepts compound int
 | `date +/- n` / `date1 - date2` | `Date32` / `Int64` | Shifts a `DATE` by `n` integer days, or subtracts two dates to produce `Int64` days. |
 | `STRFTIME(x, fmt)` | `Utf8` | Formats a `Date32` or `TimestampMicros` value using `strftime` specifiers. |
 | `STRPTIME(text, fmt)` / `TRY_STRPTIME(text, fmt)` | `TimestampMicros` | Parses `text` with `fmt`; `TRY_STRPTIME` returns `NULL` on malformed input. |
-| `DATE_PARSE(text, fmt)` | `TimestampMicros` | Parses timestamps using format specifiers (`%Y`, `%c`, `%i`, `%s`, `%b`, `%M`, `%f` up to 9 fractional digits). |
 | `FROM_UNIXTIME(seconds)` | `TimestampMicros` | Converts Unix epoch seconds to a UTC `TimestampMicros`. |
 
 ## Conditional, Null, Type, Hash & Encoding
@@ -125,13 +123,13 @@ Conditional expressions unify branch types according to [SQL Type Rules](./type-
 
 ## Array, Map & Variant
 
-GooseDB represents arrays, maps, and JSON values with the binary `Variant` type. SQL bracket subscripts (`v[1]`) are 1-based, whereas JSON arrow operators (`v -> 0`) and `$[0]` JSON paths are 0-based.
+GooseDB represents arrays, maps, and JSON values with the binary `Variant` type. SQL bracket subscripts (`v[1]`) are 1-based, whereas `$[0]` JSON paths in `JSON_EXTRACT` are 0-based.
 
 | Function / Operator | Return Type | Description |
 | --- | --- | --- |
 | `[a, b, ...]` | `Variant` | Constructs a `Variant` array literal. |
-| `ARRAY_ELEMENT(arr, idx)` / `LIST_EXTRACT(arr, idx)` | `Variant` | 1-based array element lookup (same as `arr[idx]`; index `0` returns `NULL`, negative counts from the end). |
-| `ARRAY_SLICE(arr, start, end)` / `LIST_SLICE(...)` | `Variant` | 1-based inclusive slice (same as `arr[start:end]`). |
+| `ARRAY_ELEMENT(arr, idx)` | `Variant` | 1-based array element lookup (same as `arr[idx]`; index `0` returns `NULL`, negative counts from the end). |
+| `ARRAY_SLICE(arr, start, end)` | `Variant` | 1-based inclusive slice (same as `arr[start:end]`). |
 | `ARRAY_LENGTH(v)` | `Int64` | Number of elements in a `Variant` array (`NULL` for non-arrays). |
 | `ARRAY_CONTAINS(arr, val)` | `Boolean` | Returns `TRUE` when `arr` contains an element equal to `val` (SQL `NULL` returns `NULL`; errors on non-array `Variant`). |
 | `ARRAY_POSITION(arr, val)` | `Int64` | 1-based position of the first element equal to `val`, or `NULL` when absent (errors on non-array `Variant`). |
@@ -151,15 +149,10 @@ GooseDB represents arrays, maps, and JSON values with the binary `Variant` type.
 | `JSON_VALID(x)` | `Boolean` | Returns `TRUE` if UTF-8 text is valid RFC 8259 JSON (`FALSE` otherwise; non-null `Variant` returns `TRUE`; SQL `NULL` returns `NULL`). |
 | `PARSE_JSON(text)` / `TRY_PARSE_JSON(text)` | `Variant` | Parses JSON text into `Variant` (`TRY_PARSE_JSON` returns `NULL` on invalid JSON). |
 | `TO_JSON(v)` | `Utf8` | Serializes a `Variant` value to compact JSON text (JSON `null` becomes `'null'`). |
-| `v -> key_or_idx` | `Variant` | Extracts an object field by case-sensitive key or a 0-based array element (`-1` selects the last element). |
-| `v ->> key_or_idx` | `Utf8` | Extracts unquoted scalar text, compact JSON for containers, or SQL `NULL` for JSON `null`. |
-| `VARIANT_GET(v, path)` / `JSON_EXTRACT(v, path)` | `Variant` | Evaluates a JSONPath expression such as `'$.a.b[0]'` or `'$["a.b"][-1]'`. |
-| `VARIANT_GET_STR(v, path)` | `Utf8` | Evaluates a JSONPath expression and returns text (`NULL` for JSON `null`). |
-| `VARIANT_GET_FIELD(v, key)` | `Variant` | Direct literal key lookup without path parsing. |
-| `VARIANT_GET_FIELD_STR(v, key)` | `Utf8` | Direct literal key lookup returning text (or use `v['k']::VARCHAR`). |
+| `v['key']` | `Variant` | Direct literal key lookup without path parsing (cast with `::VARCHAR` to extract text). |
+| `JSON_EXTRACT(v, path)` | `Variant` | Evaluates a JSONPath expression such as `'$.a.b[0]'` or `'$["a.b"][-1]'`. |
 | `VARIANT_TYPEOF(v)` | `Utf8` | Returns `"null"`, `"boolean"`, `"integer"`, `"float"`, `"decimal"`, `"date"`, `"timestamp"`, `"varchar"`, `"binary"`, `"array"`, or `"object"`. |
 | `OBJECT_KEYS(v)` | `Variant` | Sorted `Variant` array of keys for an object (`NULL` otherwise). |
-| `IS_NULL_VALUE(v)` | `Boolean` | Returns `TRUE` only when `v` holds an explicit JSON `null` (SQL `NULL` yields SQL `NULL`). |
 
 ## Aggregate Functions
 
@@ -178,14 +171,13 @@ Every aggregate function accepts a `FILTER (WHERE predicate)` suffix. Standard s
 | `ARG_MAX(val, ord)` / `MAX_BY(val, ord)` | Type of `val` | Value of `val` at the row with the maximum non-`NULL` `ord`. |
 | `ARG_MIN(val, ord)` / `MIN_BY(val, ord)` | Type of `val` | Value of `val` at the row with the minimum non-`NULL` `ord`. |
 | `STRING_AGG(x[, sep])` / `LISTAGG(x[, sep])` | `Utf8` | Concatenates non-`NULL` strings (supports `ORDER BY` inside the call). |
-| `ARRAY_AGG(x [IGNORE NULLS \| RESPECT NULLS] [ORDER BY ...] [LIMIT k])` / `LIST(x)` | `Variant` | Collects group values into a `Variant` array (empty group returns `NULL`; `LIMIT k` requires `k > 0`). |
+| `ARRAY_AGG(x [IGNORE NULLS \| RESPECT NULLS] [ORDER BY ...] [LIMIT k])` | `Variant` | Collects group values into a `Variant` array (empty group returns `NULL`; `LIMIT k` requires `k > 0`). |
 | `JSON_OBJECT_AGG(k, v [IGNORE NULLS \| RESPECT NULLS])` | `Variant` | Collects `(k, v)` pairs into a `Variant` object (`k IS NULL` rows are skipped; `IGNORE NULLS` skips `v IS NULL`; empty group returns `NULL`). |
-| `APPROX_COUNT_DISTINCT(x[, rse])` | `Int64` | HyperLogLog cardinality estimate (alias: `APPROX_DISTINCT`; default `lg_k = 12`, or `rse` in `[0.0040625, 0.26]` selecting `lg_k` `4..=16`). |
+| `APPROX_COUNT_DISTINCT(x[, rse])` | `Int64` | HyperLogLog cardinality estimate (default `lg_k = 12`, or `rse` in `[0.0040625, 0.26]` selecting `lg_k` `4..=16`). |
 | `APPROX_PERCENTILE(x, q)` | `Float64` | Approximate quantile for `q` in `[0.0, 1.0]` using a mergeable t-digest sketch (`NULL` ignored; empty group returns `NULL`). |
 | `APPROX_QUANTILES(x, quantiles)` | `Variant` | Evaluates an array of quantiles `[q1, q2, ...]` in `[0.0, 1.0]` in one pass over a shared t-digest sketch, returning a `Variant` array (`NULL` on empty group). |
 | `BIT_AND_AGG(x)` / `BIT_OR_AGG(x)` / `BIT_XOR_AGG(x)` | Same integer type as `x` | Bitwise AND, OR, or XOR across non-`NULL` signed or unsigned integer values (empty group returns `NULL`). |
 | `MEDIAN(x)` | `Float64` / temporal | 50th-percentile interpolated value. |
-| `QUANTILE_CONT(x, q)` | `Float64` | Continuous interpolated quantile for `q` in `[0.0, 1.0]`. |
 | `PERCENTILE_CONT(q) WITHIN GROUP (ORDER BY x [ASC\|DESC])` | `Float64` | Ordered-set continuous interpolated percentile. |
 | `PERCENTILE_DISC(q) WITHIN GROUP (ORDER BY x)` | Type of `x` | Ordered-set discrete percentile returning an existing input value. |
 | `MODE() WITHIN GROUP (ORDER BY x)` | Type of `x` | Most frequent non-`NULL` value in the group. |

@@ -23,12 +23,12 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
             database,
             namespace: ns.map(|(_, n)| n),
         });
-    let dbs = rule! { "SHOW" ~ ("DATABASES" | "CATALOGS") }.map(|_| CatalogCommand::ShowDatabases);
-    let schemas = rule! { "SHOW" ~ ("SCHEMAS" | "NAMESPACES") ~ (("FROM" | "IN") ~ ^#ident)? }.map(
-        |(_, _, db)| CatalogCommand::ShowSchemas {
+    let dbs = rule! { "SHOW" ~ "CATALOGS" }.map(|_| CatalogCommand::ShowDatabases);
+    let schemas = rule! { "SHOW" ~ "SCHEMAS" ~ (("FROM" | "IN") ~ ^#ident)? }.map(|(_, _, db)| {
+        CatalogCommand::ShowSchemas {
             database: db.map(|(_, name)| name),
-        },
-    );
+        }
+    });
     let tables = rule! { "SHOW" ~ "TABLES" ~ ("FROM" | "IN") ~ ^#ident ~ ("." ~ ^#ident)? }.map(
         |(_, _, _, database, ns)| CatalogCommand::ShowTablesFrom {
             database,
@@ -45,6 +45,17 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
     let path = storage::string;
     let register = rule! { "REGISTER" ~ ^"TABLE" ~ ^#table_name ~ ^"USING" ~ ^"ICEBERG" ~ ^"LOCATION" ~ ^#path }
         .map(|(_, _, name, _, _, _, location)| CatalogCommand::RegisterTable { name: name.0, location });
+    rule! { #restricted | #use_stmt | #dbs | #schemas | #views | #tables | #register | #optimize }
+        .parse(i)
+}
+
+fn optimize(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
+    let (after_kw, _) = match_text("OPTIMIZE")(i)?;
+    if after_kw.peek().is_some_and(|t| t.word("DATABASE")) {
+        return Err(nom::Err::Failure(after_kw.error(
+            "OPTIMIZE DATABASE is not supported; use OPTIMIZE [TABLE] <target>",
+        )));
+    }
     let location = storage::string.map(ContextTarget::Location);
     let name = rule! { #ident ~ ("." ~ ^#ident)? ~ ("." ~ ^#ident)? }.map(|(a, b, c)| {
         ContextTarget::Name(
@@ -55,20 +66,20 @@ pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
         )
     });
     let options = storage::options;
-    let optimize =
-        rule! { "OPTIMIZE" ~ ("TABLE" | "DATABASE")? ~ (#location | #name)? ~ #options? }.map(
-            |(_, kind, target, options)| CatalogCommand::Optimize {
-                kind: match kind {
-                    Some(t) if t.word("TABLE") => OptimizeKind::Table,
-                    Some(_) => OptimizeKind::Database,
-                    None => OptimizeKind::Auto,
-                },
-                target,
-                options: options.unwrap_or_default(),
+    let (rest, (kind, target, options)) =
+        rule! { "TABLE"? ~ (#location | #name)? ~ #options? }.parse(after_kw)?;
+    Ok((
+        rest,
+        CatalogCommand::Optimize {
+            kind: if kind.is_some() {
+                OptimizeKind::Table
+            } else {
+                OptimizeKind::Auto
             },
-        );
-    rule! { #restricted | #use_stmt | #dbs | #schemas | #views | #tables | #register | #optimize }
-        .parse(i)
+            target,
+            options: options.unwrap_or_default(),
+        },
+    ))
 }
 
 fn restricted(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {

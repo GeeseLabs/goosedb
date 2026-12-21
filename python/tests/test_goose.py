@@ -176,7 +176,7 @@ class DatabaseTest(unittest.TestCase):
                 """SELECT CAST(-128 AS TINYINT) AS i8, CAST(-32768 AS SMALLINT) AS i16,
                    CAST(255 AS UINT8) AS u8, CAST(65535 AS UINT16) AS u16,
                    CAST(4294967295 AS UINT32) AS u32, CAST(18446744073709551615 AS UINT64) AS u64,
-                   X'ff00' AS raw, CAST(NULL AS BLOB) AS absent, X'' AS empty,
+                   X'ff00' AS raw, CAST(NULL AS VARBINARY) AS absent, X'' AS empty,
                    PARSE_JSON('{"ok":true,"tags":[1,2]}') AS meta, 'é' AS text,
                    DATE '2026-01-02' AS day, TIMESTAMP '2026-01-02 03:04:05.000006' AS moment,
                    CAST('12345678901234567890123456789.0001' AS DECIMAL(38,4)) AS cost,

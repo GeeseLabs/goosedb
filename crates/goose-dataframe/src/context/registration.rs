@@ -276,17 +276,94 @@ impl SessionContext {
             .filter_map(|(name, origin)| origin.mount().map(|_| name))
     }
 
-    pub(super) fn registered_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
+    /// Maps `memory.default.<leaf>` (when no external mount shadows `memory`) or
+    /// `default.<leaf>` (when the active catalog is `memory` and no external mount shadows
+    /// `default`) to `<leaf>`.
+    pub(super) fn memory_relation_leaf<'a>(&self, name: &'a str) -> Option<&'a str> {
+        if name.contains(['/', '\\', ':']) {
+            return None;
+        }
+        let mut parts = name.split('.');
+        let first = parts.next()?;
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(schema), Some(leaf), None)
+                if first.eq_ignore_ascii_case("memory")
+                    && schema.eq_ignore_ascii_case("default")
+                    && !leaf.is_empty()
+                    && self.runtime.mounts().resolve("memory").is_none() =>
+            {
+                Some(leaf)
+            }
+            (Some(leaf), None, None)
+                if first.eq_ignore_ascii_case("default")
+                    && !leaf.is_empty()
+                    && self.runtime.database().is_none()
+                    && self.runtime.mounts().resolve("default").is_none() =>
+            {
+                Some(leaf)
+            }
+            _ => None,
+        }
+    }
+
+    /// True if a registered table key belongs to the built-in `memory` catalog rather than
+    /// an external mount.
+    pub(super) fn is_memory_catalog_table(&self, name: &str) -> bool {
+        if self.sink_mount(name).is_some() {
+            return false;
+        }
+        matches!(
+            self.table_storage.get(name),
+            Some(TableStorageOwnership::Memory)
+        ) || self
+            .registered_target_direct(name)
+            .is_some_and(|t| t.format == SinkFormat::Memory)
+            || self.runtime_mount_for_table(name).is_none()
+    }
+
+    fn registered_source_direct(&self, name: &str) -> Option<Arc<dyn TableSource>> {
         match self.pending_tables.read().get(name) {
             Some(table) => table.as_ref().map(|t| t.source.clone()),
             None => self.catalog.get(name).cloned(),
         }
     }
 
-    pub(super) fn registered_target(&self, name: &str) -> Option<SinkTableTarget> {
+    fn registered_target_direct(&self, name: &str) -> Option<SinkTableTarget> {
         match self.pending_tables.read().get(name) {
             Some(table) => table.as_ref().map(|t| t.target.clone()),
             None => self.sink_targets.get(name).cloned(),
+        }
+    }
+
+    /// Returns the canonical registered table key in `self.catalog` / `self.pending_tables`,
+    /// resolving `memory.default.<leaf>` and `default.<leaf>` to `<leaf>` when `<leaf>` is a
+    /// table belonging to the built-in `memory` catalog.
+    pub(super) fn resolve_registered_key<'a>(&self, name: &'a str) -> Option<&'a str> {
+        if self.registered_source_direct(name).is_some() {
+            return Some(name);
+        }
+        let leaf = self.memory_relation_leaf(name)?;
+        if self.registered_source_direct(leaf).is_some() && self.is_memory_catalog_table(leaf) {
+            Some(leaf)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn registered_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
+        let key = self.resolve_registered_key(name)?;
+        self.registered_source_direct(key)
+    }
+
+    pub(super) fn registered_target(&self, name: &str) -> Option<SinkTableTarget> {
+        if let Some(target) = self.registered_target_direct(name) {
+            return Some(target);
+        }
+        let leaf = self.memory_relation_leaf(name)?;
+        if self.is_memory_catalog_table(leaf) {
+            self.registered_target_direct(leaf)
+        } else {
+            None
         }
     }
 

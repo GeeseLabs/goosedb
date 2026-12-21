@@ -189,7 +189,7 @@ read_only=false"#,
         .unwrap();
     assert_eq!(
         session.list_mounted_tables("files", None).unwrap(),
-        vec![("input".into(), "main".into())]
+        vec![("input".into(), "default".into())]
     );
     assert_eq!(
         rows(

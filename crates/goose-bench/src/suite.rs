@@ -676,13 +676,13 @@ pub fn benchmark_workloads() -> &'static [WorkloadDef<'static>] {
         },
         WorkloadDef {
             name: "q06_variant_path_agg",
-            sql: "SELECT payload->>'cat' AS vcat, \
+            sql: "SELECT CAST(payload['cat'] AS VARCHAR) AS vcat, \
                          COUNT(*) AS cnt, \
-                         SUM(TRY_CAST(payload->>'score' AS BIGINT)) AS sum_score, \
-                         AVG(ARRAY_LENGTH(payload->'tags')) AS avg_tags \
+                         SUM(TRY_CAST(CAST(payload['score'] AS VARCHAR) AS BIGINT)) AS sum_score, \
+                         AVG(ARRAY_LENGTH(payload['tags'])) AS avg_tags \
                   FROM fact_events \
-                  WHERE TRY_CAST(payload->>'tier' AS BIGINT) >= 2 \
-                  GROUP BY payload->>'cat' \
+                  WHERE TRY_CAST(CAST(payload['tier'] AS VARCHAR) AS BIGINT) >= 2 \
+                  GROUP BY CAST(payload['cat'] AS VARCHAR) \
                   ORDER BY vcat",
             spill_workload: false,
         },

@@ -518,7 +518,7 @@ impl SchemaProvider for SessionContext {
                 {
                     names.push(format!("{ns}.{table}"));
                 }
-                names.push(if ns == "main" && namespace != Some("main") {
+                names.push(if ns == "default" && namespace != Some("default") {
                     format!("{}.{table}", mount.alias)
                 } else {
                     format!("{}.{ns}.{table}", mount.alias)
@@ -789,10 +789,10 @@ impl SchemaProvider for SessionContext {
                 .ok()
             }
             MountKind::Directory => {
-                let parent = match namespace {
-                    Some(namespace) => runtime::namespace_root(&mount.source, namespace).ok()?,
-                    None => mount.source.clone(),
-                };
+                let parent = self
+                    .resolve_directory_namespace_root(mount, namespace)
+                    .ok()?
+                    .unwrap_or_else(|| mount.source.clone());
                 safe_child(&parent, table).ok()
             }
             _ => None,

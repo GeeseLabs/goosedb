@@ -87,22 +87,25 @@ impl SinkFormat {
         Ok(Self::Custom(Arc::from(name)))
     }
 
-    pub fn infer_from_path(target_path: &str) -> Self {
+    pub fn infer_from_path(target_path: &str) -> Option<Self> {
         let clean = target_path
             .trim()
-            .trim_end_matches('/')
             .split(['?', '#'])
             .next()
-            .unwrap_or("");
-        let ext = clean.rsplit('.').next().unwrap_or("");
-        if ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson") {
-            Self::Jsonl
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let file_name = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+        let (_, ext) = file_name.rsplit_once('.')?;
+        if ext.eq_ignore_ascii_case("parquet") || ext.eq_ignore_ascii_case("pq") {
+            Some(Self::Parquet)
+        } else if ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson") {
+            Some(Self::Jsonl)
         } else if ext.eq_ignore_ascii_case("goose") {
-            Self::Goose
+            Some(Self::Goose)
         } else if ext.eq_ignore_ascii_case("csv") {
-            Self::Csv
+            Some(Self::Csv)
         } else {
-            Self::Parquet
+            None
         }
     }
 
@@ -126,7 +129,7 @@ impl SinkFormat {
                     "PARTITIONED BY is unsupported for Goose tables",
                 ));
             }
-        } else if Self::infer_from_path(target) == Self::Goose {
+        } else if Self::infer_from_path(target) == Some(Self::Goose) {
             return Err(IrError::invalid_sql(
                 "A .goose target requires FORMAT GOOSE. Specify a different LOCATION for other formats",
             ));

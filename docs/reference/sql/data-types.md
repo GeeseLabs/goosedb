@@ -19,10 +19,10 @@ GooseDB uses a typed columnar system with checked arithmetic, `Decimal128`, `Bin
 | `Float64` | `FLOAT`, `DOUBLE`, `DOUBLE PRECISION`, `FLOAT64`, `FLOAT8`, `FLOAT(p)` for 25–53 bits | IEEE 754 64-bit float |
 | `Decimal(p, s)` | `DECIMAL`, `NUMERIC`, `DEC` | 128-bit scaled integer (`1 <= p <= 38`, `0 <= s <= p`). Bare `DECIMAL` / `NUMERIC` defaults to `DECIMAL(38, 0)`. Scale defaults to zero when omitted. |
 | `Utf8` | `VARCHAR`, `CHAR`, `CHARACTER`, `TEXT`, `STRING` | UTF-8 string (inline `<= 12 B`; `16 MiB` result cap) |
-| `Binary` | `BINARY`, `VARBINARY`, `BYTEA`, `BLOB` | Raw bytes; hex literal `X'...'`, displayed as `\x...` |
+| `Binary` | `BINARY`, `VARBINARY` | Raw bytes; hex literal `X'...'`, displayed as `\x...` |
 | `Date32` | `DATE` | Signed 32-bit days since `1970-01-01` (`DATE 'YYYY-MM-DD'`) |
 | `TimestampMicros` | `TIMESTAMP`, `TIMESTAMPTZ` | Signed 64-bit UTC microseconds since epoch. Both type names accept an explicit precision of 6. Input accepts up to six fractional digits. An omitted offset means UTC. An explicit offset (`Z`, `±HH`, or `±HH:MM`) is applied on input. Only the resulting UTC instant is stored. |
-| `Variant` | `VARIANT`, `JSON` | Binary semi-structured value with sorted unique object keys |
+| `Variant` | `VARIANT` | Binary semi-structured value with sorted unique object keys (parse JSON text with `PARSE_JSON` / `TRY_PARSE_JSON`) |
 | `Null` | `NULL` literal | Coerces to any type |
 
 Integer literals bind as `Int64`, decimal or >64-bit integer literals as `Decimal(p, s)`, scientific notation (`1e5`, `2.5E-3`) as `Float64`, `X'deadbeef'` as `Binary`, `DATE '2026-01-15'` as `Date32`, and `TIMESTAMP '2026-01-15 09:30:00.123456'` as `TimestampMicros`.
@@ -60,11 +60,9 @@ FROM (VALUES (0), (5)) AS t(d);
 
 | Syntax | Result Type | Semantics |
 | --- | --- | --- |
-| `v -> 'key'` / `v.key` / `v['key']` | `Variant` | Case-sensitive field lookup (cast before numeric arithmetic) |
-| `v -> 0` / `v -> -1` | `Variant` | Zero-based JSON array index (`-1` selects the last element) |
+| `v['key']` | `Variant` | Case-sensitive field lookup (cast with `::VARCHAR` or numeric types as needed) |
 | `v[1]` / `v[-1]` / `v[1:3]` | `Variant` | One-based SQL index or inclusive slice (index `0` yields SQL `NULL`) |
-| `v ->> 'key'` / `v ->> 0` | `Utf8` | Unquoted strings, text scalars, compact JSON containers, and SQL `NULL` for JSON `null` |
 
 - **Parsing & serialization**: `PARSE_JSON(text)` and `TRY_PARSE_JSON(text)` return `Variant`; `TO_JSON(v)` serializes to `Utf8` (JSON `null` becomes `'null'`).
-- **Path & field extraction**: `VARIANT_GET(v, path)` / `JSON_EXTRACT(v, path)` evaluate `$.a.b[0]` / `$['a.b'][-1]` returning `Variant`; `VARIANT_GET_STR(v, path)` and `v ->> 'key'` (or `v['k']::VARCHAR`) extract text; `VARIANT_GET_FIELD(v, key)` / `VARIANT_GET_FIELD_STR(v, key)` look up literal keys.
-- **Constructors & inspection**: `MAP(keys, values)` builds a `Variant` object from equal-length arrays of unique non-null scalar keys (`NULL` array → SQL `NULL`; `NULL` value elements → JSON `null`). `VARIANT_TYPEOF(v)` returns the runtime type tag, `ARRAY_LENGTH(v)` returns `Int64`, `OBJECT_KEYS(v)` returns a sorted key array, and `IS_NULL_VALUE(v)` returns `TRUE` only for JSON `null`.
+- **Path & field extraction**: `JSON_EXTRACT(v, path)` evaluates `$.a.b[0]` / `$['a.b'][-1]` returning `Variant`; `v['key']` accesses literal keys, and `CAST(v['key'] AS VARCHAR)` (or `v['key']::VARCHAR`) extracts text (yielding SQL `NULL` for JSON `null`).
+- **Constructors & inspection**: `MAP(keys, values)` builds a `Variant` object from equal-length arrays of unique non-null scalar keys (`NULL` array → SQL `NULL`; `NULL` value elements → JSON `null`). `VARIANT_TYPEOF(v)` returns the runtime type tag (`'null'` for JSON `null`), `ARRAY_LENGTH(v)` returns `Int64`, and `OBJECT_KEYS(v)` returns a sorted key array.

@@ -63,7 +63,7 @@ fn binding_diagnostics_use_original_expression_ranges() {
             Some("T0103"),
         ),
         (
-            "SELECT '雪',\r\n   VARIANT_GET(NULL, TRUE)",
+            "SELECT '雪',\r\n   JSON_EXTRACT(NULL, TRUE)",
             "TRUE",
             None,
             Some("T0201"),
@@ -397,7 +397,7 @@ fn dialect_modifiers_keep_their_grammar_and_source_offsets() {
         "SELECT EXTRACT(ISOWEEK FROM TIMESTAMP(6) '2020-01-01')",
         "SELECT EXTRACT(DAYOFYEAR FROM TIMESTAMP WITHOUT TIME ZONE '2020-05-01')",
         "SELECT CURRENT_TIMESTAMP + INTERVAL '1' MILLISECOND",
-        "SELECT CAST('1' AS VARIANT).a, PARSE_JSON('{}').key",
+        "SELECT CAST('1' AS VARIANT)['a'], PARSE_JSON('{}')['key']",
         "SELECT * FROM (VALUES (1)) t(x) TABLESAMPLE ROW (10) SEED (1)",
         "SELECT * FROM (VALUES (1)) t(x) TABLESAMPLE BLOCK (10) REPEATABLE (1)",
         "SELECT COALESCE(NULL, 1,), [1,2,] FROM (VALUES (1,)) t(x)",
@@ -867,7 +867,7 @@ fn insert_does_not_rebind_a_read_only_exact_table() {
 fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
     let catalog = test_catalog();
     for sql in [
-        r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' (PARTITION_BY ("Part"))"#,
+        r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' (FORMAT PARQUET, PARTITION_BY ("Part"))"#,
         r#"CREATE TABLE parts WITH (PARTITION_BY = "Part") AS SELECT 1 AS "Part", 2 AS "part""#,
     ] {
         let stmt = sql_to_plan(sql, &catalog).unwrap();
@@ -883,7 +883,7 @@ fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
     };
     assert_eq!(partition_by, ["Part"]);
     for sql in [
-        r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' (PARTITION_BY (PART))"#,
+        r#"COPY (SELECT 1 AS "Part", 2 AS "part") TO '/tmp/p' (FORMAT PARQUET, PARTITION_BY (PART))"#,
         r#"CREATE TABLE parts WITH (PARTITION_BY = PART) AS SELECT 1 AS "Part", 2 AS "part""#,
         r#"CREATE TABLE parts ("Part" BIGINT, "part" BIGINT) PARTITION BY (PART BIGINT)"#,
         r#"CREATE TABLE parts PARTITION BY (PART BIGINT) AS SELECT 1 AS "Part", 2 AS "part""#,
@@ -901,7 +901,7 @@ fn partition_columns_resolve_quoted_names_and_reject_ambiguity() {
         );
     }
     let missing = sql_to_plan(
-        r#"COPY (SELECT 1 AS "Part") TO '/tmp/p' (PARTITION_BY ("PART"))"#,
+        r#"COPY (SELECT 1 AS "Part") TO '/tmp/p' (FORMAT PARQUET, PARTITION_BY ("PART"))"#,
         &catalog,
     )
     .unwrap_err();

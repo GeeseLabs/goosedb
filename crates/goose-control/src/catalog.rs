@@ -959,7 +959,7 @@ impl ControlPlane {
                     continue;
                 }
                 let namespace =
-                    Some(namespace.as_str()).filter(|&ns| is_rest_mount(mount) || ns != "main");
+                    Some(namespace.as_str()).filter(|&ns| is_rest_mount(mount) || ns != "default");
                 match mounted_table(&control, &session, mount, namespace, &table) {
                     Ok(Some(entry)) => {
                         members.push(entry.record.name.clone());

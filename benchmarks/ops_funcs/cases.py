@@ -506,10 +506,10 @@ FUNCTIONS: tuple[Case, ...] = (
         id="fn-json-arrow-nested",
         kind="function",
         category="JSON",
-        name="-> / ->> nested field access, 2M rows",
+        name="Nested subscript field access, 2M rows",
         sql=(
-            "SELECT sum(length(("
-            f"'{{\"a\":{{\"b\":\"' || {_str()} || '\"}}}}')->'a'->>'b')) FROM {_series(N_FN_HEAVY)}"
+            "SELECT sum(length(CAST(parse_json("
+            f"'{{\"a\":{{\"b\":\"' || {_str()} || '\"}}}}')['a']['b'] AS VARCHAR))) FROM {_series(N_FN_HEAVY)}"
         ),
         rows=N_FN_HEAVY,
         expected=[[12888896]],

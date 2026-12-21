@@ -315,7 +315,7 @@ dataset="tpch""#,
             .spawn()
             .unwrap(),
     );
-    let sql = "use main;\nSELECT * FROM items;\nSHOW DATABASES;\n.quit\n";
+    let sql = "use main;\nSELECT * FROM items;\nSHOW CATALOGS;\n.quit\n";
     let mut input = cli.0.stdin.take().unwrap();
     input.write_all(sql.as_bytes()).unwrap();
     drop(input);
@@ -331,7 +331,7 @@ dataset="tpch""#,
     assert!(!output.contains("sample-value"));
     let global = http_post_json(
         &format!("{endpoint}/api/v1/jobs"),
-        &json!({"sql":"SHOW DATABASES"}),
+        &json!({"sql":"SHOW CATALOGS"}),
     )
     .await
     .unwrap();
@@ -415,7 +415,7 @@ dataset="market""#,
     std::fs::write(&init, bootstrap("reloaded")).unwrap();
     signal(&server, "-HUP");
     for _ in 0..100 {
-        let response = http_post_json(&query, &json!({"sql":"SHOW DATABASES"}))
+        let response = http_post_json(&query, &json!({"sql":"SHOW CATALOGS"}))
             .await
             .unwrap();
         let body: Value = serde_json::from_slice(&response.body).unwrap();
@@ -547,7 +547,7 @@ read_only=false"#,
         } else {
             remote.args(["--connect", &endpoint]);
         }
-        checked_output(remote.arg("SHOW DATABASES").output().unwrap());
+        checked_output(remote.arg("SHOW CATALOGS").output().unwrap());
     }
     for via_env in [false, true] {
         let mut remote = command(&home.0);
@@ -557,7 +557,7 @@ read_only=false"#,
         } else {
             remote.args(["-w", "./Goosefile"]);
         }
-        let output = remote.arg("SHOW DATABASES").output().unwrap();
+        let output = remote.arg("SHOW CATALOGS").output().unwrap();
         assert!(!output.status.success());
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.to_lowercase().contains("local"), "{error}");

@@ -37,7 +37,7 @@ impl SessionContext {
         mode: goose_ir::SinkWriteMode,
     ) -> exn::Result<String, DataFrameError> {
         use goose_ir::SinkWriteMode;
-        let canonical = name.to_owned();
+        let canonical = self.memory_relation_leaf(name).unwrap_or(name).to_owned();
         let mut staged: Vec<RowVector> = Vec::new();
         if let Some(existing) = self.catalog.get(&canonical) {
             if mode == SinkWriteMode::ErrorIfExists {

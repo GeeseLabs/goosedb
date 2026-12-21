@@ -235,7 +235,7 @@ pub struct OptimizeLocation {
 impl SessionContext {
     pub fn resolve_optimize_location(
         &self,
-        kind: OptimizeKind,
+        _kind: OptimizeKind,
         target: Option<&ContextTarget>,
     ) -> exn::Result<OptimizeLocation, DataFrameError> {
         let _context = self.enter_context();
@@ -244,19 +244,17 @@ impl SessionContext {
             Some(ContextTarget::Location(location)) => location.clone(),
             Some(ContextTarget::Name(parts)) => {
                 let name = parts.join(".");
-                return self
-                    .resolve_named_optimize_target(&name, kind)?
-                    .ok_or_else(|| {
-                        DataFrameError::table_not_found("No Iceberg table matches OPTIMIZE target")
-                            .into()
-                    });
+                return self.resolve_named_optimize_target(&name)?.ok_or_else(|| {
+                    DataFrameError::table_not_found("No Iceberg table matches OPTIMIZE target")
+                        .into()
+                });
             }
             None => exn::bail!(DataFrameError::invalid_sql(
                 "OPTIMIZE requires an Iceberg table target"
             )),
         };
         self.validate_write_location(&location)?;
-        if goose_io::goose_db::is_goose_location(&location) || kind == OptimizeKind::Database {
+        if goose_io::goose_db::is_goose_location(&location) {
             exn::bail!(DataFrameError::invalid_sql(
                 "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table"
             ));
@@ -273,7 +271,6 @@ impl SessionContext {
     fn resolve_named_optimize_target(
         &self,
         name: &str,
-        kind: OptimizeKind,
     ) -> exn::Result<Option<OptimizeLocation>, DataFrameError> {
         let io = DataFrameError::from_io;
         if let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) {
@@ -283,11 +280,6 @@ impl SessionContext {
                 ));
             }
             if mount.kind == MountKind::Iceberg {
-                if kind == OptimizeKind::Database {
-                    exn::bail!(DataFrameError::invalid_sql(
-                        "OPTIMIZE DATABASE is no longer supported; use OPTIMIZE on an Iceberg table"
-                    ));
-                }
                 let credentials = self.mount_credentials(mount, &mount.source).map_err(io)?;
                 let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
                     &mount.source,
@@ -376,11 +368,6 @@ impl SessionContext {
         }
         let location = iceberg.table_location().to_owned();
         self.validate_write_location(&location)?;
-        if kind == OptimizeKind::Database {
-            exn::bail!(DataFrameError::invalid_sql(
-                "OPTIMIZE DATABASE is no longer supported; use OPTIMIZE on an Iceberg table"
-            ));
-        }
         let grants = StorageCredentials::from_wire_entries(source.storage_credentials_wire())
             .map_err(io)?
             .with_location_policy(self.location_policy().clone());

@@ -42,14 +42,23 @@ fn builtin_sample_catalog_lists_names_and_rejects_writes() {
     let mut ctx = SessionContext::new();
     assert!(rows_for(&mut ctx, "SHOW TABLES").is_empty());
     assert_eq!(
-        rows_for(&mut ctx, "SHOW DATABASES"),
-        vec![vec![
-            ScalarValue::Utf8("sample".into()),
-            ScalarValue::Utf8("sample".into()),
-            ScalarValue::Utf8("sample://*".into()),
-            ScalarValue::Boolean(true),
-            ScalarValue::Boolean(false)
-        ]]
+        rows_for(&mut ctx, "SHOW CATALOGS"),
+        vec![
+            vec![
+                ScalarValue::Utf8("memory".into()),
+                ScalarValue::Utf8("memory".into()),
+                ScalarValue::Utf8("memory://".into()),
+                ScalarValue::Boolean(false),
+                ScalarValue::Boolean(true),
+            ],
+            vec![
+                ScalarValue::Utf8("sample".into()),
+                ScalarValue::Utf8("sample".into()),
+                ScalarValue::Utf8("sample://*".into()),
+                ScalarValue::Boolean(true),
+                ScalarValue::Boolean(false),
+            ],
+        ]
     );
     let all = rows_for(&mut ctx, "SHOW TABLES FROM sample");
     let mut total = 0;
@@ -80,8 +89,8 @@ fn builtin_sample_catalog_lists_names_and_rejects_writes() {
         "CREATE TEMP TABLE sample.tpch.tmp AS SELECT 1",
         "CREATE TABLE IF NOT EXISTS sample.tpch.orders AS SELECT 1",
         "INSERT INTO sample.tpch.lineitem VALUES (1)",
-        "COPY (SELECT 1) TO 'sample.tpch.lineitem'",
-        "COPY (SELECT 1) TO 'sample://tpch/lineitem'",
+        "COPY (SELECT 1) TO 'sample.tpch.lineitem' (FORMAT parquet)",
+        "COPY (SELECT 1) TO 'sample://tpch/lineitem' (FORMAT parquet)",
         "DROP TABLE IF EXISTS sample.tpch.missing",
         "OPTIMIZE TABLE sample.tpch.lineitem",
         "CALL load_sample('telemetry', table='users', catalog='sample')",

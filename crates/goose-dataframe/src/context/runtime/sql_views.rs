@@ -278,7 +278,7 @@ impl SessionContext {
             for (name, _) in self.views().filter(|(name, _)| self.visible_table(name)) {
                 names.push((
                     name.clone(),
-                    self.runtime.namespace().unwrap_or_default().into(),
+                    self.runtime.namespace().unwrap_or("default").into(),
                 ));
             }
         }
@@ -386,9 +386,17 @@ impl SessionContext {
         {
             return Ok(None);
         }
-        let (child, sql, metadata) = if let Some(view) = self.runtime.temp_views.get(name) {
+        let temp_key = if self.runtime.temp_views.contains_key(name) {
+            Some(name)
+        } else {
+            self.memory_relation_leaf(name)
+                .filter(|leaf| self.runtime.temp_views.contains_key(*leaf))
+        };
+        let (child, sql, metadata) = if let Some(key) = temp_key
+            && let Some(view) = self.runtime.temp_views.get(key)
+        {
             (
-                self.view_scope(name, view.database.clone(), view.namespace.clone(), false)?,
+                self.view_scope(key, view.database.clone(), view.namespace.clone(), false)?,
                 view.sql.clone(),
                 None,
             )
@@ -459,7 +467,7 @@ impl SessionContext {
                     .is_some_and(|v| v == "pinned"),
             )
         } else {
-            let view = &self.runtime.temp_views[name];
+            let view = &self.runtime.temp_views[temp_key.expect("temp view key")];
             (
                 view.schema
                     .fields()
@@ -630,26 +638,30 @@ impl SessionContext {
         let created = format!("Created view '{name}'");
         let mut target = None;
         let mut expected = None;
-        let mut key = name.clone();
+        let key;
+        let memory_leaf = self.memory_relation_leaf(&name).map(str::to_owned);
+        let temp_target = memory_leaf.as_deref().unwrap_or(&name);
         let temp = temp
             || (create.is_none()
-                && !name.contains('.')
-                && self.runtime.temp_views.contains_key(&name));
+                && (!name.contains('.') || memory_leaf.is_some())
+                && self.runtime.temp_views.contains_key(temp_target));
         let mut db = self.runtime.database.clone();
         let mut ns = self.runtime.namespace.clone();
         if temp {
-            if name.contains('.') {
+            if name.contains('.') && memory_leaf.is_none() {
                 exn::bail!(DataFrameError::invalid_sql(
                     "TEMP VIEW requires an unqualified name"
                 ));
             }
-            if create.is_some() && self.registered_source(&name).is_some() {
+            let target_name = temp_target.to_owned();
+            key = target_name.clone();
+            if create.is_some() && self.registered_source(&target_name).is_some() {
                 exn::bail!(exists());
             }
             if create.is_none() {
                 if Arc::make_mut(&mut self.runtime)
                     .temp_views
-                    .remove(&name)
+                    .remove(&target_name)
                     .is_some()
                 {
                     return Ok(dropped);
@@ -659,7 +671,7 @@ impl SessionContext {
                 }
                 exn::bail!(missing());
             }
-            if self.runtime.temp_views.contains_key(&name) {
+            if self.runtime.temp_views.contains_key(&target_name) {
                 if conditional {
                     return Ok(unchanged);
                 }

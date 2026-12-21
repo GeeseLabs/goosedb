@@ -334,7 +334,7 @@ async fn zero_catalog_distributed_uri_and_table_functions_e2e() {
     assert_eq!(run_sql(&local, sql).await.rows, expected);
 
     let sql = format!(
-        "SELECT MEDIAN(amount), QUANTILE_CONT(amount, 0.25) FILTER (WHERE id >= 2)
+        "SELECT MEDIAN(amount), PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY amount) FILTER (WHERE id >= 2)
          FROM read_parquet('s3://{BUCKET}/events/*.parquet')"
     );
     let distributed = run_sql(&control, sql).await;
@@ -730,7 +730,7 @@ async fn distributed_jsonl_and_csv_sinks_with_native_variant_e2e() {
     let rt_resp = run_sql(
         &control,
         format!(
-            "SELECT id, model, VARIANT_GET_STR(trajectory, 'messages[0].role') AS first_role \
+            "SELECT id, model, CAST(JSON_EXTRACT(trajectory, '$.messages[0].role') AS VARCHAR) AS first_role \
              FROM read_ndjson('{clean_uri}') ORDER BY id"
         ),
     )

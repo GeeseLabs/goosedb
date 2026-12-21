@@ -633,21 +633,21 @@ fn four_way_execution_and_format_differential_correctness() {
         ),
         (
             "q22_variant_extraction_and_group_by",
-            "SELECT u.profile->>'dept' AS dept, \
+            "SELECT CAST(u.profile['dept'] AS VARCHAR) AS dept, \
                     COUNT(*) AS users_cnt, \
-                    SUM(TRY_CAST(u.profile->>'score' AS BIGINT)) AS sum_score, \
-                    AVG(ARRAY_LENGTH(u.profile->'tags')) AS avg_tags \
+                    SUM(TRY_CAST(CAST(u.profile['score'] AS VARCHAR) AS BIGINT)) AS sum_score, \
+                    AVG(ARRAY_LENGTH(u.profile['tags'])) AS avg_tags \
              FROM dim_users u \
              WHERE u.profile IS NOT NULL \
-             GROUP BY u.profile->>'dept' \
+             GROUP BY CAST(u.profile['dept'] AS VARCHAR) \
              ORDER BY dept",
         ),
         (
             "q23_variant_join_filter",
             "SELECT u.tier, COUNT(*) AS matched_orders, SUM(f.qty) AS tot_qty \
              FROM fact_orders f JOIN dim_users u ON f.user_id = u.user_id \
-             WHERE u.profile->'active' = PARSE_JSON('true') \
-               AND TRY_CAST(u.profile->>'score' AS BIGINT) >= 50 \
+             WHERE u.profile['active'] = PARSE_JSON('true') \
+               AND TRY_CAST(CAST(u.profile['score'] AS VARCHAR) AS BIGINT) >= 50 \
              GROUP BY u.tier ORDER BY u.tier",
         ),
         (

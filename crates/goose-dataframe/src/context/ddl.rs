@@ -728,7 +728,7 @@ impl SessionContext {
         if !temporary && let Some(message) = self.drop_mounted_table(name, if_exists, purge)? {
             return Ok(message);
         }
-        let canonical = self.catalog.get_key_value(name).map(|(key, _)| key.clone());
+        let canonical = self.resolve_registered_key(name).map(str::to_owned);
         let Some(canonical) = canonical else {
             if if_exists {
                 return Ok(format!("Table '{name}' does not exist; skipped"));
@@ -871,12 +871,14 @@ impl SessionContext {
     pub(super) fn record_sink_commit(&self, spec: &SinkSpec) -> exn::Result<(), DataFrameError> {
         let location = &spec.target_path;
         let named = self.sink_registration_name(spec).map(|name| {
+            let canonical = self.resolve_registered_key(name).unwrap_or(name);
             (
-                name,
-                self.sink_owner(name, location, spec.options.explicit_location),
+                canonical,
+                self.sink_owner(canonical, location, spec.options.explicit_location),
             )
         });
         let aliases = self.detach_committed_readers(location);
+        let canonical_name = named.as_ref().map(|(name, _)| *name);
         if let Some((name, origin)) = named {
             self.pending_tables.write().insert(name.to_owned(), None);
             self.reopen_sink(
@@ -891,7 +893,7 @@ impl SessionContext {
             )?;
         }
         for (alias, target) in aliases {
-            if spec.table_name.as_ref() != Some(&alias) {
+            if canonical_name != Some(alias.as_str()) {
                 self.reopen_sink(&alias, target, SinkOrigin::Explicit)?;
             }
         }
@@ -938,12 +940,37 @@ impl SessionContext {
                 target.options = source.write_options().map_err(DataFrameError::from_io)?;
                 Arc::new(source)
             }
-            SinkFormat::Jsonl | SinkFormat::Csv => {
+            SinkFormat::Jsonl => {
                 target.options = Default::default();
                 Arc::new(
-                    goose_io::TextTableSource::open_locations(
+                    goose_io::TextTableSource::open_locations_with_options(
                         name,
                         vec![location.clone()],
+                        Some(goose_io::TextFormat::Jsonl),
+                        Default::default(),
+                        credentials,
+                    )
+                    .map_err(DataFrameError::from_io)?,
+                )
+            }
+            SinkFormat::Csv => {
+                let format_options = std::mem::take(&mut target.options.format_options);
+                let csv = goose_ir::SinkOptions::parse_csv_write_options(&format_options)
+                    .map_err(DataFrameError::from)?;
+                let scan_options = goose_io::TextScanOptions {
+                    delimiter: Some(csv.delimiter),
+                    has_header: Some(csv.header),
+                    quote: csv.quote,
+                    ..Default::default()
+                };
+                target.options = Default::default();
+                target.options.format_options = format_options;
+                Arc::new(
+                    goose_io::TextTableSource::open_locations_with_options(
+                        name,
+                        vec![location.clone()],
+                        Some(goose_io::TextFormat::Csv),
+                        scan_options,
                         credentials,
                     )
                     .map_err(DataFrameError::from_io)?,

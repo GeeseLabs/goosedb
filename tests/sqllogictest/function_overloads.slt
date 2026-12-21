@@ -17,37 +17,9 @@ SELECT LENGTH(42), LENGTH(DATE '2000-01-02'), LENGTH(CAST(42 AS VARIANT)),
 2 10 2 3 2A
 
 query T
-SELECT VARIANT_GET_STR(PARSE_JSON('["first","second"]'), CAST(1 AS SMALLINT))
+SELECT CAST(JSON_EXTRACT(PARSE_JSON('["first","second"]'), '$[1]') AS VARCHAR)
 ----
 second
-
-query TTTTT
-SELECT VARIANT_GET(NULL, 'k'), VARIANT_GET(CAST(NULL AS VARIANT), 'k'),
-       VARIANT_GET(CAST(42 AS VARIANT), 'k'), VARIANT_GET('[3,7]', NULL),
-       VARIANT_GET('{"k":7}', 'k')
-----
-NULL NULL NULL NULL 7
-
-query TTTTT
-SELECT VARIANT_GET_STR(NULL, 'k'), VARIANT_GET_STR(CAST(NULL AS VARIANT), 'k'),
-       VARIANT_GET_STR(CAST(42 AS VARIANT), 'k'), VARIANT_GET_STR('[3,7]', NULL),
-       VARIANT_GET_STR('{"k":7}', 'k')
-----
-NULL NULL NULL NULL 7
-
-query TTTTT
-SELECT VARIANT_GET_FIELD(NULL, 'k'), VARIANT_GET_FIELD(CAST(NULL AS VARIANT), 'k'),
-       VARIANT_GET_FIELD(CAST(42 AS VARIANT), 'k'), VARIANT_GET_FIELD('[3,7]', NULL),
-       VARIANT_GET_FIELD('{"k":7}', 'k')
-----
-NULL NULL NULL NULL 7
-
-query TTTTT
-SELECT VARIANT_GET_FIELD_STR(NULL, 'k'), VARIANT_GET_FIELD_STR(CAST(NULL AS VARIANT), 'k'),
-       VARIANT_GET_FIELD_STR(CAST(42 AS VARIANT), 'k'), VARIANT_GET_FIELD_STR('[3,7]', NULL),
-       VARIANT_GET_FIELD_STR('{"k":7}', 'k')
-----
-NULL NULL NULL NULL 7
 
 query TTTTT
 SELECT JSON_EXTRACT(NULL, 'k'), JSON_EXTRACT(CAST(NULL AS VARIANT), 'k'),
@@ -62,9 +34,21 @@ SELECT JSON_EXTRACT_STRING('{"k":7}', 'k')
 statement error InvalidSql Unsupported SQL function: JSON_EXTRACT_SCALAR
 SELECT JSON_EXTRACT_SCALAR('{"k":7}', '$.k')
 
+statement error InvalidSql Unsupported SQL function: VARIANT_GET
+SELECT VARIANT_GET('{"k":7}', 'k')
+
+statement error InvalidSql Unsupported SQL function: VARIANT_GET_STR
+SELECT VARIANT_GET_STR('{"k":7}', 'k')
+
+statement error InvalidSql Unsupported SQL function: VARIANT_GET_FIELD
+SELECT VARIANT_GET_FIELD('{"k":7}', 'k')
+
+statement error InvalidSql Unsupported SQL function: VARIANT_GET_FIELD_STR
+SELECT VARIANT_GET_FIELD_STR('{"k":7}', 'k')
+
 # A NULL elsewhere in the call does not make an incompatible argument legal.
 statement error TypeMismatch No matching signature
-SELECT VARIANT_GET(NULL, TRUE)
+SELECT JSON_EXTRACT(NULL, TRUE)
 
 statement error TypeMismatch No matching signature
 SELECT OCTET_LENGTH(TRUE)
@@ -83,18 +67,6 @@ SELECT UNHEX(42)
 
 statement error TypeMismatch No matching signature
 SELECT UNHEX(CAST(42 AS VARIANT))
-
-statement error TypeMismatch No matching signature
-SELECT VARIANT_GET(42, 'k')
-
-statement error TypeMismatch No matching signature
-SELECT VARIANT_GET_STR(42, 'k')
-
-statement error TypeMismatch No matching signature
-SELECT VARIANT_GET_FIELD(42, 'k')
-
-statement error TypeMismatch No matching signature
-SELECT VARIANT_GET_FIELD_STR(42, 'k')
 
 statement error TypeMismatch No matching signature
 SELECT JSON_EXTRACT(42, 'k')

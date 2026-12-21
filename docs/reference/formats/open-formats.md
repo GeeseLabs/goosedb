@@ -85,7 +85,7 @@ Local scan drivers parse record-aligned blocks of plain, `.gz`, or `.zst` text i
 ```sql
 SELECT * FROM read_csv('./logs/*.csv.gz', delim = ',', header = true, nullstr = 'N/A', ignore_errors = true, filename = true);
 SELECT * FROM read_tsv('./metrics.tsv.zst');
-SELECT payload ->> 'route' AS route, COUNT(*) FROM read_json('./events.jsonl') GROUP BY ALL;
+SELECT CAST(payload['route'] AS VARCHAR) AS route, COUNT(*) FROM read_json('./events.jsonl') GROUP BY ALL;
 ```
 
 | Option | Applies To | Default | Notes |

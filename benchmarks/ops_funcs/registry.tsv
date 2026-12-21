@@ -38,19 +38,12 @@ function	scalar	ExtractEpoch	Date/Time	SELECT sum(extract(epoch FROM from_unixti
 function	scalar	FromUnixtime	Date/Time	SELECT sum(date_diff('second', TIMESTAMP '1970-01-01 00:00:00', from_unixtime(d))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
 function	scalar	DatePart	Date/Time	SELECT sum(date_part('day', date_add('day', d, TIMESTAMP '2020-01-01 00:00:00'))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	550000
 function	scalar	DateBin	Date/Time	SELECT sum(extract(day FROM date_bin(INTERVAL '2 days', date_add('day', d, TIMESTAMP '2020-01-01 00:00:00'), TIMESTAMP '2020-01-01 00:00:00'))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	500000
-function	scalar	TimeBucket	Date/Time	SELECT sum(extract(day FROM time_bucket(INTERVAL '1 day', date_add('day', d, TIMESTAMP '2020-01-01 00:00:00')))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	550000
 function	scalar	Strftime	Date/Time	SELECT sum(CAST(strftime(date_add('day', d, TIMESTAMP '2020-01-01 00:00:00'), '%d') AS BIGINT)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	550000
 function	scalar	TryStrptime	Date/Time	SELECT sum(extract(year FROM try_strptime('202' || CAST(d AS VARCHAR) || '-01-01', '%Y-%m-%d'))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	202450000
-function	scalar	DateParse	Date/Time	SELECT sum(extract(year FROM date_parse('202' || CAST(d AS VARCHAR) || '-01-01', '%Y-%m-%d'))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	202450000
 function	scalar	ParseJson	JSON	SELECT sum(length(to_json(parse_json('{"a":' || CAST(d AS VARCHAR) || '}')))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	700000
 function	scalar	TryParseJson	JSON	SELECT sum(length(to_json(try_parse_json('{"a":' || CAST(d AS VARCHAR) || '}')))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	700000
 function	scalar	ToJson	JSON	SELECT sum(length(to_json([d]))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	300000
 function	scalar	JsonExtract	JSON	SELECT sum(length(to_json(json_extract('{"a":' || CAST(d AS VARCHAR) || '}', '$.a')))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
-function	scalar	JsonExtractScalar	JSON	SELECT sum(CAST(json_extract_scalar('{"a":' || CAST(d AS VARCHAR) || '}', '$.a') AS BIGINT)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
-function	scalar	VariantGet	JSON	SELECT sum(length(to_json(variant_get(parse_json('{"a":' || CAST(d AS VARCHAR) || '}'), 'a')))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
-function	scalar	VariantGetStr	JSON	SELECT sum(CAST(variant_get_str(parse_json('{"a":' || CAST(d AS VARCHAR) || '}'), 'a') AS BIGINT)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
-function	scalar	VariantGetField	JSON	SELECT sum(length(to_json(variant_get_field(parse_json('{"a":' || CAST(d AS VARCHAR) || '}'), 'a')))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
-function	scalar	VariantGetFieldStr	JSON	SELECT sum(CAST(variant_get_field_str(parse_json('{"a":' || CAST(d AS VARCHAR) || '}'), 'a') AS BIGINT)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
 function	scalar	VariantTypeof	JSON	SELECT sum(length(variant_typeof(parse_json('{"a":' || CAST(d AS VARCHAR) || '}')))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	600000
 function	scalar	ArrayLength	JSON	SELECT sum(array_length([d, d])) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	200000
 function	scalar	ArrayElement	JSON	SELECT sum(CAST(to_json(array_element([d, d+1], 1)) AS BIGINT)) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
@@ -58,7 +51,6 @@ function	scalar	ArraySlice	JSON	SELECT sum(array_length(array_slice([d, d, d], 1
 function	scalar	ObjectKeys	JSON	SELECT sum(array_length(object_keys(parse_json('{"a":' || CAST(d AS VARCHAR) || '}')))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	100000
 function	scalar	MakeMap	JSON	SELECT sum(length(to_json(map(['a'], [d])))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	700000
 function	scalar	MakeArray	JSON	SELECT sum(length(to_json([d, d]))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	500000
-function	scalar	IsNullValue	JSON	SELECT sum(CASE WHEN is_null_value(parse_json(CASE WHEN d=0 THEN 'null' ELSE CAST(d AS VARCHAR) END)) THEN 1 ELSE 0 END) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	10000
 function	scalar	GenerateSeries	JSON	SELECT sum(array_length(generate_series(0, d))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	550000
 function	scalar	Range	JSON	SELECT sum(array_length(range(0, d))) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	450000
 operator	op	Add	Scan & Filter	SELECT sum(d + 2) FROM (SELECT value % 10 AS d FROM generate_series(1, 100000) t(value)) digits	100000	650000

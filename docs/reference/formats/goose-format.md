@@ -81,11 +81,6 @@ Scans narrow I/O across three levels before materializing vectors, and verify ev
 2. **Pages**: Coalesced range reads use `PGI1` page min/max bounds and page-level dictionary bitmaps to fetch only surviving pages across projected columns.
 3. **Encoded values**: Dictionary predicates evaluate once per stripe against the dictionary sidecar, and FSST equality or prefix `LIKE` predicates match directly on compressed symbol bytes.
 
-## Compaction (`OPTIMIZE DATABASE`)
+## Immutability & Compaction
 
-Appends, `INSERT OVERWRITE`, and `DROP TABLE` append new stripes and catalog deltas without overwriting prior generations in place. Run `OPTIMIZE DATABASE` to rewrite live tables into a compact single-snapshot file and reclaim unreachable bytes:
-
-```sql
-OPTIMIZE DATABASE (DRY_RUN);
-OPTIMIZE DATABASE;
-```
+Single-table `.goose` files are immutable once written; to replace data use `CREATE OR REPLACE TABLE ... USING GOOSE` or `COPY ... TO 'file.goose' (FORMAT GOOSE, OVERWRITE true)`. For mutable lakehouse tables with incremental compaction, use Iceberg (`USING ICEBERG`) and `OPTIMIZE TABLE`.

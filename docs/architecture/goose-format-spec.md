@@ -7,7 +7,7 @@ description: Byte-level v2 wire layout, root slots, rkyv catalog, page encodings
 
 `.goose` is GooseDB's single-file, multi-table columnar format. A file holds append-only column data, an `rkyv` 0.8 catalog, and two alternating 80-byte root slots (plus an 80-byte tail footer) that make every commit atomic. Every offset, tag, and constant on this page matches the format crate in `crates/goose-format/src/`, the storage integration in `crates/goose-io/src/goose_db/`, and the frozen fixtures in `crates/goose-format/tests/fixtures/goose_compat/`.
 
-For SQL write options, compression profiles, and `OPTIMIZE DATABASE` commands, see [Native `.goose` Format](../reference/formats/goose-format.md); for `goose-io` architecture, see [Storage and formats](./storage.md). All integers on disk are little-endian, and every checksum is IEEE CRC32 (`crc32fast`).
+For SQL write options and compression profiles, see [Native `.goose` Format](../reference/formats/goose-format.md); for `goose-io` architecture, see [Storage and formats](./storage.md). All integers on disk are little-endian, and every checksum is IEEE CRC32 (`crc32fast`).
 
 ## File layout
 

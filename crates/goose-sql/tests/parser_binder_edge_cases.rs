@@ -1452,7 +1452,7 @@ const CORPUS: &[&str] = &[
     "SELECT * FROM t JOIN u USING (a) LEFT JOIN LATERAL (SELECT u.d) s ON TRUE",
     "SELECT a FROM t UNION ALL (SELECT a FROM u EXCEPT SELECT a FROM t) INTERSECT SELECT 1 ORDER BY a",
     "SELECT CASE a WHEN 1 THEN 'x' ELSE $$y$$ END, CAST(c AS DECIMAL(10, 2)), E'\\u00e9\\n', N'n''s'",
-    "SELECT [1, 2][1], parse_json('{}') -> 'k' ->> 'v', TRIM(LEADING 'x' FROM b), EXTRACT(YEAR FROM d) FROM t, u",
+    "SELECT [1, 2][1], parse_json('{}')['k']['v'], TRIM(LEADING 'x' FROM b), EXTRACT(YEAR FROM d) FROM t, u",
     "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a) AND a IN (SELECT a FROM u) AND b LIKE 'x%' ESCAPE '!'",
     "SELECT DATE '2024-02-29' + INTERVAL '1' DAY, TIMESTAMP '2024-01-01 00:00:00' - INTERVAL '1 hour'",
     "SELECT * FROM t TABLESAMPLE BERNOULLI (10) REPEATABLE (7) PIVOT (sum(c) FOR b IN ('x', 'y'))",

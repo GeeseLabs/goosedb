@@ -26,8 +26,8 @@ Wildcard projections (`*` and `alias.*`) accept composable column modifiers:
 - **1-based SQL array subscripts vs. 0-based JSON accessors**:
   - SQL bracket subscripts on `Variant` arrays start at `1`: `[10, 20, 30][1]` returns `10`, `[10, 20, 30][0]` returns `NULL`, and negative indices count from the end (`[10, 20, 30][-1]` returns `30`).
   - Array slices `arr[start:end]` are 1-based with inclusive endpoints on both sides.
-  - Object keys can be accessed with `v['key']`, `v.key`, `v -> 'key'` (returning `Variant`), or `v ->> 'key'` (returning `Utf8`).
-  - JSON arrow operators and JSONPath strings use 0-based array offsets (`PARSE_JSON('[10, 20]') -> 0` returns `10`).
+  - Object keys can be accessed with `v['key']` (returning `Variant`; cast with `::VARCHAR` for text) or `JSON_EXTRACT(v, '$.key')`.
+  - JSONPath strings in `JSON_EXTRACT` use 0-based array offsets (`JSON_EXTRACT(PARSE_JSON('[10, 20]'), '$[0]')` returns `10`).
 
 ## Joins & `ASOF JOIN`
 
