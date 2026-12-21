@@ -19,7 +19,7 @@ GooseDB 内置从静态计划检视到毫秒级逐线程数据流回放的四层
 `EXPLAIN` 在不读取实际数据的前提下输出逻辑计划、优化后计划与物理计划。GooseDB 优化器严格区分**已证明上界**（例如两个表行数的笛卡尔积上界）与**点估计**，两者及其统计信息来源均直接标注在计划节点上：
 
 ```sql
-EXPLAIN CALL tpch(6);
+EXPLAIN CALL sample_query('tpch', 6);
 ```
 
 `EXPLAIN ANALYZE` 会真实执行查询并输出带编号的物理执行树，展示每个算子的输入行数、输出行数、累计墙钟耗时以及与优化器估计值的对照（`INSERT`、`COPY` 与 `CREATE TABLE ... AS` 同样支持）：
@@ -88,7 +88,7 @@ GooseDB 执行引擎内置了按需开启的 `goose-flow-v0` 数据流采样器�
 
 ```sh
 GOOSE_FLOW_SAMPLE_MS=20 GOOSE_FLOW_SAMPLE_OUT=trace.jsonl \
-  goose sql -c "CALL tpch(9)"
+  goose sql -c "CALL sample_query('tpch', 9)"
 ```
 
 生成的 `trace.jsonl` 采用逐行 JSON（`goose-flow-v0`）记录两类时间序列帧：

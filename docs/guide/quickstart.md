@@ -42,7 +42,7 @@ Run the following script in the same directory. It writes sample orders to disk 
 import pygoose
 
 # 1. Run TPC-H Q6 on the sample catalog
-pygoose.sql("CALL tpch(6)").show()
+pygoose.sql("CALL sample_query('tpch', 6)").show()
 
 with pygoose.connect() as db:
     # Query built-in market trades joined with instruments (zero files on disk)
@@ -118,7 +118,7 @@ Then run the same Parquet and Iceberg workflow from a fresh directory:
 mkdir goose-demo && cd goose-demo
 
 # 1. Query built-in sample catalogs and piped CSV on stdin
-goose "CALL tpch(6)"
+goose "CALL sample_query('tpch', 6)"
 printf 'id,amount\n1,125\n2,340\n' | goose sql -c "SELECT * FROM read_csv('-')" --format jsonl
 
 # 2. Materialize and query a local Parquet file
@@ -138,7 +138,7 @@ Start the interactive REPL with `goose sql`:
 ```sql
 goose (local:memory/default)> SHOW TABLES FROM sample.tpch;
 goose (local:memory/default)> .timer on
-goose (local:memory/default)> CALL tpch(6);
+goose (local:memory/default)> CALL sample_query('tpch', 6);
 goose (local:memory/default)> .quit
 ```
 
@@ -156,11 +156,11 @@ Open `http://127.0.0.1:8080` or connect with either client below. Replace the de
 import pygoose
 
 with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluster:
-    cluster.sql("CALL tpch(6)").show()
+    cluster.sql("CALL sample_query('tpch', 6)").show()
 ```
 
 ```sh
-goose sql --connect http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
+goose sql --connect http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"
 ```
 
 The coordinator may handle a small query itself. Compose starts two workers up front. [Check whether a query used both](./cluster/operations-runbook.md). For a cold start and idle drain, try the [local scaling test](./cluster/coordinator-and-workers.md).

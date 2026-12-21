@@ -67,7 +67,7 @@ A quoted column name keeps its spelling. For example, in `encoding."EventID"` th
 
 The binder also interprets storage options and sample arguments. The meaning of a new option belongs in the binder, not in the parser.
 
-Some errors are binding errors, not syntax errors. For example, `CALL tpch(0)` has a valid argument list, so it parses. Binding then reports that `0` is not a valid query number, and points at `0`. Read-only job submission also checks sample arguments before it accepts a query.
+Some errors are binding errors, not syntax errors. For example, `CALL sample_query('tpch', 0)` has a valid argument list, so it parses. Binding then reports that `0` is not a valid query number, and points at `0`. Read-only job submission also checks sample arguments before it accepts a query.
 
 ## Common table expressions in the binder
 

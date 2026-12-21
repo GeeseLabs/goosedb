@@ -53,7 +53,7 @@ goose worker --join http://127.0.0.1:8080 \
 
 ```sh
 # CLI 单次远程查询与后台作业
-goose --connect http://127.0.0.1:8080 --token-file /etc/goose-auth/client-token "CALL tpch(6)"
+goose --connect http://127.0.0.1:8080 --token-file /etc/goose-auth/client-token "CALL sample_query('tpch', 6)"
 goose sql --connect http://127.0.0.1:8080 --token "$GOOSE_TOKEN" --detach "SELECT COUNT(*) FROM sample.tpch.lineitem"
 
 # REPL 内动态切换至远程集群

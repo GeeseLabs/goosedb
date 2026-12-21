@@ -19,7 +19,7 @@ import FlowReplay from '../../.vitepress/theme/components/FlowReplay.vue'
 ```sh
 GOOSE_FLOW_SAMPLE_MS=20 \
   GOOSE_FLOW_SAMPLE_OUT=trace.jsonl \
-  goose sql "CALL tpch(9)"
+  goose sql "CALL sample_query('tpch', 9)"
 ```
 
 将任意 `goose-flow-v0` `.jsonl` 轨迹直接拖入上方画布或点击「加载 .jsonl」即可回放，详见[性能剖析与可观测性](../guide/profiling.md)。

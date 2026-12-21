@@ -47,6 +47,9 @@ const AVRO_MAGIC: &[u8; 4] = b"Obj\x01";
 const SYNC_MARKER_LEN: usize = 16;
 const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 256 * 1024 * 1024;
 const MAX_SCHEMA_DEPTH: usize = 64;
+const MAX_ZERO_WIDTH_RECORDS_PER_BLOCK: u64 = 1_048_576;
+const MAX_ZERO_WIDTH_RECORDS_PER_FILE: u64 = 4_194_304;
+const MAX_JSON_ZERO_WIDTH_ITEMS: usize = 65_536;
 
 #[derive(Debug, Clone)]
 enum AvroCodec {
@@ -469,11 +472,21 @@ fn parse_ocf_header(bytes: &[u8]) -> exn::Result<AvroFileHeader, IoError> {
             break;
         }
         let entries = if count < 0 {
-            let _block_bytes = cur.read_long()?;
+            let block_bytes = cur.read_long()?;
+            if block_bytes < 0 {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Negative Avro header map block byte size: {block_bytes}"
+                )));
+            }
             count.unsigned_abs()
         } else {
             count as u64
         };
+        if entries > (cur.remaining() / 2) as u64 {
+            exn::bail!(IoError::data_corruption(
+                "Avro header metadata entry count exceeds remaining input"
+            ));
+        }
         for _ in 0..entries {
             let key = cur.read_string()?;
             let val = cur.read_bytes()?.to_vec();
@@ -598,6 +611,32 @@ fn decode_big_endian_i128(bytes: &[u8]) -> exn::Result<i128, IoError> {
     Ok(i128::from_be_bytes(padded))
 }
 
+fn format_decimal_i128(unscaled: i128, scale: i8) -> String {
+    if scale <= 0 {
+        return unscaled.to_string();
+    }
+    let scale = scale as usize;
+    let neg = unscaled < 0;
+    let digits = unscaled.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + scale + 3);
+    if neg {
+        out.push('-');
+    }
+    if digits.len() <= scale {
+        out.push_str("0.");
+        for _ in 0..(scale - digits.len()) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        let split = digits.len() - scale;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    }
+    out
+}
+
 fn decode_json_value(
     cur: &mut ByteCursor<'_>,
     ty: &AvroType,
@@ -623,13 +662,23 @@ fn decode_json_value(
                 .map(serde_json::Value::Number)
                 .unwrap_or(serde_json::Value::Null)
         }
-        AvroType::Bytes | AvroType::DecimalBytes { .. } => {
+        AvroType::Bytes => {
             let bytes = cur.read_bytes()?;
             serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
         }
-        AvroType::Fixed { size } | AvroType::DecimalFixed { size, .. } => {
+        AvroType::DecimalBytes { scale, .. } => {
+            let bytes = cur.read_bytes()?;
+            let unscaled = decode_big_endian_i128(bytes)?;
+            serde_json::Value::String(format_decimal_i128(unscaled, *scale))
+        }
+        AvroType::Fixed { size } => {
             let bytes = cur.read_exact(*size)?;
             serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
+        }
+        AvroType::DecimalFixed { size, scale, .. } => {
+            let bytes = cur.read_exact(*size)?;
+            let unscaled = decode_big_endian_i128(bytes)?;
+            serde_json::Value::String(format_decimal_i128(unscaled, *scale))
         }
         AvroType::String => serde_json::Value::String(cur.read_string()?),
         AvroType::Enum { symbols } => {
@@ -641,17 +690,35 @@ fn decode_json_value(
         }
         AvroType::Array(elem) => {
             let mut items = Vec::new();
+            let zero_width_elem = elem.has_zero_byte_encoding();
             loop {
                 let count = cur.read_long()?;
                 if count == 0 {
                     break;
                 }
                 let n = if count < 0 {
-                    let _byte_size = cur.read_long()?;
+                    let byte_size = cur.read_long()?;
+                    if byte_size < 0 {
+                        exn::bail!(IoError::data_corruption(format!(
+                            "Negative Avro array block byte size: {byte_size}"
+                        )));
+                    }
                     count.unsigned_abs()
                 } else {
                     count as u64
                 };
+                if zero_width_elem {
+                    let max_allowed = MAX_JSON_ZERO_WIDTH_ITEMS as u64;
+                    if n > max_allowed || (items.len() as u64).saturating_add(n) > max_allowed {
+                        exn::bail!(IoError::data_corruption(format!(
+                            "Avro zero-width array exceeds maximum item count ({MAX_JSON_ZERO_WIDTH_ITEMS})"
+                        )));
+                    }
+                } else if n > cur.remaining() as u64 {
+                    exn::bail!(IoError::data_corruption(
+                        "Avro array item count exceeds remaining input bytes"
+                    ));
+                }
                 for _ in 0..n {
                     items.push(decode_json_value(cur, elem)?);
                 }
@@ -666,11 +733,21 @@ fn decode_json_value(
                     break;
                 }
                 let n = if count < 0 {
-                    let _byte_size = cur.read_long()?;
+                    let byte_size = cur.read_long()?;
+                    if byte_size < 0 {
+                        exn::bail!(IoError::data_corruption(format!(
+                            "Negative Avro map block byte size: {byte_size}"
+                        )));
+                    }
                     count.unsigned_abs()
                 } else {
                     count as u64
                 };
+                if n > cur.remaining() as u64 {
+                    exn::bail!(IoError::data_corruption(
+                        "Avro map entry count exceeds remaining input bytes"
+                    ));
+                }
                 for _ in 0..n {
                     let k = cur.read_string()?;
                     let v = decode_json_value(cur, val_ty)?;
@@ -830,12 +907,13 @@ impl AvroTableSource {
         let first_bytes = read_location_bytes(&uris[0], &credentials)?;
         let header = parse_ocf_header(&first_bytes)?;
 
+        let multi_file = uris.len() > 1;
         let mut fields: Vec<Field> = header
             .fields
             .iter()
             .map(|f| {
                 let (dt, nullable) = f.ty.to_goose_type();
-                Field::new(f.name.clone(), dt, nullable)
+                Field::new(f.name.clone(), dt, nullable || multi_file)
             })
             .collect();
         let has_filename_col = fields
@@ -954,6 +1032,7 @@ impl AvroTableSource {
         };
 
         let mut cur = ByteCursor::new(&bytes[header.data_offset..]);
+        let mut total_zero_width_records: u64 = 0;
         while cur.remaining() > 0 {
             let count = cur.read_long()?;
             if count < 0 {
@@ -971,13 +1050,26 @@ impl AvroTableSource {
                 continue;
             }
             let raw_block = decompress_block(&header.codec, compressed)?;
-            if raw_block.is_empty() && !zero_width_record {
+            let record_count = count as u64;
+            if zero_width_record {
+                if record_count > MAX_ZERO_WIDTH_RECORDS_PER_BLOCK {
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Avro zero-width block record count {record_count} exceeds limit ({MAX_ZERO_WIDTH_RECORDS_PER_BLOCK})"
+                    )));
+                }
+                total_zero_width_records = total_zero_width_records.saturating_add(record_count);
+                if total_zero_width_records > MAX_ZERO_WIDTH_RECORDS_PER_FILE {
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Avro zero-width file record count exceeds limit ({MAX_ZERO_WIDTH_RECORDS_PER_FILE})"
+                    )));
+                }
+            } else if record_count > raw_block.len() as u64 {
                 exn::bail!(IoError::data_corruption(
-                    "Avro block claims records with zero payload bytes"
+                    "Avro block record count exceeds decompressed payload bytes"
                 ));
             }
             let mut block_cur = ByteCursor::new(&raw_block);
-            for _ in 0..(count as u64) {
+            for _ in 0..record_count {
                 for (avro_idx, field) in header.fields.iter().enumerate() {
                     if let Some((out_pos, ref target_dt)) = file_field_to_out[avro_idx] {
                         let val = decode_scalar(&mut block_cur, &field.ty, target_dt)?;

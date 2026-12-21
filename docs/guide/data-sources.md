@@ -98,7 +98,7 @@ CREATE ICEBERG TABLE orders_v3 (
   order_date DATE NOT NULL,
   amount DECIMAL(15, 2) COMPRESSION 'zstd(3)'
 )
-PARTITIONED BY (order_date)
+PARTITION BY (order_date)
 LOCATION 's3://company-lake/warehouse/sales/orders_v3'
 WITH (FORMAT_VERSION = 3);
 ```
@@ -157,7 +157,7 @@ SELECT COUNT(*) FROM storage_lake.sales.events;
 
 ## Working Sets & Table Maintenance
 
-- **Compact Iceberg tables**: Run `OPTIMIZE TABLE './orders_iceberg' (ALL, TARGET_FILE_SIZE_MB 128)` to rewrite small data files, compact manifests, expire old snapshots, and clean up orphan files.
+- **Compact Iceberg tables**: Run `OPTIMIZE TABLE './orders_iceberg' (ALL, TARGET_FILE_SIZE '128MiB')` to rewrite small data files, compact manifests, expire old snapshots, and clean up orphan files.
 - **Single-file `.goose` working sets**: Mount or open `.goose` containers (`catalogs.work.uri = "./working.goose"`) when you want a self-contained local multi-table file with snapshot isolation.
 
 See [Open Formats](../reference/formats/open-formats.md), [Goosefile (`Goosefile`)](../reference/workspace-dsl.md), [DML, DDL & Maintenance](../reference/sql/dml-and-ddl.md), and [Native `.goose` Format](../reference/formats/goose-format.md) for full syntax specifications.

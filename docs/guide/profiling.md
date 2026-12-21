@@ -12,9 +12,9 @@ GooseDB provides four complementary ways to inspect query plans and execution bo
 Prefix any `SELECT`, `INSERT`, `COPY`, or `CREATE TABLE ... AS` statement with `EXPLAIN` to inspect the logical and physical plans without executing data movement, or `EXPLAIN ANALYZE` to run the query and print actual per-operator metrics:
 
 ```sql
-EXPLAIN CALL tpch(6);
+EXPLAIN CALL sample_query('tpch', 6);
 EXPLAIN ANALYZE SELECT o_orderstatus, COUNT(*) FROM sample.tpch.orders GROUP BY 1;
-EXPLAIN ANALYZE VERBOSE CALL tpch(9);
+EXPLAIN ANALYZE VERBOSE CALL sample_query('tpch', 9);
 ```
 
 - **`EXPLAIN ANALYZE`** prints a numbered physical operator tree with input and output row counts, accumulated operator wall time across worker threads, and planner cardinality estimates.
@@ -37,7 +37,7 @@ The `Explain` root groups the optimized logical and physical plans. With `ANALYZ
 Export a self-contained offline HTML operator tree from any local or remote `goose sql` execution:
 
 ```sh
-goose sql --perf --export operators.html "CALL tpch(9)"
+goose sql --perf --export operators.html "CALL sample_query('tpch', 9)"
 ```
 
 In the interactive REPL, enable continuous profile export with `.perf --export operators.html` (or `.perf --export --no-sql operators.html` to omit SQL text and literals) and disable it with `.perf off`.
@@ -80,7 +80,7 @@ GooseDB includes an opt-in low-overhead dataflow sampler that emits periodic `go
 
 ```sh
 GOOSE_FLOW_SAMPLE_MS=20 GOOSE_FLOW_SAMPLE_OUT=trace.jsonl \
-  goose "CALL tpch(9)"
+  goose "CALL sample_query('tpch', 9)"
 ```
 
 You can use the same environment variables with `pygoose` scripts or `goose serve` / `goose worker` processes. When unset, the sampler allocates zero state and adds no per-batch accounting overhead.

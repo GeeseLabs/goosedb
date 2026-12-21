@@ -30,7 +30,7 @@ description: GooseDB 安装与源码构建指南，涵盖 pygoose Python 包、g
 python3 -m venv .venv
 . .venv/bin/activate
 python3 -m pip install pygoose
-python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL tpch(6)").show()'
+python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL sample_query('tpch', 6)").show()'
 ```
 
 在尚无预编译 Wheel 的平台上，如果仅连接远程 HTTP Coordinator 集群，可以设置 `GOOSE_NO_BUNDLE_LIB=1` 安装纯标准库远程客户端；如需进程内嵌入，可先按下一节编译 `goose-dataframe` 再执行 `pip install -e ./python`。详见 [Python 嵌入（`pygoose`）](./embed/python.md)。

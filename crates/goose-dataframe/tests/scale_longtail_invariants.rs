@@ -444,7 +444,7 @@ fn wide_projection_and_dictionary_fallback_preserve_predicates() {
     let native = dir.path().join("strings.goose");
     oracle
         .execute_etl_sql(&format!(
-            "COPY (SELECT * FROM src) TO '{}' (FORMAT GOOSE, STRIPE_ROWS 1024)",
+            "COPY (SELECT * FROM src) TO '{}' (FORMAT GOOSE, ROW_GROUP_ROWS 1024)",
             native.display()
         ))
         .unwrap();

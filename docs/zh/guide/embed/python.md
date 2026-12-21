@@ -30,7 +30,7 @@ from decimal import Decimal
 import pygoose
 
 # 快速在内存实例上运行查询并打印前 20 行预览
-res = pygoose.sql("CALL tpch(6)")
+res = pygoose.sql("CALL sample_query('tpch', 6)")
 res.show()
 print(res.to_pylist())
 

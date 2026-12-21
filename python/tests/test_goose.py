@@ -681,7 +681,7 @@ class DatabaseTest(unittest.TestCase):
                 session.sql("CREATE TEMP TABLE t AS SELECT 42")
 
     def test_concurrent_session_cancel_and_close(self):
-        query = ("SELECT SUM((a.l_orderkey + b.n_nationkey) % 7) FROM tpch('lineitem', sf=2) a "
+        query = ("SELECT SUM((a.l_orderkey + b.n_nationkey) % 7) FROM sample('tpch', 'lineitem', sf=2) a "
                  "CROSS JOIN sample.tpch.nation b")
         with goose.connect(num_threads=2) as db, ThreadPoolExecutor(1) as pool:
             for close in (False, True):

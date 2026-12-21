@@ -28,7 +28,7 @@ For catalog routing and job recovery in the development version, [build the CLI 
 python3 -m venv .venv
 . .venv/bin/activate
 python3 -m pip install pygoose
-python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL tpch(6)").show()'
+python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL sample_query('tpch', 6)").show()'
 ```
 
 You can also install with `uv pip install pygoose`. Optional Apache Arrow consumers such as `pyarrow`, `polars`, and `pandas` interoperate zero-copy through the Arrow PyCapsule C Stream interface when installed in the same environment.

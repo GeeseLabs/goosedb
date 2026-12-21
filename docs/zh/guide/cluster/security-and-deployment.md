@@ -78,8 +78,8 @@ quota = { max_memory_bytes = 1073741824, max_timeout_ms = 30000, max_scan_bytes 
 
 | 权限作用域 | 允许执行的操作 |
 | --- | --- |
-| `query:read` | 只读 SQL（`SELECT`、`WITH`、`VALUES`、`SHOW`、`DESCRIBE`、`EXPLAIN`、`CALL tpch` / `sample_query`）、`GET /api/v1/tables`、表详情以及查询/取消调用方自己的作业 |
-| `query:write` | 引擎支持的写与维护 SQL（`CREATE`、`DROP`、`INSERT`、`COPY`、`REGISTER`、`OPTIMIZE`、`CALL`，如 `CALL dbgen` / `load_sample`） |
+| `query:read` | 只读 SQL（`SELECT`、`WITH`、`VALUES`、`SHOW`、`DESCRIBE`、`EXPLAIN`、`CALL sample_query`）、`GET /api/v1/tables`、表详情以及查询/取消调用方自己的作业 |
+| `query:write` | 引擎支持的写与维护 SQL（`CREATE`、`DROP`、`INSERT`、`COPY`、`REGISTER`、`OPTIMIZE`、`CALL`，如 `CALL load_sample`） |
 | `workspace:override` | 提交作业或校验工作区时提供非空的 `workspace` |
 | `notebook:read` | 列出、读取笔记本并检查数据源版本 |
 | `notebook:write` | 保存和删除笔记本 |

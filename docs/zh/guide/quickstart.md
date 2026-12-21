@@ -81,7 +81,7 @@ with pygoose.connect() as db:
 import pygoose
 
 with pygoose.connect() as db:
-    arrow_table = db.sql("CALL tpch(6)").to_arrow()
+    arrow_table = db.sql("CALL sample_query('tpch', 6)").to_arrow()
     polars_df = db.sql("SELECT * FROM sample.tpch.orders LIMIT 100").to_polars()
 ```
 
@@ -101,7 +101,7 @@ curl -fsSL https://goosedb.org/install.sh | sh
 mkdir goosedb-cli-demo && cd goosedb-cli-demo
 
 # 1. 无需任何本地文件，直接运行内置 TPC-H Q6 与查看已挂载 Catalog
-goose "CALL tpch(6)"
+goose "CALL sample_query('tpch', 6)"
 goose "SHOW CATALOGS"
 
 # 2. 把样例导出为 Parquet 和 JSONL 文件，分别执行聚合查询
@@ -123,7 +123,7 @@ goose "SELECT o_orderpriority, COUNT(*) AS orders FROM read_iceberg('./cli_order
 ```sql
 goose (local:memory/default)> SHOW TABLES FROM sample.tpch;
 goose (local:memory/default)> .timer on
-goose (local:memory/default)> CALL tpch(6);
+goose (local:memory/default)> CALL sample_query('tpch', 6);
 goose (local:memory/default)> .quit
 ```
 
@@ -143,11 +143,11 @@ docker compose -f deploy/compose.yaml up --build -d --wait
 import pygoose
 
 with pygoose.connect("http://127.0.0.1:8080", token="goose-dev-token") as cluster:
-    cluster.sql("CALL tpch(6)").show()
+    cluster.sql("CALL sample_query('tpch', 6)").show()
 ```
 
 ```sh
-goose sql --connect http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
+goose sql --connect http://127.0.0.1:8080 --token goose-dev-token "CALL sample_query('tpch', 6)"
 ```
 
 小查询可能完全在 Coordinator 内执行。Compose 默认启动两个 Worker。你可以[检查一次查询用了几个 Worker](./cluster/operations-runbook.md)。要观察从零开始的扩容和空闲回收，请看[本机扩缩容测试](./cluster/coordinator-and-workers.md)。

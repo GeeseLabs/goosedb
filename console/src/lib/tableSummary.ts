@@ -432,7 +432,7 @@ export function buildTableDefinitionSql(
     lines.push(`USING ${kindUpper}`);
   }
   if (target.partitionBy.length > 0) {
-    lines.push(`PARTITIONED BY (${target.partitionBy.map(quoteIdent).join(", ")})`);
+    lines.push(`PARTITION BY (${target.partitionBy.map(quoteIdent).join(", ")})`);
   }
   if (target.location) {
     lines.push(`LOCATION ${escapeSqlLiteral(target.location)}`);

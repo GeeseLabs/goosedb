@@ -537,18 +537,29 @@ const HYBRID: &[(&str, &str)] = &[
 ];
 
 #[test]
-fn distinct_on_requires_explicit_window() {
+fn distinct_on_matches_explicit_window() {
     let sql = "SELECT * FROM (SELECT DISTINCT ON (k) k,id FROM changes ORDER BY k,id) d
              WHERE k>2 ORDER BY id LIMIT 3";
+    let window_sql = "SELECT k, id FROM (
+             SELECT k, id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY k, id) AS rn FROM changes
+         ) d WHERE rn = 1 AND k > 2 ORDER BY id LIMIT 3";
     let ctx = dimensions();
-    for session in [&ctx, &distributed(&ctx)] {
-        let error = session.query_logical_plan(sql).unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidSql);
-        assert_eq!(
-            error.sql_error.as_ref().map(|e| e.message.as_str()),
-            Some("DISTINCT ON is not supported"),
-            "{error}"
-        );
+    let parallel = distributed(&ctx);
+    let distinct_rows = compare(&ctx, Some(&parallel), "distinct_on", sql, true, None);
+    let window_rows = compare(
+        &ctx,
+        Some(&parallel),
+        "window_equiv",
+        window_sql,
+        true,
+        None,
+    );
+    assert_eq!(distinct_rows, window_rows);
+
+    let bad_sql = "SELECT DISTINCT ON (k) k, id FROM changes ORDER BY id, k";
+    for session in [&ctx, &parallel] {
+        let error = session.query_logical_plan(bad_sql).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{error}");
     }
 }
 

@@ -19,14 +19,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open("./demo.goose", DatabaseOptions::default())?;
 
     // 1. 直接在 Database 上运行快速只读查询并按批拉取 RowVector
-    let mut quick = db.query("CALL tpch(6)", &[])?;
+    let mut quick = db.query("CALL sample_query('tpch', 6)", &[])?;
     while let Some(batch) = quick.next_batch()? {
         println!("active rows: {}", batch.active_rows());
     }
 
     // 2. 通过可写会话初始化示例表
     let writer = db.session(SessionOptions::default())?;
-    let mut init = writer.execute_sql_script("CALL dbgen(sf = 0.01)")?;
+    let mut init = writer.execute_sql_script("CALL load_sample('tpch', sf = 0.01)")?;
     while init.next_batch()?.is_some() {}
 
     // 3. 派生受内存上限与只读策略约束的多租户查询会话

@@ -18,7 +18,7 @@ import FlowReplay from '../.vitepress/theme/components/FlowReplay.vue'
 ```sh
 GOOSE_FLOW_SAMPLE_MS=20 \
   GOOSE_FLOW_SAMPLE_OUT=trace.jsonl \
-  goose sql "CALL tpch(9)"
+  goose sql "CALL sample_query('tpch', 9)"
 ```
 
 Drop any `goose-flow-v0` `.jsonl` trace onto the canvas above or click **Load .jsonl**. See the [Profiling guide](../guide/profiling.md) for details.

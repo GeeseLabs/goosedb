@@ -279,6 +279,143 @@ fn avro_ocf_rejects_corrupt_magic_sync_crc_and_amplification() {
     .unwrap();
     let (morsels, _) = src.plan_morsels(None, &[], 16).unwrap();
     assert!(src.read_morsel(&morsels[0], 16).is_err());
+
+    // 5. Zero-width top-level record amplification (fields: [] with count = i64::MAX, 0 bytes)
+    let empty_schema = r#"{"type":"record","name":"empty","fields":[]}"#;
+    let zw_bytes = build_ocf(empty_schema, "null", &[(i64::MAX, Vec::new())]);
+    let zw = dir.path().join("zero_width_record.avro");
+    std::fs::write(&zw, zw_bytes).unwrap();
+    let src = AvroTableSource::open_locations(
+        "zw",
+        vec![zw.to_string_lossy().into_owned()],
+        StorageCredentials::default(),
+        false,
+    )
+    .unwrap();
+    let (morsels, _) = src.plan_morsels(None, &[], 16).unwrap();
+    assert!(src.read_morsel(&morsels[0], 16).is_err());
+
+    // 6. Zero-width nested array element amplification (count = i64::MAX and i64::MIN)
+    let zw_arr_schema = r#"{"type":"record","name":"r","fields":[{"name":"a","type":{"type":"array","items":"null"}}]}"#;
+    for (fname, bad_block) in [
+        ("zw_arr_max.avro", {
+            let mut b = Vec::new();
+            write_zigzag(&mut b, i64::MAX);
+            write_zigzag(&mut b, 0);
+            b
+        }),
+        ("zw_arr_min.avro", {
+            let mut b = Vec::new();
+            write_zigzag(&mut b, i64::MIN);
+            write_zigzag(&mut b, 0);
+            write_zigzag(&mut b, 0);
+            b
+        }),
+        ("zw_arr_neg_bytes.avro", {
+            let mut b = Vec::new();
+            write_zigzag(&mut b, -1);
+            write_zigzag(&mut b, -5);
+            write_zigzag(&mut b, 0);
+            b
+        }),
+    ] {
+        let path = dir.path().join(fname);
+        std::fs::write(&path, build_ocf(zw_arr_schema, "null", &[(1, bad_block)])).unwrap();
+        let src = AvroTableSource::open_locations(
+            "zw_arr",
+            vec![path.to_string_lossy().into_owned()],
+            StorageCredentials::default(),
+            false,
+        )
+        .unwrap();
+        let (morsels, _) = src.plan_morsels(None, &[], 16).unwrap();
+        assert!(src.read_morsel(&morsels[0], 16).is_err(), "{fname}");
+    }
+}
+
+#[test]
+fn avro_nested_decimals_and_multifile_nullable_schema() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Nested DecimalBytes and DecimalFixed inside a record projected as Variant.
+    let nested_schema = r#"{
+        "type": "record",
+        "name": "outer",
+        "fields": [
+            {
+                "name": "payload",
+                "type": {
+                    "type": "record",
+                    "name": "inner",
+                    "fields": [
+                        {"name": "pos", "type": {"type": "bytes", "logicalType": "decimal", "precision": 10, "scale": 2}},
+                        {"name": "small", "type": {"type": "bytes", "logicalType": "decimal", "precision": 10, "scale": 2}},
+                        {"name": "neg", "type": {"type": "fixed", "name": "dec4", "size": 4, "logicalType": "decimal", "precision": 9, "scale": 2}}
+                    ]
+                }
+            }
+        ]
+    }"#;
+    let mut rec = Vec::new();
+    // 123.45 = 12345 = 0x3039
+    write_bytes(&mut rec, &[0x30, 0x39]);
+    // 0.05 = 5 = 0x05
+    write_bytes(&mut rec, &[0x05]);
+    // -123.45 = -12345 in 4-byte two's complement big-endian
+    rec.extend_from_slice(&(-12345i32).to_be_bytes());
+    let dec_path = dir.path().join("nested_dec.avro");
+    std::fs::write(&dec_path, build_ocf(nested_schema, "null", &[(1, rec)])).unwrap();
+    let src = AvroTableSource::open_locations(
+        "nested_dec",
+        vec![dec_path.to_string_lossy().into_owned()],
+        StorageCredentials::default(),
+        false,
+    )
+    .unwrap();
+    let rows = read_all_rows(&src, None);
+    assert_eq!(rows.len(), 1);
+    let ScalarValue::Variant(v) = &rows[0][0] else {
+        panic!("expected Variant, got {:?}", rows[0][0]);
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&v.to_json_string()).unwrap();
+    assert_eq!(parsed["pos"], "123.45");
+    assert_eq!(parsed["small"], "0.05");
+    assert_eq!(parsed["neg"], "-123.45");
+
+    // Multi-file glob: file1 has non-nullable `b: string`, file2 omits `b`.
+    let schema1 = r#"{"type":"record","name":"r1","fields":[{"name":"id","type":"long"},{"name":"b","type":"string"}]}"#;
+    let schema2 = r#"{"type":"record","name":"r2","fields":[{"name":"id","type":"long"}]}"#;
+    let mut b1 = Vec::new();
+    write_zigzag(&mut b1, 1);
+    write_str(&mut b1, "hello");
+    let mut b2 = Vec::new();
+    write_zigzag(&mut b2, 2);
+    let p1 = dir.path().join("part_a.avro");
+    let p2 = dir.path().join("part_b.avro");
+    std::fs::write(&p1, build_ocf(schema1, "null", &[(1, b1)])).unwrap();
+    std::fs::write(&p2, build_ocf(schema2, "null", &[(1, b2)])).unwrap();
+
+    let glob = format!("{}/part_*.avro", dir.path().display());
+    let multi =
+        AvroTableSource::open_locations("multi", vec![glob], StorageCredentials::default(), false)
+            .unwrap();
+    assert!(
+        multi.schema().fields.iter().all(|f| f.nullable),
+        "multi-file Avro data columns must be nullable: {:?}",
+        multi.schema().fields
+    );
+    let mut rows = read_all_rows(&multi, None);
+    rows.sort_by_key(|r| match &r[0] {
+        ScalarValue::Int64(v) => *v,
+        _ => 0,
+    });
+    assert_eq!(
+        rows,
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Utf8("hello".into())],
+            vec![ScalarValue::Int64(2), ScalarValue::Null(DataType::Utf8)],
+        ]
+    );
 }
 
 #[test]

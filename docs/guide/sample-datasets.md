@@ -1,6 +1,6 @@
 ---
 title: Sample Datasets
-description: Built-in stateless tpch, telemetry, and market sample catalogs, 30 analytical queries, CALL dbgen materialization, and source-checkout Parquet generation.
+description: Built-in stateless tpch, telemetry, and market sample catalogs, 30 analytical queries, CALL load_sample materialization, and source-checkout Parquet generation.
 ---
 
 # Built-in Sample Datasets
@@ -33,10 +33,10 @@ GooseDB includes three stateless O(1)-seek sample datasets (`tpch`, `telemetry`,
 Every session includes a read-only `sample` catalog (`sf = 0.01`; a `[catalogs.sample]` declaration shadows it). You can also mount a custom `sf` or `seed` (always `read_only = true`; rejects `auth`, `endpoint`, `prefix`, and `warehouse`):
 
 ```sh
-goose "CALL tpch(6)"
+goose "CALL sample_query('tpch', 6)"
 goose "SELECT * FROM sample.market.trades LIMIT 5"
 goose "CALL sample_query('telemetry', 1)"
-goose "sample://tpch?sf=0.1" "CALL tpch(6)"
+goose "sample://tpch?sf=0.1" "CALL sample_query('tpch', 6)"
 goose serve "sample://tpch?sf=1"
 ```
 
@@ -56,17 +56,17 @@ SHOW DATABASES;
 SHOW TABLES FROM sample;
 SELECT * FROM sample_datasets();
 SELECT dataset, query_nr, title FROM sample_queries('telemetry');
-SELECT query_nr, query FROM tpch_queries() WHERE query_nr = 6;
-SELECT COUNT(*) FROM tpch('lineitem', sf = 0.05);
+SELECT query_nr, query FROM sample_queries('tpch') WHERE query_nr = 6;
+SELECT COUNT(*) FROM sample('tpch', 'lineitem', sf = 0.05);
 SELECT symbol, venue FROM sample('market', 'instruments', sf => 0.01, seed => 42) LIMIT 5;
 ```
 
-## Materialize with `CALL dbgen` & `CALL load_sample`
+## Materialize with `CALL load_sample`
 
 ```sql
-CALL dbgen(sf = 0.01);
-CALL dbgen(0.01, tables = ('region', 'nation'), format = 'parquet', location = './out');
-CALL dbgen(0.1, location = './demo.goose');
+CALL load_sample('tpch', sf = 0.01);
+CALL load_sample('tpch', 0.01, tables = ('region', 'nation'), format = 'parquet', location = './out');
+CALL load_sample('tpch', 0.1, location = './demo.goose');
 CALL load_sample('telemetry', sf = 0.05, temp = true);
 CALL load_sample('market', 0.01, format = 'parquet', location = './market_out', overwrite = true);
 ```
@@ -96,18 +96,18 @@ When you specify the active catalog and omit `schema`, the load keeps the active
 ## Built-In Queries
 
 ```sql
-CALL tpch(6);
-EXPLAIN CALL tpch(6);
+CALL sample_query('tpch', 6);
+EXPLAIN CALL sample_query('tpch', 6);
 EXPLAIN ANALYZE VERBOSE CALL sample_query('market', 1);
 ```
 
-- `CALL tpch(1..=22)` runs TPC-H; `CALL sample_query('telemetry'|'market', 1..=4)` exercises `Variant`/`UNNEST`/`PIVOT` and `LEFT ASOF JOIN`/`QUALIFY`.
-- Unqualified names resolve in the active namespace first, then fall back to `sample.<dataset>.<table>` (allowed read-only; `CALL dbgen` and `CALL load_sample` are blocked under read-only mode).
+- `CALL sample_query('tpch', 1..=22)` runs TPC-H; `CALL sample_query('telemetry'|'market', 1..=4)` exercises `Variant`/`UNNEST`/`PIVOT` and `LEFT ASOF JOIN`/`QUALIFY`.
+- Unqualified names resolve in the active namespace first, then fall back to `sample.<dataset>.<table>` (allowed read-only; `CALL load_sample` is blocked under read-only mode).
 
 ## Generate Local TPC-H Parquet Files (Source Checkout Required)
 
 > [!NOTE]
-> `cargo x tpchgen` is an internal workspace `xtask` tool that requires a **GooseDB git repository source checkout** and **Rust 1.98.0+**. To materialize TPC-H Parquet files from `pygoose` or a standalone `goose` binary without a source checkout, run `CALL dbgen(sf = 1.0, format = 'parquet', location = './tpch-sf1')` above.
+> `cargo x tpchgen` is an internal workspace `xtask` tool that requires a **GooseDB git repository source checkout** and **Rust 1.98.0+**. To materialize TPC-H Parquet files from `pygoose` or a standalone `goose` binary without a source checkout, run `CALL load_sample('tpch', sf = 1.0, format = 'parquet', location = './tpch-sf1')` above.
 
 From the repository root, run the Rust generator with a fresh output directory:
 
