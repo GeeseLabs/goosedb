@@ -27,6 +27,7 @@ mod index;
 mod pfor;
 mod pruning;
 mod snappy;
+mod variant;
 mod zstd_dict;
 
 use bytes::Bytes;
@@ -189,6 +190,8 @@ pub enum PageEncoding {
     PforFastLanes1024 = 10,
     /// Adaptive lossless decimal-scaled floating-point codec (`f32`/`f64`; see `alp`).
     AlpFloat = 11,
+    /// Typed object fields followed by a sparse residual Variant frame.
+    VariantShredded = 12,
 }
 
 impl PageEncoding {
@@ -206,6 +209,7 @@ impl PageEncoding {
             9 => Self::ByteStreamSplit,
             10 => Self::PforFastLanes1024,
             11 => Self::AlpFloat,
+            12 => Self::VariantShredded,
             _ => exn::bail!(IoError::data_corruption(format!(
                 "Unknown Goose v2 page encoding {v}"
             ))),

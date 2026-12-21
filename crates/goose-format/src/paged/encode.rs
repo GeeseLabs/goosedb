@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::Seek;
@@ -71,7 +72,12 @@ use crate::skip_index::build_stripe_bloom;
 use crate::stripe::BlockSpan;
 use crate::stripe::DistinctCount;
 
-fn encode_i64_for_body(vals: &[i64], nulls: Option<&Bitmap>, start: usize, out: &mut Vec<u8>) {
+pub(super) fn encode_i64_for_body(
+    vals: &[i64],
+    nulls: Option<&Bitmap>,
+    start: usize,
+    out: &mut Vec<u8>,
+) {
     if vals.is_empty() {
         out.extend_from_slice(&0i64.to_le_bytes());
         out.push(0);
@@ -393,7 +399,39 @@ pub struct PageSinkSummary {
     pub null_count: u64,
 }
 
+struct StoredPage<'a> {
+    bytes: Cow<'a, [u8]>,
+    raw_len: usize,
+    encoding: PageEncoding,
+    codec: PageCodec,
+}
+
 impl PageSink {
+    fn compress<'a>(
+        &self,
+        raw: &'a [u8],
+        encoding: PageEncoding,
+        codec: PageCodec,
+    ) -> Result<StoredPage<'a>, IoError> {
+        if codec != PageCodec::None {
+            let compressed = compress_page(raw, codec, self.zstd_level, None)?;
+            if compressed.len() < raw.len() {
+                return Ok(StoredPage {
+                    bytes: Cow::Owned(compressed),
+                    raw_len: raw.len(),
+                    encoding,
+                    codec,
+                });
+            }
+        }
+        Ok(StoredPage {
+            bytes: Cow::Borrowed(raw),
+            raw_len: raw.len(),
+            encoding,
+            codec: PageCodec::None,
+        })
+    }
+
     pub fn new(
         out: &mut impl Seek,
         num_rows: usize,
@@ -426,17 +464,30 @@ impl PageSink {
         null_count: u32,
         min_max: PageMinMax,
     ) -> Result<(), IoError> {
-        let compressed = compress_page(raw, codec, self.zstd_level, None)?;
-        let (bytes, codec) = if codec != PageCodec::None && compressed.len() < raw.len() {
-            (compressed.as_slice(), codec)
-        } else {
-            (raw, PageCodec::None)
-        };
+        let page = self.compress(raw, encoding, codec)?;
+        self.push_stored(out, page, num_rows, null_count, min_max)
+    }
+
+    fn push_stored(
+        &mut self,
+        out: &mut impl Write,
+        page: StoredPage<'_>,
+        num_rows: usize,
+        null_count: u32,
+        min_max: PageMinMax,
+    ) -> Result<(), IoError> {
+        let StoredPage {
+            bytes,
+            raw_len,
+            encoding,
+            codec,
+        } = page;
+        let bytes = bytes.as_ref();
         out.write_all(bytes).map_err(io_error)?;
         self.record(PageEntry {
             rel_offset: self.rel_offset,
             compressed_len: page_len(bytes.len())?,
-            uncompressed_len: page_len(raw.len())?,
+            uncompressed_len: page_len(raw_len)?,
             crc32: crc32fast::hash(bytes),
             num_rows: num_rows as u32,
             null_count,
@@ -595,16 +646,7 @@ pub fn write_paged_column(
     {
         let zone_maps =
             !nanosecond_overflow && !matches!(field.data_type, DataType::Null | DataType::Variant);
-        return write_frame_paged_column(
-            out,
-            field,
-            vector,
-            nulls.as_ref(),
-            logical_bytes,
-            codec_choice,
-            page_rows,
-            zone_maps,
-        );
+        return write_frame_paged_column(out, field, vector, nulls.as_ref(), opts, zone_maps);
     }
     fn write_widened_i64<T: Copy + Default + Send + Sync + 'static + Into<i64>>(
         out: &mut (impl Seek + Write),
@@ -754,16 +796,7 @@ pub fn write_paged_column(
             nulls.as_ref(),
             opts,
         ),
-        _ => write_frame_paged_column(
-            out,
-            field,
-            vector,
-            nulls.as_ref(),
-            logical_bytes,
-            codec_choice,
-            page_rows,
-            false,
-        ),
+        _ => write_frame_paged_column(out, field, vector, nulls.as_ref(), opts, false),
     }?;
     if res.meta.dict.is_none() {
         res.meta.bloom_filter = build_flat_bloom(&field.data_type, &flat, nulls.as_ref());
@@ -1522,26 +1555,27 @@ fn write_bool_column(
     })
 }
 
-/// Writes each page as a self-describing single-column `GooseFrame` (`PageEncoding::Frame`).
+/// Writes a single-column frame or a smaller shredded Variant page.
 ///
 /// Frame pages carry the in-memory vector layout, so they hold `Null` and `Variant` columns,
 /// timestamps outside the nanosecond range (kept as microseconds), and columns that request
 /// `ENCODING 'frame'`. With `zone_maps`, the stripe keeps `min`/`max` bounds; NaN or an
 /// unordered type leaves the bounds empty. Pages carry no per-page bounds.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Frame writer takes the shared column write options plus the bounds switch"
-)]
 fn write_frame_paged_column(
     out: &mut (impl Seek + Write),
     field: &Field,
     vector: &Vector,
     nulls: Option<&Bitmap>,
-    logical_bytes: u64,
-    codec_choice: CodecChoice,
-    page_rows: usize,
+    opts: WriteColOpts,
     zone_maps: bool,
 ) -> Result<PagedColumnWriteResult, IoError> {
+    let WriteColOpts {
+        logical_bytes,
+        codec_choice,
+        page_rows,
+        encoding_choice,
+        ..
+    } = opts;
     let num_rows = vector.len();
     let page_codec = codec_choice_to_page_codec(codec_choice, PageCodec::Lz4);
     let col_schema = Arc::new(Schema::new(vec![field.clone()]));
@@ -1557,15 +1591,19 @@ fn write_frame_paged_column(
             RowVector::new(col_schema.clone(), vec![sub_vec]).map_err(IoError::from_vector)?;
         raw.clear();
         GooseFrame::encode_batch_into(&row, &mut raw);
-        sink.push(
-            out,
-            &raw,
-            PageEncoding::Frame,
-            page_codec,
-            len,
-            pnulls,
-            PageMinMax::None,
-        )?;
+        let mut best = sink.compress(&raw, PageEncoding::Frame, page_codec)?;
+        let candidate;
+        if field.data_type == DataType::Variant
+            && encoding_choice == EncodingChoice::Auto
+            && let Some(bytes) = super::variant::encode(&row.columns[0], field)?
+        {
+            candidate = bytes;
+            let shredded = sink.compress(&candidate, PageEncoding::VariantShredded, page_codec)?;
+            if shredded.bytes.len() < best.bytes.len() {
+                best = shredded;
+            }
+        }
+        sink.push_stored(out, best, len, pnulls, PageMinMax::None)?;
     }
     let (min, max) = if zone_maps {
         frame_zone_map(vector, nulls)

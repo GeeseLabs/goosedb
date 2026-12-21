@@ -845,7 +845,6 @@ fn parquet_replay_follows_storage_and_column_statistics() {
 #[test]
 fn parquet_tail_preserves_unread_rows_bounds_and_deletes() {
     use goose_io::table_source::IoMorsel;
-    use goose_io::test_utils::iceberg::reader::deletes::EqKeyValue;
     use goose_io::test_utils::iceberg::reader::deletes::EqualityDeleteSet;
     use goose_io::test_utils::iceberg::reader::deletes::bind_equality_deletes;
     use parquet::data_type::Int32Type;
@@ -933,13 +932,12 @@ fn parquet_tail_preserves_unread_rows_bounds_and_deletes() {
                 .downcast_custom::<goose_io::test_utils::iceberg::reader::IcebergAdaptedMorsel>()
                 .unwrap()
                 .clone();
-            let deletes = Arc::new(vec![Arc::new(EqualityDeleteSet {
-                equality_ids: vec![2],
-                deleted_keys: [1090, 1100]
-                    .map(|k| vec![EqKeyValue::Int64(k)])
-                    .into_iter()
-                    .collect(),
-            })]);
+            let keys =
+                Vector::from_scalars(&DataType::Int64, &[1090, 1100].map(ScalarValue::Int64))
+                    .unwrap();
+            let deletes = Arc::new(vec![Arc::new(
+                EqualityDeleteSet::from_columns(vec![2], &[keys], usize::MAX).unwrap(),
+            )]);
             *adapted.eq_deletes_mut() =
                 Arc::new(bind_equality_deletes(&source, Some(&deletes)).unwrap().2);
             split = IoMorsel::custom(adapted);
@@ -2456,4 +2454,187 @@ fn integer_bounds_decline_mixed_schema_files() {
             }
         }
     }
+}
+
+fn check_equality_probes(deletes: &[Vector], data: &[Vector], expected: &[u32]) {
+    use goose_io::test_utils::iceberg::reader::deletes::BoundEqualityDelete;
+    use goose_io::test_utils::iceberg::reader::deletes::EqualityDeleteSet;
+    use goose_vector::SelectivityVector;
+
+    for limit in [usize::MAX, 0] {
+        let ids = (1..=deletes.len() as i32).collect();
+        let set = EqualityDeleteSet::from_columns(ids, deletes, limit).unwrap();
+        let path = set.spill_path().map(std::path::Path::to_owned);
+        assert_eq!(path.is_some(), limit == 0);
+        let bound = BoundEqualityDelete::new((0..deletes.len()).collect(), vec![Arc::new(set)]);
+        let rows = data[0].len();
+        let mut selection = None;
+        assert_eq!(
+            bound.filter(data, rows, &mut selection).unwrap(),
+            !expected.is_empty()
+        );
+        assert_eq!(
+            selection
+                .unwrap_or_else(|| SelectivityVector::all(rows))
+                .to_indices(),
+            expected
+        );
+        drop(bound);
+        if let Some(path) = path {
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[test]
+fn equality_delete_typed_and_spilled_keys_match_after_widening() {
+    let ids = (0..10_000).map(ScalarValue::Int32).collect::<Vec<_>>();
+    let mut values = (0..10_001).map(ScalarValue::Int64).collect::<Vec<_>>();
+    values.push(ScalarValue::Int64(1 << 32));
+    check_equality_probes(
+        &[Vector::from_scalars(&DataType::Int32, &ids).unwrap()],
+        &[Vector::from_scalars(&DataType::Int64, &values).unwrap()],
+        &[10_000, 10_001],
+    );
+    check_equality_probes(
+        &[Vector::new_constant(ScalarValue::Int64(-1), 3)],
+        &[Vector::new_constant(ScalarValue::Int32(-1), 5)],
+        &[],
+    );
+    check_equality_probes(
+        &[Vector::new_constant(ScalarValue::UInt64(u64::MAX), 1)],
+        &[Vector::new_constant(ScalarValue::Int64(-1), 1)],
+        &[0],
+    );
+    let text = |values: &[Option<&str>]| {
+        let values = values
+            .iter()
+            .map(|v| match v {
+                Some(s) => ScalarValue::Utf8((*s).into()),
+                None => ScalarValue::Null(DataType::Utf8),
+            })
+            .collect::<Vec<_>>();
+        Vector::from_scalars(&DataType::Utf8, &values).unwrap()
+    };
+    let long = "a".repeat(90_000);
+    check_equality_probes(
+        &[text(&[Some(""), None, Some(&long), Some("")])],
+        &[text(&[None, Some(""), Some("a"), Some(&long)])],
+        &[2],
+    );
+}
+
+#[test]
+fn equality_delete_composite_keys_preserve_boundaries_and_canonical_values() {
+    use goose_ir::variant::parse_json;
+    let text = |values: [&str; 4]| {
+        Vector::from_scalars(
+            &DataType::Utf8,
+            &values.map(|v| ScalarValue::Utf8(v.into())),
+        )
+        .unwrap()
+    };
+    let floats = |values: [f64; 4]| {
+        Vector::from_scalars(&DataType::Float64, &values.map(ScalarValue::Float64)).unwrap()
+    };
+    let variants = |values: [&str; 4]| {
+        Vector::from_scalars(
+            &DataType::Variant,
+            &values.map(|v| ScalarValue::Variant(parse_json(v).unwrap())),
+        )
+        .unwrap()
+    };
+    let nan = f64::from_bits(f64::NAN.to_bits() | 1);
+    check_equality_probes(
+        &[
+            Vector::new_constant(ScalarValue::Int32(7), 4),
+            Vector::new_null(DataType::Int32, 4),
+            Vector::new_constant(ScalarValue::Decimal128(120, 10, 1), 4),
+            text(["ab"; 4]),
+            text(["c"; 4]),
+            floats([-0.0, nan, 0.0, nan]),
+            variants(["[[1],2]"; 4]),
+        ],
+        &[
+            Vector::new_constant(ScalarValue::UInt64(7), 4),
+            Vector::new_null(DataType::Int64, 4),
+            Vector::new_constant(ScalarValue::Decimal128(1200, 10, 2), 4),
+            text(["ab", "ab", "a", "ab"]),
+            text(["c", "c", "bc", "c"]),
+            floats([0.0, f64::NAN, 0.0, 0.0]),
+            variants(["[[1.0],2]", "[[1],2]", "[[1],2]", "[[1,2]]"]),
+        ],
+        &[2, 3],
+    );
+}
+
+#[test]
+fn equality_delete_spill_propagates_read_errors_only_for_selected_rows() {
+    use goose_io::test_utils::iceberg::reader::deletes::BoundEqualityDelete;
+    use goose_io::test_utils::iceberg::reader::deletes::EqualityDeleteSet;
+    use goose_vector::SelectivityVector;
+    let data = [Vector::new_constant(ScalarValue::Int64(1), 1)];
+    let set = EqualityDeleteSet::from_columns(vec![1], &data, 0).unwrap();
+    let path = set.spill_path().unwrap().to_owned();
+    let bound = BoundEqualityDelete::new(vec![0], vec![Arc::new(set)]);
+    std::fs::write(&path, []).unwrap();
+    let mut none = Some(SelectivityVector::from_sorted_u32_indices(1, &[]));
+    assert!(!bound.filter(&data, 1, &mut none).unwrap());
+    assert!(bound.filter(&data, 1, &mut None).is_err());
+    drop(bound);
+    assert!(!path.exists());
+}
+
+#[test]
+#[ignore = "manual release comparison of equality delete probes"]
+fn equality_delete_probe_throughput() {
+    use std::hint::black_box;
+
+    use fastant::Instant;
+    use goose_io::test_utils::iceberg::reader::deletes::BoundEqualityDelete;
+    use goose_io::test_utils::iceberg::reader::deletes::EqKeyValue;
+    use goose_io::test_utils::iceberg::reader::deletes::EqualityDeleteSet;
+    use goose_ir::hash::TableSet;
+
+    let make = |rows: i64| {
+        let values = (0..rows).map(ScalarValue::Int64).collect::<Vec<_>>();
+        Vector::from_scalars(&DataType::Int64, &values).unwrap()
+    };
+    let data = [make(200_000)];
+    let legacy: TableSet<_> = (0..100_000).map(|v| vec![EqKeyValue::Int64(v)]).collect();
+    let set = EqualityDeleteSet::from_columns(vec![1], &[make(100_000)], usize::MAX).unwrap();
+    let bound = BoundEqualityDelete::new(vec![0], vec![Arc::new(set)]);
+    let now = Instant::now();
+    for _ in 0..10 {
+        let mut key = Vec::with_capacity(data.len());
+        let mut keep = goose_vector::MutableBitmap::with_capacity(200_000);
+        let data = black_box(&data);
+        for row in 0..200_000 {
+            key.clear();
+            key.extend(data.iter().map(|column| match column {
+                Vector::Flat(goose_vector::FlatVector::Int64 { values, .. }) => {
+                    EqKeyValue::Int64(values[row])
+                }
+                _ => unreachable!(),
+            }));
+            keep.push(!legacy.contains(key.as_slice()));
+        }
+        assert_eq!(
+            goose_vector::SelectivityVector::from_bitmap(keep.freeze()).active_count(),
+            100_000
+        );
+    }
+    let old = now.elapsed();
+    let now = Instant::now();
+    for _ in 0..10 {
+        let mut selection = None;
+        bound
+            .filter(black_box(&data), 200_000, &mut selection)
+            .unwrap();
+        assert_eq!(selection.unwrap().active_count(), 100_000);
+    }
+    eprintln!(
+        "2M single-column probes, row vectors {old:?}, typed {:?}",
+        now.elapsed()
+    );
 }

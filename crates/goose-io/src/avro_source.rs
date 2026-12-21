@@ -20,10 +20,12 @@
 //! (`record`, `array`, `map`, multi-branch `union`) projected into `Variant`.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -31,13 +33,13 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use parking_lot::Mutex;
 
+use crate::CachedObjectReader;
 use crate::IoError;
-use crate::OpenDalObjectStore;
 use crate::credentials::StorageCredentials;
 use crate::glob_hive;
 use crate::opendal_store::uri::is_remote_uri;
-use crate::opendal_store::uri::local_path_from_location;
 use crate::table_source::CustomMorsel;
 use crate::table_source::IoMorsel;
 use crate::table_source::ScanPlanStats;
@@ -46,6 +48,8 @@ use crate::table_source::TableSource;
 const AVRO_MAGIC: &[u8; 4] = b"Obj\x01";
 const SYNC_MARKER_LEN: usize = 16;
 const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 256 * 1024 * 1024;
+const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+const SPLIT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SCHEMA_DEPTH: usize = 64;
 const MAX_ZERO_WIDTH_RECORDS_PER_BLOCK: u64 = 1_048_576;
 const MAX_ZERO_WIDTH_RECORDS_PER_FILE: u64 = 4_194_304;
@@ -150,11 +154,12 @@ impl AvroType {
     }
 }
 
+#[derive(Debug)]
 struct AvroFileHeader {
     fields: Vec<AvroField>,
     codec: AvroCodec,
     sync_marker: [u8; SYNC_MARKER_LEN],
-    data_offset: usize,
+    data_offset: u64,
 }
 
 struct ByteCursor<'a> {
@@ -457,15 +462,100 @@ fn parse_decimal_logical(
     Ok(Some((precision as u8, scale as i8)))
 }
 
-fn parse_ocf_header(bytes: &[u8]) -> exn::Result<AvroFileHeader, IoError> {
-    let mut cur = ByteCursor::new(bytes);
+// OCF has no footer index. Walk just the framing varints when planning, skipping
+// payloads by length. A bounded window amortizes requests for adjacent small blocks.
+struct RangeCursor<'a> {
+    reader: &'a CachedObjectReader,
+    pos: u64,
+    end: u64,
+    prefetch: usize,
+    base: u64,
+    buf: Bytes,
+}
+
+impl<'a> RangeCursor<'a> {
+    fn new(reader: &'a CachedObjectReader, pos: u64, end: u64, prefetch: usize) -> Self {
+        Self {
+            reader,
+            pos,
+            end,
+            prefetch,
+            base: pos,
+            buf: Bytes::new(),
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        self.end - self.pos
+    }
+
+    fn skip(&mut self, len: usize) -> exn::Result<(), IoError> {
+        if len as u64 > self.remaining() {
+            exn::bail!(IoError::data_corruption("Unexpected end of Avro input"));
+        }
+        self.pos += len as u64;
+        Ok(())
+    }
+
+    fn peek(&mut self, len: usize) -> exn::Result<Bytes, IoError> {
+        if len as u64 > self.remaining() {
+            exn::bail!(IoError::data_corruption("Unexpected end of Avro input"));
+        }
+        if self.pos + len as u64 > self.base + self.buf.len() as u64 {
+            let request = self.remaining().min(self.prefetch.max(len) as u64) as usize;
+            self.buf = self.reader.read_range_sync(self.pos, request)?;
+            self.base = self.pos;
+        }
+        let start = (self.pos - self.base) as usize;
+        Ok(self.buf.slice(start..start + len))
+    }
+
+    fn read_exact(&mut self, len: usize) -> exn::Result<Bytes, IoError> {
+        let bytes = self.peek(len)?;
+        self.pos += len as u64;
+        Ok(bytes)
+    }
+
+    fn read_long(&mut self) -> exn::Result<i64, IoError> {
+        let data = self.peek(self.remaining().min(10) as usize)?;
+        let mut cur = ByteCursor::new(&data);
+        let value = cur.read_long()?;
+        self.pos += cur.pos as u64;
+        Ok(value)
+    }
+
+    fn read_len(&mut self) -> exn::Result<usize, IoError> {
+        let n = self.read_long()?;
+        usize::try_from(n).map_err(|_| {
+            IoError::data_corruption(format!("Negative or oversized Avro length: {n}")).into()
+        })
+    }
+
+    fn block_header(&mut self) -> exn::Result<(u64, usize), IoError> {
+        let count = self.read_long()?;
+        if count < 0 {
+            exn::bail!(IoError::data_corruption(format!(
+                "Negative Avro block record count: {count}"
+            )));
+        }
+        let len = self.read_len()?;
+        if len > MAX_DECOMPRESSED_BLOCK_BYTES {
+            exn::bail!(IoError::data_corruption(
+                "Avro block exceeds maximum encoded size"
+            ));
+        }
+        Ok((count as u64, len))
+    }
+}
+
+fn parse_ocf_header(cur: &mut RangeCursor<'_>) -> exn::Result<AvroFileHeader, IoError> {
     let magic = cur.read_exact(4)?;
-    if magic != AVRO_MAGIC {
+    if magic.as_ref() != AVRO_MAGIC {
         exn::bail!(IoError::data_corruption(
             "Invalid Avro file: missing Obj\\x01 magic header"
         ));
     }
-    let mut metadata: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut metadata = HashMap::new();
     loop {
         let count = cur.read_long()?;
         if count == 0 {
@@ -482,20 +572,28 @@ fn parse_ocf_header(bytes: &[u8]) -> exn::Result<AvroFileHeader, IoError> {
         } else {
             count as u64
         };
-        if entries > (cur.remaining() / 2) as u64 {
+        if entries > cur.remaining() / 2 {
             exn::bail!(IoError::data_corruption(
                 "Avro header metadata entry count exceeds remaining input"
             ));
         }
         for _ in 0..entries {
-            let key = cur.read_string()?;
-            let val = cur.read_bytes()?.to_vec();
-            metadata.insert(key, val);
+            let key_len = cur.read_len()?;
+            let key_bytes = cur.read_exact(key_len)?;
+            let key = std::str::from_utf8(&key_bytes).map_err(|e| {
+                IoError::data_corruption(format!("Invalid UTF-8 in Avro string: {e}"))
+            })?;
+            let val_len = cur.read_len()?;
+            if matches!(key, "avro.schema" | "avro.codec") {
+                metadata.insert(key.to_owned(), cur.read_exact(val_len)?);
+            } else {
+                cur.skip(val_len)?;
+            }
         }
     }
     let sync_slice = cur.read_exact(SYNC_MARKER_LEN)?;
     let mut sync_marker = [0u8; SYNC_MARKER_LEN];
-    sync_marker.copy_from_slice(sync_slice);
+    sync_marker.copy_from_slice(&sync_slice);
 
     let schema_bytes = metadata
         .get("avro.schema")
@@ -510,7 +608,7 @@ fn parse_ocf_header(bytes: &[u8]) -> exn::Result<AvroFileHeader, IoError> {
         ));
     };
 
-    let codec = match metadata.get("avro.codec").map(|b| b.as_slice()) {
+    let codec = match metadata.get("avro.codec").map(Bytes::as_ref) {
         None | Some(b"null") => AvroCodec::Null,
         Some(b"deflate") => AvroCodec::Deflate,
         Some(b"snappy") => AvroCodec::Snappy,
@@ -531,9 +629,12 @@ fn parse_ocf_header(bytes: &[u8]) -> exn::Result<AvroFileHeader, IoError> {
     })
 }
 
-fn decompress_block(codec: &AvroCodec, compressed: &[u8]) -> exn::Result<Vec<u8>, IoError> {
+fn decompress_block<'a>(
+    codec: &AvroCodec,
+    compressed: &'a [u8],
+) -> exn::Result<Cow<'a, [u8]>, IoError> {
     match codec {
-        AvroCodec::Null => Ok(compressed.to_vec()),
+        AvroCodec::Null => Ok(Cow::Borrowed(compressed)),
         AvroCodec::Deflate => {
             let decoder = flate2::read::DeflateDecoder::new(compressed);
             let mut out = Vec::new();
@@ -548,7 +649,7 @@ fn decompress_block(codec: &AvroCodec, compressed: &[u8]) -> exn::Result<Vec<u8>
                     "Avro deflate block exceeds maximum decoded size"
                 ));
             }
-            Ok(out)
+            Ok(Cow::Owned(out))
         }
         AvroCodec::Snappy => {
             if compressed.len() < 4 {
@@ -575,7 +676,7 @@ fn decompress_block(codec: &AvroCodec, compressed: &[u8]) -> exn::Result<Vec<u8>
             if actual_crc != expected_crc {
                 exn::bail!(IoError::data_corruption("Avro snappy block CRC32 mismatch"));
             }
-            Ok(out)
+            Ok(Cow::Owned(out))
         }
         AvroCodec::Zstandard => {
             let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|e| {
@@ -593,7 +694,7 @@ fn decompress_block(codec: &AvroCodec, compressed: &[u8]) -> exn::Result<Vec<u8>
                     "Avro zstandard block exceeds maximum decoded size"
                 ));
             }
-            Ok(out)
+            Ok(Cow::Owned(out))
         }
     }
 }
@@ -853,22 +954,27 @@ fn decode_scalar(
     })
 }
 
-fn read_location_bytes(
-    location: &str,
-    credentials: &StorageCredentials,
-) -> exn::Result<Vec<u8>, IoError> {
-    if is_remote_uri(location) {
-        let store: Arc<dyn crate::ObjectStore> =
-            Arc::new(OpenDalObjectStore::from_uri(location, credentials.clone())?);
-        let bytes = crate::caching::hot_bytes_from_store(&store, location)?;
-        Ok(bytes.to_vec())
-    } else {
-        let path = local_path_from_location(location)?;
-        let mut file = crate::caching::hot_reader(&path)?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
-            .map_err(|e| crate::local_access_error(&path, e))?;
-        Ok(buf)
+#[derive(Debug)]
+struct AvroFile {
+    reader: CachedObjectReader,
+    length: u64,
+    header: AvroFileHeader,
+}
+
+impl AvroFile {
+    fn open(location: &str, credentials: &StorageCredentials) -> exn::Result<Self, IoError> {
+        let reader = CachedObjectReader::open(location, credentials.clone())?;
+        let metadata = reader.file_metadata_sync()?;
+        let reader = reader
+            .with_pinned_metadata(metadata)
+            .without_scan_byte_budget();
+        let mut cur = RangeCursor::new(&reader, 0, metadata.length.min(MAX_HEADER_BYTES), 8192);
+        let header = parse_ocf_header(&mut cur)?;
+        Ok(Self {
+            reader,
+            length: metadata.length,
+            header,
+        })
     }
 }
 
@@ -877,6 +983,7 @@ pub struct AvroTableSource {
     name: String,
     locations: Vec<String>,
     sizes: Vec<u64>,
+    first: Arc<AvroFile>,
     schema: Schema,
     scan_schema: Schema,
     include_filename: bool,
@@ -902,13 +1009,14 @@ impl AvroTableSource {
             exn::bail!(IoError::table_not_found("No Avro files matched location"));
         }
         let uris: Vec<String> = expanded.iter().map(|f| f.uri.clone()).collect();
-        let sizes: Vec<u64> = uris
+        let mut sizes: Vec<u64> = uris
             .iter()
             .map(|u| listed_sizes.get(u).copied().unwrap_or(0))
             .collect();
 
-        let first_bytes = read_location_bytes(&uris[0], &credentials)?;
-        let header = parse_ocf_header(&first_bytes)?;
+        let first = Arc::new(AvroFile::open(&uris[0], &credentials)?);
+        sizes[0] = first.length;
+        let header = &first.header;
 
         let multi_file = uris.len() > 1;
         let mut fields: Vec<Field> = header
@@ -934,6 +1042,7 @@ impl AvroTableSource {
             name: name.into(),
             locations: uris,
             sizes,
+            first,
             schema: Schema::new(fields),
             scan_schema: Schema::new(scan_fields),
             include_filename,
@@ -950,16 +1059,16 @@ impl AvroTableSource {
         Self::open_locations(name, locations, credentials, false)
     }
 
-    fn read_file_batches(
+    fn read_blocks(
         &self,
-        file_idx: usize,
-        projection: Option<&[usize]>,
+        split: &AvroMorsel,
         batch_size: usize,
-    ) -> exn::Result<Vec<RowVector>, IoError> {
-        let location = &self.locations[file_idx];
-        let bytes = read_location_bytes(location, &self.credentials)?;
-        let header = parse_ocf_header(&bytes)?;
-
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
+        let location = &self.locations[split.file_idx];
+        let header = &split.file.header;
+        let projection = split.projection.as_deref();
         let out_indices: Vec<usize> = match projection {
             Some(proj) => proj.to_vec(),
             None => (0..self.schema.len()).collect(),
@@ -979,7 +1088,7 @@ impl AvroTableSource {
         };
 
         // Map each Avro record field index to its output column index (if projected).
-        let mut file_field_to_out: Vec<Option<(usize, DataType)>> = vec![None; header.fields.len()];
+        let mut file_field_to_out = vec![Vec::new(); header.fields.len()];
         let mut projected_from_file = vec![false; out_indices.len()];
         for (out_pos, &schema_idx) in out_indices.iter().enumerate() {
             if Some(schema_idx) == filename_idx
@@ -996,26 +1105,30 @@ impl AvroTableSource {
                 .iter()
                 .position(|f| f.name == target_field.name)
             {
-                file_field_to_out[avro_pos] = Some((out_pos, target_field.data_type.clone()));
+                file_field_to_out[avro_pos].push(out_pos);
                 projected_from_file[out_pos] = true;
             }
         }
 
         let zero_width_record = header.fields.iter().all(|f| f.ty.has_zero_byte_encoding());
-        let step = batch_size.max(1);
+        let row_bytes = out_fields
+            .len()
+            .max(1)
+            .saturating_mul(size_of::<ScalarValue>());
+        let batch_bytes = max_window_bytes.min(SPLIT_BYTES as usize);
+        let step = batch_size.min(batch_bytes / row_bytes).clamp(1, 4096);
+        let mut buffered_bytes = 0usize;
         let mut columns: Vec<Vec<ScalarValue>> = (0..out_fields.len())
-            .map(|_| Vec::with_capacity(step.min(4096)))
+            .map(|_| Vec::with_capacity(step))
             .collect();
         let mut buffered_rows = 0usize;
-        let mut batches = Vec::new();
         let display_filename = crate::redact_uri(location);
 
-        let flush = |columns: &mut Vec<Vec<ScalarValue>>,
-                     buffered: &mut usize,
-                     batches: &mut Vec<RowVector>|
-         -> exn::Result<(), IoError> {
+        let mut flush = |columns: &mut Vec<Vec<ScalarValue>>,
+                         buffered: &mut usize|
+         -> exn::Result<bool, IoError> {
             if *buffered == 0 {
-                return Ok(());
+                return Ok(true);
             }
             let vecs = out_fields
                 .iter()
@@ -1026,34 +1139,35 @@ impl AvroTableSource {
                 .collect::<exn::Result<Vec<_>, _>>()?;
             let rv = RowVector::new_with_rows(Arc::clone(&out_schema), vecs, *buffered)
                 .map_err(IoError::from_vector)?;
-            batches.push(rv);
             for col in columns.iter_mut() {
                 col.clear();
             }
             *buffered = 0;
-            Ok(())
+            on_batch(rv)
         };
 
-        let mut cur = ByteCursor::new(&bytes[header.data_offset..]);
-        let mut total_zero_width_records: u64 = 0;
+        // Charge the logical range once. A block straddling two read-ahead
+        // windows may need to be fetched contiguously for decompression.
+        goose_vector::ScanByteBudget::current().charge(split.bytes_hint() as usize)?;
+        let mut cur = RangeCursor::new(
+            &split.file.reader,
+            split.start,
+            split.end,
+            max_window_bytes.clamp(1, SPLIT_BYTES as usize),
+        );
+        cur.buf = split.buffered.clone();
+        let mut total_zero_width_records = split.prior_rows;
         while cur.remaining() > 0 {
-            let count = cur.read_long()?;
-            if count < 0 {
-                exn::bail!(IoError::data_corruption(format!(
-                    "Negative Avro block record count: {count}"
-                )));
-            }
-            let block_bytes = cur.read_len()?;
-            let compressed = cur.read_exact(block_bytes)?;
-            let sync = cur.read_exact(SYNC_MARKER_LEN)?;
+            let (record_count, block_bytes) = cur.block_header()?;
+            let framed = cur.read_exact(block_bytes + SYNC_MARKER_LEN)?;
+            let (compressed, sync) = framed.split_at(block_bytes);
             if sync != header.sync_marker {
                 exn::bail!(IoError::data_corruption("Avro block sync marker mismatch"));
             }
-            if count == 0 {
+            if record_count == 0 {
                 continue;
             }
             let raw_block = decompress_block(&header.codec, compressed)?;
-            let record_count = count as u64;
             if zero_width_record {
                 if record_count > MAX_ZERO_WIDTH_RECORDS_PER_BLOCK {
                     exn::bail!(IoError::data_corruption(format!(
@@ -1075,13 +1189,23 @@ impl AvroTableSource {
             let mut zero_width_budget = MAX_JSON_ZERO_WIDTH_ITEMS_PER_BLOCK;
             for _ in 0..record_count {
                 for (avro_idx, field) in header.fields.iter().enumerate() {
-                    if let Some((out_pos, ref target_dt)) = file_field_to_out[avro_idx] {
+                    if let Some((&out_pos, extra)) = file_field_to_out[avro_idx].split_first() {
                         let val = decode_scalar(
                             &mut block_cur,
                             &field.ty,
-                            target_dt,
+                            &out_fields[out_pos].data_type,
                             &mut zero_width_budget,
                         )?;
+                        let payload = match &val {
+                            ScalarValue::Utf8(s) => s.len(),
+                            ScalarValue::Binary(b) => b.len(),
+                            ScalarValue::Variant(v) => v.as_bytes().len(),
+                            _ => 0,
+                        };
+                        buffered_bytes += payload * (extra.len() + 1);
+                        for &duplicate in extra {
+                            columns[duplicate].push(val.clone());
+                        }
                         columns[out_pos].push(val);
                     } else {
                         let (dt, _) = field.ty.to_goose_type();
@@ -1094,6 +1218,7 @@ impl AvroTableSource {
                         continue;
                     }
                     if Some(schema_idx) == filename_idx {
+                        buffered_bytes += display_filename.len();
                         columns[out_pos].push(ScalarValue::Utf8(display_filename.clone()));
                     } else {
                         columns[out_pos]
@@ -1101,8 +1226,12 @@ impl AvroTableSource {
                     }
                 }
                 buffered_rows += 1;
-                if buffered_rows >= step {
-                    flush(&mut columns, &mut buffered_rows, &mut batches)?;
+                buffered_bytes += row_bytes;
+                if buffered_rows >= step || buffered_bytes >= batch_bytes {
+                    if !flush(&mut columns, &mut buffered_rows)? {
+                        return Ok(());
+                    }
+                    buffered_bytes = 0;
                 }
             }
             if block_cur.remaining() != 0 {
@@ -1112,16 +1241,31 @@ impl AvroTableSource {
                 )));
             }
         }
-        flush(&mut columns, &mut buffered_rows, &mut batches)?;
-        Ok(batches)
+        flush(&mut columns, &mut buffered_rows)?;
+        Ok(())
     }
 }
 
 #[derive(Debug)]
 struct AvroMorsel {
     file_idx: usize,
-    projection: Option<Vec<usize>>,
-    bytes_hint: u64,
+    file: Arc<AvroFile>,
+    projection: Option<Arc<[usize]>>,
+    start: u64,
+    end: u64,
+    rows: u64,
+    prior_rows: u64,
+    buffered: Bytes,
+}
+
+impl AvroMorsel {
+    fn bytes_hint(&self) -> u64 {
+        if self.start == self.file.header.data_offset {
+            self.end
+        } else {
+            self.end - self.start
+        }
+    }
 }
 
 impl CustomMorsel for AvroMorsel {
@@ -1130,15 +1274,144 @@ impl CustomMorsel for AvroMorsel {
     }
 
     fn estimated_rows(&self) -> usize {
-        1024
+        usize::try_from(self.rows).unwrap_or(usize::MAX)
     }
 
     fn planned_scan_bytes(&self) -> Option<u64> {
-        (self.bytes_hint > 0).then_some(self.bytes_hint)
+        Some(self.bytes_hint())
     }
 
     fn locality_sub_id(&self) -> u64 {
-        self.file_idx as u64
+        (self.file_idx as u64).rotate_left(32) ^ self.start
+    }
+}
+
+struct FileScan {
+    file_idx: usize,
+    file: Arc<AvroFile>,
+    projection: Option<Arc<[usize]>>,
+    next: u64,
+    prior_rows: u64,
+}
+
+impl FileScan {
+    fn claim(
+        &mut self,
+        cur: &mut RangeCursor<'_>,
+        target_rows: u64,
+        min_bytes: u64,
+        buffered: bool,
+    ) -> exn::Result<(AvroMorsel, usize), IoError> {
+        let start = self.next;
+        let mut rows = 0_u64;
+        let mut blocks = 0;
+        loop {
+            let (count, len) = cur.block_header()?;
+            cur.skip(len + SYNC_MARKER_LEN)?;
+            blocks += 1;
+            rows = rows.saturating_add(count);
+            let bytes = cur.pos - start;
+            // A pair of framing varints fits in 20 bytes. Hand this window to
+            // the driver before peeking into the next one would evict it.
+            if cur.remaining() == 0
+                || bytes >= SPLIT_BYTES
+                || (buffered && bytes + 20 > cur.buf.len() as u64)
+                || (rows >= target_rows && bytes >= min_bytes)
+            {
+                break;
+            }
+        }
+        let split = AvroMorsel {
+            file_idx: self.file_idx,
+            file: self.file.clone(),
+            projection: self.projection.clone(),
+            start,
+            end: cur.pos,
+            rows,
+            prior_rows: self.prior_rows,
+            buffered: if buffered && cur.base == start {
+                std::mem::take(&mut cur.buf)
+            } else {
+                Bytes::new()
+            },
+        };
+        self.next = cur.pos;
+        self.prior_rows = self.prior_rows.saturating_add(rows);
+        Ok((split, blocks))
+    }
+}
+
+// Local drivers claim one window at a time. Only framing is serialized per
+// file. Codec work and record decoding run after releasing the claim lock.
+struct AvroScan {
+    files: Vec<Mutex<FileScan>>,
+    window: usize,
+    splits: usize,
+}
+
+impl goose_vector::MorselCursor for AvroScan {
+    fn estimated_splits(&self) -> usize {
+        self.splits
+    }
+
+    fn next(
+        &self,
+        driver: usize,
+        max_window_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> exn::Result<Option<(IoMorsel, usize)>, IoError> {
+        for n in 0..self.files.len() {
+            let mut scan = self.files[(driver + n) % self.files.len()].lock();
+            if cancelled() {
+                exn::bail!(IoError::new(
+                    goose_ir::ErrorCode::Cancelled,
+                    "Avro scan cancelled"
+                ));
+            }
+            let file = scan.file.clone();
+            if scan.next == file.length {
+                continue;
+            }
+            let window = self.window.min((max_window_bytes / 2).max(1));
+            let mut cur = RangeCursor::new(&file.reader, scan.next, file.length, window);
+            let (split, _) = scan.claim(&mut cur, u64::MAX, u64::MAX, true)?;
+            let bytes = split.buffered.len();
+            return Ok(Some((IoMorsel::custom(split), bytes)));
+        }
+        Ok(None)
+    }
+}
+
+impl AvroTableSource {
+    fn scans(
+        &self,
+        projection: Option<&[usize]>,
+    ) -> exn::Result<(Vec<FileScan>, ScanPlanStats), IoError> {
+        if projection.is_some_and(|p| p.iter().any(|&idx| idx >= self.scan_schema.len())) {
+            exn::bail!(IoError::invalid_sql("Avro projection index out of bounds"));
+        }
+        let projection = projection.map(Arc::<[usize]>::from);
+        let mut scans = Vec::with_capacity(self.locations.len());
+        let mut stats = ScanPlanStats {
+            total_files: self.locations.len(),
+            ..Default::default()
+        };
+        for (file_idx, location) in self.locations.iter().enumerate() {
+            let file = if file_idx == 0 {
+                self.first.clone()
+            } else {
+                Arc::new(AvroFile::open(location, &self.credentials)?)
+            };
+            stats.bytes_scanned = stats.bytes_scanned.saturating_add(file.length);
+            scans.push(FileScan {
+                file_idx,
+                next: file.header.data_offset,
+                file,
+                projection: projection.clone(),
+                prior_rows: 0,
+            });
+        }
+        Ok((scans, stats))
     }
 }
 
@@ -1168,25 +1441,69 @@ impl TableSource for AvroTableSource {
         (total > 0).then_some(total)
     }
 
+    fn estimated_split_count(
+        &self,
+        _projection: Option<&[usize]>,
+        _filters: &[Expr],
+        _morsel_size: usize,
+    ) -> exn::Result<usize, IoError> {
+        Ok(self
+            .sizes
+            .iter()
+            .map(|size| size.div_ceil(SPLIT_BYTES).max(1) as usize)
+            .sum())
+    }
+
     fn plan_morsels(
         &self,
         projection: Option<&[usize]>,
         _filters: &[Expr],
-        _morsel_size: usize,
+        morsel_size: usize,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        let mut morsels = Vec::with_capacity(self.locations.len());
-        for (idx, size) in self.sizes.iter().enumerate() {
-            morsels.push(IoMorsel::Custom(Arc::new(AvroMorsel {
-                file_idx: idx,
-                projection: projection.map(ToOwned::to_owned),
-                bytes_hint: *size,
-            })));
+        let (scans, mut stats) = self.scans(projection)?;
+        let mut morsels = Vec::with_capacity(scans.len());
+        for mut scan in scans {
+            let file = scan.file.clone();
+            let remote = is_remote_uri(&self.locations[scan.file_idx]);
+            let probe = if remote { 128 * 1024 } else { 4096 };
+            let mut cur = RangeCursor::new(&file.reader, scan.next, file.length, probe);
+            while cur.remaining() > 0 {
+                let (split, blocks) = scan.claim(
+                    &mut cur,
+                    morsel_size.max(1) as u64,
+                    if remote { probe as u64 } else { 0 },
+                    false,
+                )?;
+                stats.total_row_groups += blocks;
+                morsels.push(IoMorsel::custom(split));
+            }
         }
-        let stats = ScanPlanStats {
-            total_files: self.locations.len(),
-            ..Default::default()
-        };
         Ok((morsels, stats))
+    }
+
+    fn plan_local_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        _filters: &[Expr],
+        _runtime_filters: &[goose_vector::RuntimeFilter],
+        _morsel_size: usize,
+        drivers: usize,
+    ) -> exn::Result<(goose_vector::ScanMorsels, ScanPlanStats), IoError> {
+        let (scans, stats) = self.scans(projection)?;
+        let window = stats
+            .bytes_scanned
+            .div_ceil(drivers.max(1) as u64)
+            .clamp(128 * 1024, SPLIT_BYTES);
+        let splits = scans
+            .iter()
+            .map(|s| s.file.length.div_ceil(window) as usize)
+            .sum();
+        let scan = AvroScan {
+            files: scans.into_iter().map(Mutex::new).collect(),
+            window: window as usize,
+            splits,
+        };
+        Ok((goose_vector::ScanMorsels::Deferred(Box::new(scan)), stats))
     }
 
     fn read_morsel(
@@ -1194,12 +1511,22 @@ impl TableSource for AvroTableSource {
         morsel: &IoMorsel,
         batch_size: usize,
     ) -> exn::Result<Vec<RowVector>, IoError> {
+        crate::table_source::collect_morsel(self, morsel, batch_size)
+    }
+
+    fn read_morsel_streaming(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
         let IoMorsel::Custom(custom) = morsel else {
             exn::bail!(IoError::invalid_sql("AvroTableSource requires AvroMorsel"));
         };
         let Some(avro) = custom.as_any().downcast_ref::<AvroMorsel>() else {
             exn::bail!(IoError::invalid_sql("AvroTableSource requires AvroMorsel"));
         };
-        self.read_file_batches(avro.file_idx, avro.projection.as_deref(), batch_size)
+        self.read_blocks(avro, batch_size, max_window_bytes, on_batch)
     }
 }
