@@ -84,7 +84,7 @@ use crate::parquet_decoder::CachedFilterCol;
 use crate::parquet_decoder::dictionary_may_match;
 use crate::parquet_decoder::eval_early_predicates;
 use crate::parquet_decoder::filter_column_morsel_with_loader;
-use crate::parquet_decoder::gather_payload_column_with_loader;
+use crate::parquet_decoder::gather_payload_column_cached;
 use crate::parquet_decoder::supports_native_col;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
@@ -250,6 +250,12 @@ pub(crate) fn open_parquet_or_hive_cursor(
     batch_size: usize,
     max_window_bytes: usize,
 ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
+    if let Some(row) = morsel.downcast_custom::<super::aggregates::FooterRow>() {
+        return Ok(Some(Box::new(VecBatchCursor {
+            batches: VecDeque::from([row.0.clone()]),
+            _release: TicketReleaseOnDrop(None),
+        })));
+    }
     if let Some(planned) = morsel.downcast_custom::<PlannedParquetMorsel>() {
         let inner = open_planned_parquet_cursor(
             planned.inner.clone(),
@@ -672,6 +678,49 @@ struct ParquetMorselCursor {
     release: TicketReleaseOnDrop,
 }
 
+struct PayloadDictionary<'a> {
+    cursor: &'a ParquetMorselCursor,
+    col: usize,
+    dt: &'a DataType,
+}
+
+impl crate::parquet_decoder::DictionaryCache for PayloadDictionary<'_> {
+    fn get_or_decode(
+        &self,
+        page: &crate::parquet_decoder::PendingDict<'_>,
+        decode: &mut dyn FnMut() -> exn::Result<Vector, IoError>,
+    ) -> exn::Result<Vector, IoError> {
+        use crate::decoded_cache::Cache;
+        use crate::decoded_cache::Key;
+        let m = &self.cursor.morsel;
+        let len = match &self.cursor.backend {
+            CursorBackend::Local { pread, .. } => parquet::file::reader::Length::len(pread),
+            CursorBackend::Object { ctx, .. } => ctx.file_len,
+        };
+        let column = self.cursor.rg_meta().column(self.col);
+        let key = Key::new(
+            &m.file_key,
+            len,
+            page.compressed,
+            (
+                "parquet",
+                m.row_group_idx,
+                self.col,
+                self.dt,
+                column.compression().to_string(),
+                page.num_values,
+                page.uncompressed_size,
+            ),
+        );
+        if let Some(hit) = Cache::<Vector>::current().get(key) {
+            return Ok(hit);
+        }
+        let values = decode()?;
+        crate::decoded_cache::insert_dictionary(key, &values);
+        Ok(values)
+    }
+}
+
 impl ParquetMorselCursor {
     fn rg_meta(&self) -> &RowGroupMetaData {
         self.meta.row_group(self.morsel.row_group_idx)
@@ -1041,7 +1090,7 @@ impl ParquetMorselCursor {
                     }
                 }
                 .with_indexed_rows(vec![page.rows.clone()]);
-                let Some(vector) = gather_payload_column_with_loader(
+                let Some(vector) = gather_payload_column_cached(
                     rg,
                     col_idx,
                     dt,
@@ -1049,6 +1098,11 @@ impl ParquetMorselCursor {
                     page.rows.len(),
                     None,
                     |_, _| Ok(slice),
+                    Some(&PayloadDictionary {
+                        cursor: self,
+                        col: col_idx,
+                        dt,
+                    }),
                 )?
                 else {
                     return Ok(None);
@@ -1670,7 +1724,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                             built[pos] = Some(v);
                             continue;
                         }
-                        let gathered = gather_payload_column_with_loader(
+                        let gathered = gather_payload_column_cached(
                             self.rg_meta(),
                             idx,
                             dt,
@@ -1680,6 +1734,11 @@ impl MorselBatchCursor for ParquetMorselCursor {
                             |start, len| {
                                 self.load_resident_or_local(idx, active_ref, start, len, None)
                             },
+                            Some(&PayloadDictionary {
+                                cursor: self,
+                                col: idx,
+                                dt,
+                            }),
                         )?;
                         match gathered {
                             Some(v) => {
@@ -1854,7 +1913,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                     }
                                 };
                                 let chunk_clone = chunk.clone();
-                                *block = gather_payload_column_with_loader(
+                                *block = gather_payload_column_cached(
                                     self.rg_meta(),
                                     col_idx,
                                     &dt,
@@ -1862,6 +1921,11 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                     count,
                                     selected,
                                     |_, _| Ok(chunk_clone),
+                                    Some(&PayloadDictionary {
+                                        cursor: self,
+                                        col: col_idx,
+                                        dt: &dt,
+                                    }),
                                 )?
                                 .map(|v| (start, v));
                             }

@@ -22,11 +22,14 @@ use goose_ir::Schema;
 use goose_ir::plan::CsvSinkOptions;
 use goose_vector::RowVector;
 
+use super::SinkConfig;
 use super::SinkFormat;
+use crate::TextCompression;
 use crate::adaptive_encoder::EncoderProfile;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::error::IoError;
 use crate::local_io::AdmittedFile;
+use crate::parquet_writer::upload_error;
 
 enum TextOutput {
     Remote(crate::parquet_writer::Upload),
@@ -37,46 +40,107 @@ enum TextOutput {
     Memory(Vec<u8>),
 }
 
+// Count bytes below the codec so the committed size includes the trailer.
+struct TextSink {
+    output: TextOutput,
+    bytes: u64,
+}
+
+impl Write for TextSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = match &mut self.output {
+            TextOutput::Remote(upload) => upload.write(bytes)?,
+            TextOutput::File { writer, path } => writer
+                .write(bytes)
+                .map_err(|e| std::io::Error::other(crate::local_access_error(path, e)))?,
+            TextOutput::Memory(buf) => buf.write(bytes)?,
+        };
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.output {
+            TextOutput::Remote(upload) => upload.flush(),
+            TextOutput::File { writer, path } => writer
+                .flush()
+                .map_err(|e| std::io::Error::other(crate::local_access_error(path, e))),
+            TextOutput::Memory(_) => Ok(()),
+        }
+    }
+}
+
+enum TextEncoder {
+    Plain(TextSink),
+    Gzip(Box<flate2::write::GzEncoder<TextSink>>),
+    Zstd(Box<zstd::stream::write::Encoder<'static, TextSink>>),
+}
+
+impl TextEncoder {
+    fn new(sink: TextSink, compression: TextCompression) -> std::io::Result<Self> {
+        Ok(match compression {
+            TextCompression::None => Self::Plain(sink),
+            TextCompression::Gzip => Self::Gzip(Box::new(flate2::write::GzEncoder::new(
+                sink,
+                flate2::Compression::fast(),
+            ))),
+            TextCompression::Zstd => {
+                let mut encoder = zstd::stream::write::Encoder::new(sink, 1)?;
+                encoder.include_checksum(true)?;
+                Self::Zstd(Box::new(encoder))
+            }
+        })
+    }
+
+    fn finish(self) -> exn::Result<TextSink, IoError> {
+        let mut sink = match self {
+            Self::Plain(sink) => sink,
+            Self::Gzip(encoder) => encoder.finish().map_err(upload_error)?,
+            Self::Zstd(encoder) => encoder.finish().map_err(upload_error)?,
+        };
+        sink.flush().map_err(upload_error)?;
+        Ok(sink)
+    }
+}
+
 pub(super) struct TextPartWriter {
     format: SinkFormat,
     csv: CsvSinkOptions,
     schema: Schema,
-    output: TextOutput,
+    encoder: TextEncoder,
     line_buf: Vec<u8>,
     held: usize,
+    fixed: usize,
     rows_written: u64,
-    bytes_written: u64,
 }
 
 impl TextPartWriter {
     pub(super) fn new_remote(
         upload: crate::parquet_writer::Upload,
         schema: &Schema,
-        format: SinkFormat,
-        csv: CsvSinkOptions,
+        config: &SinkConfig,
     ) -> exn::Result<Self, IoError> {
-        Self::with_output(schema, format, csv, TextOutput::Remote(upload))
+        Self::with_output(schema, config, TextOutput::Remote(upload))
     }
 
     pub(super) fn finish_remote(self) -> exn::Result<(String, u64, u64), IoError> {
-        let TextOutput::Remote(mut upload) = self.output else {
+        let sink = self.encoder.finish()?;
+        let TextOutput::Remote(mut upload) = sink.output else {
             unreachable!("remote text upload")
         };
         let uri = crate::parquet_writer::ObjectWriter::complete(&mut upload)?;
-        Ok((uri, self.rows_written, self.bytes_written))
+        Ok((uri, self.rows_written, sink.bytes))
     }
 
     pub(super) fn new_file(
         path: &Path,
         schema: &Schema,
-        format: SinkFormat,
-        csv: CsvSinkOptions,
+        config: &SinkConfig,
     ) -> exn::Result<Self, IoError> {
         let file = AdmittedFile::create(path).map_err(|e| crate::local_access_error(path, e))?;
         Self::with_output(
             schema,
-            format,
-            csv,
+            config,
             TextOutput::File {
                 writer: BufWriter::with_capacity(64 * 1024, file),
                 path: path.to_path_buf(),
@@ -86,34 +150,33 @@ impl TextPartWriter {
 
     pub(super) fn new_in_memory(
         schema: &Schema,
-        format: SinkFormat,
-        csv: CsvSinkOptions,
+        config: &SinkConfig,
     ) -> exn::Result<Self, IoError> {
         Self::with_output(
             schema,
-            format,
-            csv,
+            config,
             TextOutput::Memory(Vec::with_capacity(64 * 1024)),
         )
     }
 
     fn with_output(
         schema: &Schema,
-        format: SinkFormat,
-        csv: CsvSinkOptions,
+        config: &SinkConfig,
         output: TextOutput,
     ) -> exn::Result<Self, IoError> {
+        let compression = config.text_file_compression().unwrap_or_default();
         let mut this = Self {
-            format,
-            csv,
+            format: config.format,
+            csv: config.csv_write_options()?,
             schema: schema.clone(),
-            output,
+            encoder: TextEncoder::new(TextSink { output, bytes: 0 }, compression)
+                .map_err(upload_error)?,
             held: 0,
+            fixed: Self::initial_bytes(schema, compression),
             line_buf: Vec::with_capacity(4096),
             rows_written: 0,
-            bytes_written: 0,
         };
-        if format == SinkFormat::Csv && csv.header {
+        if this.format == SinkFormat::Csv && this.csv.header {
             this.write_csv_header()?;
         }
         Ok(this)
@@ -132,26 +195,24 @@ impl TextPartWriter {
     }
 
     fn flush_line_buf(&mut self) -> exn::Result<(), IoError> {
-        let len = self.line_buf.len() as u64;
-        match &mut self.output {
-            TextOutput::Remote(upload) => upload
-                .write_all(&self.line_buf)
-                .map_err(crate::parquet_writer::upload_error)?,
-            TextOutput::File { writer, path } => {
-                writer
-                    .write_all(&self.line_buf)
-                    .map_err(|e| crate::local_access_error(path.as_ref(), e))?;
-            }
-            TextOutput::Memory(buf) => {
-                buf.extend_from_slice(&self.line_buf);
-            }
+        match &mut self.encoder {
+            TextEncoder::Plain(sink) => sink.write_all(&self.line_buf),
+            TextEncoder::Gzip(encoder) => encoder.write_all(&self.line_buf),
+            TextEncoder::Zstd(encoder) => encoder.write_all(&self.line_buf),
         }
-        self.bytes_written += len;
+        .map_err(upload_error)?;
         Ok(())
     }
 
-    pub(super) fn initial_bytes(schema: &Schema) -> usize {
-        (64 << 10)
+    pub(super) fn initial_bytes(schema: &Schema, compression: TextCompression) -> usize {
+        // Allow for the streaming codec window and its working buffers.
+        let codec = match compression {
+            TextCompression::None => 0,
+            TextCompression::Gzip => 512 << 10,
+            TextCompression::Zstd => 2 << 20,
+        };
+        codec
+            + (64 << 10)
             + 4096.max(
                 schema
                     .fields
@@ -168,7 +229,7 @@ impl TextPartWriter {
         relieve: &mut impl FnMut() -> exn::Result<bool, IoError>,
     ) -> exn::Result<(), IoError> {
         // Retain the largest line buffer. Escaped control bytes can expand sixfold.
-        let fixed = Self::initial_bytes(&self.schema);
+        let fixed = self.fixed;
         let mut held = self.held;
         self.write_lines(batch, |row| {
             let bytes = fixed
@@ -253,33 +314,27 @@ impl TextPartWriter {
     }
 
     pub(super) fn estimated_bytes_written(&self) -> u64 {
-        self.bytes_written
+        match &self.encoder {
+            TextEncoder::Plain(sink) => sink.bytes,
+            TextEncoder::Gzip(encoder) => encoder.get_ref().bytes,
+            TextEncoder::Zstd(encoder) => encoder.get_ref().bytes,
+        }
     }
 
     pub(super) fn finish_file(self) -> exn::Result<(PathBuf, u64, u64), IoError> {
-        match self.output {
-            TextOutput::File { mut writer, path } => {
-                writer
-                    .flush()
-                    .map_err(|e| crate::local_access_error(path.as_ref(), e))?;
-                Ok((path, self.rows_written, self.bytes_written))
-            }
-            TextOutput::Remote(_) | TextOutput::Memory(_) => Err(exn::Exn::new(IoError::internal(
-                "Expected file-backed TextPartWriter",
-            ))),
-        }
+        let sink = self.encoder.finish()?;
+        let TextOutput::File { path, .. } = sink.output else {
+            unreachable!("file text output")
+        };
+        Ok((path, self.rows_written, sink.bytes))
     }
 
     pub(super) fn finish_to_vec(self) -> exn::Result<(Vec<u8>, u64, u64), IoError> {
-        match self.output {
-            TextOutput::Memory(buf) => {
-                let len = buf.len() as u64;
-                Ok((buf, self.rows_written, len))
-            }
-            TextOutput::Remote(_) | TextOutput::File { .. } => Err(exn::Exn::new(
-                IoError::internal("Expected memory-backed TextPartWriter"),
-            )),
-        }
+        let sink = self.encoder.finish()?;
+        let TextOutput::Memory(buf) = sink.output else {
+            unreachable!("memory text output")
+        };
+        Ok((buf, self.rows_written, sink.bytes))
     }
 }
 

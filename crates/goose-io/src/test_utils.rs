@@ -141,6 +141,14 @@ pub mod caching {
         pub use crate::caching::origins::*;
     }
 
+    pub fn configs_for_volume(
+        settings: &CacheSettings,
+        volume: crate::SpillVolumeSnapshot,
+        parallelism: usize,
+    ) -> exn::Result<(cache2::CacheConfig, cache2::CacheConfig), IoError> {
+        settings.auto_configs(Some(volume), parallelism)
+    }
+
     pub fn region_bytes(disk_bytes: u64, block: u64) -> u64 {
         crate::caching::region_bytes(disk_bytes, block)
     }
@@ -439,6 +447,10 @@ pub mod global {
     pub use crate::global::UNCERTAIN_PUBLISH_HANDOFF_TTL;
     pub use crate::global::UncertainPublishes;
     pub use crate::global::is_io_runtime_thread;
+
+    pub fn io_worker_count(host: &goose_ir::GlobalContext) -> usize {
+        crate::global::io_worker_count(host)
+    }
 
     pub trait IoGlobalContextTestExt {
         fn runtime(&self) -> Arc<IoRuntime>;

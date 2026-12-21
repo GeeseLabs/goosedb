@@ -79,6 +79,42 @@ impl PlainChunk {
     }
 }
 
+/// The incoming quote state depends on preceding ranges. Compute both
+/// transitions independently of their completion order, without keeping
+/// per-record offsets or duplicating the input buffer.
+pub(super) enum CsvProbe {
+    Plain(PlainChunk),
+    Quoted(Box<[CsvStripeScanner; 2]>),
+}
+
+impl CsvProbe {
+    pub(super) fn inspect(
+        bytes: &[u8],
+        delimiter: u8,
+        options: &TextScanOptions,
+        remote: bool,
+    ) -> Option<Self> {
+        if let Some(plain) = PlainChunk::inspect(bytes, options.quote) {
+            return Some(Self::Plain(plain));
+        }
+        if !remote || bytes.len() < 4096 {
+            return None;
+        }
+        let transition = |inside| {
+            let mut scan = CsvStripeScanner::new(u64::MAX, delimiter, options, 0);
+            scan.bom_resolved = true;
+            scan.in_quotes = inside;
+            scan.field_start = !inside;
+            scan.feed_bytes(bytes);
+            scan
+        };
+        Some(Self::Quoted(Box::new([
+            transition(false),
+            transition(true),
+        ])))
+    }
+}
+
 impl CsvStripeScanner {
     pub fn new(
         stripe_bytes: u64,
@@ -162,16 +198,52 @@ impl CsvStripeScanner {
         Ok(())
     }
 
-    /// Apply a summary computed during an independent positional read. Quoted
-    /// records that entered this block earlier still go through the full machine.
-    pub(super) fn feed_plain(&mut self, bytes: &[u8], summary: &PlainChunk) -> bool {
-        if !self.bom_resolved
-            || self.stripe_bytes != u64::MAX
-            || self.skip_records != 0
-            || self.in_quotes
-            || self.pending_cr
-            || self.offset - self.record_start + bytes.len() as u64 > self.record_limit()
-        {
+    fn can_apply(&self, bytes: &[u8]) -> bool {
+        self.bom_resolved
+            && self.skip_records == 0
+            && !self.pending_cr
+            && !self.pending_quote
+            && !self.pending_escape
+            && self.offset - self.stripe_start + (bytes.len() as u64) < self.stripe_bytes
+            && self.offset - self.record_start + (bytes.len() as u64) <= self.record_limit()
+    }
+
+    /// Resolve in byte order. When a block straddles the header, a stripe
+    /// cut, a pending escape or a record size limit, replay its exact bytes.
+    pub(super) fn feed_probe(
+        &mut self,
+        bytes: &[u8],
+        probe: Option<CsvProbe>,
+    ) -> exn::Result<Option<usize>, IoError> {
+        match probe {
+            Some(CsvProbe::Plain(plain)) if self.feed_plain(bytes, &plain) => Ok(plain.first_end),
+            Some(CsvProbe::Quoted(states))
+                if self.can_apply(bytes)
+                    && (self.in_quotes
+                        || self.field_start
+                        || bytes.first() != Some(&self.quote)) =>
+            {
+                let next = &states[usize::from(self.in_quotes)];
+                if next.record_start != 0 {
+                    self.record_start = self.offset + next.record_start;
+                }
+                self.offset += next.offset;
+                self.field_start = next.field_start;
+                self.in_quotes = next.in_quotes;
+                self.pending_cr = next.pending_cr;
+                self.pending_quote = next.pending_quote;
+                self.pending_escape = next.pending_escape;
+                Ok(None)
+            }
+            _ => {
+                self.feed_checked(bytes)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn feed_plain(&mut self, bytes: &[u8], summary: &PlainChunk) -> bool {
+        if self.in_quotes || !self.can_apply(bytes) {
             return false;
         }
         if let Some(end) = summary.complete {
@@ -327,15 +399,52 @@ pub(super) fn compute_quote_safe_csv_stripes_streaming(
     let mut scanner = CsvStripeScanner::new(stripe_bytes, delimiter, options, skip_records);
     if let Some(st) = store.filter(|_| is_remote_uri(key)) {
         let file_len = crate::object_store::admitted_file_len(st, key)?;
+        use crate::object_store::JoinAllResults;
+        use crate::object_store::admitted_range_async;
+        use crate::object_store::before_deadline;
+        use crate::object_store::io_deadline;
+        use crate::object_store::spawn_blocking_io;
         let mut cursor = 0u64;
+        let options = Arc::new(options.clone());
         while cursor < file_len {
-            let to_read = ((file_len - cursor) as usize).min(chunk_sz);
-            let bytes = crate::object_store::admitted_range(st, key, cursor, to_read)?;
-            if bytes.is_empty() {
-                break;
+            let store = st.clone();
+            let key = key.to_owned();
+            let options = options.clone();
+            // Bound in-flight payloads independently of the file size. The
+            // shared storage admission limit still applies to every read.
+            let probes = crate::run_io(before_deadline(io_deadline(), async move {
+                let mut reads: Vec<crate::BoxFuture<'_, exn::Result<_, IoError>>> = Vec::new();
+                let mut start = cursor;
+                while start < file_len && reads.len() < 4 {
+                    let len = (file_len - start).min(chunk_sz as u64) as usize;
+                    let store = store.as_ref();
+                    let key = key.as_str();
+                    let options = options.clone();
+                    reads.push(Box::pin(async move {
+                        let bytes = admitted_range_async(store, key, start, len).await?;
+                        if bytes.len() != len {
+                            exn::bail!(IoError::data_corruption("Incomplete CSV range"));
+                        }
+                        if start == 0 || stripe_bytes <= len as u64 {
+                            return Ok((bytes, None));
+                        }
+                        spawn_blocking_io(move || {
+                            let probe = CsvProbe::inspect(&bytes, delimiter, &options, true);
+                            (bytes, probe)
+                        })
+                        .await
+                        .map_err(|e| {
+                            IoError::internal(format!("CSV boundary probe failed: {e}")).into()
+                        })
+                    }));
+                    start += len as u64;
+                }
+                JoinAllResults::new(reads).await
+            }))?;
+            for (bytes, probe) in probes {
+                scanner.feed_probe(&bytes, probe)?;
+                cursor += bytes.len() as u64;
             }
-            scanner.feed_checked(&bytes)?;
-            cursor += bytes.len() as u64;
         }
         return scanner.finish_checked();
     }
@@ -403,7 +512,7 @@ fn byte_matches(word: u64, needle: u8) -> u64 {
 }
 
 #[inline]
-fn visit_separators<B>(
+pub(super) fn visit_separators<B>(
     bytes: &[u8],
     needles: [u8; 3],
     mut visit: impl FnMut(usize) -> ControlFlow<B>,
@@ -601,10 +710,12 @@ impl<'a> CsvCursor<'a> {
                 let saved = out.unescaped.len();
                 let mut escaped = false;
                 loop {
-                    let Some(relative) = self.data[start..]
-                        .iter()
-                        .position(|&b| b == quote_byte || b == escape_byte)
-                    else {
+                    let Some(relative) = visit_separators(
+                        &self.data[start..],
+                        [quote_byte, escape_byte, quote_byte],
+                        ControlFlow::Break,
+                    )
+                    .break_value() else {
                         self.pos = self.data.len();
                         exn::bail!(IoError::data_corruption("Unterminated quoted CSV field"));
                     };
@@ -637,10 +748,13 @@ impl<'a> CsvCursor<'a> {
                 }
             } else {
                 let start = self.pos;
-                self.pos += self.data[start..]
-                    .iter()
-                    .position(|&b| b == self.delim || b == b'\r' || b == b'\n')
-                    .unwrap_or(self.data.len() - start);
+                self.pos += visit_separators(
+                    &self.data[start..],
+                    [self.delim, b'\r', b'\n'],
+                    ControlFlow::Break,
+                )
+                .break_value()
+                .unwrap_or(self.data.len() - start);
                 CsvField::Borrowed(start..self.pos, false)
             };
             out.fields.push(field);

@@ -19,15 +19,24 @@ use crate::error::IoError;
 use crate::object_store::ObjectStore;
 use crate::text_stream::MAX_TEXT_RECORD_BYTES;
 
+/// Length including the newline if present. The same 8-byte scan handles
+/// both range alignment and ordinary JSONL framing.
+#[inline]
+pub(super) fn line_len(bytes: &[u8]) -> usize {
+    super::csv::visit_separators(bytes, [b'\n'; 3], std::ops::ControlFlow::Break)
+        .break_value()
+        .map_or(bytes.len(), |offset| offset + 1)
+}
+
 /// Find an unambiguous object-sequence boundary at or after the requested byte.
 /// After a closing object, only a comma or a parent closing delimiter can follow
 /// inside one valid record. A newline alone may occur anywhere in pretty JSON.
 fn sequence_cut(data: &[u8], eof: bool) -> Option<usize> {
-    use std::io::BufRead;
     let mut rest = data;
     while !rest.is_empty() {
         let line = rest;
-        let len = rest.skip_until(b'\n').expect("slice read");
+        let len = line_len(rest);
+        rest = &rest[len..];
         if !line[..len].ends_with(b"\n") {
             break;
         }

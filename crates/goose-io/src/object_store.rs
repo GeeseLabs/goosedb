@@ -1201,6 +1201,13 @@ pub(crate) fn decode_parquet_footer_metadata(
         raw_footer,
         tail,
     } = raw;
+    use crate::decoded_cache::Cache;
+    use crate::decoded_cache::Key;
+    let cache = Cache::<Arc<ParquetMetaData>>::current();
+    let version = Key::new(key, file_len, &raw_footer, ("remote", footer_start));
+    if let Some(metadata) = cache.get(version) {
+        return Ok((file_len, metadata, raw_footer, tail));
+    }
     let meta = goose_parquet::metadata::decode_parquet_footer_metadata(
         raw_footer.clone(),
         footer_start,
@@ -1216,7 +1223,9 @@ pub(crate) fn decode_parquet_footer_metadata(
             ))),
         )
     })?;
-    Ok((file_len, Arc::new(meta), raw_footer, tail))
+    let meta = Arc::new(meta);
+    cache.insert(version, meta.clone(), meta.memory_size());
+    Ok((file_len, meta, raw_footer, tail))
 }
 
 async fn fetch_parquet_footer_bytes_inner(

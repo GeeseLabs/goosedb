@@ -71,6 +71,7 @@ use serde::Serialize;
 use text::TextPartWriter;
 use text::empty_text_encode_report;
 
+use crate::TextCompression;
 use crate::adaptive_encoder::AdaptiveEncoderConfig;
 use crate::adaptive_encoder::AdaptiveParquetWriter;
 use crate::adaptive_encoder::ParquetEncodeReport;
@@ -573,13 +574,26 @@ impl SinkConfig {
         let ext = loc.trim_end_matches('/').rsplit('.').next().unwrap_or("");
         match self.format {
             SinkFormat::Parquet => ext.eq_ignore_ascii_case("parquet"),
+            SinkFormat::Jsonl | SinkFormat::Csv => self.text_file_compression().is_some(),
+            SinkFormat::Goose => ext.eq_ignore_ascii_case("goose"),
+            SinkFormat::Iceberg | SinkFormat::Memory | SinkFormat::Custom => false,
+        }
+    }
+
+    // Recognize the format and optional compression together. A directory
+    // whose name happens to end in .gz must still produce ordinary parts.
+    fn text_file_compression(&self) -> Option<TextCompression> {
+        let loc = self.target_path.to_string_lossy();
+        let (stem, compression) = TextCompression::location(loc.trim_end_matches('/'));
+        let ext = stem.rsplit('.').next()?;
+        let matches = match self.format {
             SinkFormat::Jsonl => {
                 ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson")
             }
             SinkFormat::Csv => ext.eq_ignore_ascii_case("csv"),
-            SinkFormat::Goose => ext.eq_ignore_ascii_case("goose"),
-            SinkFormat::Iceberg | SinkFormat::Memory | SinkFormat::Custom => false,
-        }
+            _ => false,
+        };
+        matches.then_some(compression)
     }
 
     pub(super) fn csv_write_options(&self) -> exn::Result<goose_ir::plan::CsvSinkOptions, IoError> {
@@ -597,8 +611,16 @@ impl SinkConfig {
     pub(super) fn part_file_extension(&self) -> &'static str {
         match self.format {
             SinkFormat::Parquet | SinkFormat::Iceberg => "parquet",
-            SinkFormat::Jsonl => "jsonl",
-            SinkFormat::Csv => "csv",
+            SinkFormat::Jsonl => match self.text_file_compression().unwrap_or_default() {
+                TextCompression::Gzip => "jsonl.gz",
+                TextCompression::Zstd => "jsonl.zst",
+                TextCompression::None => "jsonl",
+            },
+            SinkFormat::Csv => match self.text_file_compression().unwrap_or_default() {
+                TextCompression::Gzip => "csv.gz",
+                TextCompression::Zstd => "csv.zst",
+                TextCompression::None => "csv",
+            },
             SinkFormat::Goose => "goose",
             SinkFormat::Memory => "memory",
             SinkFormat::Custom => "data",
@@ -1869,15 +1891,18 @@ impl DriverSinkWriter {
         }
         let is_goose =
             self.config.format == SinkFormat::Goose || self.iceberg_goose_field_ids().is_some();
-        let text = self.config.is_text_format();
+        let text = self
+            .config
+            .is_text_format()
+            .then(|| self.config.text_file_compression().unwrap_or_default());
         let schema = self.schema.clone();
         self.with_eviction(|make| {
             if is_goose {
                 return GooseMemory::new(make, &schema).map(PartMemory::Goose);
             }
-            if text {
+            if let Some(compression) = text {
                 let mut resize = (make.create)();
-                resize(TextPartWriter::initial_bytes(&schema))?;
+                resize(TextPartWriter::initial_bytes(&schema, compression))?;
                 return Ok(PartMemory::Text(resize));
             }
             ParquetMemory::new(make, &schema).map(PartMemory::Parquet)
@@ -1954,8 +1979,7 @@ impl DriverSinkWriter {
                 PartWriterInner::Text(TextPartWriter::new_remote(
                     upload,
                     &self.schema,
-                    self.config.format,
-                    self.config.csv_write_options()?,
+                    &self.config,
                 )?)
             } else {
                 PartWriterInner::Parquet(Box::new(AdaptiveParquetWriter::new_remote(
@@ -1988,8 +2012,7 @@ impl DriverSinkWriter {
                 PartWriterInner::Text(TextPartWriter::new_file(
                     &staged_path,
                     &self.schema,
-                    self.config.format,
-                    self.config.csv_write_options()?,
+                    &self.config,
                 )?)
             } else {
                 PartWriterInner::Parquet(Box::new(AdaptiveParquetWriter::new_with_field_ids(

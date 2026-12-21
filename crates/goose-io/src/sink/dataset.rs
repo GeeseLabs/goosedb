@@ -348,8 +348,7 @@ pub(super) fn commit_remote(
                 crate::goose_db::empty_goose_file_bytes(schema, &config.goose_write_options())?;
             Ok((bytes, None))
         } else {
-            let writer =
-                TextPartWriter::new_in_memory(schema, config.format, config.csv_write_options()?)?;
+            let writer = TextPartWriter::new_in_memory(schema, config)?;
             let (bytes, _, _) = writer.finish_to_vec()?;
             Ok((bytes, None))
         }
@@ -460,9 +459,7 @@ pub(super) fn commit_local(
             )?;
             Ok((summary.file_bytes, None))
         } else {
-            let (_, _, bytes) =
-                TextPartWriter::new_file(path, schema, config.format, config.csv_write_options()?)?
-                    .finish_file()?;
+            let (_, _, bytes) = TextPartWriter::new_file(path, schema, config)?.finish_file()?;
             Ok((bytes, None))
         }
     };

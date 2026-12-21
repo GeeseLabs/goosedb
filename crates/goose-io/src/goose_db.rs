@@ -18,7 +18,6 @@ pub(crate) mod root;
 pub(crate) mod scan;
 pub(crate) mod write;
 
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -60,6 +59,8 @@ pub use write::write_goose_file;
 
 use crate::IoError;
 use crate::credentials::StorageCredentials;
+use crate::decoded_cache::Cache;
+use crate::decoded_cache::Key;
 use crate::local_path_from_location;
 use crate::object_store::ObjectStore;
 use crate::prefetch::ObjectStoreScanOptions;
@@ -87,22 +88,6 @@ pub(crate) fn has_native_extension(path: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("goose"))
 }
 
-/// Most local file footers a process keeps parsed.
-const CACHED_LOCAL_FOOTERS: usize = 1024;
-/// Fallback uncompressed footer bytes kept parsed across local files when host memory capacity
-/// is unavailable.
-const CACHED_LOCAL_FOOTER_BYTES: u64 = 64 << 20;
-/// Largest uncompressed footer a process keeps parsed.
-const CACHED_LOCAL_FOOTER_MAX_BYTES: u64 = 1 << 20;
-
-fn cached_local_footer_bytes() -> u64 {
-    goose_ir::GlobalContext::current()
-        .memory_capacity_bytes()
-        .map_or(CACHED_LOCAL_FOOTER_BYTES, |mem| {
-            (mem as u64 / 64).clamp(4 << 20, 256 << 20)
-        })
-}
-
 /// Identifies an immutable local `.goose` file: its length, identity/mtime version, and 56-byte
 /// trailer bytes (guarding against coarse-timestamp in-place corruption in tests).
 #[derive(Clone, PartialEq, Eq)]
@@ -122,79 +107,6 @@ impl LocalFileState {
         file.read_exact_at(len - FILE_TRAILER_BYTES as u64, &mut trailer)
             .ok()?;
         Some(Self { version, trailer })
-    }
-}
-
-struct LocalFooter {
-    resolved: String,
-    state: LocalFileState,
-    view: Arc<GooseFileView>,
-    last_use: u64,
-}
-
-#[derive(Default)]
-struct LocalFooterEntries {
-    by_location: HashMap<String, LocalFooter>,
-    bytes: u64,
-    clock: u64,
-}
-
-#[derive(Default)]
-struct LocalFooters(parking_lot::Mutex<LocalFooterEntries>);
-
-impl LocalFooters {
-    fn get(&self, location: &str, state: &LocalFileState) -> Option<(String, Arc<GooseFileView>)> {
-        let (resolved, view) = {
-            let mut guard = self.0.lock();
-            let entries = &mut *guard;
-            entries.clock += 1;
-            let entry = entries
-                .by_location
-                .get_mut(location)
-                .filter(|entry| entry.state == *state)?;
-            entry.last_use = entries.clock;
-            (entry.resolved.clone(), Arc::clone(&entry.view))
-        };
-        (crate::caching::file_version(Path::new(&resolved)).ok()? == state.version)
-            .then_some((resolved, view))
-    }
-
-    fn insert(&self, location: &str, state: LocalFileState, file: &GooseFile) {
-        let bytes = file.view.footer_uncompressed_bytes();
-        if bytes > CACHED_LOCAL_FOOTER_MAX_BYTES
-            || file.view.file_len != state.version.0
-            || goose_vector::ContainerMemory::current().is_some()
-            || LocalFileState::read(&file.reader, file.view.file_len).as_ref() != Some(&state)
-        {
-            return;
-        }
-        let mut guard = self.0.lock();
-        let entries = &mut *guard;
-        entries.clock += 1;
-        let entry = LocalFooter {
-            resolved: file.location.clone(),
-            state,
-            view: Arc::clone(&file.view),
-            last_use: entries.clock,
-        };
-        if let Some(prior) = entries.by_location.insert(location.to_owned(), entry) {
-            entries.bytes -= prior.view.footer_uncompressed_bytes();
-        }
-        entries.bytes += bytes;
-        let max_bytes = cached_local_footer_bytes();
-        while entries.by_location.len() > CACHED_LOCAL_FOOTERS || entries.bytes > max_bytes {
-            let Some(oldest) = entries
-                .by_location
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_use)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            if let Some(evicted) = entries.by_location.remove(&oldest) {
-                entries.bytes -= evicted.view.footer_uncompressed_bytes();
-            }
-        }
     }
 }
 
@@ -220,30 +132,34 @@ impl GooseFile {
                 view,
             });
         };
-        let state = LocalFileState::read(&reader, len);
-        let cache =
-            goose_ir::GlobalContext::current().extension_or_init(|_| LocalFooters::default());
-        if let Some((resolved, view)) = state.as_ref().and_then(|s| cache.get(location, s)) {
-            return Ok(Self {
-                location: resolved,
-                reader,
-                credentials,
-                view,
-            });
-        }
         let path = std::fs::canonicalize(local_path_from_location(location)?).map_err(io_error)?;
         let resolved = path.to_string_lossy().into_owned();
-        let view = reader.read_file_view(&resolved, Some(len))?;
-        let opened = Self {
+        let cache = Cache::<Arc<GooseFileView>>::current();
+        let state = LocalFileState::read(&reader, len);
+        let key = state
+            .as_ref()
+            .map(|s| Key::new(&resolved, len, &s.trailer, ("local", s.version)));
+        let view = if let Some(hit) = key.and_then(|k| cache.get(k)) {
+            hit
+        } else {
+            let view = reader.read_file_view(&resolved, Some(len))?;
+            if let Some(key) = key
+                && LocalFileState::read(&reader, len) == state
+            {
+                cache.insert(
+                    key,
+                    view.clone(),
+                    view.raw_footer_bytes().len().saturating_mul(2),
+                );
+            }
+            view
+        };
+        Ok(Self {
             location: resolved,
             reader,
             credentials,
             view,
-        };
-        if let Some(state) = state {
-            cache.insert(location, state, &opened);
-        }
-        Ok(opened)
+        })
     }
 
     /// Opens an existing `.goose` v3 file backed by an explicit [`ObjectStore`].

@@ -134,12 +134,61 @@ fn cache_defaults_fit_small_container_budgets() {
         }
     }
     let host_16g = CacheSettings::for_container(Some(16 << 30));
-    assert_eq!(host_16g.cache_memory_bytes, 1 << 30);
-    assert_eq!(host_16g.cache_disk_bytes, 2 << 30);
+    assert_eq!(host_16g.cache_memory_bytes, 2 << 30);
+    assert_eq!(host_16g.cache_disk_bytes, CacheSettings::AUTO_DISK_BYTES);
 
     let host_128g = CacheSettings::for_container(Some(128 << 30));
-    assert_eq!(host_128g.cache_memory_bytes, 2 << 30);
-    assert_eq!(host_128g.cache_disk_bytes, 8 << 30);
+    assert_eq!(host_128g.cache_memory_bytes, 16 << 30);
+    assert_eq!(host_128g.cache_l1_bytes, 2 << 30);
+}
+
+#[test]
+fn automatic_cache_reserves_spill_space_and_fits_the_volume() {
+    let settings = CacheSettings::for_container(Some(128 << 30));
+    let volume = goose_io::SpillVolumeSnapshot {
+        device_id: 1,
+        total_bytes: 8 << 40,
+        available_bytes: 6 << 40,
+        available_inodes: None,
+        memory_backed: false,
+        shares_root: false,
+    };
+    let (hot, scan) = configs_for_volume(&settings, volume, 64).unwrap();
+    let reserve = goose_io::SpillCapacityPolicy::default().reserve_headroom(&volume);
+    let disk = hot.storage().peak_disk_bytes() + scan.storage().peak_disk_bytes();
+    assert!(disk > 2 << 40 && disk <= (volume.available_bytes - reserve) / 2);
+
+    let small = goose_io::SpillVolumeSnapshot {
+        total_bytes: 4 << 30,
+        available_bytes: 512 << 20,
+        shares_root: true,
+        ..volume
+    };
+    let (hot, scan) = configs_for_volume(&settings, small, 1).unwrap();
+    let reserve = goose_io::SpillCapacityPolicy::default().reserve_headroom(&small);
+    assert!(
+        hot.storage().peak_disk_bytes() + scan.storage().peak_disk_bytes()
+            <= (small.available_bytes - reserve) / 2
+    );
+    let tiny = CacheSettings::for_container(Some(128 << 20));
+    let (hot, scan) = configs_for_volume(&tiny, volume, 64).unwrap();
+    assert!(hot.minimum_memory_bytes() + scan.minimum_memory_bytes() <= tiny.cache_memory_bytes);
+}
+
+#[test]
+fn cache_worker_counts_follow_core_and_memory_limits() {
+    for (cores, expected) in [(1, 1), (256, 64)] {
+        let (hot, scan) = sized_settings(32 << 30, 8 << 30)
+            .configs_for(cores)
+            .unwrap();
+        for tier in [hot, scan] {
+            let cache2::IoEngineOptions::Posix(io) = tier.runtime().io_engine else {
+                panic!("expected POSIX I/O workers");
+            };
+            assert_eq!(io.read_workers, expected);
+            assert!(io.write_workers <= cores);
+        }
+    }
 }
 
 #[test]
@@ -1670,7 +1719,10 @@ fn extreme_budgets_and_host_sizes_do_not_panic() {
             let cache2::IoEngineOptions::Posix(io) = runtime.io_engine else {
                 panic!("expected POSIX I/O workers");
             };
-            assert!((1..=32).contains(&io.read_workers));
+            assert!(
+                (1..=(runtime.managed_memory_limit_bytes / (16 << 20)).max(1))
+                    .contains(&io.read_workers)
+            );
         }
     }
 }
