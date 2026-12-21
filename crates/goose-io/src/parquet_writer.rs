@@ -58,6 +58,22 @@ const UPLOAD_CONCURRENCY: usize = 4;
 /// In-flight parts, a pending part, the next input slice and the encoder buffer.
 pub(crate) const UPLOAD_BYTES: usize = (UPLOAD_CONCURRENCY + 2) * PART_BYTES + OUTPUT_BUFFER;
 
+pub(crate) fn reserve_upload(
+    make: &goose_vector::SinkMemoryReservations,
+) -> exn::Result<(goose_vector::SinkMemoryReservation, usize), IoError> {
+    let mut charge = (make.create)();
+    if make.target_work_bytes >= UPLOAD_BYTES {
+        match charge(UPLOAD_BYTES) {
+            Ok(()) => return Ok((charge, UPLOAD_CONCURRENCY)),
+            Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {}
+            Err(err) => return Err(err),
+        }
+    }
+    // A serial writer needs only a pending part and the incoming slice.
+    charge(2 * PART_BYTES + OUTPUT_BUFFER)?;
+    Ok((charge, 1))
+}
+
 /// Dropping an unfinished attempt aborts multipart uploads.
 pub(crate) struct ObjectWriter {
     wait: Option<goose_vector::source::SinkIoWait>,
@@ -99,12 +115,16 @@ impl ObjectWriter {
         exclusive: bool,
         cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
         wait: Option<goose_vector::source::SinkIoWait>,
-        reservation: Option<goose_vector::SinkMemoryReservation>,
+        reservation: Option<(goose_vector::SinkMemoryReservation, usize)>,
     ) -> exn::Result<Upload, IoError> {
+        let (reservation, concurrency) = match reservation {
+            Some((charge, depth)) => (Some(charge), depth),
+            None => (None, UPLOAD_CONCURRENCY),
+        };
         let st = store.clone();
         let uri = key.clone();
         let writer = wait_for_upload(wait, async move {
-            st.staged_writer(&uri, PART_BYTES, UPLOAD_CONCURRENCY, exclusive, cancelled)
+            st.staged_writer(&uri, PART_BYTES, concurrency, exclusive, cancelled)
                 .await
         })?;
         Ok(Self::buffered(store, key, writer, wait, reservation))

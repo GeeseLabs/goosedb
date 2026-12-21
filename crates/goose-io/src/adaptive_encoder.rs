@@ -43,6 +43,8 @@ use serde::Serialize;
 
 use crate::arrow_batch::to_record_batch;
 use crate::error::IoError;
+use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
+use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergField;
 use crate::local_io::AdmittedFile;
 use crate::parquet_writer::to_arrow_schema_with_field_ids;
@@ -856,7 +858,18 @@ impl AdaptiveParquetWriter {
         let mut builder = parquet::file::properties::WriterPropertiesBuilder::from(props)
             .set_bloom_filter_for_dictionary_encoded_chunks(true);
         let mut seen = HashSet::with_capacity(rows);
-        for (field, column) in self.schema.fields.iter().zip(&batch.columns) {
+        for (idx, (field, column)) in self.schema.fields.iter().zip(&batch.columns).enumerate() {
+            // Lineage fields are not lookup keys. Dense row IDs in particular
+            // compress to a few deltas but would pay for a full Bloom bitset.
+            let id = self
+                .arrow_schema
+                .field(idx)
+                .metadata()
+                .get("PARQUET:field_id")
+                .and_then(|id| id.parse::<i32>().ok());
+            if matches!(id, Some(ROW_ID | LAST_UPDATED_SEQUENCE)) {
+                continue;
+            }
             if !field.data_type.is_integer()
                 && !matches!(field.data_type, DataType::Utf8 | DataType::Binary)
             {

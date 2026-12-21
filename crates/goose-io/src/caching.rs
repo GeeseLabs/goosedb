@@ -216,7 +216,10 @@ impl CacheSettings {
                 .checked_sub(hot_disk)
                 .ok_or_else(|| IoError::transport("Disk budget too small for cache regions"))?,
             cache_memory_bytes: scan_memory,
-            cache_l1_bytes: if scan_l1 >= self.cache_block_bytes.saturating_mul(2) {
+            // The 256 KiB entry limit includes the key and metadata.
+            cache_l1_bytes: if self.cache_block_bytes <= 128 << 10
+                && scan_l1 >= self.cache_block_bytes.saturating_mul(2)
+            {
                 scan_l1
             } else {
                 0

@@ -27,6 +27,7 @@ use goose_io::LocalFileStore;
 use goose_io::ObjectStore;
 use goose_io::credentials::StorageCredentials;
 use goose_io::sink::SinkWriteMode;
+use goose_io::test_utils::caching::CacheSettingsTestExt;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -42,6 +43,22 @@ use parquet::file::properties::ReaderProperties;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 use parquet::file::serialized_reader::ReadOptionsBuilder;
+
+#[test]
+fn scan_l1_requires_room_for_a_complete_entry() {
+    for block in [128 << 10, 256 << 10, 1 << 20] {
+        let settings = CacheSettings {
+            cache_block_bytes: block,
+            cache_disk_bytes: 64 << 20,
+            cache_l1_bytes: 4 << 20,
+            cache_memory_bytes: 128 << 20,
+            ..Default::default()
+        };
+        let (hot, scan) = settings.configs_for(2).unwrap();
+        assert_eq!(hot.runtime().l1_capacity_bytes, settings.cache_l1_bytes);
+        assert_eq!(scan.runtime().l1_capacity_bytes > 0, block == 128 << 10);
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_scan_uses_memory_and_keeps_metadata_hot() {
@@ -130,6 +147,11 @@ fn profiles_write_searchable_blooms_only_for_distinct_keys() {
             DataType::Int64,
             (0..1024).map(|i| ScalarValue::Int64(i % 2)).collect(),
         ),
+        (
+            "_row_id",
+            DataType::Int64,
+            (0..1024).map(ScalarValue::Int64).collect(),
+        ),
     ]);
     for profile in [
         EncoderProfile::Balanced,
@@ -138,7 +160,12 @@ fn profiles_write_searchable_blooms_only_for_distinct_keys() {
     ] {
         let mut cfg = AdaptiveEncoderConfig::with_profile(profile);
         cfg.row_group_rows_override = Some(1024);
-        let mut writer = AdaptiveParquetWriter::new_in_memory(&data.schema, cfg, None).unwrap();
+        let mut writer = AdaptiveParquetWriter::new_in_memory(
+            &data.schema,
+            cfg,
+            Some(&[1, 2, 3, 4, goose_iceberg_spec::ROW_ID]),
+        )
+        .unwrap();
         writer.write_batch(&data).unwrap();
         let (bytes, _) = writer.finish_to_vec().unwrap();
         let opts = ReadOptionsBuilder::new()
@@ -151,6 +178,7 @@ fn profiles_write_searchable_blooms_only_for_distinct_keys() {
         let file = SerializedFileReader::new_with_options(Bytes::from(bytes), opts).unwrap();
         let rg = file.get_row_group(0).unwrap();
         assert!(rg.get_column_bloom_filter(3).is_none());
+        assert!(rg.get_column_bloom_filter(4).is_none());
         if profile == EncoderProfile::FastQuery {
             assert!(rg.get_column_bloom_filter(0).is_none());
             continue;
@@ -278,7 +306,6 @@ async fn remote_groups_commit_in_order_to_one_multipart_file() {
     use goose_io::sink::SinkConfig;
     use goose_io::sink::SinkFormat;
     use goose_io::sink::staging_dir_for_location;
-    use goose_vector::SinkDriverWriter;
     let root = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -317,35 +344,19 @@ async fn remote_groups_commit_in_order_to_one_multipart_file() {
             .column_encodings
             .insert("payload".into(), "PLAIN".into());
         let schema = Schema::new(vec![Field::new("payload", DataType::Utf8, false)]);
-        let mut writer = DriverSinkWriter::new(
-            config,
-            schema.clone(),
-            staging_dir_for_location(location, "groups"),
-            0,
-            0,
-        )
-        .unwrap();
-        let mut task = |s: &str| {
-            let rows = RowVector::new(
-                Arc::new(schema.clone()),
-                vec![Vector::new_constant(
-                    ScalarValue::Utf8(s.repeat(2304)),
-                    4096,
-                )],
+        let open = |run: &str| {
+            DriverSinkWriter::new(
+                config.clone(),
+                schema.clone(),
+                staging_dir_for_location(location, run),
+                0,
+                0,
             )
-            .unwrap();
-            SinkDriverWriter::prepare_shared_batch(&mut writer, &rows)
-                .unwrap()
-                .expect("parallel row group")
+            .unwrap()
         };
-        let first = task("a");
-        let second = task("b");
-        std::thread::scope(|scope| {
-            let later = scope.spawn(second);
-            first().unwrap();
-            later.join().unwrap().unwrap();
-        });
-        writer.finish().unwrap()
+        check_upload_reservations(&open, &schema);
+        assert!(run_groups(open("cancel"), &schema, true).is_err());
+        run_groups(open("groups"), &schema, false).unwrap()
     })
     .await
     .unwrap();
@@ -369,5 +380,114 @@ async fn remote_groups_commit_in_order_to_one_multipart_file() {
             col.statistics().unwrap().min_bytes_opt().unwrap()[0],
             expected
         );
+    }
+}
+
+fn run_groups(
+    mut writer: goose_io::sink::DriverSinkWriter,
+    schema: &Schema,
+    cancel: bool,
+) -> exn::Result<goose_io::sink::DriverSinkOutcome, goose_io::IoError> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use goose_vector::SinkDriverWriter;
+
+    struct Ready(mpsc::Sender<()>);
+    impl goose_vector::IoSignalWaker for Ready {
+        fn wake(&self) {
+            let _ = self.0.send(());
+        }
+    }
+    thread_local! {
+        static PARKED: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    }
+    writer.set_io_wait(|signal, observed| {
+        let (tx, rx) = mpsc::channel();
+        if signal.subscribe(Arc::new(Ready(tx)), observed) {
+            if let Some(parked) = PARKED.take() {
+                let _ = parked.send(());
+            }
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("driver wake");
+        }
+        Ok(())
+    });
+    let mut task = |s: &str| {
+        let rows = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![Vector::new_constant(
+                ScalarValue::Utf8(s.repeat(2304)),
+                4096,
+            )],
+        )
+        .unwrap();
+        SinkDriverWriter::prepare_shared_batch(&mut writer, &rows)
+            .unwrap()
+            .expect("parallel row group")
+    };
+    let first = task("a");
+    let second = task("b");
+    std::thread::scope(|scope| {
+        // The second driver must yield the only credit before the first can run.
+        let (tx, rx) = mpsc::channel();
+        let later = scope.spawn(move || {
+            PARKED.set(Some(tx));
+            second()
+        });
+        let yielded = rx.recv_timeout(Duration::from_secs(10));
+        if cancel {
+            drop(first);
+        } else {
+            first().unwrap();
+        }
+        assert_eq!(later.join().unwrap().is_err(), cancel);
+        yielded.expect("out-of-order commit must yield");
+    });
+    writer.finish()
+}
+
+fn check_upload_reservations(
+    open: &impl Fn(&str) -> goose_io::sink::DriverSinkWriter,
+    schema: &Schema,
+) {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_ir::ErrorCode;
+    use goose_vector::SinkDriverWriter;
+    use goose_vector::SinkMemoryReservations;
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Vector::new_constant(ScalarValue::Utf8("x".into()), 1)],
+    )
+    .unwrap();
+    for (name, target, limit, expected) in [
+        ("small", 8, 32, 16),
+        ("busy", 64, 32, 16),
+        ("large", 64, 128, 48),
+    ] {
+        let mut writer = open(name);
+        let peak = Arc::new(AtomicUsize::new(0));
+        let charged = peak.clone();
+        writer.set_memory_reservations(SinkMemoryReservations {
+            target_work_bytes: target << 20,
+            create: Arc::new(move || {
+                let charged = charged.clone();
+                Box::new(move |bytes| {
+                    if bytes > limit << 20 {
+                        exn::bail!(goose_io::IoError::new(
+                            ErrorCode::MemoryLimitExceeded,
+                            "test budget"
+                        ));
+                    }
+                    charged.fetch_max(bytes, Ordering::Relaxed);
+                    Ok(())
+                })
+            }),
+        });
+        writer.write_batch(&batch).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(peak.load(Ordering::Relaxed), (expected << 20) + (64 << 10));
     }
 }
