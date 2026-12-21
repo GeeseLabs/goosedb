@@ -204,8 +204,9 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         && req.input.ordered_for_group_by(&req.group_exprs)
     {
         let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
+        let ordered_ctx = ctx.with_require_merge_join_order(true);
         let (input_stream, child_prof) =
-            crate::engine::execute_node_stream(req.input, ctx, &mut None)?;
+            crate::engine::execute_node_stream(req.input, &ordered_ctx, &mut None)?;
         let input_schema = req.input.schema();
         let exec = HashAggExec::new(
             req.group_exprs.clone(),

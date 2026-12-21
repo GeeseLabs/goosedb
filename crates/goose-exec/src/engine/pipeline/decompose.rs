@@ -162,10 +162,14 @@ pub(super) fn decompose_for_sink<'plan>(
             PhysicalPlan::HashJoin {
                 left, join_type, ..
             } if !join_type.appends_subquery_value() => {
+                let downstream_needs_order = rev_nodes
+                    .iter()
+                    .any(|n| matches!(n, PhysicalPlan::Limit { .. }))
+                    && plan.merge_join_delivered_ordering().is_some();
                 if runtime_filters.is_empty()
                     && !crossed_mark
                     && (plan.ie_join_plan().is_some()
-                        || plan.compatible_merge_join_order().is_some())
+                        || super::source::should_use_merge_join(plan, ctx, downstream_needs_order))
                 {
                     break;
                 }

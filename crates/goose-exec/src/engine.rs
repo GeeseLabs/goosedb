@@ -260,6 +260,10 @@ pub struct ExecutionContext<'a> {
     pub(crate) staged_sink_outcomes: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
     /// Optional per-query live operator metrics registry for `GOOSE_FLOW_SAMPLE_MS`.
     pub(crate) flow_registry: Option<Arc<crate::flow::FlowRegistry>>,
+    /// Set by downstream order-consuming operators (`Sort` bypass, `OrderedAgg`, outer
+    /// `SortMergeJoin`) so a `SortMergeJoin`-eligible `HashJoin` preserves output ordering even
+    /// under multi-driver wide-memory execution.
+    pub(crate) require_merge_join_order: bool,
 }
 
 impl<'a> ExecutionContext<'a> {
@@ -320,7 +324,14 @@ impl<'a> ExecutionContext<'a> {
             staged_sink_run_id: None,
             staged_sink_outcomes: None,
             flow_registry: None,
+            require_merge_join_order: false,
         }
+    }
+
+    pub(crate) fn with_require_merge_join_order(&self, require: bool) -> Self {
+        let mut cloned = self.clone();
+        cloned.require_merge_join_order = require;
+        cloned
     }
 
     #[inline]
@@ -1424,6 +1435,15 @@ impl RootBatches {
         summary: &mut Option<SinkCommitInfo>,
     ) -> exn::Result<Self, ExecError> {
         if let PhysicalPlan::Sort { input, exprs } = plan {
+            if input.ordered_on(exprs) {
+                let ordered_ctx = ctx.with_require_merge_join_order(true);
+                let (rows, profile) = execute_node_stream(input, &ordered_ctx, summary)?;
+                return Ok(Self {
+                    rows,
+                    profile,
+                    sort_metrics: None,
+                });
+            }
             let metrics = OperatorMetrics::new_arc();
             ctx.register_flow_plan(plan, &metrics);
             let (rows, profile) = run_sort(
@@ -1514,6 +1534,10 @@ fn run_sort(
     rows: std::ops::Range<usize>,
     metrics: Arc<OperatorMetrics>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
+    if !stable_ties && rows.start == 0 && rows.end == usize::MAX && input.ordered_on(exprs) {
+        let ordered_ctx = ctx.with_require_merge_join_order(true);
+        return execute_node_stream(input, &ordered_ctx, &mut None);
+    }
     let programs = SortPrograms::new(Arc::new(exprs.to_vec()));
     let schema = Arc::new(input.schema());
     let sink = PipelineSinkKind::Sort(Arc::clone(&schema), programs, Arc::clone(&metrics));

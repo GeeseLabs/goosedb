@@ -1831,7 +1831,14 @@ pub(super) fn build_pipeline_source<'plan>(
         PhysicalPlan::HashJoin { .. } if plan.ie_join_plan().is_some() => {
             build_ie_join_source(plan, ctx)
         }
-        PhysicalPlan::HashJoin { .. } if plan.compatible_merge_join_order().is_some() => {
+        PhysicalPlan::HashJoin { .. }
+            if should_use_merge_join(
+                plan,
+                ctx,
+                steps.iter().any(|s| matches!(s, StreamStep::Limit { .. }))
+                    && plan.merge_join_delivered_ordering().is_some(),
+            ) =>
+        {
             build_merge_join_source(plan, ctx)
         }
         other => {
@@ -2075,6 +2082,75 @@ fn build_ie_join_source(
     })
 }
 
+/// Estimates the input byte footprint of a join's build subtree from base catalog statistics.
+fn estimate_subtree_bytes(
+    plan: &PhysicalPlan,
+    catalog: &std::collections::HashMap<String, Arc<dyn TableSource>>,
+) -> Option<u64> {
+    let mut total = 0u64;
+    let mut any = false;
+    plan.visit(&mut |node| {
+        if let PhysicalPlan::Scan { spec } = node
+            && let Some(src) = catalog.get(&spec.table_name)
+            && let Some(bytes) = src.estimated_size_bytes()
+        {
+            total = total.saturating_add(bytes);
+            any = true;
+        }
+    });
+    any.then_some(total)
+}
+
+/// Gates streaming single-stream `SortMergeJoinExec` to net-win scenarios:
+/// 1. Single-driver execution (`num_drivers <= 1`);
+/// 2. A downstream consumer (`Sort` bypass, `OrderedAgg`, `OrderedLimit`, outer `SortMergeJoin`)
+///    consumes the join's preserved output order to eliminate a sort or hash table;
+/// 3. Tight `MemoryPool` where building a full hash table risks spilling (estimated build-table
+///    footprint `> avail / 2`, or pool headroom `< 8 MiB` per driver).
+///
+/// Under multi-driver wide-memory execution with no downstream order consumer, keep parallel
+/// `HashJoin` to preserve multi-core throughput.
+pub(crate) fn should_use_merge_join(
+    plan: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+    downstream_needs_order: bool,
+) -> bool {
+    if plan.compatible_merge_join_order().is_none() {
+        return false;
+    }
+    if ctx.config.num_drivers <= 1 {
+        return true;
+    }
+    if downstream_needs_order || ctx.require_merge_join_order {
+        return true;
+    }
+    if let Some(pool) = ctx.memory_pool.as_ref().filter(|pool| pool.is_bounded()) {
+        let avail = pool.available_bytes();
+        let tight_per_driver = avail < ctx.config.num_drivers.saturating_mul(8 << 20);
+        let build_risks_spill = if let PhysicalPlan::HashJoin {
+            build_side,
+            left,
+            right,
+            ..
+        } = plan
+        {
+            let build_plan = match build_side {
+                crate::planner::BuildSide::Left(_) => left.as_ref(),
+                crate::planner::BuildSide::Right => right.as_ref(),
+            };
+            estimate_subtree_bytes(build_plan, ctx.catalog).is_some_and(|bytes| {
+                usize::try_from(bytes.saturating_mul(2)).unwrap_or(usize::MAX) > avail / 2
+            })
+        } else {
+            false
+        };
+        if tight_per_driver || build_risks_spill {
+            return true;
+        }
+    }
+    false
+}
+
 fn build_merge_join_source(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
@@ -2094,8 +2170,9 @@ fn build_merge_join_source(
     let (left_keys, right_keys, key_orders) = plan
         .compatible_merge_join_order()
         .expect("verified SortMergeJoin order");
-    let (left_stream, lp) = crate::engine::execute_node_stream(left, ctx, &mut None)?;
-    let (right_stream, rp) = crate::engine::execute_node_stream(right, ctx, &mut None)?;
+    let ordered_ctx = ctx.with_require_merge_join_order(true);
+    let (left_stream, lp) = crate::engine::execute_node_stream(left, &ordered_ctx, &mut None)?;
+    let (right_stream, rp) = crate::engine::execute_node_stream(right, &ordered_ctx, &mut None)?;
     let metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(plan, &metrics);
     let start_ns = goose_ir::GlobalContext::current().monotonic_ns();

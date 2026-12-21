@@ -1572,6 +1572,800 @@ fn perfect_hash_agg_static_bounds_and_dict_pairs_plus_out_of_range_upgrade() {
 }
 
 // =============================================================================
+// 4b. Audit R1 Regression Tests (P0-1, P0-2, P0-3, P1-1, P1-2)
+// =============================================================================
+
+#[test]
+fn reg_p0_1_ie_join_multi_equi_non_leading_null_keeps_later_groups() {
+    // Reproduces:
+    // SELECT l.k1, l.k2, l.a, r.b
+    // FROM (VALUES (2, 10, 1, 10)) l(k1, k2, a, c)
+    // JOIN (VALUES (1, NULL, 5, 5), (2, 10, 5, 5)) r(k1, k2, b, d)
+    //   ON l.k1 = r.k1 AND l.k2 = r.k2 AND l.a < r.b AND l.c > r.d
+    let l_schema = Schema::new(vec![
+        Field::new("lk1", DataType::Int64, true),
+        Field::new("lk2", DataType::Int64, true),
+        Field::new("la", DataType::Int64, true),
+        Field::new("lc", DataType::Int64, true),
+    ])
+    .with_global_ids();
+    let r_schema = Schema::new(vec![
+        Field::new("rk1", DataType::Int64, true),
+        Field::new("rk2", DataType::Int64, true),
+        Field::new("rb", DataType::Int64, true),
+        Field::new("rd", DataType::Int64, true),
+    ])
+    .with_global_ids();
+
+    let l_rows_in = vec![
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(10),
+        ],
+        vec![
+            ScalarValue::Int64(2),
+            ScalarValue::Int64(10),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(10),
+        ],
+        vec![
+            ScalarValue::Int64(3),
+            ScalarValue::Int64(20),
+            ScalarValue::Int64(2),
+            ScalarValue::Int64(12),
+        ],
+        vec![
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(10),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(10),
+        ],
+    ];
+    let r_rows_in = vec![
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(5),
+            ScalarValue::Int64(5),
+        ],
+        vec![
+            ScalarValue::Int64(2),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(5),
+            ScalarValue::Int64(5),
+        ],
+        vec![
+            ScalarValue::Int64(2),
+            ScalarValue::Int64(10),
+            ScalarValue::Int64(5),
+            ScalarValue::Int64(5),
+        ],
+        vec![
+            ScalarValue::Int64(3),
+            ScalarValue::Int64(20),
+            ScalarValue::Int64(6),
+            ScalarValue::Int64(4),
+        ],
+        vec![
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(10),
+            ScalarValue::Int64(5),
+            ScalarValue::Int64(5),
+        ],
+    ];
+    let make_batch = |schema: &Schema, rows: &[Vec<ScalarValue>]| -> RowVector {
+        let cols: Vec<Vector> = (0..schema.len())
+            .map(|ci| {
+                let vals: Vec<ScalarValue> = rows.iter().map(|r| r[ci].clone()).collect();
+                Vector::from_scalars(&schema.field(ci).data_type, &vals).unwrap()
+            })
+            .collect();
+        RowVector::new(Arc::new(schema.clone()), cols).unwrap()
+    };
+    let l_batch = make_batch(&l_schema, &l_rows_in);
+    let r_batch = make_batch(&r_schema, &r_rows_in);
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "p0_l".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "p0_l",
+                l_schema.clone(),
+                vec![l_batch],
+            )) as Arc<dyn TableSource>,
+        ),
+        (
+            "p0_r".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "p0_r",
+                r_schema.clone(),
+                vec![r_batch],
+            )) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let right_types: Vec<DataType> = r_schema
+        .fields
+        .iter()
+        .map(|f| f.data_type.clone())
+        .collect();
+    let mut joined_fields = l_schema.fields.clone();
+    joined_fields.extend(r_schema.fields.iter().cloned());
+    let joined_schema = Schema::new(joined_fields);
+    let filter = bin_op(
+        bin_op(
+            col_ref(l_schema.field(2)),
+            BinaryOp::Lt,
+            col_ref(r_schema.field(2)),
+        ),
+        BinaryOp::And,
+        bin_op(
+            col_ref(l_schema.field(3)),
+            BinaryOp::Gt,
+            col_ref(r_schema.field(3)),
+        ),
+    );
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+    for join_type in [
+        JoinType::Inner,
+        JoinType::Left,
+        JoinType::LeftSemi,
+        JoinType::LeftAnti,
+    ] {
+        let out_schema = match join_type {
+            JoinType::LeftSemi | JoinType::LeftAnti => l_schema.clone(),
+            _ => joined_schema.clone(),
+        };
+        let plan = PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: Box::new(scan_plan("p0_l", &l_schema)),
+            right: Box::new(scan_plan("p0_r", &r_schema)),
+            join_type,
+            on: vec![
+                (col_ref(l_schema.field(0)), col_ref(r_schema.field(0))),
+                (col_ref(l_schema.field(1)), col_ref(r_schema.field(1))),
+            ],
+            null_equals_null: vec![false, false],
+            filter: Some(filter.clone()),
+            schema: out_schema,
+            output_projection: None,
+        };
+        let (out, prof) =
+            execute_physical_plan(&plan, &ExecutionContext::local(&cfg, &catalog)).unwrap();
+        assert!(profile_has_operator(&prof.root, "IEJoinExec"));
+        let expected = ref_join(&l_rows_in, &r_rows_in, &right_types, join_type, |l, r| {
+            !l[0].is_null()
+                && !l[1].is_null()
+                && l[0] == r[0]
+                && l[1] == r[1]
+                && l[2].sql_partial_cmp(&r[2]).is_some_and(|o| o.is_lt())
+                && l[3].sql_partial_cmp(&r[3]).is_some_and(|o| o.is_gt())
+        });
+        assert_multiset_exact(
+            &collect_rows(&out),
+            &expected,
+            &format!("P0-1 multi-equi non-leading NULL {join_type}"),
+        );
+    }
+}
+
+#[test]
+fn reg_p0_2_perfect_hash_dynamic_dict_under_memory_pool_no_slot_credit_panic() {
+    // 8 x 4 = 32 dictionary combinations (>= 12 so `index_budget::admit` would borrow `SlotCredit`
+    // if state were still `Row`) with a bounded `MemoryPool` attached.
+    let schema = Schema::new(vec![
+        Field::new("k1", DataType::Utf8, true),
+        Field::new("k2", DataType::Utf8, true),
+        Field::new("v", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let d1_vals = Vector::from_scalars(
+        &DataType::Utf8,
+        &(0..8)
+            .map(|i| ScalarValue::Utf8(format!("k1_{i}")))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let d2_vals = Vector::from_scalars(
+        &DataType::Utf8,
+        &(0..4)
+            .map(|i| ScalarValue::Utf8(format!("k2_{i}")))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut dict_batches = Vec::new();
+    let mut flat_batches = Vec::new();
+    let mut rng = Rng::new(0xD2B0_00F2);
+    for _ in 0..4 {
+        let n = 512usize;
+        let mut idx1 = MutableBuffer::<u32>::with_capacity(n);
+        let mut idx2 = MutableBuffer::<u32>::with_capacity(n);
+        let mut vals = Vec::with_capacity(n);
+        for _ in 0..n {
+            let r = rng.next_u64();
+            idx1.push((r % 8) as u32);
+            idx2.push(((r >> 8) % 4) as u32);
+            vals.push(ScalarValue::Int64(((r >> 16) % 100) as i64));
+        }
+        let v1 = Vector::from_dictionary(idx1.freeze(), d1_vals.clone(), None).unwrap();
+        let v2 = Vector::from_dictionary(idx2.freeze(), d2_vals.clone(), None).unwrap();
+        let vv = Vector::from_scalars(&DataType::Int64, &vals).unwrap();
+        let f1 = Vector::Flat(v1.to_flat());
+        let f2 = Vector::Flat(v2.to_flat());
+        dict_batches
+            .push(RowVector::new(Arc::new(schema.clone()), vec![v1, v2, vv.clone()]).unwrap());
+        flat_batches.push(RowVector::new(Arc::new(schema.clone()), vec![f1, f2, vv]).unwrap());
+    }
+    let dict_cat: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        "p02_t".to_owned(),
+        Arc::new(MemoryTableSource::new(
+            "p02_t",
+            schema.clone(),
+            dict_batches,
+        )) as Arc<dyn TableSource>,
+    )]);
+    let flat_cat: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        "p02_t".to_owned(),
+        Arc::new(MemoryTableSource::new(
+            "p02_t",
+            schema.clone(),
+            flat_batches,
+        )) as Arc<dyn TableSource>,
+    )]);
+    let out_schema = Schema::new(vec![
+        Field::new("k1", DataType::Utf8, true),
+        Field::new("k2", DataType::Utf8, true),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("sum_v", DataType::Int64, true),
+    ]);
+    let plan = PhysicalPlan::HashAgg {
+        default_key_positions: vec![],
+        default_groups: vec![],
+        input: Box::new(scan_plan("p02_t", &schema)),
+        group_exprs: vec![col_ref(schema.field(0)), col_ref(schema.field(1))],
+        aggr_exprs: vec![
+            count_star(),
+            agg_expr(
+                AggFunc::Sum,
+                Some(col_ref(schema.field(2))),
+                DataType::Int64,
+            ),
+        ],
+        mode: HashAggMode::Single,
+        schema: out_schema,
+    };
+    let pool = MemoryPool::new(4 * 1024 * 1024);
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+    let ctx = ExecutionContext::local(&cfg, &dict_cat).with_memory_pool(Arc::clone(&pool));
+    let (dict_out, dict_prof) = execute_physical_plan(&plan, &ctx).unwrap();
+    let (flat_out, _) =
+        execute_physical_plan(&plan, &ExecutionContext::local(&cfg, &flat_cat)).unwrap();
+    assert!(
+        profile_has_operator(&dict_prof.root, "[perfect_hash]"),
+        "expected [perfect_hash] under bounded MemoryPool, got {:?}",
+        profile_op_name(&dict_prof.root)
+    );
+    assert_multiset_exact(
+        &collect_rows(&dict_out),
+        &collect_rows(&flat_out),
+        "P0-2 dynamic dict under MemoryPool",
+    );
+    drop(dict_out);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn reg_p0_3_perfect_hash_duplicate_dict_values_and_signed_zero_no_duplicate_groups() {
+    // 1. Dictionary with duplicate integer values `[1, 1, 2]` (e.g. `k / 10` on `[10, 11, 20]`).
+    let schema = Schema::new(vec![
+        Field::new("bucket", DataType::Int64, true),
+        Field::new("flag", DataType::Utf8, true),
+        Field::new("fdict", DataType::Float64, true),
+        Field::new("v", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let dup_int_vals = Vector::from_scalars(
+        &DataType::Int64,
+        &[
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(2),
+        ],
+    )
+    .unwrap();
+    let dup_utf8_vals = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("A".into()),
+            ScalarValue::Utf8("A".into()),
+            ScalarValue::Utf8("B".into()),
+        ],
+    )
+    .unwrap();
+    let float_dup_vals = Vector::from_scalars(
+        &DataType::Float64,
+        &[
+            ScalarValue::Float64(-0.0),
+            ScalarValue::Float64(0.0),
+            ScalarValue::Float64(f64::NAN),
+            ScalarValue::Float64(f64::NAN),
+        ],
+    )
+    .unwrap();
+    let n = 120usize;
+    let mut b_idx = MutableBuffer::<u32>::with_capacity(n);
+    let mut f_idx = MutableBuffer::<u32>::with_capacity(n);
+    let mut fl_idx = MutableBuffer::<u32>::with_capacity(n);
+    let mut vs = Vec::with_capacity(n);
+    for i in 0..n {
+        b_idx.push((i % 3) as u32);
+        f_idx.push(((i / 3) % 3) as u32);
+        fl_idx.push((i % 4) as u32);
+        vs.push(ScalarValue::Int64((i as i64) + 1));
+    }
+    let v_b = Vector::from_dictionary(b_idx.freeze(), dup_int_vals, None).unwrap();
+    let v_f = Vector::from_dictionary(f_idx.freeze(), dup_utf8_vals, None).unwrap();
+    let v_fl = Vector::from_dictionary(fl_idx.freeze(), float_dup_vals, None).unwrap();
+    let v_v = Vector::from_scalars(&DataType::Int64, &vs).unwrap();
+
+    let dict_batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![v_b.clone(), v_f.clone(), v_fl.clone(), v_v.clone()],
+    )
+    .unwrap();
+    let flat_batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            Vector::Flat(v_b.to_flat()),
+            Vector::Flat(v_f.to_flat()),
+            Vector::Flat(v_fl.to_flat()),
+            v_v,
+        ],
+    )
+    .unwrap();
+    let dict_cat: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        "p03_t".to_owned(),
+        Arc::new(BoundedMemoryTable::new(
+            "p03_t",
+            schema.clone(),
+            vec![dict_batch],
+            HashMap::new(),
+        )) as Arc<dyn TableSource>,
+    )]);
+    let flat_cat: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        "p03_t".to_owned(),
+        Arc::new(BoundedMemoryTable::new(
+            "p03_t",
+            schema.clone(),
+            vec![flat_batch],
+            HashMap::new(),
+        )) as Arc<dyn TableSource>,
+    )]);
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+
+    // Case A: duplicate int + duplicate utf8 dict keys -> must NOT produce duplicate `(1, "A")`.
+    let out_a = Schema::new(vec![
+        Field::new("bucket", DataType::Int64, true),
+        Field::new("flag", DataType::Utf8, true),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("s", DataType::Int64, true),
+    ]);
+    let plan_a = PhysicalPlan::HashAgg {
+        default_key_positions: vec![],
+        default_groups: vec![],
+        input: Box::new(scan_plan("p03_t", &schema)),
+        group_exprs: vec![col_ref(schema.field(0)), col_ref(schema.field(1))],
+        aggr_exprs: vec![
+            count_star(),
+            agg_expr(
+                AggFunc::Sum,
+                Some(col_ref(schema.field(3))),
+                DataType::Int64,
+            ),
+        ],
+        mode: HashAggMode::Single,
+        schema: out_a,
+    };
+    let (da, da_prof) =
+        execute_physical_plan(&plan_a, &ExecutionContext::local(&cfg, &dict_cat)).unwrap();
+    let (fa, _) =
+        execute_physical_plan(&plan_a, &ExecutionContext::local(&cfg, &flat_cat)).unwrap();
+    assert!(!profile_has_operator(&da_prof.root, "[perfect_hash]"));
+    assert_eq!(collect_rows(&da).len(), 4);
+    assert_multiset_exact(
+        &collect_rows(&da),
+        &collect_rows(&fa),
+        "P0-3 duplicate int/utf8 dict values",
+    );
+
+    // Case B: float dictionary with `-0.0` / `+0.0` / duplicate `NaN` + utf8 dict.
+    let out_b = Schema::new(vec![
+        Field::new("fdict", DataType::Float64, true),
+        Field::new("flag", DataType::Utf8, true),
+        Field::new("cnt", DataType::Int64, false),
+    ]);
+    let plan_b = PhysicalPlan::HashAgg {
+        default_key_positions: vec![],
+        default_groups: vec![],
+        input: Box::new(scan_plan("p03_t", &schema)),
+        group_exprs: vec![col_ref(schema.field(2)), col_ref(schema.field(1))],
+        aggr_exprs: vec![count_star()],
+        mode: HashAggMode::Single,
+        schema: out_b,
+    };
+    let (db, db_prof) =
+        execute_physical_plan(&plan_b, &ExecutionContext::local(&cfg, &dict_cat)).unwrap();
+    let (fb, _) =
+        execute_physical_plan(&plan_b, &ExecutionContext::local(&cfg, &flat_cat)).unwrap();
+    assert!(!profile_has_operator(&db_prof.root, "[perfect_hash]"));
+    assert_eq!(collect_rows(&db).len(), 4);
+    assert_multiset_exact(
+        &collect_rows(&db),
+        &collect_rows(&fb),
+        "P0-3 signed-zero/NaN float dict values",
+    );
+}
+
+#[test]
+fn reg_p1_1_perfect_to_row_oob_upgrade_under_tight_memory_pool_spills_without_losing_groups() {
+    // Tiny static bounds `(0..=15, 0..=15)` -> domain_size = 289 (1,156 B) easily fits inside
+    // a 96 KiB MemoryPool so `PerfectAggState` activates on batch 0, accumulates in-range groups,
+    // then hits many distinct out-of-range keys that force `Perfect -> Row` upgrade + spill!
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ])
+    .with_global_ids();
+
+    let mut batches = Vec::new();
+    // Batch 0..2: in-range keys `(0..16, 0..16)` -> 256 in-range groups accumulated in Perfect.
+    for rep in 0..2 {
+        let mut a = Vec::with_capacity(256);
+        let mut b = Vec::with_capacity(256);
+        let mut v = Vec::with_capacity(256);
+        for x in 0..16i32 {
+            for y in 0..16i32 {
+                a.push(ScalarValue::Int32(x));
+                b.push(ScalarValue::Int32(y));
+                v.push(ScalarValue::Int64((x * 16 + y + rep * 100) as i64));
+            }
+        }
+        batches.push(
+            RowVector::new(
+                Arc::new(schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int32, &a).unwrap(),
+                    Vector::from_scalars(&DataType::Int32, &b).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &v).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    // Batch 2..8: 3,072 distinct out-of-range keys forcing Perfect -> Row upgrade AND spill!
+    for blk in 0..6i32 {
+        let mut a = Vec::with_capacity(512);
+        let mut b = Vec::with_capacity(512);
+        let mut v = Vec::with_capacity(512);
+        for i in 0..512i32 {
+            a.push(ScalarValue::Int32(1000 + blk * 512 + i));
+            b.push(ScalarValue::Int32(2000 + i));
+            v.push(ScalarValue::Int64(1));
+        }
+        batches.push(
+            RowVector::new(
+                Arc::new(schema.clone()),
+                vec![
+                    Vector::from_scalars(&DataType::Int32, &a).unwrap(),
+                    Vector::from_scalars(&DataType::Int32, &b).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &v).unwrap(),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+
+    let bounds = HashMap::from([
+        ("a".to_owned(), (0i128, 15i128)),
+        ("b".to_owned(), (0i128, 15i128)),
+    ]);
+    let bounded_cat: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        "p11_t".to_owned(),
+        Arc::new(BoundedMemoryTable::new(
+            "p11_t",
+            schema.clone(),
+            batches.clone(),
+            bounds,
+        )) as Arc<dyn TableSource>,
+    )]);
+    let plain_cat: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        "p11_t".to_owned(),
+        Arc::new(BoundedMemoryTable::new(
+            "p11_t",
+            schema.clone(),
+            batches,
+            HashMap::new(),
+        )) as Arc<dyn TableSource>,
+    )]);
+    let out_schema = Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("s", DataType::Int64, true),
+    ]);
+    let plan = PhysicalPlan::HashAgg {
+        default_key_positions: vec![],
+        default_groups: vec![],
+        input: Box::new(scan_plan("p11_t", &schema)),
+        group_exprs: vec![col_ref(schema.field(0)), col_ref(schema.field(1))],
+        aggr_exprs: vec![
+            count_star(),
+            agg_expr(
+                AggFunc::Sum,
+                Some(col_ref(schema.field(2))),
+                DataType::Int64,
+            ),
+        ],
+        mode: HashAggMode::Single,
+        schema: out_schema,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let spill: Arc<dyn SpillRuntime> = Arc::new(DiskSpillRuntime::new(dir.path().to_path_buf()));
+    let pool = MemoryPool::new(96 * 1024);
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(128);
+    let ctx = ExecutionContext::local(&cfg, &bounded_cat)
+        .with_memory_pool(Arc::clone(&pool))
+        .with_spill_runtime(Arc::clone(&spill));
+    let (actual_rows, prof) = execute_streaming_rows(&plan, &ctx);
+    let (expected_out, _) =
+        execute_physical_plan(&plan, &ExecutionContext::local(&cfg, &plain_cat)).unwrap();
+    assert!(profile_has_operator(&prof.root, "[perfect_hash]"));
+    assert_eq!(actual_rows.len(), 256 + 6 * 512);
+    assert_multiset_exact(
+        &actual_rows,
+        &collect_rows(&expected_out),
+        "P1-1 Perfect -> Row OOB upgrade under tight MemoryPool spill",
+    );
+    drop(spill);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn reg_p1_2_sort_merge_join_multicore_gating_and_delivered_ordering_propagation() {
+    let l_schema = Schema::new(vec![
+        Field::new("lk", DataType::Int64, false),
+        Field::new("lv", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let r_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false),
+        Field::new("rv", DataType::Int64, false),
+    ])
+    .with_global_ids();
+    let n = 400usize;
+    let l_batch = RowVector::new(
+        Arc::new(l_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n)
+                    .map(|i| ScalarValue::Int64((i / 2) as i64))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n)
+                    .map(|i| ScalarValue::Int64(i as i64))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let r_batch = RowVector::new(
+        Arc::new(r_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n)
+                    .map(|i| ScalarValue::Int64((i / 2) as i64))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n)
+                    .map(|i| ScalarValue::Int64((i * 10) as i64))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        (
+            "p12_l".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "p12_l",
+                l_schema.clone(),
+                vec![l_batch],
+            )) as Arc<dyn TableSource>,
+        ),
+        (
+            "p12_r".to_owned(),
+            Arc::new(MemoryTableSource::new(
+                "p12_r",
+                r_schema.clone(),
+                vec![r_batch],
+            )) as Arc<dyn TableSource>,
+        ),
+    ]);
+    let mut joined_fields = l_schema.fields.clone();
+    joined_fields.extend(r_schema.fields.iter().cloned());
+    let joined_schema = Schema::new(joined_fields);
+    let presorted_join = PhysicalPlan::HashJoin {
+        build_side: BuildSide::Right,
+        left: Box::new(PhysicalPlan::Sort {
+            input: Box::new(scan_plan("p12_l", &l_schema)),
+            exprs: vec![SortExpr::new(col_ref(l_schema.field(0)), true, false)],
+        }),
+        right: Box::new(PhysicalPlan::Sort {
+            input: Box::new(scan_plan("p12_r", &r_schema)),
+            exprs: vec![SortExpr::new(col_ref(r_schema.field(0)), true, false)],
+        }),
+        join_type: JoinType::Inner,
+        on: vec![(col_ref(l_schema.field(0)), col_ref(r_schema.field(0)))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: joined_schema.clone(),
+        output_projection: None,
+    };
+
+    // 1. Multi-driver + unbounded memory + NO downstream order consumer -> stays on HashJoin!
+    let cfg4 = ExecutionConfig::default().with_num_drivers(4);
+    let (hj_out, hj_prof) =
+        execute_physical_plan(&presorted_join, &ExecutionContext::local(&cfg4, &catalog)).unwrap();
+    assert!(
+        !profile_has_operator(&hj_prof.root, "SortMergeJoinExec"),
+        "bare multi-driver join with unbounded memory should stay on HashJoin, got {:?}",
+        profile_op_name(&hj_prof.root)
+    );
+
+    // 2. Single-driver -> activates SortMergeJoinExec.
+    let cfg1 = ExecutionConfig::default().with_num_drivers(1);
+    let (smj1_out, smj1_prof) =
+        execute_physical_plan(&presorted_join, &ExecutionContext::local(&cfg1, &catalog)).unwrap();
+    assert!(profile_has_operator(&smj1_prof.root, "SortMergeJoinExec"));
+    assert_multiset_exact(
+        &collect_rows(&smj1_out),
+        &collect_rows(&hj_out),
+        "P1-2 1-driver SMJ",
+    );
+
+    // 3. Downstream `Sort(rk ASC)` over Inner Join on 4 drivers -> bypasses outer SortExec AND
+    //    activates SortMergeJoinExec via right-equivalent key order propagation!
+    let ordered_by_right_plan = PhysicalPlan::Sort {
+        input: Box::new(presorted_join.clone()),
+        exprs: vec![SortExpr::new(col_ref(r_schema.field(0)), true, false)],
+    };
+    let (ord_out, ord_prof) = execute_physical_plan(
+        &ordered_by_right_plan,
+        &ExecutionContext::local(&cfg4, &catalog),
+    )
+    .unwrap();
+    assert!(profile_has_operator(&ord_prof.root, "SortMergeJoinExec"));
+    assert_eq!(
+        profile_op_name(&ord_prof.root),
+        "SortMergeJoinExec (Inner)",
+        "outer Sort should be bypassed directly to SortMergeJoinExec"
+    );
+    let ord_rows = collect_rows(&ord_out);
+    for w in ord_rows.windows(2) {
+        assert!(w[0][2] <= w[1][2], "output must be sorted by rk ASC");
+    }
+    assert_multiset_exact(&ord_rows, &collect_rows(&hj_out), "P1-2 Sort(rk) bypass");
+
+    // 4. Downstream `HashAgg(GROUP BY rk)` on 4 drivers -> propagates order from SortMergeJoin
+    //    directly into streaming `OrderedAggExec`!
+    let agg_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("sum_lv", DataType::Int64, true),
+    ]);
+    let ordered_agg_over_smj = PhysicalPlan::HashAgg {
+        default_key_positions: vec![],
+        default_groups: vec![],
+        input: Box::new(presorted_join.clone()),
+        group_exprs: vec![col_ref(r_schema.field(0))],
+        aggr_exprs: vec![
+            count_star(),
+            agg_expr(
+                AggFunc::Sum,
+                Some(col_ref(l_schema.field(1))),
+                DataType::Int64,
+            ),
+        ],
+        mode: HashAggMode::Single,
+        schema: agg_schema.clone(),
+    };
+    let hash_agg_over_hj = PhysicalPlan::HashAgg {
+        default_key_positions: vec![],
+        default_groups: vec![],
+        input: Box::new(PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: Box::new(scan_plan("p12_l", &l_schema)),
+            right: Box::new(scan_plan("p12_r", &r_schema)),
+            join_type: JoinType::Inner,
+            on: vec![(col_ref(l_schema.field(0)), col_ref(r_schema.field(0)))],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: joined_schema,
+            output_projection: None,
+        }),
+        group_exprs: vec![col_ref(r_schema.field(0))],
+        aggr_exprs: vec![
+            count_star(),
+            agg_expr(
+                AggFunc::Sum,
+                Some(col_ref(l_schema.field(1))),
+                DataType::Int64,
+            ),
+        ],
+        mode: HashAggMode::Single,
+        schema: agg_schema,
+    };
+    let (oa_out, oa_prof) = execute_physical_plan(
+        &ordered_agg_over_smj,
+        &ExecutionContext::local(&cfg4, &catalog),
+    )
+    .unwrap();
+    let (ha_out, _) =
+        execute_physical_plan(&hash_agg_over_hj, &ExecutionContext::local(&cfg4, &catalog))
+            .unwrap();
+    assert!(profile_has_operator(&oa_prof.root, "OrderedAggExec"));
+    assert!(profile_has_operator(&oa_prof.root, "SortMergeJoinExec"));
+    assert_multiset_exact(
+        &collect_rows(&oa_out),
+        &collect_rows(&ha_out),
+        "P1-2 OrderedAgg over SortMergeJoin",
+    );
+
+    // 5. Downstream `Limit(10)` on 4 drivers -> activates SortMergeJoinExec and returns the first
+    //    10 sorted rows.
+    let limited_plan = PhysicalPlan::Limit {
+        input: Box::new(presorted_join.clone()),
+        skip: 0,
+        fetch: Some(10),
+    };
+    let (lim_out, lim_prof) =
+        execute_physical_plan(&limited_plan, &ExecutionContext::local(&cfg4, &catalog)).unwrap();
+    assert!(profile_has_operator(&lim_prof.root, "SortMergeJoinExec"));
+    let lim_rows = collect_rows(&lim_out);
+    assert_eq!(lim_rows.len(), 10);
+    for w in lim_rows.windows(2) {
+        assert!(w[0][0] <= w[1][0], "limited SMJ output must stay sorted");
+    }
+
+    // 6. Tight `MemoryPool` on 4 drivers -> activates SortMergeJoinExec to avoid hash-build spill.
+    let tight_pool = MemoryPool::new(512 * 1024);
+    let tight_ctx =
+        ExecutionContext::local(&cfg4, &catalog).with_memory_pool(Arc::clone(&tight_pool));
+    let (tight_rows, tight_prof) = execute_streaming_rows(&presorted_join, &tight_ctx);
+    assert!(profile_has_operator(&tight_prof.root, "SortMergeJoinExec"));
+    assert_multiset_exact(
+        &tight_rows,
+        &collect_rows(&hj_out),
+        "P1-2 tight-pool 4-driver SMJ",
+    );
+    assert_eq!(tight_pool.reserved_bytes(), 0);
+}
+
+// =============================================================================
 // 5. Release Performance Benchmarks (`cargo test --release -- --ignored --nocapture`)
 // =============================================================================
 
@@ -1783,58 +2577,64 @@ fn bench_d2b_release_suite() {
     let mut smj_out_fields = smj_l_schema.fields.clone();
     smj_out_fields.extend(smj_r_schema.fields.iter().cloned());
     let smj_out_schema = Schema::new(smj_out_fields);
-    let smj_plan = PhysicalPlan::HashJoin {
-        build_side: BuildSide::Right,
-        left: Box::new(PhysicalPlan::Sort {
-            input: Box::new(scan_plan("smj_bl", &smj_l_schema)),
-            exprs: vec![SortExpr::new(col_ref(smj_l_schema.field(0)), true, false)],
+    let smj_plan = PhysicalPlan::Sort {
+        input: Box::new(PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: Box::new(PhysicalPlan::Sort {
+                input: Box::new(scan_plan("smj_bl", &smj_l_schema)),
+                exprs: vec![SortExpr::new(col_ref(smj_l_schema.field(0)), true, false)],
+            }),
+            right: Box::new(PhysicalPlan::Sort {
+                input: Box::new(scan_plan("smj_br", &smj_r_schema)),
+                exprs: vec![SortExpr::new(col_ref(smj_r_schema.field(0)), true, false)],
+            }),
+            join_type: JoinType::Inner,
+            on: vec![(
+                col_ref(smj_l_schema.field(0)),
+                col_ref(smj_r_schema.field(0)),
+            )],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: smj_out_schema.clone(),
+            output_projection: None,
         }),
-        right: Box::new(PhysicalPlan::Sort {
-            input: Box::new(scan_plan("smj_br", &smj_r_schema)),
-            exprs: vec![SortExpr::new(col_ref(smj_r_schema.field(0)), true, false)],
-        }),
-        join_type: JoinType::Inner,
-        on: vec![(
-            col_ref(smj_l_schema.field(0)),
-            col_ref(smj_r_schema.field(0)),
-        )],
-        null_equals_null: vec![false],
-        filter: None,
-        schema: smj_out_schema.clone(),
-        output_projection: None,
+        exprs: vec![SortExpr::new(col_ref(smj_l_schema.field(0)), true, false)],
     };
-    let hj_plan = PhysicalPlan::HashJoin {
-        build_side: BuildSide::Right,
-        left: Box::new(scan_plan("smj_bl", &smj_l_schema)),
-        right: Box::new(scan_plan("smj_br", &smj_r_schema)),
-        join_type: JoinType::Inner,
-        on: vec![(
-            col_ref(smj_l_schema.field(0)),
-            col_ref(smj_r_schema.field(0)),
-        )],
-        null_equals_null: vec![false],
-        filter: None,
-        schema: smj_out_schema,
-        output_projection: None,
+    let hj_sort_plan = PhysicalPlan::Sort {
+        input: Box::new(PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: Box::new(scan_plan("smj_bl", &smj_l_schema)),
+            right: Box::new(scan_plan("smj_br", &smj_r_schema)),
+            join_type: JoinType::Inner,
+            on: vec![(
+                col_ref(smj_l_schema.field(0)),
+                col_ref(smj_r_schema.field(0)),
+            )],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: smj_out_schema,
+            output_projection: None,
+        }),
+        exprs: vec![SortExpr::new(col_ref(smj_l_schema.field(0)), true, false)],
     };
     let t1 = Instant::now();
     let (smj_out, smj_prof) =
         execute_physical_plan(&smj_plan, &ExecutionContext::local(&cfg, &smj_cat)).unwrap();
     let smj_ms = t1.elapsed().as_secs_f64() * 1000.0;
     assert!(profile_has_operator(&smj_prof.root, "SortMergeJoinExec"));
+    assert_eq!(profile_op_name(&smj_prof.root), "SortMergeJoinExec (Inner)");
     let t1b = Instant::now();
     let (hj_out, hj_prof) =
-        execute_physical_plan(&hj_plan, &ExecutionContext::local(&cfg, &smj_cat)).unwrap();
+        execute_physical_plan(&hj_sort_plan, &ExecutionContext::local(&cfg, &smj_cat)).unwrap();
     let hj_ms = t1b.elapsed().as_secs_f64() * 1000.0;
     let smj_op_ms = profile_wall_ms(&smj_prof.root);
-    let hj_op_ms = profile_wall_ms(&hj_prof.root);
+    let hj_sort_op_ms = profile_wall_ms(&hj_prof.root);
     assert_eq!(
         smj_out.iter().map(RowVector::active_rows).sum::<usize>(),
         hj_out.iter().map(RowVector::active_rows).sum::<usize>()
     );
     eprintln!(
-        "[D2B-BENCH] 2. Pre-sorted 200K x 200K Join: smj_op={smj_op_ms:.2} ms vs hash_join_op={hj_op_ms:.2} ms ({:.2}x) | e2e_with_sorts={smj_ms:.2} ms vs hj_e2e={hj_ms:.2} ms",
-        hj_op_ms / smj_op_ms.max(0.001)
+        "[D2B-BENCH] 2. Pre-sorted 200K x 200K Join + ORDER BY lk (outer Sort bypassed): smj_op={smj_op_ms:.2} ms vs hj_then_sort_e2e={hj_ms:.2} ms (outer_sort_only={hj_sort_op_ms:.2} ms, e2e_with_input_sorts={smj_ms:.2} ms)"
     );
 
     // -------------------------------------------------------------------------

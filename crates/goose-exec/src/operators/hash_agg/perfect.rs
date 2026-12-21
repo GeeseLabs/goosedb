@@ -168,6 +168,9 @@ impl PerfectDomainSpec {
                 if dict_len == 0 || (dict_len as usize) > 4_096 {
                     return None;
                 }
+                if !dict_values_strictly_unique(&d.values) {
+                    return None;
+                }
                 has_dict = true;
                 cols.push(PerfectKeyCol::Dict {
                     dict_len,
@@ -301,11 +304,11 @@ impl PerfectAggState {
             .saturating_add(self.accs.approx_memory_bytes())
     }
 
-    /// Validates all active rows in `key_vecs`, packing each row into `0..domain_size` in
-    /// `self.slots_buf`. If any value falls outside static bounds or carries a different
-    /// dictionary instance, returns `Err(OutOfRange)` before mutating `slot_to_gid`,
-    /// `present_slots`, or `accs`.
-    pub(super) fn try_probe_batch(
+    /// Phase 1: validates all active rows in `key_vecs` and fills `self.slots_buf` with packed
+    /// mixed-radix slot indices `0..domain_size`. Does not mutate `slot_to_gid`, `present_slots`,
+    /// `accs`, or `rows_seen`, so callers can safely upgrade to `RowKeyStore` or deny the batch
+    /// under memory pressure before any state change.
+    pub(super) fn try_pack_slots(
         &mut self,
         key_vecs: &[Vector],
         active_indices: &[usize],
@@ -316,14 +319,13 @@ impl PerfectAggState {
         } else {
             active_indices.len()
         };
+        self.slots_buf.clear();
         if active_n == 0 {
             self.gids_buf.clear();
             return Ok(());
         }
-        self.slots_buf.clear();
         self.slots_buf.resize(active_n, 0);
 
-        // Phase 1: validate and accumulate mixed-radix slot index for every active row.
         for (col_idx, (col_spec, vec)) in self.spec.cols.iter().zip(key_vecs.iter()).enumerate() {
             let stride = self.spec.strides[col_idx];
             match col_spec {
@@ -352,9 +354,33 @@ impl PerfectAggState {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Phase 2: all rows validated! Map direct slots to compact `0..num_groups` gids.
+    /// Upper bound on total retained bytes after committing the currently packed `slots_buf`.
+    pub(super) fn estimated_bytes_after_packed_slots(&self, est_entry_bytes: usize) -> usize {
+        let remaining_cap = self
+            .spec
+            .domain_size
+            .saturating_sub(self.present_slots.len());
+        let new_hits = self
+            .slots_buf
+            .iter()
+            .filter(|&&slot| self.slot_to_gid[slot as usize] == u32::MAX)
+            .count()
+            .min(remaining_cap);
+        self.approx_memory_bytes()
+            .saturating_add(new_hits.saturating_mul(est_entry_bytes.max(size_of::<u32>())))
+    }
+
+    /// Phase 2: commits previously packed `self.slots_buf` into `slot_to_gid`, `present_slots`,
+    /// `accs`, and `gids_buf`.
+    pub(super) fn commit_packed_slots(&mut self) {
+        let active_n = self.slots_buf.len();
         self.gids_buf.clear();
+        if active_n == 0 {
+            return;
+        }
         self.gids_buf.reserve(active_n);
         for &slot in &self.slots_buf {
             let entry = &mut self.slot_to_gid[slot as usize];
@@ -367,6 +393,20 @@ impl PerfectAggState {
             self.gids_buf.push(*entry);
         }
         self.rows_seen += active_n;
+    }
+
+    /// Validates all active rows in `key_vecs`, packing each row into `0..domain_size` in
+    /// `self.slots_buf` and committing slot-to-gid mappings. If any value falls outside static
+    /// bounds or carries a different dictionary instance, returns `Err(OutOfRange)` before
+    /// mutating `slot_to_gid`, `present_slots`, or `accs`.
+    pub(super) fn try_probe_batch(
+        &mut self,
+        key_vecs: &[Vector],
+        active_indices: &[usize],
+        num_rows: usize,
+    ) -> Result<(), OutOfRange> {
+        self.try_pack_slots(key_vecs, active_indices, num_rows)?;
+        self.commit_packed_slots();
         Ok(())
     }
 
@@ -671,6 +711,94 @@ fn accumulate_int_col(
         FlatVector::UInt32 { values, .. } => scan_int_slice!(values.as_slice()),
         FlatVector::UInt64 { values, .. } => scan_int_slice!(values.as_slice()),
         _ => Err(OutOfRange),
+    }
+}
+
+/// Verifies that every entry in a dictionary's value table has a distinct canonical SQL key so
+/// raw dictionary codes correspond 1-to-1 with SQL `GROUP BY` identities. Returns `false` when
+/// duplicate values (e.g. after dictionary-preserving scalar evaluation like `k / 10` or `CAST`),
+/// `-0.0` (which SQL merges with `+0.0`), duplicate `NaN`s, or unsupported value types appear.
+fn dict_values_strictly_unique(values: &FlatVector) -> bool {
+    let n = values.len();
+    if n == 0 {
+        return false;
+    }
+    macro_rules! check_unique_slice {
+        ($slice:expr) => {{
+            let mut seen = std::collections::HashSet::with_capacity(n);
+            $slice.iter().all(|&v| seen.insert(v))
+        }};
+    }
+    match values {
+        FlatVector::Boolean { values, .. } => {
+            if n == 1 {
+                true
+            } else if n == 2 {
+                values.is_set(0) != values.is_set(1)
+            } else {
+                false
+            }
+        }
+        FlatVector::Int8 { values, .. } => check_unique_slice!(values.as_slice()),
+        FlatVector::Int16 { values, .. } => check_unique_slice!(values.as_slice()),
+        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
+            check_unique_slice!(values.as_slice())
+        }
+        FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
+            check_unique_slice!(values.as_slice())
+        }
+        FlatVector::UInt8 { values, .. } => check_unique_slice!(values.as_slice()),
+        FlatVector::UInt16 { values, .. } => check_unique_slice!(values.as_slice()),
+        FlatVector::UInt32 { values, .. } => check_unique_slice!(values.as_slice()),
+        FlatVector::UInt64 { values, .. } => check_unique_slice!(values.as_slice()),
+        FlatVector::Decimal128 { values, .. } => check_unique_slice!(values.as_slice()),
+        FlatVector::Float32 { values, .. } => {
+            let mut seen = std::collections::HashSet::with_capacity(n);
+            for &v in values.as_slice() {
+                if v == 0.0 && v.is_sign_negative() {
+                    return false;
+                }
+                let bits = if v.is_nan() {
+                    f32::NAN.to_bits()
+                } else if v == 0.0 {
+                    0.0f32.to_bits()
+                } else {
+                    v.to_bits()
+                };
+                if !seen.insert(bits) {
+                    return false;
+                }
+            }
+            true
+        }
+        FlatVector::Float64 { values, .. } => {
+            let mut seen = std::collections::HashSet::with_capacity(n);
+            for &v in values.as_slice() {
+                if v == 0.0 && v.is_sign_negative() {
+                    return false;
+                }
+                let bits = if v.is_nan() {
+                    f64::NAN.to_bits()
+                } else if v == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    v.to_bits()
+                };
+                if !seen.insert(bits) {
+                    return false;
+                }
+            }
+            true
+        }
+        FlatVector::Utf8 { views, buffers, .. } => {
+            let mut seen = std::collections::HashSet::with_capacity(n);
+            views.iter().all(|v| seen.insert(v.as_bytes(buffers)))
+        }
+        FlatVector::Binary { views, buffers, .. } => {
+            let mut seen = std::collections::HashSet::with_capacity(n);
+            views.iter().all(|v| seen.insert(v.0.as_bytes(buffers)))
+        }
+        _ => false,
     }
 }
 

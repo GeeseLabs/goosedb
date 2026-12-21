@@ -82,11 +82,6 @@ impl InequalityOp {
         matches!(self, Self::Gt | Self::GtEq)
     }
 
-    #[inline]
-    pub fn is_strict(self) -> bool {
-        matches!(self, Self::Lt | Self::Gt)
-    }
-
     /// Returns true if `cmp(left_val, right_val) == ord` satisfies `left_val <self> right_val`.
     #[inline]
     pub fn matches(self, ord: Ordering) -> bool {
@@ -1468,9 +1463,23 @@ pub(crate) fn execute_ie_join(
                     break;
                 };
                 if r_is_null {
-                    // `NULLS LAST`: no further non-null right equi-keys exist.
-                    r_state = None;
-                    break;
+                    // Only when there is a single equi-key column (or the first equi-key column
+                    // itself is NULL) does `ASC NULLS LAST` guarantee no further non-null right
+                    // equi-keys exist. For multi-column equi-keys, `(k1=1, k2=NULL)` precedes
+                    // `(k1=2, k2=10)`, so drain the current NULL group and keep advancing.
+                    if spec.plan.equi_right.len() == 1 || is_null_at(&r_piece.equi_keys[0], 0) {
+                        r_state = None;
+                        break;
+                    }
+                    let mut more = r_more;
+                    while more {
+                        match r_cur.next_group_piece(&spec.right_schema, piece_budget, check)? {
+                            Some((_, _, m)) => more = m,
+                            None => break,
+                        }
+                    }
+                    r_state = r_cur.next_group_piece(&spec.right_schema, piece_budget, check)?;
+                    continue;
                 }
                 match cmp_key_tuple_nonnull(&l_first.equi_keys, 0, &r_piece.equi_keys, 0) {
                     Ordering::Greater => {

@@ -1790,6 +1790,96 @@ impl HashAggExec {
             self.eval_group_exprs(batch)?
         };
         self.check_payloads(&key_vecs, batch, "group key")?;
+
+        // Dynamic first-batch activation of multi-column dictionary perfect hash (e.g. TPC-H Q01
+        // `GROUP BY returnflag, linestatus`) BEFORE `index_budget::admit` so adaptive `SlotCredit`
+        // is never borrowed for a state that transitions to `Perfect`.
+        if !final_stage
+            && self.allow_dynamic_perfect_dict
+            && self.key_types.len() >= 2
+            && matches!(
+                state,
+                DriverAggState::Row(AdaptiveState::Local { table, rows_seen: 0, .. })
+                    if table.num_groups == 0
+            )
+            && let Some((spec, bound_dicts)) =
+                super::perfect::PerfectDomainSpec::try_from_batch_dictionaries(
+                    &self.key_types,
+                    self.perfect_int_bounds.as_deref().unwrap_or(&[]),
+                    &key_vecs,
+                )
+            && self.memory_pool.as_ref().is_none_or(|p| {
+                let per_driver = spec.domain_size.saturating_mul(size_of::<u32>());
+                let total = per_driver.saturating_mul(self.radix_drivers.max(1));
+                total <= p.limit_bytes() / 4
+            })
+        {
+            let perfect = super::perfect::PerfectAggState::new(
+                spec,
+                bound_dicts,
+                Arc::clone(&self.agg_specs),
+            );
+            let initial_bytes = perfect.approx_memory_bytes();
+            let fits = match retained.as_deref_mut() {
+                Some(res) if res.pool().is_some() => res.try_resize(initial_bytes).is_ok(),
+                _ => true,
+            };
+            if fits {
+                self.used_perfect_hash
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                *state = DriverAggState::Perfect(Box::new(perfect));
+            }
+        }
+
+        // Pre-admit validation for `DriverAggState::Perfect`:
+        // - If all active rows fit the perfect-hash domain, reserve expected growth in `retained`
+        //   before mutating any group state (returning `Ingest::Denied` on memory pressure).
+        // - If any row falls outside static bounds or carries a different dictionary, upgrade
+        //   losslessly to `DriverAggState::Row` right here BEFORE `index_budget::admit`, so all
+        //   prior groups remain safely in `*state` and any subsequent memory limit error returns
+        //   `Ingest::Denied` for normal spill-and-retry without dropping accumulated groups.
+        let mut perfect_prepacked = false;
+        if let DriverAggState::Perfect(perfect) = state {
+            let sparse = batch.selection.as_ref().filter(|s| !s.is_all_selected());
+            let mut active_indices = Vec::new();
+            if let Some(selected) = sparse {
+                active_indices.reserve_exact(active_n);
+                active_indices.extend(selected.iter_selected());
+            }
+            match perfect.try_pack_slots(&key_vecs, &active_indices, batch.num_rows) {
+                Ok(()) => {
+                    if let Some(res) = retained.as_deref_mut()
+                        && res.pool().is_some()
+                    {
+                        let target =
+                            perfect.estimated_bytes_after_packed_slots(self.est_entry_bytes);
+                        if let Err(error) = res.try_resize(target) {
+                            return Ok(Ingest::Denied(error));
+                        }
+                    }
+                    perfect_prepacked = true;
+                }
+                Err(_) => {
+                    let placeholder = DriverAggState::Global {
+                        accs: ColumnarAccs::new(Arc::clone(&self.agg_specs)),
+                        has_rows: false,
+                    };
+                    let DriverAggState::Perfect(prev) = std::mem::replace(state, placeholder)
+                    else {
+                        unreachable!()
+                    };
+                    let row_state = prev.into_row_state(self.memory_pool.as_deref())?;
+                    *state = DriverAggState::Row(row_state);
+                    if let Some(res) = retained.as_deref_mut()
+                        && res.pool().is_some()
+                        && let Err(error) = state.charge_to(res)
+                    {
+                        return Ok(Ingest::Denied(error));
+                    }
+                }
+            }
+        }
+
         let mut credit =
             match super::index_budget::admit(state, &key_vecs, batch, retained.as_deref_mut()) {
                 Ok(credit) => credit,
@@ -1800,6 +1890,7 @@ impl HashAggExec {
             batch,
             &key_vecs,
             final_stage,
+            perfect_prepacked,
             retained.as_deref_mut(),
             credit.as_mut().map(|c| &mut c.charge),
         );
@@ -1814,12 +1905,17 @@ impl HashAggExec {
         Ok(Ingest::Applied)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Admitted batch ingestion carries state, pre-evaluated keys, prepacked flag, and reservations"
+    )]
     fn ingest_admitted(
         &self,
         state: &mut DriverAggState,
         batch: &RowVector,
         key_vecs: &[Vector],
         final_stage: bool,
+        perfect_prepacked: bool,
         mut retained: Option<&mut MemoryReservation>,
         credit: Option<&mut MemoryReservation>,
     ) -> exn::Result<(), ExecError> {
@@ -1856,6 +1952,7 @@ impl HashAggExec {
                     &batch.slice(offset, len),
                     &keys,
                     final_stage,
+                    false,
                     retained.as_deref_mut(),
                     None,
                 )?;
@@ -1878,37 +1975,6 @@ impl HashAggExec {
         if let Some(selected) = sparse {
             active_indices.reserve_exact(active_n);
             active_indices.extend(selected.iter_selected());
-        }
-
-        // Dynamic first-batch activation of multi-column dictionary perfect hash (e.g. TPC-H Q01
-        // `GROUP BY returnflag, linestatus`) when the joint domain product fits `<= 65,536`.
-        if !final_stage
-            && self.allow_dynamic_perfect_dict
-            && self.key_types.len() >= 2
-            && matches!(
-                state,
-                DriverAggState::Row(AdaptiveState::Local { table, rows_seen: 0, .. })
-                    if table.num_groups == 0
-            )
-            && let Some((spec, bound_dicts)) =
-                super::perfect::PerfectDomainSpec::try_from_batch_dictionaries(
-                    &self.key_types,
-                    self.perfect_int_bounds.as_deref().unwrap_or(&[]),
-                    key_vecs,
-                )
-            && self.memory_pool.as_ref().is_none_or(|p| {
-                let per_driver = spec.domain_size.saturating_mul(size_of::<u32>());
-                let total = per_driver.saturating_mul(self.radix_drivers.max(1));
-                total <= p.limit_bytes() / 4
-            })
-        {
-            self.used_perfect_hash
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            *state = DriverAggState::Perfect(Box::new(super::perfect::PerfectAggState::new(
-                spec,
-                bound_dicts,
-                Arc::clone(&self.agg_specs),
-            )));
         }
 
         if !final_stage
@@ -1935,10 +2001,15 @@ impl HashAggExec {
                     }
                 }
                 DriverAggState::Perfect(perfect) => {
-                    if perfect
-                        .try_probe_batch(key_vecs, &active_indices, batch.num_rows)
-                        .is_ok()
-                    {
+                    let probed = if perfect_prepacked {
+                        perfect.commit_packed_slots();
+                        true
+                    } else {
+                        perfect
+                            .try_probe_batch(key_vecs, &active_indices, batch.num_rows)
+                            .is_ok()
+                    };
+                    if probed {
                         let num_groups = perfect.num_groups();
                         if super::fused_decimal::try_update(
                             fused,
@@ -2133,14 +2204,16 @@ impl HashAggExec {
                 )?;
             }
             DriverAggState::Perfect(perfect) => {
-                if perfect
+                if perfect_prepacked {
+                    perfect.commit_packed_slots();
+                    values_in.update_accs(&mut perfect.accs, &perfect.gids_buf, &active_indices)?;
+                } else if perfect
                     .try_probe_batch(key_vecs, &active_indices, batch.num_rows)
                     .is_ok()
                 {
                     values_in.update_accs(&mut perfect.accs, &perfect.gids_buf, &active_indices)?;
                 } else {
-                    // Out-of-range value or dictionary switch: upgrade losslessly into a standard
-                    // hash table and ingest this untouched batch normally.
+                    // Fallback if a recursive half-split ever encounters an out-of-range row.
                     let placeholder = DriverAggState::Global {
                         accs: ColumnarAccs::new(Arc::clone(&self.agg_specs)),
                         has_rows: false,
@@ -2149,19 +2222,22 @@ impl HashAggExec {
                     else {
                         unreachable!()
                     };
-                    let mut row_state = prev.into_row_state(self.memory_pool.as_deref())?;
+                    let row_state = prev.into_row_state(self.memory_pool.as_deref())?;
+                    *state = DriverAggState::Row(row_state);
+                    let DriverAggState::Row(adaptive) = state else {
+                        unreachable!()
+                    };
                     let slot_charge = retained
                         .as_deref_mut()
                         .or_else(|| self.memory_pool.is_none().then_some(&mut transient));
                     self.ingest_row(
-                        &mut row_state,
+                        adaptive,
                         key_vecs,
                         &active_indices,
                         batch.num_rows,
                         &values_in,
                         slot_charge,
                     )?;
-                    *state = DriverAggState::Row(row_state);
                 }
             }
             DriverAggState::Radix(_) => {

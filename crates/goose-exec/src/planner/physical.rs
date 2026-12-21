@@ -359,8 +359,187 @@ impl PhysicalPlan {
             {
                 Some(OrderKey::prefix(&window_exprs[0].order_by, schema))
             }
+            Self::HashJoin { .. } => self.merge_join_delivered_ordering(),
             // Receiving an exchange can interleave sorted producers.
             _ => None,
+        }
+    }
+
+    /// Output ordering preserved by a `SortMergeJoin`-eligible `HashJoin`.
+    /// `Inner`, `Left`, `LeftSemi`, and `LeftAnti` preserve left-stream order; for `Inner` joins,
+    /// if a left join-key column is projected away, its equivalent right join-key column carries
+    /// the same ordering.
+    pub(crate) fn merge_join_delivered_ordering(&self) -> Option<Vec<OrderKey>> {
+        self.merge_join_equivalent_orderings()
+            .into_iter()
+            .next()
+            .filter(|ord| !ord.is_empty())
+    }
+
+    /// Returns all equivalent output orderings delivered by `self` (accounting for `Inner`
+    /// `SortMergeJoin` left/right equi-key equivalences propagated through `Project`/`Filter`/
+    /// `Limit`).
+    #[stacksafe::stacksafe]
+    fn delivered_orderings_with_equivalences(&self) -> Vec<Vec<OrderKey>> {
+        match self {
+            Self::HashJoin { .. } => self.merge_join_equivalent_orderings(),
+            Self::Project {
+                input,
+                exprs,
+                schema,
+            } => {
+                let in_schema = input.schema();
+                input
+                    .delivered_orderings_with_equivalences()
+                    .into_iter()
+                    .map(|ord| {
+                        OrderKey::remap(
+                            &ord,
+                            goose_ir::properties::projected_slots(exprs, &in_schema, schema),
+                        )
+                    })
+                    .filter(|ord| !ord.is_empty())
+                    .collect()
+            }
+            Self::Filter { input, .. } | Self::Limit { input, .. } => {
+                input.delivered_orderings_with_equivalences()
+            }
+            _ => self.delivered_ordering().into_iter().collect(),
+        }
+    }
+
+    fn merge_join_equivalent_orderings(&self) -> Vec<Vec<OrderKey>> {
+        let Self::HashJoin {
+            left,
+            right,
+            join_type,
+            on,
+            output_projection,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        if !matches!(
+            join_type,
+            JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
+        ) || self.compatible_merge_join_order().is_none()
+        {
+            return Vec::new();
+        }
+        let Some(l_order) = left.delivered_ordering() else {
+            return Vec::new();
+        };
+        let l_schema = left.schema();
+        let r_schema = right.schema();
+        let l_len = l_schema.len();
+        let r_len = r_schema.len();
+        let emits_right = matches!(join_type, JoinType::Inner | JoinType::Left);
+
+        let mut left_to_out: Vec<Option<usize>> = vec![None; l_len];
+        let mut right_to_out: Vec<Option<usize>> = vec![None; r_len];
+        if let Some((l_cols, r_cols)) = output_projection {
+            for (out_idx, &l_col) in l_cols.iter().enumerate() {
+                if l_col < l_len && left_to_out[l_col].is_none() {
+                    left_to_out[l_col] = Some(out_idx);
+                }
+            }
+            if emits_right {
+                let base = l_cols.len();
+                for (r_i, &r_col) in r_cols.iter().enumerate() {
+                    if r_col < r_len && right_to_out[r_col].is_none() {
+                        right_to_out[r_col] = Some(base + r_i);
+                    }
+                }
+            }
+        } else {
+            for (i, slot) in left_to_out.iter_mut().enumerate() {
+                *slot = Some(i);
+            }
+            if emits_right {
+                for (i, slot) in right_to_out.iter_mut().enumerate() {
+                    *slot = Some(l_len + i);
+                }
+            }
+        }
+
+        // For Inner equi-joins, each `(l_slot, r_slot)` pair holds equal values on every emitted
+        // row, so ordering by either column satisfies the same key order.
+        let mut inner_equiv_right: Vec<Option<usize>> = vec![None; l_len];
+        if *join_type == JoinType::Inner {
+            for (le, re) in on {
+                if le.get_type() == re.get_type()
+                    && let Some(ls) = goose_ir::properties::direct_slot(le, &l_schema)
+                    && let Some(rs) = goose_ir::properties::direct_slot(re, &r_schema)
+                    && let Some(r_out) = right_to_out[rs]
+                {
+                    inner_equiv_right[ls] = Some(r_out);
+                }
+            }
+        }
+
+        let mut primary = Vec::with_capacity(l_order.len());
+        let mut right_alt = Vec::with_capacity(l_order.len());
+        let mut has_alt = false;
+        for key in &l_order {
+            let l_out = left_to_out.get(key.slot).copied().flatten();
+            let r_out = inner_equiv_right.get(key.slot).copied().flatten();
+            match (l_out, r_out) {
+                (Some(lo), Some(ro)) => {
+                    primary.push(OrderKey {
+                        slot: lo,
+                        ascending: key.ascending,
+                        nulls_first: key.nulls_first,
+                    });
+                    right_alt.push(OrderKey {
+                        slot: ro,
+                        ascending: key.ascending,
+                        nulls_first: key.nulls_first,
+                    });
+                    has_alt = true;
+                }
+                (Some(lo), None) => {
+                    let ok = OrderKey {
+                        slot: lo,
+                        ascending: key.ascending,
+                        nulls_first: key.nulls_first,
+                    };
+                    primary.push(ok);
+                    right_alt.push(ok);
+                }
+                (None, Some(ro)) => {
+                    let ok = OrderKey {
+                        slot: ro,
+                        ascending: key.ascending,
+                        nulls_first: key.nulls_first,
+                    };
+                    primary.push(ok);
+                    right_alt.push(ok);
+                }
+                (None, None) => break,
+            }
+        }
+        if primary.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![primary];
+        if has_alt {
+            out.push(right_alt);
+        }
+        out
+    }
+
+    /// True when `self`'s delivered ordering originates from a `SortMergeJoin`-eligible `HashJoin`
+    /// (which only runs `SortMergeJoinExec` under multi-driver wide memory when an outer consumer
+    /// explicitly requires its order).
+    #[stacksafe::stacksafe]
+    pub(crate) fn order_depends_on_merge_join(&self) -> bool {
+        match self {
+            Self::HashJoin { .. } => self.merge_join_delivered_ordering().is_some(),
+            Self::Project { input, .. }
+            | Self::Filter { input, .. }
+            | Self::Limit { input, .. } => input.order_depends_on_merge_join(),
+            _ => false,
         }
     }
 
@@ -388,8 +567,10 @@ impl PhysicalPlan {
     }
 
     pub(crate) fn ordered_on(&self, keys: &[SortExpr]) -> bool {
-        self.delivered_ordering()
-            .is_some_and(|order| OrderKey::satisfies(&order, keys, &self.schema()))
+        let schema = self.schema();
+        self.delivered_orderings_with_equivalences()
+            .iter()
+            .any(|order| OrderKey::satisfies(order, keys, &schema))
     }
 
     /// True when this node already delivers rows ordered on every column in `group_exprs`
@@ -399,9 +580,10 @@ impl PhysicalPlan {
         if group_exprs.is_empty() {
             return false;
         }
-        let Some(order) = self.delivered_ordering() else {
+        let orderings = self.delivered_orderings_with_equivalences();
+        if orderings.is_empty() {
             return false;
-        };
+        }
         let schema = self.schema();
         let mut group_slots: Vec<usize> = Vec::with_capacity(group_exprs.len());
         for expr in group_exprs {
@@ -413,22 +595,24 @@ impl PhysicalPlan {
             }
         }
         let needed = group_slots.len();
-        if order.len() < needed {
-            return false;
-        }
-        // Every column in the first `needed` positions of `delivered_ordering` must belong to
+        // Every column in the first `needed` positions of any delivered ordering must belong to
         // `group_slots` (and be distinct), proving every equal-key group is contiguous.
-        let mut covered = vec![false; needed];
-        for key in order.iter().take(needed) {
-            let Some(pos) = group_slots.iter().position(|&s| s == key.slot) else {
-                return false;
-            };
-            if covered[pos] {
+        orderings.iter().any(|order| {
+            if order.len() < needed {
                 return false;
             }
-            covered[pos] = true;
-        }
-        covered.into_iter().all(|c| c)
+            let mut covered = vec![false; needed];
+            for key in order.iter().take(needed) {
+                let Some(pos) = group_slots.iter().position(|&s| s == key.slot) else {
+                    return false;
+                };
+                if covered[pos] {
+                    return false;
+                }
+                covered[pos] = true;
+            }
+            covered.into_iter().all(|c| c)
+        })
     }
 
     /// Extracts an `IEJoin` / `PiecewiseMergeJoin` plan when this `HashJoin` represents an
@@ -560,7 +744,7 @@ impl PhysicalPlan {
     }
 
     pub(crate) fn require_order(self, keys: &[SortExpr]) -> Self {
-        if self.ordered_on(keys) {
+        if self.ordered_on(keys) && !self.order_depends_on_merge_join() {
             self
         } else {
             Self::Sort {
