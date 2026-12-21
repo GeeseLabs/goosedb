@@ -18,12 +18,12 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
-use goose_ir::col_ref;
 use goose_ir::map_plan_children;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::direct_slot;
 
+use super::bindings::column_at;
 use super::bindings::map_columns;
 use super::bindings::slot;
 use crate::OptimizerRule;
@@ -243,11 +243,8 @@ fn remap(
             let expr = map_columns(&key.expr, |c| {
                 let i = slot(c, output)?;
                 let j = position(i)?;
-                let field = source.fields.get(j)?;
-                let reference = col_ref(field);
-                (field.data_type == output.field(i).data_type
-                    && slot(&reference, source) == Some(j))
-                .then_some(reference)
+                let reference = column_at(source, j)?;
+                (source.field(j).data_type == output.field(i).data_type).then_some(reference)
             })?;
             Some(SortExpr::new(expr, key.asc, key.nulls_first))
         })

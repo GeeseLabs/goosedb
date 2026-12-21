@@ -950,6 +950,26 @@ impl TableSource for StatsMemoryTable {
     }
 }
 
+#[test]
+fn eager_split_preserves_multiplicity_and_null_padding() {
+    let ctx = rule_fixture_ctx_with_stats();
+    for (value, split) in [("b.flag", true), ("COALESCE(b.flag, 1)", false)] {
+        let sql = format!(
+            "SELECT a.flag, b.flag, COUNT(*), SUM(a.flag), SUM({value}), COUNT({value})
+             FROM rep_fact a LEFT JOIN rep_fact b ON a.k = b.k GROUP BY a.flag, b.flag"
+        );
+        let query = ctx.fixture_query(&sql).unwrap();
+        let tree = query.physical_plan().unwrap().display_tree();
+        assert_eq!(tree.matches("HashAggExec").count() >= 3, split, "{tree}");
+        let mut expected = eval_oracle(query.logical_plan(), &ctx).unwrap();
+        let mut actual =
+            concat_batches_to_rows(Arc::new(query.schema()), &query.collect().unwrap()).unwrap();
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected, "{sql}");
+    }
+}
+
 fn rule_fixture_ctx_with_stats() -> SessionContext {
     let mut ctx = rule_fixture_ctx();
 

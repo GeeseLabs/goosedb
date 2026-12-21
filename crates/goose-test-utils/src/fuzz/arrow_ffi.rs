@@ -101,7 +101,8 @@ pub fn fuzz_once(data: &[u8]) {
     let schema_spec = SchemaSpec::root(&mut input);
     let schema = OwnedSchema::new(&schema_spec);
     let imported = import_arrow_schema(&schema.raw);
-    let array = OwnedArray::new(&ArraySpec::generate(&mut input, &schema_spec));
+    let spec = ArraySpec::generate(&mut input, &schema_spec);
+    let array = OwnedArray::new(&spec);
     // SAFETY: This upholds exactly the caller contract in `import_arrow_batch`'s `# Safety`
     // section and nothing more. `schema` and `array` own every string, metadata block, pointer
     // array, child, dictionary, and buffer they reference; pointer arrays hold exactly
@@ -114,7 +115,17 @@ pub fn fuzz_once(data: &[u8]) {
     // contract lists as validated.
     let batch = unsafe { import_arrow_batch(&schema.raw, &array.raw) };
     if let Ok(batch) = batch {
-        let imported = imported.expect("a schema that imports a batch must import alone");
+        let mut imported = imported.expect("a schema that imports a batch must import alone");
+        // A null struct masks every child. An unknown count (-1) also uses the bitmap.
+        if spec.null_count != 0
+            && let Some(Some(bits)) = spec.buffers.first()
+            && (spec.offset..spec.offset + spec.length)
+                .any(|i| bits[i as usize / 8] & (1 << (i % 8)) == 0)
+        {
+            for field in &mut imported.fields {
+                field.nullable = true;
+            }
+        }
         assert_eq!(batch.schema.as_ref(), &imported);
         for row in 0..batch.num_rows.min(64) {
             let _ = batch.get_row(row);

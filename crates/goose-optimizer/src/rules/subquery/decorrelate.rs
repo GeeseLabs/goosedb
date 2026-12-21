@@ -610,7 +610,7 @@ impl Rewrite {
             && exprs.iter().any(|e| !e.is_infallible())
         {
             if let Some(defaults) = &mut child.empty {
-                let schema = child.plan.schema();
+                let schema = child.plan.schema_ref();
                 defaults.push(InnerColumns::new(&schema).on_empty(guard.clone(), defaults)?);
             }
             *guard = self.guard_slot(&mut child.plan, guard.take())?;
@@ -622,7 +622,7 @@ impl Rewrite {
                 }
             }
         }
-        let child_schema = child.plan.schema();
+        let child_schema = child.plan.schema_ref();
         let mut rename = InnerColumns::new(&child_schema);
         let mut fields = std::mem::take(&mut schema.fields);
         for i in rename.required(&child.predicates)? {
@@ -636,13 +636,12 @@ impl Rewrite {
         }
         if let Some(guard) = child.valid.take() {
             let key = self.fresh();
-            let e = guard;
-            let f = e
+            let f = guard
                 .to_named_field(&child_schema, &key)?
                 .with_id(next_column_id());
             child.valid = Some(col_ref(&f));
             fields.push(f);
-            exprs.push(e);
+            exprs.push(guard);
         }
         rename.project_defaults(&mut child.empty, &exprs)?;
         child.predicates = child

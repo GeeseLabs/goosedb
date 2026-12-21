@@ -2232,7 +2232,7 @@ fn push_filter_through(
             ..
         } => {
             // A partition limit drops rows, so only an infallible conjunct may see them.
-            let child_schema = child.schema();
+            let child_schema = child.schema_ref();
             let safe = window_exprs_are_infallible(window_exprs, &child_schema);
             let partitions: Vec<_> = window_exprs
                 .iter()
@@ -2456,7 +2456,7 @@ fn push_filter_through(
             aggr_exprs,
             schema,
         } => {
-            let source = agg_input.schema();
+            let source = agg_input.schema_ref();
             let key_count = goose_ir::plan::agg_key_count(group_exprs.len(), grouping_sets);
             let count = default_groups.len();
             let sets_count = grouping_sets.len();
@@ -2649,9 +2649,7 @@ fn push_filter_through(
             condition,
             schema,
         } => {
-            let Some(mut join_type) = kind.non_asof_join_type() else {
-                unreachable!("asof handled above");
-            };
+            let mut join_type = kind.schema_join_type();
             // A WHERE restriction may remove a pair before its ON residual runs.
             let ls = left.schema();
             let rs = right.schema();

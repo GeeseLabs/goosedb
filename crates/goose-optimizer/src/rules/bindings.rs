@@ -24,6 +24,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
+use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::combine_conjunction;
 use goose_ir::properties::SchemaSlotIndex;
@@ -106,6 +107,12 @@ pub(super) fn count_slot_fields(_n: usize) {
 pub fn slot(e: &Expr, schema: &Schema) -> Option<usize> {
     count_slot_fields(schema.len());
     goose_ir::properties::column_slot(e, schema)
+}
+
+/// Require the bare reference to resolve back to its original slot.
+pub(super) fn column_at(schema: &Schema, i: usize) -> Option<Expr> {
+    let e = col_ref(schema.fields.get(i)?);
+    (slot(&e, schema) == Some(i)).then_some(e)
 }
 
 pub(super) fn resolved_col_ref(schema: &Schema, i: usize) -> Option<Expr> {

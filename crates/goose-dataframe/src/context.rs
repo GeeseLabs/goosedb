@@ -606,42 +606,14 @@ impl SchemaProvider for SessionContext {
     }
 
     fn table_schema_checked(&self, name: &str) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
-        if is_information_schema_table(name) {
-            return Ok(InformationView::named(name).map(|view| view.schema()));
-        }
-        if let Some(schema) = self.workspace_view_schema(name) {
-            return Ok(Some(schema.clone()));
-        }
-        if let Some(ts) = self.registered_source(name) {
-            return Ok(Some(ts.schema().clone()));
-        }
-        if let Some(view) = self.dynamic_view(name).map_err(df_to_sql)? {
-            return Ok(Some(view.schema().with_qualifier(name)));
-        }
-        self.resolve_adhoc_uri_source_checked(name)
-            .map(|ts| ts.map(|ts| ts.schema().clone()))
-            .map_err(io_to_sql)
+        self.checked_schema(name, |source| source.schema())
     }
 
     fn table_scan_schema_checked(
         &self,
         name: &str,
     ) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
-        if is_information_schema_table(name) {
-            return Ok(InformationView::named(name).map(|view| view.schema()));
-        }
-        if let Some(schema) = self.workspace_view_schema(name) {
-            return Ok(Some(schema.clone()));
-        }
-        if let Some(source) = self.registered_source(name) {
-            return Ok(Some(source.scan_schema().clone()));
-        }
-        if let Some(view) = self.dynamic_view(name).map_err(df_to_sql)? {
-            return Ok(Some(view.schema().with_qualifier(name)));
-        }
-        self.resolve_adhoc_uri_source_checked(name)
-            .map(|source| source.map(|source| source.scan_schema().clone()))
-            .map_err(io_to_sql)
+        self.checked_schema(name, |source| source.scan_schema())
     }
 
     fn resolve_table_function(
@@ -806,6 +778,28 @@ impl SchemaProvider for SessionContext {
 }
 
 impl SessionContext {
+    fn checked_schema(
+        &self,
+        name: &str,
+        schema: impl Fn(&dyn TableSource) -> &Schema,
+    ) -> exn::Result<Option<Schema>, goose_sql::SqlError> {
+        if is_information_schema_table(name) {
+            return Ok(InformationView::named(name).map(|view| view.schema()));
+        }
+        if let Some(schema) = self.workspace_view_schema(name) {
+            return Ok(Some(schema.clone()));
+        }
+        if let Some(source) = self.registered_source(name) {
+            return Ok(Some(schema(source.as_ref()).clone()));
+        }
+        if let Some(view) = self.dynamic_view(name).map_err(df_to_sql)? {
+            return Ok(Some(view.schema().with_qualifier(name)));
+        }
+        self.resolve_adhoc_uri_source_checked(name)
+            .map(|source| source.map(|source| schema(source.as_ref()).clone()))
+            .map_err(io_to_sql)
+    }
+
     /// Statistics lookups may inspect sources already opened by binding.
     fn resident_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
         if is_information_schema_table(name) {
@@ -1403,13 +1397,7 @@ impl SessionContext {
         &self,
         plan: impl Into<StatementPlan<&'a LogicalPlan>>,
     ) -> exn::Result<StatementPlan<LogicalPlan>, DataFrameError> {
-        let _context = self.enter_context();
-        let plan = plan.into();
-        let sink = plan.sink.clone();
-        let mut res =
-            self.transform_statement(plan, |plan, _| self.optimize_owned_plan(plan.clone()))?;
-        res.sink = sink;
-        Ok(res)
+        self.optimize_logical_with_memo(plan).map(|(plan, _)| plan)
     }
 
     /// Plans a bound query and returns both the optimized logical plan and its warm
@@ -1421,22 +1409,21 @@ impl SessionContext {
     ) -> exn::Result<(StatementPlan<LogicalPlan>, goose_ir::memo::PlanMemo), DataFrameError> {
         let _context = self.enter_context();
         let plan = plan.into();
-        let sink = plan.sink.clone();
-        let mut out_memo = goose_ir::memo::PlanMemo::new();
-        let mut res = self.transform_statement(plan, |plan, _| {
-            let (opt, memo) = self.optimize_owned_plan_with_memo(plan.clone())?;
-            out_memo = memo;
-            Ok(opt)
+        let StatementPlan {
+            plan: (optimized, memo),
+            state,
+            ..
+        } = self.transform_statement(&plan, |plan, _| {
+            self.optimize_owned_plan_with_memo(plan.clone())
         })?;
-        res.sink = sink;
-        Ok((res, out_memo))
-    }
-
-    pub(crate) fn optimize_owned_plan(
-        &self,
-        plan: LogicalPlan,
-    ) -> exn::Result<LogicalPlan, DataFrameError> {
-        self.optimize_owned_plan_with_memo(plan).map(|(p, _)| p)
+        Ok((
+            StatementPlan {
+                plan: optimized,
+                sink: plan.sink,
+                state,
+            },
+            memo,
+        ))
     }
 
     pub(crate) fn optimize_owned_plan_with_memo(
@@ -1466,7 +1453,7 @@ impl SessionContext {
     ) -> exn::Result<StatementPlan<goose_exec::PhysicalPlan>, DataFrameError> {
         let _context = self.enter_context();
         let plan = plan.into();
-        self.transform_statement(plan, |plan, sink| {
+        self.transform_statement(&plan, |plan, sink| {
             let (optimized, mut memo) = self.optimize_owned_plan_with_memo(plan.clone())?;
             Ok(self
                 .plan_optimized_with_sink_and_memo(&optimized, sink, &mut memo, true)?
@@ -1632,7 +1619,7 @@ impl SessionContext {
 
     fn transform_statement<P>(
         &self,
-        plan: StatementPlan<&LogicalPlan>,
+        plan: &StatementPlan<&LogicalPlan>,
         transform: impl FnOnce(&LogicalPlan, Option<&SinkSpec>) -> exn::Result<P, DataFrameError>,
     ) -> exn::Result<StatementPlan<P>, DataFrameError> {
         let sink_meta = plan.sink.as_ref().map(|s| (s.clone(), plan.plan.schema()));

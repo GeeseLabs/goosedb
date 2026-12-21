@@ -68,6 +68,21 @@ fn sql_front_end_survives_mutations() {
 }
 
 #[test]
+fn arrow_ffi_root_validity_widens_required_child() {
+    // Required struct and int8 child. Slice rows 1 and 2 from [valid, null, valid].
+    for null_count in [2, 3] {
+        // Generator choices for unknown and one null.
+        fuzz::arrow_ffi::fuzz_once(&[
+            1, 6, 1, 2, 4, 0, 2, 1, 0, // root schema, one child
+            1, 2, 1, 2, 4, 0, 2, // child schema
+            2, 3, null_count, 1, 0b101, // root array
+            3, 0, 0, 0, 7, 8, 9, 3, 1, 1, // child array
+            3, 1, 1, 1, // intact root buffers and children
+        ]);
+    }
+}
+
+#[test]
 fn arrow_c_import_survives_mutations() {
     run(
         5,

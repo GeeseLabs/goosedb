@@ -39,6 +39,7 @@ use super::conditional;
 use super::has_parent_reference;
 use crate::rules::bindings::resolved_col_ref;
 use crate::rules::bindings::same_physical_expr;
+use crate::rules::bindings::substitute_by_id;
 
 pub struct DependentJoin {
     domain: LogicalPlan,
@@ -330,9 +331,7 @@ impl DependentJoin {
                 condition,
                 schema,
             } if !kind.is_asof() => {
-                let Some(join_type) = kind.non_asof_join_type() else {
-                    unreachable!("asof excluded above");
-                };
+                let join_type = kind.schema_join_type();
                 let right_visible = right.schema();
                 let expanded_left = self.push(left.take(), rewrite)?;
                 let expanded_right = self.push(right.take(), rewrite)?;
@@ -362,7 +361,7 @@ impl DependentJoin {
                 }
                 conditions.extend(condition.take());
                 if let goose_ir::JoinKind::MarkIn(spec) = kind {
-                    spec.right_expr = super::substitute(spec.right_expr.take(), &aliases)?;
+                    spec.right_expr = substitute_by_id(spec.right_expr.take(), &aliases);
                 }
                 let right_schema = Schema::new(right_fields);
                 **right = LogicalPlan::Project {

@@ -22,7 +22,11 @@ use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::col_ref;
 
+use super::bindings::column_at;
 use super::bindings::column_id;
+use super::bindings::map_columns;
+use super::bindings::slot;
+use super::bindings::total;
 use crate::cardinality::estimate_cardinality;
 
 fn inner_first(
@@ -94,7 +98,7 @@ fn order_adjacent(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Op
     else {
         return None;
     };
-    let ps = probe.schema();
+    let ps = probe.schema_ref();
     let (outer_on, outer_f) = super::bindings::split_join_condition_infallible(
         outer_cond.as_ref(),
         &ps,
@@ -110,13 +114,12 @@ fn order_adjacent(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Op
         || outer_f.is_none()
         || inner_f.is_none()
         || *schema != *inner_schema
-        || *inner_schema != ps
+        || *inner_schema != *ps
     {
         return None;
     }
     let is_total = |r: &LogicalPlan, cond: Option<&Expr>| {
-        let rs = r.schema();
-        cond.is_none_or(|e| super::bindings::total(e, &ps.merge(&rs)))
+        cond.is_none_or(|e| total(e, &ps.merge(&r.schema_ref())))
     };
     if !is_total(inner_r, inner_cond.as_ref()) || !is_total(outer_r, outer_cond.as_ref()) {
         return None;
@@ -150,9 +153,6 @@ fn push(
     ty: JoinType,
     stats: Option<&dyn StatisticsProvider>,
 ) -> Option<LogicalPlan> {
-    use super::bindings::map_columns;
-    use super::bindings::slot;
-    use super::bindings::total;
     if on.is_empty() {
         return None;
     }
@@ -166,14 +166,12 @@ fn push(
             })
             .collect::<Option<Vec<_>>>()
     };
-    let descend = |input: &LogicalPlan, keys: Vec<(Expr, Expr)>| {
-        push(input, build, &keys, ty, stats).unwrap_or_else(|| LogicalPlan::Join {
-            left: Box::new(input.clone()),
-            right: Box::new(build.clone()),
-            condition: goose_ir::join_condition(keys, None),
-            kind: goose_ir::JoinKind::Regular(ty),
-            schema: input.schema(),
-        })
+    let join = |input: &LogicalPlan, keys: Vec<(Expr, Expr)>| LogicalPlan::Join {
+        left: Box::new(input.clone()),
+        right: Box::new(build.clone()),
+        condition: goose_ir::join_condition(keys, None),
+        kind: goose_ir::JoinKind::Regular(ty),
+        schema: input.schema(),
     };
     match probe {
         LogicalPlan::Project {
@@ -200,7 +198,7 @@ fn push(
             if pure_columns {
                 return None;
             }
-            probe.with_new_children(vec![descend(input, keys)]).ok()
+            probe.with_new_children(vec![join(input, keys)]).ok()
         }
         LogicalPlan::Join {
             left,
@@ -209,25 +207,24 @@ fn push(
             schema,
             ..
         } => {
-            let ln = left.schema().len();
-            let rn = right.schema().len();
-            if schema.len() != ln + rn {
+            let ls = left.schema_ref();
+            let rs = right.schema_ref();
+            if schema.len() != ls.len() + rs.len() {
                 return None;
             }
-            for (side, other, start, is_left) in [(left, right, 0, true), (right, left, ln, false)]
-            {
-                let s = side.schema();
-                let Some(keys) = translate(schema, &|i| {
-                    let j = i.checked_sub(start)?;
-                    let e = col_ref(s.fields.get(j)?);
-                    (slot(&e, &s) == Some(j)).then_some(e)
-                }) else {
+            for (side, other, source, start, is_left) in [
+                (left, right, &ls, 0, true),
+                (right, left, &rs, ls.len(), false),
+            ] {
+                let Some(keys) = translate(schema, &|i| column_at(source, i.checked_sub(start)?))
+                else {
                     continue;
                 };
                 if inner_first(side, other, build, ty, stats) {
                     continue;
                 }
-                let filtered = descend(side, keys);
+                let filtered =
+                    push(side, build, &keys, ty, stats).unwrap_or_else(|| join(side, keys));
                 let children = if is_left {
                     vec![filtered, (**other).clone()]
                 } else {

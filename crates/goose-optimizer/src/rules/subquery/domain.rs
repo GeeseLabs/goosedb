@@ -266,9 +266,9 @@ fn requires_guarded_domain(plan: &LogicalPlan) -> bool {
         return true;
     }
     let schema = match children.as_slice() {
-        [one] => one.schema(),
-        [left, right] => left.schema().merge(&right.schema()),
-        _ => plan.schema(),
+        [one] => one.schema_ref(),
+        [left, right] => std::borrow::Cow::Owned(left.schema_ref().merge(&right.schema_ref())),
+        _ => plan.schema_ref(),
     };
     let column_bound = |slot: usize| {
         let [
@@ -284,9 +284,9 @@ fn requires_guarded_domain(plan: &LogicalPlan) -> bool {
         sum_bound(aggr_exprs.get(index)?, max_rows)
     };
     let fallible = |e: &Expr| {
-        let folded = crate::rules::constant_folding::fold_expr(e.clone(), &schema)
-            .map_or_else(|_| e.clone(), |folded| folded.data);
-        !folded.is_infallible_with(
+        let folded = crate::rules::constant_folding::fold_expr(e.clone(), &schema);
+        let expr = folded.as_ref().map_or(e, |folded| &folded.data);
+        !expr.is_infallible_with(
             Some(&schema),
             true,
             &goose_function::scalar_is_total,
@@ -301,25 +301,16 @@ fn requires_guarded_domain(plan: &LogicalPlan) -> bool {
             ..
         } => {
             group_exprs.iter().any(fallible)
-                || aggr_exprs.iter().any(|agg| {
-                    if matches!(
-                        agg,
-                        Expr::Aggregate {
-                            func: AggFunc::Avg,
-                            ..
-                        }
-                    ) || (matches!(
-                        agg,
-                        Expr::Aggregate {
-                            func: AggFunc::Sum,
-                            ..
-                        }
-                    ) && !sum_may_overflow_statically(agg, input, &schema))
-                    {
+                || aggr_exprs.iter().any(|agg| match agg {
+                    Expr::Aggregate {
+                        func: AggFunc::Avg, ..
+                    } => agg.any_child(fallible),
+                    Expr::Aggregate {
+                        func: AggFunc::Sum, ..
+                    } if !sum_may_overflow_statically(agg, input, &schema) => {
                         agg.any_child(fallible)
-                    } else {
-                        fallible(agg)
                     }
+                    _ => fallible(agg),
                 })
         }
         LogicalPlan::Filter { predicate, .. } => fallible(predicate),

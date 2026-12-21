@@ -288,6 +288,12 @@ impl Suite {
         self.compare(sql, &expected, false);
     }
 
+    fn succeeds(&mut self, sql: &str) {
+        let expected = self.oracle(sql, false);
+        assert!(matches!(expected, Outcome::Rows(_)), "{sql}: {expected:?}");
+        self.compare(sql, &expected, false);
+    }
+
     /// Compares the engine on `sql` with the interpreter on an equivalent
     /// `reference` query whose evaluation does not depend on short-circuiting.
     fn equiv(&mut self, sql: &str, reference: &str) {
@@ -586,6 +592,55 @@ fn decorrelated_subqueries_match_per_row_evaluation() {
          UNION ALL SELECT v FROM e WHERE e.k = l.k)",
     );
     s.finish(50);
+}
+
+#[test]
+fn membership_across_outer_joins_and_guarded_groups() {
+    let mut s = Suite::new();
+    for kind in ["LEFT SEMI", "LEFT ANTI"] {
+        s.succeeds(&format!(
+            "SELECT l.k, r.w FROM l LEFT JOIN r ON l.k = r.k
+             {kind} JOIN d ON r.k = d.id AND r.w > 0"
+        ));
+    }
+    for op in ["IN", "NOT IN", "< ANY", ">= ALL"] {
+        s.succeeds(&format!(
+            "SELECT l.k, d.id, l.v {op} (SELECT r.w FROM r WHERE r.k = d.id) AS m
+             FROM l FULL JOIN d ON l.k = d.id"
+        ));
+    }
+    // The zero denominator and malformed string belong to excluded groups.
+    s.succeeds(
+        "SELECT k, v NOT IN (SELECT 1 / MIN(w) FROM r WHERE r.k = l.k
+             HAVING MIN(w) <> 0) AS m FROM l",
+    );
+    s.succeeds(
+        "SELECT id, EXISTS (SELECT 1 FROM l WHERE l.k = d.id
+             HAVING CAST(MAX(s) AS BIGINT) > 0) AS m FROM d",
+    );
+    s.fails("SELECT k, v IN (SELECT 1 / w FROM r WHERE r.k = l.k) AS m FROM l");
+    s.fails(
+        "SELECT k, EXISTS (SELECT 1 FROM l x WHERE x.k = l.k
+              HAVING CAST(MAX(x.s) AS BIGINT) > 0) AS m FROM l",
+    );
+    s.finish(10);
+}
+
+#[test]
+fn window_prefixes_and_ordered_union_pages() {
+    let mut s = Suite::new();
+    s.succeeds(
+        "SELECT k, v, RANK() OVER (PARTITION BY k IS NULL ORDER BY v),
+            ROW_NUMBER() OVER (PARTITION BY k IS NULL ORDER BY v, k),
+            COUNT(*) OVER (PARTITION BY k IS NULL) FROM l",
+    );
+    for offset in [0, 6, 14, 15] {
+        s.succeeds(&format!(
+            "SELECT k, v FROM l UNION ALL SELECT k, w FROM r
+             ORDER BY k NULLS FIRST, v NULLS LAST LIMIT 4 OFFSET {offset}"
+        ));
+    }
+    s.finish(5);
 }
 
 #[test]

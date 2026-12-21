@@ -59,10 +59,10 @@ use crate::rules::bindings::wrap_filter;
 // encodings. A lifted expression can use all of them across several scopes.
 type FieldIdentity = (Option<ColumnId>, Option<String>, String, DataType);
 
-fn has_nested_query_or_agg(expr: &Expr) -> bool {
-    expr.any_expr(&mut |node| {
+fn total_scalar(expr: &Expr, schema: &Schema) -> bool {
+    !expr.any_expr(&mut |node| {
         matches!(node, Expr::OuterColumn { .. } | Expr::Aggregate { .. }) || is_subquery(node)
-    })
+    }) && crate::rules::bindings::total(expr, schema)
 }
 
 /// Returns the canonical base scan of an uncorrelated, guaranteed-single-row,
@@ -73,7 +73,7 @@ fn fusible_infallible_scalar_agg_source(mut plan: &LogicalPlan) -> Option<Logica
         return None;
     }
     while let LogicalPlan::Project { input, exprs, .. } = plan {
-        let schema = input.schema();
+        let schema = input.schema_ref();
         if exprs
             .iter()
             .any(|e| crate::rules::bindings::slot(e, &schema).is_none())
@@ -96,7 +96,7 @@ fn fusible_infallible_scalar_agg_source(mut plan: &LogicalPlan) -> Option<Logica
     if !group_exprs.is_empty() || !grouping_sets.is_empty() || !default_groups.is_empty() {
         return None;
     }
-    let input_schema = input.schema();
+    let input_schema = input.schema_ref();
     for aggr in aggr_exprs {
         let Expr::Aggregate {
             func,
@@ -122,17 +122,13 @@ fn fusible_infallible_scalar_agg_source(mut plan: &LogicalPlan) -> Option<Logica
         if !infallible_agg {
             return None;
         }
-        for arg in args {
-            if has_nested_query_or_agg(arg) || !crate::rules::bindings::total(arg, &input_schema) {
-                return None;
-            }
+        if !args.iter().all(|arg| total_scalar(arg, &input_schema)) {
+            return None;
         }
     }
     let mut source = input.as_ref();
     while let LogicalPlan::Filter { input, predicate } = source {
-        let schema = input.schema();
-        if has_nested_query_or_agg(predicate) || !crate::rules::bindings::total(predicate, &schema)
-        {
+        if !total_scalar(predicate, &input.schema_ref()) {
             return None;
         }
         source = input;
@@ -143,10 +139,7 @@ fn fusible_infallible_scalar_agg_source(mut plan: &LogicalPlan) -> Option<Logica
     let full_schema = crate::rules::bindings::scan_schema(scan);
     if scan.limit.is_none()
         && scan.key_sets.is_empty()
-        && scan
-            .filters
-            .iter()
-            .all(|f| !has_nested_query_or_agg(f) && crate::rules::bindings::total(f, &full_schema))
+        && scan.filters.iter().all(|f| total_scalar(f, &full_schema))
     {
         crate::rules::bindings::canonical(&LogicalPlan::TableScan(TableScanSpec::new(
             &scan.table_name,
@@ -410,8 +403,7 @@ impl Rewrite {
 
     fn plan_node(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
         self.reserved
-            .extend(node.schema().fields.into_iter().map(|f| f.name));
-        let original = node.schema();
+            .extend(node.schema_ref().fields.iter().map(|f| f.name.clone()));
         let result = match &mut node {
             LogicalPlan::Join {
                 kind:
@@ -440,6 +432,7 @@ impl Rewrite {
                 self.lateral(node)?
             }
             LogicalPlan::Filter { input, predicate } if predicate.any_expr(&mut is_subquery) => {
+                let original = input.schema();
                 let shared = collect_shared_scalar_agg_sources(std::iter::once(&*predicate));
                 let saved = std::mem::replace(&mut self.shared_scalar_agg_sources, shared);
                 let result = (|| {
@@ -540,7 +533,7 @@ impl Rewrite {
                 input,
                 window_exprs,
                 partition_limit,
-                ..
+                schema,
             } if window_exprs
                 .iter()
                 .flat_map(WindowExpr::expressions)
@@ -569,7 +562,8 @@ impl Rewrite {
                         }
                     }
                 }
-                let base_len = base.schema().len();
+                let original = std::mem::replace(schema, Schema::empty());
+                let base_schema = base.schema_ref();
                 let orig_win_start = original.len().saturating_sub(window_exprs.len());
                 let win_names: Vec<&str> = original.fields[orig_win_start..]
                     .iter()
@@ -579,11 +573,11 @@ impl Rewrite {
                     window_exprs,
                     &win_names,
                     *partition_limit,
-                    &base.schema(),
+                    &base_schema,
                 )?;
                 for (field, orig_f) in schema
                     .fields
-                    .get_mut(base_len..)
+                    .get_mut(base_schema.len()..)
                     .ok_or_else(|| IrError::invalid_plan("Invalid window output width"))?
                     .iter_mut()
                     .zip(&original.fields[orig_win_start..])
@@ -889,14 +883,15 @@ impl Rewrite {
                     if let Some(mask) = guard {
                         right = self.guard_evaluation(right, input, mask)?;
                     }
-                    let value = col_ref(right.schema().field(0));
+                    let schema = right.schema_ref();
+                    let value = col_ref(schema.field(0));
                     let cmp = goose_function::check::type_check_expr(
                         goose_ir::binary(outer, *comparison, value),
-                        &right.schema(),
+                        &schema,
                     )
                     .map_err(|error| IrError::invalid_sql(error.to_string()))?;
                     let cmp_field = cmp
-                        .to_named_field(&right.schema(), self.fresh())?
+                        .to_named_field(&schema, self.fresh())?
                         .with_id(next_column_id());
                     (
                         LogicalPlan::Project {
