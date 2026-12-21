@@ -938,12 +938,37 @@ impl SessionContext {
                 target.options = source.write_options().map_err(DataFrameError::from_io)?;
                 Arc::new(source)
             }
-            SinkFormat::Jsonl | SinkFormat::Csv => {
+            SinkFormat::Jsonl => {
                 target.options = Default::default();
                 Arc::new(
-                    goose_io::TextTableSource::open_locations(
+                    goose_io::TextTableSource::open_locations_with_options(
                         name,
                         vec![location.clone()],
+                        Some(goose_io::TextFormat::Jsonl),
+                        Default::default(),
+                        credentials,
+                    )
+                    .map_err(DataFrameError::from_io)?,
+                )
+            }
+            SinkFormat::Csv => {
+                let format_options = std::mem::take(&mut target.options.format_options);
+                let csv = goose_ir::SinkOptions::parse_csv_write_options(&format_options)
+                    .map_err(DataFrameError::from)?;
+                let scan_options = goose_io::TextScanOptions {
+                    delimiter: Some(csv.delimiter),
+                    has_header: Some(csv.header),
+                    quote: csv.quote,
+                    ..Default::default()
+                };
+                target.options = Default::default();
+                target.options.format_options = format_options;
+                Arc::new(
+                    goose_io::TextTableSource::open_locations_with_options(
+                        name,
+                        vec![location.clone()],
+                        Some(goose_io::TextFormat::Csv),
+                        scan_options,
                         credentials,
                     )
                     .map_err(DataFrameError::from_io)?,

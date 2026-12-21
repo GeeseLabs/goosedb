@@ -180,8 +180,6 @@ pub enum BinaryOperator {
     PGBitwiseShiftLeft,
     PGBitwiseShiftRight,
     StringConcat,
-    Arrow,
-    LongArrow,
     PGRegexMatch,
     PGRegexIMatch,
     PGRegexNotMatch,
@@ -257,7 +255,6 @@ pub enum InTarget {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum AccessExpr {
-    Dot(Expr),
     Subscript(Subscript),
 }
 #[derive(Clone, Debug, PartialEq)]

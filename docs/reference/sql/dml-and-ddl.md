@@ -101,10 +101,10 @@ Quote mixed-case columns as `'encoding."MixedCol"'`. Duplicate inline column and
 `REGISTER TABLE` attaches an existing Apache Iceberg table inside a mounted directory Iceberg warehouse to the catalog without rewriting or copying its Parquet data files.
 
 ```sql
-REGISTER TABLE <catalog>.<namespace>.<table> USING ICEBERG LOCATION '<uri_or_metadata_json>';
+REGISTER TABLE <catalog>.<schema>.<table> USING ICEBERG LOCATION '<uri_or_metadata_json>';
 ```
 
-When the active [Goosefile](../workspace-dsl.md) sets `use <catalog>.<namespace>`, `<table_name>` may omit the prefix:
+When the active [Goosefile](../workspace-dsl.md) sets `use <catalog>.<schema>`, `<table_name>` may omit the prefix:
 
 ```sql
 REGISTER TABLE analytics.sales.events USING ICEBERG LOCATION 's3://warehouse/sales/events';
@@ -123,15 +123,14 @@ REGISTER TABLE analytics.sales.events_v3 USING ICEBERG LOCATION 's3://warehouse/
 
 ```sql
 DROP [TEMP|TEMPORARY] TABLE [IF EXISTS] <name> [PURGE];
-OPTIMIZE DATABASE [main] [(DRY_RUN)];
 OPTIMIZE TABLE './warehouse/events' (ALL, TARGET_FILE_SIZE '128MiB', SORT_BY (event_date, id), RETAIN_LAST 5, OLDER_THAN '7d');
 ```
 
 - `DROP TABLE` removes a catalog entry. A directory mount discovers tables directly from storage, so use `PURGE` to delete owned files or unmount the directory to keep them. Mount roots, warehouse roots and unowned locations are protected.
 - Directory `PURGE` checks the full directory before deleting files. A Parquet dataset can contain writer parts and populated Hive partition directories such as `year=2026/`. A directory of independently named files such as `orders.parquet` and `customers.parquet` cannot be purged or replaced as one table. An Iceberg table can contain only its metadata and referenced files under `metadata/` and `data/`. A child table, unrelated file, symbolic link or native database file blocks the operation.
-- A directory mount protects active namespaces, Iceberg snapshot directories and Hive partitions from table replacement and `PURGE`. When a directory contains writer-generated Parquet parts or visible Hive partition directories, Parquet files at its root also contribute rows. You cannot purge one of those files as a separate table.
+- A directory mount protects active schemas, Iceberg snapshot directories and Hive partitions from table replacement and `PURGE`. When a directory contains writer-generated Parquet parts or visible Hive partition directories, Parquet files at its root also contribute rows. You cannot purge one of those files as a separate table.
 - For a dedicated local file such as `events.goose` under a writable directory mount, `DROP TABLE files.events PURGE` deletes the file after verifying that it contains only the matching table. For shared or remote files, mount the file as a Goose database and drop the named table there.
-- `OPTIMIZE TABLE` checks the native namespace and the physical table before compacting the database file. This check also applies to registered aliases and tables rediscovered after reopening a directory mount. Use `OPTIMIZE DATABASE` to compact a whole database by mount name.
+- `OPTIMIZE TABLE` compacts writable Iceberg tables (reclaiming small files, rewriting manifests, expiring snapshots, and removing orphan files).
 - `OPTIMIZE` runs locally or fans out Iceberg data compaction across workers on `goose serve`, returning `(target UTF8, kind UTF8, files_before INT64, files_after INT64, bytes_before INT64, bytes_after INT64, dry_run BOOLEAN)`:
 
 | Option | Default | Description |
@@ -154,10 +153,10 @@ Named Iceberg directory and REST catalog tables require catalog-aware maintenanc
 ## Catalog Introspection
 
 ```sql
-SHOW CATALOGS;           -- alias: SHOW DATABASES
-SHOW SCHEMAS IN sample;  -- returns (catalog_name, schema_name); alias: SHOW NAMESPACES FROM sample
-SHOW TABLES [FROM lake.analytics]; -- returns (table_name, namespace)
-SHOW VIEWS [FROM lake.analytics];  -- returns (view_name, namespace)
+SHOW CATALOGS;           -- includes built-in `memory` catalog and all mounted catalogs
+SHOW SCHEMAS IN sample;  -- returns (catalog_name, schema_name)
+SHOW TABLES [FROM lake.analytics]; -- returns (table_name, schema_name); root schema is `default`
+SHOW VIEWS [FROM lake.analytics];  -- returns (view_name, schema_name); root schema is `default`
 DESCRIBE events;         -- or DESCRIBE 's3://bucket/events/*.parquet' / SHOW COLUMNS FROM events
 SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE table_catalog = 'sample';
 ```

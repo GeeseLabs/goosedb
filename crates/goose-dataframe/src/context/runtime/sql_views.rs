@@ -278,7 +278,7 @@ impl SessionContext {
             for (name, _) in self.views().filter(|(name, _)| self.visible_table(name)) {
                 names.push((
                     name.clone(),
-                    self.runtime.namespace().unwrap_or_default().into(),
+                    self.runtime.namespace().unwrap_or("default").into(),
                 ));
             }
         }

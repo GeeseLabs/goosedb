@@ -84,20 +84,45 @@ fn bind_invalid(sql: &str, catalog: &OptionsCatalog) -> SqlError {
 #[test]
 fn copy_targets_infer_the_format_from_the_last_extension() {
     for (target, format) in [
-        ("out.parquet", SinkFormat::Parquet),
-        ("out", SinkFormat::Parquet),
-        ("dir/", SinkFormat::Parquet),
-        ("archive.csv.gz", SinkFormat::Parquet),
-        ("x.CSV", SinkFormat::Csv),
-        ("s3://bucket/x.csv?versionId=1", SinkFormat::Csv),
-        ("file.csv#part", SinkFormat::Csv),
-        ("x.parquet?name=y.csv", SinkFormat::Parquet),
-        ("a.jsonl", SinkFormat::Jsonl),
-        ("b.NDJSON", SinkFormat::Jsonl),
-        ("  warehouse/db.goose/  ", SinkFormat::Goose),
+        ("out.parquet", Some(SinkFormat::Parquet)),
+        ("out.pq", Some(SinkFormat::Parquet)),
+        ("out.PQ", Some(SinkFormat::Parquet)),
+        ("out", None),
+        ("dir/", None),
+        ("dir.with.dots/out", None),
+        ("archive.csv.gz", None),
+        ("out.tsv", None),
+        ("out.avro", None),
+        ("out.json", None),
+        ("out.unknown", None),
+        ("x.CSV", Some(SinkFormat::Csv)),
+        ("s3://bucket/x.csv?versionId=1", Some(SinkFormat::Csv)),
+        ("file.csv#part", Some(SinkFormat::Csv)),
+        ("x.parquet?name=y.csv", Some(SinkFormat::Parquet)),
+        ("a.jsonl", Some(SinkFormat::Jsonl)),
+        ("b.NDJSON", Some(SinkFormat::Jsonl)),
+        ("  warehouse/db.goose/  ", Some(SinkFormat::Goose)),
     ] {
         assert_eq!(SinkFormat::infer_from_path(target), format, "{target}");
     }
+
+    let catalog = options_catalog();
+    for bad in [
+        "COPY (SELECT 1 AS a) TO 'out.tsv'",
+        "COPY (SELECT 1 AS a) TO 'out.avro'",
+        "COPY (SELECT 1 AS a) TO 'out.json'",
+        "COPY (SELECT 1 AS a) TO 'out.csv.gz'",
+        "COPY (SELECT 1 AS a) TO 'out.unknown'",
+        "COPY (SELECT 1 AS a) TO 'out_dir'",
+    ] {
+        let err = bind_invalid(bad, &catalog);
+        assert!(
+            err.to_string().contains("FORMAT"),
+            "{bad}: unexpected error: {err}"
+        );
+    }
+    let explicit = bind_sink("COPY (SELECT 1 AS a) TO 'out.tsv' (FORMAT csv)", &catalog);
+    assert_eq!(explicit.format, SinkFormat::Csv);
 }
 
 #[test]

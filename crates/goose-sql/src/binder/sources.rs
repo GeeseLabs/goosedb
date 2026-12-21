@@ -741,8 +741,7 @@ impl SourceCollector<'_> {
                 self.expr(root);
                 for a in access_chain {
                     match a {
-                        AccessExpr::Dot(e)
-                        | AccessExpr::Subscript(Subscript::Index { index: e }) => self.expr(e),
+                        AccessExpr::Subscript(Subscript::Index { index: e }) => self.expr(e),
                         AccessExpr::Subscript(Subscript::Slice {
                             lower_bound,
                             upper_bound,

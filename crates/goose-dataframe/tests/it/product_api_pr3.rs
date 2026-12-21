@@ -231,8 +231,8 @@ fn show_tables_and_views_keep_stable_schema_across_mount_states() {
     // Unmounted session: describe_statement_schema matches execution schema for both SHOW TABLES &
     // SHOW VIEWS.
     for (sql, expected_cols) in [
-        ("SHOW TABLES", ["table_name", "namespace"]),
-        ("SHOW VIEWS", ["view_name", "namespace"]),
+        ("SHOW TABLES", ["table_name", "schema_name"]),
+        ("SHOW VIEWS", ["view_name", "schema_name"]),
     ] {
         let stmt = goose_sql::sql_to_plan(sql, &ctx).unwrap();
         let described = ctx.describe_statement_schema(&stmt).unwrap();
@@ -244,6 +244,83 @@ fn show_tables_and_views_keep_stable_schema_across_mount_states() {
         assert_eq!(desc_names, expected_cols, "unmounted describe {sql}");
         assert_eq!(exec_names, expected_cols, "unmounted exec {sql}");
     }
+    assert_eq!(
+        query_rows(&ctx, "SHOW TABLES"),
+        vec![
+            vec![
+                ScalarValue::Utf8("local_t".into()),
+                ScalarValue::Utf8("default".into()),
+            ],
+            vec![
+                ScalarValue::Utf8("local_v".into()),
+                ScalarValue::Utf8("default".into()),
+            ],
+        ]
+    );
+    assert_eq!(
+        query_rows(&ctx, "SHOW VIEWS"),
+        vec![vec![
+            ScalarValue::Utf8("local_v".into()),
+            ScalarValue::Utf8("default".into()),
+        ]]
+    );
+
+    assert_eq!(
+        query_rows(&ctx, "SHOW SCHEMAS FROM memory"),
+        vec![vec![
+            ScalarValue::Utf8("memory".into()),
+            ScalarValue::Utf8("default".into()),
+        ]]
+    );
+    assert_eq!(
+        query_rows(&ctx, "SHOW TABLES FROM memory"),
+        vec![
+            vec![
+                ScalarValue::Utf8("local_t".into()),
+                ScalarValue::Utf8("default".into()),
+            ],
+            vec![
+                ScalarValue::Utf8("local_v".into()),
+                ScalarValue::Utf8("default".into()),
+            ],
+        ]
+    );
+    assert_eq!(
+        query_rows(&ctx, "SHOW VIEWS FROM memory"),
+        vec![vec![
+            ScalarValue::Utf8("local_v".into()),
+            ScalarValue::Utf8("default".into()),
+        ]]
+    );
+
+    // SHOW CATALOGS includes built-in "memory" catalog with is_default = true when unmounted.
+    let unmounted_catalogs = query_rows(&ctx, "SHOW CATALOGS");
+    assert!(
+        unmounted_catalogs.contains(&vec![
+            ScalarValue::Utf8("memory".into()),
+            ScalarValue::Utf8("memory".into()),
+            ScalarValue::Utf8("memory://".into()),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(true),
+        ]),
+        "expected built-in memory catalog in {unmounted_catalogs:?}"
+    );
+
+    // describe_statement_schema("EXPLAIN ...") matches execution column name "plan".
+    let explain_stmt = goose_sql::sql_to_plan("EXPLAIN SELECT 1", &ctx).unwrap();
+    let explain_desc = ctx.describe_statement_schema(&explain_stmt).unwrap();
+    assert_eq!(
+        explain_desc
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["plan"]
+    );
+
+    // Directory mount root schema returns "default" (never "main").
+    let dir_mount = tempfile::tempdir().unwrap();
+    std::fs::write(dir_mount.path().join("items.csv"), "id\n1\n").unwrap();
 
     // Mounted default Iceberg catalog: exact same column count and names.
     let workspace = format!(
@@ -252,8 +329,13 @@ catalog = "lake.analytics"
 [catalogs.lake]
 type = "iceberg"
 uri = "{}"
-read_only = false"#,
-        dir.path().to_string_lossy().replace('\\', "\\\\")
+read_only = false
+[catalogs.files]
+type = "directory"
+uri = "{}"
+read_only = true"#,
+        dir.path().to_string_lossy().replace('\\', "\\\\"),
+        dir_mount.path().to_string_lossy().replace('\\', "\\\\")
     );
     ctx.edit_workspace(&workspace).unwrap();
     ctx.execute_etl_sql("CREATE TABLE orders AS SELECT 1 AS id")
@@ -262,15 +344,20 @@ read_only = false"#,
         .unwrap();
 
     for (sql, expected_cols) in [
-        ("SHOW TABLES", ["table_name", "namespace"]),
+        ("SHOW TABLES", ["table_name", "schema_name"]),
         (
             "SHOW TABLES FROM lake.analytics",
-            ["table_name", "namespace"],
+            ["table_name", "schema_name"],
         ),
-        ("SHOW VIEWS", ["view_name", "namespace"]),
-        ("SHOW VIEWS FROM lake.analytics", ["view_name", "namespace"]),
+        ("SHOW TABLES FROM files", ["table_name", "schema_name"]),
+        ("SHOW VIEWS", ["view_name", "schema_name"]),
+        (
+            "SHOW VIEWS FROM lake.analytics",
+            ["view_name", "schema_name"],
+        ),
         ("SHOW SCHEMAS", ["catalog_name", "schema_name"]),
         ("SHOW SCHEMAS FROM sample", ["catalog_name", "schema_name"]),
+        ("SHOW SCHEMAS FROM memory", ["catalog_name", "schema_name"]),
     ] {
         let stmt = goose_sql::sql_to_plan(sql, &ctx).unwrap();
         let described = ctx.describe_statement_schema(&stmt).unwrap();
@@ -282,6 +369,24 @@ read_only = false"#,
         assert_eq!(desc_names, expected_cols, "mounted describe {sql}");
         assert_eq!(exec_names, expected_cols, "mounted exec {sql}");
     }
+    assert_eq!(
+        query_rows(&ctx, "SHOW TABLES FROM files"),
+        vec![vec![
+            ScalarValue::Utf8("items".into()),
+            ScalarValue::Utf8("default".into()),
+        ]]
+    );
+    let mounted_catalogs = query_rows(&ctx, "SHOW CATALOGS");
+    assert!(
+        mounted_catalogs.contains(&vec![
+            ScalarValue::Utf8("memory".into()),
+            ScalarValue::Utf8("memory".into()),
+            ScalarValue::Utf8("memory://".into()),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(false),
+        ]),
+        "expected memory catalog with is_default=false in {mounted_catalogs:?}"
+    );
     let sample_schemas = query_rows(&ctx, "SHOW SCHEMAS FROM sample");
     assert_eq!(
         sample_schemas,
@@ -349,6 +454,65 @@ fn copy_to_csv_honors_delimiter_header_and_quote_symmetrically() {
         vec![
             vec![ScalarValue::Int64(1), ScalarValue::Utf8("a|b".into())],
             vec![ScalarValue::Int64(2), ScalarValue::Utf8("c,d".into())],
+        ]
+    );
+}
+
+#[test]
+fn create_table_using_csv_preserves_options_on_reopen_select_and_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = SessionContext::new();
+
+    let table_dir = dir.path().join("pipe_tbl");
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE pipe_tbl USING CSV LOCATION '{}' WITH (delimiter = '|', header = true, quote = '''') AS \
+         SELECT 1 AS id, 'a|b' AS label UNION ALL SELECT 2 AS id, 'c''d' AS label",
+        table_dir.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        query_rows(&ctx, "SELECT id, label FROM pipe_tbl ORDER BY id"),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Utf8("a|b".into())],
+            vec![ScalarValue::Int64(2), ScalarValue::Utf8("c'd".into())],
+        ]
+    );
+
+    ctx.execute_etl_sql("INSERT INTO pipe_tbl VALUES (3, 'e|f''g')")
+        .unwrap();
+    assert_eq!(
+        query_rows(&ctx, "SELECT id, label FROM pipe_tbl ORDER BY id"),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Utf8("a|b".into())],
+            vec![ScalarValue::Int64(2), ScalarValue::Utf8("c'd".into())],
+            vec![ScalarValue::Int64(3), ScalarValue::Utf8("e|f'g".into())],
+        ]
+    );
+
+    let nohdr_dir = dir.path().join("nohdr_tbl");
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE nohdr_tbl USING CSV LOCATION '{}' WITH (delimiter = '|', header = false) AS \
+         SELECT 10 AS id, 'x|y' AS label",
+        nohdr_dir.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        query_rows(&ctx, "SELECT column0, column1 FROM nohdr_tbl"),
+        vec![vec![
+            ScalarValue::Int64(10),
+            ScalarValue::Utf8("x|y".into()),
+        ]]
+    );
+    ctx.execute_etl_sql("INSERT INTO nohdr_tbl VALUES (20, 'z|w')")
+        .unwrap();
+    assert_eq!(
+        query_rows(
+            &ctx,
+            "SELECT column0, column1 FROM nohdr_tbl ORDER BY column0"
+        ),
+        vec![
+            vec![ScalarValue::Int64(10), ScalarValue::Utf8("x|y".into())],
+            vec![ScalarValue::Int64(20), ScalarValue::Utf8("z|w".into())],
         ]
     );
 }

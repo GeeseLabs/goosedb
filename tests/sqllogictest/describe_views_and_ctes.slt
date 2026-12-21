@@ -1,7 +1,7 @@
 # DESCRIBE reports the name, type, nullability and partition flag of each column.
 
 statement ok
-CREATE TEMP TABLE describe_types (id BIGINT NOT NULL, tiny TINYINT, small SMALLINT, utiny UTINYINT, usmall USMALLINT, uint UINTEGER NOT NULL, ubig UBIGINT, r REAL, f DOUBLE, price DECIMAL(10,2) NOT NULL, label VARCHAR, flag BOOLEAN, d DATE, ts TIMESTAMP, raw BLOB, doc VARIANT)
+CREATE TEMP TABLE describe_types (id BIGINT NOT NULL, tiny TINYINT, small SMALLINT, utiny UTINYINT, usmall USMALLINT, uint UINTEGER NOT NULL, ubig UBIGINT, r REAL, f DOUBLE, price DECIMAL(10,2) NOT NULL, label VARCHAR, flag BOOLEAN, d DATE, ts TIMESTAMP, raw VARBINARY, doc VARIANT)
 
 query TTTT
 DESCRIBE describe_types

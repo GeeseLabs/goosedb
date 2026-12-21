@@ -284,12 +284,14 @@ impl SessionContext {
                 Err(_) => continue,
             }
         }
-        if database.is_none_or(|db| db == "memory")
-            && (self.views().any(|(name, _)| self.visible_table(name))
-                || self.table_storage.iter().any(|(name, storage)| {
-                    matches!(storage, TableStorageOwnership::Memory)
-                        || self.runtime_mount_for_table(name).is_none()
-                }))
+        if database == Some("memory")
+            || (database.is_none()
+                && (self.views().any(|(name, _)| self.visible_table(name))
+                    || self.table_storage.iter().any(|(name, storage)| {
+                        self.visible_table(name)
+                            && (matches!(storage, TableStorageOwnership::Memory)
+                                || self.runtime_mount_for_table(name).is_none())
+                    })))
         {
             found = true;
             schemas.insert(("memory".into(), "default".into()));

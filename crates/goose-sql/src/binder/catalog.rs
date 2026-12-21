@@ -73,7 +73,7 @@ impl ContextStatement {
         let flag = |name| Field::new(name, DataType::Boolean, false);
         let size = |name| Field::new(name, DataType::Int64, false);
         Schema::new(match self {
-            Self::Use { .. } => vec![text("catalog"), text("namespace")],
+            Self::Use { .. } => vec![text("catalog"), text("schema")],
             Self::ShowDatabases => vec![
                 text("name"),
                 text("kind"),
@@ -82,8 +82,8 @@ impl ContextStatement {
                 flag("is_default"),
             ],
             Self::ShowSchemas { .. } => vec![text("catalog_name"), text("schema_name")],
-            Self::ShowViewsFrom { .. } => vec![text("view_name"), text("namespace")],
-            Self::ShowTablesFrom { .. } => vec![text("table_name"), text("namespace")],
+            Self::ShowViewsFrom { .. } => vec![text("view_name"), text("schema_name")],
+            Self::ShowTablesFrom { .. } => vec![text("table_name"), text("schema_name")],
             Self::RegisterTable { .. } => vec![text("table_name"), text("table_uuid")],
             Self::Optimize { .. } => vec![
                 text("target"),

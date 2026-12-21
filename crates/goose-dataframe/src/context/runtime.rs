@@ -632,7 +632,7 @@ impl SessionContext {
                     let namespace =
                         (matches!(mount.kind, MountKind::IcebergRest | MountKind::Iceberg)
                             || active.is_some()
-                            || namespace != "main")
+                            || namespace != "default")
                             .then_some(namespace.as_str());
                     let mut parts = vec![mount.alias.clone()];
                     if let Some(ns) = namespace {
@@ -694,14 +694,14 @@ impl SessionContext {
         match mount.kind {
             MountKind::Sample => {
                 if let Some(sample) = mount.sample() {
-                    let ns = namespace.unwrap_or("main");
+                    let ns = namespace.unwrap_or("default");
                     if matches!(ns, "main" | "default") {
                         names.extend(
                             sample
                                 .dataset
                                 .tables()
                                 .iter()
-                                .map(|table| ((*table).to_owned(), ns.to_owned())),
+                                .map(|table| ((*table).to_owned(), "default".to_owned())),
                         );
                     }
                 } else {
@@ -740,7 +740,7 @@ impl SessionContext {
                         None
                     };
                     if let Some(stem) = stem.filter(|stem| !stem.starts_with(['.', '_'])) {
-                        names.insert((stem.to_owned(), namespace.unwrap_or("main").to_owned()));
+                        names.insert((stem.to_owned(), namespace.unwrap_or("default").to_owned()));
                     }
                 };
                 if goose_io::is_remote_uri(root) {
@@ -821,7 +821,8 @@ impl SessionContext {
         }
         if let Some(filter) = &self.catalog_filter {
             names.retain(|(table, ns)| {
-                let name = if ns == "main"
+                let name = if namespace.is_none()
+                    && ns == "default"
                     && !matches!(mount.kind, MountKind::IcebergRest | MountKind::Iceberg)
                 {
                     format!("{database}.{table}")
@@ -840,21 +841,39 @@ impl SessionContext {
     ) -> exn::Result<SqlOutput, DataFrameError> {
         let schema = statement.result_schema();
         let rows = match statement {
-            ContextStatement::ShowDatabases => self
-                .runtime
-                .mounts
-                .catalogs()
-                .filter(|mount| self.visible_mount(mount))
-                .map(|mount| {
-                    vec![
-                        ScalarValue::Utf8(mount.alias.clone()),
-                        ScalarValue::Utf8(mount.kind.as_str().to_owned()),
-                        ScalarValue::Utf8(mount.public_source()),
-                        ScalarValue::Boolean(mount.read_only),
-                        ScalarValue::Boolean(self.runtime.database.as_ref() == Some(&mount.alias)),
-                    ]
-                })
-                .collect(),
+            ContextStatement::ShowDatabases => {
+                let mut rows: Vec<Vec<ScalarValue>> = self
+                    .runtime
+                    .mounts
+                    .catalogs()
+                    .filter(|mount| self.visible_mount(mount))
+                    .map(|mount| {
+                        vec![
+                            ScalarValue::Utf8(mount.alias.clone()),
+                            ScalarValue::Utf8(mount.kind.as_str().to_owned()),
+                            ScalarValue::Utf8(mount.public_source()),
+                            ScalarValue::Boolean(mount.read_only),
+                            ScalarValue::Boolean(
+                                self.runtime.database.as_ref() == Some(&mount.alias),
+                            ),
+                        ]
+                    })
+                    .collect();
+                if self.runtime.mounts.resolve("memory").is_none() {
+                    rows.push(vec![
+                        ScalarValue::Utf8("memory".into()),
+                        ScalarValue::Utf8("memory".into()),
+                        ScalarValue::Utf8("memory://".into()),
+                        ScalarValue::Boolean(self.is_read_only()),
+                        ScalarValue::Boolean(self.runtime.database.is_none()),
+                    ]);
+                    rows.sort_by(|a, b| match (&a[0], &b[0]) {
+                        (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => x.cmp(y),
+                        _ => std::cmp::Ordering::Equal,
+                    });
+                }
+                rows
+            }
             ContextStatement::ShowSchemas { database } => self
                 .catalog_schemas(database.as_deref())?
                 .into_iter()
@@ -862,6 +881,35 @@ impl SessionContext {
                     vec![ScalarValue::Utf8(catalog), ScalarValue::Utf8(namespace)]
                 })
                 .collect(),
+            ContextStatement::ShowViewsFrom {
+                database,
+                namespace,
+            } if database.eq_ignore_ascii_case("memory")
+                && self.runtime.mounts.resolve(database).is_none() =>
+            {
+                if let Some(ns) = namespace.as_deref()
+                    && !ns.eq_ignore_ascii_case("default")
+                {
+                    exn::bail!(DataFrameError::invalid_sql(format!(
+                        "Unknown schema '{ns}' in catalog 'memory'"
+                    )));
+                }
+                let mut names: Vec<&String> = self
+                    .views()
+                    .map(|(name, _)| name)
+                    .filter(|name| self.visible_table(name))
+                    .collect();
+                names.sort();
+                names
+                    .into_iter()
+                    .map(|name| {
+                        vec![
+                            ScalarValue::Utf8(name.clone()),
+                            ScalarValue::Utf8("default".into()),
+                        ]
+                    })
+                    .collect()
+            }
             ContextStatement::ShowViewsFrom {
                 database,
                 namespace,
@@ -875,6 +923,37 @@ impl SessionContext {
                     ]
                 })
                 .collect(),
+            ContextStatement::ShowTablesFrom {
+                database,
+                namespace,
+            } if database.eq_ignore_ascii_case("memory")
+                && self.runtime.mounts.resolve(database).is_none() =>
+            {
+                if let Some(ns) = namespace.as_deref()
+                    && !ns.eq_ignore_ascii_case("default")
+                {
+                    exn::bail!(DataFrameError::invalid_sql(format!(
+                        "Unknown schema '{ns}' in catalog 'memory'"
+                    )));
+                }
+                let registered = self.registered_catalog();
+                let mut names: Vec<&String> = registered
+                    .keys()
+                    .chain(self.views().map(|(name, _)| name))
+                    .filter(|name| self.visible_table(name))
+                    .collect();
+                names.sort();
+                names.dedup();
+                names
+                    .into_iter()
+                    .map(|name| {
+                        vec![
+                            ScalarValue::Utf8(name.clone()),
+                            ScalarValue::Utf8("default".into()),
+                        ]
+                    })
+                    .collect()
+            }
             ContextStatement::ShowTablesFrom {
                 database,
                 namespace,

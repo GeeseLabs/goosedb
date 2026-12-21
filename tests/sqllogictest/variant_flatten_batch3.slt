@@ -270,7 +270,7 @@ INSERT INTO docs VALUES
   (4, NULL)
 
 query ITIT
-SELECT d.id, f.key, f.index, f.value->>'$' AS v
+SELECT d.id, f.key, f.index, CAST(f.value AS VARCHAR) AS v
 FROM docs d, LATERAL FLATTEN(d.payload, '$.tags') AS f
 ORDER BY d.id, f.index
 ----
@@ -316,7 +316,7 @@ query IT
 SELECT d.id, s.tag
 FROM docs d
 JOIN LATERAL (
-  SELECT f.value->>'$' AS tag
+  SELECT CAST(f.value AS VARCHAR) AS tag
   FROM FLATTEN(d.payload, '$.tags') AS f
 ) AS s ON TRUE
 ORDER BY d.id, s.tag

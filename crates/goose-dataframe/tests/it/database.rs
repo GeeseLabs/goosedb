@@ -195,13 +195,19 @@ fn catalog_discovery_across_mounts_and_private_session_tables() {
             .map(|s| ScalarValue::Utf8((*s).to_string()))
             .collect::<Vec<_>>()
     };
-    assert_eq!(rows(&s, "SHOW CATALOGS"), rows(&s, "SHOW DATABASES"));
+    assert!(s.query("SHOW DATABASES", &[]).is_err());
+    assert!(
+        rows(&s, "SHOW CATALOGS")
+            .iter()
+            .any(|r| r[0] == ScalarValue::Utf8("memory".into()))
+    );
     let samples = rows(&s, "SHOW SCHEMAS FROM sample");
     assert_eq!(
         samples,
         ["market", "telemetry", "tpch"].map(|ns| strings(&["sample", ns]))
     );
     assert!(rows(&s, "SHOW SCHEMAS").contains(&strings(&["main", "default"])));
+    assert!(s.query("SHOW SCHEMAS IN missing", &[]).is_err());
     assert!(s.query("SHOW NAMESPACES IN missing", &[]).is_err());
     rows(&s, "CREATE TABLE posted AS SELECT 2 AS amount");
     rows(&s, "CREATE TEMP TABLE pending AS SELECT 3 AS amount");

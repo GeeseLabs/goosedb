@@ -37,7 +37,7 @@ Integer and decimal division by zero raise a division-by-zero error. Use `DIV0(a
 
 For `+`, `-`, `*`, and `/`, an integer or decimal operand combined with a floating-point operand produces DOUBLE. This includes literals, columns, and computed values such as a decimal SUM and a floating-point AVG. REAL also promotes to DOUBLE in these combinations. The exact-literal rules in the common-type section above continue to apply to common types used by CASE, IN, COALESCE, and set operations.
 
-The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Use `->>` to extract text from a VARIANT.
+The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Cast a `VARIANT` value to `VARCHAR` (for example `CAST(v['k'] AS VARCHAR)`) to extract text.
 
 ## Function overloads
 

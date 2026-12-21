@@ -280,7 +280,7 @@ read_only=false"#,
         scalar(
             session
                 .fixture_output(
-                    "SELECT CAST(report.objects.payload.key AS BIGINT) FROM report.objects"
+                    "SELECT CAST(report.objects.payload['key'] AS BIGINT) FROM report.objects"
                 )
                 .unwrap()
         ),
@@ -314,7 +314,7 @@ read_only=false"#,
     let mut session = operator.fork().with_restricted_runtime(true);
     assert!(session.runtime_context().secrets().get("host").is_some());
     assert_eq!(
-        scalar(session.fixture_output("SHOW DATABASES").unwrap()),
+        scalar(session.fixture_output("SHOW CATALOGS").unwrap()),
         ScalarValue::Utf8("lake".into())
     );
     for invalid in [
@@ -347,7 +347,7 @@ timezone="UTC""#,
     assert_eq!(session.runtime_context().setting("timezone"), Some("UTC"));
     assert!(!format!("{:?}", session.runtime_context()).contains("sample-client-value"));
     let mut readonly = operator.fork().with_read_only(true);
-    assert!(readonly.execute_etl_sql("SHOW DATABASES").is_ok());
+    assert!(readonly.execute_etl_sql("SHOW CATALOGS").is_ok());
     assert!(readonly.execute_etl_sql("DROP SECRET host").is_err());
     assert!(readonly.execute_etl_sql("OPTIMIZE").is_err());
 }

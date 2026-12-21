@@ -178,7 +178,7 @@ fn exact_quantiles_with_filter_replay_a_skewed_spill() {
     ctx.register_parquet("samples", vec![path]).unwrap();
     let (batches, profile) = run_sql_with_profile(
         &ctx,
-        "SELECT MEDIAN(id) FILTER (WHERE id >= 1000), QUANTILE_CONT(-id, 0.25), COUNT(*) FROM samples",
+        "SELECT MEDIAN(id) FILTER (WHERE id >= 1000), PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY -id), COUNT(*) FROM samples",
     ).unwrap();
     assert!(profile.spilled_bytes > 0);
     assert_eq!(
@@ -243,8 +243,8 @@ fn float_extrema_and_quantiles_use_the_same_order_in_memory_and_on_disk() {
         let neg_inf = float(f64::NEG_INFINITY);
         assert_eq!(
             run(
-                "SELECT QUANTILE_CONT(v,0), QUANTILE_CONT(v,1), MEDIAN(v),
-                 QUANTILE_CONT(v,1) FILTER (WHERE v <= CAST('Infinity' AS DOUBLE)) FROM x",
+                "SELECT PERCENTILE_CONT(0) WITHIN GROUP (ORDER BY v), PERCENTILE_CONT(1) WITHIN GROUP (ORDER BY v), MEDIAN(v),
+                 PERCENTILE_CONT(1) WITHIN GROUP (ORDER BY v) FILTER (WHERE v <= CAST('Infinity' AS DOUBLE)) FROM x",
                 true
             ),
             [[neg_inf.clone(), nan.clone(), inf.clone(), inf.clone()]]

@@ -38,7 +38,7 @@ impl SessionContext {
             SqlStatement::Sink { .. } => goose_ir::SinkSpec::output_schema(),
             SqlStatement::LoadSample(_) => goose_sql::load_sample_result_schema(),
             SqlStatement::Explain { .. } => Schema::new(vec![goose_ir::Field::new(
-                "QUERY PLAN",
+                "plan",
                 goose_ir::DataType::Utf8,
                 false,
             )]),
@@ -138,7 +138,9 @@ impl SessionContext {
                 {
                     continue;
                 }
-                tables.entry(name.clone()).or_default();
+                tables
+                    .entry(name.clone())
+                    .or_insert_with(|| namespace.clone().unwrap_or_else(|| "default".to_owned()));
             }
             let rows = tables
                 .into_iter()
@@ -335,14 +337,14 @@ pub fn format_ir_data_type(dt: &goose_ir::DataType) -> String {
 fn show_tables_schema() -> Schema {
     Schema::new(vec![
         goose_ir::Field::new("table_name", goose_ir::DataType::Utf8, false),
-        goose_ir::Field::new("namespace", goose_ir::DataType::Utf8, false),
+        goose_ir::Field::new("schema_name", goose_ir::DataType::Utf8, false),
     ])
 }
 
 fn show_views_schema() -> Schema {
     Schema::new(vec![
         goose_ir::Field::new("view_name", goose_ir::DataType::Utf8, false),
-        goose_ir::Field::new("namespace", goose_ir::DataType::Utf8, false),
+        goose_ir::Field::new("schema_name", goose_ir::DataType::Utf8, false),
     ])
 }
 

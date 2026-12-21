@@ -189,7 +189,7 @@ impl SqlBinder<'_> {
 
     fn use_goose_default(&self, name: &str, location: Option<&str>) -> bool {
         match location {
-            Some(location) => SinkFormat::infer_from_path(location) == SinkFormat::Goose,
+            Some(location) => SinkFormat::infer_from_path(location) == Some(SinkFormat::Goose),
             None => self.provider.default_table_format_for(name) == Some(SinkFormat::Goose),
         }
     }
@@ -358,12 +358,18 @@ impl SqlBinder<'_> {
             options: raw_options,
         } = copy;
         let target_path = copy_location(target_path)?;
+        let inferred = SinkFormat::infer_from_path(&target_path);
         let mut options = EtlOptionBuilder::new(
-            SinkFormat::infer_from_path(&target_path),
+            inferred.clone().unwrap_or(SinkFormat::Parquet),
             false,
             SinkWriteMode::Overwrite,
         );
         options.apply(raw_options, "COPY")?;
+        if inferred.is_none() && !options.format_explicit {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "Cannot infer COPY output format from '{target_path}'; specify FORMAT <fmt> (e.g. FORMAT parquet, csv, jsonl, iceberg, or goose)"
+            )));
+        }
         options.finish_format_options("COPY")?;
         if options.format == SinkFormat::Memory {
             exn::bail!(SqlError::invalid_sql(

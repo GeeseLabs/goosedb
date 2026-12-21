@@ -16,8 +16,6 @@ use std::time::UNIX_EPOCH;
 
 use goose_ir::DataType;
 use goose_ir::LogicalPlan;
-use goose_ir::ScalarFunc;
-use goose_ir::ScalarValue;
 use goose_ir::UntypedExpr;
 
 use super::SelectAliases;
@@ -105,37 +103,39 @@ impl SqlBinder<'_> {
             exn::bail!(SqlError::invalid_sql("Expected a compound identifier"));
         }
         let identifiers = parts.iter().map(IdentRef::from).collect::<Vec<_>>();
-        let mut scalar = None;
+        let (name, qualifier) = identifiers.split_last().expect("compound identifier");
+        if let Some(expr) = self.try_resolve_name_untyped(scope, Some(qualifier), *name, aliases)? {
+            return Ok(expr);
+        }
         for count in (1..=3.min(parts.len() - 1)).rev() {
-            if let Some((col, depth)) =
+            if let Some((col, _)) =
                 self.find_column(scope, Some(&identifiers[..count]), identifiers[count])?
+                && count + 1 < parts.len()
             {
-                let rest = &parts[count + 1..];
-                if rest.is_empty() {
-                    return Ok(scope_column_expr(col, depth));
-                }
                 if col.data_type == DataType::Variant {
-                    return Ok(variant_path(scope_column_expr(col, depth), rest));
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "Dot access on VARIANT column '{}' is not supported; use subscript syntax (e.g. {}['field']) or JSON_EXTRACT",
+                        col.orig_name, col.orig_name
+                    )));
                 }
-                scalar = Some(col);
-                break;
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "Dot field access on column '{}' (type {}) is not supported",
+                    col.orig_name, col.data_type
+                )));
             }
         }
-        if let Some((col, depth)) = self.find_column(scope, None, identifiers[0])? {
+        if let Some((col, _)) = self.find_column(scope, None, identifiers[0])? {
             if col.data_type == DataType::Variant {
-                return Ok(variant_path(scope_column_expr(col, depth), &parts[1..]));
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "Dot access on VARIANT column '{}' is not supported; use subscript syntax (e.g. {}['field']) or JSON_EXTRACT",
+                    col.orig_name, col.orig_name
+                )));
             }
-            if scalar.is_none() {
-                scalar = Some(col);
-            }
-        }
-        if let Some(col) = scalar {
             exn::bail!(SqlError::invalid_sql(format!(
-                "Dot access requires a VARIANT column, but '{}' has type {}",
+                "Dot field access on column '{}' (type {}) is not supported",
                 col.orig_name, col.data_type
             )));
         }
-        let (name, qualifier) = identifiers.split_last().expect("compound identifier");
         self.resolve_name_untyped(scope, Some(qualifier), *name, aliases)
     }
 
@@ -191,16 +191,4 @@ fn scope_column_expr(col: ScopeCol, depth: usize) -> UntypedExpr {
             depth,
         }
     }
-}
-
-fn variant_path(root: UntypedExpr, fields: &[ast::Ident]) -> UntypedExpr {
-    fields
-        .iter()
-        .fold(root, |expr, field| UntypedExpr::ScalarFunction {
-            func: ScalarFunc::VariantGetField,
-            args: vec![
-                expr,
-                UntypedExpr::Literal(ScalarValue::Utf8(field.value.clone())),
-            ],
-        })
 }

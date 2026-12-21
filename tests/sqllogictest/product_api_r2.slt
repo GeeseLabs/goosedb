@@ -1,0 +1,234 @@
+# 1.0 Product API Round-2 PR-A regression suite:
+# - COPY TO unknown extension rejects instead of silently writing Parquet
+# - Removed parser syntax (MEDIUMINT, OPTIMIZE DATABASE, SHOW DATABASES, SHOW NAMESPACES)
+# - Removed JSON / BYTEA / BLOB type aliases
+# - Catalog/schema ("default") unification and built-in "memory" catalog
+# - Removed semi-structured operators (->, ->>, v.field) and multi-dialect function synonyms
+
+# 1. COPY TO rejects unknown/unsupported extensions without explicit FORMAT
+statement error InvalidSql FORMAT
+COPY (SELECT 1 AS id) TO '{root}/out.tsv'
+
+statement error InvalidSql FORMAT
+COPY (SELECT 1 AS id) TO '{root}/out.avro'
+
+statement error InvalidSql FORMAT
+COPY (SELECT 1 AS id) TO '{root}/out.json'
+
+statement error InvalidSql FORMAT
+COPY (SELECT 1 AS id) TO '{root}/out.csv.gz'
+
+statement error InvalidSql FORMAT
+COPY (SELECT 1 AS id) TO '{root}/out.unknown'
+
+statement error InvalidSql FORMAT
+COPY (SELECT 1 AS id) TO '{root}/no_ext_dir'
+
+# Explicit FORMAT overrides extensionless / non-standard targets; .pq infers Parquet
+statement ok
+COPY (SELECT 1 AS id, 'ok' AS label) TO '{root}/out.tsv' (FORMAT csv, delimiter = '\t')
+
+query IT
+SELECT id, label FROM read_csv('{root}/out.tsv', delimiter = '\t')
+----
+1 ok
+
+statement ok
+COPY (SELECT 42 AS id) TO '{root}/out.pq'
+
+query I
+SELECT id FROM read_parquet('{root}/out.pq')
+----
+42
+
+# 2. CREATE TABLE ... USING CSV WITH (...) preserves delimiter/header/quote on reopen & INSERT
+statement ok
+CREATE TABLE csv_pipe_hdr USING CSV LOCATION '{root}/csv_pipe_hdr' WITH (delimiter = '|', header = true, quote = '''') AS
+SELECT 1 AS id, 'a|b' AS label UNION ALL SELECT 2 AS id, 'c''d' AS label
+
+query IT
+SELECT id, label FROM csv_pipe_hdr ORDER BY id
+----
+1 a|b
+2 c'd
+
+statement ok
+INSERT INTO csv_pipe_hdr VALUES (3, 'e|f''g')
+
+query IT
+SELECT id, label FROM csv_pipe_hdr ORDER BY id
+----
+1 a|b
+2 c'd
+3 e|f'g
+
+statement ok
+CREATE TABLE csv_pipe_nohdr USING CSV LOCATION '{root}/csv_pipe_nohdr' WITH (delimiter = '|', header = false) AS
+SELECT 10 AS id, 'x|y' AS label
+
+query IT
+SELECT column0, column1 FROM csv_pipe_nohdr
+----
+10 x|y
+
+statement ok
+INSERT INTO csv_pipe_nohdr VALUES (20, 'z|w')
+
+query IT
+SELECT column0, column1 FROM csv_pipe_nohdr ORDER BY column0
+----
+10 x|y
+20 z|w
+
+# 3. Removed types & parser syntax: MEDIUMINT, JSON, BYTEA, BLOB, OPTIMIZE DATABASE
+statement error
+SELECT CAST(1 AS MEDIUMINT)
+
+statement error
+SELECT CAST(1 AS MEDIUMINT UNSIGNED)
+
+statement error
+CREATE TEMP TABLE bad_mediumint (x MEDIUMINT)
+
+statement error InvalidSql Unsupported SQL type: JSON
+SELECT CAST('{"a":1}' AS JSON)
+
+statement error InvalidSql Unsupported SQL type: JSON
+SELECT TRY_CAST('{"a":1}' AS JSON)
+
+statement error InvalidSql Unsupported SQL type: JSON
+CREATE TEMP TABLE bad_json_col (x JSON)
+
+statement error InvalidSql Unsupported SQL type: BYTEA
+SELECT CAST(X'0102' AS BYTEA)
+
+statement error InvalidSql Unsupported SQL type: BLOB
+SELECT CAST(X'0102' AS BLOB)
+
+query BB
+SELECT CAST(X'0102' AS BINARY), CAST(X'0102' AS VARBINARY)
+----
+\x0102 \x0102
+
+statement error
+OPTIMIZE DATABASE
+
+statement error
+OPTIMIZE DATABASE main
+
+# 4. Catalog & schema unification: SHOW CATALOGS / SHOW SCHEMAS / SHOW TABLES / SHOW VIEWS
+statement error
+SHOW DATABASES
+
+statement error
+SHOW NAMESPACES
+
+statement error
+SHOW NAMESPACES FROM sample
+
+query_schema
+SHOW TABLES
+----
+table_name:Utf8:notnull
+schema_name:Utf8:notnull
+
+query_schema
+SHOW VIEWS
+----
+view_name:Utf8:notnull
+schema_name:Utf8:notnull
+
+# 5. Removed semi-structured operators (->, ->>, v.field) and Variant functions
+statement error
+SELECT PARSE_JSON('{"a":1}') -> 'a'
+
+statement error
+SELECT PARSE_JSON('{"a":1}') ->> 'a'
+
+statement error
+SELECT PARSE_JSON('{"a":1}').a
+
+statement error
+SELECT v.a FROM (SELECT PARSE_JSON('{"a":1}') AS v) t
+
+statement error
+SELECT t.v.a FROM (SELECT PARSE_JSON('{"a":1}') AS v) t
+
+statement error
+SELECT v['a'].b FROM (SELECT PARSE_JSON('{"a":{"b":1}}') AS v) t
+
+# Subscript access & ordinary table.col still work cleanly
+query TIT
+SELECT CAST(t.v['a'] AS BIGINT), CAST(t.v['arr'][1] AS VARCHAR), CAST(JSON_EXTRACT(t.v, '$.arr[0]') AS VARCHAR)
+FROM (SELECT PARSE_JSON('{"a":7,"arr":["ok"]}') AS v) t
+----
+7 ok ok
+
+statement error InvalidSql Unsupported SQL function: VARIANT_GET
+SELECT VARIANT_GET(PARSE_JSON('{"a":1}'), '$.a')
+
+statement error InvalidSql Unsupported SQL function: VARIANT_GET_STR
+SELECT VARIANT_GET_STR(PARSE_JSON('{"a":1}'), '$.a')
+
+statement error InvalidSql Unsupported SQL function: VARIANT_GET_FIELD
+SELECT VARIANT_GET_FIELD(PARSE_JSON('{"a":1}'), 'a')
+
+statement error InvalidSql Unsupported SQL function: VARIANT_GET_FIELD_STR
+SELECT VARIANT_GET_FIELD_STR(PARSE_JSON('{"a":1}'), 'a')
+
+statement error InvalidSql Unsupported SQL function: IS_NULL_VALUE
+SELECT IS_NULL_VALUE(PARSE_JSON('null'))
+
+# Kept Variant/JSON built-ins remain available
+query TTTT
+SELECT VARIANT_TYPEOF(PARSE_JSON('null')),
+       JSON_VALID('{"a":1}'),
+       TO_JSON(STRIP_NULL_VALUES(JSON_OBJECT('a', 1, 'b', NULL))),
+       TO_JSON(OBJECT_KEYS(JSON_REMOVE(JSON_SET(PARSE_JSON('{"a":1}'), '$.b', 2), '$.a')))
+----
+null true {"a":1} ["b"]
+
+# 6. Removed array / string / temporal / aggregate synonyms
+statement error InvalidSql Unsupported SQL function: LIST
+SELECT LIST(x) FROM (VALUES (1), (2)) t(x)
+
+statement error InvalidSql Unsupported SQL function: LIST_EXTRACT
+SELECT LIST_EXTRACT([1, 2], 1)
+
+statement error InvalidSql Unsupported SQL function: LIST_SLICE
+SELECT LIST_SLICE([1, 2, 3], 1, 2)
+
+statement error InvalidSql Unsupported SQL function: STR_SPLIT
+SELECT STR_SPLIT('a,b', ',')
+
+statement error InvalidSql Unsupported SQL function: STRING_TO_ARRAY
+SELECT STRING_TO_ARRAY('a,b', ',')
+
+statement error InvalidSql Unsupported SQL function: QUANTILE_CONT
+SELECT QUANTILE_CONT(x, 0.5) FROM (VALUES (1), (2)) t(x)
+
+statement error InvalidSql Unsupported SQL function: APPROX_DISTINCT
+SELECT APPROX_DISTINCT(x) FROM (VALUES (1), (2)) t(x)
+
+statement error InvalidSql Unsupported SQL function: STRLEN
+SELECT STRLEN('abc')
+
+statement error InvalidSql Unsupported SQL function: TIME_BUCKET
+SELECT TIME_BUCKET(INTERVAL '1 hour', TIMESTAMP '2026-01-01 01:30:00')
+
+statement error InvalidSql Unsupported SQL function: DATE_PARSE
+SELECT DATE_PARSE('2026-01-01', '%Y-%m-%d')
+
+# Canonical counterparts work
+query TTTTIRIT
+SELECT TO_JSON(ARRAY_AGG(x ORDER BY x)),
+       TO_JSON(ARRAY_ELEMENT([10, 20], 2)),
+       TO_JSON(ARRAY_SLICE([10, 20, 30], 2, 3)),
+       TO_JSON(STRING_SPLIT('a,b', ',')),
+       APPROX_COUNT_DISTINCT(x),
+       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x),
+       OCTET_LENGTH('雪'),
+       STRFTIME(DATE_BIN(INTERVAL '1 hour', TIMESTAMP '2026-01-01 01:30:00'), '%H:%M')
+FROM (VALUES (1), (2)) t(x)
+----
+[1,2] 20 [20,30] ["a","b"] 2 1.5 3 01:00

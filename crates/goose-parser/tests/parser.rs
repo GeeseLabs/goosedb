@@ -176,7 +176,7 @@ fn binary_operator_pairs_build_the_expected_tree() {
             ("!~", PGRegexNotMatch),
             ("!~*", PGRegexNotIMatch),
         ],
-        &[("|", BitwiseOr), ("->", Arrow), ("->>", LongArrow)],
+        &[("|", BitwiseOr)],
         &[
             ("^", BitwiseXor),
             ("#", BitwiseXor),
