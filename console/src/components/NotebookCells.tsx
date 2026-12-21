@@ -97,6 +97,17 @@ function MarkdownPreview({ text }: { text: string }) {
   );
 }
 
+export function staleLabel(reasons: string[]): string {
+  const messages = reasons.map((reason) =>
+    reason
+      .replace(/^(.+) 未运行或已失败$/, "$1 has no successful run")
+      .replace(/^上游 (.+) 已修改或过期$/, "$1 changed or is stale")
+      .replace(/^上游 (.+) 已产出新结果 (.+)$/, "$1 has new results $2")
+      .replace(/^新增上游引用 (.+)$/, "New dependency on $1"),
+  );
+  return `Stale: ${messages.join("; ")}`;
+}
+
 function NotebookCellItem({
   cell,
   index,
@@ -162,7 +173,7 @@ function NotebookCellItem({
     (state.job.total_rows > maxRows || resultBytes > maxBytes);
   const hasBlockingError = Boolean(analysis.nameError || analysis.forwardRefs.length > 0);
   const staleTooltip = analysis.upstreamStaleReasons.length
-    ? analysis.upstreamStaleReasons.join("; ")
+    ? staleLabel(analysis.upstreamStaleReasons)
     : analysis.ownStale
       ? "SQL edited since last run"
       : undefined;
@@ -334,12 +345,12 @@ function NotebookCellItem({
       {analysis.stale && analysis.upstreamStaleReasons.length > 0 && !hasBlockingError && (
         <div className="notebook-cell-alert warn">
           <RefreshCw size={12} />
-          <span>已过期：{analysis.upstreamStaleReasons.join("；")}</span>
+          <span>{staleTooltip}</span>
           <button
             className="soft-btn soft-btn-outlined !ml-auto !h-5 !px-2 !text-[11px]"
             onClick={onRunWithUpstream}
           >
-            重跑此链
+            Run with upstream
           </button>
         </div>
       )}

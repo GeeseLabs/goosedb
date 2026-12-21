@@ -42,6 +42,22 @@ LEFT ASOF JOIN quotes q
   ON t.instrument_id = q.instrument_id AND t.trade_ts >= q.quote_ts;
 ```
 
+## Iceberg time travel
+
+Place the time travel clause after the Iceberg table name and before any table alias. All four forms accept an optional `FOR`.
+
+| Clause | Equivalent clause | Snapshot selected |
+| --- | --- | --- |
+| `FOR SYSTEM_VERSION AS OF <snapshot_id>` | `VERSION AS OF <snapshot_id>` | The snapshot with the given non-negative integer ID. |
+| `FOR SYSTEM_TIME AS OF <expr>` | `TIMESTAMP AS OF <expr>` | The latest snapshot at or before the specified time. |
+
+Use a constant timestamp, date or ISO 8601 string for the time expression. Snapshot times have millisecond precision.
+
+```sql
+SELECT * FROM lake.sales.orders FOR SYSTEM_VERSION AS OF 48291042;
+SELECT * FROM lake.sales.orders FOR SYSTEM_TIME AS OF TIMESTAMP '2026-01-01 12:30:00';
+```
+
 ## Grouping, Rollups & Ordering
 
 - **`GROUP BY`**: Accepts expressions, 1-based `SELECT` ordinals, output aliases, and `GROUP BY ALL` (automatically grouping by every non-aggregate, non-window projection expression).
@@ -77,6 +93,6 @@ UNPIVOT quarterly_sales ON q1, q2, q3, q4 INTO NAME quarter VALUE revenue;
 
 ## CTEs, Set Operations & Subqueries
 
-- **CTEs & inline tables**: Non-recursive `WITH name [(cols)] AS (...)` common table expressions and typed `VALUES (...), ...` relations (including `VERSION AS OF <snapshot_id>` time travel on Iceberg tables).
+- **CTEs & inline tables**: Non-recursive `WITH name [(cols)] AS (...)` common table expressions and typed `VALUES (...), ...` relations.
 - **Set operations**: `UNION`, `INTERSECT`, and `EXCEPT` with `DISTINCT` (default) or `ALL`, plus `[ALL | DISTINCT] BY NAME` column matching (`UNION BY NAME` pads missing columns with `NULL`; `INTERSECT` and `EXCEPT BY NAME` align matching column sets), bound under variadic [SQL Type Rules](./type-rules.md).
 - **Subqueries**: Scalar subqueries, correlated predicates, `[NOT] EXISTS (...)`, and `expr [NOT] IN (SELECT ...)` with full three-valued `NULL` semantics.

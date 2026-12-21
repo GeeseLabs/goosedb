@@ -96,7 +96,7 @@ export function App() {
   const [page, setPage] = useState<PageId>(() => readInitialPage());
   const [timeRange, setTimeRange] = useState<TimeRangeKey>(readInitialRange);
   const [palette, setPalette] = useState<Palette>(readInitialPalette);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [pollIntervalMs, setPollIntervalMs] = useState<number>(5000);

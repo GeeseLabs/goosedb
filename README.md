@@ -108,7 +108,7 @@ Explore per-query charts and reproduction harnesses at [goosedb.org/benchmarks](
 - **Open formats & zero-catalog Iceberg.** Read and write Parquet, Apache Iceberg (v2/v3), JSONL, and CSV on local NVMe or object storage (`s3://`, `gs://`, `az://`), including catalog-free `iceberg-s3` tables backed by S3 conditional writes.
 - **Elastic, topology-aware execution.** One lightweight zero-external-database coordinator manages an elastic worker pool with credit-based backpressure and automatic Direct TCP or object-storage shuffle.
 - **Hard resource & security boundaries.** Enforce per-query memory limits, scan budgets, deadlines, deterministic disk spill to `--scratch-dir`, `Goosefile` scoped credentials (`internal = true` operator secrets), and RBAC/OIDC auth.
-- **Built-in Console & offline profiling.** `goose serve` embeds an air-gapped 3-workspace Web Console (`SQL`, `Jobs`, `Cluster`), and `goose profile` exports self-contained HTML operator timelines and sampled CPU stacks.
+- **Built-in Console & offline profiling.** `goose serve` embeds an air-gapped 3-workspace Web Console (`SQL`, `Jobs`, `Cluster`), and `goose perf` exports self-contained HTML operator timelines and sampled CPU stacks.
 
 See the [v1.0 Stability & Interface Contracts](docs/reference/stability.md) for Tier 1 SemVer guarantees across CLI, HTTP `/api/v1/*`, `Goosefile`, C11 ABI, and `pygoose`.
 
@@ -178,8 +178,8 @@ Create a starter with `goose workspace init`. Check it with `goose workspace che
 Inspect query plans with `EXPLAIN` / `EXPLAIN ANALYZE`, or capture an offline self-contained HTML profile with operator timelines, wait attribution, and sampled CPU stacks:
 
 ```sh
-goose profile --out ./prof "CALL tpch(9)"
-goose profile export ./prof --out report.html --no-sql
+goose perf --out ./prof "CALL sample_query('tpch', 9)"
+goose perf export ./prof --out report.html --no-sql
 ```
 
 ## Build From Source & Ecosystem

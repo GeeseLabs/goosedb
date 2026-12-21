@@ -27,7 +27,7 @@ Technical specifications for GooseDB's SQL dialect, built-in functions, `goose` 
 
 | Page | Covers |
 | --- | --- |
-| [CLI Reference (`goose`)](./cli.md) | All 8 subcommands (`sql`, `serve`, `worker`, `profile`, `config`, `job`, `flock`, `workspace`), flags, `goose.toml`, output modes, exit codes, and REPL dot-commands |
+| [CLI Reference (`goose`)](./cli.md) | All 10 subcommands (`inspect`, `sql`, `ui`, `serve`, `worker`, `perf`, `config`, `job`, `flock`, `workspace`), flags, `goose.toml`, output modes, exit codes, and REPL dot-commands |
 | [Goosefile (`Goosefile`)](./workspace-dsl.md) | Declarative mounts, scoped secrets, session settings, and `TrustedHost` vs `RemoteUntrusted` security boundaries |
 
 ## Client SDKs & Embedded ABI

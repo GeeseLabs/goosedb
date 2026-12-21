@@ -28,7 +28,11 @@ For catalog routing and job recovery in the development version, [build the CLI 
 python3 -m venv .venv
 . .venv/bin/activate
 python3 -m pip install pygoose
-python3 -c 'import pygoose; print(pygoose.version()); pygoose.sql("CALL sample_query('tpch', 6)").show()'
+python3 - <<'PY'
+import pygoose
+print(pygoose.version())
+pygoose.sql("CALL sample_query('tpch', 6)").show()
+PY
 ```
 
 You can also install with `uv pip install pygoose`. Optional Apache Arrow consumers such as `pyarrow`, `polars`, and `pandas` interoperate zero-copy through the Arrow PyCapsule C Stream interface when installed in the same environment.
@@ -59,7 +63,7 @@ export PATH="$PWD/target/release:$PATH"
 goose --version
 ```
 
-The single `goose` executable provides local queries (`goose sql`), offline profiling (`goose profile`), `Goosefile` validation (`goose workspace`), remote job inspection (`goose job`), the HTTP coordinator (`goose serve`), and stateless workers (`goose worker`).
+The single `goose` executable provides local queries (`goose sql`), offline profiling (`goose perf`), `Goosefile` validation (`goose workspace`), remote job inspection (`goose job`), the HTTP coordinator (`goose serve`), and stateless workers (`goose worker`).
 
 ## 3. Docker Images & Local Cluster (Docker Compose)
 

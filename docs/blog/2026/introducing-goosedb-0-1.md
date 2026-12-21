@@ -20,7 +20,7 @@ Version 0.1 is the first public release. This post covers how GooseDB runs acros
 
 GooseDB uses one SQL binder, one optimizer, and one vectorized operator library across three deployment surfaces:
 
-- **CLI and REPL (`goose`, `goose sql`)**: Explore local files and object storage, persist working sets into `.goose` containers, inspect `EXPLAIN ANALYZE`, and capture offline HTML profiles with `goose profile`.
+- **CLI and REPL (`goose`, `goose sql`)**: Explore local files and object storage, persist working sets into `.goose` containers, inspect `EXPLAIN ANALYZE`, and capture offline HTML profiles with `goose perf`.
 - **Embedded library (`pygoose`, Rust `goose-dataframe`, C11 `goose.h`)**: Run queries in-process with zero Python runtime dependencies (`dependencies = []`) and stream results zero-copy via the Apache Arrow C Stream interface into PyArrow, Polars, or pandas.
 - **Stateless cluster (`goose serve` + `goose worker`)**: Expose a shared HTTP `/api/v1/jobs` gateway, Prometheus `/metrics`, and a self-contained offline Web Console. Workers hold no catalog state between queries, exchange shuffle partitions directly over TCP, and can scale to zero when idle [VERIFY].
 

@@ -9,9 +9,12 @@ The coordinator is the HTTP service that accepts SQL jobs, plans them, runs them
 | Subcommand | What it does |
 | --- | --- |
 | `sql` | Runs SQL locally, or against a coordinator. Also the REPL. |
+| `inspect` | Inspects a file, directory or workspace relation. |
+| `ui` | Opens the local Web Console on `127.0.0.1`. |
+| `flock` | Manages shared local compute pools. |
 | `serve` | Starts a coordinator. |
 | `worker` | Starts a worker and joins a coordinator. |
-| `profile` | Profiles one query locally or on a coordinator; see [Observability](observability.md#profiling-a-local-query). |
+| `perf` | Profiles one query locally or on a coordinator; see [Observability](observability.md#profiling-a-local-query). |
 | `config` | Shows the effective client configuration and setting sources (`goose config show`). |
 | `job` | Lists, inspects, waits for, reads results of, or cancels remote coordinator jobs (`ls`, `show`, `wait`, `result`, `cancel`). |
 | `workspace` | Manages Goosefiles (`init`, `check`, `plan`, `diff`, `schema`, `save`). |

@@ -1,6 +1,6 @@
 # Observability
 
-GooseDB explains what a query did across four surfaces: `EXPLAIN ANALYZE` joins plan estimates to measured operator costs, `goose profile` captures timelines and CPU samples, `goose-flow-v0` traces sample live edge throughput over time, and `/metrics` exposes service counters. Each surface attributes work to plan nodes, threads, or devices so bottlenecks trace directly to the operator or resource responsible.
+GooseDB explains what a query did across four surfaces: `EXPLAIN ANALYZE` joins plan estimates to measured operator costs, `goose perf` captures timelines and CPU samples, `goose-flow-v0` traces sample live edge throughput over time, and `/metrics` exposes service counters. Each surface attributes work to plan nodes, threads, or devices so bottlenecks trace directly to the operator or resource responsible.
 
 ## Analyzed plans
 
@@ -32,7 +32,7 @@ A cost stays unmeasured when the operator has no identity, when it ran remotely,
 
 ## Profiling a local query
 
-`goose profile` runs one SQL statement in a separate process and samples its CPU stacks from outside.
+`goose perf` runs one SQL statement in a separate process and samples its CPU stacks from outside.
 
 The engine reports operator boundaries and scheduler transitions to an optional observer in `goose-ir::timeline`. Boundaries are synchronous, so they mark exactly when an operator starts and stops.
 
@@ -74,7 +74,7 @@ A partially retained edge can also contribute to the overflow totals.
 | `object_get_*`, `object_put_*` | Physical GET/PUT attempts, elapsed nanoseconds after admission, bytes and six exclusive latency buckets bounded at 1, 5, 20, 100 and 500 ms. GET includes range reads and counts consumed bytes. PUT includes multipart parts and counts submitted payload. Incomplete attempts contribute to counts and latency. Multipart initiation and completion use POST. |
 
 For a dedicated Linux benchmark, wrap the capture with
-`python3 scripts/measure-shuffle-profile.py --pid COORD --pid WORKER1 --pid WORKER2 --capture capture -- goose profile …`.
+`python3 scripts/measure-shuffle-profile.py --pid COORD --pid WORKER1 --pid WORKER2 --capture capture -- goose perf …`.
 It divides measured shuffle CPU by the combined user and system CPU consumed by
 those processes during the command. Run one query at a time and keep the object
 service in its own process. Validate the saved answer on each run. Compare with
@@ -168,7 +168,7 @@ Coordinators and workers expose Prometheus metrics at `/metrics`. Tenant metrics
 ## Code entry points
 
 - `crates/goose-ir/src/timeline.rs`: timeline observer.
-- `crates/goose-cli/src/profile/`: `goose profile`.
+- `crates/goose-cli/src/profile/`: `goose perf`.
 - `crates/goose-exec/src/metrics.rs`, `metrics/`: operator metrics.
 - `crates/goose-exec/src/flow.rs`: `goose-flow-v0` execution flow sampler.
 - `crates/goose-control/src/metrics.rs`: Prometheus endpoint.
