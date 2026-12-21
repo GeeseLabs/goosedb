@@ -1724,7 +1724,10 @@ mod topn_budget_tests {
     #[test]
     fn dag_charges_only_referenced_allocation_tables() {
         let fragmented = Vector::Flat(FlatVector::Utf8 {
-            views: goose_vector::AlignedBuffer::new_filled(goose_vector::StringView::default(), 1),
+            views: goose_vector::AlignedBuffer::new_filled(
+                goose_vector::StringView::new_out_of_line(&[0u8; 16], 0, 0),
+                1,
+            ),
             buffers: Arc::new(
                 (0..65536)
                     .map(|_| goose_vector::StringBuffer::from(vec![0; 16]))

@@ -395,39 +395,90 @@ fn split_part<'a>(s: &'a str, delim: &str, index: i64) -> &'a str {
     }
 }
 
-// Limit the direct scan to 64 bytes of text and at most two
-// eight-byte comparisons per candidate position.
-const SHORT_TEXT_BYTES: usize = 64;
-const SHORT_NEEDLE_BYTES: usize = 16;
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
 
-// A short scan avoids the setup cost of a general substring search. For
-// N..=2*N bytes the first and last N bytes cover the whole needle, even
-// when they overlap. A nonempty UTF-8 match always starts on a boundary.
+/// Portable 64-bit word-at-a-time single-byte search (8 bytes per step, zero arch gates).
+#[inline]
+pub(crate) fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
+    let len = haystack.len();
+    let splat = u64::from(needle).wrapping_mul(SWAR_LO);
+    let mut i = 0;
+    while i + 8 <= len {
+        let word = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap());
+        let x = word ^ splat;
+        let m = x.wrapping_sub(SWAR_LO) & !x & SWAR_HI;
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < len {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Portable 64-bit dual-byte SWAR substring search matching the first and last byte of
+/// `needle` simultaneously across 8 candidate offsets per iteration, verifying interior
+/// bytes only on candidate hits.
+#[inline]
+pub(crate) fn find_literal_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > haystack.len() {
+        return None;
+    }
+    if nlen == 1 {
+        return find_byte_swar(haystack, needle[0]);
+    }
+    let first_b = needle[0];
+    let last_b = needle[nlen - 1];
+    let span = nlen - 1;
+    let limit = haystack.len() - span;
+    let splat_first = u64::from(first_b).wrapping_mul(SWAR_LO);
+    let splat_last = u64::from(last_b).wrapping_mul(SWAR_LO);
+    let mid = &needle[1..span];
+
+    let mut i = 0;
+    while i + 8 <= limit {
+        let w0 = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap()) ^ splat_first;
+        let w1 =
+            u64::from_le_bytes(haystack[i + span..i + span + 8].try_into().unwrap()) ^ splat_last;
+        let mut m =
+            (w0.wrapping_sub(SWAR_LO) & !w0 & SWAR_HI) & (w1.wrapping_sub(SWAR_LO) & !w1 & SWAR_HI);
+        while m != 0 {
+            let bit = m.trailing_zeros() as usize;
+            let pos = i + (bit >> 3);
+            if mid.is_empty() || &haystack[pos + 1..pos + span] == mid {
+                return Some(pos);
+            }
+            m &= m - 1;
+        }
+        i += 8;
+    }
+    while i < limit {
+        if haystack[i] == first_b
+            && haystack[i + span] == last_b
+            && (mid.is_empty() || &haystack[i + 1..i + span] == mid)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Fast portable substring search over UTF-8 strings (every nonempty UTF-8 byte match
+/// starts on a valid UTF-8 codepoint boundary).
+#[inline]
 pub(crate) fn find_literal(text: &str, needle: &str) -> Option<usize> {
-    fn scan<const N: usize>(bytes: &[u8], needle: &[u8]) -> Option<usize> {
-        let first = needle.first_chunk::<N>()?;
-        let last = needle.last_chunk::<N>()?;
-        let tail = bytes.get(needle.len() - N..)?;
-        bytes
-            .array_windows::<N>()
-            .zip(tail.array_windows::<N>())
-            .position(|(a, b)| a == first && b == last)
-    }
-
-    // Keep long inputs on the standard library's linear search.
-    if text.len() > SHORT_TEXT_BYTES {
-        return text.find(needle);
-    }
-    let bytes = text.as_bytes();
-    let key = needle.as_bytes();
-    match key.len() {
-        0 => Some(0),
-        1 => bytes.iter().position(|&b| b == key[0]),
-        2..=4 => scan::<2>(bytes, key),
-        5..=8 => scan::<4>(bytes, key),
-        9..=SHORT_NEEDLE_BYTES => scan::<8>(bytes, key),
-        _ => text.find(needle),
-    }
+    find_literal_bytes(text.as_bytes(), needle.as_bytes())
 }
 
 fn replace_into<'a>(

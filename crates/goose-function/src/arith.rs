@@ -110,6 +110,15 @@ pub fn eval_binary_arith(
         return mask_vector(&scalar, active);
     }
 
+    // Preserve dictionary encoding on masked `Dict op Const`, `Const op Dict`, and
+    // same-codes `Dict op Dict` when native types match: evaluate once on the smaller
+    // dictionary entries and apply `active` only to the outer validity bitmap.
+    if native_type()
+        && let Some(dict_out) = crate::kernels::eval_dictionary_broadcast(lhs, op, rhs)
+    {
+        return mask_vector(&dict_out, active);
+    }
+
     if matches!(op, BinaryOp::Div | BinaryOp::IntDiv)
         && goose_ir::decimal::parts(&lhs.data_type()).is_some()
         && goose_ir::decimal::parts(&rhs.data_type()).is_some()
@@ -160,6 +169,19 @@ pub fn eval_binary_arith(
         let scalar = vec_eval_binary(l_ref, op, r_ref).map_err(FunctionError::from_vector)?;
         return mask_vector(&scalar, active);
     }
+    // Dictionary fast path after type coercion (e.g. `Dict(Int32) + Int64` -> `Dict(Int64) +
+    // Int64`).
+    if let Some(dict_out) = crate::kernels::eval_dictionary_broadcast(l_ref, op, r_ref) {
+        return mask_vector(&dict_out, active);
+    }
+    // Sparse active-lane fast path: when <= 25% of rows are active, evaluate ONLY
+    // selected non-null rows instead of scanning the full `0..len` physical batch.
+    if let Some(sel) = active
+        && selected.saturating_mul(4) <= len
+        && let Some(sparse_out) = eval_sparse_primitive_arith(op, l_ref, r_ref, sel, &target_dt)
+    {
+        return sparse_out;
+    }
     // One masked operand supplies the result validity for all primitive operations.
     // Preserve a constant right operand for the scalar-broadcast kernels.
     let masked = if matches!(l_ref, Vector::Constant(_)) && !matches!(r_ref, Vector::Constant(_)) {
@@ -168,6 +190,183 @@ pub fn eval_binary_arith(
         vec_eval_binary(&mask_vector(l_ref, active)?, op, r_ref)
     };
     masked.map_err(FunctionError::from_vector)
+}
+
+/// Evaluates primitive binary arithmetic/bitwise operations strictly on active non-null
+/// indices when `active` is sparse (`<= 25%` of `len`), avoiding full-batch scans and
+/// unnecessary dictionary flattening.
+fn eval_sparse_primitive_arith(
+    op: BinaryOp,
+    lhs: &Vector,
+    rhs: &Vector,
+    active: &SelectivityVector,
+    target_dt: &DataType,
+) -> Option<exn::Result<Vector, FunctionError>> {
+    use goose_vector::FlatVector;
+    use goose_vector::MutableBuffer;
+    use goose_vector::bitmap::combine_nulls;
+
+    let len = lhs.len();
+    let act_bm = active.bitmap()?;
+    let l_nulls = lhs.null_bitmap();
+    let r_nulls = rhs.null_bitmap();
+    let op_nulls = combine_nulls(l_nulls.as_ref(), r_nulls.as_ref());
+    let valid = combine_nulls(Some(act_bm), op_nulls.as_ref())?;
+    if !valid.any_set() {
+        return Some(Ok(Vector::new_null(target_dt.clone(), len)));
+    }
+
+    macro_rules! sparse_int_kind {
+        ($kind:ident, $ty:ty) => {{
+            enum Src<'a> {
+                Flat(&'a [$ty]),
+                Const($ty),
+                Dict(&'a [u32], &'a [$ty]),
+            }
+            fn to_src<'a>(v: &'a Vector) -> Option<Src<'a>> {
+                match v {
+                    Vector::Flat(FlatVector::$kind { values, .. }) => {
+                        Some(Src::Flat(values.as_slice()))
+                    }
+                    Vector::Constant(c) => match *c.value() {
+                        ScalarValue::$kind(x) => Some(Src::Const(x)),
+                        _ => None,
+                    },
+                    Vector::Dictionary(d) => match d.values.as_ref() {
+                        FlatVector::$kind { values, .. } => {
+                            Some(Src::Dict(d.indices.as_slice(), values.as_slice()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            let ls = to_src(lhs)?;
+            let rs = to_src(rhs)?;
+            let get = |s: &Src<'_>, i: usize| -> $ty {
+                match s {
+                    Src::Flat(sl) => sl[i],
+                    Src::Const(c) => *c,
+                    Src::Dict(idx, vals) => vals[idx[i] as usize],
+                }
+            };
+            let mut out = MutableBuffer::<$ty>::zeroed(len);
+            let dst = out.as_mut_slice();
+            for i in valid.iter_set_bits() {
+                let a = get(&ls, i);
+                let b = get(&rs, i);
+                let res: Option<$ty> = match op {
+                    BinaryOp::Add => a.checked_add(b),
+                    BinaryOp::Sub => a.checked_sub(b),
+                    BinaryOp::Mul => a.checked_mul(b),
+                    BinaryOp::IntDiv if b == 0 => {
+                        return Some(Err(exn::Exn::new(FunctionError::new(
+                            goose_ir::ErrorCode::DivisionByZero,
+                            "Division by zero",
+                        ))));
+                    }
+                    BinaryOp::Mod if b == 0 => {
+                        return Some(Err(exn::Exn::new(FunctionError::new(
+                            goose_ir::ErrorCode::DivisionByZero,
+                            "Modulo by zero",
+                        ))));
+                    }
+                    BinaryOp::IntDiv => a.checked_div(b),
+                    BinaryOp::Mod => Some(a.wrapping_rem(b)),
+                    BinaryOp::BitAnd => Some(a & b),
+                    BinaryOp::BitOr => Some(a | b),
+                    BinaryOp::BitXor => Some(a ^ b),
+                    BinaryOp::ShiftLeft => u32::try_from(b)
+                        .ok()
+                        .and_then(|n| a.checked_shl(n).filter(|&r| (r >> n) == a)),
+                    BinaryOp::ShiftRight => u32::try_from(b).ok().and_then(|n| a.checked_shr(n)),
+                    _ => return None,
+                };
+                let Some(v) = res else {
+                    let msg = if op == BinaryOp::IntDiv {
+                        "Integer division overflow"
+                    } else {
+                        "Integer arithmetic overflow"
+                    };
+                    return Some(Err(exn::Exn::new(FunctionError::overflow(msg))));
+                };
+                dst[i] = v;
+            }
+            Some(Ok(Vector::Flat(FlatVector::$kind {
+                values: out.freeze(),
+                nulls: Some(valid),
+            })))
+        }};
+    }
+
+    macro_rules! sparse_float_kind {
+        ($kind:ident, $ty:ty) => {{
+            enum Src<'a> {
+                Flat(&'a [$ty]),
+                Const($ty),
+                Dict(&'a [u32], &'a [$ty]),
+            }
+            fn to_src<'a>(v: &'a Vector) -> Option<Src<'a>> {
+                match v {
+                    Vector::Flat(FlatVector::$kind { values, .. }) => {
+                        Some(Src::Flat(values.as_slice()))
+                    }
+                    Vector::Constant(c) => match *c.value() {
+                        ScalarValue::$kind(x) => Some(Src::Const(x)),
+                        _ => None,
+                    },
+                    Vector::Dictionary(d) => match d.values.as_ref() {
+                        FlatVector::$kind { values, .. } => {
+                            Some(Src::Dict(d.indices.as_slice(), values.as_slice()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            let ls = to_src(lhs)?;
+            let rs = to_src(rhs)?;
+            let get = |s: &Src<'_>, i: usize| -> $ty {
+                match s {
+                    Src::Flat(sl) => sl[i],
+                    Src::Const(c) => *c,
+                    Src::Dict(idx, vals) => vals[idx[i] as usize],
+                }
+            };
+            let mut out = MutableBuffer::<$ty>::zeroed(len);
+            let dst = out.as_mut_slice();
+            for i in valid.iter_set_bits() {
+                let a = get(&ls, i);
+                let b = get(&rs, i);
+                dst[i] = match op {
+                    BinaryOp::Add => a + b,
+                    BinaryOp::Sub => a - b,
+                    BinaryOp::Mul => a * b,
+                    BinaryOp::Div => a / b,
+                    BinaryOp::Mod => a % b,
+                    _ => return None,
+                };
+            }
+            Some(Ok(Vector::Flat(FlatVector::$kind {
+                values: out.freeze(),
+                nulls: Some(valid),
+            })))
+        }};
+    }
+
+    match target_dt {
+        DataType::Int8 => sparse_int_kind!(Int8, i8),
+        DataType::Int16 => sparse_int_kind!(Int16, i16),
+        DataType::Int32 => sparse_int_kind!(Int32, i32),
+        DataType::Int64 => sparse_int_kind!(Int64, i64),
+        DataType::UInt8 => sparse_int_kind!(UInt8, u8),
+        DataType::UInt16 => sparse_int_kind!(UInt16, u16),
+        DataType::UInt32 => sparse_int_kind!(UInt32, u32),
+        DataType::UInt64 => sparse_int_kind!(UInt64, u64),
+        DataType::Float32 => sparse_float_kind!(Float32, f32),
+        DataType::Float64 => sparse_float_kind!(Float64, f64),
+        _ => None,
+    }
 }
 
 fn eval_fixed_decimal(

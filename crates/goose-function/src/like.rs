@@ -30,6 +30,7 @@ use goose_vector::VectorView;
 
 use crate::error::FunctionError;
 use crate::string::find_literal;
+use crate::string::find_literal_bytes;
 use crate::string::match_text;
 use crate::string::valid_rows;
 
@@ -60,7 +61,7 @@ impl<'a> LiteralPattern<'a> {
             Self::Exact(s) => text == s,
             Self::Prefix(s) => text.starts_with(s),
             Self::Suffix(s) => text.ends_with(s),
-            Self::Contains(s) => text.contains(s),
+            Self::Contains(s) => find_literal(text, s).is_some(),
         }
     }
 
@@ -188,18 +189,120 @@ impl Step {
     }
 }
 
+/// Percent-only multi-literal pattern (`[prefix]%mid_0%...%mid_k%[suffix]`) with zero `_`
+/// wildcards. Because there are no single-char wildcards, checking prefix/suffix first and
+/// greedily finding each interior literal in order via SWAR is exact and linear-time.
+#[derive(Debug, Clone)]
+struct MultiLiteralSpec {
+    prefix: Option<(usize, usize)>,
+    suffix: Option<(usize, usize)>,
+    middles: Arc<[(usize, usize)]>,
+    min_len: usize,
+}
+
+impl MultiLiteralSpec {
+    fn try_parse(pattern: &str, escape: Option<char>) -> Option<Self> {
+        if escape.is_some_and(|c| pattern.contains(c)) || pattern.contains('_') {
+            return None;
+        }
+        let leading_pct = pattern.starts_with('%');
+        let trailing_pct = pattern.ends_with('%');
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        let mut offset = 0usize;
+        for seg in pattern.split('%') {
+            if !seg.is_empty() {
+                parts.push((offset, offset + seg.len()));
+            }
+            offset += seg.len() + 1;
+        }
+        if parts.len() < 2 {
+            return None;
+        }
+        let min_len: usize = parts.iter().map(|&(a, b)| b - a).sum();
+        let prefix = (!leading_pct).then(|| parts.remove(0));
+        let suffix = (!trailing_pct).then(|| parts.pop().unwrap());
+        Some(Self {
+            prefix,
+            suffix,
+            middles: parts.into(),
+            min_len,
+        })
+    }
+
+    #[inline]
+    fn matches_bytes(&self, source: &str, mut bytes: &[u8]) -> bool {
+        if bytes.len() < self.min_len {
+            return false;
+        }
+        let src = source.as_bytes();
+        if let Some((a, b)) = self.prefix {
+            let p = &src[a..b];
+            let Some(rest) = bytes.strip_prefix(p) else {
+                return false;
+            };
+            bytes = rest;
+        }
+        if let Some((a, b)) = self.suffix {
+            let s = &src[a..b];
+            let Some(rest) = bytes.strip_suffix(s) else {
+                return false;
+            };
+            bytes = rest;
+        }
+        for &(a, b) in self.middles.iter() {
+            let m = &src[a..b];
+            let Some(pos) = find_literal_bytes(bytes, m) else {
+                return false;
+            };
+            bytes = &bytes[pos + m.len()..];
+        }
+        true
+    }
+
+    /// Confirms the remainder after the first middle literal was already located at `start`
+    /// inside `bytes` (only called when `self.prefix.is_none()` and `!self.middles.is_empty()`).
+    #[inline]
+    fn confirm_after_first_middle(&self, source: &str, bytes: &[u8], start: usize) -> bool {
+        if bytes.len() < self.min_len {
+            return false;
+        }
+        let src = source.as_bytes();
+        let (a0, b0) = self.middles[0];
+        let mut rest = &bytes[start + (b0 - a0)..];
+        if let Some((a, b)) = self.suffix {
+            let s = &src[a..b];
+            let Some(trimmed) = rest.strip_suffix(s) else {
+                return false;
+            };
+            rest = trimmed;
+        }
+        for &(a, b) in &self.middles[1..] {
+            let m = &src[a..b];
+            let Some(pos) = find_literal_bytes(rest, m) else {
+                return false;
+            };
+            rest = &rest[pos + m.len()..];
+        }
+        true
+    }
+}
+
 enum Pattern<'a> {
     Literal(LiteralPattern<'a>),
+    MultiLiteral(&'a str, MultiLiteralSpec),
     Compiled(&'a str, Arc<[Step]>),
     Streaming(&'a str, Option<char>),
 }
 
 impl<'a> Pattern<'a> {
     fn parse(pattern: &'a str, escape: Option<char>) -> Self {
-        if escape.is_none_or(|c| !pattern.contains(c))
-            && let Some(literal) = LiteralPattern::parse(pattern)
-        {
-            return Self::Literal(literal);
+        if escape.is_none_or(|c| !pattern.contains(c)) {
+            if let Some(literal) = LiteralPattern::parse(pattern) {
+                return Self::Literal(literal);
+            }
+            if let Some(multi) = MultiLiteralSpec::try_parse(pattern, escape) {
+                return Self::MultiLiteral(pattern, multi);
+            }
         }
         Self::Streaming(pattern, escape)
     }
@@ -207,6 +310,7 @@ impl<'a> Pattern<'a> {
     fn matches(&self, text: &str) -> bool {
         match self {
             Self::Literal(literal) => literal.matches(text),
+            Self::MultiLiteral(source, spec) => spec.matches_bytes(source, text.as_bytes()),
             Self::Compiled(source, steps) => {
                 wildcard_match(text, steps.iter().map(|s| s.token(source)), None)
             }
@@ -220,6 +324,9 @@ impl<'a> Pattern<'a> {
     fn confirm(&self, text: &str, start: usize) -> bool {
         match self {
             Self::Literal(LiteralPattern::Contains(_)) => true,
+            Self::MultiLiteral(source, spec) => {
+                spec.confirm_after_first_middle(source, text.as_bytes(), start)
+            }
             Self::Compiled(source, steps) => {
                 wildcard_match(text, steps.iter().map(|s| s.token(source)), Some(start))
             }
@@ -286,21 +393,27 @@ fn slab_hits<'s>(
     }
 }
 
-// SQL literals repeat across batches and dictionaries. Keep just the last
-// bounded literal on each worker; the matcher carries its own wildcard state.
+// SQL literals repeat across batches, dictionaries, and multi-LIKE filters.
+// Keep a bounded multi-slot LRU cache per worker so sibling LIKE predicates
+// do not evict each other and trigger repeated regex compilation.
 fn literal_search(needle: &str) -> Option<std::sync::Arc<regex::bytes::Regex>> {
-    type Search = (String, std::sync::Arc<regex::bytes::Regex>);
+    const CACHE_CAP: usize = 16;
+    type Entry = (String, std::sync::Arc<regex::bytes::Regex>);
     thread_local! {
-        static LAST: std::cell::RefCell<Option<Search>> = const { std::cell::RefCell::new(None) };
+        static CACHE: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    LAST.with_borrow_mut(|last| {
-        if let Some((key, re)) = last
-            && key == needle
-        {
-            return Some(re.clone());
+    CACHE.with_borrow_mut(|entries| {
+        if let Some(pos) = entries.iter().position(|(key, _)| key == needle) {
+            let entry = entries.remove(pos);
+            let re = entry.1.clone();
+            entries.insert(0, entry);
+            return Some(re);
         }
         let re = std::sync::Arc::new(regex::bytes::Regex::new(&regex::escape(needle)).ok()?);
-        *last = Some((needle.to_owned(), re.clone()));
+        if entries.len() >= CACHE_CAP {
+            entries.pop();
+        }
+        entries.insert(0, (needle.to_owned(), re.clone()));
         Some(re)
     })
 }
@@ -367,6 +480,12 @@ impl<'a> LiteralLikeMatcher<'a> {
         }
         let needle = match &pattern {
             Pattern::Literal(LiteralPattern::Contains(lit)) => Some(*lit),
+            Pattern::MultiLiteral(source, spec)
+                if spec.prefix.is_none() && !spec.middles.is_empty() =>
+            {
+                let (a, b) = spec.middles[0];
+                Some(&source[a..b])
+            }
             Pattern::Compiled(source, steps) => match steps.as_ref() {
                 [Step::Many, Step::Literal(a, b), ..] => Some(&source[*a..*b]),
                 _ => None,
@@ -410,6 +529,53 @@ impl<'a> LiteralLikeMatcher<'a> {
             Pattern::Literal(LiteralPattern::Prefix(s)) => match_prefix(flat, s, |_| true),
             Pattern::Literal(LiteralPattern::Exact(s)) => {
                 match_prefix(flat, s, |view| view.len as usize == s.len())
+            }
+            Pattern::MultiLiteral(source, spec) if let Some((a, b)) = spec.prefix => {
+                let first = &source[a..b];
+                let src = source.as_bytes();
+                match_prefix(flat, first, |view| {
+                    let bytes = view.as_bytes(flat.buffers);
+                    if bytes.len() < spec.min_len {
+                        return false;
+                    }
+                    let mut rest = &bytes[first.len()..];
+                    if let Some((sa, sb)) = spec.suffix {
+                        let suf = &src[sa..sb];
+                        let Some(trimmed) = rest.strip_suffix(suf) else {
+                            return false;
+                        };
+                        rest = trimmed;
+                    }
+                    for &(ma, mb) in spec.middles.iter() {
+                        let m = &src[ma..mb];
+                        let Some(pos) = find_literal_bytes(rest, m) else {
+                            return false;
+                        };
+                        rest = &rest[pos + m.len()..];
+                    }
+                    true
+                })
+            }
+            Pattern::MultiLiteral(source, spec) if let Some((sa, sb)) = spec.suffix => {
+                let src = source.as_bytes();
+                let suf = &src[sa..sb];
+                match_views(flat, |view| {
+                    let bytes = view.as_bytes(flat.buffers);
+                    if bytes.len() < spec.min_len {
+                        return false;
+                    }
+                    let Some(mut rest) = bytes.strip_suffix(suf) else {
+                        return false;
+                    };
+                    for &(ma, mb) in spec.middles.iter() {
+                        let m = &src[ma..mb];
+                        let Some(pos) = find_literal_bytes(rest, m) else {
+                            return false;
+                        };
+                        rest = &rest[pos + m.len()..];
+                    }
+                    true
+                })
             }
             Pattern::Compiled(source, steps)
                 if let [Step::Literal(a, b), rest @ ..] = steps.as_ref() =>
@@ -531,6 +697,7 @@ enum OwnedPattern {
     Prefix(usize, usize),
     Suffix(usize, usize),
     Contains(usize, usize),
+    MultiLiteral(MultiLiteralSpec),
     Compiled(Arc<[Step]>),
     Streaming(Option<char>),
 }
@@ -587,6 +754,7 @@ impl CompiledLikeMatcher {
                 let (a, b) = span(pattern, s);
                 make(a, b)
             }
+            Pattern::MultiLiteral(_, spec) => OwnedPattern::MultiLiteral(spec),
             Pattern::Compiled(_, steps) => OwnedPattern::Compiled(steps),
             Pattern::Streaming(_, escape) => OwnedPattern::Streaming(escape),
         };
@@ -605,6 +773,7 @@ impl CompiledLikeMatcher {
             OwnedPattern::Prefix(a, b) => Pattern::Literal(LiteralPattern::Prefix(&s[*a..*b])),
             OwnedPattern::Suffix(a, b) => Pattern::Literal(LiteralPattern::Suffix(&s[*a..*b])),
             OwnedPattern::Contains(a, b) => Pattern::Literal(LiteralPattern::Contains(&s[*a..*b])),
+            OwnedPattern::MultiLiteral(spec) => Pattern::MultiLiteral(s, spec.clone()),
             OwnedPattern::Compiled(steps) => Pattern::Compiled(s, steps.clone()),
             OwnedPattern::Streaming(escape) => Pattern::Streaming(s, *escape),
         };

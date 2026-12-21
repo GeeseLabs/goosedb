@@ -354,9 +354,37 @@ impl<'a> SubqueryJoin<'a> {
         };
         let build_keys_compiled =
             CompiledKeys::new(on.iter().map(|(_, r)| r.clone()).collect(), &right.schema);
+        let exists_only_single_key =
+            kind == JoinType::LeftMark && residual.is_none() && on.len() == 1;
         let build = pool
             .map(on.len(), drivers, |i| {
-                build_keys_compiled.eval_one(i, right).map(|v| v.to_flat())
+                build_keys_compiled.eval_one(i, right).map(|v| {
+                    if exists_only_single_key
+                        && let Vector::Dictionary(dict) = &v
+                        && dict.values.len() < right.num_rows
+                    {
+                        // Existence checks only depend on unique referenced dictionary entries;
+                        // avoid flattening duplicate build rows.
+                        let dict_len = dict.values.len();
+                        let mut seen = vec![0u64; dict_len.div_ceil(64)];
+                        let mut used = Vec::new();
+                        for (row, &code) in dict.indices.as_slice().iter().enumerate() {
+                            if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
+                                continue;
+                            }
+                            let c = code as usize;
+                            if c < dict_len {
+                                let bit = 1u64 << (c & 63);
+                                if (seen[c >> 6] & bit) == 0 {
+                                    seen[c >> 6] |= bit;
+                                    used.push(code);
+                                }
+                            }
+                        }
+                        return dict.values.take(&used);
+                    }
+                    v.to_flat()
+                })
             })
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
@@ -377,9 +405,14 @@ impl<'a> SubqueryJoin<'a> {
         } else {
             LookupUse::Rows(&[])
         };
+        let domain_rows = if exists_only_single_key {
+            build[0].len()
+        } else {
+            right.num_rows
+        };
         let (domain, domain_charge) = lookup_for(
             build[..domain_len].to_vec(),
-            right.num_rows,
+            domain_rows,
             drivers,
             memory.clone(),
             None,
@@ -526,9 +559,40 @@ impl<'a> SubqueryJoin<'a> {
         pool.map(pieces.len(), self.drivers, |i| {
             let batch = pieces[i].compact();
             let n = batch.num_rows;
-            let keys = self
-                .probe_keys
-                .eval(&batch)?
+            let raw_keys = self.probe_keys.eval(&batch)?;
+            // Fast path for unfiltered single-key EXISTS on a dictionary probe column:
+            // probe the smaller dictionary values array once instead of flattening `n` rows.
+            if self.kind == JoinType::LeftMark
+                && self.residual.is_none()
+                && self.membership.is_none()
+                && raw_keys.len() == 1
+                && let Vector::Dictionary(dict) = &raw_keys[0]
+                && dict.values.len() < n
+            {
+                let dict_len = dict.values.len();
+                let dict_key = [(*dict.values).clone()];
+                let mut d = KeyScratch::default();
+                let probe = self.domain.probe(&dict_key, dict_len, d.buffers());
+                let mut code_hits = vec![false; dict_len];
+                for (code, slot) in code_hits.iter_mut().enumerate() {
+                    *slot = probe.contains(code);
+                }
+                let mut values = MutableBitmap::with_capacity(n);
+                for (row, &code) in dict.indices.as_slice().iter().enumerate() {
+                    let hit = !dict.nulls.as_ref().is_some_and(|m| !m.is_set(row))
+                        && code_hits[code as usize];
+                    values.push(hit);
+                }
+                let mut columns = batch.columns;
+                columns.push(Vector::Flat(FlatVector::Boolean {
+                    values: values.freeze(),
+                    nulls: None,
+                    len: n,
+                }));
+                return RowVector::new_with_rows(self.schema.clone(), columns, n)
+                    .map_err(ExecError::from_vector);
+            }
+            let keys = raw_keys
                 .into_iter()
                 .map(|v| v.to_flat())
                 .collect::<Vec<_>>();
