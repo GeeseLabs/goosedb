@@ -35,6 +35,7 @@ use super::filter::expr_only_uses_schema;
 use super::filter::select_prefetch_columns;
 use super::metadata::row_group_rows;
 use super::morsel;
+use super::page_index::IndexFile;
 use super::page_index::PageIndexProbeState;
 use super::parallel_row_group_threshold;
 use super::requested_columns;
@@ -698,13 +699,11 @@ impl ParquetTableSource {
                 rg_rows.div_ceil(stride)
             };
             let slot_id_opt = if plan.file_prefetch && pages.is_none() && num_morsels_in_rg > 0 {
-                let rg_plan = build_rg_prefetch_plan(
-                    cf,
+                let rg_plan = IndexFile::from(cf).build_rg_prefetch_plan(
                     rg_meta,
                     rg_rows,
                     num_morsels_in_rg,
                     plan.projection,
-                    plan.file_schema,
                     plan.runtime_filters,
                     plan.scan_filters,
                     plan.filter_feedback,
@@ -816,75 +815,87 @@ fn scan_chunk_columns(
     columns
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Prefetch planning computes stage selectivity across row-group metadata and projection"
-)]
-fn build_rg_prefetch_plan(
-    cf: &CachedParquetFile,
-    rg_meta: &RowGroupMetaData,
-    rg_rows: usize,
-    num_morsels_in_rg: usize,
-    proj_indices: &[usize],
-    physical_schema: &Schema,
-    runtime_filters: &[RuntimeFilter],
-    scan_filters: &[Expr],
-    filter_feedback: Option<&Arc<AdaptiveFilterFeedback>>,
-    coalesce: crate::object_store::CoalesceOptions,
-) -> exn::Result<RgPrefetchPlan, IoError> {
-    let stages = collect_early_stages(
-        proj_indices,
-        physical_schema,
-        rg_meta,
-        Some(cf.metadata.file_metadata()),
-        runtime_filters,
-        scan_filters,
-    );
-    let prefetch_col_idxs = select_prefetch_columns(proj_indices, &stages, rg_rows);
-    // A filter column whose dictionary is probed first is read only after that probe.
-    let dict_first = |column: usize| {
-        stages.iter().any(|stage| stage.col_idx == column)
-            && morsel::dictionary_first_range(
-                rg_meta.column(column),
-                &physical_schema.field(column).data_type,
-                cf.file_size,
-                coalesce,
-            )
-            .is_some()
-    };
-    let mut all_cols = Vec::with_capacity(stages.len() + proj_indices.len());
-    for column in stages
-        .iter()
-        .map(|stage| stage.col_idx)
-        .chain(proj_indices.iter().copied())
-    {
-        if !all_cols.contains(&column) {
-            all_cols.push(column);
-        }
-    }
-    let (dict_first_cols, rest): (Vec<_>, Vec<_>) =
-        all_cols.into_iter().partition(|&c| dict_first(c));
-    let (cols, deferred_cols): (Vec<_>, Vec<_>) = rest
-        .into_iter()
-        .partition(|column| prefetch_col_idxs.contains(column));
-    let mut plan = RgPrefetchPlan::from_column_indices(
-        cf.key.clone(),
-        cf.file_size,
-        rg_meta,
-        cols,
-        num_morsels_in_rg,
-    )?;
-    if let Some(feedback) = filter_feedback {
-        plan.deferred_cols = RgPrefetchPlan::column_ranges(rg_meta, deferred_cols)?;
-        plan.dict_first_cols = RgPrefetchPlan::column_ranges(rg_meta, dict_first_cols)?;
-        plan.stage_static_sels = stages
+impl IndexFile<'_> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Prefetch planning computes stage selectivity across row-group metadata and projection"
+    )]
+    pub(crate) fn build_rg_prefetch_plan(
+        &self,
+        rg_meta: &RowGroupMetaData,
+        rg_rows: usize,
+        num_morsels_in_rg: usize,
+        proj_indices: &[usize],
+        runtime_filters: &[RuntimeFilter],
+        scan_filters: &[Expr],
+        filter_feedback: Option<&Arc<AdaptiveFilterFeedback>>,
+        coalesce: crate::object_store::CoalesceOptions,
+    ) -> exn::Result<RgPrefetchPlan, IoError> {
+        let stages = collect_early_stages(
+            proj_indices,
+            self.file_schema,
+            rg_meta,
+            Some(self.metadata.file_metadata()),
+            runtime_filters,
+            scan_filters,
+        );
+        let prefetch_col_idxs = select_prefetch_columns(proj_indices, &stages, rg_rows);
+        // A filter column whose dictionary is probed first is read only after that probe.
+        let dict_first = |column: usize| {
+            stages.iter().any(|stage| stage.col_idx == column)
+                && morsel::dictionary_first_range(
+                    rg_meta.column(column),
+                    &self.file_schema.field(column).data_type,
+                    self.file_size,
+                    coalesce,
+                )
+                .is_some()
+        };
+        let mut all_cols = Vec::with_capacity(stages.len() + proj_indices.len());
+        for column in stages
             .iter()
-            .map(|stage| (stage.col_idx, stage.est_selectivity))
-            .collect();
-        plan.rg_rows = rg_rows;
-        plan.filter_feedback = Some(Arc::clone(feedback));
+            .map(|stage| stage.col_idx)
+            .chain(proj_indices.iter().copied())
+        {
+            if !all_cols.contains(&column) {
+                all_cols.push(column);
+            }
+        }
+        let (dict_first_cols, rest): (Vec<_>, Vec<_>) =
+            all_cols.into_iter().partition(|&c| dict_first(c));
+        // Even a nonempty result may need only a few pages. Defer indexed
+        // payloads with the other cold columns so feedback can promote them
+        // if successive groups consistently produce matches.
+        let sparse = stages
+            .iter()
+            .map(|stage| stage.est_selectivity)
+            .product::<f64>()
+            < 1.0 / 16.0;
+        let (cols, deferred_cols): (Vec<_>, Vec<_>) = rest.into_iter().partition(|&col| {
+            prefetch_col_idxs.contains(&col)
+                && (!sparse
+                    || stages.iter().any(|stage| stage.col_idx == col)
+                    || rg_meta.column(col).offset_index_range().is_none())
+        });
+        let mut plan = RgPrefetchPlan::from_column_indices(
+            self.key.to_owned(),
+            self.file_size,
+            rg_meta,
+            cols,
+            num_morsels_in_rg,
+        )?;
+        if let Some(feedback) = filter_feedback {
+            plan.deferred_cols = RgPrefetchPlan::column_ranges(rg_meta, deferred_cols)?;
+            plan.dict_first_cols = RgPrefetchPlan::column_ranges(rg_meta, dict_first_cols)?;
+            plan.stage_static_sels = stages
+                .iter()
+                .map(|stage| (stage.col_idx, stage.est_selectivity))
+                .collect();
+            plan.rg_rows = rg_rows;
+            plan.filter_feedback = Some(Arc::clone(feedback));
+        }
+        Ok(plan)
     }
-    Ok(plan)
 }
 
 fn make_os_morsel_ctx(
