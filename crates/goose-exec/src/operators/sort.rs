@@ -689,11 +689,16 @@ fn try_sort_multi_batch_direct(
 
     let eff = MorselThreadPool::effective_workers(total_rows, 32, drivers);
     let tie_cmp = |a: u32, b: u32| {
-        let (ba, la) = radix::locate_global_row(a, &batch_offsets, &batch_selections);
-        let (bb, lb) = radix::locate_global_row(b, &batch_offsets, &batch_selections);
+        let (batch_a, la) = radix::locate_global_row(a, &batch_offsets, &batch_selections);
+        let (batch_b, lb) = radix::locate_global_row(b, &batch_offsets, &batch_selections);
         for (i, spec) in sort_exprs.iter().enumerate() {
-            let ord =
-                merge::compare_flat_rows(&batch_keys[ba][i], la, &batch_keys[bb][i], lb, spec);
+            let ord = merge::compare_flat_rows(
+                &batch_keys[batch_a][i],
+                la,
+                &batch_keys[batch_b][i],
+                lb,
+                spec,
+            );
             if !ord.is_eq() {
                 return ord;
             }

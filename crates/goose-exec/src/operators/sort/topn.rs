@@ -542,16 +542,17 @@ fn compare_multi_keys(
     b: u32,
     exprs: &[SortExpr],
 ) -> Ordering {
-    let ba = offsets
+    let batch_a = offsets
         .partition_point(|&off| off <= a as usize)
         .saturating_sub(1);
-    let la = a as usize - offsets[ba];
-    let bb = offsets
+    let la = a as usize - offsets[batch_a];
+    let batch_b = offsets
         .partition_point(|&off| off <= b as usize)
         .saturating_sub(1);
-    let lb = b as usize - offsets[bb];
+    let lb = b as usize - offsets[batch_b];
     for (i, spec) in exprs.iter().enumerate() {
-        let ord = merge::compare_flat_rows(&keys_vec[ba][i], la, &keys_vec[bb][i], lb, spec);
+        let ord =
+            merge::compare_flat_rows(&keys_vec[batch_a][i], la, &keys_vec[batch_b][i], lb, spec);
         if !ord.is_eq() {
             return ord;
         }
