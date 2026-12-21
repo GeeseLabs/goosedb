@@ -236,6 +236,7 @@ pub struct HashJoinTable {
     residual: crate::operators::exchange::PreparedFilter,
     pub right_col_map: Option<Vec<usize>>,
     pub index: Option<Lookup>,
+    pub(super) composite_bloom: Option<filter::CompositeBloomFilter>,
     pub rf_reservation: Mutex<MemoryReservation>,
     pub(super) rf_pool: Option<Arc<MemoryPool>>,
     pub(super) build_key_col: Option<usize>,
@@ -250,6 +251,12 @@ pub struct HashJoinTable {
 }
 
 impl HashJoinTable {
+    /// Returns the local multi-column composite-key Bloom filter if built for this table.
+    #[cfg(feature = "test-utils")]
+    pub fn composite_bloom(&self) -> Option<&filter::CompositeBloomFilter> {
+        self.composite_bloom.as_ref()
+    }
+
     #[cfg(feature = "test-utils")]
     pub fn uses_tuple_store(&self) -> bool {
         self.tuple_store.is_some()

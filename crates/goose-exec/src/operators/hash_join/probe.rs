@@ -631,6 +631,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
     fn probe_salted_block<S: SaltedBlockSource>(
         &mut self,
         src: &S,
+        bloom: Option<&super::filter::CompositeBloomFilter>,
         probe: &mut Vec<u32>,
         build: &mut Vec<u32>,
     ) -> exn::Result<bool, ExecError> {
@@ -644,7 +645,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                     { matches!(JoinType::$kind, JoinType::LeftSemi) },
                     { matches!(JoinType::$kind, JoinType::LeftAnti) },
                     PACKED_BLOCK_SIZE,
-                >(src, probe, build)
+                >(src, bloom, probe, build)
             };
         }
         match self.table.join_type {
@@ -654,7 +655,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
             JoinType::Full => emit_as!(Full),
             JoinType::LeftSemi => emit_as!(LeftSemi),
             JoinType::LeftAnti => emit_as!(LeftAnti),
-            JoinType::RightSemi => self.mark_build_rows_salted::<S, PACKED_BLOCK_SIZE>(src),
+            JoinType::RightSemi => self.mark_build_rows_salted::<S, PACKED_BLOCK_SIZE>(src, bloom),
             _ => unreachable!("cross and subquery joins have dedicated probes"),
         }
     }
@@ -662,6 +663,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
     fn mark_build_rows_salted<S: SaltedBlockSource, const BLOCK: usize>(
         &self,
         src: &S,
+        bloom: Option<&super::filter::CompositeBloomFilter>,
     ) -> exn::Result<bool, ExecError> {
         if self.table.is_right_semi_exhausted() {
             return Ok(false);
@@ -670,8 +672,19 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         let mut keys_buf = [S::Key::default(); BLOCK];
         let mut slots_buf = [usize::MAX; BLOCK];
         let mut words_buf = [0u64; BLOCK];
+        let mut bloom_seen = 0u64;
+        let mut bloom_passed = 0u64;
         let mut run_block = |rows: &[usize]| -> exn::Result<(), ExecError> {
-            load_salted_block::<S, BLOCK>(rows, src, &mut keys_buf, &mut slots_buf, &mut words_buf);
+            let (s, p) = load_salted_block::<S, BLOCK>(
+                rows,
+                src,
+                bloom,
+                &mut keys_buf,
+                &mut slots_buf,
+                &mut words_buf,
+            );
+            bloom_seen += s;
+            bloom_passed += p;
             let overflow = src.overflow_lens();
             for (k, &row) in rows.iter().enumerate() {
                 let word = words_buf[k];
@@ -709,6 +722,9 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                 base += count;
             }
         }
+        if let Some(b) = bloom {
+            b.record_batch(bloom_seen, bloom_passed);
+        }
         Ok(false)
     }
 
@@ -722,12 +738,15 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
     >(
         &mut self,
         src: &S,
+        bloom: Option<&super::filter::CompositeBloomFilter>,
         out_probe: &mut Vec<u32>,
         out_build: &mut Vec<u32>,
     ) -> exn::Result<bool, ExecError> {
         let batch = self.probe;
         let mut identity = batch.selection.is_none();
         let mut rows_buf = [0usize; BLOCK];
+        let mut bloom_seen = 0u64;
+        let mut bloom_passed = 0u64;
         if let Some(sel) = &batch.selection {
             let mut count = 0usize;
             for row in sel.iter_selected() {
@@ -737,6 +756,9 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                     self.process_salted_block::<S, MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
                         &rows_buf[..count],
                         src,
+                        bloom,
+                        &mut bloom_seen,
+                        &mut bloom_passed,
                         out_probe,
                         out_build,
                         &mut identity,
@@ -748,6 +770,9 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                 self.process_salted_block::<S, MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
                     &rows_buf[..count],
                     src,
+                    bloom,
+                    &mut bloom_seen,
+                    &mut bloom_passed,
                     out_probe,
                     out_build,
                     &mut identity,
@@ -763,6 +788,9 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                 self.process_salted_block::<S, MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
                     &rows_buf[..count],
                     src,
+                    bloom,
+                    &mut bloom_seen,
+                    &mut bloom_passed,
                     out_probe,
                     out_build,
                     &mut identity,
@@ -770,10 +798,17 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                 base += count;
             }
         }
+        if let Some(b) = bloom {
+            b.record_batch(bloom_seen, bloom_passed);
+        }
         Ok(identity)
     }
 
     #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Monomorphized 64-row block probe loop keeping bloom stats and output buffers in registers"
+    )]
     fn process_salted_block<
         S: SaltedBlockSource,
         const MARK: bool,
@@ -785,6 +820,9 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         &mut self,
         rows: &[usize],
         src: &S,
+        bloom: Option<&super::filter::CompositeBloomFilter>,
+        bloom_seen: &mut u64,
+        bloom_passed: &mut u64,
         out_probe: &mut Vec<u32>,
         out_build: &mut Vec<u32>,
         identity: &mut bool,
@@ -792,7 +830,16 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         let mut keys_buf = [S::Key::default(); BLOCK];
         let mut slots_buf = [usize::MAX; BLOCK];
         let mut words_buf = [0u64; BLOCK];
-        load_salted_block::<S, BLOCK>(rows, src, &mut keys_buf, &mut slots_buf, &mut words_buf);
+        let (s, p) = load_salted_block::<S, BLOCK>(
+            rows,
+            src,
+            bloom,
+            &mut keys_buf,
+            &mut slots_buf,
+            &mut words_buf,
+        );
+        *bloom_seen += s;
+        *bloom_passed += p;
 
         let overflow = src.overflow_lens();
         // Stage 3: scan contiguous bucket slices for tag-passing probes in exact row order.
@@ -1278,6 +1325,7 @@ impl HashJoinTable {
         let out_probe_indices = &mut scratch.out_probe_indices;
         let out_build_indices = &mut scratch.out_build_indices;
 
+        let active_bloom = self.composite_bloom.as_ref().filter(|b| !b.is_bypassed());
         let matches = if dictionary.is_none() {
             if let (Some((entries, directory, overflow)), Some((values, valid))) =
                 (index.salted_u64_info(), probe.hashed_u64_slices())
@@ -1289,17 +1337,24 @@ impl HashJoinTable {
                     probe: values,
                     valid,
                 };
-                if directory.len() >= SALTED_BLOCK_MIN_BUCKETS
-                    && self.fast_paths.select(FastPath::JoinBlockProbe)
+                if active_bloom.is_some()
+                    || (directory.len() >= SALTED_BLOCK_MIN_BUCKETS
+                        && self.fast_paths.select(FastPath::JoinBlockProbe))
                 {
-                    emitter.probe_salted_block(&salted, out_probe_indices, out_build_indices)
+                    emitter.probe_salted_block(
+                        &salted,
+                        active_bloom,
+                        out_probe_indices,
+                        out_build_indices,
+                    )
                 } else {
                     emitter.probe_matches(&salted, out_probe_indices, out_build_indices)
                 }
             } else if let (Some((entries, directory, overflow)), Some((values, valid))) =
                 (index.salted_u128_info(), probe.hashed_u128_slices())
-                && directory.len() >= SALTED_BLOCK_MIN_BUCKETS
-                && self.fast_paths.select(FastPath::JoinBlockProbe)
+                && (active_bloom.is_some()
+                    || (directory.len() >= SALTED_BLOCK_MIN_BUCKETS
+                        && self.fast_paths.select(FastPath::JoinBlockProbe)))
             {
                 let wide = PackedU128Rows {
                     entries,
@@ -1308,13 +1363,19 @@ impl HashJoinTable {
                     probe: values,
                     valid,
                 };
-                emitter.probe_salted_block(&wide, out_probe_indices, out_build_indices)
+                emitter.probe_salted_block(
+                    &wide,
+                    active_bloom,
+                    out_probe_indices,
+                    out_build_indices,
+                )
             } else if let (
                 Some((entries, directory, overflow, build_keys, null_eq)),
                 Some((probe_hashes, probe_flat_keys, valid)),
             ) = (index.salted_generic_info(), probe.hashed_generic_slices())
-                && directory.len() >= SALTED_BLOCK_MIN_BUCKETS
-                && self.fast_paths.select(FastPath::JoinBlockProbe)
+                && (active_bloom.is_some()
+                    || (directory.len() >= SALTED_BLOCK_MIN_BUCKETS
+                        && self.fast_paths.select(FastPath::JoinBlockProbe)))
             {
                 if null_eq.is_empty()
                     && let (
@@ -1345,7 +1406,7 @@ impl HashJoinTable {
                         build_bufs: build_bufs.as_slice(),
                         valid,
                     };
-                    emitter.probe_salted_block(&utf8, out_probe_indices, out_build_indices)
+                    emitter.probe_salted_block(&utf8, None, out_probe_indices, out_build_indices)
                 } else {
                     let generic = GenericSaltedRows {
                         entries,
@@ -1357,7 +1418,12 @@ impl HashJoinTable {
                         null_equals_null: null_eq,
                         valid,
                     };
-                    emitter.probe_salted_block(&generic, out_probe_indices, out_build_indices)
+                    emitter.probe_salted_block(
+                        &generic,
+                        active_bloom,
+                        out_probe_indices,
+                        out_build_indices,
+                    )
                 }
             } else {
                 emitter.probe_matches(
@@ -1986,37 +2052,80 @@ impl HashJoinTable {
 fn load_salted_block<S: SaltedBlockSource, const BLOCK: usize>(
     rows: &[usize],
     src: &S,
+    bloom: Option<&super::filter::CompositeBloomFilter>,
     keys_buf: &mut [S::Key; BLOCK],
     slots_buf: &mut [usize; BLOCK],
     words_buf: &mut [u64; BLOCK],
-) {
+) -> (u64, u64) {
     let count = rows.len();
     let dir = src.directory();
     let mask = dir.len() - 1;
     let mut tags_buf = [0u16; BLOCK];
+    let mut seen = 0u64;
+    let mut passed = 0u64;
 
-    if let Some(valid) = src.valid() {
-        for k in 0..count {
-            let row = rows[k];
-            if valid.is_set(row) {
-                let (key, h) = src.probe_key_and_hash(row);
+    match (bloom, src.valid()) {
+        (None, Some(valid)) => {
+            for k in 0..count {
+                let row = rows[k];
+                if valid.is_set(row) {
+                    let (key, h) = src.probe_key_and_hash(row);
+                    let sh = mix_directory_hash(h);
+                    keys_buf[k] = key;
+                    slots_buf[k] = sh as usize & mask;
+                    tags_buf[k] = salted_tag(sh);
+                } else {
+                    slots_buf[k] = usize::MAX;
+                }
+                words_buf[k] = 0;
+            }
+        }
+        (None, None) => {
+            for k in 0..count {
+                let (key, h) = src.probe_key_and_hash(rows[k]);
                 let sh = mix_directory_hash(h);
                 keys_buf[k] = key;
                 slots_buf[k] = sh as usize & mask;
                 tags_buf[k] = salted_tag(sh);
-            } else {
-                slots_buf[k] = usize::MAX;
+                words_buf[k] = 0;
             }
-            words_buf[k] = 0;
         }
-    } else {
-        for k in 0..count {
-            let (key, h) = src.probe_key_and_hash(rows[k]);
-            let sh = mix_directory_hash(h);
-            keys_buf[k] = key;
-            slots_buf[k] = sh as usize & mask;
-            tags_buf[k] = salted_tag(sh);
-            words_buf[k] = 0;
+        (Some(bf), Some(valid)) => {
+            for k in 0..count {
+                let row = rows[k];
+                if valid.is_set(row) {
+                    let (key, h) = src.probe_key_and_hash(row);
+                    seen += 1;
+                    if bf.might_contain_hash(h) {
+                        passed += 1;
+                        let sh = mix_directory_hash(h);
+                        keys_buf[k] = key;
+                        slots_buf[k] = sh as usize & mask;
+                        tags_buf[k] = salted_tag(sh);
+                    } else {
+                        slots_buf[k] = usize::MAX;
+                    }
+                } else {
+                    slots_buf[k] = usize::MAX;
+                }
+                words_buf[k] = 0;
+            }
+        }
+        (Some(bf), None) => {
+            for k in 0..count {
+                let (key, h) = src.probe_key_and_hash(rows[k]);
+                seen += 1;
+                if bf.might_contain_hash(h) {
+                    passed += 1;
+                    let sh = mix_directory_hash(h);
+                    keys_buf[k] = key;
+                    slots_buf[k] = sh as usize & mask;
+                    tags_buf[k] = salted_tag(sh);
+                } else {
+                    slots_buf[k] = usize::MAX;
+                }
+                words_buf[k] = 0;
+            }
         }
     }
 
@@ -2030,6 +2139,7 @@ fn load_salted_block<S: SaltedBlockSource, const BLOCK: usize>(
             }
         }
     }
+    (seen, passed)
 }
 
 fn mark_salted_batched<S: SaltedBlockSource, const BLOCK: usize>(
@@ -2073,7 +2183,14 @@ fn mark_salted_block<S: SaltedBlockSource, const BLOCK: usize>(
     let mut keys_buf = [S::Key::default(); BLOCK];
     let mut slots_buf = [usize::MAX; BLOCK];
     let mut words_buf = [0u64; BLOCK];
-    load_salted_block::<S, BLOCK>(rows, src, &mut keys_buf, &mut slots_buf, &mut words_buf);
+    load_salted_block::<S, BLOCK>(
+        rows,
+        src,
+        None,
+        &mut keys_buf,
+        &mut slots_buf,
+        &mut words_buf,
+    );
 
     let overflow = src.overflow_lens();
     for (k, &row) in rows.iter().enumerate() {

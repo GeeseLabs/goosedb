@@ -761,3 +761,149 @@ impl HashJoinTable {
         }
     }
 }
+
+/// Minimum multi-column build rows before constructing a local composite-key Bloom filter.
+/// Smaller builds already fit in L2 cache so probing the salted directory directly is faster.
+pub(crate) const COMPOSITE_BLOOM_MIN_ROWS: usize = 1_024;
+/// Upper bound on local composite-key Bloom filter memory (`8 MiB`) to keep it L3-resident.
+const COMPOSITE_BLOOM_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Orthogonal SplitMix64 seed separating Bloom block/mask bits from directory & radix bits.
+const COMPOSITE_BLOOM_SEED: u64 = 0xd6e8_feb8_6659_fd93;
+/// Number of probe rows evaluated before the adaptive low-selectivity bypass can trip.
+pub const COMPOSITE_BLOOM_WARMUP_ROWS: u64 = 16_384;
+
+/// Local multi-column composite-key split-block Bloom pre-filter attached to a
+/// [`HashJoinTable`] for equijoins with `>= 2` keys.
+///
+/// Rejects non-matching composite probe keys in a single 64-bit word check before touching
+/// the DRAM-resident hash directory, and automatically bypasses itself after warmup when
+/// observed rejection rate falls below `25%` (`pass_rate > 75%`) so high-match joins pay
+/// zero steady-state overhead.
+pub struct CompositeBloomFilter {
+    words: Vec<u64>,
+    mask: usize,
+    probes_seen: AtomicU64,
+    probes_passed: AtomicU64,
+    bypassed: AtomicBool,
+}
+
+impl CompositeBloomFilter {
+    /// Builds a composite Bloom filter directly from an array of 64-bit composite key hashes.
+    #[cfg(feature = "test-utils")]
+    pub fn from_hashes(hashes: &[u64]) -> Self {
+        let num_blocks =
+            Self::block_count_for(hashes.len().max(1), COMPOSITE_BLOOM_MAX_BYTES).unwrap_or(64);
+        let mask = num_blocks - 1;
+        let mut words = vec![0u64; num_blocks];
+        for &h in hashes {
+            let mh = crate::primitives::hash::hash_mix64(h, COMPOSITE_BLOOM_SEED);
+            let idx = (mh as usize) & mask;
+            words[idx] |= probe_mask_for_hash(mh.rotate_right(32));
+        }
+        Self {
+            words,
+            mask,
+            probes_seen: AtomicU64::new(0),
+            probes_passed: AtomicU64::new(0),
+            bypassed: AtomicBool::new(false),
+        }
+    }
+
+    fn block_count_for(entries: usize, budget_bytes: usize) -> Option<usize> {
+        let max_bytes = budget_bytes.min(COMPOSITE_BLOOM_MAX_BYTES);
+        if max_bytes < 64 * size_of::<u64>() {
+            return None;
+        }
+        // Target ~16 bits per entry (entries / 4 blocks of 64 bits -> < 0.5% FP rate),
+        // stepping down to >= 6 bits/entry when bounded by budget.
+        let ideal_blocks = (entries / 4).max(64).next_power_of_two();
+        let max_blocks = (1usize << (max_bytes / size_of::<u64>()).ilog2()).max(64);
+        let blocks = ideal_blocks.min(max_blocks);
+        if blocks.saturating_mul(64) < entries.saturating_mul(6) {
+            return None;
+        }
+        Some(blocks)
+    }
+
+    /// Builds a local composite-key Bloom filter directly from a multi-column salted
+    /// [`Lookup`] table within `budget_bytes`, reserving its exact footprint in `reservation`.
+    pub(crate) fn try_build_from_lookup(
+        index: &Lookup,
+        budget_bytes: usize,
+        drivers: usize,
+        reservation: &mut MemoryReservation,
+    ) -> Option<Self> {
+        let entries = index.composite_salted_entry_count();
+        if entries < COMPOSITE_BLOOM_MIN_ROWS {
+            return None;
+        }
+        let num_blocks = Self::block_count_for(entries, budget_bytes)?;
+        let bytes = num_blocks.saturating_mul(size_of::<u64>());
+        if bytes > budget_bytes || reservation.try_grow(bytes).is_err() {
+            return None;
+        }
+        let mut words = vec![0u64; num_blocks];
+        let mask = num_blocks - 1;
+        if !index.fill_composite_bloom(&mut words, mask, COMPOSITE_BLOOM_SEED, drivers) {
+            reservation.shrink(bytes);
+            return None;
+        }
+        Some(Self {
+            words,
+            mask,
+            probes_seen: AtomicU64::new(0),
+            probes_passed: AtomicU64::new(0),
+            bypassed: AtomicBool::new(false),
+        })
+    }
+
+    /// Returns `true` if `raw_hash` may exist in the build composite key set.
+    #[inline(always)]
+    pub fn might_contain_hash(&self, raw_hash: u64) -> bool {
+        let mh = crate::primitives::hash::hash_mix64(raw_hash, COMPOSITE_BLOOM_SEED);
+        let idx = (mh as usize) & self.mask;
+        let bits = probe_mask_for_hash(mh.rotate_right(32));
+        (self.words[idx] & bits) == bits
+    }
+
+    /// Returns `true` once the adaptive circuit-breaker has bypassed this Bloom filter due
+    /// to low filtering benefit (`< 25%` rejection after warmup).
+    #[inline(always)]
+    pub fn is_bypassed(&self) -> bool {
+        self.bypassed.load(Ordering::Relaxed)
+    }
+
+    /// Records batch-level probe statistics and trips the bypass circuit-breaker when
+    /// observed pass rate exceeds `75%` after `COMPOSITE_BLOOM_WARMUP_ROWS`.
+    #[inline]
+    pub fn record_batch(&self, seen: u64, passed: u64) {
+        if seen == 0 || self.is_bypassed() {
+            return;
+        }
+        let total_seen = self.probes_seen.fetch_add(seen, Ordering::Relaxed) + seen;
+        let total_passed = self.probes_passed.fetch_add(passed, Ordering::Relaxed) + passed;
+        if total_seen >= COMPOSITE_BLOOM_WARMUP_ROWS
+            && total_passed.saturating_mul(4) > total_seen.saturating_mul(3)
+        {
+            self.bypassed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Total probe rows evaluated against this Bloom filter before any bypass.
+    #[cfg(feature = "test-utils")]
+    pub fn probes_seen(&self) -> u64 {
+        self.probes_seen.load(Ordering::Relaxed)
+    }
+
+    /// Total probe rows that passed this Bloom filter before any bypass.
+    #[cfg(feature = "test-utils")]
+    pub fn probes_passed(&self) -> u64 {
+        self.probes_passed.load(Ordering::Relaxed)
+    }
+
+    /// Heap bytes allocated by this Bloom filter's word array.
+    #[cfg(feature = "test-utils")]
+    pub fn allocated_bytes(&self) -> usize {
+        self.words.len().saturating_mul(size_of::<u64>())
+    }
+}
