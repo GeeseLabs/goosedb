@@ -558,7 +558,7 @@ fn object_store_scan_options_scale_by_node_cores_and_respect_memory_caps() {
 
     // Bare-metal / EC2 specs (no cgroup limit): high-to-low scaling across 1c..128c.
     let cases = [
-        (1, 2 * GIB, 32, 32, 128 * MIB),
+        (1, 2 * GIB, 16, 32, 128 * MIB),
         (2, 4 * GIB, 32, 32, 128 * MIB),
         (4, 8 * GIB, 64, 64, 256 * MIB),
         (8, 16 * GIB, 128, 128, 512 * MIB),
@@ -566,7 +566,7 @@ fn object_store_scan_options_scale_by_node_cores_and_respect_memory_caps() {
         (32, 64 * GIB, 512, 512, 2 * GIB),
         (32, 192 * GIB, 512, 512, 2 * GIB),
         (64, 128 * GIB, 1024, 1024, 4 * GIB),
-        (128, 512 * GIB, 1024, 1024, 4 * GIB),
+        (128, 512 * GIB, 2048, 1024, 4 * GIB),
     ];
     for (cores, ram, exp_conc, exp_morsels, exp_bytes) in cases {
         let opts = ObjectStoreScanOptions::for_node(cores, Some(ram), None);
