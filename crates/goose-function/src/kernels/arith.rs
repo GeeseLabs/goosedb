@@ -166,13 +166,40 @@ fn decimal_coefficients<'a>(
     Ok(Coefficients::from_vector(flat))
 }
 
-/// Evaluate a non-NULL broadcast against each dictionary entry once and reuse the
-/// codes. An entry may be unreferenced. If any entry fails (for example a zero
-/// divisor or an overflow), returns `None` so the caller evaluates only the
-/// referenced rows and reports exactly the errors that those rows produce.
+/// Evaluate a dictionary-encoded binary arithmetic operation directly on the smaller
+/// dictionary values array and reuse the existing codes:
+/// - `Dictionary op Constant` / `Constant op Dictionary`
+/// - `Dictionary op Dictionary` sharing the identical code array (`indices.as_ptr()` and identical
+///   dictionary entry count, e.g. `(d + 1) * (d - 2)`).
+///
+/// An entry may be unreferenced. If any entry fails (for example a zero divisor or an
+/// overflow), returns `None` so the caller evaluates only the referenced rows and reports
+/// exactly the errors that those rows produce.
 pub fn eval_dictionary_broadcast(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> Option<Vector> {
-    if !op.is_arithmetic() {
+    if !op.is_arithmetic() && !op.is_bitwise() {
         return None;
+    }
+    if let (Vector::Dictionary(ld), Vector::Dictionary(rd)) = (lhs, rhs) {
+        let entries = ld.values.len();
+        if entries == 0
+            || entries != rd.values.len()
+            || entries >= ld.indices.len()
+            || ld.indices.as_slice().as_ptr() != rd.indices.as_slice().as_ptr()
+        {
+            return None;
+        }
+        let values = eval_binary(&ld.values.to_vector(), op, &rd.values.to_vector()).ok()?;
+        let Vector::Flat(flat) = values else {
+            return None;
+        };
+        if flat.len() != entries {
+            return None;
+        }
+        return Some(Vector::Dictionary(DictionaryVector {
+            indices: ld.indices.clone(),
+            values: Arc::new(flat),
+            nulls: combine_nulls(ld.nulls.as_ref(), rd.nulls.as_ref()),
+        }));
     }
     let (dict, constant, constant_left) = match (lhs, rhs) {
         (Vector::Dictionary(d), Vector::Constant(c)) => (d, c, false),
@@ -1097,34 +1124,498 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         }};
     }
 
-    macro_rules! checked_pairs {
-        ($pairs:expr, $nulls:expr, $out:expr, $method:ident) => {{
-            let mut overflow = false;
+    // 64-lane SIMD-vectorizable two's-complement bitmask overflow accumulation for integer
+    // Add/Sub (avoids scalar `overflowing_add`/`overflowing_sub` `seto` lowering so LLVM
+    // emits full-width vector `vpadd*`/`vpsub*`). Nullable tiles run the identical branchless
+    // hot loop and only inspect `valid` in the cold path when any lane overflowed.
+    macro_rules! simd_int_add_sub_ss {
+        ($a:expr, $b:expr, $nulls:expr, $out:expr, $ty:ty, $signed:expr, $is_add:expr) => {{
+            const SIGN_BIT: $ty = if $signed {
+                <$ty>::MIN
+            } else {
+                (1 as $ty) << (<$ty>::BITS - 1)
+            };
+            let a_s = $a;
+            let b_s = $b;
+            $out.resize(len, 0);
+            let dst = $out.as_mut_slice();
+            let a_chunks = a_s.chunks_exact(64);
+            let b_chunks = b_s.chunks_exact(64);
+            let d_chunks = dst.chunks_exact_mut(64);
+            let a_rem = a_chunks.remainder();
+            let b_rem = b_chunks.remainder();
+            let full = a_chunks.len();
+            for (chunk, ((aa, bb), dd)) in a_chunks.zip(b_chunks).zip(d_chunks).enumerate() {
+                let mut ov_acc: $ty = 0;
+                for ((&a, &b), d) in aa.iter().zip(bb).zip(dd.iter_mut()) {
+                    let s = if $is_add {
+                        a.wrapping_add(b)
+                    } else {
+                        a.wrapping_sub(b)
+                    };
+                    *d = s;
+                    ov_acc |= if $signed {
+                        if $is_add {
+                            (s ^ a) & (s ^ b)
+                        } else {
+                            (a ^ b) & (a ^ s)
+                        }
+                    } else if $is_add {
+                        (a & b) | ((a | b) & !s)
+                    } else {
+                        (!a & b) | ((!a | b) & s)
+                    };
+                }
+                if (ov_acc & SIGN_BIT) != 0 {
+                    if let Some(valid) = $nulls {
+                        let word = valid.get_word(chunk);
+                        for (lane, (&a, &b)) in aa.iter().zip(bb).enumerate() {
+                            if ((word >> lane) & 1) != 0 {
+                                let ov = if $is_add {
+                                    a.overflowing_add(b).1
+                                } else {
+                                    a.overflowing_sub(b).1
+                                };
+                                if ov {
+                                    exn::bail!(VectorError::overflow(
+                                        "Integer arithmetic overflow"
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                    }
+                }
+            }
+            let base = full * 64;
             if let Some(valid) = $nulls {
-                $out.resize(len, 0);
-                let slots = $out.as_mut_slice().iter_mut().zip($pairs);
-                for (i, (slot, (a, b))) in slots.enumerate() {
-                    if valid.is_set(i) {
-                        let (value, failed) = a.$method(b);
-                        *slot = value;
-                        overflow |= failed;
+                for (offset, ((&a, &b), d)) in
+                    a_rem.iter().zip(b_rem).zip(&mut dst[base..]).enumerate()
+                {
+                    if valid.is_set(base + offset) {
+                        let (v, ov) = if $is_add {
+                            a.overflowing_add(b)
+                        } else {
+                            a.overflowing_sub(b)
+                        };
+                        if ov {
+                            exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                        }
+                        *d = v;
                     }
                 }
             } else {
-                $out.extend_exact($pairs.map(|(a, b)| {
-                    let (value, failed) = a.$method(b);
-                    overflow |= failed;
-                    value
-                }));
-            }
-            if overflow {
-                exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                for ((&a, &b), d) in a_rem.iter().zip(b_rem).zip(&mut dst[base..]) {
+                    let (v, ov) = if $is_add {
+                        a.overflowing_add(b)
+                    } else {
+                        a.overflowing_sub(b)
+                    };
+                    if ov {
+                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                    }
+                    *d = v;
+                }
             }
         }};
     }
 
-    // Dispatch broadcasts once and keep operand order for checked and
-    // noncommutative operations. Only the varying operand needs a slice.
+    macro_rules! simd_int_add_sub_sc {
+        ($a:expr, $c:expr, $nulls:expr, $out:expr, $ty:ty, $signed:expr, $is_add:expr, $const_left:expr) => {{
+            const SIGN_BIT: $ty = if $signed {
+                <$ty>::MIN
+            } else {
+                (1 as $ty) << (<$ty>::BITS - 1)
+            };
+            let a_s = $a;
+            let c_val = $c;
+            $out.resize(len, 0);
+            let dst = $out.as_mut_slice();
+            let a_chunks = a_s.chunks_exact(64);
+            let d_chunks = dst.chunks_exact_mut(64);
+            let a_rem = a_chunks.remainder();
+            let full = a_chunks.len();
+            for (chunk, (aa, dd)) in a_chunks.zip(d_chunks).enumerate() {
+                let mut ov_acc: $ty = 0;
+                for (&a, d) in aa.iter().zip(dd.iter_mut()) {
+                    let (lhs_v, rhs_v) = if $const_left { (c_val, a) } else { (a, c_val) };
+                    let s = if $is_add {
+                        lhs_v.wrapping_add(rhs_v)
+                    } else {
+                        lhs_v.wrapping_sub(rhs_v)
+                    };
+                    *d = s;
+                    ov_acc |= if $signed {
+                        if $is_add {
+                            (s ^ lhs_v) & (s ^ rhs_v)
+                        } else {
+                            (lhs_v ^ rhs_v) & (lhs_v ^ s)
+                        }
+                    } else if $is_add {
+                        (lhs_v & rhs_v) | ((lhs_v | rhs_v) & !s)
+                    } else {
+                        (!lhs_v & rhs_v) | ((!lhs_v | rhs_v) & s)
+                    };
+                }
+                if (ov_acc & SIGN_BIT) != 0 {
+                    if let Some(valid) = $nulls {
+                        let word = valid.get_word(chunk);
+                        for (lane, &a) in aa.iter().enumerate() {
+                            if ((word >> lane) & 1) != 0 {
+                                let (lhs_v, rhs_v) =
+                                    if $const_left { (c_val, a) } else { (a, c_val) };
+                                let ov = if $is_add {
+                                    lhs_v.overflowing_add(rhs_v).1
+                                } else {
+                                    lhs_v.overflowing_sub(rhs_v).1
+                                };
+                                if ov {
+                                    exn::bail!(VectorError::overflow(
+                                        "Integer arithmetic overflow"
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                    }
+                }
+            }
+            let base = full * 64;
+            if let Some(valid) = $nulls {
+                for (offset, (&a, d)) in a_rem.iter().zip(&mut dst[base..]).enumerate() {
+                    if valid.is_set(base + offset) {
+                        let (lhs_v, rhs_v) = if $const_left { (c_val, a) } else { (a, c_val) };
+                        let (v, ov) = if $is_add {
+                            lhs_v.overflowing_add(rhs_v)
+                        } else {
+                            lhs_v.overflowing_sub(rhs_v)
+                        };
+                        if ov {
+                            exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                        }
+                        *d = v;
+                    }
+                }
+            } else {
+                for (&a, d) in a_rem.iter().zip(&mut dst[base..]) {
+                    let (lhs_v, rhs_v) = if $const_left { (c_val, a) } else { (a, c_val) };
+                    let (v, ov) = if $is_add {
+                        lhs_v.overflowing_add(rhs_v)
+                    } else {
+                        lhs_v.overflowing_sub(rhs_v)
+                    };
+                    if ov {
+                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                    }
+                    *d = v;
+                }
+            }
+        }};
+    }
+
+    // 64-lane branchless overflow-flag accumulation for integer Mul.
+    macro_rules! branchless_int_64_ss {
+        ($a:expr, $b:expr, $nulls:expr, $out:expr, $method:ident) => {{
+            let a_s = $a;
+            let b_s = $b;
+            $out.resize(len, 0);
+            let dst = $out.as_mut_slice();
+            let a_chunks = a_s.chunks_exact(64);
+            let b_chunks = b_s.chunks_exact(64);
+            let d_chunks = dst.chunks_exact_mut(64);
+            let a_rem = a_chunks.remainder();
+            let b_rem = b_chunks.remainder();
+            let full = a_chunks.len();
+            if let Some(valid) = $nulls {
+                for (chunk, ((aa, bb), dd)) in a_chunks.zip(b_chunks).zip(d_chunks).enumerate() {
+                    let word = valid.get_word(chunk);
+                    let mut ov_bits = 0u64;
+                    for (lane, ((&a, &b), d)) in aa.iter().zip(bb).zip(dd.iter_mut()).enumerate() {
+                        let (v, ov) = a.$method(b);
+                        *d = v;
+                        ov_bits |= u64::from(ov) << lane;
+                    }
+                    if (ov_bits & word) != 0 {
+                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                    }
+                }
+                let base = full * 64;
+                for (offset, ((&a, &b), d)) in
+                    a_rem.iter().zip(b_rem).zip(&mut dst[base..]).enumerate()
+                {
+                    if valid.is_set(base + offset) {
+                        let (v, ov) = a.$method(b);
+                        if ov {
+                            exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                        }
+                        *d = v;
+                    }
+                }
+            } else {
+                for ((aa, bb), dd) in a_chunks.zip(b_chunks).zip(d_chunks) {
+                    let mut any_ov = 0u8;
+                    for ((&a, &b), d) in aa.iter().zip(bb).zip(dd.iter_mut()) {
+                        let (v, ov) = a.$method(b);
+                        *d = v;
+                        any_ov |= u8::from(ov);
+                    }
+                    if any_ov != 0 {
+                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                    }
+                }
+                let base = full * 64;
+                for ((&a, &b), d) in a_rem.iter().zip(b_rem).zip(&mut dst[base..]) {
+                    let (v, ov) = a.$method(b);
+                    if ov {
+                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                    }
+                    *d = v;
+                }
+            }
+        }};
+    }
+
+    macro_rules! branchless_int_64_sc {
+        ($a:expr, $c:expr, $nulls:expr, $out:expr, $method:ident, $const_left:expr) => {{
+            let a_s = $a;
+            let c_val = $c;
+            $out.resize(len, 0);
+            let dst = $out.as_mut_slice();
+            let a_chunks = a_s.chunks_exact(64);
+            let d_chunks = dst.chunks_exact_mut(64);
+            let a_rem = a_chunks.remainder();
+            let full = a_chunks.len();
+            if let Some(valid) = $nulls {
+                for (chunk, (aa, dd)) in a_chunks.zip(d_chunks).enumerate() {
+                    let word = valid.get_word(chunk);
+                    let mut ov_bits = 0u64;
+                    for (lane, (&a, d)) in aa.iter().zip(dd.iter_mut()).enumerate() {
+                        let (v, ov) = if $const_left {
+                            c_val.$method(a)
+                        } else {
+                            a.$method(c_val)
+                        };
+                        *d = v;
+                        ov_bits |= u64::from(ov) << lane;
+                    }
+                    if (ov_bits & word) != 0 {
+                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                    }
+                }
+                let base = full * 64;
+                for (offset, (&a, d)) in a_rem.iter().zip(&mut dst[base..]).enumerate() {
+                    if valid.is_set(base + offset) {
+                        let (v, ov) = if $const_left {
+                            c_val.$method(a)
+                        } else {
+                            a.$method(c_val)
+                        };
+                        if ov {
+                            exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                        }
+                        *d = v;
+                    }
+                }
+            } else {
+                for (aa, dd) in a_chunks.zip(d_chunks) {
+                    let mut any_ov = 0u8;
+                    for (&a, d) in aa.iter().zip(dd.iter_mut()) {
+                        let (v, ov) = if $const_left {
+                            c_val.$method(a)
+                        } else {
+                            a.$method(c_val)
+                        };
+                        *d = v;
+                        any_ov |= u8::from(ov);
+                    }
+                    if any_ov != 0 {
+                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                    }
+                }
+                let base = full * 64;
+                for (&a, d) in a_rem.iter().zip(&mut dst[base..]) {
+                    let (v, ov) = if $const_left {
+                        c_val.$method(a)
+                    } else {
+                        a.$method(c_val)
+                    };
+                    if ov {
+                        exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
+                    }
+                    *d = v;
+                }
+            }
+        }};
+    }
+
+    macro_rules! integer_arith_lanes {
+        ($kind:ident, $ty:ty, $signed:expr) => {{
+            let mut out = MutableBuffer::<$ty>::with_capacity(len);
+            let nulls = match (&lhs_cast, &rhs_cast) {
+                (Vector::Constant(c), _) => {
+                    let ScalarValue::$kind(left) = *c.value() else {
+                        return Ok(Vector::new_null(target_dt, len));
+                    };
+                    let (right, nulls) = flat_prim_pair!($kind, rhs_cast);
+                    let r_slice = right.as_slice();
+                    match op {
+                        BinaryOp::Add => simd_int_add_sub_sc!(
+                            r_slice,
+                            left,
+                            nulls.as_ref(),
+                            out,
+                            $ty,
+                            $signed,
+                            true,
+                            true
+                        ),
+                        BinaryOp::Sub => simd_int_add_sub_sc!(
+                            r_slice,
+                            left,
+                            nulls.as_ref(),
+                            out,
+                            $ty,
+                            $signed,
+                            false,
+                            true
+                        ),
+                        BinaryOp::Mul => branchless_int_64_sc!(
+                            r_slice,
+                            left,
+                            nulls.as_ref(),
+                            out,
+                            overflowing_mul,
+                            true
+                        ),
+                        BinaryOp::BitAnd => out.extend_exact(r_slice.iter().map(|&r| left & r)),
+                        BinaryOp::BitOr => out.extend_exact(r_slice.iter().map(|&r| left | r)),
+                        BinaryOp::BitXor => out.extend_exact(r_slice.iter().map(|&r| left ^ r)),
+                        _ => {
+                            for (i, &r) in r_slice.iter().enumerate() {
+                                out.push(if nulls.as_ref().is_none_or(|n| n.is_set(i)) {
+                                    checked_integer_op!(op, left, r)
+                                } else {
+                                    0
+                                });
+                            }
+                        }
+                    }
+                    nulls
+                }
+                (_, Vector::Constant(c)) => {
+                    let ScalarValue::$kind(right) = *c.value() else {
+                        return Ok(Vector::new_null(target_dt, len));
+                    };
+                    let (left, nulls) = flat_prim_pair!($kind, lhs_cast);
+                    let l_slice = left.as_slice();
+                    match op {
+                        BinaryOp::Add => simd_int_add_sub_sc!(
+                            l_slice,
+                            right,
+                            nulls.as_ref(),
+                            out,
+                            $ty,
+                            $signed,
+                            true,
+                            false
+                        ),
+                        BinaryOp::Sub => simd_int_add_sub_sc!(
+                            l_slice,
+                            right,
+                            nulls.as_ref(),
+                            out,
+                            $ty,
+                            $signed,
+                            false,
+                            false
+                        ),
+                        BinaryOp::Mul => branchless_int_64_sc!(
+                            l_slice,
+                            right,
+                            nulls.as_ref(),
+                            out,
+                            overflowing_mul,
+                            false
+                        ),
+                        BinaryOp::BitAnd => out.extend_exact(l_slice.iter().map(|&l| l & right)),
+                        BinaryOp::BitOr => out.extend_exact(l_slice.iter().map(|&l| l | right)),
+                        BinaryOp::BitXor => out.extend_exact(l_slice.iter().map(|&l| l ^ right)),
+                        _ => {
+                            for (i, &l) in l_slice.iter().enumerate() {
+                                out.push(if nulls.as_ref().is_none_or(|n| n.is_set(i)) {
+                                    checked_integer_op!(op, l, right)
+                                } else {
+                                    0
+                                });
+                            }
+                        }
+                    }
+                    nulls
+                }
+                _ => {
+                    let (left, left_nulls) = flat_prim_pair!($kind, lhs_cast);
+                    let (right, right_nulls) = flat_prim_pair!($kind, rhs_cast);
+                    let nulls = combine_nulls(left_nulls.as_ref(), right_nulls.as_ref());
+                    let l_slice = left.as_slice();
+                    let r_slice = right.as_slice();
+                    match op {
+                        BinaryOp::Add => simd_int_add_sub_ss!(
+                            l_slice,
+                            r_slice,
+                            nulls.as_ref(),
+                            out,
+                            $ty,
+                            $signed,
+                            true
+                        ),
+                        BinaryOp::Sub => simd_int_add_sub_ss!(
+                            l_slice,
+                            r_slice,
+                            nulls.as_ref(),
+                            out,
+                            $ty,
+                            $signed,
+                            false
+                        ),
+                        BinaryOp::Mul => branchless_int_64_ss!(
+                            l_slice,
+                            r_slice,
+                            nulls.as_ref(),
+                            out,
+                            overflowing_mul
+                        ),
+                        BinaryOp::BitAnd => {
+                            out.extend_exact(l_slice.iter().zip(r_slice).map(|(&l, &r)| l & r))
+                        }
+                        BinaryOp::BitOr => {
+                            out.extend_exact(l_slice.iter().zip(r_slice).map(|(&l, &r)| l | r))
+                        }
+                        BinaryOp::BitXor => {
+                            out.extend_exact(l_slice.iter().zip(r_slice).map(|(&l, &r)| l ^ r))
+                        }
+                        _ => {
+                            for (i, (&l, &r)) in l_slice.iter().zip(r_slice).enumerate() {
+                                out.push(if nulls.as_ref().is_none_or(|n| n.is_set(i)) {
+                                    checked_integer_op!(op, l, r)
+                                } else {
+                                    0
+                                });
+                            }
+                        }
+                    }
+                    nulls
+                }
+            };
+            Vector::Flat(FlatVector::$kind {
+                values: out.freeze(),
+                nulls,
+            })
+        }};
+    }
+
+    // Dispatch broadcasts once for floating-point kernels.
     macro_rules! arithmetic_lanes {
         ($kind:ident, $ty:ty, $kernel:ident) => {{
             let mut out = MutableBuffer::<$ty>::with_capacity(len);
@@ -1178,30 +1669,17 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         }};
     }
 
-    macro_rules! integer_lanes {
-        ($pairs:expr, $nulls:expr, $out:expr) => {{
-            match op {
-                BinaryOp::Add => checked_pairs!($pairs, $nulls, $out, overflowing_add),
-                BinaryOp::Sub => checked_pairs!($pairs, $nulls, $out, overflowing_sub),
-                BinaryOp::Mul => checked_pairs!($pairs, $nulls, $out, overflowing_mul),
-                BinaryOp::IntDiv | BinaryOp::Mod => checked_lanes!($pairs, $nulls, $out),
-                _ => unreachable!(),
-            }
-        }};
-    }
-
     macro_rules! float_lanes {
         ($pairs:expr, $nulls:expr, $out:expr) => {{
             match op {
                 BinaryOp::Add => $out.extend_exact($pairs.map(|(a, b)| a + b)),
                 BinaryOp::Sub => $out.extend_exact($pairs.map(|(a, b)| a - b)),
                 BinaryOp::Mul => $out.extend_exact($pairs.map(|(a, b)| a * b)),
-                BinaryOp::Div | BinaryOp::Mod => {
+                BinaryOp::Div => $out.extend_exact($pairs.map(|(a, b)| a / b)),
+                BinaryOp::Mod => {
                     for (i, (a, b)) in $pairs.enumerate() {
                         $out.push(if $nulls.is_some_and(|valid| !valid.is_set(i)) {
                             0.0
-                        } else if op == BinaryOp::Div {
-                            a / b
                         } else {
                             a % b
                         });
@@ -1212,29 +1690,15 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         }};
     }
 
-    macro_rules! checked_lanes {
-        ($pairs:expr, $nulls:expr, $out:expr) => {{
-            for (i, (a, b)) in $pairs.enumerate() {
-                $out.push(if $nulls.is_none_or(|n| n.is_set(i)) {
-                    checked_integer_op!(op, a, b)
-                } else {
-                    0
-                });
-            }
-        }};
-    }
-
     let out = match target_dt {
-        DataType::Int8 => arithmetic_lanes!(Int8, i8, checked_lanes),
-        DataType::Int16 => arithmetic_lanes!(Int16, i16, checked_lanes),
-        DataType::UInt8 => arithmetic_lanes!(UInt8, u8, checked_lanes),
-        DataType::UInt16 => arithmetic_lanes!(UInt16, u16, checked_lanes),
-        DataType::UInt32 => arithmetic_lanes!(UInt32, u32, checked_lanes),
-        DataType::UInt64 => arithmetic_lanes!(UInt64, u64, checked_lanes),
-        DataType::Int32 if op.is_bitwise() => arithmetic_lanes!(Int32, i32, checked_lanes),
-        DataType::Int64 if op.is_bitwise() => arithmetic_lanes!(Int64, i64, checked_lanes),
-        DataType::Int32 => arithmetic_lanes!(Int32, i32, integer_lanes),
-        DataType::Int64 => arithmetic_lanes!(Int64, i64, integer_lanes),
+        DataType::Int8 => integer_arith_lanes!(Int8, i8, true),
+        DataType::Int16 => integer_arith_lanes!(Int16, i16, true),
+        DataType::Int32 => integer_arith_lanes!(Int32, i32, true),
+        DataType::Int64 => integer_arith_lanes!(Int64, i64, true),
+        DataType::UInt8 => integer_arith_lanes!(UInt8, u8, false),
+        DataType::UInt16 => integer_arith_lanes!(UInt16, u16, false),
+        DataType::UInt32 => integer_arith_lanes!(UInt32, u32, false),
+        DataType::UInt64 => integer_arith_lanes!(UInt64, u64, false),
         DataType::Float32 => arithmetic_lanes!(Float32, f32, float_lanes),
         DataType::Float64 => arithmetic_lanes!(Float64, f64, float_lanes),
         DataType::Null => Vector::new_null(DataType::Null, len),
@@ -1445,6 +1909,17 @@ macro_rules! eval_signed_unary {
 }
 
 pub fn eval_unary_neg(vec: &Vector) -> exn::Result<Vector, VectorError> {
+    if let Vector::Dictionary(d) = vec
+        && d.values.len() < d.indices.len()
+        && let Ok(Vector::Flat(flat)) = eval_unary_neg(&d.values.to_vector())
+        && flat.len() == d.values.len()
+    {
+        return Ok(Vector::Dictionary(DictionaryVector {
+            indices: d.indices.clone(),
+            values: Arc::new(flat),
+            nulls: d.nulls.clone(),
+        }));
+    }
     eval_signed_unary!(
         vec,
         op_name: "Negation",
@@ -1460,6 +1935,17 @@ pub fn eval_abs(vec: &Vector) -> exn::Result<Vector, VectorError> {
     if vec.data_type().is_unsigned_integer() {
         return Ok(vec.clone());
     }
+    if let Vector::Dictionary(d) = vec
+        && d.values.len() < d.indices.len()
+        && let Ok(Vector::Flat(flat)) = eval_abs(&d.values.to_vector())
+        && flat.len() == d.values.len()
+    {
+        return Ok(Vector::Dictionary(DictionaryVector {
+            indices: d.indices.clone(),
+            values: Arc::new(flat),
+            nulls: d.nulls.clone(),
+        }));
+    }
     eval_signed_unary!(
         vec,
         op_name: "ABS",
@@ -1474,6 +1960,17 @@ pub fn eval_abs(vec: &Vector) -> exn::Result<Vector, VectorError> {
 pub fn eval_bit_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
     if vec.data_type() == DataType::Null {
         return Ok(vec.clone());
+    }
+    if let Vector::Dictionary(d) = vec
+        && d.values.len() < d.indices.len()
+        && let Ok(Vector::Flat(flat)) = eval_bit_not(&d.values.to_vector())
+        && flat.len() == d.values.len()
+    {
+        return Ok(Vector::Dictionary(DictionaryVector {
+            indices: d.indices.clone(),
+            values: Arc::new(flat),
+            nulls: d.nulls.clone(),
+        }));
     }
     macroweave::splice!(
         Var in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64] {{

@@ -109,11 +109,36 @@ pub(crate) fn build_probe_filters(
                 check_cancelled()?;
                 let key = if let Some(slot) = slot {
                     let column = batch.column(slot);
-                    match batch.selection.as_ref() {
-                        Some(active) if !active.is_all_selected() => {
-                            column.take(&active.to_indices()).to_flat()
+                    if let Vector::Dictionary(dict) = column
+                        && dict.values.len() < batch.active_rows()
+                    {
+                        // Extract only the distinct non-null dictionary entries referenced by
+                        // active rows instead of flattening duplicate rows.
+                        let dict_len = dict.values.len();
+                        let mut seen = vec![0u64; dict_len.div_ceil(64)];
+                        let mut used = Vec::new();
+                        let indices = dict.indices.as_slice();
+                        for row in batch.active_indices() {
+                            if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
+                                continue;
+                            }
+                            let code = indices[row] as usize;
+                            if code < dict_len {
+                                let bit = 1u64 << (code & 63);
+                                if (seen[code >> 6] & bit) == 0 {
+                                    seen[code >> 6] |= bit;
+                                    used.push(code as u32);
+                                }
+                            }
                         }
-                        _ => column.to_flat(),
+                        dict.values.take(&used)
+                    } else {
+                        match batch.selection.as_ref() {
+                            Some(active) if !active.is_all_selected() => {
+                                column.take(&active.to_indices()).to_flat()
+                            }
+                            _ => column.to_flat(),
+                        }
                     }
                 } else {
                     key_program.eval(l, &batch.compact(), None)?.to_flat()

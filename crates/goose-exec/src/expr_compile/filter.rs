@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use goose_function::eval_between_selection;
 use goose_function::eval_cmp_selection_with_active;
@@ -20,6 +22,7 @@ use goose_function::select_boolean;
 use goose_ir::hash::TableMap;
 use goose_vector::MutableBitmap;
 use goose_vector::eval_memory::EvalScratchGuard;
+use parking_lot::RwLock;
 
 use super::dag::Block;
 use super::dag::NodeId;
@@ -38,11 +41,211 @@ pub struct CompiledFilter {
     pub root: FilterId,
 }
 
+#[derive(Debug)]
+struct ArmStats {
+    rows_in: AtomicU64,
+    rows_eliminated: AtomicU64,
+    work_ns: AtomicU64,
+}
+
+impl ArmStats {
+    fn new() -> Self {
+        Self {
+            rows_in: AtomicU64::new(0),
+            rows_eliminated: AtomicU64::new(0),
+            work_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free runtime adaptive ordering state for `Plan::And` / `Plan::Or`.
+///
+/// Only reorders predicates within contiguous `infallible` runs (`runs`), preserving
+/// exact error-ordering semantics around any fallible child predicate. Uses low-frequency
+/// sampling via `GlobalContext::monotonic_ns` to rank arms descending by
+/// `(rows_eliminated / work_ns)`.
+#[derive(Debug)]
+pub(crate) struct AdaptiveOrder {
+    runs: Vec<(usize, usize)>,
+    static_costs: Vec<usize>,
+    order: RwLock<Vec<usize>>,
+    stats: Vec<ArmStats>,
+    eval_count: AtomicU64,
+}
+
+impl AdaptiveOrder {
+    fn build(children: &[FilterId], nodes: &[FilterNode]) -> Option<Arc<Self>> {
+        let len = children.len();
+        if len < 2 {
+            return None;
+        }
+        let mut runs = Vec::new();
+        let mut start = 0usize;
+        while start < len {
+            if !nodes[children[start]].infallible {
+                start += 1;
+                continue;
+            }
+            let mut end = start + 1;
+            while end < len && nodes[children[end]].infallible {
+                end += 1;
+            }
+            if end - start >= 2 {
+                runs.push((start, end));
+            }
+            start = end;
+        }
+        if runs.is_empty() {
+            return None;
+        }
+        let static_costs = children.iter().map(|&cid| nodes[cid].cost).collect();
+        let order = RwLock::new((0..len).collect());
+        let stats = (0..len).map(|_| ArmStats::new()).collect();
+        Some(Arc::new(Self {
+            runs,
+            static_costs,
+            order,
+            stats,
+            eval_count: AtomicU64::new(0),
+        }))
+    }
+
+    fn approx_memory_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.runs.capacity() * size_of::<(usize, usize)>()
+            + self.static_costs.capacity() * size_of::<usize>()
+            + self.order.read().capacity() * size_of::<usize>()
+            + self.stats.capacity() * size_of::<ArmStats>()
+    }
+
+    #[inline]
+    fn begin_eval(&self) -> (u64, bool) {
+        let seq = self.eval_count.fetch_add(1, Ordering::Relaxed);
+        let sample = seq < 8 || (seq & 15) == 0;
+        (seq, sample)
+    }
+
+    #[inline]
+    fn snapshot_order(&self, out: &mut Vec<usize>) {
+        out.clear();
+        let guard = self.order.read();
+        out.extend_from_slice(&guard);
+    }
+
+    #[inline]
+    fn record(&self, arm: usize, rows_in: u64, rows_eliminated: u64, work_ns: u64) {
+        let st = &self.stats[arm];
+        st.rows_in.fetch_add(rows_in, Ordering::Relaxed);
+        st.rows_eliminated
+            .fetch_add(rows_eliminated, Ordering::Relaxed);
+        st.work_ns.fetch_add(work_ns.max(1), Ordering::Relaxed);
+    }
+
+    fn maybe_reorder(&self, seq: u64) {
+        // Aligned with `sample = seq < 8 || (seq & 15) == 0` so warmup, post-warmup,
+        // and periodic re-adaptation + decay all fire deterministically.
+        if !(seq == 3 || seq == 16 || (seq >= 64 && (seq & 63) == 0)) {
+            return;
+        }
+        let Some(mut order_guard) = self.order.try_write() else {
+            return;
+        };
+        let decay = seq >= 64;
+        for &(lo, hi) in &self.runs {
+            // Snapshot per-arm counters once before sorting so concurrent writers cannot
+            // violate strict weak ordering, and partition into three strictly ordered tiers:
+            //   tier 0: `elim > 0` (descending `elim / work_ns`)
+            //   tier 1: `elim == 0 && rows_in > 0` (ascending `work_ns / rows_in`)
+            //   tier 2: `elim == 0 && rows_in == 0` (unsampled, ascending `static_cost`)
+            // Ties break deterministically by `(static_cost, arm)`.
+            #[derive(Clone, Copy)]
+            struct ArmKey {
+                arm: usize,
+                tier: u8,
+                elim: u64,
+                rows_in: u64,
+                work_ns: u64,
+                static_cost: usize,
+            }
+            let mut keys: Vec<ArmKey> = order_guard[lo..hi]
+                .iter()
+                .map(|&arm| {
+                    let st = &self.stats[arm];
+                    let elim = st.rows_eliminated.load(Ordering::Relaxed);
+                    let rows_in = st.rows_in.load(Ordering::Relaxed);
+                    let work_ns = st.work_ns.load(Ordering::Relaxed).max(1);
+                    let tier = if elim > 0 {
+                        0
+                    } else if rows_in > 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    ArmKey {
+                        arm,
+                        tier,
+                        elim,
+                        rows_in,
+                        work_ns,
+                        static_cost: self.static_costs[arm],
+                    }
+                })
+                .collect();
+            keys.sort_by(|a, b| {
+                a.tier
+                    .cmp(&b.tier)
+                    .then_with(|| match a.tier {
+                        0 => {
+                            let lhs = u128::from(a.elim) * u128::from(b.work_ns);
+                            let rhs = u128::from(b.elim) * u128::from(a.work_ns);
+                            rhs.cmp(&lhs)
+                        }
+                        1 => {
+                            let lhs = u128::from(a.work_ns) * u128::from(b.rows_in);
+                            let rhs = u128::from(b.work_ns) * u128::from(a.rows_in);
+                            lhs.cmp(&rhs)
+                        }
+                        _ => std::cmp::Ordering::Equal,
+                    })
+                    .then_with(|| a.static_cost.cmp(&b.static_cost))
+                    .then_with(|| a.arm.cmp(&b.arm))
+            });
+            for (slot, key) in order_guard[lo..hi].iter_mut().zip(keys.iter()) {
+                *slot = key.arm;
+            }
+            if decay {
+                for &arm in &order_guard[lo..hi] {
+                    let st = &self.stats[arm];
+                    let r = st.rows_in.load(Ordering::Relaxed);
+                    let e = st.rows_eliminated.load(Ordering::Relaxed);
+                    let w = st.work_ns.load(Ordering::Relaxed);
+                    st.rows_in.store(r >> 1, Ordering::Relaxed);
+                    st.rows_eliminated.store(e >> 1, Ordering::Relaxed);
+                    st.work_ns.store(w >> 1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn current_order(&self) -> Vec<usize> {
+        self.order.read().clone()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FilterNode {
     pub cost: usize,
     infallible: bool,
     pub plan: Plan,
+    adaptive: Option<Arc<AdaptiveOrder>>,
+}
+
+#[cfg(feature = "test-utils")]
+impl FilterNode {
+    pub fn adaptive_order(&self) -> Option<Vec<usize>> {
+        self.adaptive.as_ref().map(|a| a.current_order())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -394,12 +597,19 @@ impl CompiledFilter {
             + self
                 .nodes
                 .iter()
-                .map(|node| match &node.plan {
-                    Plan::And(ids) | Plan::Or(ids) => ids.capacity() * size_of::<FilterId>(),
-                    Plan::Leaf { source, values, .. } if !Arc::ptr_eq(source, values) => {
-                        values.schedule_bytes()
-                    }
-                    Plan::Leaf { .. } => 0,
+                .map(|node| {
+                    let plan_bytes = match &node.plan {
+                        Plan::And(ids) | Plan::Or(ids) => ids.capacity() * size_of::<FilterId>(),
+                        Plan::Leaf { source, values, .. } if !Arc::ptr_eq(source, values) => {
+                            values.schedule_bytes()
+                        }
+                        Plan::Leaf { .. } => 0,
+                    };
+                    plan_bytes
+                        + node
+                            .adaptive
+                            .as_ref()
+                            .map_or(0, |a| a.approx_memory_bytes())
                 })
                 .sum::<usize>()
     }
@@ -453,11 +663,13 @@ impl CompiledFilter {
             for run in conjuncts.split_mut(|&cid| !nodes[cid].infallible) {
                 run.sort_by_key(|&cid| nodes[cid].cost);
             }
+            let adaptive = AdaptiveOrder::build(&conjuncts, nodes);
             let out = nodes.len();
             nodes.push(FilterNode {
                 plan: Plan::And(conjuncts),
                 infallible,
                 cost: general(node.node_count),
+                adaptive,
             });
             return out;
         }
@@ -472,11 +684,13 @@ impl CompiledFilter {
                     disjuncts.push(Self::build(nodes, scope, index));
                 }
             }
+            let adaptive = AdaptiveOrder::build(&disjuncts, nodes);
             let out = nodes.len();
             nodes.push(FilterNode {
                 plan: Plan::Or(disjuncts),
                 infallible,
                 cost: general(node.node_count),
+                adaptive,
             });
             return out;
         }
@@ -542,6 +756,7 @@ impl CompiledFilter {
                 values,
                 compute_ops,
             },
+            adaptive: None,
         });
         out
     }
@@ -604,11 +819,36 @@ impl CompiledFilter {
         let out = match &self.nodes[filter_id].plan {
             Plan::And(conjuncts) => {
                 let mut rows = active.cloned().unwrap_or_else(|| SelectivityVector::all(n));
-                for &conjunct in conjuncts {
-                    rows = self.eval_node(conjunct, frame, Some(&rows), borrowed)?;
-                    settle_bytes(mark, owned_selection_bytes(&rows, borrowed))?;
-                    if rows.is_empty_selection() {
-                        break;
+                if let Some(adaptive) = &self.nodes[filter_id].adaptive {
+                    let (seq, sample) = adaptive.begin_eval();
+                    let mut order = Vec::with_capacity(conjuncts.len());
+                    adaptive.snapshot_order(&mut order);
+                    let clock = sample.then(goose_ir::GlobalContext::current);
+                    for &arm in &order {
+                        let conjunct = conjuncts[arm];
+                        let before = rows.active_count() as u64;
+                        let t0 = clock.as_ref().map(|c| c.monotonic_ns());
+                        rows = self.eval_node(conjunct, frame, Some(&rows), borrowed)?;
+                        if let (Some(c), Some(start)) = (clock.as_ref(), t0) {
+                            let elapsed = c.monotonic_ns().saturating_sub(start);
+                            let after = rows.active_count() as u64;
+                            adaptive.record(arm, before, before.saturating_sub(after), elapsed);
+                        }
+                        settle_bytes(mark, owned_selection_bytes(&rows, borrowed))?;
+                        if rows.is_empty_selection() {
+                            break;
+                        }
+                    }
+                    if sample {
+                        adaptive.maybe_reorder(seq);
+                    }
+                } else {
+                    for &conjunct in conjuncts {
+                        rows = self.eval_node(conjunct, frame, Some(&rows), borrowed)?;
+                        settle_bytes(mark, owned_selection_bytes(&rows, borrowed))?;
+                        if rows.is_empty_selection() {
+                            break;
+                        }
                     }
                 }
                 rows
@@ -616,23 +856,41 @@ impl CompiledFilter {
             Plan::Or(disjuncts) => {
                 let mut matched: Option<SelectivityVector> = None;
                 let mut remaining = active.cloned().unwrap_or_else(|| SelectivityVector::all(n));
-                for (i, &disjunct) in disjuncts.iter().enumerate() {
+                let adaptive = self.nodes[filter_id].adaptive.as_ref();
+                let mut order = Vec::new();
+                let (seq, sample) = if let Some(a) = adaptive {
+                    a.snapshot_order(&mut order);
+                    a.begin_eval()
+                } else {
+                    (0, false)
+                };
+                let clock = sample.then(goose_ir::GlobalContext::current);
+                let total_arms = disjuncts.len();
+                for pos in 0..total_arms {
                     if remaining.is_empty_selection() {
                         break;
                     }
+                    let arm = order.get(pos).copied().unwrap_or(pos);
+                    let disjunct = disjuncts[arm];
+                    let before = remaining.active_count() as u64;
+                    let t0 = clock.as_ref().map(|c| c.monotonic_ns());
                     let hits = self.eval_node(disjunct, frame, Some(&remaining), borrowed)?;
+                    if let (Some(a), Some(c), Some(start)) = (adaptive, clock.as_ref(), t0) {
+                        let elapsed = c.monotonic_ns().saturating_sub(start);
+                        a.record(arm, before, hits.active_count() as u64, elapsed);
+                    }
                     if hits.is_all_selected() {
                         matched = Some(hits);
                         break;
                     }
                     if hits.is_empty_selection() {
-                        if matched.is_none() && i + 1 == disjuncts.len() {
+                        if matched.is_none() && pos + 1 == total_arms {
                             remaining = hits;
                         } else {
                             drop(hits);
                         }
                     } else {
-                        if i + 1 < disjuncts.len() {
+                        if pos + 1 < total_arms {
                             remaining = selection(bits, || Ok(remaining.difference(&hits)))?;
                         } else {
                             // No later arm needs the old mask.
@@ -652,6 +910,11 @@ impl CompiledFilter {
                         mark,
                         pair_owned_selection_bytes(matched.as_ref(), &remaining, borrowed),
                     )?;
+                }
+                if let Some(a) = adaptive
+                    && sample
+                {
+                    a.maybe_reorder(seq);
                 }
                 match matched {
                     Some(matched) => matched,

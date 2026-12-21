@@ -70,10 +70,11 @@ fn shared_decimal_widening_keeps_selection_and_division_compacts() {
         OperatorMetrics::new_arc(),
     );
     assert!(!op.compiled.get().unwrap().as_ref().unwrap().is_infallible());
-    let out = op.process(batch).unwrap();
-    assert!(out.selection.is_none());
-    assert_eq!(out.num_rows, 1);
-    assert_eq!(out.column(0).get_scalar(0), ScalarValue::Int64(4));
+    let out = op.process(batch.clone()).unwrap();
+    assert_eq!(out.selection, batch.selection);
+    assert_eq!(out.num_rows, 2);
+    assert_eq!(out.active_rows(), 1);
+    assert_eq!(out.column(0).get_scalar(1), ScalarValue::Int64(4));
 
     // Empty and fully deselected batches defer invalid expression errors cleanly.
     let out_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)]));
