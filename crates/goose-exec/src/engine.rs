@@ -260,6 +260,10 @@ pub struct ExecutionContext<'a> {
     pub(crate) staged_sink_outcomes: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
     /// Optional per-query live operator metrics registry for `GOOSE_FLOW_SAMPLE_MS`.
     pub(crate) flow_registry: Option<Arc<crate::flow::FlowRegistry>>,
+    /// Set by downstream order-consuming operators (`Sort` bypass, `OrderedAgg`, outer
+    /// `SortMergeJoin`) so a `SortMergeJoin`-eligible `HashJoin` preserves output ordering even
+    /// under multi-driver wide-memory execution.
+    pub(crate) require_merge_join_order: bool,
 }
 
 impl<'a> ExecutionContext<'a> {
@@ -320,7 +324,14 @@ impl<'a> ExecutionContext<'a> {
             staged_sink_run_id: None,
             staged_sink_outcomes: None,
             flow_registry: None,
+            require_merge_join_order: false,
         }
+    }
+
+    pub(crate) fn with_require_merge_join_order(&self, require: bool) -> Self {
+        let mut cloned = self.clone();
+        cloned.require_merge_join_order = require;
+        cloned
     }
 
     #[inline]
@@ -623,8 +634,9 @@ fn execute_streaming_stage_inner(
         return Ok(run_streaming_pipeline(plan, PipelineSinkKind::Stream(stream), &ctx)?.profile);
     }
     let result = RootBatches::open(plan, &ctx, &mut None)?;
-    let schedule =
-        pipeline::output::drain(&result.rows, plan.produces_ordered_rows(), stream, &ctx)?;
+    let ordered = plan.produces_ordered_rows()
+        && (!plan.order_depends_on_merge_join() || ctx.require_merge_join_order);
+    let schedule = pipeline::output::drain(&result.rows, ordered, stream, &ctx)?;
     let mut profile = result.finish();
     profile.metrics.output_schedule = Some(Box::new(schedule));
     Ok(profile)
@@ -721,18 +733,19 @@ fn execute_uncorrelated_single_build(
         return execute_node_stream(right, ctx, sink_summary);
     }
     let (source, mut steps) = decompose_pipeline(right, ctx, vec![])?;
+    let ordered = right.produces_ordered_rows()
+        && !steps.iter().any(|s| {
+            matches!(
+                s,
+                StreamStep::HashJoinProbe { .. } | StreamStep::CandidateJoin(_)
+            )
+        });
     steps.push(StreamStep::Limit {
-        ordered_input: right.produces_ordered_rows(),
+        ordered_input: ordered,
         op: LimitOp::new(0, Some(2), OperatorMetrics::new_arc()),
         name: "LimitExec (skip=0, fetch=Some(2))".to_string(),
     });
-    let pipe_res = run_decomposed_pipeline(
-        source,
-        steps,
-        right.produces_ordered_rows(),
-        PipelineSinkKind::Collect,
-        ctx,
-    )?;
+    let pipe_res = run_decomposed_pipeline(source, steps, ordered, PipelineSinkKind::Collect, ctx)?;
     let GlobalSinkResult::Batches(batches) = pipe_res.sink_result else {
         unreachable!()
     };
@@ -1424,6 +1437,9 @@ impl RootBatches {
         summary: &mut Option<SinkCommitInfo>,
     ) -> exn::Result<Self, ExecError> {
         if let PhysicalPlan::Sort { input, exprs } = plan {
+            if input.ordered_on(exprs) {
+                return open_ordered_sort_bypass(input, ctx, summary);
+            }
             let metrics = OperatorMetrics::new_arc();
             ctx.register_flow_plan(plan, &metrics);
             let (rows, profile) = run_sort(
@@ -1505,6 +1521,30 @@ fn execute_ordered_sort(
     )
 }
 
+#[inline(never)]
+fn open_ordered_sort_bypass(
+    input: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+    summary: &mut Option<SinkCommitInfo>,
+) -> exn::Result<RootBatches, ExecError> {
+    let ordered_ctx = ctx.with_require_merge_join_order(true);
+    let (rows, profile) = execute_node_stream(input, &ordered_ctx, summary)?;
+    Ok(RootBatches {
+        rows,
+        profile,
+        sort_metrics: None,
+    })
+}
+
+#[inline(never)]
+fn execute_ordered_sort_bypass(
+    input: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
+    let ordered_ctx = ctx.with_require_merge_join_order(true);
+    execute_node_stream(input, &ordered_ctx, &mut None)
+}
+
 fn run_sort(
     input: &PhysicalPlan,
     exprs: &[SortExpr],
@@ -1514,6 +1554,9 @@ fn run_sort(
     rows: std::ops::Range<usize>,
     metrics: Arc<OperatorMetrics>,
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
+    if !stable_ties && rows.start == 0 && rows.end == usize::MAX && input.ordered_on(exprs) {
+        return execute_ordered_sort_bypass(input, ctx);
+    }
     let programs = SortPrograms::new(Arc::new(exprs.to_vec()));
     let schema = Arc::new(input.schema());
     let sink = PipelineSinkKind::Sort(Arc::clone(&schema), programs, Arc::clone(&metrics));

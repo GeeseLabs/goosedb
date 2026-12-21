@@ -1828,6 +1828,19 @@ pub(super) fn build_pipeline_source<'plan>(
             Ok(PipelineSource::replay(batches, schema.clone(), profile))
         }
         PhysicalPlan::AsofJoin { .. } => build_asof_source(plan, ctx),
+        PhysicalPlan::HashJoin { .. } if plan.ie_join_plan().is_some() => {
+            build_ie_join_source(plan, ctx)
+        }
+        PhysicalPlan::HashJoin { .. }
+            if should_use_merge_join(
+                plan,
+                ctx,
+                steps.iter().any(|s| matches!(s, StreamStep::Limit { .. }))
+                    && plan.merge_join_delivered_ordering().is_some(),
+            ) =>
+        {
+            build_merge_join_source(plan, ctx)
+        }
         other => {
             let (batches, child_prof) = match other {
                 PhysicalPlan::HashAgg {
@@ -1992,6 +2005,223 @@ fn build_asof_source(
         rf_meta: Default::default(),
         preserved_metrics: None,
         name: format!("AsofJoinExec ({join_type:?})"),
+        children_profiles: vec![lp, rp],
+    })
+}
+
+fn build_ie_join_source(
+    plan: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<PipelineSource<'static>, ExecError> {
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        join_type,
+        schema,
+        output_projection,
+        ..
+    } = plan
+    else {
+        unreachable!("IEJoin source requires HashJoin")
+    };
+    let ie_plan = plan.ie_join_plan().expect("verified IEJoin plan");
+    let left_sort = ie_plan.left_sort_order();
+    let right_sort = ie_plan.right_sort_order();
+    let (sorted_left, lp) =
+        crate::engine::execute_sort_node_with_spill_output(left, &left_sort, ctx, true)?;
+    let (sorted_right, rp) =
+        crate::engine::execute_sort_node_with_spill_output(right, &right_sort, ctx, true)?;
+    let metrics = OperatorMetrics::new_join();
+    ctx.register_flow_plan(plan, &metrics);
+    let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
+    metrics.add_rows_in(
+        sorted_left
+            .num_rows()
+            .saturating_add(sorted_right.num_rows()) as u64,
+    );
+    metrics.add_batches_in(
+        sorted_left
+            .num_batches()
+            .saturating_add(sorted_right.num_batches()) as u64,
+    );
+
+    let batches = crate::operators::ie_join::execute_ie_join(
+        crate::operators::ie_join::IeJoinExecSpec {
+            plan: ie_plan,
+            sorted_left,
+            sorted_right,
+            left_schema: Arc::new(left.schema()),
+            right_schema: Arc::new(right.schema()),
+            output_schema: Arc::new(schema.clone()),
+            output_projection: output_projection.clone(),
+            join_type: *join_type,
+            batch_size: ctx.config.batch_size,
+            drivers: ctx.config.num_drivers,
+            pool: ctx.memory_pool.clone(),
+            spill: ctx.spill_runtime.clone(),
+            metrics: Arc::clone(&metrics),
+        },
+        &|| ctx.check_cancelled(),
+    )?;
+    metrics.add_rows_out(batches.num_rows() as u64);
+    metrics.add_batches_out(batches.num_batches() as u64);
+    metrics.add_wall_ns(
+        goose_ir::GlobalContext::current()
+            .monotonic_ns()
+            .saturating_sub(start_ns),
+    );
+    Ok(PipelineSource::Materialized {
+        batches,
+        schema: schema.clone(),
+        metrics,
+        profile_kind: crate::ProfileOperatorKind::HashJoin,
+        rf_meta: Default::default(),
+        preserved_metrics: None,
+        name: format!("IEJoinExec ({join_type})"),
+        children_profiles: vec![lp, rp],
+    })
+}
+
+/// Estimates the input byte footprint of a join's build subtree from base catalog statistics.
+fn estimate_subtree_bytes(
+    plan: &PhysicalPlan,
+    catalog: &std::collections::HashMap<String, Arc<dyn TableSource>>,
+) -> Option<u64> {
+    let mut total = 0u64;
+    let mut any = false;
+    plan.visit(&mut |node| {
+        if let PhysicalPlan::Scan { spec } = node
+            && let Some(src) = catalog.get(&spec.table_name)
+            && let Some(bytes) = src.estimated_size_bytes()
+        {
+            total = total.saturating_add(bytes);
+            any = true;
+        }
+    });
+    any.then_some(total)
+}
+
+/// Gates streaming single-stream `SortMergeJoinExec` to net-win scenarios:
+/// 1. Single-driver execution (`num_drivers <= 1`);
+/// 2. A downstream consumer (`Sort` bypass, `OrderedAgg`, `OrderedLimit`, outer `SortMergeJoin`)
+///    consumes the join's preserved output order to eliminate a sort or hash table;
+/// 3. Tight `MemoryPool` where building a full hash table risks spilling (estimated build-table
+///    footprint `> avail / 2`, or pool headroom `< 8 MiB` per driver).
+///
+/// Under multi-driver wide-memory execution with no downstream order consumer, keep parallel
+/// `HashJoin` to preserve multi-core throughput.
+pub(crate) fn should_use_merge_join(
+    plan: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+    downstream_needs_order: bool,
+) -> bool {
+    if plan.compatible_merge_join_order().is_none() {
+        return false;
+    }
+    if ctx.config.num_drivers <= 1 {
+        return true;
+    }
+    if downstream_needs_order || ctx.require_merge_join_order {
+        return true;
+    }
+    if let Some(pool) = ctx.memory_pool.as_ref().filter(|pool| pool.is_bounded()) {
+        let avail = pool.available_bytes();
+        let tight_per_driver = avail < ctx.config.num_drivers.saturating_mul(8 << 20);
+        let build_risks_spill = if let PhysicalPlan::HashJoin {
+            build_side,
+            left,
+            right,
+            ..
+        } = plan
+        {
+            let build_plan = match build_side {
+                crate::planner::BuildSide::Left(_) => left.as_ref(),
+                crate::planner::BuildSide::Right => right.as_ref(),
+            };
+            estimate_subtree_bytes(build_plan, ctx.catalog).is_some_and(|bytes| {
+                usize::try_from(bytes.saturating_mul(2)).unwrap_or(usize::MAX) > avail / 2
+            })
+        } else {
+            false
+        };
+        if tight_per_driver || build_risks_spill {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_merge_join_source(
+    plan: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<PipelineSource<'static>, ExecError> {
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        join_type,
+        filter,
+        schema,
+        output_projection,
+        ..
+    } = plan
+    else {
+        unreachable!("SortMergeJoin source requires HashJoin")
+    };
+    let (left_keys, right_keys, key_orders) = plan
+        .compatible_merge_join_order()
+        .expect("verified SortMergeJoin order");
+    let ordered_ctx = ctx.with_require_merge_join_order(true);
+    let (left_stream, lp) = crate::engine::execute_node_stream(left, &ordered_ctx, &mut None)?;
+    let (right_stream, rp) = crate::engine::execute_node_stream(right, &ordered_ctx, &mut None)?;
+    let metrics = OperatorMetrics::new_join();
+    ctx.register_flow_plan(plan, &metrics);
+    let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
+    metrics.add_rows_in(
+        left_stream
+            .num_rows()
+            .saturating_add(right_stream.num_rows()) as u64,
+    );
+    metrics.add_batches_in(
+        left_stream
+            .num_batches()
+            .saturating_add(right_stream.num_batches()) as u64,
+    );
+
+    let batches = crate::operators::merge_join::execute_merge_join(
+        crate::operators::merge_join::MergeJoinSpec {
+            left: left_stream,
+            right: right_stream,
+            left_keys,
+            right_keys,
+            key_orders,
+            residual: filter.clone(),
+            left_schema: Arc::new(left.schema()),
+            right_schema: Arc::new(right.schema()),
+            output_schema: Arc::new(schema.clone()),
+            output_projection: output_projection.clone(),
+            join_type: *join_type,
+            batch_size: ctx.config.batch_size,
+            pool: ctx.memory_pool.clone(),
+            spill: ctx.spill_runtime.clone(),
+            metrics: Arc::clone(&metrics),
+        },
+        &|| ctx.check_cancelled(),
+    )?;
+    metrics.add_rows_out(batches.num_rows() as u64);
+    metrics.add_batches_out(batches.num_batches() as u64);
+    metrics.add_wall_ns(
+        goose_ir::GlobalContext::current()
+            .monotonic_ns()
+            .saturating_sub(start_ns),
+    );
+    Ok(PipelineSource::Materialized {
+        batches,
+        schema: schema.clone(),
+        metrics,
+        profile_kind: crate::ProfileOperatorKind::HashJoin,
+        rf_meta: Default::default(),
+        preserved_metrics: None,
+        name: format!("SortMergeJoinExec ({join_type})"),
         children_profiles: vec![lp, rp],
     })
 }
