@@ -277,22 +277,12 @@ impl PageIndexCache {
         let requests = columns
             .iter()
             .filter(|col| !cache.data_pages.contains_key(col))
-            .filter_map(|&col| {
-                let range = rg.column(col).offset_index_range()?;
-                Some((col, checked_range(range, file.file_size)?))
-            })
+            .filter_map(|&col| Some((col, offset_range(rg.column(col), file.file_size)?)))
             .collect::<Vec<_>>();
         let ranges = requests.iter().map(|&(_, range)| range).collect::<Vec<_>>();
         let buffers = load(&ranges)?;
         for ((col, _), bytes) in requests.into_iter().zip(buffers) {
-            let decoded = decode_offset_index(&bytes).ok().and_then(|idx| {
-                indexed_pages(
-                    rg.column(col),
-                    idx.page_locations(),
-                    num_rows,
-                    file.file_size,
-                )
-            });
+            let decoded = decode_pages(rg.column(col), &bytes, num_rows, file.file_size);
             cache.data_pages.insert(col, decoded);
         }
 
@@ -313,6 +303,22 @@ impl PageIndexCache {
             .collect::<HashMap<_, _>>();
         Ok(Some(Arc::new(PageScanPlan { rows, columns })))
     }
+}
+
+/// Offset-only reads after exact filtering use the same validation as
+/// the planner. A missing or malformed index leaves the column unpruned.
+pub fn offset_range(meta: &ColumnChunkMetaData, file_len: u64) -> Option<ByteRange> {
+    checked_range(meta.offset_index_range()?, file_len)
+}
+
+pub fn decode_pages(
+    meta: &ColumnChunkMetaData,
+    bytes: &[u8],
+    rows: usize,
+    file_len: u64,
+) -> Option<Arc<[IndexedPage]>> {
+    let idx = decode_offset_index(bytes).ok()?;
+    indexed_pages(meta, idx.page_locations(), rows, file_len)
 }
 
 fn checked_range(range: Range<u64>, file_len: u64) -> Option<ByteRange> {
