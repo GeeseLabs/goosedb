@@ -31,7 +31,6 @@ use super::alloc_empty_buckets;
 use super::filter::IntKeyChunk;
 use super::filter::IntKeySource;
 use super::filter::fill_exact_bitset_chunks;
-use super::hash_bucket_count;
 use super::hash_u64;
 use super::lookup_pack::*;
 use crate::config::FastPath;
@@ -41,6 +40,137 @@ use crate::pool::MorselThreadPool;
 
 /// Default upper cap on direct-mapped integer bucket table bytes when query memory is unbounded.
 pub const DEFAULT_MAX_DIRECT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Decorrelates a 64-bit hash before indexing the local salted directory so keys
+/// pre-partitioned by distributed `Exchange(Hash)` on low bits (`h & (W - 1)`) spread
+/// uniformly across all local buckets and preserve the 16-bit salted Bloom tag selectivity.
+#[inline(always)]
+pub fn mix_directory_hash(h: u64) -> u64 {
+    ((h ^ (h >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_right(32)
+}
+
+/// Computes a non-zero 2-distinct-bit 16-bit salted Bloom tag from the high-entropy
+/// upper 16 bits of a mixed directory hash `sh`.
+///
+/// Multiple colliding keys in the same bucket OR their tags into the 16-bit tag slot of
+/// the 64-bit directory word, allowing unmatched probes to reject empty buckets and >96%
+/// of false collisions via `(dir_tag & probe_tag) != probe_tag` in a single word load.
+#[inline(always)]
+pub fn salted_tag(sh: u64) -> u16 {
+    let hi = (sh >> 48) as u32;
+    let b1 = hi & 15;
+    let b2 = (b1 + 1 + ((((hi >> 4) & 255) * 15) >> 8)) & 15;
+    (1u16 << b1) | (1u16 << b2)
+}
+
+/// Resolves the contiguous entry slice `[start, end)` encoded in a non-zero 64-bit directory
+/// word (`bits 48..64 = tag`, `bits 16..48 = start`, `bits 0..16 = len` or `u16::MAX` escape).
+#[inline(always)]
+pub(crate) fn resolve_bucket_range(
+    word: u64,
+    slot: usize,
+    overflow_lens: &[(u32, u32)],
+) -> (usize, usize) {
+    let start = ((word >> 16) & 0xFFFF_FFFF) as usize;
+    let raw_len = (word & 0xFFFF) as u32;
+    let len = if raw_len < u16::MAX as u32 {
+        raw_len as usize
+    } else {
+        let idx = overflow_lens
+            .binary_search_by_key(&(slot as u32), |&(s, _)| s)
+            .expect("overflow bucket length recorded during salted directory build");
+        overflow_lens[idx].1 as usize
+    };
+    (start, start + len)
+}
+
+/// Compact zero-padding flat entry for `DomainU64` hashed joins (12 bytes).
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct EntryU64 {
+    pub key: u64,
+    pub row_id: u32,
+}
+
+impl EntryU64 {
+    #[inline(always)]
+    pub(crate) const fn new(key: u64, row_id: u32) -> Self {
+        Self { key, row_id }
+    }
+}
+
+/// Compact zero-padding flat entry for `DomainU128` hashed joins (20 bytes).
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct EntryU128 {
+    pub key: u128,
+    pub row_id: u32,
+}
+
+impl EntryU128 {
+    #[inline(always)]
+    pub(crate) const fn new(key: u128, row_id: u32) -> Self {
+        Self { key, row_id }
+    }
+}
+
+/// Compact zero-padding flat entry for `Generic` hashed joins (12 bytes).
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct EntryGeneric {
+    pub hash: u64,
+    pub row_id: u32,
+}
+
+impl EntryGeneric {
+    #[inline(always)]
+    pub(crate) const fn new(hash: u64, row_id: u32) -> Self {
+        Self { hash, row_id }
+    }
+}
+
+/// Compact power-of-two directory slot count for the 64-bit salted-tag directory.
+/// With a 16-bit Bloom tag and contiguous flat bucket entries, 1x next-power-of-two
+/// keeps the 64-bit directory at the same L3 footprint as an untagged 2x u32 array
+/// while still rejecting >96% of false bucket collisions on a single directory load.
+pub(crate) fn salted_bucket_count(rows: usize) -> exn::Result<usize, ExecError> {
+    rows.max(16)
+        .checked_next_power_of_two()
+        .ok_or_else(|| exn::Exn::new(ExecError::overflow("Hash join directory count overflow")))
+}
+
+pub(crate) type SaltedU64Info<'a> = (&'a [EntryU64], &'a [u64], &'a [(u32, u32)]);
+pub(crate) type SaltedU128Info<'a> = (&'a [EntryU128], &'a [u64], &'a [(u32, u32)]);
+pub(crate) type SaltedGenericInfo<'a> = (
+    &'a [EntryGeneric],
+    &'a [u64],
+    &'a [(u32, u32)],
+    &'a [FlatVector],
+    &'a [bool],
+);
+
+/// Bucket-ordered contiguous entry payload backing the chainless salted directory.
+pub(crate) enum SaltedEntries {
+    Empty,
+    U64(Vec<EntryU64>),
+    U128(Vec<EntryU128>),
+    Generic(Vec<EntryGeneric>),
+}
+
+impl SaltedEntries {
+    fn approx_memory_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::U64(v) => v.capacity().saturating_mul(std::mem::size_of::<EntryU64>()),
+            Self::U128(v) => v
+                .capacity()
+                .saturating_mul(std::mem::size_of::<EntryU128>()),
+            Self::Generic(v) => v
+                .capacity()
+                .saturating_mul(std::mem::size_of::<EntryGeneric>()),
+        }
+    }
+}
 
 pub(crate) struct IntBitsetView<'a> {
     pub(crate) min: i64,
@@ -76,6 +206,7 @@ pub enum Storage {
     Generic(Vec<u64>),
 }
 
+#[cfg(feature = "test-utils")]
 impl Storage {
     pub fn bucket(&self, row: usize, slots: usize) -> usize {
         match self {
@@ -98,11 +229,22 @@ pub struct Lookup {
     key_types: Vec<DataType>,
     null_equals_null: Vec<bool>,
     pub storage: Storage,
+    /// Direct-mapped integer bucket array (empty for chainless salted hashed layouts).
     buckets: Vec<u32>,
+    /// Duplicate chain links for non-unique `Storage::Direct` only (empty for hashed layouts).
     pub next: Vec<u32>,
+    /// Chainless 64-bit salted-tag directory for hashed layouts
+    /// (`DomainU64`/`DomainU128`/`Generic`).
+    pub(crate) directory: Vec<u64>,
+    /// Sorted `(slot, exact_len)` overflow table for skewed buckets with >= 65,535 entries.
+    pub(crate) overflow_lens: Vec<(u32, u32)>,
+    /// Contiguous bucket-ordered flat entries referenced by `directory`.
+    pub(crate) entries: SaltedEntries,
     rows: usize,
     matchable_rows: usize,
     unique_single_int: OnceLock<bool>,
+    #[cfg(feature = "test-utils")]
+    legacy_u64_view: OnceLock<(Vec<u64>, Vec<u32>, Vec<u32>)>,
 }
 
 #[derive(Default)]
@@ -219,12 +361,15 @@ pub fn build_direct<T: Copy + Sync + Into<i64>>(
 const MAX_SHARD_WORKERS: usize = 64;
 /// Bucket heads owned by one shard: 256 KiB of `u32`, so a shard's slice stays
 /// resident in a core's L2 cache while its chains are linked.
+#[cfg(feature = "test-utils")]
 const TARGET_SHARD_SLOTS: usize = 65_536;
 /// Bounds the per-worker counts and offsets and the partition write streams.
+#[cfg(feature = "test-utils")]
 pub const MAX_BUILD_SHARDS: usize = 512;
 
 /// At least one shard per worker; more for a large table so each shard's heads
 /// stay cache-resident. Both inputs to `slots / shards` remain powers of two.
+#[cfg(feature = "test-utils")]
 pub fn build_shards(slots: usize, workers: usize) -> usize {
     let desired = slots.div_ceil(TARGET_SHARD_SLOTS).next_power_of_two();
     desired
@@ -235,6 +380,7 @@ pub fn build_shards(slots: usize, workers: usize) -> usize {
 
 /// Partition build rows by bucket range. Each range has a single writer, including for skewed
 /// duplicate keys. Links are stored by original build row and shared with the normal probe path.
+#[cfg(feature = "test-utils")]
 pub fn build_sharded(
     storage: &Storage,
     valid: Option<&Bitmap>,
@@ -316,6 +462,275 @@ pub fn build_sharded(
         buckets.set_len(slots);
     }
     (buckets, next)
+}
+
+/// Salted 64-bit directory slots per shard: 32,768 * 8B = 256 KiB (stays inside L2 cache).
+const TARGET_SALTED_SHARD_SLOTS: usize = 32_768;
+/// Cap salted build shards at 64 so per-worker scatter streams avoid L1 dTLB thrashing.
+const MAX_SALTED_BUILD_SHARDS: usize = 64;
+
+fn salted_build_shards(slots: usize, workers: usize) -> usize {
+    let desired = slots
+        .div_ceil(TARGET_SALTED_SHARD_SLOTS)
+        .next_power_of_two();
+    desired
+        .min(MAX_SALTED_BUILD_SHARDS)
+        .max(workers.next_power_of_two().min(MAX_SALTED_BUILD_SHARDS))
+        .min(slots)
+}
+
+/// Fixed stack chunk size used by both serial and sharded salted directory builders to
+/// avoid row-proportional temporary key/hash heap allocations (`0 B/row` transient heap
+/// in the serial path).
+const SALTED_CHUNK_ROWS: usize = 1024;
+
+/// Fixed per-page item count for sharded partition buckets, bounding per-shard tail slack
+/// without `Vec` capacity-doubling overshoots.
+const SHARD_PAGE_LEN: usize = 64;
+
+/// Builds a chainless 64-bit salted-tag directory and contiguous bucket-ordered entries
+/// on a single thread using only a fixed stack chunk buffer (zero row-proportional
+/// temporary heap allocations, so peak heap equals `directory + entries + overflow_lens`).
+fn build_salted_serial<K: Copy + Default, T: Copy + Default>(
+    rows: usize,
+    slots: usize,
+    valid: Option<&Bitmap>,
+    fill_chunk: impl Fn(usize, &mut [K]),
+    hash_key: impl Fn(K) -> u64,
+    make_entry: impl Fn(usize, K) -> T,
+) -> (Vec<u64>, Vec<(u32, u32)>, Vec<T>) {
+    debug_assert!(slots.is_power_of_two());
+    let mask = slots - 1;
+    let mut directory = vec![0u64; slots];
+    let mut chunk_buf = [K::default(); SALTED_CHUNK_ROWS];
+
+    // Pass 1: count rows per slot and OR-accumulate 16-bit salted tags.
+    let mut start = 0usize;
+    while start < rows {
+        let len = (rows - start).min(SALTED_CHUNK_ROWS);
+        fill_chunk(start, &mut chunk_buf[..len]);
+        for (i, &key) in chunk_buf[..len].iter().enumerate() {
+            let row = start + i;
+            if valid.is_some_and(|v| !v.is_set(row)) {
+                continue;
+            }
+            let sh = mix_directory_hash(hash_key(key));
+            let slot = sh as usize & mask;
+            let tag = salted_tag(sh);
+            directory[slot] = (directory[slot] | (u64::from(tag) << 48)) + 1;
+        }
+        start += len;
+    }
+
+    // Pass 2: exclusive prefix sum into directory words (+ overflow table for >= u16::MAX).
+    let mut offset = 0u32;
+    let mut overflow_lens = Vec::new();
+    for (slot, word) in directory.iter_mut().enumerate() {
+        let w = *word;
+        let cnt = (w & 0xFFFF_FFFF_FFFF) as u32;
+        if cnt == 0 {
+            *word = 0;
+            continue;
+        }
+        let tag_bits = w & (0xFFFF_u64 << 48);
+        let len16 = if cnt >= u16::MAX as u32 {
+            overflow_lens.push((slot as u32, cnt));
+            u16::MAX as u64
+        } else {
+            u64::from(cnt)
+        };
+        let end = offset + cnt;
+        *word = tag_bits | (u64::from(end) << 16) | len16;
+        offset = end;
+    }
+
+    // Pass 3: scatter in reverse chunk/row order so each bucket holds ascending row IDs.
+    let mut entries = vec![T::default(); offset as usize];
+    let mut end = rows;
+    while end > 0 {
+        let chunk_start = end.saturating_sub(SALTED_CHUNK_ROWS);
+        let len = end - chunk_start;
+        fill_chunk(chunk_start, &mut chunk_buf[..len]);
+        for i in (0..len).rev() {
+            let row = chunk_start + i;
+            if valid.is_some_and(|v| !v.is_set(row)) {
+                continue;
+            }
+            let key = chunk_buf[i];
+            let sh = mix_directory_hash(hash_key(key));
+            let slot = sh as usize & mask;
+            directory[slot] -= 1u64 << 16;
+            let pos = ((directory[slot] >> 16) & 0xFFFF_FFFF) as usize;
+            entries[pos] = make_entry(row, key);
+        }
+        end = chunk_start;
+    }
+    (directory, overflow_lens, entries)
+}
+
+/// Naturally aligned per-shard scatter item (avoids cross-cache-line unaligned stores
+/// during the parallel partition scatter phase).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ShardItem<T: Copy> {
+    entry: T,
+    local_slot: u32,
+    tag: u16,
+}
+
+type ShardPages<T> = Vec<Vec<ShardItem<T>>>;
+
+/// Parallel cache-sharded builder for the chainless 64-bit salted-tag directory.
+/// Streams keys in stack-resident chunks, hashes each build row once into fixed-size
+/// per-shard pages (zero row-ordered key/hash copies), and scatters each shard's
+/// 256 KiB `u64` directory slice L2-resident (capped at 64 shards).
+fn build_salted_sharded<K: Copy + Default, T: Copy + Default + Send + Sync>(
+    rows: usize,
+    slots: usize,
+    valid: Option<&Bitmap>,
+    workers: usize,
+    fill_chunk: impl Fn(usize, &mut [K]) + Sync,
+    hash_key: impl Fn(K) -> u64 + Sync,
+    make_entry: impl Fn(usize, K) -> T + Sync,
+) -> (Vec<u64>, Vec<(u32, u32)>, Vec<T>) {
+    debug_assert!(slots.is_power_of_two() && u32::try_from(slots - 1).is_ok());
+    let pool = MorselThreadPool::global();
+    let chunk = rows.div_ceil(workers);
+    let shards = salted_build_shards(slots, workers);
+    let width = slots / shards;
+    let shard_shift = width.trailing_zeros();
+    let local_mask = width - 1;
+    let mask = slots - 1;
+
+    let partition_phase = goose_ir::timeline::phase("partition salted directory");
+    let partitioned: Vec<(Vec<usize>, Vec<ShardPages<T>>)> =
+        pool.map(rows.div_ceil(chunk), workers, |task| {
+            let start = task * chunk;
+            let end = (start + chunk).min(rows);
+            let mut counts = vec![0usize; shards];
+            let mut shard_pages: Vec<ShardPages<T>> = (0..shards).map(|_| Vec::new()).collect();
+            let mut chunk_buf = [K::default(); SALTED_CHUNK_ROWS];
+            let mut cur = start;
+            while cur < end {
+                let len = (end - cur).min(SALTED_CHUNK_ROWS);
+                fill_chunk(cur, &mut chunk_buf[..len]);
+                for (i, &key) in chunk_buf[..len].iter().enumerate() {
+                    let row = cur + i;
+                    if valid.is_some_and(|bm| !bm.is_set(row)) {
+                        continue;
+                    }
+                    let sh = mix_directory_hash(hash_key(key));
+                    let bucket = sh as usize & mask;
+                    let shard = bucket >> shard_shift;
+                    let pages = &mut shard_pages[shard];
+                    if pages.last().is_none_or(|p| p.len() == SHARD_PAGE_LEN) {
+                        pages.push(Vec::with_capacity(SHARD_PAGE_LEN));
+                    }
+                    pages.last_mut().unwrap().push(ShardItem {
+                        entry: make_entry(row, key),
+                        local_slot: (bucket & local_mask) as u32,
+                        tag: salted_tag(sh),
+                    });
+                    counts[shard] += 1;
+                }
+                cur += len;
+            }
+            (counts, shard_pages)
+        });
+    drop(partition_phase);
+
+    let mut shard_totals = vec![0usize; shards];
+    for (counts, _) in &partitioned {
+        for s in 0..shards {
+            shard_totals[s] += counts[s];
+        }
+    }
+    let mut shard_base = Vec::with_capacity(shards + 1);
+    shard_base.push(0usize);
+    for &tot in &shard_totals {
+        shard_base.push(shard_base[shard_base.len() - 1] + tot);
+    }
+    let total_valid = shard_base[shards];
+
+    let _phase = goose_ir::timeline::phase("scatter salted directory");
+    let mut directory = Vec::<u64>::with_capacity(slots);
+    let mut entries = Vec::<T>::with_capacity(total_valid);
+    let shard_overflows = {
+        let dir_pieces: Vec<_> = directory.spare_capacity_mut()[..slots]
+            .chunks_mut(width)
+            .map(Mutex::new)
+            .collect();
+        let mut ent_rem: &mut [MaybeUninit<T>] = &mut entries.spare_capacity_mut()[..total_valid];
+        let mut ent_pieces: Vec<Mutex<&mut [MaybeUninit<T>]>> = Vec::with_capacity(shards);
+        for &tot in &shard_totals {
+            let (head, tail) = ent_rem.split_at_mut(tot);
+            ent_pieces.push(Mutex::new(head));
+            ent_rem = tail;
+        }
+        debug_assert!(ent_rem.is_empty());
+
+        pool.map(shards, workers, |shard| {
+            let mut raw_dir = dir_pieces[shard].lock();
+            raw_dir.fill(MaybeUninit::new(0u64));
+            // SAFETY: Every element in this shard's `width`-slot slice was zero-initialized above.
+            let dir = unsafe {
+                std::slice::from_raw_parts_mut(raw_dir.as_mut_ptr().cast::<u64>(), raw_dir.len())
+            };
+            for (_, shard_pages) in &partitioned {
+                for page in &shard_pages[shard] {
+                    for item in page {
+                        let s = item.local_slot as usize;
+                        dir[s] = (dir[s] | (u64::from(item.tag) << 48)) + 1;
+                    }
+                }
+            }
+            let base = shard_base[shard];
+            let mut offset = base as u32;
+            let mut local_overflow = Vec::new();
+            for (local_slot, word) in dir.iter_mut().enumerate() {
+                let w = *word;
+                let cnt = (w & 0xFFFF_FFFF_FFFF) as u32;
+                if cnt == 0 {
+                    *word = 0;
+                    continue;
+                }
+                let tag_bits = w & (0xFFFF_u64 << 48);
+                let len16 = if cnt >= u16::MAX as u32 {
+                    local_overflow.push(((shard * width + local_slot) as u32, cnt));
+                    u16::MAX as u64
+                } else {
+                    u64::from(cnt)
+                };
+                let end = offset + cnt;
+                *word = tag_bits | (u64::from(end) << 16) | len16;
+                offset = end;
+            }
+            debug_assert_eq!(offset as usize, base + shard_totals[shard]);
+
+            let mut ent_dst = ent_pieces[shard].lock();
+            for (_, shard_pages) in partitioned.iter().rev() {
+                for page in shard_pages[shard].iter().rev() {
+                    for item in page.iter().rev() {
+                        let s = item.local_slot as usize;
+                        dir[s] -= 1u64 << 16;
+                        let global_pos = ((dir[s] >> 16) & 0xFFFF_FFFF) as usize;
+                        ent_dst[global_pos - base].write(item.entry);
+                    }
+                }
+            }
+            local_overflow
+        })
+    };
+    // SAFETY: Every shard initialized its exact disjoint slices of `directory` and `entries`.
+    unsafe {
+        directory.set_len(slots);
+        entries.set_len(total_valid);
+    }
+    let mut overflow_lens = Vec::new();
+    for part in shard_overflows {
+        overflow_lens.extend(part);
+    }
+    (directory, overflow_lens, entries)
 }
 
 pub fn validity(keys: &[FlatVector], null_equals_null: &[bool]) -> Option<Bitmap> {
@@ -427,9 +842,14 @@ impl Lookup {
                 storage: Storage::All,
                 buckets: vec![],
                 next: vec![],
+                directory: vec![],
+                overflow_lens: vec![],
+                entries: SaltedEntries::Empty,
                 rows,
                 matchable_rows: rows,
                 unique_single_int: OnceLock::new(),
+                #[cfg(feature = "test-utils")]
+                legacy_u64_view: OnceLock::new(),
             });
         }
         let workers = MorselThreadPool::effective_workers(rows, 8, drivers);
@@ -469,11 +889,16 @@ impl Lookup {
         if let Some(bits) = &valid {
             bits.visit_allocation(&mut visit);
         }
-        let hashed_slots = hash_bucket_count(rows)?;
-        let cost = |slots: usize, packed: usize| {
+        let hashed_slots = salted_bucket_count(rows)?;
+        let direct_cost = |slots: usize| {
             key_bytes
-                .saturating_add(rows.saturating_mul(packed + 4))
+                .saturating_add(rows.saturating_mul(4))
                 .saturating_add(slots.saturating_mul(4))
+        };
+        let salted_cost = |slots: usize, entry_width: usize| {
+            key_bytes
+                .saturating_add(slots.saturating_mul(size_of::<u64>()))
+                .saturating_add(matchable_rows.saturating_mul(entry_width))
         };
         let storage = if keys.len() == 1 && all_int {
             let valid_cnt = matchable_rows;
@@ -487,9 +912,14 @@ impl Lookup {
                     storage: Storage::Empty,
                     buckets: Vec::new(),
                     next: Vec::new(),
+                    directory: Vec::new(),
+                    overflow_lens: Vec::new(),
+                    entries: SaltedEntries::Empty,
                     rows,
                     matchable_rows: 0,
                     unique_single_int: OnceLock::new(),
+                    #[cfg(feature = "test-utils")]
+                    legacy_u64_view: OnceLock::new(),
                 });
             };
             // Reuse the bounds that drive direct and hashed lookup selection.
@@ -535,11 +965,11 @@ impl Lookup {
                 if direct_bytes > max_direct_bytes as u128 {
                     return None;
                 }
-                let hash_buckets = hash_bucket_count(valid_cnt).ok()? as u128;
+                let hash_buckets = salted_bucket_count(valid_cnt).ok()? as u128;
                 let hash_bytes = hash_buckets
-                    .saturating_mul(std::mem::size_of::<u32>() as u128)
+                    .saturating_mul(std::mem::size_of::<u64>() as u128)
                     .saturating_add(
-                        (valid_cnt as u128).saturating_mul(std::mem::size_of::<u64>() as u128),
+                        (valid_cnt as u128).saturating_mul(std::mem::size_of::<EntryU64>() as u128),
                     );
                 // Prefer direct array unconditionally when L1-sized (<= 16 KiB), up to 8x hash
                 // footprint when L2-sized (<= 1 MiB), and up to 2x hash footprint above L2.
@@ -551,7 +981,7 @@ impl Lookup {
             if let Some(slots) = direct {
                 // Budget the duplicate links before attempting this layout. Return the unused
                 // portion once uniqueness has been established from the input itself.
-                match reserve(cost(slots, 0)) {
+                match reserve(direct_cost(slots)) {
                     Ok(()) => {
                         fast_paths.record(FastPath::JoinDirectLookup);
                         let (buckets, next, distinct) = with_int_slice!(&keys[0], |s| {
@@ -567,20 +997,23 @@ impl Lookup {
                             storage: Storage::Direct { min, max, distinct },
                             buckets,
                             next,
+                            directory: Vec::new(),
+                            overflow_lens: Vec::new(),
+                            entries: SaltedEntries::Empty,
                             rows,
                             matchable_rows: valid_cnt,
                             unique_single_int: OnceLock::new(),
+                            #[cfg(feature = "test-utils")]
+                            legacy_u64_view: OnceLock::new(),
                         });
                     }
                     Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => {}
                     Err(e) => return Err(e),
                 }
             }
-            reserve(cost(hashed_slots, 8))?;
+            reserve(salted_cost(hashed_slots, size_of::<EntryU64>()))?;
             Storage::DomainU64 {
-                values: fill_chunks(rows, workers, |start, out| {
-                    pack_single_u64(&keys[0], start, out)
-                }),
+                values: Vec::new(),
                 layout: NarrowDomain::SingleInt,
             }
         } else if keys.len() >= 2 && all_int {
@@ -593,61 +1026,58 @@ impl Lookup {
                         storage: Storage::Empty,
                         buckets: vec![],
                         next: vec![],
+                        directory: vec![],
+                        overflow_lens: vec![],
+                        entries: SaltedEntries::Empty,
                         rows,
                         matchable_rows: 0,
                         unique_single_int: OnceLock::new(),
+                        #[cfg(feature = "test-utils")]
+                        legacy_u64_view: OnceLock::new(),
                     });
                 }
                 Some(_) if !fast_paths.enabled(FastPath::JoinPackedKeys) => {
-                    reserve(cost(hashed_slots, 8))?;
-                    let hashes = fill_chunks(rows, workers, |start, out| hashed(&keys, start, out));
-                    Storage::Generic(hashes)
+                    reserve(salted_cost(hashed_slots, size_of::<EntryGeneric>()))?;
+                    Storage::Generic(Vec::new())
                 }
                 Some(bounds) => {
                     let (fields, total_bits) = build_domain_fields(&bounds);
-                    reserve(cost(
-                        hashed_slots,
-                        if total_bits > 64 && total_bits <= 128 {
-                            16
-                        } else {
-                            8
-                        },
-                    ))?;
+                    let entry_w = if total_bits > 64 && total_bits <= 128 {
+                        size_of::<EntryU128>()
+                    } else {
+                        size_of::<EntryU64>()
+                    };
+                    reserve(salted_cost(hashed_slots, entry_w))?;
                     if total_bits <= 128 {
                         fast_paths.record(FastPath::JoinPackedKeys);
                     }
                     if total_bits <= 64 {
-                        let values: Vec<u64> = fill_chunks(rows, workers, |start, out| {
-                            pack_domain_build(&keys, &fields, start, out)
-                        });
                         Storage::DomainU64 {
-                            values,
+                            values: Vec::new(),
                             layout: NarrowDomain::Integer(fields),
                         }
                     } else if total_bits <= 128 {
-                        let values: Vec<u128> = fill_chunks(rows, workers, |start, out| {
-                            pack_domain_build(&keys, &fields, start, out)
-                        });
-                        Storage::DomainU128 { values, fields }
+                        Storage::DomainU128 {
+                            values: Vec::new(),
+                            fields,
+                        }
                     } else {
-                        let hashes =
-                            fill_chunks(rows, workers, |start, out| hashed(&keys, start, out));
-                        Storage::Generic(hashes)
+                        Storage::Generic(Vec::new())
                     }
                 }
             }
         } else {
-            reserve(cost(hashed_slots, 8))?;
-            let hashes = fill_chunks(rows, workers, |start, out| hashed(&keys, start, out));
-            Storage::Generic(hashes)
+            reserve(salted_cost(hashed_slots, size_of::<EntryGeneric>()))?;
+            Storage::Generic(Vec::new())
         };
         let slots = hashed_slots;
-        let packed_width = if matches!(storage, Storage::DomainU128 { .. }) {
-            16
-        } else {
-            8
+        let entry_width = match &storage {
+            Storage::DomainU64 { .. } => size_of::<EntryU64>(),
+            Storage::DomainU128 { .. } => size_of::<EntryU128>(),
+            Storage::Generic(_) => size_of::<EntryGeneric>(),
+            _ => unreachable!(),
         };
-        let retained = cost(slots, packed_width);
+        let retained = salted_cost(slots, entry_width);
         let shard_workers = workers.min(MAX_SHARD_WORKERS);
         let sharded = if fast_paths.enabled(FastPath::JoinShardedBuild)
             && rows > 131_072
@@ -655,14 +1085,24 @@ impl Lookup {
             && slots >= shard_workers
             && u32::try_from(slots - 1).is_ok()
         {
-            let shards = build_shards(slots, shard_workers);
-            // Per task: shard counts, offsets and cursors; per row: one entry and one bucket.
+            let shards = salted_build_shards(slots, shard_workers);
+            let item_bytes = match &storage {
+                Storage::DomainU64 { .. } => size_of::<ShardItem<EntryU64>>(),
+                Storage::DomainU128 { .. } => size_of::<ShardItem<EntryU128>>(),
+                Storage::Generic(_) => size_of::<ShardItem<EntryGeneric>>(),
+                _ => unreachable!(),
+            };
+            let page_slack = shard_workers
+                .saturating_mul(shards)
+                .saturating_mul(SHARD_PAGE_LEN)
+                .saturating_mul(item_bytes);
             let workspace = rows
-                .saturating_mul(size_of::<(u32, u32)>() + size_of::<u32>())
+                .saturating_mul(item_bytes)
+                .saturating_add(page_slack)
                 .saturating_add(
                     shard_workers
                         .saturating_mul(shards + 1)
-                        .saturating_mul(3 * size_of::<usize>()),
+                        .saturating_mul(4 * size_of::<usize>()),
                 );
             match reserve(retained.saturating_add(workspace)) {
                 Ok(()) => {
@@ -675,28 +1115,116 @@ impl Lookup {
         } else {
             false
         };
-        let (buckets, next) = if sharded {
-            let table = build_sharded(&storage, valid.as_ref(), rows, slots, shard_workers);
-            reserve(retained)?;
-            table
-        } else {
-            let mut buckets = alloc_empty_buckets(slots, workers);
-            let next = {
-                let atomic_buckets = AtomicU32::from_mut_slice(&mut buckets);
-                fill_chunks(rows, workers, |start, out| {
-                    for (offset, link) in out.iter_mut().enumerate() {
-                        let row = start + offset;
-                        if valid.as_ref().is_some_and(|v| !v.is_set(row)) {
-                            *link = EMPTY_BUCKET;
-                        } else {
-                            let bucket = storage.bucket(row, slots);
-                            *link = atomic_buckets[bucket].swap(row as u32, Ordering::Relaxed);
-                        }
-                    }
-                })
-            };
-            (buckets, next)
+        let (directory, overflow_lens, entries) = match &storage {
+            Storage::DomainU64 {
+                layout: NarrowDomain::SingleInt,
+                ..
+            } => {
+                let (dir, ovf, ents) = if sharded {
+                    build_salted_sharded(
+                        rows,
+                        slots,
+                        valid.as_ref(),
+                        shard_workers,
+                        |start, out| pack_single_u64(&keys[0], start, out),
+                        hash_u64,
+                        |r, v| EntryU64::new(v, r as u32),
+                    )
+                } else {
+                    build_salted_serial(
+                        rows,
+                        slots,
+                        valid.as_ref(),
+                        |start, out| pack_single_u64(&keys[0], start, out),
+                        hash_u64,
+                        |r, v| EntryU64::new(v, r as u32),
+                    )
+                };
+                (dir, ovf, SaltedEntries::U64(ents))
+            }
+            Storage::DomainU64 {
+                layout: NarrowDomain::Integer(fields),
+                ..
+            } => {
+                let (dir, ovf, ents) = if sharded {
+                    build_salted_sharded(
+                        rows,
+                        slots,
+                        valid.as_ref(),
+                        shard_workers,
+                        |start, out| pack_domain_build(&keys, fields, start, out),
+                        hash_u64,
+                        |r, v| EntryU64::new(v, r as u32),
+                    )
+                } else {
+                    build_salted_serial(
+                        rows,
+                        slots,
+                        valid.as_ref(),
+                        |start, out| pack_domain_build(&keys, fields, start, out),
+                        hash_u64,
+                        |r, v| EntryU64::new(v, r as u32),
+                    )
+                };
+                (dir, ovf, SaltedEntries::U64(ents))
+            }
+            Storage::DomainU128 { fields, .. } => {
+                let (dir, ovf, ents) = if sharded {
+                    build_salted_sharded(
+                        rows,
+                        slots,
+                        valid.as_ref(),
+                        shard_workers,
+                        |start, out| pack_domain_build(&keys, fields, start, out),
+                        hash_wide,
+                        |r, v| EntryU128::new(v, r as u32),
+                    )
+                } else {
+                    build_salted_serial(
+                        rows,
+                        slots,
+                        valid.as_ref(),
+                        |start, out| pack_domain_build(&keys, fields, start, out),
+                        hash_wide,
+                        |r, v| EntryU128::new(v, r as u32),
+                    )
+                };
+                (dir, ovf, SaltedEntries::U128(ents))
+            }
+            Storage::Generic(_) => {
+                let (dir, ovf, ents) = if sharded {
+                    build_salted_sharded(
+                        rows,
+                        slots,
+                        valid.as_ref(),
+                        shard_workers,
+                        |start, out| hashed(&keys, start, out),
+                        |h| h,
+                        |r, h| EntryGeneric::new(h, r as u32),
+                    )
+                } else {
+                    build_salted_serial(
+                        rows,
+                        slots,
+                        valid.as_ref(),
+                        |start, out| hashed(&keys, start, out),
+                        |h| h,
+                        |r, h| EntryGeneric::new(h, r as u32),
+                    )
+                };
+                (dir, ovf, SaltedEntries::Generic(ents))
+            }
+            _ => unreachable!(),
         };
+        if sharded || overflow_lens.capacity() > 0 {
+            reserve(
+                retained.saturating_add(overflow_lens.capacity().saturating_mul(size_of::<(
+                    u32,
+                    u32,
+                )>(
+                ))),
+            )?;
+        }
         Ok(Self {
             keys,
             key_types,
@@ -704,9 +1232,14 @@ impl Lookup {
             storage,
             rows,
             matchable_rows,
-            next,
-            buckets,
+            next: Vec::new(),
+            buckets: Vec::new(),
+            directory,
+            overflow_lens,
+            entries,
             unique_single_int: OnceLock::new(),
+            #[cfg(feature = "test-utils")]
+            legacy_u64_view: OnceLock::new(),
         })
     }
 
@@ -814,9 +1347,14 @@ impl Lookup {
             },
             buckets: Vec::new(),
             next: Vec::new(),
+            directory: Vec::new(),
+            overflow_lens: Vec::new(),
+            entries: SaltedEntries::Empty,
             rows,
             matchable_rows: 0,
             unique_single_int: OnceLock::new(),
+            #[cfg(feature = "test-utils")]
+            legacy_u64_view: OnceLock::new(),
         }
     }
 
@@ -828,9 +1366,14 @@ impl Lookup {
             storage: Storage::NullOnly,
             buckets: Vec::new(),
             next: Vec::new(),
+            directory: Vec::new(),
+            overflow_lens: Vec::new(),
+            entries: SaltedEntries::Empty,
             rows,
             matchable_rows: rows,
             unique_single_int: OnceLock::new(),
+            #[cfg(feature = "test-utils")]
+            legacy_u64_view: OnceLock::new(),
         }
     }
 
@@ -842,9 +1385,14 @@ impl Lookup {
             storage: Storage::Empty,
             buckets: Vec::new(),
             next: Vec::new(),
+            directory: Vec::new(),
+            overflow_lens: Vec::new(),
+            entries: SaltedEntries::Empty,
             rows,
             matchable_rows: 0,
             unique_single_int: OnceLock::new(),
+            #[cfg(feature = "test-utils")]
+            legacy_u64_view: OnceLock::new(),
         }
     }
 
@@ -945,57 +1493,60 @@ impl Lookup {
             return self.next.is_empty().then_some(dt);
         }
         let unique = *self.unique_single_int.get_or_init(|| {
-            let Storage::DomainU64 {
-                values,
-                layout: NarrowDomain::SingleInt,
-            } = &self.storage
+            let (
+                Storage::DomainU64 {
+                    layout: NarrowDomain::SingleInt,
+                    ..
+                },
+                SaltedEntries::U64(entries),
+            ) = (&self.storage, &self.entries)
             else {
                 return false;
             };
-            if self.rows < super::PARALLEL_INIT_MIN_ELEMS {
-                let mut remaining = self.rows;
-                for (row, &link) in self.next.iter().enumerate() {
-                    let mut other = link;
-                    while other != EMPTY_BUCKET {
-                        let Some(left) = remaining.checked_sub(1) else {
-                            return false;
-                        };
-                        remaining = left;
-                        let i = other as usize;
-                        if values[row] == values[i] {
-                            return false;
+            let check_range = |start_slot: usize, end_slot: usize, mut budget: usize| -> bool {
+                for slot in start_slot..end_slot {
+                    let word = self.directory[slot];
+                    if word == 0 {
+                        continue;
+                    }
+                    let raw_len = (word & 0xFFFF) as u32;
+                    if raw_len <= 1 {
+                        continue;
+                    }
+                    let (start, end) = resolve_bucket_range(word, slot, &self.overflow_lens);
+                    let bucket = &entries[start..end];
+                    for i in 0..bucket.len() {
+                        let k = bucket[i].key;
+                        for other in &bucket[i + 1..] {
+                            let Some(left) = budget.checked_sub(1) else {
+                                return false;
+                            };
+                            budget = left;
+                            if other.key == k {
+                                return false;
+                            }
                         }
-                        other = self.next[i];
                     }
                 }
-                return true;
+                true
+            };
+            let slots = self.directory.len();
+            if slots < super::PARALLEL_INIT_MIN_ELEMS {
+                return check_range(0, slots, self.rows.max(1024));
             }
             let workers = MorselThreadPool::global().num_workers().max(1);
-            let chunk = self.rows.div_ceil(workers).max(1);
-            let num_chunks = self.rows.div_ceil(chunk);
+            let chunk = slots.div_ceil(workers).max(1);
+            let num_chunks = slots.div_ceil(chunk);
             let non_unique = std::sync::atomic::AtomicBool::new(false);
             MorselThreadPool::global().scope(num_chunks, &|ci| {
+                if non_unique.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 let start = ci * chunk;
-                let end = (start + chunk).min(self.rows);
-                let mut remaining = (end - start).max(1024);
-                for row in start..end {
-                    if row & 1023 == 0 && non_unique.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
-                    }
-                    let mut other = self.next[row];
-                    while other != EMPTY_BUCKET {
-                        let Some(left) = remaining.checked_sub(1) else {
-                            non_unique.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return;
-                        };
-                        remaining = left;
-                        let i = other as usize;
-                        if values[row] == values[i] {
-                            non_unique.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return;
-                        }
-                        other = self.next[i];
-                    }
+                let end = (start + chunk).min(slots);
+                let budget = self.rows.div_ceil(num_chunks).max(1024);
+                if !check_range(start, end, budget) {
+                    non_unique.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             });
             !non_unique.load(std::sync::atomic::Ordering::Relaxed)
@@ -1003,15 +1554,80 @@ impl Lookup {
         unique.then_some(dt)
     }
 
-    pub fn hashed_u64_info(&self) -> Option<(&[u64], &[u32], &[u32])> {
-        match &self.storage {
-            Storage::DomainU64 { values, .. } => Some((
-                values.as_slice(),
-                self.buckets.as_slice(),
-                self.next.as_slice(),
+    pub(crate) fn salted_u64_info(&self) -> Option<SaltedU64Info<'_>> {
+        match (&self.storage, &self.entries) {
+            (Storage::DomainU64 { .. }, SaltedEntries::U64(entries)) => Some((
+                entries.as_slice(),
+                self.directory.as_slice(),
+                self.overflow_lens.as_slice(),
             )),
             _ => None,
         }
+    }
+
+    /// Legacy chained `u64` view retained only for compatibility with callers outside
+    /// `operators/hash_join`. Production builds return `None` so callers use `Probe`
+    /// backed by the chainless salted-tag directory.
+    #[cfg(not(feature = "test-utils"))]
+    pub fn hashed_u64_info(&self) -> Option<(&[u64], &[u32], &[u32])> {
+        None
+    }
+
+    /// Legacy chained `u64` view materialized lazily only when unit tests explicitly
+    /// invoke `hashed_u64_info()`.
+    #[cfg(feature = "test-utils")]
+    pub fn hashed_u64_info(&self) -> Option<(&[u64], &[u32], &[u32])> {
+        let (Storage::DomainU64 { .. }, SaltedEntries::U64(entries)) =
+            (&self.storage, &self.entries)
+        else {
+            return None;
+        };
+        let (values, buckets, next) = self.legacy_u64_view.get_or_init(|| {
+            let slots = self.directory.len();
+            let mask = slots - 1;
+            let mut values = vec![0u64; self.rows];
+            let mut buckets = vec![EMPTY_BUCKET; slots];
+            let mut next = vec![EMPTY_BUCKET; self.rows];
+            for e in entries {
+                let r = e.row_id as usize;
+                let k = e.key;
+                values[r] = k;
+                let slot = hash_u64(k) as usize & mask;
+                let prev = std::mem::replace(&mut buckets[slot], e.row_id);
+                next[r] = prev;
+            }
+            (values, buckets, next)
+        });
+        Some((values.as_slice(), buckets.as_slice(), next.as_slice()))
+    }
+
+    pub(crate) fn salted_u128_info(&self) -> Option<SaltedU128Info<'_>> {
+        match (&self.storage, &self.entries) {
+            (Storage::DomainU128 { .. }, SaltedEntries::U128(entries)) => Some((
+                entries.as_slice(),
+                self.directory.as_slice(),
+                self.overflow_lens.as_slice(),
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn salted_generic_info(&self) -> Option<SaltedGenericInfo<'_>> {
+        match (&self.storage, &self.entries) {
+            (Storage::Generic(_), SaltedEntries::Generic(entries)) => Some((
+                entries.as_slice(),
+                self.directory.as_slice(),
+                self.overflow_lens.as_slice(),
+                self.keys.as_slice(),
+                self.null_equals_null.as_slice(),
+            )),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn salted_directory(&self) -> &[u64] {
+        &self.directory
     }
 
     #[cfg(feature = "test-utils")]
@@ -1060,10 +1676,22 @@ impl Lookup {
             .next
             .capacity()
             .saturating_mul(std::mem::size_of::<u32>());
+        let directory_bytes = self
+            .directory
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>());
+        let overflow_bytes = self
+            .overflow_lens
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u32, u32)>());
+        let entries_bytes = self.entries.approx_memory_bytes();
         keys_bytes
             .saturating_add(storage_bytes)
             .saturating_add(buckets_bytes)
             .saturating_add(next_bytes)
+            .saturating_add(directory_bytes)
+            .saturating_add(overflow_bytes)
+            .saturating_add(entries_bytes)
     }
 
     pub fn direct_domain(&self) -> Option<(i64, i64, usize)> {
@@ -1144,6 +1772,22 @@ impl Probe<'_> {
         }
     }
 
+    pub(crate) fn hashed_u128_slices(&self) -> Option<(&[u128], Option<&Bitmap>)> {
+        if self.compatible && matches!(self.index.storage, Storage::DomainU128 { .. }) {
+            Some((self.wide, self.valid.as_ref()))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn hashed_generic_slices(&self) -> Option<(&[u64], &[FlatVector], Option<&Bitmap>)> {
+        if self.compatible && matches!(self.index.storage, Storage::Generic(_)) {
+            Some((self.narrow, self.keys, self.valid.as_ref()))
+        } else {
+            None
+        }
+    }
+
     pub fn visit(&self, row: usize, mut visit: impl FnMut(u32) -> bool) {
         let index = self.index;
         if matches!(index.storage, Storage::Empty) {
@@ -1217,22 +1861,9 @@ impl Probe<'_> {
             }
             return;
         }
-        macro_rules! chain {
-            ($slot:expr,$equal:expr) => {{
-                let mut cur = index.buckets[$slot];
-                while cur != EMPTY_BUCKET {
-                    let br = cur as usize;
-                    if $equal(br) && !visit(cur) {
-                        break;
-                    }
-                    cur = index.next[br];
-                }
-            }};
-        }
         if let Storage::IntBitset { .. } = &index.storage {
             unreachable!("handled before generic lookup")
         }
-        let mask = index.buckets.len() - 1;
         match &index.storage {
             Storage::Direct { min, .. } => {
                 let offset = self.narrow[row].wrapping_sub(*min as u64);
@@ -1246,18 +1877,62 @@ impl Probe<'_> {
                     }
                 }
             }
-            Storage::DomainU64 { values, .. } => {
+            Storage::DomainU64 { .. } => {
+                let SaltedEntries::U64(entries) = &index.entries else {
+                    unreachable!("DomainU64 uses U64 salted entries")
+                };
                 let k = self.narrow[row];
-                let slot = hash_u64(k) as usize & mask;
-                chain!(slot, |br: usize| values[br] == k);
+                let sh = mix_directory_hash(hash_u64(k));
+                let slot = sh as usize & (index.directory.len() - 1);
+                let word = index.directory[slot];
+                let tag = salted_tag(sh);
+                if ((word >> 48) as u16 & tag) != tag {
+                    return;
+                }
+                let (start, end) = resolve_bucket_range(word, slot, &index.overflow_lens);
+                for entry in &entries[start..end] {
+                    if entry.key == k && !visit(entry.row_id) {
+                        break;
+                    }
+                }
             }
-            Storage::DomainU128 { values, .. } => {
+            Storage::DomainU128 { .. } => {
+                let SaltedEntries::U128(entries) = &index.entries else {
+                    unreachable!("DomainU128 uses U128 salted entries")
+                };
                 let k = self.wide[row];
-                chain!(hash_wide(k) as usize & mask, |br: usize| values[br] == k);
+                let sh = mix_directory_hash(hash_wide(k));
+                let slot = sh as usize & (index.directory.len() - 1);
+                let word = index.directory[slot];
+                let tag = salted_tag(sh);
+                if ((word >> 48) as u16 & tag) != tag {
+                    return;
+                }
+                let (start, end) = resolve_bucket_range(word, slot, &index.overflow_lens);
+                for entry in &entries[start..end] {
+                    if entry.key == k && !visit(entry.row_id) {
+                        break;
+                    }
+                }
             }
-            Storage::Generic(hashes) => {
+            Storage::Generic(_) => {
+                let SaltedEntries::Generic(entries) = &index.entries else {
+                    unreachable!("Generic uses Generic salted entries")
+                };
                 let h = self.narrow[row];
-                chain!(h as usize & mask, |br: usize| hashes[br] == h && equal(br));
+                let sh = mix_directory_hash(h);
+                let slot = sh as usize & (index.directory.len() - 1);
+                let word = index.directory[slot];
+                let tag = salted_tag(sh);
+                if ((word >> 48) as u16 & tag) != tag {
+                    return;
+                }
+                let (start, end) = resolve_bucket_range(word, slot, &index.overflow_lens);
+                for entry in &entries[start..end] {
+                    if entry.hash == h && equal(entry.row_id as usize) && !visit(entry.row_id) {
+                        break;
+                    }
+                }
             }
             Storage::All | Storage::Empty | Storage::NullOnly | Storage::IntBitset { .. } => {
                 unreachable!()
@@ -1278,7 +1953,7 @@ pub(crate) fn equal_value(p: &FlatVector, i: usize, b: &FlatVector, j: usize) ->
     equal_value_with_nulls(p, i, b, j, false)
 }
 
-fn equal_value_with_nulls(
+pub(crate) fn equal_value_with_nulls(
     p: &FlatVector,
     i: usize,
     b: &FlatVector,

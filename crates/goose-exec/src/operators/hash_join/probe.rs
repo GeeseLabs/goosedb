@@ -24,6 +24,8 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
+use goose_vector::StringBuffer;
+use goose_vector::StringView;
 use goose_vector::Vector;
 
 use super::DirectIntKey;
@@ -35,8 +37,16 @@ use super::ProbeSpec;
 use super::assemble::AssembleSpec;
 use super::assemble::assemble_join_batch;
 use super::hash_u64;
+use super::lookup::EntryGeneric;
+use super::lookup::EntryU64;
+use super::lookup::EntryU128;
 use super::lookup::Lookup;
 use super::lookup::Probe;
+use super::lookup::equal_value_with_nulls;
+use super::lookup::mix_directory_hash;
+use super::lookup::resolve_bucket_range;
+use super::lookup::salted_tag;
+use super::lookup_pack::hash_wide;
 use crate::config::FastPath;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
@@ -80,15 +90,21 @@ pub trait MatchRows {
     fn visit(&self, row: usize, next: impl FnMut(u32) -> bool);
 }
 
-/// Engage split-phase block probing once the hash directory exceeds L2 cache
-/// (131,072 u32 buckets = 512 KiB; combined with build keys + links >= 1.5 MiB).
+/// Engage split-phase block probing once the hash directory exceeds L2 cache.
+/// Kept public for existing unit tests checking large-table block-probe thresholds.
+#[cfg(feature = "test-utils")]
 pub const PACKED_BLOCK_MIN_BUCKETS: usize = 131_072;
 
+/// Minimum 64-bit salted directory slots (256 KiB directory) to engage split-phase
+/// block prefetching across all hashed key layouts (`DomainU64`/`DomainU128`/`Utf8`/`Generic`).
+const SALTED_BLOCK_MIN_BUCKETS: usize = 32_768;
+
 /// Number of probe rows overlapped per split-phase block. 64 slots decouple
-/// hashing from bucket loads so hardware out-of-order execution overlaps memory
-/// latency across architectures while keeping stack buffers in L1 (~1.75 KiB).
+/// hashing from directory loads so hardware out-of-order execution overlaps memory
+/// latency across architectures while keeping stack buffers in L1.
 const PACKED_BLOCK_SIZE: usize = 64;
 
+#[cfg(feature = "test-utils")]
 pub struct PackedRows<'a> {
     pub build: &'a [u64],
     pub buckets: &'a [u32],
@@ -97,6 +113,7 @@ pub struct PackedRows<'a> {
     pub valid: Option<&'a Bitmap>,
 }
 
+#[cfg(feature = "test-utils")]
 impl MatchRows for PackedRows<'_> {
     #[inline]
     fn visit(&self, row: usize, mut next: impl FnMut(u32) -> bool) {
@@ -112,6 +129,293 @@ impl MatchRows for PackedRows<'_> {
             }
             hit = self.links[i];
         }
+    }
+}
+
+struct SaltedU64Rows<'a> {
+    entries: &'a [EntryU64],
+    directory: &'a [u64],
+    overflow: &'a [(u32, u32)],
+    probe: &'a [u64],
+    valid: Option<&'a Bitmap>,
+}
+
+impl MatchRows for SaltedU64Rows<'_> {
+    #[inline]
+    fn visit(&self, row: usize, mut next: impl FnMut(u32) -> bool) {
+        if self.valid.is_some_and(|valid| !valid.is_set(row)) {
+            return;
+        }
+        let key = self.probe[row];
+        let sh = mix_directory_hash(hash_u64(key));
+        let slot = sh as usize & (self.directory.len() - 1);
+        let word = self.directory[slot];
+        let tag = salted_tag(sh);
+        if ((word >> 48) as u16 & tag) != tag {
+            return;
+        }
+        let (start, end) = resolve_bucket_range(word, slot, self.overflow);
+        for entry in &self.entries[start..end] {
+            if entry.key == key && !next(entry.row_id) {
+                break;
+            }
+        }
+    }
+}
+
+trait SaltedBlockSource {
+    type Key: Copy + Default;
+
+    fn directory(&self) -> &[u64];
+    fn overflow_lens(&self) -> &[(u32, u32)];
+    fn valid(&self) -> Option<&Bitmap>;
+    fn probe_key_and_hash(&self, row: usize) -> (Self::Key, u64);
+    fn visit_bucket(
+        &self,
+        row: usize,
+        key: Self::Key,
+        start: usize,
+        end: usize,
+        on_hit: impl FnMut(u32) -> exn::Result<bool, ExecError>,
+    ) -> exn::Result<bool, ExecError>;
+}
+
+impl SaltedBlockSource for SaltedU64Rows<'_> {
+    type Key = u64;
+
+    #[inline(always)]
+    fn directory(&self) -> &[u64] {
+        self.directory
+    }
+
+    #[inline(always)]
+    fn overflow_lens(&self) -> &[(u32, u32)] {
+        self.overflow
+    }
+
+    #[inline(always)]
+    fn valid(&self) -> Option<&Bitmap> {
+        self.valid
+    }
+
+    #[inline(always)]
+    fn probe_key_and_hash(&self, row: usize) -> (u64, u64) {
+        let key = self.probe[row];
+        (key, hash_u64(key))
+    }
+
+    #[inline(always)]
+    fn visit_bucket(
+        &self,
+        _row: usize,
+        key: u64,
+        start: usize,
+        end: usize,
+        mut on_hit: impl FnMut(u32) -> exn::Result<bool, ExecError>,
+    ) -> exn::Result<bool, ExecError> {
+        let mut matched = false;
+        for entry in &self.entries[start..end] {
+            if entry.key == key {
+                matched = true;
+                if !on_hit(entry.row_id)? {
+                    break;
+                }
+            }
+        }
+        Ok(matched)
+    }
+}
+
+struct PackedU128Rows<'a> {
+    entries: &'a [EntryU128],
+    directory: &'a [u64],
+    overflow: &'a [(u32, u32)],
+    probe: &'a [u128],
+    valid: Option<&'a Bitmap>,
+}
+
+impl SaltedBlockSource for PackedU128Rows<'_> {
+    type Key = u128;
+
+    #[inline(always)]
+    fn directory(&self) -> &[u64] {
+        self.directory
+    }
+
+    #[inline(always)]
+    fn overflow_lens(&self) -> &[(u32, u32)] {
+        self.overflow
+    }
+
+    #[inline(always)]
+    fn valid(&self) -> Option<&Bitmap> {
+        self.valid
+    }
+
+    #[inline(always)]
+    fn probe_key_and_hash(&self, row: usize) -> (u128, u64) {
+        let key = self.probe[row];
+        (key, hash_wide(key))
+    }
+
+    #[inline(always)]
+    fn visit_bucket(
+        &self,
+        _row: usize,
+        key: u128,
+        start: usize,
+        end: usize,
+        mut on_hit: impl FnMut(u32) -> exn::Result<bool, ExecError>,
+    ) -> exn::Result<bool, ExecError> {
+        let mut matched = false;
+        for entry in &self.entries[start..end] {
+            if entry.key == key {
+                matched = true;
+                if !on_hit(entry.row_id)? {
+                    break;
+                }
+            }
+        }
+        Ok(matched)
+    }
+}
+
+struct Utf8SaltedRows<'a> {
+    entries: &'a [EntryGeneric],
+    directory: &'a [u64],
+    overflow: &'a [(u32, u32)],
+    probe_hashes: &'a [u64],
+    probe_views: &'a [StringView],
+    probe_bufs: &'a [StringBuffer],
+    build_views: &'a [StringView],
+    build_bufs: &'a [StringBuffer],
+    valid: Option<&'a Bitmap>,
+}
+
+impl SaltedBlockSource for Utf8SaltedRows<'_> {
+    type Key = u64;
+
+    #[inline(always)]
+    fn directory(&self) -> &[u64] {
+        self.directory
+    }
+
+    #[inline(always)]
+    fn overflow_lens(&self) -> &[(u32, u32)] {
+        self.overflow
+    }
+
+    #[inline(always)]
+    fn valid(&self) -> Option<&Bitmap> {
+        self.valid
+    }
+
+    #[inline(always)]
+    fn probe_key_and_hash(&self, row: usize) -> (u64, u64) {
+        let h = self.probe_hashes[row];
+        (h, h)
+    }
+
+    #[inline(always)]
+    fn visit_bucket(
+        &self,
+        row: usize,
+        h: u64,
+        start: usize,
+        end: usize,
+        mut on_hit: impl FnMut(u32) -> exn::Result<bool, ExecError>,
+    ) -> exn::Result<bool, ExecError> {
+        let pv = &self.probe_views[row];
+        let mut matched = false;
+        for entry in &self.entries[start..end] {
+            if entry.hash == h
+                && pv.eq_view(
+                    &self.build_views[entry.row_id as usize],
+                    self.probe_bufs,
+                    self.build_bufs,
+                )
+            {
+                matched = true;
+                if !on_hit(entry.row_id)? {
+                    break;
+                }
+            }
+        }
+        Ok(matched)
+    }
+}
+
+struct GenericSaltedRows<'a> {
+    entries: &'a [EntryGeneric],
+    directory: &'a [u64],
+    overflow: &'a [(u32, u32)],
+    probe_hashes: &'a [u64],
+    probe_keys: &'a [FlatVector],
+    build_keys: &'a [FlatVector],
+    null_equals_null: &'a [bool],
+    valid: Option<&'a Bitmap>,
+}
+
+impl SaltedBlockSource for GenericSaltedRows<'_> {
+    type Key = u64;
+
+    #[inline(always)]
+    fn directory(&self) -> &[u64] {
+        self.directory
+    }
+
+    #[inline(always)]
+    fn overflow_lens(&self) -> &[(u32, u32)] {
+        self.overflow
+    }
+
+    #[inline(always)]
+    fn valid(&self) -> Option<&Bitmap> {
+        self.valid
+    }
+
+    #[inline(always)]
+    fn probe_key_and_hash(&self, row: usize) -> (u64, u64) {
+        let h = self.probe_hashes[row];
+        (h, h)
+    }
+
+    #[inline(always)]
+    fn visit_bucket(
+        &self,
+        row: usize,
+        h: u64,
+        start: usize,
+        end: usize,
+        mut on_hit: impl FnMut(u32) -> exn::Result<bool, ExecError>,
+    ) -> exn::Result<bool, ExecError> {
+        let mut matched = false;
+        for entry in &self.entries[start..end] {
+            if entry.hash == h {
+                let br = entry.row_id as usize;
+                let eq =
+                    self.probe_keys
+                        .iter()
+                        .zip(self.build_keys)
+                        .enumerate()
+                        .all(|(idx, (p, b))| {
+                            equal_value_with_nulls(
+                                p,
+                                row,
+                                b,
+                                br,
+                                self.null_equals_null.get(idx) == Some(&true),
+                            )
+                        });
+                if eq {
+                    matched = true;
+                    if !on_hit(entry.row_id)? {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(matched)
     }
 }
 
@@ -185,7 +489,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         self.assemble.probe_is_identity = probe_is_identity || masked;
         let mut batch = assemble_join_batch(
             self.probe,
-            &self.table.build_batch,
+            self.table.build_payload(),
             p_idxs,
             b_idxs,
             &self.assemble,
@@ -313,6 +617,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         Ok(identity)
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn probe_packed_u64(
         &mut self,
         packed: &PackedRows<'_>,
@@ -320,15 +625,26 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         build: &mut Vec<u32>,
     ) -> exn::Result<bool, ExecError> {
         let _phase = goose_ir::timeline::phase("packed u64 block");
+        self.probe_matches(packed, probe, build)
+    }
+
+    fn probe_salted_block<S: SaltedBlockSource>(
+        &mut self,
+        src: &S,
+        probe: &mut Vec<u32>,
+        build: &mut Vec<u32>,
+    ) -> exn::Result<bool, ExecError> {
+        let _phase = goose_ir::timeline::phase("salted block probe");
         macro_rules! emit_as {
             ($kind:ident) => {
-                self.emit_packed_u64::<
+                self.emit_salted_blocks::<
+                    S,
                     { matches!(JoinType::$kind, JoinType::Right | JoinType::Full) },
                     { matches!(JoinType::$kind, JoinType::Left | JoinType::Full | JoinType::LeftAnti) },
                     { matches!(JoinType::$kind, JoinType::LeftSemi) },
                     { matches!(JoinType::$kind, JoinType::LeftAnti) },
                     PACKED_BLOCK_SIZE,
-                >(packed, probe, build)
+                >(src, probe, build)
             };
         }
         match self.table.join_type {
@@ -338,12 +654,66 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
             JoinType::Full => emit_as!(Full),
             JoinType::LeftSemi => emit_as!(LeftSemi),
             JoinType::LeftAnti => emit_as!(LeftAnti),
-            JoinType::RightSemi => self.mark_build_rows(packed),
+            JoinType::RightSemi => self.mark_build_rows_salted::<S, PACKED_BLOCK_SIZE>(src),
             _ => unreachable!("cross and subquery joins have dedicated probes"),
         }
     }
 
-    fn emit_packed_u64<
+    fn mark_build_rows_salted<S: SaltedBlockSource, const BLOCK: usize>(
+        &self,
+        src: &S,
+    ) -> exn::Result<bool, ExecError> {
+        if self.table.is_right_semi_exhausted() {
+            return Ok(false);
+        }
+        let mut rows_buf = [0usize; BLOCK];
+        let mut keys_buf = [S::Key::default(); BLOCK];
+        let mut slots_buf = [usize::MAX; BLOCK];
+        let mut words_buf = [0u64; BLOCK];
+        let mut run_block = |rows: &[usize]| -> exn::Result<(), ExecError> {
+            load_salted_block::<S, BLOCK>(rows, src, &mut keys_buf, &mut slots_buf, &mut words_buf);
+            let overflow = src.overflow_lens();
+            for (k, &row) in rows.iter().enumerate() {
+                let word = words_buf[k];
+                if word != 0 {
+                    let (start, end) = resolve_bucket_range(word, slots_buf[k], overflow);
+                    src.visit_bucket(row, keys_buf[k], start, end, |hit| {
+                        self.table.mark_right_semi_row(hit as usize);
+                        Ok(true)
+                    })?;
+                }
+            }
+            Ok(())
+        };
+        if let Some(sel) = &self.probe.selection {
+            let mut count = 0usize;
+            for row in sel.iter_selected() {
+                rows_buf[count] = row;
+                count += 1;
+                if count == BLOCK {
+                    run_block(&rows_buf[..count])?;
+                    count = 0;
+                }
+            }
+            if count > 0 {
+                run_block(&rows_buf[..count])?;
+            }
+        } else {
+            let mut base = 0usize;
+            while base < self.probe.num_rows {
+                let count = (self.probe.num_rows - base).min(BLOCK);
+                for (k, slot) in rows_buf[..count].iter_mut().enumerate() {
+                    *slot = base + k;
+                }
+                run_block(&rows_buf[..count])?;
+                base += count;
+            }
+        }
+        Ok(false)
+    }
+
+    fn emit_salted_blocks<
+        S: SaltedBlockSource,
         const MARK: bool,
         const UNMATCHED: bool,
         const SEMI: bool,
@@ -351,7 +721,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         const BLOCK: usize,
     >(
         &mut self,
-        packed: &PackedRows<'_>,
+        src: &S,
         out_probe: &mut Vec<u32>,
         out_build: &mut Vec<u32>,
     ) -> exn::Result<bool, ExecError> {
@@ -364,9 +734,9 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                 rows_buf[count] = row;
                 count += 1;
                 if count == BLOCK {
-                    self.process_packed_block::<MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
+                    self.process_salted_block::<S, MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
                         &rows_buf[..count],
-                        packed,
+                        src,
                         out_probe,
                         out_build,
                         &mut identity,
@@ -375,9 +745,9 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                 }
             }
             if count > 0 {
-                self.process_packed_block::<MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
+                self.process_salted_block::<S, MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
                     &rows_buf[..count],
-                    packed,
+                    src,
                     out_probe,
                     out_build,
                     &mut identity,
@@ -390,9 +760,9 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                 for (k, slot) in rows_buf[..count].iter_mut().enumerate() {
                     *slot = base + k;
                 }
-                self.process_packed_block::<MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
+                self.process_salted_block::<S, MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
                     &rows_buf[..count],
-                    packed,
+                    src,
                     out_probe,
                     out_build,
                     &mut identity,
@@ -404,7 +774,8 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
     }
 
     #[inline(always)]
-    fn process_packed_block<
+    fn process_salted_block<
+        S: SaltedBlockSource,
         const MARK: bool,
         const UNMATCHED: bool,
         const SEMI: bool,
@@ -413,46 +784,39 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
     >(
         &mut self,
         rows: &[usize],
-        packed: &PackedRows<'_>,
+        src: &S,
         out_probe: &mut Vec<u32>,
         out_build: &mut Vec<u32>,
         identity: &mut bool,
     ) -> exn::Result<(), ExecError> {
-        let mut keys_buf = [0u64; BLOCK];
-        let mut hits_buf = [EMPTY_BUCKET; BLOCK];
-        load_packed_block(rows, packed, &mut keys_buf, &mut hits_buf);
+        let mut keys_buf = [S::Key::default(); BLOCK];
+        let mut slots_buf = [usize::MAX; BLOCK];
+        let mut words_buf = [0u64; BLOCK];
+        load_salted_block::<S, BLOCK>(rows, src, &mut keys_buf, &mut slots_buf, &mut words_buf);
 
-        // Stage 3: walk chains and emit pairs in exact input row order.
+        let overflow = src.overflow_lens();
+        // Stage 3: scan contiguous bucket slices for tag-passing probes in exact row order.
         for (k, &row) in rows.iter().enumerate() {
             let start = out_probe.len();
-            let mut matched = false;
-            let mut hit = hits_buf[k];
-            if hit != EMPTY_BUCKET {
-                let key = keys_buf[k];
-                loop {
-                    let i = hit as usize;
-                    if packed.build[i] == key {
-                        matched = true;
-                        if ANTI {
-                            break;
-                        }
-                        if MARK {
-                            let flag = &self.table.matched_build[i];
-                            if !flag.load(Ordering::Relaxed) {
-                                flag.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        self.push_pair(row, hit, out_probe, out_build)?;
-                        if SEMI {
-                            break;
+            let word = words_buf[k];
+            let matched = if word != 0 {
+                let (b_start, b_end) = resolve_bucket_range(word, slots_buf[k], overflow);
+                src.visit_bucket(row, keys_buf[k], b_start, b_end, |hit| {
+                    if ANTI {
+                        return Ok(false);
+                    }
+                    if MARK {
+                        let flag = &self.table.matched_build[hit as usize];
+                        if !flag.load(Ordering::Relaxed) {
+                            flag.store(true, Ordering::Relaxed);
                         }
                     }
-                    hit = packed.links[i];
-                    if hit == EMPTY_BUCKET {
-                        break;
-                    }
-                }
-            }
+                    self.push_pair(row, hit, out_probe, out_build)?;
+                    Ok(!SEMI)
+                })?
+            } else {
+                false
+            };
             if UNMATCHED && !matched {
                 self.push_pair(row, NULL_ROW_SENTINEL, out_probe, out_build)?;
             }
@@ -914,31 +1278,106 @@ impl HashJoinTable {
         let out_probe_indices = &mut scratch.out_probe_indices;
         let out_build_indices = &mut scratch.out_build_indices;
 
-        let matches = match (index.hashed_u64_info(), probe.hashed_u64_slices()) {
-            (Some((build, buckets, links)), Some((values, valid))) if dictionary.is_none() => {
-                let packed = PackedRows {
-                    build,
-                    buckets,
-                    links,
+        let matches = if dictionary.is_none() {
+            if let (Some((entries, directory, overflow)), Some((values, valid))) =
+                (index.salted_u64_info(), probe.hashed_u64_slices())
+            {
+                let salted = SaltedU64Rows {
+                    entries,
+                    directory,
+                    overflow,
                     probe: values,
                     valid,
                 };
-                if buckets.len() >= PACKED_BLOCK_MIN_BUCKETS
+                if directory.len() >= SALTED_BLOCK_MIN_BUCKETS
                     && self.fast_paths.select(FastPath::JoinBlockProbe)
                 {
-                    emitter.probe_packed_u64(&packed, out_probe_indices, out_build_indices)
+                    emitter.probe_salted_block(&salted, out_probe_indices, out_build_indices)
                 } else {
-                    emitter.probe_matches(&packed, out_probe_indices, out_build_indices)
+                    emitter.probe_matches(&salted, out_probe_indices, out_build_indices)
                 }
+            } else if let (Some((entries, directory, overflow)), Some((values, valid))) =
+                (index.salted_u128_info(), probe.hashed_u128_slices())
+                && directory.len() >= SALTED_BLOCK_MIN_BUCKETS
+                && self.fast_paths.select(FastPath::JoinBlockProbe)
+            {
+                let wide = PackedU128Rows {
+                    entries,
+                    directory,
+                    overflow,
+                    probe: values,
+                    valid,
+                };
+                emitter.probe_salted_block(&wide, out_probe_indices, out_build_indices)
+            } else if let (
+                Some((entries, directory, overflow, build_keys, null_eq)),
+                Some((probe_hashes, probe_flat_keys, valid)),
+            ) = (index.salted_generic_info(), probe.hashed_generic_slices())
+                && directory.len() >= SALTED_BLOCK_MIN_BUCKETS
+                && self.fast_paths.select(FastPath::JoinBlockProbe)
+            {
+                if null_eq.is_empty()
+                    && let (
+                        [
+                            FlatVector::Utf8 {
+                                views: probe_views,
+                                buffers: probe_bufs,
+                                ..
+                            },
+                        ],
+                        [
+                            FlatVector::Utf8 {
+                                views: build_views,
+                                buffers: build_bufs,
+                                ..
+                            },
+                        ],
+                    ) = (probe_flat_keys, build_keys)
+                {
+                    let utf8 = Utf8SaltedRows {
+                        entries,
+                        directory,
+                        overflow,
+                        probe_hashes,
+                        probe_views: probe_views.as_slice(),
+                        probe_bufs: probe_bufs.as_slice(),
+                        build_views: build_views.as_slice(),
+                        build_bufs: build_bufs.as_slice(),
+                        valid,
+                    };
+                    emitter.probe_salted_block(&utf8, out_probe_indices, out_build_indices)
+                } else {
+                    let generic = GenericSaltedRows {
+                        entries,
+                        directory,
+                        overflow,
+                        probe_hashes,
+                        probe_keys: probe_flat_keys,
+                        build_keys,
+                        null_equals_null: null_eq,
+                        valid,
+                    };
+                    emitter.probe_salted_block(&generic, out_probe_indices, out_build_indices)
+                }
+            } else {
+                emitter.probe_matches(
+                    &LookupRows {
+                        probe: &probe,
+                        dictionary,
+                    },
+                    out_probe_indices,
+                    out_build_indices,
+                )
             }
-            _ => emitter.probe_matches(
+        } else {
+            emitter.probe_matches(
                 &LookupRows {
                     probe: &probe,
                     dictionary,
                 },
                 out_probe_indices,
                 out_build_indices,
-            ),
+            )
         };
         let result = matches.and_then(|identity| {
             emitter.flush(
@@ -1128,7 +1567,7 @@ impl HashJoinTable {
                 return Ok(());
             }
             let cand_batch =
-                assemble_join_batch(&compact_probe, &self.build_batch, cp, cb, &cand_assemble)?;
+                assemble_join_batch(&compact_probe, self.build_payload(), cp, cb, &cand_assemble)?;
             let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
             for i in sel.iter_selected() {
                 let p_row = cp[i];
@@ -1335,8 +1774,13 @@ impl HashJoinTable {
                 if cp.is_empty() {
                     return Ok(stop());
                 }
-                let cand_batch =
-                    assemble_join_batch(compact_probe, &self.build_batch, cp, cb, &cand_assemble)?;
+                let cand_batch = assemble_join_batch(
+                    compact_probe,
+                    self.build_payload(),
+                    cp,
+                    cb,
+                    &cand_assemble,
+                )?;
                 let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
                 for i in sel.iter_selected() {
                     out_p.push(cp[i]);
@@ -1435,19 +1879,86 @@ impl HashJoinTable {
             num_rows,
             (&mut scratch.probe_hashes, &mut scratch.packed_wide),
         );
-        if let (Some((build, buckets, links)), Some((values, valid))) =
-            (index.hashed_u64_info(), probe.hashed_u64_slices())
-            && buckets.len() >= PACKED_BLOCK_MIN_BUCKETS
+        if let (Some((entries, directory, overflow)), Some((values, valid))) =
+            (index.salted_u64_info(), probe.hashed_u64_slices())
+            && directory.len() >= SALTED_BLOCK_MIN_BUCKETS
             && self.fast_paths.select(FastPath::JoinBlockProbe)
         {
-            let packed = PackedRows {
-                build,
-                buckets,
-                links,
+            let salted = SaltedU64Rows {
+                entries,
+                directory,
+                overflow,
                 probe: values,
                 valid,
             };
-            mark_packed_u64_batched::<PACKED_BLOCK_SIZE>(&packed, num_rows, sel, keep);
+            mark_salted_batched::<_, PACKED_BLOCK_SIZE>(&salted, num_rows, sel, keep);
+            return;
+        }
+        if let (Some((entries, directory, overflow)), Some((values, valid))) =
+            (index.salted_u128_info(), probe.hashed_u128_slices())
+            && directory.len() >= SALTED_BLOCK_MIN_BUCKETS
+            && self.fast_paths.select(FastPath::JoinBlockProbe)
+        {
+            let wide = PackedU128Rows {
+                entries,
+                directory,
+                overflow,
+                probe: values,
+                valid,
+            };
+            mark_salted_batched::<_, PACKED_BLOCK_SIZE>(&wide, num_rows, sel, keep);
+            return;
+        }
+        if let (
+            Some((entries, directory, overflow, build_keys, null_eq)),
+            Some((probe_hashes, probe_flat_keys, valid)),
+        ) = (index.salted_generic_info(), probe.hashed_generic_slices())
+            && directory.len() >= SALTED_BLOCK_MIN_BUCKETS
+            && self.fast_paths.select(FastPath::JoinBlockProbe)
+        {
+            if null_eq.is_empty()
+                && let (
+                    [
+                        FlatVector::Utf8 {
+                            views: probe_views,
+                            buffers: probe_bufs,
+                            ..
+                        },
+                    ],
+                    [
+                        FlatVector::Utf8 {
+                            views: build_views,
+                            buffers: build_bufs,
+                            ..
+                        },
+                    ],
+                ) = (probe_flat_keys, build_keys)
+            {
+                let utf8 = Utf8SaltedRows {
+                    entries,
+                    directory,
+                    overflow,
+                    probe_hashes,
+                    probe_views: probe_views.as_slice(),
+                    probe_bufs: probe_bufs.as_slice(),
+                    build_views: build_views.as_slice(),
+                    build_bufs: build_bufs.as_slice(),
+                    valid,
+                };
+                mark_salted_batched::<_, PACKED_BLOCK_SIZE>(&utf8, num_rows, sel, keep);
+                return;
+            }
+            let generic = GenericSaltedRows {
+                entries,
+                directory,
+                overflow,
+                probe_hashes,
+                probe_keys: probe_flat_keys,
+                build_keys,
+                null_equals_null: null_eq,
+                valid,
+            };
+            mark_salted_batched::<_, PACKED_BLOCK_SIZE>(&generic, num_rows, sel, keep);
             return;
         }
         if let Some(sel) = sel {
@@ -1466,47 +1977,63 @@ impl HashJoinTable {
     }
 }
 
-/// Split-phase Stages 1+2 shared by block join emission and existence marking:
-/// hash probe keys into stack-resident bucket slots, then load bucket heads in
-/// an independent pass to overlap L3/DRAM latency.
+/// Split-phase Stages 1+2 shared by block join emission and existence marking across all
+/// hashed key layouts (`DomainU64`, `DomainU128`, `Utf8`, and multi-column `Generic`):
+/// compute probe keys/hashes/tags into stack arrays, then load 64-bit directory words and
+/// reject empty buckets + >95% false collisions via the 16-bit salted Bloom tag before
+/// touching any contiguous entry slice.
 #[inline(always)]
-fn load_packed_block<const BLOCK: usize>(
+fn load_salted_block<S: SaltedBlockSource, const BLOCK: usize>(
     rows: &[usize],
-    packed: &PackedRows<'_>,
-    keys_buf: &mut [u64; BLOCK],
-    hits_buf: &mut [u32; BLOCK],
+    src: &S,
+    keys_buf: &mut [S::Key; BLOCK],
+    slots_buf: &mut [usize; BLOCK],
+    words_buf: &mut [u64; BLOCK],
 ) {
     let count = rows.len();
-    let mask = packed.buckets.len() - 1;
-    let mut slots_buf = [usize::MAX; BLOCK];
+    let dir = src.directory();
+    let mask = dir.len() - 1;
+    let mut tags_buf = [0u16; BLOCK];
 
-    if let Some(valid) = packed.valid {
+    if let Some(valid) = src.valid() {
         for k in 0..count {
             let row = rows[k];
             if valid.is_set(row) {
-                let key = packed.probe[row];
+                let (key, h) = src.probe_key_and_hash(row);
+                let sh = mix_directory_hash(h);
                 keys_buf[k] = key;
-                slots_buf[k] = hash_u64(key) as usize & mask;
+                slots_buf[k] = sh as usize & mask;
+                tags_buf[k] = salted_tag(sh);
+            } else {
+                slots_buf[k] = usize::MAX;
             }
+            words_buf[k] = 0;
         }
     } else {
         for k in 0..count {
-            let key = packed.probe[rows[k]];
+            let (key, h) = src.probe_key_and_hash(rows[k]);
+            let sh = mix_directory_hash(h);
             keys_buf[k] = key;
-            slots_buf[k] = hash_u64(key) as usize & mask;
+            slots_buf[k] = sh as usize & mask;
+            tags_buf[k] = salted_tag(sh);
+            words_buf[k] = 0;
         }
     }
 
     for k in 0..count {
         let slot = slots_buf[k];
         if slot != usize::MAX {
-            hits_buf[k] = packed.buckets[slot];
+            let word = dir[slot];
+            let tag = tags_buf[k];
+            if ((word >> 48) as u16 & tag) == tag {
+                words_buf[k] = word;
+            }
         }
     }
 }
 
-fn mark_packed_u64_batched<const BLOCK: usize>(
-    packed: &PackedRows<'_>,
+fn mark_salted_batched<S: SaltedBlockSource, const BLOCK: usize>(
+    src: &S,
     num_rows: usize,
     sel: Option<&SelectivityVector>,
     keep: &mut [bool],
@@ -1518,7 +2045,7 @@ fn mark_packed_u64_batched<const BLOCK: usize>(
             rows_buf[count] = row;
             count += 1;
             if count == BLOCK {
-                mark_packed_u64_block::<BLOCK>(&rows_buf[..count], packed, keep);
+                mark_salted_block::<S, BLOCK>(&rows_buf[..count], src, keep);
                 count = 0;
             }
         }
@@ -1533,34 +2060,31 @@ fn mark_packed_u64_batched<const BLOCK: usize>(
         }
     }
     if count > 0 {
-        mark_packed_u64_block::<BLOCK>(&rows_buf[..count], packed, keep);
+        mark_salted_block::<S, BLOCK>(&rows_buf[..count], src, keep);
     }
 }
 
 #[inline(always)]
-fn mark_packed_u64_block<const BLOCK: usize>(
+fn mark_salted_block<S: SaltedBlockSource, const BLOCK: usize>(
     rows: &[usize],
-    packed: &PackedRows<'_>,
+    src: &S,
     keep: &mut [bool],
 ) {
-    let mut keys_buf = [0u64; BLOCK];
-    let mut hits_buf = [EMPTY_BUCKET; BLOCK];
-    load_packed_block(rows, packed, &mut keys_buf, &mut hits_buf);
+    let mut keys_buf = [S::Key::default(); BLOCK];
+    let mut slots_buf = [usize::MAX; BLOCK];
+    let mut words_buf = [0u64; BLOCK];
+    load_salted_block::<S, BLOCK>(rows, src, &mut keys_buf, &mut slots_buf, &mut words_buf);
 
+    let overflow = src.overflow_lens();
     for (k, &row) in rows.iter().enumerate() {
-        let mut hit = hits_buf[k];
-        if hit != EMPTY_BUCKET {
-            let key = keys_buf[k];
-            loop {
-                let i = hit as usize;
-                if packed.build[i] == key {
-                    keep[row] = true;
-                    break;
-                }
-                hit = packed.links[i];
-                if hit == EMPTY_BUCKET {
-                    break;
-                }
+        let word = words_buf[k];
+        if word != 0 {
+            let (start, end) = resolve_bucket_range(word, slots_buf[k], overflow);
+            let matched = src
+                .visit_bucket(row, keys_buf[k], start, end, |_| Ok(false))
+                .expect("existence check cannot fail");
+            if matched {
+                keep[row] = true;
             }
         }
     }
