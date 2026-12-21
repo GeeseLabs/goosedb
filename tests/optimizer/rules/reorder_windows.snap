@@ -1,0 +1,53 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+assertion_line: 491
+---
+== positive_folds_order_free_partition_agg_and_orders_prefix_chain_finest_first
+SELECT
+    k,
+    k2,
+    qty,
+    SUM(qty) OVER (PARTITION BY k) AS part_sum,
+    SUM(qty) OVER (PARTITION BY k ORDER BY k2 NULLS FIRST) AS running_k2,
+    ROW_NUMBER() OVER (PARTITION BY k ORDER BY k2 NULLS FIRST, qty ASC NULLS LAST) AS rn_k2_qty
+FROM fact
+ORDER BY k NULLS LAST, k2 NULLS FIRST, qty ASC NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, k2 ASC NULLS FIRST, qty ASC NULLS LAST]
+└─ Project: [k, k2, qty, __col_0_window AS part_sum, __col_1_window AS running_k2, __col_2_window AS rn_k2_qty]
+   └─ Window: [SUM(qty) OVER (PARTITION BY k ORDER BY k2 ASC NULLS FIRST) AS __col_1_window], partition_limit=None
+      └─ Window: [ROW_NUMBER() OVER (PARTITION BY k ORDER BY k2 ASC NULLS FIRST, qty ASC NULLS LAST) AS __col_2_window, SUM(qty) OVER (PARTITION BY k ORDER BY k2 ASC NULLS FIRST, qty ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS __col_0_window], partition_limit=None
+         └─ TableScan: fact projection=[k, k2, qty]
+
+
+== positive_groups_interleaved_prefix_compatible_stages_finest_first
+SELECT
+    k,
+    k2,
+    qty,
+    SUM(qty) OVER (PARTITION BY k ORDER BY k2 NULLS FIRST) AS s1,
+    SUM(qty) OVER (PARTITION BY k ORDER BY qty DESC NULLS LAST) AS s_desc,
+    ROW_NUMBER() OVER (PARTITION BY k ORDER BY k2 NULLS FIRST, qty ASC NULLS LAST) AS rn_finer
+FROM fact
+ORDER BY k NULLS LAST, k2 NULLS FIRST, qty ASC NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, k2 ASC NULLS FIRST, qty ASC NULLS LAST]
+└─ Project: [k, k2, qty, __col_0_window AS s1, __col_1_window AS s_desc, __col_2_window AS rn_finer]
+   └─ Window: [SUM(qty) OVER (PARTITION BY k ORDER BY qty DESC NULLS LAST) AS __col_1_window], partition_limit=None
+      └─ Window: [SUM(qty) OVER (PARTITION BY k ORDER BY k2 ASC NULLS FIRST) AS __col_0_window], partition_limit=None
+         └─ Window: [ROW_NUMBER() OVER (PARTITION BY k ORDER BY k2 ASC NULLS FIRST, qty ASC NULLS LAST) AS __col_2_window], partition_limit=None
+            └─ TableScan: fact projection=[k, k2, qty]
+
+
+== negative_single_ordered_window_unchanged
+SELECT
+    k,
+    qty,
+    ROW_NUMBER() OVER (PARTITION BY k ORDER BY qty ASC NULLS LAST) AS rn
+FROM fact
+ORDER BY k NULLS LAST, qty ASC NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [k, qty, __col_0_window AS rn]
+   └─ Window: [ROW_NUMBER() OVER (PARTITION BY k ORDER BY qty ASC NULLS LAST) AS __col_0_window], partition_limit=None
+      └─ TableScan: fact projection=[k, qty]

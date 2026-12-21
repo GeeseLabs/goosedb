@@ -437,8 +437,11 @@ impl ColumnOrigin<'_> {
                 }
             }
             if let Some((field, dom)) = combined {
-                let dist =
+                let mut dist =
                     super::range_selectivity::ColumnDistribution::new(col_stats, rows, &field);
+                if let Some(hist) = stats.column_histogram(self.table, &self.column) {
+                    dist = dist.with_histogram(hist);
+                }
                 let mut dist_rates = Vec::new();
                 if dist.supports(&dom) {
                     let (rate, _) = dist.selectivity(&dom, |v| {
@@ -810,7 +813,7 @@ fn resolved_filter_evidence(
     ctes: &HashMap<u64, &LogicalPlan>,
 ) -> Option<(f64, Provenance)> {
     let used_default = std::cell::Cell::new(false);
-    let (sel, source) = super::range_selectivity::conjunction_fraction(
+    let (sel, source) = super::range_selectivity::conjunction_fraction_with_histogram(
         filters,
         &cur.schema(),
         &|field| {
@@ -846,6 +849,19 @@ fn resolved_filter_evidence(
             } else {
                 Some((column, rows))
             }
+        },
+        &|field| {
+            let origin = resolve_column_origin(
+                cur,
+                field.column_id(),
+                field.qualifier.as_deref(),
+                &field.name,
+                ctes,
+            )?;
+            if origin.null_padded || origin.filtered || !origin.col_filters.is_empty() {
+                return None;
+            }
+            stats.column_histogram(origin.table, &origin.column)
         },
         &|_, _| None,
         |e| {

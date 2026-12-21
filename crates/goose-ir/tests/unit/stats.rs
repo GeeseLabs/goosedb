@@ -18,6 +18,8 @@ mod cardinality {
 }
 #[path = "stats/evidence.rs"]
 mod evidence;
+#[path = "stats/histogram.rs"]
+mod histogram;
 #[path = "stats/range_selectivity.rs"]
 mod range_selectivity;
 #[path = "stats/scan.rs"]

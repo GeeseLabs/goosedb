@@ -39,8 +39,8 @@ source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
   w=16 ex=10(H:8,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=2,b=R,H(1):lineitem+Join), Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,H(1):partsupp+H(1):part), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] sort
 === Q10 ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(lineitem)+Join), Inner(k=1,b=R,Scan(orders)+Join), Inner(k=1,b=R,Scan(customer)+Scan(nation))] aggs=[S] topn
-  w=4  ex=7(H:5,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):lineitem+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,Scan(customer)+B:nation)] aggs=[F,P] topn
-  w=16 ex=7(H:5,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):lineitem+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,Scan(customer)+B:nation)] aggs=[F,P] topn
+  w=4  ex=7(H:5,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Agg(P)+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,Scan(customer)+B:nation)] aggs=[F,P] topn
+  w=16 ex=7(H:5,B:1,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):Agg(P)+H(1):Join), Inner(k=1,b=R,H(1):orders+H(1):Join), Inner(k=1,b=R,Scan(customer)+B:nation)] aggs=[F,P] topn
 === Q11 ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Scan(partsupp)+Join), Inner(k=1,b=R,Scan(supplier)+Scan(nation))] aggs=[S] win=[G] sort
   w=4  ex=4(H:1,B:2,S:1,RR:0) joins=[Inner(k=1,b=R,Scan(partsupp)+B:Join), Inner(k=1,b=R,Scan(supplier)+B:nation)] aggs=[F,P] win=[G] sort

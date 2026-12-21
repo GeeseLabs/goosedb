@@ -965,7 +965,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
     ) -> exn::Result<Option<PhysWinner>, ExecError> {
         let plan_workers = if req.local_only { 1 } else { self.workers };
         let preferred = req_to_preferred_exprs(req, schema);
-        let raw_candidates = self.planner.generate_aggregate_candidates(
+        let mut raw_candidates = self.planner.generate_aggregate_candidates(
             logical,
             input,
             group_exprs,
@@ -980,6 +980,34 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             &preferred,
             lprops,
         )?;
+
+        // Compete costed M:N dual-side split pre-aggregation directly against the standard
+        // aggregate candidates using weighted scalar `PhysicalCost`.
+        if !self.in_greedy_fallback
+            && grouping_sets.is_empty()
+            && !aggr_exprs.is_empty()
+            && self
+                .planner
+                .config
+                .fast_paths
+                .enabled(crate::FastPath::AggEager)
+            && let Some(split_cand) = self.try_dual_side_split_candidate(
+                input,
+                group_exprs,
+                aggr_exprs,
+                default_groups,
+                schema,
+                plan_workers,
+                scope,
+                req,
+                cte_env,
+                lprops,
+                upper_bound,
+            )?
+        {
+            raw_candidates.push(split_cand);
+        }
+
         let mut enforced = Vec::with_capacity(raw_candidates.len());
         let mut bound = upper_bound;
         for cand in raw_candidates {
@@ -997,6 +1025,127 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             }
         }
         Ok(self.pick_best_candidate(enforced, schema))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Competes costed M:N dual-side split aggregation against standard aggregate plans"
+    )]
+    fn try_dual_side_split_candidate(
+        &mut self,
+        input: &LogicalPlan,
+        group_exprs: &[Expr],
+        aggr_exprs: &[Expr],
+        default_groups: &[Vec<goose_ir::ScalarValue>],
+        schema: &Schema,
+        plan_workers: usize,
+        scope: ScopeId,
+        req: &RequiredProps,
+        cte_env: CteEnvId,
+        lprops: &LogicalProperties,
+        upper_bound: PhysicalCost,
+    ) -> exn::Result<Option<OperatorCandidate>, ExecError> {
+        let mut groups = group_exprs.to_vec();
+        let mut args = aggr_exprs.to_vec();
+        let mut cur = input;
+        while let LogicalPlan::Project {
+            input: child,
+            exprs,
+            schema: proj_schema,
+        } = cur
+        {
+            let child_schema = child.schema_ref();
+            if !exprs
+                .iter()
+                .all(|e| goose_function::expr_is_infallible(e, Some(&child_schema)))
+            {
+                return Ok(None);
+            }
+            for expr in groups.iter_mut().chain(&mut args) {
+                let Some(inlined) =
+                    super::prune::inline_projection(expr.take(), proj_schema, exprs)
+                else {
+                    return Ok(None);
+                };
+                *expr = inlined;
+            }
+            cur = child;
+        }
+
+        let LogicalPlan::Join {
+            left,
+            right,
+            kind:
+                goose_ir::JoinKind::Regular(
+                    jt @ (goose_ir::JoinType::Inner
+                    | goose_ir::JoinType::Left
+                    | goose_ir::JoinType::Right),
+                ),
+            condition,
+            ..
+        } = cur
+        else {
+            return Ok(None);
+        };
+
+        let (on, residual) = goose_ir::split_join_condition(
+            condition.as_ref(),
+            &left.schema_ref(),
+            &right.schema_ref(),
+        );
+        if on.is_empty() || residual.is_some() {
+            return Ok(None);
+        }
+
+        let any_req = RequiredProps::any(plan_workers).with_local_only(req.local_only);
+        let Some(left_w) = self.optimize(left, scope, &any_req, cte_env, upper_bound)? else {
+            return Ok(None);
+        };
+        let Some(rem) = left_w.cost.remaining_budget(upper_bound) else {
+            return Ok(None);
+        };
+        let Some(right_w) = self.optimize(right, scope, &any_req, cte_env, rem)? else {
+            return Ok(None);
+        };
+
+        let profile = self.planner.config.cost_profile;
+        let mem_limit = self.planner.config.memory_limit_bytes;
+        let broadcast_threshold = self
+            .planner
+            .config
+            .effective_broadcast_threshold_bytes(plan_workers);
+
+        let Some((plan, cost, note)) = super::eager::try_dual_side_split(
+            (*left_w.plan).clone(),
+            (*right_w.plan).clone(),
+            left_w.cost,
+            right_w.cost,
+            *jt,
+            &on,
+            &groups,
+            &args,
+            schema,
+            default_groups,
+            plan_workers,
+            self.planner.catalog,
+            self.planner.stats,
+            profile,
+            mem_limit,
+            broadcast_threshold,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let cte_map = self.cte_envs.to_delivered_map(cte_env);
+        let delivered = derive_delivered(&plan, plan_workers, &cte_map, Some(lprops));
+        Ok(Some(OperatorCandidate {
+            strategy: "HashAgg(DualSideSplit)".to_owned(),
+            plan,
+            delivered,
+            cost,
+            note: Some(note),
+        }))
     }
 
     #[expect(
@@ -1415,79 +1564,192 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             .ok_or_else(|| ExecError::internal("Empty window stage"))?;
         let in_schema = input.schema();
 
-        let (mut child_plan, mut child_cost) = if let Some((rollup_planned, rollup_cost)) = self
-            .with_preference_benefit(None, |engine| {
-                engine.planner.try_plan_window_rollup_input(
-                    input,
-                    window_exprs,
-                    partition_limit,
-                    engine.workers,
-                    engine,
-                    scope,
-                    cte_env,
-                )
-            })? {
-            (rollup_planned, rollup_cost)
-        } else if self.workers > 1
-            && let Some(limit_k) = partition_limit.filter(|&k| k > 0)
-            && goose_ir::WindowExpr::prefix_function(window_exprs).is_some()
-        {
-            // Keep unpartitioned inputs unexchanged so `push_local_window_prefix` can place
-            // `WindowExec (Partial)` before the shuffle. Price the soft preference benefit
-            // using the post-partial-window top-K row estimate so upstream broadcast joins
-            // never trade a tiny broadcast + tiny partial-window shuffle for a full-table
-            // repartition.
-            let est = self.demanded_size(input, scope);
-            let est_parts: f64 = if first.partition_by.is_empty() {
-                1.0
+        let cte_map = self.cte_envs.to_delivered_map(cte_env);
+        let win_est = self.sizes.size(logical);
+        let full_win_cost = self
+            .planner
+            .config
+            .cost_profile
+            .window_cost(win_est.est_bytes, self.planner.config.memory_limit_bytes);
+        let input_sort_cost = self.planner.config.cost_profile.sort_cost(
+            self.sizes.size(input).est_bytes,
+            self.planner.config.memory_limit_bytes,
+        );
+        let workers = self.workers;
+
+        let build_window_candidate = |child_plan: PhysicalPlan,
+                                      child_del: DeliveredProps,
+                                      child_cost: PhysicalCost,
+                                      added_exchange: bool|
+         -> exn::Result<
+            (PhysicalPlan, DeliveredProps, PhysicalCost, Option<String>),
+            ExecError,
+        > {
+            let mut child_plan = child_plan;
+            let mut child_cost = child_cost;
+            let mut note = None;
+
+            // When an unpartitioned Window sits directly over a Sort with identical
+            // `(expr, asc, nulls_first)` keys on a single worker, WindowExec performs
+            // the same sort and delivers the same order; elide the duplicate SortExec.
+            let mut presorted = !added_exchange
+                && window_input_presorted(&child_plan, &child_del, first, &in_schema, Some(lprops));
+            if workers == 1
+                && !added_exchange
+                && partition_limit.is_none()
+                && first.partition_by.is_empty()
+                && !first.order_by.is_empty()
+                && let PhysicalPlan::Sort {
+                    input: sort_in,
+                    exprs,
+                } = &child_plan
+                && exprs.as_slice() == first.order_by.as_slice()
+            {
+                child_plan = (**sort_in).clone();
+                child_cost = PhysicalCost::new(
+                    child_cost
+                        .exchange_bytes
+                        .saturating_sub(input_sort_cost.exchange_bytes),
+                    child_cost
+                        .work_bytes
+                        .saturating_sub(input_sort_cost.work_bytes),
+                    child_cost
+                        .state_bytes
+                        .saturating_sub(input_sort_cost.state_bytes),
+                );
+                presorted = false;
+                note = Some("elided redundant SortExec below identical Window".to_owned());
+            }
+
+            let child_schema = child_plan.schema();
+            let orig_win_start = schema.len().saturating_sub(window_exprs.len());
+            let win_names: Vec<&str> = schema.fields[orig_win_start..]
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect();
+            let mut phys_schema = goose_ir::WindowExpr::stage_schema(
+                window_exprs,
+                &win_names,
+                partition_limit,
+                &child_schema,
+            )
+            .map_err(ExecError::from)?;
+            let base_len = child_schema.len();
+            for (pf, orig_f) in phys_schema.fields[base_len..]
+                .iter_mut()
+                .zip(&schema.fields[orig_win_start..])
+            {
+                pf.id = orig_f.id;
+            }
+            let raw = PhysicalPlan::Window {
+                input: Box::new(child_plan),
+                window_exprs: window_exprs.to_vec(),
+                partition_limit,
+                partial: false,
+                schema: phys_schema,
+            };
+            let raw_del = derive_delivered(&raw, workers, &cte_map, Some(lprops));
+            let op_cost = if presorted {
+                if note.is_none() {
+                    note = Some("reuses upstream ordering (no re-sort)".to_owned());
+                }
+                PhysicalCost::new(0, (full_win_cost.work_bytes / 4).max(1), 0)
             } else {
-                let mut prod = 1.0f64;
-                let mut known = true;
-                for e in &first.partition_by {
-                    if let Some(ndv) = self.sizes.ndv(input, e) {
-                        prod = (prod * (ndv.max(1) as f64)).min(est.est_rows.max(1.0));
-                    } else {
-                        known = false;
-                        break;
-                    }
-                }
-                if known {
-                    prod
-                } else {
-                    est.est_rows.max(1.0).sqrt()
-                }
+                full_win_cost
             };
-            let kept_rows =
-                (est_parts * (limit_k as f64) * (self.workers as f64)).min(est.est_rows.max(1.0));
-            let partial_window_bytes =
-                ((est.est_bytes as f64) * (kept_rows / est.est_rows.max(1.0))).ceil() as u64;
-            let winner = self.with_preference_benefit(Some(partial_window_bytes), |engine| {
-                engine.plan_soft_pref_winner(input, scope, cte_env, &first.partition_by)
-            })?;
-            ((*winner.plan).clone(), winner.cost)
-        } else {
-            let part_req = if self.workers > 1 {
-                if first.partition_by.is_empty() {
-                    RequiredProps::single(self.workers).with_local_only(req.local_only)
-                } else {
-                    let keys: Vec<PropKey> = first
-                        .partition_by
-                        .iter()
-                        .map(|e| PropKey::from_expr(e, &in_schema))
-                        .collect();
-                    RequiredProps::hash_subset(keys, self.workers).with_local_only(req.local_only)
-                }
-            } else {
-                RequiredProps::any(1).with_local_only(req.local_only)
-            };
-            // Optimize child under partition preference; if child prefers natural + exchange,
-            // Stage 2 / Union coordination evaluates both inside `optimize`.
-            let Some(child) = self.optimize(input, scope, &part_req, cte_env, upper_bound)? else {
-                return Ok(None);
-            };
-            ((*child.plan).clone(), child.cost)
+            let total_cost = child_cost.saturating_add(op_cost);
+            Ok((raw, raw_del, total_cost, note))
         };
 
+        let (mut child_plan, mut child_del, mut child_cost, can_try_ordered) =
+            if let Some((rollup_planned, rollup_cost)) =
+                self.with_preference_benefit(None, |engine| {
+                    engine.planner.try_plan_window_rollup_input(
+                        input,
+                        window_exprs,
+                        partition_limit,
+                        engine.workers,
+                        engine,
+                        scope,
+                        cte_env,
+                    )
+                })?
+            {
+                let del = derive_delivered(&rollup_planned, self.workers, &cte_map, None);
+                (rollup_planned, del, rollup_cost, false)
+            } else if self.workers > 1
+                && let Some(limit_k) = partition_limit.filter(|&k| k > 0)
+                && goose_ir::WindowExpr::prefix_function(window_exprs).is_some()
+            {
+                // Keep unpartitioned inputs unexchanged so `push_local_window_prefix` can place
+                // `WindowExec (Partial)` before the shuffle. Price the soft preference benefit
+                // using the post-partial-window top-K row estimate so upstream broadcast joins
+                // never trade a tiny broadcast + tiny partial-window shuffle for a full-table
+                // repartition.
+                let est = self.demanded_size(input, scope);
+                let est_parts: f64 = if first.partition_by.is_empty() {
+                    1.0
+                } else {
+                    let mut prod = 1.0f64;
+                    let mut known = true;
+                    for e in &first.partition_by {
+                        if let Some(ndv) = self.sizes.ndv(input, e) {
+                            prod = (prod * (ndv.max(1) as f64)).min(est.est_rows.max(1.0));
+                        } else {
+                            known = false;
+                            break;
+                        }
+                    }
+                    if known {
+                        prod
+                    } else {
+                        est.est_rows.max(1.0).sqrt()
+                    }
+                };
+                let kept_rows = (est_parts * (limit_k as f64) * (self.workers as f64))
+                    .min(est.est_rows.max(1.0));
+                let partial_window_bytes =
+                    ((est.est_bytes as f64) * (kept_rows / est.est_rows.max(1.0))).ceil() as u64;
+                let winner =
+                    self.with_preference_benefit(Some(partial_window_bytes), |engine| {
+                        engine.plan_soft_pref_winner(input, scope, cte_env, &first.partition_by)
+                    })?;
+                ((*winner.plan).clone(), winner.delivered, winner.cost, false)
+            } else {
+                let part_req = if self.workers > 1 {
+                    if first.partition_by.is_empty() {
+                        RequiredProps::single(self.workers).with_local_only(req.local_only)
+                    } else {
+                        let keys: Vec<PropKey> = first
+                            .partition_by
+                            .iter()
+                            .map(|e| PropKey::from_expr(e, &in_schema))
+                            .collect();
+                        RequiredProps::hash_subset(keys, self.workers)
+                            .with_local_only(req.local_only)
+                    }
+                } else {
+                    RequiredProps::any(1).with_local_only(req.local_only)
+                };
+                // Optimize child under partition preference; if child prefers natural + exchange,
+                // Stage 2 / Union coordination evaluates both inside `optimize`.
+                let Some(child) = self.optimize(input, scope, &part_req, cte_env, upper_bound)?
+                else {
+                    return Ok(None);
+                };
+                (
+                    (*child.plan).clone(),
+                    child.delivered,
+                    child.cost,
+                    !self.in_greedy_fallback
+                        && self.workers == 1
+                        && partition_limit.is_none()
+                        && first.partition_by.is_empty()
+                        && !first.order_by.is_empty(),
+                )
+            };
+
+        let mut added_exchange = false;
         if self.workers > 1 {
             let partitioning = if first.partition_by.is_empty() {
                 Partitioning::Single
@@ -1496,6 +1758,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             };
             let legacy_req = super::Required::partition(partitioning, self.workers, true);
             if legacy_req.needs_exchange(&child_plan) {
+                added_exchange = true;
                 child_plan =
                     super::push_local_window_prefix(child_plan, window_exprs, partition_limit)?;
                 let est = self.sizes.size(input);
@@ -1507,55 +1770,55 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                 );
             }
             child_plan = legacy_req.enforce(child_plan);
+            if added_exchange {
+                child_del = derive_delivered(&child_plan, self.workers, &cte_map, None);
+            }
         }
 
-        let child_schema = child_plan.schema();
-        let orig_win_start = schema.len().saturating_sub(window_exprs.len());
-        let win_names: Vec<&str> = schema.fields[orig_win_start..]
-            .iter()
-            .map(|f| f.name.as_str())
-            .collect();
-        let mut phys_schema = goose_ir::WindowExpr::stage_schema(
-            window_exprs,
-            &win_names,
-            partition_limit,
-            &child_schema,
-        )
-        .map_err(ExecError::from)?;
-        let base_len = child_schema.len();
-        for (pf, orig_f) in phys_schema.fields[base_len..]
-            .iter_mut()
-            .zip(&schema.fields[orig_win_start..])
+        let mut candidates = Vec::with_capacity(2);
+        let mut bound = upper_bound;
+
+        let primary_presorted = !added_exchange
+            && window_input_presorted(&child_plan, &child_del, first, &in_schema, Some(lprops));
+        let (raw, raw_del, total_cost, note) =
+            build_window_candidate(child_plan, child_del, child_cost, added_exchange)?;
+        if let Some((winner, action)) =
+            self.try_enforce_candidate(raw, raw_del, total_cost, logical, req, lprops, bound)
         {
-            pf.id = orig_f.id;
+            bound = winner.cost;
+            candidates.push(("WindowExec".to_owned(), winner, action, note));
         }
-        let raw = PhysicalPlan::Window {
-            input: Box::new(child_plan),
-            window_exprs: window_exprs.to_vec(),
-            partition_limit,
-            partial: false,
-            schema: phys_schema,
-        };
-        let cte_map = self.cte_envs.to_delivered_map(cte_env);
-        let raw_del = derive_delivered(&raw, self.workers, &cte_map, Some(lprops));
-        let win_est = self.sizes.size(logical);
-        let total_cost = child_cost.saturating_add(
-            self.planner
-                .config
-                .cost_profile
-                .window_cost(win_est.est_bytes, self.planner.config.memory_limit_bytes),
-        );
-        self.finish_single_candidate(
-            "WindowExec",
-            raw,
-            raw_del,
-            total_cost,
-            logical,
-            schema,
-            req,
-            lprops,
-            upper_bound,
-        )
+
+        // Propagate `OrderReq::Prefix` into the child when an unpartitioned ordered window did
+        // not already receive a presorted stream, letting naturally ordered children avoid a sort.
+        if can_try_ordered && !primary_presorted {
+            let order_keys: Vec<OrderKeyProp> = first
+                .order_by
+                .iter()
+                .map(|s| OrderKeyProp::from_sort_expr(s, &in_schema))
+                .collect();
+            let ordered_req = RequiredProps::any(1)
+                .with_order(order_keys)
+                .with_local_only(req.local_only);
+            if let Some(ordered_child) =
+                self.optimize(input, scope, &ordered_req, cte_env, bound)?
+                && !matches!(ordered_child.plan.as_ref(), PhysicalPlan::Sort { .. })
+            {
+                let (ord_raw, ord_del, ord_cost, ord_note) = build_window_candidate(
+                    (*ordered_child.plan).clone(),
+                    ordered_child.delivered,
+                    ordered_child.cost,
+                    false,
+                )?;
+                if let Some((winner, action)) = self
+                    .try_enforce_candidate(ord_raw, ord_del, ord_cost, logical, req, lprops, bound)
+                {
+                    candidates.push(("WindowExec(Presorted)".to_owned(), winner, action, ord_note));
+                }
+            }
+        }
+
+        Ok(self.pick_best_candidate(candidates, schema))
     }
 
     #[expect(
@@ -2516,6 +2779,89 @@ fn req_to_preferred_exprs(req: &RequiredProps, schema: &Schema) -> Vec<Expr> {
         }
         _ => Vec::new(),
     }
+}
+
+/// True iff `child_plan` / `child_del` already delivers rows grouped by `first.partition_by`
+/// and sorted by `first.order_by` with exact `ASC/DESC` and `NULLS FIRST/LAST` compatibility.
+fn window_input_presorted(
+    child_plan: &PhysicalPlan,
+    child_del: &DeliveredProps,
+    first: &goose_ir::WindowExpr,
+    in_schema: &Schema,
+    lprops: Option<&LogicalProperties>,
+) -> bool {
+    let order_keys: Vec<OrderKeyProp> = first
+        .order_by
+        .iter()
+        .map(|s| OrderKeyProp::from_sort_expr(s, in_schema))
+        .collect();
+
+    if first.partition_by.is_empty() {
+        if order_keys.is_empty() {
+            return true;
+        }
+        return !child_del.order.is_empty()
+            && order_satisfies(
+                &child_del.order,
+                &OrderReq::Prefix(order_keys),
+                in_schema,
+                lprops,
+            );
+    }
+
+    // Case 1: Upstream global ordering starts with a permutation of `partition_by` (any
+    // direction/nulls order groups equal keys contiguously) followed immediately by exact
+    // `order_by` (strict `asc` and `nulls_first`).
+    let part_keys: Vec<PropKey> = first
+        .partition_by
+        .iter()
+        .map(|e| PropKey::from_expr(e, in_schema))
+        .collect();
+    let p_len = part_keys.len();
+    if child_del.order.len() >= p_len + order_keys.len() {
+        let mut matched = vec![false; p_len];
+        let mut all_part_matched = true;
+        for d_key in &child_del.order[..p_len] {
+            if let Some(pos) = part_keys
+                .iter()
+                .enumerate()
+                .position(|(i, pk)| !matched[i] && *pk == d_key.key)
+            {
+                matched[pos] = true;
+            } else {
+                all_part_matched = false;
+                break;
+            }
+        }
+        if all_part_matched
+            && (order_keys.is_empty()
+                || order_satisfies(
+                    &child_del.order[p_len..],
+                    &OrderReq::Prefix(order_keys.clone()),
+                    in_schema,
+                    lprops,
+                ))
+        {
+            return true;
+        }
+    }
+
+    // Case 2: Immediately preceding non-partial Window stage with identical `partition_by`
+    // whose `order_by` has `first.order_by` as an exact prefix (`expr`, `asc`, `nulls_first`).
+    if let PhysicalPlan::Window {
+        window_exprs: prev,
+        partial: false,
+        ..
+    } = child_plan
+        && let Some(prev_first) = prev.first()
+        && prev_first.partition_by == first.partition_by
+        && first.order_by.len() <= prev_first.order_by.len()
+        && first.order_by.as_slice() == &prev_first.order_by[..first.order_by.len()]
+    {
+        return true;
+    }
+
+    false
 }
 
 fn plan_contains_exchange(plan: &PhysicalPlan) -> bool {

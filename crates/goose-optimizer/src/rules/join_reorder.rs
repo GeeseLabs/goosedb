@@ -13,6 +13,8 @@
 // limitations under the License.
 
 pub(crate) mod equivalent;
+pub(crate) mod hypergraph;
+pub(crate) mod idp;
 pub(crate) mod partitioned;
 
 use std::collections::HashMap;
@@ -134,13 +136,13 @@ pub(crate) mod types {
         pub model: FactorModel,
         // Retain only inputs to an accepted pricing adjustment when verbose output is requested.
         pub inputs: Vec<(String, String, Estimate<u64>, Estimate<u64>)>,
-        pub pair: usize,
+        pub pair: u64,
         pub factor: f64,
         pub edge: FanoutEdge,
     }
 
     pub struct PairRisk {
-        pub pair: usize,
+        pub pair: u64,
         pub input_base: f64,
         pub estimate: JoinEstimate,
         // Present only for a single column pair with an independent path in the component.
@@ -347,6 +349,10 @@ impl StatisticsProvider for PricingStats<'_> {
 
     fn column_stats(&self, table: &str, col: &str) -> Option<goose_ir::ColumnStatistics> {
         self.source.column_stats(table, col)
+    }
+
+    fn column_histogram(&self, table: &str, col: &str) -> Option<goose_ir::stats::ColumnHistogram> {
+        self.source.column_histogram(table, col)
     }
 
     fn column_distinct_count(&self, table: &str, col: &str) -> Option<u64> {
@@ -641,9 +647,10 @@ fn reorder_with_id(
     desired: &[ColumnId],
 ) -> Result<(Transformed<LogicalPlan>, Option<PlanId>), goose_ir::IrError> {
     if let (Some(id), Some(memo)) = (orig_id, cx.memo)
-        && !memo.borrow().features_of(id).intersects(
-            PlanFeatures::HAS_INNER_OR_CROSS_JOIN.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER),
-        )
+        && !memo
+            .borrow()
+            .features_of(id)
+            .intersects(PlanFeatures::HAS_JOIN)
     {
         return Ok((Transformed::no(plan), Some(id)));
     }
@@ -726,6 +733,12 @@ fn reorder_with_id(
             kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             ..
         } => {
+            if let Some(reordered) =
+                hypergraph::try_reorder_hypergraph(&plan, cx, cte_plans, cte_ests)?
+            {
+                let out_id = cx.memo.map(|m| m.borrow_mut().intern(&reordered));
+                return Ok((Transformed::yes(reordered), out_id));
+            }
             let res = reorder_component(
                 plan,
                 cx,
@@ -740,6 +753,95 @@ fn reorder_with_id(
                 cx.memo.map(|m| m.borrow_mut().intern(&res.data))
             };
             Ok((res, out_id))
+        }
+        LogicalPlan::Join {
+            kind:
+                goose_ir::JoinKind::Regular(
+                    JoinType::Left | JoinType::Right | JoinType::LeftSemi | JoinType::LeftAnti,
+                ),
+            ..
+        } if !cx.admission => {
+            if let Some(reordered) =
+                hypergraph::try_reorder_hypergraph(&plan, cx, cte_plans, cte_ests)?
+            {
+                let out_id = cx.memo.map(|m| m.borrow_mut().intern(&reordered));
+                return Ok((Transformed::yes(reordered), out_id));
+            }
+            // Fall through to recursive child optimization (preserving distributed desired keys).
+            let LogicalPlan::Join {
+                left,
+                right,
+                kind,
+                condition,
+                ..
+            } = &mut plan
+            else {
+                unreachable!();
+            };
+            let (l_desired, r_desired) = if cx.pool.workers > 1 {
+                let Some(join_type) = kind.non_asof_join_type() else {
+                    unreachable!();
+                };
+                let ls = left.schema_ref();
+                let rs = right.schema_ref();
+                let l_bytes = estimated_plan_bytes(left, cx, cte_plans, cte_ests);
+                let r_bytes = estimated_plan_bytes(right, cx, cte_plans, cte_ests);
+                let (pairs, _) = split_reorder_condition(condition.as_ref(), &ls, &rs);
+                let bare_keys =
+                    same_typed_bare_slots(&pairs, &ls, &rs).map(|(l_slots, r_slots)| {
+                        let lk: Vec<_> = l_slots
+                            .into_iter()
+                            .map(|i| ls.field(i).column_id())
+                            .collect();
+                        let rk: Vec<_> = r_slots
+                            .into_iter()
+                            .map(|i| rs.field(i).column_id())
+                            .collect();
+                        (lk, rk)
+                    });
+                match join_type {
+                    JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => {
+                        if likely_broadcasts(r_bytes, l_bytes, cx.pool) {
+                            (filter_desired_for_schema(desired, &ls), Vec::new())
+                        } else {
+                            bare_keys.unwrap_or_default()
+                        }
+                    }
+                    JoinType::Right => {
+                        if likely_broadcasts(l_bytes, r_bytes, cx.pool) {
+                            (Vec::new(), filter_desired_for_schema(desired, &rs))
+                        } else {
+                            bare_keys.unwrap_or_default()
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let l_orig = orig_children.as_ref().map(|ids| ids[0]);
+            let r_orig = orig_children.as_ref().map(|ids| ids[1]);
+            let (lr, lid) =
+                reorder_with_id(left.take(), l_orig, cx, cte_plans, cte_ests, &l_desired)?;
+            let (rr, rid) =
+                reorder_with_id(right.take(), r_orig, cx, cte_plans, cte_ests, &r_desired)?;
+            **left = lr.data;
+            **right = rr.data;
+            let changed = lr.transformed || rr.transformed;
+            let out_id = if !changed {
+                orig_id
+            } else if let (Some(l), Some(r), Some(memo)) = (lid, rid, cx.memo) {
+                Some(memo.borrow_mut().intern_with_children(&plan, &[l, r]))
+            } else {
+                None
+            };
+            Ok((
+                Transformed {
+                    data: plan,
+                    transformed: changed,
+                },
+                out_id,
+            ))
         }
         LogicalPlan::Join {
             left,
@@ -1945,12 +2047,51 @@ fn region_candidate(
                 Ok::<_, goose_ir::IrError>(child.data)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // Map component-internal residual non-equi predicates to local leaf bitmasks
+        // so subset costing accounts for cross-table non-equi selectivity without
+        // disabling equivalent equality-basis enumeration.
+        let mut comp_owners = HashMap::new();
+        for (local_i, &orig_i) in indices.iter().enumerate() {
+            for field in &leaf_refs[orig_i].schema_ref().fields {
+                let id = field.column_id();
+                if id.is_bound() {
+                    comp_owners.insert(id, local_i);
+                }
+            }
+        }
+        let mut comp_residuals: Vec<(u64, f64)> = Vec::new();
+        for f in &filters {
+            let mut ids = HashSet::new();
+            f.referenced_column_ids(&mut ids);
+            if ids.is_empty() {
+                continue;
+            }
+            let mut mask = 0u64;
+            let mut all_local = true;
+            for id in ids {
+                if let Some(&local_i) = comp_owners.get(&id) {
+                    if local_i < 64 {
+                        mask |= 1u64 << local_i;
+                    } else {
+                        all_local = false;
+                        break;
+                    }
+                } else {
+                    all_local = false;
+                    break;
+                }
+            }
+            if all_local && mask.count_ones() >= 2 {
+                comp_residuals.push((mask, estimate_predicate_selectivity(f)));
+            }
+        }
         let (tree, edges) = if leaves.len() == 1 {
             (JoinTree::Leaf(0), edges)
         } else if let Some(result) = search_connected(
             &leaves,
             edges,
-            filters.is_empty(),
+            &comp_residuals,
+            true,
             cx,
             cte_plans,
             cte_ests,
@@ -2046,9 +2187,14 @@ fn region_candidate(
     }))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Connected search coordinates leaves, edges, cross-table residuals, equivalent bases, and layout hints"
+)]
 fn search_connected(
     leaves: &[LogicalPlan],
     mut edges: Vec<EquiEdge>,
+    residuals: &[(u64, f64)],
     allow_equivalents: bool,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
@@ -2164,11 +2310,14 @@ fn search_connected(
                             out.push('\n');
                         }
                     });
-                    let (neighbors, rows, origin) = price_subsets(
+                    let dp_residuals: Vec<(usize, f64)> =
+                        residuals.iter().map(|&(m, s)| (m as usize, s)).collect();
+                    let (neighbors, rows, origin) = price_subsets_with_residuals(
                         &ests,
                         &basis,
                         &pricing,
                         cx.trace.map(|_| sources.as_slice()),
+                        &dp_residuals,
                     );
                     if let Some(evidence) = &mut evidence {
                         evidence.push(origin);
@@ -2321,7 +2470,9 @@ fn search_connected(
             }
             best.map(|(tree, _)| tree)
         }
-        SearchPath::Greedy => greedy_tree(&ests, &edges, cx.trace),
+        SearchPath::Greedy => {
+            idp::idp_tree(leaves, &ests, &sources, &edges, residuals, cx, cte_plans)
+        }
     };
     let tree = tree?;
     cx.report(|out| writeln!(out, "chosen tree={tree}").unwrap());
@@ -2463,9 +2614,9 @@ pub(crate) fn bare_column_id(expr: &Expr) -> Option<ColumnId> {
 /// Returns `true` when `set` contains an alternative path between `pf.left_leaf` and
 /// `pf.right_leaf` that constrains both endpoints on columns distinct from the single M:N key
 /// `(ki, kj)` — i.e., a true multi-key join cycle rather than a redundant equivalence triangle.
-fn has_independent_cycle(set: usize, pf: &FanoutEdge, edges: &[EquiEdge]) -> bool {
-    let mut visited = 1usize << pf.left_leaf;
-    let target = 1usize << pf.right_leaf;
+fn has_independent_cycle(set: u64, pf: &FanoutEdge, edges: &[EquiEdge]) -> bool {
+    let mut visited = 1u64 << pf.left_leaf;
+    let target = 1u64 << pf.right_leaf;
     let mut changed = true;
     while changed {
         changed = false;
@@ -2475,7 +2626,7 @@ fn has_independent_cycle(set: usize, pf: &FanoutEdge, edges: &[EquiEdge]) -> boo
             {
                 continue;
             }
-            if set & (1 << e.left_leaf) == 0 || set & (1 << e.right_leaf) == 0 {
+            if set & (1u64 << e.left_leaf) == 0 || set & (1u64 << e.right_leaf) == 0 {
                 continue;
             }
             if let Some((ki, kj)) = pf.fanout_key_cols {
@@ -2493,11 +2644,12 @@ fn has_independent_cycle(set: usize, pf: &FanoutEdge, edges: &[EquiEdge]) -> boo
                     continue;
                 }
             }
-            if visited & (1 << e.left_leaf) != 0 && visited & (1 << e.right_leaf) == 0 {
-                visited |= 1 << e.right_leaf;
+            if visited & (1u64 << e.left_leaf) != 0 && visited & (1u64 << e.right_leaf) == 0 {
+                visited |= 1u64 << e.right_leaf;
                 changed = true;
-            } else if visited & (1 << e.right_leaf) != 0 && visited & (1 << e.left_leaf) == 0 {
-                visited |= 1 << e.left_leaf;
+            } else if visited & (1u64 << e.right_leaf) != 0 && visited & (1u64 << e.left_leaf) == 0
+            {
+                visited |= 1u64 << e.left_leaf;
                 changed = true;
             }
         }
@@ -2677,11 +2829,11 @@ fn price_join_pairs(
                     _ => None,
                 };
                 risks.push(PairRisk {
-                    pair: (1 << i) | (1 << j),
+                    pair: (1u64 << i) | (1u64 << j),
                     input_base: ei.base_rows.max(ej.base_rows).max(1.),
                     estimate,
                     cycle_edge: cycle_edge
-                        .filter(|edge| has_independent_cycle(usize::MAX, edge, edges)),
+                        .filter(|edge| has_independent_cycle(u64::MAX, edge, edges)),
                 });
                 return None;
             }
@@ -2771,7 +2923,7 @@ fn price_join_pairs(
             };
             let (factor, model, fanout_key_cols) = measured.or_else(unique_side_bound)?;
             Some(PairFactor {
-                pair: (1 << i) | (1 << j),
+                pair: (1u64 << i) | (1u64 << j),
                 factor,
                 model,
                 inputs,
@@ -2795,15 +2947,27 @@ pub(crate) fn subset_estimates(
     ests: &[CardinalityEstimate],
     edges: &[EquiEdge],
 ) -> (Vec<usize>, Vec<f64>) {
-    let (neighbors, rows, _) = price_subsets(ests, edges, &PairPricing::default(), None);
+    let (neighbors, rows, _) =
+        price_subsets_with_residuals(ests, edges, &PairPricing::default(), None, &[]);
     (neighbors, rows)
 }
 
+#[cfg(feature = "test-utils")]
 pub(crate) fn price_subsets(
     ests: &[CardinalityEstimate],
     edges: &[EquiEdge],
     pricing: &PairPricing,
     sources: Option<&[RowEstimate]>,
+) -> (Vec<usize>, Vec<f64>, Vec<SubsetSource>) {
+    price_subsets_with_residuals(ests, edges, pricing, sources, &[])
+}
+
+pub(crate) fn price_subsets_with_residuals(
+    ests: &[CardinalityEstimate],
+    edges: &[EquiEdge],
+    pricing: &PairPricing,
+    sources: Option<&[RowEstimate]>,
+    residuals: &[(usize, f64)],
 ) -> (Vec<usize>, Vec<f64>, Vec<SubsetSource>) {
     let size = 1usize << ests.len();
     let mut origins = if sources.is_some() {
@@ -2851,9 +3015,10 @@ pub(crate) fn price_subsets(
             .count();
         let extra = internal.saturating_sub(set.count_ones() as usize - 1);
         let mut priced_keys = 0;
+        let set_u64 = set as u64;
         for pf in &pricing.factors {
-            if set & pf.pair == pf.pair {
-                if pf.factor > 1.0 && extra > 0 && has_independent_cycle(set, &pf.edge, edges) {
+            if set_u64 & pf.pair == pf.pair {
+                if pf.factor > 1.0 && extra > 0 && has_independent_cycle(set_u64, &pf.edge, edges) {
                     continue;
                 }
                 sel *= pf.factor;
@@ -2875,19 +3040,32 @@ pub(crate) fn price_subsets(
                 SubsetSource::Uniform
             };
         }
-        let point = (base * sel * crate::cardinality::extra_key_selectivity(extra)).max(1.);
+        let mut residual_factor = 1.0_f64;
+        if !residuals.is_empty() {
+            let mut app: Vec<f64> = residuals
+                .iter()
+                .filter(|&&(rmask, _)| rmask != 0 && (set & rmask) == rmask)
+                .map(|&(_, s)| s)
+                .collect();
+            if !app.is_empty() {
+                residual_factor = goose_ir::stats::combine_conjunctive_selectivities(&mut app);
+            }
+        }
+        let point =
+            (base * sel * crate::cardinality::extra_key_selectivity(extra) * residual_factor)
+                .max(1.);
         // A second path can constrain a much larger input independently of a
         // smaller partner. A risk on the smaller partner's other key then
         // describes that pair's population, not every row of the larger input.
         closed_pairs.clear();
-        let mut constrained_inputs = 0;
+        let mut constrained_inputs = 0u64;
         if extra > 0 {
             for risk in &pricing.risks {
-                if set & risk.pair == risk.pair
+                if set_u64 & risk.pair == risk.pair
                     && risk
                         .cycle_edge
                         .as_ref()
-                        .is_some_and(|edge| has_independent_cycle(set, edge, edges))
+                        .is_some_and(|edge| has_independent_cycle(set_u64, edge, edges))
                 {
                     closed_pairs.push(risk.pair);
                     if risk.input_base == base {
@@ -2899,7 +3077,7 @@ pub(crate) fn price_subsets(
         rows[set] = pricing
             .risks
             .iter()
-            .filter(|risk| set & risk.pair == risk.pair && !closed_pairs.contains(&risk.pair))
+            .filter(|risk| set_u64 & risk.pair == risk.pair && !closed_pairs.contains(&risk.pair))
             .fold(point, |largest, risk| {
                 let basis = if risk.pair & constrained_inputs != 0 {
                     point * (risk.input_base / base)

@@ -17,6 +17,11 @@ mod evidence;
 pub use evidence::Estimate;
 pub use evidence::Provenance;
 pub mod cardinality;
+mod histogram;
+pub use histogram::ColumnHistogram;
+pub use histogram::HistogramBucket;
+pub use histogram::InMemoryStatisticsProvider;
+pub use histogram::McvEntry;
 mod join_risk;
 mod scan;
 pub use scan::RowEstimate;
@@ -85,6 +90,10 @@ pub trait StatisticsProvider: Send + Sync {
 
     fn table_stats(&self, table_name: &str) -> Option<TableStatistics>;
     fn column_stats(&self, _table: &str, _column: &str) -> Option<ColumnStatistics> {
+        None
+    }
+    /// Optional equi-depth histogram and Top-K MCV profile for skew-aware point/range estimation.
+    fn column_histogram(&self, _table: &str, _column: &str) -> Option<ColumnHistogram> {
         None
     }
     /// Estimated matching rows in the unfiltered source, summed over physical splits.

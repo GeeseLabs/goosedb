@@ -48,6 +48,8 @@ pub use equivalence::EquivalencePropagation;
 pub mod cte;
 pub use cte::InlineCte;
 
+pub mod window_reorder;
+pub use window_reorder::ReorderWindows;
 pub mod window_topn;
 pub use window_topn::WindowTopNPushdown;
 

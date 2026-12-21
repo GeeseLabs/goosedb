@@ -114,10 +114,11 @@ fn filter_domains(
         (name, rate)
     };
     if let Some((spec, base)) = scan
-        && let Some(sel) = super::range_selectivity::conjunction_fraction(
+        && let Some(sel) = super::range_selectivity::conjunction_fraction_with_histogram(
             &terms,
             &spec.schema,
             &|field| Some((stats?.column_stats(&spec.table_name, &field.name)?, base)),
+            &|field| stats?.column_histogram(&spec.table_name, &field.name),
             &|field, literal| {
                 (base > 0.0).then_some(())?;
                 Some(stats?.equality_rows(&spec.table_name, &field.name, literal)? / base)
