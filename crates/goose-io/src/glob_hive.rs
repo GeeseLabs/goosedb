@@ -194,9 +194,21 @@ pub fn is_text_data_extension(path: &str) -> bool {
     crate::text_source::TextFormat::from_location(path).is_some()
 }
 
+pub(crate) fn data_path(path: &str) -> &str {
+    if is_remote_uri(path)
+        || path
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+    {
+        path.split(['?', '#']).next().unwrap_or(path)
+    } else {
+        path
+    }
+}
+
 /// Returns `true` when `path` ends with `.avro`.
 pub fn is_avro_extension(path: &str) -> bool {
-    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    let clean = data_path(path);
     clean
         .rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("avro"))
@@ -204,7 +216,7 @@ pub fn is_avro_extension(path: &str) -> bool {
 
 /// Returns `true` when `path` ends with `.parquet`, `.avro`, or a supported text dataset extension.
 pub fn is_supported_data_extension(path: &str) -> bool {
-    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    let clean = data_path(path);
     clean.rsplit_once('.').is_some_and(|(_, ext)| {
         ext.eq_ignore_ascii_case("parquet") || ext.eq_ignore_ascii_case("avro")
     }) || is_text_data_extension(clean)
@@ -594,7 +606,7 @@ where
                     }
                 }
             }
-        } else if contains_glob(loc) {
+        } else if contains_glob(loc) && (loc.contains('*') || !absolute_local_path(loc)?.exists()) {
             let (root_str, rel_pat) = split_glob_root(loc);
             let root_path = absolute_local_path(&root_str)?;
             std::fs::metadata(&root_path)

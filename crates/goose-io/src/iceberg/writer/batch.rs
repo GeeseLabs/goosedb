@@ -201,9 +201,10 @@ impl IcebergTableWriter {
             let sub_batch = compact_all.take(&row_indices);
             let rel_path = format!("data/part-{file_idx:05}.{}", data_format.extension());
             let abs_path = table_dir.join(&rel_path);
-            artifacts.paths.push(abs_path.clone());
+            let file = create_artifact(&abs_path, &mut artifacts)?;
             let footer_stats = match data_format {
                 IcebergDataFormat::Parquet => {
+                    drop(file);
                     write_parquet_file_with_field_ids(
                         &abs_path,
                         schema,
@@ -214,6 +215,7 @@ impl IcebergTableWriter {
                     compute_parquet_footer_stats(&abs_path, schema, &ice_schema)?
                 }
                 IcebergDataFormat::Goose => write_goose_data_file(
+                    file,
                     &abs_path,
                     schema,
                     &field_ids,
@@ -286,7 +288,7 @@ impl IcebergTableWriter {
             let manifest_rel = format!("metadata/snap-{snapshot_id}-{suffix}.avro");
             let manifest_abs = table_dir.join(&manifest_rel);
             let manifest_uri = child_uri(&table_uri, &manifest_rel);
-            artifacts.paths.push(manifest_abs.clone());
+            create_artifact(&manifest_abs, &mut artifacts)?;
             write_manifest_file_with_version(
                 &manifest_abs,
                 &ice_schema,
@@ -318,7 +320,7 @@ impl IcebergTableWriter {
         let ml_rel = format!("metadata/snap-{snapshot_id}-manifest-list.avro");
         let ml_abs = table_dir.join(&ml_rel);
         let ml_uri = child_uri(&table_uri, &ml_rel);
-        artifacts.paths.push(ml_abs.clone());
+        create_artifact(&ml_abs, &mut artifacts)?;
         write_manifest_list_with_meta(&ml_abs, &manifests, format_version, snapshot_id, None, 1)?;
 
         let ts = current_timestamp_ms();
@@ -373,9 +375,20 @@ impl IcebergTableWriter {
     }
 }
 
+// Reserve each name under the table lock before a path-based writer opens it.
+fn create_artifact(
+    path: &Path,
+    artifacts: &mut CommitArtifacts,
+) -> exn::Result<std::fs::File, IoError> {
+    let file = std::fs::File::create_new(path).map_err(|e| crate::local_access_error(path, e))?;
+    artifacts.paths.push(path.to_owned());
+    Ok(file)
+}
+
 /// Writes one `.goose` data file holding `batch` and returns its Iceberg statistics, taken
 /// from the catalog summary the writer produced.
 fn write_goose_data_file(
+    file: std::fs::File,
     path: &Path,
     schema: &Schema,
     field_ids: &[i32],
@@ -383,11 +396,6 @@ fn write_goose_data_file(
     stripe_rows: usize,
     ice_schema: &crate::iceberg::metadata::IcebergSchema,
 ) -> exn::Result<super::ParquetFooterStats, IoError> {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| IoError::internal(format!("Failed to create {}: {e}", path.display())))?;
     let options = GooseWriteOptions {
         stripe_rows: Some(stripe_rows.clamp(1, 1 << 20)),
         ..GooseWriteOptions::default()
@@ -480,7 +488,7 @@ fn write_table_deletes(
         let rel_path = "data/deletes.puffin";
         let abs = table_dir.join(rel_path);
         let puffin_uri = child_uri(table_uri, rel_path);
-        artifacts.paths.push(abs.clone());
+        create_artifact(&abs, artifacts)?;
         let dv_refs = write_puffin_deletion_vectors(&abs, snapshot_id, 1, &by_file)?;
         let bytes = local_file_len(&abs)?;
         for (idx, dv) in deletes_by_index.keys().zip(dv_refs) {
@@ -520,7 +528,7 @@ fn write_table_deletes(
         let rel_path = format!("data/deletes-{idx:05}.parquet");
         let abs = table_dir.join(&rel_path);
         let del_uri = child_uri(table_uri, &rel_path);
-        artifacts.paths.push(abs.clone());
+        create_artifact(&abs, artifacts)?;
         write_parquet_file_with_field_ids(&abs, &del_schema, &del_field_ids, &[batch], 65_536)?;
         let bytes = local_file_len(&abs)?;
         total_pos_deletes += pos.len() as i64;

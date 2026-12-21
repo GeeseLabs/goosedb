@@ -63,6 +63,7 @@ fn recovery_reclaims_abandoned_queries_and_preserves_live_owners() {
     let file = live.create_disk_spill_file("live").unwrap();
     let abandoned = root.join(format!("{SPILL_DIR_PREFIX}{}", goose_io::new_run_id()));
     std::fs::create_dir(&abandoned).unwrap();
+    std::fs::write(abandoned.join(".goose-spill-owner"), []).unwrap();
     std::fs::write(abandoned.join("run_1.gsf"), b"orphan").unwrap();
     std::fs::create_dir(root.join(".goose-spill-backup")).unwrap();
     DiskSpillRuntime::reclaim_orphans(&root).unwrap();

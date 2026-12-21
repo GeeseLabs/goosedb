@@ -51,6 +51,7 @@ const MAX_DECOMPRESSED_BLOCK_BYTES: usize = 256 * 1024 * 1024;
 const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
 const SPLIT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SCHEMA_DEPTH: usize = 64;
+const MAX_EXPANDED_SCHEMA_NODES: usize = 1 << 20;
 const MAX_ZERO_WIDTH_RECORDS_PER_BLOCK: u64 = 1_048_576;
 const MAX_ZERO_WIDTH_RECORDS_PER_FILE: u64 = 4_194_304;
 const MAX_JSON_ZERO_WIDTH_ITEMS_PER_BLOCK: usize = 1_048_576;
@@ -89,12 +90,12 @@ enum AvroType {
     },
     String,
     Enum {
-        symbols: Vec<String>,
+        symbols: Arc<[String]>,
     },
     Array(Box<AvroType>),
     Map(Box<AvroType>),
     Record {
-        fields: Vec<AvroField>,
+        fields: Arc<[AvroField]>,
     },
     Union(Vec<AvroType>),
 }
@@ -144,6 +145,32 @@ impl AvroType {
         (dt, nullable)
     }
 
+    // Named records share storage, but decoding visits each occurrence. Bound
+    // both the expanded tree and its depth before walking it for any rows.
+    fn check_expansion(&self, depth: usize, remaining: &mut usize) -> exn::Result<(), IoError> {
+        if depth > MAX_SCHEMA_DEPTH || *remaining == 0 {
+            exn::bail!(IoError::data_corruption(
+                "Expanded Avro schema exceeds limit"
+            ));
+        }
+        *remaining -= 1;
+        match self {
+            Self::Array(item) | Self::Map(item) => item.check_expansion(depth + 1, remaining)?,
+            Self::Record { fields } => {
+                for field in fields.iter() {
+                    field.ty.check_expansion(depth + 1, remaining)?;
+                }
+            }
+            Self::Union(branches) => {
+                for branch in branches {
+                    branch.check_expansion(depth + 1, remaining)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn has_zero_byte_encoding(&self) -> bool {
         match self {
             Self::Null => true,
@@ -156,7 +183,7 @@ impl AvroType {
 
 #[derive(Debug)]
 struct AvroFileHeader {
-    fields: Vec<AvroField>,
+    fields: Arc<[AvroField]>,
     codec: AvroCodec,
     sync_marker: [u8; SYNC_MARKER_LEN],
     data_offset: u64,
@@ -328,9 +355,8 @@ fn parse_avro_schema(
                 "double" => Ok(AvroType::Double),
                 "string" => Ok(AvroType::String),
                 "bytes" => {
-                    if logical == Some("decimal")
-                        && let Some((precision, scale)) = parse_decimal_logical(map)?
-                    {
+                    if logical == Some("decimal") {
+                        let (precision, scale) = parse_decimal_logical(map)?;
                         return Ok(AvroType::DecimalBytes { precision, scale });
                     }
                     Ok(AvroType::Bytes)
@@ -343,9 +369,8 @@ fn parse_avro_schema(
                         .ok_or_else(|| {
                             IoError::data_corruption("Avro fixed type requires integer 'size'")
                         })?;
-                    let parsed = if logical == Some("decimal")
-                        && let Some((precision, scale)) = parse_decimal_logical(map)?
-                    {
+                    let parsed = if logical == Some("decimal") {
+                        let (precision, scale) = parse_decimal_logical(map)?;
                         AvroType::DecimalFixed {
                             size,
                             precision,
@@ -373,7 +398,9 @@ fn parse_avro_schema(
                             })
                         })
                         .collect::<exn::Result<Vec<_>, IoError>>()?;
-                    let parsed = AvroType::Enum { symbols };
+                    let parsed = AvroType::Enum {
+                        symbols: symbols.into(),
+                    };
                     if let Some(name) = map.get("name").and_then(|v| v.as_str()) {
                         named.insert(qualify_name(name, obj_ns), parsed.clone());
                     }
@@ -426,7 +453,9 @@ fn parse_avro_schema(
                         let ty = parse_avro_schema(ftype, obj_ns, named, depth + 1)?;
                         fields.push(AvroField { name: fname, ty });
                     }
-                    let parsed = AvroType::Record { fields };
+                    let parsed = AvroType::Record {
+                        fields: fields.into(),
+                    };
                     if let Some(name) = map.get("name").and_then(|v| v.as_str()) {
                         named.insert(qualify_name(name, obj_ns), parsed.clone());
                     }
@@ -451,15 +480,18 @@ fn parse_avro_schema(
 
 fn parse_decimal_logical(
     map: &serde_json::Map<String, serde_json::Value>,
-) -> exn::Result<Option<(u8, i8)>, IoError> {
-    let Some(precision) = map.get("precision").and_then(|v| v.as_u64()) else {
-        return Ok(None);
-    };
-    let scale = map.get("scale").and_then(|v| v.as_u64()).unwrap_or(0);
-    if precision == 0 || precision > 38 || scale > precision {
-        return Ok(None);
-    }
-    Ok(Some((precision as u8, scale as i8)))
+) -> exn::Result<(u8, i8), IoError> {
+    let precision = map
+        .get("precision")
+        .and_then(|v| v.as_u64())
+        .filter(|p| (1..=38).contains(p))
+        .ok_or_else(|| IoError::data_corruption("Invalid Avro decimal precision"))?;
+    let scale = map
+        .get("scale")
+        .map_or(Some(0), |v| v.as_u64())
+        .filter(|s| *s <= precision)
+        .ok_or_else(|| IoError::data_corruption("Invalid Avro decimal scale"))?;
+    Ok((precision as u8, scale as i8))
 }
 
 // OCF has no footer index. Walk just the framing varints when planning, skipping
@@ -602,6 +634,8 @@ fn parse_ocf_header(cur: &mut RangeCursor<'_>) -> exn::Result<AvroFileHeader, Io
         .map_err(|e| IoError::data_corruption(format!("Invalid JSON in 'avro.schema': {e}")))?;
     let mut named = HashMap::new();
     let root = parse_avro_schema(&schema_json, None, &mut named, 0)?;
+    let mut remaining_nodes = MAX_EXPANDED_SCHEMA_NODES;
+    root.check_expansion(0, &mut remaining_nodes)?;
     let AvroType::Record { fields } = root else {
         exn::bail!(IoError::data_corruption(
             "Avro top-level schema must be a record"
@@ -699,43 +733,10 @@ fn decompress_block<'a>(
     }
 }
 
-fn decode_big_endian_i128(bytes: &[u8]) -> exn::Result<i128, IoError> {
-    if bytes.is_empty() || bytes.len() > 16 {
-        exn::bail!(IoError::data_corruption(format!(
-            "Avro decimal byte width {} out of i128 range",
-            bytes.len()
-        )));
-    }
-    let sign_byte = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
-    let mut padded = [sign_byte; 16];
-    padded[16 - bytes.len()..].copy_from_slice(bytes);
-    Ok(i128::from_be_bytes(padded))
-}
-
-fn format_decimal_i128(unscaled: i128, scale: i8) -> String {
-    if scale <= 0 {
-        return unscaled.to_string();
-    }
-    let scale = scale as usize;
-    let neg = unscaled < 0;
-    let digits = unscaled.unsigned_abs().to_string();
-    let mut out = String::with_capacity(digits.len() + scale + 3);
-    if neg {
-        out.push('-');
-    }
-    if digits.len() <= scale {
-        out.push_str("0.");
-        for _ in 0..(scale - digits.len()) {
-            out.push('0');
-        }
-        out.push_str(&digits);
-    } else {
-        let split = digits.len() - scale;
-        out.push_str(&digits[..split]);
-        out.push('.');
-        out.push_str(&digits[split..]);
-    }
-    out
+fn decode_decimal(bytes: &[u8], precision: u8, scale: i8) -> exn::Result<i128, IoError> {
+    goose_ir::decimal::from_be_bytes(bytes)
+        .and_then(|value| goose_ir::decimal::checked_coefficient(value, precision, scale))
+        .map_err(|err| IoError::data_corruption(format!("Invalid Avro decimal: {err}")).into())
 }
 
 fn decode_json_value(
@@ -768,19 +769,23 @@ fn decode_json_value(
             let bytes = cur.read_bytes()?;
             serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
         }
-        AvroType::DecimalBytes { scale, .. } => {
+        AvroType::DecimalBytes { scale, precision } => {
             let bytes = cur.read_bytes()?;
-            let unscaled = decode_big_endian_i128(bytes)?;
-            serde_json::Value::String(format_decimal_i128(unscaled, *scale))
+            let unscaled = decode_decimal(bytes, *precision, *scale)?;
+            serde_json::Value::String(goose_ir::decimal::format(unscaled, *scale))
         }
         AvroType::Fixed { size } => {
             let bytes = cur.read_exact(*size)?;
             serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
         }
-        AvroType::DecimalFixed { size, scale, .. } => {
+        AvroType::DecimalFixed {
+            size,
+            scale,
+            precision,
+        } => {
             let bytes = cur.read_exact(*size)?;
-            let unscaled = decode_big_endian_i128(bytes)?;
-            serde_json::Value::String(format_decimal_i128(unscaled, *scale))
+            let unscaled = decode_decimal(bytes, *precision, *scale)?;
+            serde_json::Value::String(goose_ir::decimal::format(unscaled, *scale))
         }
         AvroType::String => serde_json::Value::String(cur.read_string()?),
         AvroType::Enum { symbols } => {
@@ -861,7 +866,7 @@ fn decode_json_value(
         }
         AvroType::Record { fields } => {
             let mut map = serde_json::Map::new();
-            for field in fields {
+            for field in fields.iter() {
                 let v = decode_json_value(cur, &field.ty, zero_width_budget)?;
                 map.insert(field.name.clone(), v);
             }
@@ -922,7 +927,7 @@ fn decode_scalar(
         AvroType::Bytes => ScalarValue::Binary(cur.read_bytes()?.to_vec()),
         AvroType::DecimalBytes { precision, scale } => {
             let raw = cur.read_bytes()?;
-            ScalarValue::Decimal128(decode_big_endian_i128(raw)?, *precision, *scale)
+            ScalarValue::Decimal128(decode_decimal(raw, *precision, *scale)?, *precision, *scale)
         }
         AvroType::Fixed { size } => ScalarValue::Binary(cur.read_exact(*size)?.to_vec()),
         AvroType::DecimalFixed {
@@ -931,7 +936,7 @@ fn decode_scalar(
             scale,
         } => {
             let raw = cur.read_exact(*size)?;
-            ScalarValue::Decimal128(decode_big_endian_i128(raw)?, *precision, *scale)
+            ScalarValue::Decimal128(decode_decimal(raw, *precision, *scale)?, *precision, *scale)
         }
         AvroType::String => ScalarValue::Utf8(cur.read_string()?),
         AvroType::Enum { symbols } => {

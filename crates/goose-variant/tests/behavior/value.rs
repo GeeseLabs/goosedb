@@ -36,15 +36,17 @@ fn validation_budget_counts_nodes_and_text_bytes() {
 }
 
 fn decimal_bytes(value: i128, scale: i8, nested: bool) -> Vec<u8> {
-    let mut builder = VariantBuilder::new();
-    if nested {
-        builder.begin_array();
+    let mut body = vec![scale as u8];
+    body.extend_from_slice(&value.to_le_bytes());
+    let decimal = Entry::decimal128(0);
+    if !nested {
+        return with_root(&body, decimal);
     }
-    builder.add_decimal128(value, scale);
-    if nested {
-        builder.end_array().unwrap();
-    }
-    builder.finish_into_vec().unwrap()
+    body.extend_from_slice(decimal.as_bytes());
+    body.extend_from_slice(&1_u32.to_le_bytes());
+    let total = body.len() + 4;
+    body.extend_from_slice(&(total as u32).to_le_bytes());
+    with_root(&body, Entry::array(body.len()))
 }
 
 #[test]

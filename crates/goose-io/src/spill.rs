@@ -82,7 +82,8 @@ struct SpillQueryDir {
     next_file_seq: AtomicU64,
 }
 
-// Unix locks the directory inode itself, so cleanup needs no sidecar file.
+const SPILL_MARKER: &str = ".goose-spill-owner";
+
 struct SpillOwner {
     #[cfg(unix)]
     _lease: File,
@@ -103,6 +104,10 @@ impl SpillQueryDir {
             std::fs::create_dir(&self.dir)?;
             #[cfg(unix)]
             let lease = lock_spill_directory(&self.dir)?;
+            if let Err(error) = File::create_new(self.dir.join(SPILL_MARKER)) {
+                let _ = std::fs::remove_dir(&self.dir);
+                return Err(error);
+            }
             Ok(SpillOwner {
                 #[cfg(unix)]
                 _lease: lease,
@@ -124,6 +129,8 @@ impl Drop for SpillQueryDir {
     fn drop(&mut self) {
         if self.owner.get_mut().is_some() {
             if self.governor.has_pending_cleanup_under(&self.dir) {
+                // The governor removes the empty directory after its final pending unlink.
+                let _ = std::fs::remove_file(self.dir.join(SPILL_MARKER));
                 let _ = std::fs::remove_dir(&self.dir);
             } else {
                 let _ = std::fs::remove_dir_all(&self.dir);
@@ -211,16 +218,7 @@ impl DiskSpillRuntime {
                 let Some(id) = name.to_str().and_then(|s| s.strip_prefix(SPILL_DIR_PREFIX)) else {
                     continue;
                 };
-                let mut parts = id.split('-');
-                let valid_id = parts
-                    .next()
-                    .is_some_and(|s| u32::from_str_radix(s, 16).is_ok())
-                    && parts
-                        .next()
-                        .is_some_and(|s| u64::from_str_radix(s, 16).is_ok())
-                    && parts.next().is_some_and(|s| s.parse::<u64>().is_ok())
-                    && parts.next().is_none();
-                if !valid_id {
+                if !crate::sink::is_generated_run_id(id) {
                     continue;
                 }
                 match entry.file_type() {
@@ -230,6 +228,13 @@ impl DiskSpillRuntime {
                     Err(e) => return Err(e),
                 }
                 let path = entry.path();
+                if !path
+                    .join(SPILL_MARKER)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+                {
+                    continue;
+                }
                 let lease = match File::open(&path) {
                     Ok(file) => file,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,

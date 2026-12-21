@@ -821,12 +821,11 @@ impl CompactBackend {
                 } else {
                     entry.sequence_number.unwrap_or(0)
                 };
+                // Rewritten existing entries must not inherit the new manifest's sequence.
+                entry.sequence_number = Some(effective_seq);
                 if is_added {
                     if entry.snapshot_id.is_none() {
                         entry.snapshot_id = Some(manifest.added_snapshot_id);
-                    }
-                    if entry.sequence_number.is_none() {
-                        entry.sequence_number = Some(effective_seq);
                     }
                     if entry.file_sequence_number.is_none() {
                         entry.file_sequence_number = Some(manifest.sequence_number);
@@ -1189,6 +1188,9 @@ impl<'a> ManifestWriteGuard<'a> {
                         }
                         Err(err) if err.code == goose_ir::ErrorCode::CasConflict => Err(err),
                         Err(err) => {
+                            crate::IoGlobalContext::current().retain_uncertain_uploads(
+                                artifacts.keys.iter().map(String::as_str),
+                            );
                             artifacts.keys.clear();
                             Err(err)
                         }

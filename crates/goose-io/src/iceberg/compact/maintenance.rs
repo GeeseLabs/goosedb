@@ -89,13 +89,15 @@ fn apply_expiration_to_metadata(
         .extra
         .get_mut("snapshot-log")
         .and_then(|v| v.as_array_mut())
-    {
-        log_arr.retain(|entry| {
+        // An AS OF lookup must never cross a gap in the snapshot history.
+        && let Some(gap) = log_arr.iter().rposition(|entry| {
             entry
                 .get("snapshot-id")
                 .and_then(|v| v.as_i64())
-                .is_some_and(|sid| keep_ids.contains(&sid))
-        });
+                .is_none_or(|sid| !keep_ids.contains(&sid))
+        })
+    {
+        log_arr.drain(..=gap);
     }
 }
 
