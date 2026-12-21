@@ -336,6 +336,23 @@ pub struct SinkSortField {
     pub nulls_first: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsvSinkOptions {
+    pub delimiter: u8,
+    pub header: bool,
+    pub quote: u8,
+}
+
+impl Default for CsvSinkOptions {
+    fn default() -> Self {
+        Self {
+            delimiter: b',',
+            header: true,
+            quote: b'"',
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]
@@ -631,6 +648,71 @@ impl SinkOptions {
         Ok(folded)
     }
 
+    pub fn parse_csv_write_options(
+        options: &BTreeMap<String, String>,
+    ) -> Result<CsvSinkOptions, IrError> {
+        let mut csv = CsvSinkOptions::default();
+        for (key, value) in options {
+            match key.as_str() {
+                "delimiter" => {
+                    let normalized = match value.as_str() {
+                        r"\t" => "\t",
+                        r"\\" => "\\",
+                        other => other,
+                    };
+                    let [byte] = normalized.as_bytes() else {
+                        return Err(IrError::invalid_sql(
+                            "Option 'delimiter' requires a single-byte string",
+                        ));
+                    };
+                    if matches!(*byte, b'\n' | b'\r') {
+                        return Err(IrError::invalid_sql(
+                            "Option 'delimiter' cannot be a newline",
+                        ));
+                    }
+                    csv.delimiter = *byte;
+                }
+                "quote" => {
+                    let normalized = match value.as_str() {
+                        r"\\" => "\\",
+                        other => other,
+                    };
+                    let [byte] = normalized.as_bytes() else {
+                        return Err(IrError::invalid_sql(
+                            "Option 'quote' requires a single-byte string",
+                        ));
+                    };
+                    if matches!(*byte, b'\n' | b'\r') {
+                        return Err(IrError::invalid_sql("Option 'quote' cannot be a newline"));
+                    }
+                    csv.quote = *byte;
+                }
+                "header" => {
+                    csv.header = match value.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => {
+                            return Err(IrError::invalid_sql(
+                                "Option 'header' expects true or false",
+                            ));
+                        }
+                    };
+                }
+                other => {
+                    return Err(IrError::invalid_sql(format!(
+                        "Unsupported CSV format option '{other}'"
+                    )));
+                }
+            }
+        }
+        if csv.delimiter == csv.quote {
+            return Err(IrError::invalid_sql(
+                "CSV 'delimiter' and 'quote' cannot be the same byte",
+            ));
+        }
+        Ok(csv)
+    }
+
     pub fn validate_format_options(&self, format: &SinkFormat) -> Result<(), IrError> {
         if self.page_rows.is_some()
             && !matches!(format, SinkFormat::Goose | SinkFormat::Iceberg)
@@ -659,8 +741,17 @@ impl SinkOptions {
         if self.format_options.is_empty() {
             return Ok(());
         }
+        if *format == SinkFormat::Csv {
+            Self::parse_csv_write_options(&self.format_options)?;
+            return Ok(());
+        }
         if *format == SinkFormat::Iceberg {
             for (key, value) in &self.format_options {
+                if matches!(key.as_str(), "delimiter" | "header" | "quote") {
+                    return Err(IrError::invalid_sql(format!(
+                        "Option '{key}' requires FORMAT CSV"
+                    )));
+                }
                 if key != "write.format.default" {
                     return Err(IrError::invalid_sql(format!(
                         "Unsupported Iceberg format option '{key}'"
@@ -675,6 +766,15 @@ impl SinkOptions {
                 return Err(IrError::invalid_sql(
                     "Option 'write.format.default' requires FORMAT ICEBERG",
                 ));
+            }
+            if let Some(key) = self
+                .format_options
+                .keys()
+                .find(|k| matches!(k.as_str(), "delimiter" | "header" | "quote"))
+            {
+                return Err(IrError::invalid_sql(format!(
+                    "Option '{key}' requires FORMAT CSV"
+                )));
             }
             return Err(IrError::invalid_sql(
                 "Format options require a custom sink format",

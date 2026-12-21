@@ -583,6 +583,14 @@ impl SinkConfig {
         }
     }
 
+    pub(super) fn csv_write_options(&self) -> exn::Result<goose_ir::plan::CsvSinkOptions, IoError> {
+        if self.format != SinkFormat::Csv || self.custom_options.is_empty() {
+            return Ok(goose_ir::plan::CsvSinkOptions::default());
+        }
+        goose_ir::SinkOptions::parse_csv_write_options(&self.custom_options)
+            .map_err(|e| IoError::invalid_sql(e.to_string()).into())
+    }
+
     pub fn is_text_format(&self) -> bool {
         self.custom_driver.is_none() && matches!(self.format, SinkFormat::Jsonl | SinkFormat::Csv)
     }
@@ -678,7 +686,10 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
             SinkFormat::Iceberg
         }
         IrSinkFormat::Jsonl => SinkFormat::Jsonl,
-        IrSinkFormat::Csv => SinkFormat::Csv,
+        IrSinkFormat::Csv => {
+            cfg.custom_options.clone_from(&spec.options.format_options);
+            SinkFormat::Csv
+        }
         IrSinkFormat::Goose => SinkFormat::Goose,
         IrSinkFormat::Memory => SinkFormat::Memory,
         IrSinkFormat::Custom(driver) => {
@@ -1940,6 +1951,7 @@ impl DriverSinkWriter {
                         upload,
                         &self.schema,
                         self.config.format,
+                        self.config.csv_write_options()?,
                     )?)
                 } else {
                     PartWriterInner::Parquet(Box::new(AdaptiveParquetWriter::new_remote(
@@ -1974,6 +1986,7 @@ impl DriverSinkWriter {
                     &staged_path,
                     &self.schema,
                     self.config.format,
+                    self.config.csv_write_options()?,
                 )?)
             } else {
                 PartWriterInner::Parquet(Box::new(AdaptiveParquetWriter::new_with_field_ids(

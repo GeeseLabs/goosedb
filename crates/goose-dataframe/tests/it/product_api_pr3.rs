@@ -294,3 +294,61 @@ read_only = false"#,
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn copy_to_csv_honors_delimiter_header_and_quote_symmetrically() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = SessionContext::new();
+
+    let pipe_csv = dir.path().join("pipe.csv");
+    ctx.execute_etl_sql(&format!(
+        "COPY (SELECT 1 AS id, 'a|b' AS label UNION ALL SELECT 2, 'c,d' ORDER BY id) \
+         TO '{}' (FORMAT csv, delimiter = '|', header = true)",
+        pipe_csv.display()
+    ))
+    .unwrap();
+    let raw = std::fs::read_to_string(&pipe_csv).unwrap();
+    assert_eq!(raw, "id|label\n1|\"a|b\"\n2|c,d\n");
+
+    let no_header_csv = dir.path().join("nohdr.csv");
+    ctx.execute_etl_sql(&format!(
+        "COPY (SELECT 1 AS id, 'a''b|c' AS label) \
+         TO '{}' (FORMAT csv, delimiter = '|', header = false, quote = '''')",
+        no_header_csv.display()
+    ))
+    .unwrap();
+    let raw_nohdr = std::fs::read_to_string(&no_header_csv).unwrap();
+    assert_eq!(raw_nohdr, "1|'a''b|c'\n");
+
+    let tsv_csv = dir.path().join("tab.csv");
+    ctx.execute_etl_sql(&format!(
+        "COPY (SELECT 7 AS id, 'hello' AS label) \
+         TO '{}' (FORMAT csv, delimiter = '\\t')",
+        tsv_csv.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&tsv_csv).unwrap(),
+        "id\tlabel\n7\thello\n"
+    );
+
+    // Round-trip pipe.csv into a writable table via COPY FROM with the exact same options.
+    let target_dir = dir.path().join("rt_target");
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE csv_rt (id BIGINT, label VARCHAR) USING ICEBERG LOCATION '{}'",
+        target_dir.display()
+    ))
+    .unwrap();
+    ctx.execute_etl_sql(&format!(
+        "COPY csv_rt FROM '{}' (FORMAT csv, delimiter = '|', header = true)",
+        pipe_csv.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        query_rows(&ctx, "SELECT id, label FROM csv_rt ORDER BY id"),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Utf8("a|b".into())],
+            vec![ScalarValue::Int64(2), ScalarValue::Utf8("c,d".into())],
+        ]
+    );
+}

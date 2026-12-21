@@ -141,4 +141,4 @@ goose sql --format agent --param n=10 -c 'SELECT :n AS n; SELECT $n + 1 AS next_
 
 本地可重复使用 `--input` 绑定 CSV、JSON、JSONL、NDJSON、Parquet、单表 Goose 文件或显式草稿目录中的查询 ID。路径禁止父目录跳转和符号链接。连接协调器时，输入为远端作业 ID，不上传本地文件。
 
-`--param` 为 `-c`、`-f` 或标准输入中的 `:name` 和 `$name` 绑定标量值。值按 JSON 标量解析，普通文本按字符串处理，可用 `--param 'code="001"'` 明确指定字符串。引号和注释内的文本保持原样。脚本先统一绑定再顺序执行，遇错停止，已完成的结果保留。使用 `--format agent` 时，每条查询单独输出一行含执行摘要的 JSON。
+`--param` 为 `-c`、`-f` 或标准输入中的 `$name` 绑定标量值。值按 JSON 标量解析，普通文本按字符串处理，可用 `--param 'code="001"'` 明确指定字符串。引号和注释内的文本保持原样。脚本先统一绑定再顺序执行，遇错停止，已完成的结果保留。使用 `--format agent` 时，每条查询单独输出一行含执行摘要的 JSON。

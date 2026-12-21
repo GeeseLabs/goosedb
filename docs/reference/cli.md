@@ -67,7 +67,7 @@ An explicit SQL `--scratch-dir` retains each foreground tabular result in a new 
 
 Locally, repeat `--input` to bind regular CSV, JSON, JSONL, NDJSON, Parquet or single-table Goose files as session views. A bare ID selects a draft in the explicit scratch directory. Paths cannot traverse parents or symlinks. With a coordinator, inputs refer to retained remote jobs and local files are never uploaded.
 
-Bind `:name` or `$name` in SQL supplied by `-c`, `-f` or stdin. Values use JSON scalar syntax, with unquoted text treated as a string. Use `--param 'code="001"'` to force a string. Parameters supply values only. Quoted text and comments remain unchanged. Binding covers the entire script before execution. Statements run in order and stop on error. Earlier completed statements and drafts are retained. Use `--format agent` for one JSON object per result, each with its own execution summary.
+Bind `$name` in SQL supplied by `-c`, `-f` or stdin. Values use JSON scalar syntax, with unquoted text treated as a string. Use `--param 'code="001"'` to force a string. Parameters supply values only. Quoted text and comments remain unchanged. Binding covers the entire script before execution. Statements run in order and stop on error. Earlier completed statements and drafts are retained. Use `--format agent` for one JSON object per result, each with its own execution summary.
 
 ### `goose sql`
 

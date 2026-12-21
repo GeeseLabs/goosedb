@@ -319,6 +319,9 @@ fn option_slot(key: &str) -> Option<&'static str> {
         "write.format.default" | "data_format" | "iceberg_data_format" => "write.format.default",
         "expected_snapshot_id" => "expected_snapshot_id",
         "partition_by" | "partition" => "partition_by",
+        "delimiter" => "delimiter",
+        "header" => "header",
+        "quote" => "quote",
         _ => return None,
     })
 }
@@ -330,6 +333,7 @@ fn removed_legacy_option_replacement(key: &str) -> Option<&'static str> {
         "target_row_group_bytes" | "target_stripe_bytes" => "row_group_size",
         "stripe_rows" => "row_group_rows",
         "mode" | "write_mode" => "overwrite",
+        "delim" | "sep" => "delimiter",
         _ => return None,
     })
 }
@@ -542,6 +546,9 @@ impl EtlOptionBuilder {
                 };
                 self.options.iceberg_expected_snapshot_id = Some(expected);
             }
+            "delimiter" | "header" | "quote" => {
+                self.options.format_options.insert(folded, raw.to_owned());
+            }
             other => {
                 if self
                     .unknown_options
@@ -707,7 +714,10 @@ impl EtlOptionBuilder {
                     OptionValue::Scalar(value) => {
                         self.apply_scalar(&key, &value.into_text(), statement, option.span)
                     }
-                    OptionValue::Flag if key.eq_ignore_ascii_case("overwrite") => {
+                    OptionValue::Flag
+                        if key.eq_ignore_ascii_case("overwrite")
+                            || key.eq_ignore_ascii_case("header") =>
+                    {
                         self.apply_scalar(&key, "true", statement, option.span)
                     }
                     _ => Err(SqlError::invalid_sql(format!(

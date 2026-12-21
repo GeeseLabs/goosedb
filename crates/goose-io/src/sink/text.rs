@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::plan::CsvSinkOptions;
 use goose_vector::RowVector;
 
 use super::SinkFormat;
@@ -38,6 +39,7 @@ enum TextOutput {
 
 pub(super) struct TextPartWriter {
     format: SinkFormat,
+    csv: CsvSinkOptions,
     schema: Schema,
     output: TextOutput,
     line_buf: Vec<u8>,
@@ -51,8 +53,9 @@ impl TextPartWriter {
         upload: crate::parquet_writer::Upload,
         schema: &Schema,
         format: SinkFormat,
+        csv: CsvSinkOptions,
     ) -> exn::Result<Self, IoError> {
-        Self::with_output(schema, format, TextOutput::Remote(upload))
+        Self::with_output(schema, format, csv, TextOutput::Remote(upload))
     }
 
     pub(super) fn finish_remote(self) -> exn::Result<(String, u64, u64), IoError> {
@@ -67,11 +70,13 @@ impl TextPartWriter {
         path: &Path,
         schema: &Schema,
         format: SinkFormat,
+        csv: CsvSinkOptions,
     ) -> exn::Result<Self, IoError> {
         let file = AdmittedFile::create(path).map_err(|e| crate::local_access_error(path, e))?;
         Self::with_output(
             schema,
             format,
+            csv,
             TextOutput::File {
                 writer: BufWriter::with_capacity(64 * 1024, file),
                 path: path.to_path_buf(),
@@ -79,10 +84,15 @@ impl TextPartWriter {
         )
     }
 
-    pub(super) fn new_in_memory(schema: &Schema, format: SinkFormat) -> exn::Result<Self, IoError> {
+    pub(super) fn new_in_memory(
+        schema: &Schema,
+        format: SinkFormat,
+        csv: CsvSinkOptions,
+    ) -> exn::Result<Self, IoError> {
         Self::with_output(
             schema,
             format,
+            csv,
             TextOutput::Memory(Vec::with_capacity(64 * 1024)),
         )
     }
@@ -90,10 +100,12 @@ impl TextPartWriter {
     fn with_output(
         schema: &Schema,
         format: SinkFormat,
+        csv: CsvSinkOptions,
         output: TextOutput,
     ) -> exn::Result<Self, IoError> {
         let mut this = Self {
             format,
+            csv,
             schema: schema.clone(),
             output,
             held: 0,
@@ -101,7 +113,7 @@ impl TextPartWriter {
             rows_written: 0,
             bytes_written: 0,
         };
-        if format == SinkFormat::Csv {
+        if format == SinkFormat::Csv && csv.header {
             this.write_csv_header()?;
         }
         Ok(this)
@@ -111,9 +123,9 @@ impl TextPartWriter {
         self.line_buf.clear();
         for (i, field) in self.schema.fields.iter().enumerate() {
             if i > 0 {
-                self.line_buf.push(b',');
+                self.line_buf.push(self.csv.delimiter);
             }
-            write_csv_cell(&mut self.line_buf, &field.name);
+            write_csv_cell(&mut self.line_buf, &field.name, self.csv);
         }
         self.line_buf.push(b'\n');
         self.flush_line_buf()
@@ -221,10 +233,10 @@ impl TextPartWriter {
                 SinkFormat::Csv => {
                     for col_idx in 0..self.schema.len() {
                         if col_idx > 0 {
-                            self.line_buf.push(b',');
+                            self.line_buf.push(self.csv.delimiter);
                         }
                         let sv = batch.column(col_idx).get_scalar(row);
-                        write_scalar_as_csv(&mut self.line_buf, &sv);
+                        write_scalar_as_csv(&mut self.line_buf, &sv, self.csv);
                     }
                     self.line_buf.push(b'\n');
                 }
@@ -352,26 +364,28 @@ fn write_float(out: &mut Vec<u8>, value: &impl std::fmt::Debug) {
 }
 
 /// Unquoted empty text and `null` read back as NULL, so quote them to keep strings.
-fn write_csv_cell(out: &mut Vec<u8>, s: &str) {
+fn write_csv_cell(out: &mut Vec<u8>, s: &str, csv: CsvSinkOptions) {
     let needs_quotes = s.is_empty()
         || s.eq_ignore_ascii_case("null")
-        || s.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
+        || s.bytes()
+            .any(|b| b == csv.delimiter || b == csv.quote || b == b'\n' || b == b'\r');
     if !needs_quotes {
         out.extend_from_slice(s.as_bytes());
         return;
     }
-    out.push(b'"');
+    out.push(csv.quote);
     for b in s.bytes() {
-        if b == b'"' {
-            out.extend_from_slice(b"\"\"");
+        if b == csv.quote {
+            out.push(csv.quote);
+            out.push(csv.quote);
         } else {
             out.push(b);
         }
     }
-    out.push(b'"');
+    out.push(csv.quote);
 }
 
-fn write_scalar_as_csv(out: &mut Vec<u8>, sv: &ScalarValue) {
+fn write_scalar_as_csv(out: &mut Vec<u8>, sv: &ScalarValue, csv: CsvSinkOptions) {
     match sv {
         ScalarValue::Null(_) => {}
         ScalarValue::Boolean(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
@@ -386,8 +400,8 @@ fn write_scalar_as_csv(out: &mut Vec<u8>, sv: &ScalarValue) {
         ScalarValue::Float32(v) => write_float(out, v),
         ScalarValue::Float64(v) => write_float(out, v),
         ScalarValue::Decimal128(..) => out.extend_from_slice(sv.to_string().as_bytes()),
-        ScalarValue::Utf8(s) => write_csv_cell(out, s),
-        ScalarValue::Binary(_) => write_csv_cell(out, &sv.to_string()),
+        ScalarValue::Utf8(s) => write_csv_cell(out, s, csv),
+        ScalarValue::Binary(_) => write_csv_cell(out, &sv.to_string(), csv),
         ScalarValue::Date32(days) => {
             let (y, m, d) = goose_ir::civil_from_days(*days);
             let s = format!("{y:04}-{m:02}-{d:02}");
@@ -398,7 +412,7 @@ fn write_scalar_as_csv(out: &mut Vec<u8>, sv: &ScalarValue) {
         }
         ScalarValue::Variant(v) => {
             let raw = v.to_json_string();
-            write_csv_cell(out, &raw);
+            write_csv_cell(out, &raw, csv);
         }
     }
 }
