@@ -20,7 +20,7 @@ GooseDB 是使用 Rust 编写、采用 Apache-2.0 协议的开源分析型 SQL �
 
 GooseDB 在所有运行形态下共用同一套 SQL 绑定器、优化器与向量化算子库：
 
-- **命令行与 REPL（`goose`、`goose sql`）**：直接探索本地与对象存储文件，用 `.goose` 保存工作集，通过 `EXPLAIN ANALYZE` 与 `goose profile` 导出离线 HTML 性能剖析报告。
+- **命令行与 REPL（`goose`、`goose sql`）**：直接探索本地与对象存储文件，用 `.goose` 保存工作集，通过 `EXPLAIN ANALYZE` 与 `goose perf` 导出离线 HTML 性能剖析报告。
 - **进程内嵌入（`pygoose`、Rust `goose-dataframe`、C11 `goose.h`）**：Python 包零第三方依赖（`dependencies = []`），结果通过 Apache Arrow C Stream 零拷贝流式传递给 PyArrow、Polars 或 pandas。
 - **无状态集群（`goose serve` + `goose worker`）**：提供 HTTP `/api/v1/jobs` 网关、Prometheus `/metrics` 与单文件离线 Web Console。Worker 在查询之间不保留状态，通过直连 TCP 交换 shuffle 分区，空闲时可缩到零 [VERIFY]。
 

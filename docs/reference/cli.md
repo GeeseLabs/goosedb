@@ -8,6 +8,7 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 | --- | --- |
 | `goose inspect` | Inspect a local path, remote URI, or workspace table/view/catalog relation. |
 | `goose sql` (default) | Interactive SQL REPL (invoked directly by bare `goose`) and non-interactive local or remote query runner. |
+| `goose ui` | Opens the local Web Console on `127.0.0.1`. |
 | `goose serve` | Starts the HTTP/1.1 Jobs API coordinator, Prometheus `/metrics`, and embedded Web Console. |
 | `goose worker` | Starts a stateless distributed execution worker and registers it with a coordinator. |
 | `goose perf` | Captures an offline HTML/SVG execution, CPU, and memory timeline for one query, or re-exports a saved capture. |

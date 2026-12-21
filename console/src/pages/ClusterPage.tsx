@@ -30,6 +30,13 @@ interface ClusterPageProps {
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }
 
+export function pythonConnectSnippet(origin: string, authRequired: boolean): string {
+  const token = authRequired ? ', token=os.environ["GOOSE_TOKEN"]' : "";
+  return `import pygoose${authRequired ? ", os" : ""}
+con = pygoose.connect("${origin}"${token})
+df = con.sql("CALL sample_query('tpch', 6)").to_polars()`;
+}
+
 export function ClusterPage({
   cluster,
   workerHistory,
@@ -91,9 +98,7 @@ export function ClusterPage({
     cli: authRequired
       ? `goose sql --connect ${origin} --token "$GOOSE_TOKEN" -c "CALL sample_query('tpch', 6)"`
       : `goose sql --connect ${origin} -c "CALL sample_query('tpch', 6)"`,
-    python: authRequired
-      ? `import goose, os\ncon = goose.connect("${origin}", token=os.environ["GOOSE_TOKEN"])\ndf = con.sql("CALL sample_query('tpch', 6)").to_polars()`
-      : `import goose\ncon = goose.connect("${origin}")\ndf = con.sql("CALL sample_query('tpch', 6)").to_polars()`,
+    python: pythonConnectSnippet(origin, authRequired),
     http: authRequired
       ? `curl -X POST ${origin}/api/v1/jobs -H "Authorization: Bearer $GOOSE_TOKEN" -H 'Content-Type: application/json' -d "{\\"sql\\":\\"CALL sample_query('tpch', 6)\\",\\"wait_ms\\":5000}"`
       : `curl -X POST ${origin}/api/v1/jobs -H 'Content-Type: application/json' -d "{\\"sql\\":\\"CALL sample_query('tpch', 6)\\",\\"wait_ms\\":5000}"`,

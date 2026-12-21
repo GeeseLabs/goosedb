@@ -40,7 +40,7 @@ The rule behind the split is strict: **the engine core never touches the outside
 - **`goose-io`**: Parquet scans and writes, Iceberg, CSV/TSV/JSONL, and native `.goose` storage integration; object stores via OpenDAL; the two-tier cache; credentials and auth delegation; and `Goosefile` parsing and validation. It is the only crate allowed to use OpenDAL and `cache2`, and it never depends on the planner or executor. → [Storage and formats](./storage.md), [`.goose` v2 Wire Specification](./goose-format-spec.md)
 - **`goose-dataframe`**: the embeddable Rust API (`Database`, `Session`) and the 12-symbol C11 ABI (`goose.h`). It wires the engine core to `goose-io`. → [Embedding API](./embedding.md)
 - **`goose-control`**: the stateless HTTP coordinator service — job API, cluster membership, Prometheus metrics, and the embedded Web Console. → [Coordinator service and CLI](./coordinator.md)
-- **`goose-cli`**: the single `goose` binary and its seven subcommands. → [Coordinator service and CLI](./coordinator.md)
+- **`goose-cli`**: the single `goose` binary and its ten subcommands. → [Coordinator service and CLI](./coordinator.md)
 
 **Testing and benchmarks:** → [Testing](./testing.md)
 
@@ -63,7 +63,7 @@ Full dependency matrix and host-access rules: [Crate boundaries](./crates.md).
 | Embedding and C11 ABI | In-process sessions, Arrow C Stream interchange, `pygoose`, and remote SDKs. | [Embedding API](./embedding.md) |
 | Coordinator and CLI | Stateless HTTP `/api/v1/jobs` service, streaming Arrow IPC results, and `goose` CLI subcommands. | [Coordinator service and CLI](./coordinator.md) |
 | Security | Bearer authentication, tenant isolation, and SSRF confinement for untrusted remote workspaces. | [Security](./security.md) |
-| Observability | `EXPLAIN ANALYZE`, `goose profile`, `goose-flow-v0` live trace sampling, and Prometheus `/metrics`. | [Observability](./observability.md) |
+| Observability | `EXPLAIN ANALYZE`, `goose perf`, `goose-flow-v0` live trace sampling, and Prometheus `/metrics`. | [Observability](./observability.md) |
 | Verification | Differential row-wise oracle, four-mode `.slt` suites, adversarial fuzzing, and release gates. | [Testing](./testing.md) |
 
 ## On-demand compute

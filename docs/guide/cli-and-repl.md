@@ -101,5 +101,5 @@ Client defaults can also live in `~/.config/goose/config.toml` or `./goose.toml`
 
 - Full subcommand flag and TOML reference: [CLI Subcommands, Flags & TOML](../reference/cli.md)
 - Memory limits, object caching, and disk spill: [Memory Budgets, Cache & Spill](./caching-and-spill.md)
-- `EXPLAIN ANALYZE`, `goose profile`, and flow traces: [Profiling & Observability](./profiling.md)
+- `EXPLAIN ANALYZE`, `goose perf`, and flow traces: [Profiling & Observability](./profiling.md)
 - Coordinator and worker JSON stderr logs: [Operations Runbook](./cluster/operations-runbook.md)

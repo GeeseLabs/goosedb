@@ -60,6 +60,18 @@ interface TableSummaryPanelProps {
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }
 
+export function formatSnapshotTime(timestampMs: number, nowMs = Date.now()): string {
+  const date = new Date(timestampMs);
+  if (!Number.isFinite(date.getTime())) return "—";
+  const timestamp = date.toISOString().slice(0, 19).replace("T", " ");
+  const minutes = Math.floor((nowMs - timestampMs) / 60_000);
+  let age = "just now";
+  if (minutes >= 1440) age = `${Math.floor(minutes / 1440)}d ago`;
+  else if (minutes >= 60) age = `${Math.floor(minutes / 60)}h ago`;
+  else if (minutes >= 1) age = `${minutes}m ago`;
+  return `${timestamp} UTC · ${age}`;
+}
+
 function fmtCompactNum(n: number | null): string {
   if (n === null || !Number.isFinite(n)) return "—";
   if (Number.isInteger(n)) return fmtNum(n);
@@ -1227,19 +1239,18 @@ export function TableSummaryPanel({
                   >
                     {maint.snapshots.slice(0, 12).map((snap) => {
                       const isCurrent = maint.current_snapshot_id === snap.snapshot_id;
+                      const { operation = snap.operation, ...properties } = snap.summary ?? {};
+                      const entries = Object.entries(properties);
                       return (
-                        <div key={snap.snapshot_id} className="flex items-center justify-between gap-2 px-2.5 py-1.5">
-                          <div className="flex min-w-0 items-center gap-1.5">
+                        <div key={snap.snapshot_id} className="grid grid-cols-[1fr_auto] items-center gap-x-2 gap-y-1 px-2.5 py-1.5">
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                             <span className="mono font-semibold" style={{ color: "var(--ink)" }}>
                               #{snap.snapshot_id}
                             </span>
                             {isCurrent && <span className="pill ok !py-0 !text-[9px]">CURRENT</span>}
-                            {snap.operation && <span className="pill !py-0 !text-[9px]">{snap.operation}</span>}
+                            {operation && <span className="pill !py-0 !text-[9px]">{operation}</span>}
                           </div>
-                          <div className="flex shrink-0 items-center gap-2">
-                            <span className="mono text-[10px]" style={{ color: "var(--ink-3)" }}>
-                              {new Date(snap.timestamp_ms).toLocaleDateString()}
-                            </span>
+                          <div className="row-span-2">
                             <button
                               className="soft-btn soft-btn-outlined !h-5 !px-1.5 !text-[10px]"
                               title={`Query snapshot ${snap.snapshot_id} in SQL editor`}
@@ -1254,6 +1265,22 @@ export function TableSummaryPanel({
                               Query
                             </button>
                           </div>
+                          <span className="mono text-[10px]" style={{ color: "var(--ink-3)" }}>
+                            {formatSnapshotTime(snap.timestamp_ms)}
+                          </span>
+                          {entries.length > 0 && (
+                            <details className="col-span-2 min-w-0">
+                              <summary className="cursor-pointer">Summary ({entries.length})</summary>
+                              <dl className="grid grid-cols-2 gap-x-2 break-all">
+                                {entries.map(([key, value]) => (
+                                  <div key={key} className="contents">
+                                    <dt style={{ color: "var(--ink-3)" }}>{key}</dt>
+                                    <dd className="mono">{value}</dd>
+                                  </div>
+                                ))}
+                              </dl>
+                            </details>
+                          )}
                         </div>
                       );
                     })}
