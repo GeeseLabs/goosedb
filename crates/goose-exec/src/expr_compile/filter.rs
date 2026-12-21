@@ -152,30 +152,67 @@ impl AdaptiveOrder {
         };
         let decay = seq >= 64;
         for &(lo, hi) in &self.runs {
-            // Rank arms descending by rows eliminated per nanosecond (`elim / ns`).
-            // Tie-break zero-elimination arms ascending by per-row cost (`ns / rows_in`),
-            // then by compile-time `static_costs`.
-            order_guard[lo..hi].sort_by(|&a, &b| {
-                let ea = self.stats[a].rows_eliminated.load(Ordering::Relaxed);
-                let eb = self.stats[b].rows_eliminated.load(Ordering::Relaxed);
-                let na = self.stats[a].work_ns.load(Ordering::Relaxed).max(1);
-                let nb = self.stats[b].work_ns.load(Ordering::Relaxed).max(1);
-                let ra = self.stats[a].rows_in.load(Ordering::Relaxed);
-                let rb = self.stats[b].rows_in.load(Ordering::Relaxed);
-                if ea > 0 || eb > 0 {
-                    let lhs = u128::from(ea) * u128::from(nb);
-                    let rhs = u128::from(eb) * u128::from(na);
-                    rhs.cmp(&lhs)
-                        .then_with(|| self.static_costs[a].cmp(&self.static_costs[b]))
-                } else if ra > 0 && rb > 0 {
-                    let lhs = u128::from(na) * u128::from(rb);
-                    let rhs = u128::from(nb) * u128::from(ra);
-                    lhs.cmp(&rhs)
-                        .then_with(|| self.static_costs[a].cmp(&self.static_costs[b]))
-                } else {
-                    self.static_costs[a].cmp(&self.static_costs[b])
-                }
+            // Snapshot per-arm counters once before sorting so concurrent writers cannot
+            // violate strict weak ordering, and partition into three strictly ordered tiers:
+            //   tier 0: `elim > 0` (descending `elim / work_ns`)
+            //   tier 1: `elim == 0 && rows_in > 0` (ascending `work_ns / rows_in`)
+            //   tier 2: `elim == 0 && rows_in == 0` (unsampled, ascending `static_cost`)
+            // Ties break deterministically by `(static_cost, arm)`.
+            #[derive(Clone, Copy)]
+            struct ArmKey {
+                arm: usize,
+                tier: u8,
+                elim: u64,
+                rows_in: u64,
+                work_ns: u64,
+                static_cost: usize,
+            }
+            let mut keys: Vec<ArmKey> = order_guard[lo..hi]
+                .iter()
+                .map(|&arm| {
+                    let st = &self.stats[arm];
+                    let elim = st.rows_eliminated.load(Ordering::Relaxed);
+                    let rows_in = st.rows_in.load(Ordering::Relaxed);
+                    let work_ns = st.work_ns.load(Ordering::Relaxed).max(1);
+                    let tier = if elim > 0 {
+                        0
+                    } else if rows_in > 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    ArmKey {
+                        arm,
+                        tier,
+                        elim,
+                        rows_in,
+                        work_ns,
+                        static_cost: self.static_costs[arm],
+                    }
+                })
+                .collect();
+            keys.sort_by(|a, b| {
+                a.tier
+                    .cmp(&b.tier)
+                    .then_with(|| match a.tier {
+                        0 => {
+                            let lhs = u128::from(a.elim) * u128::from(b.work_ns);
+                            let rhs = u128::from(b.elim) * u128::from(a.work_ns);
+                            rhs.cmp(&lhs)
+                        }
+                        1 => {
+                            let lhs = u128::from(a.work_ns) * u128::from(b.rows_in);
+                            let rhs = u128::from(b.work_ns) * u128::from(a.rows_in);
+                            lhs.cmp(&rhs)
+                        }
+                        _ => std::cmp::Ordering::Equal,
+                    })
+                    .then_with(|| a.static_cost.cmp(&b.static_cost))
+                    .then_with(|| a.arm.cmp(&b.arm))
             });
+            for (slot, key) in order_guard[lo..hi].iter_mut().zip(keys.iter()) {
+                *slot = key.arm;
+            }
             if decay {
                 for &arm in &order_guard[lo..hi] {
                     let st = &self.stats[arm];
