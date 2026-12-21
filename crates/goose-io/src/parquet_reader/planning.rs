@@ -863,20 +863,25 @@ impl IndexFile<'_> {
         }
         let (dict_first_cols, rest): (Vec<_>, Vec<_>) =
             all_cols.into_iter().partition(|&c| dict_first(c));
-        // Even a nonempty result may need only a few pages. Defer indexed
-        // payloads with the other cold columns so feedback can promote them
-        // if successive groups consistently produce matches.
+        // The compact offset index of a single data page is typically under
+        // 32 bytes. Tiny indexes rarely save a GET, so keep normal feedback
+        // promotion for them without reading the index during planning.
         let sparse = stages
             .iter()
             .map(|stage| stage.est_selectivity)
             .product::<f64>()
-            < 1.0 / 16.0;
-        let (cols, deferred_cols): (Vec<_>, Vec<_>) = rest.into_iter().partition(|&col| {
-            prefetch_col_idxs.contains(&col)
-                && (!sparse
-                    || stages.iter().any(|stage| stage.col_idx == col)
-                    || rg_meta.column(col).offset_index_range().is_none())
+            < crate::prefetch::SPARSE_PASS_RATE;
+        let (sparse_deferred_cols, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|&col| {
+            sparse
+                && !stages.iter().any(|stage| stage.col_idx == col)
+                && rg_meta
+                    .column(col)
+                    .offset_index_length()
+                    .is_some_and(|len| len >= 32)
         });
+        let (cols, deferred_cols): (Vec<_>, Vec<_>) = rest
+            .into_iter()
+            .partition(|col| prefetch_col_idxs.contains(col));
         let mut plan = RgPrefetchPlan::from_column_indices(
             self.key.to_owned(),
             self.file_size,
@@ -885,6 +890,8 @@ impl IndexFile<'_> {
             num_morsels_in_rg,
         )?;
         if let Some(feedback) = filter_feedback {
+            plan.sparse_deferred_cols =
+                RgPrefetchPlan::column_ranges(rg_meta, sparse_deferred_cols)?;
             plan.deferred_cols = RgPrefetchPlan::column_ranges(rg_meta, deferred_cols)?;
             plan.dict_first_cols = RgPrefetchPlan::column_ranges(rg_meta, dict_first_cols)?;
             plan.stage_static_sels = stages

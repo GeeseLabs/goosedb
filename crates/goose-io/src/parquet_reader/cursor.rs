@@ -578,6 +578,14 @@ enum PayloadRequest {
     },
 }
 
+impl PayloadRequest {
+    fn column(&self) -> usize {
+        match self {
+            Self::Whole { col_idx, .. } | Self::Sparse { col_idx, .. } => *col_idx,
+        }
+    }
+}
+
 enum FetchedPayloadCol {
     Whole(usize, ColumnChunkSlice),
     Sparse(usize, ColumnChunkSlice),
@@ -1293,7 +1301,8 @@ impl MorselBatchCursor for ParquetMorselCursor {
                         // Unordered predicate pages can all overlap the literal, yet
                         // exact filtering may leave only a handful of payload pages.
                         if self.pages.is_none()
-                            && rows.saturating_mul(16) < self.morsel.num_rows
+                            && rows.saturating_mul(crate::prefetch::SPARSE_ROW_FACTOR)
+                                < self.morsel.num_rows
                             && let CursorBackend::Object { ctx, .. } = &self.backend
                             && ctx.opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
                         {
@@ -1549,7 +1558,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                 for (pos, &col_idx) in self.proj_indices.iter().enumerate() {
                                     if cached[pos].is_some()
                                         || self.has_whole_chunk(col_idx)
-                                        || self.proj_indices[..pos].contains(&col_idx)
+                                        || reqs.iter().any(|r| r.column() == col_idx)
                                     {
                                         continue;
                                     }

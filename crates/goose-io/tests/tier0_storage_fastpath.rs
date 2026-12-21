@@ -69,6 +69,7 @@ struct Reads {
 struct Store {
     files: HashMap<String, Bytes>,
     reads: Mutex<Reads>,
+    spans: Mutex<Vec<(u64, u64)>>,
 }
 
 impl Store {
@@ -104,6 +105,7 @@ impl ObjectStore for Store {
     ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
         Box::pin(async move {
             if key.ends_with(".parquet") {
+                self.spans.lock().unwrap().push((start, start + len as u64));
                 {
                     let mut reads = self.reads.lock().unwrap();
                     reads.bytes += len;
@@ -421,4 +423,117 @@ async fn goose_upload_sends_parts_before_finish() {
     assert_eq!(file.file_bytes(), outcome.bytes_written);
     assert_eq!(file.total_rows(), 48 * 65536);
     server.abort();
+}
+
+fn grouped_table(dense: bool) -> (ParquetTableSource, Arc<Store>, u64, u64) {
+    use parquet::file::reader::FileReader;
+    use parquet::file::reader::SerializedFileReader;
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("k", ArrowType::Int64, false),
+        ArrowField::new("v", ArrowType::Int64, false),
+    ]));
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(256)
+        .set_write_batch_size(256)
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(props)).unwrap();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from_iter_values((0..ROWS).map(|row| {
+                if (dense && row.is_multiple_of(2)) || (!dense && row == 1024) {
+                    42
+                } else if row % 4 == 1 {
+                    0
+                } else {
+                    100_000
+                }
+            }))),
+            Arc::new(Int64Array::from_iter_values(0..ROWS as i64)),
+        ],
+    )
+    .unwrap();
+    for _ in 0..8 {
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    let bytes = Bytes::from(writer.into_inner().unwrap());
+    let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+    let rg = reader.metadata().row_group(7);
+    let start = rg.column(0).byte_range().0;
+    let (payload, len) = rg.column(1).byte_range();
+    let key = "groups.parquet".to_string();
+    let store = Arc::new(Store {
+        files: [(key.clone(), bytes)].into(),
+        ..Default::default()
+    });
+    let table = ParquetTableSource::open_keys_with_object_store(
+        "t",
+        vec![key],
+        store.clone(),
+        ObjectStoreScanOptions {
+            prefetch_morsels: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    (table, store, start, payload + len)
+}
+
+#[test]
+fn duplicate_projection_of_a_page_filtered_column() {
+    let (table, _, _, _) = grouped_table(false);
+    let (morsels, _) = table
+        .plan_morsels(Some(&[1, 1]), &[col("v").eq(lit(1024i64))], ROWS)
+        .unwrap();
+    assert_eq!(morsels.len(), 8);
+    for morsel in &morsels {
+        let batch = table.read_morsel(morsel, 128).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].num_rows, 1);
+        assert_eq!(batch[0].get_row(0), vec![ScalarValue::Int64(1024); 2]);
+    }
+}
+
+#[test]
+fn prefetch_after_warmup_follows_observed_page_selectivity() {
+    // Both inputs have identical min/max and page bounds. By the last group
+    // the scan has observed more than 65,536 rows with a one-slot lookahead.
+    for dense in [false, true] {
+        let (table, store, start, end) = grouped_table(dense);
+        let (morsels, _) = table
+            .plan_morsels(Some(&[1]), &[col("k").eq(lit(42i64))], ROWS)
+            .unwrap();
+        assert_eq!(morsels.len(), 8);
+        store.spans.lock().unwrap().clear();
+        for morsel in &morsels {
+            let batches = table.read_morsel(morsel, 1024).unwrap();
+            let rows = batches.iter().map(|b| b.num_rows).sum::<usize>();
+            assert_eq!(rows, if dense { ROWS / 2 } else { 1 });
+        }
+        let spans = store.spans.lock().unwrap();
+        let merged = spans.iter().any(|&(s, e)| s <= start && e >= end);
+        let bytes: u64 = spans
+            .iter()
+            .map(|&(s, e)| e.min(end).saturating_sub(s.max(start)))
+            .sum();
+        eprintln!(
+            "dense={dense} final group bytes={bytes}/{} merged={merged}",
+            end - start
+        );
+        assert_eq!(
+            merged,
+            dense,
+            "last group reads {bytes} of {} bytes",
+            end - start
+        );
+        if !dense {
+            assert!(
+                bytes * 3 < (end - start) * 2,
+                "read {bytes} bytes including sparse payload"
+            );
+        }
+    }
 }

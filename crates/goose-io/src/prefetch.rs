@@ -158,11 +158,16 @@ impl Default for ObjectStoreScanOptions {
     }
 }
 
+/// Defer indexed payloads when fewer than one in sixteen rows survive.
+pub(crate) const SPARSE_ROW_FACTOR: usize = 16;
+
+pub(crate) const SPARSE_PASS_RATE: f64 = 1.0 / SPARSE_ROW_FACTOR as f64;
+
 /// Prefetch plan for one unique `(file, row_group)` unit shared by 1 or more sub-RG morsels.
 ///
 /// Planning estimates selectivity from static statistics. Columns it withholds are kept in
-/// `deferred_cols` and `dict_first_cols` and join the coalesced request once the scan's
-/// observed filter feedback shows that they will be read anyway.
+/// separate lists and join the coalesced request once observed filter feedback indicates
+/// they will be read anyway.
 #[derive(Debug, Clone, Default)]
 pub struct RgPrefetchPlan {
     pub file_key: String,
@@ -175,6 +180,8 @@ pub struct RgPrefetchPlan {
     /// Filter and payload chunks withheld because static estimates expect no surviving row.
     /// They are fetched once observed pass rates predict at least one surviving row.
     pub deferred_cols: Vec<(usize, u64, usize)>,
+    /// Indexed payloads that benefit from late reads even when some rows survive.
+    pub sparse_deferred_cols: Vec<(usize, u64, usize)>,
     /// Filter chunks whose dictionary is probed with a separate read. Each is fetched once
     /// `filter_feedback` reports that its dictionary probes stopped rejecting morsels.
     pub dict_first_cols: Vec<(usize, u64, usize)>,
@@ -219,18 +226,25 @@ impl RgPrefetchPlan {
     }
 
     fn may_fetch(&self) -> bool {
-        !(self.cols.is_empty() && self.deferred_cols.is_empty() && self.dict_first_cols.is_empty())
+        !(self.cols.is_empty()
+            && self.deferred_cols.is_empty()
+            && self.sparse_deferred_cols.is_empty()
+            && self.dict_first_cols.is_empty())
     }
 
     fn full_bytes(&self) -> usize {
         let mut seen = Vec::with_capacity(
-            self.cols.len() + self.deferred_cols.len() + self.dict_first_cols.len(),
+            self.cols.len()
+                + self.deferred_cols.len()
+                + self.sparse_deferred_cols.len()
+                + self.dict_first_cols.len(),
         );
         let mut sum = 0usize;
         for &(col, _, len) in self
             .cols
             .iter()
             .chain(&self.deferred_cols)
+            .chain(&self.sparse_deferred_cols)
             .chain(&self.dict_first_cols)
         {
             if !seen.contains(&col) {
@@ -256,7 +270,7 @@ impl RgPrefetchPlan {
             .iter()
             .filter(|&&(col, ..)| fb.should_skip_dict_first(col))
             .for_each(&mut include);
-        if !self.deferred_cols.is_empty() {
+        if !self.deferred_cols.is_empty() || !self.sparse_deferred_cols.is_empty() {
             let mut observed = false;
             let sel = self
                 .stage_static_sels
@@ -274,6 +288,9 @@ impl RgPrefetchPlan {
             };
             if observed && sel * self.rg_rows as f64 >= 1.0 {
                 self.deferred_cols.iter().for_each(&mut include);
+            }
+            if observed && sel >= SPARSE_PASS_RATE {
+                self.sparse_deferred_cols.iter().for_each(&mut include);
             }
         }
         cols

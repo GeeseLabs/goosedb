@@ -1367,6 +1367,7 @@ impl GooseTableSource {
                         cols: plan_cols,
                         morsel_count,
                         deferred_cols,
+                        sparse_deferred_cols: Vec::new(),
                         dict_first_cols: Vec::new(),
                         stage_static_sels,
                         rg_rows: s.num_rows,
