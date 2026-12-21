@@ -829,7 +829,7 @@ pub struct SqlArgs {
         help_heading = "Connection"
     )]
     pub inputs: Vec<String>,
-    /// Bind a named scalar to :name or $name throughout a SQL script (repeatable)
+    /// Bind a named scalar to $name throughout a SQL script (repeatable)
     #[arg(
         long = "param",
         value_name = "NAME=VALUE",

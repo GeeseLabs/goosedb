@@ -217,3 +217,56 @@ SELECT n FROM (VALUES (1), (2)) t(n) ORDER BY n FETCH FIRST 1 ROW WITH TIES
 
 statement error InvalidSql
 SELECT n FROM (VALUES (1), (2)) t(n) ORDER BY n LIMIT 1 FETCH FIRST 1 ROW ONLY
+
+# ---------------------------------------------------------------------------
+# 5. Symmetric COPY TO / COPY FROM CSV options (delimiter, header, quote)
+# ---------------------------------------------------------------------------
+
+statement ok
+COPY (
+  SELECT 1 AS id, 'a|b' AS label
+  UNION ALL SELECT 2, 'c,d'
+  UNION ALL SELECT 3, NULL
+) TO '{root}/pipe.csv' (FORMAT csv, delimiter = '|', header = true)
+
+statement ok
+CREATE TABLE csv_pipe_rt (id BIGINT, label VARCHAR) USING ICEBERG LOCATION '{root}/csv_pipe_rt'
+
+statement ok
+COPY csv_pipe_rt FROM '{root}/pipe.csv' (FORMAT csv, delimiter = '|', header = true)
+
+query IT rowsort
+SELECT id, label FROM csv_pipe_rt
+----
+1 a|b
+2 c,d
+3 NULL
+
+# Header-less CSV export + custom quote round-trip.
+statement ok
+COPY (
+  SELECT 10 AS id, 'x''y|z' AS label
+  UNION ALL SELECT 20, 'plain'
+) TO '{root}/nohdr.csv' (FORMAT csv, delimiter = '|', header = false, quote = '''')
+
+query IT rowsort
+SELECT column0, column1 FROM read_csv('{root}/nohdr.csv', delimiter = '|', header = false, quote = '''')
+----
+10 x'y|z
+20 plain
+
+# Negative COPY TO CSV option validation.
+statement error InvalidSql
+COPY (SELECT 1 AS id) TO '{root}/bad_delim.csv' (FORMAT csv, delim = '|')
+
+statement error InvalidSql
+COPY (SELECT 1 AS id) TO '{root}/bad_sep.csv' (FORMAT csv, sep = '|')
+
+statement error InvalidSql
+COPY (SELECT 1 AS id) TO '{root}/bad_multi.csv' (FORMAT csv, delimiter = '||')
+
+statement error InvalidSql
+COPY (SELECT 1 AS id) TO '{root}/bad_same.csv' (FORMAT csv, delimiter = '"', quote = '"')
+
+statement error InvalidSql
+COPY (SELECT 1 AS id) TO '{root}/bad_parquet.parquet' (FORMAT parquet, delimiter = '|')

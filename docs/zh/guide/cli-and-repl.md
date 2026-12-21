@@ -130,15 +130,15 @@ goose inspect lake.orders -w Goosefile.toml --format agent
 
 ```sh
 goose sql --scratch-dir ./drafts --input sales=sales.csv --format agent \
-  --param floor=10 -c 'SELECT id, amount FROM sales WHERE amount >= :floor'
+  --param floor=10 -c 'SELECT id, amount FROM sales WHERE amount >= $floor'
 # 将上一步的 summary.scratch_id 赋给 RESULT_ID 后继续查询
 goose sql --scratch-dir ./drafts --input prior="$RESULT_ID" \
   -c 'SELECT sum(amount) AS total FROM prior'
-goose sql --format agent --param n=10 -c 'SELECT :n AS n; SELECT $n + 1 AS next_n'
+goose sql --format agent --param n=10 -c 'SELECT $n AS n; SELECT $n + 1 AS next_n'
 ```
 
 显式传入 `--scratch-dir` 时，客户端把每个前台查询的完整表格结果写到 `<查询 ID>.goose`，表名为 `result`。其他输出格式会在标准错误中显示文件名。仅设置环境变量或配置文件不会开启结果留存。请在已有父目录下选用私有目录，用完后自行清理。保存时会检查可识别的凭据标记，请勿传入或查询机密数据。
 
 本地可重复使用 `--input` 绑定 CSV、JSON、JSONL、NDJSON、Parquet、单表 Goose 文件或显式草稿目录中的查询 ID。路径禁止父目录跳转和符号链接。连接协调器时，输入为远端作业 ID，不上传本地文件。
 
-`--param` 为 `-c`、`-f` 或标准输入中的 `:name` 和 `$name` 绑定标量值。值按 JSON 标量解析，普通文本按字符串处理，可用 `--param 'code="001"'` 明确指定字符串。引号和注释内的文本保持原样。脚本先统一绑定再顺序执行，遇错停止，已完成的结果保留。使用 `--format agent` 时，每条查询单独输出一行含执行摘要的 JSON。
+`--param` 为 `-c`、`-f` 或标准输入中的 `$name` 绑定标量值。值按 JSON 标量解析，普通文本按字符串处理，可用 `--param 'code="001"'` 明确指定字符串。引号和注释内的文本保持原样。脚本先统一绑定再顺序执行，遇错停止，已完成的结果保留。使用 `--format agent` 时，每条查询单独输出一行含执行摘要的 JSON。

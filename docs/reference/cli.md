@@ -55,19 +55,19 @@ The agent format emits one compact JSON object per query. Version 1 uses positio
 
 ```sh
 goose sql --scratch-dir ./drafts --format agent --input sales=sales.csv \
-  --param floor=10 -c 'SELECT id, amount FROM sales WHERE amount >= :floor'
+  --param floor=10 -c 'SELECT id, amount FROM sales WHERE amount >= $floor'
 # Copy summary.scratch_id from the first response into RESULT_ID.
 goose sql --scratch-dir ./drafts --input prior="$RESULT_ID" \
   -c 'SELECT sum(amount) AS total FROM prior'
 goose sql --param low=10 --param high=50 --format agent \
-  -c 'SELECT :low AS lower_bound; SELECT $high AS upper_bound'
+  -c 'SELECT $low AS lower_bound; SELECT $high AS upper_bound'
 ```
 
 An explicit SQL `--scratch-dir` retains each foreground tabular result in a new `<query_id>.goose` file with one table named `result`. The client saves the full result before printing the preview. Agent output includes `summary.scratch_id`. Other formats print the filename on stderr. Environment and configuration defaults alone never enable retention. Use a private directory under an existing parent and remove drafts when finished. The exporter rejects recognized credential markers. Keep secrets out of parameters and result data.
 
 Locally, repeat `--input` to bind regular CSV, JSON, JSONL, NDJSON, Parquet or single-table Goose files as session views. A bare ID selects a draft in the explicit scratch directory. Paths cannot traverse parents or symlinks. With a coordinator, inputs refer to retained remote jobs and local files are never uploaded.
 
-Bind `:name` or `$name` in SQL supplied by `-c`, `-f` or stdin. Values use JSON scalar syntax, with unquoted text treated as a string. Use `--param 'code="001"'` to force a string. Parameters supply values only. Quoted text and comments remain unchanged. Binding covers the entire script before execution. Statements run in order and stop on error. Earlier completed statements and drafts are retained. Use `--format agent` for one JSON object per result, each with its own execution summary.
+Bind `$name` in SQL supplied by `-c`, `-f` or stdin. Values use JSON scalar syntax, with unquoted text treated as a string. Use `--param 'code="001"'` to force a string. Parameters supply values only. Quoted text and comments remain unchanged. Binding covers the entire script before execution. Statements run in order and stop on error. Earlier completed statements and drafts are retained. Use `--format agent` for one JSON object per result, each with its own execution summary.
 
 ### `goose sql`
 
