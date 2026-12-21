@@ -29,6 +29,8 @@ use std::sync::Arc;
 
 use goose_ir::DataType;
 use goose_ir::Schema;
+use goose_parquet::pruning::page_index::decode_pages;
+use goose_parquet::pruning::page_index::offset_range;
 use goose_vector::MorselBatchCursor;
 use goose_vector::MorselPoll;
 use goose_vector::RowVector;
@@ -538,6 +540,10 @@ enum CursorBackend {
 }
 
 enum PendingFilterIo {
+    Offsets {
+        cols: Vec<usize>,
+        slot: AsyncIoFutureSlot<exn::Result<Vec<bytes::Bytes>, IoError>>,
+    },
     Dict(AsyncIoFutureSlot<exn::Result<ColumnChunkSlice, IoError>>),
     Sparse {
         slot: AsyncIoFutureSlot<exn::Result<Vec<bytes::Bytes>, IoError>>,
@@ -559,7 +565,7 @@ struct FilterPhaseState {
     pending_io: Option<PendingFilterIo>,
 }
 
-enum SerialColReq {
+enum PayloadRequest {
     Whole {
         col_idx: usize,
         start: u64,
@@ -572,20 +578,20 @@ enum SerialColReq {
     },
 }
 
+impl PayloadRequest {
+    fn column(&self) -> usize {
+        match self {
+            Self::Whole { col_idx, .. } | Self::Sparse { col_idx, .. } => *col_idx,
+        }
+    }
+}
+
 enum FetchedPayloadCol {
     Whole(usize, ColumnChunkSlice),
     Sparse(usize, ColumnChunkSlice),
 }
 
-enum PendingPayloadIo {
-    Coalesced {
-        cols: Vec<(usize, u64, usize)>,
-        slot: AsyncIoFutureSlot<exn::Result<Vec<bytes::Bytes>, IoError>>,
-    },
-    Serial {
-        slot: AsyncIoFutureSlot<exn::Result<Vec<FetchedPayloadCol>, IoError>>,
-    },
-}
+type PendingPayloadIo = AsyncIoFutureSlot<exn::Result<Vec<FetchedPayloadCol>, IoError>>;
 
 enum PendingIndexedWindowIo {
     Page {
@@ -833,6 +839,13 @@ impl ParquetMorselCursor {
                         dt,
                     )?,
                 )
+            } else if let Some(chunk) = self.sparse_payload_fetched.get(&col) {
+                // Reuse the dictionary and selected page runs across output windows.
+                PayloadColumn::Native {
+                    chunk: chunk.clone(),
+                    rows: 1,
+                    block: None,
+                }
             } else if self.is_indexed_payload_col(col, dt) {
                 PayloadColumn::Indexed(None)
             } else if let Some(column) = try_build_native_window_column(
@@ -1173,6 +1186,36 @@ impl MorselBatchCursor for ParquetMorselCursor {
                 CursorPhase::FilterStages(mut fp) => {
                     if let Some(pending) = fp.pending_io.take() {
                         match pending {
+                            PendingFilterIo::Offsets { cols, slot } => match slot.poll() {
+                                PollAsyncSlot::Pending { signal, observed } => {
+                                    fp.pending_io = Some(PendingFilterIo::Offsets { cols, slot });
+                                    self.phase = CursorPhase::FilterStages(fp);
+                                    return Ok(MorselPoll::PendingIo { signal, observed });
+                                }
+                                PollAsyncSlot::Ready(res) => {
+                                    let CursorBackend::Object { ctx, .. } = &self.backend else {
+                                        unreachable!()
+                                    };
+                                    let rows = self.morsel.rg_rows;
+                                    let columns = cols
+                                        .into_iter()
+                                        .zip(res?)
+                                        .filter_map(|(col, bytes)| {
+                                            let pages = decode_pages(
+                                                self.rg_meta().column(col),
+                                                &bytes,
+                                                rows,
+                                                ctx.file_len,
+                                            )?;
+                                            (pages.len() > 1).then_some((col, pages))
+                                        })
+                                        .collect();
+                                    self.pages = Some(Arc::new(PageScanPlan {
+                                        rows: std::iter::once(0..rows).collect(),
+                                        columns,
+                                    }));
+                                }
+                            },
                             PendingFilterIo::Dict(slot) => match slot.poll() {
                                 PollAsyncSlot::Pending { signal, observed } => {
                                     fp.pending_io = Some(PendingFilterIo::Dict(slot));
@@ -1254,6 +1297,44 @@ impl MorselBatchCursor for ParquetMorselCursor {
                         let rows = fp.active.as_ref().map_or(self.morsel.num_rows, Vec::len);
                         if rows == 0 {
                             return Ok(self.finish_done());
+                        }
+                        // Unordered predicate pages can all overlap the literal, yet
+                        // exact filtering may leave only a handful of payload pages.
+                        if self.pages.is_none()
+                            && rows.saturating_mul(crate::prefetch::SPARSE_ROW_FACTOR)
+                                < self.morsel.num_rows
+                            && let CursorBackend::Object { ctx, .. } = &self.backend
+                            && ctx.opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
+                        {
+                            let mut cols = Vec::new();
+                            let mut ranges = Vec::new();
+                            for (pos, &col) in self.proj_indices.iter().enumerate() {
+                                if fp.cached_cols[pos].is_none()
+                                    && !self.has_whole_chunk(col)
+                                    && !cols.contains(&col)
+                                    && supports_native_col(
+                                        self.rg_meta(),
+                                        col,
+                                        &self.proj_schema.field(pos).data_type,
+                                    )
+                                    && let Some(range) =
+                                        offset_range(self.rg_meta().column(col), ctx.file_len)
+                                {
+                                    cols.push(col);
+                                    ranges.push(range);
+                                }
+                            }
+                            if !ranges.is_empty() {
+                                let slot = spawn_object_ranges_fetch(
+                                    ctx,
+                                    &self.morsel.file_key,
+                                    ranges,
+                                    ctx.opts.coalesce,
+                                )?;
+                                fp.pending_io = Some(PendingFilterIo::Offsets { cols, slot });
+                                self.phase = CursorPhase::FilterStages(fp);
+                                continue;
+                            }
                         }
                         self.phase = CursorPhase::PrefetchPayload {
                             active: fp.active,
@@ -1395,59 +1476,28 @@ impl MorselBatchCursor for ParquetMorselCursor {
                     cached,
                     mut pending_io,
                 } => {
-                    if let Some(pending) = pending_io.take() {
-                        match pending {
-                            PendingPayloadIo::Coalesced { cols, slot } => match slot.poll() {
-                                PollAsyncSlot::Pending { signal, observed } => {
-                                    self.phase = CursorPhase::PrefetchPayload {
-                                        active,
-                                        cached,
-                                        pending_io: Some(PendingPayloadIo::Coalesced {
-                                            cols,
-                                            slot,
-                                        }),
-                                    };
-                                    return Ok(MorselPoll::PendingIo { signal, observed });
-                                }
-                                PollAsyncSlot::Ready(res) => {
-                                    let buffers = res?;
-                                    let file_len = match &self.backend {
-                                        CursorBackend::Object { ctx, .. } => ctx.file_len,
-                                        CursorBackend::Local { pread, .. } => {
-                                            parquet::file::reader::Length::len(pread)
+                    if let Some(slot) = pending_io.take() {
+                        match slot.poll() {
+                            PollAsyncSlot::Pending { signal, observed } => {
+                                self.phase = CursorPhase::PrefetchPayload {
+                                    active,
+                                    cached,
+                                    pending_io: Some(slot),
+                                };
+                                return Ok(MorselPoll::PendingIo { signal, observed });
+                            }
+                            PollAsyncSlot::Ready(res) => {
+                                for fetched in res? {
+                                    match fetched {
+                                        FetchedPayloadCol::Whole(col, chunk) => {
+                                            self.whole_fetched.insert(col, chunk);
                                         }
-                                    };
-                                    for (&(col_idx, c_start, _), bytes) in cols.iter().zip(buffers)
-                                    {
-                                        self.whole_fetched.insert(
-                                            col_idx,
-                                            ColumnChunkSlice::from_bytes(bytes, c_start, file_len),
-                                        );
-                                    }
-                                }
-                            },
-                            PendingPayloadIo::Serial { slot } => match slot.poll() {
-                                PollAsyncSlot::Pending { signal, observed } => {
-                                    self.phase = CursorPhase::PrefetchPayload {
-                                        active,
-                                        cached,
-                                        pending_io: Some(PendingPayloadIo::Serial { slot }),
-                                    };
-                                    return Ok(MorselPoll::PendingIo { signal, observed });
-                                }
-                                PollAsyncSlot::Ready(res) => {
-                                    for fetched in res? {
-                                        match fetched {
-                                            FetchedPayloadCol::Whole(col, chunk) => {
-                                                self.whole_fetched.insert(col, chunk);
-                                            }
-                                            FetchedPayloadCol::Sparse(col, chunk) => {
-                                                self.sparse_payload_fetched.insert(col, chunk);
-                                            }
+                                        FetchedPayloadCol::Sparse(col, chunk) => {
+                                            self.sparse_payload_fetched.insert(col, chunk);
                                         }
                                     }
                                 }
-                            },
+                            }
                         }
                     } else {
                         let rows = active.as_ref().map_or(self.morsel.num_rows, Vec::len);
@@ -1502,107 +1552,55 @@ impl MorselBatchCursor for ParquetMorselCursor {
                             }
                             CursorBackend::Local { .. } => {}
                             CursorBackend::Object { ctx, .. } => {
-                                if ctx.opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced
-                                    && self.pages.is_none()
-                                {
-                                    let mut missing_cols: Vec<(usize, u64, usize)> = Vec::new();
-                                    for (pos, &col_idx) in self.proj_indices.iter().enumerate() {
-                                        if cached[pos].is_some()
-                                            || self.has_whole_chunk(col_idx)
-                                            || missing_cols.iter().any(|&(c, _, _)| c == col_idx)
-                                        {
-                                            continue;
-                                        }
-                                        let (start, len) = self.checked_col_byte_range(col_idx)?;
-                                        missing_cols.push((col_idx, start, len));
+                                let bounds = self.morsel.start_row_in_rg
+                                    ..self.morsel.start_row_in_rg + self.morsel.num_rows;
+                                let mut reqs: Vec<PayloadRequest> = Vec::new();
+                                for (pos, &col_idx) in self.proj_indices.iter().enumerate() {
+                                    if cached[pos].is_some()
+                                        || self.has_whole_chunk(col_idx)
+                                        || reqs.iter().any(|r| r.column() == col_idx)
+                                    {
+                                        continue;
                                     }
-                                    if !missing_cols.is_empty() {
-                                        let ranges: Vec<ByteRange> = missing_cols
-                                            .iter()
-                                            .map(|&(_, s, l)| ByteRange::new(s, l))
-                                            .collect();
-                                        let slot = spawn_object_ranges_fetch(
-                                            ctx,
-                                            &self.morsel.file_key,
+                                    let dt = &self.proj_schema.field(pos).data_type;
+                                    if multi_window && self.is_indexed_payload_col(col_idx, dt) {
+                                        continue;
+                                    }
+                                    if supports_native_col(self.rg_meta(), col_idx, dt)
+                                        && let Some((ranges, sparse_rows)) =
+                                            self.pages.as_ref().and_then(|p| {
+                                                p.plan_sparse_column(
+                                                    col_idx,
+                                                    self.rg_meta().column(col_idx),
+                                                    bounds.clone(),
+                                                    active.as_deref(),
+                                                    ctx.file_len,
+                                                )
+                                            })
+                                    {
+                                        reqs.push(PayloadRequest::Sparse {
+                                            col_idx,
                                             ranges,
-                                            ctx.opts.coalesce,
-                                        )?;
-                                        self.phase = CursorPhase::PrefetchPayload {
-                                            active,
-                                            cached,
-                                            pending_io: Some(PendingPayloadIo::Coalesced {
-                                                cols: missing_cols,
-                                                slot,
-                                            }),
-                                        };
-                                        continue;
+                                            rows: sparse_rows,
+                                        });
+                                    } else {
+                                        let (start, len) = self.checked_col_byte_range(col_idx)?;
+                                        reqs.push(PayloadRequest::Whole {
+                                            col_idx,
+                                            start,
+                                            len,
+                                        });
                                     }
-                                } else {
-                                    let bounds = self.morsel.start_row_in_rg
-                                        ..self.morsel.start_row_in_rg + self.morsel.num_rows;
-                                    let mut reqs: Vec<SerialColReq> = Vec::new();
-                                    for (pos, &col_idx) in self.proj_indices.iter().enumerate() {
-                                        if cached[pos].is_some()
-                                            || self.has_whole_chunk(col_idx)
-                                            || self.sparse_payload_fetched.contains_key(&col_idx)
-                                        {
-                                            continue;
-                                        }
-                                        let dt = &self.proj_schema.field(pos).data_type;
-                                        if multi_window && self.is_indexed_payload_col(col_idx, dt)
-                                        {
-                                            continue;
-                                        }
-                                        if !multi_window
-                                            && supports_native_col(self.rg_meta(), col_idx, dt)
-                                            && let Some((ranges, sparse_rows)) =
-                                                self.pages.as_ref().and_then(|p| {
-                                                    p.plan_sparse_column(
-                                                        col_idx,
-                                                        self.rg_meta().column(col_idx),
-                                                        bounds.clone(),
-                                                        active.as_deref(),
-                                                        ctx.file_len,
-                                                    )
-                                                })
-                                        {
-                                            if !reqs.iter().any(|r| matches!(r, SerialColReq::Sparse { col_idx: c, .. } | SerialColReq::Whole { col_idx: c, .. } if *c == col_idx)) {
-                                                    reqs.push(SerialColReq::Sparse {
-                                                        col_idx,
-                                                        ranges,
-                                                        rows: sparse_rows,
-                                                    });
-                                                }
-                                            continue;
-                                        }
-                                        if !reqs.iter().any(|r| {
-                                            matches!(
-                                                r,
-                                                SerialColReq::Whole { col_idx: c, .. } if *c == col_idx
-                                            )
-                                        }) {
-                                            let (start, len) =
-                                                self.checked_col_byte_range(col_idx)?;
-                                            reqs.push(SerialColReq::Whole {
-                                                col_idx,
-                                                start,
-                                                len,
-                                            });
-                                        }
-                                    }
-                                    if !reqs.is_empty() {
-                                        let slot = spawn_serial_payload_fetch(
-                                            ctx,
-                                            &self.morsel.file_key,
-                                            reqs,
-                                        )?;
-                                        self.phase = CursorPhase::PrefetchPayload {
-                                            active,
-                                            cached,
-                                            pending_io: Some(PendingPayloadIo::Serial { slot }),
-                                        };
-                                        continue;
-                                    }
+                                }
+                                if !reqs.is_empty() {
+                                    let slot =
+                                        spawn_payload_fetch(ctx, &self.morsel.file_key, reqs)?;
+                                    self.phase = CursorPhase::PrefetchPayload {
+                                        active,
+                                        cached,
+                                        pending_io: Some(slot),
+                                    };
+                                    continue;
                                 }
                             }
                         }
@@ -1843,7 +1841,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                             if block.as_ref().is_none_or(|(from, v)| end > from + v.len()) {
                                 *block = None;
                                 let stop = start
-                                    .saturating_add(*rows / width_rows * width_rows)
+                                    .saturating_add((*rows / width_rows).max(1) * width_rows)
                                     .min(total);
                                 let (base, count, selected) = match active_ref {
                                     Some(a) => (
@@ -2003,48 +2001,21 @@ impl MorselBatchCursor for ParquetMorselCursor {
                 }
 
                 CursorPhase::PrepareFallback { mut pending_io } => {
-                    if let Some(pending) = pending_io.take() {
-                        match pending {
-                            PendingPayloadIo::Coalesced { cols, slot } => match slot.poll() {
-                                PollAsyncSlot::Pending { signal, observed } => {
-                                    self.phase = CursorPhase::PrepareFallback {
-                                        pending_io: Some(PendingPayloadIo::Coalesced {
-                                            cols,
-                                            slot,
-                                        }),
-                                    };
-                                    return Ok(MorselPoll::PendingIo { signal, observed });
-                                }
-                                PollAsyncSlot::Ready(res) => {
-                                    let file_len = match &self.backend {
-                                        CursorBackend::Object { ctx, .. } => ctx.file_len,
-                                        CursorBackend::Local { pread, .. } => {
-                                            parquet::file::reader::Length::len(pread)
-                                        }
-                                    };
-                                    for (&(col_idx, c_start, _), bytes) in cols.iter().zip(res?) {
-                                        self.whole_fetched.insert(
-                                            col_idx,
-                                            ColumnChunkSlice::from_bytes(bytes, c_start, file_len),
-                                        );
+                    if let Some(slot) = pending_io.take() {
+                        match slot.poll() {
+                            PollAsyncSlot::Pending { signal, observed } => {
+                                self.phase = CursorPhase::PrepareFallback {
+                                    pending_io: Some(slot),
+                                };
+                                return Ok(MorselPoll::PendingIo { signal, observed });
+                            }
+                            PollAsyncSlot::Ready(res) => {
+                                for fetched in res? {
+                                    if let FetchedPayloadCol::Whole(col, chunk) = fetched {
+                                        self.whole_fetched.insert(col, chunk);
                                     }
                                 }
-                            },
-                            PendingPayloadIo::Serial { slot } => match slot.poll() {
-                                PollAsyncSlot::Pending { signal, observed } => {
-                                    self.phase = CursorPhase::PrepareFallback {
-                                        pending_io: Some(PendingPayloadIo::Serial { slot }),
-                                    };
-                                    return Ok(MorselPoll::PendingIo { signal, observed });
-                                }
-                                PollAsyncSlot::Ready(res) => {
-                                    for fetched in res? {
-                                        if let FetchedPayloadCol::Whole(col, chunk) = fetched {
-                                            self.whole_fetched.insert(col, chunk);
-                                        }
-                                    }
-                                }
-                            },
+                            }
                         }
                     } else if let CursorBackend::Object { ctx, .. } = &self.backend {
                         let mut needed: Vec<usize> = Vec::new();
@@ -2058,41 +2029,20 @@ impl MorselBatchCursor for ParquetMorselCursor {
                             }
                         }
                         if !needed.is_empty() {
-                            if ctx.opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced {
-                                let mut cols = Vec::with_capacity(needed.len());
-                                let mut ranges = Vec::with_capacity(needed.len());
-                                for col_idx in needed {
-                                    let (start, len) = self.checked_col_byte_range(col_idx)?;
-                                    cols.push((col_idx, start, len));
-                                    ranges.push(ByteRange::new(start, len));
-                                }
-                                let slot = spawn_object_ranges_fetch(
-                                    ctx,
-                                    &self.morsel.file_key,
-                                    ranges,
-                                    ctx.opts.coalesce,
-                                )?;
-                                self.phase = CursorPhase::PrepareFallback {
-                                    pending_io: Some(PendingPayloadIo::Coalesced { cols, slot }),
-                                };
-                                continue;
-                            } else {
-                                let mut reqs = Vec::with_capacity(needed.len());
-                                for col_idx in needed {
-                                    let (start, len) = self.checked_col_byte_range(col_idx)?;
-                                    reqs.push(SerialColReq::Whole {
-                                        col_idx,
-                                        start,
-                                        len,
-                                    });
-                                }
-                                let slot =
-                                    spawn_serial_payload_fetch(ctx, &self.morsel.file_key, reqs)?;
-                                self.phase = CursorPhase::PrepareFallback {
-                                    pending_io: Some(PendingPayloadIo::Serial { slot }),
-                                };
-                                continue;
+                            let mut reqs = Vec::with_capacity(needed.len());
+                            for col_idx in needed {
+                                let (start, len) = self.checked_col_byte_range(col_idx)?;
+                                reqs.push(PayloadRequest::Whole {
+                                    col_idx,
+                                    start,
+                                    len,
+                                });
                             }
+                            let slot = spawn_payload_fetch(ctx, &self.morsel.file_key, reqs)?;
+                            self.phase = CursorPhase::PrepareFallback {
+                                pending_io: Some(slot),
+                            };
+                            continue;
                         }
                     }
 
@@ -2336,78 +2286,85 @@ fn spawn_object_chunk_fetch(
     }))
 }
 
-fn spawn_serial_payload_fetch(
+fn spawn_payload_fetch(
     ctx: &ObjectStoreMorselContext,
     key: &str,
-    reqs: Vec<SerialColReq>,
-) -> exn::Result<AsyncIoFutureSlot<exn::Result<Vec<FetchedPayloadCol>, IoError>>, IoError> {
+    reqs: Vec<PayloadRequest>,
+) -> exn::Result<PendingPayloadIo, IoError> {
+    let mut ranges = Vec::new();
+    let mut sparse = false;
     for req in &reqs {
         match req {
-            SerialColReq::Whole { start, len, .. } => {
-                let range = ByteRange::new(*start, *len);
-                if range.end().is_none_or(|end| end > ctx.file_len) {
-                    return Err(exn::Exn::new(IoError::data_corruption(format!(
-                        "Parquet column chunk {range:?} exceeds file length {}",
-                        ctx.file_len
-                    ))));
-                }
-            }
-            SerialColReq::Sparse { ranges, .. } => {
-                if ranges
-                    .iter()
-                    .any(|r| r.end().is_none_or(|end| end > ctx.file_len))
-                {
-                    return Err(exn::Exn::new(IoError::internal(
-                        "On-demand sparse column page exceeds the object size",
-                    )));
-                }
+            PayloadRequest::Whole { start, len, .. } => ranges.push(ByteRange::new(*start, *len)),
+            PayloadRequest::Sparse { ranges: pages, .. } => {
+                sparse = true;
+                ranges.extend_from_slice(pages);
             }
         }
+    }
+    if ranges
+        .iter()
+        .any(|r| r.end().is_none_or(|end| end > ctx.file_len))
+    {
+        exn::bail!(IoError::data_corruption(
+            "Parquet payload exceeds the object size"
+        ));
     }
     let store = Arc::clone(&ctx.store);
     let ticket = ctx.prefetch_ticket.clone();
     let file_len = ctx.file_len;
-    let coalesce = ctx.opts.coalesce;
+    let mut coalesce = ctx.opts.coalesce;
+    let serial = ctx.opts.mode == ObjectStoreScanMode::NaiveSerial && !sparse;
+    if sparse {
+        coalesce.max_gap_bytes = 0;
+    }
     let key = key.to_owned();
     Ok(AsyncIoFutureSlot::spawn(async move {
         let mut out = Vec::with_capacity(reqs.len());
-        for req in reqs {
-            match req {
-                SerialColReq::Whole {
+        if serial {
+            for req in reqs {
+                let PayloadRequest::Whole {
                     col_idx,
                     start,
                     len,
-                } => {
-                    let chunk = fetch_object_chunk_async(
-                        Arc::clone(&store),
-                        ticket.clone(),
-                        file_len,
-                        coalesce,
-                        key.clone(),
-                        start,
-                        len,
-                    )
-                    .await?;
-                    out.push(FetchedPayloadCol::Whole(col_idx, chunk));
+                } = req
+                else {
+                    unreachable!()
+                };
+                let chunk = fetch_object_chunk_async(
+                    Arc::clone(&store),
+                    ticket.clone(),
+                    file_len,
+                    coalesce,
+                    key.clone(),
+                    start,
+                    len,
+                )
+                .await?;
+                out.push(FetchedPayloadCol::Whole(col_idx, chunk));
+            }
+            return Ok(out);
+        }
+
+        // Range validation guarantees one result per range in request order.
+        let mut buffers = fetch_object_ranges_async(store, ticket, key, ranges, coalesce)
+            .await?
+            .into_iter();
+        for req in reqs {
+            match req {
+                PayloadRequest::Whole { col_idx, start, .. } => {
+                    let bytes = buffers.next().expect("validated range batch");
+                    out.push(FetchedPayloadCol::Whole(
+                        col_idx,
+                        ColumnChunkSlice::from_bytes(bytes, start, file_len),
+                    ));
                 }
-                SerialColReq::Sparse {
+                PayloadRequest::Sparse {
                     col_idx,
                     ranges,
                     rows,
                 } => {
-                    let sparse_opts = CoalesceOptions {
-                        max_gap_bytes: 0,
-                        ..coalesce
-                    };
-                    let buffers = fetch_object_ranges_async(
-                        Arc::clone(&store),
-                        ticket.clone(),
-                        key.clone(),
-                        ranges,
-                        sparse_opts,
-                    )
-                    .await?;
-                    let data = join_page_bytes(buffers)?;
+                    let data = join_page_bytes(buffers.by_ref().take(ranges.len()).collect())?;
                     out.push(FetchedPayloadCol::Sparse(
                         col_idx,
                         ColumnChunkSlice::from_bytes(data, 0, file_len).with_indexed_rows(rows),

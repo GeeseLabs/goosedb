@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::collections::HashSet;
-use std::io::Cursor;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,7 +47,7 @@ use crate::iceberg::metadata::reject_nested_fields;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::reader::IcebergTableSource;
 use crate::iceberg::reader::data_file_key;
-use crate::iceberg::writer::compute_parquet_footer_stats_from_bytes;
+use crate::iceberg::writer::compute_parquet_footer_stats_from_metadata;
 use crate::iceberg::writer::goose_file_stats;
 use crate::iceberg::writer::load_existing_metadata_version;
 use crate::opendal_store::OpenDalObjectStore;
@@ -272,7 +271,7 @@ enum PartOutputSink<'a> {
 enum CompactionPartWriter {
     Parquet(Box<AdaptiveParquetWriter>),
     GooseFile(GooseFragment<std::fs::File>, PathBuf),
-    GooseBytes(GooseFragment<Cursor<Vec<u8>>>),
+    GooseUpload(GooseFragment<crate::parquet_writer::Upload>),
 }
 
 impl CompactionPartWriter {
@@ -280,7 +279,7 @@ impl CompactionPartWriter {
         match self {
             Self::Parquet(w) => w.write_batch(batch),
             Self::GooseFile(w, _) => w.write_batch(batch),
-            Self::GooseBytes(w) => w.write_batch(batch),
+            Self::GooseUpload(w) => w.write_batch(batch),
         }
     }
 
@@ -288,7 +287,7 @@ impl CompactionPartWriter {
         match self {
             Self::Parquet(w) => w.estimated_bytes_written(),
             Self::GooseFile(w, _) => w.estimated_bytes_written(),
-            Self::GooseBytes(w) => w.estimated_bytes_written(),
+            Self::GooseUpload(w) => w.estimated_bytes_written(),
         }
     }
 }
@@ -350,13 +349,6 @@ impl PartOutputSink<'_> {
                 )?;
                 CompactionPartWriter::Parquet(Box::new(w.require_new_file()))
             }
-            (Self::Remote { task, .. }, IcebergDataFormat::Parquet) => {
-                CompactionPartWriter::Parquet(Box::new(AdaptiveParquetWriter::new_in_memory(
-                    schema,
-                    parquet_options(task, field_ids),
-                    Some(field_ids),
-                )?))
-            }
             (Self::Local { task }, IcebergDataFormat::Goose) => {
                 let staged_path = task.staging_dir.join(&rel);
                 let file = std::fs::OpenOptions::new()
@@ -379,13 +371,44 @@ impl PartOutputSink<'_> {
                     staged_path,
                 )
             }
-            (Self::Remote { task, .. }, IcebergDataFormat::Goose) => {
-                CompactionPartWriter::GooseBytes(GooseFragment::new_with_field_ids(
-                    Cursor::new(Vec::new()),
-                    schema,
-                    &goose_options(task),
-                    field_ids,
-                )?)
+            (
+                Self::Remote {
+                    opendal,
+                    table_location,
+                    ..
+                },
+                format,
+            ) => {
+                let data_rel = format!(
+                    "data/compact-{}-{}/{rel}",
+                    task.base_snapshot_id, task.run_id
+                );
+                let upload = crate::parquet_writer::ObjectWriter::open(
+                    Arc::clone(opendal),
+                    child_uri(table_location, &data_rel),
+                    false,
+                    None,
+                    None,
+                    None,
+                )?;
+                match format {
+                    IcebergDataFormat::Parquet => {
+                        CompactionPartWriter::Parquet(Box::new(AdaptiveParquetWriter::new_remote(
+                            upload,
+                            schema,
+                            parquet_options(task, field_ids),
+                            Some(field_ids),
+                        )?))
+                    }
+                    IcebergDataFormat::Goose => {
+                        CompactionPartWriter::GooseUpload(GooseFragment::new_with_field_ids(
+                            upload,
+                            schema,
+                            &goose_options(task),
+                            field_ids,
+                        )?)
+                    }
+                }
             }
         };
         if let CompactionPartWriter::Parquet(parquet) = &mut writer {
@@ -415,7 +438,7 @@ impl PartOutputSink<'_> {
                         let (_, rows, bytes) = writer.finish()?;
                         (path, rows, bytes, plain_encode_report(rows, bytes))
                     }
-                    CompactionPartWriter::GooseBytes(_) => {
+                    CompactionPartWriter::GooseUpload(_) => {
                         exn::bail!(IoError::internal("Expected a local compaction file"))
                     }
                 };
@@ -431,45 +454,40 @@ impl PartOutputSink<'_> {
             }
             Self::Remote {
                 task,
-                opendal,
-                table_location,
                 schema,
                 active_schema,
                 uploaded_guard,
+                ..
             } => {
-                let (bytes, rows_written, encode_report, footer_stats) = match writer {
+                let (data_uri, file_len, rows_written, encode_report, footer_stats) = match writer {
                     CompactionPartWriter::Parquet(writer) => {
-                        let (bytes, summary) = writer.finish_to_vec()?;
-                        let stats =
-                            compute_parquet_footer_stats_from_bytes(&bytes, schema, active_schema)?;
-                        (bytes, summary.rows_written, summary.encode_report, stats)
-                    }
-                    CompactionPartWriter::GooseBytes(writer) => {
-                        let (cursor, rows, len, columns) = writer.finish_with_columns()?;
-                        let stats =
-                            goose_file_stats(rows, schema, &columns, schema, active_schema)?;
+                        let (uri, summary, metadata) = writer.finish_remote()?;
+                        uploaded_guard.push(uri.clone());
+                        let stats = compute_parquet_footer_stats_from_metadata(
+                            &metadata,
+                            schema,
+                            active_schema,
+                        )?;
                         (
-                            cursor.into_inner(),
-                            rows,
-                            plain_encode_report(rows, len),
+                            uri,
+                            summary.bytes_written,
+                            summary.rows_written,
+                            summary.encode_report,
                             stats,
                         )
                     }
+                    CompactionPartWriter::GooseUpload(writer) => {
+                        let (mut upload, rows, len, columns) = writer.finish_with_columns()?;
+                        let stats =
+                            goose_file_stats(rows, schema, &columns, schema, active_schema)?;
+                        let uri = crate::parquet_writer::ObjectWriter::complete(&mut upload)?;
+                        uploaded_guard.push(uri.clone());
+                        (uri, len, rows, plain_encode_report(rows, len), stats)
+                    }
                     CompactionPartWriter::GooseFile(..) => {
-                        exn::bail!(IoError::internal("Expected an in-memory compaction file"))
+                        exn::bail!(IoError::internal("Expected a remote compaction file"))
                     }
                 };
-                let file_len = bytes.len() as u64;
-                let data_rel = format!(
-                    "data/compact-{}-{}/{rel}",
-                    task.base_snapshot_id, task.run_id
-                );
-                let data_uri = child_uri(table_location, &data_rel);
-                let st = opendal.clone();
-                let uri = data_uri.clone();
-                crate::run_io(async move { st.write_all(&uri, bytes).await })?;
-                uploaded_guard.push(data_uri.clone());
-
                 Ok(CompactionStagedOutput {
                     staged_path: task.staging_dir.join(&rel),
                     relative_name: rel,

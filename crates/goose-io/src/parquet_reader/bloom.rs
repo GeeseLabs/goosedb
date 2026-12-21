@@ -17,6 +17,7 @@ use std::sync::Arc;
 pub use goose_parquet::pruning::bloom::BloomProbeState;
 
 use super::CachedParquetFile;
+use super::page_index::IndexFile;
 use crate::IoError;
 use crate::object_store::CoalesceOptions;
 use crate::object_store::ObjectStore;
@@ -34,17 +35,37 @@ pub fn excludes(
     coalesce: CoalesceOptions,
     state: &BloomProbeState,
 ) -> exn::Result<bool, IoError> {
+    excludes_leaves(
+        &file.into(),
+        &file.root_leaf_ranges,
+        group,
+        predicates,
+        store,
+        coalesce,
+        state,
+    )
+}
+
+pub(crate) fn excludes_leaves(
+    file: &IndexFile<'_>,
+    leaves: &[std::ops::Range<usize>],
+    group: usize,
+    predicates: &[(usize, Vec<EarlyPredicate>)],
+    store: Option<&Arc<dyn ObjectStore>>,
+    coalesce: CoalesceOptions,
+    state: &BloomProbeState,
+) -> exn::Result<bool, IoError> {
     let index = goose_parquet::pruning::IndexFile {
-        metadata: &file.metadata,
-        file_schema: &file.file_schema,
+        metadata: file.metadata,
+        file_schema: file.file_schema,
         file_size: file.file_size,
     };
     goose_parquet::pruning::bloom::excludes(
         &index,
-        &file.root_leaf_ranges,
+        leaves,
         group,
         predicates,
-        |ranges| super::page_index::read_metadata_ranges(&file.into(), store, ranges, coalesce),
+        |ranges| super::page_index::read_metadata_ranges(file, store, ranges, coalesce),
         state,
     )
 }

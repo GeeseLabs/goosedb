@@ -86,7 +86,7 @@ impl PageIndexCache {
         clippy::too_many_arguments,
         reason = "Page planning threads file metadata, I/O options, and the scan's probe state"
     )]
-    pub(super) fn plan_probed(
+    pub(crate) fn plan_probed(
         &self,
         file: &IndexFile<'_>,
         rg_idx: usize,

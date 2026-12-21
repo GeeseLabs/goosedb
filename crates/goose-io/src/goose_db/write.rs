@@ -18,7 +18,6 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Cursor;
-use std::io::Seek;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -445,7 +444,7 @@ pub fn write_goose_file(
     writer.finish()
 }
 
-/// Streaming single-table `.goose` v3 writer over an arbitrary `Seek + Write` sink (used by
+/// Streaming single-table `.goose` v3 writer over an arbitrary `Write` sink (used by
 /// dataset sinks, remote object-store sinks, and Iceberg `.goose` DataFile writers).
 pub struct GooseFragment<W> {
     inner: FormatFileWriter<W>,
@@ -465,9 +464,9 @@ impl<W> GooseFragment<W> {
     }
 }
 
-impl<W: Seek + Write> GooseFragment<W> {
+impl<W: Write> GooseFragment<W> {
     pub fn new(out: W, schema: &Schema, options: &GooseWriteOptions) -> Result<Self, IoError> {
-        let inner = FormatFileWriter::new(
+        let inner = FormatFileWriter::new_stream(
             out,
             schema,
             options.clone().into(),
@@ -485,7 +484,7 @@ impl<W: Seek + Write> GooseFragment<W> {
         options: &GooseWriteOptions,
         field_ids: &[i32],
     ) -> Result<Self, IoError> {
-        let inner = FormatFileWriter::new(
+        let inner = FormatFileWriter::new_stream(
             out,
             schema,
             options.clone().into(),

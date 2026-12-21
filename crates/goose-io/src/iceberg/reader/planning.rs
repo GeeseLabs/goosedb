@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_ir::Expr;
+use goose_parquet::filter::SparseRowGroups;
 
 use super::IcebergTableSource;
 use super::PrunedManifestScan;
@@ -36,8 +37,10 @@ use super::morsel::IcebergAdaptedMorsel;
 use crate::error::IoError;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::parquet_reader::bloom;
 use crate::parquet_reader::extract_rg_stats_with_metadata;
 use crate::parquet_reader::page_index::IndexFile;
+use crate::parquet_reader::page_index::PageIndexProbeState;
 use crate::parquet_reader::page_index::PageScanPlan;
 use crate::parquet_reader::rg_compressed_bytes;
 use crate::prefetch::MorselPrefetchHub;
@@ -275,6 +278,10 @@ impl IcebergTableSource {
         let mut index_regions =
             self.prefetch_page_index_regions(&surviving_entries, filters, runtime_filters)?;
 
+        let sparse = SparseRowGroups::new(&self.schema, runtime_filters);
+        let bloom_state = bloom::BloomProbeState::for_columns(self.schema.len());
+        let mut page_state = PageIndexProbeState::default();
+        let flat_leaves = (0..self.schema.len()).map(|i| i..i + 1).collect::<Vec<_>>();
         // Phase 4: Plan row-group morsels using cached Parquet footers.
         for SurvivingDataEntry {
             file_key,
@@ -426,6 +433,13 @@ impl IcebergTableSource {
                 pread: footer.local.as_ref().map(|(file, _)| file),
                 tail_bytes: index_region.as_ref().or(footer.tail_bytes.as_ref()),
             };
+            // Evolved files can assign different physical ordinals to a predicate.
+            let mut file_page_state = PageIndexProbeState::default();
+            let probe = if use_fast_path {
+                &mut page_state
+            } else {
+                &mut file_page_state
+            };
             let mut rg_offset = 0u64;
             let mut surviving_groups = Vec::new();
             for rg_idx in 0..meta.num_row_groups() {
@@ -447,18 +461,32 @@ impl IcebergTableSource {
                     )
                 };
 
-                if can_prune_with_filters(&zone_filters, &self.schema, &rg_stats) {
+                if can_prune_with_filters(&zone_filters, &self.schema, &rg_stats)
+                    || sparse.excludes(&rg_stats)
+                    || (use_fast_path
+                        && flat
+                        && bloom::excludes_leaves(
+                            &index_file,
+                            &flat_leaves,
+                            rg_idx,
+                            &page_predicates,
+                            self.store.as_ref(),
+                            self.object_store_opts.coalesce,
+                            &bloom_state,
+                        )?)
+                {
                     stats.pruned_row_groups += 1;
                     continue;
                 }
                 let pages = if flat {
-                    footer.indexes.plan(
+                    footer.indexes.plan_probed(
                         &index_file,
                         rg_idx,
                         &planned_leaves,
                         Some(&page_predicates),
                         self.store.as_ref(),
                         self.object_store_opts.coalesce,
+                        self.store.is_some().then_some(&mut *probe),
                     )?
                 } else {
                     None
@@ -487,12 +515,15 @@ impl IcebergTableSource {
                 let slot_id_opt =
                     if pages.is_none() && use_fast_path && enable_prefetch && num_morsels_in_rg > 0
                     {
-                        let plan = RgPrefetchPlan::from_column_indices(
-                            resolved_key.clone(),
-                            footer.file_len,
+                        let plan = index_file.build_rg_prefetch_plan(
                             rg_meta,
-                            planned_leaves.iter().copied(),
+                            rg_rows,
                             num_morsels_in_rg,
+                            &proj_indices,
+                            runtime_filters,
+                            filters,
+                            filter_feedback.as_ref(),
+                            self.object_store_opts.coalesce,
                         )?;
                         let sid = rg_plans.len();
                         rg_plans.push(plan);
