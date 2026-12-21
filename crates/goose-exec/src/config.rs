@@ -307,6 +307,50 @@ pub enum ShuffleWireCompression {
     Never,
 }
 
+/// Granularity of dynamically leased scan work units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum WorkLeaseUnitKind {
+    /// Unit IDs index the shared zero-footer-IO file/stripe listing from `plan_worker_files`.
+    Files,
+    /// Unit IDs index the shared morsel listing from `plan_morsels_for_drivers`.
+    Morsels,
+}
+
+/// Guided Self-Scheduling dynamic work lease attached to a distributed scan stage.
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct WorkLeaseSpec {
+    /// Coordinator `WorkLeaseServer` endpoint on `RpcLane::Control`.
+    pub server_addr: String,
+    /// Job identifier for `WireMessage::LeaseWork`.
+    pub job_id: u64,
+    /// Stage identifier for `WireMessage::LeaseWork`.
+    pub stage_id: u64,
+    /// Whether unit IDs address files/stripes or individual morsels.
+    pub unit_kind: WorkLeaseUnitKind,
+    /// Initial split/file IDs piggybacked in `RunStage` (0 initial RTT).
+    pub initial_units: Vec<u32>,
+    /// Total shared unit count across the stage.
+    pub total_units: u32,
+    /// True when every unit was assigned statically (`0` dynamic Lease RPCs).
+    pub is_static: bool,
+}
+
+/// Cross-stage typed scalar or multi-column composite 64-bit hash Bloom pushed to a stage scan.
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct StageScanBloom {
+    /// Target table name matching `TableScanSpec::table_name`.
+    pub table_name: String,
+    /// Scan schema column indices (`len == 1` for single-column scalar Bloom; `len >= 2` for
+    /// multi-column composite equality key Bloom).
+    pub col_slots: Vec<u32>,
+    /// Optional UTF-8 bounds (`(min, max)`) for single-column `Utf8` native runtime filters.
+    pub utf8_bounds: Option<(String, String)>,
+    /// True when the build side emitted zero non-null rows (rejects every scan row).
+    pub is_empty: bool,
+    /// Power-of-two blocked 64-bit Bloom words.
+    pub words: Arc<Vec<u64>>,
+}
+
 /// Coordinator-selected inputs to split enumeration, shared by every stage participant.
 #[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct StageSplitPolicy {
@@ -320,6 +364,14 @@ pub struct StageSplitPolicy {
     #[rkyv(with = goose_ir::rkyv_ext::UsizeAsU64)]
     pub target_morsel_bytes: usize,
     pub target_drivers: usize,
+    /// Optional dynamic work-lease assignment for straggler-resistant distributed scans.
+    pub work_lease: Option<WorkLeaseSpec>,
+    /// Cross-stage typed scalar and multi-column composite Bloom filters pushed to scans.
+    pub extended_scan_blooms: Vec<StageScanBloom>,
+    /// When `Some(limit)`, a non-streaming root stage spills terminal result batches above
+    /// `limit` bytes into `ShufflePartitionStore` so the coordinator pulls pages via
+    /// `ResultPartitionPager` under bounded memory instead of buffering one huge `StageResult`.
+    pub result_page_inline_threshold_bytes: Option<u64>,
 }
 
 /// Coordinator events emitted only at distributed execution and fragment boundaries.
@@ -413,6 +465,13 @@ pub struct ExecutionConfig {
     pub aqe_swap_build_ratio: u64,
     /// Smallest observed build exchange, in bytes, that the swap considers.
     pub aqe_swap_build_min_bytes: u64,
+    /// Minimum shared scan unit count above which multi-worker TCP scans activate Guided
+    /// Self-Scheduling dynamic work leasing (`usize::MAX` disables dynamic work leasing).
+    pub dynamic_work_lease_threshold: usize,
+    /// Maximum terminal root-stage payload size (in bytes) returned inline inside `StageResult`
+    /// before switching to `ShufflePartitionStore` + `ResultPartitionPager` paged pulls.
+    /// `None` disables automatic terminal result paging.
+    pub result_page_inline_threshold_bytes: Option<u64>,
     pub virtual_shuffle_buckets: usize,
     pub pipeline_overlap_enabled: bool,
     pub exchange_credit_window_bytes: usize,
@@ -488,11 +547,15 @@ fn default_exchange_credit_window_bytes(worker_inbox_limit_bytes: usize) -> usiz
         .min((worker_inbox_limit_bytes / 2).max(1))
 }
 
-/// Observed build-to-probe byte ratio at which the opt-in build swap reverses a join.
+/// Observed build-to-probe byte ratio at which the adaptive build swap reverses a join.
 pub const DEFAULT_AQE_SWAP_BUILD_RATIO: u64 = 3;
 
+/// Default inline byte threshold for non-streaming terminal root stages before switching to
+/// `ShufflePartitionStore` + `ResultPartitionPager`.
+pub const DEFAULT_RESULT_PAGE_INLINE_THRESHOLD_BYTES: u64 = 1024 * 1024;
+
 /// Experiment switches read once per default configuration: `GOOSE_AQE_DISABLE=1` turns off
-/// adaptive stage planning and `GOOSE_AQE_SWAP_BUILD=1` enables the committed-input build swap.
+/// adaptive stage planning and `GOOSE_AQE_SWAP_BUILD=0` disables the committed-input build swap.
 fn env_flag(name: &str) -> bool {
     goose_ir::GlobalContext::current().env_var(name).as_deref() == Some("1")
 }
@@ -521,12 +584,18 @@ impl Default for ExecutionConfig {
             aqe_target_stage_bytes_per_worker: 64 * 1024 * 1024,
             aqe_skew_bucket_min_bytes: 64 * 1024 * 1024,
             aqe_skew_factor: 8,
-            aqe_swap_build_ratio: if env_flag("GOOSE_AQE_SWAP_BUILD") {
-                DEFAULT_AQE_SWAP_BUILD_RATIO
-            } else {
+            aqe_swap_build_ratio: if goose_ir::GlobalContext::current()
+                .env_var("GOOSE_AQE_SWAP_BUILD")
+                .as_deref()
+                == Some("0")
+            {
                 0
+            } else {
+                DEFAULT_AQE_SWAP_BUILD_RATIO
             },
             aqe_swap_build_min_bytes: 1024 * 1024,
+            dynamic_work_lease_threshold: crate::distributed::work_lease::STATIC_LEASE_THRESHOLD,
+            result_page_inline_threshold_bytes: Some(DEFAULT_RESULT_PAGE_INLINE_THRESHOLD_BYTES),
             virtual_shuffle_buckets: 64,
             pipeline_overlap_enabled: true,
             exchange_credit_window_bytes,
@@ -612,6 +681,9 @@ impl ExecutionConfig {
                 .max(1)
                 .saturating_mul(self.num_drivers.max(1))
                 .min(u32::MAX as usize),
+            work_lease: None,
+            extended_scan_blooms: Vec::new(),
+            result_page_inline_threshold_bytes: None,
         }
     }
 

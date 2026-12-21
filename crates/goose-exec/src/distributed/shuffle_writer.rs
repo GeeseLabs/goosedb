@@ -374,29 +374,72 @@ impl DriverShuffleWriter<'_> {
                     .iter()
                     .map(|&v| i64::from(v))
                     .for_each(&mut add),
-                _ => {
-                    if !matches!(
-                        column.data_type(),
-                        goose_ir::DataType::Int32
-                            | goose_ir::DataType::Int64
-                            | goose_ir::DataType::Date32
-                            | goose_ir::DataType::TimestampMicros
-                    ) {
-                        return Err(DistributedError::data_corruption("Invalid build key type"));
-                    }
-                    let observe = |row| match column.get_scalar(row) {
-                        goose_ir::ScalarValue::Int32(v) | goose_ir::ScalarValue::Date32(v) => {
-                            add(i64::from(v))
+                _ => match column.data_type() {
+                    goose_ir::DataType::Int32
+                    | goose_ir::DataType::Int64
+                    | goose_ir::DataType::Date32
+                    | goose_ir::DataType::TimestampMicros => {
+                        let observe = |row| match column.get_scalar(row) {
+                            goose_ir::ScalarValue::Int32(v) | goose_ir::ScalarValue::Date32(v) => {
+                                add(i64::from(v))
+                            }
+                            goose_ir::ScalarValue::Int64(v)
+                            | goose_ir::ScalarValue::TimestampMicros(v) => add(v),
+                            _ => {}
+                        };
+                        match &b.selection {
+                            Some(sel) => sel.iter_selected().for_each(observe),
+                            None => (0..b.num_rows).for_each(observe),
                         }
-                        goose_ir::ScalarValue::Int64(v)
-                        | goose_ir::ScalarValue::TimestampMicros(v) => add(v),
-                        _ => {}
-                    };
-                    match &b.selection {
-                        Some(sel) => sel.iter_selected().for_each(observe),
-                        None => (0..b.num_rows).for_each(observe),
                     }
+                    goose_ir::DataType::Int8
+                    | goose_ir::DataType::Int16
+                    | goose_ir::DataType::UInt8
+                    | goose_ir::DataType::UInt16
+                    | goose_ir::DataType::UInt32
+                    | goose_ir::DataType::UInt64
+                    | goose_ir::DataType::Decimal(..)
+                    | goose_ir::DataType::Utf8
+                    | goose_ir::DataType::Binary => {
+                        *observed = None;
+                        let scratch = self.hash_scratch.get_or_insert_with(|| Box::new([0; 2048]));
+                        summarize_typed_scalar_column(
+                            column,
+                            b.num_rows,
+                            b.selection.as_ref(),
+                            scratch,
+                            key_range,
+                            shared,
+                        );
+                    }
+                    _ => return Err(DistributedError::data_corruption("Invalid build key type")),
+                },
+            }
+        }
+        if !s.exchange.composite_filter_keys.is_empty() && b.num_rows > 0 {
+            let scratch = self.hash_scratch.get_or_insert_with(|| Box::new([0; 2048]));
+            for (((slots, _), key_range), &shared) in s
+                .exchange
+                .composite_filter_keys
+                .iter()
+                .zip(&mut self.composite_key_blooms)
+                .zip(&s.composite_shared_blooms)
+            {
+                let mut cols = Vec::with_capacity(slots.len());
+                for &idx in slots {
+                    let col = b.columns.get(idx as usize).ok_or_else(|| {
+                        DistributedError::data_corruption("Invalid composite build key index")
+                    })?;
+                    cols.push(col);
                 }
+                summarize_composite_key_columns(
+                    &cols,
+                    b.num_rows,
+                    b.selection.as_ref(),
+                    scratch,
+                    key_range,
+                    shared,
+                );
             }
         }
         if matches!(s.exchange.partitioning, Partitioning::Broadcast) {
@@ -671,11 +714,200 @@ impl DriverShuffleWriter<'_> {
                 }
             }
         }
+        if !self.composite_key_blooms.is_empty() {
+            let mut shared = self.shuffle.composite_key_blooms.lock();
+            for ((_, dst), src) in shared
+                .iter_mut()
+                .zip(std::mem::take(&mut self.composite_key_blooms))
+            {
+                dst.merge(src, Some(self.shuffle.pool));
+            }
+        }
         for i in 0..self.chunks.len() {
             if let Err(e) = self.flush(i) {
                 return Err(self.map_shuffle_err(e));
             }
         }
         Ok(())
+    }
+}
+
+fn summarize_typed_scalar_column(
+    column: &goose_vector::Vector,
+    num_rows: usize,
+    selection: Option<&goose_vector::SelectivityVector>,
+    scratch: &mut [u64; 2048],
+    key_range: &mut KeyRange,
+    shared: &[AtomicU64],
+) {
+    if num_rows == 0 {
+        return;
+    }
+    let max_bound = crate::distributed::runtime_filter_codec::MAX_TYPED_BOUND_BYTES;
+    for start in (0..num_rows).step_by(scratch.len()) {
+        let len = (num_rows - start).min(scratch.len());
+        let hashes = &mut scratch[..len];
+        if start == 0 && len == num_rows {
+            goose_function::hash_key_column(column, hashes, 0, 1);
+        } else {
+            goose_function::hash_key_column(&column.slice(start, len), hashes, 0, 1);
+        }
+        let mut observe_row = |row: usize| {
+            if column.is_null(row) {
+                return;
+            }
+            let h = hashes[row - start];
+            if !shared.is_empty() {
+                KeyRange::insert_shared_hash(shared, h);
+            }
+            // Fast borrowed min/max check for flat Utf8/Binary avoids per-row String/Vec clones.
+            if let goose_vector::Vector::Flat(goose_vector::FlatVector::Utf8 {
+                views,
+                buffers,
+                ..
+            }) = column
+            {
+                let s = views[row].as_str(buffers);
+                key_range.insert_hash_only(h);
+                if !key_range.typed_bounds_dropped {
+                    if s.len() > max_bound {
+                        key_range.typed_bounds = None;
+                        key_range.typed_bounds_dropped = true;
+                    } else {
+                        match &mut key_range.typed_bounds {
+                            None => {
+                                key_range.typed_bounds = Some((
+                                    goose_ir::ScalarValue::Utf8(s.to_owned()),
+                                    goose_ir::ScalarValue::Utf8(s.to_owned()),
+                                ));
+                            }
+                            Some((
+                                goose_ir::ScalarValue::Utf8(lo),
+                                goose_ir::ScalarValue::Utf8(hi),
+                            )) => {
+                                if s < lo.as_str() {
+                                    lo.clear();
+                                    lo.push_str(s);
+                                }
+                                if s > hi.as_str() {
+                                    hi.clear();
+                                    hi.push_str(s);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return;
+            }
+            if let goose_vector::Vector::Flat(goose_vector::FlatVector::Binary {
+                views,
+                buffers,
+                ..
+            }) = column
+            {
+                let bytes = views[row].0.as_bytes(buffers);
+                key_range.insert_hash_only(h);
+                if !key_range.typed_bounds_dropped {
+                    if bytes.len() > max_bound {
+                        key_range.typed_bounds = None;
+                        key_range.typed_bounds_dropped = true;
+                    } else {
+                        match &mut key_range.typed_bounds {
+                            None => {
+                                key_range.typed_bounds = Some((
+                                    goose_ir::ScalarValue::Binary(bytes.to_vec()),
+                                    goose_ir::ScalarValue::Binary(bytes.to_vec()),
+                                ));
+                            }
+                            Some((
+                                goose_ir::ScalarValue::Binary(lo),
+                                goose_ir::ScalarValue::Binary(hi),
+                            )) => {
+                                if bytes < lo.as_slice() {
+                                    lo.clear();
+                                    lo.extend_from_slice(bytes);
+                                }
+                                if bytes > hi.as_slice() {
+                                    hi.clear();
+                                    hi.extend_from_slice(bytes);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return;
+            }
+            let sv = column.get_scalar(row);
+            if !sv.is_null() {
+                key_range.insert_typed_scalar(sv, h);
+            }
+        };
+        let end = start + len;
+        match selection {
+            Some(sel) => {
+                for row in sel.iter_selected() {
+                    if row >= start && row < end {
+                        observe_row(row);
+                    }
+                }
+            }
+            None => {
+                for row in start..end {
+                    observe_row(row);
+                }
+            }
+        }
+    }
+}
+
+fn summarize_composite_key_columns(
+    cols: &[&goose_vector::Vector],
+    num_rows: usize,
+    selection: Option<&goose_vector::SelectivityVector>,
+    scratch: &mut [u64; 2048],
+    key_range: &mut KeyRange,
+    shared: &[AtomicU64],
+) {
+    if num_rows == 0 || cols.len() < 2 {
+        return;
+    }
+    let width = cols.len();
+    for start in (0..num_rows).step_by(scratch.len()) {
+        let len = (num_rows - start).min(scratch.len());
+        let hashes = &mut scratch[..len];
+        for (col_idx, col) in cols.iter().enumerate() {
+            if start == 0 && len == num_rows {
+                goose_function::hash_key_column(col, hashes, col_idx, width);
+            } else {
+                goose_function::hash_key_column(&col.slice(start, len), hashes, col_idx, width);
+            }
+        }
+        let end = start + len;
+        let mut observe_row = |row: usize| {
+            if cols.iter().any(|c| c.is_null(row)) {
+                return;
+            }
+            let h = hashes[row - start];
+            key_range.insert_hash_only(h);
+            if !shared.is_empty() {
+                KeyRange::insert_shared_hash(shared, h);
+            }
+        };
+        match selection {
+            Some(sel) => {
+                for row in sel.iter_selected() {
+                    if row >= start && row < end {
+                        observe_row(row);
+                    }
+                }
+            }
+            None => {
+                for row in start..end {
+                    observe_row(row);
+                }
+            }
+        }
     }
 }

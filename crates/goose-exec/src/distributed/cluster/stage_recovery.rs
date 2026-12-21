@@ -119,11 +119,18 @@ impl Fragment {
         let WireMessage::RunStage {
             plan,
             outgoing: Some(out),
+            split_policy,
             ..
         } = &self.request
         else {
             return false;
         };
+        if split_policy
+            .as_ref()
+            .is_some_and(|p| p.work_lease.as_ref().is_some_and(|l| !l.is_static))
+        {
+            return false;
+        }
         let simple = |expr: &Expr| matches!(expr, Expr::Column { .. } | Expr::Literal(_));
         let mut stable = match &out.partitioning {
             Partitioning::RoundRobin(_) => false,
@@ -507,6 +514,13 @@ impl<'a> StageRoster<'a> {
         replay: bool,
         pinned: Option<u64>,
     ) -> Result<(String, u64, WireMessage), DistributedError> {
+        let dynamic_lease = matches!(
+            template,
+            WireMessage::RunStage {
+                split_policy: Some(policy),
+                ..
+            } if policy.work_lease.as_ref().is_some_and(|l| !l.is_static)
+        );
         let live_input = matches!(template, WireMessage::RunStage { incoming_exchanges, .. }
             if incoming_exchanges.iter().any(|input| input.pipelined));
         if replay && live_input {
@@ -598,6 +612,7 @@ impl<'a> StageRoster<'a> {
                 out.attempt = Some(attempt);
                 if replay {
                     out.filter_keys.clear();
+                    out.composite_filter_keys.clear();
                 }
                 out.local_target_idx = if out.object_store.is_none() {
                     out.target_addrs.iter().position(|target| target == &addr)
@@ -667,6 +682,10 @@ impl<'a> StageRoster<'a> {
                     break;
                 }
                 Err(e) if e.code == ErrorCode::Transport && !live_input && pinned.is_none() => {
+                    if dynamic_lease {
+                        self.restart_required.store(true, Ordering::Release);
+                        return Err(e);
+                    }
                     if matches!(
                         template,
                         WireMessage::RunStage {
@@ -751,6 +770,7 @@ impl<'a> StageRoster<'a> {
                     .iter()
                     .map(|s| BucketStat {
                         key_ranges: Vec::new(),
+                        composite_key_blooms: Vec::new(),
                         ..*s
                     })
                     .collect(),

@@ -16,19 +16,31 @@
 //! and materialized children.
 
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_vector::Bitmap;
+use goose_vector::BloomFilter;
+use goose_vector::IoError;
 use goose_vector::IoMorsel;
+use goose_vector::MorselBatchCursor;
+use goose_vector::MorselCursor;
+use goose_vector::MorselPoll;
+use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
 use goose_vector::RuntimeFilterKind;
 use goose_vector::ScanMorsels;
+use goose_vector::SelectivityVector;
 use goose_vector::TableSource;
 use goose_vector::Vector;
+use parking_lot::Mutex;
 
 use super::Rank;
 use super::join_filters::UnionSemiFilterSpec;
@@ -36,6 +48,11 @@ use super::union::execute_filtered_union;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::config::ExecutionConfig;
+use crate::config::StageScanBloom;
+use crate::config::WorkLeaseUnitKind;
+use crate::distributed::work_lease::ControlLaneWorkLeaseFetcher;
+use crate::distributed::work_lease::DynamicWorkLeaseClient;
+use crate::distributed::work_lease::LeaseConfig;
 use crate::engine::ExecutionContext;
 use crate::engine::buffer_batches;
 use crate::engine::execute_node_stream;
@@ -523,6 +540,615 @@ fn column_index(expr: &Expr, schema: &Schema) -> Option<usize> {
     }
 }
 
+/// Converts a committed exchange [`goose_ir::ScanKeySet`] into a typed [`RuntimeFilter`]
+/// supporting `Int32`, `Int64`, `Date32`, `TimestampMicros`, and `i64`-fitting `Decimal`.
+pub(crate) fn runtime_filter_from_scan_key_set(
+    field: &goose_ir::Field,
+    set: &goose_ir::ScanKeySet,
+) -> Option<RuntimeFilter> {
+    if matches!(field.data_type, DataType::Int32 | DataType::Int64) {
+        return Some(RuntimeFilter::from_exchange_keys(field, set));
+    }
+    if !matches!(
+        field.data_type,
+        DataType::Date32 | DataType::TimestampMicros | DataType::Decimal(..)
+    ) {
+        return None;
+    }
+    let span = set.max.abs_diff(set.base);
+    let capacity = (set.words.len() as u64).saturating_mul(64);
+    let is_bloom = set.is_bloom || span >= capacity;
+    let occupied: u64 = set.words.iter().map(|w| u64::from(w.count_ones())).sum();
+    let domain = if is_bloom {
+        capacity
+    } else {
+        span.saturating_add(1).min(capacity)
+    };
+    let density = occupied as f64 / domain.max(1) as f64;
+    let (bitset, sel) = if is_bloom {
+        (None, density.powi(3))
+    } else {
+        (Some(set.words.clone().into()), density)
+    };
+    let mut rf = RuntimeFilter::from_int_domain(
+        &field.name,
+        &field.data_type,
+        set.base,
+        set.max,
+        bitset,
+        sel,
+    )?;
+    if is_bloom
+        && let RuntimeFilterKind::Int32 { bloom, .. } | RuntimeFilterKind::Int64 { bloom, .. } =
+            &mut rf.kind
+    {
+        *bloom = Some(Arc::new(BloomFilter::from_blocks(set.words.clone())));
+    }
+    Some(rf)
+}
+
+/// Converts a single-column `Utf8` [`StageScanBloom`] with bounds into a native
+/// `RuntimeFilterKind::Utf8` so storage readers can prune dictionaries and pages directly.
+pub(crate) fn utf8_runtime_filter_from_scan_bloom(
+    field: &goose_ir::Field,
+    bloom: &StageScanBloom,
+) -> Option<RuntimeFilter> {
+    if bloom.is_empty {
+        return Some(RuntimeFilter::empty_for_type(&field.name, &field.data_type));
+    }
+    if field.data_type != DataType::Utf8 || bloom.words.is_empty() {
+        return None;
+    }
+    let (min, max) = bloom.utf8_bounds.as_ref()?;
+    let mut rf = RuntimeFilter::empty(&field.name).with_selectivity(0.25);
+    rf.kind = RuntimeFilterKind::Utf8 {
+        min: min.clone(),
+        max: max.clone(),
+        bloom: Arc::new(BloomFilter::from_blocks(Arc::clone(&bloom.words))),
+    };
+    Some(rf)
+}
+
+struct CompiledScanBloom {
+    projected_slots: Vec<usize>,
+    bloom: Arc<BloomFilter>,
+    is_empty: bool,
+}
+
+impl CompiledScanBloom {
+    fn filter_batch(&self, batch: RowVector) -> Option<RowVector> {
+        let len = batch.num_rows;
+        if len == 0 {
+            return None;
+        }
+        if self.is_empty {
+            return None;
+        }
+        if let Some(sel) = &batch.selection
+            && sel.active_count() == 0
+        {
+            return None;
+        }
+        let width = self.projected_slots.len();
+        if width == 0 {
+            return Some(batch);
+        }
+        let mut hashes = vec![0u64; len];
+        for (idx, &slot) in self.projected_slots.iter().enumerate() {
+            let col = batch.columns.get(slot)?;
+            goose_function::hash_key_column(col, &mut hashes, idx, width);
+        }
+        let existing_bm = batch.selection.as_ref().and_then(|s| s.as_bitmap());
+        let num_words = len.div_ceil(64);
+        let mut out_words = MutableBuffer::<u64>::with_capacity(num_words);
+        let mut kept = 0usize;
+        for w in 0..num_words {
+            let base = w * 64;
+            let end = (base + 64).min(len);
+            let active_word = match existing_bm {
+                Some(bm) => bm.get_word(w),
+                None => {
+                    if end - base == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (end - base)) - 1
+                    }
+                }
+            };
+            if active_word == 0 {
+                out_words.push(0);
+                continue;
+            }
+            let mut word = 0u64;
+            let mut rem = active_word;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let row = base + bit;
+                let any_null = self
+                    .projected_slots
+                    .iter()
+                    .any(|&slot| batch.columns[slot].is_null(row));
+                if !any_null && self.bloom.might_contain_hash(hashes[row]) {
+                    word |= 1u64 << bit;
+                    kept += 1;
+                }
+            }
+            out_words.push(word);
+        }
+        if kept == 0 {
+            return None;
+        }
+        if kept == len && batch.selection.is_none() {
+            return Some(batch);
+        }
+        Some(
+            batch.with_selection(SelectivityVector::from_bitmap(Bitmap::from_raw_words(
+                out_words.freeze(),
+                len,
+            ))),
+        )
+    }
+}
+
+struct BloomFilterMorselCursor {
+    inner: Box<dyn MorselBatchCursor>,
+    blooms: Arc<[CompiledScanBloom]>,
+}
+
+impl MorselBatchCursor for BloomFilterMorselCursor {
+    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
+        loop {
+            match self.inner.poll_next_batch()? {
+                MorselPoll::Batch(batch) => {
+                    if let Some(filtered) = self
+                        .blooms
+                        .iter()
+                        .try_fold(batch, |b, bloom| bloom.filter_batch(b))
+                    {
+                        return Ok(MorselPoll::Batch(filtered));
+                    }
+                }
+                other => return Ok(other),
+            }
+        }
+    }
+}
+
+struct FallbackBloomMorselCursor {
+    source: Arc<dyn TableSource>,
+    morsel: IoMorsel,
+    batch_size: usize,
+    headroom: usize,
+    batches: Option<VecDeque<RowVector>>,
+    blooms: Arc<[CompiledScanBloom]>,
+}
+
+impl MorselBatchCursor for FallbackBloomMorselCursor {
+    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
+        if self.batches.is_none() {
+            if let Some((signal, observed)) = self.morsel.pending_io_signal() {
+                return Ok(MorselPoll::PendingIo { signal, observed });
+            }
+            let mut queue = VecDeque::new();
+            let blooms = &self.blooms;
+            self.source.read_morsel_streaming(
+                &self.morsel,
+                self.batch_size,
+                self.headroom,
+                &mut |mut batch| {
+                    for bloom in blooms.iter() {
+                        match bloom.filter_batch(batch) {
+                            Some(next) => batch = next,
+                            None => return Ok(true),
+                        }
+                    }
+                    queue.push_back(batch);
+                    Ok(true)
+                },
+            )?;
+            self.batches = Some(queue);
+        }
+        Ok(match self.batches.as_mut().unwrap().pop_front() {
+            Some(batch) => MorselPoll::Batch(batch),
+            None => MorselPoll::Done,
+        })
+    }
+}
+
+struct BloomFilteredTableSource {
+    inner: Arc<dyn TableSource>,
+    blooms: Arc<[CompiledScanBloom]>,
+}
+
+impl TableSource for BloomFilteredTableSource {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn supports_stable_rescan(&self) -> bool {
+        self.inner.supports_stable_rescan()
+    }
+
+    fn prefers_cache_affinity(&self) -> bool {
+        self.inner.prefers_cache_affinity()
+    }
+
+    fn host_page_cache(&self) -> bool {
+        self.inner.host_page_cache()
+    }
+
+    fn scan_tail_rows(&self, split: &IoMorsel) -> usize {
+        self.inner.scan_tail_rows(split)
+    }
+
+    fn split_scan_tail(
+        &self,
+        split: &IoMorsel,
+        grain: usize,
+    ) -> exn::Result<Option<(IoMorsel, IoMorsel)>, IoError> {
+        self.inner.split_scan_tail(split, grain)
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn schema(&self) -> &Schema {
+        self.inner.schema()
+    }
+
+    fn scan_schema(&self) -> &Schema {
+        self.inner.scan_schema()
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        self.inner.estimated_size_bytes()
+    }
+
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.inner.estimated_row_count()
+    }
+
+    fn row_count_upper_bound(&self) -> Option<u64> {
+        self.inner.row_count_upper_bound()
+    }
+
+    fn estimated_scan_input_bytes(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+    ) -> Option<u64> {
+        self.inner.estimated_scan_input_bytes(projection, filters)
+    }
+
+    fn replayable_integer_bounds(&self, morsel: &IoMorsel, output: usize) -> Option<(i64, i64)> {
+        self.inner.replayable_integer_bounds(morsel, output)
+    }
+
+    fn supports_exact_filter(&self, expr: &Expr) -> bool {
+        self.inner.supports_exact_filter(expr)
+    }
+
+    fn supports_exact_runtime_filter(&self, rf: &RuntimeFilter) -> bool {
+        self.inner.supports_exact_runtime_filter(rf)
+    }
+
+    fn supports_unprojected_filters(&self) -> bool {
+        self.inner.supports_unprojected_filters()
+    }
+
+    fn split_scan_bytes_from_ranges(&self) -> bool {
+        self.inner.split_scan_bytes_from_ranges()
+    }
+
+    fn split_sort_bounds(
+        &self,
+        split: &IoMorsel,
+        output: usize,
+        charge: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<goose_vector::SplitSortBounds> {
+        self.inner.split_sort_bounds(split, output, charge)
+    }
+
+    fn arm_morsels(&self, morsels: &[IoMorsel]) {
+        self.inner.arm_morsels(morsels);
+    }
+
+    fn arm_morsels_ranked(
+        &self,
+        morsels: &[IoMorsel],
+        skip: &[Option<goose_vector::SplitSkipCheck>],
+        cancelled: &dyn Fn() -> bool,
+    ) {
+        self.inner.arm_morsels_ranked(morsels, skip, cancelled);
+    }
+
+    fn plan_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        morsel_size: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, goose_vector::ScanPlanStats), IoError> {
+        self.inner.plan_morsels(projection, filters, morsel_size)
+    }
+
+    fn estimated_split_count(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        morsel_size: usize,
+    ) -> exn::Result<usize, IoError> {
+        self.inner
+            .estimated_split_count(projection, filters, morsel_size)
+    }
+
+    fn plan_morsels_with_runtime_filters(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, goose_vector::ScanPlanStats), IoError> {
+        self.inner.plan_morsels_with_runtime_filters(
+            projection,
+            filters,
+            runtime_filters,
+            morsel_size,
+        )
+    }
+
+    fn plan_morsels_for_drivers(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+        drivers: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, goose_vector::ScanPlanStats), IoError> {
+        self.inner.plan_morsels_for_drivers(
+            projection,
+            filters,
+            runtime_filters,
+            morsel_size,
+            drivers,
+        )
+    }
+
+    fn plan_local_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+        drivers: usize,
+    ) -> exn::Result<(ScanMorsels, goose_vector::ScanPlanStats), IoError> {
+        self.inner
+            .plan_local_morsels(projection, filters, runtime_filters, morsel_size, drivers)
+    }
+
+    fn plan_worker_files(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        shared_filters: usize,
+        morsel_size: usize,
+        drivers: usize,
+        assign: &mut goose_vector::source::FileOwners<'_>,
+    ) -> exn::Result<Option<(Vec<IoMorsel>, goose_vector::ScanPlanStats)>, IoError> {
+        self.inner.plan_worker_files(
+            projection,
+            filters,
+            runtime_filters,
+            shared_filters,
+            morsel_size,
+            drivers,
+            assign,
+        )
+    }
+
+    fn read_morsel_streaming(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
+        let blooms = &self.blooms;
+        self.inner
+            .read_morsel_streaming(morsel, batch_size, max_window_bytes, &mut |batch| {
+                if let Some(filtered) = blooms
+                    .iter()
+                    .try_fold(batch, |b, bloom| bloom.filter_batch(b))
+                {
+                    on_batch(filtered)
+                } else {
+                    Ok(true)
+                }
+            })
+    }
+
+    fn open_morsel_cursor(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_bytes: usize,
+    ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
+        match self
+            .inner
+            .open_morsel_cursor(morsel, batch_size, max_bytes)?
+        {
+            Some(cursor) => Ok(Some(Box::new(BloomFilterMorselCursor {
+                inner: cursor,
+                blooms: Arc::clone(&self.blooms),
+            }))),
+            None => Ok(Some(Box::new(FallbackBloomMorselCursor {
+                source: Arc::clone(&self.inner),
+                morsel: morsel.clone(),
+                batch_size,
+                headroom: max_bytes,
+                batches: None,
+                blooms: Arc::clone(&self.blooms),
+            }))),
+        }
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        let batches = self.inner.read_morsel(morsel, batch_size)?;
+        let mut out = Vec::with_capacity(batches.len());
+        for batch in batches {
+            if let Some(filtered) = self
+                .blooms
+                .iter()
+                .try_fold(batch, |b, bloom| bloom.filter_batch(b))
+            {
+                out.push(filtered);
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct LeasedMorselCursor {
+    source: Arc<dyn TableSource>,
+    slots: Vec<Mutex<Vec<IoMorsel>>>,
+    client: DynamicWorkLeaseClient<u32>,
+    buffered: Mutex<VecDeque<IoMorsel>>,
+    estimated: usize,
+}
+
+impl MorselCursor for LeasedMorselCursor {
+    fn estimated_splits(&self) -> usize {
+        self.estimated.max(1)
+    }
+
+    fn next(
+        &self,
+        _driver: usize,
+        _max_window_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> exn::Result<Option<(IoMorsel, usize)>, IoError> {
+        loop {
+            if cancelled() {
+                return Err(exn::Exn::new(IoError::new(
+                    goose_ir::ErrorCode::Cancelled,
+                    "Dynamic scan cancelled",
+                )));
+            }
+            if let Some(morsel) = self.buffered.lock().pop_front() {
+                return Ok(Some((morsel, 0)));
+            }
+            let Some(unit_id) = self
+                .client
+                .next_unit()
+                .map_err(|e| exn::Exn::new(IoError::new(e.code, e.message.clone())))?
+            else {
+                return Ok(None);
+            };
+            let Some(slot) = self.slots.get(unit_id as usize) else {
+                continue;
+            };
+            let mut unit_morsels = std::mem::take(&mut *slot.lock());
+            if !unit_morsels.is_empty() {
+                self.source.arm_morsels(&unit_morsels);
+                let mut iter = unit_morsels.drain(..);
+                if let Some(first) = iter.next() {
+                    let mut buf = self.buffered.lock();
+                    for rest in iter {
+                        buf.push_back(rest);
+                    }
+                    return Ok(Some((first, 0)));
+                }
+            }
+        }
+    }
+}
+
+struct LeasedFileCursor {
+    source: Arc<dyn TableSource>,
+    projection: Option<Vec<usize>>,
+    filters: Vec<Expr>,
+    runtime_filters: Vec<RuntimeFilter>,
+    shared_count: usize,
+    morsel_size: usize,
+    target_drivers: usize,
+    total_files: usize,
+    client: DynamicWorkLeaseClient<u32>,
+    buffered: Mutex<VecDeque<IoMorsel>>,
+    estimated: usize,
+}
+
+impl MorselCursor for LeasedFileCursor {
+    fn estimated_splits(&self) -> usize {
+        self.estimated.max(1)
+    }
+
+    fn next(
+        &self,
+        _driver: usize,
+        _max_window_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> exn::Result<Option<(IoMorsel, usize)>, IoError> {
+        loop {
+            if cancelled() {
+                return Err(exn::Exn::new(IoError::new(
+                    goose_ir::ErrorCode::Cancelled,
+                    "Dynamic scan cancelled",
+                )));
+            }
+            if let Some(morsel) = self.buffered.lock().pop_front() {
+                return Ok(Some((morsel, 0)));
+            }
+            let leased = self
+                .client
+                .next_batch(16)
+                .map_err(|e| exn::Exn::new(IoError::new(e.code, e.message.clone())))?;
+            if leased.is_empty() {
+                return Ok(None);
+            }
+            let mut mask = vec![false; self.total_files];
+            let mut any = false;
+            for idx in leased {
+                if let Some(slot) = mask.get_mut(idx as usize) {
+                    *slot = true;
+                    any = true;
+                }
+            }
+            if !any {
+                continue;
+            }
+            let opened = self.source.plan_worker_files(
+                self.projection.as_deref(),
+                &self.filters,
+                &self.runtime_filters,
+                self.shared_count,
+                self.morsel_size,
+                self.target_drivers,
+                &mut |files| (files.len() == mask.len()).then(|| mask.clone()),
+            )?;
+            let Some((morsels, _)) = opened else {
+                continue;
+            };
+            if morsels.is_empty() {
+                continue;
+            }
+            self.source.arm_morsels(&morsels);
+            let mut buf = self.buffered.lock();
+            let mut iter = morsels.into_iter();
+            let first = iter.next();
+            buf.extend(iter);
+            if let Some(morsel) = first {
+                return Ok(Some((morsel, 0)));
+            }
+        }
+    }
+}
+
 pub fn build_scan_source(
     spec: &TableScanSpec,
     steps: &mut Vec<StreamStep>,
@@ -536,9 +1162,26 @@ pub fn build_scan_source(
         .filter(|p| p.is_bounded())
         .map(|p| goose_vector::source::PrefetchLimit::enter(p.limit_bytes() / 8));
     for set in &spec.key_sets {
-        let filter = RuntimeFilter::from_exchange_keys(spec.schema.field(set.slot), set);
-        // Local join IDs start at one. Zero marks a completed exchange in scan feedback.
-        runtime_filters.push(filter.with_producer_join_id(0).advisory());
+        if let Some(filter) = runtime_filter_from_scan_key_set(spec.schema.field(set.slot), set) {
+            // Local join IDs start at one. Zero marks a completed exchange in scan feedback.
+            runtime_filters.push(filter.with_producer_join_id(0).advisory());
+        }
+    }
+    let mut deferred_blooms: Vec<&StageScanBloom> = Vec::new();
+    if let Some(policy) = &ctx.stage_split_policy {
+        for bloom in &policy.extended_scan_blooms {
+            if bloom.table_name != spec.table_name {
+                continue;
+            }
+            if bloom.col_slots.len() == 1
+                && let Some(field) = spec.schema.fields.get(bloom.col_slots[0] as usize)
+                && let Some(rf) = utf8_runtime_filter_from_scan_bloom(field, bloom)
+            {
+                runtime_filters.push(rf.with_producer_join_id(0).advisory());
+            } else {
+                deferred_blooms.push(bloom);
+            }
+        }
     }
     let _deadline = ctx.config.query_deadline.enter();
     let metrics = OperatorMetrics::new_arc();
@@ -559,6 +1202,38 @@ pub fn build_scan_source(
 
     let has_filters = !spec.filters.is_empty() || !runtime_filters.is_empty();
     let projection = effective_proj.as_deref().or(visible.as_deref());
+    // Map extended scalar and composite Bloom column slots onto the scan's projected output.
+    let compiled_blooms: Vec<CompiledScanBloom> = deferred_blooms
+        .into_iter()
+        .filter_map(|b| {
+            if b.is_empty {
+                return Some(CompiledScanBloom {
+                    projected_slots: Vec::new(),
+                    bloom: Arc::new(BloomFilter::with_expected_keys(1)),
+                    is_empty: true,
+                });
+            }
+            if b.words.is_empty() {
+                return None;
+            }
+            let projected_slots: Option<Vec<usize>> = b
+                .col_slots
+                .iter()
+                .map(|&s| {
+                    let s = s as usize;
+                    match projection {
+                        Some(proj) => proj.iter().position(|&p| p == s),
+                        None => (s < spec.schema.len()).then_some(s),
+                    }
+                })
+                .collect();
+            Some(CompiledScanBloom {
+                projected_slots: projected_slots?,
+                bloom: Arc::new(BloomFilter::from_blocks(Arc::clone(&b.words))),
+                is_empty: false,
+            })
+        })
+        .collect();
     // Only the committed exchange domain and static predicates are shared
     // across shards. Keep them together for scan sizing and ownership.
     runtime_filters.sort_by_key(|rf| rf.producer_join_id != Some(0));
@@ -580,6 +1255,253 @@ pub fn build_scan_source(
             ctx.config.num_drivers.max(1),
         ),
     };
+    let active_work_lease = ctx
+        .stage_split_policy
+        .as_ref()
+        .and_then(|p| p.work_lease.as_ref())
+        .filter(|l| !l.is_static)
+        .filter(|_| ctx.worker_shard.is_some_and(|(_, width)| width > 1));
+
+    let mut name = format!("MorselScanExec ({})", spec.table_name);
+    if !runtime_filters.is_empty() {
+        let routed = runtime_filters
+            .iter()
+            .map(|rf| {
+                let kind = match &rf.kind {
+                    RuntimeFilterKind::Empty => "empty",
+                    RuntimeFilterKind::Int32 {
+                        exact_bitset: Some(_),
+                        ..
+                    }
+                    | RuntimeFilterKind::Int64 {
+                        exact_bitset: Some(_),
+                        ..
+                    } => "exact",
+                    RuntimeFilterKind::Int32 { bloom: Some(_), .. }
+                    | RuntimeFilterKind::Int64 { bloom: Some(_), .. }
+                    | RuntimeFilterKind::Utf8 { .. } => "bloom",
+                    _ => "range",
+                };
+                format!("{} {kind}", rf.column_name)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        name.push_str(&format!(" [runtime filters: {routed}]"));
+    }
+    let rf_meta = RfMeta::applied(&runtime_filters);
+    let scan_output_schema = match projection {
+        Some(indices) => Arc::new(spec.schema.project(indices).map_err(ExecError::from)?),
+        None => Arc::new(spec.schema.clone()),
+    };
+    let infallible_filters = spec
+        .filters
+        .iter()
+        .all(|e| goose_function::expr_is_infallible(e, Some(&spec.schema)));
+
+    let effective_source: Arc<dyn TableSource> = if compiled_blooms.is_empty() {
+        Arc::clone(ts)
+    } else {
+        Arc::new(BloomFilteredTableSource {
+            inner: Arc::clone(ts),
+            blooms: compiled_blooms.into(),
+        })
+    };
+
+    if let Some(lease) = active_work_lease {
+        let (shard, _) = ctx.worker_shard.expect("checked worker_shard");
+        let cancelled = ctx
+            .shared_cancelled
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let fetcher = ControlLaneWorkLeaseFetcher::new(
+            &lease.server_addr,
+            lease.job_id,
+            lease.stage_id,
+            crate::distributed::transport::current_rpc_auth(),
+        );
+        let client = DynamicWorkLeaseClient::new(
+            shard as u32,
+            lease.initial_units.clone(),
+            lease.is_static,
+            LeaseConfig::default(),
+            fetcher,
+            cancelled,
+        );
+        let is_memory_source = ts.as_any().is::<goose_vector::MemoryTableSource>();
+        let mut needs_stream_rf =
+            !runtime_filters.is_empty() && (!ts.supports_unprojected_filters() || is_memory_source);
+        let (morsels, scan_stats) = match lease.unit_kind {
+            WorkLeaseUnitKind::Files => {
+                let cursor = LeasedFileCursor {
+                    source: Arc::clone(ts),
+                    projection: projection.map(|p| p.to_vec()),
+                    filters: spec.filters.clone(),
+                    runtime_filters: runtime_filters.clone(),
+                    shared_count,
+                    morsel_size,
+                    target_drivers,
+                    total_files: lease.total_units as usize,
+                    client,
+                    buffered: Mutex::new(VecDeque::new()),
+                    estimated: lease.initial_units.len().max(1),
+                };
+                (
+                    ScanMorsels::Deferred(Box::new(cursor)),
+                    goose_vector::ScanPlanStats::default(),
+                )
+            }
+            WorkLeaseUnitKind::Morsels => {
+                let total = lease.total_units as usize;
+                let has_local_change =
+                    runtime_filters.len() > shared_count || projection != shared_projection;
+                let (slots, mut stats): (Vec<Mutex<Vec<IoMorsel>>>, goose_vector::ScanPlanStats) =
+                    if !has_local_change {
+                        let (planned, stats) = ts
+                            .plan_morsels_for_drivers(
+                                projection,
+                                &spec.filters,
+                                &runtime_filters,
+                                morsel_size,
+                                target_drivers,
+                            )
+                            .map_err(ExecError::from_io)?;
+                        let mut grouped: Vec<Vec<IoMorsel>> =
+                            (0..total).map(|_| Vec::new()).collect();
+                        for (idx, m) in planned.into_iter().enumerate() {
+                            grouped[idx % total].push(m);
+                        }
+                        (grouped.into_iter().map(Mutex::new).collect(), stats)
+                    } else {
+                        let (shared_inv, _) = ts
+                            .plan_morsels_for_drivers(
+                                shared_projection,
+                                &spec.filters,
+                                shared_filters,
+                                morsel_size,
+                                target_drivers,
+                            )
+                            .map_err(ExecError::from_io)?;
+                        let (pruned, pruned_stats) = ts
+                            .plan_morsels_for_drivers(
+                                projection,
+                                &spec.filters,
+                                &runtime_filters,
+                                morsel_size,
+                                target_drivers,
+                            )
+                            .map_err(ExecError::from_io)?;
+                        // Group pruned morsels by storage-group key (excluding `locality_offset`)
+                        // so re-subdivided sub-morsels of a surviving row group stay together
+                        // inside that group's leased unit with zero silent drops.
+                        let can_group_map = shared_inv.len() == total
+                            && shared_inv
+                                .iter()
+                                .all(|m| crate::engine::affinity::key(m, false).is_some())
+                            && pruned
+                                .iter()
+                                .all(|m| crate::engine::affinity::key(m, false).is_some());
+                        let mapped = if can_group_map {
+                            let mut by_group: std::collections::HashMap<u64, Vec<IoMorsel>> =
+                                std::collections::HashMap::new();
+                            for m in pruned {
+                                let k = crate::engine::affinity::key(&m, false)
+                                    .expect("checked is_some");
+                                by_group.entry(k).or_default().push(m);
+                            }
+                            let mut grouped: Vec<Vec<IoMorsel>> =
+                                Vec::with_capacity(shared_inv.len());
+                            for sm in &shared_inv {
+                                let k = crate::engine::affinity::key(sm, false)
+                                    .expect("checked is_some");
+                                grouped.push(by_group.remove(&k).unwrap_or_default());
+                            }
+                            by_group.is_empty().then_some(grouped)
+                        } else {
+                            None
+                        };
+                        if let Some(grouped) = mapped {
+                            (grouped.into_iter().map(Mutex::new).collect(), pruned_stats)
+                        } else {
+                            // Safe fallback: plan under coordinator-shared filters so 0..total
+                            // maps deterministically without dropping re-split morsels, and
+                            // evaluate worker-local runtime filters in `StreamStep::RuntimeFilter`.
+                            let (fallback, fallback_stats) = ts
+                                .plan_morsels_for_drivers(
+                                    projection,
+                                    &spec.filters,
+                                    shared_filters,
+                                    morsel_size,
+                                    target_drivers,
+                                )
+                                .map_err(ExecError::from_io)?;
+                            if runtime_filters.len() > shared_count {
+                                needs_stream_rf = true;
+                            }
+                            let mut grouped: Vec<Vec<IoMorsel>> =
+                                (0..total).map(|_| Vec::new()).collect();
+                            for (idx, m) in fallback.into_iter().enumerate() {
+                                grouped[idx % total].push(m);
+                            }
+                            (
+                                grouped.into_iter().map(Mutex::new).collect(),
+                                fallback_stats,
+                            )
+                        }
+                    };
+                if shard != 0 {
+                    stats = Default::default();
+                }
+                let cursor = LeasedMorselCursor {
+                    source: Arc::clone(ts),
+                    slots,
+                    client,
+                    buffered: Mutex::new(VecDeque::new()),
+                    estimated: lease.initial_units.len().max(1),
+                };
+                (ScanMorsels::Deferred(Box::new(cursor)), stats)
+            }
+        };
+        if needs_stream_rf {
+            let rf_names: Vec<String> = runtime_filters
+                .iter()
+                .map(|r| r.column_name.clone())
+                .collect();
+            let col_slots = runtime_filters
+                .iter()
+                .map(|r| scan_output_schema.index_of(&r.column_name))
+                .collect();
+            steps.insert(
+                0,
+                StreamStep::RuntimeFilter {
+                    filters: Arc::new(runtime_filters),
+                    col_slots,
+                    metrics: OperatorMetrics::new_arc(),
+                    name: format!("RuntimeFilterExec ([{}])", rf_names.join(", ")),
+                },
+            );
+        }
+        let scan_pass = ctx.scan_occurrences.as_ref().map(|scans| {
+            scans.open(
+                std::ptr::from_ref(spec) as usize,
+                &ctx.config.scan_byte_budget,
+                || None,
+            )
+        });
+        metrics.add_scan_stats(&scan_stats);
+        return Ok(PipelineSource::Table {
+            scan_table: spec.table_name.clone(),
+            scan_pass,
+            rf_meta,
+            source: effective_source,
+            morsels,
+            output_schema: scan_output_schema,
+            infallible_filters,
+            metrics,
+            name,
+            topn: None,
+        });
+    }
+
     // A distributed worker places storage ranges on the stage's worker ring. With file
     // owners chosen before any file opens, it plans only its own files and nothing remains
     // to place.
@@ -645,33 +1567,6 @@ pub fn build_scan_source(
             .map(|(morsels, stats)| (ScanMorsels::Fixed(morsels), stats))
             .map_err(ExecError::from_io)?,
     };
-    let mut name = format!("MorselScanExec ({})", spec.table_name);
-    if !runtime_filters.is_empty() {
-        let routed = runtime_filters
-            .iter()
-            .map(|rf| {
-                let kind = match &rf.kind {
-                    RuntimeFilterKind::Empty => "empty",
-                    RuntimeFilterKind::Int32 {
-                        exact_bitset: Some(_),
-                        ..
-                    }
-                    | RuntimeFilterKind::Int64 {
-                        exact_bitset: Some(_),
-                        ..
-                    } => "exact",
-                    RuntimeFilterKind::Int32 { bloom: Some(_), .. }
-                    | RuntimeFilterKind::Int64 { bloom: Some(_), .. }
-                    | RuntimeFilterKind::Utf8 { .. } => "bloom",
-                    _ => "range",
-                };
-                format!("{} {kind}", rf.column_name)
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        name.push_str(&format!(" [runtime filters: {routed}]"));
-    }
-    let rf_meta = RfMeta::applied(&runtime_filters);
     let split_shard = ctx
         .worker_shard
         .filter(|&(_, width)| !placed_files && width > 1);
@@ -741,10 +1636,6 @@ pub fn build_scan_source(
             });
         }
     }
-    let scan_output_schema = match projection {
-        Some(indices) => Arc::new(spec.schema.project(indices).map_err(ExecError::from)?),
-        None => Arc::new(spec.schema.clone()),
-    };
     let needs_stream_rf = !runtime_filters.is_empty()
         && (!ts.supports_unprojected_filters()
             || matches!(&morsels, ScanMorsels::Fixed(fixed) if matches!(fixed.first(), Some(IoMorsel::Memory(_)))));
@@ -767,10 +1658,6 @@ pub fn build_scan_source(
             },
         );
     }
-    let infallible_filters = spec
-        .filters
-        .iter()
-        .all(|e| goose_function::expr_is_infallible(e, Some(&spec.schema)));
     let topn = cutoff
         .and_then(|cutoff| ScanTopN::new(cutoff, steps, &scan_output_schema, infallible_filters));
     let mut skip = Vec::new();
@@ -808,7 +1695,7 @@ pub fn build_scan_source(
         scan_table: spec.table_name.clone(),
         scan_pass,
         rf_meta,
-        source: Arc::clone(ts),
+        source: effective_source,
         morsels,
         output_schema: scan_output_schema,
         infallible_filters,

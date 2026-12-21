@@ -635,3 +635,183 @@ fn range_bound_attachment_handles_empty_overflow_and_tautology() {
     domain_of(&[i64::MIN]).attach_kind(&mut spec, 1, FilterKind::RangeBound(BinaryOp::GtEq), &none);
     assert!(spec.filters.is_empty());
 }
+
+#[test]
+fn typed_range_bound_cross_width_preserves_boundary_rows() {
+    use goose_ir::Field;
+    use goose_ir::Schema;
+
+    let schema = Schema::new(vec![
+        Field::new("i8_col", DataType::Int8, true),
+        Field::new("u8_col", DataType::UInt8, true),
+        Field::new("d3_col", DataType::Decimal(3, 2), true),
+    ]);
+    let none = HashMap::new();
+    let typed_domain = |vals: &[ScalarValue]| {
+        let mut r = KeyRange::with_words(vec![0u64; 4], true);
+        for (i, v) in vals.iter().enumerate() {
+            r.insert_typed_scalar(v.clone(), (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        }
+        ScanDomain::from(r)
+    };
+
+    // Int8 < Int16(200) is a tautology: must NOT push `i8_col < 127` (which would drop 127).
+    let mut spec = TableScanSpec::new("t", schema.clone());
+    typed_domain(&[ScalarValue::Int16(10), ScalarValue::Int16(200)]).attach_kind(
+        &mut spec,
+        0,
+        FilterKind::RangeBound(BinaryOp::Lt),
+        &none,
+    );
+    assert!(spec.filters.is_empty());
+
+    // Int8 < Int16(127) -> `i8_col <= 126`.
+    let mut spec = TableScanSpec::new("t", schema.clone());
+    typed_domain(&[ScalarValue::Int16(10), ScalarValue::Int16(127)]).attach_kind(
+        &mut spec,
+        0,
+        FilterKind::RangeBound(BinaryOp::Lt),
+        &none,
+    );
+    assert_eq!(
+        spec.filters,
+        vec![binary(
+            col_ref(schema.field(0)),
+            BinaryOp::LtEq,
+            lit(ScalarValue::Int8(126))
+        )]
+    );
+
+    // Int8 < Int16(-128) -> impossible -> lit(false).
+    let mut spec = TableScanSpec::new("t", schema.clone());
+    typed_domain(&[ScalarValue::Int16(-200), ScalarValue::Int16(-128)]).attach_kind(
+        &mut spec,
+        0,
+        FilterKind::RangeBound(BinaryOp::Lt),
+        &none,
+    );
+    assert_eq!(spec.filters, vec![lit(false)]);
+
+    // Int8 > Int16(-200) is a tautology: must NOT drop -128.
+    let mut spec = TableScanSpec::new("t", schema.clone());
+    typed_domain(&[ScalarValue::Int16(-200), ScalarValue::Int16(10)]).attach_kind(
+        &mut spec,
+        0,
+        FilterKind::RangeBound(BinaryOp::Gt),
+        &none,
+    );
+    assert!(spec.filters.is_empty());
+
+    // UInt8 < UInt16(300) is a tautology: must NOT drop 255.
+    let mut spec = TableScanSpec::new("t", schema.clone());
+    typed_domain(&[ScalarValue::UInt16(5), ScalarValue::UInt16(300)]).attach_kind(
+        &mut spec,
+        1,
+        FilterKind::RangeBound(BinaryOp::Lt),
+        &none,
+    );
+    assert!(spec.filters.is_empty());
+
+    // UInt8 < UInt16(0) -> impossible -> lit(false).
+    let mut spec = TableScanSpec::new("t", schema.clone());
+    typed_domain(&[ScalarValue::UInt16(0)]).attach_kind(
+        &mut spec,
+        1,
+        FilterKind::RangeBound(BinaryOp::Lt),
+        &none,
+    );
+    assert_eq!(spec.filters, vec![lit(false)]);
+
+    // Decimal(3,2) < Decimal(5,2)(10.00) is a tautology: must NOT drop 9.99.
+    let mut spec = TableScanSpec::new("t", schema.clone());
+    typed_domain(&[
+        ScalarValue::Decimal128(100, 5, 2),
+        ScalarValue::Decimal128(1_000, 5, 2),
+    ])
+    .attach_kind(&mut spec, 2, FilterKind::RangeBound(BinaryOp::Lt), &none);
+    assert!(spec.filters.is_empty());
+
+    // Decimal(3,2) < Decimal(5,2)(9.99) -> lossless `d3_col < Decimal(9.99, 3, 2)`.
+    let mut spec = TableScanSpec::new("t", schema.clone());
+    typed_domain(&[
+        ScalarValue::Decimal128(100, 5, 2),
+        ScalarValue::Decimal128(999, 5, 2),
+    ])
+    .attach_kind(&mut spec, 2, FilterKind::RangeBound(BinaryOp::Lt), &none);
+    assert_eq!(
+        spec.filters,
+        vec![binary(
+            col_ref(schema.field(2)),
+            BinaryOp::Lt,
+            lit(ScalarValue::Decimal128(999, 3, 2))
+        )]
+    );
+
+    // Decimal(3,2) > Decimal(5,2)(-10.00) is a tautology: must NOT drop -9.99.
+    let mut spec = TableScanSpec::new("t", schema.clone());
+    typed_domain(&[
+        ScalarValue::Decimal128(-1_000, 5, 2),
+        ScalarValue::Decimal128(100, 5, 2),
+    ])
+    .attach_kind(&mut spec, 2, FilterKind::RangeBound(BinaryOp::Gt), &none);
+    assert!(spec.filters.is_empty());
+
+    // Decimal(3,2) > Decimal(5,2)(9.99) -> impossible -> lit(false).
+    let mut spec = TableScanSpec::new("t", schema.clone());
+    typed_domain(&[ScalarValue::Decimal128(999, 5, 2)]).attach_kind(
+        &mut spec,
+        2,
+        FilterKind::RangeBound(BinaryOp::Gt),
+        &none,
+    );
+    assert_eq!(spec.filters, vec![lit(false)]);
+}
+
+#[test]
+fn cap_extended_scan_blooms_enforces_entry_and_word_wire_limits() {
+    use goose_exec::config::StageScanBloom;
+
+    // 1. Entry count > 16 and duplicate `(table, col_slots)` deduplication.
+    let mut blooms = Vec::new();
+    // Duplicate key on (t0, [0]): dense vs sparse -> sparse must win.
+    blooms.push(StageScanBloom {
+        table_name: "t0".into(),
+        col_slots: vec![0],
+        utf8_bounds: None,
+        is_empty: false,
+        words: Arc::new(vec![u64::MAX; 4]),
+    });
+    blooms.push(StageScanBloom {
+        table_name: "t0".into(),
+        col_slots: vec![0],
+        utf8_bounds: None,
+        is_empty: false,
+        words: Arc::new(vec![1, 0, 0, 0]),
+    });
+    // Empty bloom (highest selectivity, 0 words) must always survive capping.
+    blooms.push(StageScanBloom {
+        table_name: "t_empty".into(),
+        col_slots: vec![0],
+        utf8_bounds: None,
+        is_empty: true,
+        words: Arc::new(Vec::new()),
+    });
+    for i in 1..=20u32 {
+        blooms.push(StageScanBloom {
+            table_name: format!("t{i}"),
+            col_slots: vec![0, 1],
+            utf8_bounds: None,
+            is_empty: false,
+            words: Arc::new(vec![(1u64 << (i % 63)) | 1; 8]),
+        });
+    }
+    cap_extended_scan_blooms(&mut blooms);
+    assert!(blooms.len() <= 16);
+    assert!(
+        blooms
+            .iter()
+            .any(|b| b.table_name == "t_empty" && b.is_empty)
+    );
+    let t0 = blooms.iter().find(|b| b.table_name == "t0").unwrap();
+    assert_eq!(t0.words.as_slice(), &[1, 0, 0, 0]);
+}

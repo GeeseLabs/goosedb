@@ -965,6 +965,8 @@ fn with_test_tcp_env<R>(
         stages: &stages,
         config: cfg,
         credit_job: None,
+        lease_server: None,
+        auth: None,
         shuffle_spec: shuffle_spec.as_ref(),
         shuffle_store: None,
         memory_limit_bytes,
@@ -2119,4 +2121,48 @@ fn aqe_recognizes_per_exchange_auto_object_store_offload_for_skew_and_coalescing
         .map(|s| s[0].assigned_buckets.clone())
         .collect();
     assert_eq!(per_w, vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7]]);
+}
+
+#[test]
+fn aqe_default_swap_ratio_and_left_broadcast_inner_alignment() {
+    // Default config enables runtime build-side swap at ratio 3.
+    assert_eq!(ExecutionConfig::default().aqe_swap_build_ratio, 3);
+
+    // Inner join with left Broadcast ExchangeSource (eid=1) and right Hash ExchangeSource (eid=2)
+    // aligns the small replicated left side onto the build (right) side even when ratio swap is 0.
+    let join = hash_join_plan(ex_src(1), ex_src(2), JoinType::Inner, None);
+    let addrs: Vec<String> = (0..2).map(|i| format!("w{i}:7000")).collect();
+    let catalog = HashMap::new();
+    let cfg = ExecutionConfig {
+        aqe_enabled: true,
+        aqe_swap_build_ratio: 0,
+        ..ExecutionConfig::default()
+    };
+
+    let (rewritten, _aqe) = with_test_tcp_env(
+        &addrs,
+        &cfg,
+        &catalog,
+        HashMap::from([
+            (1, stub_exchange(true, false, 10, 512)),
+            (2, stub_exchange(false, false, 10_000, 1024 * 1024)),
+        ]),
+        false,
+        None,
+        |env| swap_committed_build_sides(&join, env),
+    );
+    let rewritten = rewritten.expect("expected left-broadcast Inner join to align build side");
+    let mut found_right_eid = None;
+    rewritten.visit(&mut |n| {
+        if let PhysicalPlan::HashJoin { right, .. } = n
+            && let PhysicalPlan::ExchangeSource { exchange_id, .. } = right.as_ref()
+        {
+            found_right_eid = Some(*exchange_id);
+        }
+    });
+    assert_eq!(
+        found_right_eid,
+        Some(1),
+        "replicated left broadcast exchange 1 must become the hash-table build side"
+    );
 }

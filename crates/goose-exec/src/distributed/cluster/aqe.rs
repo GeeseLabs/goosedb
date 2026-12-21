@@ -377,29 +377,90 @@ pub fn swap_build_sides(
     swaps
 }
 
+/// Returns whether an `Inner` join has a broadcast left input and a non-broadcast right input
+/// (e.g. after symmetric left-side AQE broadcast promotion), so flipping makes the small broadcast
+/// input the hash-table build side while streaming the sharded right probe.
+fn left_broadcast_inner_align_wanted(
+    join: &PhysicalPlan,
+    completed: &HashMap<u64, CompletedExchange>,
+) -> bool {
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        join_type: goose_ir::JoinType::Inner,
+        build_side: crate::planner::BuildSide::Right,
+        ..
+    } = join
+    else {
+        return false;
+    };
+    let Some(l_eid) = unfiltered_only_source(left) else {
+        return false;
+    };
+    if !completed.get(&l_eid).is_some_and(|ce| ce.is_broadcast) {
+        return false;
+    }
+    !only_source(right).is_some_and(|r_eid| completed.get(&r_eid).is_some_and(|ce| ce.is_broadcast))
+}
+
+#[stacksafe::stacksafe]
+fn align_left_broadcast_inners(
+    node: &mut PhysicalPlan,
+    completed: &HashMap<u64, CompletedExchange>,
+) -> bool {
+    let mut changed = false;
+    node.for_each_child_mut(|child| changed |= align_left_broadcast_inners(child, completed));
+    if left_broadcast_inner_align_wanted(node, completed)
+        && let Some(swapped) = crate::planner::swap_build_side(node)
+    {
+        *node = swapped;
+        return true;
+    }
+    changed
+}
+
 /// Reverses each hash join of a stage whose inputs were both committed by earlier stages
-/// and whose observed build is much larger than its probe. The decision reads only
-/// existing exchange statistics, so it never adds or delays a stage boundary.
+/// and whose observed build is much larger than its probe, and aligns left-broadcast `Inner`
+/// joins so the replicated small side builds the hash table. The decision reads only existing
+/// exchange statistics, so it never adds or delays a stage boundary.
 pub fn swap_committed_build_sides(
     stage_plan: &PhysicalPlan,
     env: &TcpExecEnv<'_>,
 ) -> Option<PhysicalPlan> {
-    if !env.config.aqe_enabled || env.config.aqe_swap_build_ratio == 0 {
+    if !env.config.aqe_enabled {
         return None;
     }
     let completed = env.stages.completed_exchanges.lock();
-    let mut wanted = false;
-    stage_plan.visit(&mut |node| wanted |= build_swap_wanted(node, &completed, env.config));
-    if !wanted {
+    let allow_hash_swap = env.config.aqe_swap_build_ratio > 0;
+    let mut wanted_swap = false;
+    let mut wanted_bcast_align = false;
+    stage_plan.visit(&mut |node| {
+        if allow_hash_swap {
+            wanted_swap |= build_swap_wanted(node, &completed, env.config);
+        }
+        wanted_bcast_align |= left_broadcast_inner_align_wanted(node, &completed);
+    });
+    if !wanted_swap && !wanted_bcast_align {
         return None;
     }
     let mut plan = stage_plan.clone();
-    let swaps = swap_build_sides(&mut plan, &completed, env.config);
+    let swaps = if wanted_swap {
+        swap_build_sides(&mut plan, &completed, env.config)
+    } else {
+        0
+    };
+    let aligned = if wanted_bcast_align {
+        align_left_broadcast_inners(&mut plan, &completed)
+    } else {
+        false
+    };
     drop(completed);
-    if swaps == 0 {
+    if swaps == 0 && !aligned {
         return None;
     }
-    env.stages.aqe.lock().build_swaps += swaps;
+    if swaps > 0 {
+        env.stages.aqe.lock().build_swaps += swaps;
+    }
     Some(plan)
 }
 

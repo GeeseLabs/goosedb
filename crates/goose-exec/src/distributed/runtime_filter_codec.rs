@@ -30,6 +30,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use goose_ir::ScalarValue;
+
 use super::DistributedError;
 use super::protocol::BufReader;
 use super::protocol::BufWriter;
@@ -43,9 +45,140 @@ pub const MAX_RF_WIRE_BYTES: usize = KeyRange::MAX_WORDS * 8;
 /// Minimum raw word payload size (bytes) eligible for LZ4 wire compression.
 pub const RF_COMPRESS_MIN_BYTES: usize = 4 * 1024;
 
+/// Maximum serialized byte length for one variable-width scalar runtime-filter bound.
+pub const MAX_TYPED_BOUND_BYTES: usize = 1024;
+
 const FLAG_IS_BLOOM: u8 = 0x01;
 const FLAG_COMPRESSED: u8 = 0x02;
-const KNOWN_FLAGS_MASK: u8 = FLAG_IS_BLOOM | FLAG_COMPRESSED;
+const FLAG_TYPED_BOUNDS: u8 = 0x04;
+const FLAG_TYPED_BOUNDS_DROPPED: u8 = 0x08;
+const KNOWN_FLAGS_MASK: u8 =
+    FLAG_IS_BLOOM | FLAG_COMPRESSED | FLAG_TYPED_BOUNDS | FLAG_TYPED_BOUNDS_DROPPED;
+
+const BOUND_TAG_I8: u8 = 1;
+const BOUND_TAG_I16: u8 = 2;
+const BOUND_TAG_I32: u8 = 3;
+const BOUND_TAG_I64: u8 = 4;
+const BOUND_TAG_U8: u8 = 5;
+const BOUND_TAG_U16: u8 = 6;
+const BOUND_TAG_U32: u8 = 7;
+const BOUND_TAG_U64: u8 = 8;
+const BOUND_TAG_DATE32: u8 = 9;
+const BOUND_TAG_TS_MICROS: u8 = 10;
+const BOUND_TAG_DECIMAL128: u8 = 11;
+const BOUND_TAG_UTF8: u8 = 12;
+const BOUND_TAG_BINARY: u8 = 13;
+
+fn write_scalar_bound(sv: &ScalarValue, w: &mut BufWriter) -> bool {
+    match sv {
+        ScalarValue::Int8(v) => {
+            w.u8(BOUND_TAG_I8);
+            w.u8(*v as u8);
+        }
+        ScalarValue::Int16(v) => {
+            w.u8(BOUND_TAG_I16);
+            w.u16(*v as u16);
+        }
+        ScalarValue::Int32(v) => {
+            w.u8(BOUND_TAG_I32);
+            w.u32(*v as u32);
+        }
+        ScalarValue::Int64(v) => {
+            w.u8(BOUND_TAG_I64);
+            w.i64(*v);
+        }
+        ScalarValue::UInt8(v) => {
+            w.u8(BOUND_TAG_U8);
+            w.u8(*v);
+        }
+        ScalarValue::UInt16(v) => {
+            w.u8(BOUND_TAG_U16);
+            w.u16(*v);
+        }
+        ScalarValue::UInt32(v) => {
+            w.u8(BOUND_TAG_U32);
+            w.u32(*v);
+        }
+        ScalarValue::UInt64(v) => {
+            w.u8(BOUND_TAG_U64);
+            w.u64(*v);
+        }
+        ScalarValue::Date32(v) => {
+            w.u8(BOUND_TAG_DATE32);
+            w.u32(*v as u32);
+        }
+        ScalarValue::TimestampMicros(v) => {
+            w.u8(BOUND_TAG_TS_MICROS);
+            w.i64(*v);
+        }
+        ScalarValue::Decimal128(v, p, s) => {
+            w.u8(BOUND_TAG_DECIMAL128);
+            w.u8(*p);
+            w.u8(*s as u8);
+            w.u64(*v as u64);
+            w.u64((*v >> 64) as u64);
+        }
+        ScalarValue::Utf8(s) => {
+            w.u8(BOUND_TAG_UTF8);
+            w.bytes(s.as_bytes());
+        }
+        ScalarValue::Binary(b) => {
+            w.u8(BOUND_TAG_BINARY);
+            w.bytes(b);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn read_scalar_bound(r: &mut BufReader<'_>) -> exn::Result<ScalarValue, DistributedError> {
+    match r.u8()? {
+        BOUND_TAG_I8 => Ok(ScalarValue::Int8(r.u8()? as i8)),
+        BOUND_TAG_I16 => Ok(ScalarValue::Int16(r.u16()? as i16)),
+        BOUND_TAG_I32 => Ok(ScalarValue::Int32(r.u32()? as i32)),
+        BOUND_TAG_I64 => Ok(ScalarValue::Int64(r.i64()?)),
+        BOUND_TAG_U8 => Ok(ScalarValue::UInt8(r.u8()?)),
+        BOUND_TAG_U16 => Ok(ScalarValue::UInt16(r.u16()?)),
+        BOUND_TAG_U32 => Ok(ScalarValue::UInt32(r.u32()?)),
+        BOUND_TAG_U64 => Ok(ScalarValue::UInt64(r.u64()?)),
+        BOUND_TAG_DATE32 => Ok(ScalarValue::Date32(r.u32()? as i32)),
+        BOUND_TAG_TS_MICROS => Ok(ScalarValue::TimestampMicros(r.i64()?)),
+        BOUND_TAG_DECIMAL128 => {
+            let p = r.u8()?;
+            let s = r.u8()? as i8;
+            let lo = r.u64()? as u128;
+            let hi = r.u64()? as u128;
+            let v = (lo | (hi << 64)) as i128;
+            goose_ir::decimal::checked(v, p, s)
+                .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
+            Ok(ScalarValue::Decimal128(v, p, s))
+        }
+        BOUND_TAG_UTF8 => {
+            let bytes = r.bytes()?;
+            if bytes.len() > MAX_TYPED_BOUND_BYTES * 4 {
+                exn::bail!(DistributedError::data_corruption(
+                    "Runtime filter UTF-8 bound exceeds length limit"
+                ));
+            }
+            let s = String::from_utf8(bytes).map_err(|_| {
+                DistributedError::data_corruption("Invalid UTF-8 runtime filter bound")
+            })?;
+            Ok(ScalarValue::Utf8(s))
+        }
+        BOUND_TAG_BINARY => {
+            let bytes = r.bytes()?;
+            if bytes.len() > MAX_TYPED_BOUND_BYTES * 4 {
+                exn::bail!(DistributedError::data_corruption(
+                    "Runtime filter binary bound exceeds length limit"
+                ));
+            }
+            Ok(ScalarValue::Binary(bytes))
+        }
+        _ => exn::bail!(DistributedError::data_corruption(
+            "Unknown runtime filter scalar bound tag"
+        )),
+    }
+}
 
 fn is_bloom_saturated(words: &[u64]) -> bool {
     let total_bits = words.len().saturating_mul(64);
@@ -66,7 +199,8 @@ fn wire_span(min: i64, max: i64, mask: u64, capacity: usize, is_bloom: bool) -> 
 }
 
 /// Compacts `range` so its membership word buffer never exceeds `max_bytes` while preserving
-/// exact zero-false-negative pruning semantics (`min`, `max`, and 64-bit `mask` always survive).
+/// exact zero-false-negative pruning semantics (`min`, `max`, `typed_bounds`, and 64-bit `mask`
+/// always survive).
 pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRange {
     if range.mask == 0 {
         return KeyRange {
@@ -75,6 +209,8 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
             mask: 0,
             is_bloom: false,
             words: Vec::new(),
+            typed_bounds: None,
+            typed_bounds_dropped: false,
         };
     }
     let raw_bytes = range.words.len().saturating_mul(8);
@@ -90,6 +226,8 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
             mask: range.mask,
             is_bloom: false,
             words: Vec::new(),
+            typed_bounds: range.typed_bounds.clone(),
+            typed_bounds_dropped: range.typed_bounds_dropped,
         };
     }
     // `max_words >= 1`, so `prev_power_of_two` is `1 << max_words.ilog2()`.
@@ -105,6 +243,8 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
                 mask: range.mask,
                 is_bloom: false,
                 words: Vec::new(),
+                typed_bounds: range.typed_bounds.clone(),
+                typed_bounds_dropped: range.typed_bounds_dropped,
             };
         }
         let target_mask = target_words - 1;
@@ -121,6 +261,8 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
                 mask: range.mask,
                 is_bloom: false,
                 words: Vec::new(),
+                typed_bounds: range.typed_bounds.clone(),
+                typed_bounds_dropped: range.typed_bounds_dropped,
             };
         }
         let cap_mask = cap - 1;
@@ -145,6 +287,8 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
             mask: range.mask,
             is_bloom: false,
             words: Vec::new(),
+            typed_bounds: range.typed_bounds.clone(),
+            typed_bounds_dropped: range.typed_bounds_dropped,
         };
     }
 
@@ -154,6 +298,8 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
         mask: range.mask,
         is_bloom: true,
         words: folded,
+        typed_bounds: range.typed_bounds.clone(),
+        typed_bounds_dropped: range.typed_bounds_dropped,
     }
 }
 
@@ -185,9 +331,24 @@ pub fn encode_bounded_key_range(range: &KeyRange, max_bytes: usize, w: &mut BufW
         capacity,
         compacted.is_bloom,
     );
+    let typed_flag = (if compacted.typed_bounds.is_some() {
+        FLAG_TYPED_BOUNDS
+    } else {
+        0
+    }) | (if compacted.typed_bounds_dropped {
+        FLAG_TYPED_BOUNDS_DROPPED
+    } else {
+        0
+    });
     if count == 0 {
-        w.u8(if compacted.is_bloom { FLAG_IS_BLOOM } else { 0 });
+        let mut flags = if compacted.is_bloom { FLAG_IS_BLOOM } else { 0 };
+        flags |= typed_flag;
+        w.u8(flags);
         w.u32(0);
+        if let Some((lo, hi)) = &compacted.typed_bounds {
+            let ok = write_scalar_bound(lo, w) && write_scalar_bound(hi, w);
+            debug_assert!(ok, "unsupported scalar bound in KeyRange");
+        }
         return;
     }
 
@@ -202,7 +363,7 @@ pub fn encode_bounded_key_range(range: &KeyRange, max_bytes: usize, w: &mut BufW
         .and_then(|codec| codec.compress(&raw))
         .filter(|buf| buf.len() < raw.len());
 
-    let mut flags = if compacted.is_bloom { FLAG_IS_BLOOM } else { 0 };
+    let mut flags = (if compacted.is_bloom { FLAG_IS_BLOOM } else { 0 }) | typed_flag;
     if let Some(payload) = compressed {
         flags |= FLAG_COMPRESSED;
         w.u8(flags);
@@ -212,6 +373,10 @@ pub fn encode_bounded_key_range(range: &KeyRange, max_bytes: usize, w: &mut BufW
         w.u8(flags);
         w.u32(capacity as u32);
         w.bytes(&raw);
+    }
+    if let Some((lo, hi)) = &compacted.typed_bounds {
+        let ok = write_scalar_bound(lo, w) && write_scalar_bound(hi, w);
+        debug_assert!(ok, "unsupported scalar bound in KeyRange");
     }
 }
 
@@ -232,6 +397,14 @@ pub fn decode_bounded_key_range(
     }
     let is_bloom = (flags & FLAG_IS_BLOOM) != 0;
     let is_compressed = (flags & FLAG_COMPRESSED) != 0;
+    let has_typed_bounds = (flags & FLAG_TYPED_BOUNDS) != 0;
+    let typed_bounds_dropped = (flags & FLAG_TYPED_BOUNDS_DROPPED) != 0;
+    if has_typed_bounds && typed_bounds_dropped {
+        return Err(DistributedError::data_corruption(
+            "Conflicting typed bounds flags in runtime filter",
+        )
+        .into());
+    }
 
     let max_words = (max_bytes / 8).min(KeyRange::MAX_WORDS);
     if (mask != 0 && min > max)
@@ -244,63 +417,73 @@ pub fn decode_bounded_key_range(
     }
 
     let mut reservation = MemoryReservation::new(pool.cloned(), "BoundedRuntimeFilterDecode");
-    if mask == 0 || capacity == 0 {
-        return Ok((
-            KeyRange {
-                min,
-                max,
-                mask,
-                is_bloom,
-                words: Vec::new(),
-            },
-            reservation,
-        ));
-    }
-
-    let (start, count) = wire_span(min, max, mask, capacity, is_bloom);
-    let expected_raw_len = count
-        .checked_mul(8)
-        .ok_or_else(|| DistributedError::data_corruption("Runtime filter byte length overflow"))?;
-    let payload = r.bytes()?;
-
-    let raw_bytes = if is_compressed {
-        let codec = goose_vector::wire_chunk_compression().ok_or_else(|| {
-            DistributedError::internal(
-                "Received compressed runtime filter without WireChunkCompression installed",
-            )
-        })?;
-        // Charge temporary decompression buffer + final word ring.
-        let word_bytes = capacity.saturating_mul(8);
-        reservation
-            .try_grow(expected_raw_len.saturating_add(word_bytes))
-            .map_err(|e| DistributedError::from_exec_value(&e))?;
-        let mut decoded = vec![0u8; expected_raw_len];
-        codec
-            .decompress_into(&payload, &mut decoded)
-            .map_err(|e| DistributedError::from_vector_value(&e))?;
-        decoded
+    let words = if mask == 0 || capacity == 0 {
+        Vec::new()
     } else {
-        if payload.len() != expected_raw_len {
-            return Err(DistributedError::data_corruption(format!(
-                "Runtime filter payload length {} does not match expected {expected_raw_len}",
-                payload.len()
-            ))
-            .into());
+        let (start, count) = wire_span(min, max, mask, capacity, is_bloom);
+        let expected_raw_len = count.checked_mul(8).ok_or_else(|| {
+            DistributedError::data_corruption("Runtime filter byte length overflow")
+        })?;
+        let payload = r.bytes()?;
+
+        let raw_bytes = if is_compressed {
+            let codec = goose_vector::wire_chunk_compression().ok_or_else(|| {
+                DistributedError::internal(
+                    "Received compressed runtime filter without WireChunkCompression installed",
+                )
+            })?;
+            // Charge temporary decompression buffer + final word ring.
+            let word_bytes = capacity.saturating_mul(8);
+            reservation
+                .try_grow(expected_raw_len.saturating_add(word_bytes))
+                .map_err(|e| DistributedError::from_exec_value(&e))?;
+            let mut decoded = vec![0u8; expected_raw_len];
+            codec
+                .decompress_into(&payload, &mut decoded)
+                .map_err(|e| DistributedError::from_vector_value(&e))?;
+            decoded
+        } else {
+            if payload.len() != expected_raw_len {
+                return Err(DistributedError::data_corruption(format!(
+                    "Runtime filter payload length {} does not match expected {expected_raw_len}",
+                    payload.len()
+                ))
+                .into());
+            }
+            reservation
+                .try_grow(capacity.saturating_mul(8))
+                .map_err(|e| DistributedError::from_exec_value(&e))?;
+            payload
+        };
+
+        let mut words = vec![0u64; capacity];
+        let cap_mask = capacity - 1;
+        for (i, chunk) in raw_bytes.as_chunks::<8>().0.iter().enumerate() {
+            words[(start + i) & cap_mask] = u64::from_le_bytes(*chunk);
         }
-        reservation
-            .try_grow(capacity.saturating_mul(8))
-            .map_err(|e| DistributedError::from_exec_value(&e))?;
-        payload
+        if is_compressed {
+            reservation.shrink(expected_raw_len);
+        }
+        words
     };
 
-    let mut words = vec![0u64; capacity];
-    let cap_mask = capacity - 1;
-    for (i, chunk) in raw_bytes.as_chunks::<8>().0.iter().enumerate() {
-        words[(start + i) & cap_mask] = u64::from_le_bytes(*chunk);
-    }
-    if is_compressed {
-        reservation.shrink(expected_raw_len);
-    }
+    let typed_bounds = if has_typed_bounds && mask != 0 {
+        let lo = read_scalar_bound(r)?;
+        let hi = read_scalar_bound(r)?;
+        if lo.data_type() != hi.data_type()
+            || lo
+                .sql_partial_cmp(&hi)
+                .is_none_or(|ord| ord == std::cmp::Ordering::Greater)
+        {
+            return Err(DistributedError::data_corruption(
+                "Invalid typed scalar bounds in runtime filter",
+            )
+            .into());
+        }
+        Some((lo, hi))
+    } else {
+        None
+    };
 
     Ok((
         KeyRange {
@@ -309,6 +492,8 @@ pub fn decode_bounded_key_range(
             mask,
             is_bloom,
             words,
+            typed_bounds,
+            typed_bounds_dropped,
         },
         reservation,
     ))

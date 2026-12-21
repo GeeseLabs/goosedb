@@ -24,9 +24,11 @@ use super::Coordinator;
 use super::SHARED_EXCHANGE;
 use super::StageExchanges;
 use super::TcpExecEnv;
+use super::join_filter::CompositeScanDomain;
 use super::join_filter::FilterKind;
 use super::join_filter::ScanDomain;
 use super::stage_join::FilterKeySpec;
+use crate::config::StageScanBloom;
 use crate::distributed::DistributedError;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::transport::spawn_rpc;
@@ -47,6 +49,7 @@ pub struct StageSpec {
     pub exchange: u64,
     pub inputs: Inputs,
     pub key_slots: Vec<FilterKeySpec>,
+    pub composite_key_slots: Vec<Vec<u32>>,
     pub track_null_key: bool,
     pub observed_limit: Option<f64>,
     pub promote_from: Option<usize>,
@@ -59,6 +62,7 @@ impl StageSpec {
             && self.exchange & SHARED_EXCHANGE == 0
             && self.promote_from.is_none()
             && self.key_slots.is_empty()
+            && self.composite_key_slots.is_empty()
             && !self.track_null_key
             && self.observed_limit.is_none()
             && self.on_decline.is_none()
@@ -513,13 +517,16 @@ pub struct Alternate {
     pub build: usize,
     pub promote: bool,
     pub keys: Vec<FilterKeySpec>,
+    pub composite_keys: Vec<Vec<u32>>,
     pub filters: Vec<FilterEdge>,
+    pub composite_filters: Vec<CompositeFilterEdge>,
 }
 
 #[derive(Default)]
 pub struct Inputs {
     pub data: Vec<usize>,
     pub filter_edges: Vec<FilterEdge>,
+    pub composite_filter_edges: Vec<CompositeFilterEdge>,
     pub scans: usize,
 }
 pub struct FilterEdge {
@@ -530,12 +537,19 @@ pub struct FilterEdge {
     pub kind: FilterKind,
 }
 
+pub struct CompositeFilterEdge {
+    pub producer: usize,
+    pub producer_slots: Vec<u32>,
+    pub scan: usize,
+    pub columns: Vec<usize>,
+}
+
 #[derive(Default)]
 pub enum Output {
     #[default]
     Materialized,
-    Filters(Vec<(u32, ScanDomain)>),
-    Inline(PhysicalPlan),
+    Filters(Vec<(u32, ScanDomain)>, Vec<(Vec<u32>, CompositeScanDomain)>),
+    Inline(PhysicalPlan, Vec<StageScanBloom>),
     Pipeline(PipelineEdge),
 }
 
@@ -546,50 +560,87 @@ impl Inputs {
         outputs: &[Output],
         candidates: &HashMap<u64, usize>,
         catalog: &HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
-    ) {
-        if self.filter_edges.is_empty() && candidates.is_empty() {
-            return;
+    ) -> Vec<StageScanBloom> {
+        if self.filter_edges.is_empty()
+            && self.composite_filter_edges.is_empty()
+            && candidates.is_empty()
+        {
+            return Vec::new();
+        }
+        struct ApplyCtx<'a> {
+            edges: &'a [FilterEdge],
+            composite_edges: &'a [CompositeFilterEdge],
+            outputs: &'a [Output],
+            candidates: &'a HashMap<u64, usize>,
+            catalog: &'a HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
         }
         fn apply(
             p: &mut PhysicalPlan,
             ordinal: &mut usize,
-            edges: &[FilterEdge],
-            outputs: &[Output],
-            candidates: &HashMap<u64, usize>,
-            catalog: &HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
+            ctx: &ApplyCtx<'_>,
+            blooms: &mut Vec<StageScanBloom>,
         ) {
             match p {
                 PhysicalPlan::Scan { spec } => {
-                    for edge in edges.iter().filter(|edge| edge.scan == *ordinal) {
-                        if let Output::Filters(domains) = &outputs[edge.producer]
+                    for edge in ctx.edges.iter().filter(|edge| edge.scan == *ordinal) {
+                        if let Output::Filters(domains, _) = &ctx.outputs[edge.producer]
                             && let Some((_, domain)) =
                                 domains.iter().find(|(slot, _)| *slot == edge.producer_slot)
+                            && let Some(bloom) =
+                                domain.attach_kind(spec, edge.column, edge.kind, ctx.catalog)
                         {
-                            domain.attach_kind(spec, edge.column, edge.kind, catalog);
+                            blooms.push(bloom);
+                        }
+                    }
+                    for edge in ctx
+                        .composite_edges
+                        .iter()
+                        .filter(|edge| edge.scan == *ordinal)
+                    {
+                        if let Output::Filters(_, composites) = &ctx.outputs[edge.producer]
+                            && let Some((_, domain)) = composites
+                                .iter()
+                                .find(|(slots, _)| *slots == edge.producer_slots)
+                            && let Some(bloom) = domain.attach(spec, &edge.columns)
+                        {
+                            blooms.push(bloom);
                         }
                     }
                     *ordinal += 1;
                 }
                 PhysicalPlan::ExchangeSource { exchange_id, .. } => {
-                    if let Some(Output::Inline(fragment)) =
-                        candidates.get(exchange_id).map(|&i| &outputs[i])
+                    if let Some(Output::Inline(fragment, inline_blooms)) =
+                        ctx.candidates.get(exchange_id).map(|&i| &ctx.outputs[i])
                     {
                         *p = fragment.clone();
+                        blooms.extend(inline_blooms.iter().cloned());
                     }
                 }
-                p => {
-                    p.for_each_child_mut(|c| apply(c, ordinal, edges, outputs, candidates, catalog))
-                }
+                p => p.for_each_child_mut(|c| apply(c, ordinal, ctx, blooms)),
             }
         }
-        apply(
-            plan,
-            &mut 0,
-            &self.filter_edges,
+        let ctx = ApplyCtx {
+            edges: &self.filter_edges,
+            composite_edges: &self.composite_filter_edges,
             outputs,
             candidates,
             catalog,
-        );
+        };
+        let mut blooms = Vec::new();
+        apply(plan, &mut 0, &ctx, &mut blooms);
+        // Only attach blooms for tables appearing once in the resulting fragment to avoid
+        // cross-branch misapplication on self-joins.
+        if !blooms.is_empty() {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            plan.visit(&mut |node| {
+                if let PhysicalPlan::Scan { spec } = node {
+                    *counts.entry(spec.table_name.clone()).or_default() += 1;
+                }
+            });
+            blooms.retain(|b| counts.get(&b.table_name).copied() == Some(1));
+            super::join_filter::cap_extended_scan_blooms(&mut blooms);
+        }
+        blooms
     }
 }
 
@@ -597,10 +648,12 @@ pub struct PipelineEdge {
     pub plan: PhysicalPlan,
     pub partition: Partitioning,
     pub exchange: u64,
+    pub scan_blooms: Vec<StageScanBloom>,
 }
 pub(super) struct ResolvedRoot {
     pub plan: PhysicalPlan,
     pub pipeline: Option<PipelineEdge>,
+    pub scan_blooms: Vec<StageScanBloom>,
 }
 
 pub struct Build<'a> {
@@ -610,12 +663,15 @@ pub struct Build<'a> {
     local_ctes: bool,
 }
 
+pub type CompositeScanEdgeEntry = (usize, Vec<u32>, Vec<usize>);
+
 #[derive(Default)]
 pub struct StageDag {
     pub stages: Vec<StageSpec>,
     pub definitions: Vec<Definition>,
     pub local_ctes: Vec<PhysicalCteDef>,
     pub scan_edges: HashMap<usize, Vec<(usize, u32, usize, FilterKind)>>,
+    pub composite_scan_edges: HashMap<usize, Vec<CompositeScanEdgeEntry>>,
 }
 
 pub enum Definition {
@@ -770,7 +826,8 @@ impl StageDag {
                 }
             }
             PhysicalPlan::Scan { spec } => {
-                if let Some(edges) = self.scan_edges.remove(&super::stage_join::scan_id(spec)) {
+                let sid = super::stage_join::scan_id(spec);
+                if let Some(edges) = self.scan_edges.remove(&sid) {
                     for (stage, producer_slot, col, kind) in edges {
                         inputs.filter_edges.push(FilterEdge {
                             producer: stage,
@@ -778,6 +835,16 @@ impl StageDag {
                             scan: inputs.scans,
                             column: col,
                             kind,
+                        });
+                    }
+                }
+                if let Some(edges) = self.composite_scan_edges.remove(&sid) {
+                    for (stage, producer_slots, columns) in edges {
+                        inputs.composite_filter_edges.push(CompositeFilterEdge {
+                            producer: stage,
+                            producer_slots,
+                            scan: inputs.scans,
+                            columns,
                         });
                     }
                 }
@@ -863,6 +930,7 @@ impl StageDag {
                         false,
                         build,
                     )?;
+                    self.stages[stage].composite_key_slots = edge.composite_keys;
                     for target in edge.targets {
                         self.scan_edges.entry(target.scan_id).or_default().push((
                             stage,
@@ -871,11 +939,17 @@ impl StageDag {
                             target.kind,
                         ));
                     }
+                    for target in edge.composite_targets {
+                        self.composite_scan_edges
+                            .entry(target.scan_id)
+                            .or_default()
+                            .push((stage, target.producer_slots, target.columns));
+                    }
                     if edge.promote {
                         self.emit(
                             peer,
                             inputs,
-                            None,
+                            edge.peer_partition,
                             Vec::new(),
                             None,
                             Some(stage),
@@ -888,9 +962,13 @@ impl StageDag {
                         let left = &mut self.stages[stage];
                         let route =
                             fallback.route(&mut left.plan, build.tcp.expect("TCP filter edge"));
-                        if route.promote || !route.keys.is_empty() {
+                        if route.promote
+                            || !route.keys.is_empty()
+                            || !route.composite_keys.is_empty()
+                        {
                             let mut ordinal = 0;
                             let mut filters = Vec::new();
+                            let mut composite_filters = Vec::new();
                             left.plan.visit(&mut |p| {
                                 if let PhysicalPlan::Scan { spec } = p {
                                     let id = super::stage_join::scan_id(spec);
@@ -905,6 +983,18 @@ impl StageDag {
                                             }
                                         }),
                                     );
+                                    composite_filters.extend(
+                                        route
+                                            .composite_targets
+                                            .iter()
+                                            .filter(|t| t.scan_id == id)
+                                            .map(|t| CompositeFilterEdge {
+                                                producer: right,
+                                                producer_slots: t.producer_slots.clone(),
+                                                scan: ordinal,
+                                                columns: t.columns.clone(),
+                                            }),
+                                    );
                                     ordinal += 1;
                                 }
                             });
@@ -912,7 +1002,9 @@ impl StageDag {
                                 build: right,
                                 promote: route.promote,
                                 keys: route.keys,
+                                composite_keys: route.composite_keys,
                                 filters,
+                                composite_filters,
                             });
                         }
                     } else if let Some(witness) = witness {
@@ -1019,6 +1111,7 @@ impl StageDag {
             exchange,
             inputs,
             key_slots,
+            composite_key_slots: Vec::new(),
             track_null_key: false,
             observed_limit,
             promote_from,
@@ -1090,7 +1183,7 @@ impl StageDag {
             &HashMap::new(),
             MAX_CONCURRENT_STAGES,
             &|_, _| true,
-            &|mut stage, _| {
+            &|mut stage, _, _| {
                 crate::planner::build_side::prepare(&mut stage.plan, state.catalog);
                 layouts.check_fragment(
                     &mut stage.plan,
@@ -1127,7 +1220,9 @@ impl StageDag {
             return None;
         };
         let stage = &self.stages[*source];
-        if !inputs.filter_edges.is_empty() || matches!(stage.partitioning, Partitioning::Broadcast)
+        if !inputs.filter_edges.is_empty()
+            || !inputs.composite_filter_edges.is_empty()
+            || matches!(stage.partitioning, Partitioning::Broadcast)
         {
             return None;
         }
@@ -1344,11 +1439,11 @@ impl StageDag {
                             .filter_edges
                             .iter()
                             .filter_map(|edge| match &outputs[edge.producer] {
-                                Output::Filters(domains) => domains
+                                Output::Filters(domains, _) => domains
                                     .iter()
                                     .find(|(slot, _)| *slot == edge.producer_slot)
                                     .map(|(_, domain)| {
-                                        domain.attach_kind(
+                                        let _ = domain.attach_kind(
                                             &mut scan,
                                             edge.column,
                                             edge.kind,
@@ -1380,7 +1475,7 @@ impl StageDag {
                         PhysicalPlan::ExchangeSource { exchange_id, .. }
                             if !inline
                                 .get(exchange_id)
-                                .is_some_and(|&i| matches!(outputs[i], Output::Inline(_))) =>
+                                .is_some_and(|&i| matches!(outputs[i], Output::Inline(..))) =>
                         {
                             env.stages
                                 .completed_exchanges
@@ -1394,7 +1489,7 @@ impl StageDag {
                 };
                 rows.is_some_and(|rows| rows < limit)
             },
-            &|stage, publish| {
+            &|stage, enabled, scan_blooms| {
                 let mut plan = stage.plan;
                 if let Some((producer, witness)) = stage.witness {
                     // Retain the ordinary streaming join under a small configured
@@ -1424,7 +1519,7 @@ impl StageDag {
                     let eid = ids[i];
                     let limit = goose_ir::stats::effective_broadcast_threshold(
                         env.config.aqe_broadcast_join_threshold_bytes,
-                        env.memory_limit_bytes,
+                        env.effective_worker_memory_limit_bytes(),
                         env.worker_addrs.len(),
                     )
                     .min(env.replication_budget());
@@ -1469,7 +1564,7 @@ impl StageDag {
                     false
                 };
                 if promoted {
-                    return Ok(Output::Inline(plan));
+                    return Ok(Output::Inline(plan, scan_blooms));
                 }
                 let mut pipeline = stage.pipeline;
                 layouts.check(&mut plan, &mut pipeline, env)?;
@@ -1479,9 +1574,10 @@ impl StageDag {
                         plan,
                         partition: stage.partitioning,
                         exchange: stage.exchange,
+                        scan_blooms,
                     }));
                 }
-                let filter_keys: Vec<(u32, bool)> = if publish {
+                let filter_keys: Vec<(u32, bool)> = if enabled {
                     stage
                         .key_slots
                         .iter()
@@ -1490,17 +1586,27 @@ impl StageDag {
                 } else {
                     Vec::new()
                 };
-                let keys = Coordinator::run_and_record_exchange(
+                let composite_keys: Vec<Vec<u32>> = if enabled {
+                    stage.composite_key_slots
+                } else {
+                    Vec::new()
+                };
+                let (keys, composites) = Coordinator::run_and_record_exchange(
                     &plan,
                     stage.exchange,
                     stage.partitioning,
                     &filter_keys,
+                    &composite_keys,
                     stage.track_null_key,
                     pipeline,
+                    &scan_blooms,
                     env,
                 )?;
-                Ok(if !filter_keys.is_empty() {
-                    Output::Filters(keys.into_iter().map(|(s, k)| (s, k.into())).collect())
+                Ok(if !filter_keys.is_empty() || !composite_keys.is_empty() {
+                    Output::Filters(
+                        keys.into_iter().map(|(s, k)| (s, k.into())).collect(),
+                        composites.into_iter().map(|(s, k)| (s, k.into())).collect(),
+                    )
                 } else {
                     Output::Materialized
                 })
@@ -1512,7 +1618,7 @@ impl StageDag {
                 );
             },
         )?;
-        inputs.prepare(&mut root, &outputs, &inline, env.stages.catalog);
+        let scan_blooms = inputs.prepare(&mut root, &outputs, &inline, env.stages.catalog);
         let mut pipeline = outputs.into_iter().find_map(|out| match out {
             Output::Pipeline(edge) => Some(edge),
             _ => None,
@@ -1521,6 +1627,7 @@ impl StageDag {
         Ok(ResolvedRoot {
             plan: root,
             pipeline,
+            scan_blooms,
         })
     }
 }
@@ -1548,7 +1655,9 @@ impl StageScheduleMeta {
         downstream_depth: usize,
         catalog: &HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
     ) -> Self {
-        let has_filter_or_observe = !stage.key_slots.is_empty() || stage.observed_limit.is_some();
+        let has_filter_or_observe = !stage.key_slots.is_empty()
+            || !stage.composite_key_slots.is_empty()
+            || stage.observed_limit.is_some();
         let is_lightweight = has_filter_or_observe
             || matches!(
                 stage.partitioning,
@@ -1639,7 +1748,9 @@ impl StageDag {
         inline: &HashMap<u64, usize>,
         max_heavy: usize,
         observe: &impl Fn(&StageSpec, &[Output]) -> bool,
-        work: &(impl Fn(StageSpec, bool) -> Result<Output, DistributedError> + Sync),
+        work: &(
+             impl Fn(StageSpec, bool, Vec<StageScanBloom>) -> Result<Output, DistributedError> + Sync
+         ),
         abort: &(impl Fn() + Sync),
     ) -> Result<Vec<Output>, DistributedError> {
         if self.stages.is_empty() {
@@ -1652,6 +1763,13 @@ impl StageDag {
         for (i, stage) in self.stages.iter().enumerate() {
             let mut deps = stage.inputs.data.clone();
             deps.extend(stage.inputs.filter_edges.iter().map(|edge| edge.producer));
+            deps.extend(
+                stage
+                    .inputs
+                    .composite_filter_edges
+                    .iter()
+                    .map(|edge| edge.producer),
+            );
             deps.extend(stage.promote_from);
             deps.sort_unstable();
             deps.dedup();
@@ -1703,9 +1821,9 @@ impl StageDag {
             }
             recorded
         };
-        let execute = |stage, enabled| {
+        let execute = |stage, enabled, blooms| {
             state.check_aborted()?;
-            work(stage, enabled).map_err(fail)
+            work(stage, enabled, blooms).map_err(fail)
         };
         let result = std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel();
@@ -1717,7 +1835,7 @@ impl StageDag {
                                ready: &mut VecDeque<usize>| {
                 let early = output.is_none();
                 let released = trace.as_mut().map(|t| {
-                    if matches!(output, None | Some(Output::Inline(_))) {
+                    if matches!(output, None | Some(Output::Inline(..))) {
                         t.incoming[i]
                     } else {
                         t.dispatched |= 1 << i;
@@ -1761,8 +1879,11 @@ impl StageDag {
                                 .as_mut()
                                 .expect("right build awaits left decision");
                             build.key_slots = fallback.keys;
+                            build.composite_key_slots = fallback.composite_keys;
                             meta[fallback.build].has_filter_or_observe =
-                                !build.key_slots.is_empty() || build.observed_limit.is_some();
+                                !build.key_slots.is_empty()
+                                    || !build.composite_key_slots.is_empty()
+                                    || build.observed_limit.is_some();
                             meta[fallback.build].is_lightweight = meta[fallback.build]
                                 .has_filter_or_observe
                                 || matches!(
@@ -1771,8 +1892,13 @@ impl StageDag {
                                 );
                             stage.observed_limit = None;
                             stage.key_slots.clear();
+                            stage.composite_key_slots.clear();
                             stage.promote_from = fallback.promote.then_some(fallback.build);
                             stage.inputs.filter_edges.extend(fallback.filters);
+                            stage
+                                .inputs
+                                .composite_filter_edges
+                                .extend(fallback.composite_filters);
                             meta[i].has_filter_or_observe = false;
                             meta[i].is_lightweight = matches!(
                                 stage.partitioning,
@@ -1788,11 +1914,12 @@ impl StageDag {
                         };
                         stage.pipeline = Some(edge);
                     }
-                    stage
-                        .inputs
-                        .prepare(&mut stage.plan, &outputs, inline, state.catalog);
+                    let scan_blooms =
+                        stage
+                            .inputs
+                            .prepare(&mut stage.plan, &outputs, inline, state.catalog);
                     if ready.is_empty() && running == 0 {
-                        outputs[i] = execute(stage, enabled)?;
+                        outputs[i] = execute(stage, enabled, scan_blooms)?;
                         release(i, Some(&outputs[i]), None, &mut ready);
                         continue;
                     }
@@ -1801,7 +1928,7 @@ impl StageDag {
                     let execute = &execute;
                     spawn_rpc(scope, move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            execute(stage, enabled)
+                            execute(stage, enabled, scan_blooms)
                         }))
                         .unwrap_or_else(|_| {
                             Err(fail(DistributedError::internal("Stage task panicked")))
