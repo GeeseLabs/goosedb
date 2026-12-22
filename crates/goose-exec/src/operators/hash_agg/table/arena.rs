@@ -323,6 +323,7 @@ pub(in super::super) fn rebase(mut view: StringView, base: u32) -> StringView {
 pub(super) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
     debug_assert_eq!(len, b.len());
+    debug_assert!(len >= 8);
     if a.as_ptr() == b.as_ptr() {
         return true;
     }
@@ -408,7 +409,17 @@ pub fn store_str_view_with_base_paged(
     if input.is_inline() {
         input
     } else if let Some(base) = adopted_base {
-        rebase(input, base)
+        let (src_idx, _) = input.out_of_line_loc();
+        let dst_idx = src_idx.checked_add(base).expect("too many string buffers") as usize;
+        if arena
+            .buffers
+            .get(dst_idx)
+            .is_some_and(|dst| dst.identity_key() == buffers[src_idx as usize].identity_key())
+        {
+            rebase(input, base)
+        } else {
+            store_str_bytes_paged(input.as_bytes(buffers), arena, page_bytes)
+        }
     } else {
         if let Some((active, base)) = &arena.active_batch
             && std::ptr::eq(active.as_slice(), buffers)

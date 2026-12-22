@@ -179,6 +179,6 @@ fn flat_distinct_sums_accumulate_dedup_and_merge_across_numeric_types() {
     for v in [125, 250, 125, -75] {
         da.add(0, &ScalarValue::Decimal128(v, 10, 2));
     }
-    let dout = da.emit(0, 1, &spec_d).unwrap();
-    assert_eq!(dout.get_scalar(0), ScalarValue::Decimal128(300, 38, 2));
+    let dec_out = da.emit(0, 1, &spec_d).unwrap();
+    assert_eq!(dec_out.get_scalar(0), ScalarValue::Decimal128(300, 38, 2));
 }

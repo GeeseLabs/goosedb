@@ -707,8 +707,10 @@ fn flat_count_and_sum_distinct_match_oracle_and_spill_under_tight_memory() {
     ]));
 
     let mut expected_i32: BTreeMap<ScalarValue, BTreeSet<i32>> = BTreeMap::new();
+    let mut expected_i32_pos: BTreeMap<ScalarValue, BTreeSet<i32>> = BTreeMap::new();
     let mut expected_i64: BTreeMap<ScalarValue, BTreeSet<i64>> = BTreeMap::new();
     let mut expected_u64: BTreeMap<ScalarValue, BTreeSet<u64>> = BTreeMap::new();
+    let mut expected_f64: BTreeMap<ScalarValue, BTreeSet<u64>> = BTreeMap::new();
     let mut expected_dec: BTreeMap<ScalarValue, BTreeSet<i128>> = BTreeMap::new();
     let mut expected_str: BTreeMap<ScalarValue, BTreeSet<String>> = BTreeMap::new();
     let mut expected_bin: BTreeMap<ScalarValue, BTreeSet<Vec<u8>>> = BTreeMap::new();
@@ -735,6 +737,9 @@ fn flat_count_and_sum_distinct_match_oracle_and_spill_under_tight_memory() {
             } else {
                 let x = (d as i32) * 13 - 50;
                 expected_i32.entry(g_val.clone()).or_default().insert(x);
+                if x > 0 {
+                    expected_i32_pos.entry(g_val.clone()).or_default().insert(x);
+                }
                 ScalarValue::Int32(x)
             };
             let vi64 = if idx.is_multiple_of(11) {
@@ -753,12 +758,28 @@ fn flat_count_and_sum_distinct_match_oracle_and_spill_under_tight_memory() {
             };
             let vf64 = if idx.is_multiple_of(5) {
                 ScalarValue::Null(DataType::Float64)
-            } else if d == 0 {
-                ScalarValue::Float64(-0.0)
-            } else if d == 1 {
-                ScalarValue::Float64(0.0)
             } else {
-                ScalarValue::Float64((d as f64) * 2.0)
+                let val = if d == 0 {
+                    -0.0f64
+                } else if d == 1 {
+                    0.0f64
+                } else if d == 2 && matches!(g_val, ScalarValue::Int64(v) if v % 2 == 0) {
+                    f64::NAN
+                } else {
+                    (d as f64) * 2.0
+                };
+                let canon_bits = if val.is_nan() {
+                    f64::NAN.to_bits()
+                } else if val == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    val.to_bits()
+                };
+                expected_f64
+                    .entry(g_val.clone())
+                    .or_default()
+                    .insert(canon_bits);
+                ScalarValue::Float64(val)
             };
             let vdec = if idx.is_multiple_of(9) {
                 ScalarValue::Null(DataType::Decimal(12, 2))
@@ -884,6 +905,33 @@ fn flat_count_and_sum_distinct_match_oracle_and_spill_under_tight_memory() {
                 true,
                 DataType::Int64,
             ),
+            agg_expr(
+                AggFunc::Count,
+                col_ref(schema.field(4)),
+                true,
+                DataType::Int64,
+            ),
+            agg_expr(
+                AggFunc::Sum,
+                col_ref(schema.field(4)),
+                true,
+                DataType::Float64,
+            ),
+            Expr::Aggregate {
+                func: AggFunc::Count,
+                args: vec![col_ref(schema.field(1))],
+                order_by: vec![],
+                distinct: true,
+                filter: Some(Box::new(Expr::BinaryExpr {
+                    left: Box::new(col_ref(schema.field(1))),
+                    op: goose_ir::BinaryOp::Gt,
+                    right: Box::new(Expr::Literal(ScalarValue::Int32(0))),
+                    data_type: DataType::Boolean,
+                })),
+                data_type: DataType::Int64,
+                ignore_nulls: false,
+                limit: None,
+            },
         ],
         mode: HashAggMode::Single,
         schema: Schema::new(vec![
@@ -897,14 +945,19 @@ fn flat_count_and_sum_distinct_match_oracle_and_spill_under_tight_memory() {
             Field::new("cd_str", DataType::Int64, false),
             Field::new("cd_bin", DataType::Int64, false),
             Field::new("cd_bool", DataType::Int64, false),
+            Field::new("cd_f64", DataType::Int64, false),
+            Field::new("sd_f64", DataType::Float64, true),
+            Field::new("cd_i32_pos", DataType::Int64, false),
         ]),
     };
 
     let mut expected_rows = Vec::with_capacity(all_groups.len());
     for g in all_groups {
         let s32 = expected_i32.get(&g);
+        let s32_pos = expected_i32_pos.get(&g);
         let s64 = expected_i64.get(&g);
         let su64 = expected_u64.get(&g);
+        let sf64 = expected_f64.get(&g);
         let sdec = expected_dec.get(&g);
         let sstr = expected_str.get(&g);
         let sbin = expected_bin.get(&g);
@@ -932,6 +985,12 @@ fn flat_count_and_sum_distinct_match_oracle_and_spill_under_tight_memory() {
             ScalarValue::Int64(sstr.map_or(0, BTreeSet::len) as i64),
             ScalarValue::Int64(sbin.map_or(0, BTreeSet::len) as i64),
             ScalarValue::Int64(sbool.map_or(0, BTreeSet::len) as i64),
+            ScalarValue::Int64(sf64.map_or(0, BTreeSet::len) as i64),
+            sf64.filter(|s| !s.is_empty())
+                .map_or(ScalarValue::Null(DataType::Float64), |s| {
+                    ScalarValue::Float64(s.iter().map(|&bits| f64::from_bits(bits)).sum())
+                }),
+            ScalarValue::Int64(s32_pos.map_or(0, BTreeSet::len) as i64),
         ]);
     }
     expected_rows.sort();

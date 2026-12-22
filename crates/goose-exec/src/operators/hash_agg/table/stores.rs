@@ -618,6 +618,7 @@ impl RowKeyStore {
 
     pub fn prepare_batch_readers(&mut self, readers: &[KeyColReader<'_>], headroom: usize) {
         if self.packed.is_some() && self.row_store.is_empty() {
+            self.row_store.clear_adopted_bases();
             for (col, reader) in self.key_cols.iter_mut().zip(readers) {
                 if let (StoredKeyCol::Bytes { arena, .. }, KeyColReader::Utf8 { buffers, .. }) =
                     (col, reader)
@@ -734,10 +735,10 @@ impl GroupKeyStore for RowKeyStore {
         let use_row_mode = (self_groups > 0 && self.row_store.len() == self_groups)
             || (other_groups > 0 && other.row_store.len() == other_groups);
         if use_row_mode {
+            self.packed = None;
             if self_groups > 0 && self.row_store.len() < self_groups {
                 self.row_store
                     .backfill_from_key_cols(&mut self.key_cols, self_groups);
-                self.packed = None;
             }
             if other_groups > 0 && other.row_store.len() < other_groups {
                 other

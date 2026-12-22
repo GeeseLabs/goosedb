@@ -470,6 +470,14 @@ fn var_col_eq_reader(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AdoptedBase {
+    arc_ptr: usize,
+    slice_ptr: usize,
+    len: usize,
+    base: u32,
+}
+
 /// Paged row-major store for multi-column and variable-length grouping keys.
 pub struct RowTupleStore {
     pub(super) layout: RowTupleLayout,
@@ -477,7 +485,7 @@ pub struct RowTupleStore {
     pub(super) len: usize,
     pub(super) col_has_null: Vec<bool>,
     pub var_arena: StringArena,
-    adopted_bases: Vec<Option<u32>>,
+    adopted_bases: Vec<Option<AdoptedBase>>,
 }
 
 impl RowTupleStore {
@@ -539,7 +547,12 @@ impl RowTupleStore {
             .saturating_add(page_bytes)
             .saturating_add(self.var_arena.allocated_bytes(slabs))
             .saturating_add(self.col_has_null.capacity())
-            .saturating_add(self.adopted_bases.capacity() * size_of::<Option<u32>>())
+            .saturating_add(self.adopted_bases.capacity() * size_of::<Option<AdoptedBase>>())
+    }
+
+    #[inline]
+    pub(super) fn clear_adopted_bases(&mut self) {
+        self.adopted_bases.fill(None);
     }
 
     pub(super) fn reserve(&mut self, extra: usize) {
@@ -611,9 +624,15 @@ impl RowTupleStore {
         }
         for (i, reader) in readers.iter().enumerate() {
             self.adopted_bases[i] = match reader {
-                KeyColReader::Utf8 { buffers, .. } => {
-                    self.var_arena.prepare_shared_input(buffers, headroom)
-                }
+                KeyColReader::Utf8 { buffers, .. } => self
+                    .var_arena
+                    .prepare_shared_input(buffers, headroom)
+                    .map(|base| AdoptedBase {
+                        arc_ptr: Arc::as_ptr(buffers) as usize,
+                        slice_ptr: buffers.as_slice().as_ptr() as usize,
+                        len: buffers.len(),
+                        base,
+                    }),
                 _ => None,
             };
         }
@@ -874,21 +893,28 @@ impl RowTupleStore {
             var_views_spill.reserve(num_vars);
         }
         for (vi, &col) in self.layout.var_cols.iter().enumerate() {
-            let adopted = self.adopted_bases[col];
             let view = match &readers[col] {
                 KeyColReader::Utf8 {
                     views,
                     buffers,
                     nulls,
-                } => nulls.is_none_or(|b| b.is_set(row)).then(|| {
-                    store_str_view_with_base_paged(
-                        views[row],
-                        buffers.as_slice(),
-                        adopted,
-                        &mut self.var_arena,
-                        VAR_PAGE_BYTES,
-                    )
-                }),
+                } => {
+                    let adopted = self.adopted_bases[col].and_then(|ab| {
+                        (ab.arc_ptr == Arc::as_ptr(buffers) as usize
+                            && ab.slice_ptr == buffers.as_slice().as_ptr() as usize
+                            && ab.len == buffers.len())
+                        .then_some(ab.base)
+                    });
+                    nulls.is_none_or(|b| b.is_set(row)).then(|| {
+                        store_str_view_with_base_paged(
+                            views[row],
+                            buffers.as_slice(),
+                            adopted,
+                            &mut self.var_arena,
+                            VAR_PAGE_BYTES,
+                        )
+                    })
+                }
                 KeyColReader::Variant {
                     slices,
                     arena,
@@ -998,9 +1024,9 @@ impl RowTupleStore {
                     return false;
                 }
             } else {
-                let ba = stored_view_bytes(&sa, &self.var_arena);
-                let bb = stored_view_bytes(&sb, &other.var_arena);
-                if !eq_bytes_fast(ba, bb) {
+                let bytes_a = stored_view_bytes(&sa, &self.var_arena);
+                let bytes_b = stored_view_bytes(&sb, &other.var_arena);
+                if !eq_bytes_fast(bytes_a, bytes_b) {
                     return false;
                 }
             }
@@ -1046,6 +1072,7 @@ impl RowTupleStore {
     /// Backfills `RowTupleStore` from columnar `key_cols` when a table transitions from
     /// packed fixed-width mode into general row-major mode.
     pub(super) fn backfill_from_key_cols(&mut self, key_cols: &mut [StoredKeyCol], count: usize) {
+        self.adopted_bases.fill(None);
         if self.len >= count {
             return;
         }
