@@ -245,6 +245,24 @@ fn tuple_store_build_side_dictionary_encoding_recovers_and_matches_oracle() {
             && profile_contains(root, "dictionary group key=p_type"),
         "expected build-side dictionary encoding on TupleContainer build (`p_brand`, `p_type`), got profile:\n{root:#?}"
     );
+
+    // Tight bounded pool guard: enough memory to hold the TupleContainer build + HashAgg, but
+    // not enough for the transient peak of materializing TupleContainer back to columnar
+    // `build_batch`. Must cleanly decline materialization (no OOM) and match oracle exactly.
+    let cfg_tight = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_memory_limit_bytes(Some(2_200_000));
+    let (tight_got, tight_prof) = coord.execute_plan(&plan, &cfg_tight, &cat).unwrap();
+    assert_eq!(
+        collect_sorted_rows(&agg_schema, &tight_got),
+        collect_sorted_rows(&agg_schema, &oracle),
+        "tight memory pool must decline TupleContainer materialization cleanly and match oracle"
+    );
+    let tight_root = tight_prof.root.as_ref().expect("tight profile root");
+    assert!(
+        !profile_contains(tight_root, "dictionary group key=p_brand"),
+        "tight memory pool must not bypass peak reservation to materialize TupleContainer:\n{tight_root:#?}"
+    );
 }
 
 #[test]
@@ -891,7 +909,7 @@ fn work_lease_mode_a_stripe_listing_below_threshold_skips_mode_b() {
         input: Box::new(PhysicalPlan::Exchange {
             input: Box::new(PhysicalPlan::HashAgg {
                 input: Box::new(PhysicalPlan::Scan {
-                    spec: TableScanSpec::new("stripes", schema),
+                    spec: TableScanSpec::new("stripes", schema.clone()),
                 }),
                 group_exprs: Vec::new(),
                 aggr_exprs: vec![count_star()],
@@ -928,6 +946,89 @@ fn work_lease_mode_a_stripe_listing_below_threshold_skips_mode_b() {
         mode_b_calls.load(Ordering::Relaxed),
         0,
         "coordinator must skip Mode B plan_morsels_for_drivers when Mode A already listed <= threshold stripes"
+    );
+
+    // Tighter threshold where Bloom-pruned sub-stripe splitting (`min(6, 7) + 8 = 14 > 10`) can
+    // exceed `threshold` MUST still allow Mode B to inspect morsels.
+    let mut cfg_tight_threshold = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: vec![w1.addr(), w2.addr()],
+        });
+    cfg_tight_threshold.dynamic_work_lease_threshold = 10;
+    let (tight_batches, _) = coord
+        .execute_plan(&plan, &cfg_tight_threshold, &cat)
+        .unwrap();
+    assert_eq!(
+        collect_sorted_rows(&agg_schema, &tight_batches),
+        vec![vec![ScalarValue::Int64(1_200)]],
+        "stripe scan count mismatch under tight work-lease threshold"
+    );
+    assert!(
+        mode_b_calls.load(Ordering::Relaxed) >= 1,
+        "coordinator must allow Mode B when sub-stripe split bound exceeds threshold"
+    );
+
+    // Local multi-file Parquet (`4` files <= threshold `8`, each with 4 row groups -> 16 morsels
+    // > threshold `8`) must NOT early-return in Mode A so Mode B row-group leasing stays active.
+    let mut pq_paths = Vec::new();
+    for file_idx in 0..4i64 {
+        let mut file_batches = Vec::new();
+        for rg in 0..4i64 {
+            let base = (file_idx * 4 + rg) * 64;
+            let rg_rows: Vec<Vec<ScalarValue>> = (0..64i64)
+                .map(|j| vec![ScalarValue::Int64(base + j), ScalarValue::Int64(1)])
+                .collect();
+            file_batches.push(batch_from_rows(&schema, &rg_rows));
+        }
+        let p = dir.path().join(format!("multi_rg_{file_idx}.parquet"));
+        goose_io::write_parquet_file(&p, &schema, &file_batches, 64).unwrap();
+        pq_paths.push(p);
+    }
+    let pq_mode_b_calls = Arc::new(AtomicUsize::new(0));
+    let pq_wrapped: Arc<dyn TableSource> = Arc::new(CountingStripeTable {
+        inner: Arc::new(goose_io::ParquetTableSource::open("pq_multi", pq_paths).unwrap()),
+        mode_b_calls: Arc::clone(&pq_mode_b_calls),
+    });
+    cat.insert("pq_multi".into(), pq_wrapped);
+    let pq_plan = PhysicalPlan::HashAgg {
+        input: Box::new(PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::HashAgg {
+                input: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("pq_multi", schema),
+                }),
+                group_exprs: Vec::new(),
+                aggr_exprs: vec![count_star()],
+                default_groups: Vec::new(),
+                default_key_positions: Vec::new(),
+                schema: agg_schema.clone(),
+                mode: HashAggMode::Partial,
+            }),
+            partitioning: Partitioning::Single,
+        }),
+        group_exprs: Vec::new(),
+        aggr_exprs: vec![count_star()],
+        default_groups: Vec::new(),
+        default_key_positions: Vec::new(),
+        schema: agg_schema.clone(),
+        mode: HashAggMode::Final,
+    };
+    let mut cfg_pq = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_morsel_size(64)
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: vec![w1.addr(), w2.addr()],
+        });
+    cfg_pq.dynamic_work_lease_threshold = 8;
+    let (pq_batches, _) = coord.execute_plan(&pq_plan, &cfg_pq, &cat).unwrap();
+    assert_eq!(
+        collect_sorted_rows(&agg_schema, &pq_batches),
+        vec![vec![ScalarValue::Int64(1_024)]],
+        "local multi-file Parquet count mismatch"
+    );
+    assert!(
+        pq_mode_b_calls.load(Ordering::Relaxed) >= 1,
+        "local multi-file Parquet (<= threshold files, > threshold row groups) must still enter Mode B"
     );
 
     w1.stop();

@@ -3195,22 +3195,20 @@ fn maybe_build_stage_work_lease(
             None
         },
     );
-    if mode_a_listed && listed_files.len() <= threshold {
-        // When Mode A already enumerated fine-grained stripes and even worst-case sub-stripe
-        // page splitting (`listed + 2 * target_drivers` when `listed < 2 * target_drivers`,
-        // or `listed` otherwise) cannot exceed `threshold`, skip Mode B so the coordinator
-        // does not synchronously rescan every stripe and probe Bloom filters only to decline
-        // leasing again. Multi-file listings (`> 1`) also skip Mode B, while a single
-        // multi-row-group local file still falls through to Mode B for row-group leasing.
+    if mode_a_listed && mode_a_stripe_level && listed_files.len() <= threshold {
+        // When Mode A already enumerated fine-grained stripes, conservatively bound the worst-case
+        // morsel count Mode B could produce even if Bloom pruning reduces surviving stripes below
+        // `target_morsels = 2 * target_drivers` and triggers sub-stripe page splitting. Skip Mode B
+        // only when that worst-case bound cannot exceed `threshold`, while keeping local multi-file
+        // Parquet/Iceberg scans on Mode B so multi-row-group files can still lease row groups.
+        let listed = listed_files.len();
         let target_morsels = target_drivers.saturating_mul(2);
-        let max_stripe_morsels = if listed_files.len() >= target_morsels {
-            listed_files.len()
-        } else {
-            listed_files.len().saturating_add(target_morsels)
-        };
-        if (mode_a_stripe_level && max_stripe_morsels <= threshold)
-            || (!mode_a_stripe_level && listed_files.len() > 1)
-        {
+        let max_stripe_morsels = listed.max(
+            listed
+                .min(target_morsels.saturating_sub(1))
+                .saturating_add(target_morsels),
+        );
+        if max_stripe_morsels <= threshold {
             return None;
         }
     }

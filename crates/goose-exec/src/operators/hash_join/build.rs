@@ -2143,8 +2143,9 @@ impl HashJoinTable {
     }
 
     /// Converts a `TupleContainer`-backed build table into columnar `build_batch` storage and
-    /// clears `tuple_store`, preserving reservation accounting. Returns `false` if materialization
-    /// is declined (e.g. row count exceeds `u32::MAX` or memory pool budget would be exceeded).
+    /// clears `tuple_store`, reserving the transient peak before allocation and reconciling to
+    /// steady-state `new_payload` afterwards. Returns `false` if materialization is declined
+    /// (e.g. row count exceeds `u32::MAX` or memory pool budget would be exceeded).
     pub(crate) fn materialize_tuple_store_to_batch(&mut self) -> bool {
         let Some(tc) = self.tuple_store.as_ref() else {
             return true;
@@ -2153,27 +2154,52 @@ impl HashJoinTable {
         let Ok(n_u32) = u32::try_from(n) else {
             return false;
         };
-        let slots: Vec<usize> = (0..self.build_batch.columns.len()).collect();
+        let ncols = self.build_batch.columns.len();
+        let old_payload = tc.approx_memory_bytes();
+        // Reserve the fresh transient peak before allocating `row_ids` and `gather_columns` while
+        // `tuple_store` is still live. Under `share_slabs = true`, `Utf8`/`Binary` share
+        // `var_buffers` via `Arc`, while fixed/view buffers, per-column null bitmaps, and any
+        // `Variant` payloads are freshly allocated.
+        let fixed_est = tc.layout.fixed_bytes(n);
+        let null_bitmap_est = ncols.saturating_mul(n.div_ceil(8));
+        let variant_est = if tc.layout.has_variant_cols {
+            old_payload.saturating_sub(fixed_est)
+        } else {
+            0
+        };
+        let transient_peak = n
+            .saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(fixed_est)
+            .saturating_add(null_bitmap_est)
+            .saturating_add(variant_est);
+        if self._reservation.try_grow(transient_peak).is_err() {
+            return false;
+        }
+        let slots: Vec<usize> = (0..ncols).collect();
         let row_ids: Vec<u32> = (0..n_u32).collect();
         let cols = tc.gather_columns(&slots, &row_ids, false, true);
+        drop(row_ids);
         let Ok(new_batch) = RowVector::new_with_rows(Arc::clone(&self.build_batch.schema), cols, n)
         else {
+            self._reservation.shrink(transient_peak);
             return false;
         };
-        let old_payload = tc.approx_memory_bytes();
         let new_payload = new_batch.approx_memory_bytes();
-        if new_payload > old_payload
+        let held_delta = old_payload.saturating_add(transient_peak);
+        if new_payload > held_delta
             && self
                 ._reservation
-                .try_grow(new_payload - old_payload)
+                .try_grow(new_payload - held_delta)
                 .is_err()
         {
+            drop(new_batch);
+            self._reservation.shrink(transient_peak);
             return false;
         }
         self.build_batch = new_batch;
         self.tuple_store = None;
-        if old_payload > new_payload {
-            self._reservation.shrink(old_payload - new_payload);
+        if held_delta > new_payload {
+            self._reservation.shrink(held_delta - new_payload);
         }
         true
     }
