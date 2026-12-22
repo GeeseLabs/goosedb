@@ -672,6 +672,101 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
         oom_prof.aqe
     );
 
+    // Part D (P1 `Estimate::Upper` guard): Even when the right scan reports
+    // `distinct_estimate == Estimate::Upper { limit: rows }` (as standard Parquet / multi-stripe
+    // `.goose` do for skewed integer columns whose `max - min + 1 >= rows`), `is_unique_on_keys`
+    // MUST NOT treat `Estimate::Upper` as a proven unique key to shrink `worst_case_rows` down
+    // to `left` (20 rows) and bypass AQE into static Broadcast.
+    struct UpperNdvTableSource {
+        inner: MemoryTableSource,
+        rows: u64,
+        upper_ndv_col: &'static str,
+    }
+    impl TableSource for UpperNdvTableSource {
+        fn encode_stage_source(&self, filters: &[Expr]) -> exn::Result<Option<Vec<u8>>, IoError> {
+            self.inner.encode_stage_source(filters)
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+        fn estimated_row_count(&self) -> Option<Estimate<u64>> {
+            Some(Estimate::Exact {
+                value: self.rows,
+                source: Provenance::Catalog,
+            })
+        }
+        fn row_count_upper_bound(&self) -> Option<u64> {
+            Some(self.rows)
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn column_stats(&self, column: &str) -> Option<ColumnStatistics> {
+            if column == self.upper_ndv_col {
+                Some(ColumnStatistics {
+                    null_count: Some(0),
+                    distinct_count: Some(Estimate::Upper {
+                        limit: self.rows,
+                        source: Provenance::Catalog,
+                    }),
+                    ..Default::default()
+                })
+            } else {
+                self.inner.column_stats(column)
+            }
+        }
+        fn as_any(&self) -> &dyn Any {
+            &self.inner
+        }
+        fn plan_morsels(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            batch_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+            self.inner.plan_morsels(projection, filters, batch_size)
+        }
+        fn read_morsel(
+            &self,
+            morsel: &IoMorsel,
+            batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, IoError> {
+            self.inner.read_morsel(morsel, batch_size)
+        }
+    }
+
+    let upper_right_schema = Schema::new(vec![
+        Field::new("brk", DataType::Int64, false),
+        Field::new("brv", DataType::Int64, false),
+        Field::new("brpad", DataType::Utf8, false),
+    ]);
+    cat.insert(
+        "big_right".into(),
+        Arc::new(UpperNdvTableSource {
+            inner: MemoryTableSource::new(
+                "big_right",
+                upper_right_schema.clone(),
+                vec![batch_from_rows(&upper_right_schema, &big_right_rows)],
+            ),
+            rows: big_right_rows.len() as u64,
+            upper_ndv_col: "brk",
+        }),
+    );
+    let (upper_db, upper_prof) = coord.execute_plan(&oom_dist, &cfg_mid, &cat).unwrap();
+    assert_eq!(
+        collect_sorted_rows(&oom_out_schema, &upper_db),
+        collect_sorted_rows(&oom_out_schema, &oom_lb),
+        "Estimate::Upper low-confidence Broadcast guard parity mismatch"
+    );
+    assert!(
+        upper_prof.aqe.broadcast_declines >= 1,
+        "Estimate::Upper NDV must NOT be treated as proven uniqueness to bypass low-confidence AQE guard, got {:?}",
+        upper_prof.aqe
+    );
+
     w1.stop();
     w2.stop();
 }

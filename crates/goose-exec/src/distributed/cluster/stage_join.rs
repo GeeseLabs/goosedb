@@ -325,12 +325,16 @@ fn is_unique_on_keys(
         }
         P::HashAgg {
             group_exprs,
+            default_groups,
             mode:
                 crate::operators::hash_agg::HashAggMode::Single
                 | crate::operators::hash_agg::HashAggMode::Final,
             schema,
             ..
         } => {
+            if !default_groups.is_empty() {
+                return false;
+            }
             if group_exprs.is_empty() {
                 return true;
             }
@@ -349,7 +353,7 @@ fn is_unique_on_keys(
             })
         }
         P::Scan { spec } => {
-            if keys.len() != 1 || null_equals_null.first().copied().unwrap_or(true) {
+            if keys.len() != 1 || null_equals_null.first().copied().unwrap_or(false) {
                 return false;
             }
             let Some(col_name) = crate::planner::cardinality::bare(&keys[0]) else {
@@ -359,12 +363,14 @@ fn is_unique_on_keys(
                 return false;
             };
             let Some(rows) = table
-                .estimated_row_count()
-                .map(goose_ir::stats::Estimate::costing_value)
+                .row_count_upper_bound()
+                .or_else(|| table.estimated_row_count()?.upper_bound())
             else {
                 return false;
             };
-            let Some(ndv) = table.estimated_distinct_count(col_name) else {
+            let Some(goose_ir::stats::Estimate::Exact { value: ndv, .. }) =
+                table.distinct_estimate(col_name)
+            else {
                 return false;
             };
             rows > 0 && ndv >= rows
@@ -419,10 +425,12 @@ fn worst_case_rows(
     catalog: &std::collections::HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
 ) -> Option<u64> {
     match plan {
-        P::Scan { spec } => catalog
-            .get(&spec.table_name)?
-            .estimated_row_count()
-            .map(goose_ir::stats::Estimate::costing_value),
+        P::Scan { spec } => {
+            let table = catalog.get(&spec.table_name)?;
+            table
+                .row_count_upper_bound()
+                .or_else(|| table.estimated_row_count()?.upper_bound())
+        }
         P::Values { rows, .. } => Some(rows.len() as u64),
         P::EmptyRelation {
             produce_one_row, ..
