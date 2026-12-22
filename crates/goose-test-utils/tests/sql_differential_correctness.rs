@@ -829,10 +829,10 @@ fn positional_set_operations_spill_and_preserve_multiplicities() {
             input: Box::new(plans[0].clone()),
             partial,
         };
-        let (out, profile) = execute_physical_plan(&plan, &ctx).unwrap();
-        assert!(profile.spilled_bytes > 0);
+        let mut out = execute_physical_plan_stream(&plan, &ctx).unwrap();
         let mut keys = vec![0; 4096];
-        for batch in out {
+        for batch in out.by_ref() {
+            let batch = batch.unwrap();
             assert_eq!(*batch.schema, schema);
             for i in 0..batch.num_rows {
                 let [ScalarValue::Int64(prefix), ScalarValue::Int64(key)] = batch.get_row(i)[..]
@@ -843,6 +843,7 @@ fn positional_set_operations_spill_and_preserve_multiplicities() {
                 keys[key as usize] += 1;
             }
         }
+        assert!(out.profile().unwrap().spilled_bytes > 0);
         assert!(keys.iter().all(|&count| count == 1));
     }
     let empty = Schema::new(vec![]);
