@@ -593,3 +593,148 @@ func TestTruncatedNDJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestTypedParamsAndUnsupportedRejection(t *testing.T) {
+	var received map[string]any
+	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Params map[string]any `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		received = body.Params
+		io.WriteString(w, `{"job_id":"job_typed","state":"SUCCEEDED"}`)
+	}))
+	ts := time.Date(2026, 3, 15, 12, 30, 0, 123456000, time.UTC)
+	_, err := c.Submit(context.Background(), "SELECT 1", WithParams(map[string]any{
+		"bin":   []byte{0xde, 0xad, 0xbe, 0xef},
+		"empty": []byte{},
+		"f64":   float64(2),
+		"f32":   float32(1.5),
+		"nan":   math.NaN(),
+		"inf":   math.Inf(1),
+		"ninf":  math.Inf(-1),
+		"ts":    ts,
+		"date":  TypedParam{Type: "DATE", Value: "2026-03-15"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkTyped := func(key, wantType string, wantVal any) {
+		t.Helper()
+		obj, ok := received[key].(map[string]any)
+		if !ok || obj["type"] != wantType || obj["value"] != wantVal {
+			t.Fatalf("param %q = %#v, want {type:%q value:%#v}", key, received[key], wantType, wantVal)
+		}
+	}
+	checkTyped("bin", "BINARY", "deadbeef")
+	checkTyped("empty", "BINARY", "")
+	checkTyped("f64", "DOUBLE", "2")
+	checkTyped("f32", "FLOAT", "1.5")
+	checkTyped("nan", "DOUBLE", "NaN")
+	checkTyped("inf", "DOUBLE", "Infinity")
+	checkTyped("ninf", "DOUBLE", "-Infinity")
+	checkTyped("ts", "TIMESTAMPTZ", "2026-03-15T12:30:00.123456Z")
+	checkTyped("date", "DATE", "2026-03-15")
+
+	for name, bad := range map[string]any{
+		"int slice": []int{1, 2},
+		"struct":    struct{ X int }{X: 1},
+		"map":       map[string]int{"a": 1},
+		"emptytype": TypedParam{Type: "", Value: "x"},
+	} {
+		if _, err := c.Submit(context.Background(), "SELECT $x", WithParams(map[string]any{"x": bad})); err == nil {
+			t.Fatalf("expected error for unsupported param %s", name)
+		}
+	}
+}
+
+func TestErrorEnvelopeHintSuggestionsAndNextAction(t *testing.T) {
+	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			SQL string `json:"sql"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.SQL == "http_err" {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":{"code":"invalid_sql","message":"Column 'foo' not found","hint":"Did you mean 'bar'?","suggestions":["bar","baz"],"next_action":"check_schema","retryable":false}}`)
+			return
+		}
+		io.WriteString(w, `{"job_id":"job_err","state":"FAILED","error_code":"invalid_sql","error":"Column 'foo' not found","error_envelope":{"code":"invalid_sql","message":"Column 'foo' not found","hint":"Did you mean 'bar'?","suggestions":["bar"],"next_action":"check_schema"}}`)
+	}))
+	_, err := c.Submit(context.Background(), "http_err")
+	var httpErr *Error
+	if !errors.As(err, &httpErr) || httpErr.Hint != "Did you mean 'bar'?" || len(httpErr.Suggestions) != 2 || httpErr.NextAction != "check_schema" {
+		t.Fatalf("unexpected HTTP error fields: %#v", httpErr)
+	}
+	_, err = c.Query(context.Background(), "job_err")
+	var jobErr *JobError
+	if !errors.As(err, &jobErr) || jobErr.Hint != "Did you mean 'bar'?" || len(jobErr.Suggestions) != 1 || jobErr.Suggestions[0] != "bar" || jobErr.NextAction != "check_schema" {
+		t.Fatalf("unexpected JobError fields: %#v", jobErr)
+	}
+}
+
+func TestLiveNDJSONStreamAndFallback(t *testing.T) {
+	var resultAttempts atomic.Int32
+	var statusPolls atomic.Int32
+	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var body struct {
+				SQL        string `json:"sql"`
+				ResultMode string `json:"result_mode"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.SQL == "ddl" && body.ResultMode == "stream" {
+				w.WriteHeader(http.StatusBadRequest)
+				io.WriteString(w, `{"error":{"code":"invalid_sql","message":"stream result_mode requires a single read-only statement","retryable":false}}`)
+				return
+			}
+			if body.SQL == "ddl" {
+				io.WriteString(w, `{"job_id":"job_ddl","state":"SUCCEEDED","schema":[]}`)
+				return
+			}
+			if body.ResultMode != "stream" {
+				t.Errorf("expected result_mode=stream, got %q", body.ResultMode)
+			}
+			io.WriteString(w, `{"job_id":"job_stream","state":"RUNNING","schema":[]}`)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/results") {
+			if resultAttempts.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusAccepted)
+				io.WriteString(w, `{"job_id":"job_stream","state":"RUNNING","schema":[{"name":"n","data_type":"INT64"}]}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			fmt.Fprintln(w, `{"n":10}`)
+			fmt.Fprintln(w, `{"n":20}`)
+			return
+		}
+		statusPolls.Add(1)
+		io.WriteString(w, `{"job_id":"job_stream","state":"SUCCEEDED"}`)
+	}))
+
+	rows, err := c.QueryStream(context.Background(), "SELECT n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := collect(t, rows)
+	if rows.Err() != nil || len(got) != 2 || got[0]["n"] != int64(10) || got[1]["n"] != int64(20) {
+		t.Fatalf("unexpected streamed rows: %#v err=%v", got, rows.Err())
+	}
+	if statusPolls.Load() != 0 {
+		t.Fatalf("live stream must not call job.Wait() status poll first, got %d polls", statusPolls.Load())
+	}
+
+	// Non-read-only statement falls back automatically from result_mode="stream".
+	ddlRows, err := c.QueryStream(context.Background(), "ddl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = collect(t, ddlRows)
+	if ddlRows.Err() != nil {
+		t.Fatal(ddlRows.Err())
+	}
+}

@@ -361,3 +361,128 @@ test("resuming after a failed poll restores job cancellation", async () => {
   ac.abort();
   assert.equal(deletes, 1);
 });
+
+test("encodes Uint8Array and Date as typed params and rejects invalid Date", async t => {
+  let received: Record<string, unknown> = {};
+  const client = await serve(t, async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    received = JSON.parse(body).params;
+    res.end(record([]));
+  });
+  const ts = new Date("2026-03-15T12:30:00.123Z");
+  await client.submit("SELECT $b, $ts, $d", {
+    params: {
+      b: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+      ts,
+      d: {type: "DATE", value: "2026-03-15"},
+    },
+  });
+  assert.deepEqual(received, {
+    b: {type: "BINARY", value: "deadbeef"},
+    ts: {type: "TIMESTAMPTZ", value: "2026-03-15T12:30:00.123Z"},
+    d: {type: "DATE", value: "2026-03-15"},
+  });
+  await assert.rejects(client.submit("SELECT $d", {params: {d: new Date("invalid")}}), RangeError);
+});
+
+test("propagates hint, suggestions, and nextAction on HTTP and Job errors", async t => {
+  const client = await serve(t, async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const {sql} = JSON.parse(body) as {sql: string};
+    if (sql === "http_err") {
+      res.writeHead(400).end(JSON.stringify({
+        error: {
+          code: "invalid_sql",
+          message: "Column 'foo' not found",
+          hint: "Did you mean 'bar'?",
+          suggestions: ["bar", "baz"],
+          next_action: "check_schema",
+          retryable: false,
+        },
+      }));
+      return;
+    }
+    res.end(JSON.stringify({
+      job_id: "job_err",
+      state: "FAILED",
+      error_code: "invalid_sql",
+      error: "Column 'foo' not found",
+      error_envelope: {
+        code: "invalid_sql",
+        message: "Column 'foo' not found",
+        hint: "Did you mean 'bar'?",
+        suggestions: ["bar"],
+        next_action: "check_schema",
+      },
+      progress: {},
+      schema: [],
+    }));
+  });
+  await assert.rejects(client.submit("http_err"), (err: unknown) => {
+    assert.ok(err instanceof GooseHttpError);
+    assert.equal(err.hint, "Did you mean 'bar'?");
+    assert.deepEqual(err.suggestions, ["bar", "baz"]);
+    assert.equal(err.nextAction, "check_schema");
+    return true;
+  });
+  await assert.rejects(client.query("job_err"), (err: unknown) => {
+    assert.ok(err instanceof GooseJobError);
+    assert.equal(err.hint, "Did you mean 'bar'?");
+    assert.deepEqual(err.suggestions, ["bar"]);
+    assert.equal(err.nextAction, "check_schema");
+    return true;
+  });
+});
+
+test("streams live NDJSON via resultMode='stream' without waiting for completion and falls back on DDL", async t => {
+  let resultAttempts = 0;
+  let statusPolls = 0;
+  const client = await serve(t, async (req, res) => {
+    if (req.method === "POST") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const parsed = JSON.parse(body) as {sql: string; result_mode?: string};
+      if (parsed.sql === "ddl" && parsed.result_mode === "stream") {
+        res.writeHead(400).end(JSON.stringify({
+          error: {code: "invalid_sql", message: "stream result_mode requires a single read-only statement", retryable: false},
+        }));
+        return;
+      }
+      if (parsed.sql === "ddl") {
+        res.end(JSON.stringify({job_id: "job_ddl", state: "SUCCEEDED", progress: {}, schema: []}));
+        return;
+      }
+      assert.equal(parsed.result_mode, "stream");
+      res.end(record([], "RUNNING"));
+      return;
+    }
+    if (req.url === "/api/v1/jobs/job_ddl/results") {
+      res.writeHead(200, {"Content-Type": "application/x-ndjson"});
+      res.end();
+      return;
+    }
+    if (req.url!.startsWith("/api/v1/jobs/job_5/results")) {
+      if (++resultAttempts === 1) {
+        res.writeHead(202, {"Content-Type": "application/json"});
+        res.end(record([{name: "n", data_type: "INT64"}], "RUNNING"));
+        return;
+      }
+      res.writeHead(200, {"Content-Type": "application/x-ndjson"});
+      res.end('{"n":10}\n{"n":20}\n');
+      return;
+    }
+    statusPolls++;
+    res.end(record([]));
+  });
+  const rows: unknown[] = [];
+  for await (const row of client.queryStream("SELECT n")) rows.push(row);
+  assert.deepEqual(rows, [{n: 10n}, {n: 20n}]);
+  assert.equal(statusPolls, 0);
+
+  // Non-read-only statement falls back automatically.
+  const ddlRows: unknown[] = [];
+  for await (const row of client.queryStream("ddl")) ddlRows.push(row);
+  assert.deepEqual(ddlRows, []);
+});

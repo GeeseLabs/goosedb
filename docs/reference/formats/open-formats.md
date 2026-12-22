@@ -83,14 +83,14 @@ WITH (FORMAT_VERSION = 3, COMPRESSION = 'snappy');
 Local scan drivers parse record-aligned blocks of plain, `.gz`, or `.zst` text in parallel. `read_json` (aliases `read_jsonl`, `read_ndjson`) accepts newline-delimited objects, multiline JSON objects, and JSON object arrays, and both CSV/TSV and JSON readers accept `-` (`stdin` up to `64 MiB`).
 
 ```sql
-SELECT * FROM read_csv('./logs/*.csv.gz', delim = ',', header = true, nullstr = 'N/A', ignore_errors = true, filename = true);
+SELECT * FROM read_csv('./logs/*.csv.gz', delimiter = ',', header = true, nullstr = 'N/A', ignore_errors = true, filename = true);
 SELECT * FROM read_tsv('./metrics.tsv.zst');
 SELECT CAST(payload['route'] AS VARCHAR) AS route, COUNT(*) FROM read_json('./events.jsonl') GROUP BY ALL;
 ```
 
 | Option | Applies To | Default | Notes |
 | --- | --- | --- | --- |
-| `delim` / `sep` | CSV, TSV | `,` / `\t` | Single-byte field delimiter (`'\t'` accepted) |
+| `delimiter` | CSV, TSV | `,` / `\t` | Single-byte field delimiter (`'\t'` accepted) |
 | `quote` | CSV, TSV | `"` | Single-byte quote character |
 | `escape` | CSV, TSV | doubled quote | Single-byte escape character inside quoted fields |
 | `sample_size` | CSV, TSV | `8192` | Maximum rows sampled during schema inference |

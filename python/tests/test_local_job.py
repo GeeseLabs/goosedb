@@ -91,12 +91,15 @@ class _Session:
         pass
 
 
-def _run(stream):
+def _run(stream, *, wait=True):
     session = _Session(stream)
     job = LocalJob(session)
     session._active_job = job
     job._start("SELECT 1", None, {})
-    job.wait(5)
+    if wait:
+        job.wait(5)
+    else:
+        job._done.wait(5)
     return session, job
 
 
@@ -113,7 +116,7 @@ class LocalJobTest(unittest.TestCase):
 
     def test_mid_stream_failure_releases_native_batches(self):
         stream = _Stream(batches=3, fail=True)
-        session, job = _run(stream)
+        session, job = _run(stream, wait=False)
         self.assertEqual(job.state, "FAILED")
         self.assertIsNone(session._active_job)
         self.assertTrue(stream.released)
@@ -125,6 +128,8 @@ class LocalJobTest(unittest.TestCase):
             for name, value in tb.tb_frame.f_locals.items():
                 self.assertNotIsInstance(value, (BufferedReader, ArrowArray, ArrowArrayStream, _Result), name)
             tb = tb.tb_next
+        with self.assertRaisesRegex(GooseError, "Embedded job failed"):
+            job.wait(5)
         with self.assertRaisesRegex(GooseError, "Embedded job failed"):
             job.result()
 

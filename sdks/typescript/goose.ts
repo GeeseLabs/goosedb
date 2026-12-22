@@ -33,17 +33,29 @@ export type UploadFormat = "parquet" | "csv" | "tsv" | "json" | "jsonl" | "ndjso
 export type UploadHandle = {
   upload_id: string; coordinator_id: string; format: UploadFormat; bytes: number; expires_at_ms: number;
 };
+export type TypedParam = { type: string; value: unknown };
+export type ResultMode = "auto" | "stream" | "spill_parquet";
 export type QueryOptions = {
   inputs?: Record<string, string>;
   params?: Record<string, unknown>;
   signal?: AbortSignal;
   idempotencyKey?: string;
   stageExecutionMode?: "auto" | "interactive" | "batch";
+  resultMode?: ResultMode;
   limits?: QueryLimits;
 };
 type Field = { name: string; data_type: string };
+type ErrorEnvelope = {
+  code?: string;
+  category?: string;
+  message?: string;
+  hint?: string;
+  suggestions?: string[];
+  next_action?: string;
+  retryable?: boolean;
+};
 type JobRecord = { job_id: string; state: string; progress: Row; schema: Field[]; total_rows?: number;
-  coordinator_id?: string; error?: string; error_code?: string };
+  coordinator_id?: string; error?: string; error_code?: string; error_envelope?: ErrorEnvelope };
 type RequestOpts = { body?: BodyInit | AsyncIterable<Uint8Array>; upload?: boolean; signal?: AbortSignal; coordinator?: string; accept?: string };
 type Requester = (method: string, path: string, opts?: RequestOpts) => Promise<Response>;
 
@@ -58,13 +70,25 @@ export class GooseHttpError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly detail?: string;
+  readonly hint?: string;
+  readonly suggestions: readonly string[];
+  readonly nextAction?: string;
   readonly retryable: boolean;
-  constructor(status: number, detail?: string, code?: string, retryable = false) {
+  constructor(
+    status: number,
+    detail?: string,
+    code?: string,
+    retryable = false,
+    extras?: { hint?: string; suggestions?: readonly string[]; nextAction?: string },
+  ) {
     super("Goose HTTP " + status + (detail === undefined ? "" : (code === undefined ? "" : " [" + code + "]") + ": " + detail));
     this.name = "GooseHttpError";
     this.status = status;
     this.code = code;
     this.detail = detail;
+    this.hint = extras?.hint;
+    this.suggestions = extras?.suggestions ? [...extras.suggestions] : [];
+    this.nextAction = extras?.nextAction;
     this.retryable = retryable;
   }
 }
@@ -74,13 +98,22 @@ export class GooseJobError extends Error {
   readonly jobId: string;
   readonly code?: string;
   readonly state: string;
+  readonly hint?: string;
+  readonly suggestions: readonly string[];
+  readonly nextAction?: string;
 
   constructor(record: JobRecord) {
-    super(record.error || record.state);
+    const env = record.error_envelope;
+    super(record.error || env?.message || record.state);
     this.name = "GooseJobError";
     this.jobId = record.job_id;
-    this.code = record.error_code;
+    this.code = record.error_code ?? env?.code;
     this.state = record.state;
+    this.hint = typeof env?.hint === "string" ? env.hint : undefined;
+    this.suggestions = Array.isArray(env?.suggestions)
+      ? env.suggestions.filter((s): s is string => typeof s === "string")
+      : [];
+    this.nextAction = typeof env?.next_action === "string" ? env.next_action : undefined;
   }
 }
 
@@ -177,10 +210,37 @@ async function httpError(response: Response): Promise<Error> {
     const detail = JSON.parse(text + decoder.decode());
     if (detail?.error && typeof detail.error === "object" && typeof detail.error.message === "string") {
       const retryable = typeof detail.error.retryable === "boolean" ? detail.error.retryable : defaultRetryable;
-      return new GooseHttpError(response.status, detail.error.message, typeof detail.error.code === "string" ? detail.error.code : undefined, retryable);
+      const suggestions = Array.isArray(detail.error.suggestions)
+        ? detail.error.suggestions.filter((s: unknown): s is string => typeof s === "string")
+        : [];
+      return new GooseHttpError(
+        response.status,
+        detail.error.message,
+        typeof detail.error.code === "string" ? detail.error.code : undefined,
+        retryable,
+        {
+          hint: typeof detail.error.hint === "string" ? detail.error.hint : undefined,
+          suggestions,
+          nextAction: typeof detail.error.next_action === "string" ? detail.error.next_action : undefined,
+        },
+      );
     }
-    if (typeof detail?.error === "string")
-      return new GooseHttpError(response.status, detail.error, typeof detail.error_code === "string" ? detail.error_code : undefined, defaultRetryable);
+    if (typeof detail?.error === "string") {
+      const suggestions = Array.isArray(detail.suggestions)
+        ? detail.suggestions.filter((s: unknown): s is string => typeof s === "string")
+        : [];
+      return new GooseHttpError(
+        response.status,
+        detail.error,
+        typeof detail.error_code === "string" ? detail.error_code : undefined,
+        defaultRetryable,
+        {
+          hint: typeof detail.hint === "string" ? detail.hint : undefined,
+          suggestions,
+          nextAction: typeof detail.next_action === "string" ? detail.next_action : undefined,
+        },
+      );
+    }
   } catch { /* Non-JSON error responses retain their HTTP status. */ }
   finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
   return fallback;
@@ -194,6 +254,38 @@ function encodeLimits(limits?: QueryLimits): Record<string, number> | undefined 
   if (limits.maxScanBytes !== undefined) out.max_scan_bytes = limits.maxScanBytes;
   if (limits.maxInflightReads !== undefined) out.max_inflight_reads = limits.maxInflightReads;
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function encodeParams(params?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!params) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(params)) {
+    if (value instanceof Uint8Array) {
+      out[name] = {type: "BINARY", value: bytesToHex(value)};
+    } else if (value instanceof Date) {
+      if (Number.isNaN(value.getTime())) throw new RangeError("Invalid Date parameter");
+      out[name] = {type: "TIMESTAMPTZ", value: value.toISOString()};
+    } else {
+      out[name] = value;
+    }
+  }
+  return out;
+}
+
+function isStreamPreflightRejection(error: unknown): boolean {
+  if (!(error instanceof GooseHttpError) || error.status !== 400) return false;
+  if (error.code !== "invalid_sql" && error.code !== "invalid_request") return false;
+  return error.detail === "Invalid result_mode" ||
+    error.detail === "stream result_mode requires a single read-only statement" ||
+    error.detail === "stream_arrow requires a single read-only statement";
 }
 
 export class Client {
@@ -225,7 +317,7 @@ export class Client {
     const res = await fetch(base + path, init);
     const id = res.headers.get("X-Goose-Coordinator-Id");
     // Only successful status and result reads can cross a coordinator restart.
-    const jobRead = method === "GET" && res.status === 200 && /^\/[A-Za-z0-9_-]{1,64}(?:\/results)?(?:\?.*)?$/.test(path);
+    const jobRead = method === "GET" && (res.status === 200 || res.status === 202) && /^\/[A-Za-z0-9_-]{1,64}(?:\/results)?(?:\?.*)?$/.test(path);
     if (id && opts.coordinator && id !== opts.coordinator && !jobRead) {
       await res.body?.cancel();
       throw new Error("Job coordinator changed");
@@ -255,28 +347,46 @@ export class Client {
   /** Aborting the submission signal also requests cancellation of the remote job. */
   async submit(sql: string, opts: QueryOptions = {}): Promise<JobHandle> {
     opts.signal?.throwIfAborted();
-    const body = JSON.stringify({
+    const payload: Record<string, unknown> = {
       sql,
-      params: opts.params,
+      params: encodeParams(opts.params),
       inputs: opts.inputs,
       workspace: this.workspace,
       wait_ms: 0,
       stage_execution_mode: opts.stageExecutionMode,
+      result_mode: opts.resultMode,
       limits: encodeLimits(opts.limits),
       idempotency_key: opts.idempotencyKey ?? crypto.randomUUID(),
-    }, (_k, v) => {
+    };
+    const stringifyPayload = (obj: Record<string, unknown>) => JSON.stringify(obj, (_k, v) => {
       if (typeof v === "number" && !Number.isFinite(v)) throw new RangeError("Non-finite numeric parameter");
       if (typeof v !== "bigint") return v;
       if (v < -(1n << 63n) || v >= (1n << 64n))
         throw new RangeError("BigInt parameter must fit a signed or unsigned 64-bit integer");
       return JSON.rawJSON(v.toString());
     });
+    const body = stringifyPayload(payload);
     // The acknowledgement outlives the caller's signal so that an abort during submission can
     // still learn the job ID and cancel the remote job. The caller does not wait for it.
     const signal = opts.signal;
     const requester: Requester = (method, path, reqOpts) => this.#request(method, path, reqOpts);
-    const ack = this.#request("POST", "", {body, signal: AbortSignal.timeout(30000)}).then(async response =>
-      new JobHandle(requester, await readJobRecord(response), signal, response.headers.get("X-Goose-Coordinator-Id")));
+    const submitRequest = async (): Promise<JobHandle> => {
+      let streaming = opts.resultMode === "stream";
+      let response: Response;
+      try {
+        response = await this.#request("POST", "", {body, signal: AbortSignal.timeout(30000)});
+      } catch (error) {
+        if (!streaming || !isStreamPreflightRejection(error)) throw error;
+        streaming = false;
+        delete payload.result_mode;
+        response = await this.#request("POST", "", {
+          body: stringifyPayload(payload),
+          signal: AbortSignal.timeout(30000),
+        });
+      }
+      return new JobHandle(requester, await readJobRecord(response), signal, response.headers.get("X-Goose-Coordinator-Id"), streaming);
+    };
+    const ack = submitRequest();
     if (!signal) return ack;
     let onAbort = () => {};
     const aborted = new Promise<never>((_, reject) => {
@@ -305,6 +415,12 @@ export class Client {
     for await (const row of job.result()) rows.push(row);
     return rows;
   }
+
+  /** Submits with resultMode="stream" and yields rows live as NDJSON arrives. */
+  async *queryStream(sql: string, opts: QueryOptions = {}): AsyncGenerator<Row> {
+    const job = await this.submit(sql, {...opts, resultMode: "stream"});
+    yield* job.result(opts.signal);
+  }
 }
 
 export class JobHandle {
@@ -313,16 +429,18 @@ export class JobHandle {
   private record: JobRecord;
   private coordinator?: string;
   private signal?: AbortSignal;
+  private streaming: boolean;
   private cancellation?: Promise<void>;
   private onAbort = () => { void this.cancel().catch(() => {}); };
 
-  constructor(requester: Requester, record: JobRecord, signal?: AbortSignal, affinity?: string | null) {
+  constructor(requester: Requester, record: JobRecord, signal?: AbortSignal, affinity?: string | null, streaming = false) {
     this.requester = requester;
     this.record = record;
     if (typeof record.job_id !== "string" || !jobIdText.test(record.job_id)) throw new Error("Invalid job ID");
     this.jobId = record.job_id;
     this.coordinator = record.coordinator_id || affinity || undefined;
     this.signal = signal;
+    this.streaming = streaming;
     this.attach();
   }
 
@@ -375,12 +493,33 @@ export class JobHandle {
     return this;
   }
 
+  private async openResultStream(signal?: AbortSignal): Promise<Response> {
+    if (!this.streaming) {
+      await this.wait(signal);
+      if (this.state !== "SUCCEEDED") throw new GooseJobError(this.record);
+      return this.requester("GET", "/" + this.jobId + "/results", {
+        coordinator: this.coordinator,
+        signal: this.combineSignals(signal),
+        accept: "application/x-ndjson",
+      });
+    }
+    const effective = this.combineSignals(signal);
+    for (;;) {
+      effective?.throwIfAborted();
+      if (this.state === "FAILED" || this.state === "CANCELLED") throw new GooseJobError(this.record);
+      const response = await this.requester("GET", "/" + this.jobId + "/results?wait_ms=5000", {
+        coordinator: this.coordinator,
+        signal: effective,
+        accept: "application/x-ndjson",
+      });
+      if (response.status !== 202) return response;
+      this.update(await readJobRecord(response));
+    }
+  }
+
   async *result(signal?: AbortSignal): AsyncGenerator<Row> {
     const effective = this.combineSignals(signal);
-    await this.wait(signal);
-    if (this.state !== "SUCCEEDED") throw new GooseJobError(this.record);
-    const response = await this.requester("GET", "/" + this.jobId + "/results", {
-      coordinator: this.coordinator, signal: effective, accept: "application/x-ndjson"});
+    const response = await this.openResultStream(signal);
     if (!response.body || response.headers.get("content-type")?.split(";")[0] !== "application/x-ndjson") {
       await response.body?.cancel();
       throw new Error("Expected an NDJSON result stream");
@@ -414,6 +553,16 @@ export class JobHandle {
       if (expected != null && received < expected) {
         throw new Error("Truncated NDJSON result: received " + received + " of " + expected + " rows");
       }
+    } catch (error) {
+      if (this.streaming && !effective?.aborted) {
+        try {
+          await this.refresh(AbortSignal.timeout(2000));
+        } catch { /* Preserve original stream error if status check fails. */ }
+        if (this.state === "FAILED" || this.state === "CANCELLED") {
+          throw new GooseJobError(this.record);
+        }
+      }
+      throw error;
     } finally {
       await reader.cancel().catch(() => {});
       reader.releaseLock();

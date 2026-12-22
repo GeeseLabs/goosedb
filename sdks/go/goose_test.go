@@ -279,6 +279,33 @@ func TestLiveCoordinator(t *testing.T) {
 	if !rows.Next() || rows.Row()["d"] != exact || rows.Row()["amount"] != "12345678901234567890.1234" {
 		t.Fatal(rows.Row(), rows.Err())
 	}
+	// Live typed parameters ([]byte -> BINARY, float64(2) -> DOUBLE, time.Time -> TIMESTAMPTZ)
+	// and live NDJSON streaming (result_mode="stream").
+	typedRows, err := c.Query(ctx, "SELECT CAST(OCTET_LENGTH($b) AS BIGINT) AS blen, typeof($f) AS ft, $ts IS NOT NULL AS has_ts",
+		WithParams(map[string]any{
+			"b":  []byte{0xde, 0xad, 0xbe, 0xef},
+			"f":  float64(2),
+			"ts": time.Date(2026, 3, 15, 12, 0, 0, 0, time.UTC),
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer typedRows.Close()
+	if !typedRows.Next() || typedRows.Row()["blen"] != int64(4) || typedRows.Row()["ft"] != "Float64" || typedRows.Row()["has_ts"] != true {
+		t.Fatalf("unexpected live typed param row: %#v err=%v", typedRows.Row(), typedRows.Err())
+	}
+	streamRows, err := c.QueryStream(ctx, "SELECT x FROM range(1, 4) t(x) ORDER BY x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer streamRows.Close()
+	streamCount := 0
+	for streamRows.Next() {
+		streamCount++
+	}
+	if streamRows.Err() != nil || streamCount != 3 {
+		t.Fatalf("live QueryStream count=%d err=%v", streamCount, streamRows.Err())
+	}
 	run, cancel := context.WithCancel(ctx)
 	job, err = c.Submit(run, "SELECT SUM(a.l_orderkey + b.l_orderkey) FROM sample.tpch.lineitem a CROSS JOIN sample.tpch.lineitem b")
 	cancel()

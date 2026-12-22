@@ -6,7 +6,7 @@ For installation, wheel platforms, and end-to-end recipes, see [Python Bindings]
 
 ## Module Exports & Top-Level Helpers
 
-`pygoose.__all__` exports `Flock`, `connect`, `sql`, `version`, `Database`, `Session`, `RemoteSession`, `QueryResult`, `SchemaField`, `GooseError`, plus DB-API 2.0 constants (`apilevel`, `threadsafety`, `paramstyle`) and exception hierarchy (`Warning`, `Error`, `InterfaceError`, `DatabaseError`, `DataError`, `OperationalError`, `IntegrityError`, `InternalError`, `ProgrammingError`, `NotSupportedError`; `Cursor` is returned by `.cursor()`). All engine, validation, closed-handle, and HTTP failures raise `pygoose.GooseError` (a `DatabaseError` and `RuntimeError` subclass; HTTP errors also carry `.status`, `.code`, `.reason`, and `.retryable`).
+`pygoose.__all__` exports `Flock`, `connect`, `sql`, `version`, `Database`, `Session`, `RemoteSession`, `QueryResult`, `SchemaField`, `GooseError`, plus DB-API 2.0 constants (`apilevel`, `threadsafety`, `paramstyle`) and exception hierarchy (`Warning`, `Error`, `InterfaceError`, `DatabaseError`, `DataError`, `OperationalError`, `IntegrityError`, `InternalError`, `ProgrammingError`, `NotSupportedError`; `Cursor` is returned by `.cursor()`). Both `RemoteSession` and `FlockSession` subclass the unified `Session` protocol surface (retained as backward-compatible aliases). All engine, validation, closed-handle, and HTTP failures raise `pygoose.GooseError` (a `DatabaseError` and `RuntimeError` subclass carrying `.code`, `.category`, `.hint`, `.suggestions`, `.retryable`, `.next_action`, and `.job_id`; HTTP errors also carry `.status` and `.reason`).
 
 Native library lookup checks `GOOSE_LIB_PATH`, the wheel's bundled `pygoose/_lib/libgoose_dataframe.{so,dylib,dll}`, `target/release/`, and `target/debug/`.
 
@@ -14,7 +14,7 @@ Native library lookup checks `GOOSE_LIB_PATH`, the wheel's bundled `pygoose/_lib
 | --- | --- | --- |
 | `pygoose.connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_threads=None, scratch_dir=None, allow_local_paths=True, read_only=False, tenant_id=None, token=None, timeout=30, tls_ca_file=None, ssl_context=None, compute=None)` | `Database` \| `RemoteSession` \| `FlockSession` | Opens an embedded `Database` (`:memory:`, `.goose` path, directory, or `sample://`), returns a `RemoteSession` for `http(s)://...`, or joins a `FlockSession` for `flock://<name>`. |
 | `pygoose.connect(*, flock, compute=None, read_only=False)` | `FlockSession` | Join a shared/managed Flock by object or name. Opening or closing the session does not own the Flock lifecycle. |
-| `pygoose.sql(sql, params=None)` | `QueryResult` | Executes `sql` in an isolated in-memory `Database` and returns the final statement's streaming `QueryResult`. |
+| `pygoose.sql(sql, params=None, *, timeout=None)` | `QueryResult` | Executes `sql` in an isolated in-memory `Database` (optional positive `timeout` in seconds) and returns the final statement's streaming `QueryResult`. |
 | `pygoose.version()` | `str` | Returns the linked `libgoose_dataframe` semantic version string (for example `"0.1.0"`). |
 
 ## `Database` & `Session` (Embedded Engine)
@@ -67,13 +67,13 @@ The methods below are available identically on both `Database` (delegating to it
 
 | Method / Signature | Return Type | Description |
 | --- | --- | --- |
-| `sql(sql, params=None)` | `QueryResult` | Executes one or more semicolon-separated SQL statements and streams the final result. Local SQL also discovers `pyarrow`, `Polars`, and `pandas` DataFrame variables from the caller's Python frame by table name. |
+| `sql(sql, params=None, *, timeout=None)` | `QueryResult` | Executes one or more semicolon-separated SQL statements (forwarding positive `timeout` seconds to `GooseQueryOptions.timeout_ms` locally or `limits.timeout_ms` remotely) and streams the final result. Local SQL also discovers `pyarrow`, `Polars`, and `pandas` DataFrame variables from the caller's Python frame by table name. |
 | `submit(sql, params=None)` | `Job` | Runs local SQL on a background thread or submits a remote read to its named coordinator. |
 | `resume(endpoint, job_id, *, coordinator_id)` | `Job` | Reopen a retained job with `db.resume("https://sg.example.com", **job.reference)`. |
 | `cursor()` | `Cursor` | Creates a DB-API 2.0 row cursor bound to this database or session. |
 | `apply_workspace(workspace)` | `None` | Applies [Goosefile](../workspace-dsl.md) text, a `Path` to a `Goosefile`, or a workspace `dict`. `read_only=True` enforces `RemoteUntrusted` posture rules. |
-| `import_arrow_stream(name, obj)` / `register(name, obj)` | `None` | Registers an Arrow C Stream (`__arrow_c_stream__`), Arrow C Array (`__arrow_c_array__`), `pyarrow` Table/RecordBatch/Array, `Polars` DataFrame/LazyFrame, or `pandas` DataFrame/Series (`__dataframe__`) as a named session table. |
-| `progress()` | `dict[str, int \| str]` | Atomic snapshot containing `phase`, `current_stage`, `total_stages`, `splits_done`, `splits_total`, `rows_scanned`, `bytes_scanned`, `spilled_bytes`, and `remaining_table_bytes` (`None` when unlimited). |
+| `register(name, obj)` | `None` | Registers an Arrow C Stream (`__arrow_c_stream__`), Arrow C Array (`__arrow_c_array__`), `pyarrow` Table/RecordBatch/Array, `Polars` DataFrame/LazyFrame, or `pandas` DataFrame/Series (`__dataframe__`) as a named session table. `import_arrow_stream(name, obj)` is kept as a deprecated alias. |
+| `progress()` | `dict[str, int \| str \| None]` | Atomic snapshot containing `phase`, `current_stage`, `total_stages`, `splits_done`, `splits_total`, `rows_scanned`, `bytes_scanned`, `spilled_bytes`, and `remaining_table_bytes` (`None` when unlimited). |
 | `cancel()` | `None` | Thread-safe, lock-free cancellation of the currently running statement on this session. |
 | `close()` | `None` | Releases the native session or database handle once in-flight calls complete. |
 
@@ -114,7 +114,7 @@ The methods below are available identically on both `Database` (delegating to it
 | Property / Method | Return Type | Description |
 | --- | --- | --- |
 | `.schema` | `tuple[SchemaField, ...]` | Ordered tuple of column schema descriptors. |
-| `.columns` | `list[str]` | Ordered list of column names. |
+| `.columns` | `tuple[str, ...]` | Ordered tuple of column names. |
 | `fetchone()` | `tuple \| None` | Consumes and decodes the next row (`Variant` columns decode to native Python dicts/lists/scalars). |
 | `fetchmany(size=1)` | `list[tuple]` | Consumes up to `size` rows. |
 | `fetchall()` / `list(res)` | `list[tuple]` | Consumes all remaining rows as tuples. |
@@ -172,6 +172,6 @@ Both `connect` and `RemoteSession` accept a bearer token string or a zero-argume
 | `.profile` | `dict \| None` | Remote | Operator execution profile dictionary once completed (when captured). |
 | `.stage_execution_mode` | `str \| None` | Remote | Resolved execution mode (`"auto"`, `"interactive"`, or `"batch"`). |
 | `progress()` | `dict` | Local & Remote | Refreshes and returns the live progress snapshot without waiting. |
-| `wait(timeout=None)` | `Job` | Local & Remote | Long-polls until a terminal state and returns `self` (raises `TimeoutError` if `timeout` seconds elapse). |
+| `wait(timeout=None)` | `Job` | Local & Remote | Waits until a terminal state and returns `self`; raises `GooseError` on `FAILED` (both local and remote) and `TimeoutError` if `timeout` seconds elapse. |
 | `result()` | `QueryResult` | Local & Remote | Waits if needed and opens the Arrow `QueryResult` stream (raises `GooseError` on `FAILED` or `CANCELLED`). |
 | `cancel()` | `None` | Local & Remote | Idempotently requests job cancellation (`DELETE /api/v1/jobs/{id}` on remote jobs). |

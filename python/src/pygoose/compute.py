@@ -28,6 +28,7 @@ from threading import Lock
 from typing import Callable, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
+from . import Session, _timeout_ms
 from ._cursor import Cursor
 from ._ffi import GooseError
 from ._params import prepare
@@ -213,7 +214,7 @@ class _ManagedCliFlock:
         return self._open(record)
 
 
-class FlockSession:
+class FlockSession(Session):
     """Route every statement to one trusted binding, including catalog-free SQL."""
 
     def __init__(self, flock, compute=None, *, read_only=False):
@@ -303,7 +304,12 @@ class FlockSession:
             write_origin=write_origin,
         )
 
-    def sql(self, sql, params=None, *, stage_execution_mode=None, limits=None, write_origin=None):
+    def sql(self, sql, params=None, *, stage_execution_mode=None, limits=None, write_origin=None, timeout=None):
+        timeout_ms = _timeout_ms(timeout)
+        if timeout_ms is not None:
+            if limits is not None and not isinstance(limits, dict):
+                raise TypeError("Expected limits to be a dict")
+            limits = {**(limits or {}), "timeout_ms": timeout_ms}
         return self._submit(
             sql,
             params,

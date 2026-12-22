@@ -254,8 +254,8 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `[connection.<name>]` | `endpoint`, `token_file` (resolved relative to the declaring TOML file) |
 | `[execution]` | `threads`, `memory_limit` |
 | `[cache]` | `cache_dir`, `cache_disk`, `cache_memory` |
-| `[output]` | `format`, `timing` |
-| `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `history_file`, `history_size`, `color` |
+| `[output]` | `timing` |
+| `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `completion` (`"list"` \| `"circular"`), `history_file`, `history_size`, `color`, `expanded` (`"off"` \| `"on"` \| `"auto"`), `show_types`, `max_col_width`, `float_digits` |
 | `[server]` | `http`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
 | `[auth]` | `token_file`, `cluster_token_file`, `tokens` (`quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
 | `[pool]` | `scale_out_threshold`, `max_local_scan` |
@@ -288,22 +288,22 @@ Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or position
 | **General** | `.help [command]` | `help`, `?`, `\?` | Show grouped command reference and sample SQL recipes. |
 | **Catalog** | `.tables [pattern]` | `\dt` | List tables matching `*`, `%`, `?` wildcards or a substring. |
 | **Catalog** | `.catalogs` | `\l` | Execute `SHOW CATALOGS`. |
+| **Catalog** | `.use <catalog[.ns]>` | — | Switch active catalog or namespace (`USE`). |
 | **Catalog** | `.schema [table]` | `\d` | List all tables or run `DESCRIBE <table>`. |
 | **Catalog** | `.describe <table>` | — | Run `DESCRIBE <table>`. |
 | **Catalog** | `.summarize <table>` | — | Run `SUMMARIZE <table>`. |
-| **Settings** | `.settings [key]` | — | Inspect effective SQL session settings (`timezone`, `stage_execution_mode`) and their sources. |
+| **Settings** | `.settings [key]` | — | Inspect effective SQL session settings (`stage_execution_mode`) and REPL settings. |
 | **Workspace** | `.workspace [show\|init [path]\|load <file>\|save [path]\|reset]` | — | Show redacted workspace state, scaffold a `Goosefile`, load a file, save the current session, or reset interactive edits. |
 | **Display** | `.format [format]` | `.mode` | Show or change the active output format. |
+| **Display** | `.expanded [off\|on\|auto]` | `\x` | Toggle expanded single-row card display (`\G` for one-shot). |
 | **Display** | `.maxrows [N\|off]` | — | Cap displayed rows in human-formatted modes (default `40` on a TTY; `0`/`off` disables truncation). |
-| **Display** | `.width [cols\|auto]` | — | Override terminal wrap width. |
-| **Display** | `.nullvalue [text]` | — | Set display text for SQL `NULL` (default `"NULL"` in tables, `""` in CSV/TSV). |
+| **Display** | `.nullvalue [text\|default]` | — | Set display text for SQL `NULL` (default `"NULL"` in tables, `""` in CSV/TSV). |
 | **Display** | `.headers [on\|off]` | — | Toggle column header rendering. |
 | **Display** | `.timing [on\|off]` | `.timer`, `\timing` | Toggle `Time: <ms> ms` timing lines. |
-| **Display** | `.profile [on\|off\|--export FILE]` | — | Toggle operator profile printing or export the next profile to `FILE`. |
-| **Display** | `.explain [on\|off]` | — | Toggle plan printing before query results. |
-| **Display** | `.echo [on\|off]` | — | Echo each SQL statement before execution. |
-| **Preferences** | `.set <key> <value>` | — | Set session UI preferences (`edit_mode`, `history_hints`, `history_file`, `history_size`, `color`, `format`, `timing`). |
-| **Session** | `.connect <target> [--token <tok> \| --token-file <path>]` | — | Switch live between `:memory:`, a local `.goose` file or directory, or a remote HTTP(S) coordinator. |
+| **Execution** | `.perf [on\|off\|export [--no-sql] <file>]` | — | Toggle operator performance profile printing or export the next capture to `<file>`. |
+| **Execution** | `.explain [on\|off]` | — | Toggle plan printing before query results. |
+| **Preferences** | `.set [key [value]]` | — | Show or change REPL preferences (`format`, `expanded`, `max_rows`, `max_width`, `max_col_width`, `null_value`, `headers`, `show_types`, `float_digits`, `timing`, `echo`, `color`, `edit_mode`, `completion`, `history_hints`, `history_file`, `history_size`). |
+| **Session** | `.connect [target\|local] [--token <tok> \| --token-file <path>]` | — | Switch live between `local` execution, a named `[connection.<name>]`, `flock://<name>`, or a remote HTTP(S) coordinator. |
 | **Session** | `.output [path\|stdout]` | — | Redirect all subsequent query results to `path` or restore `stdout`. |
 | **Session** | `.once <path>` | — | Write only the next query's output to `path`. |
 | **Session** | `.read <path>` | `\i` | Execute SQL statements from `path`. |

@@ -25,12 +25,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Open an isolated read-only session with a per-query memory ceiling
-    let reader = db.session(SessionOptions {
-        read_only: true,
-        memory_limit_bytes: Some(256 * 1024 * 1024),
-        tenant_id: Some("analytics".into()),
-        ..Default::default()
-    })?;
+    let reader = db.session(
+        SessionOptions::new()
+            .with_read_only(true)
+            .with_memory_limit_bytes(256 * 1024 * 1024)
+            .with_tenant_id("analytics"),
+    )?;
 
     let mut stream = reader.query(
         "SELECT o_orderpriority, SUM(o_totalprice) FROM sample.tpch.orders WHERE o_orderstatus = $status GROUP BY 1",
