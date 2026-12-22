@@ -61,6 +61,7 @@ pub use context::SessionContext;
 pub use database::Database;
 pub use database::DatabaseOptions;
 pub use database::ExecutionProgressSnapshot;
+pub use database::QueryCancelHandle;
 pub use database::QueryStream;
 pub use database::Session;
 pub use database::SessionOptions;

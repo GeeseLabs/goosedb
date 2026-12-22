@@ -508,24 +508,31 @@ impl SessionContext {
     /// Record committed destinations even if opening a replacement reader fails.
     pub(crate) fn execute_shared_statement(
         &mut self,
-        shared: &mut Self,
+        baseline: &parking_lot::Mutex<Self>,
         statement: goose_sql::SqlStatement,
     ) -> exn::Result<super::SqlOutput, DataFrameError> {
         let previous = self.fork();
         let (output, paths) =
             self.track_storage_commits(|ctx| ctx.execute_bound_etl_statement(statement));
+        if paths.is_empty() && previous.catalog_revision == self.catalog_revision {
+            return output;
+        }
+        let mut shared = baseline.lock();
+        let concurrent = self.storage_revision != shared.storage_revision;
         let mut affected = Vec::new();
         for path in paths {
             affected.extend(shared.detach_committed_readers(&path));
             shared.catalog_changed();
             shared.storage_revision = shared.catalog_revision;
-            shared
-                .storage_revisions
-                .record(path, shared.storage_revision);
+            let revision = shared.storage_revision;
+            shared.storage_revisions.record(path, revision);
         }
-        self.storage_revision = shared.storage_revision;
+        // Keep the old cursor if another writer committed during execution.
+        if !concurrent {
+            self.storage_revision = shared.storage_revision;
+        }
         if output.is_ok() {
-            self.publish_catalog_changes(shared, &previous);
+            self.publish_catalog_changes(&mut shared, &previous);
         }
         shared.refresh_detached(affected);
         output
@@ -536,10 +543,17 @@ impl SessionContext {
     fn publish_catalog_changes(&mut self, shared: &mut Self, previous: &Self) {
         for (name, old) in &previous.catalog {
             if !self.catalog.contains_key(name)
-                && shared
+                && (shared
                     .catalog
                     .get(name)
                     .is_some_and(|v| Arc::ptr_eq(v, old))
+                    || previous
+                        .sink_targets
+                        .get(name)
+                        .zip(shared.sink_targets.get(name))
+                        .is_some_and(|(prev, curr)| {
+                            goose_io::same_storage_location(&prev.path, &curr.path)
+                        }))
             {
                 shared.unregister_table(name);
                 self.inherited_tables.remove(name);
@@ -581,6 +595,28 @@ impl SessionContext {
             };
             if local != baseline {
                 continue;
+            }
+            // A concurrent publication can replace or drop the bound snapshot.
+            // Defer only for an in-place update to the same sink target; let a
+            // CREATE OR REPLACE at a new target or recreating a dropped table win.
+            if let Some(old) = previous.catalog.get(name)
+                && !shared
+                    .catalog
+                    .get(name)
+                    .is_some_and(|v| Arc::ptr_eq(v, old))
+            {
+                let same_as_shared = shared
+                    .sink_targets
+                    .get(name)
+                    .is_some_and(|st| same_sink_target(st, target));
+                let same_as_previous = previous
+                    .sink_targets
+                    .get(name)
+                    .is_some_and(|pt| same_sink_target(pt, target));
+                if same_as_shared || same_as_previous {
+                    self.inherited_tables.insert(name.clone(), current.clone());
+                    continue;
+                }
             }
             shared.copy_registration(self, name);
             self.inherited_tables.insert(name.clone(), current.clone());
@@ -853,6 +889,13 @@ pub(super) fn directory_sink_target(
         partition_by,
         options,
     }))
+}
+
+fn same_sink_target(a: &SinkTableTarget, b: &SinkTableTarget) -> bool {
+    goose_io::same_storage_location(&a.path, &b.path)
+        && a.format == b.format
+        && a.partition_by == b.partition_by
+        && a.options == b.options
 }
 
 #[cfg(feature = "test-utils")]

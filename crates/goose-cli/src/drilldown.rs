@@ -133,8 +133,7 @@ fn system_alias(_link: &Path) -> bool {
     false
 }
 
-fn validate_dest(path: &Path, sql: &str) -> io::Result<PathBuf> {
-    check_text(sql)?;
+fn validate_dest(path: &Path) -> io::Result<PathBuf> {
     let dest = local_path(path)?;
     match fs::symlink_metadata(&dest) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(dest),
@@ -256,11 +255,8 @@ pub fn add_inputs(
     Ok(())
 }
 
-pub fn save(dir: &Path, sql: &str, result: &QueryOutput) -> io::Result<()> {
-    if !goose_control::jobs::is_valid_job_id(&result.query_id) {
-        return Err(io::Error::other("Invalid query ID"));
-    }
-    let dest = validate_dest(&dir.join(format!("{}.goose", result.query_id)), sql)?;
+pub(crate) fn check_result(sql: &str, result: &QueryOutput) -> io::Result<()> {
+    check_text(sql)?;
     check_value(&result.metadata(result.total_rows, result.total_rows, false))?;
     for batch in &result.batches {
         let batch = batch.compact();
@@ -270,6 +266,14 @@ pub fn save(dir: &Path, sql: &str, result: &QueryOutput) -> io::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+pub(crate) fn save(dir: &Path, result: &QueryOutput) -> io::Result<()> {
+    if !goose_control::jobs::is_valid_job_id(&result.query_id) {
+        return Err(io::Error::other("Invalid query ID"));
+    }
+    let dest = validate_dest(&dir.join(format!("{}.goose", result.query_id)))?;
     let stage = staging_dir(dir, ".draft-")?;
     let file = stage.path().join("result.goose");
     goose_io::write_goose_file(

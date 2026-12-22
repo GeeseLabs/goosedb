@@ -298,7 +298,7 @@ fn named_values_are_literal_and_reusable_across_script_statements() {
 }
 
 #[test]
-fn draft_paths_and_sensitive_results_are_rejected() {
+fn draft_paths_are_checked_and_filtered_results_are_printed_without_saving() {
     let home = CliFixture::new();
     let root = &home.0;
     fs::write(root.join("input.csv"), "label\nBearer example-canary\n").unwrap();
@@ -306,16 +306,10 @@ fn draft_paths_and_sensitive_results_are_rejected() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(root, root.join("alias")).unwrap();
     for (dir, input, sql) in [
-        ("drafts", "t=input.csv", "SELECT * FROM t"),
         ("drafts", "t=../input.csv", "SELECT 1"),
         ("drafts", "t=alias/input.csv", "SELECT 1"),
         ("drafts/../proof", "t=input.csv", "SELECT 1"),
         ("alias/proof", "t=input.csv", "SELECT 1"),
-        (
-            "drafts",
-            "t=input.csv",
-            "SELECT 'example-canary' AS password",
-        ),
         ("drafts", "t=no_such_id", "SELECT * FROM t"),
     ] {
         let out = goose(root)
@@ -325,6 +319,33 @@ fn draft_paths_and_sensitive_results_are_rejected() {
         assert!(!out.status.success(), "{dir} {input} {sql}");
         assert!(out.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&out.stderr).contains("example-canary"));
+    }
+    for sql in ["SELECT * FROM t", "SELECT 'example-canary' AS password"] {
+        let out = run(
+            root,
+            &[
+                "sql",
+                "--format",
+                "agent",
+                "--scratch-dir",
+                "drafts",
+                "--input",
+                "t=input.csv",
+                "-c",
+                sql,
+            ],
+        );
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            doc["rows"][0][0]
+                .as_str()
+                .unwrap()
+                .contains("example-canary")
+        );
+        assert!(doc["summary"].get("scratch_id").is_none());
+        let warning = String::from_utf8(out.stderr).unwrap();
+        assert!(warning.contains("warning: scratch result skipped"));
+        assert!(!warning.contains("example-canary"));
     }
     assert!(!root.join("proof").exists());
     assert!(
@@ -600,4 +621,56 @@ sf = 0.01
         vec![json!({"n": 5})],
         "expected unqualified `region` query to resolve against `srv_tpch` after `SET timezone`, got: {stdout}"
     );
+}
+
+#[test]
+fn inspect_requires_explicit_workspace_for_host_auth() {
+    let home = CliFixture::new();
+    fs::write(home.0.join("Goosefile.toml"), "[auth.api]\ntype='bearer'\ntoken.env='GOOSE_FIXTURE_TOKEN'\n[views.metrics]\nsql='SELECT 1 AS k'").unwrap();
+    for explicit in [false, true] {
+        let mut cmd = goose(&home.0);
+        cmd.env("GOOSE_FIXTURE_TOKEN", "fixture-token")
+            .args(["inspect", "metrics"]);
+        if explicit {
+            cmd.args(["-w", "Goosefile.toml"]);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.success(), explicit, "{out:?}");
+        if !explicit {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("-w"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn remote_sql_rejects_local_resources_before_connecting() {
+    let home = CliFixture::new();
+    for (flag, value) in [
+        ("--threads", "1"),
+        ("--memory-limit", "1GiB"),
+        ("--cache-dir", "cache"),
+        ("--cache-memory", "1MiB"),
+        ("--cache-disk", "1GiB"),
+    ] {
+        let out = goose(&home.0)
+            .args([
+                "sql",
+                "--connect",
+                "http://127.0.0.1:1",
+                flag,
+                value,
+                "-c",
+                "SELECT 1",
+            ])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(flag) && err.contains("--connect"),
+            "{err}"
+        );
+    }
 }

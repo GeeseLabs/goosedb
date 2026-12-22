@@ -19,6 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionProfile;
@@ -140,6 +141,8 @@ pub struct SessionOptions {
     pub num_threads: Option<usize>,
     pub read_only: bool,
     pub tenant_id: Option<String>,
+    /// Per-query timeout, capped by workspace limits. Zero expires immediately.
+    pub timeout: Option<Duration>,
 }
 
 impl SessionOptions {
@@ -154,6 +157,11 @@ impl SessionOptions {
 
     pub fn with_num_threads(mut self, num_threads: usize) -> Self {
         self.num_threads = Some(num_threads);
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 
@@ -373,6 +381,9 @@ impl Database {
             table_budget: TableBudget::new(&ctx),
             ctx: Mutex::new(ctx),
             state: Mutex::new(state),
+            timeout_ms: opts
+                .timeout
+                .map(|d| u64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)),
             cancel_epoch: AtomicU64::new(0),
             posture: if restricted {
                 TrustPosture::RemoteUntrusted
@@ -486,6 +497,7 @@ impl TableBudget {
 }
 
 struct QueryState {
+    deadline: goose_vector::QueryDeadline,
     stream: Mutex<Option<RecordBatchStream>>,
     active: Arc<Mutex<Option<StreamCancelHandle>>>,
     phase: AtomicU8,
@@ -499,6 +511,7 @@ impl Default for QueryState {
     fn default() -> Self {
         let cancel = Arc::<AtomicBool>::default();
         Self {
+            deadline: goose_vector::QueryDeadline::current(),
             stream: Mutex::new(None),
             active: Arc::default(),
             phase: 0.into(),
@@ -515,11 +528,13 @@ pub struct Session {
     db: Arc<Database>,
     ctx: Mutex<SessionContext>,
     state: Mutex<Arc<QueryState>>,
+    timeout_ms: Option<u64>,
     cancel_epoch: AtomicU64,
     table_budget: TableBudget,
 }
 
 impl Session {
+    /// Cancel the most recently started query. Earlier streams retain their own handles.
     pub fn cancel(&self) {
         let state = {
             let current = self.state.lock();
@@ -642,6 +657,57 @@ impl Session {
         self.set_workspace(&spec)
     }
 
+    /// Register session-local batches, inferring the schema from the first batch.
+    /// An empty iterator or inconsistent schema leaves the previous table intact.
+    pub fn register(
+        &self,
+        name: &str,
+        batches: impl IntoIterator<Item = RowVector>,
+    ) -> exn::Result<(), DataFrameError> {
+        let name = name.trim();
+        if name.is_empty() {
+            exn::bail!(DataFrameError::invalid_sql("Table name must not be empty"));
+        }
+        let _global = self.db.global.enter();
+        let mut check = self.ctx.lock().memory_table_budget(name);
+        let mut rows = Vec::<RowVector>::new();
+        for batch in batches {
+            if rows
+                .first()
+                .is_some_and(|first| !first.schema.same_layout(&batch.schema))
+                || batch
+                    .selection
+                    .as_ref()
+                    .is_some_and(|s| s.len() != batch.num_rows)
+            {
+                exn::bail!(DataFrameError::new(
+                    ErrorCode::TypeMismatch,
+                    "Inconsistent table batch"
+                ));
+            }
+            batch
+                .validate_schema(&batch.schema)
+                .map_err(|e| DataFrameError::new(e.code, e.message.clone()))?;
+            let batch = batch.into_compact();
+            check(&batch).map_err(DataFrameError::from_io)?;
+            rows.push(batch);
+        }
+        let first = rows
+            .first()
+            .ok_or_else(|| DataFrameError::invalid_sql("Expected at least one table batch"))?;
+        let source = Arc::new(goose_io::MemoryTableSource::new(
+            name,
+            (*first.schema).clone(),
+            rows,
+        ));
+        // The iterator may have modified the session while producing batches.
+        let mut ctx = self.ctx.lock();
+        ctx.check_memory_table_size(name, source.batches())?;
+        ctx.register_table(name, source);
+        self.table_budget.publish(&ctx);
+        Ok(())
+    }
+
     /// Takes ownership of an Arrow C Stream, including its release callback.
     ///
     /// # Safety
@@ -749,23 +815,20 @@ impl Session {
         let _scope = ctx.enter_context();
         let limits = ctx.runtime_context().workspace_limits();
         let _host = ctx.config.query_deadline.enter();
-        let _deadline = goose_vector::QueryDeadline::after_ms(limits.timeout_ms).enter();
+        let timeout = limits.timeout_ms.into_iter().chain(self.timeout_ms).min();
+        let _deadline = goose_vector::QueryDeadline::after_ms(timeout).enter();
         let mut state = QueryState::default();
         state.scans = ctx.workspace_budget(&limits, Some(state.cancel.clone()), None)?;
         let state = Arc::new(state);
         if prior.len() > 0 {
             state.scans.register_scan_plan(|| None);
         }
-        let previous = {
+        {
             let mut current = self.state.lock();
             if self.cancel_epoch() != epoch {
                 exn::bail!(DataFrameError::new(ErrorCode::Cancelled, "Query cancelled"));
             }
-            std::mem::replace(&mut *current, state.clone())
-        };
-        if matches!(previous.phase.load(Ordering::Acquire), 1 | 2) {
-            previous.cancel();
-            previous.stream.lock().take();
+            *current = state.clone();
         }
         let old_cancel = ctx.cancel_flag.replace(state.cancel.clone());
         let tenant = ctx.tenant().clone();
@@ -846,12 +909,8 @@ impl Session {
         sql: &str,
         scoped: bool,
     ) -> exn::Result<(RecordBatchStream, Option<String>, bool), DataFrameError> {
-        if state.cancel.load(Ordering::Acquire) {
-            exn::bail!(DataFrameError::new(ErrorCode::Cancelled, "Query cancelled"));
-        }
-        // Refresh and commit against a single catalog revision. A SELECT keeps its
-        // bound snapshot and releases the catalog before starting its producer.
-        let mut shared = self.db.baseline.lock();
+        state.check_running()?;
+        let shared = self.db.baseline.lock();
         if !scoped {
             ctx.refresh_shared_catalog(&shared);
         }
@@ -863,6 +922,7 @@ impl Session {
             )));
         }
         let statement = ctx.bound_sql(sql)?;
+        drop(shared);
         if scoped && !matches!(&statement, SqlStatement::Query(_)) {
             exn::bail!(DataFrameError::invalid_sql(
                 "Table bindings apply to a read query"
@@ -870,12 +930,9 @@ impl Session {
         }
         state.stages.store(1, Ordering::Release);
         state.phase.store(2, Ordering::Release);
-        if state.cancel.load(Ordering::Acquire) {
-            exn::bail!(DataFrameError::new(ErrorCode::Cancelled, "Query cancelled"));
-        }
+        state.check_running()?;
         match statement {
             SqlStatement::Query(plan) => {
-                drop(shared);
                 let stream = PlannedQuery {
                     ctx,
                     plan,
@@ -885,7 +942,7 @@ impl Session {
                 Ok((stream, None, false))
             }
             statement => {
-                let output = ctx.execute_shared_statement(&mut shared, statement)?;
+                let output = ctx.execute_shared_statement(&self.db.baseline, statement)?;
                 if !scoped {
                     self.table_budget.publish(ctx);
                 }
@@ -943,6 +1000,19 @@ impl Drop for QuerySetup<'_> {
 }
 
 impl QueryState {
+    fn check_running(&self) -> exn::Result<(), DataFrameError> {
+        if self.cancel.load(Ordering::Acquire) {
+            exn::bail!(DataFrameError::new(ErrorCode::Cancelled, "Query cancelled"));
+        }
+        if self.deadline.remaining_ns() == Some(0) {
+            exn::bail!(DataFrameError::new(
+                ErrorCode::Timeout,
+                "Query deadline expired"
+            ));
+        }
+        Ok(())
+    }
+
     fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
         let active = self.active.lock().clone();
@@ -1067,7 +1137,23 @@ pub struct QueryStream {
     state: Arc<QueryState>,
 }
 
+/// Cancels one query without keeping its stream alive.
+#[derive(Clone)]
+pub struct QueryCancelHandle(std::sync::Weak<QueryState>);
+
+impl QueryCancelHandle {
+    pub fn cancel(&self) {
+        if let Some(state) = self.0.upgrade() {
+            state.cancel();
+        }
+    }
+}
+
 impl QueryStream {
+    pub fn cancel_handle(&self) -> QueryCancelHandle {
+        QueryCancelHandle(Arc::downgrade(&self.state))
+    }
+
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub fn with_locked_stream_for_test(&self, check: impl FnOnce(&goose_exec::MemoryPool)) {
@@ -1154,22 +1240,20 @@ impl Iterator for QueryStream {
         if self.finished {
             return None;
         }
-        let cancelled = || self.tracks_progress && self.state.cancel.load(Ordering::Acquire);
-        let item = if cancelled() {
-            None
-        } else {
-            self.state
-                .start_pull(|| self.state.stream.lock().as_mut().and_then(Iterator::next))
+        let pull = || {
+            if self.tracks_progress {
+                self.state.check_running()?;
+            }
+            let item = self
+                .state
+                .start_pull(|| self.state.stream.lock().as_mut().and_then(Iterator::next));
+            // Cancellation or timeout can occur during a blocking pull.
+            if self.tracks_progress {
+                self.state.check_running()?;
+            }
+            item.transpose()
         };
-        // A replacement sets the flag before removing the stream under the lock.
-        if cancelled() {
-            self.finish(5);
-            return Some(Err(DataFrameError::new(
-                ErrorCode::Cancelled,
-                "Query cancelled",
-            )
-            .into()));
-        }
+        let item = pull().transpose();
         match &item {
             None => self.finish(3),
             Some(Err(e)) => self.finish(if e.code == ErrorCode::Cancelled { 5 } else { 4 }),
@@ -1381,12 +1465,12 @@ mod placement {
         }
         if !sources.read_only && target_route.is_some() {
             if ctx.is_read_only() {
-                exn::bail!(DataFrameError::invalid_sql(
+                exn::bail!(DataFrameError::access_denied(
                     "The session or workspace is read-only"
                 ));
             }
             if let Some(name) = read_only_catalog {
-                exn::bail!(DataFrameError::invalid_sql(format!(
+                exn::bail!(DataFrameError::access_denied(format!(
                     "Remote catalog '{name}' is read-only. Set read_only = false on [catalogs.{name}] to allow writes"
                 )));
             }

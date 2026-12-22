@@ -33,7 +33,6 @@ use crate::client;
 use crate::config;
 use crate::error::CliError;
 use crate::output::QueryOutput;
-use crate::output::render_sql_output;
 use crate::platform::prepare_local_warehouse;
 use crate::repl;
 use crate::workspace;
@@ -214,6 +213,23 @@ async fn run_sql(args: SqlArgs, format: Option<&str>) -> exn::Result<(), CliErro
     let interactive = script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
     let target = settings.target()?;
+    if target.is_some() {
+        let common = &args.options.common;
+        let cache = &args.options.cache;
+        for (flag, present) in [
+            ("--threads", common.threads.is_some()),
+            ("--memory-limit", common.memory_limit.is_some()),
+            ("--cache-dir", cache.cache_dir.is_some()),
+            ("--cache-disk", cache.cache_disk.is_some()),
+            ("--cache-memory", cache.cache_memory.is_some()),
+        ] {
+            if present {
+                exn::bail!(CliError::invalid_arg(format!(
+                    "{flag} is local-only and cannot be used with --connect"
+                )));
+            }
+        }
+    }
     if let Some(tag) = &args.tag {
         crate::job_ref::tag_name(tag)?;
         if tag == crate::job_ref::LAST {
@@ -321,9 +337,6 @@ async fn run_sql(args: SqlArgs, format: Option<&str>) -> exn::Result<(), CliErro
         mode.render.max_rows = crate::output::DEFAULT_AGENT_MAX_ROWS;
     }
     if let Some(dir) = &args.options.common.scratch_dir {
-        if let Some(sql) = &script {
-            crate::drilldown::check_text(sql).map_err(|e| CliError::invalid_arg(e.to_string()))?;
-        }
         mode.render.drafts =
             Some(crate::drilldown::prepare(dir).map_err(|e| CliError::invalid_arg(e.to_string()))?);
     }
@@ -689,18 +702,13 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                     std::fs::write(path.join("query.sql"), sql).map_err(repl::output_error)?;
                 }
                 options
-                    .export_artifacts(&result, sql, cfg.mode.profile)
+                    .render_and_export(
+                        &result,
+                        sql,
+                        cfg.mode.profile,
+                        Some((&mut out, cfg.mode.explain)),
+                    )
                     .map_err(repl::output_error)?;
-                render_sql_output(
-                    &result,
-                    &options,
-                    cfg.mode.explain,
-                    cfg.mode.profile,
-                    &mut out,
-                    &mut io::stderr().lock(),
-                )
-                .map_err(repl::output_error)?;
-                out.flush().map_err(repl::output_error)?;
                 cfg.mode.report_time(Some(result.wall_ms))?;
             }
             Ok(())
@@ -1080,17 +1088,8 @@ impl Connection {
                 }
                 let result = sql.execute_interruptible(text, mode, interrupt)?;
                 mode.render
-                    .export_artifacts(&result, text, mode.profile)
+                    .render_and_export(&result, text, mode.profile, Some((out, mode.explain)))
                     .map_err(repl::output_error)?;
-                render_sql_output(
-                    &result,
-                    &mode.render,
-                    mode.explain,
-                    mode.profile,
-                    out,
-                    &mut io::stderr().lock(),
-                )
-                .map_err(repl::output_error)?;
                 Ok(Some(result.wall_ms))
             }
             Self::Remote(catalog) => {
@@ -1116,7 +1115,7 @@ impl Connection {
     }
 }
 
-fn local_workspace_posture(
+pub(crate) fn local_workspace_posture(
     has_workspace: bool,
     explicit: bool,
 ) -> exn::Result<WorkspacePosture, CliError> {

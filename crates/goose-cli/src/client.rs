@@ -425,11 +425,47 @@ impl Remote {
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
-        let mut response = req
-            .send()
-            .await
-            .map_err(|error| request_error(&self.base, error))?;
+        // Only job status GETs can be replayed. Keep affinity and authentication
+        // on every attempt and surface the final response through the normal parser.
+        if let Some(id) = status_id {
+            for retry in 0..3 {
+                let Some(attempt) = req.try_clone() else {
+                    break;
+                };
+                if let Some(record) = self
+                    .send_once(attempt, coordinator, Some(id), results, true)
+                    .await?
+                {
+                    return Ok(record);
+                }
+                Self::poll_delay(retry).await;
+            }
+        }
+        Ok(self
+            .send_once(req, coordinator, status_id, results, false)
+            .await?
+            .expect("final attempt cannot request a retry"))
+    }
+
+    async fn send_once(
+        &self,
+        req: reqwest::RequestBuilder,
+        coordinator: Option<&str>,
+        status_id: Option<&str>,
+        results: bool,
+        retry: bool,
+    ) -> exn::Result<Option<Value>, CliError> {
+        let mut response = match req.send().await {
+            Err(e) if retry && (e.is_timeout() || e.is_connect() || e.is_request()) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(request_error(&self.base, e).into()),
+            Ok(response) => response,
+        };
         let status = response.status();
+        if retry && status.is_server_error() {
+            return Ok(None);
+        }
         if status != reqwest::StatusCode::OK || (status_id.is_none() && !results) {
             check_affinity(&response, coordinator)?;
         }
@@ -453,6 +489,7 @@ impl Remote {
                 )),
                 Ok(None) => break,
                 Err(_) if !status.is_success() => break,
+                Err(_) if retry => return Ok(None),
                 Err(error) => {
                     return Err(request_error(&self.base, error).into());
                 }
@@ -463,7 +500,7 @@ impl Remote {
             return Err(parse_http_error(status, &body, None).into());
         }
         if body.is_empty() && status.as_u16() == 204 {
-            return Ok(Value::Null);
+            return Ok(Some(Value::Null));
         }
         let record = json
             .map_err(|_| CliError::transport(format!("Invalid JSON response (HTTP {status})")))?;
@@ -474,7 +511,7 @@ impl Remote {
                 "Unexpected job ID from the coordinator"
             ));
         }
-        Ok(record)
+        Ok(Some(record))
     }
 
     fn scan_progress(p: &Value) -> goose_dataframe::ExecutionProgressSnapshot {
@@ -546,8 +583,12 @@ impl Remote {
                 }
                 _ => return Err(CliError::internal("Unknown job state").into()),
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Self::poll_delay(0).await;
         }
+    }
+
+    async fn poll_delay(retry: u32) {
+        tokio::time::sleep(std::time::Duration::from_millis(100 << retry)).await;
     }
 
     pub async fn wait(&self, reference: &JobRef, color: bool) -> exn::Result<Value, CliError> {
@@ -1089,21 +1130,13 @@ impl Remote {
         }
         settings
             .render
-            .export_artifacts(
+            .render_and_export(
                 &result,
                 submitted_sql.unwrap_or(&stored_sql),
                 settings.profile,
+                Some((out, settings.explain)),
             )
             .map_err(repl::output_error)?;
-        crate::output::render_sql_output(
-            &result,
-            &settings.render,
-            settings.explain,
-            settings.profile,
-            out,
-            &mut io::stderr().lock(),
-        )
-        .map_err(repl::output_error)?;
         Ok(Some(result.wall_ms))
     }
 

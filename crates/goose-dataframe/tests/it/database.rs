@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use goose_io::workspace::CatalogSpec;
 use goose_io::workspace::TrustPosture;
@@ -88,20 +89,21 @@ fn apply_workspace_enters_the_database_runtime_from_a_plain_thread() {
 }
 
 #[test]
-fn a_new_query_releases_an_abandoned_stream() {
+fn streams_on_one_session_have_independent_lifetimes() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();
-    let mut abandoned = session
+    let mut first = session
         .query("SELECT * FROM sample.tpch.lineitem", &[])
         .unwrap();
+    let cancel = first.cancel_handle();
     let next = session
         .query("SELECT $x; SELECT $x + 1", &[("x", ScalarValue::Int64(41))])
         .unwrap();
-    assert_eq!(
-        abandoned.next_batch().unwrap_err().code,
-        ErrorCode::Cancelled
-    );
-    drop(abandoned);
+    assert!(first.next_batch().unwrap().is_some());
+    cancel.cancel();
+    assert_eq!(first.next_batch().unwrap_err().code, ErrorCode::Cancelled);
+    drop(first);
+    cancel.cancel();
     assert_eq!(session.progress().phase, "running");
     assert_eq!(
         next.collect_with_profile().unwrap().0[0].get_row(0),
@@ -344,7 +346,13 @@ fn read_only_sessions_confine_workspace_and_report_scan_progress() {
                 .with_tenant_id("analytics"),
         )
         .unwrap();
-    assert!(s.query("CREATE TEMP TABLE t AS SELECT 1", &[]).is_err());
+    assert_eq!(
+        s.query("CREATE TEMP TABLE t AS SELECT 1", &[])
+            .err()
+            .unwrap()
+            .code,
+        ErrorCode::AccessDenied
+    );
     for dsl in [
         r#"[catalogs.local]
 type="directory"
@@ -1081,13 +1089,9 @@ read_only=false
     session
         .apply_workspace_text(&format!("[defaults]\nread_only=true\n{bindings}"))
         .unwrap();
-    assert!(
-        session
-            .remote_route("DROP TABLE prod.t")
-            .unwrap_err()
-            .message
-            .contains("read-only")
-    );
+    let err = session.remote_route("DROP TABLE prod.t").unwrap_err();
+    assert_eq!(err.code, ErrorCode::AccessDenied);
+    assert!(err.message.contains("read-only"));
 }
 
 #[test]
@@ -1152,4 +1156,178 @@ fn database_open_defaults_memory_limit_to_80pct_capacity() {
             Some(expected_16g)
         );
     }
+}
+
+#[test]
+fn session_and_workspace_deadlines_apply_to_each_query() {
+    let clock = Arc::new(goose_ir::runtime::SimClock::default());
+    let global = GlobalContext::isolated()
+        .monotonic_clock(clock.clone())
+        .build();
+    let _scope = global.enter();
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    for (session_ms, workspace_ms) in [(1, 10), (10, 1), (1, 1)] {
+        let s = db
+            .session(SessionOptions::new().with_timeout(Duration::from_millis(session_ms)))
+            .unwrap();
+        s.apply_workspace_text(&format!("[limits]\ntimeout='{workspace_ms}ms'"))
+            .unwrap();
+        let mut stream = s.query("SELECT 1", &[]).unwrap();
+        clock.advance_by(1_000_000);
+        assert_eq!(stream.next_batch().unwrap_err().code, ErrorCode::Timeout);
+        assert!(stream.next_batch().unwrap().is_none());
+        assert_eq!(rows(&s, "SELECT 2").len(), 1);
+    }
+    let s = db
+        .session(SessionOptions::new().with_timeout(Duration::ZERO))
+        .unwrap();
+    let err = s
+        .query("CREATE TEMP TABLE t AS SELECT 1", &[])
+        .err()
+        .unwrap();
+    assert_eq!(err.code, ErrorCode::Timeout);
+}
+
+#[test]
+fn rest_creates_fail_before_storage_publication() {
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let s = db.session(Default::default()).unwrap();
+    s.apply_workspace_text(
+        "[catalogs.lake]\ntype='iceberg_rest'\nuri='https://catalog.invalid'\nread_only=false",
+    )
+    .unwrap();
+    let path = std::env::temp_dir().join(goose_io::new_run_id());
+    let location = path.display();
+    for sql in [
+        format!("CREATE TABLE lake.t (n BIGINT) USING ICEBERG LOCATION '{location}'"),
+        format!("CREATE TABLE lake.t USING ICEBERG LOCATION '{location}' AS SELECT 1 AS n"),
+    ] {
+        let err = s.query(&sql, &[]).err().unwrap();
+        assert!(
+            err.message.contains("unsupported for Iceberg REST"),
+            "{err}"
+        );
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn retain_last_requires_snapshot_expiration() {
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    for options in [
+        "RETAIN_LAST 2",
+        "DATA TRUE, RETAIN_LAST 1",
+        "ALL TRUE, EXPIRE_SNAPSHOTS FALSE, RETAIN_LAST 5",
+    ] {
+        let err = db
+            .query(&format!("OPTIMIZE t ({options})"), &[])
+            .err()
+            .unwrap();
+        assert_eq!(err.code, ErrorCode::InvalidSql);
+        assert!(
+            err.message
+                .contains("RETAIN_LAST requires EXPIRE_SNAPSHOTS"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn concurrent_insert_and_create_or_replace_keeps_new_location() {
+    let base = std::env::temp_dir().join(goose_io::new_run_id());
+    std::fs::create_dir_all(&base).unwrap();
+    for iter in 0..10 {
+        let old_loc = base.join(format!("old_{iter}"));
+        let new_loc = base.join(format!("new_{iter}"));
+        let db = Database::open("", Default::default()).unwrap();
+        let a = db.session(Default::default()).unwrap();
+        let b = db.session(Default::default()).unwrap();
+        rows(
+            &a,
+            &format!(
+                "CREATE TABLE t USING PARQUET LOCATION '{}' AS SELECT 1 AS n",
+                old_loc.display()
+            ),
+        );
+        // Ensure both sessions have inherited the initial snapshot before racing.
+        assert_eq!(
+            rows(&a, "SELECT SUM(n) FROM t"),
+            vec![vec![ScalarValue::Int64(1)]]
+        );
+        assert_eq!(
+            rows(&b, "SELECT SUM(n) FROM t"),
+            vec![vec![ScalarValue::Int64(1)]]
+        );
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                rows(&a, "INSERT INTO t SELECT 100");
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                rows(
+                    &b,
+                    &format!(
+                        "CREATE OR REPLACE TABLE t USING PARQUET LOCATION '{}' AS SELECT 42 AS n",
+                        new_loc.display()
+                    ),
+                );
+            });
+        });
+        let reader = db.session(Default::default()).unwrap();
+        assert_eq!(
+            rows(&reader, "SELECT n FROM t"),
+            vec![vec![ScalarValue::Int64(42)]],
+            "iter {iter}: CREATE OR REPLACE at new location must not be lost"
+        );
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn concurrent_insert_and_drop_does_not_resurrect_table() {
+    let base = std::env::temp_dir().join(goose_io::new_run_id());
+    std::fs::create_dir_all(&base).unwrap();
+    for iter in 0..10 {
+        let loc = base.join(format!("tbl_{iter}"));
+        let db = Database::open("", Default::default()).unwrap();
+        let a = db.session(Default::default()).unwrap();
+        let b = db.session(Default::default()).unwrap();
+        rows(
+            &a,
+            &format!(
+                "CREATE TABLE t USING PARQUET LOCATION '{}' AS SELECT 1 AS n",
+                loc.display()
+            ),
+        );
+        // Ensure both sessions have inherited the initial snapshot before racing.
+        assert_eq!(
+            rows(&a, "SELECT SUM(n) FROM t"),
+            vec![vec![ScalarValue::Int64(1)]]
+        );
+        assert_eq!(
+            rows(&b, "SELECT SUM(n) FROM t"),
+            vec![vec![ScalarValue::Int64(1)]]
+        );
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                // The INSERT may either finish before DROP or fail/race after DROP;
+                // either way it must never resurrect the dropped table.
+                let _ = a.query("INSERT INTO t SELECT 100", &[]);
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                rows(&b, "DROP TABLE t");
+            });
+        });
+        let reader = db.session(Default::default()).unwrap();
+        assert!(
+            reader.query("SELECT * FROM t", &[]).is_err(),
+            "iter {iter}: non-purge DROP TABLE must not be silently dropped or resurrected"
+        );
+    }
+    let _ = std::fs::remove_dir_all(base);
 }

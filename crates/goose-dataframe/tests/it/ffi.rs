@@ -657,7 +657,7 @@ fn c_query_reports_a_panicking_table_source() {
 }
 
 #[test]
-fn progress_never_waits_for_a_statement_that_holds_the_catalog() {
+fn eager_execution_leaves_progress_and_other_sessions_available() {
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -791,27 +791,24 @@ fn progress_never_waits_for_a_statement_that_holds_the_catalog() {
             let handle = address as *const GooseSession;
             // SAFETY: The handle stays live until the scope ends.
             let session = unsafe { (*handle).session_for_test() };
-            let busy = session.statement_holds_catalog_for_test();
+            assert!(!session.statement_holds_catalog_for_test());
+            let mut other = session.database_for_test().query("SELECT 1", &[]).unwrap();
+            assert!(other.next_batch().unwrap().is_some());
             let mut seen = Vec::with_capacity(PROBES);
             for _ in 0..PROBES {
                 let p = read(handle);
                 seen.push((p.phase, p.current_stage, p.remaining_table_bytes));
                 assert_eq!(session.progress().phase, "running");
             }
-            let busy = busy && session.statement_holds_catalog_for_test();
-            probe_tx.send((busy, seen)).unwrap();
+            probe_tx.send(seen).unwrap();
         });
         // A reader that waits for the statement cannot finish before the release below.
         let probes = probe_rx.recv_timeout(Duration::from_secs(30));
         release_tx.send(()).unwrap();
         (statement.join().unwrap(), probes)
     });
-    let (busy, seen) = probes.expect("progress readers waited for the running statement");
+    let seen = probes.expect("progress readers waited for the running statement");
     assert_eq!(status, 0);
-    assert!(
-        busy,
-        "the statement released its locks before the probes ran"
-    );
     assert_eq!(seen.len(), PROBES);
     assert!(
         seen.iter()

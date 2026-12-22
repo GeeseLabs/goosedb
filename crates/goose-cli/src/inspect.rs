@@ -373,7 +373,7 @@ pub async fn run(args: Inspect) -> exn::Result<(), CliError> {
                 crate::workspace::load_with_profile(
                     settings.workspace.as_deref(),
                     args.profile.as_deref(),
-                    goose_io::workspace::TrustPosture::TrustedHost,
+                    crate::sql::local_workspace_posture(true, settings.workspace_explicit)?,
                 )
                 .await?,
             )

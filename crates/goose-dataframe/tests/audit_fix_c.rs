@@ -86,7 +86,7 @@ fn cancel_releases_output_while_reader_holds_stream_lock() {
 }
 
 #[test]
-fn retired_streams_report_cancellation_before_eof() {
+fn session_and_stream_cancellation_are_reported_before_eof() {
     let db = Database::open("", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();
     for replace in [false, true] {
@@ -100,6 +100,8 @@ fn retired_streams_report_cancellation_before_eof() {
                 .unwrap()
                 .collect_with_profile()
                 .unwrap();
+            assert!(stream.next_batch().unwrap().is_some());
+            stream.cancel_handle().cancel();
         } else {
             session.cancel();
             assert_eq!(session.progress().phase, "cancelled");
