@@ -32,6 +32,7 @@ use super::f64_lt_sql;
 use super::scalar_as_f64;
 use super::scalar_heap_bytes;
 use crate::operators::hash_agg::count_distinct::DistinctCounts;
+use crate::operators::hash_agg::count_distinct::DistinctSums;
 use crate::operators::hash_agg::extended;
 use crate::operators::hash_agg::numeric::NumericAcc;
 
@@ -181,6 +182,7 @@ pub enum TypedAccCol {
     Numeric(NumericAcc),
     ViewExtrema(ViewExtremaCol),
     Distinct(DistinctCounts),
+    DistinctSum(DistinctSums),
     Count(Vec<u64>),
     SumI64 {
         sums: Vec<i128>,
@@ -237,11 +239,13 @@ fn update_extremum<T: Copy>(
 impl TypedAccCol {
     pub fn new(spec: &AggSpec) -> Self {
         if spec.distinct {
-            return if spec.func == AggFunc::Count {
-                Self::Distinct(DistinctCounts::new(&spec.input_type))
-            } else {
-                Self::Fallback(FallbackSlots::new())
-            };
+            if spec.func == AggFunc::Count {
+                return Self::Distinct(DistinctCounts::new(&spec.input_type));
+            }
+            if let Some(sums) = DistinctSums::try_new(spec) {
+                return Self::DistinctSum(sums);
+            }
+            return Self::Fallback(FallbackSlots::new());
         }
         if let Some(col) = NumericAcc::new(spec) {
             return Self::Numeric(col);
@@ -297,6 +301,7 @@ impl TypedAccCol {
             Self::Numeric(col) => col.approx_memory_bytes(),
             Self::ViewExtrema(col) => col.bytes(),
             Self::Distinct(col) => col.approx_memory_bytes(),
+            Self::DistinctSum(col) => col.approx_memory_bytes(),
             Self::Count(v) => vec_bytes(v),
             Self::SumI64 { sums, has_val } => vec_bytes(sums).saturating_add(has_val.capacity()),
             Self::ExtremumI64 { vals, has_val, .. } => {
@@ -363,6 +368,7 @@ impl TypedAccCol {
                 has_val.push(0);
             }
             Self::Distinct(col) => col.push(),
+            Self::DistinctSum(col) => col.push(),
             Self::Numeric(col) => col.push(),
             Self::ViewExtrema(col) => col
                 .col
@@ -401,6 +407,7 @@ impl TypedAccCol {
                 counts.reserve(extra);
             }
             Self::Distinct(col) => col.reserve(extra),
+            Self::DistinctSum(col) => col.reserve(extra),
             Self::Numeric(col) => col.reserve(extra),
             Self::ViewExtrema(col) => col.col.values.reserve(extra),
             Self::Fallback(v) => v.reserve(extra),
@@ -483,6 +490,7 @@ impl TypedAccCol {
             | (Self::ExtremumI64 { .. }, Self::ExtremumI64 { .. })
             | (Self::ExtremumF64 { .. }, Self::ExtremumF64 { .. }) => {}
             (Self::Distinct(a), Self::Distinct(b)) => a.merge(dst, b, src),
+            (Self::DistinctSum(a), Self::DistinctSum(b)) => a.merge(dst, b, src),
             (Self::Numeric(a), Self::Numeric(b)) => a.merge(dst, b, src),
             (Self::ViewExtrema(a), Self::ViewExtrema(b)) => a.add_scalar(dst, &b.values[src]),
             (Self::Fallback(a), Self::Fallback(b)) => a.update(dst, |slot| slot.merge(&b[src])),
@@ -541,6 +549,7 @@ impl TypedAccCol {
                 }
             }
             Self::Distinct(col) => col.add(gid, sv),
+            Self::DistinctSum(col) => col.add(gid, sv),
             Self::Numeric(col) => col.add_scalar(gid, sv),
             Self::ViewExtrema(col) => col.add_scalar(gid, sv),
             Self::Fallback(slots) => slots.update(gid, |slot| slot.add_scalar(sv)),

@@ -25,8 +25,10 @@ pub fn batch(
     selected: &[usize],
     out: &mut Vec<u32>,
 ) {
-    const BLOCK: usize = 128;
-    let mut rows = [0; BLOCK];
+    table.ensure_row_store();
+    let prepared = table::row_store::PreparedRowProbe::new(&table.keys.row_store, readers);
+    const BLOCK: usize = 64;
+    let mut rows = [0usize; BLOCK];
     let mut candidates = [u32::MAX; BLOCK];
     let n = if selected.is_empty() {
         hashes.len()
@@ -46,55 +48,41 @@ pub fn batch(
                 selected[base + j]
             };
             let h = hashes[*r];
-            let home = GenericAggTable::slot_key(h) as usize & mask;
+            let slot_key = GenericAggTable::slot_key(h);
+            let (ids, tag) = GenericAggTable::slot_bits(mask, slot_key);
+            let home = slot_key as usize & mask;
             *g = u32::MAX;
-            for slot in [home, (home + 1) & mask] {
-                let entry = table.slots[slot];
-                if entry == u32::MAX {
-                    break;
-                }
-                if table.hashes[entry as usize] == h {
-                    *g = entry;
+            let e0 = table.slots[home];
+            if e0 != u32::MAX {
+                if e0 & !ids == tag {
+                    *g = e0 & ids;
                     hits = true;
-                    break;
+                } else {
+                    let e1 = table.slots[(home + 1) & mask];
+                    if e1 != u32::MAX && e1 & !ids == tag {
+                        *g = e1 & ids;
+                        hits = true;
+                    }
                 }
             }
         }
         if hits {
-            for &i in &table.keys.compare_order {
-                compare(&table.keys.key_cols[i], &readers[i], Block { groups, rows });
-            }
+            table.keys.row_store.verify_block(groups, rows, &prepared);
         }
         for (&group, &r) in groups.iter().zip(rows.iter()) {
             out.push(if group != u32::MAX {
                 group
             } else {
-                table.find_or_insert_row(readers, r, hashes[r])
+                table.find_or_insert_row_prepared(&prepared, r, hashes[r])
             });
         }
     }
 }
 
-// Monomorphize the same typed comparison for a collision-chain lookup or an
-// entire block. A one-row probe never enters the vector candidate loop.
+// Monomorphize the same typed comparison for a collision-chain lookup.
 pub trait Candidates {
     type Result;
     fn retain(self, equal: impl Fn(usize, usize) -> bool) -> Self::Result;
-}
-struct Block<'a> {
-    groups: &'a mut [u32],
-    rows: &'a [usize],
-}
-impl Candidates for Block<'_> {
-    type Result = ();
-    #[inline(always)]
-    fn retain(self, equal: impl Fn(usize, usize) -> bool) {
-        for (g, &r) in self.groups.iter_mut().zip(self.rows) {
-            if *g != u32::MAX && !equal(*g as usize, r) {
-                *g = u32::MAX;
-            }
-        }
-    }
 }
 impl Candidates for (usize, usize) {
     type Result = bool;
@@ -298,8 +286,14 @@ impl GenericAggTable {
                 goose_function::hash_key_column(key, &mut hashes[..used], i, unique.len());
             }
         }
+        let use_packed_key_cols = self.keys.row_store.is_empty()
+            && super::packed::Layout::static_fixed(&self.keys.key_types).is_some();
         for (i, hash) in hashes[..used].iter().enumerate() {
-            seen[i] = self.find_or_insert_row(&readers, i, *hash);
+            seen[i] = if use_packed_key_cols {
+                self.find_or_insert_key_cols_row(&readers, i, *hash)
+            } else {
+                self.find_or_insert_row(&readers, i, *hash)
+            };
             let slot = codes[0][i] as usize * width + codes[1][i] as usize;
             self.keys.pair_groups[slot] = seen[i];
         }

@@ -29,7 +29,8 @@ use super::HashAggMode;
 use super::TypedAccCol;
 use super::signed_sum_from_parts;
 use crate::error::ExecError;
-use crate::operators::hash_agg::count_distinct::DistinctCounts;
+use crate::operators::hash_agg::table::AggHashTable;
+use crate::operators::hash_agg::table::GroupKeyStore;
 
 pub struct ColumnarAccs {
     pub cols: Vec<TypedAccCol>,
@@ -43,13 +44,7 @@ impl ColumnarAccs {
     }
 
     pub(in crate::operators::hash_agg) fn grouped(specs: Arc<Vec<AggSpec>>) -> Self {
-        Self::with_columns(specs, |spec| {
-            if spec.distinct && spec.func == AggFunc::Count {
-                TypedAccCol::Distinct(DistinctCounts::grouped(&spec.input_type))
-            } else {
-                TypedAccCol::new(spec)
-            }
-        })
+        Self::with_columns(specs, TypedAccCol::new)
     }
 
     fn with_columns(specs: Arc<Vec<AggSpec>>, init: impl Fn(&AggSpec) -> TypedAccCol) -> Self {
@@ -79,6 +74,78 @@ impl ColumnarAccs {
     pub fn merge_group_from(&mut self, dst_gid: usize, src: &ColumnarAccs, src_gid: usize) {
         for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter()) {
             dst_col.merge_entry_from(dst_gid, src_col, src_gid);
+        }
+    }
+
+    #[inline]
+    pub(in crate::operators::hash_agg) fn has_flat_distinct(&self) -> bool {
+        self.cols
+            .iter()
+            .any(|c| matches!(c, TypedAccCol::Distinct(_) | TypedAccCol::DistinctSum(_)))
+    }
+
+    #[inline]
+    pub(in crate::operators::hash_agg) fn merge_non_distinct_group_from(
+        &mut self,
+        dst_gid: usize,
+        src: &ColumnarAccs,
+        src_gid: usize,
+    ) {
+        for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter()) {
+            if !matches!(
+                dst_col,
+                TypedAccCol::Distinct(_) | TypedAccCol::DistinctSum(_)
+            ) {
+                dst_col.merge_entry_from(dst_gid, src_col, src_gid);
+            }
+        }
+    }
+
+    pub(in crate::operators::hash_agg) fn merge_flat_distinct_bulk(
+        &mut self,
+        src: &ColumnarAccs,
+        gid_map: &[u32],
+    ) {
+        for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter()) {
+            match (dst_col, src_col) {
+                (TypedAccCol::Distinct(a), TypedAccCol::Distinct(b)) => a.merge_bulk(b, gid_map),
+                (TypedAccCol::DistinctSum(a), TypedAccCol::DistinctSum(b)) => {
+                    a.merge_bulk(b, gid_map)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(in crate::operators::hash_agg) fn split_flat_distinct_bulk<K: GroupKeyStore>(
+        &self,
+        parts: &mut [AggHashTable<K>],
+        part_map: &[(u32, u32)],
+    ) {
+        for (col_idx, src_col) in self.cols.iter().enumerate() {
+            match src_col {
+                TypedAccCol::Distinct(src) => {
+                    let mut targets: Vec<&mut _> = parts
+                        .iter_mut()
+                        .map(|p| match &mut p.accs.cols[col_idx] {
+                            TypedAccCol::Distinct(d) => d,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    src.split_bulk(&mut targets, part_map);
+                }
+                TypedAccCol::DistinctSum(src) => {
+                    let mut targets: Vec<&mut _> = parts
+                        .iter_mut()
+                        .map(|p| match &mut p.accs.cols[col_idx] {
+                            TypedAccCol::DistinctSum(d) => d,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    src.split_bulk(&mut targets, part_map);
+                }
+                _ => {}
+            }
         }
     }
 

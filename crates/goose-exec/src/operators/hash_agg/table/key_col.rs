@@ -208,6 +208,8 @@ pub enum StoredKeyCol {
         /// Whether all non-null signed 64-bit keys fit in signed `i32`.
         i32_ok: bool,
         signed64: bool,
+        /// Hint set when keys live in `RowTupleStore` before columnar materialization.
+        has_null_hint: bool,
     },
     Bytes {
         dt: DataType,
@@ -265,6 +267,7 @@ impl StoredKeyCol {
                 or_bits: 0,
                 i32_ok: true,
                 signed64: matches!(dt, DataType::Int64 | DataType::TimestampMicros),
+                has_null_hint: false,
             }
         } else {
             Self::Bytes {
@@ -274,6 +277,14 @@ impl StoredKeyCol {
                 nulls: Vec::new(),
                 has_null: false,
             }
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_has_null(&mut self) {
+        match self {
+            Self::Fixed { has_null_hint, .. } => *has_null_hint = true,
+            Self::Bytes { has_null, .. } => *has_null = true,
         }
     }
 
@@ -295,12 +306,13 @@ impl StoredKeyCol {
     }
 
     #[inline]
-    fn push_word(&mut self, value: Option<u128>) {
+    pub(super) fn push_word(&mut self, value: Option<u128>) {
         let Self::Fixed {
             values,
             signed64,
             or_bits,
             i32_ok,
+            ..
         } = self
         else {
             unreachable!()
@@ -494,7 +506,11 @@ impl StoredKeyCol {
 
     pub(in crate::operators) fn has_nulls(&self) -> bool {
         match self {
-            Self::Fixed { values, .. } => values.has_null(),
+            Self::Fixed {
+                values,
+                has_null_hint,
+                ..
+            } => values.has_null() || *has_null_hint,
             Self::Bytes { has_null, .. } => *has_null,
         }
     }
@@ -624,5 +640,16 @@ pub trait GroupKeyStore: Send + Sync + Sized {
     fn finish_merge(&mut self, before: usize, after: usize, other: &Self, ctx: Self::MergeCtx);
     fn prepare_emit(&mut self) -> Self::EmitBacking;
     fn emit_keys(&self, start: usize, len: usize, backing: &Self::EmitBacking) -> Vec<Vector>;
+    fn emit_slice_direct(&mut self, _total: usize) -> Option<Arc<Vec<StringBuffer>>> {
+        None
+    }
+    fn emit_keys_direct(
+        &self,
+        _start: usize,
+        _len: usize,
+        _backing: &Arc<Vec<StringBuffer>>,
+    ) -> Vec<Vector> {
+        unreachable!("emit_keys_direct only called when emit_slice_direct returns Some")
+    }
     fn allocated_key_bytes(&self, slabs: &mut SharedSlabs) -> usize;
 }

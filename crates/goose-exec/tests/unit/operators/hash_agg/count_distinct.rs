@@ -13,117 +13,172 @@
 // limitations under the License.
 
 use goose_exec::test_utils::operators::hash_agg::count_distinct::*;
+use goose_exec::test_utils::operators::hash_agg::slot::AggSpec;
+use goose_ir::AggFunc;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_ir::col_ref;
 
 #[test]
-fn grouped_pairs_merge_wide_and_packed_keys_without_losing_multiplicity() {
-    let mut left = GroupedIntegers::default();
-    let mut right = GroupedIntegers::default();
-    left.groups.resize_with(4, GroupKeys::default);
-    right.groups.resize_with(2, GroupKeys::default);
+fn flat_u64_distinct_counts_merge_wide_and_narrow_keys_without_losing_multiplicity() {
+    let mut left = DistinctCounts::new(&DataType::Int64);
+    let mut right = DistinctCounts::new(&DataType::Int64);
+    for _ in 0..4 {
+        left.push();
+    }
+    for _ in 0..2 {
+        right.push();
+    }
     for key in (0..12).chain([i64::MIN, i64::MAX, -1, 0]) {
-        right.add(1, key);
-        left.add(2, key);
+        right.add(1, &ScalarValue::Int64(key));
+        left.add(2, &ScalarValue::Int64(key));
     }
     left.merge(0, &right, 1);
     left.merge(2, &right, 1);
     left.merge(3, &right, 0);
+    let out = left.emit(0, 4);
     assert_eq!(
-        left.groups.iter().map(GroupKeys::len).collect::<Vec<_>>(),
-        [15, 0, 15, 0]
+        (0..4).map(|i| out.get_scalar(i)).collect::<Vec<_>>(),
+        [15, 0, 15, 0].map(ScalarValue::Int64)
     );
-    assert_eq!(
-        left.bytes(),
-        left.groups.capacity() * size_of::<GroupKeys>()
-            + left.groups.iter().map(GroupKeys::heap_bytes).sum::<usize>()
-    );
+    let before = left.approx_memory_bytes();
     for key in -75..75 {
-        right.add(0, key);
+        right.add(0, &ScalarValue::Int64(key));
     }
     left.merge(1, &right, 0);
+    let after_first = left.approx_memory_bytes();
+    assert!(after_first >= before);
     left.merge(1, &right, 0);
-    assert_eq!(left.groups[1].len(), 150);
-    assert_eq!(
-        left.bytes(),
-        left.groups.capacity() * size_of::<GroupKeys>()
-            + left.groups.iter().map(GroupKeys::heap_bytes).sum::<usize>()
-    );
+    assert_eq!(left.approx_memory_bytes(), after_first);
+    let out = left.emit(0, 4);
+    assert_eq!(out.get_scalar(1), ScalarValue::Int64(150));
 }
 
 #[test]
-fn inline_numeric_sets_promote_on_new_keys_and_merge_exactly() {
-    let mut dst = IntegerGroups::<i64>::new();
-    dst.groups.resize_with(3, Default::default);
-    let base = dst.bytes();
-    for key in [i64::MIN, 0, -1, i64::MAX, i64::MIN, 0, 0] {
-        dst.insert_key(0, key);
+fn flat_u32_and_u64_sets_dedup_per_group_and_track_bytes() {
+    let mut u32_set = FlatSetU32::default();
+    assert_eq!(u32_set.bytes(), 0);
+    assert!(u32_set.insert(0, 10));
+    assert!(!u32_set.insert(0, 10));
+    assert!(u32_set.insert(1, 10));
+    assert_eq!(u32_set.len(), 2);
+    assert!(u32_set.bytes() >= 16 * 8);
+
+    let mut u64_set = FlatSetU64::default();
+    for g in 0..500u32 {
+        for v in [i64::MIN as u64, 0, u64::MAX, 5_000_000_000 + u64::from(g)] {
+            assert!(u64_set.insert(g, v));
+            assert!(!u64_set.insert(g, v));
+        }
     }
-    assert_eq!(dst.bytes(), base);
-    assert!(matches!(dst.groups[0], IntegerSet::Inline { len: 4, .. }));
-    let mut other = IntegerGroups::<i64>::new();
-    other.groups.resize_with(2, Default::default);
-    for key in [-1, i64::MAX, 5, 6, 7] {
-        other.insert_key(0, key);
-    }
-    dst.merge_keys(0, &other, 0);
-    assert!(matches!(dst.groups[0], IntegerSet::Inline { len: 7, .. }));
-    assert_eq!(dst.bytes(), base);
-    dst.insert_key(0, 8);
-    assert!(matches!(&dst.groups[0], IntegerSet::Hashed(set) if set.len() == 8));
-    let promoted = dst.bytes();
-    assert!(promoted > base);
-    dst.merge_keys(0, &other, 0);
-    assert_eq!(dst.bytes(), promoted);
-    for key in 0..64 {
-        other.insert_key(1, key);
-    }
-    dst.merge_keys(1, &other, 1);
-    assert_eq!(dst.groups[1].len(), 64);
-    assert_eq!(dst.groups[2].len(), 0);
-    dst.merge_keys(0, &other, 1);
-    assert_eq!(dst.groups[0].len(), 67);
+    assert_eq!(u64_set.len(), 2_000);
+    assert!(u64_set.bytes() >= 2_000 * 12);
 }
 
 #[test]
-fn string_set_accounting_matches_live_storage_after_growth_and_merge() {
-    let mut dst = StringGroups::default();
-    dst.groups.resize_with(2, StringSet::default);
+fn flat_bytes_distinct_handles_inline_pages_collisions_and_merges() {
+    let mut dst = DistinctCounts::new(&DataType::Utf8);
+    dst.push();
+    dst.push();
     let payload = |i| format!("repeated string with a common prefix {i}");
     for i in 0..100 {
-        dst.add(i % 2, payload(i).as_bytes());
+        dst.add(i % 2, &ScalarValue::Utf8(payload(i)));
     }
-    let before = dst.bytes();
-    dst.add(1, payload(11).as_bytes());
-    assert_eq!(dst.bytes(), before);
-    let mut src = StringGroups::default();
-    src.groups.push(StringSet::default());
-    src.add(0, payload(11).as_bytes());
-    src.add(0, b"");
-    src.add(0, b"new distinct text beyond the inline limit");
-    dst.merge(1, &src, 0);
-    dst.merge(1, &src, 0);
-    assert_eq!(dst.groups[1].len, 52);
-    assert_eq!(
-        dst.slots_bytes,
-        dst.groups
-            .iter()
-            .map(|s| s.slots.capacity() * size_of::<StringSlot>())
-            .sum::<usize>()
+    let before = dst.approx_memory_bytes();
+    dst.add(1, &ScalarValue::Utf8(payload(11)));
+    assert_eq!(dst.approx_memory_bytes(), before);
+
+    let mut src = DistinctCounts::new(&DataType::Utf8);
+    src.push();
+    src.add(0, &ScalarValue::Utf8(payload(11)));
+    src.add(0, &ScalarValue::Utf8(String::new()));
+    src.add(
+        0,
+        &ScalarValue::Utf8("new distinct text beyond the inline limit".into()),
     );
-    // A large value occupies one sealed page; the empty key and its neighbor
-    // remain distinguishable after merging across pages.
-    let large = vec![b'x'; 90_000];
-    src.add(0, &large);
-    src.add(0, b"next page");
     dst.merge(1, &src, 0);
-    let bytes = dst.bytes();
     dst.merge(1, &src, 0);
-    assert_eq!(dst.bytes(), bytes);
-    assert_eq!(dst.groups[1].len, 54);
-    assert!(!dst.arena.buffers.is_empty());
-    let mut collision = StringGroups::default();
-    collision.groups.push(StringSet::default());
-    for value in [b"one", b"two", b"one"] {
-        collision.insert(0, value, 7);
+    assert_eq!(dst.emit(1, 2).get_scalar(0), ScalarValue::Int64(52));
+
+    // A large value occupies one sealed 64 KiB+ page; the empty key and its neighbor remain
+    // distinguishable after merging across pages.
+    let large = "x".repeat(90_000);
+    src.add(0, &ScalarValue::Utf8(large));
+    src.add(0, &ScalarValue::Utf8("next page".into()));
+    dst.merge(1, &src, 0);
+    let bytes = dst.approx_memory_bytes();
+    dst.merge(1, &src, 0);
+    assert_eq!(dst.approx_memory_bytes(), bytes);
+    assert_eq!(dst.emit(1, 2).get_scalar(0), ScalarValue::Int64(54));
+
+    // Explicit hash collision within the same group still distinguishes distinct payloads.
+    let mut collision = FlatSetBytes::new(false);
+    assert!(collision.insert_with_hash(0, b"one", 7));
+    assert!(collision.insert_with_hash(0, b"two", 7));
+    assert!(!collision.insert_with_hash(0, b"one", 7));
+    assert!(collision.insert_with_hash(1, b"one", 7));
+    assert_eq!(collision.len(), 3);
+}
+
+#[test]
+fn flat_distinct_sums_accumulate_dedup_and_merge_across_numeric_types() {
+    let schema = Schema::new(vec![
+        Field::new("i", DataType::Int64, true),
+        Field::new("u", DataType::UInt64, true),
+        Field::new("d", DataType::Decimal(10, 2), true),
+    ]);
+    let spec_i = AggSpec::from_expr(
+        &Expr::Aggregate {
+            func: AggFunc::Sum,
+            args: vec![col_ref(schema.field(0))],
+            order_by: vec![],
+            distinct: true,
+            filter: None,
+            data_type: DataType::Int64,
+            ignore_nulls: false,
+            limit: None,
+        },
+        &schema,
+    )
+    .unwrap();
+    let mut a = DistinctSums::try_new(&spec_i).unwrap();
+    let mut b = DistinctSums::try_new(&spec_i).unwrap();
+    a.push();
+    a.push();
+    b.push();
+    for v in [10, 20, 10, -5] {
+        a.add(0, &ScalarValue::Int64(v));
     }
-    assert_eq!(collision.groups[0].len, 2);
+    for v in [20, 30, -5] {
+        b.add(0, &ScalarValue::Int64(v));
+    }
+    a.merge(0, &b, 0);
+    let out = a.emit(0, 2, &spec_i).unwrap();
+    assert_eq!(out.get_scalar(0), ScalarValue::Int64(55));
+    assert_eq!(out.get_scalar(1), ScalarValue::Null(DataType::Int64));
+
+    let spec_d = AggSpec::from_expr(
+        &Expr::Aggregate {
+            func: AggFunc::Sum,
+            args: vec![col_ref(schema.field(2))],
+            order_by: vec![],
+            distinct: true,
+            filter: None,
+            data_type: DataType::Decimal(38, 2),
+            ignore_nulls: false,
+            limit: None,
+        },
+        &schema,
+    )
+    .unwrap();
+    let mut da = DistinctSums::try_new(&spec_d).unwrap();
+    da.push();
+    for v in [125, 250, 125, -75] {
+        da.add(0, &ScalarValue::Decimal128(v, 10, 2));
+    }
+    let dout = da.emit(0, 1, &spec_d).unwrap();
+    assert_eq!(dout.get_scalar(0), ScalarValue::Decimal128(300, 38, 2));
 }

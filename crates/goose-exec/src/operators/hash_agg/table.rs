@@ -14,6 +14,7 @@
 
 pub mod arena;
 pub mod key_col;
+pub mod row_store;
 pub mod stores;
 
 use std::sync::Arc;
@@ -40,6 +41,7 @@ use goose_vector::Vector;
 
 pub use self::arena::*;
 pub use self::key_col::*;
+pub use self::row_store::RowTupleStore;
 pub use self::stores::GenericAggTable;
 pub use self::stores::*;
 use super::packed;
@@ -51,7 +53,7 @@ use crate::memory_pool::SharedSlabs;
 
 // Small recurring input slabs may be adopted before their distinct-key density is known.
 pub const MAX_ADOPTED_INPUT_SLAB_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ADOPTED_INPUT_GROUPS: usize = 4;
+const MAX_ADOPTED_INPUT_GROUPS: usize = 8;
 
 #[inline(always)]
 pub(super) fn push_null_flag(
@@ -404,15 +406,31 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         } else {
             self.reserve_for_additional(extra);
         }
-        for o_gid in 0..other.num_groups {
-            let t_gid = self.find_or_insert_stored(
-                &other.keys,
-                o_gid,
-                other.keys.hash_at(&other.hashes, o_gid),
-                &ctx,
-            );
-            self.accs
-                .merge_group_from(t_gid as usize, &other.accs, o_gid);
+        if self.accs.has_flat_distinct() {
+            let mut gid_map = Vec::with_capacity(other.num_groups);
+            for o_gid in 0..other.num_groups {
+                let t_gid = self.find_or_insert_stored(
+                    &other.keys,
+                    o_gid,
+                    other.keys.hash_at(&other.hashes, o_gid),
+                    &ctx,
+                );
+                gid_map.push(t_gid);
+                self.accs
+                    .merge_non_distinct_group_from(t_gid as usize, &other.accs, o_gid);
+            }
+            self.accs.merge_flat_distinct_bulk(&other.accs, &gid_map);
+        } else {
+            for o_gid in 0..other.num_groups {
+                let t_gid = self.find_or_insert_stored(
+                    &other.keys,
+                    o_gid,
+                    other.keys.hash_at(&other.hashes, o_gid),
+                    &ctx,
+                );
+                self.accs
+                    .merge_group_from(t_gid as usize, &other.accs, o_gid);
+            }
         }
         self.keys
             .finish_merge(before, self.num_groups, &other.keys, ctx);
@@ -453,18 +471,37 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             ));
         }
         let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
-        for o_gid in 0..self.num_groups {
-            let h = self.keys.hash_at(&self.hashes, o_gid);
-            let p = if null_group == Some(o_gid as u32) {
-                0
-            } else {
-                ((h >> 48) as usize) & p_mask
-            };
-            let d = bucket_to_dense[p] as usize;
-            let t_gid = parts[d].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[d]);
-            parts[d]
-                .accs
-                .merge_group_from(t_gid as usize, &self.accs, o_gid);
+        if self.accs.has_flat_distinct() {
+            let mut part_map = Vec::with_capacity(self.num_groups);
+            for o_gid in 0..self.num_groups {
+                let h = self.keys.hash_at(&self.hashes, o_gid);
+                let p = if null_group == Some(o_gid as u32) {
+                    0
+                } else {
+                    ((h >> 48) as usize) & p_mask
+                };
+                let d = bucket_to_dense[p] as usize;
+                let t_gid = parts[d].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[d]);
+                part_map.push((d as u32, t_gid));
+                parts[d]
+                    .accs
+                    .merge_non_distinct_group_from(t_gid as usize, &self.accs, o_gid);
+            }
+            self.accs.split_flat_distinct_bulk(&mut parts, &part_map);
+        } else {
+            for o_gid in 0..self.num_groups {
+                let h = self.keys.hash_at(&self.hashes, o_gid);
+                let p = if null_group == Some(o_gid as u32) {
+                    0
+                } else {
+                    ((h >> 48) as usize) & p_mask
+                };
+                let d = bucket_to_dense[p] as usize;
+                let t_gid = parts[d].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[d]);
+                parts[d]
+                    .accs
+                    .merge_group_from(t_gid as usize, &self.accs, o_gid);
+            }
         }
         buckets.into_iter().zip(parts).collect()
     }
@@ -478,17 +515,35 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             .map(|_| Self::with_config(&cfg, Arc::clone(&self.accs.specs), init_cap))
             .collect();
         let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
-        for o_gid in 0..self.num_groups {
-            let h = self.keys.hash_at(&self.hashes, o_gid);
-            let p = if self.keys.null_group() == Some(o_gid as u32) {
-                0
-            } else {
-                ((h >> 48) as usize) & p_mask
-            };
-            let t_gid = parts[p].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[p]);
-            parts[p]
-                .accs
-                .merge_group_from(t_gid as usize, &self.accs, o_gid);
+        if self.accs.has_flat_distinct() {
+            let mut part_map = Vec::with_capacity(self.num_groups);
+            for o_gid in 0..self.num_groups {
+                let h = self.keys.hash_at(&self.hashes, o_gid);
+                let p = if self.keys.null_group() == Some(o_gid as u32) {
+                    0
+                } else {
+                    ((h >> 48) as usize) & p_mask
+                };
+                let t_gid = parts[p].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[p]);
+                part_map.push((p as u32, t_gid));
+                parts[p]
+                    .accs
+                    .merge_non_distinct_group_from(t_gid as usize, &self.accs, o_gid);
+            }
+            self.accs.split_flat_distinct_bulk(&mut parts, &part_map);
+        } else {
+            for o_gid in 0..self.num_groups {
+                let h = self.keys.hash_at(&self.hashes, o_gid);
+                let p = if self.keys.null_group() == Some(o_gid as u32) {
+                    0
+                } else {
+                    ((h >> 48) as usize) & p_mask
+                };
+                let t_gid = parts[p].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[p]);
+                parts[p]
+                    .accs
+                    .merge_group_from(t_gid as usize, &self.accs, o_gid);
+            }
         }
         parts
     }
@@ -522,17 +577,35 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             .collect();
         let ctxs = self.keys.prepare_split_targets(&mut parts, self.num_groups);
         let null_group = self.keys.null_group();
-        for o_gid in 0..self.num_groups {
-            let h = self.keys.hash_at(&self.hashes, o_gid);
-            let sub = if null_group == Some(o_gid as u32) {
-                0
-            } else {
-                (((h >> 48) as usize) >> shift) & sub_mask
-            };
-            let t_gid = parts[sub].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[sub]);
-            parts[sub]
-                .accs
-                .merge_group_from(t_gid as usize, &self.accs, o_gid);
+        if self.accs.has_flat_distinct() {
+            let mut part_map = Vec::with_capacity(self.num_groups);
+            for o_gid in 0..self.num_groups {
+                let h = self.keys.hash_at(&self.hashes, o_gid);
+                let sub = if null_group == Some(o_gid as u32) {
+                    0
+                } else {
+                    (((h >> 48) as usize) >> shift) & sub_mask
+                };
+                let t_gid = parts[sub].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[sub]);
+                part_map.push((sub as u32, t_gid));
+                parts[sub]
+                    .accs
+                    .merge_non_distinct_group_from(t_gid as usize, &self.accs, o_gid);
+            }
+            self.accs.split_flat_distinct_bulk(&mut parts, &part_map);
+        } else {
+            for o_gid in 0..self.num_groups {
+                let h = self.keys.hash_at(&self.hashes, o_gid);
+                let sub = if null_group == Some(o_gid as u32) {
+                    0
+                } else {
+                    (((h >> 48) as usize) >> shift) & sub_mask
+                };
+                let t_gid = parts[sub].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[sub]);
+                parts[sub]
+                    .accs
+                    .merge_group_from(t_gid as usize, &self.accs, o_gid);
+            }
         }
         parts
     }
@@ -549,6 +622,20 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             return Ok(());
         }
         let b_size = batch_size.max(1);
+        if let Some(row_backing) = self.keys.emit_slice_direct(total) {
+            let mut start = 0usize;
+            while start < total {
+                let len = (total - start).min(b_size);
+                let mut cols = self.keys.emit_keys_direct(start, len, &row_backing);
+                cols.extend(self.accs.emit_columns(start, len, mode.clone())?);
+                on_batch(
+                    RowVector::new_with_rows(Arc::clone(output_schema), cols, len)
+                        .map_err(crate::error::ExecError::from_vector)?,
+                )?;
+                start += len;
+            }
+            return Ok(());
+        }
         let backing = self.keys.prepare_emit();
         let mut start = 0usize;
         while start < total {

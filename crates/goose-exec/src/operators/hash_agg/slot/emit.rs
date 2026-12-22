@@ -214,6 +214,7 @@ impl TypedAccCol {
                     .map_err(ExecError::from_vector)?,
             ]),
             Self::Distinct(col) => Ok(vec![col.emit(start, end)]),
+            Self::DistinctSum(col) => Ok(vec![col.emit(start, end, spec)?]),
             Self::Numeric(col) => col.emit(start..end, spec, mode),
             // STDDEV_SAMP over a NULL-typed argument keeps row state, but its partial
             // layout is the same (count, mean, m2) triple as the numeric accumulator.

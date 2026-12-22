@@ -25,7 +25,6 @@ use goose_exec::test_utils::operators::hash_agg::exec::est_agg_entry_bytes;
 use goose_exec::test_utils::operators::hash_agg::exec::should_use_radix_scatter;
 use goose_exec::test_utils::operators::hash_agg::table::I64AggTable;
 use goose_exec::test_utils::operators::hash_agg::table::ResolvedKeyVec;
-use goose_exec::test_utils::operators::hash_agg::table::StoredKeyCol;
 use goose_exec::test_utils::operators::hash_agg::table::Utf8AggTable;
 use goose_exec::test_utils::operators::hash_agg::*;
 use goose_ir::AggFunc;
@@ -82,7 +81,7 @@ fn batch_probe_checks_keys_at_wrapped_neighbor_before_reusing_a_group() {
 
     table.probe_batch(None, &readers, &hashes, &[0, 1], &mut groups);
     assert_eq!(groups, [0, 1]);
-    assert_eq!(table.slots[0], 1);
+    assert_eq!(table.slots[0] & mask as u32, 1);
 
     groups.clear();
     table.probe_batch(None, &readers, &hashes, &[2, 1, 2, 0], &mut groups);
@@ -398,9 +397,7 @@ fn shared_utf8_slabs_adopt_zero_copy_while_transient_slabs_copy() {
                 }
                 DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => {
                     for p in partitions {
-                        let StoredKeyCol::Bytes { arena, .. } = &p.keys.key_cols[0] else {
-                            unreachable!()
-                        };
+                        let arena = &p.keys.row_store.var_arena;
                         assert_eq!(arena.adopted_inputs.len(), 1);
                         assert!(arena.tail.is_empty());
                     }

@@ -201,6 +201,14 @@ impl TypedAccCol {
             }
             return;
         }
+        if let Self::DistinctSum(col) = self {
+            if active_rows.is_empty() {
+                col.update(flat, (0..active_count).map(|r| (0, r)));
+            } else {
+                col.update(flat, active_rows.iter().map(|&r| (0, r)));
+            }
+            return;
+        }
         if let Self::Numeric(col) = self {
             if active_rows.is_empty() {
                 if col.update_dense_decimal(flat, active_count) {
@@ -402,6 +410,7 @@ impl TypedAccCol {
         }
         match self {
             Self::Distinct(col) => update_pairs!(col),
+            Self::DistinctSum(col) => update_pairs!(col),
             Self::Numeric(col) => update_pairs!(col),
             Self::ViewExtrema(col) => update_pairs!(col),
             _ => {}
