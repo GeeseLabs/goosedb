@@ -17,8 +17,23 @@ export interface RunTicket {
 export class RunGate {
   private epoch = 0;
   private controller: AbortController | null = null;
+  private running: { tabId: string; jobId: string } | null = null;
+
+  track(tabId: string, job: JobRecord | null) {
+    this.running = job && !isTerminalJobState(job.state) ? { tabId, jobId: job.job_id } : null;
+  }
+
+  async cancel(request: (id: string) => Promise<JobRecord>) {
+    const target = this.running;
+    if (!target) return null;
+    const job = await request(target.jobId);
+    if (this.running !== target || job.job_id !== target.jobId || job.state.toUpperCase() !== "CANCELLED") return null;
+    this.invalidate();
+    return { tabId: target.tabId, job };
+  }
 
   begin(): RunTicket {
+    this.running = null;
     this.controller?.abort();
     const controller = new AbortController();
     this.controller = controller;
@@ -32,6 +47,7 @@ export class RunGate {
 
   /** Abort the active run, if any, and drop its late responses. */
   invalidate(): void {
+    this.running = null;
     this.epoch += 1;
     this.controller?.abort();
     this.controller = null;

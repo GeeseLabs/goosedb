@@ -150,7 +150,9 @@ unsafe fn with_stream_out<T>(
                 0
             }
             Err(e) => {
-                data.set_error(e.to_string());
+                let report = goose_vector::report_from_exn_frame(e.code, &e.message, e.frame());
+                let json = report.to_json_with_redactor(crate::redact_uri_in_text);
+                data.set_error(format!("GooseError:{json}"));
                 ERRNO_EIO
             }
         },

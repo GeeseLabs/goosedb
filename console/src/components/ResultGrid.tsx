@@ -14,8 +14,8 @@ import {
 } from "lucide-react";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError } from "../api";
-import { columnTypeGlyph, fmtMs, fmtNum, formatCell, isNumericDataType } from "../lib/format";
-import { rowsToMarkdown, rowsToTsv } from "../lib/sql";
+import { compareNumericValues, columnTypeGlyph, fmtMs, fmtNum, formatCell, isNumericDataType } from "../lib/format";
+import { rowsToMarkdown, rowsToTsv, tsvCell } from "../lib/sql";
 import type {
   FieldDto,
   JobRecord,
@@ -87,15 +87,9 @@ function formatRunClock(ms?: number | null): string | null {
   return `${hh}:${mm}`;
 }
 
-function compareClientValues(a: unknown, b: unknown, numeric: boolean): number {
-  if (numeric) {
-    const na = typeof a === "number" ? a : Number(a);
-    const nb = typeof b === "number" ? b : Number(b);
-    if (Number.isFinite(na) && Number.isFinite(nb)) {
-      return na - nb;
-    }
-  }
-  return String(a).localeCompare(String(b), undefined, { numeric: true });
+function compareClientValues(a: unknown, b: unknown, type: string): number {
+  const cmp = isNumericDataType(type) ? compareNumericValues(a, b, type) : null;
+  return cmp ?? String(a).localeCompare(String(b), undefined, { numeric: true });
 }
 
 function matchesClientFilter(val: unknown, filter: ActiveFilter, col: FieldDto | undefined): boolean {
@@ -109,10 +103,9 @@ function matchesClientFilter(val: unknown, filter: ActiveFilter, col: FieldDto |
   const numeric = col ? columnTypeMeta(col.data_type).numeric : typeof val === "number";
   let cmp: number;
   if (numeric) {
-    const lhs = typeof val === "number" ? val : Number(val);
-    const rhs = Number(filter.value.trim());
-    if (!Number.isFinite(lhs) || !Number.isFinite(rhs)) return false;
-    cmp = lhs - rhs;
+    const result = compareNumericValues(val, filter.value, col?.data_type ?? "");
+    if (result === null) return false;
+    cmp = result;
   } else {
     cmp = text.localeCompare(filter.value);
   }
@@ -310,20 +303,20 @@ export function ResultGrid({
       );
     }
     if (serverSort) {
-      const numeric = colMeta[serverSort.index]?.numeric ?? false;
+      const type = job.schema[serverSort.index]?.data_type ?? "";
       rows = [...rows].sort((a, b) => {
         const x = a.row[serverSort.index];
         const y = b.row[serverSort.index];
         if (x == null && y == null) return a.index - b.index;
         if (x == null) return 1; // NULLS LAST
         if (y == null) return -1;
-        const cmp = compareClientValues(x, y, numeric);
+        const cmp = compareClientValues(x, y, type);
         const directed = serverSort.direction === "desc" ? -cmp : cmp;
         return directed !== 0 ? directed : a.index - b.index;
       });
     }
     return rows.map((entry, idx) => ({ row: entry.row, index: idx }));
-  }, [clientFallback, hasServerView, page, activeFilters, serverSort, job.schema, colMeta]);
+  }, [clientFallback, hasServerView, page, activeFilters, serverSort, job.schema]);
 
   const sourceTotal = job.total_rows;
   const total =
@@ -447,18 +440,15 @@ export function ResultGrid({
           const x = a.row[inspectSort.index];
           const y = b.row[inspectSort.index];
           if (x == null || y == null) return x == null ? Number(y != null) : -1;
-          const comparison =
-            typeof x === "number" && typeof y === "number"
-              ? x - y
-              : String(x).localeCompare(String(y), undefined, { numeric: true });
+          const comparison = compareClientValues(x, y, job.schema[inspectSort.index]?.data_type ?? "");
           return inspectSort.descending ? -comparison : comparison;
         });
       }
     }
     return rows;
-  }, [clientFallback, fallbackRows, page, inspect, inspectFilter, inspectSort]);
+  }, [clientFallback, fallbackRows, page, inspect, inspectFilter, inspectSort, job.schema]);
 
-  const { select, keyDown, bounds, selectedText, setRange } = useGridSelection(host, sample, job.schema, order, copyCell);
+  const { select, keyDown, bounds, selectedText, setRange } = useGridSelection(host, sample, order, copyCell);
   useEffect(() => setRange(null), [viewKey, inspectFilter, inspectSort, page, setRange]);
   const single = bounds && bounds.left === bounds.right && bounds.top === bounds.bottom;
   const rowPositions = useMemo(() => new Map(sample.map((entry, pos) => [entry.index, pos])), [sample]);
@@ -958,6 +948,7 @@ export function ResultGrid({
                         <td
                           key={i}
                           className={isNumericCell ? "numeric" : ""}
+                          data-kind={f.kind}
                           data-column={i}
                           data-pinned={pin === i || undefined}
                           data-selected={bounds && bounds.left <= x && x <= bounds.right && bounds.top <= y && y <= bounds.bottom || undefined}
@@ -971,9 +962,9 @@ export function ResultGrid({
                           onMouseEnter={(e) => {
                             if (e.buttons === 1 && document.activeElement === host.current) select({ index, column: i }, true);
                           }}
-                          onDoubleClick={() => void copyCell(f.text)}
+                          onDoubleClick={() => void copyCell(tsvCell(value))}
                         >
-                          {f.text}
+                          {f.kind === "null" ? <em aria-label="SQL NULL">NULL</em> : f.text}
                         </td>
                       );
                     })}

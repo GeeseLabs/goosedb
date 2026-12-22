@@ -167,6 +167,8 @@ def statements(sql):
 
 
 def _binding(value, remote):
+    if isinstance(value, int) and not -(1 << 63) <= value < 1 << 64:
+        raise OverflowError("integer parameter exceeds the 64-bit integer range")
     if isinstance(value, Decimal):
         if not value.is_finite():
             raise ValueError("decimal parameter must be finite")

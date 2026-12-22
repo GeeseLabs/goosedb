@@ -116,7 +116,14 @@ def _stream_error(stream: ArrowArrayStream, what: str) -> GooseError:
     if failure is not None:
         return failure
     message = stream.get_last_error(C.byref(stream)) if stream.get_last_error else None
-    return GooseError(message.decode("utf-8", errors="replace") if message else what)
+    text = message.decode("utf-8", errors="replace") if message else what
+    if text.startswith("GooseError:"):
+        try:
+            report = json.loads(text.removeprefix("GooseError:"))
+            return GooseError(report["error"], code=report["error_code"], category=report["category"])
+        except (ValueError, KeyError, TypeError):
+            pass
+    return GooseError(text)
 
 
 def _read_schema(stream: ArrowArrayStream) -> tuple[SchemaField, ...]:

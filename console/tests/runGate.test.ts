@@ -107,3 +107,19 @@ test("a poll error propagates to the current run only", async () => {
   );
   assert.ok(ticket.isCurrent(), "the caller decides how to show the failure");
 });
+
+test("cancel targets the running tab and requires confirmed cancellation", async () => {
+  const gate = new RunGate();
+  const ticket = gate.begin();
+  gate.track("background", record("one", "RUNNING"));
+  for (const state of ["RUNNING", "SUCCEEDED", "FAILED"]) {
+    assert.equal(await gate.cancel(async id => record(id, state)), null);
+    assert.ok(ticket.isCurrent());
+  }
+  const late = gate.cancel(async id => record(id, "CANCELLED"));
+  gate.track("background", record("two", "RUNNING"));
+  assert.equal(await late, null);
+  const result = await gate.cancel(async id => record(id, "CANCELLED"));
+  assert.deepEqual(result, { tabId: "background", job: record("two", "CANCELLED") });
+  assert.ok(ticket.signal.aborted);
+});

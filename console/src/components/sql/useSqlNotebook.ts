@@ -10,6 +10,8 @@ import {
   executionPlanForCell,
   executionPlanForStaleCells,
   isSqlCell,
+  NotebookRuns,
+  notebookFailure,
   normalizeNotebookFilename,
   parseNotebookSql,
   readNotebookRunRecord,
@@ -84,6 +86,9 @@ export function useSqlNotebook({
   const [focusCellId, setFocusCellId] = useState<string | null>(null);
   const cellAbortsRef = useRef<Record<string, AbortController>>({});
   const cellSeqRef = useRef(1);
+  const runs = useRef(new NotebookRuns()).current;
+  useEffect(() => () => runs.clear(), [runs]);
+  const executionContext = JSON.stringify([workspace.trim(), wsPlan?.catalog, authEpoch]);
   const [notebookList, setNotebookList] = useState<NotebookListResponse | null>(null);
   const [versionDriftsByTab, setVersionDriftsByTab] = useState<Record<string, SourceVersionDriftDto[]>>({});
 
@@ -133,8 +138,8 @@ export function useSqlNotebook({
     [catalog, wsPlan],
   );
   const notebookAnalyses = useMemo(
-    () => analyzeNotebook(allNotebookCells, cellStates, existingTableNames),
-    [allNotebookCells, cellStates, existingTableNames],
+    () => analyzeNotebook(allNotebookCells, cellStates, existingTableNames, executionContext),
+    [allNotebookCells, cellStates, existingTableNames, executionContext],
   );
   const notebookTitle = activeNbMeta.title ?? activeTabTitle;
   const notebookName = activeNbMeta.filename ?? normalizeNotebookFilename(activeTabTitle);
@@ -250,10 +255,10 @@ export function useSqlNotebook({
   const runCellSequence = useCallback(
     async (indices: number[], clearDriftOnComplete = false) => {
       const liveStates: Record<string, NotebookCellState> = { ...cellStatesRef.current };
-      const collectedVersions: SourceVersionDto[] = [];
-      let allSucceeded = true;
+      const generation = runs.generation(activeTabId);
 
       for (const idx of indices) {
+        if (generation.aborted) return;
         const targetCell = allNotebookCells[idx];
         if (!targetCell || !isSqlCell(targetCell)) continue;
         const cellSql = targetCell.sql ?? "";
@@ -264,17 +269,15 @@ export function useSqlNotebook({
           }
           continue;
         }
-        const liveAnalyses = analyzeNotebook(allNotebookCells, liveStates, existingTableNames);
+        const liveAnalyses = analyzeNotebook(allNotebookCells, liveStates, existingTableNames, executionContext);
         const info = liveAnalyses[idx];
         if (info.nameError) {
           onToast(info.nameError, "err");
-          allSucceeded = false;
-          break;
+          return;
         }
         if (info.forwardRefs.length > 0) {
           onToast(`Cell ${idx + 1} references later cell(s): ${info.forwardRefs.join(", ")}`, "err");
-          allSucceeded = false;
-          break;
+          return;
         }
         const { inputs, usedUpstreamJobs, missingUpstream } = buildCellInputs(
           idx,
@@ -291,16 +294,17 @@ export function useSqlNotebook({
             runErrorCode: "MISSING_UPSTREAM",
           }));
           onToast(msg, "warn");
-          allSucceeded = false;
-          break;
+          return;
         }
 
         cellAbortsRef.current[targetCell.id]?.abort();
         const ctrl = new AbortController();
         cellAbortsRef.current[targetCell.id] = ctrl;
+        const signal = AbortSignal.any([generation, ctrl.signal]);
         updateCellState(targetCell.id, () => ({ ...defaultCellState(), running: true }));
         const wsTrim = workspace.trim();
         const startOffset = cellSql.indexOf(trimmed);
+        let cancel: (() => void) | undefined;
         try {
           const submitted = await api.submitJob(
             {
@@ -310,31 +314,30 @@ export function useSqlNotebook({
               stage_execution_mode: stageMode !== "auto" ? stageMode : undefined,
               inputs: Object.keys(inputs).length > 0 ? inputs : undefined,
             },
-            ctrl.signal,
+            signal,
           );
           if (!isTerminalJobState(submitted.state)) {
-            const cancel = () => void api.cancelJob(submitted.job_id).catch(() => {});
-            if (ctrl.signal.aborted) cancel();
+            cancel = () => void api.cancelJob(submitted.job_id).catch(() => {});
+            if (signal.aborted) cancel();
             else {
-              ctrl.signal.addEventListener("abort", cancel, { once: true });
+              signal.addEventListener("abort", cancel, { once: true });
               updateCellState(targetCell.id, (p) => ({ ...p, job: submitted }));
             }
           }
           let job = submitted;
-          while (!ctrl.signal.aborted && !isTerminalJobState(job.state)) {
-            job = await api.pollJob(job.job_id, 1000, ctrl.signal);
+          while (!signal.aborted && !isTerminalJobState(job.state)) {
+            job = await api.pollJob(job.job_id, 1000, signal);
           }
-          if (ctrl.signal.aborted) {
-            allSucceeded = false;
-            break;
-          }
-          if (job.state.toUpperCase() === "FAILED") {
-            const errMsg = job.error || "Query failed.";
+          if (signal.aborted) return;
+          const failure = notebookFailure(job);
+          if (failure) {
+            const errMsg = failure.message;
             const failedState: NotebookCellState = {
+              executionContext,
               running: false,
               job,
               runError: errMsg,
-              runErrorCode: job.error_code ?? null,
+              runErrorCode: failure.code,
               issue: makeEditorIssue(cellSql, trimmed, startOffset, 0, errMsg, job.sql_location),
               executedSql: cellSql,
               ranAtMs: Date.now(),
@@ -343,10 +346,10 @@ export function useSqlNotebook({
             liveStates[targetCell.id] = failedState;
             updateCellState(targetCell.id, () => failedState);
             onJobFinished();
-            allSucceeded = false;
-            break;
+            return;
           }
           const okState: NotebookCellState = {
+            executionContext,
             running: false,
             job,
             runError: null,
@@ -358,18 +361,13 @@ export function useSqlNotebook({
           };
           liveStates[targetCell.id] = okState;
           updateCellState(targetCell.id, () => okState);
-          if (job.source_versions && job.source_versions.length > 0) {
-            collectedVersions.push(...job.source_versions);
-          }
           onJobFinished();
         } catch (err) {
-          if (ctrl.signal.aborted) {
-            allSucceeded = false;
-            break;
-          }
+          if (signal.aborted) return;
           const msg = err instanceof Error ? err.message : String(err);
           const errCode = err instanceof ApiError ? err.code ?? (err.status === 410 ? "EXPIRED" : null) : null;
           const errState: NotebookCellState = {
+            executionContext,
             running: false,
             job: null,
             runError: msg,
@@ -381,22 +379,24 @@ export function useSqlNotebook({
           };
           liveStates[targetCell.id] = errState;
           updateCellState(targetCell.id, () => errState);
-          allSucceeded = false;
-          break;
+          return;
         } finally {
+          if (cancel) signal.removeEventListener("abort", cancel);
           if (cellAbortsRef.current[targetCell.id] === ctrl) delete cellAbortsRef.current[targetCell.id];
         }
       }
 
-      const allLatestVersions: SourceVersionDto[] = [...collectedVersions];
+      if (generation.aborted) return;
+      const allLatestVersions: SourceVersionDto[] = [];
       for (const c of allNotebookCells) {
+        if (liveStates[c.id]?.executionContext !== executionContext) continue;
         const sv = liveStates[c.id]?.job?.source_versions;
         if (sv && sv.length > 0) allLatestVersions.push(...sv);
       }
       if (allLatestVersions.length > 0) {
         writeNotebookRunRecord(normalizeNotebookFilename(notebookName), allLatestVersions);
       }
-      if (clearDriftOnComplete && allSucceeded) {
+      if (clearDriftOnComplete) {
         setVersionDriftsByTab((prev) => ({ ...prev, [activeTabId]: [] }));
       }
     },
@@ -404,6 +404,8 @@ export function useSqlNotebook({
       activeTabId,
       allNotebookCells,
       existingTableNames,
+      executionContext,
+      runs,
       notebookName,
       onJobFinished,
       onToast,
@@ -471,6 +473,8 @@ export function useSqlNotebook({
   const loadParsedNotebook = useCallback(
     async (filename: string, rawText: string) => {
       const parsed = parseNotebookSql(rawText, activeTabId);
+      runs.invalidate(activeTabId);
+      const generation = runs.generation(activeTabId);
       const first = parsed.cells[0];
       const rest = parsed.cells.slice(1);
       onSqlChange(first?.sql ?? "");
@@ -503,7 +507,7 @@ export function useSqlNotebook({
             workspace: notebookWorkspace?.trim() || undefined,
             versions: prior.sourceVersions,
           });
-          if (check.changed && check.changed.length > 0) {
+          if (!generation.aborted && check.changed && check.changed.length > 0) {
             setVersionDriftsByTab((prev) => ({ ...prev, [activeTabId]: check.changed }));
           }
         } catch {
@@ -511,12 +515,14 @@ export function useSqlNotebook({
         }
       }
     },
-    [activeTabId, canOverrideWorkspace, onRenameTab, onSqlChange, onWorkspaceChange, updateNotebookMeta],
+    [activeTabId, runs, canOverrideWorkspace, onRenameTab, onSqlChange, onWorkspaceChange, updateNotebookMeta],
   );
 
   async function handleOpenServerNotebook(name: string) {
     try {
+      const generation = runs.generation(activeTabId);
       const res = await api.getNotebook(name);
+      if (generation.aborted) return;
       await loadParsedNotebook(res.name, res.content);
       onToast(`Opened ${res.name}`, "ok");
     } catch (err) {
@@ -537,7 +543,9 @@ export function useSqlNotebook({
 
   function handleImportNotebookFile(file: File) {
     const reader = new FileReader();
+    const generation = runs.generation(activeTabId);
     reader.onload = () => {
+      if (generation.aborted) return;
       const text = typeof reader.result === "string" ? reader.result : "";
       void loadParsedNotebook(normalizeNotebookFilename(file.name), text).then(() => {
         onToast(`Imported ${file.name}`, "ok");
@@ -548,11 +556,13 @@ export function useSqlNotebook({
 
   function handleCancelNotebookCell(cellId: string) {
     cellAbortsRef.current[cellId]?.abort();
-    updateCellState(cellId, (p) => p.running ? defaultCellState() : p);
+    updateCellState(cellId, (p) => p.running
+      ? { ...defaultCellState(), runError: "Query cancelled.", runErrorCode: "CANCELLED" } : p);
   }
 
   return {
     notebookMode,
+    closeNotebook: (tabId: string) => runs.invalidate(tabId),
     allNotebookCells,
     cellStates,
     notebookAnalyses,

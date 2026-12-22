@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  NotebookRuns,
+  notebookFailure,
   analyzeNotebook,
   buildCellInputs,
   collectWorkspaceTableNames,
@@ -133,4 +135,34 @@ test("serializes and parses .goose.sql losslessly without runtime metadata diff 
   assert.equal(parsed.cells[1].name, "anomalies");
   assert.equal(parsed.cells[2].kind, "markdown");
   assert.equal(parsed.cells[2].sql, original.cells[2].sql);
+});
+
+test("catalog changes invalidate upstream handles", () => {
+  const cells = [{ id: "a", sql: "SELECT 1" }, { id: "b", sql: "SELECT * FROM cell_1" }];
+  const states = { a: { ...succeededState("old", cells[0].sql), executionContext: "A" } };
+  const analysis = analyzeNotebook(cells, states, new Set(), "B");
+  assert.deepEqual(executionPlanForCell(1, analysis, states, true), [0, 1]);
+  assert.deepEqual(buildCellInputs(1, cells, analysis, states).missingUpstream, ["cell_1"]);
+});
+
+test("replacing or closing a notebook aborts only its generation", () => {
+  const runs = new NotebookRuns();
+  const first = runs.generation("a"), other = runs.generation("b");
+  const poll = AbortSignal.any([first, new AbortController().signal]);
+  runs.invalidate("a");
+  assert.ok(first.aborted && poll.aborted);
+  assert.ok(!other.aborted && !runs.generation("a").aborted);
+});
+
+test("only success can advance Run All", () => {
+  assert.equal(notebookFailure({ state: "SUCCEEDED" }), null);
+  assert.equal(notebookFailure({ state: "Cancelled" }).code, "CANCELLED");
+  assert.ok(notebookFailure({ state: "FAILED" }));
+});
+
+test("multiline SQL protects notebook delimiters", () => {
+  const sql = "SELECT 'a''b\n-- %% cell\nc', $$\n-- %% markdown\n$$ /*\n-- %% cell: fake\n*/";
+  const cells = [{ sql }, { sql: "SELECT 2" }];
+  const text = serializeNotebookSql({ title: "", workspace: "", cells });
+  assert.deepEqual(parseNotebookSql(text, "tab").cells.map(c => c.sql), [sql, "SELECT 2"]);
 });

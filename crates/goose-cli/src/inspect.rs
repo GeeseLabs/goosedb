@@ -122,10 +122,28 @@ struct Report {
 
 impl Report {
     fn text(&self, out: &mut impl Write) -> io::Result<()> {
-        writeln!(out, "{}  ({} rows)", self.target, self.row_count)?;
+        let count = |rows, truncated| {
+            if truncated {
+                format!("at least {rows} rows, statistics truncated to scanned prefix")
+            } else {
+                format!("{rows} rows")
+            }
+        };
+        let truncated = self.relations.iter().any(|r| r.stats_truncated);
+        writeln!(
+            out,
+            "{}  ({})",
+            self.target,
+            count(self.row_count, truncated)
+        )?;
         for relation in &self.relations {
             if self.relations.len() != 1 || relation.name != self.target {
-                writeln!(out, "{}  ({} rows)", relation.name, relation.row_count)?;
+                writeln!(
+                    out,
+                    "{}  ({})",
+                    relation.name,
+                    count(relation.row_count, relation.stats_truncated)
+                )?;
             }
             for col in &relation.schema {
                 let ratio = col
@@ -403,7 +421,7 @@ pub async fn run(args: Inspect) -> exn::Result<(), CliError> {
     match format {
         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Agent => {
             serde_json::to_writer(&mut out, &report)
-                .map_err(|_| CliError::internal("Cannot serialize inspection"))?;
+                .map_err(|e| CliError::from_output(e.into()))?;
             writeln!(out)
         }
         _ => report.text(&mut out),

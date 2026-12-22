@@ -284,7 +284,7 @@ pub(crate) fn run(
     );
     let mut last_progress_ns = 0u64;
 
-    let run_result = 'main: loop {
+    let run_result: exn::Result<(), CliError> = 'main: loop {
         let now = now_ns();
         app.tick(now);
 
@@ -361,5 +361,6 @@ pub(crate) fn run(
     app.save_history();
     drop(session);
     let _ = std::panic::take_hook();
-    run_result
+    run_result?;
+    app.exit_result()
 }

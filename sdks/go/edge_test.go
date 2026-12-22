@@ -569,3 +569,27 @@ func TestSubmitRejectsEmptyJSONNumberParam(t *testing.T) {
 		t.Fatalf("expected invalid number literal error, got %v", err)
 	}
 }
+
+func TestTruncatedNDJSON(t *testing.T) {
+	client := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/results") {
+			ndjson("{}")(w, r)
+			return
+		}
+		io.WriteString(w, `{"job_id":"one","state":"SUCCEEDED","total_rows":2}`)
+	}))
+	for _, early := range []bool{true, false} {
+		rows, err := client.Query(context.Background(), "select")
+		if err != nil || !rows.Next() {
+			t.Fatalf("missing first row: %v", err)
+		}
+		if early {
+			rows.Close()
+			if rows.Err() != nil {
+				t.Fatal(rows.Err())
+			}
+		} else if rows.Next() || !errors.Is(rows.Err(), io.ErrUnexpectedEOF) {
+			t.Fatalf("expected truncation, got %v", rows.Err())
+		}
+	}
+}

@@ -1005,13 +1005,14 @@ impl Remote {
         // Bridge the asynchronous HTTP body to the blocking Arrow reader with bounded backpressure.
         let bridge = std::sync::Arc::new(BodyBridge::new(2));
         let reader_bridge = std::sync::Arc::clone(&bridge);
-        let decode = tokio::task::spawn_blocking(move || {
-            struct CloseOnDrop(std::sync::Arc<BodyBridge>);
-            impl Drop for CloseOnDrop {
-                fn drop(&mut self) {
-                    self.0.close();
-                }
+        struct CloseOnDrop(std::sync::Arc<BodyBridge>);
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                self.0.close();
             }
+        }
+        let producer = CloseOnDrop(bridge.clone());
+        let decode = tokio::task::spawn_blocking(move || {
             let _guard = CloseOnDrop(std::sync::Arc::clone(&reader_bridge));
             goose_io::arrow_ipc::decode_batches_from_arrow_ipc(BodyReader {
                 bridge: reader_bridge,
@@ -1027,7 +1028,7 @@ impl Remote {
                 break;
             }
         }
-        bridge.close();
+        drop(producer);
         let (schema, batches) = decode
             .await
             .map_err(|e| CliError::internal(e.to_string()))?

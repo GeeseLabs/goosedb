@@ -621,13 +621,15 @@ export function SqlStudioPage({
               return;
             }
 
+            runGateRef.current.track(targetTabId, job);
             const finished = await pollUntilTerminal(
               job,
               (jobId, signal) => api.pollJob(jobId, 1000, signal),
               ticket,
               (update) => updateTabState(targetTabId, (p) => ({ ...p, activeJob: update })),
             );
-            if (!finished) return;
+            if (!finished || !ticket.isCurrent()) return;
+            runGateRef.current.track(targetTabId, null);
             job = finished;
 
             if (job.state.toUpperCase() === "FAILED") {
@@ -691,6 +693,7 @@ export function SqlStudioPage({
         onJobFinished();
       } finally {
         if (ticket.isLatest()) {
+          runGateRef.current.track(targetTabId, null);
           setRunningTabId(null);
           setRunStartMs(null);
         }
@@ -712,18 +715,14 @@ export function SqlStudioPage({
   );
 
   async function handleCancel() {
-    if (!currentTabState.activeJob) return;
-    const tabId = activeTabId;
-    const jobId = currentTabState.activeJob.job_id;
-    const stillCurrent = runGateRef.current.snapshot();
     try {
-      const updated = await api.cancelJob(jobId);
-      if (!stillCurrent()) return;
-      updateTabState(tabId, (p) => (p.activeJob?.job_id === jobId ? { ...p, activeJob: updated } : p));
-      runGateRef.current.invalidate();
+      const cancelled = await runGateRef.current.cancel((id) => api.cancelJob(id));
+      if (!cancelled) return;
+      const { tabId, job } = cancelled;
+      updateTabState(tabId, (p) => (p.activeJob?.job_id === job.job_id ? { ...p, activeJob: job } : p));
       setRunningTabId(null);
       setRunStartMs(null);
-      onToast(`Cancelled job #${jobId}`, "warn");
+      onToast(`Cancelled job #${job.job_id}`, "warn");
       onJobFinished();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Cancel failed", "err");
@@ -936,7 +935,10 @@ export function SqlStudioPage({
             onAddTab={onAddTab}
             onRenameTab={onRenameTab}
             onDuplicateTab={onDuplicateTab}
-            onCloseTab={onCloseTab}
+            onCloseTab={(id) => {
+              if (tabs.length > 1) notebook.closeNotebook(id);
+              onCloseTab(id);
+            }}
             explorerOpen={explorerOpen}
             onToggleExplorer={() => setExplorerOpen((v) => !v)}
             templatesOpen={templatesOpen}

@@ -1,3 +1,4 @@
+import { splitSqlStatements } from "./sql.ts";
 import type { CatalogView, FieldDto, JobRecord, SourceVersionDto, WorkspacePlan } from "../types";
 import type { EditorIssue } from "./editorIssue";
 
@@ -17,9 +18,35 @@ export interface NotebookCellState {
   runErrorCode?: string | null;
   issue: EditorIssue | null;
   executedSql: string | null;
+  executionContext?: string;
   ranAtMs: number | null;
   /** Map of upstream cellId -> upstream job_id used when this cell last ran. */
   usedUpstreamJobs?: Record<string, string>;
+}
+
+export class NotebookRuns {
+  private tabs = new Map<string, AbortController>();
+
+  generation(tab: string): AbortSignal {
+    if (!this.tabs.has(tab)) this.tabs.set(tab, new AbortController());
+    return this.tabs.get(tab)!.signal;
+  }
+
+  invalidate(tab: string) {
+    this.tabs.get(tab)?.abort();
+    this.tabs.delete(tab);
+  }
+
+  clear() {
+    for (const tab of this.tabs.keys()) this.invalidate(tab);
+  }
+}
+
+export function notebookFailure(job: JobRecord) {
+  const state = job.state.toUpperCase();
+  if (state === "SUCCEEDED") return null;
+  if (state === "CANCELLED") return { message: "Query cancelled.", code: state };
+  return { message: job.error || "Query failed.", code: job.error_code ?? null };
 }
 
 export function defaultCellState(): NotebookCellState {
@@ -265,6 +292,7 @@ export function analyzeNotebook(
   cells: NotebookCell[],
   states: Record<string, NotebookCellState>,
   existingTables: Set<string>,
+  executionContext?: string,
 ): CellAnalysis[] {
   // Map every alias (lowercase) -> { index, cellId, canonicalAlias }
   const aliasToCell = new Map<string, { index: number; cellId: string; alias: string }>();
@@ -328,8 +356,10 @@ export function analyzeNotebook(
     }
 
     const st = states[cell.id];
-    const hasRan = st?.executedSql !== null && st?.executedSql !== undefined;
-    const ownStale = Boolean(hasRan && cell.sql.trim() !== (st?.executedSql ?? "").trim());
+    const hasRan = st?.executedSql != null;
+    const ownStale = hasRan && (
+      st.executionContext !== executionContext || cell.sql.trim() !== st.executedSql?.trim()
+    );
     const upstreamStaleReasons: string[] = [];
     let needsUpstreamRun = false;
 
@@ -455,7 +485,7 @@ export function buildCellInputs(
   for (const ref of info.upstreamRefs) {
     const upState = states[ref.upstreamCellId];
     const upJob = upState?.job;
-    if (!upJob || upJob.state.toUpperCase() !== "SUCCEEDED") {
+    if (!upJob || upJob.state.toUpperCase() !== "SUCCEEDED" || analyses[ref.upstreamIndex].stale) {
       missingUpstream.push(ref.alias);
       continue;
     }
@@ -649,12 +679,17 @@ export function parseNotebookSql(text: string, tabPrefix: string): ParsedNoteboo
     }
   };
 
+  const comments = new Set<number>();
+  splitSqlStatements(rawLines.slice(i).join("\n"), comments);
+  let offset = 0;
   let started = false;
   for (; i < rawLines.length; i += 1) {
     const line = rawLines[i];
     const trimmed = line.trim();
     const match = /^--\s*%%\s*(cell|markdown)(?:\s*:\s*(.+))?$/i.exec(trimmed);
-    if (match) {
+    const delimiter = match && comments.has(offset + line.indexOf("--"));
+    offset += line.length + 1;
+    if (delimiter) {
       if (started) flush();
       started = true;
       currentKind = match[1].toLowerCase() === "markdown" ? "markdown" : "sql";

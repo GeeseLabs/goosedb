@@ -214,6 +214,7 @@ var jobIDText = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
 var jobReadPath = regexp.MustCompile(`^/[A-Za-z0-9_-]{1,64}(/results)?(\?.*)?$`)
 
 type Record struct {
+	TotalRows   *uint64        `json:"total_rows"`
 	JobID       string         `json:"job_id"`
 	State       string         `json:"state"`
 	Progress    map[string]any `json:"progress"`
@@ -498,13 +499,15 @@ func (j *Job) Wait(ctx context.Context) error {
 }
 
 type Rows struct {
-	body  io.ReadCloser
-	dec   *json.Decoder
-	types map[string]string
-	row   map[string]any
-	err   error
-	job   *Job
-	ctx   context.Context
+	expected *uint64
+	received uint64
+	body     io.ReadCloser
+	dec      *json.Decoder
+	types    map[string]string
+	row      map[string]any
+	err      error
+	job      *Job
+	ctx      context.Context
 }
 
 func (j *Job) Rows(ctx context.Context) (*Rows, error) {
@@ -523,7 +526,7 @@ func (j *Job) Rows(ctx context.Context) (*Rows, error) {
 		return nil, errors.New("expected NDJSON results")
 	}
 	j.mu.Lock()
-	schema := j.record.Schema
+	schema, expected := j.record.Schema, j.record.TotalRows
 	j.mu.Unlock()
 	types := map[string]string{}
 	reserved := map[string]bool{}
@@ -551,7 +554,7 @@ func (j *Job) Rows(ctx context.Context) (*Rows, error) {
 	}
 	dec := json.NewDecoder(res.Body)
 	dec.UseNumber()
-	return &Rows{body: res.Body, dec: dec, types: types, job: j, ctx: ctx}, nil
+	return &Rows{expected: expected, body: res.Body, dec: dec, types: types, job: j, ctx: ctx}, nil
 }
 func (c *Client) Query(ctx context.Context, sql string, opts ...QueryOption) (*Rows, error) {
 	j, err := c.Submit(ctx, sql, opts...)
@@ -614,10 +617,14 @@ func (r *Rows) Next() bool {
 	if r.err != nil {
 		if r.err == io.EOF {
 			r.err = nil
+			if r.expected != nil && r.received < *r.expected {
+				r.err = fmt.Errorf("truncated NDJSON result: received %d of %d rows: %w", r.received, *r.expected, io.ErrUnexpectedEOF)
+			}
 		}
 		r.Close()
 		return false
 	}
+	r.received++
 	r.row = row
 	return true
 }
