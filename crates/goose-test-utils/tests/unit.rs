@@ -14,6 +14,8 @@
 
 #[path = "unit/comparison.rs"]
 mod comparison;
+#[path = "unit/fault.rs"]
+mod fault;
 #[path = "unit"]
 mod fuzz {
     mod mutate;

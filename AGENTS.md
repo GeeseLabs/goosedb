@@ -13,4 +13,15 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before planning or changing the reposito
 - When investigating any optimizer bug, missed rewrite, plan regression, or verification error, run `cargo x trace-opt "<SQL>"` first (with `--facts`, `--all-passes`, `--why-not <rule|all>`, and `--verify`) to pinpoint the first diverging pass before editing code.
 - Every optimizer PR must include both a **positive** transform-trace snapshot (showing the rule firing with `initial -> [pass + facts] -> final`) and a **negative** guard trace snapshot (showing the rule staying unchanged under a safety guard with `--all-passes` / `--why-not`) under `crates/goose-optimizer/tests/`.
 
+## Two-stage negative-path testing and test consolidation
+
+Every feature or bug-fix PR follows a two-stage testing discipline:
+
+1. **Stage 1 — Recursive boundary closure (during development)**:
+   - Actively probe and fix negative and boundary failure modes for the touched subsystem until a full pass turns up no new real corner cases.
+   - Check the applicable failure surfaces: tight memory budgets and failed `MemoryReservation::try_grow` / `try_resize` rollbacks (never silently drop reservation results via `let _ =`, bare `.ok();`, `.unwrap_or(())`/`.unwrap_or_default()`, or `drop(...)` — enforced by `cargo x policy`), truncated or corrupted streams and mid-stream I/O errors, cancellation / `SIGTERM` graceful drain / peer disconnect, stale-owner or terminal-state fencing, extreme scalar values (`> 2^53` integers, `±0.0`, `NaN`, `±inf`, `i64::MIN`, empty strings, all-`NULL` batches), and cross-catalog / workspace context switches.
+2. **Stage 2 — Pre-merge test ablation and consolidation**:
+   - Before opening or merging the PR, ablate redundant one-off point tests and consolidate them into compact, fast **property tests** (deterministic generator + reference model/invariant check) or **compressed threshold / fault-injection matrices** (reusing `goose_test_utils::fault` primitives such as `TruncatingReader` and `FailAfterNBytes`).
+   - Keep the committed suite lean and fast while ensuring every retained case still fails loudly if the underlying fix is reverted.
+
 Update the contributor guide when the workflow changes. Run its applicable verification commands before handing off a change.
