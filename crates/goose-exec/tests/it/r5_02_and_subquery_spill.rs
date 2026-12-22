@@ -23,6 +23,7 @@ use goose_dataframe::DatabaseOptions;
 use goose_dataframe::SessionOptions;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionContext;
+use goose_exec::ExecutionProfileNode;
 use goose_exec::MemoryPool;
 use goose_exec::PhysicalPlan;
 use goose_exec::config::StageSplitPolicy;
@@ -996,5 +997,560 @@ fn subquery_join_grace_spill_end_to_end_sql_tight_memory() {
     assert!(
         dup_res.is_err(),
         "duplicate correlated scalar subquery must error under tight memory"
+    );
+}
+
+fn has_profile_operator_containing(node: &ExecutionProfileNode, needle: &str) -> bool {
+    node.operator.contains(needle)
+        || node
+            .children
+            .iter()
+            .any(|c| has_profile_operator_containing(c, needle))
+}
+
+fn find_profile_node_containing<'a>(
+    node: &'a ExecutionProfileNode,
+    needle: &str,
+) -> Option<&'a ExecutionProfileNode> {
+    if node.operator.contains(needle) {
+        return Some(node);
+    }
+    node.children
+        .iter()
+        .find_map(|c| find_profile_node_containing(c, needle))
+}
+
+/// Source supporting unprojected exact runtime filters (`BuiltJoin::ElidedExactRf`) whose
+/// `rg0` shifts subdivision boundaries under a local exact RF while `rg1` is fully pruned.
+struct ElidedExactShiftedSource {
+    schema: Schema,
+    rg0_batch: RowVector,
+    rg1_batch: RowVector,
+    rg1_reads: Arc<AtomicUsize>,
+}
+
+impl TableSource for ElidedExactShiftedSource {
+    fn name(&self) -> &str {
+        "elided_shifted_fact"
+    }
+
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        Some(64 * 1024)
+    }
+
+    fn supports_unprojected_filters(&self) -> bool {
+        true
+    }
+
+    fn supports_exact_runtime_filter(&self, _rf: &RuntimeFilter) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn plan_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        batch_size: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.plan_morsels_for_drivers(projection, filters, &[], batch_size, 1)
+    }
+
+    fn plan_morsels_for_drivers(
+        &self,
+        projection: Option<&[usize]>,
+        _filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        _morsel_size: usize,
+        _target_drivers: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let project_slice = |batch: &RowVector, start: usize, len: usize| -> RowVector {
+            let sliced = batch.slice(start, len).into_compact();
+            match projection {
+                Some(cols) => RowVector::new(
+                    Arc::new(self.schema.project(cols).unwrap()),
+                    cols.iter()
+                        .map(|&idx| sliced.columns[idx].clone())
+                        .collect(),
+                )
+                .unwrap(),
+                None => sliced,
+            }
+        };
+        let mut morsels = Vec::new();
+        if runtime_filters.is_empty() {
+            for (rg_id, batch) in [(0u64, &self.rg0_batch), (1u64, &self.rg1_batch)] {
+                for start in (0..1024usize).step_by(256) {
+                    morsels.push(IoMorsel::Custom(Arc::new(RangeSubdivisionMorsel {
+                        file: "elided_shifted.parquet".to_owned(),
+                        rg_id,
+                        start,
+                        len: 256,
+                        batch: project_slice(batch, start, 256),
+                        read_counter: Arc::clone(&self.rg1_reads),
+                    })));
+                }
+            }
+        } else {
+            // Exact RF prunes `rg1` completely and shifts `rg0` boundaries to 2 spans so
+            // `WorkLeaseUnitKind::Morsels` enters `replan_slots` and sets `needs_stream_rf = true`.
+            for (start, len) in [(0usize, 600usize), (600usize, 424usize)] {
+                morsels.push(IoMorsel::Custom(Arc::new(RangeSubdivisionMorsel {
+                    file: "elided_shifted.parquet".to_owned(),
+                    rg_id: 0,
+                    start,
+                    len,
+                    batch: project_slice(&self.rg0_batch, start, len),
+                    read_counter: Arc::clone(&self.rg1_reads),
+                })));
+            }
+        }
+        Ok((morsels, ScanPlanStats::default()))
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        _batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        let IoMorsel::Custom(c) = morsel else {
+            unreachable!();
+        };
+        let m = c
+            .as_any()
+            .downcast_ref::<RangeSubdivisionMorsel>()
+            .expect("RangeSubdivisionMorsel");
+        if m.rg_id == 1 {
+            m.read_counter.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(vec![m.batch.clone()])
+    }
+}
+
+#[test]
+fn r5_02_elided_exact_rf_morsels_replan_slots_no_unmatched_leak() {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+    ]);
+    let rg0_rows: Vec<Vec<ScalarValue>> = (0..1024i64)
+        .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i)])
+        .collect();
+    let rg1_rows: Vec<Vec<ScalarValue>> = (10_000..11_024i64)
+        .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i)])
+        .collect();
+    let rg1_reads = Arc::new(AtomicUsize::new(0));
+    let fact_src = Arc::new(ElidedExactShiftedSource {
+        schema: schema.clone(),
+        rg0_batch: batch_from_rows(&schema, &rg0_rows),
+        rg1_batch: batch_from_rows(&schema, &rg1_rows),
+        rg1_reads: Arc::clone(&rg1_reads),
+    });
+
+    let build_schema = Schema::new(vec![Field::new("bk", DataType::Int64, false)]);
+    let build_rows: Vec<Vec<ScalarValue>> =
+        (0..4_000i64).map(|k| vec![ScalarValue::Int64(k)]).collect();
+    let build_src = Arc::new(MemoryTableSource::new(
+        "dim",
+        build_schema.clone(),
+        vec![batch_from_rows(&build_schema, &build_rows)],
+    ));
+
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert("elided_shifted_fact".to_owned(), fact_src);
+    catalog.insert("dim".to_owned(), build_src);
+
+    let filtered_dim = || {
+        Box::new(PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("dim", build_schema.clone()),
+            }),
+            predicate: Expr::BinaryExpr {
+                left: Box::new(Expr::BinaryExpr {
+                    left: Box::new(col("bk")),
+                    op: BinaryOp::GtEq,
+                    right: Box::new(Expr::Literal(ScalarValue::Int64(200))),
+                    data_type: DataType::Boolean,
+                }),
+                op: BinaryOp::And,
+                right: Box::new(Expr::BinaryExpr {
+                    left: Box::new(col("bk")),
+                    op: BinaryOp::Lt,
+                    right: Box::new(Expr::Literal(ScalarValue::Int64(800))),
+                    data_type: DataType::Boolean,
+                }),
+                data_type: DataType::Boolean,
+            },
+        })
+    };
+
+    // LeftSemi projecting ONLY `id` (dropping join key `k`): triggers `BuiltJoin::ElidedExactRf`.
+    let out_schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let plan_elided = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("elided_shifted_fact", schema.clone()),
+        }),
+        right: filtered_dim(),
+        on: vec![(col("k"), col("bk"))],
+        null_equals_null: vec![],
+        join_type: JoinType::LeftSemi,
+        filter: None,
+        build_side: BuildSide::Right,
+        output_projection: Some((vec![0], vec![])),
+        schema: out_schema.clone(),
+    };
+
+    // Non-RF peer uses Left + IsNotNull(bk) + Project(id) so it receives zero local RFs.
+    let left_join_schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k", DataType::Int64, false),
+        Field::new("bk", DataType::Int64, true),
+    ]);
+    let plan_no_rf = PhysicalPlan::Project {
+        input: Box::new(PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::HashJoin {
+                left: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new("elided_shifted_fact", schema),
+                }),
+                right: filtered_dim(),
+                on: vec![(col("k"), col("bk"))],
+                null_equals_null: vec![],
+                join_type: JoinType::Left,
+                filter: None,
+                build_side: BuildSide::Right,
+                output_projection: None,
+                schema: left_join_schema,
+            }),
+            predicate: Expr::IsNotNull(Box::new(col("bk"))),
+        }),
+        exprs: vec![col("id")],
+        schema: out_schema,
+    };
+
+    let server = WorkLeaseServer::start("127.0.0.1:0", None).unwrap();
+    let expected_ids: Vec<i64> = (200..800i64).collect();
+
+    for (stage_id, rf_initial, no_rf_initial) in [
+        (30u64, vec![0, 2, 4, 5, 6, 7], vec![1, 3]),
+        (31u64, vec![1, 3, 4, 5, 6, 7], vec![0, 2]),
+    ] {
+        rg1_reads.store(0, Ordering::Release);
+        let queue = WorkLeaseQueue::new(Vec::<(usize, u32)>::new(), 2, LeaseConfig::default());
+        server.registry().register(300, stage_id, queue);
+
+        let cfg = ExecutionConfig::default()
+            .with_num_drivers(2)
+            .with_morsel_size(256);
+
+        let make_policy = |initial_units: Vec<u32>| StageSplitPolicy {
+            worker_ring: Arc::from([0u64, 1u64]),
+            replay_off_owner: false,
+            all_loopback: true,
+            base_morsel_size: 256,
+            target_morsel_bytes: 0,
+            target_drivers: 2,
+            work_lease: Some(WorkLeaseSpec {
+                server_addr: server.addr().to_owned(),
+                job_id: 300,
+                stage_id,
+                unit_kind: WorkLeaseUnitKind::Morsels,
+                total_units: 8,
+                initial_units,
+                is_static: false,
+            }),
+            extended_scan_blooms: Vec::new(),
+            result_page_inline_threshold_bytes: None,
+        };
+
+        let mut ctx_rf = ExecutionContext::local(&cfg, &catalog);
+        ctx_rf.worker_shard = Some((0, 2));
+        ctx_rf.stage_split_policy = Some(make_policy(rf_initial));
+
+        let mut ctx_no_rf = ExecutionContext::local(&cfg, &catalog);
+        ctx_no_rf.worker_shard = Some((1, 2));
+        ctx_no_rf.stage_split_policy = Some(make_policy(no_rf_initial));
+
+        let (b_rf, prof_rf) = execute_physical_plan(&plan_elided, &ctx_rf).unwrap();
+        let (b_no_rf, _) = execute_physical_plan(&plan_no_rf, &ctx_no_rf).unwrap();
+
+        let root_rf = prof_rf.root.as_ref().expect("RF worker profile");
+        assert!(
+            has_profile_operator_containing(root_rf, "elided-exact-rf"),
+            "expected BuiltJoin::ElidedExactRf on RF worker, got profile: {root_rf:?}"
+        );
+        assert!(
+            has_profile_operator_containing(root_rf, "RuntimeFilterExec"),
+            "expected StreamStep::RuntimeFilter on replanned slots, got profile: {root_rf:?}"
+        );
+        assert_eq!(
+            rg1_reads.load(Ordering::Acquire),
+            0,
+            "RF-pruned subdivided row group must not be read"
+        );
+
+        let mut combined_ids: Vec<i64> = Vec::new();
+        for batch in b_rf.into_iter().chain(b_no_rf) {
+            let dense = batch.compact();
+            for r in 0..dense.num_rows {
+                let ScalarValue::Int64(id) = dense.column(0).get_scalar(r) else {
+                    unreachable!();
+                };
+                combined_ids.push(id);
+            }
+        }
+        combined_ids.sort_unstable();
+        assert_eq!(
+            combined_ids, expected_ids,
+            "ElidedExactRf replan_slots leaked unmatched rows or dropped matched rows"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct ExactBatchMorsel {
+    idx: usize,
+    batch: RowVector,
+}
+
+impl CustomMorsel for ExactBatchMorsel {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn estimated_rows(&self) -> usize {
+        self.batch.num_rows
+    }
+
+    fn locality_offset(&self) -> u64 {
+        self.idx as u64
+    }
+}
+
+/// Emits pre-built batches in exact order without morsel sub-splitting.
+struct ExactBatchesSource {
+    name: &'static str,
+    schema: Schema,
+    batches: Vec<RowVector>,
+}
+
+impl TableSource for ExactBatchesSource {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        Some(
+            self.batches
+                .iter()
+                .map(|b| b.approx_memory_bytes() as u64)
+                .sum(),
+        )
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn plan_morsels(
+        &self,
+        _projection: Option<&[usize]>,
+        _filters: &[Expr],
+        _batch_size: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let morsels = self
+            .batches
+            .iter()
+            .enumerate()
+            .map(|(idx, batch)| {
+                IoMorsel::Custom(Arc::new(ExactBatchMorsel {
+                    idx,
+                    batch: batch.clone(),
+                }))
+            })
+            .collect();
+        Ok((morsels, ScanPlanStats::default()))
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        _batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        let IoMorsel::Custom(c) = morsel else {
+            unreachable!();
+        };
+        let m = c
+            .as_any()
+            .downcast_ref::<ExactBatchMorsel>()
+            .expect("ExactBatchMorsel");
+        Ok(vec![m.batch.clone()])
+    }
+}
+
+#[test]
+fn subquery_join_mid_probe_oom_transitions_to_grace_spill_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let spill_rt: Arc<dyn goose_vector::SpillRuntime> =
+        Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+
+    // Use exact un-split fixed-width Int64 batches so `MemoryPool` headroom is deterministic:
+    // - Build (`r_mid`): 1 single batch of 16 Int64 cols * 1,000 rows = 128 KiB (fits cleanly in
+    //   192 KiB with zero concat overhead).
+    // - Probe (`l_mid`): 24 Int64 cols:
+    //   * Batch 0: 16 rows (~3 KiB) -> succeeds in-memory probe and emits into `output`.
+    //   * Batch 1 & 2: 500 rows each (~96 KiB each) -> 128 KiB + 96 KiB > 192 KiB, triggering
+    //     `MemoryLimitExceeded` mid-probe on batch 1 AFTER batch 0 was already emitted.
+    let mut left_fields = vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k", DataType::Int64, true),
+    ];
+    for c in 0..22 {
+        left_fields.push(Field::new(format!("lp{c}"), DataType::Int64, false));
+    }
+    let left_schema = Schema::new(left_fields);
+
+    let mut right_fields = vec![Field::new("rk", DataType::Int64, true)];
+    for c in 0..15 {
+        right_fields.push(Field::new(format!("rp{c}"), DataType::Int64, false));
+    }
+    let right_schema = Schema::new(right_fields);
+
+    let mut out_fields = left_schema.fields.clone();
+    out_fields.push(Field::new("__mark", DataType::Boolean, true));
+    let out_schema = Schema::new(out_fields);
+
+    let build_rows: Vec<Vec<ScalarValue>> = (0..1_000i64)
+        .map(|i| {
+            let mut row = Vec::with_capacity(16);
+            row.push(if i == 0 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64((i % 200) * 2)
+            });
+            for c in 0..15i64 {
+                row.push(ScalarValue::Int64(i * 17 + c));
+            }
+            row
+        })
+        .collect();
+    let build_src = Arc::new(ExactBatchesSource {
+        name: "r_mid",
+        schema: right_schema.clone(),
+        batches: vec![batch_from_rows(&right_schema, &build_rows)],
+    });
+
+    let make_probe_batch = |base_id: i64, count: i64| -> RowVector {
+        let rows: Vec<Vec<ScalarValue>> = (0..count)
+            .map(|j| {
+                let id = base_id + j;
+                let mut row = Vec::with_capacity(24);
+                row.push(ScalarValue::Int64(id));
+                row.push(if id % 13 == 0 {
+                    ScalarValue::Null(DataType::Int64)
+                } else {
+                    ScalarValue::Int64(id % 400)
+                });
+                for c in 0..22i64 {
+                    row.push(ScalarValue::Int64(id * 31 + c));
+                }
+                row
+            })
+            .collect();
+        batch_from_rows(&left_schema, &rows)
+    };
+    let probe_src = Arc::new(ExactBatchesSource {
+        name: "l_mid",
+        schema: left_schema.clone(),
+        batches: vec![
+            make_probe_batch(0, 16),
+            make_probe_batch(16, 500),
+            make_probe_batch(516, 500),
+        ],
+    });
+
+    let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    catalog.insert("l_mid".to_owned(), probe_src);
+    catalog.insert("r_mid".to_owned(), build_src);
+
+    let plan = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("l_mid", left_schema),
+        }),
+        right: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("r_mid", right_schema),
+        }),
+        on: vec![(col("k"), col("rk"))],
+        null_equals_null: vec![],
+        join_type: JoinType::LeftMarkIn,
+        filter: None,
+        build_side: BuildSide::Right,
+        output_projection: None,
+        schema: out_schema,
+    };
+
+    // Single driver guarantees batch 0 (16 rows) is probed in-memory before batch 1 (500 rows,
+    // ~96 KiB) arrives as a single probe batch.
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(1_024);
+
+    let oracle_ctx = ExecutionContext::local(&cfg, &catalog);
+    let projected_schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("__mark", DataType::Boolean, true),
+    ]);
+    // Project `(id, __mark)` above the join so `ResultCollect` stays compact while the join
+    // probe receives the full wide batches and hits OOM mid-probe on batch 1.
+    let wrapped_plan = PhysicalPlan::Project {
+        input: Box::new(plan),
+        exprs: vec![col("id"), col("__mark")],
+        schema: projected_schema.clone(),
+    };
+    let (expected_proj_batches, _) = execute_physical_plan(&wrapped_plan, &oracle_ctx).unwrap();
+    let expected_proj = collect_sorted_rows(&projected_schema, &expected_proj_batches);
+    assert_eq!(expected_proj.len(), 1_016);
+
+    let tight_pool = MemoryPool::new(192 * 1024);
+    let spill_ctx = ExecutionContext::local(&cfg, &catalog)
+        .with_memory_pool(Arc::clone(&tight_pool))
+        .with_spill_runtime(Arc::clone(&spill_rt));
+    let (actual_batches, profile) = execute_physical_plan(&wrapped_plan, &spill_ctx).unwrap();
+    let root = profile.root.as_ref().expect("root profile");
+    let grace_node = find_profile_node_containing(root, "(grace-spill)").unwrap_or_else(|| {
+        panic!(
+            "expected mid-probe grace-spill transition (peak={} limit={}), got {root:?}",
+            tight_pool.peak_bytes(),
+            tight_pool.limit_bytes()
+        )
+    });
+    assert!(
+        total_spilled_bytes(root) > 0,
+        "expected non-zero spilled bytes"
+    );
+    assert_eq!(
+        grace_node.metrics.rows_out, 1_016,
+        "rows_out must count prior in-memory + Grace rows exactly once (no double counting)"
+    );
+    let actual_proj = collect_sorted_rows(&projected_schema, &actual_batches);
+    assert_eq!(
+        actual_proj, expected_proj,
+        "mid-probe Grace spill output mismatch"
+    );
+    drop(actual_batches);
+    assert_eq!(
+        tight_pool.reserved_bytes(),
+        0,
+        "memory reservation leaked after mid-probe Grace spill"
     );
 }

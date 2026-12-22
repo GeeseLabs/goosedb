@@ -1004,9 +1004,18 @@ fn collect_subquery_build_or_spill(
         metrics.add_batches_in(1);
         metrics.add_rows_in(rows as u64);
         collected = collected.saturating_add(rows);
-        let charge_res = match existing_charge {
-            Some(charge) => Ok(charge),
-            None => charge_batch(&batch, ctx.memory_pool.clone(), "SubqueryJoinBuild", None),
+        let same_pool = existing_charge.as_ref().is_some_and(|c| {
+            c.pool().is_some_and(|p| {
+                ctx.memory_pool
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(p, cur))
+            })
+        });
+        let charge_res = if same_pool {
+            Ok(existing_charge.expect("checked is_some"))
+        } else {
+            drop(existing_charge);
+            charge_batch(&batch, ctx.memory_pool.clone(), "SubqueryJoinBuild", None)
         };
         match charge_res {
             Ok(charge) => {
@@ -1125,6 +1134,7 @@ fn execute_subquery_grace_spill(
     probe: BatchStream,
     build_readers: Vec<Option<Box<dyn goose_vector::SpillFileReader>>>,
     subquery_facts: Option<hash_join::spill::SubqueryGraceFacts>,
+    prior_output: Option<SpillableBatchBuffer>,
     left_schema: Arc<Schema>,
     right_schema: Arc<Schema>,
     output_schema: Arc<Schema>,
@@ -1135,7 +1145,6 @@ fn execute_subquery_grace_spill(
     filter: Option<Expr>,
     output_projection: Option<(Vec<usize>, Vec<usize>)>,
     metrics: Arc<OperatorMetrics>,
-    start: Instant,
     lp: ExecutionProfileNode,
     rp: ExecutionProfileNode,
     ctx: &ExecutionContext<'_>,
@@ -1204,12 +1213,14 @@ fn execute_subquery_grace_spill(
         parent_cancelled: ctx.parent_cancelled,
         fast_paths: &ctx.config.fast_paths,
     };
-    let mut output = SpillableBatchBuffer::new(
-        ctx.memory_pool.clone(),
-        ctx.spill_runtime.clone(),
-        Arc::clone(&metrics),
-        "SubqueryJoinOutput",
-    );
+    let mut output = prior_output.unwrap_or_else(|| {
+        SpillableBatchBuffer::new(
+            ctx.memory_pool.clone(),
+            ctx.spill_runtime.clone(),
+            Arc::clone(&metrics),
+            "SubqueryJoinOutput",
+        )
+    });
     let mut emit = |batch: RowVector| -> exn::Result<(), ExecError> {
         if batch.active_rows() == 0 {
             return Ok(());
@@ -1220,9 +1231,6 @@ fn execute_subquery_grace_spill(
         let _ = grace.push_partition(partition, &part_ctx, false, &mut emit)?;
     }
     let result = output.finish()?;
-    metrics.add_batches_out(result.num_batches() as u64);
-    metrics.add_rows_out(result.num_rows() as u64);
-    metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
     Ok((
         result,
         ExecutionProfileNode {
@@ -1236,6 +1244,33 @@ fn execute_subquery_grace_spill(
             children: vec![lp, rp],
         },
     ))
+}
+
+fn flush_subquery_output_for_grace(
+    output: SpillableBatchBuffer,
+    prior_batches_out: u64,
+    metrics: &Arc<OperatorMetrics>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<SpillableBatchBuffer, ExecError> {
+    if prior_batches_out == 0 || output.is_spilling() {
+        return Ok(output);
+    }
+    // Spill already-emitted in-memory probe batches to disk before Grace partitioning so they
+    // do not pin `MemoryPool` headroom during build/probe spill writers.
+    let prior_stream = output.finish()?;
+    let mut spilled = SpillableBatchBuffer::new(
+        ctx.memory_pool.clone(),
+        ctx.spill_runtime.clone(),
+        Arc::clone(metrics),
+        "SubqueryJoinOutput",
+    )
+    .spill_output(true);
+    let check = || ctx.check_cancelled();
+    while let Some((batch, charge)) = prior_stream.next_batch_preserving_charge(&check)? {
+        drop(charge);
+        spilled.push(batch)?;
+    }
+    Ok(spilled)
 }
 
 fn execute_subquery_join(
@@ -1316,6 +1351,7 @@ fn execute_subquery_join(
                 probe,
                 build_readers,
                 subquery_facts,
+                None,
                 left_schema,
                 right_schema,
                 Arc::new(schema.clone()),
@@ -1326,7 +1362,6 @@ fn execute_subquery_join(
                 filter.clone(),
                 output_projection.clone(),
                 metrics,
-                start,
                 lp,
                 rp,
                 ctx,
@@ -1417,6 +1452,7 @@ fn execute_subquery_join(
                 probe,
                 build_readers,
                 subquery_facts,
+                None,
                 left_schema,
                 right_schema,
                 Arc::new(schema.clone()),
@@ -1427,7 +1463,6 @@ fn execute_subquery_join(
                 filter.clone(),
                 output_projection.clone(),
                 metrics,
-                start,
                 lp,
                 rp,
                 ctx,
@@ -1441,7 +1476,8 @@ fn execute_subquery_join(
         metrics.clone(),
         "SubqueryJoinOutput",
     );
-    let mut emitted_any = false;
+    let mut prior_batches_out = 0u64;
+    let mut prior_rows_out = 0u64;
     loop {
         let mut batches = Vec::new();
         let mut charges = Vec::new();
@@ -1454,20 +1490,25 @@ fn execute_subquery_join(
             };
             metrics.add_batches_in(1);
             metrics.add_rows_in(batch.active_rows() as u64);
-            let charge_res = match existing_charge {
-                Some(charge) => Ok(charge),
-                None => charge_batch(&batch, ctx.memory_pool.clone(), "SubqueryJoinProbe", None),
+            let same_pool = existing_charge.as_ref().is_some_and(|c| {
+                c.pool().is_some_and(|p| {
+                    ctx.memory_pool
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(p, cur))
+                })
+            });
+            let charge_res = if same_pool {
+                Ok(existing_charge.expect("checked is_some"))
+            } else {
+                drop(existing_charge);
+                charge_batch(&batch, ctx.memory_pool.clone(), "SubqueryJoinProbe", None)
             };
             match charge_res {
                 Ok(charge) => {
                     batches.push(batch);
                     charges.push(charge);
                 }
-                Err(err)
-                    if !emitted_any
-                        && can_spill
-                        && err.code == goose_ir::ErrorCode::MemoryLimitExceeded =>
-                {
+                Err(err) if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
                     batches.push(batch);
                     probe_oom = true;
                     break;
@@ -1479,6 +1520,12 @@ fn execute_subquery_join(
             drop(charges);
             drop(join);
             drop(build_charge);
+            let prior_output =
+                flush_subquery_output_for_grace(output, prior_batches_out, &metrics, ctx)?;
+            if prior_batches_out > 0 {
+                metrics.add_batches_out(prior_batches_out);
+                metrics.add_rows_out(prior_rows_out);
+            }
             let spill_rt = Arc::clone(
                 ctx.spill_runtime
                     .as_ref()
@@ -1503,6 +1550,7 @@ fn execute_subquery_join(
                 probe,
                 build_readers,
                 subquery_facts,
+                Some(prior_output),
                 left_schema,
                 right_schema,
                 Arc::new(schema.clone()),
@@ -1513,7 +1561,6 @@ fn execute_subquery_join(
                 filter.clone(),
                 output_projection.clone(),
                 metrics,
-                start,
                 lp,
                 rp,
                 ctx,
@@ -1524,17 +1571,24 @@ fn execute_subquery_join(
         }
         match join.probe(&batches) {
             Ok(out) => {
-                emitted_any = true;
+                for b in &out {
+                    if b.active_rows() > 0 {
+                        prior_batches_out += 1;
+                        prior_rows_out += b.active_rows() as u64;
+                    }
+                }
                 output.extend(out)?;
             }
-            Err(err)
-                if !emitted_any
-                    && can_spill
-                    && err.code == goose_ir::ErrorCode::MemoryLimitExceeded =>
-            {
+            Err(err) if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
                 drop(charges);
                 drop(join);
                 drop(build_charge);
+                let prior_output =
+                    flush_subquery_output_for_grace(output, prior_batches_out, &metrics, ctx)?;
+                if prior_batches_out > 0 {
+                    metrics.add_batches_out(prior_batches_out);
+                    metrics.add_rows_out(prior_rows_out);
+                }
                 let spill_rt = Arc::clone(
                     ctx.spill_runtime
                         .as_ref()
@@ -1559,6 +1613,7 @@ fn execute_subquery_join(
                     probe,
                     build_readers,
                     subquery_facts,
+                    Some(prior_output),
                     left_schema,
                     right_schema,
                     Arc::new(schema.clone()),
@@ -1569,7 +1624,6 @@ fn execute_subquery_join(
                     filter.clone(),
                     output_projection.clone(),
                     metrics,
-                    start,
                     lp,
                     rp,
                     ctx,

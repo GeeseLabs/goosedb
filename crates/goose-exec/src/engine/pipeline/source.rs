@@ -1190,7 +1190,24 @@ pub fn build_scan_source(
     let ts = ctx.catalog.get(&spec.table_name).ok_or_else(|| {
         ExecError::table_not_found(format!("Table '{}' not found in catalog", spec.table_name))
     })?;
-    let effective_proj = if ts.supports_unprojected_filters() {
+    // Only the committed exchange domain and static predicates are shared
+    // across shards. Keep them together for scan sizing and ownership.
+    runtime_filters.sort_by_key(|rf| rf.producer_join_id != Some(0));
+    let shared_count = runtime_filters.partition_point(|rf| rf.producer_join_id == Some(0));
+    let active_work_lease = ctx
+        .stage_split_policy
+        .as_ref()
+        .and_then(|p| p.work_lease.as_ref())
+        .filter(|l| !l.is_static)
+        .filter(|_| ctx.worker_shard.is_some_and(|(_, width)| width > 1));
+    // Dynamic Morsels work-leasing with worker-local runtime filters may replan
+    // boundary-shifted subdivisions under shared filters and apply local RFs in
+    // `StreamStep::RuntimeFilter`. Keep elided-join key columns in the scan
+    // output so stream-level exact RFs can resolve them before `ElidedJoinProject`.
+    let preserve_elided_rf_cols = active_work_lease
+        .is_some_and(|l| l.unit_kind == WorkLeaseUnitKind::Morsels)
+        && runtime_filters.len() > shared_count;
+    let effective_proj = if ts.supports_unprojected_filters() && !preserve_elided_rf_cols {
         fold_elided_join_projections(spec, steps)?
     } else {
         spec.projection.clone()
@@ -1234,10 +1251,6 @@ pub fn build_scan_source(
             })
         })
         .collect();
-    // Only the committed exchange domain and static predicates are shared
-    // across shards. Keep them together for scan sizing and ownership.
-    runtime_filters.sort_by_key(|rf| rf.producer_join_id != Some(0));
-    let shared_count = runtime_filters.partition_point(|rf| rf.producer_join_id == Some(0));
     let shared_filters = &runtime_filters[..shared_count];
     let (morsel_size, target_drivers) = match &ctx.stage_split_policy {
         Some(policy) => (
@@ -1255,12 +1268,6 @@ pub fn build_scan_source(
             ctx.config.num_drivers.max(1),
         ),
     };
-    let active_work_lease = ctx
-        .stage_split_policy
-        .as_ref()
-        .and_then(|p| p.work_lease.as_ref())
-        .filter(|l| !l.is_static)
-        .filter(|_| ctx.worker_shard.is_some_and(|(_, width)| width > 1));
 
     let mut name = format!("MorselScanExec ({})", spec.table_name);
     if !runtime_filters.is_empty() {

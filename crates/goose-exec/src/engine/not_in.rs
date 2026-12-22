@@ -52,8 +52,13 @@ impl<'a> Spec<'a> {
         let Some(pool) = ctx.memory_pool.as_ref() else {
             return true;
         };
-        plan_base_rows(self.right, ctx.catalog)
-            .is_some_and(|rows| (rows as usize).saturating_mul(64) <= pool.available_bytes() / 2)
+        if !pool.is_bounded() {
+            return true;
+        }
+        let row_bytes = self.right.schema().nominal_row_bytes().max(64);
+        plan_base_rows(self.right, ctx.catalog).is_some_and(|rows| {
+            (rows as usize).saturating_mul(row_bytes) <= pool.available_bytes() / 2
+        })
     }
 
     pub(super) fn build(self, ctx: &ExecutionContext<'_>) -> exn::Result<Membership, ExecError> {
