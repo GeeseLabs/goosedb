@@ -908,7 +908,9 @@ fn configure_perfect_hash_domain(
                 .is_none_or(|limit| total <= limit / 4)
         });
     let enabled = static_perfect.is_some();
-    let allow_dynamic_dict = agg_exec.mode != HashAggMode::Final && !agg_exec.positional_groups;
+    let allow_dynamic_dict = agg_exec.mode != HashAggMode::Final
+        && !agg_exec.positional_groups
+        && !agg_exec.has_grouped_fused_decimal_fast_path();
     agg_exec.set_perfect_domain(static_perfect, Some(multi_bounds), allow_dynamic_dict);
     enabled
 }
