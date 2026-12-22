@@ -1151,7 +1151,42 @@ fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Vec<Expr> {
             if bare_only && !bare_resolves(schema, key) {
                 return out;
             }
-            if let Some(expr) = exprs.get(key)
+            let expr =
+                exprs.get(key).or_else(|| {
+                    let LogicalPlan::Aggregate {
+                        group_exprs,
+                        grouping_sets,
+                        aggr_exprs,
+                        default_groups,
+                        ..
+                    } = plan
+                    else {
+                        return None;
+                    };
+                    if !default_groups.is_empty()
+                        || !grouping_sets.is_empty()
+                        || group_exprs.is_empty()
+                    {
+                        return None;
+                    }
+                    let Expr::Aggregate {
+                        func:
+                            goose_ir::AggFunc::Min
+                            | goose_ir::AggFunc::Max
+                            | goose_ir::AggFunc::AnyValue,
+                        args,
+                        filter: None,
+                        ..
+                    } = aggr_exprs.get(key.checked_sub(group_exprs.len())?)?
+                    else {
+                        return None;
+                    };
+                    match args.as_slice() {
+                        [arg] => Some(arg),
+                        _ => None,
+                    }
+                });
+            if let Some(expr) = expr
                 && let Some(target) = resolved_col_ref(schema, key)
             {
                 let target_field = schema.field(key);
@@ -1164,7 +1199,9 @@ fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Vec<Expr> {
                     }
                 } else if let Some(src) = resolved_slot(expr, &input.schema_ref()) {
                     let in_schema = input.schema_ref();
-                    if !bare_only || bare_resolves(&in_schema, src) {
+                    if in_schema.field(src).data_type == target_field.data_type
+                        && (!bare_only || bare_resolves(&in_schema, src))
+                    {
                         out.extend(
                             constraints(input, src, bare_only)
                                 .into_iter()

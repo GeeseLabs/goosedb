@@ -879,6 +879,18 @@ pub(super) fn join_with_cost(
         None,
     )
     .est_rows;
+    // Pushing Partial aggregation below a selective filtered inner dimension severs
+    // runtime filter pushdown from that dimension into the fact scan, forcing a full
+    // fact scan and group build over rows the join would discard. Keep Partial above
+    // the join unless the join fans out (M:N amplification).
+    if !is_outer
+        && !dim_unfiltered
+        && !under_expand
+        && joined_rows_no_push <= fact_rows * 1.05
+        && (dim_sel < 0.85 || joined_rows_no_push < fact_rows * 0.85)
+    {
+        return Ok(None);
+    }
     let partial_groups = estimate.min(fact_rows).max(1.0);
     let joined_rows_with_push = goose_ir::stats::estimate_join_cardinality_with_ndvs(
         goose_ir::stats::CardinalityEstimate {

@@ -451,19 +451,29 @@ pub fn estimate_join_cardinality_with_ndvs(
     // vs. a 200-year `date_dim` calendar filtered to 1 year), dividing by the
     // unfiltered dimension NDV assumes most filtered dimension keys fall outside
     // the fact table's active range and underestimates the join by an order of
-    // magnitude. Clamp the filtered PK side's domain to its surviving rows so
-    // the active FK domain governs the match rate.
+    // magnitude. Clamp the filtered PK side's domain to its surviving rows only
+    // when those surviving rows fit inside the active FK domain (`est_rows < nl`),
+    // so capped single-row-group FK NDV estimates do not erase dimension filter
+    // selectivity.
     let mut known_pairs: Vec<(f64, f64)> = key_ndvs
         .iter()
         .filter_map(|(left, right)| {
             let nl = (*left)? as f64;
             let nr = (*right)? as f64;
-            let nl_eff = if nl >= 0.95 * l.base_rows && l.est_rows < l.base_rows && nr < nl {
+            let nl_eff = if nl >= 0.95 * l.base_rows
+                && l.est_rows < l.base_rows
+                && l.est_rows < nr
+                && nr < nl
+            {
                 nl.min(l.est_rows.max(1.0))
             } else {
                 nl
             };
-            let nr_eff = if nr >= 0.95 * r.base_rows && r.est_rows < r.base_rows && nl < nr {
+            let nr_eff = if nr >= 0.95 * r.base_rows
+                && r.est_rows < r.base_rows
+                && r.est_rows < nl
+                && nl < nr
+            {
                 nr.min(r.est_rows.max(1.0))
             } else {
                 nr
