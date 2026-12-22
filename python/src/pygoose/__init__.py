@@ -102,6 +102,11 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+_MISSING_TABLE_RE = _re.compile(
+    r"^Table '([^']+)' not found(?: at line \d+, column \d+)?(?:$|[.\n])"
+)
+
+
 def _limit(name: str, value: int | None, bits: int) -> int:
     if value is None:
         return 0
@@ -331,7 +336,7 @@ class Session(_Handle):
                     call_args = _Arguments(args or _Parameters({}), bindings) if bindings else args
                     return self._execute_query(query, call_args)
                 except GooseError as exc:
-                    missing = _re.match(r"^Table '([^']+)' not found(?:$|[.\n])", str(exc))
+                    missing = _MISSING_TABLE_RE.match(str(exc))
                     if not missing:
                         raise
                     name = missing.group(1)
