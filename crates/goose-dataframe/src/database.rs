@@ -189,8 +189,10 @@ impl Database {
     ) -> exn::Result<Arc<Self>, DataFrameError> {
         let global = goose_vector::ContainerMemory::fork_database_host(&GlobalContext::current());
         let _scope = global.enter();
-        let mut config =
-            ExecutionConfig::default().with_memory_limit_bytes(opts.memory_limit_bytes);
+        let memory_limit_bytes = opts
+            .memory_limit_bytes
+            .or_else(|| global.default_memory_limit_bytes());
+        let mut config = ExecutionConfig::default().with_memory_limit_bytes(memory_limit_bytes);
         if let Some(n) = opts.num_threads {
             config = config.with_num_drivers(n);
         }
@@ -1402,6 +1404,10 @@ impl Database {
 
     pub fn baseline_location_policy_for_test(&self) -> LocationPolicy {
         self.baseline.lock().location_policy().clone()
+    }
+
+    pub fn baseline_memory_limit_bytes_for_test(&self) -> Option<usize> {
+        self.baseline.lock().config.memory_limit_bytes
     }
 }
 

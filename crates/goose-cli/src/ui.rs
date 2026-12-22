@@ -31,12 +31,11 @@ use goose_io::workspace::WorkspaceSpec;
 
 use crate::cli::UiArgs;
 use crate::config;
-use crate::config::ByteSize;
 use crate::config::ServerConfigFile;
 use crate::error::CliError;
 use crate::platform::prepare_local_warehouse;
+use crate::platform::resolve_memory_limit_bytes;
 use crate::platform::resolve_scratch_dir;
-use crate::platform::resolve_size;
 use crate::platform::resolve_threads;
 use crate::platform::wait_for_shutdown_signal;
 use crate::serve;
@@ -56,13 +55,8 @@ pub fn resolve_ui_config(
     file: &ServerConfigFile,
 ) -> exn::Result<ResolvedUiConfig, CliError> {
     let threads = resolve_threads(args.threads, file.execution.threads)?;
-    let memory_limit_bytes = resolve_size(
-        args.memory_limit,
-        "GOOSE_MEMORY_LIMIT",
-        file.execution.memory_limit,
-    )?
-    .map(ByteSize::as_usize)
-    .transpose()?;
+    let memory_limit_bytes =
+        resolve_memory_limit_bytes(args.memory_limit, file.execution.memory_limit, 1)?;
     let scratch_dir = resolve_scratch_dir(
         args.scratch_dir.as_deref(),
         file.server.scratch_dir.as_deref(),

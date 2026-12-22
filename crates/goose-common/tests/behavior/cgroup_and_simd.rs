@@ -233,6 +233,28 @@ fn cgroup_mountinfo_root_stripping_threaded_and_foreign_rejection() {
     assert_eq!(v1_only.cgroup_memory_limit_bytes(), None);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_capacity_bytes_clamps_cgroup_and_proc_meminfo() {
+    let bare = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(None)
+        .host_file("/proc/meminfo", b"MemTotal:       67108864 kB\n".to_vec())
+        .build();
+    assert_eq!(bare.memory_capacity_bytes(), Some(64usize << 30));
+
+    let tighter_cgroup = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(8usize << 30))
+        .host_file("/proc/meminfo", b"MemTotal:       67108864 kB\n".to_vec())
+        .build();
+    assert_eq!(tighter_cgroup.memory_capacity_bytes(), Some(8usize << 30));
+
+    let wider_cgroup = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(128usize << 30))
+        .host_file("/proc/meminfo", b"MemTotal:       67108864 kB\n".to_vec())
+        .build();
+    assert_eq!(wider_cgroup.memory_capacity_bytes(), Some(64usize << 30));
+}
+
 #[test]
 fn simd_dispatch_matches_scalar_baseline() {
     struct DotProduct<'a> {

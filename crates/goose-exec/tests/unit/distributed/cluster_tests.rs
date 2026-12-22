@@ -1829,14 +1829,14 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
 
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     std::fs::create_dir_all(&dir).unwrap();
-    // Each worker models its own 16 MiB container: half of it is the worker budget, and
+    // Each worker models its own 10 MiB container: 80% (8 MiB) is the worker budget, and
     // the container accounting that spill and receive buffers share is not shared with
     // the other worker in this process.
     let workers: Vec<_> = (0..2)
         .map(|_| {
             let host = goose_ir::GlobalContext::isolated()
                 .parallelism(4)
-                .cgroup_memory_limit_bytes(Some(16 << 20))
+                .cgroup_memory_limit_bytes(Some(10 << 20))
                 .build();
             let _host = host.enter();
             WorkerNode::start_with_storage(
@@ -1885,4 +1885,54 @@ fn filter_summary_sizing_is_independent_of_inbox_credits() {
     assert_eq!(filter_summary_budget(&cfg), 48 << 20);
     cfg.remote_stage_memory_limit_bytes = Some(32 << 20);
     assert_eq!(filter_summary_budget(&cfg), 8 << 20);
+}
+
+#[test]
+fn asymmetric_coordinator_limit_does_not_leak_into_worker_heuristics() {
+    use super::TcpExecEnv;
+    use super::exchange_stream::StageExchanges;
+    use super::stage_recovery::StageRoster;
+
+    let addrs = vec!["127.0.0.1:1".to_owned()];
+    let roster = StageRoster::new(&addrs, None);
+    let catalog = std::collections::HashMap::new();
+    let stages = StageExchanges::with_workers(&catalog, Some(6 << 30), 1);
+    let output_started = std::sync::atomic::AtomicBool::new(false);
+    let noop = || {};
+
+    let assert_limits = |cfg: &ExecutionConfig, expected_eff: Option<u64>, expected_rep: u64| {
+        let env = TcpExecEnv {
+            output: None,
+            output_started: &output_started,
+            mark_live_query: &noop,
+            roster: &roster,
+            job_id: 1,
+            worker_addrs: &addrs,
+            stages: &stages,
+            config: cfg,
+            credit_job: None,
+            lease_server: None,
+            auth: None,
+            shuffle_spec: None,
+            shuffle_store: None,
+            memory_limit_bytes: Some(6 << 30),
+        };
+        assert_eq!(env.effective_worker_memory_limit_bytes(), expected_eff);
+        assert_eq!(env.replication_budget(), expected_rep);
+    };
+
+    // Control plane observed 64 GiB workers (51.2 GiB 80% budget) behind an 8 GiB coordinator.
+    let mut cfg = ExecutionConfig::default().with_memory_limit_bytes(Some(6 << 30));
+    cfg.aqe_target_stage_bytes_per_worker = 16 << 30;
+    cfg.distributed_worker_memory_limit_bytes = Some(Some(51 << 30));
+    assert_limits(&cfg, Some(51 << 30), (51 << 30) / 4);
+
+    // Explicit per-job remote_stage_memory_limit_bytes still clamps tighter than worker budget.
+    cfg.remote_stage_memory_limit_bytes = Some(4 << 30);
+    assert_limits(&cfg, Some(4 << 30), (4 << 30) / 4);
+
+    // Control plane with workers that do not advertise memory_budget_bytes does not leak 6 GiB.
+    cfg.remote_stage_memory_limit_bytes = None;
+    cfg.distributed_worker_memory_limit_bytes = Some(None);
+    assert_limits(&cfg, None, 16 << 30);
 }

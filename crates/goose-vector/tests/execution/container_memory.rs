@@ -19,8 +19,9 @@ use goose_ir::GlobalContext;
 use goose_vector::*;
 
 fn isolated_budget(limit: usize) -> ContainerMemory {
+    assert_eq!(limit % 4, 0, "limit must be divisible by 4 for exact 80%");
     let host = GlobalContext::isolated()
-        .cgroup_memory_limit_bytes(Some(limit * 2))
+        .cgroup_memory_limit_bytes(Some(limit / 4 * 5))
         .build();
     let _guard = host.enter();
     ContainerMemory::current().unwrap()
@@ -29,25 +30,25 @@ fn isolated_budget(limit: usize) -> ContainerMemory {
 #[test]
 fn workers_share_one_envelope_with_existing_io_and_restore_it_on_release() {
     let host = GlobalContext::isolated()
-        .cgroup_memory_limit_bytes(Some(4096))
+        .cgroup_memory_limit_bytes(Some(5000))
         .build();
     let _host = host.enter();
     let io = ContainerMemory::current().unwrap();
-    let small = ContainerMemory::for_worker(3072).unwrap();
-    let large = ContainerMemory::for_worker(8192).unwrap();
-    let same = ContainerMemory::for_worker(4096).unwrap();
-    assert_eq!(io.limit(), 2048);
-    assert_eq!(large.limit(), 4096);
-    small.try_reserve(3072, "stage").unwrap();
+    let small = ContainerMemory::for_worker(4500).unwrap();
+    let large = ContainerMemory::for_worker(10_000).unwrap();
+    let same = ContainerMemory::for_worker(5000).unwrap();
+    assert_eq!(io.limit(), 4000);
+    assert_eq!(large.limit(), 5000);
+    small.try_reserve(4500, "stage").unwrap();
     drop(large);
-    io.try_reserve_spill_workspace(1024, "codec").unwrap();
+    io.try_reserve_spill_workspace(500, "codec").unwrap();
     assert!(same.try_reserve(1, "other stage").is_err());
-    io.release(1024);
+    io.release(500);
     drop(same);
     assert!(io.try_reserve(1, "other").is_err());
-    small.release(3072);
+    small.release(4500);
     drop(small);
-    assert!(io.try_reserve(2049, "after shutdown").is_err());
+    assert!(io.try_reserve(4001, "after shutdown").is_err());
 }
 
 #[test]
@@ -79,7 +80,7 @@ fn independent_hosts_and_sibling_databases_have_distinct_ownership() {
     let hosts: Vec<_> = (0..2)
         .map(|_| {
             GlobalContext::isolated()
-                .cgroup_memory_limit_bytes(Some(128))
+                .cgroup_memory_limit_bytes(Some(100))
                 .build()
         })
         .collect();
@@ -92,7 +93,7 @@ fn independent_hosts_and_sibling_databases_have_distinct_ownership() {
                 let right = ContainerMemory::fork_database_host(host);
                 let _left = left.enter();
                 let budget = ContainerMemory::current().unwrap();
-                budget.try_reserve(64, "first database").unwrap();
+                budget.try_reserve(80, "first database").unwrap();
                 barrier.wait();
                 let _right = right.enter();
                 assert!(
@@ -101,7 +102,7 @@ fn independent_hosts_and_sibling_databases_have_distinct_ownership() {
                         .try_reserve(1, "sibling database")
                         .is_err()
                 );
-                budget.release(64);
+                budget.release(80);
             });
         }
     });

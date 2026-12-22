@@ -57,6 +57,9 @@ pub fn resolve_worker_config(
     );
     let cache = resolve_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
     let threads = resolve_threads(args.threads, file.execution.threads)?;
+    // Keep per-stage memory_limit_bytes explicit-only so worker_capacity() stays at full
+    // transport concurrency by default while WorkerNode's shared root pool enforces 80% of
+    // usable host/cgroup capacity via worker_memory_budget().
     let memory_limit_bytes = resolve_size(
         args.memory_limit,
         "GOOSE_MEMORY_LIMIT",
@@ -242,11 +245,16 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         bound.to_string()
     };
     let cpu_cores = worker.cpu_cores();
+    let worker_pool_budget = {
+        let (pool, _, _) = worker.memory_limits();
+        (pool != usize::MAX).then_some(pool as u64)
+    };
     let reg_payload = json!({
         "instance_id": worker.instance_id(),
         "worker_id": wid,
         "rpc_addr": rpc_addr,
-        "cpu_cores": cpu_cores
+        "cpu_cores": cpu_cores,
+        "memory_budget_bytes": worker_pool_budget
     });
     let reg_url = format!(
         "{}/api/v1/internal/worker/register",
@@ -282,7 +290,8 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
                     "generation": generation.to_string(),
                     "active_tasks": active,
                     "cache": goose_io::caching::process_stats(),
-                    "cpu_cores": cpu_cores
+                    "cpu_cores": cpu_cores,
+                    "memory_budget_bytes": worker_pool_budget
                 });
                 let hb_url = format!("{}/api/v1/internal/worker/heartbeat", coord_url.trim_end_matches('/'));
                 let needs_reattach = match worker_post(&hb_url, &heartbeat, coord_token.as_deref()).await {

@@ -500,7 +500,7 @@ fn pair_repairs_committed_predecessor_before_taking_both_worker_slots() {
     use crate::planner::PhysicalPlan;
 
     let host = goose_ir::GlobalContext::builder_from_host()
-        .cgroup_memory_limit_bytes(Some(1 << 30))
+        .cgroup_memory_limit_bytes(Some(640 << 20))
         .build();
     let _host = host.enter();
     let limits = ExecutionConfig::default().with_memory_limit_bytes(Some(256 << 20));

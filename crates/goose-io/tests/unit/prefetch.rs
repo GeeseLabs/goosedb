@@ -624,7 +624,8 @@ fn object_store_scan_options_default_follows_global_context_and_env_overrides() 
         let opts = ObjectStoreScanOptions::default();
         assert_eq!(opts.io_concurrency, 64);
         assert_eq!(opts.prefetch_morsels, 64);
-        assert_eq!(opts.max_prefetch_bytes, 128 * MIB);
+        let expected_container_80 = (2 * GIB) / 100 * 80 + (2 * GIB) % 100 * 80 / 100;
+        assert_eq!(opts.max_prefetch_bytes, expected_container_80 / 8);
         assert_eq!(
             goose_io::IoGlobalContext::current()
                 .io_semaphore_ref()
@@ -646,8 +647,9 @@ fn object_store_scan_options_default_follows_global_context_and_env_overrides() 
         let opts = ObjectStoreScanOptions::default();
         assert_eq!(opts.io_concurrency, 256);
         assert_eq!(opts.prefetch_morsels, 192);
-        // ContainerMemory limit for a 2 GiB cgroup is 1 GiB; env override cannot exceed it.
-        assert_eq!(opts.max_prefetch_bytes, GIB);
+        // ContainerMemory limit for a 2 GiB cgroup is 80%; env override cannot exceed it.
+        let expected_80 = (2 * GIB) / 100 * 80 + (2 * GIB) % 100 * 80 / 100;
+        assert_eq!(opts.max_prefetch_bytes, expected_80);
         assert_eq!(
             goose_io::IoGlobalContext::current()
                 .io_semaphore_ref()

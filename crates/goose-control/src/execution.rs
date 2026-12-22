@@ -1242,16 +1242,20 @@ impl ControlPlane {
                     .routed(query_id, routing_mode, count, Some(est_bytes), reason)?;
             }
             let mut exec_cfg = guard.config().clone().with_execution_mode(mode);
-            if let ExecutionMode::DistributedTcp { worker_addrs } = &exec_cfg.execution_mode
-                && let Some(min_cores) = self
-                    .cluster
-                    .healthy_workers()
+            if let ExecutionMode::DistributedTcp { worker_addrs } = &exec_cfg.execution_mode {
+                let healthy = self.cluster.healthy_workers();
+                let selected: Vec<_> = healthy
                     .iter()
                     .filter(|w| worker_addrs.contains(&w.rpc_addr))
-                    .map(|w| w.cpu_cores)
-                    .min()
-            {
-                exec_cfg.distributed_worker_cores = Some(min_cores);
+                    .collect();
+                if let Some(min_cores) = selected.iter().map(|w| w.cpu_cores).min() {
+                    exec_cfg.distributed_worker_cores = Some(min_cores);
+                }
+                let min_worker_mem = selected
+                    .iter()
+                    .filter_map(|w| w.memory_budget_bytes.filter(|&b| b > 0))
+                    .min();
+                exec_cfg.distributed_worker_memory_limit_bytes = Some(min_worker_mem);
             }
             if goose_io::execution_log::enabled() {
                 exec_cfg.dispatch_observer = Some(goose_exec::config::DispatchObserver {
