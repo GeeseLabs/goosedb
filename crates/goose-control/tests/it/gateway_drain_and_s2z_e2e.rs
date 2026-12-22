@@ -422,17 +422,17 @@ read_only=false"#,
             .any(|row| row[0] == "events")
     );
     let seen = requests.load(std::sync::atomic::Ordering::Relaxed);
-    for (typo, expected) in [
-        ("ledger.entries2", "ledger.entries"),
-        ("lake.event", "lake.events"),
-        ("sample.tpch.lineite", "sample.tpch.lineitem"),
+    for (typo, expected, col) in [
+        ("ledger.entries2", "ledger.entries", 22),
+        ("lake.event", "lake.events", 20),
+        ("sample.tpch.lineite", "sample.tpch.lineitem", 27),
     ] {
         let err = session
             .describe_sql_schema(&format!("SELECT * FROM {typo}"))
             .unwrap_err();
-        assert!(
-            err.message
-                .ends_with(&format!("Did you mean '{expected}'?")),
+        assert_eq!(
+            err.message,
+            format!("Table '{typo}' not found. Did you mean '{expected}'? at line 1, column {col}"),
             "{err}"
         );
     }
