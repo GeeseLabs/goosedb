@@ -299,7 +299,10 @@ fn is_low_confidence_broadcast_build(
         catalog,
         &std::collections::HashMap::new(),
     );
-    if est.low_confidence || est.output_bytes.is_none_or(|b| b > broadcast_limit) {
+    let Some(est_bytes) = est.output_bytes else {
+        return true;
+    };
+    if est_bytes > broadcast_limit {
         return true;
     }
     if crate::planner::cardinality::plan_has_filter_or_reduction(build_input) {
@@ -310,7 +313,10 @@ fn is_low_confidence_broadcast_build(
             return true;
         }
     }
-    false
+    // `estimate_plan_memory` marks every `HashJoin` subtree low-confidence even when its
+    // inputs and estimated output are small (e.g. `supplier JOIN nation`, `customer JOIN
+    // nation`). Keep small join subtrees as direct Broadcast when well under `limit / 4`.
+    est.low_confidence && est_bytes > broadcast_limit / 4
 }
 
 fn compatible_hash_fallback_keys(
@@ -632,25 +638,25 @@ pub(super) fn join_edge(
             return Some(edge);
         }
     }
-    // Symmetric left-side runtime broadcast promotion for `Right`, `RightSemi`, and left-smaller
-    // `Inner` joins when both inputs are hash exchanges.
+    // Symmetric left-side runtime broadcast promotion for `Right`, `RightSemi`, and `Inner`
+    // joins when both inputs are hash exchanges and the left side is estimated smaller and within
+    // the broadcast limit. Never cut a larger left side before a smaller right side (e.g. Q04
+    // `lineitem RIGHT SEMI orders`), which would skip cross-stage RF pushdown from the right.
     if lh && rh && left_can_broadcast {
         let left_filtered = crate::planner::cardinality::plan_has_filter_or_reduction(left);
         let right_filtered = crate::planner::cardinality::plan_has_filter_or_reduction(right);
-        let prefer_left = matches!(join_type, JoinType::Right | JoinType::RightSemi) || {
-            if right_filtered && !left_filtered {
-                false
-            } else {
-                let l_est =
-                    crate::planner::cardinality::estimated_filter_rows(left, env.stages.catalog)
-                        .map(|r| r * left.schema().nominal_row_bytes().max(1) as f64);
-                let r_est =
-                    crate::planner::cardinality::estimated_filter_rows(right, env.stages.catalog)
-                        .map(|r| r * right.schema().nominal_row_bytes().max(1) as f64);
-                match (l_est, r_est) {
-                    (Some(lb), Some(rb)) => lb < rb && lb <= broadcast_limit as f64,
-                    _ => left_filtered && !right_filtered,
-                }
+        let prefer_left = if right_filtered && !left_filtered {
+            false
+        } else {
+            let l_est =
+                crate::planner::cardinality::estimated_filter_rows(left, env.stages.catalog)
+                    .map(|r| r * left.schema().nominal_row_bytes().max(1) as f64);
+            let r_est =
+                crate::planner::cardinality::estimated_filter_rows(right, env.stages.catalog)
+                    .map(|r| r * right.schema().nominal_row_bytes().max(1) as f64);
+            match (l_est, r_est) {
+                (Some(lb), Some(rb)) => lb < rb && lb <= broadcast_limit as f64,
+                _ => left_filtered && !right_filtered,
             }
         };
         if prefer_left {

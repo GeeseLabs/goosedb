@@ -2308,10 +2308,11 @@ impl StageDag {
 /// fan-out and N-copy hash-table build amplification.
 ///
 /// Tiny builds (at most `limit / 8`) always promote to eliminate the probe
-/// exchange barrier. Larger builds require a known `probe_bytes` estimate that
-/// covers wire fan-out plus redundant build amplification; when probe
-/// cardinality is unknown (`None`), medium builds stay hash-partitioned rather
-/// than blindly broadcasting.
+/// exchange barrier. When probe cardinality is unknown (`None`), small runtime
+/// builds (at most `limit / 2`) promote to avoid shuffling an unknown multi-join
+/// probe stream, while larger builds (> `limit / 2`) stay hash-partitioned.
+/// When `probe_bytes` is known, larger builds must cover wire fan-out plus
+/// redundant build amplification.
 pub fn aqe_broadcast_worthwhile(
     build_wire_bytes: u64,
     build_est_bytes: u64,
@@ -2326,7 +2327,7 @@ pub fn aqe_broadcast_worthwhile(
         return true;
     }
     let Some(probe_bytes) = probe_bytes else {
-        return false;
+        return build_est_bytes <= limit / 2;
     };
     let bcast_transfer = build_wire_bytes.saturating_mul((workers - 1) as u64);
     let build_amp = goose_ir::stats::broadcast_build_amplification(build_est_bytes, workers);

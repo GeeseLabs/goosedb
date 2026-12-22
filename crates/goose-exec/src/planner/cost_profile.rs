@@ -218,21 +218,24 @@ impl CostProfile {
     }
 
     /// Cost of a broadcast hash/ASOF join operator (replicated build table on every worker).
+    ///
+    /// Cluster-wide `(workers - 1)` build amplification is already priced inside `exchange_net`
+    /// via `broadcast_build_amp_milli`; operator `work` and `state` therefore price each
+    /// worker's parallel hash-table build and per-worker memory footprint rather than multiplying
+    /// by `workers` a second time.
     pub fn hash_join_broadcast_cost(
         &self,
         exchange_net: u64,
         build_bytes: u64,
         probe_bytes: u64,
-        workers: usize,
+        _workers: usize,
         memory_limit: Option<usize>,
     ) -> PhysicalCost {
-        let eff_workers = workers.max(1) as u64;
-        let cluster_build = build_bytes.saturating_mul(eff_workers);
-        let work = Self::scale_milli(cluster_build, self.hash_build_per_byte_milli).saturating_add(
+        let work = Self::scale_milli(build_bytes, self.hash_build_per_byte_milli).saturating_add(
             Self::scale_milli(probe_bytes, self.hash_probe_per_byte_milli),
         );
         let work = self.maybe_spill_work(work, build_bytes, memory_limit);
-        PhysicalCost::new(exchange_net, work, cluster_build)
+        PhysicalCost::new(exchange_net, work, build_bytes)
     }
 
     /// Cost of a single-stage or two-stage `HashAggExec` operator.
