@@ -44,7 +44,7 @@ from ._ffi import (
 )
 from ._params import referenced_params as _referenced_params
 from ._params import Parameters as _Parameters, prepare as _prepare, statements as _statements, read_sources as _read_sources
-from ._frames import Arguments as _Arguments, TableBinding as _TableBinding, ArrayReader as _ArrayReader
+from ._frames import TableBinding as _TableBinding, ArrayReader as _ArrayReader
 from ._stream import QueryResult, SchemaField, capsule_pointer as _capsule_pointer
 from ._workspace import embedded_workspace as _workspace
 
@@ -220,6 +220,13 @@ class _Handle:
         self._close_native(handle)
 
 
+def _open_error(lib, error, fallback: str) -> GooseError:
+    msg = error.value.decode("utf-8", errors="replace") if error.value else fallback
+    raw = lib.goose_last_error_json()
+    report = _json.loads(raw) if raw else {}
+    return GooseError(msg, code=report.get("error_code"), category=report.get("category"))
+
+
 class Session(_Handle):
     """An isolated SQL session. Cancellation and progress can be used from another thread."""
 
@@ -238,13 +245,13 @@ class Session(_Handle):
             raise ValueError("invalid tenant_id")
         options = _ffi.SessionOptions(_C.sizeof(_ffi.SessionOptions), _limit("memory_limit_bytes", memory_limit_bytes, 64),
                                  _limit("num_threads", num_threads, _C.sizeof(_C.c_size_t) * 8),
-                                 int(self._read_only), self._tenant_id.encode("ascii"))
+                                 int(self._read_only), self._tenant_id.encode("ascii"), 0)
         error = _C.c_char_p()
         with database._borrow() as db:
             lib = database._lib
             handle = lib.goose_session_open(db, _C.byref(options), _C.byref(error))
         if not handle:
-            raise GooseError(error.value.decode() if error.value else "Session open failed")
+            raise _open_error(lib, error, "Session open failed")
         self._init_handle(lib, handle, lib.goose_session_close, lib.goose_session_cancel)
 
     @property
@@ -321,10 +328,7 @@ class Session(_Handle):
 
     def _query_statement(self, statement, args, scope):
         job = self._active_job
-        if job is not None:
-            # Bind every statement and table lookup retry to the original submission.
-            args = args or _Parameters({})
-            args.schema.name = f"goose.cancel_epoch:{job._epoch}".encode("ascii")
+        cancel_epoch = job._epoch if job is not None else None
         query = _encode(statement, "SQL")
         bindings = {}
         sources = None
@@ -333,8 +337,7 @@ class Session(_Handle):
                 if job is not None and job._cancelled.is_set():
                     raise GooseError("Query cancelled")
                 try:
-                    call_args = _Arguments(args or _Parameters({}), bindings) if bindings else args
-                    return self._execute_query(query, call_args)
+                    return self._execute_query(query, args, bindings=bindings or None, cancel_epoch=cancel_epoch)
                 except GooseError as exc:
                     missing = _MISSING_TABLE_RE.match(str(exc))
                     if not missing:
@@ -363,13 +366,44 @@ class Session(_Handle):
             for binding in bindings.values():
                 binding.close()
 
-    def _execute_query(self, query, args):
+    def _execute_query(self, query, args, *, bindings=None, cancel_epoch=None, timeout_ms=None):
         with self._borrow() as handle:
             stream = _ffi.ArrowArrayStream()
+            keepalive = []
+            binding_array = None
+            if bindings:
+                binding_array = (_ffi.TableBinding * len(bindings))()
+                for index, (name, table) in enumerate(bindings.items()):
+                    encoded_name = name.encode("utf-8")
+                    keepalive.append(encoded_name)
+                    if table.batches:
+                        batch_array = (_ffi.ArrowArray * len(table.batches))(*table.batches)
+                        keepalive.append(batch_array)
+                        batches_ptr = batch_array
+                    else:
+                        batches_ptr = None
+                    binding_array[index] = _ffi.TableBinding(
+                        name=encoded_name,
+                        schema=_C.pointer(table.schema),
+                        batches=batches_ptr,
+                        num_batches=len(table.batches),
+                    )
+            options = None
+            if binding_array is not None or cancel_epoch is not None or timeout_ms is not None:
+                options = _ffi.QueryOptions(
+                    struct_size=_C.sizeof(_ffi.QueryOptions),
+                    timeout_ms=timeout_ms or 0,
+                    has_cancel_epoch=int(cancel_epoch is not None),
+                    cancel_epoch=cancel_epoch or 0,
+                    table_bindings=binding_array,
+                    num_table_bindings=len(bindings) if bindings else 0,
+                )
             try:
-                self._check(self._lib.goose_session_query_arrow_stream(
+                self._check(self._lib.goose_session_query_arrow_stream_with_options(
                     handle, query, _C.byref(args.schema) if args else None,
-                    _C.byref(args.row) if args else None, _C.byref(stream)), handle)
+                    _C.byref(args.row) if args else None,
+                    _C.byref(options) if options is not None else None,
+                    _C.byref(stream)), handle)
             except KeyboardInterrupt:
                 self._lib.goose_session_cancel(handle)
                 if stream.release:
@@ -474,7 +508,7 @@ class Database(_Handle):
         lib, error = _ffi.library(), _C.c_char_p()
         handle = lib.goose_db_open(_encode(_os.fspath(uri), "uri"), _C.byref(options), _C.byref(error))
         if not handle:
-            raise GooseError(error.value.decode() if error.value else "Database open failed")
+            raise _open_error(lib, error, "Database open failed")
         self._init_handle(lib, handle, lib.goose_db_close)
         try:
             self._default = self.session(read_only=read_only, tenant_id=tenant_id)

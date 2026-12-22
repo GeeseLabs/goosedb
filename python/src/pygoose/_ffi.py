@@ -139,7 +139,27 @@ class SessionOptions(C.Structure):
     _fields_ = [
         ("struct_size", C.c_size_t), ("memory_limit_bytes", C.c_uint64),
         ("num_threads", C.c_size_t), ("read_only", C.c_int),
-        ("tenant_id", C.c_char_p),
+        ("tenant_id", C.c_char_p), ("timeout_ms", C.c_uint64),
+    ]
+
+
+class TableBinding(C.Structure):
+    _fields_ = [
+        ("name", C.c_char_p),
+        ("schema", SchemaPointer),
+        ("batches", ArrayPointer),
+        ("num_batches", C.c_size_t),
+    ]
+
+
+class QueryOptions(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_size_t),
+        ("timeout_ms", C.c_uint64),
+        ("has_cancel_epoch", C.c_int),
+        ("cancel_epoch", C.c_uint64),
+        ("table_bindings", C.POINTER(TableBinding)),
+        ("num_table_bindings", C.c_size_t),
     ]
 
 
@@ -149,6 +169,14 @@ class Progress(C.Structure):
             "current_stage", "total_stages", "splits_done", "splits_total",
             "rows_scanned", "bytes_scanned", "spilled_bytes", "remaining_table_bytes",
         )
+    ]
+
+
+class JobProgress(C.Structure):
+    _fields_ = [
+        ("progress", Progress),
+        ("abi_version", C.c_uint64),
+        ("cancel_epoch", C.c_uint64),
     ]
 
 
@@ -218,6 +246,7 @@ def library() -> C.CDLL:
 
     signatures = (
         ("goose_version", (), C.c_char_p),
+        ("goose_abi_version", (), C.c_uint32),
         ("goose_db_open", (C.c_char_p, C.POINTER(DbOptions), C.POINTER(C.c_char_p)), C.c_void_p),
         ("goose_db_close", (C.c_void_p,), None),
         ("goose_session_open", (C.c_void_p, C.POINTER(SessionOptions), C.POINTER(C.c_char_p)), C.c_void_p),
@@ -225,9 +254,13 @@ def library() -> C.CDLL:
         ("goose_session_apply_workspace", (C.c_void_p, C.c_char_p), C.c_int),
         ("goose_session_import_arrow_stream", (C.c_void_p, C.c_char_p, StreamPointer), C.c_int),
         ("goose_session_query_arrow_stream", (C.c_void_p, C.c_char_p, SchemaPointer, ArrayPointer, StreamPointer), C.c_int),
+        ("goose_session_query_arrow_stream_with_options", (C.c_void_p, C.c_char_p, SchemaPointer, ArrayPointer, C.POINTER(QueryOptions), StreamPointer), C.c_int),
         ("goose_session_cancel", (C.c_void_p,), C.c_int),
         ("goose_session_progress", (C.c_void_p, C.POINTER(Progress)), C.c_int),
+        ("goose_session_job_progress", (C.c_void_p, C.POINTER(JobProgress)), C.c_int),
         ("goose_session_last_error", (C.c_void_p,), C.c_char_p),
+        ("goose_session_last_error_json", (C.c_void_p,), C.c_char_p),
+        ("goose_last_error_json", (), C.c_char_p),
     )
     for name, args, result in signatures:
         try:
@@ -236,7 +269,4 @@ def library() -> C.CDLL:
             raise GooseError(f"Goose library {path} is missing C symbol {name}") from exc
         function.argtypes = args
         function.restype = result
-    if hasattr(lib, "goose_session_last_error_json"):
-        lib.goose_session_last_error_json.argtypes = (C.c_void_p,)
-        lib.goose_session_last_error_json.restype = C.c_char_p
     return lib

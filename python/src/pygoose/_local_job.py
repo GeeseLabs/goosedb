@@ -20,7 +20,7 @@ import traceback
 import uuid
 from collections import deque
 
-from ._ffi import ArrowArray, GooseError, Progress
+from ._ffi import ArrowArray, GooseError, JobProgress
 from ._ipc import Reader, _copy_out
 from ._remote import Job
 from ._stream import _stream_error
@@ -51,10 +51,6 @@ class BufferedReader(Reader):
         self.close()
 
 
-class _JobProgress(Progress):
-    _fields_ = [("abi_version", C.c_uint64), ("cancel_epoch", C.c_uint64)]
-
-
 class LocalJob(Job):
     def __init__(self, session):
         self.job_id = str(uuid.uuid4())
@@ -72,11 +68,12 @@ class LocalJob(Job):
 
         if not isinstance(self._session, Session):
             return None
-        data = _JobProgress(struct_size=C.sizeof(_JobProgress))
+        data = JobProgress()
+        data.progress.struct_size = C.sizeof(JobProgress)
         with self._session._borrow() as handle:
             self._session._check(
-                self._session._lib.goose_session_progress(handle, C.byref(data)), handle)
-        if data.abi_version != 1 or data.struct_size != C.sizeof(data):
+                self._session._lib.goose_session_job_progress(handle, C.byref(data)), handle)
+        if data.abi_version != 1 or data.progress.struct_size != C.sizeof(data):
             raise GooseError("Native library does not support cancellable job submission")
         return data.cancel_epoch
 

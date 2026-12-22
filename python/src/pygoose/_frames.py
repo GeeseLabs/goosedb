@@ -15,7 +15,7 @@
 """Borrowed Arrow protocol objects used by statement-local table arguments."""
 
 import ctypes as C
-from ._ffi import ArrowArray, ArrowSchema, ArrayPointer, SchemaPointer, GooseError
+from ._ffi import ArrowArray, ArrowSchema, GooseError
 from ._ipc import Reader, _callback, _copy_out, _export
 from ._stream import _capsule_get, _capsule_valid, capsule_pointer, _stream_error
 
@@ -191,26 +191,3 @@ class TableBinding:
             self.schema.release(C.byref(self.schema))
 
     __del__ = close
-
-
-class Arguments:
-    def __init__(self, scalars, tables):
-        schemas = [C.pointer(scalars.schema)]
-        arrays = [C.pointer(scalars.row)]
-        for name, table in tables.items():
-            for source in table.batches or [ArrowArray()]:
-                offsets = (C.c_int64 * 2)(0, source.length)
-                data = (C.c_void_p * 2)(None, C.addressof(offsets))
-                schema = ArrowSchema(name=name.encode(), format=b"+L", n_children=1,
-                                     children=(SchemaPointer * 1)(C.pointer(table.schema)))
-                array = ArrowArray(length=1, n_buffers=2, buffers=data, n_children=1,
-                                   children=(ArrayPointer * 1)(C.pointer(source)))
-                # ctypes retains the pointer array; keep the underlying integer data alive too.
-                array._offsets = offsets
-                schemas.append(C.pointer(schema))
-                arrays.append(C.pointer(array))
-        self.schema = ArrowSchema(format=b"+s", name=b"goose.query_bindings.v1",
-                                  n_children=len(schemas), children=(SchemaPointer * len(schemas))(*schemas))
-        self.row = ArrowArray(length=1, n_buffers=1, buffers=(C.c_void_p * 1)(),
-                              n_children=len(arrays), children=(ArrayPointer * len(arrays))(*arrays))
-        self._arrays = arrays

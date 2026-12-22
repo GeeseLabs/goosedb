@@ -257,6 +257,46 @@ class DatabaseTest(unittest.TestCase):
             self.assertEqual(error.exception.code, "table_not_found")
             self.assertEqual(error.exception.category, "user")
 
+    def test_c_abi_version_open_json_redaction_and_midstream_sync(self):
+        lib = _ffi.library()
+        self.assertEqual(lib.goose_abi_version(), 1)
+        secret = "py_supersecret_99"
+        with self.assertRaises(goose.GooseError) as open_err:
+            goose.connect(
+                workspace=(
+                    '[catalogs.bad]\ntype = "iceberg"\nuri = "https://example.com/warehouse"\n'
+                    f'auth = "https://alice:{secret}@example.com/auth"\n'
+                )
+            )
+        self.assertIn("example.com/auth", str(open_err.exception))
+        self.assertNotIn(secret, str(open_err.exception))
+        self.assertIsNotNone(open_err.exception.code)
+        with goose.connect() as db:
+            with self.assertRaises(goose.GooseError) as mid_err:
+                db.sql("SELECT 1 / 0").fetchall()
+            self.assertIn("Division by zero", str(mid_err.exception))
+            with db._default._borrow() as handle:
+                raw_json = lib.goose_session_last_error_json(handle)
+                self.assertIsNotNone(raw_json)
+                self.assertIn(b"Division by zero", raw_json)
+
+            # Statement-local Arrow stream bindings (non-empty + 0-batch) + scalar params +
+            # cancellable job submission all pass through explicit GooseQueryOptions.
+            local_rows = goose.sql("SELECT 10 AS x UNION ALL SELECT 25 AS x")
+            empty_rows = goose.sql("SELECT 1 AS x WHERE FALSE")
+            self.assertEqual(
+                db.sql(
+                    "SELECT SUM(x) + $k FROM local_rows UNION ALL SELECT COUNT(*) FROM empty_rows",
+                    {"k": 7},
+                ).fetchall(),
+                [(42,), (0,)],
+            )
+            local_rows = goose.sql("SELECT 10 AS x UNION ALL SELECT 25 AS x")
+            self.assertEqual(
+                db.submit("SELECT SUM(x) + $k FROM local_rows", {"k": 7}).result().fetchall(),
+                [(42,)],
+            )
+
     def test_capsule_transfer_gc_and_partial_iteration(self):
         before = set(_stream._LIVE_STREAMS)
         with goose.Database() as sandbox:

@@ -17,31 +17,74 @@
 //! This module owns the unmangled `goose_*` functions declared in `include/goose.h`.
 //! The release check verifies their names and links both library forms to a C11 caller.
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::ffi::c_char;
 use std::ffi::c_int;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::thread::LocalKey;
+use std::time::Duration;
 
 use goose_io::ArrowArray;
 use goose_io::ArrowArrayStream;
 use goose_io::ArrowSchema;
+use goose_io::arrow_ffi::ArrowTableArgument;
 use goose_io::arrow_ffi::catch_ffi_panic;
+use goose_vector::RowVector;
 use parking_lot::Mutex;
 
 use crate::DataFrameError;
 use crate::Database;
 use crate::DatabaseOptions;
+use crate::QueryStream;
 use crate::Session;
 use crate::SessionOptions;
+
+/// Runtime C ABI version matching `GOOSE_ABI_VERSION` in `include/goose.h`.
+pub const GOOSE_ABI_VERSION: u32 = 1;
+
+/// Upper bound on forward-compatible C struct sizes validated before touching tail bytes.
+/// Protects against uninitialized or hostile sizes such as `usize::MAX`.
+const MAX_EXTENSIBLE_STRUCT_SIZE: usize = 4096;
+
+#[derive(Default)]
+struct SessionErrorSlot(Mutex<Option<(CString, CString)>>);
+
+impl SessionErrorSlot {
+    fn clear(&self) {
+        *self.0.lock() = None;
+    }
+
+    fn set(&self, text: CString, json: CString) {
+        *self.0.lock() = Some((text, json));
+    }
+
+    fn text(&self) -> Option<CString> {
+        self.0.lock().as_ref().map(|(text, _)| text.clone())
+    }
+
+    fn json(&self) -> Option<CString> {
+        self.0.lock().as_ref().map(|(_, json)| json.clone())
+    }
+
+    fn set_exn(&self, err: &exn::Exn<DataFrameError>) {
+        let (text, json) = format_exn_error(err);
+        self.set(text, json);
+    }
+
+    fn set_panic(&self, msg: &str) {
+        let (text, json) = format_panic_error(msg);
+        self.set(text, json);
+    }
+}
 
 pub struct GooseDatabase(Arc<Database>);
 pub struct GooseSession {
     session: Session,
-    error: Mutex<Option<CString>>,
-    error_json: Mutex<Option<CString>>,
+    last_error: Arc<SessionErrorSlot>,
 }
 
 #[repr(C)]
@@ -54,6 +97,7 @@ pub struct GooseDbOptions {
     pub workspace_dsl: *const c_char,
     pub disallow_local_paths: c_int,
 }
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GooseSessionOptions {
@@ -62,7 +106,29 @@ pub struct GooseSessionOptions {
     pub num_threads: usize,
     pub read_only: c_int,
     pub tenant_id: *const c_char,
+    pub timeout_ms: u64,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GooseTableBinding {
+    pub name: *const c_char,
+    pub schema: *const ArrowSchema,
+    pub batches: *const ArrowArray,
+    pub num_batches: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GooseQueryOptions {
+    pub struct_size: usize,
+    pub timeout_ms: u64,
+    pub has_cancel_epoch: c_int,
+    pub cancel_epoch: u64,
+    pub table_bindings: *const GooseTableBinding,
+    pub num_table_bindings: usize,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GooseProgress {
@@ -80,25 +146,44 @@ pub struct GooseProgress {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct GooseJobProgress {
-    progress: GooseProgress,
-    abi_version: u64,
-    cancel_epoch: u64,
+pub struct GooseJobProgress {
+    pub progress: GooseProgress,
+    pub abi_version: u64,
+    pub cancel_epoch: u64,
 }
 
 /// Minimum accepted v1.0 prefix sizes. Future 1.x versions may append fields to the C structs
 /// without changing these baselines, keeping older compiled callers binary-compatible.
 const V1_DB_OPTIONS_SIZE: usize = std::mem::size_of::<GooseDbOptions>();
-const V1_SESSION_OPTIONS_SIZE: usize = std::mem::size_of::<GooseSessionOptions>();
+const V1_SESSION_OPTIONS_SIZE: usize = std::mem::offset_of!(GooseSessionOptions, timeout_ms);
+const V1_QUERY_OPTIONS_SIZE: usize = std::mem::size_of::<GooseQueryOptions>();
 const V1_PROGRESS_SIZE: usize = std::mem::size_of::<GooseProgress>();
+const V1_JOB_PROGRESS_SIZE: usize = std::mem::size_of::<GooseJobProgress>();
 
 thread_local! {
     static ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
     static ERROR_JSON: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
+
 fn diagnostic(s: &str) -> CString {
     CString::new(s.replace('\0', " ")).expect("NUL bytes replaced")
 }
+
+fn format_exn_error(err: &exn::Exn<DataFrameError>) -> (CString, CString) {
+    let plain = diagnostic(&goose_io::redact_uri_in_text(&err.to_string()));
+    let report = err.error_report();
+    let json = diagnostic(&report.to_json_with_redactor(goose_io::redact_uri_in_text));
+    (plain, json)
+}
+
+fn format_panic_error(message: &str) -> (CString, CString) {
+    let redacted = goose_io::redact_uri_in_text(message);
+    let plain = diagnostic(&redacted);
+    let report = goose_ir::ErrorReport::new(goose_ir::ErrorCode::Internal, &redacted);
+    let json = diagnostic(&report.to_json_with_redactor(goose_io::redact_uri_in_text));
+    (plain, json)
+}
+
 fn store_thread_cstring(
     key: &'static LocalKey<RefCell<Option<CString>>>,
     value: Option<CString>,
@@ -109,6 +194,24 @@ fn store_thread_cstring(
         slot.as_ref().map_or(ptr::null(), |v| v.as_ptr())
     })
     .unwrap_or(ptr::null())
+}
+
+fn read_thread_cstring(key: &'static LocalKey<RefCell<Option<CString>>>) -> *const c_char {
+    key.try_with(|cell| cell.borrow().as_ref().map_or(ptr::null(), |v| v.as_ptr()))
+        .unwrap_or(ptr::null())
+}
+
+fn record_null_session_error() {
+    let err: exn::Exn<DataFrameError> =
+        DataFrameError::invalid_sql("Missing session handle").into();
+    let (plain, json) = format_exn_error(&err);
+    catch_ffi_panic(
+        || {
+            store_thread_cstring(&ERROR, Some(plain));
+            store_thread_cstring(&ERROR_JSON, Some(json));
+        },
+        |_| (),
+    );
 }
 
 /// # Safety
@@ -143,6 +246,7 @@ unsafe fn session_error_slot(
         |_| ptr::null(),
     )
 }
+
 fn memory_limit(value: u64) -> exn::Result<Option<usize>, DataFrameError> {
     if value == 0 {
         return Ok(None);
@@ -151,6 +255,7 @@ fn memory_limit(value: u64) -> exn::Result<Option<usize>, DataFrameError> {
         DataFrameError::invalid_sql("Memory limit exceeds address space")
     })?))
 }
+
 /// # Safety
 /// A non-null pointer must reference a valid NUL-terminated string for this call.
 unsafe fn optional_text(pointer: *const c_char) -> exn::Result<Option<String>, DataFrameError> {
@@ -163,10 +268,13 @@ unsafe fn optional_text(pointer: *const c_char) -> exn::Result<Option<String>, D
         .map_err(|_| DataFrameError::invalid_sql("Expected a UTF-8 string"))?;
     Ok(Some(text.to_owned()))
 }
+
 /// Reads a prefix-compatible C options struct whose first field is `struct_size: usize`.
 ///
 /// Accepts caller structs with `min_size <= struct_size <= sizeof(T)` by zero-initializing any
-/// trailing fields absent from an older caller. Permit only a single zero extension word.
+/// trailing fields absent from an older caller. Accepts larger structs up to
+/// [`MAX_EXTENSIBLE_STRUCT_SIZE`] when all trailing bytes past `sizeof(T)` are zero; rejects
+/// non-zero trailing bytes so newer options are never silently ignored.
 ///
 /// # Safety
 /// A non-null pointer must provide an initialized size word. For a supported size,
@@ -178,21 +286,22 @@ unsafe fn options<T: Copy>(
     if pointer.is_null() {
         return Ok(None);
     }
-    // SAFETY: Both C option layouts begin with an initialized size_t.
+    // SAFETY: Every C option layout begins with an initialized size_t.
     let caller_size = unsafe { pointer.cast::<usize>().read() };
     if caller_size < min_size {
         exn::bail!(DataFrameError::invalid_sql(
             "Options struct_size is too small"
         ));
     }
+    if caller_size > MAX_EXTENSIBLE_STRUCT_SIZE {
+        exn::bail!(DataFrameError::invalid_sql(
+            "Unsupported options struct_size"
+        ));
+    }
     let current_size = std::mem::size_of::<T>();
     if caller_size > current_size {
-        if caller_size - current_size != size_of::<u64>() {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Unsupported options struct_size"
-            ));
-        }
-        // SAFETY: Caller declared caller_size readable bytes at pointer.
+        // SAFETY: Caller declared caller_size readable bytes at pointer (bounded by
+        // MAX_EXTENSIBLE_STRUCT_SIZE).
         let extra = unsafe {
             std::slice::from_raw_parts(
                 pointer.cast::<u8>().add(current_size),
@@ -218,38 +327,56 @@ unsafe fn options<T: Copy>(
     }
 }
 
+/// Writes a prefix-compatible C output struct whose first field is `struct_size: usize`.
+///
+/// Validates `min_size <= caller_size <= MAX_EXTENSIBLE_STRUCT_SIZE` before writing any byte.
+/// Copies `min(caller_size, sizeof(T))` bytes (reporting that length in the leading `struct_size`
+/// word) and zeroes any trailing caller bytes beyond `sizeof(T)`.
+///
 /// # Safety
-/// The caller initializes struct_size and provides writable storage for supported layouts.
-unsafe fn write_progress_prefix(out: *mut GooseProgress, value: GooseProgress, epoch: u64) -> bool {
+/// If `out` is non-null, its leading `size_t` word must be initialized. If that size is within
+/// `min_size..=MAX_EXTENSIBLE_STRUCT_SIZE`, `out` must reference at least `caller_size` writable
+/// bytes.
+unsafe fn write_output_struct<T: Copy>(
+    out: *mut T,
+    value: T,
+    min_size: usize,
+    label: &str,
+) -> exn::Result<(), DataFrameError> {
     if out.is_null() {
-        return false;
+        exn::bail!(DataFrameError::invalid_sql(format!(
+            "Missing {label} output pointer"
+        )));
     }
-    // SAFETY: Read only the size word before selecting a supported layout.
-    let size = unsafe { out.cast::<usize>().read() };
-    // SAFETY: Each write is bounded by a known layout of exactly the advertised size.
+    // SAFETY: Read only the size word before validating bounds.
+    let caller_size = unsafe { out.cast::<usize>().read() };
+    if caller_size < min_size {
+        exn::bail!(DataFrameError::invalid_sql(format!(
+            "{label} struct_size is too small"
+        )));
+    }
+    if caller_size > MAX_EXTENSIBLE_STRUCT_SIZE {
+        exn::bail!(DataFrameError::invalid_sql(format!(
+            "Unsupported {label} struct_size"
+        )));
+    }
+    let known_size = std::mem::size_of::<T>();
+    let copy_len = caller_size.min(known_size);
+    let mut staged = value;
+    // SAFETY: T is #[repr(C)] with `struct_size: usize` at offset 0 and caller_size bytes are
+    // writable at out.
     unsafe {
-        if size == V1_PROGRESS_SIZE {
-            out.write(value);
-        } else if size == V1_PROGRESS_SIZE + size_of::<u64>() {
-            out.write(value);
-            out.cast::<u8>()
-                .add(V1_PROGRESS_SIZE)
-                .write_bytes(0, size_of::<u64>());
-        } else if size == size_of::<GooseJobProgress>() {
-            out.cast::<GooseJobProgress>().write(GooseJobProgress {
-                progress: GooseProgress {
-                    struct_size: size,
-                    ..value
-                },
-                abi_version: 1,
-                cancel_epoch: epoch,
-            });
+        (&raw mut staged).cast::<usize>().write(copy_len);
+        if caller_size >= known_size {
+            out.cast::<u8>().write_bytes(0, caller_size);
+            out.write(staged);
         } else {
-            return false;
+            ptr::copy_nonoverlapping((&raw const staged).cast::<u8>(), out.cast::<u8>(), copy_len);
         }
     }
-    true
+    Ok(())
 }
+
 /// # Safety
 /// out_error must be NULL or a writable pointer slot valid throughout the call.
 unsafe fn open_handle<T>(
@@ -257,15 +384,19 @@ unsafe fn open_handle<T>(
     open: impl FnOnce() -> exn::Result<T, DataFrameError>,
 ) -> *mut T {
     let result = catch_ffi_panic(
-        || open().map_err(|e| diagnostic(&e.to_string())),
-        |e| Err(diagnostic(e)),
+        || open().map_err(|e| format_exn_error(&e)),
+        |e| Err(format_panic_error(e)),
     );
-    let (handle, message) = match result {
-        Ok(handle) => (Box::into_raw(Box::new(handle)), None),
-        Err(e) => (ptr::null_mut(), Some(e)),
+    let (handle, plain, json) = match result {
+        Ok(handle) => (Box::into_raw(Box::new(handle)), None, None),
+        Err((plain, json)) => (ptr::null_mut(), Some(plain), Some(json)),
     };
     let text = catch_ffi_panic(
-        || store_thread_cstring(&ERROR, message),
+        || {
+            let text_ptr = store_thread_cstring(&ERROR, plain);
+            store_thread_cstring(&ERROR_JSON, json);
+            text_ptr
+        },
         |_| c"Error reporting unavailable".as_ptr(),
     );
     if !out_error.is_null() {
@@ -274,42 +405,207 @@ unsafe fn open_handle<T>(
     }
     handle
 }
+
 fn run(
     handle: Option<&GooseSession>,
-    op: impl FnOnce(&Session) -> exn::Result<(), DataFrameError>,
+    op: impl FnOnce(&GooseSession) -> exn::Result<(), DataFrameError>,
 ) -> c_int {
     let Some(handle) = handle else {
+        record_null_session_error();
         return -1;
     };
     let error = catch_ffi_panic(
-        || {
-            op(&handle.session).err().map(|e| {
-                let text = diagnostic(&e.to_string());
-                let report = e.error_report();
-                let json = diagnostic(&report.to_json_with_redactor(goose_io::redact_uri_in_text));
-                (text, json)
-            })
-        },
-        |e| {
-            let text = diagnostic(e);
-            let report = goose_ir::ErrorReport::new(goose_ir::ErrorCode::Internal, e);
-            let json = diagnostic(&report.to_json_with_redactor(goose_io::redact_uri_in_text));
-            Some((text, json))
-        },
+        || op(handle).err().map(|e| format_exn_error(&e)),
+        |e| Some(format_panic_error(e)),
     );
-    let status = if error.is_some() { -1 } else { 0 };
-    let (text, json) = match error {
-        Some((t, j)) => (Some(t), Some(j)),
-        None => (None, None),
-    };
-    *handle.error.lock() = text;
-    *handle.error_json.lock() = json;
-    status
+    match error {
+        Some((text, json)) => {
+            handle.last_error.set(text, json);
+            -1
+        }
+        None => {
+            handle.last_error.clear();
+            0
+        }
+    }
+}
+
+struct SessionExportIter {
+    inner: QueryStream,
+    error_slot: Weak<SessionErrorSlot>,
+}
+
+impl Iterator for SessionExportIter {
+    type Item = exn::Result<RowVector, goose_io::IoError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let step = catch_ffi_panic(|| Ok(self.inner.next()), |msg| Err(msg.to_owned()));
+            match step {
+                Ok(None) => return None,
+                Ok(Some(Ok(batch))) if batch.active_rows() == 0 => continue,
+                Ok(Some(Ok(batch))) => return Some(Ok(batch)),
+                Ok(Some(Err(e))) => {
+                    if let Some(slot) = self.error_slot.upgrade() {
+                        slot.set_exn(&e);
+                    }
+                    let error = goose_io::IoError::new(e.code, e.message.clone());
+                    return Some(Err(e.raise(error)));
+                }
+                Err(panic_msg) => {
+                    if let Some(slot) = self.error_slot.upgrade() {
+                        slot.set_panic(&panic_msg);
+                    }
+                    return Some(Err(goose_io::IoError::new(
+                        goose_ir::ErrorCode::Internal,
+                        panic_msg,
+                    )
+                    .into()));
+                }
+            }
+        }
+    }
+}
+
+fn export_session_arrow_stream(
+    query_stream: QueryStream,
+    error_slot: Weak<SessionErrorSlot>,
+) -> ArrowArrayStream {
+    let schema = query_stream.schema().clone();
+    goose_io::arrow_ffi::export_arrow_stream_from_iter(
+        schema,
+        SessionExportIter {
+            inner: query_stream,
+            error_slot,
+        },
+    )
+}
+
+/// # Safety
+/// `opts.table_bindings` (when `num_table_bindings > 0`) and each binding's descriptors must be
+/// valid for the duration of this call.
+unsafe fn import_table_bindings(
+    session: &Session,
+    opts: &GooseQueryOptions,
+) -> exn::Result<Vec<ArrowTableArgument>, DataFrameError> {
+    if opts.num_table_bindings == 0 {
+        return Ok(Vec::new());
+    }
+    if opts.table_bindings.is_null() {
+        exn::bail!(DataFrameError::invalid_sql("Missing table_bindings array"));
+    }
+    if opts
+        .num_table_bindings
+        .checked_mul(std::mem::size_of::<GooseTableBinding>())
+        .is_none_or(|bytes| bytes > isize::MAX as usize)
+    {
+        exn::bail!(DataFrameError::invalid_sql("Invalid num_table_bindings"));
+    }
+    // SAFETY: Caller guarantees opts.num_table_bindings readable GooseTableBinding entries.
+    let raw_bindings =
+        unsafe { std::slice::from_raw_parts(opts.table_bindings, opts.num_table_bindings) };
+    let mut seen = HashSet::new();
+    let mut budget = session.query_binding_budget();
+    let mut tables = Vec::new();
+    for binding in raw_bindings {
+        // SAFETY: Caller guarantees borrowed NUL-terminated UTF-8 name when non-null.
+        let name = unsafe { optional_text(binding.name)? }
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| DataFrameError::invalid_sql("Missing table binding name"))?;
+        if !seen.insert(name.clone()) {
+            exn::bail!(DataFrameError::invalid_sql(format!(
+                "Duplicate table binding '{name}'"
+            )));
+        }
+        // SAFETY: Caller guarantees live ArrowSchema when non-null.
+        let schema_ref = unsafe { binding.schema.as_ref() }
+            .ok_or_else(|| DataFrameError::invalid_sql("Missing table binding schema"))?;
+        let mut logical = goose_io::arrow_ffi::import_arrow_schema(schema_ref)
+            .map_err(DataFrameError::from_io)?;
+        let mut relaxed_schema: Option<Arc<goose_ir::Schema>> = None;
+        let mut batches: Vec<RowVector> = Vec::new();
+        if binding.num_batches > 0 {
+            if binding.batches.is_null() {
+                exn::bail!(DataFrameError::invalid_sql(
+                    "Missing table binding batches array"
+                ));
+            }
+            if binding
+                .num_batches
+                .checked_mul(std::mem::size_of::<ArrowArray>())
+                .is_none_or(|bytes| bytes > isize::MAX as usize)
+            {
+                exn::bail!(DataFrameError::invalid_sql(
+                    "Invalid table binding num_batches"
+                ));
+            }
+            // SAFETY: Caller guarantees binding.num_batches readable ArrowArray descriptors.
+            let raw_batches =
+                unsafe { std::slice::from_raw_parts(binding.batches, binding.num_batches) };
+            for raw_batch in raw_batches {
+                if raw_batch.length == 0 {
+                    continue;
+                }
+                // SAFETY: Borrowed schema and batch descriptors conform to Arrow C Data Interface.
+                let mut batch =
+                    unsafe { goose_io::arrow_ffi::import_arrow_batch(schema_ref, raw_batch) }
+                        .map_err(DataFrameError::from_io)?;
+                if batch.schema.as_ref() != &logical {
+                    let widens_nullability = logical
+                        .fields
+                        .iter()
+                        .zip(&batch.schema.fields)
+                        .any(|(existing, incoming)| !existing.nullable && incoming.nullable);
+                    if widens_nullability {
+                        logical = batch.schema.as_ref().clone();
+                        let shared = Arc::clone(&batch.schema);
+                        for previous in &mut batches {
+                            previous.schema = Arc::clone(&shared);
+                        }
+                        relaxed_schema = Some(shared);
+                    } else if let Some(relaxed) = &relaxed_schema {
+                        batch.schema = Arc::clone(relaxed);
+                    }
+                }
+                budget(&batch).map_err(DataFrameError::from_io)?;
+                batches.push(batch);
+            }
+        }
+        tables.push(ArrowTableArgument {
+            name,
+            schema: logical,
+            batches,
+        });
+    }
+    Ok(tables)
+}
+
+fn snapshot_progress(session: &Session) -> GooseProgress {
+    let p = session.progress_counters();
+    GooseProgress {
+        struct_size: std::mem::size_of::<GooseProgress>(),
+        phase: u32::from(p.phase),
+        current_stage: p.current_stage,
+        total_stages: p.total_stages,
+        splits_done: p.splits_done,
+        splits_total: p.splits_total,
+        rows_scanned: p.rows_scanned,
+        bytes_scanned: p.bytes_scanned,
+        spilled_bytes: p.spilled_bytes,
+        remaining_table_bytes: session
+            .remaining_table_bytes()
+            .map_or(u64::MAX, |v| v as u64),
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn goose_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn goose_abi_version() -> u32 {
+    GOOSE_ABI_VERSION
 }
 
 /// # Safety
@@ -366,11 +662,12 @@ pub unsafe extern "C" fn goose_session_open(
                 config.num_threads = (opts.num_threads != 0).then_some(opts.num_threads);
                 config.read_only = opts.read_only != 0;
                 config.tenant_id = optional_text(opts.tenant_id)?;
+                config.timeout =
+                    (opts.timeout_ms != 0).then(|| Duration::from_millis(opts.timeout_ms));
             }
             Ok(GooseSession {
                 session: db.session(config)?,
-                error: Mutex::default(),
-                error_json: Mutex::default(),
+                last_error: Arc::default(),
             })
         })
     }
@@ -393,8 +690,8 @@ pub unsafe extern "C" fn goose_session_apply_workspace(
 ) -> c_int {
     // SAFETY: The caller provides a valid session and a borrowed string or null.
     unsafe {
-        run(session.as_ref(), |s| {
-            s.apply_workspace_text(
+        run(session.as_ref(), |handle| {
+            handle.session.apply_workspace_text(
                 &optional_text(dsl)?
                     .ok_or_else(|| DataFrameError::invalid_sql("Missing Goosefile"))?,
             )
@@ -417,12 +714,12 @@ pub unsafe extern "C" fn goose_session_import_arrow_stream(
             // SAFETY: The name and session are valid for the call; stream ownership was
             // transferred.
             unsafe {
-                run(session.as_ref(), |s| {
+                run(session.as_ref(), |handle| {
                     let input =
                         input.ok_or_else(|| DataFrameError::invalid_sql("Missing Arrow stream"))?;
                     let name = optional_text(table_name)?
                         .ok_or_else(|| DataFrameError::invalid_sql("Missing table name"))?;
-                    s.import_arrow_stream(&name, input)
+                    handle.session.import_arrow_stream(&name, input)
                 })
             }
         },
@@ -443,42 +740,66 @@ pub unsafe extern "C" fn goose_session_query_arrow_stream(
     params_row: *const ArrowArray,
     out_stream: *mut ArrowArrayStream,
 ) -> c_int {
+    // SAFETY: Forwarded with NULL options; caller upholds pointer contracts.
+    unsafe {
+        goose_session_query_arrow_stream_with_options(
+            session,
+            sql,
+            params_schema,
+            params_row,
+            ptr::null(),
+            out_stream,
+        )
+    }
+}
+
+/// # Safety
+/// All non-null pointers must conform to goose.h and the Arrow C Data Interface.
+/// Parameter descriptors and `options` (including any table bindings) are borrowed for
+/// this call only. A non-null `out_stream` must point to writable storage without a live
+/// stream. On failure the slot holds an empty stream with a null release callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn goose_session_query_arrow_stream_with_options(
+    session: *mut GooseSession,
+    sql: *const c_char,
+    params_schema: *const ArrowSchema,
+    params_row: *const ArrowArray,
+    query_options: *const GooseQueryOptions,
+    out_stream: *mut ArrowArrayStream,
+) -> c_int {
     if !out_stream.is_null() {
         // SAFETY: The output slot may be uninitialized, so write without dropping its contents.
         unsafe { out_stream.write(ArrowArrayStream::empty()) };
     }
     // SAFETY: Optional descriptors are borrowed, with live Arrow buffers for this call only.
     unsafe {
-        run(session.as_ref(), |s| {
-            let mut epoch = s.cancel_epoch();
+        run(session.as_ref(), |handle| {
+            let s = &handle.session;
             if out_stream.is_null() {
                 exn::bail!(DataFrameError::invalid_sql("Missing Arrow output slot"));
             }
             let sql =
                 optional_text(sql)?.ok_or_else(|| DataFrameError::invalid_sql("Missing SQL"))?;
-            let (batch, tables) = match (params_schema.as_ref(), params_row.as_ref()) {
-                (None, None) => (None, Vec::new()),
+            let mut epoch = s.cancel_epoch();
+            let mut query_timeout_ms = None;
+            let mut tables = Vec::new();
+            if let Some(opts) = options(query_options, V1_QUERY_OPTIONS_SIZE)? {
+                if opts.has_cancel_epoch != 0 {
+                    epoch = opts.cancel_epoch;
+                } else if opts.cancel_epoch != 0 {
+                    exn::bail!(DataFrameError::invalid_sql(
+                        "GooseQueryOptions.cancel_epoch requires has_cancel_epoch != 0"
+                    ));
+                }
+                query_timeout_ms = (opts.timeout_ms != 0).then_some(opts.timeout_ms);
+                tables = import_table_bindings(s, &opts)?;
+            }
+            let batch = match (params_schema.as_ref(), params_row.as_ref()) {
+                (None, None) => None,
                 (Some(schema), Some(row)) if row.length == 1 => {
-                    let mut budget = None;
-                    let (batch, tables) =
-                        goose_io::arrow_ffi::import_query_arguments(schema, row, |batch| {
-                            budget.get_or_insert_with(|| s.query_binding_budget())(batch)
-                        })
+                    let batch = goose_io::arrow_ffi::import_arrow_parameter_row(schema, row)
                         .map_err(DataFrameError::from_io)?;
-                    // The importer validated the bindings container and its scalar child.
-                    let scalars = if tables.is_empty() {
-                        schema
-                    } else {
-                        &**schema.children
-                    };
-                    if let Some(name) = optional_text(scalars.name)?
-                        && let Some(value) = name.strip_prefix("goose.cancel_epoch:")
-                    {
-                        epoch = value.parse().map_err(|_| {
-                            DataFrameError::invalid_sql("Invalid cancellation epoch")
-                        })?;
-                    }
-                    (Some(batch), tables)
+                    Some(batch)
                 }
                 _ => exn::bail!(DataFrameError::invalid_sql(
                     "Parameters require a schema and a one-row Arrow struct"
@@ -491,9 +812,10 @@ pub unsafe extern "C" fn goose_session_query_arrow_stream(
                 .map(|f| f.name.as_str())
                 .zip(values)
                 .collect::<Vec<_>>();
-            let stream = s
-                .query_with_tables(&sql, &params, tables, epoch)?
-                .into_arrow_c_stream()?;
+            let query_stream =
+                s.query_with_tables(&sql, &params, tables, epoch, query_timeout_ms)?;
+            let stream =
+                export_session_arrow_stream(query_stream, Arc::downgrade(&handle.last_error));
             out_stream.write(stream);
             Ok(())
         })
@@ -508,6 +830,7 @@ pub unsafe extern "C" fn goose_session_cancel(session: *mut GooseSession) -> c_i
         || {
             // SAFETY: The caller retains the session during this call.
             let Some(handle) = (unsafe { session.as_ref() }) else {
+                record_null_session_error();
                 return -1;
             };
             handle.session.cancel();
@@ -530,33 +853,66 @@ pub unsafe extern "C" fn goose_session_progress(
             // SAFETY: Non-null pointers obey the size and lifetime contract above.
             unsafe {
                 let Some(s) = session.as_ref() else {
+                    record_null_session_error();
                     return -1;
                 };
                 // Atomic loads only: a statement running on another thread holds the
                 // session context and may hold the database catalog.
-                let p = s.session.progress_counters();
-                let snapshot = GooseProgress {
-                    struct_size: std::mem::size_of::<GooseProgress>(),
-                    phase: u32::from(p.phase),
-                    current_stage: p.current_stage,
-                    total_stages: p.total_stages,
-                    splits_done: p.splits_done,
-                    splits_total: p.splits_total,
-                    rows_scanned: p.rows_scanned,
-                    bytes_scanned: p.bytes_scanned,
-                    spilled_bytes: p.spilled_bytes,
-                    remaining_table_bytes: s
-                        .session
-                        .remaining_table_bytes()
-                        .map_or(u64::MAX, |v| v as u64),
-                };
-                if !write_progress_prefix(out, snapshot, s.session.cancel_epoch()) {
+                let snapshot = snapshot_progress(&s.session);
+                if let Err(err) = write_output_struct(out, snapshot, V1_PROGRESS_SIZE, "Progress") {
+                    s.last_error.set_exn(&err);
                     return -1;
                 }
             }
             0
         },
-        |_| -1,
+        |msg| {
+            // SAFETY: If session is non-null, report panic in its error slot.
+            if let Some(s) = unsafe { session.as_ref() } {
+                s.last_error.set_panic(msg);
+            }
+            -1
+        },
+    )
+}
+
+/// # Safety
+/// session must be null or live. out must point to an initialized GooseJobProgress
+/// with progress.struct_size set to a supported output size from goose.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn goose_session_job_progress(
+    session: *const GooseSession,
+    out: *mut GooseJobProgress,
+) -> c_int {
+    catch_ffi_panic(
+        || {
+            // SAFETY: Non-null pointers obey the size and lifetime contract above.
+            unsafe {
+                let Some(s) = session.as_ref() else {
+                    record_null_session_error();
+                    return -1;
+                };
+                let snapshot = GooseJobProgress {
+                    progress: snapshot_progress(&s.session),
+                    abi_version: u64::from(GOOSE_ABI_VERSION),
+                    cancel_epoch: s.session.cancel_epoch(),
+                };
+                if let Err(err) =
+                    write_output_struct(out, snapshot, V1_JOB_PROGRESS_SIZE, "Job progress")
+                {
+                    s.last_error.set_exn(&err);
+                    return -1;
+                }
+            }
+            0
+        },
+        |msg| {
+            // SAFETY: If session is non-null, report panic in its error slot.
+            if let Some(s) = unsafe { session.as_ref() } {
+                s.last_error.set_panic(msg);
+            }
+            -1
+        },
     )
 }
 
@@ -565,7 +921,7 @@ pub unsafe extern "C" fn goose_session_progress(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_last_error(session: *const GooseSession) -> *const c_char {
     // SAFETY: The caller retains the session while obtaining the error snapshot.
-    unsafe { session_error_slot(session, &ERROR, |s| s.error.lock().clone()) }
+    unsafe { session_error_slot(session, &ERROR, |s| s.last_error.text()) }
 }
 
 /// # Safety
@@ -575,7 +931,14 @@ pub unsafe extern "C" fn goose_session_last_error_json(
     session: *const GooseSession,
 ) -> *const c_char {
     // SAFETY: The caller retains the session while obtaining the error snapshot.
-    unsafe { session_error_slot(session, &ERROR_JSON, |s| s.error_json.lock().clone()) }
+    unsafe { session_error_slot(session, &ERROR_JSON, |s| s.last_error.json()) }
+}
+
+/// Returns the thread-local structured JSON error from the last `goose_db_open`,
+/// `goose_session_open`, or NULL-session failure on the current thread, or NULL if none.
+#[unsafe(no_mangle)]
+pub extern "C" fn goose_last_error_json() -> *const c_char {
+    catch_ffi_panic(|| read_thread_cstring(&ERROR_JSON), |_| ptr::null())
 }
 
 #[cfg(feature = "test-utils")]
@@ -598,6 +961,10 @@ impl GooseSession {
 #[doc(hidden)]
 pub const V1_SESSION_OPTIONS_SIZE_FOR_TEST: usize = V1_SESSION_OPTIONS_SIZE;
 
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub const V1_PROGRESS_SIZE_FOR_TEST: usize = V1_PROGRESS_SIZE;
+
 /// # Safety
 /// Matches [`options`].
 #[cfg(feature = "test-utils")]
@@ -608,4 +975,17 @@ pub unsafe fn read_options_for_test<T: Copy>(
 ) -> exn::Result<Option<T>, DataFrameError> {
     // SAFETY: Caller upholds the C options layout contract.
     unsafe { options(pointer, min_size) }
+}
+
+/// # Safety
+/// Matches [`write_output_struct`].
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub unsafe fn write_output_struct_for_test<T: Copy>(
+    out: *mut T,
+    value: T,
+    min_size: usize,
+) -> exn::Result<(), DataFrameError> {
+    // SAFETY: Caller upholds the C output struct layout contract.
+    unsafe { write_output_struct(out, value, min_size, "Progress") }
 }
