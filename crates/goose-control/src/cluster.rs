@@ -132,7 +132,7 @@ impl HeartbeatAt {
 }
 
 /// The current reading of the context's monotonic clock.
-fn monotonic_now_ns() -> u64 {
+pub(crate) fn monotonic_now_ns() -> u64 {
     goose_ir::GlobalContext::current().monotonic_ns()
 }
 

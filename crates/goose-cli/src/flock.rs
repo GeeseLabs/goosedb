@@ -33,6 +33,7 @@ use parking_lot::Mutex;
 
 pub(crate) use self::managed::handle_command;
 pub(crate) use self::managed::lookup_live;
+pub(crate) use self::managed::not_running;
 use self::profile::NodeLimits;
 
 // The CLI owns all registrations on its private loopback server. Workers use

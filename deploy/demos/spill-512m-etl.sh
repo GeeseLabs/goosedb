@@ -102,13 +102,13 @@ if [ -x /usr/bin/time ]; then
     "$GOOSE" sql --no-workspace \
       --memory-limit "$MEMORY_LIMIT" \
       --scratch-dir "$WORK_DIR/scratch" \
-      --profile --timing \
+      --perf --timing \
       -c "$ETL_SQL" 2>&1 | tee "$PROFILE_OUT"
 else
   "$GOOSE" sql --no-workspace \
     --memory-limit "$MEMORY_LIMIT" \
     --scratch-dir "$WORK_DIR/scratch" \
-    --profile --timing \
+    --perf --timing \
     -c "$ETL_SQL" 2>&1 | tee "$PROFILE_OUT"
 fi
 

@@ -663,6 +663,33 @@ pub fn cmp_integer_f64(a: i128, b: f64) -> Option<Ordering> {
     }
 }
 
+impl DataType {
+    /// The SQL spelling of this type, as `DESCRIBE`, `SUMMARIZE` and result schemas show it.
+    pub fn sql_name(&self) -> String {
+        match self {
+            DataType::Boolean => "BOOLEAN",
+            DataType::Int8 => "TINYINT",
+            DataType::Int16 => "SMALLINT",
+            DataType::Int32 => "INTEGER",
+            DataType::Int64 => "BIGINT",
+            DataType::UInt8 => "UINT8",
+            DataType::UInt16 => "UINT16",
+            DataType::UInt32 => "UINT32",
+            DataType::UInt64 => "UINT64",
+            DataType::Float32 => "REAL",
+            DataType::Float64 => "DOUBLE",
+            DataType::Utf8 => "VARCHAR",
+            DataType::Binary => "BINARY",
+            DataType::Variant => "VARIANT",
+            DataType::Decimal(p, s) => return format!("DECIMAL({p},{s})"),
+            DataType::Date32 => "DATE",
+            DataType::TimestampMicros => "TIMESTAMP",
+            DataType::Null => "NULL",
+        }
+        .to_owned()
+    }
+}
+
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

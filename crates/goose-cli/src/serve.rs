@@ -355,11 +355,19 @@ pub fn resolve_serve_config(
     })
 }
 
+/// A client that waited for a job sends the request for its result within this time.
+const RESULT_PICKUP: Duration = Duration::from_secs(1);
+
+/// Refuse new jobs, then wait for running ones and for their clients to fetch the results:
+/// stopping the HTTP server closes open connections.
 pub(crate) async fn drain_coordinator(control: &ControlPlane, drain_timeout: Duration) {
     control.begin_drain();
     let deadline = tokio::time::Instant::now() + drain_timeout;
     while tokio::time::Instant::now() < deadline {
-        if control.cluster.active_queries() == 0 && control.jobs.active_job_count() == 0 {
+        if control.cluster.active_queries() == 0
+            && control.jobs.active_job_count() == 0
+            && control.job_requests.quiet_for(RESULT_PICKUP)
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -770,12 +778,13 @@ fn attach_reloader(
             .workspace_loader(memory)
             .reload_server(warehouse.as_deref(), &spec, auth, access)
             .inspect(|summary| {
-                log::info!(
-                    "Server configuration reloaded: mounts={}, static_tokens={}, cluster_tokens={}",
-                    summary.mounts,
-                    summary.static_tokens,
-                    summary.cluster_tokens
-                );
+                goose_io::execution_log::event("configuration_reloaded", || {
+                    serde_json::json!({
+                        "mounts": summary.mounts,
+                        "static_tokens": summary.static_tokens,
+                        "cluster_tokens": summary.cluster_tokens,
+                    })
+                });
             })
             .map_err(|error| {
                 let detail = goose_io::redact_uri_in_text(&error.message);

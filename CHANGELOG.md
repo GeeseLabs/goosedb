@@ -6,6 +6,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Breaking Changes
 
+- `SUMMARIZE` reports SQL type names (`BIGINT`), matching `DESCRIBE`.
+- `goose flock down`, SIGTERM and idle exit let running queries on a local Flock finish for up to 25 seconds. A coordinator that is shutting down stays up until clients have fetched the results of the jobs it drained.
+
 - Job requests reject unknown fields and bind idempotency keys to the write origin. Only the jobs endpoint accepts a write origin. With table policies enabled, remote paths must belong to a configured mount.
 - Iceberg table property maps now carry optional values for removal during replacement. Upgrade coordinators and workers together. Iceberg inserts support conditional commits and custom snapshot summaries.
 

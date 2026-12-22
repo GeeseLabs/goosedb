@@ -228,6 +228,16 @@ async fn test_coordinator_workers_adaptive_routing_and_autoscaler_e2e() {
         .unwrap();
     assert_eq!(old_drain.status, 404);
 
+    // A rejected job request names the offending field.
+    let unknown = http_post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({"sql": "SELECT 1", "bogus": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown.status, 400);
+    assert!(String::from_utf8_lossy(&unknown.body).contains("`bogus`"));
+
     // Inspect the registered instance before draining it.
     let url = format!("{base}/api/v1/workers/w1");
     let slots = http_request("GET", &format!("{url}?after=0"), None, &[])

@@ -399,6 +399,8 @@ pub struct ControlPlane {
     pub cluster: Arc<ClusterState>,
     result_cache: Arc<result_cache::ResultCache>,
     draining: Arc<std::sync::atomic::AtomicBool>,
+    /// Client requests for jobs and their results.
+    pub job_requests: Arc<http_server::JobRequests>,
     coordinator_http_url: Arc<parking_lot::RwLock<Option<String>>>,
     spilled_bytes: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) cors_allow_origins: Arc<[String]>,
@@ -525,6 +527,7 @@ impl ControlPlane {
             cluster,
             result_cache: Arc::new(result_cache::ResultCache::new(cfg.result_cache)),
             draining: Arc::default(),
+            job_requests: Arc::default(),
             coordinator_http_url: Arc::default(),
             spilled_bytes: Default::default(),
             cors_allow_origins: cfg.cors_allow_origins.into(),

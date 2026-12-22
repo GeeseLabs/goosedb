@@ -90,9 +90,7 @@ pub(crate) fn resolve_remote_target(
     }
     if let Some(flock_name) = target.strip_prefix("flock://") {
         let Some((endpoint, token_file)) = crate::flock::lookup_live(flock_name) else {
-            exn::bail!(CliError::invalid_arg(format!(
-                "Unknown Flock '{flock_name}'"
-            )));
+            exn::bail!(crate::flock::not_running(flock_name));
         };
         let token = match explicit_token {
             Some(t) => Some(t),
@@ -172,9 +170,7 @@ impl ClientSettings {
                 }
                 let Some((flock_endpoint, token_file)) = crate::flock::lookup_live(flock_name)
                 else {
-                    exn::bail!(CliError::invalid_arg(format!(
-                        "Unknown Flock '{flock_name}'"
-                    )));
+                    exn::bail!(crate::flock::not_running(flock_name));
                 };
                 named = Some(target.clone());
                 endpoint = Some(Value::new(flock_endpoint, "local flock"));

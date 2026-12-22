@@ -138,7 +138,12 @@ pub fn main() {
         Err(e) => e.exit(),
     };
 
-    if matches!(&cli.command, Command::Serve(_) | Command::Worker(_)) {
+    if matches!(
+        &cli.command,
+        Command::Serve(_)
+            | Command::Worker(_)
+            | Command::Flock(cli::FlockCommand::ServeInternal { .. })
+    ) {
         execution_log::install();
     } else {
         let _ = logforth::starter_log::stderr().try_apply();
