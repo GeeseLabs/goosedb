@@ -247,6 +247,44 @@ impl HttpControlServer {
     }
 }
 
+/// Tracks client requests for jobs, including the response body, so a drain can tell when
+/// clients are done with the results.
+#[derive(Default)]
+pub struct JobRequests(parking_lot::Mutex<JobRequestState>);
+
+#[derive(Default)]
+struct JobRequestState {
+    active: usize,
+    last_finished_ns: Option<u64>,
+}
+
+struct JobRequestGuard(Arc<JobRequests>);
+
+impl JobRequests {
+    fn begin(self: &Arc<Self>) -> JobRequestGuard {
+        self.0.lock().active += 1;
+        JobRequestGuard(self.clone())
+    }
+
+    /// No request is in progress and none finished within `period`.
+    pub fn quiet_for(&self, period: Duration) -> bool {
+        let state = self.0.lock();
+        state.active == 0
+            && state.last_finished_ns.is_none_or(|finished| {
+                let quiet = crate::cluster::monotonic_now_ns().saturating_sub(finished);
+                Duration::from_nanos(quiet) >= period
+            })
+    }
+}
+
+impl Drop for JobRequestGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock();
+        state.active -= 1;
+        state.last_finished_ns = Some(crate::cluster::monotonic_now_ns());
+    }
+}
+
 fn http_delay(duration: Duration) -> tokio::time::Sleep {
     tokio::time::sleep(duration)
 }
@@ -277,6 +315,8 @@ async fn handle_http_connection(
                 .may_authenticate(internal, authorization)
     };
     loop {
+        // Held until the response is written.
+        let mut _job_request = None;
         let (resp, keep_alive, chunked) = match http_timeout(read_http_request(
             &mut stream,
             &mut leftover,
@@ -355,6 +395,12 @@ async fn handle_http_connection(
                         http_11,
                     )
                     .await;
+                }
+                if req.path == "/api/v1/jobs"
+                    || req.path.starts_with("/api/v1/jobs/")
+                    || req.path == query::PATH
+                {
+                    _job_request = Some(control.job_requests.begin());
                 }
                 let ka = req.keep_alive;
                 let chunked = req.http_11;

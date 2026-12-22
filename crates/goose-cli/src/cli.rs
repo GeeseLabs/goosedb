@@ -38,7 +38,7 @@ use crate::error::CliError;
   goose -w Goosefile.toml --profile prod "SHOW CATALOGS"
   goose --agent -c "SELECT * FROM 'data.parquet'"
   goose --connect flock://dev "SELECT 1"
-  goose sql data.goose
+  goose sql ./warehouse
   goose ui
   goose serve --http 127.0.0.1:8080"#
 )]

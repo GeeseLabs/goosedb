@@ -86,7 +86,7 @@ EOF
 SQL="SELECT region, category, COUNT(*) AS orders, ROUND(SUM(amount), 2) AS revenue FROM sales GROUP BY region, category ORDER BY revenue DESC, region ASC, category ASC LIMIT 10"
 
 echo "[2/4] Running SQL locally (in-process single node)..."
-"$GOOSE" sql -w "$WORK_DIR/Goosefile" --format csv --profile --timing -c "$SQL" \
+"$GOOSE" sql -w "$WORK_DIR/Goosefile" --format csv --perf --timing -c "$SQL" \
   > "$WORK_DIR/local.csv" 2> "$WORK_DIR/local.err"
 grep -E "White-Box Profile|Time:" "$WORK_DIR/local.err" | sed 's/^/  /'
 
@@ -142,7 +142,7 @@ echo "  cluster ready: 2 healthy workers attached (worker-1, worker-2)"
 
 echo
 echo "[4/4] Running the exact same SQL on the 2-worker cluster and verifying equality..."
-"$GOOSE" sql --no-workspace --connect "http://127.0.0.1:${PORT}" --format csv --profile --timing -c "$SQL" \
+"$GOOSE" sql --no-workspace --connect "http://127.0.0.1:${PORT}" --format csv --perf --timing -c "$SQL" \
   > "$WORK_DIR/cluster.csv" 2> "$WORK_DIR/cluster.err"
 grep -E "White-Box Profile|Time:" "$WORK_DIR/cluster.err" | sed 's/^/  /'
 

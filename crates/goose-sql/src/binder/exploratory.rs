@@ -658,7 +658,7 @@ fn summarize(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
         };
         let mut exprs = vec![
             lit(column.name.clone()),
-            lit(column.data_type.to_string()),
+            lit(column.data_type.sql_name()),
             cast(read(at + 2), DataType::Utf8),
             cast(read(at + 3), DataType::Utf8),
             read(at + 1),

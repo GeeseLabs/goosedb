@@ -392,8 +392,9 @@ pub(super) async fn route(
     if path.is_empty() {
         match req.method.as_str() {
             "POST" => {
-                let Ok(wire) = serde_json::from_slice::<crate::jobs::JobEnvelope>(&req.body) else {
-                    return error(400, "Invalid job request");
+                let wire = match serde_json::from_slice::<crate::jobs::JobEnvelope>(&req.body) {
+                    Ok(wire) => wire,
+                    Err(e) => return error(400, format!("Invalid job request: {e}")),
                 };
                 let mut q = match JobRequest::try_from(wire) {
                     Ok(q) => q,

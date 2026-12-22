@@ -96,7 +96,7 @@ ORDER BY id,field
 query TTTTIRRRRRIR
 SUMMARIZE SELECT * FROM (VALUES (2),(2),(NULL),(NULL)) t(n)
 ----
-n Int64 2 2 1 2 0 2 2 2 4 50
+n BIGINT 2 2 1 2 0 2 2 2 4 50
 
 statement error Did you mean
 SELECT slat FROM (VALUES (1)) t(salt)
@@ -179,7 +179,7 @@ PIVOT t ON k USING SUM(i)
 query TTTTIRRRRRIR
 SUMMARIZE SELECT a FROM (VALUES (1),(2)) t(a) ORDER BY a DESC LIMIT 1
 ----
-a Int64 2 2 1 2 NULL 2 2 2 1 0
+a BIGINT 2 2 1 2 NULL 2 2 2 1 0
 
 # Sampling a materialized CTE preserves its projected columns.
 query I
@@ -199,7 +199,7 @@ query TTTTIRRRRRIR
 WITH t AS NOT MATERIALIZED (SELECT 1 AS a,2 AS b)
 SUMMARIZE t ORDER BY column_name DESC LIMIT 1
 ----
-b Int64 2 2 1 2 NULL 2 2 2 1 0
+b BIGINT 2 2 1 2 NULL 2 2 2 1 0
 
 # Quoted apostrophes survive pivot domain discovery.
 query I
@@ -337,7 +337,7 @@ query TTTTIRRRRRIR
 WITH t AS (SELECT 1 AS a)
 SUMMARIZE (WITH t AS (SELECT 9 AS a) SELECT a FROM t) s
 ----
-a Int64 9 9 1 9 NULL 9 9 9 1 0
+a BIGINT 9 9 1 9 NULL 9 9 9 1 0
 
 # The offset applies after ordering, including when the limit is unbounded.
 query I nosort
@@ -354,7 +354,7 @@ SELECT x FROM (VALUES (3),(1),(2)) t(x) ORDER BY x OFFSET 1 ROW LIMIT 1
 query TTTTIRRRRRIR
 SUMMARIZE SELECT l.k FROM (VALUES (2),(9)) l(k) JOIN (VALUES (2),(2)) r(k) ON l.k=r.k
 ----
-k Int64 2 2 1 2 0 2 2 2 2 0
+k BIGINT 2 2 1 2 0 2 2 2 2 0
 
 statement ok
 CREATE TEMP TABLE column_info (n BIGINT NOT NULL)

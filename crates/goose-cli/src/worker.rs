@@ -98,6 +98,7 @@ pub fn resolve_worker_config(
 }
 
 pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
+    crate::platform::ignore_hangup();
     let server_file = config::layers::Settings::load(&args.files, true)?.file;
     let resolved = resolve_worker_config(&args, &server_file)?;
 
@@ -636,10 +637,20 @@ async fn register_worker_session(
             "Worker registration returned HTTP {}. Check --cluster-token-file against the coordinator's cluster credential.", response.status)).into());
     }
     if response.status != 200 {
+        // The coordinator probes the worker before it accepts the registration.
+        let hint = if response.status == 503 {
+            concat!(
+                "\nCheck that the coordinator can reach this worker's RPC address and runs the same GooseDB build (this worker: ",
+                env!("CARGO_PKG_VERSION"),
+                ")."
+            )
+        } else {
+            ""
+        };
         return Err(CliError::from_http_status(
             response.status,
             format!(
-                "Worker registration returned HTTP {}: {}",
+                "Worker registration returned HTTP {}: {}{hint}",
                 response.status,
                 String::from_utf8_lossy(&response.body)
             ),

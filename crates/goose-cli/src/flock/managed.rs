@@ -53,6 +53,9 @@ use crate::config::CoordinatorTarget;
 use crate::error::CliError;
 use crate::output::stdout_line;
 
+/// How long `goose flock down`, SIGTERM and idle exit wait for running queries.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(25);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FlockRecord {
     name: String,
@@ -104,6 +107,34 @@ fn flocks_root() -> PathBuf {
 
 fn flock_dir(name: &str) -> PathBuf {
     flocks_root().join(name)
+}
+
+/// Logs sit beside the state directory, which is removed when the Flock exits.
+fn log_path(name: &str) -> PathBuf {
+    flocks_root().join(format!("{name}.log"))
+}
+
+/// Start a new log, keeping the previous run's as `<name>.log.1`.
+fn open_log(name: &str) -> exn::Result<fs::File, CliError> {
+    let path = log_path(name);
+    let _ = fs::rename(&path, path.with_extension("log.1"));
+    write_private_file(&path, "")?;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map_err(|e| CliError::from_output(e).into())
+}
+
+pub(crate) fn not_running(name: &str) -> CliError {
+    let log = Some(name)
+        .filter(|name| validate_name(name).is_ok())
+        .map(log_path)
+        .filter(|path| path.is_file())
+        .map(|path| format!(" Log of the last run: {}", path.display()))
+        .unwrap_or_default();
+    CliError::invalid_arg(format!(
+        "Local Flock '{name}' is not running. Start it with 'goose flock up {name}'.{log}"
+    ))
 }
 
 fn create_private_dir(path: &Path) -> exn::Result<(), CliError> {
@@ -326,7 +357,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(open_log(&name)?);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -470,9 +501,7 @@ fn list_flocks(json: bool) -> exn::Result<(), CliError> {
 async fn status_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
     validate_name(name)?;
     let Some(record) = read_live_record(name) else {
-        exn::bail!(CliError::invalid_arg(format!(
-            "Local Flock '{name}' is not running"
-        )));
+        exn::bail!(not_running(name));
     };
     let admin = config::read_token(&record.admin_token_file)?;
     let remote = Remote::from_target(&CoordinatorTarget {
@@ -544,13 +573,28 @@ async fn stop_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
     validate_name(name)?;
     let dir = flock_dir(name);
     let Some(record) = read_live_record(name) else {
-        exn::bail!(CliError::invalid_arg(format!(
-            "Local Flock '{name}' is not running"
-        )));
+        exn::bail!(not_running(name));
     };
     write_private_file(&dir.join("stop"), "stop\n")?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while endpoint_reachable(&record.endpoint) && Instant::now() < deadline {
+    let started = Instant::now();
+    let deadline = DRAIN_TIMEOUT + Duration::from_secs(10);
+    let mut announced = false;
+    while endpoint_reachable(&record.endpoint) {
+        if started.elapsed() >= deadline {
+            exn::bail!(CliError::transport(format!(
+                "Local Flock '{name}' (pid {}) is still running after {}s. See {}",
+                record.pid,
+                deadline.as_secs(),
+                log_path(name).display()
+            )));
+        }
+        if !announced && started.elapsed() >= Duration::from_secs(1) {
+            announced = true;
+            eprintln!(
+                "Waiting up to {}s for running queries to finish...",
+                DRAIN_TIMEOUT.as_secs()
+            );
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = fs::remove_dir_all(&dir);
@@ -727,9 +771,19 @@ async fn serve_internal_inner(args: ServeFlockArgs) -> exn::Result<(), CliError>
     )?;
     fs::rename(&tmp_state, &state_path).map_err(CliError::from_output)?;
 
-    // Ignore SIGHUP so closing the spawning shell or PTY does not stop the background Flock.
-    #[cfg(unix)]
-    let _hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    crate::platform::ignore_hangup();
+    crate::execution_log::startup(
+        "flock",
+        None,
+        limits.threads,
+        || crate::execution_log::StartupMemory {
+            limit: limits.memory_bytes,
+            stage: None,
+            shuffle: None,
+            worker_pool: None,
+        },
+        Some(&state_dir.join("scratch")),
+    );
 
     let stop_file = state_dir.join("stop");
     let idle_exit = async {
@@ -743,11 +797,13 @@ async fn serve_internal_inner(args: ServeFlockArgs) -> exn::Result<(), CliError>
             std::future::pending::<()>().await;
         }
     };
-    tokio::select! {
-        _ = crate::platform::wait_for_shutdown_signal() => {}
-        _ = idle_exit => {}
-        _ = wait_for_stop_file(&stop_file) => {}
-    }
+    let reason = tokio::select! {
+        _ = crate::platform::wait_for_shutdown_signal() => "signal",
+        _ = idle_exit => "idle",
+        _ = wait_for_stop_file(&stop_file) => "flock_down",
+    };
+    goose_io::execution_log::event("shutdown", || serde_json::json!({"reason": reason}));
+    crate::serve::drain_coordinator(&control, DRAIN_TIMEOUT).await;
 
     shutdown.request_shutdown();
     server_task

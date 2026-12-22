@@ -44,6 +44,16 @@ pub(crate) async fn wait_for_shutdown_signal() {
     }
 }
 
+/// Keep running when the shell exits or an operator signals every `goose` process to reload:
+/// the default action for SIGHUP kills the process without a drain. Dropping the returned
+/// listener does not restore the default action.
+#[cfg(unix)]
+pub(crate) fn ignore_hangup() {
+    let _ = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup());
+}
+#[cfg(not(unix))]
+pub(crate) fn ignore_hangup() {}
+
 pub(crate) fn default_threads() -> usize {
     goose_ir::GlobalContext::current().available_parallelism()
 }

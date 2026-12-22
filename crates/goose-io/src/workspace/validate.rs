@@ -198,13 +198,17 @@ fn check_uri(uri: &str, read_only: bool, posture: &TrustPosture) -> exn::Result<
     match posture {
         TrustPosture::TrustedHost => Ok(()),
         TrustPosture::UntrustedProject { root } => {
-            if !read_only
-                || uri
-                    .split_once("://")
-                    .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("file"))
+            if !read_only {
+                exn::bail!(trust_required(
+                    "An automatically discovered Goosefile cannot enable writes (read_only = false)"
+                ));
+            }
+            if uri
+                .split_once("://")
+                .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("file"))
             {
                 exn::bail!(trust_required(
-                    "Projects may only use read-only local files"
+                    "An automatically discovered Goosefile may only use local files"
                 ));
             }
             let path = crate::local_path_from_location(uri)

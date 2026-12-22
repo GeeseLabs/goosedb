@@ -968,7 +968,7 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-cli/src/client.rs", 5, 0, 1),
     ("crates/goose-cli/src/execution_log.rs", 4, 0, 1),
     ("crates/goose-cli/src/flock.rs", 0, 0, 1),
-    ("crates/goose-cli/src/flock/managed.rs", 7, 0, 2),
+    ("crates/goose-cli/src/flock/managed.rs", 6, 0, 2),
     ("crates/goose-cli/src/profile/export/heap.rs", 0, 0, 2),
     ("crates/goose-cli/src/profile/memory.rs", 0, 0, 1),
     ("crates/goose-cli/src/profile/recorder.rs", 1, 0, 0),
