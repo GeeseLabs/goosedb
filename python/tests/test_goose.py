@@ -485,6 +485,43 @@ class DatabaseTest(unittest.TestCase):
             with self.assertRaises(goose.GooseError):
                 db.sql("SELECT (")
 
+    def test_missing_table_regex_accepts_binder_spans_and_suggestions(self):
+        for message, expected in (
+            ("Table 'frame' not found", "frame"),
+            ("Table 'frame' not found at line 1, column 15", "frame"),
+            ("Table 'frame' not found. Did you mean 'frames'?", "frame"),
+            ("Table 'frame' not found. Did you mean 'frames'? at line 1, column 15", "frame"),
+            ("Table 'frame' not found at line 2, column 7\nSELECT * FROM frame", "frame"),
+            ("Table 'frame' not found\nSELECT * FROM frame", "frame"),
+        ):
+            match = goose._MISSING_TABLE_RE.match(message)
+            self.assertIsNotNone(match, message)
+            self.assertEqual(match.group(1), expected)
+        for message in (
+            "Table 'frame' not found in catalog",
+            "Table 'frame' not found in coordinator catalog",
+            "Column 'frame' not found at line 1, column 8",
+        ):
+            self.assertIsNone(goose._MISSING_TABLE_RE.match(message), message)
+
+    @unittest.skipIf(pa is None, "optional PyArrow fixture unavailable")
+    def test_discover_frame_with_binder_span_and_suggestion(self):
+        frame = pa.record_batch({"x": [42]})
+        with goose.connect() as db:
+            db.sql("CREATE TEMP TABLE frames AS SELECT 1 AS x").fetchall()
+            # Binder emits "Table 'frame' not found. Did you mean 'frames'? at line 1, column 15".
+            self.assertEqual(db.sql("SELECT x FROM frame").fetchall(), [(42,)])
+            with self.assertRaisesRegex(
+                goose.GooseError,
+                r"Table 'framex' not found\. Did you mean 'frames'\? at line 1, column 15",
+            ):
+                db.sql("SELECT x FROM framex").fetchall()
+            with self.assertRaisesRegex(
+                goose.GooseError,
+                r"^Table 'nope' not found at line 1, column 15$",
+            ):
+                db.sql("SELECT x FROM nope").fetchall()
+
     @unittest.skipIf(pa is None or pl is None, "optional dataframe libraries unavailable")
     def test_discover_frames_and_preview_arrow(self):
         pending = pl.LazyFrame({"x": [3, 4]})
