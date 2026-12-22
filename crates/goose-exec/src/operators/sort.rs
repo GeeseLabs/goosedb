@@ -2321,8 +2321,8 @@ fn merge_topn_candidates(
         );
     }
 
+    let mut charge = MemoryReservation::new(params.memory_pool.clone(), "TopNMerge");
     if states.iter().all(|state| state.columnar.is_some()) {
-        let mut charge = MemoryReservation::new(params.memory_pool.clone(), "TopNMerge");
         let mut chunks = Vec::new();
         for mut state in states {
             let bytes = state.reservation.bytes();
@@ -2346,7 +2346,7 @@ fn merge_topn_candidates(
         return Ok(MergedTopN::Done(BatchStream::default()));
     }
 
-    let (combined, mut charge, headroom) = if non_empty.len() == 1 {
+    let (combined, headroom) = if non_empty.len() == 1 {
         // Single non-empty driver heap: reuse its backing allocation in place instead of
         // allocating a duplicate `capacity * HEAP_SLOT` merge heap.
         check()?;
@@ -2357,12 +2357,11 @@ fn merge_topn_candidates(
             headroom,
             ..
         } = non_empty.pop().expect("single non-empty driver state");
-        let mut charge = MemoryReservation::new(params.memory_pool.clone(), "TopNMerge");
         let res_bytes = reservation.bytes();
         let slot_bytes = slots.bytes();
         charge.take_charge(&mut reservation, res_bytes)?;
         charge.take_charge(&mut slots, slot_bytes)?;
-        (heap, charge, headroom)
+        (heap, headroom)
     } else {
         // `charge` holds the merged heap's whole allocation, charged before it exists, plus
         // each merged candidate's bytes apart from its slot.
@@ -2371,7 +2370,6 @@ fn merge_topn_candidates(
             .map(|state| state.heap.len())
             .fold(0usize, usize::saturating_add)
             .min(fetch);
-        let mut charge = MemoryReservation::new(params.memory_pool.clone(), "TopNMerge");
         if let Err(error) = charge.try_grow(capacity.saturating_mul(HEAP_SLOT)) {
             if error.code == ErrorCode::MemoryLimitExceeded
                 && let Some(runtime) = params.spill_runtime.as_ref()
@@ -2420,7 +2418,7 @@ fn merge_topn_candidates(
                 combined.push(item);
             }
         }
-        (combined, charge, headroom)
+        (combined, headroom)
     };
 
     let sorted = sort_candidates(combined, &check)?;

@@ -27,6 +27,7 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
 use goose_vector::StringView;
 use goose_vector::Vector;
 
@@ -664,6 +665,14 @@ impl HostBatchView {
     /// Columns outside `needed_cols` receive a dummy `ConstNull` span so column indices
     /// stay identical to `batch.schema`.
     pub fn from_row_vector(batch: &RowVector, needed_cols: Option<&[bool]>) -> Option<Self> {
+        Self::with_selection(batch, needed_cols, batch.selection.as_ref())
+    }
+
+    pub(super) fn with_selection(
+        batch: &RowVector,
+        needed_cols: Option<&[bool]>,
+        selection: Option<&SelectivityVector>,
+    ) -> Option<Self> {
         let num_cols = batch.columns.len();
         if needed_cols.is_some_and(|need| {
             need.iter()
@@ -688,7 +697,7 @@ impl HostBatchView {
             backings.push(backing);
         }
 
-        let sel = batch.selection.as_ref().map(|s| s.to_indices());
+        let sel = selection.map(SelectivityVector::to_indices);
         Some(Self {
             spans,
             _backings: backings,

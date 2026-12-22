@@ -103,22 +103,21 @@ pub fn compute_range_splitters(
     if compare_sort_key_rows(&samples[0], &samples[samples.len() - 1], exprs) == Ordering::Equal {
         return Vec::new();
     }
-    let mut splitters = Vec::with_capacity(target - 1);
+    let mut splitters: Vec<Vec<ScalarValue>> = Vec::with_capacity(target - 1);
     for i in 1..target {
         let idx = (i * samples.len()) / target;
-        splitters.push(samples[idx].clone());
-    }
-    splitters.dedup_by(|a, b| compare_sort_key_rows(a, b, exprs) == Ordering::Equal);
-    // Drop a trailing splitter equal to the maximum observed sample so the last partition
-    // still receives rows unless every sample equals it (already excluded above).
-    while let Some(last) = splitters.last() {
-        if compare_sort_key_rows(last, &samples[samples.len() - 1], exprs) == Ordering::Equal {
-            splitters.pop();
-        } else {
+        let key = &samples[idx];
+        // A maximum splitter would leave the last partition empty.
+        if compare_sort_key_rows(key, &samples[samples.len() - 1], exprs).is_eq() {
             break;
         }
+        if splitters
+            .last()
+            .is_none_or(|prev| !compare_sort_key_rows(prev, key, exprs).is_eq())
+        {
+            splitters.push(key.clone());
+        }
     }
-    splitters.truncate(MAX_RANGE_SPLITTERS);
     splitters
 }
 

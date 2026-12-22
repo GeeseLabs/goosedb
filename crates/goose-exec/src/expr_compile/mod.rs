@@ -271,10 +271,7 @@ impl CompiledProgram {
         if !self.matches_batch_schema(batch) {
             return None;
         }
-        Some((|| {
-            self.check_single()?;
-            self.block.one(batch, active, false)
-        })())
+        Some(self.eval_one_checked_active(batch, active))
     }
 
     pub(crate) fn try_eval_one_preserving_dictionaries(
@@ -299,17 +296,7 @@ impl CompiledProgram {
         if !self.matches_batch_schema(batch) {
             return None;
         }
-        Some((|| {
-            self.check_single()?;
-            self.block.on_rows(
-                eval::Frame {
-                    batch,
-                    slots: None,
-                    preserve_dictionaries: false,
-                },
-                rows,
-            )
-        })())
+        Some(self.eval_one_on_rows_checked(batch, rows))
     }
 
     pub(crate) fn try_eval_filter_trusted(
@@ -320,10 +307,7 @@ impl CompiledProgram {
         if !self.matches_batch_schema(batch) {
             return None;
         }
-        Some((|| {
-            let filter = self.checked_filter()?;
-            filter.eval_with_active(batch, active)
-        })())
+        Some(self.eval_filter_checked_active(batch, active))
     }
 
     pub(crate) fn eval_one_checked_active(
@@ -398,11 +382,7 @@ impl ExprCompiler {
         schema: Arc<Schema>,
     ) -> exn::Result<CompiledProgram, ExecError> {
         let program = Self::compile_one_untrusted_decimals(predicate, schema)?;
-        if !matches!(program.output_types(), [DataType::Boolean | DataType::Null]) {
-            exn::bail!(ExecError::type_mismatch(
-                "Filter must return BOOLEAN or NULL"
-            ));
-        }
+        program.checked_filter()?;
         Ok(program)
     }
 
@@ -490,11 +470,7 @@ impl ExprCompiler {
         hints: Option<&CompileHints>,
     ) -> exn::Result<CompiledProgram, ExecError> {
         let program = Self::compile_arc(std::slice::from_ref(predicate), schema, hints)?;
-        if !matches!(program.output_types(), [DataType::Boolean | DataType::Null]) {
-            exn::bail!(ExecError::type_mismatch(
-                "Filter must return BOOLEAN or NULL"
-            ));
-        }
+        program.checked_filter()?;
         Ok(program)
     }
 }

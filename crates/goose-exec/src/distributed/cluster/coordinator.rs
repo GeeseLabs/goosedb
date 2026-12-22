@@ -124,12 +124,24 @@ pub struct StageMembership<'a> {
 /// Distributed query coordinator supporting both `DistributedInProcess` and `DistributedTcp`.
 #[derive(Default)]
 pub struct Coordinator {
+    #[cfg(feature = "test-utils")]
+    observed_pools: Option<std::sync::mpsc::Sender<Arc<crate::MemoryPool>>>,
     worker_activity: Option<Arc<dyn super::WorkerActivityObserver>>,
     pub(super) advertise_host: Option<String>,
     pub(super) auth: Mutex<Option<RpcAuthToken>>,
     pub(super) credit_servers: Mutex<HashMap<String, Arc<super::scan_credit::CreditServer>>>,
     pub(super) lease_servers: Mutex<HashMap<String, Arc<WorkLeaseServer>>>,
     pub(super) sink_runtime: Option<Arc<dyn SinkRuntime>>,
+}
+
+/// Retain the TCP attempts' pools beyond teardown for reservation checks.
+#[cfg(feature = "test-utils")]
+pub fn observe_pools(
+    coordinator: &mut Coordinator,
+) -> std::sync::mpsc::Receiver<Arc<crate::MemoryPool>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    coordinator.observed_pools = Some(tx);
+    rx
 }
 
 struct PagedTcpJobGuard {
@@ -1189,6 +1201,10 @@ impl Coordinator {
                     config.memory_limit_bytes,
                     worker_addrs.len(),
                 );
+                #[cfg(feature = "test-utils")]
+                if let Some(pools) = &self.observed_pools {
+                    let _ = pools.send(stages.coordinator_pool.clone());
+                }
                 stages.auto_shuffle_spec = resolved_shuffle.auto_offload().cloned();
                 stages.shuffle_used = shuffle_used.clone();
                 stages.parent_cancelled = cancel.as_deref();

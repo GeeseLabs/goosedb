@@ -72,11 +72,6 @@ pub(crate) struct MergeJoinSpec {
 }
 
 #[inline]
-fn is_null(v: &FlatVector, r: usize) -> bool {
-    v.nulls().is_some_and(|bm| !bm.is_set(r))
-}
-
-#[inline]
 fn cmp_cell_ordered(
     a: &FlatVector,
     ra: usize,
@@ -84,7 +79,7 @@ fn cmp_cell_ordered(
     rb: usize,
     order: MergeKeyOrder,
 ) -> Ordering {
-    match (is_null(a, ra), is_null(b, rb)) {
+    match (a.is_null(ra), b.is_null(rb)) {
         (true, true) => Ordering::Equal,
         (true, false) => {
             if order.nulls_first {
@@ -130,7 +125,7 @@ fn cmp_tuple_ordered(
 #[inline]
 fn tuple_matches_sql(a: &[FlatVector], ra: usize, orders: &[MergeKeyOrder]) -> bool {
     for (i, &ord_spec) in orders.iter().enumerate() {
-        if !ord_spec.null_equals_null && is_null(&a[i], ra) {
+        if !ord_spec.null_equals_null && a[i].is_null(ra) {
             return false;
         }
     }

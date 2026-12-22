@@ -761,6 +761,21 @@ struct PairDistinctSpec {
     count_only: bool,
 }
 
+// Decomposable distinct aggregates ignore NULL. CASE also keeps rejected arguments unevaluated.
+fn distinct_key(arg: &Expr, filter: Option<&Expr>, data_type: DataType) -> Expr {
+    match filter {
+        Some(pred) => Expr::Case {
+            operand: None,
+            when_then: vec![(pred.clone(), arg.clone())],
+            else_expr: Some(Box::new(Expr::Literal(ScalarValue::Null(
+                data_type.clone(),
+            )))),
+            data_type,
+        },
+        None => arg.clone(),
+    }
+}
+
 // The inner grouping retains the NULL pair, so a group containing only NULL
 // still reaches the outer aggregates with the correct result (0 for COUNT,
 // NULL for SUM/AVG/STDDEV/etc.).
@@ -807,18 +822,7 @@ fn pair_distinct_spec(
         if dt == DataType::Null {
             return Ok(None);
         }
-        // Every decomposable distinct aggregate ignores NULL inputs, so a row
-        // rejected by FILTER contributes the same as NULL. CASE evaluates the
-        // argument only on rows whose filter holds.
-        let key_expr = match filter {
-            Some(pred) => Expr::Case {
-                operand: None,
-                when_then: vec![(pred.as_ref().clone(), args[0].clone())],
-                else_expr: Some(Box::new(Expr::Literal(ScalarValue::Null(dt.clone())))),
-                data_type: dt,
-            },
-            None => args[0].clone(),
-        };
+        let key_expr = distinct_key(&args[0], filter.as_deref(), dt);
         match &shared_key {
             Some(existing) if existing != &key_expr || !key_expr.is_deterministic_scalar() => {
                 return Ok(None);
@@ -1074,18 +1078,7 @@ fn analyze_distributed_distinct(
             if dt == DataType::Null {
                 return Ok(None);
             }
-            // Every decomposable distinct aggregate ignores NULL inputs, so a row the
-            // filter rejects contributes exactly what a NULL argument does. CASE
-            // evaluates the argument only on rows whose predicate is true.
-            let d_expr = match filter {
-                Some(pred) => Expr::Case {
-                    operand: None,
-                    when_then: vec![(pred.as_ref().clone(), args[0].clone())],
-                    else_expr: Some(Box::new(Expr::Literal(ScalarValue::Null(dt.clone())))),
-                    data_type: dt.clone(),
-                },
-                None => args[0].clone(),
-            };
+            let d_expr = distinct_key(&args[0], filter.as_deref(), dt.clone());
             let d_idx = if d_expr.is_deterministic_scalar()
                 && let Some(pos) = distinct_exprs.iter().position(|e| *e == d_expr)
             {

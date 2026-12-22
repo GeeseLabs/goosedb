@@ -223,7 +223,7 @@ impl<'a> FrameState<'a> {
         }
         let regressed = lo < self.start || hi < self.end;
         match self.expr.func {
-            WindowFunc::FirstValue => {
+            WindowFunc::FirstValue | WindowFunc::LastValue => {
                 if regressed
                     || self
                         .extremum
@@ -236,47 +236,18 @@ impl<'a> FrameState<'a> {
                         self.end = lo;
                     }
                 }
-                if self.extremum.is_none() {
-                    let mut scan = self.end.max(lo);
-                    while scan < hi {
-                        let value = self.until.get(scan)?;
-                        scan += 1;
-                        if !value.is_null() {
-                            self.extremum_memory.try_resize(scalar_bytes(&value))?;
-                            self.extremum = Some((scan - 1, value));
-                            break;
-                        }
-                    }
-                    self.end = scan;
-                }
-                self.start = lo;
-                Ok(self
-                    .extremum
-                    .as_ref()
-                    .map_or_else(|| self.null(), |(_, value)| value.clone()))
-            }
-            WindowFunc::LastValue => {
-                if regressed
-                    || self
-                        .extremum
-                        .as_ref()
-                        .is_some_and(|(at, _)| *at < lo || *at >= hi)
-                {
-                    self.extremum = None;
-                    self.extremum_memory.clear();
-                    if regressed {
-                        self.end = lo;
-                    }
-                }
-                for at in self.end.max(lo)..hi {
+                let first = self.expr.func == WindowFunc::FirstValue;
+                self.end = self.end.max(lo);
+                while self.end < hi && !(first && self.extremum.is_some()) {
+                    let at = self.end;
                     let value = self.until.get(at)?;
                     if !value.is_null() {
                         self.extremum_memory.try_resize(scalar_bytes(&value))?;
                         self.extremum = Some((at, value));
                     }
+                    self.end = at + 1;
                 }
                 self.start = lo;
-                self.end = hi;
                 Ok(self
                     .extremum
                     .as_ref()
