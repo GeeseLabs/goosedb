@@ -735,7 +735,7 @@ impl Session {
         sql: &str,
         params: &[(&str, ScalarValue)],
     ) -> exn::Result<QueryStream, DataFrameError> {
-        self.query_with_tables(sql, params, Vec::new(), self.cancel_epoch())
+        self.query_with_tables(sql, params, Vec::new(), self.cancel_epoch(), None)
     }
 
     /// Returns the memory-table budget published when the session catalog last changed.
@@ -755,8 +755,16 @@ impl Session {
         params: &[(&str, ScalarValue)],
         tables: Vec<goose_io::arrow_ffi::ArrowTableArgument>,
         epoch: u64,
+        timeout_ms: Option<u64>,
     ) -> exn::Result<QueryStream, DataFrameError> {
-        self.run_statements(sql, params, tables, "Expected a SQL statement", epoch)
+        self.run_statements(
+            sql,
+            params,
+            tables,
+            "Expected a SQL statement",
+            epoch,
+            timeout_ms,
+        )
     }
 
     pub fn execute_sql_script(&self, script: &str) -> exn::Result<QueryStream, DataFrameError> {
@@ -766,6 +774,7 @@ impl Session {
             Vec::new(),
             "Expected a SQL script",
             self.cancel_epoch(),
+            None,
         )
     }
 
@@ -776,6 +785,7 @@ impl Session {
         tables: Vec<goose_io::arrow_ffi::ArrowTableArgument>,
         empty_error: &'static str,
         epoch: u64,
+        query_timeout_ms: Option<u64>,
     ) -> exn::Result<QueryStream, DataFrameError> {
         let mut prior = goose_sql::split_sql_statement_ranges(sql).into_iter();
         let Some(last) = prior.next_back() else {
@@ -815,7 +825,12 @@ impl Session {
         let _scope = ctx.enter_context();
         let limits = ctx.runtime_context().workspace_limits();
         let _host = ctx.config.query_deadline.enter();
-        let timeout = limits.timeout_ms.into_iter().chain(self.timeout_ms).min();
+        let timeout = limits
+            .timeout_ms
+            .into_iter()
+            .chain(self.timeout_ms)
+            .chain(query_timeout_ms)
+            .min();
         let _deadline = goose_vector::QueryDeadline::after_ms(timeout).enter();
         let mut state = QueryState::default();
         state.scans = ctx.workspace_budget(&limits, Some(state.cancel.clone()), None)?;

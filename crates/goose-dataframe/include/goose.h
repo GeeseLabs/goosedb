@@ -95,11 +95,19 @@ struct ArrowArrayStream {
 typedef struct GooseDatabase GooseDatabase;
 typedef struct GooseSession GooseSession;
 
-/* Initialize struct_size to sizeof(the struct) and zero unused fields.
- * Zero limits use database defaults. Future minor versions only append fields:
- * older caller prefixes are zero-extended and newer trailing bytes must be zero
- * when targeting an older library. This ABI accepts at most one additional
- * zero-initialized uint64_t in an options struct. */
+/* Initialize struct_size to sizeof(GooseDbOptions) and zero-initialize unused fields.
+ * Zero-initialized fields select engine defaults:
+ * - memory_limit_bytes == 0: database/host default memory limit.
+ * - num_threads == 0: default execution thread count.
+ * - scratch_dir == NULL: in-memory only (no local spill directory).
+ * - workspace_dsl == NULL: default empty workspace.
+ * - disallow_local_paths == 0: local filesystem paths are allowed (equivalent to
+ *   allow_local_paths = true); set non-zero to confine/block local paths.
+ *
+ * Future minor versions only append fields: older caller prefixes are zero-extended,
+ * and newer callers with larger struct_size are accepted when all trailing bytes past
+ * sizeof(GooseDbOptions) are zero (up to the library's struct_size cap); non-zero
+ * trailing bytes fail explicitly instead of being silently ignored. */
 typedef struct GooseDbOptions {
   size_t struct_size;
   uint64_t memory_limit_bytes;
@@ -107,20 +115,56 @@ typedef struct GooseDbOptions {
   const char *scratch_dir;
   /* Inline TOML, YAML, JSON or {"dsl":"...","base_dir":"/absolute/parent"} for a Goosefile. */
   const char *workspace_dsl;
-  /* 0 permits local filesystem paths (default); non-zero confines local paths. */
+  /* 0 permits local filesystem paths (default, matching allow_local_paths = true);
+   * non-zero confines/forbids local paths (allow_local_paths = false). */
   int disallow_local_paths;
 } GooseDbOptions;
 
+/* Initialize struct_size to sizeof(GooseSessionOptions) and zero-initialize unused fields.
+ * Zero defaults: memory_limit_bytes == 0 (inherit database limit), num_threads == 0
+ * (inherit database thread count), read_only == 0 (read-write), tenant_id == NULL
+ * ("default"), timeout_ms == 0 (no session timeout override; inherit workspace limit). */
 typedef struct GooseSessionOptions {
   size_t struct_size;
   uint64_t memory_limit_bytes;
   size_t num_threads;
   int read_only;
   const char *tenant_id;
+  /* Per-query timeout in milliseconds (0 = no session override; capped by workspace limits). */
+  uint64_t timeout_ms;
 } GooseSessionOptions;
 
+/* Borrowed statement-local Arrow table passed via GooseQueryOptions.
+ * All pointers are borrowed for the duration of the query submission call only;
+ * the caller retains ownership and releases schema and batches afterward.
+ * If num_batches == 0, batches may be NULL (empty table with the given schema). */
+typedef struct GooseTableBinding {
+  const char* name;
+  const struct ArrowSchema* schema;
+  const struct ArrowArray* batches;
+  size_t num_batches;
+} GooseTableBinding;
+
+/* Initialize struct_size to sizeof(GooseQueryOptions) and zero-initialize unused fields.
+ * Zero defaults:
+ * - timeout_ms == 0: inherit session/workspace timeout limit.
+ * - has_cancel_epoch == 0: sample the session's current cancel epoch at entry
+ *   (cancel_epoch must be 0 when has_cancel_epoch == 0).
+ * - table_bindings == NULL, num_table_bindings == 0: no statement-local tables. */
+typedef struct GooseQueryOptions {
+  size_t struct_size;
+  /* Per-query timeout in milliseconds (0 = inherit session/workspace limit; capped by both). */
+  uint64_t timeout_ms;
+  /* Non-zero to require the session's cancel epoch to equal cancel_epoch at submission. */
+  int has_cancel_epoch;
+  uint64_t cancel_epoch;
+  const GooseTableBinding* table_bindings;
+  size_t num_table_bindings;
+} GooseQueryOptions;
+
 /* Initialize struct_size to sizeof(GooseProgress). On return struct_size reports
- * the populated prefix length. A single extra uint64_t is zeroed.
+ * the populated prefix length (min(caller_size, known_size)) and any extra trailing
+ * bytes past the known layout are zeroed.
  * Phases: 0 idle, 1 planning, 2 running, 3 succeeded, 4 failed, 5 cancelled. */
 typedef struct GooseProgress {
   size_t struct_size;
@@ -130,19 +174,24 @@ typedef struct GooseProgress {
   uint64_t remaining_table_bytes; /* UINT64_MAX for an unlimited query. */
 } GooseProgress;
 
-/* Optional extended snapshot for cancellable submissions. Set progress.struct_size
- * to sizeof(GooseJobProgress) and pass &progress to goose_session_progress. */
+/* Extended snapshot for cancellable job submission, populated by goose_session_job_progress.
+ * Initialize progress.struct_size to sizeof(GooseJobProgress). On return progress.struct_size
+ * reports the populated byte length and any extra trailing bytes are zeroed. */
 typedef struct GooseJobProgress {
   GooseProgress progress;
   uint64_t abi_version, cancel_epoch;
 } GooseJobProgress;
 
 GOOSE_API const char* goose_version(void);
+/* Returns the runtime C ABI version (matches GOOSE_ABI_VERSION). */
+GOOSE_API uint32_t goose_abi_version(void);
 /* NULL options use defaults. When supplied, out_error receives NULL on success or a
- * thread-local diagnostic valid until the next open or error lookup on this thread. */
+ * URI-redacted thread-local diagnostic valid until the next open or error lookup on this
+ * thread. On failure, goose_last_error_json() also returns the structured JSON report. */
 GOOSE_API GooseDatabase* goose_db_open(const char* uri_or_path, const GooseDbOptions* options, const char** out_error);
 GOOSE_API void goose_db_close(GooseDatabase* db);
-/* NULL db opens a private in-memory database. Child sessions and streams retain it. */
+/* NULL db opens a private in-memory database. Child sessions and streams retain it.
+ * On failure, out_error and goose_last_error_json() receive redacted diagnostics. */
 GOOSE_API GooseSession* goose_session_open(GooseDatabase* db, const GooseSessionOptions* options, const char** out_error);
 GOOSE_API void goose_session_close(GooseSession* session);
 /* A Goosefile replaces the session workspace. A Goosefile object as above uses file rules. */
@@ -151,17 +200,29 @@ GOOSE_API int goose_session_apply_workspace(GooseSession* session, const char* d
 GOOSE_API int goose_session_import_arrow_stream(GooseSession* session, const char* table_name, struct ArrowArrayStream* stream);
 /* Parameters are borrowed for this call only. Supply both NULL or a one-row struct
  * with named scalar fields. Release out_stream after consuming it.
- * To include argument preparation in cancellation, name the scalar struct
- * "goose.cancel_epoch:<decimal>" using the epoch sampled before preparation. */
+ *
+ * Stream error format: when out_stream->get_schema or out_stream->get_next returns
+ * non-zero, out_stream->get_last_error(out_stream) returns a URI-redacted string of the
+ * form "GooseError:<json>" where <json> has the same schema as goose_session_last_error_json
+ * (error, error_code, category, retryable, and optional context, causes, truncated).
+ * Mid-stream errors from get_next also update goose_session_last_error and
+ * goose_session_last_error_json on the originating session while it remains open. */
 GOOSE_API int goose_session_query_arrow_stream(GooseSession* session, const char* sql, const struct ArrowSchema* params_schema, const struct ArrowArray* params_row, struct ArrowArrayStream* out_stream);
+/* Like goose_session_query_arrow_stream, with explicit per-query options (timeout_ms,
+ * cancel_epoch, and borrowed statement-local table bindings). NULL options use defaults. */
+GOOSE_API int goose_session_query_arrow_stream_with_options(GooseSession* session, const char* sql, const struct ArrowSchema* params_schema, const struct ArrowArray* params_row, const GooseQueryOptions* options, struct ArrowArrayStream* out_stream);
 /* These operations may run concurrently with query submission and Arrow get_next.
  * Close a handle only after all concurrent calls using it have finished. */
 GOOSE_API int goose_session_cancel(GooseSession* session);
 GOOSE_API int goose_session_progress(const GooseSession* session, GooseProgress* out_progress);
-/* The returned diagnostic is valid until the next open or error lookup on this thread. */
+GOOSE_API int goose_session_job_progress(const GooseSession* session, GooseJobProgress* out_progress);
+/* The returned URI-redacted diagnostic is valid until the next open or error lookup on this thread. */
 GOOSE_API const char* goose_session_last_error(const GooseSession* session);
-/* Returns structured JSON for the last session error (error, error_code, category, retryable, context, causes, truncated), or NULL if none. */
+/* Returns URI-redacted structured JSON for the last session error (error, error_code, category, retryable, context, causes, truncated), or NULL if none. */
 GOOSE_API const char* goose_session_last_error_json(const GooseSession* session);
+/* Returns URI-redacted structured JSON for the last thread-local error (e.g. from goose_db_open,
+ * goose_session_open, or a NULL-session call), or NULL if the last open succeeded / none. */
+GOOSE_API const char* goose_last_error_json(void);
 
 #ifdef __cplusplus
 }

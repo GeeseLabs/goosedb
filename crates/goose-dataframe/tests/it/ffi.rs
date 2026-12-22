@@ -282,6 +282,7 @@ fn every_entrypoint_rejects_hostile_handles_strings_and_sizes() {
         num_threads: 0,
         read_only: 0,
         tenant_id,
+        timeout_ms: 0,
     };
     // SAFETY: Every pointer is NULL, a C string literal, or a live local, and each
     // handle is closed exactly once after its last use.
@@ -382,7 +383,20 @@ fn every_entrypoint_rejects_hostile_handles_strings_and_sizes() {
 
         progress.struct_size = progress_size - 1;
         assert_eq!(goose_session_progress(session, &mut progress), -1);
+        assert!(
+            CStr::from_ptr(goose_session_last_error(session))
+                .to_str()
+                .unwrap()
+                .contains("struct_size")
+        );
+        assert!(!goose_session_last_error_json(session).is_null());
         assert_eq!(goose_session_progress(session, ptr::null_mut()), -1);
+        assert!(
+            CStr::from_ptr(goose_session_last_error(session))
+                .to_str()
+                .unwrap()
+                .contains("output pointer")
+        );
         progress.struct_size = progress_size;
         assert_eq!(goose_session_progress(session, &mut progress), 0);
         assert_eq!(progress.phase, 3);
@@ -469,8 +483,10 @@ fn c_header_declares_every_exported_symbol() {
             }
         }
     }
-    assert_eq!(exported.len(), 12, "{exported:?}");
+    assert_eq!(exported.len(), 16, "{exported:?}");
+    assert_eq!(goose_abi_version(), GOOSE_ABI_VERSION);
     let expected_defs = [
+        format!("#define GOOSE_ABI_VERSION {GOOSE_ABI_VERSION}"),
         format!(
             "#define GOOSE_VERSION_MAJOR {}",
             env!("CARGO_PKG_VERSION_MAJOR")
@@ -561,7 +577,27 @@ fn ffi_session_last_error_json_preserves_structured_report_and_clears_on_success
         let div_err = CStr::from_ptr((div_stream.get_last_error.unwrap())(&mut div_stream))
             .to_str()
             .unwrap();
-        assert!(div_err.contains("Division by zero"), "div_err={div_err}");
+        assert!(
+            div_err.starts_with("GooseError:") && div_err.contains("Division by zero"),
+            "div_err={div_err}"
+        );
+        // Mid-stream failure also synchronizes session last_error and last_error_json.
+        let session_div_plain = goose_session_last_error(session);
+        let session_div_json = goose_session_last_error_json(session);
+        assert!(!session_div_plain.is_null());
+        assert!(!session_div_json.is_null());
+        assert!(
+            CStr::from_ptr(session_div_plain)
+                .to_str()
+                .unwrap()
+                .contains("Division by zero")
+        );
+        let session_div_json_text = CStr::from_ptr(session_div_json).to_str().unwrap();
+        assert!(
+            session_div_json_text.contains("Division by zero")
+                && session_div_json_text.contains("\"error_code\":"),
+            "session_div_json={session_div_json_text}"
+        );
         drop(div_stream);
 
         // Next successful query clears both last_error and last_error_json.
@@ -743,6 +779,7 @@ fn eager_execution_leaves_progress_and_other_sessions_available() {
         num_threads: 1,
         read_only: 0,
         tenant_id: ptr::null(),
+        timeout_ms: 0,
     };
     let read = |handle: *const GooseSession| {
         let mut out = GooseProgress {
@@ -828,41 +865,73 @@ fn eager_execution_leaves_progress_and_other_sessions_available() {
 fn options_and_progress_support_prefix_compatible_abi_evolution() {
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct V1SessionOptionsPrefix {
+        struct_size: usize,
+        memory_limit_bytes: u64,
+        num_threads: usize,
+        read_only: c_int,
+        tenant_id: *const c_char,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct ExtendedSessionOptions {
         base: GooseSessionOptions,
-        future_flag: u64,
+        future_flags: [u64; 3],
     }
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct ExtendedProgress {
         base: GooseProgress,
-        future_counter: u64,
+        future_counters: [u64; 3],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ExtendedJobProgress {
+        base: GooseJobProgress,
+        future_fields: [u64; 2],
     }
 
-    // 1. Older v1.0 caller prefix read by a simulated v1.1 struct zero-extends trailing fields.
-    let v1_opts = GooseSessionOptions {
-        struct_size: std::mem::size_of::<GooseSessionOptions>(),
+    // 1. Older v1.0 5-field GooseSessionOptions prefix opens directly and zero-extends timeout_ms.
+    let v1_prefix = V1SessionOptionsPrefix {
+        struct_size: std::mem::size_of::<V1SessionOptionsPrefix>(),
         memory_limit_bytes: 64 << 20,
         num_threads: 2,
         read_only: 1,
         tenant_id: ptr::null(),
     };
-    // SAFETY: v1_opts is initialized for its declared struct_size bytes.
-    let extended = unsafe {
-        ffi::read_options_for_test::<ExtendedSessionOptions>(
-            (&raw const v1_opts).cast::<ExtendedSessionOptions>(),
+    assert_eq!(
+        std::mem::size_of::<V1SessionOptionsPrefix>(),
+        ffi::V1_SESSION_OPTIONS_SIZE_FOR_TEST
+    );
+    // SAFETY: v1_prefix is initialized for its declared struct_size bytes.
+    let parsed_prefix = unsafe {
+        ffi::read_options_for_test::<GooseSessionOptions>(
+            (&raw const v1_prefix).cast::<GooseSessionOptions>(),
             ffi::V1_SESSION_OPTIONS_SIZE_FOR_TEST,
         )
     }
     .unwrap()
     .unwrap();
-    assert_eq!(extended.base.memory_limit_bytes, 64 << 20);
-    assert_eq!(extended.base.num_threads, 2);
-    assert_eq!(extended.base.read_only, 1);
-    assert_eq!(extended.future_flag, 0);
+    assert_eq!(parsed_prefix.memory_limit_bytes, 64 << 20);
+    assert_eq!(parsed_prefix.num_threads, 2);
+    assert_eq!(parsed_prefix.read_only, 1);
+    assert_eq!(parsed_prefix.timeout_ms, 0);
 
-    // 2. Newer caller with larger struct_size succeeds when trailing bytes are zero and fails
-    // explicitly when a newer non-zero option would otherwise be silently ignored.
+    // SAFETY: v1_prefix is a valid older caller prefix.
+    unsafe {
+        let mut err = ptr::null();
+        let legacy_session = goose_session_open(
+            ptr::null_mut(),
+            (&raw const v1_prefix).cast::<GooseSessionOptions>(),
+            &mut err,
+        );
+        assert!(!legacy_session.is_null() && err.is_null());
+        assert!(goose_last_error_json().is_null());
+        goose_session_close(legacy_session);
+    }
+
+    // 2. Newer caller with multi-word zero-tailed struct_size (> 1 extra u64) succeeds, while any
+    //    non-zero trailing byte fails explicitly with structured JSON error.
     let mut newer_zero = ExtendedSessionOptions {
         base: GooseSessionOptions {
             struct_size: std::mem::size_of::<ExtendedSessionOptions>(),
@@ -870,8 +939,9 @@ fn options_and_progress_support_prefix_compatible_abi_evolution() {
             num_threads: 0,
             read_only: 0,
             tenant_id: ptr::null(),
+            timeout_ms: 0,
         },
-        future_flag: 0,
+        future_flags: [0; 3],
     };
     // SAFETY: newer_zero is initialized for ExtendedSessionOptions bytes.
     let mut err = ptr::null();
@@ -884,7 +954,7 @@ fn options_and_progress_support_prefix_compatible_abi_evolution() {
     };
     assert!(!session.is_null() && err.is_null());
 
-    newer_zero.future_flag = 1;
+    newer_zero.future_flags[2] = 1;
     // SAFETY: newer_zero is initialized for ExtendedSessionOptions bytes.
     let rejected = unsafe {
         goose_session_open(
@@ -895,16 +965,60 @@ fn options_and_progress_support_prefix_compatible_abi_evolution() {
     };
     assert!(rejected.is_null());
     assert!(!err.is_null());
-    // SAFETY: err is a thread-local NUL-terminated error message.
-    assert!(
-        unsafe { CStr::from_ptr(err) }
-            .to_str()
-            .unwrap()
-            .contains("unsupported trailing fields")
-    );
+    // SAFETY: err and goose_last_error_json() are thread-local NUL-terminated strings.
+    unsafe {
+        assert!(
+            CStr::from_ptr(err)
+                .to_str()
+                .unwrap()
+                .contains("unsupported trailing fields")
+        );
+        let open_json = goose_last_error_json();
+        assert!(!open_json.is_null());
+        let json_text = CStr::from_ptr(open_json).to_str().unwrap();
+        assert!(
+            json_text.contains("unsupported trailing fields"),
+            "{json_text}"
+        );
+    }
 
-    // 3. Larger caller progress struct receives v1 prefix, exact written struct_size, and zeroed
-    //    tail.
+    // 3. Larger caller GooseProgress struct (including +2 u64s that used to collide with
+    //    GooseJobProgress, and +3 u64s) writes known prefix, sets struct_size, and zeroes tail.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TwoWordExtendedProgress {
+        base: GooseProgress,
+        extra: [u64; 2],
+    }
+    let mut two_word = TwoWordExtendedProgress {
+        base: GooseProgress {
+            struct_size: std::mem::size_of::<TwoWordExtendedProgress>(),
+            phase: u32::MAX,
+            current_stage: 0,
+            total_stages: 0,
+            splits_done: 0,
+            splits_total: 0,
+            rows_scanned: 0,
+            bytes_scanned: 0,
+            spilled_bytes: 0,
+            remaining_table_bytes: 0,
+        },
+        extra: [0xDEAD_BEEF, 0xCAFE_BABE],
+    };
+    // SAFETY: two_word is writable for its declared struct_size bytes.
+    unsafe {
+        assert_eq!(
+            goose_session_progress(session, (&raw mut two_word).cast::<GooseProgress>()),
+            0
+        );
+        assert_eq!(
+            two_word.base.struct_size,
+            std::mem::size_of::<GooseProgress>()
+        );
+        assert_eq!(two_word.base.phase, 0);
+        assert_eq!(two_word.extra, [0, 0]);
+    }
+
     let mut ext_progress = ExtendedProgress {
         base: GooseProgress {
             struct_size: std::mem::size_of::<ExtendedProgress>(),
@@ -918,7 +1032,7 @@ fn options_and_progress_support_prefix_compatible_abi_evolution() {
             spilled_bytes: 0,
             remaining_table_bytes: 0,
         },
-        future_counter: 0xDEAD_BEEF,
+        future_counters: [0x1111, 0x2222, 0x3333],
     };
     // SAFETY: ext_progress is writable for ExtendedProgress bytes.
     let rc =
@@ -929,10 +1043,128 @@ fn options_and_progress_support_prefix_compatible_abi_evolution() {
         std::mem::size_of::<GooseProgress>()
     );
     assert_eq!(ext_progress.base.phase, 0);
-    assert_eq!(ext_progress.future_counter, 0);
+    assert_eq!(ext_progress.future_counters, [0, 0, 0]);
 
-    // SAFETY: session is live and closed once here.
-    unsafe { goose_session_close(session) };
+    // 4. Truncated output struct: older caller buffer smaller than known library struct receives
+    //    exact caller_size prefix without overwriting adjacent canary bytes.
+    let mut small_with_canary = ExtendedProgress {
+        base: GooseProgress {
+            struct_size: std::mem::size_of::<GooseProgress>(),
+            phase: u32::MAX,
+            current_stage: 0,
+            total_stages: 0,
+            splits_done: 0,
+            splits_total: 0,
+            rows_scanned: 0,
+            bytes_scanned: 0,
+            spilled_bytes: 0,
+            remaining_table_bytes: 0,
+        },
+        future_counters: [0xAAAA_BBBB, 0xCCCC_DDDD, 0xEEEE_FFFF],
+    };
+    let simulated_v1_1 = ExtendedProgress {
+        base: GooseProgress {
+            struct_size: std::mem::size_of::<ExtendedProgress>(),
+            phase: 3,
+            current_stage: 2,
+            total_stages: 2,
+            splits_done: 4,
+            splits_total: 4,
+            rows_scanned: 100,
+            bytes_scanned: 800,
+            spilled_bytes: 0,
+            remaining_table_bytes: u64::MAX,
+        },
+        future_counters: [7, 8, 9],
+    };
+    // SAFETY: small_with_canary is writable for ExtendedProgress; caller advertises only
+    // GooseProgress.
+    unsafe {
+        ffi::write_output_struct_for_test(
+            &mut small_with_canary,
+            simulated_v1_1,
+            ffi::V1_PROGRESS_SIZE_FOR_TEST,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        small_with_canary.base.struct_size,
+        std::mem::size_of::<GooseProgress>()
+    );
+    assert_eq!(small_with_canary.base.phase, 3);
+    assert_eq!(small_with_canary.base.rows_scanned, 100);
+    assert_eq!(
+        small_with_canary.future_counters,
+        [0xAAAA_BBBB, 0xCCCC_DDDD, 0xEEEE_FFFF]
+    );
+
+    // 5. Dedicated goose_session_job_progress reports abi_version + cancel_epoch and zeroes tail.
+    let mut ext_job = ExtendedJobProgress {
+        base: GooseJobProgress {
+            progress: GooseProgress {
+                struct_size: std::mem::size_of::<ExtendedJobProgress>(),
+                phase: u32::MAX,
+                current_stage: 0,
+                total_stages: 0,
+                splits_done: 0,
+                splits_total: 0,
+                rows_scanned: 0,
+                bytes_scanned: 0,
+                spilled_bytes: 0,
+                remaining_table_bytes: 0,
+            },
+            abi_version: 0,
+            cancel_epoch: u64::MAX,
+        },
+        future_fields: [0x9999, 0x8888],
+    };
+    // SAFETY: session and ext_job are live and writable.
+    unsafe {
+        assert_eq!(
+            goose_session_job_progress(session, (&raw mut ext_job).cast::<GooseJobProgress>()),
+            0
+        );
+        assert_eq!(
+            ext_job.base.progress.struct_size,
+            std::mem::size_of::<GooseJobProgress>()
+        );
+        assert_eq!(ext_job.base.abi_version, u64::from(goose_abi_version()));
+        assert_eq!(ext_job.base.cancel_epoch, 0);
+        assert_eq!(ext_job.future_fields, [0, 0]);
+
+        assert_eq!(goose_session_cancel(session), 0);
+        let mut job_after = GooseJobProgress {
+            progress: GooseProgress {
+                struct_size: std::mem::size_of::<GooseJobProgress>(),
+                phase: 0,
+                current_stage: 0,
+                total_stages: 0,
+                splits_done: 0,
+                splits_total: 0,
+                rows_scanned: 0,
+                bytes_scanned: 0,
+                spilled_bytes: 0,
+                remaining_table_bytes: 0,
+            },
+            abi_version: 0,
+            cancel_epoch: 0,
+        };
+        assert_eq!(goose_session_job_progress(session, &mut job_after), 0);
+        assert_eq!(job_after.cancel_epoch, 1);
+
+        // Invalid struct_size on goose_session_job_progress records an explicit diagnostic.
+        job_after.progress.struct_size = std::mem::size_of::<GooseProgress>();
+        assert_eq!(goose_session_job_progress(session, &mut job_after), -1);
+        assert!(
+            CStr::from_ptr(goose_session_last_error(session))
+                .to_str()
+                .unwrap()
+                .contains("struct_size")
+        );
+        assert!(!goose_session_last_error_json(session).is_null());
+
+        goose_session_close(session);
+    }
 }
 
 #[test]
@@ -1086,5 +1318,471 @@ fn c_zero_init_db_options_permits_local_paths_and_arrow_stream_is_lazy_cancellab
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         drop(out);
         goose_session_close(session);
+    }
+}
+
+#[test]
+fn open_and_query_errors_emit_structured_json_and_redact_uri_credentials() {
+    let secret = "supersecret_token_9876";
+    // Undefined auth reference echoes the raw URI string verbatim in the engine error.
+    let bad_dsl = CString::new(format!(
+        "[catalogs.bad]\ntype = \"iceberg\"\nuri = \"https://example.com/warehouse\"\nauth = \"https://alice:{secret}@example.com/auth\"\n"
+    ))
+    .unwrap();
+    let db_opts = GooseDbOptions {
+        struct_size: std::mem::size_of::<GooseDbOptions>(),
+        memory_limit_bytes: 0,
+        num_threads: 0,
+        scratch_dir: ptr::null(),
+        workspace_dsl: bad_dsl.as_ptr(),
+        disallow_local_paths: 0,
+    };
+    let sql = CString::new(format!(
+        "SELECT * FROM \"https://alice:{secret}@example.com/missing_tbl\""
+    ))
+    .unwrap();
+    let mut out_err: *const c_char = ptr::null();
+    // SAFETY: All C strings, options, and output slots are live for the duration of each call.
+    unsafe {
+        let db = goose_db_open(ptr::null(), &db_opts, &mut out_err);
+        assert!(db.is_null());
+        assert!(!out_err.is_null());
+        let plain = CStr::from_ptr(out_err).to_str().unwrap();
+        assert!(plain.contains("example.com/auth"), "plain={plain}");
+        assert!(!plain.contains(secret), "plain leaked secret: {plain}");
+
+        let json_ptr = goose_last_error_json();
+        assert!(!json_ptr.is_null());
+        let json_text = CStr::from_ptr(json_ptr).to_str().unwrap();
+        assert!(json_text.contains("example.com/auth"), "json={json_text}");
+        assert!(
+            !json_text.contains(secret),
+            "json leaked secret: {json_text}"
+        );
+        assert!(
+            json_text.starts_with('{') && json_text.ends_with('}'),
+            "{json_text}"
+        );
+        assert!(json_text.contains("\"error\":"), "{json_text}");
+        assert!(json_text.contains("\"error_code\":"), "{json_text}");
+        assert!(json_text.contains("\"category\":"), "{json_text}");
+        assert!(json_text.contains("\"retryable\":"), "{json_text}");
+
+        // Successful open clears both out_err and goose_last_error_json().
+        let session = goose_session_open(ptr::null_mut(), ptr::null(), &mut out_err);
+        assert!(!session.is_null() && out_err.is_null());
+        assert!(goose_last_error_json().is_null());
+
+        // Plain-text and JSON session query errors both redact URI credentials.
+        let mut stream = ArrowArrayStream::empty();
+        assert_eq!(
+            goose_session_query_arrow_stream(
+                session,
+                sql.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut stream
+            ),
+            -1
+        );
+        let query_plain = CStr::from_ptr(goose_session_last_error(session))
+            .to_str()
+            .unwrap();
+        let query_json = CStr::from_ptr(goose_session_last_error_json(session))
+            .to_str()
+            .unwrap();
+        assert!(
+            query_plain.contains("example.com/missing_tbl"),
+            "query_plain={query_plain}"
+        );
+        assert!(
+            !query_plain.contains(secret),
+            "query plain leaked secret: {query_plain}"
+        );
+        assert!(
+            query_json.contains("example.com/missing_tbl"),
+            "query_json={query_json}"
+        );
+        assert!(
+            !query_json.contains(secret),
+            "query json leaked secret: {query_json}"
+        );
+        goose_session_close(session);
+    }
+}
+
+#[test]
+fn query_options_support_explicit_cancel_epoch_table_bindings_and_timeouts() {
+    use std::time::Duration;
+
+    use goose_io::IoMorsel;
+    use goose_io::MemoryTableSource;
+    use goose_io::ScanPlanStats;
+    use goose_io::TableSource;
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+
+    // 1. Explicit table bindings + scalar params + cancel_epoch + zero-tailed QueryOptions.
+    let table_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let b1 = RowVector::new(
+        table_schema.clone(),
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(10)]).unwrap()],
+    )
+    .unwrap();
+    let b2 = RowVector::new(
+        table_schema.clone(),
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(25)]).unwrap()],
+    )
+    .unwrap();
+    let (tbl_c_schema, tbl_c_arr1) = goose_io::arrow_ffi::export_arrow_batch(&b1).unwrap();
+    let (_tbl_c_schema2, tbl_c_arr2) = goose_io::arrow_ffi::export_arrow_batch(&b2).unwrap();
+    let param_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let param_batch = RowVector::new(
+        param_schema,
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap()],
+    )
+    .unwrap();
+    let (p_schema, p_row) = goose_io::arrow_ffi::export_arrow_batch(&param_batch).unwrap();
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ExtendedQueryOptions {
+        base: GooseQueryOptions,
+        extra: [u64; 2],
+    }
+
+    // SAFETY: All borrowed Arrow descriptors and option structs remain live through the calls.
+    unsafe {
+        let session = goose_session_open(ptr::null_mut(), ptr::null(), ptr::null_mut());
+        assert!(!session.is_null());
+
+        // Copy raw descriptors into a contiguous slice without transferring ownership
+        // (tbl_c_arr1 / tbl_c_arr2 still own and release the buffers on drop).
+        let raw_batches = [
+            std::mem::ManuallyDrop::new(ptr::read(&tbl_c_arr1)),
+            std::mem::ManuallyDrop::new(ptr::read(&tbl_c_arr2)),
+        ];
+        let bindings = [
+            GooseTableBinding {
+                name: c"bound_nums".as_ptr(),
+                schema: &tbl_c_schema,
+                batches: raw_batches.as_ptr().cast::<ArrowArray>(),
+                num_batches: raw_batches.len(),
+            },
+            GooseTableBinding {
+                name: c"empty_nums".as_ptr(),
+                schema: &tbl_c_schema,
+                batches: ptr::null(),
+                num_batches: 0,
+            },
+        ];
+        let mut jp = GooseJobProgress {
+            progress: GooseProgress {
+                struct_size: std::mem::size_of::<GooseJobProgress>(),
+                phase: 0,
+                current_stage: 0,
+                total_stages: 0,
+                splits_done: 0,
+                splits_total: 0,
+                rows_scanned: 0,
+                bytes_scanned: 0,
+                spilled_bytes: 0,
+                remaining_table_bytes: 0,
+            },
+            abi_version: 0,
+            cancel_epoch: 0,
+        };
+        assert_eq!(goose_session_job_progress(session, &mut jp), 0);
+
+        let ext_opts = ExtendedQueryOptions {
+            base: GooseQueryOptions {
+                struct_size: std::mem::size_of::<ExtendedQueryOptions>(),
+                timeout_ms: 5_000,
+                has_cancel_epoch: 1,
+                cancel_epoch: jp.cancel_epoch,
+                table_bindings: bindings.as_ptr(),
+                num_table_bindings: bindings.len(),
+            },
+            extra: [0, 0],
+        };
+        let mut out = ArrowArrayStream::empty();
+        let rc = goose_session_query_arrow_stream_with_options(
+            session,
+            c"SELECT SUM(x) + $k AS total FROM bound_nums UNION ALL SELECT COUNT(*) FROM empty_nums"
+                .as_ptr(),
+            &p_schema,
+            &p_row,
+            (&raw const ext_opts).cast::<GooseQueryOptions>(),
+            &mut out,
+        );
+        assert_eq!(
+            rc,
+            0,
+            "{:?}",
+            CStr::from_ptr(goose_session_last_error(session))
+        );
+        let (_, batches) = goose_io::import_arrow_stream(&mut out).unwrap();
+        let rows: Vec<ScalarValue> = batches
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(|r| b.get_row(r).remove(0)))
+            .collect();
+        assert_eq!(rows, vec![ScalarValue::Int64(42), ScalarValue::Int64(0)]);
+
+        // Non-zero tail in ExtendedQueryOptions is rejected.
+        let bad_ext = ExtendedQueryOptions {
+            extra: [0, 1],
+            ..ext_opts
+        };
+        assert_eq!(
+            goose_session_query_arrow_stream_with_options(
+                session,
+                c"SELECT 1".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                (&raw const bad_ext).cast::<GooseQueryOptions>(),
+                &mut out,
+            ),
+            -1
+        );
+        assert!(
+            CStr::from_ptr(goose_session_last_error(session))
+                .to_str()
+                .unwrap()
+                .contains("unsupported trailing fields")
+        );
+
+        // cancel_epoch without has_cancel_epoch is rejected explicitly.
+        let bad_epoch_opts = GooseQueryOptions {
+            struct_size: std::mem::size_of::<GooseQueryOptions>(),
+            timeout_ms: 0,
+            has_cancel_epoch: 0,
+            cancel_epoch: 1,
+            table_bindings: ptr::null(),
+            num_table_bindings: 0,
+        };
+        assert_eq!(
+            goose_session_query_arrow_stream_with_options(
+                session,
+                c"SELECT 1".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &bad_epoch_opts,
+                &mut out,
+            ),
+            -1
+        );
+
+        // Stale cancel_epoch fails with cancelled; zero-default succeeds after cancel.
+        assert_eq!(goose_session_cancel(session), 0);
+        let stale_opts = GooseQueryOptions {
+            struct_size: std::mem::size_of::<GooseQueryOptions>(),
+            timeout_ms: 0,
+            has_cancel_epoch: 1,
+            cancel_epoch: jp.cancel_epoch,
+            table_bindings: ptr::null(),
+            num_table_bindings: 0,
+        };
+        assert_eq!(
+            goose_session_query_arrow_stream_with_options(
+                session,
+                c"SELECT 1".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &stale_opts,
+                &mut out,
+            ),
+            -1
+        );
+        assert!(
+            CStr::from_ptr(goose_session_last_error_json(session))
+                .to_str()
+                .unwrap()
+                .contains("\"error_code\":\"cancelled\"")
+        );
+
+        let default_opts = GooseQueryOptions {
+            struct_size: std::mem::size_of::<GooseQueryOptions>(),
+            timeout_ms: 0,
+            has_cancel_epoch: 0,
+            cancel_epoch: 0,
+            table_bindings: ptr::null(),
+            num_table_bindings: 0,
+        };
+        assert_eq!(
+            goose_session_query_arrow_stream_with_options(
+                session,
+                c"SELECT 1".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &default_opts,
+                &mut out,
+            ),
+            0
+        );
+        drop(std::mem::take(&mut out));
+        let dup_bindings = [bindings[0], bindings[0]];
+        let dup_opts = GooseQueryOptions {
+            struct_size: std::mem::size_of::<GooseQueryOptions>(),
+            timeout_ms: 0,
+            has_cancel_epoch: 0,
+            cancel_epoch: 0,
+            table_bindings: dup_bindings.as_ptr(),
+            num_table_bindings: dup_bindings.len(),
+        };
+        assert_eq!(
+            goose_session_query_arrow_stream_with_options(
+                session,
+                c"SELECT * FROM bound_nums".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &dup_opts,
+                &mut out,
+            ),
+            -1
+        );
+        assert!(
+            CStr::from_ptr(goose_session_last_error(session))
+                .to_str()
+                .unwrap()
+                .contains("Duplicate table binding")
+        );
+        goose_session_close(session);
+    }
+
+    // 2. Per-query timeout_ms (GooseQueryOptions) and session timeout_ms (GooseSessionOptions).
+    struct SlowSource {
+        inner: MemoryTableSource,
+        delay: Duration,
+    }
+    impl TableSource for SlowSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn plan_morsels(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
+            self.inner.plan_morsels(projection, filters, morsel_size)
+        }
+        fn read_morsel(
+            &self,
+            morsel: &IoMorsel,
+            batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, goose_io::IoError> {
+            std::thread::sleep(self.delay);
+            self.inner.read_morsel(morsel, batch_size)
+        }
+    }
+
+    let slow_schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+    let slow_batch = RowVector::new(
+        Arc::new(slow_schema.clone()),
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap()],
+    )
+    .unwrap();
+    let mut ctx = SessionContext::new();
+    ctx.register_table(
+        "slow_t",
+        Arc::new(SlowSource {
+            inner: MemoryTableSource::new("slow_t", slow_schema, vec![slow_batch]),
+            delay: Duration::from_millis(60),
+        }),
+    );
+    let mut db = GooseDatabase::from_database_for_test(Database::from_context(ctx));
+
+    // SAFETY: Database, sessions, options, and streams are live for each call.
+    unsafe {
+        // Case A: GooseQueryOptions::timeout_ms triggers mid-stream timeout and syncs session JSON.
+        let session = goose_session_open(&mut db, ptr::null(), ptr::null_mut());
+        assert!(!session.is_null());
+        let q_opts = GooseQueryOptions {
+            struct_size: std::mem::size_of::<GooseQueryOptions>(),
+            timeout_ms: 5,
+            has_cancel_epoch: 0,
+            cancel_epoch: 0,
+            table_bindings: ptr::null(),
+            num_table_bindings: 0,
+        };
+        let mut out = ArrowArrayStream::empty();
+        assert_eq!(
+            goose_session_query_arrow_stream_with_options(
+                session,
+                c"SELECT n FROM slow_t".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &q_opts,
+                &mut out,
+            ),
+            0
+        );
+        let mut batch = ArrowArray::empty();
+        assert_ne!((out.get_next.unwrap())(&mut out, &mut batch), 0);
+        let stream_err = CStr::from_ptr((out.get_last_error.unwrap())(&mut out))
+            .to_str()
+            .unwrap();
+        assert!(
+            stream_err.starts_with("GooseError:")
+                && stream_err.contains("\"error_code\":\"timeout\""),
+            "stream_err={stream_err}"
+        );
+        let session_json = CStr::from_ptr(goose_session_last_error_json(session))
+            .to_str()
+            .unwrap();
+        assert!(
+            session_json.contains("\"error_code\":\"timeout\""),
+            "session_json={session_json}"
+        );
+        drop(out);
+        goose_session_close(session);
+
+        // Case B: GooseSessionOptions::timeout_ms enforces timeout even with NULL query options.
+        let s_opts = GooseSessionOptions {
+            struct_size: std::mem::size_of::<GooseSessionOptions>(),
+            memory_limit_bytes: 0,
+            num_threads: 1,
+            read_only: 0,
+            tenant_id: ptr::null(),
+            timeout_ms: 5,
+        };
+        let timed_session = goose_session_open(&mut db, &s_opts, ptr::null_mut());
+        assert!(!timed_session.is_null());
+        let mut out2 = ArrowArrayStream::empty();
+        assert_eq!(
+            goose_session_query_arrow_stream(
+                timed_session,
+                c"SELECT n FROM slow_t".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut out2,
+            ),
+            0
+        );
+        let mut batch2 = ArrowArray::empty();
+        assert_ne!((out2.get_next.unwrap())(&mut out2, &mut batch2), 0);
+        let session_json2 = CStr::from_ptr(goose_session_last_error_json(timed_session))
+            .to_str()
+            .unwrap();
+        assert!(
+            session_json2.contains("\"error_code\":\"timeout\""),
+            "session_json2={session_json2}"
+        );
+        drop(out2);
+        goose_session_close(timed_session);
     }
 }
