@@ -172,6 +172,7 @@ async fn test_http_api_and_embedded_console_e2e() {
         ("GET", format!("jobs/{qid}/column-stats")),
         ("GET", "cache".to_owned()),
         ("GET", "cache/stats".to_owned()),
+        ("GET", "cluster/autoscaler".to_owned()),
         ("GET", "autoscaler/metrics".to_owned()),
         ("GET", "autoscaler/plan".to_owned()),
         ("GET", "tables/orders/maintenance".to_owned()),

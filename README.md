@@ -146,7 +146,7 @@ with pygoose.Flock("analytics", threads=4, memory_limit="4GiB"):
         db.sql("SELECT COUNT(*) FROM sample.tpch.orders").show()
 ```
 
-[From Local to Cluster](docs/guide/local-to-cluster.md) · [Flock Provisioning](docs/guide/cluster/provisioning.md) · [Coordinator & Workers](docs/guide/cluster/coordinator-and-workers.md) · [Security & Deployment](docs/guide/cluster/security-and-deployment.md) · [Operations Runbook](docs/guide/cluster/operations-runbook.md) · [Kubernetes](deploy/k8s/README.md)
+[From Local to Cluster](docs/guide/local-to-cluster.md) · [Coordinator & Workers](docs/guide/cluster/coordinator-and-workers.md) · [Security & Deployment](docs/guide/cluster/security-and-deployment.md) · [Operations Runbook](docs/guide/cluster/operations-runbook.md) · [Kubernetes](deploy/k8s/README.md)
 
 ## Workspaces (`Goosefile`) & Open Tables
 

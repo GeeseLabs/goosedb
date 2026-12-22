@@ -45,18 +45,14 @@ goose serve --http 0.0.0.0:8080 --dev-token
 
 # Stateless direct-TCP workers (default --direct-bind 0.0.0.0:0 with outbound IP auto-detect;
 # set --direct-bind 0.0.0.0:9001 or --advertise <HOST:PORT> for fixed firewall/NetworkPolicy ports)
-goose worker --join http://127.0.0.1:8080 --cluster-token-file /etc/goose-auth/cluster-token --idle-exit 120 --id worker-1
-goose worker --join http://127.0.0.1:8080 --direct-bind 0.0.0.0:9001 --cluster-token-file /etc/goose-auth/cluster-token --idle-exit 120 --id worker-2
+goose worker --join http://127.0.0.1:8080 --cluster-token-file /etc/goose-auth/cluster-token --id worker-1
+goose worker --join http://127.0.0.1:8080 --direct-bind 0.0.0.0:9001 --cluster-token-file /etc/goose-auth/cluster-token --id worker-2
 
 # Query remotely via CLI (stateless per-request workspace JSON + Arrow IPC /results)
 goose --connect http://127.0.0.1:8080 --token-file /etc/goose-auth/token -c "SHOW DATABASES" --format jsonl
 ```
 
-The default `manual` provisioner publishes desired capacity. The `webhook` provisioner posts changes to an external controller. You or the controller start and stop worker processes. To keep a fixed pool, set `--min-workers` to the number you start and omit `--idle-exit` on workers.
-
 ## Docker & Kubernetes
-
-To test scaling from zero on a local cluster, follow the [Kubernetes provisioning test](../../docs/guide/cluster/provisioning.md#test-on-local-kubernetes). It runs two cold and warm query pairs in a temporary namespace. A local Python controller manages individual worker Pods without installing KEDA.
 
 For a 1-coordinator + 2-worker local cluster with the embedded Web Console (`http://127.0.0.1:8080`, default dev token `goose-dev-token`), run Docker Compose:
 
@@ -64,7 +60,7 @@ For a 1-coordinator + 2-worker local cluster with the embedded Web Console (`htt
 docker compose -f deploy/compose.yaml up --build
 ```
 
-**Choose a capacity policy before applying the manifests.** Workers start at zero replicas. For a fixed pool, remove the worker idle exit arguments, set the coordinator's warm minimum and scale the worker Deployment. For on-demand capacity, configure KEDA or another controller. Follow the [rollout commands](../../docs/guide/cluster/operations-runbook.md) for your chosen policy. Both deployments need access to the built image.
+The Kubernetes manifests deploy a fixed static worker pool (`replicas: 2` in `deploy/k8s/worker.yaml`). Adjust `replicas` (or run `kubectl scale deployment/goose-worker --replicas=<N>`) to resize the static pool. Follow the [rollout commands](../../docs/guide/cluster/operations-runbook.md) when upgrading. Both deployments need access to the built image.
 
 The worker checks the coordinator's `/readyz` endpoint from inside its Pod before registering. If the Service is still coming up, the startup command resolves its name again on each retry. It allows thirty retries one second apart, with a two-second timeout per request. Custom images need `/bin/sh` and `curl`, both included in the repository image.
 
@@ -89,7 +85,7 @@ Prometheus alerting rules (`deploy/observability/prometheus-alerts.yaml`), an im
 - **Workspace ConfigMap**: Edit `ConfigMap/goose-workspace` (`Goosefile`) to declare shared `secret` and `mount` blocks (for example, Iceberg REST catalogs using `env(...)` or `file(...)`) and send `SIGHUP` or roll the coordinator Deployment to apply changes.
 - **Separated Auth Secrets**: `coordinator.yaml` projects both `token` and `cluster-token` from `Secret/goose-auth` into `/etc/goose-auth` (`--token-file /etc/goose-auth/token` and `--cluster-token-file /etc/goose-auth/cluster-token`). `worker.yaml` projects **only** `cluster-token` (`--cluster-token-file /etc/goose-auth/cluster-token`) so worker pods never receive client credentials. To switch client auth from a single static token to scoped `[[auth.tokens]]`, `HS256` HMAC JWT, or `RS256`/`ES256` OIDC+JWKS, pass `--config /etc/goose/server.toml` or set `GOOSE_OIDC_*` / `GOOSE_HMAC_*` environment variables on `coordinator.yaml` while keeping `--cluster-token-file` unchanged.
 - **Resource budgets**: Each pod mounts a disk-backed 8 GiB ephemeral `/scratch` volume (prefer disk-backed `emptyDir` over `Memory`-medium `tmpfs` so operator spills do not consume container RAM). On a 4 GiB memory limit, goose shares a 2,048 MiB (50%) container envelope across 4 query slots by default (512 MiB per slot, or up to 2,048 MiB when `--memory-limit` is set explicitly) alongside cgroup-derived worker shuffle inbox sizing (15% of container memory, ~614 MiB).
-- **Autoscaling with KEDA**: `coordinator.yaml` runs `--provisioner manual` and exposes `desired_workers` at `GET /api/v1/cluster/autoscaler` (requiring a `cluster:admin` Bearer token). The included `TriggerAuthentication` reads the client token from `Secret/goose-auth` when you apply `deploy/k8s/keda-scaledobject.yaml`. You can also switch to `--provisioner webhook --provisioner-webhook <URL>` for a custom autoscaler.
+- **Static Worker Pool**: Scale `Deployment/goose-worker` directly with `kubectl scale` or by editing `spec.replicas` in `deploy/k8s/worker.yaml`. The coordinator dispatches across all currently healthy registered workers without provisioning waits.
 
 ## Authentication, TLS & Session Confinement
 

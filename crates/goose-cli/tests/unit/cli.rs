@@ -136,8 +136,6 @@ fn positional_sql_and_warehouse_flags_parse() {
         "serve",
         "s3://my-bucket/lake",
         "--auto-compact",
-        "--provisioner",
-        "manual",
         "--scale-out-threshold",
         "64MiB",
     ])
@@ -146,7 +144,6 @@ fn positional_sql_and_warehouse_flags_parse() {
         Command::Serve(args) => {
             assert_eq!(args.catalog.as_deref(), Some("s3://my-bucket/lake"));
             assert!(args.auto_compact);
-            assert_eq!(args.provisioner, Some(ProvisionerKind::Manual));
             assert_eq!(args.scale_out_threshold, Some(ByteSize(64 << 20)));
         }
         other => panic!("expected Serve command, got {other:?}"),
@@ -223,8 +220,6 @@ fn serve_parses_workspace_profile_flag() {
         "1000ms",
         "--idle-exit",
         "30s",
-        "--idle-ttl-secs",
-        "24h",
     ])
     .unwrap();
     let Command::Serve(dur_args) = dur.command else {
@@ -241,11 +236,9 @@ fn serve_parses_workspace_profile_flag() {
         Some(1_000)
     );
     assert_eq!(dur_args.idle_exit.map(|d| d.as_secs()), Some(30));
-    assert_eq!(dur_args.idle_ttl_secs.map(|d| d.as_secs()), Some(86_400));
 
     // Sub-second values must be rejected rather than silently truncated to 0 seconds.
     for flag in [
-        "--idle-ttl-secs",
         "--default-timeout-secs",
         "--drain-timeout-secs",
         "--idle-exit",

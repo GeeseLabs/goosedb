@@ -427,9 +427,8 @@ impl ControlPlane {
             let need = demand.cold;
             goose_io::execution_log::event("pool_demand", || {
                 serde_json::json!({
-                    "job_id":job_id,"needed_workers":need,"needed_workers_source":"cold_pool_estimate",
-                    "estimated_scan_bytes":bytes,"estimated_memory_bytes":demand.estimated_memory_bytes,
-                    "max_workers":pool.cfg.max_workers
+                    "job_id":job_id,"needed_workers":need,"needed_workers_source":"static_pool_estimate",
+                    "estimated_scan_bytes":bytes,"estimated_memory_bytes":demand.estimated_memory_bytes
                 })
             });
             if need == 0 {
@@ -437,9 +436,7 @@ impl ControlPlane {
                     ExecutionDispatch::FixedWorkers {
                         addrs: &[],
                         oom_retry: false,
-                        reason: if pool.cfg.max_workers == 0 {
-                            "workers_disabled"
-                        } else if bytes < pool.cfg.scale_out_threshold_bytes {
+                        reason: if bytes < pool.cfg.scale_out_threshold_bytes {
                             "below_threshold"
                         } else {
                             "local_only"
@@ -451,20 +448,13 @@ impl ControlPlane {
                 );
             }
             let warm_count = self.cluster.healthy_workers().len();
-            // The last warm worker can leave between planning and admission.
+            // The last worker can leave between planning and admission.
             if warm_count == 0 && pool.cfg.runs_locally_when_cold(bytes) {
-                if pool.cfg.prewarm_enabled {
-                    pool.record_prewarm(need);
-                }
                 return attempt(
                     ExecutionDispatch::FixedWorkers {
                         addrs: &[],
                         oom_retry: false,
-                        reason: if pool.cfg.prewarm_enabled {
-                            "cold_prewarm"
-                        } else {
-                            "local_only"
-                        },
+                        reason: "local_only",
                     },
                     Some(prepared),
                     prechecked_cache,
@@ -506,25 +496,13 @@ impl ControlPlane {
                         },
                     )? {
                         pool::AcquireOutcome::Leased(lease) => (Some(lease), "pool_lease"),
-                        pool::AcquireOutcome::TimedOut
-                            if pool.cfg.local_fallback_on_timeout
-                                && !pool.cfg.requires_workers(bytes) =>
-                        {
-                            if pool.cfg.auto_provision {
-                                let ctx = if is_retry { " during retry" } else { "" };
-                                log::warn!(
-                                    "Worker provisioning timed out{ctx} for query {job_id}; falling back to local execution"
-                                );
-                                (None, "provision_timeout")
-                            } else {
-                                (None, "local_only")
-                            }
+                        pool::AcquireOutcome::NoWorkers if !pool.cfg.requires_workers(bytes) => {
+                            (None, "local_only")
                         }
-                        pool::AcquireOutcome::TimedOut => {
-                            exn::bail!(ControlError::transport(format!(
-                                "Worker provisioning timed out after {}s waiting for {req_need} worker(s) via {}. Check pool capacity and worker registration",
-                                pool.cfg.provision_timeout_secs, pool.name
-                            )))
+                        pool::AcquireOutcome::NoWorkers => {
+                            exn::bail!(ControlError::transport(
+                                "Query requires remote workers (estimated scan exceeds max_local_scan_bytes) but no healthy workers are registered"
+                            ))
                         }
                     },
                 };
@@ -565,6 +543,7 @@ impl ControlPlane {
                 if !can_retry() {
                     return result;
                 }
+                let available_workers = self.cluster.healthy_workers().len();
                 if let Some(next) = retry_workers(
                     &pool.cfg,
                     read_only,
@@ -575,6 +554,7 @@ impl ControlPlane {
                     } else {
                         need
                     },
+                    available_workers,
                     err.code,
                 ) {
                     goose_io::execution_log::event("job_recovery", || {
@@ -1570,11 +1550,7 @@ impl ControlPlane {
             let capacity = match dispatch {
                 ExecutionDispatch::FixedWorkers { .. } => initial.len(),
                 _ if initial.len() == 1 => 1,
-                _ => self
-                    .cluster
-                    .pool
-                    .get()
-                    .map_or(usize::MAX, |p| p.cfg.max_workers),
+                _ => usize::MAX,
             };
             let raw_output = if track_job
                 && explain_mode.is_none()
@@ -1815,6 +1791,7 @@ fn retry_workers(
     chosen_route: RoutingMode,
     retry_admission: bool,
     need: usize,
+    available: usize,
     code: ErrorCode,
 ) -> Option<usize> {
     if retry_admission && read_only && code == ErrorCode::Transport {
@@ -1823,6 +1800,7 @@ fn retry_workers(
     cfg.retry(
         read_only && chosen_route == RoutingMode::DistributedCluster,
         need,
+        available,
         code,
     )
 }

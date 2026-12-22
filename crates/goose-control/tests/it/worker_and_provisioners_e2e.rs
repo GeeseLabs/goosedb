@@ -12,26 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! TCP workers, distributed shuffle, diskless execution, and worker provisioning.
+//! TCP workers, distributed shuffle, and diskless execution.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::Mutex;
 
-use asyncband::shutdown as async_shutdown;
 use goose_control::BearerToken;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::JobOptions;
 use goose_control::MemoryJobStore;
-use goose_control::PoolWorker;
-use goose_control::ProvisioningPlan;
 use goose_control::RoutingMode;
-use goose_control::WebhookProvisioner;
-use goose_control::WorkerLifecycleState;
-use goose_control::WorkerProvisioner;
 use goose_exec::ShuffleMode;
 use goose_io::StreamingParquetWriter;
 use goose_io::credentials::StorageCredentials;
@@ -41,9 +34,6 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use serde_json::Value;
 use serde_json::json;
-use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
 
 use crate::common;
 use crate::common::mock_s3::MockS3Server;
@@ -447,149 +437,6 @@ async fn zero_local_disk_read_only_root_remote_ctas_compact_and_async_spill_e2e(
     http_server.stop().await;
     s3_shutdown.request_shutdown();
     let _ = s3_handle.await;
-}
-#[derive(Debug, Clone)]
-struct CapturedHttpRequest {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-    body: Value,
-}
-
-async fn start_capture_http_server(
-    captured: Arc<Mutex<Vec<CapturedHttpRequest>>>,
-) -> (
-    SocketAddr,
-    async_shutdown::Shutdown,
-    tokio::task::JoinHandle<()>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (shutdown, guard) = async_shutdown::new();
-    let rx = guard.watch();
-
-    let handle = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = rx.shutdown_requested() => break,
-                Ok((mut sock, _)) = listener.accept() => {
-                    let cap = Arc::clone(&captured);
-                    tokio::spawn(async move {
-                        let mut buf = Vec::with_capacity(4096);
-                        let mut tmp = [0u8; 4096];
-                        let header_end = loop {
-                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                break pos;
-                            }
-                            match sock.read(&mut tmp).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                            }
-                        };
-                        let hdr = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-                        let mut lines = hdr.split("\r\n");
-                        let req_line = lines.next().unwrap_or("");
-                        let mut parts = req_line.split_whitespace();
-                        let method = parts.next().unwrap_or("").to_owned();
-                        let path = parts.next().unwrap_or("/").to_owned();
-                        let mut headers = HashMap::new();
-                        for line in lines {
-                            if let Some((k, v)) = line.split_once(':') {
-                                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
-                            }
-                        }
-                        let len = headers
-                            .get("content-length")
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .unwrap_or(0);
-                        let body_start = header_end + 4;
-                        while buf.len() < body_start + len {
-                            match sock.read(&mut tmp).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                            }
-                        }
-                        let body: Value = serde_json::from_slice(&buf[body_start..body_start + len])
-                            .unwrap_or(Value::Null);
-                        cap.lock().unwrap().push(CapturedHttpRequest {
-                            method,
-                            path,
-                            headers,
-                            body,
-                        });
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                    });
-                }
-            }
-        }
-    });
-    (addr, shutdown, handle)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn manual_and_authenticated_webhook_provisioners() {
-    let plan = ProvisioningPlan {
-        coordinator_id: "coord-42".into(),
-        desired_workers: 2,
-        min_workers: 0,
-        max_workers: 8,
-        workers: vec![PoolWorker {
-            worker_id: "goose-worker-7c9f-abc".into(),
-            generation: 7,
-            state: WorkerLifecycleState::Draining,
-            releasable: true,
-        }],
-        coordinator_http_url: Some("http://goose-coordinator:8080".into()),
-        shuffle_uri: Some("s3://worker-bucket/_goose_shuffle".into()),
-    };
-
-    goose_control::ManualProvisioner
-        .reconcile(&plan)
-        .await
-        .unwrap();
-    let wh_reqs = Arc::new(Mutex::new(Vec::new()));
-    let (wh_addr, wh_shutdown, wh_handle) = start_capture_http_server(Arc::clone(&wh_reqs)).await;
-    let webhook = WebhookProvisioner::with_token(
-        format!("http://{wh_addr}/reconcile"),
-        Some("webhook-secret-42".into()),
-    );
-    assert_eq!(webhook.name(), "webhook");
-    webhook.reconcile(&plan).await.expect("webhook reconcile");
-
-    let wh_recorded = wh_reqs.lock().unwrap().clone();
-    assert_eq!(wh_recorded.len(), 1);
-    assert_eq!(wh_recorded[0].method, "POST");
-    assert_eq!(wh_recorded[0].path, "/reconcile");
-    assert_eq!(
-        wh_recorded[0]
-            .headers
-            .get("authorization")
-            .map(String::as_str),
-        Some("Bearer webhook-secret-42")
-    );
-    assert_eq!(wh_recorded[0].body["coordinator_id"], json!("coord-42"));
-    assert_eq!(wh_recorded[0].body["desired_workers"], json!(2));
-    assert_eq!(
-        wh_recorded[0].body["workers"],
-        json!([{
-            "worker_id": "goose-worker-7c9f-abc",
-            "generation": "7",
-            "state": "Draining",
-            "releasable": true
-        }])
-    );
-    assert_eq!(
-        wh_recorded[0].body["coordinator_http_url"],
-        json!("http://goose-coordinator:8080")
-    );
-    assert_eq!(
-        wh_recorded[0].body["shuffle_uri"],
-        json!("s3://worker-bucket/_goose_shuffle")
-    );
-
-    wh_shutdown.request_shutdown();
-    let _ = wh_handle.await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

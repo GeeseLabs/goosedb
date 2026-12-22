@@ -112,4 +112,4 @@ goose job --connect http://127.0.0.1:8080 result "$job_id" --format jsonl
 - 在服务端 [Goosefile](../reference/workspace-dsl.md) 挂载实际的 Iceberg 或对象存储目录，并授权读取。只有当表名和列名匹配时，示例 SQL 才能原样复用。客户端的本地文件不会自动上传。
 - 在客户端配置 [HTTPS 和访问令牌](./cluster/security-and-deployment.md)。`Goosefile` 中可为远端目录绑定 `[auth.<name>]`（`type = "bearer"` 或 `type = "oauth2"`）；Python 可将已认证的远端连接传给 [`compute`](./embed/python.md)；个人 CLI 别名可在 `[connection.<name>]` 下配置 `token_file`。
 - 一条远端只读语句只能使用同一个计算目标。混用本地表、不同远端或向远端挂载写入时，客户端会拒绝请求。要与本地数据关联，先像上面一样明确取回所需的行。
-- 要验证 Worker 是否真的启动，回到仓库根目录运行 `python3 scripts/verify-provisioning.py`。这个[本机扩缩容测试](./cluster/coordinator-and-workers.md)使用独立的临时服务，验证 Worker 从零增加到两个，再回到零。
+- 要在本地 1 个 Coordinator + 2 个 Worker 的静态集群上验证同一条 SQL，请运行 `./deploy/demos/local-to-cluster.sh` 或参阅 [Coordinator 与无状态 Worker](./cluster/coordinator-and-workers.md)。

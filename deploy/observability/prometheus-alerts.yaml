@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Prometheus alerting rules for Goose coordinator and elastic worker pools.
+# Prometheus alerting rules for Goose coordinator and static worker pools.
 # Every metric name matches GET /metrics emitted by `goose serve`.
 
 apiVersion: monitoring.coreos.com/v1
@@ -44,18 +44,9 @@ spec:
             summary: "Goose coordinator stuck in draining state ({{ $labels.instance }})"
             description: "Coordinator {{ $labels.instance }} has been draining for >2 minutes (default --drain-timeout-secs is 25s). Check long-running queries or pod termination hooks."
 
-    - name: goose.elasticity
+    - name: goose.cluster
       interval: 15s
       rules:
-        - alert: GooseWorkerProvisioningStuck
-          expr: (goose_desired_workers > goose_healthy_workers) and (goose_provisioning_jobs > 0)
-          for: 3m
-          labels:
-            severity: warning
-          annotations:
-            summary: "Goose workers failing to join ({{ $labels.instance }})"
-            description: "Desired workers ({{ $value }}) exceeds healthy workers while jobs remain in PROVISIONING for >3 minutes. Check KEDA/webhook scaler, cluster token, worker POD_IP advertisement, and NetworkPolicy port 9001."
-
         - alert: GooseAllWorkersDraining
           expr: goose_healthy_workers == 0 and goose_draining_workers > 0 and goose_active_queries > 0
           for: 2m
@@ -72,7 +63,7 @@ spec:
             severity: warning
           annotations:
             summary: "Sustained Goose query queue backlog ({{ $labels.instance }})"
-            description: "Queries have been queued for >5 minutes. Inspect Cluster worker capacity, --max-workers, and per-tenant concurrency limits."
+            description: "Queries have been queued for >5 minutes. Inspect static cluster worker capacity and per-tenant concurrency limits."
 
     - name: goose.io_and_cache
       interval: 30s

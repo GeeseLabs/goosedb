@@ -78,7 +78,6 @@ export const sidebarZh: DefaultTheme.Sidebar = {
       text: '集群运维',
       items: [
         { text: 'Coordinator 与无状态 Worker', link: '/zh/guide/cluster/coordinator-and-workers' },
-        { text: '接入弹性算力服务', link: '/zh/guide/cluster/provisioning' },
         { text: '安全与多租户部署', link: '/zh/guide/cluster/security-and-deployment' },
         { text: '集群运维手册', link: '/zh/guide/cluster/operations-runbook' },
       ],

@@ -117,7 +117,7 @@ List recommended physical Flock profiles (`dev`, `small`, `medium`, `large`) alo
 
 ```sh
 goose flock profiles
-goose flock profiles --profile dev --max-workers 1 --format json
+goose flock profiles --profile dev --workers 1 --format json
 goose flock up analytics --profile dev --idle-exit 5m --format json
 goose --connect flock://analytics "SELECT 42"
 ```
@@ -147,12 +147,8 @@ An offline `goose workspace check` validates a trusted file by default. Local SQ
 | `--auto-compact` | — | `[server].auto_compact` | `false` | Enable background maintenance checks on writable mounts. |
 | `--drain-timeout-secs <DURATION>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `[server].drain_timeout` | `25s` | Grace window for in-flight jobs on `SIGTERM`. |
 | `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT_SECS` | `[server].idle_exit` | none | Exit cleanly after being idle with zero active jobs for this duration. |
-| `--provisioner <KIND>` | `GOOSE_PROVISIONER` | `[pool].provisioner` | `manual` | Worker scaling backend (`manual` or `webhook`). |
-| `--no-prewarm` | — | — | `false` | Suppress speculative worker starts for cold queries that execute on the coordinator. Sized local Flocks enable this flag. |
-| `--min-workers <N>` / `--max-workers <N>` | `GOOSE_MIN_WORKERS` / `GOOSE_MAX_WORKERS` | `[pool].min_workers` / `max_workers` | `0` / `16` | Desired worker pool bounds for autoscaling. |
-| `--idle-ttl-secs <DURATION>` | `GOOSE_IDLE_TTL_SECS` | `[pool].idle_ttl` | `120s` | Worker idle TTL before scale-in drain recommendation. |
-| `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | `[pool].max_local_scan` | Unset | Require a worker lease when the estimated scan exceeds this size, including on cold pools and after provisioning timeouts. |
-| `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` | Estimated scan bytes above which queries fan out across workers. |
+| `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | `[pool].max_local_scan` | Unset | Require a remote worker lease when the estimated scan exceeds this size. |
+| `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` | Estimated scan bytes above which queries fan out across healthy workers. |
 
 `goose serve` also accepts `--config` (`GOOSE_SERVER_CONFIG`), `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-*`.
 
@@ -205,8 +201,8 @@ goose perf export ./capture-dir --out report.html [--no-sql]
 | `goose job preview <REF>` | `--limit <N>`, `--offset <N>`, `--format <FMT>`, `--coordinator-id` | Fetches a bounded page of a retained job result without downloading the full table (`--format json` includes `offset`, `limit`, `returned_rows`, `total_job_rows`, and `has_more`). |
 | `goose job sql <REF> <SQL>` | `--alias <NAME>` (default `prior`), `--format <FMT>`, `--coordinator-id` | Runs a read query on the job's coordinator with the retained result bound as `prior`. |
 | `goose job fetch <REF>` | `--cache-dir`, `--cache-disk`, `--coordinator-id` | Downloads the retained result into `<cache_dir>/jobs/<state_id>/<job_id>.goose` and prints `{job_id, ref, path, cached}`. Results larger than `--cache-disk` are refused. |
-| `goose flock profiles` | `--profile`, `--threads`, `--memory-limit`, `--min-workers`, `--max-workers`, `--format <table\|json>` | Lists recommended physical Flock profiles and checks local host capacity without starting compute. |
-| `goose flock up <NAME>` | `--profile`, `--threads`, `--memory-limit`, `--min-workers`, `--max-workers`, `--idle-exit <DURATION>`, `-w <FILE>`, `--format <table\|json>` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_STATE_HOME/goose/flocks`, fallback `~/.local/state/goose/flocks`; auto-exits on idle unless `--idle-exit 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
+| `goose flock profiles` | `--profile`, `--threads`, `--memory-limit`, `--workers`, `--format <table\|json>` | Lists recommended physical Flock profiles and checks local host capacity without starting compute. |
+| `goose flock up <NAME>` | `--profile`, `--threads`, `--memory-limit`, `--workers`, `--idle-exit <DURATION>`, `-w <FILE>`, `--format <table\|json>` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_STATE_HOME/goose/flocks`, fallback `~/.local/state/goose/flocks`; auto-exits on idle unless `--idle-exit 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
 | `goose flock ls` | `--format <table\|json>` | Lists running shared local Flocks. |
 | `goose flock status <NAME>` | `--format <table\|json>` | Queries live coordinator and healthy worker counts for a local Flock. |
 | `goose flock down <NAME>` | `--format <table\|json>` | Drains and stops a running local Flock and cleans up its state directory. |
@@ -262,7 +258,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `history_file`, `history_size`, `color` |
 | `[server]` | `http`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
 | `[auth]` | `token_file`, `cluster_token_file`, `tokens` (`quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
-| `[pool]` | `provisioner`, `min_workers`, `max_workers`, `idle_ttl`, `scale_out_threshold`, `max_local_scan`, `provisioner_webhook`, `provisioner_webhook_token` |
+| `[pool]` | `scale_out_threshold`, `max_local_scan` |
 
 ## Output Formats & Exit Codes
 

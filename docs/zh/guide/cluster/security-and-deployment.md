@@ -83,7 +83,7 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 | `workspace:override` | 提交作业或校验工作区时提供非空的 `workspace` |
 | `notebook:read` | 列出、读取笔记本并检查数据源版本 |
 | `notebook:write` | 保存和删除笔记本 |
-| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/cluster/autoscaler`、`/api/v1/workers/{id}`（查看槽位或排空）、`POST /api/v1/cluster/reload`、跨调用方查看和取消作业以及 `X-Goose-Tenant` 请求头 |
+| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/workers/{id}`（查看槽位或排空）、`POST /api/v1/cluster/reload`、跨调用方查看和取消作业以及 `X-Goose-Tenant` 请求头 |
 
 写入语句读取源表时还需 `query:read`。校验空工作区可使用查询权限或工作区覆盖权限。`--read-only` 禁止 SQL 写入、非空工作区覆盖和笔记本修改。
 
@@ -147,6 +147,6 @@ kubectl apply -f deploy/k8s/coordinator.yaml
 kubectl apply -f deploy/k8s/worker.yaml
 ```
 
-`coordinator.yaml` 同时挂载 `token` 与 `cluster-token`，而 `worker.yaml` 仅挂载 `cluster-token`。默认 `--provisioner manual` 可直接配合 KEDA（拉取 `GET /api/v1/cluster/autoscaler` 并应用 `deploy/k8s/keda-scaledobject.yaml`）实现按需扩缩容。
+`coordinator.yaml` 同时挂载 `token` 与 `cluster-token`，而 `worker.yaml` 仅挂载 `cluster-token` 并以固定静态池（`replicas: 2`）运行。
 
 在 `4Gi` 内存限额的 Pod 中，省略 `--memory-limit` 时并发阶段共享 `2048MiB` 的内存池。请为 `--scratch-dir /scratch` 挂载基于本地磁盘的 `emptyDir`（如 `8Gi`）而非 `Memory` 介质的 `tmpfs`，避免溢写文件挤占容器内存限额。

@@ -24,7 +24,6 @@ use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::JobRequest;
 use goose_control::JobState;
-use goose_control::ManualProvisioner;
 use goose_control::PoolConfig;
 use goose_control::ResultCacheConfig;
 use goose_control::pool::WarmAdmission;
@@ -479,19 +478,11 @@ async fn result_cache_accelerates_job_submissions() {
 fn table_affinity_rendezvous_selection_pins_subcluster_and_overflows_under_load() {
     let cluster = Arc::new(ClusterState::new(1));
     let cfg = PoolConfig {
-        max_workers: 8,
         slots_per_worker: 4,
         scale_out_threshold_bytes: 1,
-        cold_scale_out_threshold_bytes: 1,
         ..Default::default()
     };
-    let guard = cluster
-        .start_pool(
-            cfg,
-            "http://127.0.0.1:0".into(),
-            Box::new(ManualProvisioner),
-        )
-        .unwrap();
+    let guard = cluster.start_pool(cfg).unwrap();
     let pool = guard.pool_for_test();
     for i in 0..8 {
         register_test_worker(
@@ -597,21 +588,12 @@ fn memory_aware_admission_queues_heavy_queries_and_prevents_oversubscription() {
     const MIB: u64 = 1024 * 1024;
     let cluster = Arc::new(ClusterState::new(1));
     let cfg = PoolConfig {
-        max_workers: 2,
         slots_per_worker: 4,
         scale_out_threshold_bytes: 1,
-        cold_scale_out_threshold_bytes: 1,
         default_worker_memory_bytes: Some(100 * MIB),
-        provision_timeout_secs: 1,
         ..Default::default()
     };
-    let guard = cluster
-        .start_pool(
-            cfg,
-            "http://127.0.0.1:0".into(),
-            Box::new(ManualProvisioner),
-        )
-        .unwrap();
+    let guard = cluster.start_pool(cfg).unwrap();
     let pool = guard.pool_for_test();
     register_test_worker(&cluster, "w0", "127.0.0.1:19100", Some(100 * MIB));
     register_test_worker(&cluster, "w1", "127.0.0.1:19101", Some(100 * MIB));
@@ -774,40 +756,50 @@ fn result_cache_discards_stale_admission_hint_when_catalog_mutates_while_queued(
         .register_parquet("race_t", vec![v1_pq.clone()])
         .unwrap();
 
-    // Start a pool with 0 workers and a 1s provision timeout falling back locally so the
-    // query pauses between admission_plan (snapshot S1) and attempt execution (snapshot S2).
-    let _guard = control
+    // Start a static pool with 1 single-slot worker and hold its slot so the query pauses
+    // between admission_plan (snapshot S1) and execution (snapshot S2).
+    let mut worker = goose_exec::WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        goose_exec::ExecutionConfig::default().with_num_drivers(1),
+        goose_io::io_storage_provider(),
+    )
+    .unwrap();
+    control
+        .register_worker("w0".into(), worker.addr(), None, 1)
+        .unwrap();
+    let guard = control
         .cluster
-        .start_pool(
-            PoolConfig {
-                min_workers: 0,
-                max_workers: 2,
-                scale_out_threshold_bytes: 1,
-                cold_scale_out_threshold_bytes: 1,
-                target_bytes_per_worker: 1,
-                provision_timeout_secs: 1,
-                local_fallback_on_timeout: true,
-                prewarm_enabled: false,
-                ..Default::default()
-            },
-            "http://127.0.0.1:0".into(),
-            Box::new(ManualProvisioner),
-        )
+        .start_pool(PoolConfig {
+            slots_per_worker: 1,
+            scale_out_threshold_bytes: 1,
+            target_bytes_per_worker: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let held = guard
+        .pool_for_test()
+        .acquire(&control.cluster, "hold_slot", 1, 1, None, |_| Ok(()))
         .unwrap();
 
     let sql = "SELECT SUM(v) AS total FROM race_t";
     let control_bg = control.clone();
     let handle = std::thread::spawn(move || control_bg.execute_sql(sql, Some(10)).unwrap());
 
-    // Wait briefly so the worker thread finishes admission_plan on S1 and waits in the pool.
-    std::thread::sleep(Duration::from_millis(250));
+    // Wait until the worker thread finishes admission_plan on S1 and queues in the pool.
+    let deadline = fastant::Instant::now() + Duration::from_secs(5);
+    while control.cluster.cluster_metrics().queued_jobs == 0 {
+        assert!(fastant::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     control
         .catalog
         .register_parquet("race_t", vec![v2_pq.clone()])
         .unwrap();
+    drop(held);
 
     let res = handle.join().unwrap();
     assert_eq!(res.rows, vec![vec![json!(999)]]);
+    worker.stop();
 
     // Switching back to S1 must NOT read a poisoned S2 result from Key(S1).
     control
@@ -1239,29 +1231,18 @@ fn result_cache_bypasses_nondeterministic_subqueries_and_handles_directory_sourc
 }
 
 #[test]
-fn partial_grant_recalculates_memory_to_fixed_point_and_demand_uses_worker_budget() {
+fn partial_grant_recalculates_memory_to_fixed_point_and_queues_on_worker_budget() {
     const MIB: u64 = 1024 * 1024;
 
-    // 1. P1-1: Partial grant shrinks candidate set and recalculates per-worker memory to fixed
-    //    point.
+    // 1. Partial grant shrinks candidate set and recalculates per-worker memory to fixed point.
     let cluster = Arc::new(ClusterState::new(1));
     let cfg = PoolConfig {
-        max_workers: 4,
         slots_per_worker: 4,
         scale_out_threshold_bytes: 1,
-        cold_scale_out_threshold_bytes: 1,
         default_worker_memory_bytes: Some(100 * MIB),
-        provision_grace_secs: 0,
-        provision_timeout_secs: 2,
         ..Default::default()
     };
-    let guard = cluster
-        .start_pool(
-            cfg,
-            "http://127.0.0.1:0".into(),
-            Box::new(ManualProvisioner),
-        )
-        .unwrap();
+    let guard = cluster.start_pool(cfg).unwrap();
     let pool = guard.pool_for_test();
     register_test_worker(&cluster, "w0", "127.0.0.1:19200", Some(100 * MIB));
     register_test_worker(&cluster, "w1", "127.0.0.1:19201", Some(100 * MIB));
@@ -1284,9 +1265,9 @@ fn partial_grant_recalculates_memory_to_fixed_point_and_demand_uses_worker_budge
     assert_eq!(pool.worker_reserved_memory(&held_id), 45 * MIB);
 
     // Request need=4 workers with 180 MiB total:
-    //   free = 3 workers (100, 100, 55 free) -> initial partial_mem = 60 MiB drops the 55-free
-    // worker   -> shrinks to 2 workers -> fixed-point recalculates partial_mem = 90 MiB/worker
-    // (not 60 MiB!).
+    //   free = 3 workers (100, 100, 55 free) -> effective_need=3 -> initial req_mem = 60 MiB
+    //   drops the 55-free worker -> shrinks to 2 workers -> fixed-point recalculates
+    //   partial_mem = 90 MiB/worker (not 60 MiB!).
     let partial = pool
         .acquire_with_demand(
             &cluster,
@@ -1311,26 +1292,15 @@ fn partial_grant_recalculates_memory_to_fixed_point_and_demand_uses_worker_budge
     }
     drop((partial, hold_w2));
 
-    // 2. P1-2: State::demand derives memory scale-out from worker-advertised budget when default is
-    //    None.
+    // 2. Worker-advertised budget gates concurrent admission even when default is None.
     let cluster2 = Arc::new(ClusterState::new(1));
     let cfg2 = PoolConfig {
-        max_workers: 4,
         slots_per_worker: 4,
         scale_out_threshold_bytes: 1,
-        cold_scale_out_threshold_bytes: 1,
         default_worker_memory_bytes: None,
-        provision_grace_secs: 10,
-        provision_timeout_secs: 2,
         ..Default::default()
     };
-    let guard2 = cluster2
-        .start_pool(
-            cfg2,
-            "http://127.0.0.1:0".into(),
-            Box::new(ManualProvisioner),
-        )
-        .unwrap();
+    let guard2 = cluster2.start_pool(cfg2).unwrap();
     let pool2 = guard2.pool_for_test();
     register_test_worker(&cluster2, "m0", "127.0.0.1:19210", Some(100 * MIB));
 
@@ -1350,31 +1320,35 @@ fn partial_grant_recalculates_memory_to_fixed_point_and_demand_uses_worker_budge
 
     // Queue a second 80 MiB query while m0 only has 20 MiB left (total 160 MiB across 100 MiB
     // worker).
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let cancel_bg = Arc::clone(&cancel);
+    let (tx, rx) = std::sync::mpsc::channel();
     let pool2_bg = Arc::clone(pool2);
     let cluster2_bg = Arc::clone(&cluster2);
     let waiter = std::thread::spawn(move || {
-        let _ = pool2_bg.acquire_with_demand(
-            &cluster2_bg,
-            "m_pending",
-            1,
-            100 * MIB,
-            &[],
-            80 * MIB,
-            Some(&cancel_bg),
-            |_| Ok(()),
-        );
+        let lease = pool2_bg
+            .acquire_with_demand(
+                &cluster2_bg,
+                "m_pending",
+                1,
+                100 * MIB,
+                &[],
+                80 * MIB,
+                None,
+                |_| Ok(()),
+            )
+            .unwrap();
+        tx.send(lease.worker_ids()).unwrap();
     });
 
     std::thread::sleep(Duration::from_millis(120));
-    let metrics = pool2.metrics_for(&cluster2, &cluster2.list_workers());
-    assert!(
-        metrics.plan.desired_workers >= 2,
-        "memory-saturated pool with worker-advertised budget must scale desired_workers >= 2 even when default_worker_memory_bytes is None: {:?}",
-        metrics.plan
+    assert_eq!(
+        pool2.metrics().queued,
+        1,
+        "memory-saturated pool with worker-advertised budget must queue second query"
     );
-    cancel.store(true, Ordering::SeqCst);
     drop(active);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        vec!["m0".to_owned()]
+    );
     waiter.join().unwrap();
 }

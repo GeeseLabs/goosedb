@@ -12,14 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Local process adapter shared by Flocks and the standalone worker controller."""
+"""Local static worker process adapter for Python-managed Flocks."""
 
 import os
 from pathlib import Path
 import secrets
 import subprocess
-
-from .provisioning import Allocation
 
 
 def node_args(threads=None, memory_limit=None):
@@ -43,7 +41,7 @@ def stop(process):
 
 
 class LocalWorkers:
-    """Supervise only children launched by this process, one per pool slot."""
+    """Supervise a fixed set of local worker children launched by this process."""
 
     def __init__(self, binary, url, directory, cluster_token_file=None, *,
                  quiet=False, threads=None, memory_limit=None):
@@ -54,45 +52,32 @@ class LocalWorkers:
         self.quiet = quiet
         self.threads = threads
         self.memory_limit = memory_limit
-        self.children = {}
+        self.children = []
 
-    def inventory(self, coordinator_id):
-        for (owner, _), (allocation, child) in self.children.items():
-            if owner == coordinator_id:
-                if child.poll() is not None:
-                    raise RuntimeError(f"{allocation.worker_id} exited unexpectedly ({child.returncode})")
-                yield allocation
+    def start(self, count: int) -> None:
+        for _ in range(count):
+            worker_id = "local-" + secrets.token_hex(8)
+            args = [self.binary, "worker", "--id", worker_id, "--join", self.url,
+                    "--direct-bind", "127.0.0.1:0",
+                    "--scratch-dir", str(Path(self.directory) / "worker-scratch")]
+            limits = node_args(self.threads, self.memory_limit)
+            args.extend(limits if limits else ["--threads", "2"])
+            if self.cluster_token_file:
+                args.extend(["--cluster-token-file", self.cluster_token_file])
+            # Do not give workers the controller's client token or host credentials.
+            child = subprocess.Popen(args, cwd=self.directory, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL if self.quiet else None,
+                                     stderr=subprocess.DEVNULL if self.quiet else None,
+                                     start_new_session=os.name != "nt",
+                                     env={"HOME": str(self.directory), "PATH": os.defpath, "RUST_LOG": "warn"})
+            self.children.append((worker_id, child))
 
-    def ensure_worker(self, coordinator_id, slot):
-        key = coordinator_id, slot
-        if key in self.children:
-            return
-        worker_id = "local-" + secrets.token_hex(8)
-        args = [self.binary, "worker", "--id", worker_id, "--join", self.url,
-                "--direct-bind", "127.0.0.1:0", "--scratch-dir", str(Path(self.directory) / "worker-scratch")]
-        limits = node_args(self.threads, self.memory_limit)
-        args.extend(limits if limits else ["--threads", "2"])
-        if self.cluster_token_file:
-            args.extend(["--cluster-token-file", self.cluster_token_file])
-        # Do not give workers the controller's client token or host credentials.
-        child = subprocess.Popen(args, cwd=self.directory, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL if self.quiet else None,
-                                 stderr=subprocess.DEVNULL if self.quiet else None,
-                                 start_new_session=os.name != "nt",
-                                 env={"HOME": str(self.directory), "PATH": os.defpath, "RUST_LOG": "warn"})
-        self.children[key] = Allocation(slot, worker_id, str(child.pid)), child
+    def check_alive(self) -> None:
+        for worker_id, child in self.children:
+            if child.poll() is not None:
+                raise RuntimeError(f"{worker_id} exited unexpectedly ({child.returncode})")
 
-    def release_worker(self, coordinator_id, allocation, generation):
-        key = coordinator_id, allocation.slot
-        record = self.children.get(key)
-        if record is None or record[0] != allocation:
-            return
-        stop(record[1])
-        del self.children[key]
-        if record[1].returncode != 0:
-            raise RuntimeError(f"{allocation.worker_id} failed to drain cleanly")
-
-    def close(self):
-        for _, child in self.children.values():
+    def close(self) -> None:
+        for _, child in self.children:
             stop(child)
         self.children.clear()

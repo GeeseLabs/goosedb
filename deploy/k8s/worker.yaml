@@ -19,7 +19,7 @@ metadata:
   labels:
     app: goose-worker
 spec:
-  replicas: 0
+  replicas: 2
   selector:
     matchLabels:
       app: goose-worker
@@ -95,8 +95,6 @@ spec:
             - "/etc/goose-auth/cluster-token"
             - "--scratch-dir"
             - "/scratch"
-            - "--idle-exit"
-            - "120"
             - "--id"
             - "$(POD_NAME)"
           env:

@@ -32,7 +32,7 @@ if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
 
 import pygoose
 from pygoose import Flock, compute
-from pygoose.flock import LocalFlock, LocalProvisioner, NodeLimits
+from pygoose.flock import LocalFlock, LocalFlockBackend, NodeLimits
 
 
 class BindingTest(unittest.TestCase):
@@ -46,15 +46,15 @@ class BindingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             LocalFlock("invalid name")
         with self.assertRaises(ValueError):
-            LocalFlock("analytics", max_workers=-1)
+            LocalFlock("analytics", workers=-1)
 
-    def test_physical_resource_and_elasticity_arguments_are_validated(self):
+    def test_physical_resource_and_worker_arguments_are_validated(self):
         for threads, memory in [(0, "1GiB"), (True, "2GiB"), (1, "0"), (1, "infinite")]:
             with self.assertRaises(ValueError):
                 NodeLimits(threads, memory)
         for kwargs in (
-            dict(min_workers=2, max_workers=1),
-            dict(max_workers=True),
+            dict(workers=-1),
+            dict(workers=True),
             dict(idle_secs=-1),
             dict(profile=""),
         ):
@@ -69,14 +69,13 @@ class BindingTest(unittest.TestCase):
         provider = Mock()
         provider.resolve.return_value = NodeLimits(8, "32GiB")
         provider.start.return_value.coordinator_id = "original"
-        provider.start.return_value.workers = 0
-        with Flock("demo", profile="medium", min_workers=1, max_workers=3, provider=provider) as group:
+        provider.start.return_value.workers = 2
+        with Flock("demo", profile="medium", workers=2, provider=provider) as group:
             provider.resolve.assert_called_once_with(
                 profile="medium",
                 threads=None,
                 memory_limit=None,
-                min_workers=1,
-                max_workers=3,
+                workers=2,
             )
             self.assertEqual(group.describe().threads, 8)
             self.assertEqual(group.describe().memory_limit, "32GiB")
@@ -86,8 +85,7 @@ class BindingTest(unittest.TestCase):
             provider.start.assert_not_called()
             self.assertIs(group.acquire(), group.attach("original"))
             provider.start.assert_called_once_with(group.spec)
-            self.assertEqual(group.describe().min_workers, 1)
-            self.assertEqual(group.describe().max_workers, 3)
+            self.assertEqual(group.describe().workers, 2)
         provider.start.return_value.close.assert_called_once_with()
 
     def test_controller_failure_releases_the_original_group_only_once(self):
@@ -141,7 +139,7 @@ class LocalFlockTest(unittest.TestCase):
         cls.binary = os.environ.get("GOOSE_BIN", default)
 
     def test_unnamed_group_can_be_shared_by_object_only(self):
-        with Flock(threads=1, memory_limit="128MiB", provider=LocalProvisioner(binary=self.binary)) as group:
+        with Flock(threads=1, memory_limit="128MiB", provider=LocalFlockBackend(binary=self.binary)) as group:
             with self.assertRaisesRegex(pygoose.GooseError, "No compute binding"):
                 pygoose.connect(flock=group.name)
             with pygoose.connect(flock=group) as db:
@@ -150,7 +148,7 @@ class LocalFlockTest(unittest.TestCase):
         self.assertEqual(group.describe().state, "Closed")
 
     def test_local_capacity_profiles_and_read_only_connect(self):
-        provider = LocalProvisioner(binary=self.binary)
+        provider = LocalFlockBackend(binary=self.binary)
         available = compute.profiles(provider=provider)
         if "dev" in available:
             self.assertEqual(
@@ -158,14 +156,14 @@ class LocalFlockTest(unittest.TestCase):
                 NodeLimits(2, "2GiB"),
             )
         with self.assertRaisesRegex(ValueError, "exceeds local capacity"):
-            Flock(profile="large", max_workers=100000, provider=provider)
+            Flock(profile="large", workers=100000, provider=provider)
         with self.assertRaisesRegex(ValueError, "Unknown Flock profile"):
             Flock(profile="bad", provider=provider)
         with patch.dict(os.environ, GOOSE_BIN=str(self.binary)):
             with Flock(threads=1, memory_limit="256MiB") as pool:
                 with pygoose.connect(flock=pool, read_only=True) as db:
                     self.assertTrue(db.read_only)
-                    self.assertEqual(db.describe().max_workers, 0)
+                    self.assertEqual(db.describe().workers, 0)
                     self.assertEqual(db.describe().state, "Suspended")
                     with self.assertRaisesRegex(pygoose.GooseError, "No compute binding"):
                         pygoose.connect(flock=db.name)
@@ -209,14 +207,14 @@ class LocalFlockTest(unittest.TestCase):
                 self.assertEqual(joined, [("alpha", 10), ("beta", 20)])
 
     def test_workers_and_coordinator_get_the_same_physical_limits(self):
-        provider = LocalProvisioner(binary=self.binary, max_local_scan="4MiB")
+        provider = LocalFlockBackend(binary=self.binary, max_local_scan="4MiB")
         try:
-            provider.resolve(threads=1, memory_limit="512MiB", max_workers=1)
+            provider.resolve(threads=1, memory_limit="512MiB", workers=1)
         except ValueError as error:
             if "exceeds local capacity" in str(error):
                 self.skipTest(str(error))
             raise
-        with Flock("sized", threads=1, memory_limit="512MiB", min_workers=1, max_workers=1, provider=provider) as pool:
+        with Flock("sized", threads=1, memory_limit="512MiB", workers=1, provider=provider) as pool:
             with patch("subprocess.Popen", wraps=subprocess.Popen) as launched:
                 with pygoose.connect(flock=pool) as db:
                     job = db.submit("SELECT sum(x) FROM range(0, 2000000) t(x)")
@@ -224,15 +222,11 @@ class LocalFlockTest(unittest.TestCase):
                     self.assertEqual((job.routing_mode, job.needed_workers), ("DistributedCluster", 1))
                 commands = [call.args[0] for call in launched.call_args_list]
                 self.assertEqual([args[1] for args in commands], ["serve", "worker"])
-                self.assertIn("--no-prewarm", commands[0])
                 for args in commands:
                     self.assertEqual(args[args.index("--threads") + 1], "1")
                     self.assertEqual(args[args.index("--memory-limit") + 1], "512MiB")
             with pygoose.connect(flock="sized") as another:
                 self.assertEqual(another.describe().coordinator_id, job.reference["coordinator_id"])
-                deadline = time.monotonic() + 10
-                while another.describe().workers != 1 and time.monotonic() < deadline:
-                    time.sleep(0.05)
                 self.assertEqual(another.describe().workers, 1)
 
     def test_named_and_catalog_routes_share_one_read_only_coordinator(self):
@@ -267,7 +261,7 @@ class LocalFlockTest(unittest.TestCase):
                         direct.submit("DROP TABLE prod.region")
                     self.assertEqual(pool.status().coordinator_id, ref["coordinator_id"])
                     with self.assertRaisesRegex(pygoose.GooseError, "403"):
-                        pool.acquire().provisioning_plan()
+                        pool.acquire()._cluster_snapshot()
                 self.assertEqual(pool.status().state, "Running")
             self.assertEqual(pool.status().state, "Closed")
             with self.assertRaisesRegex(pygoose.GooseError, "No compute binding"):
@@ -288,7 +282,7 @@ class LocalFlockTest(unittest.TestCase):
             self.assertEqual(ids, {pool.status().coordinator_id})
 
     def test_worker_and_coordinator_idle_exit_invalidates_references(self):
-        with LocalFlock("analytics", binary=self.binary, idle_secs=1, max_workers=2,
+        with LocalFlock("analytics", binary=self.binary, idle_secs=1, workers=2,
                         max_local_scan="4MiB") as pool, pygoose.connect(flock="analytics") as db:
             job = db.submit("SELECT sum(x) FROM range(0, 34000000) t(x)")
             job.wait(30)

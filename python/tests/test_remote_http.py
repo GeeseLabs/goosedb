@@ -236,24 +236,6 @@ class RemoteHttpTest(unittest.TestCase):
                 self.assertNotIn("secret", str(error.exception))
         self.assertEqual(api.requests, [])
 
-    def test_provisioning_plan_binds_the_controller_to_one_coordinator(self):
-        body = {"coordinator_id": "sg-1", "desired_workers": 0, "min_workers": 0, "max_workers": 4,
-                "workers": [{"worker_id": "a", "generation": "18446744073709551615",
-                             "state": "Draining", "releasable": True}]}
-        api = self.serve(lambda h, _: send(h, 200, body, headers=[("X-Goose-Coordinator-Id", "sg-1")]))
-        with goose.connect(api.url + "/prefix", token="test") as db:
-            plan = db.provisioning_plan(coordinator_id="sg-1")
-            self.assertEqual(plan.workers[0].generation, "18446744073709551615")
-            verb, path, headers, payload = api.requests[0]
-            self.assertEqual((verb, path, payload), ("GET", "/prefix/api/v1/cluster/autoscaler", None))
-            self.assertEqual(headers["Authorization"], "Bearer test")
-            self.assertEqual(headers["X-Goose-Coordinator-Id"], "sg-1")
-            body["coordinator_id"] = "sg-2"
-            with self.assertRaisesRegex(goose.GooseError, "another coordinator"):
-                db.provisioning_plan(coordinator_id="sg-1")
-        with self.assertRaisesRegex(goose.GooseError, "closed"):
-            db.provisioning_plan()
-
     def test_routed_submission_projects_the_workspace_and_parameters(self):
         coordinator = self.serve(lambda h, _: send(h, 200, {
             "job_id": "job_7", "state": "SUCCEEDED", "coordinator_id": "sg-1"}))
@@ -407,7 +389,7 @@ class RemoteHttpTest(unittest.TestCase):
             if method != "POST":
                 self.assertEqual(headers["X-Goose-Coordinator-Id"], "c1")
 
-    def test_replacement_keeps_mutations_and_provisioning_pinned(self):
+    def test_replacement_keeps_mutations_pinned(self):
         record = {"job_id": "job_7", "state": "SUCCEEDED", "coordinator_id": "coord-A"}
         headers = [("X-Goose-Coordinator-Id", "coord-B")]
         api = self.serve(lambda h, _: send(h, 200, record, headers=headers))
@@ -418,8 +400,6 @@ class RemoteHttpTest(unittest.TestCase):
                 job.cancel()
             with self.assertRaisesRegex(goose.GooseError, "Coordinator changed"):
                 job.sql("SELECT * FROM prior")
-            with self.assertRaisesRegex(goose.GooseError, "Coordinator changed"):
-                db.provisioning_plan(coordinator_id="coord-A")
             record["job_id"] = "job_8"
             with self.assertRaisesRegex(goose.GooseError, "Unexpected job ID"):
                 job.progress()

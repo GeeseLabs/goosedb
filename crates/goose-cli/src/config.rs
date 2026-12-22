@@ -28,7 +28,6 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 
-use crate::cli::ProvisionerKind;
 use crate::cli::ShuffleCompressionArg;
 use crate::cli::ShuffleModeArg;
 use crate::cli::WorkerTransportArg;
@@ -492,23 +491,15 @@ pub struct CacheSection {
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct PoolSection {
-    pub provisioner: Option<ProvisionerKind>,
-    pub min_workers: Option<usize>,
-    pub max_workers: Option<usize>,
-    pub idle_ttl: Option<DurationSecs>,
     pub scale_out_threshold: Option<ByteSize>,
     pub max_local_scan: Option<ByteSize>,
-    pub provisioner_webhook: Option<String>,
-    #[serde(skip_serializing)]
-    pub provisioner_webhook_token: Option<String>,
 }
 
 impl std::fmt::Debug for PoolSection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolSection")
-            .field("provisioner", &(self.provisioner))
-            .field("min_workers", &(self.min_workers))
-            .field("max_workers", &(self.max_workers))
+            .field("scale_out_threshold", &(self.scale_out_threshold))
+            .field("max_local_scan", &(self.max_local_scan))
             .finish_non_exhaustive()
     }
 }
@@ -633,20 +624,6 @@ fn parse_env_int<T: std::str::FromStr>(key: &str) -> exn::Result<Option<T>, CliE
 
 pub fn parse_env_usize(key: &str) -> exn::Result<Option<usize>, CliError> {
     parse_env_int(key)
-}
-
-pub fn parse_env_provisioner(key: &str) -> exn::Result<Option<ProvisionerKind>, CliError> {
-    match non_empty_env(key) {
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "manual" => Ok(Some(ProvisionerKind::Manual)),
-            "webhook" => Ok(Some(ProvisionerKind::Webhook)),
-            _ => Err(CliError::invalid_arg(format!(
-                "Invalid {key} value '{raw}'; expected manual or webhook"
-            ))
-            .into()),
-        },
-        None => Ok(None),
-    }
 }
 
 pub fn resolve_bearer_credential(

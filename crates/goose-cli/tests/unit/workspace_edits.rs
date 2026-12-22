@@ -37,7 +37,7 @@ async fn only_successful_job_reads_can_cross_coordinators() {
             ("GET /api/v1/jobs/job_7/results ", "200 OK", "rows"),
             ("GET /api/v1/jobs/job_7/results ", "409 Conflict", "{}"),
             ("DELETE /api/v1/jobs/job_7 ", "200 OK", record),
-            ("GET /api/v1/cluster/autoscaler ", "200 OK", "{}"),
+            ("GET /api/v1/cluster ", "200 OK", "{}"),
             ("POST /api/v1/jobs ", "200 OK", record),
         ] {
             let (stream, _) = listener.accept().await.unwrap();
@@ -98,7 +98,7 @@ async fn only_successful_job_reads_can_cross_coordinators() {
     assert!(error.to_string().contains("Coordinator changed"));
     for (method, path, body) in [
         (Method::DELETE, "/api/v1/jobs/job_7", None),
-        (Method::GET, "/api/v1/cluster/autoscaler", None),
+        (Method::GET, "/api/v1/cluster", None),
         (
             Method::POST,
             "/api/v1/jobs",

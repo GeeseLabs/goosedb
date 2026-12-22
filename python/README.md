@@ -54,7 +54,7 @@ with pygoose.Flock("analytics", threads=2, memory_limit="2GiB") as pool:
         print(pool.describe())
 ```
 
-`threads` and `memory_limit` (or an optional recommended `profile` such as `"dev"` / `"small"`) set physical per-node limits; `min_workers` / `max_workers` (default `0`) and `idle_secs` control fixed vs elastic scaling. Clients never pass sizing options and can also join a CLI-managed Flock directly via `pygoose.connect(flock="analytics")`. Use `job.to_local(local_db, "summary", max_bytes=...)` to explicitly materialize a bounded remote result into an embedded `Database` for local joins.
+`threads` and `memory_limit` (or an optional recommended `profile` such as `"dev"` / `"small"`) set physical per-node limits; `workers` (default `0`) sets the static worker count and `idle_secs` sets the idle shutdown timeout. Clients never pass sizing options and can also join a CLI-managed Flock directly via `pygoose.connect(flock="analytics")`. Use `job.to_local(local_db, "summary", max_bytes=...)` to explicitly materialize a bounded remote result into an embedded `Database` for local joins.
 
 ## Local Database, `Goosefile` & Sessions
 

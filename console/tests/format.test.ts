@@ -81,5 +81,5 @@ test("non-finite floats and exact integers keep their values", () => {
 
 test("terminal job states are case-insensitive", () => {
   for (const state of ["SUCCEEDED", "failed", "Cancelled"]) assert.ok(isTerminalJobState(state));
-  for (const state of ["QUEUED", "RUNNING", "PROVISIONING", ""]) assert.ok(!isTerminalJobState(state));
+  for (const state of ["QUEUED", "RUNNING", ""]) assert.ok(!isTerminalJobState(state));
 });

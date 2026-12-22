@@ -32,15 +32,10 @@ fn snapshot(bytes: u64, total: Option<u64>) -> ExecutionProgressSnapshot {
 }
 
 #[test]
-fn cold_pool_reports_capacity_instead_of_read_throughput() {
+fn queued_pool_reports_capacity_instead_of_read_throughput() {
     let mut state = DisplayState::default();
     state.requested_workers = 2;
     let mut p = snapshot(0, None);
-    p.phase = "provisioning".into();
-    let line = state
-        .line(Duration::from_secs(3), &p, false, false, 70)
-        .unwrap();
-    assert!(line.contains("provisioning 2 workers"), "{line}");
     p.phase = "queued".into();
     let line = state
         .line(Duration::from_secs(4), &p, false, false, 70)

@@ -17,7 +17,6 @@ use std::str::FromStr;
 use api::cli::Cli;
 use api::cli::Command;
 use api::cli::OutputFormat;
-use api::cli::ProvisionerKind;
 use api::config::ByteSize;
 use api::config::ServerConfigFile;
 use clap::CommandFactory;
@@ -125,8 +124,25 @@ fn job_commands_require_url_safe_ids() {
 #[test]
 fn clap_command_tree_exposes_the_supported_subcommands() {
     assert!(api::cli::parse_cli_from(["goose", "mcp"]).is_err());
-    for kind in ["ecs", "k8s"] {
-        assert!(api::cli::parse_cli_from(["goose", "serve", "--provisioner", kind]).is_err());
+    for args in [
+        &["goose", "serve", "--provisioner", "manual"][..],
+        &[
+            "goose",
+            "serve",
+            "--provisioner-webhook",
+            "http://127.0.0.1:9/h",
+        ],
+        &["goose", "serve", "--min-workers", "1"],
+        &["goose", "serve", "--max-workers", "4"],
+        &["goose", "serve", "--idle-ttl-secs", "60"],
+        &["goose", "serve", "--no-prewarm"],
+        &["goose", "flock", "up", "demo", "--min-workers", "1"],
+        &["goose", "flock", "up", "demo", "--max-workers", "2"],
+    ] {
+        assert!(
+            api::cli::parse_cli_from(args.iter().copied()).is_err(),
+            "{args:?}"
+        );
     }
     let cmd = Cli::command();
     cmd.clone().debug_assert();
@@ -566,9 +582,6 @@ cache_memory = 134217728
 
 
 [pool]
-provisioner = "manual"
-min_workers = 1
-max_workers = 8
 scale_out_threshold = "32MiB"
 max_local_scan = "48MiB"
 "#,
@@ -621,7 +634,6 @@ max_local_scan = "48MiB"
         api::platform::resolve_cache_settings(&serve_args.cache, &file.cache, None).unwrap();
     assert_eq!(cache.cache_memory_bytes, 128 << 20);
     assert_eq!(cache.cache_l1_bytes, 16 << 20);
-    assert_eq!(resolved_serve.provisioner, ProvisionerKind::Manual);
 
     let worker_cli =
         Cli::try_parse_from(["goose", "worker", "--join", "http://127.0.0.1:8080"]).unwrap();
@@ -710,8 +722,6 @@ default_timeout = "5m"
 drain_timeout = "1000ms"
 idle_exit = "24h"
 max_cell_input = "64MiB"
-[pool]
-idle_ttl = "10m"
 [[auth.tokens]]
 subject = "alice"
 tenant = "default"
@@ -740,7 +750,6 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
         dur_file.server.max_cell_input.map(|s| s.as_u64()),
         Some(64 << 20)
     );
-    assert_eq!(dur_file.pool.idle_ttl.map(|d| d.as_secs()), Some(600));
     assert_eq!(
         dur_file.auth.tokens[0].quota.max_memory_bytes,
         Some(512 << 20)
@@ -750,15 +759,30 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
 
     // Sub-second values must be rejected in TOML and env vars rather than truncating to 0s.
     let subsec_toml = dir.join("subsec.toml");
-    std::fs::write(&subsec_toml, "[pool]\nidle_ttl = \"500ms\"\n").unwrap();
+    std::fs::write(&subsec_toml, "[server]\nidle_exit = \"500ms\"\n").unwrap();
     assert!(ServerConfigFile::load_from_path(&subsec_toml).is_err());
 
     let host_subsec = goose_ir::GlobalContext::isolated()
-        .env("GOOSE_IDLE_TTL_SECS", "500ms")
+        .env("GOOSE_IDLE_EXIT_SECS", "500ms")
         .build();
     let _subsec_ctx = host_subsec.enter();
     assert!(api::serve::resolve_serve_config(&serve_args, &file).is_err());
     drop(_subsec_ctx);
+
+    // Removed [pool] autoscaler keys are rejected by deny_unknown_fields.
+    for key in [
+        "provisioner = \"manual\"",
+        "min_workers = 1",
+        "max_workers = 4",
+        "idle_ttl = \"60s\"",
+    ] {
+        let bad_pool = dir.join("bad_pool.toml");
+        std::fs::write(&bad_pool, format!("[pool]\n{key}\n")).unwrap();
+        assert!(
+            ServerConfigFile::load_from_path(&bad_pool).is_err(),
+            "removed [pool] key should fail: {key}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1038,42 +1062,4 @@ fn serve_job_storage_resolves_cli_env_and_toml() {
     .unwrap();
     assert_eq!(cli.job_store_tier, Memory);
     assert_eq!(cli.state_uri.as_deref(), Some("s3://bucket/cli"));
-}
-
-#[test]
-fn serve_disables_auto_provision_by_default_and_enables_for_webhook() {
-    let base = goose_ir::GlobalContext::isolated().build();
-    let _base = base.enter();
-    let file = ServerConfigFile::default();
-
-    let default_cli = Cli::try_parse_from(["goose", "serve"]).unwrap();
-    let Command::Serve(default_args) = default_cli.command else {
-        panic!("expected serve");
-    };
-    let resolved_default = api::serve::resolve_serve_config(&default_args, &file).unwrap();
-    assert!(!resolved_default.pool.auto_provision);
-    assert!(!resolved_default.pool.prewarm_enabled);
-
-    let webhook_cli = Cli::try_parse_from([
-        "goose",
-        "serve",
-        "--provisioner",
-        "webhook",
-        "--provisioner-webhook",
-        "http://127.0.0.1:9999/hook",
-    ])
-    .unwrap();
-    let Command::Serve(webhook_args) = webhook_cli.command else {
-        panic!("expected serve");
-    };
-    let resolved_webhook = api::serve::resolve_serve_config(&webhook_args, &file).unwrap();
-    assert!(resolved_webhook.pool.auto_provision);
-    assert!(resolved_webhook.pool.prewarm_enabled);
-
-    let min_workers_cli = Cli::try_parse_from(["goose", "serve", "--min-workers", "1"]).unwrap();
-    let Command::Serve(min_workers_args) = min_workers_cli.command else {
-        panic!("expected serve");
-    };
-    let resolved_min_workers = api::serve::resolve_serve_config(&min_workers_args, &file).unwrap();
-    assert!(resolved_min_workers.pool.auto_provision);
 }

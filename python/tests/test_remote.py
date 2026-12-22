@@ -330,7 +330,7 @@ class RemoteTest(unittest.TestCase):
                 self.assertEqual(job.stage_execution_mode, "batch")
                 self.assertEqual(job.routing_mode, "LocalScaleUp")
                 self.assertEqual(job.routing_reason, "below_threshold")
-                self.assertEqual((job.needed_workers, job.pool_wait_ms, job.provisioning_ms), (0, 0, 0))
+                self.assertEqual((job.needed_workers, job.pool_wait_ms), (0, 0))
                 self.assertIn("LocalScaleUp", job._repr_html_())
                 self.assertGreaterEqual(job.wall_ms, 0)
                 self.assertGreaterEqual(job.queue_ms, 0)
@@ -594,7 +594,7 @@ class PlacementTest(unittest.TestCase):
             with goose.connect(workspace=workspace, compute={pool_url: pool}) as db:
                 self.assertEqual(db.resume(pool_url, **reference).preview().fetchall(), [(5,)])
                 with self.assertRaisesRegex(goose.GooseError, "403"):
-                    pool.acquire().provisioning_plan()
+                    pool.acquire()._cluster_snapshot()
                 token = "other-reader"
                 with self.assertRaisesRegex(goose.GooseError, "404"):
                     db.resume(pool_url, **reference)

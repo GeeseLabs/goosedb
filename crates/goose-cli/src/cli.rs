@@ -400,17 +400,14 @@ pub enum FlockCommand {
         /// Memory limit per node (e.g. 2GiB, 512MiB)
         #[arg(long, value_name = "SIZE")]
         memory_limit: Option<ByteSize>,
-        /// Minimum resident workers (default 0)
+        /// Number of static local workers (default 0)
         #[arg(long, default_value_t = 0)]
-        min_workers: usize,
-        /// Maximum workers for elastic scale-out (default 0)
-        #[arg(long, default_value_t = 0)]
-        max_workers: usize,
+        workers: usize,
         /// Output format (table or json)
         #[arg(long, value_enum)]
         format: Option<FlockOutputFormat>,
     },
-    /// Start a shared local Flock with physical resource limits and optional elastic idle shutdown
+    /// Start a shared local Flock with physical resource limits and optional idle shutdown
     Up {
         /// Lowercase Flock name (used with `--connect flock://<NAME>`)
         name: String,
@@ -423,12 +420,9 @@ pub enum FlockCommand {
         /// Memory limit per node (e.g. 2GiB, 512MiB; defaults to profile or unlimited)
         #[arg(long, value_name = "SIZE")]
         memory_limit: Option<ByteSize>,
-        /// Minimum resident workers (default 0; set equal to --max-workers for a fixed pool)
+        /// Number of static local workers (default 0: coordinator-only pool)
         #[arg(long, default_value_t = 0)]
-        min_workers: usize,
-        /// Maximum workers for local elastic scale-out (default 0: coordinator-only pool)
-        #[arg(long, default_value_t = 0)]
-        max_workers: usize,
+        workers: usize,
         /// Idle shutdown timeout (default 300s; e.g. 30s, 5m, or integer seconds; 0 disables idle
         /// auto-exit)
         #[arg(long, default_value = "300s", value_name = "DURATION")]
@@ -471,9 +465,7 @@ pub enum FlockCommand {
         #[arg(long)]
         memory_bytes: Option<usize>,
         #[arg(long)]
-        min_workers: usize,
-        #[arg(long)]
-        max_workers: usize,
+        workers: usize,
         #[arg(long)]
         idle_exit: u64,
         #[arg(long)]
@@ -593,13 +585,6 @@ impl From<ShuffleCompressionArg> for goose_exec::ShuffleWireCompression {
             ShuffleCompressionArg::Never => goose_exec::ShuffleWireCompression::Never,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProvisionerKind {
-    Manual,
-    Webhook,
 }
 
 #[derive(Debug, Default, Args)]
@@ -1136,32 +1121,6 @@ pub struct ServeArgs {
     /// duration (e.g. 30s, 5m, or integer seconds; env: GOOSE_IDLE_EXIT_SECS)
     #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
     pub idle_exit: Option<DurationSecs>,
-    /// Skip speculative worker starts for queries that run locally on a cold pool
-    #[arg(help_heading = "Worker Pool", long)]
-    pub no_prewarm: bool,
-    /// Minimum warm workers in the pool (env: GOOSE_MIN_WORKERS)
-    #[arg(help_heading = "Worker Pool", long, value_name = "N")]
-    pub min_workers: Option<usize>,
-    /// Maximum workers in the pool (env: GOOSE_MAX_WORKERS)
-    #[arg(help_heading = "Worker Pool", long, value_name = "N")]
-    pub max_workers: Option<usize>,
-    /// Idle worker drain TTL (e.g. 60s, 5m, or integer seconds; env: GOOSE_IDLE_TTL_SECS)
-    #[arg(help_heading = "Worker Pool", long, value_name = "DURATION")]
-    pub idle_ttl_secs: Option<DurationSecs>,
-    /// Worker provisioning backend (default: manual; env: GOOSE_PROVISIONER)
-    #[arg(help_heading = "Worker Pool", long, value_enum)]
-    pub provisioner: Option<ProvisionerKind>,
-    /// Provisioner webhook URL (required when --provisioner webhook)
-    #[arg(help_heading = "Worker Pool", long, value_name = "URL")]
-    pub provisioner_webhook: Option<String>,
-    /// Optional Bearer token for --provisioner webhook (env: GOOSE_PROVISIONER_WEBHOOK_TOKEN)
-    #[arg(
-        help_heading = "Worker Pool",
-        long,
-        value_name = "TOKEN",
-        allow_hyphen_values = true
-    )]
-    pub provisioner_webhook_token: Option<String>,
     #[command(flatten)]
     pub common: ExecutionArgs,
 }

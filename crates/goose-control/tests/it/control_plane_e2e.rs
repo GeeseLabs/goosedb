@@ -77,7 +77,7 @@ fn failed_catalog_sync_keeps_reachable_worker_out_of_routing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_coordinator_workers_adaptive_routing_and_autoscaler_e2e() {
+async fn test_coordinator_workers_adaptive_routing_and_metrics_e2e() {
     let dir = TestDir::new("cluster_routing");
     let (orders_path, cust_path) = write_orders_and_customers(&dir);
 
@@ -297,23 +297,24 @@ async fn test_coordinator_workers_adaptive_routing_and_autoscaler_e2e() {
         .unwrap();
     assert_eq!(cluster_resp.status, 200);
     let cluster_json: Value = serde_json::from_slice(&cluster_resp.body).unwrap();
-    assert_eq!(cluster_json["autoscaler"]["healthy_workers"], 1);
-    assert_eq!(cluster_json["autoscaler"]["draining_workers"], 1);
+    assert_eq!(cluster_json["metrics"]["healthy_workers"], 1);
+    assert_eq!(cluster_json["metrics"]["draining_workers"], 1);
 
     assert!(cluster_json["cache"].get("coordinator").is_some());
     assert!(cluster_json["cache"]["workers"].is_object());
-    let metrics = &cluster_json["autoscaler"];
+    let metrics = &cluster_json["metrics"];
     assert_eq!(metrics["active_queries"], 0);
-    assert_eq!(metrics["desired_workers"], 0);
-    assert_eq!(metrics["scale_to_zero_ready"], true);
+    assert_eq!(metrics["queued_queries"], 0);
 
     let metrics_prom = http_request("GET", &format!("{base}/metrics"), None, &[])
         .await
         .unwrap();
     assert_eq!(metrics_prom.status, 200);
     let prom_txt = String::from_utf8(metrics_prom.body).unwrap();
-    assert!(prom_txt.contains("goose_desired_workers 0"));
-    assert!(prom_txt.contains("goose_scale_to_zero_ready 1"));
+    assert!(prom_txt.contains("goose_healthy_workers 1"));
+    assert!(prom_txt.contains("goose_draining_workers 1"));
+    assert!(!prom_txt.contains("goose_desired_workers"));
+    assert!(!prom_txt.contains("goose_scale_to_zero_ready"));
 
     w1.stop();
     w2.stop();
@@ -866,7 +867,6 @@ fn auto_routing_retries_read_and_evicts_only_the_unreachable_worker() {
 #[test]
 fn pool_retries_evicted_read_at_same_capacity_and_never_replays_sink() {
     use goose_control::JobRequest;
-    use goose_control::ManualProvisioner;
     use goose_control::PoolConfig;
     let dir = TestDir::new("pool_retry");
     let (orders, _) = write_orders_and_customers(&dir);
@@ -880,19 +880,11 @@ fn pool_retries_evicted_read_at_same_capacity_and_never_replays_sink() {
             .register_parquet("orders", vec![orders.clone()])
             .unwrap();
         let pool = PoolConfig {
-            max_workers: 1,
             oom_retry_enabled: false,
             scale_out_threshold_bytes: 1,
             ..Default::default()
         };
-        let _guard = control
-            .cluster
-            .start_pool(
-                pool.clone(),
-                "http://localhost".into(),
-                Box::new(ManualProvisioner),
-            )
-            .unwrap();
+        let _guard = control.cluster.start_pool(pool.clone()).unwrap();
         let mut workers = Vec::new();
         for i in 0..3 {
             let worker = crate::common::start_local_worker(1);
@@ -1287,7 +1279,6 @@ fn remote_stage_budget_uses_worker_capacity_and_clamps_explicit_job_limits() {
 #[test]
 fn worker_memory_limit_exceeded_triggers_2x_oom_retry() {
     use goose_control::JobRequest;
-    use goose_control::ManualProvisioner;
     use goose_control::PoolConfig;
 
     let dir = TestDir::new("oom_retry_memory_pool");
@@ -1320,16 +1311,12 @@ fn worker_memory_limit_exceeded_triggers_2x_oom_retry() {
     });
     control.catalog.register_parquet("big", paths).unwrap();
     let pool = PoolConfig {
-        max_workers: 2,
         scale_out_threshold_bytes: 1,
         target_bytes_per_worker: 64 * 1024 * 1024, // initially requests 1 worker
         oom_retry_enabled: true,
         ..Default::default()
     };
-    let _guard = control
-        .cluster
-        .start_pool(pool, "http://localhost".into(), Box::new(ManualProvisioner))
-        .unwrap();
+    let _guard = control.cluster.start_pool(pool).unwrap();
 
     // Stage 0 streams statelessly to HashShuffle(k); Stage 1 Sort+Window runs on 1
     // worker with all 80,000 rows (~15 MiB > ~12.5 MiB effective budget at 15 MiB limit,
@@ -1393,16 +1380,7 @@ fn dynamic_pivot_shares_scan_limits_across_discovery_execution_and_inspection() 
             ..Default::default()
         });
         let pool = goose_control::PoolConfig::default();
-        let _pool = use_pool.then(|| {
-            control
-                .cluster
-                .start_pool(
-                    pool.clone(),
-                    "http://localhost".into(),
-                    Box::new(goose_control::ManualProvisioner),
-                )
-                .unwrap()
-        });
+        let _pool = use_pool.then(|| control.cluster.start_pool(pool.clone()).unwrap());
         let input = format!("read_csv('{}')", path.display());
         for sql in [
             format!("PIVOT {input} ON n USING COUNT(*)"),

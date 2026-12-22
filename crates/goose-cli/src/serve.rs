@@ -28,7 +28,6 @@ use goose_control::OptimizeOptions;
 use goose_io::workspace::TrustPosture as WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
 
-use crate::cli::ProvisionerKind;
 use crate::cli::ServeArgs;
 use crate::cli::ShuffleCompressionArg;
 use crate::cli::ShuffleModeArg;
@@ -42,7 +41,6 @@ use crate::platform::open_cache;
 use crate::platform::prepare_local_warehouse;
 use crate::platform::resolve_cache_settings;
 use crate::platform::resolve_drain_timeout;
-use crate::platform::resolve_duration_secs;
 use crate::platform::resolve_idle_exit;
 use crate::platform::resolve_memory_limit_bytes;
 use crate::platform::resolve_optional_threads;
@@ -82,9 +80,6 @@ pub struct ResolvedServeConfig {
     pub memory_limit_bytes: Option<usize>,
     cache: goose_io::caching::CacheSettings,
     pub pool: goose_control::PoolConfig,
-    pub provisioner: ProvisionerKind,
-    provisioner_webhook: Option<String>,
-    provisioner_webhook_token: Option<String>,
 }
 
 fn parse_cors_origins(
@@ -123,23 +118,9 @@ fn resolve_pool_config(
     file: &ServerConfigFile,
 ) -> exn::Result<goose_control::PoolConfig, CliError> {
     let mut pool = goose_control::PoolConfig {
-        prewarm_enabled: !args.no_prewarm,
         auto_slots_per_worker: true,
         ..Default::default()
     };
-    if let Some(v) = resolve_usize(args.min_workers, "GOOSE_MIN_WORKERS", file.pool.min_workers)? {
-        pool.min_workers = v;
-    }
-    if let Some(v) = resolve_usize(args.max_workers, "GOOSE_MAX_WORKERS", file.pool.max_workers)? {
-        pool.max_workers = v;
-    }
-    if let Some(v) = resolve_duration_secs(
-        args.idle_ttl_secs,
-        "GOOSE_IDLE_TTL_SECS",
-        file.pool.idle_ttl,
-    )? {
-        pool.idle_ttl_secs = v.as_secs();
-    }
     if let Some(sz) = resolve_size(
         args.scale_out_threshold,
         "GOOSE_SCALE_OUT_THRESHOLD",
@@ -294,40 +275,13 @@ pub fn resolve_serve_config(
     )?;
 
     let common_threads = resolve_optional_threads(args.common.threads, file.execution.threads)?;
-    let mut pool = resolve_pool_config(args, file)?;
+    let pool = resolve_pool_config(args, file)?;
     // Coordinator local execution uses its own memory envelope rather than dividing by
     // remote workers' slot concurrency.
     let memory_limit_bytes =
         resolve_memory_limit_bytes(args.common.memory_limit, file.execution.memory_limit, 1)?;
     let cache = resolve_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
 
-    let provisioner = match args.provisioner {
-        Some(p) => p,
-        None => config::parse_env_provisioner("GOOSE_PROVISIONER")?
-            .or(file.pool.provisioner)
-            .unwrap_or(ProvisionerKind::Manual),
-    };
-    pool.auto_provision = matches!(provisioner, ProvisionerKind::Webhook)
-        || pool.min_workers > 0
-        || pool.max_local_scan_bytes.is_some();
-    if !pool.auto_provision {
-        pool.prewarm_enabled = false;
-    }
-    let provisioner_webhook = args
-        .provisioner_webhook
-        .clone()
-        .or_else(|| file.pool.provisioner_webhook.clone());
-    let provisioner_webhook_token = resolve_string(
-        args.provisioner_webhook_token.as_deref(),
-        "GOOSE_PROVISIONER_WEBHOOK_TOKEN",
-        file.pool.provisioner_webhook_token.as_deref(),
-    );
-    let policy = goose_io::HttpUrlPolicy::default();
-    if let Some(url) = &provisioner_webhook {
-        policy
-            .validate_http_url(url)
-            .map_err(|e| CliError::invalid_arg(e.to_string()))?;
-    }
     Ok(ResolvedServeConfig {
         allow_local_paths,
         read_only,
@@ -355,9 +309,6 @@ pub fn resolve_serve_config(
         memory_limit_bytes,
         cache,
         pool,
-        provisioner,
-        provisioner_webhook,
-        provisioner_webhook_token,
     })
 }
 
@@ -412,23 +363,6 @@ pub(crate) async fn reload_workspace_blocking(
         .await
         .map_err(|error| CliError::internal(format!("Workspace task failed: {error}")))?
         .map_err(CliError::from_control)
-}
-
-fn build_provisioner(
-    resolved: &ResolvedServeConfig,
-) -> exn::Result<Box<dyn goose_control::WorkerProvisioner>, CliError> {
-    match resolved.provisioner {
-        ProvisionerKind::Manual => Ok(Box::new(goose_control::ManualProvisioner)),
-        ProvisionerKind::Webhook => {
-            let url = resolved.provisioner_webhook.clone().ok_or_else(|| {
-                CliError::invalid_arg("--provisioner webhook requires --provisioner-webhook")
-            })?;
-            Ok(Box::new(goose_control::WebhookProvisioner::with_token(
-                url,
-                resolved.provisioner_webhook_token.clone(),
-            )))
-        }
-    }
 }
 
 fn spawn_auto_compact(
@@ -985,10 +919,9 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     );
     control.set_coordinator_http_url(local_http_url.clone());
 
-    let backend = build_provisioner(&resolved)?;
     let _pool = control
         .cluster
-        .start_pool(resolved.pool, local_http_url.clone(), backend)
+        .start_pool(resolved.pool)
         .map_err(CliError::from_control)?;
 
     if let Some(secret) = dev_secret {

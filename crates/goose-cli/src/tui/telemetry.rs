@@ -164,16 +164,15 @@ impl LiveTelemetry {
 
         let mut used_w = 4 + clock.len() + 2 + bar_w + 2;
         if let Some(p) = &self.snapshot {
-            if matches!(p.phase.as_str(), "queued" | "provisioning") {
+            if p.phase == "queued" {
                 line1.extend(pulsing_bar(bar_w, tick, theme));
-                let phase = match (p.phase.as_str(), self.requested_workers) {
-                    ("provisioning", 1) => "  provisioning 1 worker…".to_owned(),
-                    ("provisioning", n) => format!("  provisioning {n} workers…"),
-                    (_, 0) => "  queued…".to_owned(),
-                    _ => "  waiting for worker slots…".to_owned(),
+                let phase = if self.requested_workers == 0 {
+                    "  queued…"
+                } else {
+                    "  waiting for worker slots…"
                 };
                 line1.push(Span::styled(
-                    truncate_ellipsis(&phase, width.saturating_sub(used_w)),
+                    truncate_ellipsis(phase, width.saturating_sub(used_w)),
                     theme.fg(theme.warn),
                 ));
             } else if let Some(total) = p.planned_scan_bytes.filter(|&n| n > 0)

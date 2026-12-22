@@ -35,11 +35,11 @@ with pygoose.connect("http://127.0.0.1:8080", token=token) as db:
 PY
 ```
 
-Expect the sum `(577999983000000,)`. A first line of `DistributedCluster warm_lease 2` means the query reused both workers. If you see `LocalScaleUp`, check the [routing reason](./coordinator-and-workers.md) for prewarming or a local cost decision.
+Expect the sum `(577999983000000,)`. A first line of `DistributedCluster warm_lease 2` means the query used both workers. If you see `LocalScaleUp`, check the [routing reason](./coordinator-and-workers.md) for a threshold or local cost decision.
 
 ### Resize or stop the cluster
 
-To add two workers for a burst, change the replica count. To keep all four warm, also change the coordinator's `--min-workers` to 4 in the Compose file.
+To adjust the static worker count, scale the worker service:
 
 ```sh
 docker compose -f deploy/compose.yaml up -d --scale worker=4
@@ -49,10 +49,7 @@ Run `docker compose -f deploy/compose.yaml down` when finished. This keeps the c
 
 ## 2. Production Kubernetes Rollout
 
-Both Deployments use `goose:local`. Make that image available to the nodes or set both manifests to a matching image they can pull. The worker Deployment starts at zero replicas. Choose how to manage capacity.
-
-- **Two fixed workers**. Before applying `worker.yaml`, remove `--idle-exit` and its value `120` from the arguments. This avoids repeated idle exits and pod restarts. Set the warm minimum and replica count after applying the manifests.
-- **On-demand workers**. Keep the initial zero replicas and prepare KEDA or another controller to read the target count.
+Both Deployments use `goose:local`. Make that image available to the nodes or set both manifests to a matching image they can pull. The worker Deployment runs a fixed static pool (`replicas: 2` by default).
 
 Create the client and cluster credentials, then apply the manifests.
 
@@ -64,22 +61,12 @@ kubectl create secret generic goose-auth \
 kubectl apply -f deploy/k8s/coordinator.yaml \
               -f deploy/k8s/worker.yaml \
               -f deploy/k8s/networkpolicy.yaml
-```
 
-For fixed capacity, wait for the coordinator rollout before starting workers.
-
-```sh
-kubectl set env deployment/goose-coordinator GOOSE_MIN_WORKERS=2
 kubectl rollout status deployment/goose-coordinator
-kubectl scale deployment/goose-worker --replicas=2
 kubectl rollout status deployment/goose-worker
 ```
 
-For KEDA, skip the fixed capacity commands. Apply this manifest on a cluster with KEDA installed to scale between 0 and 16 replicas.
-
-```sh
-kubectl apply -f deploy/k8s/keda-scaledobject.yaml
-```
+Resize the static worker pool at any time with `kubectl scale deployment/goose-worker --replicas=<N>`.
 
 The included manifests enforce:
 - **Pod Security Standards (`restricted`)**: `runAsNonRoot: true`, UID/GID `10001`, `seccompProfile: RuntimeDefault`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `defaultMode: 0400` on auth secrets.
@@ -169,7 +156,7 @@ The worker protocol is **v1**. Handshake and job admission check the layout mark
 - **Within the same protocol version and layout**: Roll `goose-coordinator` (`RollingUpdate`), then roll `goose-worker`.
 - **Across a protocol version or layout change**:
   1. Ensure client traffic uses sticky routing on `X-Goose-Coordinator-Id` (or run a brief blue/green coordinator+worker pair).
-  2. Roll workers and coordinator together to the matching image tag; verify all workers report `HEALTHY` in Console **Cluster** or via `goose_healthy_workers == goose_desired_workers`.
+  2. Roll workers and coordinator together to the matching image tag; verify all workers report `HEALTHY` in Console **Cluster** or via `goose_healthy_workers`.
 
 ## 4. Hot-Reloading `Goosefile` Without Restart
 
@@ -194,14 +181,12 @@ curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
   -d '{"state":"draining"}'
 ```
 
-Include the decimal-string `generation` from `GET /api/v1/cluster` to avoid draining a replacement worker. Drain stops new assignments. Wait for `releasable: true` before removing a worker. An idle worker can still hold a lease between stages. On SIGTERM the worker waits up to `--drain-timeout-secs` for outstanding work.
-
-The pool's `--idle-ttl-secs` marks excess idle workers for drain. A worker's own `--idle-exit` controls process exit. The `scale_to_zero_ready` flag requires a zero pool target and no active or queued queries. Verify the replica count separately.
+Include the decimal-string `generation` from `GET /api/v1/cluster` to avoid draining a replacement worker. Drain stops new assignments. Wait for active tasks to finish before stopping the process. On SIGTERM the worker waits up to `--drain-timeout-secs` for outstanding work.
 
 For coordinator `--idle-exit`, monitor with GET requests to the following paths. They leave the idle timer unchanged.
 
 - Probes and metrics use `/healthz`, `/readyz` and `/metrics`.
-- Pool controllers use `/api/v1/cluster/autoscaler`. Worker bootstrap uses `/api/v1/internal/worker/bootstrap`.
+- Worker bootstrap uses `/api/v1/internal/worker/bootstrap`.
 - The API manifest and static console use `/api/v1`, `/`, `/index.html` and `/favicon.ico`.
 
 Polling cluster details, workers, tables or jobs resets the timer. Worker heartbeat requests also count as activity.
@@ -215,8 +200,8 @@ Polling cluster details, workers, tables or jobs resets the timer. Worker heartb
 
 `goose serve` exposes Prometheus text metrics on `GET /metrics` (pre-annotated on `deploy/k8s/coordinator.yaml`).
 
-- **Alerting rules**: Apply [`deploy/observability/prometheus-alerts.yaml`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/prometheus-alerts.yaml) for coordinator liveness, stuck drains, provisioning stalls, queue backlogs, I/O contention, and L2 disk cache overloads.
-- **Grafana dashboard**: Import [`deploy/observability/grafana-dashboard.json`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/grafana-dashboard.json) to monitor worker elasticity, active/queued concurrency, L1/L2 object cache hit rates, query & disk spill rates, I/O queue pressure, and per-tenant WFQ utilization.
+- **Alerting rules**: Apply [`deploy/observability/prometheus-alerts.yaml`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/prometheus-alerts.yaml) for coordinator liveness, stuck drains, queue backlogs, I/O contention, and L2 disk cache overloads.
+- **Grafana dashboard**: Import [`deploy/observability/grafana-dashboard.json`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/grafana-dashboard.json) to monitor worker health, active/queued concurrency, L1/L2 object cache hit rates, query & disk spill rates, I/O queue pressure, and per-tenant WFQ utilization.
 
 ## 8. Following a Distributed Job in JSON Execution Logs
 
@@ -241,8 +226,8 @@ The default filter is `warn,goose_execution=info`. Set `RUST_LOG=warn,goose_exec
 | Symptom | Likely Cause | Action |
 | --- | --- | --- |
 | Startup fails: `non-loopback bind requires auth` | Bound `0.0.0.0` without client or cluster credentials | Mount `--token-file` + `--cluster-token-file` (or `--dev-token` for local trials). |
-| Jobs stuck in `PROVISIONING` | Scaler not launching workers, bad `cluster-token`, wrong worker `POD_IP` advertise address, or worker port `9001` blocked | Check `goose_desired_workers` vs `goose_healthy_workers`, worker logs, `POD_IP`, and `networkpolicy.yaml`. |
-| `401 Unauthorized` / `403 AccessDenied` | Missing/expired Bearer token, insufficient scope (`cluster:admin` required for `/api/v1/cluster`, `/api/v1/cluster/autoscaler`, `/api/v1/workers/{id}`), or untrusted per-job local/private URL | Verify token scopes; declare shared mounts in the server `Goosefile` instead of per-request local paths. |
+| Workers failing to join | Bad `cluster-token`, wrong worker `POD_IP` advertise address, or worker port `9001` blocked | Check `goose_healthy_workers`, worker logs, `POD_IP`, and `networkpolicy.yaml`. |
+| `401 Unauthorized` / `403 AccessDenied` | Missing/expired Bearer token, insufficient scope (`cluster:admin` required for `/api/v1/cluster`, `/api/v1/workers/{id}`), or untrusted per-job local/private URL | Verify token scopes; declare shared mounts in the server `Goosefile` instead of per-request local paths. |
 | `409` with `error.reason: "idempotency_mismatch"` | Reused `idempotency_key` with different SQL, params, workspace, or `stage_execution_mode` | Generate a fresh `idempotency_key` whenever request parameters change. |
 | `429 Too Many Requests` | Tenant or principal concurrency quota reached | Inspect `goose_tenant_active_queries`, `goose_queued_jobs`, or raise `PrincipalQuota.max_concurrency`. |
 | OOM or heavy disk spill | Memory limit exceeded on wide joins/aggregations | Verify disk-backed `/scratch` (`emptyDir`, not `Memory` tmpfs), check Console **Profile DAG** spill metrics, switch large multi-stage ETL to `stage_execution_mode = "batch"`, or raise worker memory limits. |

@@ -328,51 +328,47 @@ fn expired_deadline_skips_preflight_and_returns_timeout() {
 fn timeouts_during_admission_survive_cancellation_and_cleanup() {
     let control = ControlPlane::new(Default::default());
     let jobs = &control.jobs;
-    for state in [JobState::Queued, JobState::Provisioning] {
-        let req = JobRequest::sql("select 1");
-        let (job, reservation) = jobs.reserve_for_test(&control, &req, |_| Ok(())).unwrap();
-        let id = &job.job_id;
-        jobs.waiting_for_test(id, 1, state).unwrap();
-        jobs.stop_timeout_for_test(id).unwrap();
-        let stopped = jobs.cancel_job(id).unwrap();
-        assert_eq!(stopped.state, JobState::Failed);
-        assert_eq!(stopped.error_code.as_deref(), Some("timeout"));
-        let error = jobs
-            .run_for_test(&control, id, req, None, false)
-            .unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::Timeout);
-        drop(reservation);
-        assert_eq!(jobs.active_job_count(), 0);
-        assert_eq!(jobs.store.get(id).unwrap().error_code, stopped.error_code);
-    }
+    let req = JobRequest::sql("select 1");
+    let (job, reservation) = jobs.reserve_for_test(&control, &req, |_| Ok(())).unwrap();
+    let id = &job.job_id;
+    jobs.waiting_for_test(id, 1, JobState::Queued).unwrap();
+    jobs.stop_timeout_for_test(id).unwrap();
+    let stopped = jobs.cancel_job(id).unwrap();
+    assert_eq!(stopped.state, JobState::Failed);
+    assert_eq!(stopped.error_code.as_deref(), Some("timeout"));
+    let error = jobs
+        .run_for_test(&control, id, req, None, false)
+        .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::Timeout);
+    drop(reservation);
+    assert_eq!(jobs.active_job_count(), 0);
+    assert_eq!(jobs.store.get(id).unwrap().error_code, stopped.error_code);
 }
 
 #[test]
-fn cancelling_queued_or_provisioning_work_prevents_execution() {
+fn cancelling_queued_work_prevents_execution() {
     let c = ControlPlane::new(Default::default());
-    for state in [JobState::Queued, JobState::Provisioning] {
-        let req = JobRequest::sql("select 1");
-        let (mut j, new) = c.jobs.reserve_for_test(&c, &req, |_| Ok(())).unwrap();
-        assert!(new.is_some());
-        j.state = state;
-        c.jobs.store.update(&j).unwrap();
-        assert_eq!(
-            c.jobs.cancel_job(&j.job_id).unwrap().state,
-            JobState::Cancelled
-        );
-        assert_eq!(
-            c.jobs
-                .run_for_test(&c, &j.job_id, req, None, true)
-                .unwrap_err()
-                .message,
-            CANCELLED_FOR_TEST
-        );
-        assert!(c.history.list(1).is_empty());
-        assert_eq!(
-            c.jobs.cancel_job(&j.job_id).unwrap().state,
-            JobState::Cancelled
-        );
-    }
+    let req = JobRequest::sql("select 1");
+    let (mut j, new) = c.jobs.reserve_for_test(&c, &req, |_| Ok(())).unwrap();
+    assert!(new.is_some());
+    j.state = JobState::Queued;
+    c.jobs.store.update(&j).unwrap();
+    assert_eq!(
+        c.jobs.cancel_job(&j.job_id).unwrap().state,
+        JobState::Cancelled
+    );
+    assert_eq!(
+        c.jobs
+            .run_for_test(&c, &j.job_id, req, None, true)
+            .unwrap_err()
+            .message,
+        CANCELLED_FOR_TEST
+    );
+    assert!(c.history.list(1).is_empty());
+    assert_eq!(
+        c.jobs.cancel_job(&j.job_id).unwrap().state,
+        JobState::Cancelled
+    );
 }
 
 #[test]

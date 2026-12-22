@@ -95,8 +95,7 @@ pub struct LocalFlockSpec {
     pub profile: Option<String>,
     pub threads: usize,
     pub memory_bytes: Option<usize>,
-    pub min_workers: usize,
-    pub max_workers: usize,
+    pub workers: usize,
 }
 
 impl LocalFlockSpec {
@@ -104,14 +103,8 @@ impl LocalFlockSpec {
         profile: Option<&str>,
         threads: Option<usize>,
         memory_limit: Option<ByteSize>,
-        min_workers: usize,
-        max_workers: usize,
+        workers: usize,
     ) -> exn::Result<Self, CliError> {
-        if min_workers > max_workers {
-            exn::bail!(CliError::invalid_arg(format!(
-                "Expected --min-workers ({min_workers}) to be <= --max-workers ({max_workers})"
-            )));
-        }
         let preset = profile.map(lookup_profile).transpose()?;
         let explicit_memory = match memory_limit {
             Some(size) => {
@@ -134,7 +127,7 @@ impl LocalFlockSpec {
         let host = goose_ir::GlobalContext::current();
         let cores = host.available_parallelism();
         let host_mem = host.memory_capacity_bytes();
-        let total_nodes = max_workers.saturating_add(1);
+        let total_nodes = workers.saturating_add(1);
 
         let resolved_threads = threads
             .or_else(|| preset.map(|p| p.threads))
@@ -147,7 +140,7 @@ impl LocalFlockSpec {
                 .map(|m| format!(" and {}", format_bytes(m)))
                 .unwrap_or_default();
             exn::bail!(CliError::invalid_arg(format!(
-                "Requested {total_nodes} local node(s) (1 coordinator + {max_workers} max workers) with {resolved_threads} thread(s){mem_desc} per node exceeds local capacity ({capacity} node(s) fit on this host). Lower --threads, --memory-limit, or --max-workers."
+                "Requested {total_nodes} local node(s) (1 coordinator + {workers} workers) with {resolved_threads} thread(s){mem_desc} per node exceeds local capacity ({capacity} node(s) fit on this host). Lower --threads, --memory-limit, or --workers."
             )));
         }
 
@@ -155,8 +148,7 @@ impl LocalFlockSpec {
             profile: preset.map(|p| p.name.to_owned()),
             threads: resolved_threads,
             memory_bytes: resolved_memory,
-            min_workers,
-            max_workers,
+            workers,
         })
     }
 }
@@ -176,24 +168,19 @@ pub(crate) fn show_profiles(
     profile: Option<&str>,
     threads: Option<usize>,
     memory_limit: Option<ByteSize>,
-    min_workers: usize,
-    max_workers: usize,
+    workers: usize,
 ) -> exn::Result<(), CliError> {
     let host = goose_ir::GlobalContext::current();
     let cores = host.available_parallelism();
     let host_mem = host.memory_capacity_bytes();
-    let has_request = profile.is_some()
-        || threads.is_some()
-        || memory_limit.is_some()
-        || min_workers > 0
-        || max_workers > 0;
+    let has_request =
+        profile.is_some() || threads.is_some() || memory_limit.is_some() || workers > 0;
     let resolved = if has_request {
         Some(LocalFlockSpec::resolve(
             profile,
             threads,
             memory_limit,
-            min_workers,
-            max_workers,
+            workers,
         )?)
     } else {
         None
@@ -234,8 +221,8 @@ pub(crate) fn show_profiles(
             .map(format_bytes)
             .unwrap_or_else(|| "unlimited".to_owned());
         return stdout_line(format_args!(
-            "Resolved Flock: {} thread(s), {} memory per node, workers {}..{}",
-            spec.threads, mem, spec.min_workers, spec.max_workers
+            "Resolved Flock: {} thread(s), {} memory per node, {} worker(s)",
+            spec.threads, mem, spec.workers
         ));
     }
 

@@ -128,7 +128,7 @@ test("streams typed results from an authenticated Goose coordinator", async t =>
   await longJob.cancel();
   // DELETE acknowledges the request while an active worker may still be draining.
   const deadline = AbortSignal.timeout(5000);
-  while (longJob.state === "RUNNING" || longJob.state === "PROVISIONING" || longJob.state === "QUEUED") {
+  while (longJob.state === "RUNNING" || longJob.state === "QUEUED") {
     await longJob.progress(deadline);
     if ((longJob.state as string) !== "CANCELLED") await new Promise(resolve => setTimeout(resolve, 10));
   }

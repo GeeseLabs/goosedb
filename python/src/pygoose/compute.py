@@ -41,8 +41,8 @@ _flocks = ContextVar("pygoose_flocks", default={})
 def profiles(*, provider=None):
     """List recommended physical Flock profiles without starting compute."""
     if provider is None:
-        from .flock import LocalProvisioner
-        provider = LocalProvisioner()
+        from .flock import LocalFlockBackend
+        provider = LocalFlockBackend()
     return provider.profiles()
 
 
@@ -59,7 +59,7 @@ class ComputeProvider(Protocol):
         ...
 
     def attach(self, coordinator_id: str) -> RemoteSession:
-        """Find the original coordinator without provisioning a replacement."""
+        """Find the original coordinator without starting a replacement."""
         ...
 
 

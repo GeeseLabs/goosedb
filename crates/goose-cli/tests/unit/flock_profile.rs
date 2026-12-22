@@ -26,7 +26,8 @@ fn capacity_counts_whole_nodes_and_uses_both_limits() {
     assert_eq!(max_local_nodes(8, Some(32 * GIB), 16, None), 2);
     assert_eq!(max_local_nodes(4, None, 16, Some(8 * GIB)), 4);
     assert!(lookup_profile("unknown").is_err());
-    assert!(LocalFlockSpec::resolve(None, Some(0), None, 0, 0).is_err());
-    assert!(LocalFlockSpec::resolve(None, None, Some(ByteSize(0)), 0, 0).is_err());
-    assert!(LocalFlockSpec::resolve(None, Some(1), None, 2, 1).is_err());
+    assert!(LocalFlockSpec::resolve(None, Some(0), None, 0).is_err());
+    assert!(LocalFlockSpec::resolve(None, None, Some(ByteSize(0)), 0).is_err());
+    assert!(LocalFlockSpec::resolve(Some("unknown"), None, None, 1).is_err());
+    assert!(LocalFlockSpec::resolve(None, Some(1), None, 0).is_ok());
 }

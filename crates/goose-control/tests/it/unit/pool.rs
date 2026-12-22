@@ -17,7 +17,6 @@ use std::time::Duration;
 
 use fastant::Instant;
 use goose_control::ClusterState;
-use goose_control::ManualProvisioner;
 use goose_control::PoolConfig;
 use goose_control::pool::*;
 use goose_control::routing::WorkerDemand;
@@ -30,24 +29,14 @@ fn capacity_bounds_and_retry_guardrails() {
     assert_eq!(c.needed(true, 64 << 20, None), 1);
     assert_eq!(c.needed(false, u64::MAX, None), 0);
     assert_eq!(c.needed(true, (256 << 20) + 1, None), 2);
-    assert_eq!(
-        c.needed(true, u64::MAX, None),
-        goose_control::cluster::DEFAULT_MAX_WORKERS
-    );
     assert_eq!(c.needed(true, u64::MAX, Some(3)), 3);
     {
         let code = ErrorCode::MemoryLimitExceeded;
-        assert_eq!(c.retry(true, 3, code), Some(6));
-        assert_eq!(
-            c.retry(true, goose_control::cluster::DEFAULT_MAX_WORKERS - 1, code),
-            Some(goose_control::cluster::DEFAULT_MAX_WORKERS)
-        );
-        assert_eq!(c.retry(false, 3, code), None);
-        assert_eq!(
-            c.retry(true, goose_control::cluster::DEFAULT_MAX_WORKERS, code),
-            None
-        );
-        assert_eq!(c.retry(true, 0, code), None);
+        assert_eq!(c.retry(true, 3, 8, code), Some(6));
+        assert_eq!(c.retry(true, 7, 8, code), Some(8));
+        assert_eq!(c.retry(false, 3, 8, code), None);
+        assert_eq!(c.retry(true, 8, 8, code), None);
+        assert_eq!(c.retry(true, 0, 8, code), None);
     }
     for code in [
         ErrorCode::Transport,
@@ -57,14 +46,14 @@ fn capacity_bounds_and_retry_guardrails() {
         ErrorCode::Timeout,
         ErrorCode::Internal,
     ] {
-        assert_eq!(c.retry(true, 1, code), None);
+        assert_eq!(c.retry(true, 1, 4, code), None);
     }
     assert_eq!(
         PoolConfig {
             oom_retry_enabled: false,
             ..c
         }
-        .retry(true, 1, ErrorCode::MemoryLimitExceeded),
+        .retry(true, 1, 4, ErrorCode::MemoryLimitExceeded),
         None
     );
 }
@@ -84,76 +73,14 @@ fn register(c: &ClusterState, id: &str, addr: &str) {
 }
 
 #[test]
-fn provisioning_plan_retains_draining_workers_until_all_leases_and_tasks_finish() {
-    let cluster = Arc::new(ClusterState::new(0));
-    register(&cluster, "w", "addr");
-    let guard = cluster
-        .start_pool(
-            PoolConfig::default(),
-            "local".into(),
-            Box::new(ManualProvisioner),
-        )
-        .unwrap();
-    let pool = guard.pool_for_test();
-    let plan = || pool.provisioning_plan(&cluster, "site").unwrap();
-    let initial = plan();
-    assert_eq!(initial.desired_workers, 1);
-    assert!(!initial.workers[0].releasable);
-    let maintenance = cluster.lease_warm_workers_for_test();
-    let lease = pool
-        .acquire(&cluster, "job_1", 1, 1, None, |_| Ok(()))
-        .unwrap();
-    cluster.drain_worker("w").unwrap();
-    assert!(!plan().workers[0].releasable);
-    drop(maintenance);
-    assert!(!plan().workers[0].releasable);
-    cluster.heartbeat("w", 1, None).unwrap();
-    drop(lease);
-    assert!(!plan().workers[0].releasable);
-    cluster.heartbeat("w", 0, None).unwrap();
-    let drained = plan();
-    assert_eq!(drained.desired_workers, 0);
-    assert!(drained.workers[0].releasable);
-    assert_eq!(drained.workers[0].generation, initial.workers[0].generation);
-    cluster.set_reconcile_enabled(false);
-    assert!(pool.provisioning_plan(&cluster, "site").is_none());
-}
-
-#[test]
-fn provisioning_plan_protects_maintenance_without_a_query_lease() {
-    let cluster = Arc::new(ClusterState::new(0));
-    register(&cluster, "worker", "addr");
-    let guard = cluster
-        .start_pool(
-            PoolConfig::default(),
-            "local".into(),
-            Box::new(ManualProvisioner),
-        )
-        .unwrap();
-    let lease = cluster.lease_warm_workers_for_test();
-    cluster.drain_worker("worker").unwrap();
-    let plan = || {
-        guard
-            .pool_for_test()
-            .provisioning_plan(&cluster, "site")
-            .unwrap()
-    };
-    assert!(!plan().workers[0].releasable);
-    drop(lease);
-    assert!(plan().workers[0].releasable);
-}
-#[test]
 fn saturated_queue_admits_shortest_first_and_aged_jobs_take_priority() {
     let c = Arc::new(ClusterState::new(0));
     register(&c, "worker", "addr");
     let cfg = PoolConfig {
-        max_workers: 1,
         slots_per_worker: 1,
         ..Default::default()
     };
-    let guard = c
-        .start_pool(cfg, "http://localhost".into(), Box::new(ManualProvisioner))
-        .unwrap();
+    let guard = c.start_pool(cfg).unwrap();
     let p = guard.pool_for_test();
     let held = p.acquire(&c, "job_1", 1, 1, None, |_| Ok(())).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -169,7 +96,7 @@ fn saturated_queue_admits_shortest_first_and_aged_jobs_take_priority() {
             });
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while p.metrics_for(&c, &c.list_workers()).queued != 2 {
+        while p.metrics().queued != 2 {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
@@ -181,13 +108,11 @@ fn saturated_queue_admits_shortest_first_and_aged_jobs_take_priority() {
     let t1 = t0 + Duration::from_secs(31);
     let aged = Waiting {
         tenant: Default::default(),
-        need: 1,
         bytes: 900,
         since: t0,
     };
     let fresh = Waiting {
         tenant: Default::default(),
-        need: 1,
         bytes: 10,
         since: t1,
     };
@@ -196,13 +121,7 @@ fn saturated_queue_admits_shortest_first_and_aged_jobs_take_priority() {
 #[test]
 fn pending_requests_age_across_tenant_weights() {
     let cluster = Arc::new(ClusterState::new(0));
-    let guard = cluster
-        .start_pool(
-            PoolConfig::default(),
-            "local".into(),
-            Box::new(ManualProvisioner),
-        )
-        .unwrap();
+    let guard = cluster.start_pool(PoolConfig::default()).unwrap();
     let pool = guard.pool_for_test();
     let a = goose_ir::TenantTag::new("bulk", 100).unwrap();
     let b = goose_ir::TenantTag::new("priority", 300).unwrap();
@@ -218,7 +137,6 @@ fn pending_requests_age_across_tenant_weights() {
             id.to_string(),
             Waiting {
                 tenant: tag,
-                need: 1,
                 bytes,
                 since: now,
             },
@@ -241,14 +159,16 @@ fn pending_requests_age_across_tenant_weights() {
 #[test]
 fn panicking_admission_callback_releases_queue_and_tenant_reference() {
     let cluster = Arc::new(ClusterState::new(0));
-    let guard = cluster
-        .start_pool(
-            PoolConfig::default(),
-            "local".into(),
-            Box::new(ManualProvisioner),
-        )
-        .unwrap();
+    register(&cluster, "w1", "addr");
+    let cfg = PoolConfig {
+        slots_per_worker: 1,
+        ..Default::default()
+    };
+    let guard = cluster.start_pool(cfg).unwrap();
     let pool = guard.pool_for_test();
+    let held = pool
+        .acquire(&cluster, "job_hold", 1, 20, None, |_| Ok(()))
+        .unwrap();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = pool.acquire(&cluster, "job_101", 1, 20, None, |_| {
             panic!("status failed")
@@ -256,10 +176,12 @@ fn panicking_admission_callback_releases_queue_and_tenant_reference() {
     }));
     assert!(result.is_err());
     let s = pool.state.lock();
-    assert!(s.pending.is_empty() && s.provisioning.is_empty());
+    assert!(s.pending.is_empty());
+    drop(s);
+    drop(held);
+    let s = pool.state.lock();
     assert_eq!(s.clock.active_tenants(), 0);
     drop(s);
-    register(&cluster, "w1", "addr");
     assert_eq!(
         pool.acquire(&cluster, "job_102", 1, 20, None, |_| Ok(()))
             .unwrap()
@@ -269,16 +191,13 @@ fn panicking_admission_callback_releases_queue_and_tenant_reference() {
 }
 
 #[test]
-fn warm_publication_uses_idle_splits_without_raising_provisioning_demand() {
+fn warm_publication_uses_idle_splits_across_static_workers() {
     let cluster = Arc::new(ClusterState::new(0));
     let cfg = PoolConfig {
-        max_workers: 4,
         scale_out_threshold_bytes: 0,
         ..Default::default()
     };
-    let guard = cluster
-        .start_pool(cfg, "local".into(), Box::new(ManualProvisioner))
-        .unwrap();
+    let guard = cluster.start_pool(cfg).unwrap();
     let pool = guard.pool_for_test();
     for i in 0..4 {
         register(&cluster, &format!("w{i}"), &format!("addr{i}"));
@@ -290,7 +209,6 @@ fn warm_publication_uses_idle_splits_without_raising_provisioning_demand() {
         panic!("expected warm workers");
     };
     assert_eq!(first.addrs.len(), 3);
-    assert_eq!(pool.state.lock().demand(&pool.cfg), 1);
     let WarmAdmission::Published(second) =
         pool.try_publish_warm(&cluster, "job_2", &demand, 1, false)
     else {
@@ -304,7 +222,6 @@ fn warm_publication_uses_idle_splits_without_raising_provisioning_demand() {
             .iter()
             .all(|(row, queued, leased)| row.active_refs == 0 && *queued == 0 && *leased == 0)
     );
-    assert_eq!(pool.state.lock().demand(&pool.cfg), 0);
     assert_eq!(
         pool.preview_width(&cluster, &WorkerDemand::new(1, 40 << 20, None, 1, 1)),
         1
@@ -316,16 +233,13 @@ fn warm_publication_uses_idle_splits_without_raising_provisioning_demand() {
 }
 
 #[test]
-fn warm_first_attempt_can_start_while_the_provisioner_fills_the_pool() {
+fn static_pool_caps_grant_to_registered_healthy_workers() {
     let cluster = Arc::new(ClusterState::new(0));
     let cfg = PoolConfig {
-        max_workers: 4,
         scale_out_threshold_bytes: 0,
         ..Default::default()
     };
-    let guard = cluster
-        .start_pool(cfg, "local".into(), Box::new(ManualProvisioner))
-        .unwrap();
+    let guard = cluster.start_pool(cfg).unwrap();
     let pool = guard.pool_for_test();
     register(&cluster, "w1", "addr1");
     let demand = WorkerDemand::new(3, 160 << 20, Some(8), 8, 1);
@@ -333,10 +247,9 @@ fn warm_first_attempt_can_start_while_the_provisioner_fills_the_pool() {
     let WarmAdmission::Published(lease) =
         pool.try_publish_warm(&cluster, "job_1", &demand, 3, false)
     else {
-        panic!("one warm worker should start the first attempt");
+        panic!("one healthy worker should be leased immediately");
     };
     assert_eq!(lease.addrs, ["addr1"]);
-    assert_eq!(pool.state.lock().demand(&pool.cfg), 3);
     drop(lease);
     assert!(matches!(
         pool.try_publish_warm(&cluster, "job_2", &demand, 3, true),
@@ -488,13 +401,10 @@ fn optional_fanout_prices_sql_join_spellings_equally() {
 fn spare_slot_is_available_when_lower_runtime_lease_already_holds_worker() {
     let cluster = Arc::new(ClusterState::new(0));
     let cfg = PoolConfig {
-        max_workers: 2,
         slots_per_worker: 2,
         ..Default::default()
     };
-    let guard = cluster
-        .start_pool(cfg, "local".into(), Box::new(ManualProvisioner))
-        .unwrap();
+    let guard = cluster.start_pool(cfg).unwrap();
     register(&cluster, "w1", "addr1");
     let heavy = goose_ir::TenantTag::new("heavy", 300).unwrap();
     let light = goose_ir::TenantTag::new("light", 100).unwrap();
@@ -525,136 +435,17 @@ fn spare_slot_is_available_when_lower_runtime_lease_already_holds_worker() {
 }
 
 #[test]
-fn grace_allows_partial_capacity_and_timeout_cleans_up_demand() {
-    let cluster = Arc::new(ClusterState::new(0));
-    let cfg = PoolConfig {
-        max_workers: 2,
-        provision_grace_secs: 0,
-        provision_timeout_secs: 0,
-        ..Default::default()
-    };
-    let guard = cluster
-        .start_pool(cfg, "http://localhost".into(), Box::new(ManualProvisioner))
-        .unwrap();
-    assert_eq!(
-        guard
-            .pool_for_test()
-            .acquire(&cluster, "job_1", 2, 10, None, |_| Ok(()))
-            .err()
-            .unwrap()
-            .message,
-        "Worker provisioning timed out"
-    );
-    assert_eq!(cluster.autoscaler_metrics().desired_workers, 0);
-    register(&cluster, "only", "addr");
-    let lease = guard
-        .pool_for_test()
-        .acquire(&cluster, "job_2", 2, 10, None, |_| Ok(()))
-        .unwrap();
-    assert_eq!(lease.addrs, vec!["addr"]);
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn webhook_retries_and_sends_exact_lifo_ids_and_warm_minimum() {
-    use tokio::io::AsyncBufReadExt;
-    use tokio::io::AsyncReadExt;
-    use tokio::io::AsyncWriteExt;
-    use tokio::io::BufReader;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/pool", listener.local_addr().unwrap());
-    let c = Arc::new(ClusterState::new(0));
-    for (id, addr) in [("old", "a"), ("middle", "b"), ("new", "c")] {
-        register(&c, id, addr);
-    }
-    let cfg = PoolConfig {
-        min_workers: 1,
-        max_workers: 3,
-        idle_ttl_secs: 0,
-        ..Default::default()
-    };
-    let _guard = c
-        .start_pool(
-            cfg,
-            "http://coordinator".into(),
-            Box::new(goose_control::WebhookProvisioner::new(url)),
-        )
-        .unwrap();
-    for code in [503, 200] {
-        let (mut sock, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let mut r = BufReader::new(&mut sock);
-        let mut line = String::new();
-        r.read_line(&mut line).await.unwrap();
-        assert_eq!(line, "POST /pool HTTP/1.1\r\n");
-        let mut len = 0;
-        loop {
-            line.clear();
-            r.read_line(&mut line).await.unwrap();
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((_, v)) = line.to_ascii_lowercase().split_once("content-length:") {
-                len = v.trim().parse().unwrap();
-            }
-        }
-        let mut body = vec![0; len];
-        r.read_exact(&mut body).await.unwrap();
-        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(payload["desired_workers"], serde_json::json!(1));
-        assert_eq!(payload["min_workers"], serde_json::json!(1));
-        assert_eq!(payload["max_workers"], serde_json::json!(3));
-        assert_eq!(
-            payload["coordinator_http_url"],
-            serde_json::json!("http://coordinator")
-        );
-        let workers = payload["workers"].as_array().unwrap();
-        let releasable: Vec<&str> = workers
-            .iter()
-            .filter(|w| w["releasable"] == serde_json::json!(true))
-            .map(|w| w["worker_id"].as_str().unwrap())
-            .collect();
-        assert_eq!(releasable, vec!["middle", "new"]);
-        let healthy: Vec<&str> = workers
-            .iter()
-            .filter(|w| w["state"] == serde_json::json!("Healthy"))
-            .map(|w| w["worker_id"].as_str().unwrap())
-            .collect();
-        assert_eq!(healthy, vec!["old"]);
-        sock.write_all(
-            format!("HTTP/1.1 {code} Response\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-    }
-    // Converged idle pool must not spam repeated webhook POSTs.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(1200), listener.accept())
-            .await
-            .is_err()
-    );
-    assert_eq!(c.healthy_workers()[0].worker_id, "old");
-    let metrics = c.prometheus_metrics();
-    assert!(metrics.contains("goose_drain_worker{worker_id=\"new\"} 1"));
-}
-
-#[test]
-fn slot_multiplexed_demand_and_prewarm_behavior() {
+fn slot_multiplexed_static_pool_queues_when_saturated_and_wakes_on_release() {
     let cluster = Arc::new(ClusterState::new(0));
     register(&cluster, "w1", "127.0.0.1:9001");
     let cfg = PoolConfig {
-        max_workers: 4,
         slots_per_worker: 4,
-        provision_timeout_secs: 5,
         ..Default::default()
     };
-    let guard = cluster
-        .start_pool(cfg, "http://localhost".into(), Box::new(ManualProvisioner))
-        .unwrap();
+    let guard = cluster.start_pool(cfg).unwrap();
     let p = guard.pool_for_test();
 
-    // 4 concurrent queries needing 1 worker share 1 warm worker (desired_workers == 1).
+    // 4 concurrent queries needing 1 worker share 1 healthy worker.
     let l1 = p
         .acquire(&cluster, "job_1", 1, 10, None, |_| Ok(()))
         .unwrap();
@@ -669,10 +460,9 @@ fn slot_multiplexed_demand_and_prewarm_behavior() {
         .unwrap();
     assert_eq!(l1.addrs, vec!["127.0.0.1:9001"]);
     assert_eq!(l4.addrs, vec!["127.0.0.1:9001"]);
-    assert_eq!(cluster.autoscaler_metrics().desired_workers, 1);
+    assert_eq!(cluster.cluster_metrics().queued_jobs, 0);
 
-    // 5th concurrent query bumps desired_workers to 2 (`ceil(5 / 4) = 2`) and returns TimedOut
-    // when no second worker joins.
+    // 5th concurrent query queues until a slot frees, then acquires immediately.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let c_ref = &*cluster;
@@ -680,23 +470,18 @@ fn slot_multiplexed_demand_and_prewarm_behavior() {
             let outcome = p
                 .acquire_outcome(c_ref, "job_5", 1, 10, None, |_| Ok(()))
                 .unwrap();
-            tx.send(matches!(outcome, AcquireOutcome::TimedOut))
+            tx.send(matches!(outcome, AcquireOutcome::Leased(_)))
                 .unwrap();
         });
         let deadline = Instant::now() + Duration::from_secs(2);
-        while cluster.autoscaler_metrics().desired_workers != 2 {
+        while cluster.cluster_metrics().queued_jobs != 1 {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
         drop(l4);
-        // Releasing l4 allows query 5 to acquire the freed slot rather than timing out!
-        assert!(!rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
     });
     drop((l1, l2, l3));
-
-    // Async pre-warm bumps desired_workers immediately.
-    p.record_prewarm(3);
-    assert_eq!(cluster.autoscaler_metrics().desired_workers, 3);
 }
 
 #[test]
@@ -723,20 +508,13 @@ fn auto_slots_per_worker_scales_from_hardware_resources() {
 fn static_pool_zero_wait_local_partial_queue_and_drain() {
     use goose_control::JobState;
 
-    // 1. auto_provision=false with 0 workers returns immediately (0ms) despite 60s timeout.
+    // 1. 0-worker static pool returns NoWorkers immediately (0ms).
     let cluster = Arc::new(ClusterState::new(0));
     let cfg = PoolConfig {
-        max_workers: 32,
         slots_per_worker: 1,
-        auto_provision: false,
-        prewarm_enabled: false,
-        provision_grace_secs: 10,
-        provision_timeout_secs: 60,
         ..Default::default()
     };
-    let guard = cluster
-        .start_pool(cfg, "http://localhost".into(), Box::new(ManualProvisioner))
-        .unwrap();
+    let guard = cluster.start_pool(cfg).unwrap();
     let p = guard.pool_for_test();
 
     let t0 = Instant::now();
@@ -747,15 +525,15 @@ fn static_pool_zero_wait_local_partial_queue_and_drain() {
             Ok(())
         })
         .unwrap();
-    assert!(matches!(outcome, AcquireOutcome::TimedOut));
+    assert!(matches!(outcome, AcquireOutcome::NoWorkers));
     assert!(
         t0.elapsed() < Duration::from_secs(1),
-        "0-worker static pool must not wait for provision_timeout_secs, waited {:?}",
+        "0-worker static pool must return immediately, waited {:?}",
         t0.elapsed()
     );
-    assert!(!states.contains(&JobState::Provisioning));
+    assert!(states.is_empty());
 
-    // 2. auto_provision=false with 4 idle workers and need=32 immediately leases all 4 (0ms grace).
+    // 2. With 4 idle workers and need=32, immediately leases all 4 (0ms).
     for i in 1..=4 {
         register(&cluster, &format!("w{i}"), &format!("127.0.0.1:910{i}"));
     }
@@ -765,17 +543,16 @@ fn static_pool_zero_wait_local_partial_queue_and_drain() {
         .unwrap()
     {
         AcquireOutcome::Leased(l) => l,
-        AcquireOutcome::TimedOut => panic!("expected immediate lease of 4 idle workers"),
+        AcquireOutcome::NoWorkers => panic!("expected immediate lease of 4 idle workers"),
     };
     assert_eq!(partial_lease.addrs.len(), 4);
     assert!(
         t1.elapsed() < Duration::from_secs(1),
-        "static pool must not wait provision_grace_secs=10s, waited {:?}",
+        "static pool must lease immediately, waited {:?}",
         t1.elapsed()
     );
 
-    // 3. While all 4 workers are busy, a waiting query stays Queued (never falls back locally), and
-    //    acquires immediately once the active lease releases.
+    // 3. While all 4 workers are busy, a waiting query stays Queued and acquires once released.
     let (tx, rx) = std::sync::mpsc::channel();
     let (q_tx, q_rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
@@ -788,7 +565,6 @@ fn static_pool_zero_wait_local_partial_queue_and_drain() {
                         saw_queued = true;
                         let _ = q_tx.send(());
                     }
-                    assert_ne!(st, JobState::Provisioning);
                     Ok(())
                 })
                 .unwrap();
@@ -796,7 +572,6 @@ fn static_pool_zero_wait_local_partial_queue_and_drain() {
         });
         q_rx.recv_timeout(Duration::from_secs(2))
             .expect("busy static pool must transition waiter to Queued");
-        // Must still be queued (not timed out) while lease is held.
         assert!(rx.recv_timeout(Duration::from_millis(250)).is_err());
         drop(partial_lease);
         assert!(
@@ -805,8 +580,7 @@ fn static_pool_zero_wait_local_partial_queue_and_drain() {
         );
     });
 
-    // 4. Boundary: when all workers drain/disconnect down to healthy==0, admission exits
-    //    immediately (0ms) rather than hanging in Queued or Provisioning.
+    // 4. Boundary: when all workers drain down to healthy==0, admission exits immediately (0ms).
     for i in 1..=4 {
         cluster.drain_worker(&format!("w{i}")).unwrap();
     }
@@ -815,42 +589,10 @@ fn static_pool_zero_wait_local_partial_queue_and_drain() {
     let drained_outcome = p
         .acquire_outcome(&cluster, "after_drain", 4, 100 << 30, None, |_| Ok(()))
         .unwrap();
-    assert!(matches!(drained_outcome, AcquireOutcome::TimedOut));
+    assert!(matches!(drained_outcome, AcquireOutcome::NoWorkers));
     assert!(
         t2.elapsed() < Duration::from_secs(1),
         "drained static pool must return immediately, waited {:?}",
         t2.elapsed()
-    );
-}
-
-#[test]
-fn auto_provision_true_still_waits_grace_before_partial_grant() {
-    let cluster = Arc::new(ClusterState::new(0));
-    register(&cluster, "w1", "127.0.0.1:9201");
-    let cfg = PoolConfig {
-        max_workers: 4,
-        slots_per_worker: 1,
-        auto_provision: true,
-        provision_grace_secs: 1,
-        provision_timeout_secs: 5,
-        ..Default::default()
-    };
-    let guard = cluster
-        .start_pool(cfg, "http://localhost".into(), Box::new(ManualProvisioner))
-        .unwrap();
-    let p = guard.pool_for_test();
-    let t0 = Instant::now();
-    let lease = match p
-        .acquire_outcome(&cluster, "grace_job", 2, 100 << 30, None, |_| Ok(()))
-        .unwrap()
-    {
-        AcquireOutcome::Leased(l) => l,
-        AcquireOutcome::TimedOut => panic!("expected partial grant after grace period"),
-    };
-    assert_eq!(lease.addrs.len(), 1);
-    assert!(
-        t0.elapsed() >= Duration::from_millis(900),
-        "auto_provision=true must honor provision_grace_secs, elapsed {:?}",
-        t0.elapsed()
     );
 }

@@ -68,9 +68,8 @@ With `result_mode: "stream_arrow"`, the client instead reads a live streaming cu
 | `/api/v1/workspaces/validate` | Validate a remote workspace. |
 | `/api/v1/notebooks` | Manage notebooks and check source versions. |
 | `/api/v1/workers/{id}` | Read slot events or request a drain. |
-| `/api/v1/cluster` | Read membership, sandbox, cache and autoscaler metrics. |
+| `/api/v1/cluster` | Read membership, sandbox, cache and cluster metrics. |
 | `/api/v1/cluster/reload` | Reload the server baseline and credentials with POST. |
-| `/api/v1/cluster/autoscaler` | Poll the provisioning plan without resetting idle time. |
 | `/metrics` | Prometheus metrics. |
 
 The HTTP server accepts at most 256 connections at once (`MAX_CONNECTIONS`). Request headers are limited to 64 KiB (`MAX_HTTP_HEADER_BYTES`).
@@ -79,11 +78,11 @@ The web console is a single embedded HTML file. Its unlock dialog keeps the toke
 
 Authentication and request guards are in [Security](security.md).
 
-## Scaling and reload
+## Cluster topology and reload
 
-Coordinators that do not share a `--state-uri` run active-active. Workers are provisioned either by hand (`manual`) or by calling out to a webhook (`webhook`). Each coordinator identifies itself with the `X-Goose-Coordinator-Id` header.
+Coordinators that do not share a `--state-uri` run active-active. Operators start and size static worker pools independently, and each worker registers directly with its coordinator. Each coordinator identifies itself with the `X-Goose-Coordinator-Id` header.
 
-The [worker plan](../guide/cluster/provisioning.md) combines membership and admission state under the pool lock. The pool withholds release permission while a draining worker holds a query slot or a maintenance lease, even between tasks. External providers own resource identity, startup and termination. A new process joins through normal registration and health checks.
+With zero healthy workers, local-eligible queries execute on the coordinator with no wait; when healthy workers are registered, the static pool leases available workers immediately and queues excess queries until slots free. Draining workers stop receiving new assignments while finishing active work.
 
 An administrator can send `POST /api/v1/cluster/reload`. Unix `SIGHUP` invokes the same callback. The coordinator stages the Goosefile, secrets, static token table and cluster keys before publishing a generation under one write lock. Each HTTP request pins a generation before authentication. In-flight jobs keep their workspace, and invalid input leaves the active generation intact.
 
@@ -103,5 +102,5 @@ Job ownership follows `owner_subject`. The `tenant` label and weight drive sched
 - `crates/goose-control/src/authz.rs` defines table policy.
 - `crates/goose-control/src/lib.rs`, `jobs/`: jobs and results.
 - `crates/goose-control/src/http_server.rs`, `http_server/jobs.rs`, `http_protocol.rs`: HTTP API.
-- `crates/goose-control/src/provisioner.rs`, `pool.rs` and `cluster.rs` implement admission and scaling.
+- `crates/goose-control/src/pool.rs` and `cluster.rs` implement static pool admission and membership.
 - `console/`: web console source.

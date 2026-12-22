@@ -549,13 +549,7 @@ async fn worker_drain_waits_for_a_lease_between_stages() {
     cluster
         .finish_worker_registration_for_test(&worker)
         .unwrap();
-    let pool = cluster
-        .start_pool(
-            Default::default(),
-            "local".into(),
-            Box::new(goose_control::ManualProvisioner),
-        )
-        .unwrap();
+    let pool = cluster.start_pool(Default::default()).unwrap();
     let lease = pool
         .pool_for_test()
         .acquire(cluster, "job", 1, 1, None, |_| Ok(()))
@@ -578,66 +572,11 @@ async fn worker_drain_waits_for_a_lease_between_stages() {
 }
 
 #[tokio::test]
-async fn provisioning_plan_requires_an_active_pool_and_its_original_coordinator() {
+async fn removed_autoscaler_endpoint_returns_404() {
     let control = ControlPlane::new(Default::default());
-    let request = |id: Option<&str>| {
-        let mut r = req("GET", "/api/v1/cluster/autoscaler");
-        if let Some(value) = id {
-            r.headers
-                .insert("x-goose-coordinator-id".into(), value.into());
-        }
-        r
-    };
-    assert_eq!(test_request(request(None), &control).await.status, 409);
-    let pool = control
-        .cluster
-        .start_pool(
-            goose_control::PoolConfig {
-                min_workers: 1,
-                max_workers: 2,
-                ..Default::default()
-            },
-            "local".into(),
-            Box::new(goose_control::ManualProvisioner),
-        )
-        .unwrap();
-    assert_eq!(
-        test_request(request(Some("other")), &control).await.status,
-        409
-    );
-    let id = control.jobs.coordinator_id();
-    let clock = |ms| {
-        goose_ir::GlobalContext::isolated()
-            .fixed_time(std::time::UNIX_EPOCH + Duration::from_millis(ms))
-            .build()
-    };
-    {
-        let _start = clock(1000).enter();
-        control.cluster.touch_activity();
-    }
-    let later = clock(61000);
-    let response = later.scope(test_request(request(Some(id)), &control)).await;
-    {
-        let _now = later.enter();
-        assert_eq!(control.cluster.idle_elapsed_ms(), 60000);
-    }
-    assert_eq!(response.status, 200);
-    assert!(
-        response
-            .extra_headers
-            .contains(&("Cache-Control".into(), "no-store".into()))
-    );
-    assert!(
-        response
-            .extra_headers
-            .contains(&("X-Goose-Coordinator-Id".into(), id.to_owned()))
-    );
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
-        json!({"coordinator_id": id, "min_workers":1, "max_workers":2, "desired_workers":1, "workers":[]})
-    );
-    drop(pool);
-    assert_eq!(test_request(request(Some(id)), &control).await.status, 409);
+    let _pool = control.cluster.start_pool(Default::default()).unwrap();
+    let response = test_request(req("GET", "/api/v1/cluster/autoscaler"), &control).await;
+    assert_eq!(response.status, 404);
 }
 
 #[tokio::test]
@@ -668,12 +607,11 @@ async fn coordinator_affinity_is_checked_before_accessing_job_ids() {
 async fn http_409_conflict_404_not_found_and_canonical_sql_types_are_consistent() {
     let control = ControlPlane::new(Default::default());
 
-    // 1. Inactive autoscaler returns 409 with code="conflict", retryable=false.
+    // 1. Removed autoscaler route returns 404 not_found.
     let autoscaler = test_request(req("GET", "/api/v1/cluster/autoscaler"), &control).await;
-    assert_eq!(autoscaler.status, 409);
+    assert_eq!(autoscaler.status, 404);
     let body: serde_json::Value = serde_json::from_slice(&autoscaler.body).unwrap();
-    assert_eq!(body["error"]["code"], "conflict", "{body}");
-    assert_eq!(body["error"]["retryable"], false, "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
 
     // 2. Unknown worker (GET slots & PATCH drain) and disabled notebooks return 404
     //    code="not_found".
