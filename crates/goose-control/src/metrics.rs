@@ -264,7 +264,7 @@ impl ControlPlane {
             ),
             (
                 "goose_spill_bytes_total",
-                "Spilled bytes reported by completed query execution profiles.",
+                "Physical spill bytes across successful, failed and cancelled executions.",
                 self.spilled_bytes
                     .load(std::sync::atomic::Ordering::Relaxed),
             ),
@@ -375,7 +375,7 @@ impl ControlPlane {
             (
                 "goose_tenant_cpu_seconds_total",
                 "counter",
-                "Cumulative local driver execution seconds.",
+                "Cumulative local driver and distributed worker CPU seconds.",
                 |r| (r.cumulative_cpu_ms / 1000.0).to_string(),
             ),
             (
@@ -449,6 +449,20 @@ impl TenantUtilization {
     }
 }
 
+// Keep the same bounded idle-tenant retention as the local driver counters,
+// independently of the clock used for scheduling.
+struct WorkerCpu(parking_lot::Mutex<goose_ir::WfqClock>);
+
+pub(super) fn record_worker_cpu(ns: u64) {
+    let tenant = goose_ir::TenantTag::current();
+    let cpu = goose_ir::GlobalContext::current()
+        .extension_or_init(|_| WorkerCpu(parking_lot::Mutex::new(goose_ir::WfqClock::new(0))));
+    let mut clock = cpu.0.lock();
+    clock.activate(&tenant);
+    clock.charge(&tenant, ns);
+    clock.deactivate(&tenant);
+}
+
 pub fn tenant_utilizations(cluster: &crate::ClusterState) -> Vec<TenantUtilization> {
     let mut rows = BTreeMap::<String, TenantUtilization>::new();
     // An active layer takes precedence over an idle observation of an earlier weight.
@@ -476,6 +490,11 @@ pub fn tenant_utilizations(cluster: &crate::ClusterState) -> Vec<TenantUtilizati
         let r = row(&mut rows, &s);
         r.active_cpu_tasks = s.active_refs as u64;
         r.cumulative_cpu_ms = s.total_cost as f64 / 1_000_000.0;
+    }
+    if let Some(cpu) = goose_ir::GlobalContext::current().extension::<WorkerCpu>() {
+        for s in cpu.0.lock().snapshot() {
+            row(&mut rows, &s).cumulative_cpu_ms += s.total_cost as f64 / 1_000_000.0;
+        }
     }
     if let Some(pool) = cluster.pool.get() {
         for (s, queued, leased) in pool.tenant_slots() {

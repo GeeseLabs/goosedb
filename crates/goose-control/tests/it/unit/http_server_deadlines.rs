@@ -540,6 +540,44 @@ fn header_and_body_share_the_shortest_request_timeout() {
 }
 
 #[tokio::test]
+async fn worker_drain_waits_for_a_lease_between_stages() {
+    let control = ControlPlane::new(Default::default());
+    let cluster = &control.cluster;
+    let worker = cluster
+        .start_worker_registration_for_test("w".into(), "addr".into(), None, (1, 1), 1, None)
+        .unwrap();
+    cluster
+        .finish_worker_registration_for_test(&worker)
+        .unwrap();
+    let pool = cluster
+        .start_pool(
+            Default::default(),
+            "local".into(),
+            Box::new(goose_control::ManualProvisioner),
+        )
+        .unwrap();
+    let lease = pool
+        .pool_for_test()
+        .acquire(cluster, "job", 1, 1, None, |_| Ok(()))
+        .unwrap();
+    let poll = async || {
+        let mut drain = req("POST", "/api/v1/internal/worker/w/drain");
+        drain.body = json!({"generation":worker.generation.to_string(),"active_tasks":0})
+            .to_string()
+            .into_bytes();
+        let response = test_request(drain, &control).await;
+        assert_eq!(response.status, 200);
+        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["releasable"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!poll().await);
+    assert!(cluster.healthy_workers().is_empty());
+    drop(lease);
+    assert!(poll().await);
+}
+
+#[tokio::test]
 async fn provisioning_plan_requires_an_active_pool_and_its_original_coordinator() {
     let control = ControlPlane::new(Default::default());
     let request = |id: Option<&str>| {

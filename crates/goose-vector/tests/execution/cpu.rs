@@ -18,16 +18,21 @@ use goose_vector::*;
 fn cumulative_worker_cpu_requires_all_allocated_workers() {
     let query = ScanByteBudget::tracked(None);
     query.set_cpu_workers(&["worker-a".into(), "worker-b".into()]);
+    assert_eq!(query.observed_query_cpu(), None);
     query.observe_worker_cpu("worker-a", Some((20, 4)));
     assert_eq!(query.query_cpu(), None);
+    assert_eq!(query.observed_query_cpu(), Some((20, 4)));
     query.observe_worker_cpu("worker-b", Some((7, 2)));
     query.observe_worker_cpu("worker-a", Some((10, 4)));
     assert_eq!(query.query_cpu(), Some((27, 6)));
+    assert_eq!(query.observed_query_cpu(), Some((27, 6)));
     query.observe_worker_cpu("worker-a", None);
     assert_eq!(query.query_cpu(), None);
+    assert_eq!(query.observed_query_cpu(), Some((27, 6)));
     query.observe_worker_cpu("worker-a", Some((15, 4)));
     query.observe_worker_cpu("worker-b", Some((30, 2)));
     assert_eq!(query.query_cpu(), Some((50, 6)));
+    assert_eq!(query.observed_query_cpu(), Some((50, 6)));
 }
 
 #[cfg(any(

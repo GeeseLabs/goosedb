@@ -678,10 +678,15 @@ impl JobRecord {
             && let Some((code, message)) = &error
         {
             let report = goose_ir::ErrorReport::new(*code, message.clone());
-            self.error_detail = Some(Box::new(crate::error::ErrorDetailDto::from_report(&report)));
+            self.error_detail = Some(Box::new(crate::http_protocol::sanitize_http_error_detail(
+                crate::error::ErrorDetailDto::from_report(&report),
+            )));
         }
-        self.error =
-            error.map(|(_, message)| goose_io::opendal_store::redact_storage_error(&message));
+        self.error = error.map(|(code, message)| {
+            goose_io::opendal_store::redact_storage_error(
+                &crate::http_protocol::sanitize_http_error_message(code, &message),
+            )
+        });
         let now = now_epoch_ms();
         self.finished_at_ms = Some(now);
         if state != JobState::Succeeded {
@@ -2348,7 +2353,9 @@ impl JobManager {
                     query_id: Some(id.to_string()),
                     ..Default::default()
                 });
-                r.error_detail = Some(Box::new(crate::error::ErrorDetailDto::from_report(&report)));
+                r.error_detail = Some(Box::new(crate::http_protocol::sanitize_http_error_detail(
+                    crate::error::ErrorDetailDto::from_report(&report),
+                )));
                 r.finish_error(&err);
                 Err(err)
             }

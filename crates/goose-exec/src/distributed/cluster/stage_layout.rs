@@ -39,6 +39,7 @@ pub struct Layouts {
     sources: Mutex<HashMap<u64, (Option<goose_ir::Schema>, Distribution)>>,
     observer: Option<crate::config::DispatchObserver>,
     execution: u64,
+    tcp_width: std::sync::OnceLock<usize>,
     pub reject: bool,
 }
 
@@ -48,6 +49,7 @@ impl Layouts {
             sources: Mutex::default(),
             observer,
             execution,
+            tcp_width: Default::default(),
             reject: cfg!(any(test, debug_assertions)),
         }
     }
@@ -60,7 +62,15 @@ impl Layouts {
 
     pub fn publish(&self, id: u64, part: &Partitioning, plan: &P) {
         let schema = plan.schema();
-        let layout = Distribution::from_partition(part, &schema);
+        let mut layout = Distribution::from_partition(part, &schema);
+        // The TCP shuffle assigns buckets to this attempt's roster, even when
+        // a restart reused a plan compiled for a different number of workers.
+        // Leave static verification of the original plan unchanged.
+        if let Distribution::Hash(_, width) = &mut layout
+            && let Some(&workers) = self.tcp_width.get()
+        {
+            *width = workers;
+        }
         self.sources.lock().insert(id, (Some(schema), layout));
     }
 
@@ -70,9 +80,10 @@ impl Layouts {
         pipeline: &mut Option<PipelineEdge>,
         env: &TcpExecEnv<'_>,
     ) -> Result<Distribution, DistributedError> {
+        let workers = *self.tcp_width.get_or_init(|| env.worker_addrs.len());
         self.check_fragment(
             plan,
-            env.worker_addrs.len(),
+            workers,
             env.stages,
             &mut |input, id, partition, track_null_key| {
                 let follows = pipeline.as_ref().is_some_and(|edge| {

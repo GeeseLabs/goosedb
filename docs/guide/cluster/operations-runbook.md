@@ -118,6 +118,20 @@ export AWS_ENDPOINT_URL_S3="$AWS_ENDPOINT_URL" AWS_ALLOW_HTTP=true
 aws --endpoint-url "$AWS_ENDPOINT_URL" s3 mb s3://warehouse
 ```
 
+Configure the coordinator's state store separately from the shell client. Add this scoped credential to `Goosefile.toml` in both terminals. Replace the endpoint and region for your service.
+
+```toml
+[auth.state]
+type = "s3"
+internal = true
+scope = "s3://warehouse/state"
+endpoint = "http://127.0.0.1:9000"
+region = "us-east-1"
+url_style = "path"
+access_key_id.env = "AWS_ACCESS_KEY_ID"
+secret_access_key.env = "AWS_SECRET_ACCESS_KEY"
+```
+
 Start the coordinator in terminal one.
 
 ```bash
@@ -167,6 +181,8 @@ kill -HUP "$(pidof goose)"
 
 GooseDB re-parses and validates the `Goosefile` atomically before swapping it into active sessions. In-flight queries finish against their original snapshot; invalid syntax or unreachable mounts leave the previous configuration intact and log an error.
 
+For HTTP jobs, set `timeout` and `max_scan` under `[limits]`. The server also accepts `memory` in the root local TOML file. Reload with SIGHUP or `POST /api/v1/cluster/reload` to change these defaults for new requests. Explicit server flags take precedence. Principal quotas and request limits can tighten the resulting ceilings. Configure notebook input caps at startup.
+
 ## 5. Graceful Worker Drain & Maintenance
 
 Drain a specific worker before node maintenance via the Web Console (**Cluster → Drain**) or HTTP API (`cluster:admin` scope required):
@@ -178,7 +194,17 @@ curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
   -d '{"state":"draining"}'
 ```
 
-Include the decimal-string `generation` from `GET /api/v1/cluster` to avoid draining a replacement worker. Drain stops new assignments. Let the active fragments finish, then stop the process or have the controller remove it. The pool's `--idle-ttl-secs` marks excess idle workers for drain. A worker's own `--idle-exit` controls process exit. The `scale_to_zero_ready` flag requires a zero pool target and no active or queued queries. Verify the replica count separately.
+Include the decimal-string `generation` from `GET /api/v1/cluster` to avoid draining a replacement worker. Drain stops new assignments. Wait for `releasable: true` before removing a worker. An idle worker can still hold a lease between stages. On SIGTERM the worker waits up to `--drain-timeout-secs` for outstanding work.
+
+The pool's `--idle-ttl-secs` marks excess idle workers for drain. A worker's own `--idle-exit` controls process exit. The `scale_to_zero_ready` flag requires a zero pool target and no active or queued queries. Verify the replica count separately.
+
+For coordinator `--idle-exit`, monitor with GET requests to the following paths. They leave the idle timer unchanged.
+
+- Probes and metrics use `/healthz`, `/readyz` and `/metrics`.
+- Pool controllers use `/api/v1/cluster/autoscaler`. Worker bootstrap uses `/api/v1/internal/worker/bootstrap`.
+- The API manifest and static console use `/api/v1`, `/`, `/index.html` and `/favicon.ico`.
+
+Polling cluster details, workers, tables or jobs resets the timer. Worker heartbeat requests also count as activity.
 
 ## 6. Credential Rotation Without Downtime
 

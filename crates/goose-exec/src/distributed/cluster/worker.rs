@@ -771,9 +771,16 @@ fn dispatch_worker_request(
     socket: Option<ResultChannel>,
 ) -> WireMessage {
     let _auth = RpcAuthScope::enter(state.auth.as_ref());
-    let _active_stage = if msg.is_blocking_stage_message() {
+    // Close admission at the job boundary. Leased queries may be between stages.
+    if let WireMessage::OpenJob { job_id, .. } = &msg
+        && !*state.accepting_stages.lock()
+        && state.inbox.flag(*job_id).is_err()
+    {
+        return WireMessage::error(ErrorCode::Transport, "Worker is draining");
+    }
+    let _active_stage = if let Some((job_id, _)) = msg.stage_identity() {
         let accepting = state.accepting_stages.lock();
-        if !*accepting {
+        if !*accepting && state.inbox.flag(job_id).is_err() {
             return WireMessage::error(ErrorCode::Transport, "Worker is draining");
         }
         Some(ActiveTaskGuard::new(&state.active_tasks))

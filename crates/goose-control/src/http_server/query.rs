@@ -144,7 +144,7 @@ fn compact_error(status: u16, err: &ControlError) -> HttpOut {
     let retryable = err.is_retryable();
     let action = crate::http_protocol::error_next_action(code, retryable);
     // Keep the diagnostic only. Cause frames contain internal source locations.
-    let message = goose_io::redact_uri_in_text(&err.message);
+    let message = crate::http_protocol::sanitize_http_error_message(code, &err.message);
     let line = message
         .lines()
         .next()

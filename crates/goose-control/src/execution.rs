@@ -252,12 +252,18 @@ impl ControlPlane {
         let read_only = goose_sql::validate_read_only_sql(sql).is_ok();
         let evicted_workers = std::cell::Cell::new(0);
         let checkpoint = scan_budget.checkpoint();
-        let prepare_retry = || {
+        let initial_spill = scan_budget.stage_progress().2;
+        let mut first_failure = None;
+        let mut prepare_retry = |error: &ControlError| {
+            first_failure = Some(goose_io::redact_uri_in_text(&error.message));
             // A cache hit can complete the retry without ever installing a new root output.
             if track_job {
                 self.jobs.discard_attempt(job_id);
             }
+            // Rewind logical scan progress, but physical writes already happened.
+            let written = scan_budget.stage_progress().2.saturating_sub(initial_spill);
             scan_budget.restore_checkpoint(&checkpoint);
+            scan_budget.observe_spill(written);
         };
         let previous_stages = scan_budget.stage_progress().1;
         let stage_mode = self.catalog.read_session().config().stage_execution_mode;
@@ -375,16 +381,15 @@ impl ControlPlane {
                 let result = attempt(ExecutionDispatch::Auto, None, None, &mut chosen_route);
                 if read_only
                     && can_retry_transport()
-                    && result
-                        .as_ref()
-                        .is_err_and(|err| err.code == ErrorCode::Transport)
+                    && let Err(err) = &result
+                    && err.code == ErrorCode::Transport
                 {
                     goose_io::execution_log::event("job_recovery", || {
                         serde_json::json!({
                             "job_id":job_id,"decision":"retry_transport"
                         })
                     });
-                    prepare_retry();
+                    prepare_retry(err);
                     return attempt(ExecutionDispatch::Auto, None, None, &mut chosen_route);
                 }
                 return result;
@@ -573,7 +578,7 @@ impl ControlPlane {
                             "job_id":job_id,"decision":"retry_with_pool","error_code":err.code.as_str(),"requested_workers":next
                         })
                     });
-                    prepare_retry();
+                    prepare_retry(err);
                     let (_, retry_res) = acquire_fixed(
                         next,
                         None,
@@ -599,6 +604,15 @@ impl ControlPlane {
         let res = res.map_err(|error| {
             if error.code == ErrorCode::Cancelled && deadline.remaining_ms() == Some(0) {
                 error.raise(ControlError::timeout("Query timed out"))
+            } else {
+                error
+            }
+        });
+        let res = res.map_err(|error| {
+            if let Some(first) = &first_failure {
+                let mut failure = (*error).clone();
+                failure.message = format!("{} (first attempt failed: {first})", failure.message);
+                error.raise(failure)
             } else {
                 error
             }
@@ -639,7 +653,8 @@ impl ControlPlane {
             error: res
                 .as_ref()
                 .err()
-                .map(|e| goose_io::redact_uri_in_text(&e.message)),
+                .map(|e| goose_io::redact_uri_in_text(&e.message))
+                .or(first_failure),
         });
         res
     }
@@ -1523,7 +1538,12 @@ impl ControlPlane {
                 .map(|(i, addr)| (addr, i))
                 .collect();
             let stage_members = || {
-                let mut workers = self.cluster.healthy_workers();
+                let mut workers = self.cluster.list_workers();
+                workers.retain(|w| {
+                    w.state == WorkerLifecycleState::Healthy
+                        || (w.state == WorkerLifecycleState::Draining
+                            && admission_order.contains_key(&w.rpc_addr))
+                });
                 workers.sort_by_key(|w| {
                     (
                         admission_order
@@ -1584,27 +1604,38 @@ impl ControlPlane {
                 (other, _) => other,
             };
             let planning_ns = t0.elapsed().as_nanos() as u64;
-            let (batches, mut profile) = self
-                .coordinator
-                .execute_plan_with_output(
-                    &phys_plan,
-                    &exec_cfg,
-                    &catalog_snapshot,
-                    cancel,
-                    sink_runtime_override,
-                    Some(goose_exec::distributed::cluster::StageMembership {
-                        capacity,
-                        discover: &stage_members,
-                    }),
-                    output.as_ref(),
-                )
-                .map_err(|err| {
-                    let workers = match &exec_cfg.execution_mode {
-                        ExecutionMode::DistributedTcp { worker_addrs } => worker_addrs.as_slice(),
-                        _ => &[],
-                    };
-                    self.map_worker_exec_error(err, workers, evicted_workers)
-                })?;
+            let budget = &exec_cfg.scan_byte_budget;
+            let before = budget.stage_progress().2;
+            let result = self.coordinator.execute_plan_with_output(
+                &phys_plan,
+                &exec_cfg,
+                &catalog_snapshot,
+                cancel,
+                sink_runtime_override,
+                Some(goose_exec::distributed::cluster::StageMembership {
+                    capacity,
+                    discover: &stage_members,
+                }),
+                output.as_ref(),
+            );
+            // Worker samples are cumulative per execution. Local drivers already
+            // charge their own pool, so only retire CPU from remote executions.
+            if !initial.is_empty()
+                && let Some((ns, _)) = budget.observed_query_cpu()
+            {
+                crate::metrics::record_worker_cpu(ns);
+            }
+            let observed = budget.stage_progress().2.saturating_sub(before);
+            let reported = result
+                .as_ref()
+                .map_or(0, |(_, p)| p.aggregate_spilled_bytes());
+            if reported > observed {
+                budget.observe_spill(reported - observed);
+            }
+            self.spilled_bytes
+                .fetch_add(observed.max(reported), std::sync::atomic::Ordering::Relaxed);
+            let (batches, mut profile) =
+                result.map_err(|err| self.map_worker_exec_error(err, initial, evicted_workers))?;
             profile.query_timing.get_or_insert_default().planning_ns = planning_ns;
             let captured = cache_tee.and_then(|tee| tee.lock().take().map(|(b, _)| b));
             (
@@ -1638,8 +1669,6 @@ impl ControlPlane {
         let pruned_row_groups = profile.aggregate_pruned_row_groups();
         let pruned_files = profile.aggregate_pruned_files();
         let spilled_bytes = profile.aggregate_spilled_bytes();
-        self.spilled_bytes
-            .fetch_add(spilled_bytes, std::sync::atomic::Ordering::Relaxed);
         let profile_dto = crate::execution_profile_to_dto(&profile);
         let sink_summary = profile
             .sink_summary

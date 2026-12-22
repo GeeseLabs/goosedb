@@ -167,6 +167,21 @@ pub fn spawn_rpc<'scope, 'env, T: Send + 'scope>(
     }))
 }
 
+fn cluster_auth_error() -> DistributedError {
+    DistributedError::internal("Worker RPC authentication failed. Check cluster credentials")
+}
+
+// A peer requiring a key can reject the first ordinary frame when no key was configured.
+fn check_handshake(reply: WireMessage) -> exn::Result<WireMessage, DistributedError> {
+    if matches!(&reply, WireMessage::Error {
+        code: goose_ir::ErrorCode::AuthRequired, message, ..
+    } if message == "Worker RPC authentication required")
+    {
+        exn::bail!(cluster_auth_error());
+    }
+    Ok(reply)
+}
+
 /// Authenticates within [`CONNECT_TIMEOUT`] and the caller's `deadline`.
 fn authenticate_stream(
     stream: &mut TcpStream,
@@ -185,10 +200,7 @@ fn authenticate_stream(
     let wait = remaining_before(deadline, "Worker RPC authentication")?;
     match timeouts.read_frame_bounded(stream, 4096, wait)? {
         WireMessage::Ack => Ok(()),
-        _ => exn::bail!(DistributedError::new(
-            goose_ir::ErrorCode::AuthRequired,
-            "Worker RPC authentication rejected"
-        )),
+        _ => exn::bail!(cluster_auth_error()),
     }
 }
 
@@ -432,7 +444,11 @@ impl ConnectionPool {
         }
         if scope.lane == RpcLane::Data {
             timeouts.write_frame(&mut stream, &WireMessage::OpenDataChannel)?;
-            match timeouts.read_frame_bounded(&mut stream, 4096, CONNECT_TIMEOUT)? {
+            match check_handshake(timeouts.read_frame_bounded(
+                &mut stream,
+                4096,
+                CONNECT_TIMEOUT,
+            )?)? {
                 WireMessage::OpenDataChannelAck => {}
                 WireMessage::Error {
                     code,
@@ -591,7 +607,7 @@ fn exchange_payload_typed(
             )
             .map_err(|e| prefix_worker_error(addr, e))?;
         let WireMessage::StageResultBatch { bytes } = reply else {
-            return Ok(reply);
+            return check_handshake(reply);
         };
         let Some(receiver) = output.as_mut() else {
             exn::bail!(DistributedError::data_corruption(
@@ -645,7 +661,7 @@ pub fn probe_worker(addr: &str) -> exn::Result<(), DistributedError> {
         )?;
     }
     timeouts.write_frame(&mut stream, &WireMessage::ping())?;
-    match timeouts.read_frame_bounded(&mut stream, 4096, CONNECT_TIMEOUT)? {
+    match check_handshake(timeouts.read_frame_bounded(&mut stream, 4096, CONNECT_TIMEOUT)?)? {
         WireMessage::Pong { .. } => Ok(()),
         WireMessage::Error {
             code,

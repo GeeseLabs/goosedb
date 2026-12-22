@@ -664,6 +664,65 @@ fn server_auth(
     })
 }
 
+// Memory is a server execution setting. Extract it from the root TOML
+// document, then let the workspace loader resolve includes, paths and profiles.
+async fn serve_workspace(
+    location: Option<&str>,
+    args: &ServeArgs,
+    file_memory_limit: Option<ByteSize>,
+) -> exn::Result<(WorkspaceSpec, Option<usize>), CliError> {
+    let profile = args.profile.as_deref();
+    let posture = WorkspacePosture::TrustedHost;
+    let loaded = workspace::load_with_profile(location, profile, posture.clone()).await;
+    let error = match loaded {
+        Ok(spec) => return Ok((spec, None)),
+        Err(error) => error,
+    };
+    let Some(local) = location.filter(|uri| !goose_io::is_remote_uri(uri)) else {
+        return Err(error);
+    };
+    let path = goose_io::local_path_from_location(local).map_err(CliError::from_io)?;
+    use goose_io::workspace::WorkspaceFormat;
+    if !matches!(WorkspaceFormat::from_path(&path), Ok(WorkspaceFormat::Toml)) {
+        return Err(error);
+    }
+    let source = workspace::read_local_script(&path)?;
+    let Ok(mut doc) = toml::from_str::<toml::Table>(&source) else {
+        return Err(error);
+    };
+    let Some(value) = doc
+        .get_mut("limits")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|table| table.remove("memory"))
+    else {
+        return Err(error);
+    };
+    let bytes: ByteSize = value
+        .try_into()
+        .map_err(|_| CliError::invalid_arg("Expected a byte size for limits.memory"))?;
+    let memory = bytes.as_usize()?;
+    if memory == 0 {
+        exn::bail!(CliError::invalid_arg("limits.memory must be positive"));
+    }
+    let document = toml::to_string(&doc)
+        .map_err(|_| CliError::invalid_arg("Cannot encode server workspace"))?;
+    let selected = workspace::profile(profile);
+    let _context = goose_ir::GlobalContext::builder_from_host()
+        .host_file(&path, document)
+        .build()
+        .enter();
+    let spec = goose_io::workspace::load_from_path(path, selected.as_deref(), posture)
+        .map_err(CliError::from_io)?
+        .spec;
+    let server_memory_configured = resolve_size(
+        args.common.memory_limit,
+        "GOOSE_MEMORY_LIMIT",
+        file_memory_limit,
+    )?
+    .is_some();
+    Ok((spec, (!server_memory_configured).then_some(memory)))
+}
+
 fn attach_reloader(
     control: ControlPlane,
     args: ServeArgs,
@@ -692,14 +751,14 @@ fn attach_reloader(
             };
             let access = config::load_access_policy(&file.access)?;
             let path = workspace::location(args.workspace.clone(), file.server.workspace, false)?;
-            let spec = runtime.block_on(workspace::load_with_profile(
+            let (spec, memory) = runtime.block_on(serve_workspace(
                 path.as_deref(),
-                args.profile.as_deref(),
-                WorkspacePosture::TrustedHost,
+                &args,
+                file.execution.memory_limit,
             ))?;
-            Ok((spec, auth, access))
+            Ok((spec, memory, auth, access))
         };
-        let (spec, auth, access) = load().map_err(|error| {
+        let (spec, memory, auth, access) = load().map_err(|error| {
             let detail = goose_io::redact_uri_in_text(&error.message);
             log::warn!(
                 "Server configuration reload rejected ({}): {detail}",
@@ -708,6 +767,7 @@ fn attach_reloader(
             ControlError::invalid_request(format!("Cannot reload server configuration: {detail}"))
         })?;
         target
+            .workspace_loader(memory)
             .reload_server(warehouse.as_deref(), &spec, auth, access)
             .inspect(|summary| {
                 log::info!(
@@ -775,10 +835,10 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     };
     let workspace_path =
         workspace::location(args.workspace.clone(), server_file.server.workspace, false)?;
-    let spec = workspace::load_with_profile(
+    let (spec, memory) = serve_workspace(
         workspace_path.as_deref(),
-        args.profile.as_deref(),
-        WorkspacePosture::TrustedHost,
+        &args,
+        server_file.execution.memory_limit,
     )
     .await?;
     #[cfg(unix)]
@@ -852,7 +912,12 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         jobs.auth = Some(goose_control::BearerToken::new(token).map_err(CliError::from_control)?);
     }
     jobs.cluster_auth = std::mem::take(&mut resolved.cluster_tokens);
-    reload_workspace_blocking(control.clone(), warehouse_location.clone(), spec).await?;
+    reload_workspace_blocking(
+        control.workspace_loader(memory),
+        warehouse_location.clone(),
+        spec,
+    )
+    .await?;
     control.set_access_policy(resolved.access_policy.clone());
     let store = std::sync::Arc::new(goose_control::MemoryJobStore::new(200));
     let control = control

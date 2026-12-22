@@ -228,7 +228,11 @@ fn direct_rpc_auth_precedes_requests_and_limits_pool_reuse() {
     )
     .unwrap();
     let send = || send_rpc(&addr, &WireMessage::ping());
-    let assert_denied = || assert_eq!(send().unwrap_err().code, goose_ir::ErrorCode::AuthRequired);
+    let assert_denied = || {
+        let error = send().unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::Internal);
+        assert!(error.message.contains("cluster credentials"));
+    };
     assert_denied();
     {
         let _scope = RpcAuthScope::enter(Some(&token));

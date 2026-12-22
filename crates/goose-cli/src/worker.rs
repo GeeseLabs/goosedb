@@ -322,37 +322,15 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         } => {}
     }
 
-    eprintln!("Draining worker '{wid}'...");
-    worker.begin_drain();
-    let drain_url = format!(
-        "{}/api/v1/internal/worker/{wid}/drain",
-        coord_url.trim_end_matches('/')
-    );
-    let drain_body = json!({"generation": generation.to_string()});
-    let drain_request = async {
-        if !matches!(
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                worker_post(&drain_url, &drain_body, coord_token.as_deref()),
-            )
-            .await,
-            Ok(Ok(response)) if response.status == 200
-        ) {
-            eprintln!("Coordinator did not acknowledge drain for worker '{wid}'");
-        }
-    };
-    let drain_tasks = tokio::time::timeout(resolved.drain_timeout, async {
-        while worker.active_tasks() != 0 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    });
-    let (_, drained) = tokio::join!(drain_request, drain_tasks);
-    if drained.is_err() {
-        eprintln!(
-            "Worker '{wid}' drain timed out with {} active stages",
-            worker.active_tasks()
-        );
-    }
+    drain_worker(
+        &worker,
+        &wid,
+        generation,
+        &coord_url,
+        coord_token.as_deref(),
+        resolved.drain_timeout,
+    )
+    .await;
     tokio::task::spawn_blocking(move || worker.stop())
         .await
         .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
@@ -474,21 +452,16 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
         } => {}
     }
 
-    eprintln!("Draining worker '{wid}'...");
-    worker.begin_drain();
     let _ = channel.send_drain();
-    let drained = tokio::time::timeout(resolved.drain_timeout, async {
-        while worker.active_tasks() != 0 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
+    drain_worker(
+        &worker,
+        &wid,
+        channel.generation(),
+        &coord_url,
+        coord_token.as_deref(),
+        resolved.drain_timeout,
+    )
     .await;
-    if drained.is_err() {
-        eprintln!(
-            "Worker '{wid}' drain timed out with {} active stages",
-            worker.active_tasks()
-        );
-    }
     channel.close().await;
     tokio::task::spawn_blocking(move || worker.stop())
         .await
@@ -559,6 +532,60 @@ async fn refresh_coord_http_url(seed_urls: &[String], token: Option<&str>, coord
         && let Some(coordinator_url) = boot.coordinator_http_url.filter(|u| !u.is_empty())
     {
         *coord_url = coordinator_url;
+    }
+}
+
+async fn drain_worker(
+    worker: &WorkerNode,
+    id: &str,
+    generation: u64,
+    coordinator: &str,
+    token: Option<&str>,
+    timeout: Duration,
+) {
+    eprintln!("Draining worker '{id}'...");
+    let base = coordinator.trim_end_matches('/');
+    let url = format!("{base}/api/v1/internal/worker/{id}/drain");
+    // The coordinator fences new leases before we close local admission.
+    // Existing leases can still send OpenJob or another stage.
+    let wait = async {
+        let mut consecutive_errors = 0u32;
+        loop {
+            let body = json!({"generation": generation.to_string(), "active_tasks": worker.active_tasks()});
+            let poll = worker_post(&url, &body, token);
+            match tokio::time::timeout(Duration::from_secs(3), poll).await {
+                Ok(Ok(response)) if response.status == 404 => {
+                    // Worker was evicted or coordinator restarted; no leases remain.
+                    break;
+                }
+                Ok(Ok(response)) if response.status == 200 => {
+                    consecutive_errors = 0;
+                    if let Ok(entry) = serde_json::from_slice::<serde_json::Value>(&response.body)
+                        && entry["releasable"] == true
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                _ => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors >= 2 && worker.active_tasks() == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+        worker.begin_drain();
+        while worker.active_tasks() != 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    if tokio::time::timeout(timeout, wait).await.is_err() {
+        eprintln!(
+            "Worker '{id}' drain timed out with {} active stages",
+            worker.active_tasks()
+        );
     }
 }
 

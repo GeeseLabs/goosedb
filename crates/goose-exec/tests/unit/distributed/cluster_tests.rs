@@ -127,6 +127,37 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
     assert!(
         matches!(rpc(&prepare).unwrap(), WireMessage::Pong {instance_id, ..} if instance_id == original.instance_id())
     );
+    original.begin_drain();
+    assert_eq!(original.active_tasks(), 0);
+    assert!(
+        send_rpc(
+            &addr,
+            &WireMessage::OpenJob {
+                profile_shuffle: false,
+                scan_credit: None,
+                job_id: 82,
+                read_limits: Default::default(),
+            }
+        )
+        .is_err()
+    );
+    let mut next = run.clone();
+    if let WireMessage::RunStage {
+        plan,
+        incoming_exchanges,
+        ..
+    } = &mut next
+    {
+        *plan = PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: goose_ir::Schema::empty(),
+        };
+        incoming_exchanges.clear();
+    }
+    assert!(matches!(
+        rpc(&next).unwrap(),
+        WireMessage::StageResult { .. }
+    ));
     original.stop();
     let replacement = WorkerNode::start(&addr, ExecutionConfig::default()).unwrap();
     assert_ne!(original.instance_id(), replacement.instance_id());

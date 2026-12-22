@@ -507,6 +507,15 @@ async fn partial_result(mode: Option<&str>, cancel: bool) {
         Some("result_cache")
     );
     assert_eq!(done.total_rows, 2);
+    let recovered = control.history.get(&done.job_id).unwrap();
+    let cause = recovered.error.as_deref().unwrap();
+    assert!(cause.contains("Worker unreachable"), "{cause}");
+    assert!(done.progress.fragment_attempts.iter().any(|a| {
+        !a.committed
+            && a.error
+                .as_deref()
+                .is_some_and(|error| cause.contains(error))
+    }));
     if mode.is_some() {
         assert_eq!(
             files(),

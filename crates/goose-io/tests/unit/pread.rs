@@ -143,10 +143,9 @@ fn windows_file_identity_propagates_original_os_error() {
     })
     .expect_err("non-fallback OS error must propagate");
     assert_eq!(err.raw_os_error(), Some(5));
-    assert_eq!(
-        goose_io::local_access_error(&path, err).code,
-        ErrorCode::AuthRequired
-    );
+    let mapped = goose_io::local_access_error(&path, err);
+    assert_eq!(mapped.code, ErrorCode::Internal);
+    assert!(mapped.message.contains("id_err.bin"), "{}", mapped.message);
 }
 
 #[test]

@@ -371,6 +371,52 @@ fn auto_root_pair_restarts_on_survivor_before_output() {
         assert_eq!(rows[0].get_row(0), vec![goose_ir::ScalarValue::Int64(17)]);
         assert_eq!(budget.charged_bytes(), Some(3));
     }
+
+    // Lose one of three workers before the hash producer starts. The surviving
+    // pair must consume its new shuffle directly, even with layout checks enabled.
+    use crate::operators::hash_agg::HashAggMode;
+    use crate::planner::PhysicalPlan;
+    let other = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let mut input = root_pair();
+    let PhysicalPlan::Exchange { partitioning, .. } = &mut input else {
+        unreachable!()
+    };
+    *partitioning = goose_ir::Partitioning::Hash(vec![goose_ir::col("x")], 3);
+    let plan = PhysicalPlan::HashAgg {
+        schema: input.schema(),
+        input: Box::new(input),
+        group_exprs: vec![goose_ir::col("x")],
+        aggr_exprs: vec![],
+        default_groups: vec![],
+        default_key_positions: vec![],
+        mode: HashAggMode::Single,
+    };
+    let mut workers = addrs.clone();
+    workers.push(other.addr());
+    let cfg = cfg.with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
+        worker_addrs: workers,
+    });
+    lost.store(false, Ordering::Release);
+    let (rows, _) = goose_exec::Coordinator::default()
+        .execute_plan_with_stage_membership(
+            &plan,
+            &cfg,
+            &Default::default(),
+            None,
+            None,
+            Some(StageMembership {
+                capacity: 3,
+                discover: &|| {
+                    let mut members = candidates();
+                    members.push((other.addr(), other.instance_id(), other.addr()));
+                    members
+                },
+            }),
+        )
+        .unwrap();
+    assert!(lost.load(Ordering::Acquire));
+    assert_eq!(rows.iter().map(|b| b.num_rows).sum::<usize>(), 1);
+    assert_eq!(rows[0].get_row(0), vec![goose_ir::ScalarValue::Int64(17)]);
     shutdown.store(true, Ordering::Release);
     listener.thread().unpark();
     listener.join().unwrap();
