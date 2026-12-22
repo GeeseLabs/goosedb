@@ -457,7 +457,16 @@ impl RadixPage {
         if magic != RADIX_PAGE_MAGIC {
             exn::bail!(ExecError::internal("Invalid radix scatter page magic"));
         }
-        Ok(Self { bytes })
+        let page = Self { bytes };
+        let mut records = page.iter();
+        let variable: usize = records.by_ref().map(|(_, _, var)| var.len()).sum();
+        if records.remaining != 0
+            || records.pos != page.bytes.len()
+            || variable != page.var_bytes_len() as usize
+        {
+            exn::bail!(ExecError::internal("Invalid radix scatter page records"));
+        }
+        Ok(page)
     }
 
     /// Raw serialized bytes of this page (including the 16-byte header).
@@ -516,7 +525,12 @@ impl<'a> Iterator for RadixPageIter<'a> {
     type Item = (u64, &'a [u8], &'a [u8]);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 || self.pos + RECORD_META_BYTES + self.fixed_width > self.bytes.len()
+        if self.remaining == 0
+            || self
+                .pos
+                .checked_add(RECORD_META_BYTES)?
+                .checked_add(self.fixed_width)?
+                > self.bytes.len()
         {
             return None;
         }
@@ -607,6 +621,7 @@ pub struct RadixPagedScatter {
     spilled_bytes: u64,
     spilled_pages: usize,
     global_skew: SkewDetector,
+    spill_failed: bool,
 }
 
 impl RadixPagedScatter {
@@ -647,6 +662,7 @@ impl RadixPagedScatter {
             spilled_bytes: 0,
             spilled_pages: 0,
             global_skew: SkewDetector::new(),
+            spill_failed: false,
         })
     }
 
@@ -673,6 +689,9 @@ impl RadixPagedScatter {
         fixed_bytes: &[u8],
         var_bytes: &[u8],
     ) -> exn::Result<(), ExecError> {
+        if self.spill_failed {
+            exn::bail!(ExecError::internal("Radix scatter spill failed"));
+        }
         debug_assert_eq!(fixed_bytes.len(), self.fixed_width);
         let var_len = u32::try_from(var_bytes.len())
             .map_err(|_| ExecError::overflow("Radix scatter record exceeds u32 length"))?;
@@ -682,9 +701,6 @@ impl RadixPagedScatter {
             .ok_or_else(|| ExecError::overflow("Radix scatter record byte length overflow"))?;
 
         let part = radix_partition(raw_hash, self.depth, self.num_partitions);
-        self.global_skew.observe(raw_hash);
-        self.slots[part].skew.observe(raw_hash);
-        self.slots[part].row_count += 1;
 
         // If the record fits in the L1 write-combining slot, stage it there first.
         if rec_len <= WC_RECORD_STAGING_BYTES {
@@ -701,19 +717,19 @@ impl RadixPagedScatter {
             wc.len = pos + rec_len;
             wc.rows += 1;
             wc.var_bytes = wc.var_bytes.wrapping_add(var_len);
-            return Ok(());
-        }
-
-        // Oversized record (> 256 B): flush staging buffer and append directly to a page.
-        if self.slots[part].wc.len > 0 {
+        } else {
             self.flush_wc_slot(part)?;
+            let mut raw = Vec::with_capacity(rec_len);
+            raw.extend_from_slice(&raw_hash.to_le_bytes());
+            raw.extend_from_slice(fixed_bytes);
+            raw.extend_from_slice(&var_len.to_le_bytes());
+            raw.extend_from_slice(var_bytes);
+            self.append_raw_to_page(part, 1, var_len, &raw)?;
         }
-        let mut raw = Vec::with_capacity(rec_len);
-        raw.extend_from_slice(&raw_hash.to_le_bytes());
-        raw.extend_from_slice(fixed_bytes);
-        raw.extend_from_slice(&var_len.to_le_bytes());
-        raw.extend_from_slice(var_bytes);
-        self.append_raw_to_page(part, 1, var_len, &raw)
+        self.global_skew.observe(raw_hash);
+        self.slots[part].skew.observe(raw_hash);
+        self.slots[part].row_count += 1;
+        Ok(())
     }
 
     fn flush_wc_slot(&mut self, part: usize) -> exn::Result<(), ExecError> {
@@ -725,10 +741,11 @@ impl RadixPagedScatter {
         copy[..len].copy_from_slice(&self.slots[part].wc.data[..len]);
         let rows = self.slots[part].wc.rows;
         let var_bytes = self.slots[part].wc.var_bytes;
+        self.append_raw_to_page(part, rows, var_bytes, &copy[..len])?;
         self.slots[part].wc.len = 0;
         self.slots[part].wc.rows = 0;
         self.slots[part].wc.var_bytes = 0;
-        self.append_raw_to_page(part, rows, var_bytes, &copy[..len])
+        Ok(())
     }
 
     fn append_raw_to_page(
@@ -835,6 +852,8 @@ impl RadixPagedScatter {
     }
 
     fn spill_single_page(&mut self, part: usize, page: RadixPage) -> exn::Result<(), ExecError> {
+        // Once detached, a page cannot be retried after a partial spill write.
+        self.spill_failed = true;
         let Some(rt) = &self.spill_runtime else {
             return Err(exn::Exn::new(ExecError::memory_limit_exceeded(
                 "RadixPagedScatter exceeded pool without SpillRuntime",
@@ -857,6 +876,7 @@ impl RadixPagedScatter {
         self.spilled_pages += 1;
         drop(page);
         self.reservation.shrink(alloc_bytes);
+        self.spill_failed = false;
         Ok(())
     }
 
@@ -864,6 +884,9 @@ impl RadixPagedScatter {
     /// in-memory page reservations to per-partition [`RadixPartitionData`], and releases
     /// the staging reservation.
     pub fn finish(mut self) -> exn::Result<Vec<RadixPartitionData>, ExecError> {
+        if self.spill_failed {
+            exn::bail!(ExecError::internal("Radix scatter spill failed"));
+        }
         for part in 0..self.num_partitions {
             self.flush_wc_slot(part)?;
         }

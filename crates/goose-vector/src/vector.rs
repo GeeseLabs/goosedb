@@ -67,6 +67,7 @@ pub struct VariantVectorBuilder {
     arena: Vec<u8>,
     scratch: Option<crate::eval_memory::EvalScratchGuard>,
     row: crate::eval_memory::EvalScratchGuard,
+    null_error: Option<exn::Exn<VectorError>>,
     nulls: MutableBitmap,
     has_nulls: bool,
 }
@@ -102,6 +103,7 @@ impl VariantVectorBuilder {
             arena: Vec::with_capacity(arena_bytes),
             scratch: None,
             row: Default::default(),
+            null_error: None,
             nulls: MutableBitmap::with_capacity(num_items),
             has_nulls: false,
         }
@@ -140,16 +142,6 @@ impl VariantVectorBuilder {
             .checked_add(len)
             .ok_or_else(|| VectorError::overflow("Variant arena exceeds 32-bit size limit"))?;
         if let Some(guard) = &mut self.scratch {
-            if self.slices.len() == self.slices.capacity() {
-                // MutableBuffer doubles its capacity on growth (minimum 16).
-                let old = self.slices.capacity();
-                let next = old.max(8).saturating_mul(2);
-                crate::eval_memory::try_reserve_eval_bytes(
-                    (next - old)
-                        .saturating_mul(size_of::<VariantSlice>())
-                        .saturating_add((next.div_ceil(64) - old.div_ceil(64)) * 8),
-                )?;
-            }
             let needed = self.arena.len() + bytes.len();
             if needed > self.arena.capacity() {
                 let target = needed.max(self.arena.capacity().saturating_mul(2));
@@ -163,6 +155,7 @@ impl VariantVectorBuilder {
                 .try_reserve(bytes.len())
                 .map_err(|_| VectorError::overflow("Could not reserve Variant arena"))?;
         }
+        self.try_reserve_slot()?;
         self.arena.extend_from_slice(bytes);
         self.slices.push(VariantSlice { offset, len });
         self.nulls.push(true);
@@ -225,8 +218,27 @@ impl VariantVectorBuilder {
         Ok(())
     }
 
+    fn try_reserve_slot(&self) -> exn::Result<(), VectorError> {
+        if self.scratch.is_some() {
+            crate::eval_memory::try_reserve_eval_bytes(
+                self.slices
+                    .push_growth_bytes()
+                    .saturating_add(self.nulls.push_growth_bytes()),
+            )?;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn append_null(&mut self) {
+        // Preserve the infallible append API and surface failed admission at try_finish.
+        if self.null_error.is_some() {
+            return;
+        }
+        if let Err(err) = self.try_reserve_slot() {
+            self.null_error = Some(err);
+            return;
+        }
         self.has_nulls = true;
         self.slices.push(VariantSlice::default());
         self.nulls.push(false);
@@ -245,12 +257,16 @@ impl VariantVectorBuilder {
     }
 
     pub fn try_finish(self) -> exn::Result<FlatVector, VectorError> {
+        if let Some(err) = self.null_error {
+            return Err(err);
+        }
         // The temporary Vec stays charged until its aligned copy is complete.
         crate::eval_memory::try_reserve_eval_bytes(self.arena.len())?;
         Ok(self.finish())
     }
 
     pub fn finish(self) -> FlatVector {
+        assert!(self.null_error.is_none(), "Variant null allocation failed");
         let nulls = if self.has_nulls {
             Some(self.nulls.freeze())
         } else {

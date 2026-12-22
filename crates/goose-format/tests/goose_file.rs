@@ -188,6 +188,21 @@ fn write_sample(rows: usize, target_stripe_rows: usize) -> Vec<u8> {
 }
 
 #[test]
+fn writer_rejects_rewound_nonempty_output() {
+    let mut output = Cursor::new(write_sample(256, 64));
+    assert!(
+        GooseFileWriter::new(
+            &mut output,
+            &sample_schema(),
+            WriteOptions::default(),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn empty_table_round_trip() {
     let bytes = write_sample(0, 64);
     assert!(bytes.len() as u64 >= (FILE_HEADER_BYTES + FILE_TRAILER_BYTES) as u64);

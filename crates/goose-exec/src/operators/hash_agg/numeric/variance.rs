@@ -17,20 +17,23 @@
 pub fn add_variance(n: &mut u64, mean: &mut f64, m2: &mut f64, value: f64) {
     let next = *n + 1;
     *n = next;
-    // Exact IEEE-754 identities: when n == 1 and value is finite, delta == value
-    // so mean becomes value + 0.0 and delta * (value - mean) == 0.0. Dividing by
-    // powers of two (2, 4) is bit-identical to multiplying by 0.5 / 0.25.
     if next == 1 && value.is_finite() {
         *mean = value + 0.0;
         return;
     }
+    let non_finite_input = !value.is_finite() || !(*mean).is_finite();
     let delta = value - *mean;
     *mean += match next {
         2 => delta * 0.5,
         4 => delta * 0.25,
         _ => delta / next as f64,
     };
-    *m2 += delta * (value - *mean);
+    if non_finite_input {
+        *m2 = f64::NAN;
+        return;
+    }
+    // Merge a singleton with Chan's weight. The updated mean can round to value.
+    *m2 += weighted_product(delta, delta, (next - 1) as f64 / next as f64);
 }
 
 pub fn nonnegative_variance(value: f64) -> f64 {

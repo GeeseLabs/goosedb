@@ -51,8 +51,10 @@ use crate::primitives::lane_ir::Reg;
 use crate::primitives::lane_ir::TILE_LANES;
 use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::eval_tile;
+use crate::primitives::open_addr::MIN_TABLE_SLOTS;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
+use crate::primitives::open_addr::max_groups_for_slots;
 use crate::primitives::scatter_agg::PrimitiveAccSpec;
 use crate::primitives::scatter_agg::PrimitiveAccTable;
 use crate::primitives::scatter_agg::global_reduce;
@@ -457,12 +459,12 @@ impl PrimitiveDriverInner {
             }
             Some(layout) => match layout.width {
                 PackedKeyWidth::U64 => PrimitiveMode::Grouped64 {
-                    table: OpenAddrTable64::with_slot_capacity(64),
-                    accs: PrimitiveAccTable::new(&plan.agg_specs, 64),
+                    table: OpenAddrTable64::with_slot_capacity(MIN_TABLE_SLOTS),
+                    accs: PrimitiveAccTable::new(&plan.agg_specs, MIN_TABLE_SLOTS),
                 },
                 PackedKeyWidth::W128 => PrimitiveMode::Grouped128 {
-                    table: OpenAddrTable128::with_slot_capacity(64),
-                    accs: PrimitiveAccTable::new(&plan.agg_specs, 64),
+                    table: OpenAddrTable128::with_slot_capacity(MIN_TABLE_SLOTS),
+                    accs: PrimitiveAccTable::new(&plan.agg_specs, MIN_TABLE_SLOTS),
                 },
             },
         };
@@ -493,18 +495,38 @@ impl FusedAggDriver {
         plan: Arc<FusedAggPlan>,
         spill: Option<Arc<AggSpillCoordinator>>,
         pool: Option<Arc<MemoryPool>>,
-    ) -> Self {
-        let inner = PrimitiveDriverInner::new(&plan);
+    ) -> exn::Result<Self, ExecError> {
         let mut reservation = MemoryReservation::new(pool.clone(), "FusedPrimitivesAgg");
-        let _ = reservation.try_resize(inner.mode.approx_memory_bytes());
-        Self {
+        let initial = match &plan.key_layout {
+            None => plan.est_acc_bytes_per_group,
+            Some(layout) => {
+                let key_bytes = match layout.width {
+                    PackedKeyWidth::U64 => size_of::<u64>(),
+                    PackedKeyWidth::W128 => size_of::<u128>(),
+                };
+                MIN_TABLE_SLOTS * (size_of::<u32>() + plan.est_acc_bytes_per_group)
+                    + max_groups_for_slots(MIN_TABLE_SLOTS) as usize
+                        * (key_bytes + size_of::<u64>())
+            }
+        };
+        if let Some(pool) = spill.as_ref().and(pool.as_ref()) {
+            pool.spill_arbiter.retry(
+                || reservation.try_resize(initial),
+                || crate::operators::hash_agg::spill::check_cancelled(None, None),
+            )?;
+        } else {
+            reservation.try_resize(initial)?;
+        }
+        let inner = PrimitiveDriverInner::new(&plan);
+        debug_assert_eq!(initial, inner.mode.approx_memory_bytes());
+        Ok(Self {
             plan,
             state: DriverStateKind::Primitive(Box::new(inner)),
             reservation,
             spill,
             pool,
             rows_seen: 0,
-        }
+        })
     }
 
     fn ingest(&mut self, batch: RowVector, flow_bytes: Option<u64>) -> exn::Result<(), ExecError> {
@@ -886,6 +908,8 @@ impl SpillConsumer for Mutex<FusedAggDriver> {
 
 /// Per-driver sink variant wired into `DriverSink::FusedPrimitives`.
 pub enum FusedAggSink {
+    // Pipeline sink construction is infallible. Report admission failure even on empty input.
+    Failed(ExecError),
     Local(Box<FusedAggDriver>),
     Spillable(Arc<Mutex<FusedAggDriver>>, SpillRegistration),
 }
@@ -896,6 +920,18 @@ pub enum FusedDriverOutcome {
     Fallback(Box<DriverAggState>, MemoryReservation),
 }
 
+#[cfg(feature = "test-utils")]
+impl HashAggExec {
+    pub fn fused_sink(
+        self: &Arc<Self>,
+        input: &Schema,
+        pool: Arc<MemoryPool>,
+    ) -> Option<FusedAggSink> {
+        let plan = FusedAggPlan::try_compile(self, input, &[], 1)?;
+        Some(FusedAggSink::new(plan, None, Some(pool)))
+    }
+}
+
 impl FusedAggSink {
     pub fn new(
         plan: Arc<FusedAggPlan>,
@@ -903,7 +939,10 @@ impl FusedAggSink {
         pool: Option<Arc<MemoryPool>>,
     ) -> Self {
         let arbiter = spill.as_ref().and(pool.as_ref()).map(|p| &p.spill_arbiter);
-        let driver = FusedAggDriver::new(plan, spill, pool.clone());
+        let driver = match FusedAggDriver::new(plan, spill, pool.clone()) {
+            Ok(driver) => driver,
+            Err(err) => return Self::Failed((*err).clone()),
+        };
         match arbiter {
             Some(arbiter) => {
                 let state = Arc::new(Mutex::new(driver));
@@ -920,6 +959,7 @@ impl FusedAggSink {
         flow_bytes: Option<u64>,
     ) -> exn::Result<(), ExecError> {
         match self {
+            Self::Failed(err) => Err(err.clone().into()),
             Self::Local(d) => d.ingest(batch, flow_bytes),
             Self::Spillable(d, _) => d.lock().ingest(batch, flow_bytes),
         }
@@ -927,6 +967,7 @@ impl FusedAggSink {
 
     pub fn flush_memory(&mut self) -> exn::Result<(), ExecError> {
         match self {
+            Self::Failed(err) => Err(err.clone().into()),
             Self::Local(_) => Ok(()),
             Self::Spillable(d, _) => {
                 let mut driver = d.lock();
@@ -944,6 +985,7 @@ impl FusedAggSink {
 
     pub fn finish(self) -> exn::Result<FusedDriverOutcome, ExecError> {
         let driver = match self {
+            Self::Failed(err) => return Err(err.into()),
             Self::Local(d) => *d,
             Self::Spillable(d, registration) => {
                 drop(registration);

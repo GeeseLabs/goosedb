@@ -802,6 +802,69 @@ fn stddev_centered_int_matches_moments_bit_exact_and_roundtrips_wire() {
 }
 
 #[test]
+fn fused_agg_requires_initial_reservation() {
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let agg = HashAggExec::new(
+        vec![],
+        &[goose_ir::count_star()],
+        &schema,
+        HashAggMode::Single,
+        Arc::new(schema.clone()),
+        1,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    let pool = goose_exec::MemoryPool::new(1);
+    let sink = Arc::new(agg).fused_sink(&schema, pool.clone()).unwrap();
+    let err = sink.finish().err().unwrap();
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn stddev_samp_adjacent_doubles_single_and_partial() {
+    let schema = Schema::new(vec![Field::new("x", DataType::Float64, false)]);
+    let expr = Expr::Aggregate {
+        func: AggFunc::StddevSamp,
+        args: vec![col("x")],
+        order_by: vec![],
+        distinct: false,
+        filter: None,
+        data_type: DataType::Float64,
+        ignore_nulls: false,
+        limit: None,
+    };
+    let spec = AggSpec::from_expr(&expr, &schema).unwrap();
+    let input = FlatVector::Float64 {
+        values: AlignedBuffer::from_slice(&[10000000000000002.0, 10000000000000004.0]),
+        nulls: None,
+    };
+    let mut single = NumericAcc::new(&spec).unwrap();
+    single.push();
+    single.update(&input, [(0, 0), (0, 1)].into_iter());
+    let expected = ScalarValue::Float64(std::f64::consts::SQRT_2);
+    assert_eq!(
+        single.emit(0..1, &spec, HashAggMode::Single).unwrap()[0].get_scalar(0),
+        expected
+    );
+
+    let mut partial = NumericAcc::new(&spec).unwrap();
+    partial.push();
+    partial.push();
+    partial.update(&input, [(0, 0), (1, 1)].into_iter());
+    let states = partial.emit(0..2, &spec, HashAggMode::Partial).unwrap();
+    let mut merged = NumericAcc::new(&spec).unwrap();
+    merged.push();
+    merged
+        .merge_partials(&states, [(0, 0), (0, 1)].into_iter())
+        .unwrap();
+    assert_eq!(
+        merged.emit(0..1, &spec, HashAggMode::Final).unwrap()[0].get_scalar(0),
+        expected
+    );
+}
+
+#[test]
 fn add_variance_power_of_two_fast_path_is_bit_exact() {
     let naive = |vals: &[f64]| -> (u64, f64, f64) {
         let (mut n, mut mean, mut m2) = (0u64, 0.0f64, 0.0f64);
@@ -836,6 +899,62 @@ fn add_variance_power_of_two_fast_path_is_bit_exact() {
             assert!(m2.is_nan());
         } else {
             assert_eq!(m2.to_bits(), em2.to_bits(), "m2 bits differ on {seq:?}");
+        }
+    }
+}
+
+#[test]
+fn stddev_samp_non_finite_values_yield_nan_single_and_partial() {
+    let schema = Schema::new(vec![Field::new("x", DataType::Float64, false)]);
+    let expr = Expr::Aggregate {
+        func: AggFunc::StddevSamp,
+        args: vec![col("x")],
+        order_by: vec![],
+        distinct: false,
+        filter: None,
+        data_type: DataType::Float64,
+        ignore_nulls: false,
+        limit: None,
+    };
+    let spec = AggSpec::from_expr(&expr, &schema).unwrap();
+
+    for vals in [
+        [1.0, f64::INFINITY],
+        [1.0, f64::NEG_INFINITY],
+        [f64::INFINITY, 1.0],
+    ] {
+        let input = FlatVector::Float64 {
+            values: AlignedBuffer::from_slice(&vals),
+            nulls: None,
+        };
+        let mut single = NumericAcc::new(&spec).unwrap();
+        single.push();
+        single.update(&input, [(0, 0), (0, 1)].into_iter());
+        match single.emit(0..1, &spec, HashAggMode::Single).unwrap()[0].get_scalar(0) {
+            ScalarValue::Float64(v) => {
+                assert!(v.is_nan(), "expected NaN in Single for {vals:?}, got {v}")
+            }
+            other => panic!("expected Float64(NaN) in Single for {vals:?}, got {other:?}"),
+        }
+
+        let mut partial = NumericAcc::new(&spec).unwrap();
+        partial.push();
+        partial.push();
+        partial.update(&input, [(0, 0), (1, 1)].into_iter());
+        let states = partial.emit(0..2, &spec, HashAggMode::Partial).unwrap();
+        let mut merged = NumericAcc::new(&spec).unwrap();
+        merged.push();
+        merged
+            .merge_partials(&states, [(0, 0), (0, 1)].into_iter())
+            .unwrap();
+        match merged.emit(0..1, &spec, HashAggMode::Final).unwrap()[0].get_scalar(0) {
+            ScalarValue::Float64(v) => {
+                assert!(
+                    v.is_nan(),
+                    "expected NaN in Partial+Final for {vals:?}, got {v}"
+                )
+            }
+            other => panic!("expected Float64(NaN) in Partial+Final for {vals:?}, got {other:?}"),
         }
     }
 }

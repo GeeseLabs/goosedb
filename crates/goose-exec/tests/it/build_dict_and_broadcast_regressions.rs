@@ -251,7 +251,7 @@ fn tuple_store_build_side_dictionary_encoding_recovers_and_matches_oracle() {
     // `build_batch`. Must cleanly decline materialization (no OOM) and match oracle exactly.
     let cfg_tight = ExecutionConfig::default()
         .with_num_drivers(1)
-        .with_memory_limit_bytes(Some(2_200_000));
+        .with_memory_limit_bytes(Some(2_350_000));
     let (tight_got, tight_prof) = coord.execute_plan(&plan, &cfg_tight, &cat).unwrap();
     assert_eq!(
         collect_sorted_rows(&agg_schema, &tight_got),

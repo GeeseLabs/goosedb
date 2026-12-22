@@ -1118,6 +1118,12 @@ fn round25_decimal_oob_masked_ops_casts_and_filter_accounting() {
     assert_eq!(pool_2m.reserved_bytes(), 0);
 }
 
+fn bitmap_allocation(rows: usize) -> usize {
+    let mut bytes = 0;
+    Bitmap::new_all_set(rows).visit_allocation(&mut |_, size| bytes = size);
+    bytes
+}
+
 fn bounded(limit: usize, check: impl FnOnce()) -> usize {
     let pool = goose_exec::memory_pool::MemoryPool::new(limit);
     {
@@ -1328,7 +1334,7 @@ fn round26_masked_guard_and_constant_between_use_boolean_bitmaps() {
             assert!(matches!(&out, Vector::Flat(FlatVector::Boolean { .. })));
             assert_eq!(out.get_scalar(0), ScalarValue::Boolean(expected));
             assert!(out.is_null(1));
-            assert!(held_bytes() <= 2 * eval::bitmap_bytes(n));
+            assert!(held_bytes() <= 2 * bitmap_allocation(n));
         });
     }
 }
@@ -1459,7 +1465,7 @@ fn round26_sparse_between_borrows_dictionary_lanes() {
         assert_eq!(out.active_count(), 10);
         assert!(out.is_selected(0) && out.is_selected(900_000));
     });
-    assert_eq!(peak, eval::bitmap_bytes(n));
+    assert_eq!(peak, bitmap_allocation(n));
 }
 
 #[test]
@@ -1523,9 +1529,9 @@ fn round26_filter_distinguishes_borrowed_slice_and_owned_intersection() {
             .eval_filter_with_active(&selected, Some(&mask))
             .unwrap();
         assert_eq!(out, every(64, 6));
-        assert_eq!(held_bytes(), eval::bitmap_bytes(64));
+        assert_eq!(held_bytes(), bitmap_allocation(64));
     });
-    bounded(eval::bitmap_bytes(64) - 1, || {
+    bounded(bitmap_allocation(64) - 1, || {
         assert_eq!(
             filter
                 .eval_filter_with_active(&selected, Some(&mask))
@@ -1548,9 +1554,9 @@ fn round26_filter_distinguishes_borrowed_slice_and_owned_intersection() {
     bounded(1 << 20, || {
         let out = comparison.eval_one(&selected, Some(&mask)).unwrap();
         assert_eq!(out.null_bitmap(), every(64, 6).bitmap().cloned());
-        assert_eq!(held_bytes(), 2 * eval::bitmap_bytes(64));
+        assert_eq!(held_bytes(), bitmap_allocation(64) + eval::bitmap_bytes(64));
     });
-    bounded(eval::bitmap_bytes(64), || {
+    bounded(bitmap_allocation(64), || {
         assert_eq!(
             comparison
                 .eval_one(&selected, Some(&mask))
@@ -1587,7 +1593,7 @@ fn round26_unsafe_filter_gathers_only_referenced_slots() {
     bounded(1 << 20, || {
         let out = filter.eval_filter_with_active(&batch, Some(&mask)).unwrap();
         assert_eq!(out, mask);
-        assert_eq!(held_bytes(), eval::bitmap_bytes(n));
+        assert_eq!(held_bytes(), bitmap_allocation(n));
     });
 }
 
@@ -1730,7 +1736,7 @@ fn round27_guard_skips_settled_rows_and_admits_live_dictionary_decodes() {
             bounded(1 << 20, || {
                 let out = program.eval_one(&batch, None).unwrap();
                 assert_eq!(out.get_scalar(0), ScalarValue::Boolean(true));
-                assert_eq!(held_bytes(), eval::bitmap_bytes(n));
+                assert_eq!(held_bytes(), bitmap_allocation(n));
             });
         }
     }
@@ -1943,7 +1949,7 @@ fn round27_boolean_nullif_borrows_keep_mask_without_codes() {
                 if left.is_null() {
                     0
                 } else {
-                    2 * eval::bitmap_bytes(n)
+                    2 * bitmap_allocation(n)
                 }
             );
         });
@@ -2025,7 +2031,7 @@ fn round27_between_recurses_or_borrows_when_entry_masks_do_not_fit() {
         let batch = input(vec![("k", repeated(values, n))]);
         let program =
             ExprCompiler::compile_filter(&range(col("k"), 10, false), &batch.schema, None).unwrap();
-        let bits = eval::bitmap_bytes(n);
+        let bits = bitmap_allocation(n);
         let peak = bounded(1 << 20, || {
             let out = program.eval_filter(&batch).unwrap();
             assert_eq!(out.active_count(), n / 2);
@@ -2035,7 +2041,10 @@ fn round27_between_recurses_or_borrows_when_entry_masks_do_not_fit() {
         if n == 1_000_000 {
             // Single-layer composition eliminates the intermediate 4-entry mask and
             // evaluates sparse selections without composed-index allocation overhead.
-            assert_eq!(peak, bits + eval::bitmap_bytes(2));
+            assert_eq!(
+                peak,
+                bits.max(eval::bitmap_bytes(n) + eval::bitmap_bytes(2))
+            );
             let sparse = every(n, n / 2);
             bounded(1 << 20, || {
                 let out = program
@@ -2058,7 +2067,7 @@ fn round27_between_recurses_or_borrows_when_entry_masks_do_not_fit() {
         negated: false,
     };
     let program = ExprCompiler::compile_filter(&expr, &batch.schema, None).unwrap();
-    bounded(eval::bitmap_bytes(128), || {
+    bounded(bitmap_allocation(128), || {
         let out = program.eval_filter(&batch).unwrap();
         assert_eq!(out, every(128, 2));
     });

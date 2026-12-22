@@ -1938,7 +1938,12 @@ mod topn_budget_tests {
             flatten(required - 1).unwrap_err().code,
             ErrorCode::MemoryLimitExceeded
         );
-        let keys = flatten(required).unwrap();
+        // The flattened views occupy a minimum-sized slab and reuse the validity mask.
+        assert_eq!(
+            flatten(511).unwrap_err().code,
+            ErrorCode::MemoryLimitExceeded
+        );
+        let keys = flatten(512).unwrap();
         assert!(!keys[0].is_null(0));
         assert!(keys[0].is_null(1));
     }

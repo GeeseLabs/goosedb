@@ -29,6 +29,9 @@ pub trait EvalMemoryTracker: Send + Sync {
     fn release(&self, bytes: usize);
 }
 
+// Close and drain the counter in one operation so late transfers retain ownership.
+const CLOSED: usize = usize::MAX;
+
 #[derive(Clone)]
 struct ActiveScope {
     tracker: Arc<dyn EvalMemoryTracker>,
@@ -70,7 +73,7 @@ impl EvalMemoryScope {
 
     /// Releases all unabsorbed bytes currently held by this scope back to the tracker.
     fn release_all(&self) {
-        let bytes = self.current.held.swap(0, Ordering::AcqRel);
+        let bytes = self.current.held.swap(CLOSED, Ordering::AcqRel);
         if bytes > 0 {
             self.current.tracker.release(bytes);
         }
@@ -97,8 +100,15 @@ pub struct EvalScratchGuard {
 impl EvalScratchGuard {
     /// Keep an admitted scratch buffer charged when it becomes a kernel output.
     pub fn transfer_to_scope(&mut self) {
-        if let Some(scope) = &self.scope {
-            scope.held.fetch_add(self.bytes, Ordering::AcqRel);
+        if let Some(scope) = &self.scope
+            && scope
+                .held
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                    held.checked_add(self.bytes)
+                        .filter(|&total| total != CLOSED)
+                })
+                .is_ok()
+        {
             self.bytes = 0;
         }
     }

@@ -1376,7 +1376,7 @@ fn columnar_topn_compact_oom_fallback_no_duplicates() {
             pads.push(ScalarValue::Utf8(format!(
                 "compact_oom_payload_{:04}_{}",
                 id,
-                "x".repeat(512)
+                "x".repeat(256)
             )));
             id += 1;
         }

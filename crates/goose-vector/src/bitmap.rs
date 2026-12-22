@@ -347,6 +347,14 @@ pub struct MutableBitmap {
 }
 
 impl MutableBitmap {
+    pub(crate) fn push_growth_bytes(&self) -> usize {
+        if self.len.is_multiple_of(64) {
+            self.words.push_growth_bytes()
+        } else {
+            0
+        }
+    }
+
     pub fn allocated_bytes(&self) -> usize {
         self.words.capacity() * std::mem::size_of::<u64>()
     }

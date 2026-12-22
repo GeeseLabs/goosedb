@@ -29,6 +29,7 @@ use goose_exec::primitives::hash::DEFAULT_HASH_SEED;
 use goose_exec::primitives::hash::hash_mix64;
 use goose_exec::primitives::radix_scatter::LEVEL1_FANOUT;
 use goose_exec::primitives::radix_scatter::RadixIndexScatter;
+use goose_exec::primitives::radix_scatter::RadixPage;
 use goose_exec::primitives::radix_scatter::RadixPagedScatter;
 use goose_exec::primitives::radix_scatter::SkewDecision;
 use goose_exec::primitives::radix_scatter::SkewDetector;
@@ -80,6 +81,47 @@ fn collect_sorted_rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
     }
     rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     rows
+}
+
+#[test]
+fn radix_retry_preserves_staged_rows() {
+    let pool = MemoryPool::new(70_000);
+    pool.try_reserve(10_000, "competitor").unwrap();
+    let mut scatter =
+        RadixPagedScatter::try_new("retry", 0, 1, 4, Some(pool.clone()), None).unwrap();
+    for row in 0..16u32 {
+        scatter.push_record(0, &row.to_le_bytes(), &[]).unwrap();
+    }
+    let last = 16u32.to_le_bytes();
+    assert_eq!(
+        scatter.push_record(0, &last, &[]).unwrap_err().code,
+        ErrorCode::MemoryLimitExceeded
+    );
+    pool.release(10_000);
+    scatter.push_record(0, &last, &[]).unwrap();
+    assert_eq!(scatter.global_skew_report().total_rows, 17);
+    let parts = scatter.finish().unwrap();
+    assert_eq!(parts[0].row_count, 17);
+    assert_eq!(parts[0].skew.total_rows, 17);
+    let mut rows = Vec::new();
+    parts[0]
+        .for_each_record(|_, fixed, _| {
+            rows.push(u32::from_le_bytes(fixed.try_into().unwrap()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rows, (0..17).collect::<Vec<_>>());
+}
+
+#[test]
+fn radix_wire_rejects_truncated_payload() {
+    let mut scatter = RadixPagedScatter::try_new("wire", 0, 1, 4, None, None).unwrap();
+    scatter.push_record(0, &[0; 4], b"x").unwrap();
+    let parts = scatter.finish().unwrap();
+    let mut bytes = parts[0].in_memory_pages[0].as_bytes().to_vec();
+    RadixPage::from_wire_bytes(bytes.clone()).unwrap();
+    bytes.pop();
+    assert!(RadixPage::from_wire_bytes(bytes).is_err());
 }
 
 #[test]

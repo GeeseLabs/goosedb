@@ -771,7 +771,7 @@ fn tight_memory_pool_spill_fallback_matches_baseline() {
             ExecutionConfig::default()
                 .with_num_drivers(2)
                 .with_morsel_size(512)
-                .with_memory_limit_bytes(Some(256 * 1024)),
+                .with_memory_limit_bytes(Some(384 * 1024)),
         )
         .with_spill_dir(spill_dir.path());
         let output = ctx

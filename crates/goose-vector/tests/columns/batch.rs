@@ -173,10 +173,8 @@ fn compact_releases_oversized_fixed_width_and_bitmap_slices() {
     let retained = full.slice(100, 10).compact();
     let mut retained_bytes = 0usize;
     retained.visit_allocations(&mut |_, size| retained_bytes += size);
-    assert!(
-        retained_bytes < 1024,
-        "expected compact slice to release >64 KiB backing buffers, got {retained_bytes}"
-    );
+    // Two value buffers and two validity bitmaps, each in the minimum slab class.
+    assert_eq!(retained_bytes, 4 * 512);
     assert!(!retained.column(0).shares_storage(full.column(0)));
     assert!(!retained.column(1).shares_storage(full.column(1)));
     for i in 0..10 {

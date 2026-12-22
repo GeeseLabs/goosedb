@@ -221,7 +221,18 @@ fn extend_exact_handles_empty_prereserved_and_growing_buffers() {
 }
 
 #[test]
-fn tls_slab_reuses_same_class_and_preserves_alignment_and_logical_accounting() {
+fn shared_slice_reports_full_slab() {
+    let slab = AlignedSlab::from_slice(&[1; 65]);
+    let view = AlignedBuffer::from_shared_slab_bytes(&slab, 64, 1);
+    let mut seen = Vec::new();
+    let mut record = |addr, bytes| seen.push((addr, bytes));
+    slab.visit_allocation(&mut record);
+    view.visit_allocation(&mut record);
+    assert_eq!(seen, [(slab.as_ptr() as usize, 512); 2]);
+}
+
+#[test]
+fn tls_slab_reuses_same_class_and_reports_physical_bytes() {
     // Run on a fresh thread so the TLS slab pool starts completely empty.
     std::thread::spawn(|| {
         // 500 * 8 = 4_000 bytes -> 4 KiB physical class, logical capacity stays 500.
@@ -234,11 +245,7 @@ fn tls_slab_reuses_same_class_and_preserves_alignment_and_logical_accounting() {
 
         let mut reported = Vec::new();
         buf1.visit_allocation(&mut |addr, bytes| reported.push((addr, bytes)));
-        assert_eq!(
-            reported,
-            vec![(ptr1, 500 * std::mem::size_of::<i64>())],
-            "visit_allocation must report logical requested bytes, not rounded slab class bytes"
-        );
+        assert_eq!(reported, vec![(ptr1, 4096)]);
         drop(buf1);
 
         // Allocate a different type in the same 4 KiB class: 900 * 4 = 3_600 bytes.
@@ -255,7 +262,7 @@ fn tls_slab_reuses_same_class_and_preserves_alignment_and_logical_accounting() {
 
         reported.clear();
         buf2.visit_allocation(&mut |addr, bytes| reported.push((addr, bytes)));
-        assert_eq!(reported, vec![(ptr2, 900 * std::mem::size_of::<u32>())]);
+        assert_eq!(reported, vec![(ptr2, 4096)]);
     })
     .join()
     .unwrap();
