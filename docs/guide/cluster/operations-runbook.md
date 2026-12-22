@@ -89,9 +89,11 @@ The included manifests enforce:
 
 ### Retain job state across restarts
 
-With `--job-store-tier object-store`, give each active coordinator its own `--state-uri`. Stop the old coordinator before its replacement uses the same prefix. The replacement serves completed jobs and retained results by job ID. It marks unfinished records from the previous coordinator as `FAILED` with error code `transport` when first read.
+With `--job-store-tier object-store`, give each active coordinator its own `--state-uri`. Stop the old coordinator before its replacement uses the same prefix. The coordinator persists every job before execution, even without an idempotency key. After a restart, `GET /api/v1/jobs` reports `listing_scope: "hot_cache"`. Use `GET /api/v1/jobs/{id}` to look up retained jobs missing from that list.
 
-A retry with the same idempotency key and payload returns the original job, including a recovered failure. Check for committed changes before submitting a new key. A failed job record alone cannot tell you whether a write committed before the restart.
+On first lookup, the replacement marks an unfinished job as `FAILED` with `error_code: "transport"` and `recovered_interrupted: true`. A retry with the same key and payload returns the original job for in-flight work, successes and recovered interruptions. A key whose job record is missing also returns a recovered failure. Check the target table snapshots and any other write destinations before using a fresh key to rerun interrupted work. The record alone cannot establish whether a write committed.
+
+After a failure or cancellation recorded by the live coordinator, retrying the same key and payload creates a new job ID. Check for partial changes before retrying a script.
 
 Configure S3 or R2 bucket lifecycle rules to expire objects under these three prefixes. For a seven-day retention window, set each rule to expire objects after seven days.
 
@@ -215,7 +217,7 @@ The default filter is `warn,goose_execution=info`. Set `RUST_LOG=warn,goose_exec
 | Startup fails: `non-loopback bind requires auth` | Bound `0.0.0.0` without client or cluster credentials | Mount `--token-file` + `--cluster-token-file` (or `--dev-token` for local trials). |
 | Jobs stuck in `PROVISIONING` | Scaler not launching workers, bad `cluster-token`, wrong worker `POD_IP` advertise address, or worker port `9001` blocked | Check `goose_desired_workers` vs `goose_healthy_workers`, worker logs, `POD_IP`, and `networkpolicy.yaml`. |
 | `401 Unauthorized` / `403 AccessDenied` | Missing/expired Bearer token, insufficient scope (`cluster:admin` required for `/api/v1/cluster`, `/api/v1/cluster/autoscaler`, `/api/v1/workers/{id}`), or untrusted per-job local/private URL | Verify token scopes; declare shared mounts in the server `Goosefile` instead of per-request local paths. |
-| `409 Conflict` on `POST /api/v1/jobs` | Reused `idempotency_key` with different SQL, params, workspace, or `stage_execution_mode` | Generate a fresh `idempotency_key` whenever request parameters change. |
+| `409` with `error.reason: "idempotency_mismatch"` | Reused `idempotency_key` with different SQL, params, workspace, or `stage_execution_mode` | Generate a fresh `idempotency_key` whenever request parameters change. |
 | `429 Too Many Requests` | Tenant or principal concurrency quota reached | Inspect `goose_tenant_active_queries`, `goose_queued_jobs`, or raise `PrincipalQuota.max_concurrency`. |
 | OOM or heavy disk spill | Memory limit exceeded on wide joins/aggregations | Verify disk-backed `/scratch` (`emptyDir`, not `Memory` tmpfs), check Console **Profile DAG** spill metrics, switch large multi-stage ETL to `stage_execution_mode = "batch"`, or raise worker memory limits. |
 | `404` polling `/api/v1/jobs/{id}` behind multi-coordinator LB | Follow-up request landed on a different coordinator | Enable sticky routing on `X-Goose-Coordinator-Id` (or load-balancer session affinity). |

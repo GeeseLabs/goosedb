@@ -79,7 +79,7 @@ pub struct WorkerEntry {
     pub state: WorkerLifecycleState,
     #[serde(with = "generation_json")]
     pub generation: u64,
-    #[serde(default)]
+    #[serde(default, with = "id_json")]
     pub instance_id: u64,
     #[serde(skip)]
     pub(crate) offline_reason: Option<&'static str>,
@@ -206,6 +206,50 @@ pub(crate) mod generation_json {
         Option::<String>::deserialize(input)?
             .map(|value| value.parse().map_err(D::Error::custom))
             .transpose()
+    }
+}
+
+/// Emit opaque IDs as decimal strings and accept older numeric records.
+pub(crate) mod id_json {
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+    use serde::de::Error;
+
+    pub use super::generation_json::serialize;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(u64),
+        Text(String),
+    }
+
+    impl Id {
+        fn parse<E: Error>(self) -> Result<u64, E> {
+            match self {
+                Self::Number(id) => Ok(id),
+                Self::Text(id) => id.parse().map_err(E::custom),
+            }
+        }
+    }
+
+    pub fn serialize_optional<S: Serializer>(
+        id: &Option<u64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match id {
+            Some(id) => serialize(id, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
+        Id::deserialize(input)?.parse()
+    }
+
+    pub fn optional<'de, D: Deserializer<'de>>(input: D) -> Result<Option<u64>, D::Error> {
+        Option::<Id>::deserialize(input)?.map(Id::parse).transpose()
     }
 }
 

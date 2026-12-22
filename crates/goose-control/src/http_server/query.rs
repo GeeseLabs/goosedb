@@ -141,7 +141,8 @@ pub fn error(err: &ControlError) -> HttpOut {
 
 fn compact_error(status: u16, err: &ControlError) -> HttpOut {
     let code = err.code;
-    let action = crate::http_protocol::error_next_action(code);
+    let retryable = err.is_retryable();
+    let action = crate::http_protocol::error_next_action(code, retryable);
     // Keep the diagnostic only. Cause frames contain internal source locations.
     let message = goose_io::redact_uri_in_text(&err.message);
     let line = message
@@ -154,8 +155,11 @@ fn compact_error(status: u16, err: &ControlError) -> HttpOut {
     let message = message.split(" in scope [").next().unwrap_or(message);
     let mut detail = json!({
         "code": code.as_str(),
-        "retryable": code.is_retryable(), "next_action": action
+        "retryable": retryable, "next_action": action
     });
+    if status == 409 {
+        detail["reason"] = json!(crate::http_protocol::conflict_reason(err));
+    }
     if let Some(site) = &err.sql_location {
         detail["location"] = json!(site.primary);
     }

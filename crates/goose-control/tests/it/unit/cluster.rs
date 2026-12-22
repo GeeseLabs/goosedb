@@ -309,7 +309,7 @@ fn replacement_of_a_draining_instance_fences_delayed_messages() {
         .unwrap();
     assert!(join(81, Some(first.generation)).is_err());
     let next = state
-        .finish_worker_registration_for_test(&join(82, Some(first.generation)).unwrap())
+        .finish_worker_registration_for_test(&join(u64::MAX, Some(first.generation)).unwrap())
         .unwrap();
     assert!(join(81, Some(first.generation)).is_err());
     assert!(
@@ -324,11 +324,16 @@ fn replacement_of_a_draining_instance_fences_delayed_messages() {
     );
     assert!(!state.invalidate_worker_for_test(&first));
     assert_eq!(state.healthy_workers()[0].generation, next.generation);
-    let response = serde_json::to_value(state.snapshot("coordinator")).unwrap();
+    let mut response = serde_json::to_value(state.snapshot("coordinator")).unwrap();
     let current = &response["workers"][0];
     assert_eq!(current["generation"], "9007199254740993");
-    let decoded: ClusterSnapshot = serde_json::from_value(response).unwrap();
+    assert_eq!(current["instance_id"], u64::MAX.to_string());
+    let decoded: ClusterSnapshot = serde_json::from_value(response.clone()).unwrap();
     assert_eq!(decoded.workers[0].generation, next.generation);
+    assert_eq!(decoded.workers[0].instance_id, u64::MAX);
+    response["workers"][0]["instance_id"] = u64::MAX.into();
+    let legacy: ClusterSnapshot = serde_json::from_value(response).unwrap();
+    assert_eq!(legacy.workers[0].instance_id, u64::MAX);
 }
 
 #[test]

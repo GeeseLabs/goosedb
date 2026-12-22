@@ -66,6 +66,7 @@ use crate::RoutingMode;
 use crate::now_epoch_ms;
 use crate::planning::QueryPreview;
 
+pub(crate) const IDEMPOTENCY_MISMATCH: &str = "Idempotency key already binds a different request";
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Share one monotonic sequence across all coordinators in this process.
@@ -194,10 +195,6 @@ pub enum JobState {
     Cancelled,
 }
 impl JobState {
-    fn retryable(self) -> bool {
-        matches!(self, Self::Failed | Self::Cancelled)
-    }
-
     pub fn terminal(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
@@ -382,6 +379,7 @@ pub struct FragmentAttemptDto {
     pub stage: u64,
     pub shard: usize,
     pub width: usize,
+    #[serde(with = "crate::cluster::id_json")]
     pub attempt: u64,
     pub worker: String,
     pub replay: bool,
@@ -426,7 +424,12 @@ pub struct JobProgressDto {
     pub routing_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragment_attempts: Vec<FragmentAttemptDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::cluster::id_json::serialize_optional",
+        deserialize_with = "crate::cluster::id_json::optional"
+    )]
     pub distributed_execution_id: Option<u64>,
     pub phase: String,
     pub current_stage: u64,
@@ -485,6 +488,9 @@ pub struct JobRecord {
     pub params: BTreeMap<String, Value>,
     pub idempotency_key: Option<String>,
     pub state: JobState,
+    /// A previous coordinator stopped before it could record the execution outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered_interrupted: bool,
     pub routing_mode: Option<RoutingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_execution_mode: Option<String>,
@@ -539,6 +545,10 @@ fn default_owner() -> String {
 }
 
 impl JobRecord {
+    fn can_rebind(&self) -> bool {
+        !self.recovered_interrupted && matches!(self.state, JobState::Failed | JobState::Cancelled)
+    }
+
     fn observe_scan(&mut self, budget: &goose_vector::ScanByteBudget) {
         if let Some((total, done, rows, bytes)) = budget.progress() {
             let (stage, stages, spilled) = budget.stage_progress();
@@ -621,6 +631,7 @@ impl JobRecord {
             params: q.params.clone(),
             idempotency_key: q.idempotency_key.clone(),
             state: JobState::Queued,
+            recovered_interrupted: false,
             routing_mode: None,
             needed_workers: 0,
             submitted_at_ms: now_epoch_ms(),
@@ -1183,9 +1194,7 @@ impl JobManager {
             control.query_read_limits(req.workspace.as_ref(), req.limits.max_inflight_reads)?;
         let replay = |existing: JobRecord| {
             if existing.payload_hash != hash {
-                exn::bail!(ControlError::conflict(
-                    "Idempotency key already binds a different request"
-                ));
+                exn::bail!(ControlError::conflict(IDEMPOTENCY_MISMATCH));
             }
             Ok((existing, None))
         };
@@ -1208,7 +1217,7 @@ impl JobManager {
             if let Some(existing) =
                 self.hot
                     .find_for_owner(req.tenant.id(), &control.principal.subject, key)
-                && (!existing.state.retryable() || existing.payload_hash != hash)
+                && (!existing.can_rebind() || existing.payload_hash != hash)
             {
                 return replay(existing);
             }
@@ -1294,7 +1303,7 @@ impl JobManager {
             && let Some(existing) =
                 self.store
                     .find_for_owner(req.tenant.id(), &job.owner_subject, key)
-            && (!existing.state.retryable() || existing.payload_hash != hash)
+            && (!existing.can_rebind() || existing.payload_hash != hash)
         {
             return replay(existing);
         }

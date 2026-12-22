@@ -375,6 +375,7 @@ async fn route_unless_disconnected(
 
 #[derive(Deserialize)]
 struct RegisterWorkerRequest {
+    #[serde(default, deserialize_with = "crate::cluster::id_json::optional")]
     instance_id: Option<u64>,
     worker_id: String,
     rpc_addr: String,
@@ -738,7 +739,7 @@ async fn route_authorized_request(
         _ if query_route => query::run(&req, &request_control(), started).await,
         _ if job_route => {
             let scoped = request_control();
-            jobs::route(
+            let mut response = jobs::route(
                 &req,
                 &scoped,
                 tenant.clone(),
@@ -748,7 +749,22 @@ async fn route_authorized_request(
                     Some(tenant.id())
                 },
             )
-            .await
+            .await;
+            if req.method == "GET"
+                && req.path == "/api/v1/jobs"
+                && response.status == 200
+                && response.body.last() == Some(&b'}')
+            {
+                // Extend the compact list object without decoding every job profile again.
+                let suffix: &[u8] = if scoped.jobs.state_id().is_some() {
+                    br#","listing_scope":"hot_cache"}"#
+                } else {
+                    br#","listing_scope":"memory"}"#
+                };
+                response.body.pop();
+                response.body.extend_from_slice(suffix);
+            }
+            response
         }
         ("POST", "/api/v1/cluster/reload") => {
             if !req.body.is_empty()
@@ -934,7 +950,7 @@ async fn worker_slots(id: &str, req: &ParsedHttpRequest, control: &ControlPlane)
                     })
                 }).collect();
                 Ok(json!({
-                    "worker_id": worker.worker_id, "instance_id": instance_id,
+                    "worker_id": worker.worker_id, "instance_id": instance_id.to_string(),
                     "capacity": snapshot.capacity, "occupied": snapshot.occupied,
                     "pending": snapshot.pending, "drivers": drivers,
                     "thread_cpu_clock": snapshot.thread_cpu_clock,

@@ -26,6 +26,23 @@ use serde_json::Value;
 use serde_json::json;
 
 #[test]
+fn progress_ids_accept_legacy_integers_and_round_trip_as_decimal_strings() {
+    let mut legacy = json!(JobProgressDto::default());
+    legacy["distributed_execution_id"] = json!(u64::MAX);
+    legacy["fragment_attempts"] = json!([{
+        "stage":1, "shard":0, "width":1, "attempt":9007199254740993_u64,
+        "worker":"w", "replay":false, "committed":false, "scanned_splits":1, "output_chunks":1
+    }]);
+    let progress: JobProgressDto = serde_json::from_value(legacy).unwrap();
+    let wire = json!(progress);
+    assert_eq!(wire["distributed_execution_id"], u64::MAX.to_string());
+    assert_eq!(wire["fragment_attempts"][0]["attempt"], "9007199254740993");
+    let decoded: JobProgressDto = serde_json::from_value(wire).unwrap();
+    assert_eq!(decoded.distributed_execution_id, Some(u64::MAX));
+    assert_eq!(decoded.fragment_attempts[0].attempt, (1 << 53) + 1);
+}
+
+#[test]
 fn job_ids_are_monotonic_crockford_ulids() {
     let mut previous = String::new();
     for _ in 0..200 {
