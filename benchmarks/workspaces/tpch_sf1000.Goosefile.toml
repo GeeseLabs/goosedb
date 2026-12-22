@@ -22,33 +22,33 @@ version = 1
 stage_execution_mode = "auto"
 
 [tables.customer]
-uri = "${GOOSE_BENCH_DATA_URI}/customer"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/customer"
 
 [tables.lineitem]
-uri = "${GOOSE_BENCH_DATA_URI}/lineitem"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/lineitem"
 
 [tables.nation]
-uri = "${GOOSE_BENCH_DATA_URI}/nation"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/nation"
 
 [tables.orders]
-uri = "${GOOSE_BENCH_DATA_URI}/orders"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/orders"
 
 [tables.part]
-uri = "${GOOSE_BENCH_DATA_URI}/part"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/part"
 
 [tables.partsupp]
-uri = "${GOOSE_BENCH_DATA_URI}/partsupp"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/partsupp"
 
 [tables.region]
-uri = "${GOOSE_BENCH_DATA_URI}/region"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/region"
 
 [tables.supplier]
-uri = "${GOOSE_BENCH_DATA_URI}/supplier"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/supplier"

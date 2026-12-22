@@ -22,5 +22,5 @@ version = 1
 stage_execution_mode = "auto"
 
 [tables.hits]
-uri = "${GOOSE_BENCH_DATA_URI}/hits.parquet"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/hits.parquet"

@@ -22,33 +22,33 @@ version = 1
 stage_execution_mode = "auto"
 
 [tables.customer]
-uri = "${GOOSE_BENCH_DATA_URI}/customer.goose"
 format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/customer.goose"
 
 [tables.lineitem]
-uri = "${GOOSE_BENCH_DATA_URI}/lineitem.goose"
 format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/lineitem.goose"
 
 [tables.nation]
-uri = "${GOOSE_BENCH_DATA_URI}/nation.goose"
 format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/nation.goose"
 
 [tables.orders]
-uri = "${GOOSE_BENCH_DATA_URI}/orders.goose"
 format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/orders.goose"
 
 [tables.part]
-uri = "${GOOSE_BENCH_DATA_URI}/part.goose"
 format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/part.goose"
 
 [tables.partsupp]
-uri = "${GOOSE_BENCH_DATA_URI}/partsupp.goose"
 format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/partsupp.goose"
 
 [tables.region]
-uri = "${GOOSE_BENCH_DATA_URI}/region.goose"
 format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/region.goose"
 
 [tables.supplier]
-uri = "${GOOSE_BENCH_DATA_URI}/supplier.goose"
 format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/supplier.goose"

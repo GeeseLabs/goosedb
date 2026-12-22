@@ -22,97 +22,97 @@ version = 1
 stage_execution_mode = "auto"
 
 [tables.call_center]
-uri = "${GOOSE_BENCH_DATA_URI}/call_center"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/call_center"
 
 [tables.catalog_page]
-uri = "${GOOSE_BENCH_DATA_URI}/catalog_page"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/catalog_page"
 
 [tables.catalog_returns]
-uri = "${GOOSE_BENCH_DATA_URI}/catalog_returns"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/catalog_returns"
 
 [tables.catalog_sales]
-uri = "${GOOSE_BENCH_DATA_URI}/catalog_sales"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/catalog_sales"
 
 [tables.customer]
-uri = "${GOOSE_BENCH_DATA_URI}/customer"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/customer"
 
 [tables.customer_address]
-uri = "${GOOSE_BENCH_DATA_URI}/customer_address"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/customer_address"
 
 [tables.customer_demographics]
-uri = "${GOOSE_BENCH_DATA_URI}/customer_demographics"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/customer_demographics"
 
 [tables.date_dim]
-uri = "${GOOSE_BENCH_DATA_URI}/date_dim"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/date_dim"
 
 [tables.household_demographics]
-uri = "${GOOSE_BENCH_DATA_URI}/household_demographics"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/household_demographics"
 
 [tables.income_band]
-uri = "${GOOSE_BENCH_DATA_URI}/income_band"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/income_band"
 
 [tables.inventory]
-uri = "${GOOSE_BENCH_DATA_URI}/inventory"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/inventory"
 
 [tables.item]
-uri = "${GOOSE_BENCH_DATA_URI}/item"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/item"
 
 [tables.promotion]
-uri = "${GOOSE_BENCH_DATA_URI}/promotion"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/promotion"
 
 [tables.reason]
-uri = "${GOOSE_BENCH_DATA_URI}/reason"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/reason"
 
 [tables.ship_mode]
-uri = "${GOOSE_BENCH_DATA_URI}/ship_mode"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/ship_mode"
 
 [tables.store]
-uri = "${GOOSE_BENCH_DATA_URI}/store"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/store"
 
 [tables.store_returns]
-uri = "${GOOSE_BENCH_DATA_URI}/store_returns"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/store_returns"
 
 [tables.store_sales]
-uri = "${GOOSE_BENCH_DATA_URI}/store_sales"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/store_sales"
 
 [tables.time_dim]
-uri = "${GOOSE_BENCH_DATA_URI}/time_dim"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/time_dim"
 
 [tables.warehouse]
-uri = "${GOOSE_BENCH_DATA_URI}/warehouse"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/warehouse"
 
 [tables.web_page]
-uri = "${GOOSE_BENCH_DATA_URI}/web_page"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/web_page"
 
 [tables.web_returns]
-uri = "${GOOSE_BENCH_DATA_URI}/web_returns"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/web_returns"
 
 [tables.web_sales]
-uri = "${GOOSE_BENCH_DATA_URI}/web_sales"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/web_sales"
 
 [tables.web_site]
-uri = "${GOOSE_BENCH_DATA_URI}/web_site"
 format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/web_site"
