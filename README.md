@@ -150,7 +150,7 @@ with pygoose.Flock("analytics", threads=4, memory_limit="4GiB"):
 
 ## Workspaces (`Goosefile`) & Open Tables
 
-Declare mounts, Iceberg warehouses, and mount-scoped credentials in `./Goosefile` (loaded automatically):
+Save the following workspace as `Goosefile.toml`. Local SQL auto-discovery treats project files as untrusted and read-only. Review writable mounts and credentials before selecting the file explicitly.
 
 ```toml
 [defaults]
@@ -164,6 +164,8 @@ type = "iceberg"
 uri = "./warehouse"
 read_only = false
 ```
+
+Run `goose workspace check`, then start SQL with `goose sql -w Goosefile.toml`. To serve the same mounts, use `goose serve -w Goosefile.toml`.
 
 ```sql
 CREATE TABLE lake.sales.clicks (id BIGINT, kind VARCHAR);

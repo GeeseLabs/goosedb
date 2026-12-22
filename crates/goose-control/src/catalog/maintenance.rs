@@ -164,7 +164,8 @@ impl ControlCatalog {
                         meta
                     }
                 } else {
-                    let meta_path = PathBuf::from(&record.location);
+                    let meta_path = goose_io::local_path_from_location(&record.location)
+                        .map_err(ControlError::from_io)?;
                     if meta_path.is_dir() {
                         IcebergTableMetadata::load_from_table_dir(&meta_path)
                             .map_err(ControlError::from_io)?

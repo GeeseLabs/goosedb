@@ -362,7 +362,11 @@ impl SqlBinder<'_> {
         let mut options = EtlOptionBuilder::new(
             inferred.clone().unwrap_or(SinkFormat::Parquet),
             false,
-            SinkWriteMode::Overwrite,
+            if inferred == Some(SinkFormat::Goose) {
+                SinkWriteMode::ErrorIfExists
+            } else {
+                SinkWriteMode::Overwrite
+            },
         );
         options.apply(raw_options, "COPY")?;
         if inferred.is_none() && !options.format_explicit {
@@ -376,12 +380,6 @@ impl SqlBinder<'_> {
                 "COPY requires a persistent output format. Use CREATE TEMP TABLE AS for memory"
             ));
         }
-        if options.options.goose_table.is_some() && options.format != SinkFormat::Goose {
-            exn::bail!(SqlError::invalid_sql(
-                "COPY TABLE option requires FORMAT GOOSE"
-            ));
-        }
-        // Leave an omitted COPY TABLE unresolved until storage publication.
         options
             .format
             .validate_persistent_target(&target_path, !options.partition_by.is_empty())

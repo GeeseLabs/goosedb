@@ -1441,6 +1441,19 @@ async fn job_references_route_follow_up_queries_and_cache_results_locally() {
         "[tables.answer]\nuri = \"job:@answer\"\n",
     )
     .unwrap();
+    let check = run(&[
+        "workspace",
+        "check",
+        "--online",
+        "--config",
+        config,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&check).unwrap()["valid"],
+        true
+    );
     let local = |args: &[&str]| {
         let mut full = vec!["sql", "--config", config, "--format", "jsonl"];
         full.extend_from_slice(args);

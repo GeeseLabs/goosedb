@@ -40,7 +40,7 @@ goose inspect lake.orders -w Goosefile.toml --format agent
 goose inspect s3://bucket/events.parquet -w Goosefile.toml --format json
 ```
 
-Inspect a local Parquet, CSV, JSON, JSONL, NDJSON or `.goose` file, a directory, a remote URI, or a workspace table/view/catalog relation. A local path takes precedence over a relation name. Directories collect supported files recursively in path order, skipping hidden entries and symlinks. A `.goose` file contributes one relation per table. Inspection scans rows in batches up to `--max-scan-rows` to measure counts and null fractions. Sampling limits preview data only. The default is five rows across the target, with a maximum of 1,000. Use zero to omit samples.
+Inspect a local Parquet, CSV, JSON, JSONL, NDJSON or `.goose` file, a directory, a remote URI, or a workspace table/view/catalog relation. A local path takes precedence over a relation name. Directories collect supported files recursively in path order, skipping hidden entries and symlinks. Each `.goose` file contains one table. Inspection scans rows in batches up to `--max-scan-rows` to measure counts and null fractions. Sampling limits preview data only. The default is five rows across the target, with a maximum of 1,000. Use zero to omit samples.
 
 `--format` reuses the standard SQL output formats: `json`, `jsonl`, and `agent` emit structured JSON containing `version`, `target`, `row_count`, and `relations` (with agent payload bounds for `agent`), while tabular formats (default `table`) print a concise text summary. Each relation contains `name`, `schema`, `row_count`, `rows`, and `truncated`. Column descriptors include standard SQL type names (`BIGINT`, `INTEGER`, `VARCHAR`, `DOUBLE`, etc.), nullability, null count, null fraction, and observed minimum and maximum for ordered types.
 
@@ -123,6 +123,8 @@ goose --connect flock://analytics "SELECT 42"
 ```
 
 ### `goose serve`
+
+An offline `goose workspace check` validates a trusted file by default. Local SQL auto-discovery applies untrusted project restrictions. After reviewing writable mounts or authentication settings, run `goose sql -w Goosefile.toml`.
 
 `goose serve` never auto-loads `./Goosefile`; pass `-w Goosefile` or configure `[server].workspace`. Non-loopback bind addresses require client authentication unless `--insecure-no-auth` is set explicitly.
 
@@ -208,7 +210,7 @@ goose perf export ./capture-dir --out report.html [--no-sql]
 | `goose flock ls` | `--format <table\|json>` | Lists running shared local Flocks. |
 | `goose flock status <NAME>` | `--format <table\|json>` | Queries live coordinator and healthy worker counts for a local Flock. |
 | `goose flock down <NAME>` | `--format <table\|json>` | Drains and stops a running local Flock and cleans up its state directory. |
-| `goose workspace check [FILE]` | `-w/--workspace FILE`, `--online`, `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Validates offline by default. Add `--online` to check read access. |
+| `goose workspace check [FILE]` | `-w/--workspace FILE`, `--online`, `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Validates offline by default. Use `--online` to check read access and resolve `job:` tables through the SQL result cache. Use `--config FILE` or `--no-config` to match the client settings used for fetching. |
 | `goose workspace plan [FILE]` | `-w/--workspace FILE`, `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Prints the resolved workspace and field origins with literal credentials masked. |
 | `goose workspace init [FILE]` | Default `Goosefile.toml` | Creates a starter without overwriting existing files. |
 | `goose workspace save [FILE]` | `-w SOURCE`, `--profile NAME`, `-c DECLARATIONS` | Export to a new file (default `Goosefile.toml`). |
@@ -252,7 +254,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 
 | TOML Section | Supported Keys |
 | --- | --- |
-| `[client]` | `connection`, `warehouse`, `workspace`, `scratch_dir`, `endpoint`, `token_file` |
+| `[client]` | `catalog`, `workspace`, `scratch_dir`, `connect`, `format` |
 | `[connection.<name>]` | `endpoint`, `token_file` (resolved relative to the declaring TOML file) |
 | `[execution]` | `threads`, `memory_limit` |
 | `[cache]` | `cache_dir`, `cache_disk`, `cache_memory` |
