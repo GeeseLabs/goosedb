@@ -473,7 +473,11 @@ class RemoteSession:
             # These two preflight failures occur before a job can be enqueued.
             if (not stream or exc.status != 400
                     or exc.code not in ("invalid_sql", "invalid_request") or
-                    exc.reason not in ("Invalid result_mode", "stream_arrow requires a single read-only statement")):
+                    exc.reason not in (
+                        "Invalid result_mode",
+                        "stream_arrow requires a single read-only statement",
+                        "stream result_mode requires a single read-only statement",
+                    )):
                 raise
             del payload["result_mode"]
             record = self._request("POST", "", payload, **affinity)

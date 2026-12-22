@@ -25,6 +25,7 @@ mod distributed_faults;
 mod external_spill_e2e;
 mod format_spi_e2e;
 mod gateway_drain_and_s2z_e2e;
+mod http_control_plane_contract;
 mod iceberg_compaction_e2e;
 mod iceberg_s3_e2e;
 mod jobs_http;
@@ -34,7 +35,6 @@ mod remote_s3_iceberg_e2e;
 mod sample_e2e;
 mod unit;
 mod variant_control_e2e;
-mod wave_d_http_control;
 mod worker_and_provisioners_e2e;
 mod zero_catalog_e2e;
 

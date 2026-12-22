@@ -164,26 +164,61 @@ async fn unified_submission_schema_parity_across_query_and_jobs() {
 
 #[tokio::test]
 async fn unified_error_envelope_matches_across_query_jobs_and_job_record_without_source_paths() {
-    // 1. Direct ErrorReport carrying internal `.rs:` locations in cause frames must never leak.
+    // 1. Direct ErrorReport carrying multiple internal `.rs:<line>` locations and long cause chains
+    //    must never leak source paths, must preserve user text containing `.rs:<non-digit>`, and
+    //    must shed `detail.causes` before ever shrinking `message` under compact `/query` budgets.
     let mut report = goose_ir::ErrorReport::new(
         goose_ir::ErrorCode::Internal,
-        "execution failed at crates/goose-exec/src/engine.rs:412",
+        "crates/a.rs:10: execution failed at crates/goose-exec/src/engine.rs:412",
     );
-    report.causes.push(goose_ir::ErrorFrame {
-        code: goose_ir::ErrorCode::Internal,
-        message: "inner failure at crates/goose-sql/src/binder.rs:99".into(),
-        location: Some("crates/goose-sql/src/binder.rs:99:12".into()),
-    });
-    let err = ControlError::internal("execution failed at crates/goose-exec/src/engine.rs:412")
-        .with_report(report);
+    for i in 0..6 {
+        report.causes.push(goose_ir::ErrorFrame {
+            code: goose_ir::ErrorCode::Internal,
+            message: format!(
+                "crates/layer_{i}.rs:1{i}: cause {i} {} at crates/goose-sql/src/binder.rs:9{i}:12",
+                "x".repeat(160)
+            ),
+            location: Some(format!("crates/goose-sql/src/binder.rs:9{i}:12")),
+        });
+    }
+    let err = ControlError::internal(
+        "crates/a.rs:10: execution failed at crates/goose-exec/src/engine.rs:412",
+    )
+    .with_report(report);
     let out = HttpOut::error(&err);
     let text = String::from_utf8(out.body).unwrap();
     assert!(!text.contains(".rs:"), "source path leaked: {text}");
     let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(parsed["error"]["message"], "execution failed");
     assert!(
         parsed["error"]["detail"]["causes"][0]
             .get("location")
             .is_none()
+    );
+
+    // Compact `/api/v1/query` budget trims `detail.causes` first so `message` stays intact!
+    let compact = goose_control::http_server::query::error(&err);
+    assert!(
+        compact.body.len() <= 1023,
+        "compact error exceeded 1023B: len={}",
+        compact.body.len()
+    );
+    let compact_text = String::from_utf8(compact.body).unwrap();
+    assert!(
+        !compact_text.contains(".rs:"),
+        "source path leaked: {compact_text}"
+    );
+    let compact_json: Value = serde_json::from_str(&compact_text).unwrap();
+    assert_eq!(compact_json["error"]["message"], "execution failed");
+    assert_eq!(compact_json["error"]["detail"]["truncated"], true);
+
+    // Non-line-number `.rs:` text from user input must not be falsely scrubbed.
+    let user_literal_err = ControlError::invalid_sql("Invalid identifier 'foo.rs:bar'");
+    let user_out = HttpOut::error(&user_literal_err);
+    let user_json: Value = serde_json::from_slice(&user_out.body).unwrap();
+    assert_eq!(
+        user_json["error"]["message"],
+        "Invalid identifier 'foo.rs:bar'"
     );
 
     // 2. `/api/v1/query` and `/api/v1/jobs` emit identical structured envelope fields (code,
@@ -285,6 +320,8 @@ async fn typed_http_parameters_matrix_valid_and_negative() {
         $d AS d_v, \
         $ts AS ts_v, \
         $tstz AS tstz_v, \
+        $tstz_lower AS tstz_l, \
+        $tstz_off AS tstz_o, \
         $dec AS dec_v, \
         $dec_bare AS dec_b, \
         $dbl AS dbl_v, \
@@ -297,8 +334,10 @@ async fn typed_http_parameters_matrix_valid_and_negative() {
         "i64": { "type": "INT64", "value": "-9007199254740993" },
         "u64": { "type": "UINT64", "value": "18446744073709551615" },
         "d": { "type": "DATE", "value": "2026-02-28" },
-        "ts": { "type": "TIMESTAMP", "value": "2026-02-28T12:34:56.123456" },
+        "ts": { "type": "TIMESTAMP", "value": "2026-02-28t12:34:56.123456" },
         "tstz": { "type": "TIMESTAMPTZ", "value": "2026-02-28T12:34:56Z" },
+        "tstz_lower": { "type": "TIMESTAMPTZ", "value": "2026-02-28t12:34:56z" },
+        "tstz_off": { "type": "TIMESTAMPTZ", "value": "2026-02-28T20:34:56+0800" },
         "dec": { "type": "DECIMAL(10, 2)", "value": "12345.67" },
         "dec_bare": { "type": "DECIMAL", "value": "-0.005" },
         "dbl": { "type": "DOUBLE", "value": "Infinity" },
@@ -319,12 +358,14 @@ async fn typed_http_parameters_matrix_valid_and_negative() {
     assert_eq!(row[2], "-9007199254740993");
     assert_eq!(row[3], "18446744073709551615");
     assert_eq!(row[4], "2026-02-28");
-    assert_eq!(row[7], "12345.67");
-    assert_eq!(row[8], "-0.005");
-    assert_eq!(row[9], "Infinity");
-    assert_eq!(row[10], "deadbeef");
-    assert_eq!(row[11], "O'Reilly");
-    assert!(row[12].is_null());
+    assert_eq!(row[6], row[7]);
+    assert_eq!(row[6], row[8]);
+    assert_eq!(row[9], "12345.67");
+    assert_eq!(row[10], "-0.005");
+    assert_eq!(row[11], "Infinity");
+    assert_eq!(row[12], "deadbeef");
+    assert_eq!(row[13], "O'Reilly");
+    assert!(row[14].is_null());
 
     // Negative matrix: every malformed typed object, unknown type, overflow, bad date/hex, or
     // injection attempt must return HTTP 400.
@@ -339,13 +380,17 @@ async fn typed_http_parameters_matrix_valid_and_negative() {
         json!({ "type": "DATE", "value": "2026-01-01'; DROP TABLE t; --" }),
         json!({ "type": "TIME", "value": "25:00:00" }),
         json!({ "type": "TIMESTAMP", "value": "not-a-timestamp" }),
+        json!({ "type": "TIMESTAMP", "value": "2026-02-28T12:34:56.1234567" }),
         json!({ "type": "TIMESTAMPTZ", "value": "2026-01-01T00:00:00" }),
+        json!({ "type": "TIMESTAMPTZ", "value": "2026-02-28T12:34:56.1234567Z" }),
         json!({ "type": "DECIMAL(5, 6)", "value": "1.2" }),
         json!({ "type": "DECIMAL(4, 2)", "value": "123.45" }),
         json!({ "type": "DECIMAL", "value": "1.2'; SELECT 1" }),
         json!({ "type": "INT8", "value": "999" }),
         json!({ "type": "UINT64", "value": "-1" }),
         json!({ "type": "DOUBLE", "value": "not_a_float" }),
+        json!({ "type": "DOUBLE", "value": "1e400" }),
+        json!({ "type": "FLOAT", "value": "1e50" }),
         json!({ "type": "BINARY", "value": "abc" }),
         json!({ "type": "BINARY", "value": "zz00" }),
         json!({ "type": "BOOLEAN", "value": "maybe" }),
@@ -545,6 +590,28 @@ async fn stream_result_mode_and_idempotency_key_header_canonicalization() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(lines, vec![json!({ "x": 10 }), json!({ "x": 20 })]);
+
+    // Multi-statement rejection preserves exact `stream_arrow` message for legacy clients while
+    // returning the canonical `stream result_mode` message for `result_mode: "stream"`.
+    for (mode, expected_msg) in [
+        (
+            "stream",
+            "stream result_mode requires a single read-only statement",
+        ),
+        (
+            "stream_arrow",
+            "stream_arrow requires a single read-only statement",
+        ),
+    ] {
+        let (bad_s, bad_err) = post_json(
+            &format!("{base}/api/v1/jobs"),
+            &json!({ "sql": "SELECT 1; SELECT 2", "result_mode": mode }),
+            &[],
+        )
+        .await;
+        assert_eq!(bad_s, 400, "{mode}: {bad_err}");
+        assert_eq!(bad_err["error"]["message"], expected_msg);
+    }
 
     // 2. Idempotency-Key header + body conflict returns 400 on both `/jobs` and `/query`.
     for path in ["/api/v1/jobs", "/api/v1/query"] {

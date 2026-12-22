@@ -124,6 +124,7 @@ class RemoteStreamTest(unittest.TestCase):
             ("Invalid result_mode", "invalid_request"),
             ("Invalid result_mode", "invalid_sql"),
             ("stream_arrow requires a single read-only statement", "invalid_sql"),
+            ("stream result_mode requires a single read-only statement", "invalid_sql"),
         ):
             with self.subTest(reason=reason, code=code), goose.connect("http://localhost") as db:
                 attempts = []

@@ -494,30 +494,92 @@ impl HttpOut {
     }
 
     pub(super) fn error_with_status(status: u16, err: &ControlError) -> Self {
-        const MAX_ERROR_BYTES: usize = 1023;
+        const MAX_HTTP_ERROR_BYTES: usize = 8192;
+        Self::error_with_budget(status, err, MAX_HTTP_ERROR_BYTES)
+    }
+
+    pub(crate) fn error_with_budget(status: u16, err: &ControlError, max_bytes: usize) -> Self {
         let mut envelope = crate::error::ErrorEnvelope::from_control_error(status, err);
-        let response = Self::json(status, &json!({ "error": &envelope }));
-        let response = if response.body.len() <= MAX_ERROR_BYTES {
-            response
-        } else {
-            // Bound oversized diagnostic messages cleanly on UTF-8 boundaries while keeping
-            // structured fields (`code`, `span`, `hint`, `suggestions`, `retryable`).
-            let orig_len = envelope.message.len();
-            if orig_len > 0 {
-                let mut hi = orig_len.min(MAX_ERROR_BYTES);
-                loop {
-                    let cut = envelope.message.floor_char_boundary(hi);
-                    envelope.message.truncate(cut);
-                    let candidate = Self::json(status, &json!({ "error": &envelope }));
-                    if candidate.body.len() <= MAX_ERROR_BYTES || cut == 0 {
-                        break candidate;
-                    }
-                    hi = cut / 2;
+        let mut response = Self::json(status, &json!({ "error": &envelope }));
+        if response.body.len() > max_bytes {
+            // 1. Shed verbose cause frames first so `message` is never wiped while `causes`
+            //    dominates the wire budget.
+            while response.body.len() > max_bytes
+                && envelope
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| !d.causes.is_empty())
+            {
+                if let Some(detail) = &mut envelope.detail {
+                    detail.causes.pop();
+                    detail.truncated = true;
                 }
-            } else {
-                response
+                response = Self::json(status, &json!({ "error": &envelope }));
             }
-        };
+            // 2. If still over budget, drop `detail` before shrinking a short `message`.
+            if response.body.len() > max_bytes && envelope.detail.is_some() {
+                let message_is_short = envelope.message.len() <= 128;
+                if message_is_short {
+                    envelope.detail = None;
+                    response = Self::json(status, &json!({ "error": &envelope }));
+                }
+            }
+            // 3. Bound oversized diagnostic messages cleanly on UTF-8 char boundaries while keeping
+            //    structured fields (`code`, `span`, `hint`, `suggestions`, `retryable`).
+            if response.body.len() > max_bytes && !envelope.message.is_empty() {
+                let orig = envelope.message.clone();
+                let limit_byte = orig.floor_char_boundary(orig.len().min(max_bytes));
+                let boundaries: Vec<usize> = orig[..limit_byte]
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(limit_byte))
+                    .collect();
+                let mut lo = 1usize;
+                let mut hi = boundaries.len().saturating_sub(1);
+                let mut best = None;
+                while lo <= hi {
+                    let mid_idx = lo + (hi - lo) / 2;
+                    let cut = boundaries[mid_idx];
+                    envelope.message.clear();
+                    envelope.message.push_str(&orig[..cut]);
+                    let candidate = Self::json(status, &json!({ "error": &envelope }));
+                    if candidate.body.len() <= max_bytes {
+                        best = Some(candidate);
+                        lo = mid_idx + 1;
+                    } else if mid_idx == 0 {
+                        break;
+                    } else {
+                        hi = mid_idx - 1;
+                    }
+                }
+                if let Some(fitted) = best {
+                    response = fitted;
+                } else {
+                    // Last resort: drop optional `detail` and refit `message` on char boundaries.
+                    envelope.detail = None;
+                    let mut lo = 0usize;
+                    let mut hi = boundaries.len().saturating_sub(1);
+                    let mut fitted = None;
+                    while lo <= hi {
+                        let mid_idx = lo + (hi - lo) / 2;
+                        let cut = boundaries[mid_idx];
+                        envelope.message.clear();
+                        envelope.message.push_str(&orig[..cut]);
+                        let candidate = Self::json(status, &json!({ "error": &envelope }));
+                        if candidate.body.len() <= max_bytes {
+                            fitted = Some(candidate);
+                            lo = mid_idx + 1;
+                        } else if mid_idx == 0 {
+                            break;
+                        } else {
+                            hi = mid_idx - 1;
+                        }
+                    }
+                    response = fitted
+                        .unwrap_or_else(|| Self::json(status, &json!({ "error": &envelope })));
+                }
+            }
+        }
         if status == 429 {
             response.with_header("Retry-After", "1")
         } else {
@@ -556,22 +618,74 @@ pub(crate) fn conflict_reason(err: &ControlError) -> &'static str {
     }
 }
 
-fn strip_rust_source_paths(text: &str) -> String {
-    let lines: Vec<&str> = text
-        .lines()
-        .filter_map(|line| {
-            if !line.contains(".rs:") {
-                return Some(line);
-            }
-            for sep in [" at ", " in "] {
-                if let Some((before, after)) = line.split_once(sep)
-                    && after.contains(".rs:")
-                    && !before.trim().is_empty()
-                {
-                    return Some(before.trim_end());
+fn find_rust_source_loc(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut search = 0;
+    while let Some(rel) = text[search..].find(".rs:") {
+        let dot = search + rel;
+        let line_start = dot + 4;
+        if line_start < bytes.len() && bytes[line_start].is_ascii_digit() {
+            // Scan backwards over the file path preceding `.rs:<line>`.
+            let mut start = dot;
+            while start > 0 {
+                let b = bytes[start - 1];
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'\\') {
+                    start -= 1;
+                } else {
+                    break;
                 }
             }
-            None
+            // Strip an optional leading `" at "` / `" in "` / `" ("` / `"at "` / `"in "` marker.
+            for prefix in [" at ", " in ", " (", "at ", "in "] {
+                if text[..start].ends_with(prefix) {
+                    let candidate = start - prefix.len();
+                    if candidate == 0 || !bytes[candidate - 1].is_ascii_alphanumeric() {
+                        start = candidate;
+                        break;
+                    }
+                }
+            }
+            // Scan forwards over `:line[:col]` and optional trailing `)` or `:` separator.
+            let mut end = line_start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end < bytes.len()
+                && bytes[end] == b':'
+                && end + 1 < bytes.len()
+                && bytes[end + 1].is_ascii_digit()
+            {
+                end += 1;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+            }
+            if end < bytes.len() && bytes[end] == b')' && text[start..].starts_with(" (") {
+                end += 1;
+            }
+            if end < bytes.len() && bytes[end] == b':' {
+                end += 1;
+                while end < bytes.len() && bytes[end] == b' ' {
+                    end += 1;
+                }
+            }
+            return Some((start, end));
+        }
+        search = dot + 4;
+    }
+    None
+}
+
+fn strip_rust_source_paths(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .filter_map(|line| {
+            let mut scrubbed = line.to_owned();
+            while let Some((start, end)) = find_rust_source_loc(&scrubbed) {
+                scrubbed.replace_range(start..end, "");
+            }
+            let cleaned = scrubbed.trim();
+            (!cleaned.is_empty()).then(|| cleaned.to_owned())
         })
         .collect();
     if lines.is_empty() {

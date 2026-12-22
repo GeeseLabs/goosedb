@@ -1962,10 +1962,13 @@ impl JobManager {
             exn::bail!(ControlError::invalid_sql("SQL is empty"));
         }
         let stream = is_stream_result_mode(req.result_mode.as_deref());
+        let stream_err_msg = if req.result_mode.as_deref() == Some("stream_arrow") {
+            "stream_arrow requires a single read-only statement"
+        } else {
+            "stream result_mode requires a single read-only statement"
+        };
         if stream && statements.len() != 1 {
-            exn::bail!(ControlError::invalid_sql(
-                "stream result_mode requires a single read-only statement"
-            ));
+            exn::bail!(ControlError::invalid_sql(stream_err_msg));
         }
         let scopes = &control.principal.scopes;
 
@@ -1985,10 +1988,7 @@ impl JobManager {
                 .into());
             }
             if stream && !read_only {
-                return Err(ControlError::invalid_sql(
-                    "stream result_mode requires a single read-only statement",
-                )
-                .into());
+                return Err(ControlError::invalid_sql(stream_err_msg).into());
             }
             if self.options.read_only && !read_only {
                 return Err(ControlError::access_denied(
@@ -2634,21 +2634,21 @@ fn bind_typed_param(
         }
         "TIMESTAMP" => {
             let s = expect_param_str(name, value, "TIMESTAMP")?;
-            validate_iso_timestamp(s, false).ok_or_else(|| {
+            let normalized = normalize_iso_timestamp(s, false).ok_or_else(|| {
                 ControlError::invalid_request(format!(
                     "Invalid TIMESTAMP value '{s}' for parameter '{name}'"
                 ))
             })?;
-            Ok(format!("TIMESTAMP '{s}'"))
+            Ok(format!("TIMESTAMP '{normalized}'"))
         }
         "TIMESTAMPTZ" => {
             let s = expect_param_str(name, value, "TIMESTAMPTZ")?;
-            validate_iso_timestamp(s, true).ok_or_else(|| {
+            let normalized = normalize_iso_timestamp(s, true).ok_or_else(|| {
                 ControlError::invalid_request(format!(
                     "Invalid TIMESTAMPTZ value '{s}' for parameter '{name}'"
                 ))
             })?;
-            Ok(format!("TIMESTAMPTZ '{s}'"))
+            Ok(format!("TIMESTAMPTZ '{normalized}'"))
         }
         "VARBINARY" => {
             let s = expect_param_str(name, value, "BINARY")?;
@@ -2723,13 +2723,29 @@ where
     Ok(format!("CAST('{parsed}' AS {sql_type})"))
 }
 
+trait FloatParam: std::str::FromStr + Copy {
+    fn is_finite_value(self) -> bool;
+}
+
+impl FloatParam for f32 {
+    fn is_finite_value(self) -> bool {
+        self.is_finite()
+    }
+}
+
+impl FloatParam for f64 {
+    fn is_finite_value(self) -> bool {
+        self.is_finite()
+    }
+}
+
 fn parse_float_param<T>(
     name: &str,
     value: &Value,
     sql_type: &str,
 ) -> exn::Result<String, ControlError>
 where
-    T: std::str::FromStr + std::fmt::Display,
+    T: FloatParam,
 {
     let text = value_as_numeric_text(name, value, sql_type)?;
     let normalized = match text.to_ascii_lowercase().as_str() {
@@ -2745,11 +2761,16 @@ where
                     "Invalid {sql_type} value '{text}' for parameter '{name}'"
                 )));
             }
-            let _ = text.parse::<T>().map_err(|_| {
+            let parsed = text.parse::<T>().map_err(|_| {
                 ControlError::invalid_request(format!(
                     "Invalid {sql_type} value '{text}' for parameter '{name}'"
                 ))
             })?;
+            if !parsed.is_finite_value() {
+                exn::bail!(ControlError::invalid_request(format!(
+                    "{sql_type} value '{text}' overflows finite range for parameter '{name}' (use 'Infinity' or '-Infinity' explicitly)"
+                )));
+            }
             text
         }
     };
@@ -2871,21 +2892,7 @@ fn validate_iso_date(s: &str) -> Option<()> {
     {
         return None;
     }
-    let year: u32 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
-    if !(1..=12).contains(&month) || day == 0 {
-        return None;
-    }
-    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    (day <= max_day).then_some(())
+    goose_ir::types::parse_date32(s).ok().map(|_| ())
 }
 
 fn validate_iso_time(s: &str) -> Option<()> {
@@ -2910,14 +2917,14 @@ fn validate_iso_time(s: &str) -> Option<()> {
         return None;
     }
     if let Some(f) = frac
-        && (f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()))
+        && (f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()))
     {
         return None;
     }
     Some(())
 }
 
-fn validate_iso_timestamp(s: &str, require_tz: bool) -> Option<()> {
+fn normalize_iso_timestamp(s: &str, require_tz: bool) -> Option<String> {
     if s.len() < 19 || !s.is_char_boundary(10) || !s.is_char_boundary(11) {
         return None;
     }
@@ -2925,35 +2932,45 @@ fn validate_iso_timestamp(s: &str, require_tz: bool) -> Option<()> {
     if sep != b'T' && sep != b't' && sep != b' ' {
         return None;
     }
-    validate_iso_date(&s[0..10])?;
+    let date_part = &s[0..10];
+    validate_iso_date(date_part)?;
     let time_and_tz = &s[11..];
-    if !require_tz {
-        return validate_iso_time(time_and_tz);
-    }
-    if let Some(time_part) = time_and_tz
+    let normalized = if !require_tz {
+        validate_iso_time(time_and_tz)?;
+        format!("{date_part}T{time_and_tz}")
+    } else if let Some(time_part) = time_and_tz
         .strip_suffix('Z')
         .or_else(|| time_and_tz.strip_suffix('z'))
     {
-        return validate_iso_time(time_part);
-    }
-    let tz_pos = time_and_tz.rfind(['+', '-'])?;
-    let (time_part, tz_part) = time_and_tz.split_at(tz_pos);
-    validate_iso_time(time_part)?;
-    let offset = &tz_part[1..];
-    let (hh, mm) = match offset.len() {
-        2 if offset.bytes().all(|b| b.is_ascii_digit()) => (offset.parse::<u32>().ok()?, 0u32),
-        4 if offset.bytes().all(|b| b.is_ascii_digit()) => {
-            (offset[0..2].parse().ok()?, offset[2..4].parse().ok()?)
+        validate_iso_time(time_part)?;
+        format!("{date_part}T{time_part}Z")
+    } else {
+        let tz_pos = time_and_tz.rfind(['+', '-'])?;
+        let (time_part, tz_part) = time_and_tz.split_at(tz_pos);
+        validate_iso_time(time_part)?;
+        let sign = &tz_part[0..1];
+        let offset = &tz_part[1..];
+        let (hh_s, mm_s) = match offset.len() {
+            2 if offset.bytes().all(|b| b.is_ascii_digit()) => (offset, "00"),
+            4 if offset.bytes().all(|b| b.is_ascii_digit()) => (&offset[0..2], &offset[2..4]),
+            5 if offset.as_bytes()[2] == b':'
+                && offset[0..2].bytes().all(|b| b.is_ascii_digit())
+                && offset[3..5].bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (&offset[0..2], &offset[3..5])
+            }
+            _ => return None,
+        };
+        let hh: u32 = hh_s.parse().ok()?;
+        let mm: u32 = mm_s.parse().ok()?;
+        if hh > 23 || mm > 59 {
+            return None;
         }
-        5 if offset.as_bytes()[2] == b':'
-            && offset[0..2].bytes().all(|b| b.is_ascii_digit())
-            && offset[3..5].bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            (offset[0..2].parse().ok()?, offset[3..5].parse().ok()?)
-        }
-        _ => return None,
+        format!("{date_part}T{time_part}{sign}{hh_s}:{mm_s}")
     };
-    (hh <= 23 && mm <= 59).then_some(())
+    // Verify against the exact engine timestamp parser used at SQL bind time.
+    goose_ir::types::parse_iso_timestamp_micros(&normalized).ok()?;
+    Some(normalized)
 }
 
 #[cfg(feature = "test-utils")]

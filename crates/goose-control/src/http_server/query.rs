@@ -38,6 +38,7 @@ pub(super) const PATH: &str = "/api/v1/query";
 pub(super) const MAX_WAIT_MS: u64 = 30_000;
 const DEFAULT_ROWS: usize = 1_000;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
+const MAX_QUERY_ERROR_BYTES: usize = 1023;
 
 fn page_limit(limit: Option<usize>) -> usize {
     limit
@@ -124,12 +125,16 @@ impl ParsedHttpRequest {
     }
 
     pub(super) fn api_error_with_status(&self, status: u16, err: &ControlError) -> HttpOut {
-        HttpOut::error_with_status(status, err)
+        if self.path == PATH {
+            HttpOut::error_with_budget(status, err, MAX_QUERY_ERROR_BYTES)
+        } else {
+            HttpOut::error_with_status(status, err)
+        }
     }
 }
 
 pub fn error(err: &ControlError) -> HttpOut {
-    HttpOut::error(err)
+    HttpOut::error_with_budget(err.code.http_status(), err, MAX_QUERY_ERROR_BYTES)
 }
 
 pub(super) fn parse_submission(

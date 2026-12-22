@@ -1106,7 +1106,7 @@ async fn live_cursor_formats_empty_results_and_preflight_errors() {
     assert_eq!(status, 400);
     assert_eq!(
         err["error"]["message"],
-        "stream result_mode requires a single read-only statement"
+        "stream_arrow requires a single read-only statement"
     );
     server.stop().await;
 }
