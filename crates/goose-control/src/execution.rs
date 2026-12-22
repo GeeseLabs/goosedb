@@ -510,11 +510,15 @@ impl ControlPlane {
                             if pool.cfg.local_fallback_on_timeout
                                 && !pool.cfg.requires_workers(bytes) =>
                         {
-                            let ctx = if is_retry { " during retry" } else { "" };
-                            log::warn!(
-                                "Worker provisioning timed out{ctx} for query {job_id}; falling back to local execution"
-                            );
-                            (None, "provision_timeout")
+                            if pool.cfg.auto_provision {
+                                let ctx = if is_retry { " during retry" } else { "" };
+                                log::warn!(
+                                    "Worker provisioning timed out{ctx} for query {job_id}; falling back to local execution"
+                                );
+                                (None, "provision_timeout")
+                            } else {
+                                (None, "local_only")
+                            }
                         }
                         pool::AcquireOutcome::TimedOut => {
                             exn::bail!(ControlError::transport(format!(

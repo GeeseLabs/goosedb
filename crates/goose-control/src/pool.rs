@@ -44,6 +44,10 @@ pub const DEFAULT_COLD_SCALE_OUT_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
 /// Provisioning demand estimate for workers that have not registered yet.
 pub const DEFAULT_SLOTS_PER_WORKER: usize = 4;
 
+fn default_auto_provision() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PoolConfig {
@@ -55,6 +59,12 @@ pub struct PoolConfig {
     pub max_local_scan_bytes: Option<u64>,
     /// Ask for speculative capacity while a cold query runs on the coordinator.
     pub prewarm_enabled: bool,
+    /// Whether admission may wait for an external provisioner to spawn additional workers.
+    /// Static clusters (`false`) execute locally in 0ms when 0 workers are healthy, lease
+    /// all available idle workers immediately without waiting `provision_grace_secs`, and
+    /// stay `Queued` while healthy workers are busy.
+    #[serde(default = "default_auto_provision")]
+    pub auto_provision: bool,
     pub cold_scale_out_threshold_bytes: u64,
     pub target_bytes_per_worker: u64,
     pub slots_per_worker: usize,
@@ -79,6 +89,7 @@ impl Default for PoolConfig {
             scale_out_threshold_bytes: crate::DEFAULT_SCALE_OUT_THRESHOLD_BYTES,
             max_local_scan_bytes: None,
             prewarm_enabled: true,
+            auto_provision: true,
             cold_scale_out_threshold_bytes: DEFAULT_COLD_SCALE_OUT_THRESHOLD_BYTES,
             target_bytes_per_worker: 256 << 20,
             slots_per_worker: DEFAULT_SLOTS_PER_WORKER,
@@ -141,7 +152,8 @@ impl PoolConfig {
             .max(self.scale_out_threshold_bytes)
     }
     pub(super) fn runs_locally_when_cold(&self, bytes: u64) -> bool {
-        bytes < self.effective_cold_threshold_bytes() && !self.requires_workers(bytes)
+        (!self.auto_provision || bytes < self.effective_cold_threshold_bytes())
+            && !self.requires_workers(bytes)
     }
     pub(super) fn requires_workers(&self, bytes: u64) -> bool {
         self.max_local_scan_bytes.is_some_and(|limit| bytes > limit)
@@ -1243,20 +1255,8 @@ impl Pool {
                         free.into_iter(),
                     )));
                 }
-                // If the cluster already has max_workers healthy nodes and active leases hold
-                // memory or slots, queue behind active leases rather than timing out provisioning.
-                let waiting_for_leases =
-                    !state.active_leases.is_empty() && healthy_count >= self.cfg.max_workers;
-                if waiting_for_leases {
-                    provision_started = None;
-                    first_available = None;
-                    JobState::Queued
-                } else {
-                    let elapsed = provision_started.get_or_insert_with(Instant::now).elapsed();
-                    if !free.is_empty()
-                        && first_available.get_or_insert_with(Instant::now).elapsed()
-                            >= Duration::from_secs(self.cfg.provision_grace_secs)
-                    {
+                if !self.cfg.auto_provision {
+                    if !free.is_empty() {
                         let mut partial = free;
                         let partial_mem = loop {
                             let mem =
@@ -1279,10 +1279,56 @@ impl Pool {
                             )));
                         }
                     }
-                    if elapsed >= Duration::from_secs(self.cfg.provision_timeout_secs) {
+                    if healthy_count > 0 && !state.active_leases.is_empty() {
+                        provision_started = None;
+                        first_available = None;
+                        JobState::Queued
+                    } else {
                         break Ok(AcquireOutcome::TimedOut);
                     }
-                    JobState::Provisioning
+                } else {
+                    // If the cluster already has max_workers healthy nodes and active leases hold
+                    // memory or slots, queue behind active leases rather than timing out
+                    // provisioning.
+                    let waiting_for_leases =
+                        !state.active_leases.is_empty() && healthy_count >= self.cfg.max_workers;
+                    if waiting_for_leases {
+                        provision_started = None;
+                        first_available = None;
+                        JobState::Queued
+                    } else {
+                        let elapsed = provision_started.get_or_insert_with(Instant::now).elapsed();
+                        if !free.is_empty()
+                            && first_available.get_or_insert_with(Instant::now).elapsed()
+                                >= Duration::from_secs(self.cfg.provision_grace_secs)
+                        {
+                            let mut partial = free;
+                            let partial_mem = loop {
+                                let mem =
+                                    per_worker_memory_bytes(estimated_memory_bytes, partial.len());
+                                let before = partial.len();
+                                partial.retain(|w| self.worker_fits_memory(&state, w, mem));
+                                if partial.is_empty() || partial.len() == before {
+                                    break mem;
+                                }
+                            };
+                            if !partial.is_empty() {
+                                break Ok(AcquireOutcome::Leased(self.grant(
+                                    &mut state,
+                                    cluster,
+                                    id,
+                                    tenant.clone(),
+                                    partial.len(),
+                                    partial_mem,
+                                    partial.into_iter(),
+                                )));
+                            }
+                        }
+                        if elapsed >= Duration::from_secs(self.cfg.provision_timeout_secs) {
+                            break Ok(AcquireOutcome::TimedOut);
+                        }
+                        JobState::Provisioning
+                    }
                 }
             };
             if previous_status != Some(job_state) {

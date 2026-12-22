@@ -718,3 +718,139 @@ fn auto_slots_per_worker_scales_from_hardware_resources() {
     // Explicit worker advertisement overrides hardware derivation.
     assert_eq!(PoolConfig::derive_worker_slots(32, Some(64 << 30), 6), 6);
 }
+
+#[test]
+fn static_pool_zero_wait_local_partial_queue_and_drain() {
+    use goose_control::JobState;
+
+    // 1. auto_provision=false with 0 workers returns immediately (0ms) despite 60s timeout.
+    let cluster = Arc::new(ClusterState::new(0));
+    let cfg = PoolConfig {
+        max_workers: 32,
+        slots_per_worker: 1,
+        auto_provision: false,
+        prewarm_enabled: false,
+        provision_grace_secs: 10,
+        provision_timeout_secs: 60,
+        ..Default::default()
+    };
+    let guard = cluster
+        .start_pool(cfg, "http://localhost".into(), Box::new(ManualProvisioner))
+        .unwrap();
+    let p = guard.pool_for_test();
+
+    let t0 = Instant::now();
+    let mut states = Vec::new();
+    let outcome = p
+        .acquire_outcome(&cluster, "cold_big", 32, 100 << 30, None, |st| {
+            states.push(st);
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(outcome, AcquireOutcome::TimedOut));
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "0-worker static pool must not wait for provision_timeout_secs, waited {:?}",
+        t0.elapsed()
+    );
+    assert!(!states.contains(&JobState::Provisioning));
+
+    // 2. auto_provision=false with 4 idle workers and need=32 immediately leases all 4 (0ms grace).
+    for i in 1..=4 {
+        register(&cluster, &format!("w{i}"), &format!("127.0.0.1:910{i}"));
+    }
+    let t1 = Instant::now();
+    let partial_lease = match p
+        .acquire_outcome(&cluster, "static_4w", 32, 100 << 30, None, |_| Ok(()))
+        .unwrap()
+    {
+        AcquireOutcome::Leased(l) => l,
+        AcquireOutcome::TimedOut => panic!("expected immediate lease of 4 idle workers"),
+    };
+    assert_eq!(partial_lease.addrs.len(), 4);
+    assert!(
+        t1.elapsed() < Duration::from_secs(1),
+        "static pool must not wait provision_grace_secs=10s, waited {:?}",
+        t1.elapsed()
+    );
+
+    // 3. While all 4 workers are busy, a waiting query stays Queued (never falls back locally), and
+    //    acquires immediately once the active lease releases.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (q_tx, q_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let c_ref = &*cluster;
+        scope.spawn(move || {
+            let mut saw_queued = false;
+            let res = p
+                .acquire_outcome(c_ref, "queued_5th", 1, 100 << 30, None, |st| {
+                    if st == JobState::Queued && !saw_queued {
+                        saw_queued = true;
+                        let _ = q_tx.send(());
+                    }
+                    assert_ne!(st, JobState::Provisioning);
+                    Ok(())
+                })
+                .unwrap();
+            tx.send(matches!(res, AcquireOutcome::Leased(_))).unwrap();
+        });
+        q_rx.recv_timeout(Duration::from_secs(2))
+            .expect("busy static pool must transition waiter to Queued");
+        // Must still be queued (not timed out) while lease is held.
+        assert!(rx.recv_timeout(Duration::from_millis(250)).is_err());
+        drop(partial_lease);
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "queued job must acquire freed worker once active lease drops"
+        );
+    });
+
+    // 4. Boundary: when all workers drain/disconnect down to healthy==0, admission exits
+    //    immediately (0ms) rather than hanging in Queued or Provisioning.
+    for i in 1..=4 {
+        cluster.drain_worker(&format!("w{i}")).unwrap();
+    }
+    assert_eq!(cluster.healthy_workers().len(), 0);
+    let t2 = Instant::now();
+    let drained_outcome = p
+        .acquire_outcome(&cluster, "after_drain", 4, 100 << 30, None, |_| Ok(()))
+        .unwrap();
+    assert!(matches!(drained_outcome, AcquireOutcome::TimedOut));
+    assert!(
+        t2.elapsed() < Duration::from_secs(1),
+        "drained static pool must return immediately, waited {:?}",
+        t2.elapsed()
+    );
+}
+
+#[test]
+fn auto_provision_true_still_waits_grace_before_partial_grant() {
+    let cluster = Arc::new(ClusterState::new(0));
+    register(&cluster, "w1", "127.0.0.1:9201");
+    let cfg = PoolConfig {
+        max_workers: 4,
+        slots_per_worker: 1,
+        auto_provision: true,
+        provision_grace_secs: 1,
+        provision_timeout_secs: 5,
+        ..Default::default()
+    };
+    let guard = cluster
+        .start_pool(cfg, "http://localhost".into(), Box::new(ManualProvisioner))
+        .unwrap();
+    let p = guard.pool_for_test();
+    let t0 = Instant::now();
+    let lease = match p
+        .acquire_outcome(&cluster, "grace_job", 2, 100 << 30, None, |_| Ok(()))
+        .unwrap()
+    {
+        AcquireOutcome::Leased(l) => l,
+        AcquireOutcome::TimedOut => panic!("expected partial grant after grace period"),
+    };
+    assert_eq!(lease.addrs.len(), 1);
+    assert!(
+        t0.elapsed() >= Duration::from_millis(900),
+        "auto_provision=true must honor provision_grace_secs, elapsed {:?}",
+        t0.elapsed()
+    );
+}

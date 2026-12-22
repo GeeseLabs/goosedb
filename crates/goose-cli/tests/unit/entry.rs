@@ -1039,3 +1039,34 @@ fn serve_job_storage_resolves_cli_env_and_toml() {
     assert_eq!(cli.job_store_tier, Memory);
     assert_eq!(cli.state_uri.as_deref(), Some("s3://bucket/cli"));
 }
+
+#[test]
+fn serve_disables_auto_provision_by_default_and_enables_for_webhook() {
+    let base = goose_ir::GlobalContext::isolated().build();
+    let _base = base.enter();
+    let file = ServerConfigFile::default();
+
+    let default_cli = Cli::try_parse_from(["goose", "serve"]).unwrap();
+    let Command::Serve(default_args) = default_cli.command else {
+        panic!("expected serve");
+    };
+    let resolved_default = api::serve::resolve_serve_config(&default_args, &file).unwrap();
+    assert!(!resolved_default.pool.auto_provision);
+    assert!(!resolved_default.pool.prewarm_enabled);
+
+    let webhook_cli = Cli::try_parse_from([
+        "goose",
+        "serve",
+        "--provisioner",
+        "webhook",
+        "--provisioner-webhook",
+        "http://127.0.0.1:9999/hook",
+    ])
+    .unwrap();
+    let Command::Serve(webhook_args) = webhook_cli.command else {
+        panic!("expected serve");
+    };
+    let resolved_webhook = api::serve::resolve_serve_config(&webhook_args, &file).unwrap();
+    assert!(resolved_webhook.pool.auto_provision);
+    assert!(resolved_webhook.pool.prewarm_enabled);
+}

@@ -294,7 +294,7 @@ pub fn resolve_serve_config(
     )?;
 
     let common_threads = resolve_optional_threads(args.common.threads, file.execution.threads)?;
-    let pool = resolve_pool_config(args, file)?;
+    let mut pool = resolve_pool_config(args, file)?;
     // Coordinator local execution uses its own memory envelope rather than dividing by
     // remote workers' slot concurrency.
     let memory_limit_bytes =
@@ -307,6 +307,10 @@ pub fn resolve_serve_config(
             .or(file.pool.provisioner)
             .unwrap_or(ProvisionerKind::Manual),
     };
+    pool.auto_provision = matches!(provisioner, ProvisionerKind::Webhook);
+    if !pool.auto_provision {
+        pool.prewarm_enabled = false;
+    }
     let provisioner_webhook = args
         .provisioner_webhook
         .clone()
