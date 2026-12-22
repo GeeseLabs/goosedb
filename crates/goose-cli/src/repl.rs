@@ -178,6 +178,7 @@ pub fn run(
 ) -> exn::Result<(), CliError> {
     let mut pending = String::new();
     let mut line = String::new();
+    let interactive = settings.render.terminal;
     let history_size = settings.editor.history_size;
     let mut session = Session::new(settings, None);
     let mut history = history::ReplHistory::with_limit(history_size);
@@ -215,7 +216,7 @@ pub fn run(
                 let result =
                     session.execute_statement(&sql, 0..sql.len(), "SQL", &mut output, &mut execute);
                 if let Err(error) = result {
-                    if error.is_interrupted() {
+                    if !interactive || error.is_interrupted() {
                         return Err(error);
                     }
                     record_error(&mut first_error, error, session.settings.render.agent_mode)?;
@@ -226,6 +227,7 @@ pub fn run(
         match result {
             Ok(true) => break,
             Ok(false) => {}
+            Err(error) if !interactive => return Err(error),
             Err(error) => {
                 record_error(&mut first_error, error, session.settings.render.agent_mode)?
             }
@@ -575,7 +577,10 @@ impl Session {
             for range in ranges {
                 let range = range.start + offset..range.end + offset;
                 if let Err(error) = self.execute_statement(text, range, "SQL", output, execute) {
-                    if error.is_interrupted() || error.is_output_error() {
+                    if !self.settings.render.terminal
+                        || error.is_interrupted()
+                        || error.is_output_error()
+                    {
                         return Err(error);
                     }
                     if let Some(previous) = first.replace(error) {

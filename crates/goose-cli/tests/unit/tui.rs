@@ -366,6 +366,27 @@ fn catalog_drawer_filters_and_previews_into_repl_stream() {
 }
 
 #[test]
+fn history_respects_leading_space_and_quit_aliases() {
+    for input in [
+        " SELECT 42;",
+        "\tSELECT 1;",
+        ".quit",
+        "QUIT;",
+        "exit",
+        "\\q",
+        ".q",
+    ] {
+        let (mut app, _) = sample_app();
+        app.editor.set_text(".help");
+        app.submit_editor(false, 0);
+        app.editor.set_text(input);
+        app.submit_editor(false, 1);
+        assert_eq!(app.history.len(), 1, "{input}");
+        assert_eq!(app.history.get(0), Some(".help"));
+    }
+}
+
+#[test]
 fn ghost_history_hint_dot_commands_and_exit_shortcuts_work() {
     let (mut app, _) = sample_app();
 

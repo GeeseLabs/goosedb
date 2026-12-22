@@ -1481,12 +1481,16 @@ impl WorkbenchApp {
         if trimmed.is_empty() {
             return;
         }
-        if history::should_persist_history(trimmed) {
+        let is_meta = registry::is_meta(trimmed);
+        let quit = is_meta
+            && registry::lookup_command(&registry::parse(trimmed).0)
+                .is_some_and(|spec| spec.id == CommandId::Quit);
+        if !quit && history::should_persist_history(&raw) {
             self.history.add(trimmed);
         }
         let submitted = trimmed.to_owned();
         self.editor.clear();
-        if registry::is_meta(&submitted) {
+        if is_meta {
             self.handle_meta_command(&submitted, now_ns);
             return;
         }

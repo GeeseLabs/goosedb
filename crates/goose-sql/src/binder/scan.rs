@@ -736,6 +736,19 @@ impl SqlBinder<'_> {
         &mut self,
         factor: &TableFactor,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
+        self.bind_table_factor_inner(factor)
+            .map_err(|err| match factor {
+                TableFactor::Table { name, .. } => {
+                    SqlError::at_span(err, name.0.last().and_then(|id| id.span))
+                }
+                _ => err,
+            })
+    }
+
+    fn bind_table_factor_inner(
+        &mut self,
+        factor: &TableFactor,
+    ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
         if matches!(
             factor,
             TableFactor::Table {

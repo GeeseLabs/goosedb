@@ -364,7 +364,7 @@ fn cell_text_human<'a>(
 }
 
 fn write_csv_cell(out: &mut dyn Write, s: &str) -> io::Result<()> {
-    if !s.bytes().any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n')) {
+    if !s.is_empty() && !s.bytes().any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n')) {
         return out.write_all(s.as_bytes());
     }
     out.write_all(b"\"")?;
@@ -443,9 +443,13 @@ fn print_delimited(
                 if i > 0 {
                     out.write_all(delimiter(options.format))?;
                 }
+                let value = cell(col, row);
+                if matches!(value, Cell::Null) && options.delimited_null().is_empty() {
+                    continue;
+                }
                 write_delimited_cell(
                     out,
-                    cell_text(cell(col, row), &mut scratch, options.delimited_null()),
+                    cell_text(value, &mut scratch, options.delimited_null()),
                     options.format,
                 )?;
             }
@@ -1787,7 +1791,14 @@ pub fn render_sql_output(
     }
 
     if let Some(ref explain_txt) = res.explain_text
-        && options.format != OutputFormat::Agent
+        && !matches!(
+            options.format,
+            OutputFormat::Csv
+                | OutputFormat::Tsv
+                | OutputFormat::Jsonl
+                | OutputFormat::Json
+                | OutputFormat::Agent
+        )
     {
         writeln!(out, "{explain_txt}")?;
         if options.agent_mode {
@@ -1798,18 +1809,31 @@ pub fn render_sql_output(
         return Ok(());
     }
 
-    validate_batch_widths(&res.schema, &res.batches)?;
+    // EXPLAIN carries its plan outside the data batches. Render it as one result cell.
+    let plan;
+    let (schema, rows) = if let Some(text) = &res.explain_text
+        && options.format != OutputFormat::Agent
+    {
+        let field = goose_ir::Field::new("explain", goose_ir::DataType::Utf8, false);
+        let column = Vector::new_constant(ScalarValue::Utf8(text.clone()), 1);
+        plan = RowVector::new(Schema::new(vec![field]).into(), vec![column])
+            .map_err(io::Error::other)?;
+        (plan.schema.as_ref(), std::slice::from_ref(&plan))
+    } else {
+        (&res.schema, res.batches.as_slice())
+    };
+    validate_batch_widths(schema, rows)?;
     let filtered;
     let batches = if let Some(pattern) = options.table_pattern.as_deref().filter(|p| !p.is_empty())
     {
-        filtered = filter_tables(&res.schema, &res.batches, pattern);
+        filtered = filter_tables(schema, rows, pattern);
         filtered.as_slice()
     } else {
-        &res.batches
+        rows
     };
     let format = options.format;
     let (shown_rows, total_rows) = if options.agent_table {
-        render_agent_markdown(out, &res.schema, batches, options)?
+        render_agent_markdown(out, schema, batches, options)?
     } else {
         match format {
             OutputFormat::Box
@@ -1818,8 +1842,7 @@ pub fn render_sql_output(
             | OutputFormat::Line
             | OutputFormat::Expanded => {
                 let result = HumanRows::from_batches(batches, options.max_rows);
-                let columns: Vec<_> = res
-                    .schema
+                let columns: Vec<_> = schema
                     .fields
                     .iter()
                     .map(|field| {
@@ -1831,12 +1854,12 @@ pub fn render_sql_output(
                 (result.shown(), result.total)
             }
             OutputFormat::Csv | OutputFormat::Tsv => {
-                print_delimited(out, &res.schema, batches, options)?;
+                print_delimited(out, schema, batches, options)?;
                 let count = batches.iter().map(RowVector::active_rows).sum();
                 (count, count)
             }
             OutputFormat::Jsonl => {
-                print_jsonl(out, &res.schema, batches)?;
+                print_jsonl(out, schema, batches)?;
                 let count = batches.iter().map(RowVector::active_rows).sum();
                 (count, count)
             }
@@ -1865,7 +1888,7 @@ pub fn render_sql_output(
             }
             OutputFormat::Json => {
                 let (cols, rows, total_rows, _) =
-                    goose_control::batches_to_json_rows(&res.schema, batches, usize::MAX);
+                    goose_control::batches_to_json_rows(schema, batches, usize::MAX);
                 let encode_report = res
                     .sink_summary
                     .as_ref()
@@ -1884,7 +1907,8 @@ pub fn render_sql_output(
                 if let Some(id) = crate::profile::capture_id() {
                     response["capture_id"] = id.into();
                 }
-                writeln!(out, "{}", serde_json::to_string_pretty(&response)?)?;
+                // Keep one complete JSON document per statement, including in scripts.
+                writeln!(out, "{response}")?;
                 (total_rows, total_rows)
             }
         }
