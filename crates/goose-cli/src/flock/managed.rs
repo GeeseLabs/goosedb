@@ -58,6 +58,8 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FlockRecord {
+    #[serde(default)]
+    generation: String,
     name: String,
     endpoint: String,
     coordinator_id: String,
@@ -189,6 +191,20 @@ fn endpoint_reachable(endpoint: &str) -> bool {
     std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
 
+// The lock must survive removal and recreation of the state directory.
+fn lock_flock(name: &str) -> exn::Result<fs::File, CliError> {
+    let root = flocks_root();
+    fs::create_dir_all(&root).map_err(CliError::from_output)?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(format!("{name}.lock")))
+        .map_err(CliError::from_output)?;
+    lock.lock().map_err(CliError::from_output)?;
+    Ok(lock)
+}
+
 fn read_live_record(name: &str) -> Option<FlockRecord> {
     if validate_name(name).is_err() {
         return None;
@@ -197,12 +213,7 @@ fn read_live_record(name: &str) -> Option<FlockRecord> {
     let state_path = dir.join("state.json");
     let raw = fs::read_to_string(&state_path).ok()?;
     let record: FlockRecord = serde_json::from_str(&raw).ok()?;
-    if endpoint_reachable(&record.endpoint) {
-        Some(record)
-    } else {
-        let _ = fs::remove_dir_all(&dir);
-        None
-    }
+    endpoint_reachable(&record.endpoint).then_some(record)
 }
 
 /// Look up a running local managed Flock by name for `--connect flock://<name>` and Goosefile
@@ -319,6 +330,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
         min_workers,
         max_workers,
     )?;
+    let _lock = lock_flock(&name)?;
     if read_live_record(&name).is_some() {
         exn::bail!(CliError::invalid_arg(format!(
             "Local Flock '{name}' is already running. Use 'goose flock status {name}' or 'goose flock down {name}'."
@@ -329,7 +341,9 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
     create_private_dir(&dir)?;
 
     let exe = std::env::current_exe().map_err(CliError::from_output)?;
+    let generation = goose_io::new_run_id();
     let mut cmd = Command::new(exe);
+    cmd.env("GOOSE_FLOCK_GENERATION", &generation);
     cmd.args([
         "flock",
         "_serve",
@@ -373,6 +387,8 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
     loop {
         if let Ok(raw) = fs::read_to_string(&state_path)
             && let Ok(record) = serde_json::from_str::<FlockRecord>(&raw)
+            && record.generation == generation
+            && record.pid == child.id()
             && endpoint_reachable(&record.endpoint)
         {
             if json {
@@ -571,6 +587,7 @@ async fn status_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
 
 async fn stop_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
     validate_name(name)?;
+    let _lock = lock_flock(name)?;
     let dir = flock_dir(name);
     let Some(record) = read_live_record(name) else {
         exn::bail!(not_running(name));
@@ -634,16 +651,24 @@ struct ServeFlockArgs {
 
 async fn serve_internal(args: ServeFlockArgs) -> exn::Result<(), CliError> {
     let state_dir = args.state_dir.clone();
-    let result = serve_internal_inner(args).await;
+    let name = args.name.clone();
+    validate_name(&name)?;
+    let generation = config::non_empty_env("GOOSE_FLOCK_GENERATION")
+        .ok_or_else(|| CliError::invalid_arg("Missing Flock generation"))?;
+    let result = serve_internal_inner(args, &generation).await;
     if let Err(ref err) = result {
         let _ = fs::write(state_dir.join("startup.err"), err.to_string());
-    } else {
+    } else if let Ok(_lock) = lock_flock(&name)
+        && let Ok(raw) = fs::read(state_dir.join("state.json"))
+        && let Ok(record) = serde_json::from_slice::<FlockRecord>(&raw)
+        && record.generation == generation
+    {
         let _ = fs::remove_dir_all(&state_dir);
     }
     result
 }
 
-async fn serve_internal_inner(args: ServeFlockArgs) -> exn::Result<(), CliError> {
+async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Result<(), CliError> {
     let ServeFlockArgs {
         name,
         profile,
@@ -750,6 +775,7 @@ async fn serve_internal_inner(args: ServeFlockArgs) -> exn::Result<(), CliError>
     let server_task = tokio::spawn(server.serve(watch));
 
     let record = FlockRecord {
+        generation: generation.to_owned(),
         name,
         endpoint,
         coordinator_id: control.jobs.coordinator_id().to_owned(),

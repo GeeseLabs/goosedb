@@ -102,6 +102,8 @@ pub struct WorkerTunnelDispatcher {
     data: Arc<StageSessions<(u64, WireMessage)>>,
     active_streams: Arc<Mutex<HashMap<u64, Arc<PendingCall>>>>,
     send_tx: TunnelSender,
+    state: Arc<WorkerState>,
+    generation: u64,
     closed: AtomicBool,
 }
 
@@ -134,11 +136,38 @@ impl WorkerTunnelDispatcher {
             },
         );
 
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let st_ctrl = Arc::clone(&state);
         let sh_ctrl = Arc::clone(&shutdown);
         let tx_ctrl = Arc::clone(&send_tx);
         let control = StageSessions::new(1024, stage_threads.clamp(2, 8), move |(call_id, msg)| {
-            let reply = handle_stage_request(msg, &st_ctrl, &sh_ctrl, None);
+            let reply = match msg {
+                WireMessage::OpenJob { job_id, .. }
+                | WireMessage::ClearJob { job_id }
+                | WireMessage::CancelJob { job_id } => {
+                    // Serialize changes of ownership with disconnect cleanup.
+                    let mut owners = st_ctrl.tunnel_jobs.lock();
+                    let open = matches!(msg, WireMessage::OpenJob { .. });
+                    let clear = matches!(msg, WireMessage::ClearJob { .. });
+                    if owners
+                        .get(&job_id)
+                        .is_some_and(|&owner| owner > generation || (!open && owner != generation))
+                    {
+                        WireMessage::error(ErrorCode::Cancelled, "Stale tunnel job")
+                    } else {
+                        if open {
+                            owners.insert(job_id, generation);
+                        }
+                        let reply = handle_worker_request(msg, &st_ctrl, &sh_ctrl);
+                        if clear && !matches!(reply, WireMessage::Error { .. }) {
+                            owners.remove(&job_id);
+                        }
+                        reply
+                    }
+                }
+                _ => handle_worker_request(msg, &st_ctrl, &sh_ctrl),
+            };
             let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
             let _ = (tx_ctrl)(frame);
         });
@@ -158,6 +187,8 @@ impl WorkerTunnelDispatcher {
             data,
             active_streams,
             send_tx,
+            state,
+            generation,
             closed: AtomicBool::new(false),
         }
     }
@@ -201,7 +232,11 @@ impl WorkerTunnelDispatcher {
                         }
                     ) {
                         let rx = Arc::new(PendingCall::default());
-                        self.active_streams.lock().insert(call_id, Arc::clone(&rx));
+                        let mut streams = self.active_streams.lock();
+                        if self.closed.load(Ordering::Acquire) {
+                            return Err(DistributedError::transport("Control tunnel closed").into());
+                        }
+                        streams.insert(call_id, Arc::clone(&rx));
                         Some(rx)
                     } else {
                         None
@@ -243,7 +278,34 @@ impl WorkerTunnelDispatcher {
         for rx in streams {
             rx.close("Control tunnel disconnected".to_owned());
         }
+        // Finish in-flight opens before taking the ownership snapshot.
         self.control.close();
+        {
+            let state = &self.state;
+            let mut owners = state.tunnel_jobs.lock();
+            // Wake all producers and consumers before waiting for any stage to drain.
+            for (&id, &owner) in owners.iter() {
+                if owner == self.generation {
+                    if let Ok(flag) = state.inbox.flag(id) {
+                        flag.store(true, Ordering::Release);
+                    }
+                    state.partition_store.cancel_job(id);
+                }
+            }
+            owners.retain(|&id, owner| {
+                if *owner != self.generation {
+                    return true;
+                }
+                // A disconnected coordinator cannot accept credit refunds.
+                handle_worker_request(
+                    WireMessage::CancelJob { job_id: id },
+                    state,
+                    &state.shutdown,
+                );
+                state.partition_store.clear_job(id);
+                false
+            });
+        }
         self.data.close();
         self.stages.close();
     }
@@ -332,6 +394,7 @@ impl WorkerScanCreditLease {
 }
 
 pub struct WorkerState {
+    tunnel_jobs: Mutex<HashMap<u64, u64>>,
     scan_credits: Mutex<HashMap<u64, Arc<WorkerScanCreditLease>>>,
     observer: Option<FragmentObserver>,
     local_addr: String,
@@ -606,6 +669,7 @@ impl WorkerNode {
         let cpu_workers = config.num_drivers.min(super::super::transport::host_cpus());
         let local_addr = addr.map_or_else(String::new, |a| a.to_string());
         let state = Arc::new(WorkerState {
+            tunnel_jobs: Mutex::default(),
             scan_credits: Mutex::default(),
             observer,
             local_addr,
@@ -700,7 +764,6 @@ impl Drop for WorkerNode {
     }
 }
 
-#[cfg(feature = "test-utils")]
 pub fn handle_worker_request(
     msg: WireMessage,
     state: &WorkerState,

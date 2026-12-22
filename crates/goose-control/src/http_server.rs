@@ -379,6 +379,7 @@ async fn handle_http_connection(
                     }
                 }
                 if req.method == "POST" && req.path == uploads::PATH {
+                    let _upload = control.job_requests.begin();
                     let http_11 = req.http_11;
                     let response = route_with_cors(
                         req,
