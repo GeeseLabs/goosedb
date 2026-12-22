@@ -4038,6 +4038,8 @@ impl LaneLowerer {
 // Standalone FilterOp & ProjectOp 64-lane L1 Tile Evaluators
 // ---------------------------------------------------------------------------
 
+const MAX_FILTER_OUT_INDICES_CAP: usize = 65_536;
+
 thread_local! {
     static STANDALONE_LANE_REGS: RefCell<TileRegisterFile> = const {
         RefCell::new(TileRegisterFile {
@@ -4046,6 +4048,29 @@ thread_local! {
             valid: Vec::new(),
         })
     };
+    static STANDALONE_FILTER_INDICES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn with_filter_out_indices<R>(len: usize, f: impl FnOnce(&mut [u32]) -> R) -> R {
+    if len <= MAX_FILTER_OUT_INDICES_CAP {
+        let mut f = Some(f);
+        let reused = STANDALONE_FILTER_INDICES.try_with(|cell| {
+            cell.try_borrow_mut().ok().map(|mut buf| {
+                if buf.len() < len {
+                    buf.resize(len, 0);
+                }
+                (f.take().unwrap())(&mut buf[..len])
+            })
+        });
+        if let Ok(Some(result)) = reused {
+            return result;
+        }
+        let mut fallback = vec![0u32; len];
+        return (f.take().unwrap())(&mut fallback);
+    }
+    let mut fallback = vec![0u32; len];
+    f(&mut fallback)
 }
 
 #[inline]
@@ -4187,55 +4212,56 @@ impl LaneFilterEval {
             if let Err(err) = scratch.try_reserve_total(active_n.saturating_mul(size_of::<u32>())) {
                 return Some(Err(ExecError::from_vector(err)));
             }
-            let mut out_indices = vec![0u32; active_n];
-            let mut out_pos = 0usize;
-            let had_error = with_lane_regs(num_regs, |regs| {
-                let mut base = 0usize;
-                while base < active_n {
-                    let tile_len = (active_n - base).min(TILE_LANES);
-                    // SAFETY: `view` borrows live column and selection slices for `0..active_n`.
-                    let out = unsafe {
-                        eval_tile(
-                            &self.program,
-                            view.cols_slice(),
-                            &mut [],
-                            Some(sel_indices),
-                            base,
-                            tile_len,
-                            regs,
-                        )
-                    };
-                    if out.error_mask != 0 {
-                        return true;
-                    }
-                    let mask = out.active_mask;
-                    if mask == u64::MAX && tile_len == TILE_LANES {
-                        out_indices[out_pos..out_pos + TILE_LANES]
-                            .copy_from_slice(&sel_indices[base..base + TILE_LANES]);
-                        out_pos += TILE_LANES;
-                    } else if mask != 0 {
-                        let mut m = mask;
-                        while m != 0 {
-                            let tz = m.trailing_zeros() as usize;
-                            out_indices[out_pos] = sel_indices[base + tz];
-                            out_pos += 1;
-                            m &= m - 1;
+            with_filter_out_indices(active_n, |out_indices| {
+                let mut out_pos = 0usize;
+                let had_error = with_lane_regs(num_regs, |regs| {
+                    let mut base = 0usize;
+                    while base < active_n {
+                        let tile_len = (active_n - base).min(TILE_LANES);
+                        // SAFETY: `view` borrows live column and selection slices for
+                        // `0..active_n`.
+                        let out = unsafe {
+                            eval_tile(
+                                &self.program,
+                                view.cols_slice(),
+                                &mut [],
+                                Some(sel_indices),
+                                base,
+                                tile_len,
+                                regs,
+                            )
+                        };
+                        if out.error_mask != 0 {
+                            return true;
                         }
+                        let mask = out.active_mask;
+                        if mask == u64::MAX && tile_len == TILE_LANES {
+                            out_indices[out_pos..out_pos + TILE_LANES]
+                                .copy_from_slice(&sel_indices[base..base + TILE_LANES]);
+                            out_pos += TILE_LANES;
+                        } else if mask != 0 {
+                            let mut m = mask;
+                            while m != 0 {
+                                let tz = m.trailing_zeros() as usize;
+                                out_indices[out_pos] = sel_indices[base + tz];
+                                out_pos += 1;
+                                m &= m - 1;
+                            }
+                        }
+                        base += tile_len;
                     }
-                    base += tile_len;
+                    false
+                });
+                if had_error {
+                    // Fall back to `CompiledFilter` so error code, formatted message, and error
+                    // precedence remain bit-for-bit identical to the canonical evaluator.
+                    return None;
                 }
-                false
-            });
-            if had_error {
-                // Fall back to `CompiledFilter` so error code, formatted message, and error
-                // precedence remain bit-for-bit identical to the canonical evaluator.
-                return None;
-            }
-            out_indices.truncate(out_pos);
-            Some(Ok(SelectivityVector::from_sorted_u32_indices(
-                n,
-                &out_indices,
-            )))
+                Some(Ok(SelectivityVector::from_sorted_u32_indices(
+                    n,
+                    &out_indices[..out_pos],
+                )))
+            })
         } else {
             let num_words = n.div_ceil(64);
             let mut scratch = EvalScratchGuard::default();

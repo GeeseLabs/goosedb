@@ -18,6 +18,7 @@
 //! Every descriptor exported across the kernel boundary contains only raw pointers
 //! and fixed-width integers (zero `Arc`, zero `OnceLock`, zero `Drop`).
 
+use std::cell::RefCell;
 use std::ptr;
 
 use goose_ir::DataType;
@@ -651,13 +652,73 @@ enum ColumnBacking {
     ConstString(Box<StringView>, Option<AlignedBuffer<u8>>),
 }
 
+/// Upper cap on recycled per-thread `ColumnSpan` / `ColumnBacking` vector capacities.
+const MAX_HOST_BATCH_SCRATCH_COLS_CAP: usize = 256;
+/// Upper cap on recycled per-thread `sel: Vec<u32>` capacity (256 KiB).
+const MAX_HOST_BATCH_SCRATCH_SEL_CAP: usize = 65_536;
+
+struct HostBatchScratch {
+    spans: Vec<ColumnSpan>,
+    backings: Vec<ColumnBacking>,
+    sel: Vec<u32>,
+}
+
+impl HostBatchScratch {
+    const fn new() -> Self {
+        Self {
+            spans: Vec::new(),
+            backings: Vec::new(),
+            sel: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static HOST_BATCH_SCRATCH: RefCell<HostBatchScratch> = const {
+        RefCell::new(HostBatchScratch::new())
+    };
+}
+
 /// Host-side RAII bridge converting a `RowVector` into `#[repr(C)]` [`ColumnSpan`]s
 /// and [`BatchSpan`] without allocating on flat, word-aligned columns.
 pub struct HostBatchView {
     spans: Vec<ColumnSpan>,
     _backings: Vec<ColumnBacking>,
-    sel: Option<Vec<u32>>,
+    sel: Vec<u32>,
+    has_sel: bool,
     num_rows: u32,
+}
+
+impl Drop for HostBatchView {
+    fn drop(&mut self) {
+        self.spans.clear();
+        // Always release every backing (AlignedBuffer, FlatVector, Box) before returning the
+        // Vec shell to TLS so no batch payload is ever retained across batches.
+        self._backings.clear();
+        self.sel.clear();
+        let spans = std::mem::take(&mut self.spans);
+        let backings = std::mem::take(&mut self._backings);
+        let sel = std::mem::take(&mut self.sel);
+        let _ = HOST_BATCH_SCRATCH.try_with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                if spans.capacity() <= MAX_HOST_BATCH_SCRATCH_COLS_CAP
+                    && spans.capacity() > scratch.spans.capacity()
+                {
+                    scratch.spans = spans;
+                }
+                if backings.capacity() <= MAX_HOST_BATCH_SCRATCH_COLS_CAP
+                    && backings.capacity() > scratch.backings.capacity()
+                {
+                    scratch.backings = backings;
+                }
+                if sel.capacity() <= MAX_HOST_BATCH_SCRATCH_SEL_CAP
+                    && sel.capacity() > scratch.sel.capacity()
+                {
+                    scratch.sel = sel;
+                }
+            }
+        });
+    }
 }
 
 impl HostBatchView {
@@ -682,28 +743,52 @@ impl HostBatchView {
             return None;
         }
         let num_rows = u32::try_from(batch.num_rows).ok()?;
-        let mut spans = Vec::with_capacity(num_cols);
-        let mut backings = Vec::with_capacity(num_cols);
+        let (mut spans, mut backings, mut sel) = HOST_BATCH_SCRATCH
+            .try_with(|cell| {
+                cell.try_borrow_mut().ok().map(|mut scratch| {
+                    (
+                        std::mem::take(&mut scratch.spans),
+                        std::mem::take(&mut scratch.backings),
+                        std::mem::take(&mut scratch.sel),
+                    )
+                })
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        spans.clear();
+        backings.clear();
+        sel.clear();
+        spans.reserve(num_cols);
+        backings.reserve(num_cols);
+
+        // Wrap in `HostBatchView` immediately so any early `None` return drops `_backings` and
+        // recycles the cleared `Vec` shells back to `HOST_BATCH_SCRATCH`.
+        let mut view = Self {
+            spans,
+            _backings: backings,
+            sel,
+            has_sel: false,
+            num_rows,
+        };
 
         for (ci, col) in batch.columns.iter().enumerate() {
             if needed_cols.is_some_and(|need| !need.get(ci).copied().unwrap_or(false)) {
-                spans.push(ColumnSpan::null_span(num_rows));
-                backings.push(ColumnBacking::Borrowed);
+                view.spans.push(ColumnSpan::null_span(num_rows));
+                view._backings.push(ColumnBacking::Borrowed);
                 continue;
             }
             let schema_dt = &batch.schema.field(ci).data_type;
             let (span, backing) = build_column_span(col, schema_dt, num_rows)?;
-            spans.push(span);
-            backings.push(backing);
+            view.spans.push(span);
+            view._backings.push(backing);
         }
 
-        let sel = selection.map(SelectivityVector::to_indices);
-        Some(Self {
-            spans,
-            _backings: backings,
-            sel,
-            num_rows,
-        })
+        if let Some(sv) = selection {
+            sv.write_indices_into(&mut view.sel);
+            view.has_sel = true;
+        }
+        Some(view)
     }
 
     #[inline]
@@ -713,7 +798,7 @@ impl HostBatchView {
 
     #[inline]
     pub fn sel_slice(&self) -> Option<&[u32]> {
-        self.sel.as_deref()
+        self.has_sel.then_some(self.sel.as_slice())
     }
 
     #[inline]
@@ -723,31 +808,33 @@ impl HostBatchView {
 
     #[inline]
     pub fn active_len(&self) -> u32 {
-        match &self.sel {
-            Some(s) => s.len() as u32,
-            None => self.num_rows,
+        if self.has_sel {
+            self.sel.len() as u32
+        } else {
+            self.num_rows
         }
     }
 
     #[inline]
     pub fn as_batch_span(&self) -> BatchSpan {
-        match &self.sel {
-            Some(s) => BatchSpan {
+        if self.has_sel {
+            BatchSpan {
                 cols: self.spans.as_ptr(),
                 num_cols: self.spans.len() as u32,
                 num_rows: self.num_rows,
-                sel: s.as_ptr(),
-                sel_len: s.len() as u32,
+                sel: self.sel.as_ptr(),
+                sel_len: self.sel.len() as u32,
                 _pad: 0,
-            },
-            None => BatchSpan {
+            }
+        } else {
+            BatchSpan {
                 cols: self.spans.as_ptr(),
                 num_cols: self.spans.len() as u32,
                 num_rows: self.num_rows,
                 sel: ptr::null(),
                 sel_len: self.num_rows,
                 _pad: 0,
-            },
+            }
         }
     }
 }

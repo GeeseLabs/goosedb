@@ -1028,23 +1028,38 @@ impl SelectivityVector {
         }
     }
 
-    pub fn to_indices(&self) -> Vec<u32> {
+    /// Clears `out` and writes all active physical row indices into it, reusing its heap
+    /// allocation across batches.
+    pub fn write_indices_into(&self, out: &mut Vec<u32>) {
+        out.clear();
         match self.partial.as_deref() {
-            None => (0..self.len as u32).collect(),
-            Some(PartialSelection::Empty(_)) => Vec::new(),
+            None => {
+                out.reserve(self.len);
+                out.extend(0..self.len as u32);
+            }
+            Some(PartialSelection::Empty(_)) => {}
             Some(PartialSelection::Indices { indices, .. }) => {
-                indices.as_slice().iter().map(|&i| u32::from(i)).collect()
+                let slice = indices.as_slice();
+                out.reserve(slice.len());
+                out.extend(slice.iter().map(|&i| u32::from(i)));
             }
             Some(PartialSelection::Bitmap { bitmap, indices }) => {
                 if let Some(cached) = indices.get() {
-                    cached.as_slice().iter().map(|&i| u32::from(i)).collect()
+                    let slice = cached.as_slice();
+                    out.reserve(slice.len());
+                    out.extend(slice.iter().map(|&i| u32::from(i)));
                 } else {
-                    let mut out = Vec::with_capacity(self.active_count);
+                    out.reserve(self.active_count);
                     out.extend(bitmap.iter_set_bits().map(|i| i as u32));
-                    out
                 }
             }
         }
+    }
+
+    pub fn to_indices(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.write_indices_into(&mut out);
+        out
     }
 
     pub fn iter_selected(&self) -> SelectedIter<'_> {

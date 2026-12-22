@@ -219,3 +219,159 @@ fn extend_exact_handles_empty_prereserved_and_growing_buffers() {
         &[1, 6, 9, 12, 15, 18, 21, 24, 27, 30]
     );
 }
+
+#[test]
+fn tls_slab_reuses_same_class_and_preserves_alignment_and_logical_accounting() {
+    // Run on a fresh thread so the TLS slab pool starts completely empty.
+    std::thread::spawn(|| {
+        // 500 * 8 = 4_000 bytes -> 4 KiB physical class, logical capacity stays 500.
+        let mut mb1 = MutableBuffer::<i64>::with_capacity(500);
+        assert_eq!(mb1.capacity(), 500);
+        mb1.extend_exact((0..500i32).map(i64::from));
+        let buf1 = mb1.freeze();
+        let ptr1 = buf1.as_ptr() as usize;
+        assert_eq!(ptr1 % CACHE_LINE_ALIGN, 0);
+
+        let mut reported = Vec::new();
+        buf1.visit_allocation(&mut |addr, bytes| reported.push((addr, bytes)));
+        assert_eq!(
+            reported,
+            vec![(ptr1, 500 * std::mem::size_of::<i64>())],
+            "visit_allocation must report logical requested bytes, not rounded slab class bytes"
+        );
+        drop(buf1);
+
+        // Allocate a different type in the same 4 KiB class: 900 * 4 = 3_600 bytes.
+        let mut mb2 = MutableBuffer::<u32>::with_capacity(900);
+        assert_eq!(mb2.capacity(), 900);
+        mb2.extend_exact(0..900u32);
+        let buf2 = mb2.freeze();
+        let ptr2 = buf2.as_ptr() as usize;
+        assert_eq!(
+            ptr2, ptr1,
+            "same-thread allocation in the same 4 KiB class should reuse cached slab"
+        );
+        assert_eq!(ptr2 % CACHE_LINE_ALIGN, 0);
+
+        reported.clear();
+        buf2.visit_allocation(&mut |addr, bytes| reported.push((addr, bytes)));
+        assert_eq!(reported, vec![(ptr2, 900 * std::mem::size_of::<u32>())]);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn tls_slab_alloc_zeroed_clears_reused_dirty_memory() {
+    std::thread::spawn(|| {
+        let dirty = vec![0xA5u8; 2_000];
+        let slab1 = MutableAlignedSlab::from_slice(&dirty).freeze();
+        let ptr1 = slab1.as_ptr() as usize;
+        assert_eq!(ptr1 % CACHE_LINE_ALIGN, 0);
+        drop(slab1);
+
+        // Request exact same size (2 KiB class) zeroed: must hit the cached dirty slab and zero it.
+        let slab2 = MutableAlignedSlab::zeroed(2_000);
+        assert_eq!(slab2.as_slice().as_ptr() as usize, ptr1);
+        assert!(slab2.as_slice().iter().all(|&b| b == 0));
+        drop(slab2);
+
+        // Dirty again and request a smaller length in the same 2 KiB class (1_500 bytes).
+        let slab3 = MutableAlignedSlab::from_slice(&vec![0x5Au8; 2_000]);
+        assert_eq!(slab3.as_slice().as_ptr() as usize, ptr1);
+        drop(slab3);
+
+        let slab4 = MutableAlignedSlab::zeroed(1_500);
+        assert_eq!(slab4.as_slice().as_ptr() as usize, ptr1);
+        assert_eq!(slab4.len(), 1_500);
+        assert!(slab4.as_slice().iter().all(|&b| b == 0));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn tls_slab_handles_bounds_eviction_overaligned_large_and_cross_thread_drop() {
+    #[derive(Clone, Copy)]
+    #[repr(C, align(128))]
+    struct OverAligned([u8; 128]);
+    impl Default for OverAligned {
+        fn default() -> Self {
+            Self([0; 128])
+        }
+    }
+
+    std::thread::spawn(|| {
+        // Fill and overflow the 128 KiB bucket well beyond the 2 MiB thread budget.
+        let mut big_slabs = Vec::new();
+        for i in 0..24u8 {
+            big_slabs.push(AlignedBuffer::from_slice(&vec![i; 100 * 1024]));
+        }
+        drop(big_slabs);
+
+        // Switching to a smaller 4 KiB class must still cache and reuse without starvation.
+        let b1 = AlignedBuffer::from_slice(&vec![7i64; 400]);
+        let p1 = b1.as_ptr() as usize;
+        drop(b1);
+        let b2 = AlignedBuffer::from_slice(&vec![9i64; 400]);
+        assert_eq!(b2.as_ptr() as usize, p1);
+        assert_eq!(b2.as_slice()[0], 9);
+
+        // > 128 KiB bypasses slab pool safely.
+        let huge = AlignedBuffer::from_slice(&vec![42u8; 256 * 1024]);
+        assert_eq!(huge.len(), 256 * 1024);
+        assert_eq!(huge.as_ptr() as usize % CACHE_LINE_ALIGN, 0);
+        drop(huge);
+
+        // Over-aligned (> 64 B) bypasses slab pool safely and retains 128 B alignment.
+        let oa = AlignedBuffer::from_slice(&[OverAligned([3; 128]); 4]);
+        assert_eq!(oa.as_ptr() as usize % 128, 0);
+        assert_eq!(oa.as_slice()[3].0[0], 3);
+        drop(oa);
+
+        // Cross-thread ownership transfer and drop must deallocate/recycle safely.
+        let sent = AlignedBuffer::from_slice(&vec![123i64; 1_024]);
+        let worker = std::thread::spawn(move || {
+            assert_eq!(sent.len(), 1_024);
+            assert_eq!(sent.as_slice()[0], 123);
+            drop(sent);
+        });
+        worker.join().unwrap();
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn selectivity_vector_write_indices_into_reuses_capacity_across_variants() {
+    let mut out = Vec::with_capacity(128);
+    let initial_ptr = out.as_ptr();
+    let initial_cap = out.capacity();
+
+    let all = SelectivityVector::all(64);
+    all.write_indices_into(&mut out);
+    assert_eq!(out, all.to_indices());
+    assert_eq!(out.as_ptr(), initial_ptr);
+    assert_eq!(out.capacity(), initial_cap);
+
+    let empty = SelectivityVector::empty(64);
+    empty.write_indices_into(&mut out);
+    assert!(out.is_empty());
+    assert_eq!(out.as_ptr(), initial_ptr);
+
+    let sparse = SelectivityVector::from_sorted_u32_indices(100, &[3, 17, 42, 99]);
+    sparse.write_indices_into(&mut out);
+    assert_eq!(out, vec![3, 17, 42, 99]);
+    assert_eq!(out.as_ptr(), initial_ptr);
+
+    let bm = Bitmap::from_bools(&[true, false, true, true, false, false, true]);
+    let from_bm = SelectivityVector::from_bitmap(bm);
+    from_bm.write_indices_into(&mut out);
+    assert_eq!(out, vec![0, 2, 3, 6]);
+    // Trigger cached u16 indices path and verify identical output + pointer reuse.
+    assert_eq!(from_bm.as_u16_indices(), Some(&[0u16, 2, 3, 6][..]));
+    from_bm.write_indices_into(&mut out);
+    assert_eq!(out, vec![0, 2, 3, 6]);
+    assert_eq!(out.as_ptr(), initial_ptr);
+    assert_eq!(out.capacity(), initial_cap);
+}
