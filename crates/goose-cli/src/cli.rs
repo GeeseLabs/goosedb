@@ -48,6 +48,7 @@ pub struct Cli {
 }
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
+    "copy",
     "sql",
     "ui",
     "serve",
@@ -163,7 +164,7 @@ where
         .and_then(|arg| arg.to_str())
     {
         let command_len = match subcommand {
-            "sql" | "serve" | "worker" | "ui" | "perf" | "inspect" => 1,
+            "sql" | "serve" | "worker" | "ui" | "perf" | "inspect" | "copy" => 1,
             "job"
                 if raw
                     .get(index + 1)
@@ -351,6 +352,8 @@ fn is_catalog_shorthand(arg: &str) -> bool {
 pub enum Command {
     /// Inspect a local file, directory or workspace relation
     Inspect(crate::inspect::Inspect),
+    /// Copy a local file or stdin into a local or remote table
+    Copy(Box<CopyArgs>),
     /// Run SQL or open a local or remote SQL REPL
     #[command(after_help = CONFIG_ORDER)]
     Sql(Box<SqlArgs>),
@@ -892,6 +895,23 @@ pub(crate) fn effective_agent_mode(command: &Command) -> bool {
 }
 
 #[derive(Args)]
+pub struct CopyArgs {
+    pub source: String,
+    pub target: String,
+    #[command(flatten)]
+    pub remote: ConnectionArgs,
+    #[arg(short = 'w', long)]
+    pub workspace: Option<String>,
+    /// Input format (default: filename extension, CSV for stdin)
+    #[arg(long)]
+    pub format: Option<String>,
+    #[arg(long, conflicts_with = "append")]
+    pub overwrite: bool,
+    #[arg(long)]
+    pub append: bool,
+}
+
+#[derive(Args, Default)]
 pub struct SqlArgs {
     /// Submit one SQL statement to the coordinator, print its job ID (or JSON with --format json),
     /// and exit.
@@ -1065,6 +1085,9 @@ pub struct ServeArgs {
     /// env: GOOSE_MAX_CELL_INPUT_BYTES)
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub max_cell_input_bytes: Option<ByteSize>,
+    /// Maximum staged upload size (default 4 GiB with storage, otherwise the inline limit)
+    #[arg(long, value_name = "SIZE")]
+    pub max_upload_bytes: Option<ByteSize>,
     /// Directory for saving/loading plain-text `.goose.sql` notebooks (defaults to `<Goosefile
     /// dir>/notebooks` when `-w` is used; env: GOOSE_NOTEBOOKS_DIR)
     #[arg(help_heading = "Storage & Workspace", long, value_name = "DIR")]
@@ -1202,6 +1225,12 @@ pub struct WorkerArgs {
 impl std::fmt::Debug for SqlOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqlOptions").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for CopyArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopyArgs").finish_non_exhaustive()
     }
 }
 

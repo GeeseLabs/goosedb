@@ -1525,3 +1525,133 @@ scopes = ["bad:scope"]
     assert!(!removed_export.status.success());
     assert!(!out_html.exists());
 }
+
+#[test]
+fn copy_files_and_stdin_to_a_remote_catalog() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+    let home = CliFixture::new();
+    let path = home.0.join("big.parquet");
+    let schema = std::sync::Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let values: Vec<_> = (0..8192i64)
+        .map(|i| ScalarValue::Int64(i.wrapping_mul(6364136223846793005)))
+        .collect();
+    let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+    let batch = RowVector::new(schema.clone(), vec![column]).unwrap();
+    let mut writer = goose_io::StreamingParquetWriter::new(&path, &schema, 8192).unwrap();
+    for _ in 0..384 {
+        writer.write_batch(&batch).unwrap();
+    }
+    writer.finish().unwrap();
+    assert!(path.metadata().unwrap().len() > 20 << 20);
+    std::fs::write(
+        home.0.join("server.toml"),
+        format!(
+            "[catalogs.lake]\ntype='iceberg'\nuri={}\nread_only=false",
+            serde_json::json!(home.0.join("lake"))
+        ),
+    )
+    .unwrap();
+    let (_server, url) = start_server(
+        command(&home.0),
+        &[
+            "-w",
+            "server.toml",
+            "--scratch-dir",
+            "scratch",
+            "--max-cell-input-rows",
+            "1",
+        ],
+    );
+    pipe(
+        command(&home.0),
+        &[
+            "--connect",
+            &url,
+            "--input",
+            "raw=./big.parquet",
+            "CREATE TABLE lake.ns.big AS SELECT * FROM raw",
+        ],
+        "",
+    );
+    let count = pipe(
+        command(&home.0),
+        &[
+            "--connect",
+            &url,
+            "--format",
+            "jsonl",
+            "SELECT count(*) AS n FROM lake.ns.big",
+        ],
+        "",
+    );
+    assert_eq!(count.trim(), r#"{"n":3145728}"#);
+    pipe(
+        command(&home.0),
+        &["copy", "-", "lake.ns.events", "--connect", &url],
+        "id\n1\n2\n",
+    );
+    pipe(
+        command(&home.0),
+        &["copy", "-", "lake.ns.events", "--connect", &url, "--append"],
+        "id\n3\n",
+    );
+    let count = pipe(
+        command(&home.0),
+        &[
+            "--connect",
+            &url,
+            "--format",
+            "jsonl",
+            "SELECT count(*) AS n FROM lake.ns.events",
+        ],
+        "",
+    );
+    assert_eq!(count.trim(), r#"{"n":3}"#);
+    let denied = command(&home.0)
+        .args([
+            "--connect",
+            &url,
+            "SELECT * FROM read_parquet('./big.parquet')",
+        ])
+        .output()
+        .unwrap();
+    let msg = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        msg.contains("--input") && msg.contains("goose copy"),
+        "{msg}"
+    );
+    pipe(
+        command(&home.0),
+        &[
+            "copy",
+            "-",
+            "lake.ns.events",
+            "-w",
+            "server.toml",
+            "--overwrite",
+        ],
+        "id\n4\n",
+    );
+    pipe(
+        command(&home.0),
+        &["copy", "-", "lake.ns.order", "--connect", &url],
+        "id\n7\n8\n",
+    );
+    let count = pipe(
+        command(&home.0),
+        &[
+            "--connect",
+            &url,
+            "--format",
+            "jsonl",
+            r#"SELECT count(*) AS n FROM lake.ns."order""#,
+        ],
+        "",
+    );
+    assert_eq!(count.trim(), r#"{"n":2}"#);
+}

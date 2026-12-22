@@ -379,14 +379,51 @@ impl Remote {
             .and_then(|p| p.strip_suffix("/results"))
             .is_some_and(goose_control::jobs::is_valid_job_id);
         let mut req = self.http.request(method, format!("{}{path}", self.base));
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        self.send(req, coordinator, status_id, results).await
+    }
+
+    pub(crate) async fn upload(
+        &self,
+        file: std::fs::File,
+        format: &str,
+        coordinator: Option<&str>,
+    ) -> exn::Result<(String, String), CliError> {
+        // Uploads can legitimately outlive the control client's response deadline.
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| request_error(&self.base, e))?;
+        let req = http
+            .post(format!("{}/api/v1/uploads?format={format}", self.base))
+            .body(tokio::fs::File::from_std(file));
+        let record = self.send(req, coordinator, None, false).await?;
+        let id = record["upload_id"]
+            .as_str()
+            .filter(|id| id.starts_with("upl_") && goose_control::jobs::is_valid_job_id(id))
+            .ok_or_else(|| CliError::transport("Invalid upload ID"))?;
+        let owner = record["coordinator_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CliError::transport("Missing upload coordinator"))?;
+        Ok((id.into(), owner.into()))
+    }
+
+    async fn send(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        coordinator: Option<&str>,
+        status_id: Option<&str>,
+        results: bool,
+    ) -> exn::Result<Value, CliError> {
         if let Some(coordinator) = coordinator {
             req = req.header(COORDINATOR_HEADER, coordinator);
         }
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
-        }
-        if let Some(b) = body {
-            req = req.json(b);
         }
         let mut response = req
             .send()
@@ -1231,6 +1268,9 @@ pub fn parse_http_error(
         format!("HTTP {status}")
     };
     let mut err = CliError::from_code_or_status(code, status.as_u16(), message);
+    if status.as_u16() == 403 && snippet.contains("Local path is outside the configured roots") {
+        err.message.push_str("\nHint: file paths inside remote SQL resolve on the server; bind local files with '--input <name>=<local_path>' or run 'goose copy <local_path> <target_table>'.");
+    }
     if let Some(body) = parsed.as_ref() {
         err = err.with_remote_location(body).with_remote_detail(body);
     }

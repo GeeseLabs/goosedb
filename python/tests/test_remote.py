@@ -146,6 +146,16 @@ class RemoteStreamTest(unittest.TestCase):
             with self.assertRaises(TypeError):
                 db.submit("SELECT 1", write_origin=123)
 
+    def test_caller_inputs_override_registered_upload_case_insensitively(self):
+        record = {"job_id": "job_21", "state": "SUCCEEDED"}
+        with goose.connect("http://localhost") as db, patch.object(db, "_request", return_value=record) as request:
+            db._uploads["df"] = "upload:upl_1"
+            db._uploads["other"] = "upload:upl_2"
+            db.submit("SELECT * FROM DF JOIN other ON true", inputs={"DF": "job_9"})
+            payload = request.call_args.args[2]
+            self.assertEqual(payload["inputs"], {"other": "upload:upl_2", "DF": "job_9"})
+            db._uploads.clear()
+
 
 def _goose_binary():
     """Return the goose CLI for the live coordinator tests, or None to skip them.
@@ -286,6 +296,43 @@ class RemoteTest(unittest.TestCase):
             with goose.connect(self.endpoint, token="different-test-fixture") as db:
                 with self.assertRaisesRegex(goose.GooseError, "401.*Bearer authorization required"):
                     db.submit("SELECT 1")
+
+    def test_uploads(self):
+        try:
+            import pyarrow as pa
+        except ImportError:
+            self.skipTest("requires pyarrow")
+
+        table = pa.table({"id": [1, 2, 3]})
+        workspace = "[catalogs.lake]\ntype='iceberg'\nuri='./lake'\nread_only=false"
+        endpoint, stop = _start_coordinator(_goose_binary(), "sdk-test-fixture", workspace=workspace)
+        self.addCleanup(stop)
+        with goose.connect(endpoint, token="sdk-test-fixture") as db, tempfile.TemporaryDirectory() as tmp:
+            db.register("df", table)
+            db.sql("CREATE TABLE lake.ns.saved AS SELECT * FROM df").fetchall()
+            path = Path(tmp, "lookup.csv")
+            path.write_text("id\n2\n3\n")
+            db.register("lookup", path)
+            self.assertEqual(db.sql("SELECT count(*) FROM lake.ns.saved JOIN lookup USING (id)").fetchall(), [(2,)])
+            db.import_arrow_stream("df", table.to_reader(max_chunksize=1))
+            self.assertEqual(db.submit("SELECT sum(id) FROM df").result().fetchall(), [(6,)])
+            db.register("df", table.to_batches()[0])
+            self.assertEqual(db.sql("SELECT id FROM df ORDER BY id").fetchall(), [(1,), (2,), (3,)])
+            db.unregister("df")
+            with self.assertRaises(goose.GooseError):
+                db.sql("SELECT * FROM df").fetchall()
+
+    def test_upload_frames(self):
+        try:
+            import pandas as pd
+            import polars as pl
+            import pyarrow
+        except ImportError:
+            self.skipTest("requires pandas, polars and pyarrow")
+        with self.connect() as db:
+            for frame in (pd.DataFrame, pl.DataFrame):
+                db.register("df", frame({"id": [1, 2], "label": ["one", "two"]}))
+                self.assertEqual(db.sql("SELECT label FROM df WHERE id = 2").fetchall(), [("two",)])
 
     def test_remote_nullable_pandas_integers(self):
         try:

@@ -38,7 +38,137 @@ use crate::platform::prepare_local_warehouse;
 use crate::repl;
 use crate::workspace;
 
+pub(crate) async fn copy(args: crate::cli::CopyArgs) -> exn::Result<(), CliError> {
+    if args.source != "-" && !std::path::Path::new(&args.source).is_file() {
+        exn::bail!(CliError::invalid_arg(
+            "Expected a local input file or - for stdin"
+        ));
+    }
+    let target = &args.target;
+    if target.split('.').count() > 3 || !target.split('.').all(crate::drilldown::identifier) {
+        exn::bail!(CliError::invalid_arg(
+            "Expected a table name with up to three identifier parts"
+        ));
+    }
+    let quoted_target = target
+        .split('.')
+        .map(|part| format!(r#""{part}""#))
+        .collect::<Vec<_>>()
+        .join(".");
+    let prefix = if args.append {
+        format!("INSERT INTO {quoted_target}")
+    } else {
+        let replace = if args.overwrite { " OR REPLACE" } else { "" };
+        format!("CREATE{replace} TABLE {quoted_target} AS")
+    };
+    let format = input_format(&args.source, args.format.as_deref())?;
+    let sql = SqlArgs {
+        command: Some(format!("{prefix} SELECT * FROM __goose_upload")),
+        inputs: vec![format!("__goose_upload={}", args.source)],
+        options: crate::cli::SqlOptions {
+            remote: args.remote,
+            workspace: args.workspace,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    run_sql(sql, Some(&format)).await
+}
+
+fn input_format(path: &str, explicit: Option<&str>) -> exn::Result<String, CliError> {
+    let ext = explicit
+        .or_else(|| std::path::Path::new(path).extension()?.to_str())
+        .unwrap_or(if path == "-" { "csv" } else { "" })
+        .to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "parquet" | "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "goose"
+    ) {
+        exn::bail!(CliError::invalid_arg(
+            "Unsupported input format. Specify --format parquet, csv, tsv, json, jsonl, ndjson or goose"
+        ));
+    }
+    Ok(ext)
+}
+
+fn input_file(path: &str) -> exn::Result<std::fs::File, CliError> {
+    let file = if path == "-" {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd;
+            io::stdin()
+                .as_fd()
+                .try_clone_to_owned()
+                .map(std::fs::File::from)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle;
+            io::stdin()
+                .as_handle()
+                .try_clone_to_owned()
+                .map(std::fs::File::from)
+        }
+    } else {
+        std::fs::File::open(path)
+    };
+    file.map_err(|e| CliError::invalid_arg(format!("Cannot read input {path}: {e}")).into())
+}
+
+type Inputs = std::collections::BTreeMap<String, String>;
+
+async fn release(remote: &client::Remote, inputs: &Inputs, coordinator: Option<&str>) {
+    for id in inputs.values().filter_map(|s| s.strip_prefix("upload:")) {
+        let _ = remote
+            .call_on(
+                reqwest::Method::DELETE,
+                &format!("/api/v1/uploads/{id}"),
+                None,
+                coordinator,
+            )
+            .await;
+    }
+}
+
+async fn stage(
+    remote: &client::Remote,
+    inputs: &mut Inputs,
+    coordinator: &mut Option<String>,
+    format: Option<&str>,
+) -> exn::Result<(), CliError> {
+    for path in inputs.values_mut() {
+        if format.is_none() && path != "-" && !std::path::Path::new(path).is_file() {
+            continue;
+        }
+        let fmt = input_format(path, format)?;
+        let (id, owner) = remote
+            .upload(input_file(path)?, &fmt, coordinator.as_deref())
+            .await?;
+        *coordinator = Some(owner);
+        *path = format!("upload:{id}");
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
+    run_sql(args, None).await
+}
+
+async fn run_sql(args: SqlArgs, format: Option<&str>) -> exn::Result<(), CliError> {
+    let stdin_inputs = args.inputs.iter().filter(|s| s.ends_with("=-")).count();
+    if stdin_inputs > 1
+        || (stdin_inputs == 1
+            && args.command.is_none()
+            && args.sql.is_none()
+            && args
+                .file
+                .as_deref()
+                .is_none_or(|p| p == std::path::Path::new("-")))
+    {
+        exn::bail!(CliError::invalid_arg(
+            "Stdin can supply only one input or the SQL script"
+        ));
+    }
     if args.shorthand_directory && !io::stdin().is_terminal() {
         use std::io::BufRead;
         if io::stdin()
@@ -93,8 +223,8 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         }
     }
     let remote_inputs = args.detach || target.is_some();
-    let parsed_inputs = parse_inputs(&args.inputs, remote_inputs)?;
-    let coordinator_id = args.coordinator_id.clone();
+    let mut parsed_inputs = parse_inputs(&args.inputs, remote_inputs)?;
+    let mut coordinator_id = args.coordinator_id.clone();
     if args.detach {
         let sql = match script {
             Some(sql) => sql,
@@ -140,10 +270,18 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
                 )
             })?
         };
-        let (reference, state_id) = remote
-            .submit_detached(&submit_sql, &parsed_inputs, coordinator_id.as_deref())
-            .await
-            .map_err(|e| CliError::at_source(e, &sql, range.clone(), &source_name))?;
+        let result = async {
+            stage(&remote, &mut parsed_inputs, &mut coordinator_id, format).await?;
+            remote
+                .submit_detached(&submit_sql, &parsed_inputs, coordinator_id.as_deref())
+                .await
+        }
+        .await;
+        if result.is_err() {
+            release(&remote, &parsed_inputs, coordinator_id.as_deref()).await;
+        }
+        let (reference, state_id) =
+            result.map_err(|e| CliError::at_source(e, &sql, range.clone(), &source_name))?;
         let recent = crate::job_ref::RecentJob {
             job_id: reference.id.clone(),
             compute: settings.connection.clone(),
@@ -229,23 +367,29 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             )
             .await?;
             let remote = client::Remote::from_target(&target)?.with_workspace(spec)?;
-            let mut out = io::BufWriter::new(io::stdout());
-            for range in statements {
-                let elapsed = remote
-                    .query_timed_with_inputs(
-                        &sql[range.clone()],
-                        &parsed_inputs,
-                        coordinator_id.as_deref(),
-                        &mode,
-                        &mut out,
-                        None,
-                    )
-                    .await
-                    .map_err(|e| CliError::at_source(e, sql, range.clone(), &source_name))?;
-                out.flush().map_err(CliError::from_output)?;
-                mode.report_time(elapsed)?;
+            let result = async {
+                stage(&remote, &mut parsed_inputs, &mut coordinator_id, format).await?;
+                let mut out = io::BufWriter::new(io::stdout());
+                for range in statements {
+                    let elapsed = remote
+                        .query_timed_with_inputs(
+                            &sql[range.clone()],
+                            &parsed_inputs,
+                            coordinator_id.as_deref(),
+                            &mode,
+                            &mut out,
+                            None,
+                        )
+                        .await
+                        .map_err(|e| CliError::at_source(e, sql, range.clone(), &source_name))?;
+                    out.flush().map_err(CliError::from_output)?;
+                    mode.report_time(elapsed)?;
+                }
+                Ok(())
             }
-            return Ok(());
+            .await;
+            release(&remote, &parsed_inputs, coordinator_id.as_deref()).await;
+            return result;
         }
         if let Some(sql) = script.as_deref()
             && is_explain_placement_only(sql)
@@ -287,8 +431,20 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     .await?;
     let job_cache = crate::job_ref::ResultCache::new(&settings.cache);
     let files = &args.options.remote.files;
-    let mut parsed_inputs = parsed_inputs;
+    let mut staged = Vec::new();
     for input in parsed_inputs.values_mut() {
+        if input == "-"
+            || format.is_some_and(|f| !input.to_ascii_lowercase().ends_with(&format!(".{f}")))
+        {
+            let ext = input_format(input, format)?;
+            let mut file = tempfile::Builder::new()
+                .suffix(&format!(".{ext}"))
+                .tempfile()
+                .map_err(repl::output_error)?;
+            std::io::copy(&mut input_file(input)?, &mut file).map_err(repl::output_error)?;
+            *input = file.path().to_string_lossy().into_owned();
+            staged.push(file);
+        }
         if crate::job_ref::JobSpec::is_reference_syntax(input)
             && !std::path::Path::new(input).is_file()
         {
@@ -331,12 +487,13 @@ fn parse_inputs(
                 "Expected --input ALIAS=FILE_OR_ID with an SQL identifier"
             ));
         }
-        let id_str = if remote && crate::job_ref::JobSpec::is_reference_syntax(id_str) {
+        let local = id_str == "-" || std::path::Path::new(id_str).is_file();
+        let id_str = if remote && !local && crate::job_ref::JobSpec::is_reference_syntax(id_str) {
             crate::job_ref::lookup(id_str)?.job_id
         } else {
             id_str.to_owned()
         };
-        if remote && !goose_control::jobs::is_valid_job_id(&id_str) {
+        if remote && !local && !goose_control::jobs::is_valid_job_id(&id_str) {
             exn::bail!(CliError::invalid_arg("Invalid --input job ID"));
         }
         if map.insert(alias.to_ascii_lowercase(), id_str).is_some() {

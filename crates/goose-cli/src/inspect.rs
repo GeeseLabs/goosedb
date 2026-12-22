@@ -247,7 +247,7 @@ fn scan(
 pub(crate) fn reader(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "parquet" => Some("read_parquet"),
-        "csv" => Some("read_csv"),
+        "csv" | "tsv" => Some("read_csv"),
         "json" | "jsonl" | "ndjson" => Some("read_json"),
         "goose" => Some("read_goose"),
         _ => None,

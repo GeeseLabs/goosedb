@@ -105,6 +105,24 @@ All non-2xx HTTP responses across `/api/v1/*` return the single nested JSON erro
 
 The cluster response groups coordinator and worker cache statistics under `cache`. The `autoscaler` object reports worker demand, active and queued queries, readiness to scale to zero and workers to drain.
 
+### Stage a client file for a query
+
+Paths in remote SQL refer to the server. Use `--input` to join a client file or `copy` to create a table from it.
+
+```sh
+goose --connect "$URL" --input raw=events.parquet "SELECT count(*) FROM raw"
+goose copy events.parquet lake.ns.events --connect "$URL"
+goose copy - lake.ns.events --connect "$URL" --append --format csv < more.csv
+```
+
+Omit `--connect` and select a local workspace with `-w Goosefile.toml` for a local copy. Creation fails if the destination exists. Use `--overwrite` to replace it or `--append` to insert rows. Stdin defaults to CSV.
+
+Send the raw body to `POST /api/v1/uploads?format=parquet` with a content length or chunked encoding. Formats include `parquet`, `csv`, `tsv`, `json`, `jsonl`, `ndjson`, `goose` and `arrow` (uncompressed IPC stream, up to 128 MiB per decoded batch). HTTP 201 returns `upload_id`, `coordinator_id`, `format`, `bytes` and `expires_at_ms`. Keep the returned `X-Goose-Coordinator-Id` for submissions with `"inputs":{"raw":"upload:upl_..."}` and for `DELETE /api/v1/uploads/{upload_id}`. Python sessions manage these handles with `register` and `unregister`. TypeScript and Go clients expose `upload` and `Upload` respectively.
+
+Uploads require `query:read` or `query:write` and belong to the submitting tenant and subject. SQL writes still require `query:write`. The per-upload limit (`--max-upload-bytes`) defaults to 4 GiB with scratch or shared state storage and to the inline result limit in memory. Notebook result limits apply only to job references. Shared storage enables distributed Parquet scans.
+
+Handles expire after one hour or on coordinator restart. Running jobs retain their inputs through completion. The CLI releases uploads after use and leaves detached submissions to expire. Configure object lifecycle cleanup under the state root's `uploads/` prefix for objects left by a crash, allowing enough time for the longest running job after handle expiry.
+
 ### Worker provisioning plan
 
 `GET /api/v1/cluster/autoscaler` returns the coordinator ID, the absolute worker target, pool bounds and live registrations. The coordinator ID also appears in `X-Goose-Coordinator-Id`. Echo it on subsequent reads. A different coordinator or an inactive pool returns HTTP 409. Discard the previous plan on any error. The plan carries `Cache-Control: no-store`. Polling it leaves the coordinator idle timer unchanged.

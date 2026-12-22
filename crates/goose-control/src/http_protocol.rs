@@ -290,6 +290,7 @@ pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
                 | "origin"
                 | "content-type"
                 | "content-length"
+                | "transfer-encoding"
                 | "idempotency-key"
         ) && headers.contains_key(&key)
         {
@@ -308,7 +309,13 @@ pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
         None if is_http_11 => return Err(HttpFrameError::BadRequest("Missing Host header".into())),
         _ => {}
     }
-    if headers.contains_key("transfer-encoding") {
+    let upload = method == "POST" && path == "/api/v1/uploads";
+    if let Some(encoding) = headers.get("transfer-encoding")
+        && (!upload
+            || !is_http_11
+            || headers.contains_key("content-length")
+            || !encoding.eq_ignore_ascii_case("chunked"))
+    {
         return Err(HttpFrameError::BadRequest(
             "HTTP Transfer-Encoding is unsupported".into(),
         ));
@@ -324,6 +331,19 @@ pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
             ));
         }
     };
+    if upload {
+        // Defer body reads and 100 Continue until routing has checked auth and size.
+        buf.drain(..header_end + 4);
+        return Ok(Some(ParsedHttpRequest {
+            method,
+            path,
+            query,
+            headers,
+            body: Vec::new(),
+            keep_alive: false,
+            http_11: is_http_11,
+        }));
+    }
     if content_len > MAX_HTTP_BODY_BYTES {
         return Err(HttpFrameError::BodyTooLarge(content_len));
     }
@@ -532,6 +552,7 @@ pub(crate) fn conflict_reason(err: &ControlError) -> &'static str {
             goose_ir::ErrorCode::Conflict,
             "Job inputs belong to another coordinator"
             | "Job belongs to another coordinator"
+            | "Upload belongs to another coordinator"
             | "Worker pool belongs to another coordinator",
         ) => "state_id_mismatch",
         _ => err.code.as_str(),

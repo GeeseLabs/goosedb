@@ -108,6 +108,29 @@ impl Drop for InFlight {
     }
 }
 
+impl crate::OpenDalObjectStore {
+    /// Stream a new object with the same bounded multipart buffer and abort guard as sinks.
+    pub fn upload_from(
+        self: &Arc<Self>,
+        key: &str,
+        mut input: impl std::io::Read,
+    ) -> exn::Result<(), IoError> {
+        let mut writer = ObjectWriter::open(self.clone(), key.to_owned(), true, None, None, None)?;
+        std::io::copy(&mut input, &mut writer).map_err(upload_error)?;
+        ObjectWriter::complete(&mut writer)?;
+        Ok(())
+    }
+
+    pub fn discard_upload(self: &Arc<Self>, key: String) {
+        let store = self.clone();
+        drop(crate::object_store::spawn_io(async move {
+            if let Err(e) = store.delete_object(&key).await {
+                log::warn!("Cannot remove staged object: {e}");
+            }
+        }));
+    }
+}
+
 impl ObjectWriter {
     pub(crate) fn open(
         store: Arc<crate::OpenDalObjectStore>,
@@ -280,6 +303,7 @@ impl StreamingParquetWriter {
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .set_max_row_group_row_count(Some(max_row_group_size.max(1)))
+            .set_max_row_group_bytes(Some(64 << 20))
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .build();
         let st = store.clone();
@@ -302,6 +326,7 @@ impl StreamingParquetWriter {
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .set_max_row_group_row_count(Some(max_row_group_size.max(1)))
+            .set_max_row_group_bytes(Some(64 << 20))
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .build();
         let writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&arrow_schema), Some(props))
@@ -327,6 +352,7 @@ impl StreamingParquetWriter {
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             .set_max_row_group_row_count(Some(max_row_group_size.max(1)))
+            .set_max_row_group_bytes(Some(64 << 20))
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .build();
 

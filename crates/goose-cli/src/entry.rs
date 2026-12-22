@@ -180,6 +180,7 @@ pub fn main() {
             Command::Job(args) => job::run(args).await,
             Command::Flock(cmd) => flock::handle_command(cmd).await,
             Command::Sql(args) => sql::run(*args).await,
+            Command::Copy(args) => sql::copy(*args).await,
             Command::Ui(args) => ui::run(*args).await,
             Command::Serve(args) => serve::run(*args).await,
             Command::Worker(args) => worker::run(args).await,
