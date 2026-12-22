@@ -1,0 +1,54 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Declarative Goosefile for TPC-H SF1000 native .goose v3 tables (8 tables).
+# Set GOOSE_BENCH_DATA_URI to switch between local NVMe (/mnt/nvme/data/tpch-sf1000-goose)
+# and S3 (s3://<bucket>/datasets/sf1000/tpch_goose).
+
+version = 1
+
+[defaults]
+stage_execution_mode = "auto"
+
+[tables.customer]
+format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/customer.goose"
+
+[tables.lineitem]
+format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/lineitem.goose"
+
+[tables.nation]
+format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/nation.goose"
+
+[tables.orders]
+format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/orders.goose"
+
+[tables.part]
+format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/part.goose"
+
+[tables.partsupp]
+format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/partsupp.goose"
+
+[tables.region]
+format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/region.goose"
+
+[tables.supplier]
+format = "goose"
+uri = "${GOOSE_BENCH_DATA_URI}/supplier.goose"

@@ -1,0 +1,118 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Declarative Goosefile for TPC-DS SF1000 (24 Parquet ZSTD tables).
+# Set GOOSE_BENCH_DATA_URI to switch between local NVMe (/mnt/nvme/data/tpcds-sf1000)
+# and S3 (s3://<bucket>/datasets/sf1000/tpcds).
+
+version = 1
+
+[defaults]
+stage_execution_mode = "auto"
+
+[tables.call_center]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/call_center"
+
+[tables.catalog_page]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/catalog_page"
+
+[tables.catalog_returns]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/catalog_returns"
+
+[tables.catalog_sales]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/catalog_sales"
+
+[tables.customer]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/customer"
+
+[tables.customer_address]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/customer_address"
+
+[tables.customer_demographics]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/customer_demographics"
+
+[tables.date_dim]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/date_dim"
+
+[tables.household_demographics]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/household_demographics"
+
+[tables.income_band]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/income_band"
+
+[tables.inventory]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/inventory"
+
+[tables.item]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/item"
+
+[tables.promotion]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/promotion"
+
+[tables.reason]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/reason"
+
+[tables.ship_mode]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/ship_mode"
+
+[tables.store]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/store"
+
+[tables.store_returns]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/store_returns"
+
+[tables.store_sales]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/store_sales"
+
+[tables.time_dim]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/time_dim"
+
+[tables.warehouse]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/warehouse"
+
+[tables.web_page]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/web_page"
+
+[tables.web_returns]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/web_returns"
+
+[tables.web_sales]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/web_sales"
+
+[tables.web_site]
+format = "parquet"
+uri = "${GOOSE_BENCH_DATA_URI}/web_site"
