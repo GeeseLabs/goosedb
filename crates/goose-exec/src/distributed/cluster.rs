@@ -118,19 +118,25 @@ pub(crate) mod context {
 
     impl TcpExecEnv<'_> {
         pub fn effective_worker_memory_limit_bytes(&self) -> Option<u64> {
+            let worker_ceiling = self
+                .config
+                .distributed_worker_memory_limit_bytes
+                .unwrap_or(self.memory_limit_bytes);
             self.config
                 .remote_stage_memory_limit_bytes
                 .map(|n| n as u64)
                 .into_iter()
-                .chain(self.memory_limit_bytes)
+                .chain(worker_ceiling)
                 .min()
         }
 
         // Repeated build buckets compete with the consumer hash table and its probe.
         pub fn replication_budget(&self) -> u64 {
-            self.config
-                .aqe_target_stage_bytes_per_worker
-                .min(self.memory_limit_bytes.unwrap_or(u64::MAX) / 4)
+            self.config.aqe_target_stage_bytes_per_worker.min(
+                self.effective_worker_memory_limit_bytes()
+                    .unwrap_or(u64::MAX)
+                    / 4,
+            )
         }
     }
 

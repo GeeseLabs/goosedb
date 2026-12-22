@@ -29,9 +29,9 @@ fn container_memory_envelope_reserves_process_headroom() {
     use api::platform::derive_memory_envelope;
     let limit = 4_294_967_296usize;
     let (query, inbox) = derive_memory_envelope(limit);
-    assert_eq!(query, limit / 2);
+    assert_eq!(query, limit / 100 * 80 + limit % 100 * 80 / 100);
     assert_eq!(inbox, 644_245_094);
-    assert!(limit - query - inbox >= inbox);
+    assert!(query + inbox < limit);
 }
 #[test]
 fn automatic_query_limits_share_memory_across_server_slots() {
@@ -40,12 +40,78 @@ fn automatic_query_limits_share_memory_across_server_slots() {
         .build();
     let _host = host.enter();
     let resolve = api::platform::resolve_memory_limit_bytes;
-    assert_eq!(resolve(None, None, 1).unwrap(), Some(256 << 20));
-    assert_eq!(resolve(None, None, 4).unwrap(), Some(64 << 20));
+    let expected_80 = (512usize << 20) / 100 * 80 + (512usize << 20) % 100 * 80 / 100;
+    assert_eq!(resolve(None, None, 1).unwrap(), Some(expected_80));
+    assert_eq!(resolve(None, None, 4).unwrap(), Some(expected_80 / 4));
     assert_eq!(
         resolve(Some("96MiB".parse().unwrap()), None, 4).unwrap(),
         Some(96 << 20)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bare_metal_meminfo_fallback_resolves_80pct_and_clamps_with_cgroup() {
+    let resolve = api::platform::resolve_memory_limit_bytes;
+    // Bare-metal host with no cgroup limit falls back to /proc/meminfo MemTotal * 80%.
+    let bare_host = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(None)
+        .host_file("/proc/meminfo", b"MemTotal:       134217728 kB\n".to_vec())
+        .build();
+    let _bare = bare_host.enter();
+    let ram_128g = 128usize << 30;
+    let expected_bare = ram_128g / 100 * 80 + ram_128g % 100 * 80 / 100;
+    assert_eq!(resolve(None, None, 1).unwrap(), Some(expected_bare));
+    assert_eq!(resolve(None, None, 4).unwrap(), Some(expected_bare / 4));
+    drop(_bare);
+
+    // When both cgroup limit and host MemTotal exist, take min(cgroup, MemTotal) * 80%.
+    let oversubscribed_cg = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(256usize << 30))
+        .host_file("/proc/meminfo", b"MemTotal:       134217728 kB\n".to_vec())
+        .build();
+    let _cg_hi = oversubscribed_cg.enter();
+    assert_eq!(resolve(None, None, 1).unwrap(), Some(expected_bare));
+    drop(_cg_hi);
+
+    let tighter_cg = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(16usize << 30))
+        .host_file("/proc/meminfo", b"MemTotal:       134217728 kB\n".to_vec())
+        .build();
+    let _cg_lo = tighter_cg.enter();
+    let ram_16g = 16usize << 30;
+    let expected_16g = ram_16g / 100 * 80 + ram_16g % 100 * 80 / 100;
+    assert_eq!(resolve(None, None, 1).unwrap(), Some(expected_16g));
+    drop(_cg_lo);
+
+    // Worker keeps per-stage memory_limit_bytes explicit-only (None) so slot_capacity
+    // stays at full concurrency while WorkerNode's shared root pool enforces 80% capacity
+    // and shuffle inbox defaults to 15%; UI defaults to 80% capacity.
+    let empty_file = ServerConfigFile::default();
+    let worker_cli =
+        Cli::try_parse_from(["goose", "worker", "--join", "http://127.0.0.1:8080"]).unwrap();
+    let Command::Worker(worker_args) = worker_cli.command else {
+        panic!("expected worker");
+    };
+    let ui_cli = api::cli::parse_cli_from(["goose", "ui", "--no-config"]).unwrap();
+    let Command::Ui(ui_args) = ui_cli.command else {
+        panic!("expected ui");
+    };
+    let bare_worker_host = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(None)
+        .host_file("/proc/meminfo", b"MemTotal:       67108864 kB\n".to_vec())
+        .build();
+    let _bare_worker_ctx = bare_worker_host.enter();
+    let ram_64g = 64usize << 30;
+    let (expected_64g_query, expected_64g_inbox) = api::platform::derive_memory_envelope(ram_64g);
+    let resolved_worker = api::worker::resolve_worker_config(&worker_args, &empty_file).unwrap();
+    assert_eq!(resolved_worker.memory_limit_bytes, None);
+    assert_eq!(
+        resolved_worker.shuffle_inbox_limit_bytes,
+        Some(expected_64g_inbox)
+    );
+    let resolved_ui = api::ui::resolve_ui_config(&ui_args, &empty_file).unwrap();
+    assert_eq!(resolved_ui.memory_limit_bytes, Some(expected_64g_query));
 }
 
 #[test]

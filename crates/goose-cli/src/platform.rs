@@ -62,13 +62,13 @@ pub(crate) fn resolve_optional_threads(
     Ok(resolve_usize(cli, "GOOSE_THREADS", toml)?.map(|n| n.max(1)))
 }
 
-pub(crate) fn detect_cgroup_memory_limit_bytes() -> Option<usize> {
-    goose_ir::GlobalContext::current().cgroup_memory_limit_bytes()
+pub(crate) fn detect_memory_capacity_bytes() -> Option<usize> {
+    goose_ir::GlobalContext::current().memory_capacity_bytes()
 }
 
 pub fn derive_memory_envelope(bytes: usize) -> (usize, usize) {
     let fraction = |pct| bytes / 100 * pct + bytes % 100 * pct / 100;
-    (bytes / 2, fraction(15))
+    (fraction(80), fraction(15))
 }
 
 pub fn resolve_memory_limit_bytes(
@@ -80,7 +80,7 @@ pub fn resolve_memory_limit_bytes(
         .map(ByteSize::as_usize)
         .transpose()?
         .or_else(|| {
-            detect_cgroup_memory_limit_bytes()
+            detect_memory_capacity_bytes()
                 .map(|b| derive_memory_envelope(b).0 / concurrent_slots.max(1))
         }))
 }

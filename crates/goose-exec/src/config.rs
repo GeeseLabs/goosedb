@@ -503,6 +503,13 @@ pub struct ExecutionConfig {
     /// Optional minimum CPU core count of the workers selected for this distributed query.
     /// When unset, distributed stage scheduling falls back to `num_drivers`.
     pub distributed_worker_cores: Option<usize>,
+    /// Authoritative per-worker memory ceiling for distributed stage planning heuristics
+    /// (AQE broadcast promotion, skew replication, auto-offload).
+    /// - `None`: fall back to `TcpExecEnv.memory_limit_bytes` (direct coordinator calls).
+    /// - `Some(limit)`: supplied by the control plane from selected workers' advertised budgets
+    ///   (`Some(bytes)` when workers report one, or `None` when workers do not, preventing a
+    ///   smaller coordinator's local `memory_limit_bytes` from throttling workers).
+    pub distributed_worker_memory_limit_bytes: Option<Option<u64>>,
     /// Optional git commit identifier emitted in execution flow sampling headers.
     pub build_commit: Option<String>,
     /// Diagnostic physical planning overrides.
@@ -613,6 +620,7 @@ impl Default for ExecutionConfig {
             object_store_coalesce_max_cell_bytes: 4 * 1024 * 1024,
             query_hash: None,
             distributed_worker_cores: None,
+            distributed_worker_memory_limit_bytes: None,
             build_commit: None,
             plan_overrides: PlanOverrides::default(),
             cost_profile: crate::planner::CostProfile::default(),

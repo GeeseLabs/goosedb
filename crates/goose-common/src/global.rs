@@ -877,17 +877,32 @@ impl GlobalContext {
         native_open_file_limit()
     }
 
-    /// Usable machine capacity for sizing a worker when no container limit is supplied.
+    /// Usable machine capacity (`min(cgroup_memory_max, host_MemTotal)` when both exist)
+    /// for sizing default execution and shuffle memory budgets.
     pub fn memory_capacity_bytes(&self) -> Option<usize> {
         *self
             .cached_memory_capacity
             .get_or_init(|| self.probe_memory_capacity_bytes())
     }
 
+    /// Default per-process execution memory budget (`80%` of usable host/cgroup capacity).
+    pub fn default_memory_limit_bytes(&self) -> Option<usize> {
+        self.memory_capacity_bytes()
+            .map(|bytes| bytes / 100 * 80 + bytes % 100 * 80 / 100)
+    }
+
     fn probe_memory_capacity_bytes(&self) -> Option<usize> {
-        if let Some(limit) = self.cgroup_memory_limit_bytes() {
-            return Some(limit);
+        let cgroup = self.cgroup_memory_limit_bytes();
+        let host = self.probe_host_memory_bytes();
+        match (cgroup, host) {
+            (Some(cg), Some(ram)) => Some(cg.min(ram)),
+            (Some(cg), None) => Some(cg),
+            (None, Some(ram)) => Some(ram),
+            (None, None) => None,
         }
+    }
+
+    fn probe_host_memory_bytes(&self) -> Option<usize> {
         #[cfg(target_os = "linux")]
         {
             let info = self.read_host_to_string("/proc/meminfo").ok()?;

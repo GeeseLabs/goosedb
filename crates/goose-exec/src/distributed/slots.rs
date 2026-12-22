@@ -40,12 +40,14 @@ pub fn worker_capacity(drivers: usize, stage_memory_bytes: Option<usize>) -> usi
 }
 
 pub fn worker_memory_budget(stage_memory_bytes: Option<usize>) -> Option<usize> {
-    // Keep automatic sizing conservative. An operator who budgets more than
-    // half a host for a single stage also opts into that shared pool size.
-    // It still admits only one slot and cannot exceed the container limit.
-    goose_ir::GlobalContext::current()
-        .memory_capacity_bytes()
-        .map(|n| (n / 2).max(stage_memory_bytes.unwrap_or(0).min(n)))
+    // Default the shared worker root pool to 80% of usable host/cgroup capacity.
+    // An operator who explicitly budgets more than 80% for a single stage also opts
+    // into that shared pool size, while still admitting one slot and never exceeding
+    // the usable capacity.
+    let host = goose_ir::GlobalContext::current();
+    let capacity = host.memory_capacity_bytes()?;
+    let default_budget = host.default_memory_limit_bytes()?;
+    Some(default_budget.max(stage_memory_bytes.unwrap_or(0).min(capacity)))
 }
 
 pub(crate) const EVENT_HISTORY: usize = 4096;

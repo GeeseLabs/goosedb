@@ -43,6 +43,15 @@ fn explicit_stage_can_borrow_above_half_but_siblings_share_the_ceiling() {
     let capped = WorkerNode::start("127.0.0.1:0", config).unwrap();
     assert_eq!(capped.memory_limits().0, 128 * MIB);
     assert_eq!(capped.memory_limits().2, 128 * MIB);
+
+    // Default worker (memory_limit_bytes = None) enforces an 80% shared root pool while
+    // keeping full slot concurrency (never collapsed to 1) and un-clamped ContainerMemory.
+    let expected_80 = (128 * MIB) / 100 * 80 + (128 * MIB) % 100 * 80 / 100;
+    let default_worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    assert_eq!(default_worker.memory_limits().0, expected_80);
+    assert!(worker_capacity(8, None) > 1);
+    let pool = goose_exec::MemoryPool::new(expected_80);
+    assert_eq!(pool.limit_bytes(), expected_80);
 }
 
 #[test]

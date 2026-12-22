@@ -21,8 +21,9 @@ fn admission_accounts_for_memory_independently_of_driver_count() {
         .cgroup_memory_limit_bytes(Some(1 << 30))
         .build();
     let _host = host.enter();
-    assert_eq!(worker_capacity(8, Some(256 << 20)), 2);
-    assert_eq!(worker_memory_budget(None), Some(512 << 20));
+    let expected_80 = (1usize << 30) / 100 * 80 + (1usize << 30) % 100 * 80 / 100;
+    assert_eq!(worker_capacity(8, Some(256 << 20)), 3);
+    assert_eq!(worker_memory_budget(None), Some(expected_80));
     assert_eq!(worker_capacity(8, Some(1 << 30)), 1);
     assert!(worker_capacity(8, None) > 2);
 }

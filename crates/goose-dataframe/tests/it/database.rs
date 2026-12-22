@@ -749,8 +749,11 @@ fn parameter_binding_borrows_plain_statements_and_validates_names() {
 fn table_budget_follows_catalog_changes() {
     let limit = 64 << 20;
     let db = Database::open(":memory:", Default::default()).unwrap();
-    let unlimited = db.session(Default::default()).unwrap();
-    assert_eq!(unlimited.remaining_table_bytes_for_test(), None);
+    let default_session = db.session(Default::default()).unwrap();
+    assert_eq!(
+        default_session.remaining_table_bytes_for_test(),
+        GlobalContext::current().default_memory_limit_bytes()
+    );
     let s = db
         .session(SessionOptions::new().with_memory_limit_bytes(limit))
         .unwrap();
@@ -1076,4 +1079,68 @@ read_only=false
             .message
             .contains("read-only")
     );
+}
+
+#[test]
+fn database_open_defaults_memory_limit_to_80pct_capacity() {
+    let cgroup_4g = 4usize << 30;
+    let expected_4g = cgroup_4g / 100 * 80 + cgroup_4g % 100 * 80 / 100;
+    let host = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(cgroup_4g))
+        .build();
+    let _guard = host.enter();
+
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    assert_eq!(db.baseline_memory_limit_bytes_for_test(), Some(expected_4g));
+    let session = db.session(Default::default()).unwrap();
+    assert_eq!(session.remaining_table_bytes_for_test(), Some(expected_4g));
+
+    let explicit = Database::open(
+        ":memory:",
+        DatabaseOptions::new().with_memory_limit_bytes(512 << 20),
+    )
+    .unwrap();
+    assert_eq!(
+        explicit.baseline_memory_limit_bytes_for_test(),
+        Some(512 << 20)
+    );
+    drop(_guard);
+
+    let unbounded = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(None)
+        .build();
+    let _unbounded_guard = unbounded.enter();
+    let db_none = Database::open(":memory:", Default::default()).unwrap();
+    assert_eq!(db_none.baseline_memory_limit_bytes_for_test(), None);
+    drop(_unbounded_guard);
+
+    #[cfg(target_os = "linux")]
+    {
+        let bare = GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(None)
+            .host_file("/proc/meminfo", b"MemTotal:       134217728 kB\n".to_vec())
+            .build();
+        let _bare_guard = bare.enter();
+        let ram_128g = 128usize << 30;
+        let expected_128g = ram_128g / 100 * 80 + ram_128g % 100 * 80 / 100;
+        let db_bare = Database::open(":memory:", Default::default()).unwrap();
+        assert_eq!(
+            db_bare.baseline_memory_limit_bytes_for_test(),
+            Some(expected_128g)
+        );
+        drop(_bare_guard);
+
+        let clamped = GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(Some(16usize << 30))
+            .host_file("/proc/meminfo", b"MemTotal:       134217728 kB\n".to_vec())
+            .build();
+        let _clamped_guard = clamped.enter();
+        let ram_16g = 16usize << 30;
+        let expected_16g = ram_16g / 100 * 80 + ram_16g % 100 * 80 / 100;
+        let db_clamped = Database::open(":memory:", Default::default()).unwrap();
+        assert_eq!(
+            db_clamped.baseline_memory_limit_bytes_for_test(),
+            Some(expected_16g)
+        );
+    }
 }
