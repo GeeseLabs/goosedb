@@ -114,6 +114,16 @@ impl Grammar<'_> {
                     span: Some(p.span_from(start)),
                 };
                 let Some((binding, op, len)) = operator(*p).filter(|(b, _, _)| *b > floor) else {
+                    if p.at("->>") {
+                        return Err(p.error(
+                            "Unsupported ->> operator. Use json_extract_string(col, '$.key')",
+                        ));
+                    }
+                    if p.at("->") {
+                        return Err(
+                            p.error("Unsupported -> operator. Use json_extract(col, '$.key')")
+                        );
+                    }
                     return Ok(left);
                 };
                 if pivot_key && matches!(op, Operator::In(false)) {

@@ -203,7 +203,9 @@ impl SqlBinder<'_> {
     ) -> exn::Result<Expr, SqlError> {
         let untyped = self.lower_expr(expr, scope, aliases)?;
         let schema = self.schema_with_specials(&scope.schema());
-        goose_function::type_check(untyped, &schema).map_err(SqlError::from_function)
+        goose_function::type_check(untyped, &schema)
+            .map_err(SqlError::from_function)
+            .map_err(|err| SqlError::at_span(err, expr.span))
     }
 
     #[stacksafe]
@@ -970,14 +972,21 @@ pub(in crate::binder) struct NamedExpr {
     pub(in crate::binder) expr: Expr,
     pub(in crate::binder) name: String,
     pub(in crate::binder) aliased: bool,
+    pub(in crate::binder) span: Option<goose_parser::SourceSpan>,
 }
 
 impl NamedExpr {
+    pub(in crate::binder) fn at(mut self, span: Option<goose_parser::SourceSpan>) -> Self {
+        self.span = span;
+        self
+    }
+
     pub(in crate::binder) fn aliased(expr: Expr, name: impl Into<String>) -> Self {
         Self {
             expr,
             name: name.into(),
             aliased: true,
+            span: None,
         }
     }
 
@@ -988,6 +997,7 @@ impl NamedExpr {
             expr,
             name,
             aliased,
+            span: None,
         }
     }
 
@@ -997,6 +1007,7 @@ impl NamedExpr {
             expr,
             name,
             aliased: false,
+            span: None,
         }
     }
 }

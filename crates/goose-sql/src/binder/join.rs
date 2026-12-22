@@ -33,7 +33,6 @@ use super::SqlBinder;
 use super::query::reject_unnest;
 use super::query::require_boolean;
 use super::scope::BindScope;
-use super::scope::ResolveError;
 use super::scope::ScopeCol;
 use super::scope::ident_parts;
 use crate::error::SqlError;
@@ -135,14 +134,19 @@ impl SqlBinder<'_> {
                 ));
             }
 
-            (left_plan, left_scope) = self.apply_join(
-                left_plan,
-                left_scope,
-                right_plan,
-                right_scope,
-                join_type,
-                constraint,
-            )?;
+            (left_plan, left_scope) = self
+                .apply_join(
+                    left_plan,
+                    left_scope,
+                    right_plan,
+                    right_scope,
+                    join_type,
+                    constraint,
+                )
+                .map_err(|err| match constraint {
+                    JoinConstraint::On(expr) => SqlError::at_span(err, expr.span),
+                    _ => err,
+                })?;
         }
 
         Ok((left_plan, left_scope))
@@ -373,6 +377,7 @@ impl SqlBinder<'_> {
                 let mut seen = HashSet::new();
                 let mut on = Vec::new();
                 for obj_name in cols {
+                    let span = obj_name.0.first().and_then(|id| id.span);
                     let parts = ident_parts(obj_name);
                     let [col_name] = parts.as_slice() else {
                         exn::bail!(SqlError::invalid_sql(
@@ -381,19 +386,19 @@ impl SqlBinder<'_> {
                     };
                     let lc = left_scope
                         .resolve(None, *col_name)
-                        .map_err(ResolveError::into_sql_error)?;
+                        .map_err(|err| err.into_sql_error().with_span(span))?;
                     if !seen.insert(lc.id) {
                         exn::bail!(
                             SqlError::invalid_sql(format!(
                                 "Column '{}' appears more than once in USING",
                                 col_name.value
                             ))
-                            .with_span(obj_name.0.first().and_then(|id| id.span))
+                            .with_span(span)
                         );
                     }
                     let rc = right_scope
                         .resolve(None, *col_name)
-                        .map_err(ResolveError::into_sql_error)?;
+                        .map_err(|err| err.into_sql_error().with_span(span))?;
                     let l_expr = col_with_id(lc.id, None, &lc.ir_name, lc.data_type.clone());
                     let r_expr = col_with_id(rc.id, None, &rc.ir_name, rc.data_type.clone());
                     let common =

@@ -21,6 +21,18 @@ fn assert_parser_snapshot(name: &str, value: impl AsRef<str>) {
 }
 
 #[test]
+fn json_arrows_suggest_the_matching_extraction_function() {
+    for (op, function) in [("->>", "json_extract_string("), ("->", "json_extract(")] {
+        let sql = format!("SELECT (col{op}'key')");
+        let error = parse(&sql).unwrap_err();
+        assert!(error.to_string().contains(function), "{error}");
+        let span = error.span.unwrap();
+        assert_eq!(&sql[span.start..span.end], op);
+    }
+    parse("SELECT f(x => '->>'), 1 - -2").unwrap();
+}
+
+#[test]
 fn parses_nested_queries_and_quoted_unicode_names() {
     let sql = r#"WITH t AS (SELECT 2 AS "列") SELECT sum("列") OVER () FROM t"#;
     let statement = parse(sql).unwrap();

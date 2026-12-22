@@ -36,6 +36,100 @@ fn command(home: &Path) -> Command {
 }
 
 #[test]
+fn csv_pipeline_preserves_empty_text_and_null() {
+    let home = CliFixture::new();
+    let csv = pipe(
+        command(&home.0),
+        &["--format", "csv", "SELECT '' AS e, NULL AS n"],
+        "",
+    );
+    assert_eq!(csv, "e,n\n\"\",\n");
+    let json = pipe(
+        command(&home.0),
+        &["--format", "jsonl", "SELECT * FROM read_csv('-')"],
+        &csv,
+    );
+    assert_eq!(json.trim(), r#"{"e":"","n":null}"#);
+}
+
+#[test]
+fn explain_and_scripts_emit_complete_json_records() {
+    let home = CliFixture::new();
+    let plan = pipe(
+        command(&home.0),
+        &["--format", "jsonl", "EXPLAIN SELECT 42"],
+        "",
+    );
+    assert_eq!(plan.lines().count(), 1);
+    let plan: serde_json::Value = serde_json::from_str(&plan).unwrap();
+    assert!(!plan["explain"].as_str().unwrap().is_empty());
+    let script = pipe(
+        command(&home.0),
+        &["--format", "json", "EXPLAIN SELECT 42; SELECT 2 AS n"],
+        "",
+    );
+    let records: Vec<serde_json::Value> = script
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert!(records[0]["rows"][0][0].is_string());
+    assert_eq!(records[1]["rows"][0][0], 2);
+}
+
+#[test]
+fn explain_preserves_multiline_text_in_markdown_and_agent_modes() {
+    let home = CliFixture::new();
+    let exprs = (0..20)
+        .map(|i| format!("{i} AS explain_col_{i:02}_padding_segment"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("EXPLAIN VERBOSE SELECT {exprs}");
+
+    let jsonl = pipe(command(&home.0), &["--format", "jsonl", &sql], "");
+    assert_eq!(jsonl.lines().count(), 1);
+    let record: serde_json::Value = serde_json::from_str(&jsonl).unwrap();
+    let expected_plan = record["explain"].as_str().unwrap();
+    assert!(
+        expected_plan.len() > 512,
+        "test plan should exceed 512 chars, got {} bytes",
+        expected_plan.len()
+    );
+    assert!(
+        expected_plan.contains("explain_col_19_padding_segment"),
+        "{expected_plan}"
+    );
+
+    for args in [vec!["--format", "markdown", &sql], vec!["--agent", &sql]] {
+        let output = command(&home.0).args(&args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.lines().count() > 1,
+            "{args:?}: expected multi-line plan, got:\n{stdout}"
+        );
+        assert!(
+            stdout.len() > 512,
+            "{args:?}: expected untruncated plan (>512 chars), got {} bytes:\n{stdout}",
+            stdout.len()
+        );
+        assert!(
+            stdout.contains("explain_col_19_padding_segment"),
+            "{args:?}: missing tail of plan:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("\\n"),
+            "{args:?}: plan should not escape newlines as \\n:\n{stdout}"
+        );
+        assert_eq!(stdout.trim_end(), expected_plan.trim_end());
+    }
+}
+
+#[test]
 fn embedded_cli_keeps_workspace_temp_tables_and_typed_stdin_in_one_session() {
     let home = CliFixture::new();
     let query =
@@ -400,6 +494,19 @@ fn local_and_remote_sql_errors_point_to_the_submitted_source() {
                 ][..],
             ),
             (
+                "SELECT count(*),\n  n FROM (SELECT 1 AS n) t",
+                &[
+                    "bad.sql:2:3",
+                    "2 |   n FROM",
+                    "|   ^",
+                    "must appear in GROUP BY",
+                ],
+            ),
+            (
+                "SELECT col->>'key'",
+                &["bad.sql:1:11", "^^^", "SELECT col->>'key'"],
+            ),
+            (
                 "SELECT 1 +",
                 &[
                     "bad.sql:1:11",
@@ -430,6 +537,9 @@ fn local_and_remote_sql_errors_point_to_the_submitted_source() {
             let output = cli.output().unwrap();
             assert_eq!(output.status.code(), Some(1));
             let diagnostic = String::from_utf8(output.stderr).unwrap();
+            if remote.is_none() && script.contains("->>") {
+                assert!(diagnostic.contains("json_extract_string"), "{diagnostic}");
+            }
             let title = diagnostic.lines().next().unwrap();
             assert!(
                 !title.contains(" at Line: ") && !title.contains(" at line "),
@@ -464,25 +574,37 @@ fn errors_omit_source_that_contains_credentials() {
     assert!(!detail.contains("private-example"));
 }
 
-#[test]
-fn piped_read_reports_file_error_once_and_continues() {
+fn run_piped_script(mut cli: Command, input: &[u8]) -> std::process::Output {
     use std::io::Write;
     use std::process::Stdio;
-    let home = CliFixture::new();
-    std::fs::write(home.0.join("broken.sql"), "SELECT 1;\n SELECT 2 + )").unwrap();
-    let mut cli = command(&home.0)
-        .args(["sql", "--no-workspace", "--format", "jsonl"])
+    let mut cli = cli
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    cli.stdin
-        .take()
-        .unwrap()
-        .write_all(b".read broken.sql\nSELECT 42 AS answer;\n")
-        .unwrap();
-    let result = cli.wait_with_output().unwrap();
+    cli.stdin.take().unwrap().write_all(input).unwrap();
+    cli.wait_with_output().unwrap()
+}
+
+#[test]
+fn piped_sql_stops_on_first_error() {
+    let home = CliFixture::new();
+    for input in ["SELEC 1;\nSELECT 2;\n", "SELEC 1; SELECT 2;\n"] {
+        let result = run_piped_script(command(&home.0), input.as_bytes());
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(!result.stderr.is_empty());
+    }
+}
+
+#[test]
+fn piped_read_reports_file_error_once_and_stops() {
+    let home = CliFixture::new();
+    std::fs::write(home.0.join("broken.sql"), "SELECT 1;\n SELECT 2 + )").unwrap();
+    let mut cli = command(&home.0);
+    cli.args(["sql", "--no-workspace", "--format", "jsonl"]);
+    let result = run_piped_script(cli, b".read broken.sql\nSELECT 42 AS answer;\n");
     assert_eq!(result.status.code(), Some(1));
     let diagnostic = String::from_utf8(result.stderr).unwrap();
     assert_eq!(
@@ -490,11 +612,9 @@ fn piped_read_reports_file_error_once_and_continues() {
         1,
         "{diagnostic}"
     );
-    assert!(
-        String::from_utf8(result.stdout)
-            .unwrap()
-            .contains(r#"{"answer":42}"#)
-    );
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1);
+    assert!(!stdout.contains("answer"));
 }
 
 #[test]

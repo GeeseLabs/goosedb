@@ -86,7 +86,11 @@ impl SetBuilder<'_, '_> {
     fn list(&mut self, items: &[SqlExpr]) -> exn::Result<Sets, SqlError> {
         let mut sets = vec![vec![]];
         for e in items {
-            sets = product(sets, self.element(e)?)?;
+            sets = product(
+                sets,
+                self.element(e)
+                    .map_err(|err| SqlError::at_span(err, e.span))?,
+            )?;
         }
         Ok(sets)
     }

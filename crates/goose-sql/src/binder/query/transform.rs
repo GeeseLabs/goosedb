@@ -62,7 +62,7 @@ impl SqlBinder<'_> {
             })
             .collect();
         if candidates.is_empty() && qualifier.is_some() {
-            exn::bail!(SqlError::invalid_sql("Unknown wildcard qualifier"));
+            exn::bail!(SqlError::invalid_sql("Unknown wildcard qualifier").with_span(opts.span));
         }
         if let Some(ilike) = &opts.opt_ilike {
             let pattern = goose_ir::ScalarValue::Utf8(ilike.pattern.to_lowercase());
@@ -185,7 +185,7 @@ impl SqlBinder<'_> {
             } else {
                 &col.orig_name
             };
-            expanded.push(NamedExpr::with_name(expr, output));
+            expanded.push(NamedExpr::with_name(expr, output).at(opts.span));
         }
         if expanded.is_empty() && !excluded.is_empty() {
             exn::bail!(SqlError::invalid_sql("Wildcard excluded every column"));
@@ -340,6 +340,7 @@ impl SqlBinder<'_> {
                 expr,
                 name,
                 aliased,
+                span,
             } = item;
             let result = try_transform_expr_up::<exn::Exn<SqlError>, _>(expr, &mut |node| {
                 let Expr::Column { id, .. } = &node else {
@@ -396,6 +397,7 @@ impl SqlBinder<'_> {
                     expr: result.data,
                     name,
                     aliased: is_aliased,
+                    span,
                 });
             } else {
                 qualify_pred = Some(result.data);
@@ -438,8 +440,8 @@ pub(super) fn build_aggregate_plan(
     mut plan: LogicalPlan,
     grouping: Grouping,
     proj_exprs: Vec<NamedExpr>,
-    bound_having: Option<Expr>,
-    bound_qualify: Option<Expr>,
+    select: &ast::Select,
+    (bound_having, bound_qualify): (Option<Expr>, Option<Expr>),
     visible_len: usize,
     specials: &mut SelectSpecials,
 ) -> exn::Result<(LogicalPlan, Vec<NamedExpr>, Option<Expr>), SqlError> {
@@ -454,8 +456,7 @@ pub(super) fn build_aggregate_plan(
                 specials,
                 &mut agg_extracted_windows,
             )?,
-            name: pe.name,
-            aliased: pe.aliased,
+            ..pe
         });
     }
     let rewritten_having = bound_having
@@ -510,10 +511,14 @@ pub(super) fn build_aggregate_plan(
         require_grouped(&resolved, &input_schema, &agg_schema, clause, specials)?;
         Ok(resolved)
     };
-    let having = rewritten_having.map(|h| resolve(h, "HAVING")).transpose()?;
+    let having = rewritten_having
+        .map(|h| resolve(h, "HAVING"))
+        .transpose()
+        .map_err(|err| SqlError::at_span(err, select.having.as_ref().and_then(|e| e.span)))?;
     let qualify = rewritten_qualify
         .map(|q| resolve(q, "QUALIFY"))
-        .transpose()?;
+        .transpose()
+        .map_err(|err| SqlError::at_span(err, select.qualify.as_ref().and_then(|e| e.span)))?;
 
     let mut final_projs = Vec::with_capacity(rewritten_projs.len());
     for (idx, rp) in rewritten_projs.into_iter().enumerate() {
@@ -522,12 +527,12 @@ pub(super) fn build_aggregate_plan(
         } else {
             "ORDER BY"
         };
-        let resolved = resolve(rp.expr, clause)?;
+        let resolved = resolve(rp.expr, clause).map_err(|err| SqlError::at_span(err, rp.span))?;
         let is_aliased = rp.aliased || resolved.output_name() != rp.name;
         final_projs.push(NamedExpr {
             expr: resolved,
-            name: rp.name,
             aliased: is_aliased,
+            ..rp
         });
     }
 

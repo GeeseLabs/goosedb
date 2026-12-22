@@ -114,48 +114,57 @@ fn missing_tables_suggest_visible_neighbors() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let s = db.session(Default::default()).unwrap();
     rows(&s, "CREATE TEMP TABLE receipts AS SELECT 1 AS id");
-    for (sql, name, candidate) in [
+    for (sql, name, candidate, location) in [
         (
             "SELECT * FROM sample.tpch.lineite",
             "sample.tpch.lineite",
             "sample.tpch.lineitem",
+            " at line 1, column 27",
         ),
-        ("INSERT INTO receiptz VALUES (9)", "receiptz", "receipts"),
-        ("DROP TABLE receiptz", "receiptz", "receipts"),
+        (
+            "INSERT INTO receiptz VALUES (9)",
+            "receiptz",
+            "receipts",
+            "",
+        ),
+        ("DROP TABLE receiptz", "receiptz", "receipts", ""),
         (
             "SELECT * FROM information_schema.columnz",
             "information_schema.columnz",
             "information_schema.columns",
+            " at line 1, column 34",
         ),
     ] {
         let err = s.query(sql, &[]).err().unwrap();
         assert_eq!(err.code, ErrorCode::TableNotFound);
         assert_eq!(
             err.message,
-            format!("Table '{name}' not found. Did you mean '{candidate}'?")
+            format!("Table '{name}' not found. Did you mean '{candidate}'?{location}")
         );
     }
-    for typo in [
-        "tpch.lineite",
-        "sample2.tpch.lineitem",
-        "sample.tpchh.lineitem",
+    for (typo, col) in [
+        ("tpch.lineite", 20),
+        ("sample2.tpch.lineitem", 28),
+        ("sample.tpchh.lineitem", 28),
     ] {
         let err = s
             .query(&format!("SELECT * FROM {typo}"), &[])
             .err()
             .unwrap();
-        assert!(
-            err.message
-                .ends_with("Did you mean 'sample.tpch.lineitem'?"),
+        assert_eq!(
+            err.message,
+            format!(
+                "Table '{typo}' not found. Did you mean 'sample.tpch.lineitem'? at line 1, column {col}"
+            ),
             "{err}"
         );
     }
     let err = s.query("DESCRIBE receiptz", &[]).err().unwrap();
     assert!(err.message.ends_with("Did you mean 'receipts'?"));
     let err = s.query("SELECT * FROM lineitem", &[]).err().unwrap();
-    assert!(
-        err.message
-            .ends_with("Did you mean 'sample.tpch.lineitem'?")
+    assert_eq!(
+        err.message,
+        "Table 'lineitem' not found. Did you mean 'sample.tpch.lineitem'? at line 1, column 15"
     );
     let err = s.query("DROP TABLE nonexistent", &[]).err().unwrap();
     assert_eq!(err.message, "Table 'nonexistent' not found");
@@ -164,7 +173,7 @@ fn missing_tables_suggest_visible_neighbors() {
     let err = s.query("SELECT * FROM lineite", &[]).err().unwrap();
     assert_eq!(
         err.message,
-        "Table 'lineite' not found. Did you mean 'sample.tpch.lineitem'?"
+        "Table 'lineite' not found. Did you mean 'sample.tpch.lineitem'? at line 1, column 15"
     );
 }
 

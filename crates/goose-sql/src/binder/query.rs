@@ -363,7 +363,9 @@ impl SqlBinder<'_> {
             self.bind_select_projection(&select.projection, &from_scope, sites)?;
 
         if let Some(selection) = &select.selection {
-            plan = self.bind_where_filter(plan, selection, &from_scope, &aliases)?;
+            plan = self
+                .bind_where_filter(plan, selection, &from_scope, &aliases)
+                .map_err(|err| SqlError::at_span(err, selection.span))?;
         }
 
         plan = self.lift_unnests(plan, &mut from_scope, &mut proj_exprs, &mut aliases)?;
@@ -408,6 +410,7 @@ impl SqlBinder<'_> {
             .transpose()?;
 
         validate_select_clauses(
+            select,
             &grouping,
             &proj_exprs,
             &bound_having,
@@ -430,8 +433,8 @@ impl SqlBinder<'_> {
                 plan,
                 grouping,
                 proj_exprs,
-                bound_having,
-                bound_qualify,
+                select,
+                (bound_having, bound_qualify),
                 order.visible_len,
                 &mut self.specials.borrow_mut(),
             )?;
@@ -439,9 +442,12 @@ impl SqlBinder<'_> {
             (projs, qualify)
         } else {
             if bound_having.is_some() {
-                exn::bail!(SqlError::invalid_sql(
-                    "HAVING without GROUP BY or an aggregate is not supported"
-                ));
+                exn::bail!(
+                    SqlError::invalid_sql(
+                        "HAVING without GROUP BY or an aggregate is not supported"
+                    )
+                    .with_span(select.having.as_ref().and_then(|e| e.span))
+                );
             }
             (proj_exprs, bound_qualify)
         };
@@ -564,16 +570,17 @@ impl SqlBinder<'_> {
                         ExprKind::CompoundIdentifier(ids) => ids.last().map(|id| id.value.as_str()),
                         _ => None,
                     });
-                    proj_exprs.push(match name {
+                    let output = match name {
                         Some(n) => NamedExpr::with_name(expr, n),
                         None => NamedExpr::unnamed(expr),
-                    });
+                    };
+                    proj_exprs.push(output.at(e.span));
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
                     let ir = self.bind_expr(expr, from_scope)?;
                     let name = declared_name(alias);
                     aliases.push((name.clone(), ir.clone()));
-                    proj_exprs.push(NamedExpr::aliased(ir, name));
+                    proj_exprs.push(NamedExpr::aliased(ir, name).at(expr.span));
                 }
                 SelectItem::Wildcard(opts) => {
                     proj_exprs.extend(self.expand_wildcard(
@@ -675,34 +682,41 @@ fn validate_select_shape(select: &Select) -> exn::Result<SelectDistinct<'_>, Sql
 }
 
 fn validate_select_clauses(
+    select: &Select,
     grouping: &Grouping,
     proj_exprs: &[NamedExpr],
     bound_having: &Option<Expr>,
     bound_qualify: &Option<Expr>,
     specials: &super::expr::SelectSpecials,
 ) -> exn::Result<(), SqlError> {
-    if let Some(predicate) = bound_having {
+    let having_span = select.having.as_ref().and_then(|e| e.span);
+    let qualify_span = select.qualify.as_ref().and_then(|e| e.span);
+    for (predicate, clause, span) in [
+        (bound_having, "HAVING", having_span),
+        (bound_qualify, "QUALIFY", qualify_span),
+    ] {
+        let Some(predicate) = predicate else { continue };
         if specials.contains_unnest(predicate) {
-            exn::bail!(SqlError::invalid_sql("UNNEST is not allowed in HAVING"));
+            exn::bail!(
+                SqlError::invalid_sql(format!("UNNEST is not allowed in {clause}")).with_span(span)
+            );
         }
-        require_boolean(predicate, "HAVING")?;
-        if specials.contains_window(predicate) {
-            exn::bail!(SqlError::invalid_sql(
-                "Window functions are not allowed in HAVING"
-            ));
-        }
+        require_boolean(predicate, clause).map_err(|err| SqlError::at_span(err, span))?;
     }
-    if let Some(predicate) = bound_qualify {
-        if specials.contains_unnest(predicate) {
-            exn::bail!(SqlError::invalid_sql("UNNEST is not allowed in QUALIFY"));
-        }
-        require_boolean(predicate, "QUALIFY")?;
+    if bound_having
+        .as_ref()
+        .is_some_and(|p| specials.contains_window(p))
+    {
+        exn::bail!(
+            SqlError::invalid_sql("Window functions are not allowed in HAVING")
+                .with_span(having_span)
+        );
     }
-    for expr in proj_exprs
+    for (expr, span) in proj_exprs
         .iter()
-        .map(|p| &p.expr)
-        .chain(bound_having)
-        .chain(bound_qualify)
+        .map(|p| (&p.expr, p.span))
+        .chain(bound_having.as_ref().map(|e| (e, having_span)))
+        .chain(bound_qualify.as_ref().map(|e| (e, qualify_span)))
     {
         // FILTER and ORDER BY evaluate per input row, like the arguments.
         let mut inputs = Vec::new();
@@ -733,17 +747,20 @@ fn validate_select_clauses(
             false
         });
         if inputs.iter().any(|a| specials.contains_aggregate(a)) {
-            exn::bail!(SqlError::invalid_sql(
-                "Aggregate functions cannot be nested"
-            ));
+            exn::bail!(
+                SqlError::invalid_sql("Aggregate functions cannot be nested").with_span(span)
+            );
         }
         if inputs
             .iter()
             .any(|a| specials.contains_grouping(a) || specials.contains_window(a))
         {
-            exn::bail!(SqlError::invalid_sql(
-                "Aggregate arguments cannot contain GROUPING or window functions"
-            ));
+            exn::bail!(
+                SqlError::invalid_sql(
+                    "Aggregate arguments cannot contain GROUPING or window functions"
+                )
+                .with_span(span)
+            );
         }
         if expr.any_expr(&mut |e| {
             matches!(
@@ -755,11 +772,11 @@ fn validate_select_clauses(
                         .is_some_and(|(_, w)| w.expressions().any(|we| specials.contains_window(we)))
             )
         }) {
-            exn::bail!(SqlError::invalid_sql("Window functions cannot be nested"));
+            exn::bail!(SqlError::invalid_sql("Window functions cannot be nested").with_span(span));
         }
         if specials.contains_grouping(expr) && grouping.exprs.is_empty() && grouping.sets.is_none()
         {
-            exn::bail!(SqlError::invalid_sql("GROUPING requires GROUP BY"));
+            exn::bail!(SqlError::invalid_sql("GROUPING requires GROUP BY").with_span(span));
         }
     }
     Ok(())
@@ -781,6 +798,7 @@ fn eval_usize_expr(expr: &SqlExpr) -> exn::Result<usize, SqlError> {
             "Expected integer literal for LIMIT/OFFSET",
         ))),
     }
+    .map_err(|err| SqlError::at_span(err, expr.span))
 }
 
 fn is_contextual_literal(mut expr: &SqlExpr) -> bool {

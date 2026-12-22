@@ -220,7 +220,7 @@ impl SqlBinder<'_> {
                 reject_unnest(&hidden, "ORDER BY")?;
                 let alias = self.next_unique_col("order");
                 let slot = proj_exprs.len();
-                proj_exprs.push(NamedExpr::aliased(hidden, alias));
+                proj_exprs.push(NamedExpr::aliased(hidden, alias).at(oe.expr.span));
                 keys.push((PlannedOrderKey::Slot(slot), asc, nulls_first));
             } else {
                 let ir = self.bind_expr(&oe.expr, &prospective_out_scope)?;
@@ -300,7 +300,7 @@ impl SqlBinder<'_> {
                 reject_unnest(&hidden, "DISTINCT ON")?;
                 let alias = self.next_unique_col("distinct_on");
                 let slot = proj_exprs.len();
-                proj_exprs.push(NamedExpr::aliased(hidden, alias));
+                proj_exprs.push(NamedExpr::aliased(hidden, alias).at(expr.span));
                 PlannedOrderKey::Slot(slot)
             };
             let canonical = key.canonical_expr(proj_exprs, &prospective_slot_by_id);
@@ -620,7 +620,10 @@ fn parse_order_ordinal(expr: &SqlExpr, len: usize) -> exn::Result<Option<usize>,
         .ok()
         .and_then(|n| n.checked_sub(1))
         .filter(|&n| n < len)
-        .ok_or_else(|| SqlError::invalid_sql("ORDER BY ordinal is outside the SELECT list"))?;
+        .ok_or_else(|| {
+            SqlError::invalid_sql("ORDER BY ordinal is outside the SELECT list")
+                .with_span(expr.span)
+        })?;
     Ok(Some(pos))
 }
 

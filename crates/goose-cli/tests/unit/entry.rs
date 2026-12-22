@@ -288,8 +288,11 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
     )
     .unwrap();
     assert_eq!(
-        String::from_utf8(out).unwrap().trim_end(),
-        explain.explain_text.unwrap().trim_end()
+        String::from_utf8(out).unwrap(),
+        format!(
+            "explain\n\"{}\"\n",
+            explain.explain_text.unwrap().replace('"', "\"\"")
+        )
     );
     assert!(err.is_empty());
 

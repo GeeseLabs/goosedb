@@ -254,6 +254,25 @@ fn long_flat_chains_bind_without_recursion_limits() {
 }
 
 #[test]
+fn clause_errors_keep_the_offending_expression_span() {
+    for (sql, expected) in [
+        ("SELECT count(*), b AS label FROM t GROUP BY a", "b"),
+        ("SELECT count(*) FROM t HAVING a > 0", "a > 0"),
+        ("SELECT count(*) FROM t ORDER BY b", "b"),
+        ("SELECT a FROM t WHERE sum(a) > 0", "sum(a) > 0"),
+        ("SELECT a FROM t GROUP BY sum(a)", "sum(a)"),
+        ("SELECT sum(max(a)) FROM t", "sum(max(a))"),
+        ("SELECT a FROM t GROUP BY 2", "2"),
+        ("SELECT a FROM t ORDER BY 2", "2"),
+        ("SELECT * FROM missing", "missing"),
+        ("SELECT * FROM t JOIN u USING (b)", "b"),
+        ("SELECT a FROM t WHERE missing > 1", "missing"),
+    ] {
+        assert_eq!(spanned_text(sql, &rejected(sql)), expected, "{sql}");
+    }
+}
+
+#[test]
 fn malformed_tokens_are_rejected_at_their_position() {
     for (sql, needle, token) in [
         ("SELECT X'1'", "even number of digits", "X'1'"),
@@ -841,6 +860,7 @@ fn aggregates_reject_ungrouped_columns_by_clause() {
             &format!("Column \"{column}\" in {clause} must appear in GROUP BY"),
         );
         assert!(!error.message.contains("__"), "{sql}: {error}");
+        assert!(!spanned_text(sql, &error).is_empty(), "{sql}");
     }
     for sql in [
         "SELECT a FROM t GROUP BY 1",

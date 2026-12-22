@@ -112,12 +112,12 @@ fn piped_repl_flushes_sql_and_supports_mode_timer_and_read() {
 }
 
 #[test]
-fn piped_failure_is_kept_when_the_reader_closes_later() {
+fn interactive_failure_is_kept_when_the_reader_closes_later() {
     let mut seen = Vec::new();
     let err = run(
         &b"SELECT bad;\nSELECT 2;\nSELECT 3;\n"[..],
         Vec::new(),
-        ReplSettings::new(OutputFormat::Table, false, false, false),
+        ReplSettings::new(OutputFormat::Table, false, false, true),
         |sql, _, _| {
             seen.push(sql.to_owned());
             if sql == "SELECT bad" {
@@ -186,12 +186,12 @@ fn interruption_in_a_piped_catalog_command_stops_the_script() {
 }
 
 #[test]
-fn piped_errors_are_reported_after_reading_remaining_input() {
+fn interactive_errors_are_reported_after_reading_remaining_input() {
     let mut seen = Vec::new();
     let result = run(
         &b".unknown\nSELECT bad; SELECT ok"[..],
         Vec::new(),
-        ReplSettings::new(OutputFormat::Table, false, false, false),
+        ReplSettings::new(OutputFormat::Table, false, false, true),
         |sql, _, _| {
             seen.push(sql.to_owned());
             if sql == "SELECT bad" {
