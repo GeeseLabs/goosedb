@@ -167,6 +167,79 @@ mod parquet_files {
         file.close().unwrap()
     }
 
+    #[test]
+    fn fallback_checks_local_and_resident_pages() {
+        use goose_ir::ErrorCode::DataCorruption;
+        use goose_parquet::ColumnChunkSlice;
+        use goose_parquet::decoder::fallback::open_slice_column_reader;
+        use parquet::file::properties::WriterVersion;
+
+        let dir = Scratch::new("fallback");
+        let gzip =
+            || WriterProperties::builder().set_compression(Compression::GZIP(Default::default()));
+        let split = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_encoding(Encoding::BYTE_STREAM_SPLIT);
+        for (ty, values, props, offset, old, new) in [
+            ("INT32 x", Values::I32((0..40).collect()), gzip(), 16, 0, 4),
+            (
+                "BYTE_ARRAY x (UTF8)",
+                text(&[&"x".repeat(252)]),
+                gzip(),
+                8,
+                4,
+                0,
+            ),
+            ("INT64 x", Values::I64(vec![1; 40]), split, 24, 0, 16),
+        ] {
+            let path = dir.file(&format!("page-{offset}.parquet"));
+            let meta = write_groups(
+                &path,
+                &format!("message s {{ REQUIRED {ty}; }}"),
+                props.set_dictionary_enabled(false).build(),
+                vec![vec![leaf(values)]],
+            );
+            let mut bytes = fs::read(&path).unwrap();
+            assert_eq!(bytes[offset], old);
+            bytes[offset] = new;
+            fs::write(&path, &bytes).unwrap();
+            let table = ParquetTableSource::open("t", vec![path]).unwrap();
+            assert_eq!(
+                scan(&table, None, &[], 100).unwrap_err().code,
+                DataCorruption
+            );
+            let rg = meta.row_group(0);
+            let (start, len) = rg.column(0).byte_range();
+            let file = bytes::Bytes::from(bytes);
+            let chunk = ColumnChunkSlice::from_bytes(
+                file.slice(start as usize..(start + len) as usize),
+                start,
+                file.len() as u64,
+            );
+            let err = open_slice_column_reader(rg, 0, chunk).err().unwrap();
+            assert_eq!(err.code, DataCorruption);
+        }
+    }
+
+    pub(super) fn malformed_delta_key(path: &Path) {
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_BYTE_ARRAY)
+            .build();
+        let meta = write_groups(
+            path,
+            "message s { REQUIRED BYTE_ARRAY k (UTF8) = 2; }",
+            props,
+            vec![vec![leaf(text(&["key"]))]],
+        );
+        let (start, len) = meta.row_group(0).column(0).byte_range();
+        let mut bytes = fs::read(path).unwrap();
+        let end = (start + len) as usize;
+        assert_eq!(&bytes[end - 3..end], b"key");
+        bytes[end - 4] = 8; // Four suffix bytes declared, three present.
+        fs::write(path, bytes).unwrap();
+    }
+
     fn props(dictionary: bool) -> WriterProperties {
         WriterProperties::builder()
             .set_dictionary_enabled(dictionary)
@@ -4058,6 +4131,88 @@ mod iceberg_tables {
     // ---------------------------------------------------------------------------------------------
     // Tests
     // ---------------------------------------------------------------------------------------------
+
+    fn check_bad_delete(make: impl FnOnce(&mut Fixture, &DataFileEntry) -> DataFileEntry) {
+        let mut fx = Fixture::new("bad-delete");
+        let schema = ice_schema(
+            0,
+            vec![
+                ice_field(1, "id", true, "long"),
+                ice_field(2, "k", false, "string"),
+            ],
+        );
+        let spec = spec(0, &[]);
+        let rows = (0..5)
+            .map(|i| vec![long(i), text("key")])
+            .collect::<Vec<_>>();
+        let data = fx.data(
+            &[("id", DataType::Int64, 1), ("k", DataType::Utf8, 2)],
+            &rows,
+            5,
+        );
+        let delete = make(&mut fx, &data);
+        let m1 = fx.manifest(&schema, &spec, 2, 1, vec![(1, data)]);
+        let m2 = fx.manifest(&schema, &spec, 2, 2, vec![(2, delete)]);
+        let snapshot = fx.snapshot(2, 2, 2, 0, &[&m1, &m2]);
+        fx.publish(2, vec![schema], vec![spec], vec![snapshot]);
+        let src = fx.open(None);
+        let result = src.plan_morsels(None, &[], 5).and_then(|(morsels, _)| {
+            for m in morsels {
+                src.read_morsel(&m, 5)?;
+            }
+            Ok(())
+        });
+        assert_eq!(
+            result.unwrap_err().code,
+            goose_ir::ErrorCode::DataCorruption
+        );
+    }
+
+    #[test]
+    fn position_delete_requires_both_fields() {
+        for missing in 0..2 {
+            check_bad_delete(|fx, data| {
+                let cols = [
+                    ("file_path", DataType::Utf8, POS_DELETE_FILE_PATH_FIELD_ID),
+                    ("pos", DataType::Int64, POS_DELETE_POS_FIELD_ID),
+                ];
+                let mut rows = [
+                    vec![text(&data.file_path), long(1)],
+                    vec![text(&data.file_path), long(3)],
+                ];
+                rows[1][missing] = null(cols[missing].1.clone());
+                let (path, uri) = fx.write(&cols, &rows, 2);
+                empty_entry(1, uri, 2, path.metadata().unwrap().len() as i64)
+            });
+        }
+    }
+
+    #[test]
+    fn position_delete_requires_dictionary() {
+        check_bad_delete(|fx, data| {
+            let delete = fx.pos_delete(&[(data, 1), (data, 3)]);
+            let path = fx
+                .dir
+                .join("data")
+                .join(Path::new(&delete.file_path).file_name().unwrap());
+            let mut bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes[5], 4);
+            bytes[5] = 2;
+            std::fs::write(path, bytes).unwrap();
+            delete
+        });
+    }
+
+    #[test]
+    fn equality_delete_requires_complete_suffix() {
+        check_bad_delete(|fx, _| {
+            let (path, uri) = fx.next_path("data", "parquet");
+            super::parquet_files::malformed_delta_key(&path);
+            let mut entry = empty_entry(2, uri, 1, path.metadata().unwrap().len() as i64);
+            entry.equality_ids = vec![2];
+            entry
+        });
+    }
 
     /// Positional deletes (Parquet in v2, Puffin deletion vectors in v3) and equality deletes with
     /// NULL keys, checked against sequence-number rules, projection that drops the delete keys,

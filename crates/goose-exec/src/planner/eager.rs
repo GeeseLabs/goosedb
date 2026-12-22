@@ -46,7 +46,7 @@ fn expand(
     }
     let mut indices = vec![];
     for g in groups {
-        let Some(i) = bare(g).and_then(|n| schema.index_of(n)) else {
+        let Some(i) = goose_ir::properties::column_slot(g, schema) else {
             return Ok(None);
         };
         indices.push(i);
@@ -76,8 +76,8 @@ fn expand(
     for arg in args {
         let mut ok = true;
         let r = transform_expr_up(arg.clone(), &mut |e| {
-            if let Expr::Column { name, .. } = &e {
-                if let Some(i) = schema.index_of(name) {
+            if let Expr::Column { .. } = &e {
+                if let Some(i) = goose_ir::properties::column_slot(&e, schema) {
                     let first = &projections[0][i];
                     if projections.iter().all(|p| p[i] == *first) {
                         return Ok(Transformed::yes(first.clone()));
@@ -1682,20 +1682,26 @@ pub(super) fn try_dual_side_split(
                 ) {
                     return Ok(None);
                 }
+                // A key may disappear at the join or cancel against another key.
+                // Keep both the per-key sum and its multiplicity product wide.
                 let arg = &inputs[0];
-                match classify_split_side(arg, join_type, &ls, &rs) {
-                    Some(true) => {
-                        let idx = l_aggs.len() - 1;
-                        l_aggs.push(agg_expr(AggFunc::Sum, vec![arg.clone()], data_type.clone()));
-                        split_aggs.push(SplitAgg::LeftSum(idx, data_type.clone()));
-                    }
-                    Some(false) => {
-                        let idx = r_aggs.len() - 1;
-                        r_aggs.push(agg_expr(AggFunc::Sum, vec![arg.clone()], data_type.clone()));
-                        split_aggs.push(SplitAgg::RightSum(idx, data_type.clone()));
-                    }
-                    None => return Ok(None),
-                }
+                let Some(left) = classify_split_side(arg, join_type, &ls, &rs) else {
+                    return Ok(None);
+                };
+                let (input, ty) = if data_type.is_integer() {
+                    let ty = DataType::Decimal(38, 0);
+                    (goose_ir::cast(arg.clone(), ty.clone()), ty)
+                } else {
+                    (arg.clone(), data_type.clone())
+                };
+                let side = if left { &mut l_aggs } else { &mut r_aggs };
+                let idx = side.len() - 1;
+                side.push(agg_expr(AggFunc::Sum, vec![input], ty.clone()));
+                split_aggs.push(if left {
+                    SplitAgg::LeftSum(idx, ty)
+                } else {
+                    SplitAgg::RightSum(idx, ty)
+                });
             }
             AggFunc::Min | AggFunc::Max if inputs.len() == 1 => {
                 let arg = &inputs[0];
@@ -1868,11 +1874,10 @@ pub(super) fn try_dual_side_split(
         .zip(&agg_is_count)
         .enumerate()
     {
-        if is_cnt {
-            raw_agg_fields.push(
-                Field::new(format!("__split_sum_cnt_{idx}"), DataType::Int64, true)
-                    .with_id(next_column_id()),
-            );
+        let ty = final_aggs[idx].get_type();
+        if is_cnt || ty != orig_f.data_type {
+            raw_agg_fields
+                .push(Field::new(format!("__split_sum_{idx}"), ty, true).with_id(next_column_id()));
         } else {
             raw_agg_fields.push(orig_f.clone());
         }
@@ -1927,18 +1932,20 @@ pub(super) fn try_dual_side_split(
         }
     };
 
-    let needs_coalesce = agg_is_count.iter().any(|&c| c);
-    let final_plan = if needs_coalesce {
+    let final_plan = if raw_agg_schema != *out_schema {
         let mut proj_exprs = Vec::with_capacity(out_schema.len());
         for f in raw_agg_schema.fields.iter().take(groups.len()) {
             proj_exprs.push(col_ref(f));
         }
-        for (raw_f, &is_cnt) in raw_agg_schema.fields[groups.len()..]
+        for ((raw_f, target), &is_cnt) in raw_agg_schema.fields[groups.len()..]
             .iter()
+            .zip(&out_schema.fields[groups.len()..])
             .zip(&agg_is_count)
         {
             if is_cnt {
                 proj_exprs.push(coalesce_i64(col_ref(raw_f), 0));
+            } else if raw_f.data_type != target.data_type {
+                proj_exprs.push(goose_ir::cast(col_ref(raw_f), target.data_type.clone()));
             } else {
                 proj_exprs.push(col_ref(raw_f));
             }

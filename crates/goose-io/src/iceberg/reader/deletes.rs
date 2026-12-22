@@ -1626,6 +1626,10 @@ impl IcebergTableSource {
                             "Iceberg positional delete set",
                         )?;
                     }
+                } else {
+                    exn::bail!(IoError::data_corruption(
+                        "Position delete requires non-null file_path and pos"
+                    ));
                 }
             }
             charge.grow_to(
@@ -1687,12 +1691,10 @@ impl IcebergTableSource {
             let rg_reader = get_rg(rg_idx)?;
             let mut readers = Vec::with_capacity(col_bindings.len());
             for &(idx, _, _) in &col_bindings {
-                goose_parquet::decoder::fallback::charge_column(rg_reader.metadata(), idx)?;
-                readers.push(
-                    rg_reader
-                        .get_column_reader(idx)
-                        .map_err(crate::object_store::parquet_error_to_io)?,
-                );
+                readers.push(goose_parquet::decoder::fallback::open_rg_column_reader(
+                    rg_reader.as_ref(),
+                    idx,
+                )?);
             }
             let mut scratch = goose_parquet::decoder::fallback::DecodeScratch::default();
             for start in (0..rg_rows).step_by(DELETE_DECODE_CHARGE_STRIDE) {

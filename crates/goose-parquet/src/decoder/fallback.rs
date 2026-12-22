@@ -24,24 +24,30 @@ use goose_vector::MutableBuffer;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 use parquet::basic::Encoding;
+use parquet::basic::Type as PhysicalType;
 use parquet::column::page::Page;
+use parquet::column::page::PageMetadata;
 use parquet::column::page::PageReader;
 use parquet::column::reader::ColumnReader;
 use parquet::column::reader::get_column_reader;
 use parquet::data_type::ByteArray;
 use parquet::data_type::FixedLenByteArray;
 use parquet::data_type::Int96;
+use parquet::errors::ParquetError;
+use parquet::errors::Result as ParquetResult;
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::reader::SerializedPageReader;
 use parquet::schema::types::ColumnDescriptor;
 
+use super::rle_bitpack::IdBlock;
+use super::rle_bitpack::next_plain_byte_array_range;
+use super::rle_bitpack::visit_dict_range;
 use crate::ColumnChunkSlice;
 use crate::decoder::MAX_NATIVE_PAGE_BYTES;
 use crate::decoder::shared_reader_properties;
 use crate::decoder::thrift_scan::FastPageError;
 use crate::decoder::thrift_scan::FastPageScanner;
-use crate::decoder::thrift_scan::RawPageKind;
 use crate::metadata::row_group_rows;
 use crate::schema::ScalarEncoding;
 use crate::schema::int96_to_micros;
@@ -65,12 +71,63 @@ pub fn decode_rg_column_slice(
     start_row: usize,
     num_rows: usize,
 ) -> exn::Result<Vector, IoError> {
-    charge_column(rg_reader.metadata(), col_idx)?;
+    let reader = open_rg_column_reader(rg_reader, col_idx)?;
     let descr = rg_reader.metadata().column(col_idx).column_descr();
-    let reader = rg_reader
-        .get_column_reader(col_idx)
-        .map_err(crate::parquet_error_to_io)?;
     decode_fallback_payload_column(reader, descr, dt, start_row, num_rows, None)
+}
+
+/// Validate each decoded page before the value decoder sees it, retaining
+/// streaming reads for row groups with many delete keys.
+pub fn open_rg_column_reader(
+    group: &dyn parquet::file::reader::RowGroupReader,
+    index: usize,
+) -> exn::Result<ColumnReader, IoError> {
+    charge_column(group.metadata(), index)?;
+    let descr = group.metadata().column(index).column_descr_ptr();
+    let pages = CheckedPages {
+        inner: group
+            .get_column_page_reader(index)
+            .map_err(crate::parquet_error_to_io)?,
+        descr: descr.clone(),
+        rows: row_group_rows(group.metadata())?,
+        checks: PageChecks::default(),
+    };
+    Ok(get_column_reader(descr, Box::new(pages)))
+}
+
+struct CheckedPages {
+    inner: Box<dyn PageReader>,
+    descr: Arc<ColumnDescriptor>,
+    rows: usize,
+    checks: PageChecks,
+}
+
+impl Iterator for CheckedPages {
+    type Item = ParquetResult<Page>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.get_next_page().transpose()
+    }
+}
+
+impl PageReader for CheckedPages {
+    fn get_next_page(&mut self) -> ParquetResult<Option<Page>> {
+        let page = self.inner.get_next_page()?;
+        if let Some(page) = &page {
+            self.checks
+                .check(page, &self.descr, self.rows)
+                .map_err(|e| ParquetError::General(e.to_string()))?;
+        }
+        Ok(page)
+    }
+
+    fn peek_next_page(&mut self) -> ParquetResult<Option<PageMetadata>> {
+        self.inner.peek_next_page()
+    }
+
+    fn skip_next_page(&mut self) -> ParquetResult<()> {
+        self.get_next_page().map(|_| ())
+    }
 }
 
 #[derive(Default)]
@@ -127,157 +184,239 @@ pub fn open_slice_column_reader(
     ))
 }
 
-/// Pre-validates raw Parquet pages before handing them to `parquet::column::reader::ColumnReader`,
-/// enforcing the page decompression ceiling, dictionary-before-dictionary-page invariant, and
-/// `DELTA_LENGTH_BYTE_ARRAY` / `DELTA_BYTE_ARRAY` bounds that upstream `ColumnReader` panics on.
+/// Check the page size limit before decompression. Headers outside the fast
+/// scanner's subset still go through the full page reader below.
 fn validate_fallback_chunk(
     column: &ColumnChunkMetaData,
     rg_rows: usize,
     chunk: &ColumnChunkSlice,
 ) -> exn::Result<(), IoError> {
     let mut scanner = FastPageScanner::new(chunk.data());
-    let max_rep = column.column_descr().max_rep_level();
-    let mut has_dict = false;
-    let mut has_delta_bytes = false;
-    let mut total_values = 0usize;
-    let mut scanned_all = false;
     loop {
-        let page = match scanner.next_page() {
-            Ok(Some(page)) => page,
-            Ok(None) => {
-                scanned_all = true;
-                break;
-            }
-            Err(FastPageError::Invalid(msg)) => exn::bail!(IoError::data_corruption(msg)),
-            Err(FastPageError::Fallback) => break,
-        };
-        if page.uncompressed_size > MAX_NATIVE_PAGE_BYTES {
-            exn::bail!(IoError::data_corruption(
+        match scanner.next_page() {
+            Ok(Some(page)) if page.uncompressed_size <= MAX_NATIVE_PAGE_BYTES => {}
+            Ok(Some(_)) => exn::bail!(IoError::data_corruption(
                 "Parquet fallback page exceeds the decoded size limit"
-            ));
-        }
-        match page.kind {
-            RawPageKind::Dictionary { .. } => {
-                has_dict = true;
+            )),
+            Err(FastPageError::Invalid(msg)) => exn::bail!(IoError::data_corruption(msg)),
+            Ok(None) | Err(FastPageError::Fallback) => {
+                return validate_slice_pages(column, rg_rows, chunk);
             }
-            RawPageKind::DataV1 {
-                num_values,
-                encoding,
-                ..
-            }
-            | RawPageKind::DataV2 {
-                num_values,
-                encoding,
-                ..
-            } => {
-                if max_rep == 0 {
-                    total_values = total_values.checked_add(num_values).ok_or_else(|| {
-                        IoError::data_corruption("Parquet page value count overflow")
-                    })?;
-                    if total_values > rg_rows {
-                        exn::bail!(IoError::data_corruption(
-                            "Parquet page rows exceed the row group size"
-                        ));
-                    }
-                }
-                if matches!(
-                    encoding,
-                    Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
-                ) && !has_dict
-                {
-                    exn::bail!(IoError::data_corruption(
-                        "Dictionary-encoded Parquet data page missing dictionary page"
-                    ));
-                }
-                if matches!(
-                    encoding,
-                    Encoding::DELTA_LENGTH_BYTE_ARRAY | Encoding::DELTA_BYTE_ARRAY
-                ) {
-                    has_delta_bytes = true;
-                }
-            }
-            RawPageKind::Index => {}
         }
     }
-    if scanned_all && max_rep == 0 && chunk.indexed_rows().is_none() && total_values != rg_rows {
+}
+
+fn validate_slice_pages(
+    column: &ColumnChunkMetaData,
+    rg_rows: usize,
+    chunk: &ColumnChunkSlice,
+) -> exn::Result<(), IoError> {
+    let pages = SerializedPageReader::new_with_properties(
+        Arc::new(chunk.clone()),
+        column,
+        rg_rows,
+        None,
+        shared_reader_properties(),
+    )
+    .map_err(crate::parquet_error_to_io)?;
+    let mut state = PageChecks::default();
+    for page in pages {
+        state.check(
+            &page.map_err(crate::parquet_error_to_io)?,
+            column.column_descr(),
+            rg_rows,
+        )?;
+    }
+    if column.column_descr().max_rep_level() == 0
+        && chunk.indexed_rows().is_none()
+        && state.values != rg_rows
+    {
         exn::bail!(IoError::data_corruption(
             "Parquet page rows do not match the row group size"
         ));
     }
-    if has_delta_bytes {
-        let max_def = column.column_descr().max_def_level();
-        let max_rep = column.column_descr().max_rep_level();
-        let mut page_reader = SerializedPageReader::new_with_properties(
-            Arc::new(chunk.clone()),
-            column,
-            rg_rows,
-            None,
-            shared_reader_properties(),
-        )
-        .map_err(crate::parquet_error_to_io)?;
-        while let Some(page) = page_reader
-            .get_next_page()
-            .map_err(crate::parquet_error_to_io)?
-        {
-            match page {
-                Page::DataPage {
-                    buf,
-                    num_values,
-                    encoding,
-                    ..
-                } if matches!(
-                    encoding,
-                    Encoding::DELTA_LENGTH_BYTE_ARRAY | Encoding::DELTA_BYTE_ARRAY
-                ) =>
-                {
-                    let raw = buf.as_ref();
-                    let mut off = 0usize;
-                    for has in [max_rep > 0, max_def > 0] {
-                        if has {
-                            if raw.len().saturating_sub(off) < 4 {
-                                exn::bail!(IoError::data_corruption(
-                                    "Truncated DataPageV1 level length"
-                                ));
-                            }
-                            let len =
-                                u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
-                            off += 4;
-                            if len > raw.len() - off {
-                                exn::bail!(IoError::data_corruption(
-                                    "Truncated DataPageV1 level bytes"
-                                ));
-                            }
-                            off += len;
-                        }
-                    }
-                    validate_delta_byte_array_page(encoding, &raw[off..], num_values as usize)?;
-                }
+    Ok(())
+}
+
+#[derive(Default)]
+struct PageChecks {
+    dictionary: Option<usize>,
+    values: usize,
+}
+
+fn invalid_page() -> IoError {
+    IoError::data_corruption("Invalid Parquet page encoding, length or value count")
+}
+
+impl PageChecks {
+    fn check(
+        &mut self,
+        page: &Page,
+        descr: &ColumnDescriptor,
+        rows: usize,
+    ) -> exn::Result<(), IoError> {
+        let count = page.num_values() as usize;
+        let encoding = page.encoding();
+        let mut data = page.buffer().as_ref();
+        if data.len() > MAX_NATIVE_PAGE_BYTES {
+            exn::bail!(invalid_page());
+        }
+        if page.is_dictionary_page() {
+            if self.values != 0
+                || self.dictionary.replace(count).is_some()
+                || !matches!(encoding, Encoding::PLAIN | Encoding::PLAIN_DICTIONARY)
+            {
+                exn::bail!(invalid_page());
+            }
+            return validate_plain(descr, data, count);
+        }
+        self.values = self.values.checked_add(count).ok_or_else(invalid_page)?;
+        if descr.max_rep_level() == 0 && self.values > rows {
+            exn::bail!(invalid_page());
+        }
+
+        // Only fully defined values occupy space in the payload.
+        let mut defined = count;
+        for (rep, max) in [
+            (true, descr.max_rep_level()),
+            (false, descr.max_def_level()),
+        ] {
+            let width = (u16::BITS - (max as u16).leading_zeros()) as u8;
+            let (len, packed) = match page {
                 Page::DataPageV2 {
-                    buf,
-                    num_values,
-                    encoding,
-                    def_levels_byte_len,
                     rep_levels_byte_len,
+                    def_levels_byte_len,
                     ..
-                } if matches!(
-                    encoding,
-                    Encoding::DELTA_LENGTH_BYTE_ARRAY | Encoding::DELTA_BYTE_ARRAY
-                ) =>
-                {
-                    let raw = buf.as_ref();
-                    let prefix = (rep_levels_byte_len as usize)
-                        .checked_add(def_levels_byte_len as usize)
-                        .ok_or_else(|| {
-                            IoError::data_corruption("DataPageV2 level length overflow")
-                        })?;
-                    if prefix > raw.len() {
-                        exn::bail!(IoError::data_corruption("Truncated DataPageV2 levels"));
+                } => (
+                    (if rep {
+                        *rep_levels_byte_len
+                    } else {
+                        *def_levels_byte_len
+                    }) as usize,
+                    false,
+                ),
+                Page::DataPage {
+                    rep_level_encoding,
+                    def_level_encoding,
+                    ..
+                } if max > 0 => {
+                    match if rep {
+                        *rep_level_encoding
+                    } else {
+                        *def_level_encoding
+                    } {
+                        Encoding::RLE => {
+                            let (prefix, rest) =
+                                data.split_first_chunk::<4>().ok_or_else(invalid_page)?;
+                            data = rest;
+                            (u32::from_le_bytes(*prefix) as usize, false)
+                        }
+                        #[expect(deprecated, reason = "Legacy level streams have no length prefix")]
+                        Encoding::BIT_PACKED => ((count * width as usize).div_ceil(8), true),
+                        _ => exn::bail!(invalid_page()),
                     }
-                    validate_delta_byte_array_page(encoding, &raw[prefix..], num_values as usize)?;
                 }
-                _ => {}
+                _ => continue,
+            };
+            if max == 0 {
+                if len != 0 {
+                    exn::bail!(invalid_page());
+                }
+                continue;
+            }
+            let (levels, rest) = data.split_at_checked(len).ok_or_else(invalid_page)?;
+            data = rest;
+            let mut present = 0;
+            let max = max as u32;
+            if packed {
+                for row in 0..count {
+                    let start = row * width as usize;
+                    let value = (0..width as usize).fold(0, |v, bit| {
+                        let i = start + bit;
+                        v | (u32::from((levels[i / 8] >> (i % 8)) & 1) << bit)
+                    });
+                    if value > max {
+                        exn::bail!(invalid_page());
+                    }
+                    present += usize::from(value == max);
+                }
+            } else {
+                visit_dict_range(levels, width, count, 0, count, max as usize + 1, |block| {
+                    present += match block {
+                        IdBlock::Repeated(v, n) => {
+                            if v == max {
+                                n
+                            } else {
+                                0
+                            }
+                        }
+                        IdBlock::Values(values) => values.iter().filter(|&&v| v == max).count(),
+                    };
+                })?;
+            }
+            if !rep {
+                defined = present;
             }
         }
+        if let Page::DataPageV2 {
+            num_nulls,
+            num_rows,
+            ..
+        } = page
+            && (*num_nulls as usize != count - defined
+                || (descr.max_rep_level() == 0 && *num_rows as usize != count))
+        {
+            exn::bail!(invalid_page());
+        }
+        if !super::packed::supported(encoding, descr.physical_type()) {
+            exn::bail!(invalid_page());
+        }
+        match encoding {
+            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
+                let size = self.dictionary.ok_or_else(invalid_page)?;
+                if defined != 0 {
+                    let (&width, ids) = data.split_first().ok_or_else(invalid_page)?;
+                    visit_dict_range(ids, width, defined, 0, defined, size, |_| {})?;
+                }
+                Ok(())
+            }
+            Encoding::PLAIN | Encoding::BYTE_STREAM_SPLIT => validate_plain(descr, data, defined),
+            Encoding::DELTA_LENGTH_BYTE_ARRAY | Encoding::DELTA_BYTE_ARRAY => {
+                validate_delta_byte_array_page(encoding, data, defined)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn validate_plain(descr: &ColumnDescriptor, data: &[u8], count: usize) -> exn::Result<(), IoError> {
+    let expected = match descr.physical_type() {
+        PhysicalType::BYTE_ARRAY => {
+            let mut pos = 0;
+            for _ in 0..count {
+                next_plain_byte_array_range(
+                    data,
+                    &mut pos,
+                    "Missing byte array length",
+                    "Truncated byte array",
+                )?;
+            }
+            pos
+        }
+        PhysicalType::BOOLEAN => count.div_ceil(8),
+        PhysicalType::INT32 | PhysicalType::FLOAT => count * 4,
+        PhysicalType::INT64 | PhysicalType::DOUBLE => count * 8,
+        PhysicalType::INT96 => count * 12,
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+            let width = usize::try_from(descr.type_length()).map_err(|_| invalid_page())?;
+            if width == 0 {
+                exn::bail!(invalid_page());
+            }
+            count.checked_mul(width).ok_or_else(invalid_page)?
+        }
+    };
+    if data.len() != expected {
+        exn::bail!(invalid_page());
     }
     Ok(())
 }
@@ -288,7 +427,9 @@ fn scan_delta_bitpack_i32(
     mut on_value: impl FnMut(i32) -> exn::Result<(), IoError>,
 ) -> exn::Result<usize, IoError> {
     let mut remaining = buf;
-    super::packed::deltas(&mut remaining, 0..=max_values, 32, |v| on_value(v as i32))?;
+    super::packed::deltas(&mut remaining, max_values..=max_values, 32, |v| {
+        on_value(v as i32)
+    })?;
     Ok(buf.len() - remaining.len())
 }
 
@@ -312,7 +453,7 @@ fn validate_delta_byte_array_page(
                     })?;
                 Ok(())
             })?;
-            if total_bytes > values_buf.len() - end {
+            if total_bytes != values_buf.len() - end {
                 exn::bail!(IoError::data_corruption(
                     "Truncated payload in DELTA_LENGTH_BYTE_ARRAY page"
                 ));
@@ -355,7 +496,7 @@ fn validate_delta_byte_array_page(
                 idx += 1;
                 Ok(())
             })?;
-            if idx != prefixes.len() || total_suffix_bytes > suffix_buf.len() - suffix_end {
+            if idx != prefixes.len() || total_suffix_bytes != suffix_buf.len() - suffix_end {
                 exn::bail!(IoError::data_corruption(
                     "Truncated payload in DELTA_BYTE_ARRAY page"
                 ));
