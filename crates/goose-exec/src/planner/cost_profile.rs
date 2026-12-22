@@ -219,23 +219,40 @@ impl CostProfile {
 
     /// Cost of a broadcast hash/ASOF join operator (replicated build table on every worker).
     ///
-    /// Cluster-wide `(workers - 1)` build amplification is already priced inside `exchange_net`
-    /// via `broadcast_build_amp_milli`; operator `work` and `state` therefore price each
-    /// worker's parallel hash-table build and per-worker memory footprint rather than multiplying
-    /// by `workers` a second time.
+    /// Cache-resident builds (`<= 4 MiB`) build in parallel inside each worker's L2/L3 cache,
+    /// where `broadcast_net` already prices `(workers - 1)` replication overhead via
+    /// `broadcast_build_amp_milli`. Larger builds that spill out of cache into DRAM (`4..=8 MiB`
+    /// smooth ramp to full `workers` scaling at `>= 8 MiB`) incur full per-worker DRAM build
+    /// bandwidth and cluster memory footprint (`work` and `state` scale up to `workers`), keeping
+    /// small dimension/filtered builds as Broadcast while preventing large unfiltered tables
+    /// (such as 1.5M-row `orders`) from replicating across all workers.
     pub fn hash_join_broadcast_cost(
         &self,
         exchange_net: u64,
         build_bytes: u64,
         probe_bytes: u64,
-        _workers: usize,
+        workers: usize,
         memory_limit: Option<usize>,
     ) -> PhysicalCost {
-        let work = Self::scale_milli(build_bytes, self.hash_build_per_byte_milli).saturating_add(
+        const CACHE_RESIDENT_BYTES: u64 = 4 * 1024 * 1024;
+        const DRAM_FULL_AMP_BYTES: u64 = 8 * 1024 * 1024;
+        let eff_workers = workers.max(1) as u64;
+        let extra_workers = eff_workers - 1;
+        let ramp_span = DRAM_FULL_AMP_BYTES - CACHE_RESIDENT_BYTES;
+        let dram_num = build_bytes
+            .saturating_sub(CACHE_RESIDENT_BYTES)
+            .min(ramp_span);
+        let extra_bytes = ((build_bytes as u128)
+            .saturating_mul(extra_workers as u128)
+            .saturating_mul(dram_num as u128)
+            / (ramp_span as u128))
+            .min(u64::MAX as u128) as u64;
+        let scaled_build = build_bytes.saturating_add(extra_bytes);
+        let work = Self::scale_milli(scaled_build, self.hash_build_per_byte_milli).saturating_add(
             Self::scale_milli(probe_bytes, self.hash_probe_per_byte_milli),
         );
         let work = self.maybe_spill_work(work, build_bytes, memory_limit);
-        PhysicalCost::new(exchange_net, work, build_bytes)
+        PhysicalCost::new(exchange_net, work, scaled_build)
     }
 
     /// Cost of a single-stage or two-stage `HashAggExec` operator.

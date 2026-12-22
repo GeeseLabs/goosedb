@@ -513,7 +513,7 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
     let mut cfg_mid = ExecutionConfig::default()
         .with_num_drivers(2)
         .with_execution_mode(ExecutionMode::DistributedTcp {
-            worker_addrs: addrs,
+            worker_addrs: addrs.clone(),
         });
     cfg_mid.aqe_enabled = true;
     cfg_mid.aqe_broadcast_join_threshold_bytes = 32 * 1024;
@@ -529,6 +529,147 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
         mid_prof.aqe.broadcast_promotions >= 1,
         "expected build in (limit/8, limit/2] with unknown multi-join probe to promote to Broadcast, got {:?}",
         mid_prof.aqe
+    );
+
+    // Part C (P1 OOM guard): A small-left + large-filtered-right `HashJoin` build subtree
+    // (`dim_small(20)` JOIN `fact_big(10_000, filtered)`) MUST still be treated as
+    // low-confidence by `is_low_confidence_broadcast_build` (never bypassing AQE into static
+    // Broadcast), so when the right filter actually passes many rows (> `broadcast_limit`) AQE
+    // declines Broadcast and safely executes Hash Shuffle with exact parity.
+    let small_dim_schema = Schema::new(vec![
+        Field::new("sdk", DataType::Int64, false),
+        Field::new("sdv", DataType::Int64, false),
+    ]);
+    let big_right_schema = Schema::new(vec![
+        Field::new("brk", DataType::Int64, false),
+        Field::new("brv", DataType::Int64, false),
+        Field::new("brpad", DataType::Utf8, false),
+    ]);
+    let small_dim_rows: Vec<Vec<ScalarValue>> = (0..20i64)
+        .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 10)])
+        .collect();
+    let big_right_rows: Vec<Vec<ScalarValue>> = (0..5_000i64)
+        .map(|i| {
+            vec![
+                ScalarValue::Int64(i % 20),
+                ScalarValue::Int64(i),
+                ScalarValue::Utf8(format!("big_right_payload_{i:06}_padding_bytes")),
+            ]
+        })
+        .collect();
+    cat.insert(
+        "small_dim".into(),
+        Arc::new(MemoryTableSource::new(
+            "small_dim",
+            small_dim_schema.clone(),
+            vec![batch_from_rows(&small_dim_schema, &small_dim_rows)],
+        )),
+    );
+    cat.insert(
+        "big_right".into(),
+        Arc::new(MemoryTableSource::new(
+            "big_right",
+            big_right_schema.clone(),
+            vec![batch_from_rows(&big_right_schema, &big_right_rows)],
+        )),
+    );
+    let oom_sub_schema = small_dim_schema.merge(&big_right_schema);
+    // Filter passes all 5,000 rows (~250 KiB >> 32 KiB limit) despite `small_dim` having only
+    // 20 rows on the left side.
+    let filtered_big_right = PhysicalPlan::Filter {
+        input: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("big_right", big_right_schema),
+        }),
+        predicate: binary(col("brv"), BinaryOp::GtEq, lit(ScalarValue::Int64(0))),
+    };
+    let oom_build_local = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("small_dim", small_dim_schema.clone()),
+        }),
+        right: Box::new(filtered_big_right.clone()),
+        join_type: JoinType::Inner,
+        on: vec![(col("sdk"), col("brk"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: oom_sub_schema.clone(),
+        build_side: BuildSide::Right,
+        output_projection: None,
+    };
+    let oom_build_dist = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("small_dim", small_dim_schema),
+            }),
+            partitioning: Partitioning::Hash(vec![col("sdk")], addrs.len()),
+        }),
+        right: Box::new(PhysicalPlan::Exchange {
+            input: Box::new(filtered_big_right),
+            partitioning: Partitioning::Hash(vec![col("brk")], addrs.len()),
+        }),
+        join_type: JoinType::Inner,
+        on: vec![(col("sdk"), col("brk"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: oom_sub_schema.clone(),
+        build_side: BuildSide::Right,
+        output_projection: None,
+    };
+    let probe_schema = Schema::new(vec![
+        Field::new("pk", DataType::Int64, false),
+        Field::new("pv", DataType::Int64, false),
+    ]);
+    let probe_rows: Vec<Vec<ScalarValue>> = (0..100i64)
+        .map(|i| vec![ScalarValue::Int64(i % 20), ScalarValue::Int64(i)])
+        .collect();
+    cat.insert(
+        "oom_probe".into(),
+        Arc::new(MemoryTableSource::new(
+            "oom_probe",
+            probe_schema.clone(),
+            vec![batch_from_rows(&probe_schema, &probe_rows)],
+        )),
+    );
+    let oom_out_schema = probe_schema.merge(&oom_sub_schema);
+    let oom_local = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("oom_probe", probe_schema.clone()),
+        }),
+        right: Box::new(oom_build_local),
+        join_type: JoinType::Inner,
+        on: vec![(col("pk"), col("sdk"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: oom_out_schema.clone(),
+        build_side: BuildSide::Right,
+        output_projection: None,
+    };
+    let oom_dist = PhysicalPlan::HashJoin {
+        left: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("oom_probe", probe_schema),
+        }),
+        right: Box::new(PhysicalPlan::Exchange {
+            input: Box::new(oom_build_dist),
+            partitioning: Partitioning::Broadcast,
+        }),
+        join_type: JoinType::Inner,
+        on: vec![(col("pk"), col("sdk"))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: oom_out_schema.clone(),
+        build_side: BuildSide::Right,
+        output_projection: None,
+    };
+    let (oom_lb, _) = coord.execute_plan(&oom_local, &cfg_local, &cat).unwrap();
+    let (oom_db, oom_prof) = coord.execute_plan(&oom_dist, &cfg_mid, &cat).unwrap();
+    assert_eq!(
+        collect_sorted_rows(&oom_out_schema, &oom_db),
+        collect_sorted_rows(&oom_out_schema, &oom_lb),
+        "small-left large-filtered-right low-confidence Broadcast guard parity mismatch"
+    );
+    assert!(
+        oom_prof.aqe.broadcast_declines >= 1,
+        "small-left + large-filtered-right HashJoin build must remain low-confidence and decline Broadcast when runtime output exceeds limit, got {:?}",
+        oom_prof.aqe
     );
 
     w1.stop();

@@ -560,24 +560,25 @@ SortExec: [nation ASC NULLS LAST, o_year DESC NULLS LAST]
          └─ ShuffleExchangeExec: Hash([nation, o_year], 4)
             └─ HashAggExec (Partial): keys=[nation, o_year], aggs=[SUM(amount)]
                └─ ProjectExec
-                  └─ HashJoinExec (Inner): on=[l_orderkey = o_orderkey], pruned_cols=(2+1), build=right
-                     ├─ ProjectExec
-                     │  └─ HashJoinExec (Inner): on=[l_partkey = p_partkey, l_suppkey = s_suppkey], pruned_cols=(4+2), build=right
-                     │     ├─ ShuffleExchangeExec: Hash([l_suppkey], 4)
-                     │     │  └─ MorselScanExec: lineitem projection=[l_orderkey, l_partkey, l_suppkey, l_quantity, l_extendedprice, l_discount]
-                     │     └─ HashJoinExec (Inner): on=[ps_suppkey = s_suppkey], pruned_cols=(2+2), build=right
-                     │        ├─ ShuffleExchangeExec: Hash([ps_suppkey], 4)
-                     │        │  └─ HashJoinExec (Inner): on=[ps_partkey = p_partkey], pruned_cols=(2+1), build=right
-                     │        │     ├─ MorselScanExec: partsupp projection=[ps_partkey, ps_suppkey, ps_supplycost]
-                     │        │     └─ ShuffleExchangeExec: Broadcast
-                     │        │        └─ MorselScanExec: part projection=[p_partkey], filters=[LIKE(p_name, '%green%')]
-                     │        └─ ShuffleExchangeExec: Hash([s_suppkey], 4)
-                     │           └─ HashJoinExec (Inner): on=[s_nationkey = n_nationkey], pruned_cols=(1+1), build=right
-                     │              ├─ MorselScanExec: supplier projection=[s_suppkey, s_nationkey]
-                     │              └─ ShuffleExchangeExec: Broadcast
-                     │                 └─ MorselScanExec: nation projection=[n_nationkey, n_name]
-                     └─ ShuffleExchangeExec: Broadcast
-                        └─ MorselScanExec: orders projection=[o_orderkey, o_orderdate]
+                  └─ HashJoinExec (Inner): on=[o_orderkey = l_orderkey], pruned_cols=(1+2), build=right
+                     ├─ ShuffleExchangeExec: Hash([o_orderkey], 4)
+                     │  └─ MorselScanExec: orders projection=[o_orderkey, o_orderdate]
+                     └─ ShuffleExchangeExec: Hash([l_orderkey], 4)
+                        └─ ProjectExec
+                           └─ HashJoinExec (Inner): on=[l_partkey = p_partkey, l_suppkey = s_suppkey], pruned_cols=(4+2), build=right
+                              ├─ ShuffleExchangeExec: Hash([l_suppkey], 4)
+                              │  └─ MorselScanExec: lineitem projection=[l_orderkey, l_partkey, l_suppkey, l_quantity, l_extendedprice, l_discount]
+                              └─ HashJoinExec (Inner): on=[ps_suppkey = s_suppkey], pruned_cols=(2+2), build=right
+                                 ├─ ShuffleExchangeExec: Hash([ps_suppkey], 4)
+                                 │  └─ HashJoinExec (Inner): on=[ps_partkey = p_partkey], pruned_cols=(2+1), build=right
+                                 │     ├─ MorselScanExec: partsupp projection=[ps_partkey, ps_suppkey, ps_supplycost]
+                                 │     └─ ShuffleExchangeExec: Broadcast
+                                 │        └─ MorselScanExec: part projection=[p_partkey], filters=[LIKE(p_name, '%green%')]
+                                 └─ ShuffleExchangeExec: Hash([s_suppkey], 4)
+                                    └─ HashJoinExec (Inner): on=[s_nationkey = n_nationkey], pruned_cols=(1+1), build=right
+                                       ├─ MorselScanExec: supplier projection=[s_suppkey, s_nationkey]
+                                       └─ ShuffleExchangeExec: Broadcast
+                                          └─ MorselScanExec: nation projection=[n_nationkey, n_name]
 ---- physical plan, workers=16
 SortExec: [nation ASC NULLS LAST, o_year DESC NULLS LAST]
 └─ ShuffleExchangeExec: Single
