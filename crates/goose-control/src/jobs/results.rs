@@ -795,7 +795,7 @@ impl ResultWriter {
             self.inline.clear();
             let limit = self.inline_limit;
             exn::bail!(ControlError::memory_limit_exceeded(format!(
-                "Result exceeds the in-memory result limit ({limit} bytes); use result_mode='stream_arrow', add LIMIT, or configure --scratch-dir / --state-uri"
+                "Result exceeds the in-memory result limit ({limit} bytes); use result_mode='stream', add LIMIT, or configure --scratch-dir / --state-uri"
             )));
         }
         // Parquet columns need unique names and a physical representation for untyped NULL.

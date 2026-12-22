@@ -67,6 +67,10 @@ pub enum WorkerChannelClientMsg {
         direct_tcp_addr: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         http_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine_version: Option<String>,
     },
     Heartbeat {
         #[serde(with = "crate::cluster::generation_json")]
@@ -225,6 +229,8 @@ pub(crate) async fn accept_worker_channel(
         slot_capacity,
         direct_tcp_addr,
         http_addr,
+        protocol_version,
+        engine_version,
     } = serde_json::from_slice(payload).map_err(|e| {
         ControlError::invalid_sql(format!("Invalid worker channel Hello JSON: {e}"))
     })?
@@ -233,6 +239,17 @@ pub(crate) async fn accept_worker_channel(
             "First worker channel message must be Hello"
         ));
     };
+
+    if let Err(err) =
+        crate::cluster::validate_worker_version(protocol_version, engine_version.as_deref())
+    {
+        let err_frame = encode_control_frame(&WorkerChannelServerMsg::Error {
+            message: err.message.clone(),
+        })?;
+        let _ = writer.write_binary(&err_frame).await;
+        let _ = writer.write_close().await;
+        return Err(err);
+    }
 
     let (tx, mut rx) = mpsc::unbounded::<OutboundWs>();
     let send_tx: TunnelSender = {
@@ -458,6 +475,8 @@ impl WorkerChannelClient {
             slot_capacity: worker.slot_capacity(),
             direct_tcp_addr: cfg.direct_tcp_addr.clone(),
             http_addr: cfg.http_addr.clone(),
+            protocol_version: Some(crate::cluster::WORKER_PROTOCOL_VERSION),
+            engine_version: Some(crate::cluster::ENGINE_VERSION.to_owned()),
         })?;
         writer
             .write_binary(&hello)

@@ -489,38 +489,35 @@ impl HttpOut {
     }
 
     pub(super) fn not_found(message: impl ToString) -> Self {
-        let message = goose_io::redact_uri_in_text(&message.to_string());
-        Self::json(
-            404,
-            &json!({
-                "error": {
-                    "code": "not_found",
-                    "message": message,
-                    "retryable": false,
-                    "next_action": "Check the resource path or identifier.",
-                }
-            }),
-        )
+        let envelope = crate::error::ErrorEnvelope::not_found(message);
+        Self::json(404, &json!({ "error": envelope }))
     }
 
     pub(super) fn error_with_status(status: u16, err: &ControlError) -> Self {
-        let code = err.code;
-        let retryable = err.is_retryable();
-        let mut error = json!({
-            "code": code.as_str(),
-            "message": sanitize_http_error_message(code, &err.message),
-            "retryable": retryable,
-            "next_action": error_next_action(code, retryable),
-            "detail": sanitize_http_error_detail(err.error_detail()),
-        });
-        if status == 409 {
-            error["reason"] = json!(conflict_reason(err));
-        }
-        if let Some(site) = &err.sql_location {
-            error["location"] = json!(site.primary);
-            error["sql_location"] = json!(site);
-        }
-        let response = Self::json(status, &json!({"error": error}));
+        const MAX_ERROR_BYTES: usize = 1023;
+        let mut envelope = crate::error::ErrorEnvelope::from_control_error(status, err);
+        let response = Self::json(status, &json!({ "error": &envelope }));
+        let response = if response.body.len() <= MAX_ERROR_BYTES {
+            response
+        } else {
+            // Bound oversized diagnostic messages cleanly on UTF-8 boundaries while keeping
+            // structured fields (`code`, `span`, `hint`, `suggestions`, `retryable`).
+            let orig_len = envelope.message.len();
+            if orig_len > 0 {
+                let mut hi = orig_len.min(MAX_ERROR_BYTES);
+                loop {
+                    let cut = envelope.message.floor_char_boundary(hi);
+                    envelope.message.truncate(cut);
+                    let candidate = Self::json(status, &json!({ "error": &envelope }));
+                    if candidate.body.len() <= MAX_ERROR_BYTES || cut == 0 {
+                        break candidate;
+                    }
+                    hi = cut / 2;
+                }
+            } else {
+                response
+            }
+        };
         if status == 429 {
             response.with_header("Retry-After", "1")
         } else {
@@ -559,11 +556,42 @@ pub(crate) fn conflict_reason(err: &ControlError) -> &'static str {
     }
 }
 
+fn strip_rust_source_paths(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter_map(|line| {
+            if !line.contains(".rs:") {
+                return Some(line);
+            }
+            for sep in [" at ", " in "] {
+                if let Some((before, after)) = line.split_once(sep)
+                    && after.contains(".rs:")
+                    && !before.trim().is_empty()
+                {
+                    return Some(before.trim_end());
+                }
+            }
+            None
+        })
+        .collect();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        lines.join("\n")
+    }
+}
+
 pub(crate) fn sanitize_http_error_message(code: goose_ir::ErrorCode, message: &str) -> String {
     if code == goose_ir::ErrorCode::Internal && message.contains("Cannot access '") {
         return "Server filesystem permission denied".to_owned();
     }
-    goose_io::redact_uri_in_text(message)
+    let redacted = goose_io::redact_uri_in_text(message);
+    let stripped = strip_rust_source_paths(&redacted);
+    if stripped.is_empty() {
+        code.as_str().to_owned()
+    } else {
+        stripped
+    }
 }
 
 pub(crate) fn sanitize_http_error_detail(
@@ -574,6 +602,13 @@ pub(crate) fn sanitize_http_error_detail(
             && frame.message.contains("Cannot access '")
         {
             frame.message = "Server filesystem permission denied".to_owned();
+        } else {
+            let stripped = strip_rust_source_paths(&frame.message);
+            frame.message = if stripped.is_empty() {
+                frame.code.clone()
+            } else {
+                stripped
+            };
         }
     }
     detail

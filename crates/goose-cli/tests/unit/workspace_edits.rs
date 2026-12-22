@@ -266,7 +266,8 @@ fn parse_http_error_preserves_long_messages_and_error_detail() {
     let trace = err.format_trace();
     assert!(trace.contains("query=42"));
     assert!(trace.contains("worker=worker-0"));
-    assert!(trace.contains("crates/goose-vector/src/kernels/arith.rs:445"));
+    assert!(trace.contains("Division by zero"));
+    assert!(!trace.contains(".rs:"));
 
     // Empty body falls back to the caller-supplied fallback message.
     let empty_err = parse_http_error(reqwest::StatusCode::GONE, b"", Some("Job results expired"));

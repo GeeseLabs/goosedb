@@ -43,12 +43,11 @@ pub struct ErrorContextDto {
 }
 
 /// One redacted cause frame serialized in HTTP / job `error_detail`.
+/// Internal Rust source file locations are intentionally omitted from wire DTOs.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ErrorFrameDto {
     pub code: String,
     pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<String>,
 }
 
 /// Additive structured error detail emitted on HTTP error bodies and failed `JobRecord`s.
@@ -64,12 +63,97 @@ pub struct ErrorDetailDto {
     pub truncated: bool,
 }
 
+/// Canonical structured error envelope emitted across `/api/v1/jobs`, `/api/v1/query`,
+/// and failed `JobRecord`s. Never includes internal Rust source paths.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ErrorEnvelope {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<std::ops::Range<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ErrorDetailDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<std::ops::Range<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_location: Option<SqlLocation>,
+}
+
+impl ErrorEnvelope {
+    pub fn from_control_error(status: u16, err: &ControlError) -> Self {
+        let code = err.code;
+        let retryable = err.is_retryable();
+        let message = crate::http_protocol::sanitize_http_error_message(code, &err.message);
+        let hint = err
+            .hint
+            .clone()
+            .unwrap_or_else(|| crate::http_protocol::error_next_action(code, retryable).to_owned());
+        let suggestions: Vec<String> = err
+            .suggestions
+            .iter()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .cloned()
+            .collect();
+        let reason = (status == 409).then(|| crate::http_protocol::conflict_reason(err).to_owned());
+        let span = err.sql_location.as_ref().map(|site| site.primary.clone());
+        let location = span.clone();
+        let sql_location = err.sql_location.as_deref().cloned();
+        let detail = Some(crate::http_protocol::sanitize_http_error_detail(
+            err.error_detail(),
+        ));
+        Self {
+            code: code.as_str().to_owned(),
+            message,
+            span,
+            hint: Some(hint.clone()),
+            suggestions,
+            retryable,
+            reason,
+            next_action: Some(hint),
+            detail,
+            location,
+            sql_location,
+        }
+    }
+
+    pub fn not_found(message: impl ToString) -> Self {
+        let message = crate::http_protocol::sanitize_http_error_message(
+            ErrorCode::TableNotFound,
+            &message.to_string(),
+        );
+        let hint = "Check the resource path or identifier.".to_owned();
+        Self {
+            code: "not_found".to_owned(),
+            message,
+            span: None,
+            hint: Some(hint.clone()),
+            suggestions: Vec::new(),
+            retryable: false,
+            reason: None,
+            next_action: Some(hint),
+            detail: None,
+            location: None,
+            sql_location: None,
+        }
+    }
+}
+
 impl ErrorDetailDto {
     pub fn from_report(report: &ErrorReport) -> Self {
         let mut bounded = report.clone();
         bounded.message = goose_io::redact_uri_in_text(&bounded.message);
         for frame in &mut bounded.causes {
             frame.message = goose_io::redact_uri_in_text(&frame.message);
+            frame.location = None;
         }
         bounded.enforce_bounds();
         let context = (!bounded.context.is_empty()).then(|| ErrorContextDto {
@@ -85,7 +169,6 @@ impl ErrorDetailDto {
             .map(|f| ErrorFrameDto {
                 code: f.code.as_str().to_owned(),
                 message: f.message.clone(),
-                location: f.location.clone(),
             })
             .collect();
         Self {
@@ -114,7 +197,7 @@ impl ErrorDetailDto {
             report.causes.push(ErrorFrame {
                 code: frame_code,
                 message: frame.message.clone(),
-                location: frame.location.clone(),
+                location: None,
             });
         }
         report.truncated = self.truncated;
@@ -168,6 +251,8 @@ pub struct ControlError {
     pub(crate) sql_location: Option<Box<SqlLocation>>,
     pub code: ErrorCode,
     pub message: String,
+    pub(crate) hint: Option<String>,
+    pub(crate) suggestions: Vec<String>,
     pub report: Option<Box<ErrorReport>>,
 }
 
@@ -177,8 +262,20 @@ impl ControlError {
             sql_location: None,
             code,
             message: message.into(),
+            hint: None,
+            suggestions: Vec::new(),
             report: None,
         }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_suggestions(mut self, suggestions: Vec<String>) -> Self {
+        self.suggestions = suggestions;
+        self
     }
 
     pub fn with_report(mut self, mut report: ErrorReport) -> Self {
@@ -272,14 +369,24 @@ impl ControlError {
     }
 
     pub fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
-        let (code, message) = (err.code, err.to_string());
-        Self::raise_with_report(err, code, message, None)
+        let code = err.code;
+        let message = err.to_string();
+        let suggestions = extract_sql_suggestions(&message);
+        let report = report_from_exn_frame(code, message.clone(), err.frame());
+        let error = Self::new(code, message)
+            .with_suggestions(suggestions)
+            .with_report(report);
+        err.raise(error)
     }
 
     pub(crate) fn from_statement(err: Exn<SqlError>) -> Exn<Self> {
-        let (code, message) = (err.code, err.to_string());
+        let code = err.code;
+        let message = err.to_string();
+        let suggestions = extract_sql_suggestions(&message);
         let report = report_from_exn_frame(code, message.clone(), err.frame());
-        let mut error = Self::new(code, message).with_report(report);
+        let mut error = Self::new(code, message)
+            .with_suggestions(suggestions)
+            .with_report(report);
         error.sql_location = SqlLocation::from_sql(&err).map(Box::new);
         err.raise(error)
     }
@@ -345,3 +452,18 @@ impl fmt::Display for ControlError {
 }
 
 impl std::error::Error for ControlError {}
+
+/// Extracts binder `"Did you mean '<candidate>'?"` suggestions produced by `goose-sql`
+/// into structured `suggestions` at the SQL-to-control boundary without altering `message`.
+fn extract_sql_suggestions(raw: &str) -> Vec<String> {
+    for marker in [". Did you mean '", "; did you mean '", ". did you mean '"] {
+        if let Some((_, rest)) = raw.split_once(marker)
+            && let Some((candidate, _)) = rest.split_once("'?")
+            && !candidate.is_empty()
+            && candidate.len() <= 256
+        {
+            return vec![candidate.to_owned()];
+        }
+    }
+    Vec::new()
+}

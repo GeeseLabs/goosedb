@@ -25,7 +25,6 @@ use super::spawn_checked;
 use crate::ControlError;
 use crate::ControlPlane;
 use crate::JobRecord;
-use crate::JobRequest;
 use crate::JobState;
 use crate::jobs::PageError;
 use crate::jobs::format::Encoder;
@@ -150,6 +149,16 @@ pub(super) fn failed_job_error(job: &JobRecord, default_message: &str) -> Contro
     let message = job.error.as_deref().unwrap_or(default_message);
     let mut err = ControlError::new(code, message);
     err.sql_location = job.sql_location.clone();
+    if let Some(envelope) = &job.error_envelope {
+        if !envelope.suggestions.is_empty() {
+            err.suggestions = envelope.suggestions.clone();
+        }
+        if !job.recovered_interrupted
+            && let Some(hint) = &envelope.hint
+        {
+            err.hint = Some(hint.clone());
+        }
+    }
     if job.error_detail.is_some() || job.recovered_interrupted {
         let mut report = job
             .error_detail
@@ -392,43 +401,21 @@ pub(super) async fn route(
     if path.is_empty() {
         match req.method.as_str() {
             "POST" => {
-                let wire = match serde_json::from_slice::<crate::jobs::JobEnvelope>(&req.body) {
-                    Ok(wire) => wire,
-                    Err(e) => return error(400, format!("Invalid job request: {e}")),
-                };
-                let mut q = match JobRequest::try_from(wire) {
-                    Ok(q) => q,
+                let (q, options) = match query::parse_submission(req, control, tenant.clone()) {
+                    Ok(parsed) => parsed,
                     Err(e) => return HttpOut::error(&e),
                 };
-                if let Some(raw_key) = req.headers.get("idempotency-key") {
-                    let key = raw_key.trim();
-                    if key.is_empty() {
-                        return error(400, "Idempotency-Key header must not be empty");
-                    }
-                    if let Some(body_key) = &q.idempotency_key
-                        && body_key != key
-                    {
-                        return error(
-                            400,
-                            "Conflicting Idempotency-Key header and body idempotency_key",
-                        );
-                    }
-                    q.idempotency_key = Some(key.to_owned());
+                if options.dry_run {
+                    return query::run_dry_run(control, q)
+                        .await
+                        .unwrap_or_else(|e| HttpOut::error(&e));
                 }
-                if wrong_coordinator && !q.inputs.is_empty() {
-                    return error(409, "Job inputs belong to another coordinator");
-                }
-                q.limits.timeout_ms =
-                    crate::http_server::request_timeout_ms(req, q.limits.timeout_ms);
-                let wait = q
-                    .wait_ms
-                    .unwrap_or(if q.result_mode.as_deref() == Some("stream_arrow") {
-                        0
-                    } else {
-                        1_000
-                    })
-                    .min(5_000);
-                q.tenant = tenant.clone();
+                let default_wait = if crate::jobs::is_stream_result_mode(q.result_mode.as_deref()) {
+                    0
+                } else {
+                    1_000
+                };
+                let wait = query::effective_wait_ms(q.wait_ms, default_wait, &q, control);
                 let ctrl = control.clone();
                 let mut j = match spawn_checked("Job submission failed", move || {
                     ctrl.jobs.submit(ctrl.clone(), q)

@@ -254,7 +254,9 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         "worker_id": wid,
         "rpc_addr": rpc_addr,
         "cpu_cores": cpu_cores,
-        "memory_budget_bytes": worker_pool_budget
+        "memory_budget_bytes": worker_pool_budget,
+        "protocol_version": goose_control::WORKER_PROTOCOL_VERSION,
+        "engine_version": goose_control::ENGINE_VERSION
     });
     let reg_url = format!(
         "{}/api/v1/internal/worker/register",

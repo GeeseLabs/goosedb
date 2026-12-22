@@ -12,11 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use fastant::Instant;
-use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
@@ -27,18 +25,19 @@ use super::request_timeout_ms;
 use super::spawn_checked;
 use crate::ControlError;
 use crate::ControlPlane;
-use crate::JobLimits;
 use crate::JobRecord;
 use crate::JobRequest;
 use crate::JobState;
 use crate::catalog::sql_type;
 use crate::jobs::PageError;
+use crate::jobs::QueryInclude;
+use crate::jobs::SubmissionOptions;
 use crate::jobs::format::Format;
 
 pub(super) const PATH: &str = "/api/v1/query";
+pub(super) const MAX_WAIT_MS: u64 = 30_000;
 const DEFAULT_ROWS: usize = 1_000;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
-const MAX_ERROR_BYTES: usize = 1023;
 
 fn page_limit(limit: Option<usize>) -> usize {
     limit
@@ -125,111 +124,22 @@ impl ParsedHttpRequest {
     }
 
     pub(super) fn api_error_with_status(&self, status: u16, err: &ControlError) -> HttpOut {
-        if self.path == PATH {
-            compact_error(status, err)
-        } else {
-            HttpOut::error_with_status(status, err)
-        }
+        HttpOut::error_with_status(status, err)
     }
 }
 
 pub fn error(err: &ControlError) -> HttpOut {
-    compact_error(err.code.http_status(), err)
+    HttpOut::error(err)
 }
 
-fn compact_error(status: u16, err: &ControlError) -> HttpOut {
-    let code = err.code;
-    let retryable = err.is_retryable();
-    let action = crate::http_protocol::error_next_action(code, retryable);
-    // Keep the diagnostic only. Cause frames contain internal source locations.
-    let message = crate::http_protocol::sanitize_http_error_message(code, &err.message);
-    let line = message
-        .lines()
-        .next()
-        .filter(|s| !s.contains(".rs:"))
-        .unwrap_or(code.as_str());
-    let (message, hint) = line.split_once(". Did you mean '").unwrap_or((line, ""));
-    let hint = hint.split_once("'?").map(|(name, _)| name);
-    let message = message.split(" in scope [").next().unwrap_or(message);
-    let mut detail = json!({
-        "code": code.as_str(),
-        "retryable": retryable, "next_action": action
-    });
-    if status == 409 {
-        detail["reason"] = json!(crate::http_protocol::conflict_reason(err));
-    }
-    if let Some(site) = &err.sql_location {
-        detail["location"] = json!(site.primary);
-    }
-    if let Some(name) = hint.filter(|s| s.len() <= 256 && json!(s).to_string().len() <= 512) {
-        detail["suggestions"] = json!([name]);
-    }
-    // Bound the wire representation, including JSON escaping and optional fields.
-    let mut message = &message[..message.floor_char_boundary(MAX_ERROR_BYTES)];
-    let response = loop {
-        detail["message"] = json!(message);
-        let response = HttpOut::json(status, &json!({"error": detail}));
-        if response.body.len() <= MAX_ERROR_BYTES {
-            break response;
-        }
-        message = &message[..message.floor_char_boundary(message.len() / 2)];
-    };
-    if status == 429 {
-        response.with_header("Retry-After", "1")
-    } else {
-        response
-    }
-}
-
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum Include {
-    Plan,
-    Profile,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QueryRequest {
-    sql: String,
-    #[serde(default)]
-    dry_run: bool,
-    #[serde(default)]
-    params: BTreeMap<String, Value>,
-    workspace: Option<Box<serde_json::value::RawValue>>,
-    #[serde(default)]
-    limits: JobLimits,
-    wait_ms: Option<u64>,
-    max_rows: Option<usize>,
-    #[serde(default)]
-    include: Vec<Include>,
-}
-
-pub(super) async fn run(
+pub(super) fn parse_submission(
     req: &ParsedHttpRequest,
     control: &ControlPlane,
-    started: Instant,
-) -> HttpOut {
-    execute(req, control, started)
-        .await
-        .unwrap_or_else(|e| error(&e))
-}
-
-async fn execute(
-    req: &ParsedHttpRequest,
-    control: &ControlPlane,
-    started: Instant,
-) -> exn::Result<HttpOut, ControlError> {
-    let options: QueryRequest = serde_json::from_slice(&req.body)
+    tenant: goose_ir::TenantTag,
+) -> exn::Result<(JobRequest, SubmissionOptions), ControlError> {
+    let wire: crate::jobs::JobEnvelope = serde_json::from_slice(&req.body)
         .map_err(|e| ControlError::invalid_request(format!("Invalid query request: {e}")))?;
-    let limit = page_limit(options.max_rows);
-    let mut request = JobRequest {
-        sql: options.sql,
-        params: options.params,
-        limits: options.limits,
-        ..Default::default()
-    }
-    .with_remote_workspace(options.workspace)?;
+    let (mut request, options) = wire.into_request()?;
     if let Some(raw_key) = req.headers.get("idempotency-key") {
         let key = raw_key.trim();
         if key.is_empty() {
@@ -237,66 +147,127 @@ async fn execute(
                 "Idempotency-Key header must not be empty"
             ));
         }
+        if let Some(body_key) = &request.idempotency_key
+            && body_key != key
+        {
+            exn::bail!(ControlError::invalid_request(
+                "Conflicting Idempotency-Key header and body idempotency_key"
+            ));
+        }
         request.idempotency_key = Some(key.to_owned());
     }
-    request.limits.timeout_ms = request_timeout_ms(req, request.limits.timeout_ms);
-    let ctrl = control.clone();
-    if options.dry_run {
-        return spawn_checked("Query planning failed", move || {
-            let preview = ctrl.jobs.dry_run(&ctrl, request)?;
-            let schema: Vec<_> = crate::catalog::schema_to_field_dtos(&preview.schema)
-                .iter()
-                .map(|field| json!({"name": field.name, "type": sql_type(&field.data_type)}))
-                .collect();
-            let build = |summary: &str| {
-                HttpOut::json(
-                    200,
-                    &json!({
-                        "dry_run": true, "schema": schema, "read_only": preview.read_only,
-                        "estimated_scan_bytes": preview.bytes, "estimated_rows": preview.rows,
-                        "plan_summary": summary
-                    }),
-                )
-            };
-            let response = build(&preview.summary);
-            if response.body.len() <= MAX_PAGE_BYTES {
-                return Ok(response);
-            }
-            let empty = build("");
-            if empty.body.len() > MAX_PAGE_BYTES {
-                exn::bail!(ControlError::invalid_sql(
-                    "Query schema exceeds the page limit"
-                ));
-            }
-            let mut lo = 0usize;
-            let mut hi = preview.summary.len();
-            let mut best = empty;
-            while lo < hi {
-                let mid = preview
-                    .summary
-                    .floor_char_boundary(lo + (hi - lo).div_ceil(2));
-                if mid == lo {
-                    break;
-                }
-                let candidate = build(preview.summary[..mid].trim_end());
-                if candidate.body.len() <= MAX_PAGE_BYTES {
-                    best = candidate;
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            Ok(best)
-        })
-        .await;
+    let wrong_coordinator = req
+        .headers
+        .get("x-goose-coordinator-id")
+        .is_some_and(|scope| !control.jobs.in_scope(scope));
+    if wrong_coordinator && !request.inputs.is_empty() {
+        exn::bail!(ControlError::conflict(
+            "Job inputs belong to another coordinator"
+        ));
     }
-    let wait_ms = request
+    request.limits.timeout_ms = request_timeout_ms(req, request.limits.timeout_ms);
+    request.tenant = tenant;
+    Ok((request, options))
+}
+
+pub(super) fn effective_wait_ms(
+    requested: Option<u64>,
+    default_ms: u64,
+    request: &JobRequest,
+    control: &ControlPlane,
+) -> u64 {
+    request
         .limits
         .timeout_ms
         .into_iter()
         .chain(control.jobs.options.default_timeout_ms)
         .chain(control.principal.quota.max_timeout_ms)
-        .fold(options.wait_ms.unwrap_or(5_000).min(30_000), u64::min);
+        .fold(requested.unwrap_or(default_ms).min(MAX_WAIT_MS), u64::min)
+}
+
+pub(super) async fn run_dry_run(
+    control: &ControlPlane,
+    request: JobRequest,
+) -> exn::Result<HttpOut, ControlError> {
+    let ctrl = control.clone();
+    spawn_checked("Query planning failed", move || {
+        let preview = ctrl.jobs.dry_run(&ctrl, request)?;
+        let schema: Vec<_> = crate::catalog::schema_to_field_dtos(&preview.schema)
+            .iter()
+            .map(|field| json!({"name": field.name, "type": sql_type(&field.data_type)}))
+            .collect();
+        let build = |summary: &str| {
+            HttpOut::json(
+                200,
+                &json!({
+                    "dry_run": true, "schema": schema, "read_only": preview.read_only,
+                    "estimated_scan_bytes": preview.bytes, "estimated_rows": preview.rows,
+                    "plan_summary": summary
+                }),
+            )
+        };
+        let response = build(&preview.summary);
+        if response.body.len() <= MAX_PAGE_BYTES {
+            return Ok(response);
+        }
+        let empty = build("");
+        if empty.body.len() > MAX_PAGE_BYTES {
+            exn::bail!(ControlError::invalid_sql(
+                "Query schema exceeds the page limit"
+            ));
+        }
+        let mut lo = 0usize;
+        let mut hi = preview.summary.len();
+        let mut best = empty;
+        while lo < hi {
+            let mid = preview
+                .summary
+                .floor_char_boundary(lo + (hi - lo).div_ceil(2));
+            if mid == lo {
+                break;
+            }
+            let candidate = build(preview.summary[..mid].trim_end());
+            if candidate.body.len() <= MAX_PAGE_BYTES {
+                best = candidate;
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Ok(best)
+    })
+    .await
+}
+
+pub(super) async fn run(
+    req: &ParsedHttpRequest,
+    control: &ControlPlane,
+    tenant: goose_ir::TenantTag,
+    started: Instant,
+) -> HttpOut {
+    execute(req, control, tenant, started)
+        .await
+        .unwrap_or_else(|e| error(&e))
+}
+
+async fn execute(
+    req: &ParsedHttpRequest,
+    control: &ControlPlane,
+    tenant: goose_ir::TenantTag,
+    started: Instant,
+) -> exn::Result<HttpOut, ControlError> {
+    let (request, options) = parse_submission(req, control, tenant)?;
+    if crate::jobs::is_stream_result_mode(request.result_mode.as_deref()) {
+        exn::bail!(ControlError::invalid_request(
+            "Streaming result_mode is only supported on POST /api/v1/jobs"
+        ));
+    }
+    let limit = page_limit(options.max_rows);
+    if options.dry_run {
+        return run_dry_run(control, request).await;
+    }
+    let wait_ms = effective_wait_ms(request.wait_ms, 5_000, &request, control);
+    let ctrl = control.clone();
     let mut job = spawn_checked("Query submission failed", move || {
         ctrl.jobs.submit(ctrl.clone(), request)
     })
@@ -333,10 +304,10 @@ async fn execute(
             "rows": [], "truncated": false,
             "next": results_link(&ctrl, &job.job_id, job.total_rows, limit)
         });
-        if options.include.contains(&Include::Plan) {
+        if options.include.contains(&QueryInclude::Plan) {
             body["plan"] = json!(job.physical_plan);
         }
-        if options.include.contains(&Include::Profile) {
+        if options.include.contains(&QueryInclude::Profile) {
             body["profile"] = json!(job.profile);
         }
         // Reserve the largest possible continuation URL and always make progress on a wide row.

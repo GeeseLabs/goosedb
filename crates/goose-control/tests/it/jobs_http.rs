@@ -533,6 +533,8 @@ async fn result_formats_and_workspace_bound_retries() {
             "error": {
                 "code": "invalid_sql",
                 "message": "Invalid SQL statement at Line: 1, Column: 1",
+                "span": {"start": 0, "end": 6},
+                "hint": "Check the request and SQL before resubmitting.",
                 "retryable": false,
                 "next_action": "Check the request and SQL before resubmitting.",
                 "detail": {
@@ -1104,7 +1106,7 @@ async fn live_cursor_formats_empty_results_and_preflight_errors() {
     assert_eq!(status, 400);
     assert_eq!(
         err["error"]["message"],
-        "stream_arrow requires a single read-only statement"
+        "stream result_mode requires a single read-only statement"
     );
     server.stop().await;
 }
@@ -3286,11 +3288,7 @@ async fn sql_views_managed_origin() {
                 Some(json!({"sql":"SELECT 1","write_origin":origin})),
             )
             .await;
-            assert_eq!(
-                status,
-                if path.ends_with("query") { 400 } else { 403 },
-                "{page}"
-            );
+            assert_eq!(status, 403, "{page}");
         }
     }
     assert_eq!(

@@ -486,6 +486,10 @@ struct RegisterWorkerRequest {
     cpu_cores: usize,
     #[serde(default)]
     memory_budget_bytes: Option<u64>,
+    #[serde(default)]
+    protocol_version: Option<u32>,
+    #[serde(default)]
+    engine_version: Option<String>,
 }
 
 fn default_cores() -> usize {
@@ -867,7 +871,7 @@ async fn route_authorized_request(
             crate::notebooks::route(&req, local, &scoped).await
         }
         _ if validate_workspace => jobs::validate_workspace(&req, &request_control()),
-        _ if query_route => query::run(&req, &request_control(), started).await,
+        _ if query_route => query::run(&req, &request_control(), tenant.clone(), started).await,
         _ if job_route => {
             let scoped = request_control();
             let mut response = jobs::route(
@@ -934,6 +938,19 @@ async fn route_authorized_request(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
+            if let Err(err) = crate::cluster::validate_worker_version(
+                parsed.protocol_version,
+                parsed.engine_version.as_deref(),
+            ) {
+                let response = HttpOut::error(&err);
+                let log_id = parsed.worker_id;
+                goose_io::execution_log::warning("registration_failed", || {
+                    let id = crate::ClusterState::valid_worker_id(&log_id).then_some(&log_id);
+                    json!({"role":"serve","worker_id":id,"http_status":response.status,
+                        "error_code":err.code.as_str()})
+                });
+                return response;
+            }
             let ctrl = control.clone();
             let worker_id = parsed.worker_id;
             let log_id = worker_id.clone();

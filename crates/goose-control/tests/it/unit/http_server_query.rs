@@ -18,16 +18,17 @@ use serde_json::Value;
 use serde_json::json;
 
 #[test]
-fn compact_error_bounds_escaped_utf8_and_preserves_the_hint() {
+fn unified_error_bounds_escaped_utf8_and_preserves_structured_suggestions() {
     let text = "錯\"\\\t".repeat(384);
     let hint = "値\"".repeat(50);
-    let err = ControlError::invalid_sql(format!("{text}. Did you mean '{hint}'?"));
+    let err = ControlError::invalid_sql(text.clone()).with_suggestions(vec![hint.clone()]);
     let response = error(&err);
     assert!(response.body.len() < 1024);
     let body: Value = serde_json::from_slice(&response.body).unwrap();
     let message = body["error"]["message"].as_str().unwrap();
     assert!(!message.is_empty() && text.starts_with(message));
     assert_eq!(body["error"]["suggestions"], json!([hint]));
+    assert!(body["error"]["hint"].is_string());
 }
 
 #[test]

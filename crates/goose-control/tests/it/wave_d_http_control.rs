@@ -1,0 +1,587 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! HTTP control-plane orthogonalization and v1.0 contract guardrails:
+//! - strict `JobLimits` (`deny_unknown_fields`)
+//! - unified `/api/v1/query` and `/api/v1/jobs` submission schema (`dry_run`, `read_only`,
+//!   `inputs`, `wait_ms`)
+//! - unified structured error envelope across `/query`, `/jobs`, and `JobRecord` with zero `.rs:`
+//!   source leaks
+//! - typed HTTP parameter objects alongside JSON scalar shorthands
+//! - worker registration protocol/engine version verification (HTTP + WebSocket tunnel)
+//! - `result_mode: "stream"` (with `"stream_arrow"` alias) and `Idempotency-Key` header
+//!   canonicalization
+
+use std::time::Duration;
+
+use goose_control::ControlError;
+use goose_control::ControlPlane;
+use goose_control::ENGINE_VERSION;
+use goose_control::WORKER_PROTOCOL_VERSION;
+use goose_control::http_post_json;
+use goose_control::http_protocol::HttpOut;
+use goose_control::http_request;
+use goose_control::worker_channel::WorkerChannelClientMsg;
+use goose_control::worker_channel::WorkerChannelServerMsg;
+use goose_exec::distributed::transport::TUNNEL_FRAME_CONTROL;
+use goose_exec::distributed::transport::decode_tunnel_frame;
+use goose_exec::distributed::transport::encode_tunnel_frame;
+use goose_io::ws::WsMessage;
+use goose_io::ws::connect_websocket;
+use serde_json::Value;
+use serde_json::json;
+
+use crate::common::TestHttpServer;
+
+async fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> (u16, Value) {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let mut all = vec![("Content-Type", "application/json")];
+    all.extend_from_slice(headers);
+    let resp = http_request("POST", url, Some(&bytes), &all).await.unwrap();
+    let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|e| {
+        panic!(
+            "non-JSON body (status {}): {e}: {:?}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        )
+    });
+    (resp.status, parsed)
+}
+
+#[tokio::test]
+async fn job_limits_rejects_unknown_fields_on_both_endpoints() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+
+    for path in ["/api/v1/jobs", "/api/v1/query"] {
+        for bad_limits in [
+            json!({ "timeout": 5000 }),
+            json!({ "mem_limit": 1024 }),
+            json!({ "timeout_ms": 5000, "extra_field": true }),
+        ] {
+            let (status, body) = post_json(
+                &format!("{base}{path}"),
+                &json!({ "sql": "SELECT 1", "limits": bad_limits }),
+                &[],
+            )
+            .await;
+            assert_eq!(status, 400, "{path} {bad_limits}: {body}");
+            assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+            assert_eq!(body["error"]["retryable"], false);
+            assert!(body["error"]["hint"].is_string());
+            assert!(!body.to_string().contains(".rs:"));
+        }
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn unified_submission_schema_parity_across_query_and_jobs() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+
+    // 1. `/api/v1/jobs` supports `dry_run: true` without creating a job.
+    let (status, preview) = post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": "SELECT 42 AS answer", "dry_run": true }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["read_only"], true);
+    assert_eq!(
+        preview["schema"],
+        json!([{ "name": "answer", "type": "BIGINT" }])
+    );
+    assert!(preview.get("job_id").is_none());
+
+    // 2. `/api/v1/query` supports `read_only: true` (blocks writes with 403).
+    let (status, ro_err) = post_json(
+        &format!("{base}/api/v1/query"),
+        &json!({ "sql": "CREATE TABLE blocked_ro (x INT)", "read_only": true }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 403, "{ro_err}");
+    assert_eq!(ro_err["error"]["code"], "access_denied");
+
+    // 3. `/api/v1/query` supports `inputs` referencing an upstream materialized job, and enforces
+    //    coordinator affinity (409) when X-Goose-Coordinator-Id mismatches.
+    let (status, upstream) = post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": "SELECT 7 AS v UNION ALL SELECT 11 AS v", "wait_ms": 5000 }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{upstream}");
+    let upstream_id = upstream["job_id"].as_str().unwrap();
+
+    let (status, wrong_coord) = post_json(
+        &format!("{base}/api/v1/query"),
+        &json!({ "sql": "SELECT SUM(v) FROM cell_a", "inputs": { "cell_a": upstream_id } }),
+        &[("X-Goose-Coordinator-Id", "other-coordinator")],
+    )
+    .await;
+    assert_eq!(status, 409, "{wrong_coord}");
+    assert_eq!(wrong_coord["error"]["reason"], "state_id_mismatch");
+
+    let (status, joined) = post_json(
+        &format!("{base}/api/v1/query"),
+        &json!({ "sql": "SELECT SUM(v) AS total FROM cell_a", "inputs": { "cell_a": upstream_id } }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{joined}");
+    assert_eq!(joined["rows"], json!([[18]]));
+
+    // 4. Streaming result_mode is rejected cleanly on `/api/v1/query`.
+    for mode in ["stream", "stream_arrow"] {
+        let (status, err) = post_json(
+            &format!("{base}/api/v1/query"),
+            &json!({ "sql": "SELECT 1", "result_mode": mode }),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 400, "{mode}: {err}");
+        assert_eq!(err["error"]["code"], "invalid_request");
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn unified_error_envelope_matches_across_query_jobs_and_job_record_without_source_paths() {
+    // 1. Direct ErrorReport carrying internal `.rs:` locations in cause frames must never leak.
+    let mut report = goose_ir::ErrorReport::new(
+        goose_ir::ErrorCode::Internal,
+        "execution failed at crates/goose-exec/src/engine.rs:412",
+    );
+    report.causes.push(goose_ir::ErrorFrame {
+        code: goose_ir::ErrorCode::Internal,
+        message: "inner failure at crates/goose-sql/src/binder.rs:99".into(),
+        location: Some("crates/goose-sql/src/binder.rs:99:12".into()),
+    });
+    let err = ControlError::internal("execution failed at crates/goose-exec/src/engine.rs:412")
+        .with_report(report);
+    let out = HttpOut::error(&err);
+    let text = String::from_utf8(out.body).unwrap();
+    assert!(!text.contains(".rs:"), "source path leaked: {text}");
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        parsed["error"]["detail"]["causes"][0]
+            .get("location")
+            .is_none()
+    );
+
+    // 2. `/api/v1/query` and `/api/v1/jobs` emit identical structured envelope fields (code,
+    //    message, span, hint, suggestions, retryable) for direct 400 submission errors and binder
+    //    failures (where `/jobs` records the same envelope on `JobRecord.error_envelope`).
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+    let (qs_status, qs_body) = post_json(
+        &format!("{base}/api/v1/query"),
+        &json!({ "sql": "SELETC 1" }),
+        &[],
+    )
+    .await;
+    let (js_status, js_body) = post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": "SELETC 1" }),
+        &[],
+    )
+    .await;
+    assert_eq!(qs_status, 400);
+    assert_eq!(js_status, 400);
+    for field in ["code", "message", "span", "hint", "retryable"] {
+        assert_eq!(
+            qs_body["error"][field], js_body["error"][field],
+            "direct 400 mismatch on '{field}': query={qs_body} jobs={js_body}"
+        );
+    }
+
+    let bad_sql = "SELECT latncy_ms FROM (SELECT 1 AS latency_ms) t";
+    let (q_status, q_body) = post_json(
+        &format!("{base}/api/v1/query"),
+        &json!({ "sql": bad_sql }),
+        &[],
+    )
+    .await;
+    let (j_status, j_body) = post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": bad_sql, "wait_ms": 5000 }),
+        &[],
+    )
+    .await;
+    assert_eq!(q_status, 400);
+    assert_eq!(j_status, 200, "{j_body}");
+    assert_eq!(j_body["state"], "FAILED");
+    for field in [
+        "code",
+        "message",
+        "span",
+        "hint",
+        "suggestions",
+        "retryable",
+    ] {
+        assert_eq!(
+            q_body["error"][field], j_body["error_envelope"][field],
+            "envelope mismatch on '{field}': query={q_body} job={j_body}"
+        );
+    }
+    assert_eq!(q_body["error"]["code"], "invalid_sql");
+    assert_eq!(q_body["error"]["span"], json!({ "start": 7, "end": 16 }));
+    assert!(
+        q_body["error"]["suggestions"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("latency_ms")
+    );
+    assert!(!q_body.to_string().contains(".rs:"));
+    assert!(!j_body.to_string().contains(".rs:"));
+
+    // 3. Failed async JobRecord carries the same unified `error_envelope` without `.rs:` paths.
+    let (status, job) = post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": "SELECT 1 / 0", "wait_ms": 5000 }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{job}");
+    assert_eq!(job["state"], "FAILED");
+    assert_eq!(job["error_code"], "division_by_zero");
+    assert_eq!(job["error_envelope"]["code"], "division_by_zero");
+    assert_eq!(job["error_envelope"]["retryable"], false);
+    assert!(job["error_envelope"]["hint"].is_string());
+    assert!(job["error_envelope"]["message"].is_string());
+    assert!(!job.to_string().contains(".rs:"));
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn typed_http_parameters_matrix_valid_and_negative() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+
+    // Valid matrix: scalar shorthands + all explicit typed objects + typed NULL.
+    let sql = "SELECT \
+        $scalar_i AS si, \
+        $b AS b, \
+        $i64 AS i64_v, \
+        $u64 AS u64_v, \
+        $d AS d_v, \
+        $ts AS ts_v, \
+        $tstz AS tstz_v, \
+        $dec AS dec_v, \
+        $dec_bare AS dec_b, \
+        $dbl AS dbl_v, \
+        $bin AS bin_v, \
+        $s AS s_v, \
+        $null_d AS null_d";
+    let params = json!({
+        "scalar_i": 42,
+        "b": { "type": "BOOLEAN", "value": true },
+        "i64": { "type": "INT64", "value": "-9007199254740993" },
+        "u64": { "type": "UINT64", "value": "18446744073709551615" },
+        "d": { "type": "DATE", "value": "2026-02-28" },
+        "ts": { "type": "TIMESTAMP", "value": "2026-02-28T12:34:56.123456" },
+        "tstz": { "type": "TIMESTAMPTZ", "value": "2026-02-28T12:34:56Z" },
+        "dec": { "type": "DECIMAL(10, 2)", "value": "12345.67" },
+        "dec_bare": { "type": "DECIMAL", "value": "-0.005" },
+        "dbl": { "type": "DOUBLE", "value": "Infinity" },
+        "bin": { "type": "BINARY", "value": "0xdeadbeef" },
+        "s": { "type": "STRING", "value": "O'Reilly" },
+        "null_d": { "type": "DATE", "value": null }
+    });
+    let (status, ok_resp) = post_json(
+        &format!("{base}/api/v1/query"),
+        &json!({ "sql": sql, "params": params }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{ok_resp}");
+    let row = &ok_resp["rows"][0];
+    assert_eq!(row[0], 42);
+    assert_eq!(row[1], true);
+    assert_eq!(row[2], "-9007199254740993");
+    assert_eq!(row[3], "18446744073709551615");
+    assert_eq!(row[4], "2026-02-28");
+    assert_eq!(row[7], "12345.67");
+    assert_eq!(row[8], "-0.005");
+    assert_eq!(row[9], "Infinity");
+    assert_eq!(row[10], "deadbeef");
+    assert_eq!(row[11], "O'Reilly");
+    assert!(row[12].is_null());
+
+    // Negative matrix: every malformed typed object, unknown type, overflow, bad date/hex, or
+    // injection attempt must return HTTP 400.
+    let bad_cases = [
+        json!({ "type": "UNKNOWN_TYPE", "value": "1" }),
+        json!({ "type": "UNKNOWN_TYPE", "value": null }),
+        json!({ "type": "DATE" }),
+        json!({ "type": "DATE", "value": "2026-01-01", "extra": 1 }),
+        json!({ "type": 123, "value": "1" }),
+        json!({ "type": "DATE", "value": "2026-02-30" }),
+        json!({ "type": "DATE", "value": "+026-01-01" }),
+        json!({ "type": "DATE", "value": "2026-01-01'; DROP TABLE t; --" }),
+        json!({ "type": "TIME", "value": "25:00:00" }),
+        json!({ "type": "TIMESTAMP", "value": "not-a-timestamp" }),
+        json!({ "type": "TIMESTAMPTZ", "value": "2026-01-01T00:00:00" }),
+        json!({ "type": "DECIMAL(5, 6)", "value": "1.2" }),
+        json!({ "type": "DECIMAL(4, 2)", "value": "123.45" }),
+        json!({ "type": "DECIMAL", "value": "1.2'; SELECT 1" }),
+        json!({ "type": "INT8", "value": "999" }),
+        json!({ "type": "UINT64", "value": "-1" }),
+        json!({ "type": "DOUBLE", "value": "not_a_float" }),
+        json!({ "type": "BINARY", "value": "abc" }),
+        json!({ "type": "BINARY", "value": "zz00" }),
+        json!({ "type": "BOOLEAN", "value": "maybe" }),
+    ];
+    for bad in bad_cases {
+        let (status, err) = post_json(
+            &format!("{base}/api/v1/query"),
+            &json!({ "sql": "SELECT $p", "params": { "p": bad } }),
+            &[],
+        )
+        .await;
+        assert_eq!(status, 400, "expected 400 for {bad}: {err}");
+        assert_eq!(err["error"]["code"], "invalid_request", "{bad}: {err}");
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn worker_registration_enforces_protocol_and_engine_version_over_http_and_tunnel() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+    let reg_url = format!("{base}/api/v1/internal/worker/register");
+
+    // 1. Missing protocol_version or engine_version -> 400.
+    for payload in [
+        json!({ "worker_id": "w-missing-all", "rpc_addr": "127.0.0.1:9", "cpu_cores": 1 }),
+        json!({
+            "worker_id": "w-missing-proto",
+            "rpc_addr": "127.0.0.1:9",
+            "cpu_cores": 1,
+            "engine_version": ENGINE_VERSION
+        }),
+        json!({
+            "worker_id": "w-missing-engine",
+            "rpc_addr": "127.0.0.1:9",
+            "cpu_cores": 1,
+            "protocol_version": WORKER_PROTOCOL_VERSION
+        }),
+    ] {
+        let resp = http_post_json(&reg_url, &payload).await.unwrap();
+        assert_eq!(
+            resp.status,
+            400,
+            "payload={payload}: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+
+    // 2. Mismatched protocol_version or engine_version -> 409 Conflict with clear message.
+    for (payload, expected_needle) in [
+        (
+            json!({
+                "worker_id": "w-bad-proto",
+                "rpc_addr": "127.0.0.1:9",
+                "cpu_cores": 1,
+                "protocol_version": WORKER_PROTOCOL_VERSION + 99,
+                "engine_version": ENGINE_VERSION
+            }),
+            "protocol_version",
+        ),
+        (
+            json!({
+                "worker_id": "w-bad-engine",
+                "rpc_addr": "127.0.0.1:9",
+                "cpu_cores": 1,
+                "protocol_version": WORKER_PROTOCOL_VERSION,
+                "engine_version": "0.0.0-mismatch"
+            }),
+            "engine_version",
+        ),
+    ] {
+        let resp = http_post_json(&reg_url, &payload).await.unwrap();
+        assert_eq!(resp.status, 409, "{}", String::from_utf8_lossy(&resp.body));
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected_needle),
+            "{body}"
+        );
+    }
+
+    // 3. Matching versions succeed for a live worker.
+    let mut worker = crate::common::start_local_worker(1);
+    let ok = http_post_json(
+        &reg_url,
+        &json!({
+            "worker_id": "w-ok",
+            "rpc_addr": worker.addr(),
+            "cpu_cores": 1,
+            "protocol_version": WORKER_PROTOCOL_VERSION,
+            "engine_version": ENGINE_VERSION
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+    worker.stop();
+
+    // 4. WebSocket tunnel Hello rejects mismatched protocol_version and engine_version cleanly.
+    let channel_url = format!("{base}/api/v1/internal/worker/channel");
+    for (proto, engine, expected_needle) in [
+        (
+            Some(WORKER_PROTOCOL_VERSION + 7),
+            Some(ENGINE_VERSION.to_owned()),
+            "protocol_version",
+        ),
+        (
+            Some(WORKER_PROTOCOL_VERSION),
+            Some("9.9.9-bad".to_owned()),
+            "engine_version",
+        ),
+        (None, Some(ENGINE_VERSION.to_owned()), "protocol_version"),
+    ] {
+        let ws = connect_websocket(&channel_url, &[], Duration::from_secs(5))
+            .await
+            .unwrap();
+        let (mut reader, mut writer) = ws.into_split();
+        let hello = serde_json::to_vec(&WorkerChannelClientMsg::Hello {
+            worker_id: "tunnel-bad".into(),
+            instance_id: 1,
+            cpu_cores: 1,
+            slot_capacity: 2,
+            direct_tcp_addr: None,
+            http_addr: None,
+            protocol_version: proto,
+            engine_version: engine,
+        })
+        .unwrap();
+        let frame = encode_tunnel_frame(0, TUNNEL_FRAME_CONTROL, &hello);
+        writer.write_binary(&frame).await.unwrap();
+        let reply = reader.read_message(64 * 1024).await.unwrap();
+        let WsMessage::Binary(raw) = reply else {
+            panic!("expected binary error frame, got {reply:?}");
+        };
+        let (call_id, kind, payload) = decode_tunnel_frame(&raw).unwrap();
+        assert_eq!(call_id, 0);
+        assert_eq!(kind, TUNNEL_FRAME_CONTROL);
+        let msg: WorkerChannelServerMsg = serde_json::from_slice(payload).unwrap();
+        match msg {
+            WorkerChannelServerMsg::Error { message } => {
+                assert!(message.contains(expected_needle), "{message}");
+            }
+            other => panic!("expected Error frame, got {other:?}"),
+        }
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stream_result_mode_and_idempotency_key_header_canonicalization() {
+    let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
+    let base = server.url();
+
+    // 1. Canonical `result_mode: "stream"` streams NDJSON via Accept negotiation.
+    let (status, job) = post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": "SELECT 10 AS x UNION ALL SELECT 20 AS x", "result_mode": "stream" }),
+        &[("Idempotency-Key", "stream-key-1")],
+    )
+    .await;
+    assert!(status == 200 || status == 202, "{job}");
+    let id = job["job_id"].as_str().unwrap();
+
+    // Replay with body alias `idempotency_key` + `"stream_arrow"` alias hits the SAME job
+    // because `"stream"` and `"stream_arrow"` normalize identically.
+    let (replay_status, replay_job) = post_json(
+        &format!("{base}/api/v1/jobs"),
+        &json!({
+            "sql": "SELECT 10 AS x UNION ALL SELECT 20 AS x",
+            "result_mode": "stream_arrow",
+            "idempotency_key": "stream-key-1"
+        }),
+        &[],
+    )
+    .await;
+    assert!(replay_status == 200 || replay_status == 202, "{replay_job}");
+    assert_eq!(replay_job["job_id"], id);
+
+    // Fetch live stream negotiated as NDJSON via Accept header.
+    let stream_resp = http_request(
+        "GET",
+        &format!("{base}/api/v1/jobs/{id}/results?wait_ms=5000"),
+        None,
+        &[("Accept", "application/x-ndjson")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(stream_resp.status, 200);
+    let lines: Vec<Value> = String::from_utf8(stream_resp.body)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines, vec![json!({ "x": 10 }), json!({ "x": 20 })]);
+
+    // 2. Idempotency-Key header + body conflict returns 400 on both `/jobs` and `/query`.
+    for path in ["/api/v1/jobs", "/api/v1/query"] {
+        let (status, err) = post_json(
+            &format!("{base}{path}"),
+            &json!({ "sql": "SELECT 1", "idempotency_key": "body-key" }),
+            &[("Idempotency-Key", "header-key")],
+        )
+        .await;
+        assert_eq!(status, 400, "{path}: {err}");
+        assert_eq!(err["error"]["code"], "invalid_request");
+
+        let (empty_status, empty_err) = post_json(
+            &format!("{base}{path}"),
+            &json!({ "sql": "SELECT 1" }),
+            &[("Idempotency-Key", "   ")],
+        )
+        .await;
+        assert_eq!(empty_status, 400, "{path}: {empty_err}");
+    }
+
+    // 3. `/api/v1/query` accepts both `Idempotency-Key` header and body `idempotency_key` alias.
+    let (s1, r1) = post_json(
+        &format!("{base}/api/v1/query"),
+        &json!({ "sql": "SELECT 99 AS n" }),
+        &[("Idempotency-Key", "query-idem-1")],
+    )
+    .await;
+    assert_eq!(s1, 200, "{r1}");
+    let (s2, r2) = post_json(
+        &format!("{base}/api/v1/query"),
+        &json!({ "sql": "SELECT 99 AS n", "idempotency_key": "query-idem-1" }),
+        &[],
+    )
+    .await;
+    assert_eq!(s2, 200, "{r2}");
+    assert_eq!(r1["job_id"], r2["job_id"]);
+
+    server.stop().await;
+}
