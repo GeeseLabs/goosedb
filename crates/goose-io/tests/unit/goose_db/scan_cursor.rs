@@ -338,3 +338,174 @@ fn filter_column_feeding_projection_or_pushed_aggregate_is_read_once() {
     assert_eq!(rows, expected);
     assert_eq!(src.scan_metrics().bytes_read, filter_only_bytes);
 }
+
+#[test]
+fn multi_page_utf8_dict_scan_shares_dict_arc_across_pages_and_decodes_small_large_dict_and_fsst() {
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_vector::StringViewBuilder;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("shared_dict_pages.goose");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("flag", DataType::Utf8, false),
+        Field::new("big_tag", DataType::Utf8, false),
+        Field::new("comment", DataType::Utf8, false),
+    ]);
+
+    // 20,000 rows in one stripe = 5 pages (4 x 4096 + 3616):
+    // - `flag`: 3 distinct short strings (serialized dict << 4096 B, lock-free local decode)
+    // - `big_tag`: 240 distinct 32-byte strings (serialized dict > 4096 B, decoded_cache path)
+    // - `comment`: unique per-row repetitive phrases (FSST encoding path, lock-free deserialize)
+    let n = 20_000usize;
+    let ids: Vec<i64> = (0..n as i64).collect();
+    let flags_vocab = ["A", "N", "R"];
+    let big_vocab: Vec<String> = (0..240)
+        .map(|k| format!("category_tag_bucket_{k:04}_payload_v1"))
+        .collect();
+
+    let mut flag_b = StringViewBuilder::with_capacity(n);
+    let mut big_b = StringViewBuilder::with_capacity(n);
+    let mut comment_b = StringViewBuilder::with_capacity(n);
+    for i in 0..n {
+        flag_b.append_str(flags_vocab[i % flags_vocab.len()]);
+        big_b.append_str(&big_vocab[i % big_vocab.len()]);
+        comment_b.append_str(&format!(
+            "order delivery note for customer region_{:02} item_{i:06} confirmed",
+            i % 17
+        ));
+    }
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&ids),
+                nulls: None,
+            }),
+            Vector::Flat(flag_b.finish()),
+            Vector::Flat(big_b.finish()),
+            Vector::Flat(comment_b.finish()),
+        ],
+    )
+    .unwrap();
+    let opts = GooseWriteOptions {
+        stripe_rows: Some(n),
+        ..GooseWriteOptions::default()
+    };
+    GooseFile::write_batches(&path, &schema, &[batch], opts, SinkWriteMode::Overwrite).unwrap();
+
+    let db =
+        GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
+    let drain_batches = |src: &dyn TableSource, filters: &[goose_ir::Expr]| -> Vec<RowVector> {
+        let (morsels, _) = src.plan_morsels(None, filters, 4096).unwrap();
+        let mut out = Vec::new();
+        for m in &morsels {
+            let mut cur = src
+                .open_morsel_cursor(m, 4096, usize::MAX)
+                .unwrap()
+                .unwrap();
+            loop {
+                match cur.poll_next_batch().unwrap() {
+                    MorselPoll::Batch(b) => out.push(b),
+                    MorselPoll::PendingIo { .. } => panic!("local scan must not pend"),
+                    MorselPoll::Done => break,
+                }
+            }
+        }
+        out
+    };
+
+    // 1. Unfiltered multi-page scan: every page shares the exact same Arc<FlatVector> per dict col.
+    let src = db.open_table("t");
+    let batches = drain_batches(&src, &[]);
+    assert!(batches.len() >= 4, "expected multi-page scan batches");
+    let mut first_flag_arc: Option<Arc<FlatVector>> = None;
+    let mut first_big_arc: Option<Arc<FlatVector>> = None;
+    let mut seen_rows = 0usize;
+    for b in &batches {
+        let Vector::Dictionary(d_flag) = &b.columns[1] else {
+            panic!("expected DictionaryVector for small Utf8 dict column `flag`");
+        };
+        let Vector::Dictionary(d_big) = &b.columns[2] else {
+            panic!("expected DictionaryVector for large Utf8 dict column `big_tag`");
+        };
+        match &first_flag_arc {
+            Some(prev) => assert!(
+                Arc::ptr_eq(prev, &d_flag.values),
+                "flag pages within a stripe must share one Arc<FlatVector>"
+            ),
+            None => first_flag_arc = Some(Arc::clone(&d_flag.values)),
+        }
+        match &first_big_arc {
+            Some(prev) => assert!(
+                Arc::ptr_eq(prev, &d_big.values),
+                "big_tag pages within a stripe must share one Arc<FlatVector>"
+            ),
+            None => first_big_arc = Some(Arc::clone(&d_big.values)),
+        }
+        for r in 0..b.num_rows {
+            let idx = seen_rows + r;
+            assert_eq!(b.columns[0].get_scalar(r), ScalarValue::Int64(idx as i64));
+            assert_eq!(
+                b.columns[1].get_scalar(r),
+                ScalarValue::Utf8(flags_vocab[idx % flags_vocab.len()].into())
+            );
+            assert_eq!(
+                b.columns[2].get_scalar(r),
+                ScalarValue::Utf8(big_vocab[idx % big_vocab.len()].clone())
+            );
+            assert_eq!(
+                b.columns[3].get_scalar(r),
+                ScalarValue::Utf8(format!(
+                    "order delivery note for customer region_{:02} item_{idx:06} confirmed",
+                    idx % 17
+                ))
+            );
+        }
+        seen_rows += b.num_rows;
+    }
+    assert_eq!(seen_rows, n);
+
+    // 2. Filtered scan on `flag` (filter-stage eval_v2_page_predicates) preserves shared Arc across
+    //    pages and decodes exact rows on both small dict, large dict, and FSST columns.
+    let src2 = db.open_table("t");
+    let filtered = drain_batches(&src2, &[col("flag").eq(lit("R"))]);
+    assert!(filtered.len() >= 4, "expected multi-page filtered batches");
+    let mut filter_flag_arc: Option<Arc<FlatVector>> = None;
+    let mut filter_big_arc: Option<Arc<FlatVector>> = None;
+    let mut filtered_rows = 0usize;
+    for b in &filtered {
+        if let Vector::Dictionary(d_flag) = &b.columns[1] {
+            match &filter_flag_arc {
+                Some(prev) => assert!(Arc::ptr_eq(prev, &d_flag.values)),
+                None => filter_flag_arc = Some(Arc::clone(&d_flag.values)),
+            }
+        }
+        if let Vector::Dictionary(d_big) = &b.columns[2] {
+            match &filter_big_arc {
+                Some(prev) => assert!(Arc::ptr_eq(prev, &d_big.values)),
+                None => filter_big_arc = Some(Arc::clone(&d_big.values)),
+            }
+        }
+        for r in 0..b.num_rows {
+            if b.selection.as_ref().is_some_and(|s| !s.is_selected(r)) {
+                continue;
+            }
+            let ScalarValue::Int64(id) = b.columns[0].get_scalar(r) else {
+                panic!("expected Int64 id");
+            };
+            let idx = id as usize;
+            assert_eq!(idx % 3, 2);
+            assert_eq!(b.columns[1].get_scalar(r), ScalarValue::Utf8("R".into()));
+            assert_eq!(
+                b.columns[2].get_scalar(r),
+                ScalarValue::Utf8(big_vocab[idx % big_vocab.len()].clone())
+            );
+            filtered_rows += 1;
+        }
+    }
+    assert_eq!(filtered_rows, (0..n).filter(|i| i % 3 == 2).count());
+    assert!(filter_flag_arc.is_some());
+    assert!(filter_big_arc.is_some());
+}

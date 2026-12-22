@@ -46,6 +46,7 @@ use super::catalog::MergedColumnSummary;
 use super::fsst::FsstTable;
 use super::paged::PageDecodeScratch;
 use super::paged::PageIndex;
+use super::paged::SharedDict;
 use super::paged::V2StripeDecomp;
 use super::root::LocationReader;
 use super::write::GooseWriteOptions;
@@ -245,7 +246,7 @@ pub struct GooseTableSource {
 /// split stripe reads and decodes its metadata exactly once.
 pub struct SharedColMeta {
     pub(super) index: PageIndex,
-    pub dict: Option<goose_vector::Vector>,
+    pub dict: Option<SharedDict>,
     pub(super) fsst: Option<Arc<FsstTable>>,
     pub(super) raw_zdict: Option<Bytes>,
     pub(super) narrow_decimal_i64: bool,

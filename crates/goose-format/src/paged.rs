@@ -46,6 +46,7 @@ pub use self::decode::decode_v2_page_selected;
 pub use self::decode::decode_v2_sub_blocks;
 pub use self::decode::eval_v2_page_predicates;
 pub use self::decode::precompute_dict_pred_mask;
+pub use self::decode_bytes::SharedDict;
 pub use self::decode_bytes::decode_dict_vector;
 pub use self::decode_bytes::decode_v2_plain_bytes_owned;
 pub use self::encode::write_paged_column;

@@ -46,6 +46,7 @@ use super::bitpack::unpack_bits_with;
 use super::bitpack::unpack_u64_lanes;
 use super::bitpack::unpack_u64_selected;
 use super::bitpack::zigzag_decode;
+use super::decode_bytes::SharedDict;
 use super::decode_bytes::decode_dict_codes;
 use super::decode_bytes::decode_dict_codes_selected;
 use super::decode_bytes::decode_plain_bytes_selected_to_vector;
@@ -739,7 +740,7 @@ fn decode_v2_page_inner(
     entry: &PageEntry,
     field: &Field,
     narrow_decimal_i64: bool,
-    dict: Option<&Vector>,
+    dict: Option<&SharedDict>,
     fsst: Option<&FsstTable>,
     active_rows: Option<&[u32]>,
     scratch: &mut PageDecodeScratch,
@@ -914,7 +915,7 @@ pub fn decode_v2_page(
     entry: &PageEntry,
     field: &Field,
     narrow_decimal_i64: bool,
-    dict: Option<&Vector>,
+    dict: Option<&SharedDict>,
     fsst: Option<&FsstTable>,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
@@ -967,7 +968,7 @@ pub fn decode_v2_page_selected(
     entry: &PageEntry,
     field: &Field,
     narrow_decimal_i64: bool,
-    dict: Option<&Vector>,
+    dict: Option<&SharedDict>,
     fsst: Option<&FsstTable>,
     active_rows: &[u32],
     scratch: &mut PageDecodeScratch,
@@ -1007,7 +1008,7 @@ pub fn eval_v2_page_predicates(
     entry: &PageEntry,
     field: &Field,
     narrow_decimal_i64: bool,
-    dict: Option<&Vector>,
+    dict: Option<&SharedDict>,
     dict_match_mask: Option<&[bool]>,
     fsst: Option<&FsstTable>,
     preds: &[EarlyPredicate],

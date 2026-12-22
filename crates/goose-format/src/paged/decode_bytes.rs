@@ -826,34 +826,90 @@ pub fn decode_plain_bytes_selected_to_vector(
     ))
 }
 
+/// Decoded stripe-level dictionary paired with a single shared `Arc<FlatVector>` for
+/// dictionary-encoded `Utf8` pages and its precomputed allocation size.
+///
+/// Sharing one `Arc<FlatVector>` across every page of a stripe avoids per-page `Arc::new` +
+/// `FlatVector::clone` allocations and keeps downstream `Arc::ptr_eq(&dict.values, ...)`
+/// dictionary fast paths hot across pages.
+#[derive(Clone, Debug)]
+pub struct SharedDict {
+    vector: Vector,
+    utf8_values: Option<Arc<FlatVector>>,
+    alloc_bytes: usize,
+}
+
+impl SharedDict {
+    pub fn from_vector(vector: Vector) -> Self {
+        let (utf8_values, alloc_bytes) = match &vector {
+            // Preserve DictionaryVector for Utf8 (avoids StringView/slab copies and enables
+            // dictionary-pair grouping in HashAggExec). Materialize Decimal128 to flat so
+            // fused_decimal and vectorized decimal arithmetic kernels stay on their dense fast
+            // path.
+            Vector::Flat(flat @ FlatVector::Utf8 { .. }) => {
+                let mut bytes = 0usize;
+                vector.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
+                (Some(Arc::new(flat.clone())), bytes)
+            }
+            _ => (None, 0),
+        };
+        Self {
+            vector,
+            utf8_values,
+            alloc_bytes,
+        }
+    }
+
+    #[inline]
+    pub fn vector(&self) -> &Vector {
+        &self.vector
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.vector.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.vector.is_empty()
+    }
+
+    #[inline]
+    pub fn data_type(&self) -> DataType {
+        self.vector.data_type()
+    }
+
+    #[inline]
+    pub fn utf8_values(&self) -> Option<&Arc<FlatVector>> {
+        self.utf8_values.as_ref()
+    }
+}
+
 /// Decodes an uncompressed Goose v2 page directly into a `goose_vector::Vector`.
 pub fn materialize_dict_vector(
-    dict_vec: &Vector,
+    dict: &SharedDict,
     indices: AlignedBuffer<u32>,
     nulls: Option<Bitmap>,
 ) -> Vector {
     let nulls = nulls.filter(|bits| !bits.all_set());
-    let flat_width = match dict_vec {
-        // Preserve DictionaryVector for Utf8 (avoids StringView/slab copies and enables
-        // dictionary-pair grouping in HashAggExec). Materialize Decimal128 to flat so
-        // fused_decimal and vectorized decimal arithmetic kernels stay on their dense fast path.
-        Vector::Flat(FlatVector::Utf8 { .. }) => std::mem::size_of::<goose_vector::StringView>(),
-        _ => 0,
-    };
-    if flat_width > 0
-        && dict_vec.len() < indices.len()
-        && let Vector::Flat(flat_vals) = dict_vec
+    if let Some(shared_utf8) = &dict.utf8_values
+        && dict.len() < indices.len()
     {
-        let mut bytes = indices.len().saturating_mul(std::mem::size_of::<u32>());
-        dict_vec.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
+        let flat_width = std::mem::size_of::<goose_vector::StringView>();
+        let bytes = indices
+            .len()
+            .saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(dict.alloc_bytes);
         if bytes <= indices.len().saturating_mul(flat_width) {
             return Vector::Dictionary(DictionaryVector {
                 indices,
-                values: Arc::new(flat_vals.clone()),
+                values: Arc::clone(shared_utf8),
                 nulls,
             });
         }
     }
+    let dict_vec = dict.vector();
     #[inline(always)]
     fn gather_flat<T: Copy + Default + Send + Sync + 'static>(
         d: &[T],

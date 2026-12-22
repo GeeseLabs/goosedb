@@ -42,6 +42,8 @@ use crate::goose_db::fsst::FsstTable;
 use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::PagedColumnMeta;
 #[cfg(feature = "test-utils")]
+use crate::goose_db::paged::SharedDict;
+#[cfg(feature = "test-utils")]
 use crate::goose_db::paged::decode_dict_vector;
 use crate::goose_db::skip_index::predicates_reject_nulls;
 use crate::goose_db::stripe;
@@ -375,7 +377,11 @@ impl GooseTableSource {
                 let index =
                     PageIndex::decode(raw_idx[i].as_ref().unwrap(), p.page_count, p.data_len)?;
                 let dict = match &raw_dict[i] {
-                    Some(b) => Some(decode_dict_vector(b, &field.data_type, narrow_dec)?),
+                    Some(b) => Some(SharedDict::from_vector(decode_dict_vector(
+                        b,
+                        &field.data_type,
+                        narrow_dec,
+                    )?)),
                     None => None,
                 };
                 let fsst = match &raw_fsst[i] {

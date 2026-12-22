@@ -25,6 +25,7 @@ mod tests {
     use goose_format::paged::PageEncoding;
     use goose_format::paged::PageEntry;
     use goose_format::paged::PageIndex;
+    use goose_format::paged::SharedDict;
     use goose_format::paged::V2_PAGE_ROWS;
     use goose_format::paged::V2PageDecompressor;
     use goose_format::paged::V2StripeDecomp;
@@ -109,7 +110,7 @@ mod tests {
         /// Every row, decoded page by page.
         fn rows(&self) -> Vec<Vec<u8>> {
             let field = Field::new("s", self.data_type.clone(), false);
-            let dict = self.dict();
+            let dict = self.dict().map(SharedDict::from_vector);
             let fsst = self.fsst();
             let mut scratch = PageDecodeScratch::new();
             let mut rows = Vec::new();
