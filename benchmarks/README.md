@@ -42,7 +42,17 @@ All single-node and distributed worker tiers use uniform AWS `m8gd` instances (G
   6. `Disk / S3 Read` (GiB)
   7. `On-Demand Cost ($ / Full Suite)` = `(Total Wall / 3600) * Tier Hourly On-Demand Rate`
 
-## 5. Quick Start
+## 5. Flock Dogfooding Surfaces & Health Gate
+
+Every benchmark run exercises the real GooseDB product stack end-to-end:
+
+1. **Declarative Workspaces (`benchmarks/workspaces/*.Goosefile.toml`)**: `tpcds_sf1000.Goosefile.toml`, `tpch_sf1000.Goosefile.toml`, `tpch_sf1000_goose.Goosefile.toml`, and `clickbench.Goosefile.toml` resolve `${GOOSE_BENCH_DATA_URI}` for local NVMe or S3 (`aws_chain`) and run `goose workspace check -w <Goosefile.toml>` before execution.
+2. **Official Flock Client (`pygoose.RemoteSession`)**: `distributed_flock.py` submits queries via `pygoose.RemoteSession` (with `token`, `workspace`, and per-client `tenant_id` in `P5`), runs a one-shot `goose sql --connect` smoke check, and verifies remote uploads via `RemoteSession.register` before timing.
+3. **Standard Lifecycle (`benchmarks/runners/flock_cluster.py`)**: Starts real `goose serve` and `goose worker` processes with zero manual `--memory-limit` / `--threads` flags, verifies `/healthz` + `GET /api/v1/cluster` (`memory_budget_bytes` within `78%–82%` of usable RAM), shuts down cleanly with `SIGTERM`, and asserts `0` orphan spill files under NVMe scratch directories.
+4. **`S-64-Flock` Control Arm**: Runs TPC-H 22Q / ClickBench 43Q through local `goose serve` + `RemoteSession` and verifies control-plane overhead `<= 3%` relative to embedded `S-64`.
+5. **Observability `/metrics` & Health Gate**: Scrapes `GET /metrics` before/after each suite, verifies core metrics referenced by `deploy/observability/{grafana-dashboard.json,prometheus-alerts.yaml}`, and outputs a structured `dogfooding_health_gate` verdict (`0` HTTP 5xx, `0` worker disconnects, `0` orphan spill files, `78%–82%` worker memory budget, `<= 3%` `S-64-Flock` overhead).
+
+## 6. Quick Start
 
 ```bash
 # Verify harness tests offline (no cloud resources required)
@@ -52,7 +62,16 @@ python3 -m unittest discover -s benchmarks/tests -v
 python3 benchmarks/runners/single_node.py \
   --tier S-32 --profile P1 --suite tpch --scale 1000 \
   --data-dir /mnt/nvme/data/tpch-sf1000 --scratch-dir /mnt/nvme/scratch \
+  --goose-bin /usr/local/bin/goose \
   --engines goose,duckdb --out results/s32-tpch-sf1000-p1.json
+
+# S-64-Flock control arm verifying <= 3% control-plane overhead vs embedded S-64
+python3 benchmarks/runners/single_node.py \
+  --tier S-64 --profile S64-Flock --suite tpch --scale 1000 \
+  --data-dir /mnt/nvme/data/tpch-sf1000 --scratch-dir /mnt/nvme/scratch \
+  --goose-bin /usr/local/bin/goose \
+  --embedded-baseline results/s64-tpch-sf1000-p2.json \
+  --out results/s64-flock-tpch-sf1000.json
 
 # Distributed Flock P3 Cold-S3-Direct on D-128 (c8g.xlarge coordinator at 10.0.0.10:8080)
 export GOOSE_BENCH_S3_BUCKET="your-benchmark-bucket"
@@ -60,6 +79,7 @@ python3 benchmarks/runners/distributed_flock.py \
   --tier D-128 --profile P3 --suite tpcds --scale 1000 \
   --origin http://10.0.0.10:8080 \
   --s3-uri "s3://${GOOSE_BENCH_S3_BUCKET}/datasets/sf1000/tpcds" \
+  --goose-bin /usr/local/bin/goose \
   --out results/d128-tpcds-sf1000-p3.json
 
 # Provision AWS us-east-1 m8gd tier with BandwidthWeighting=network-1, RAID-0 XFS, and strict TTL cleanup

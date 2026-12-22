@@ -17,7 +17,10 @@
 from __future__ import annotations
 
 import base64
+import subprocess
+import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -34,6 +37,11 @@ from benchmarks.datasets.tpcds_ds39_split import (
     rollup_ds39_results,
     split_sql_statements,
 )
+from benchmarks.datasets.workspaces import (
+    materialize_and_check_workspace,
+    render_workspace_toml,
+    workspace_template_path,
+)
 from benchmarks.profiles.cache import evict_and_verify_cold_by_path
 from benchmarks.profiles.metrics import (
     compute_suite_scorecard,
@@ -41,10 +49,36 @@ from benchmarks.profiles.metrics import (
     load_profiles_config,
     render_scorecard_markdown,
 )
-from benchmarks.profiles.telemetry import extract_profile_io_and_spill
+from benchmarks.profiles.telemetry import (
+    CORE_OBSERVABILITY_METRICS,
+    evaluate_dogfooding_health_gate,
+    extract_profile_io_and_spill,
+    load_observability_metric_names,
+    parse_prometheus_metrics,
+    summarize_metrics_delta,
+    verify_observability_metrics,
+)
 from benchmarks.runners.cloud_provisioner import build_nvme_raid0_userdata, build_tier_launch_plan
-from benchmarks.runners.distributed_flock import build_distributed_goosefile, build_job_payload
-from benchmarks.runners.single_node import aggregate_cold_samples, build_local_goosefile
+from benchmarks.runners.distributed_flock import (
+    build_distributed_goosefile,
+    build_job_payload,
+    run_cli_connect_smoke,
+    run_flock_concurrency,
+    run_remote_upload_smoke,
+    submit_flock_query,
+)
+from benchmarks.runners.flock_cluster import (
+    build_serve_command,
+    build_worker_command,
+    scan_orphan_spill_files,
+    shutdown_and_verify_clean,
+    validate_worker_memory_budgets,
+)
+from benchmarks.runners.single_node import (
+    aggregate_cold_samples,
+    build_local_goosefile,
+    compute_flock_overhead_pct,
+)
 from benchmarks.verify.oracle import (
     has_top_level_order_by,
     normalized_rows_digest,
@@ -285,6 +319,269 @@ class TestPublicBenchmarks(unittest.TestCase):
         self.assertIn("mkfs.xfs", ud)
         with self.assertRaises(ValueError):
             build_nvme_raid0_userdata(999)
+
+    def test_declarative_workspaces_render_local_and_s3_and_check(self) -> None:
+        for suite, fmt, expected_tables in [
+            ("tpcds", "parquet", 24),
+            ("tpch", "parquet", 8),
+            ("tpch", "goose", 8),
+            ("clickbench", "parquet", 1),
+        ]:
+            tpl = workspace_template_path(suite, fmt=fmt)
+            self.assertTrue(tpl.is_file(), f"missing workspace template {tpl}")
+
+            local_toml = render_workspace_toml(suite, "/mnt/nvme/data/test", fmt=fmt)
+            local_doc = tomllib.loads(local_toml)
+            self.assertEqual(local_doc["version"], 1)
+            self.assertEqual(len(local_doc["tables"]), expected_tables)
+            self.assertNotIn("auth", local_doc)
+
+            s3_toml = render_workspace_toml(
+                suite, f"s3://{PLACEHOLDER_BUCKET}/datasets/{suite}", fmt=fmt
+            )
+            s3_doc = tomllib.loads(s3_toml)
+            self.assertEqual(s3_doc["auth"]["bench_s3"]["type"], "aws_chain")
+            self.assertEqual(len(s3_doc["tables"]), expected_tables)
+            for tbl in s3_doc["tables"].values():
+                self.assertEqual(tbl["auth"], "bench_s3")
+                self.assertTrue(tbl["uri"].startswith(f"s3://{PLACEHOLDER_BUCKET}/"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_ws = Path(tmp) / "tpch.Goosefile.toml"
+            fake_proc = subprocess.CompletedProcess(["goose", "workspace", "check"], 0, "OK\n", "")
+            with mock.patch("benchmarks.datasets.workspaces.subprocess.run", return_value=fake_proc) as m_run:
+                ws_path, chk = materialize_and_check_workspace(
+                    "tpch",
+                    "/mnt/nvme/data/tpch-sf1000",
+                    out_ws,
+                    goose_bin="/usr/bin/goose",
+                    require_check=True,
+                )
+            self.assertEqual(ws_path, out_ws)
+            self.assertIsNotNone(chk)
+            m_run.assert_called_once()
+            called_cmd = m_run.call_args.args[0]
+            self.assertEqual(called_cmd[:4], ["/usr/bin/goose", "workspace", "check", "-w"])
+
+    def test_flock_cluster_zero_tuning_commands_budget_validation_and_clean_sigterm(self) -> None:
+        serve_cmd = build_serve_command(
+            "/usr/local/bin/goose",
+            workspace=Path("/mnt/nvme/tpch.Goosefile.toml"),
+            http_addr="0.0.0.0:8080",
+            scratch_dir=Path("/mnt/nvme/scratch"),
+            token="bench-token",
+        )
+        self.assertNotIn("--memory-limit", serve_cmd)
+        self.assertNotIn("--threads", serve_cmd)
+        self.assertIn("--token", serve_cmd)
+        self.assertIn("--workspace", serve_cmd)
+
+        worker_cmd = build_worker_command(
+            "/usr/local/bin/goose",
+            join_url="http://10.0.0.10:8080",
+            scratch_dir=Path("/mnt/nvme/scratch"),
+        )
+        self.assertNotIn("--memory-limit", worker_cmd)
+        self.assertNotIn("--threads", worker_cmd)
+        self.assertIn("--join", worker_cmd)
+
+        host_64g = 64 << 30
+        ok_snap = {
+            "workers": [
+                {"worker_id": "w0", "state": "healthy", "memory_budget_bytes": int(host_64g * 0.80)},
+                {"worker_id": "w1", "state": "healthy", "memory_budget_bytes": int(host_64g * 0.79)},
+            ]
+        }
+        res_ok = validate_worker_memory_budgets(ok_snap, host_64g)
+        self.assertTrue(res_ok["passed"])
+
+        bad_snap = {
+            "workers": [
+                {"worker_id": "w0", "state": "healthy", "memory_budget_bytes": int(host_64g * 0.50)},
+            ]
+        }
+        res_bad = validate_worker_memory_budgets(bad_snap, host_64g)
+        self.assertFalse(res_bad["passed"])
+        self.assertEqual(len(res_bad["violations"]), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp) / "scratch"
+            spill = scratch / "spill"
+            spill.mkdir(parents=True)
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            teardown = shutdown_and_verify_clean([proc], [scratch], sigterm_timeout_s=5.0)
+            self.assertTrue(teardown["all_clean_exit"])
+            self.assertEqual(teardown["orphan_spill_count"], 0)
+
+            orphan = spill / "leftover_01.spill"
+            orphan.write_bytes(b"stale")
+            self.assertEqual(scan_orphan_spill_files([scratch]), [str(orphan)])
+
+    def test_remote_session_client_upload_smoke_and_per_tenant_concurrency(self) -> None:
+        created_tenants: list[str] = []
+        uploaded_names: list[str] = []
+        unregistered_names: list[str] = []
+
+        class _FakeResult:
+            def __init__(self, rows: list[list[object]]) -> None:
+                self._rows = rows
+
+            def fetchall(self) -> list[list[object]]:
+                return self._rows
+
+        class _FakeJob:
+            def __init__(self, job_id: str, rows: list[list[object]]) -> None:
+                self.job_id = job_id
+                self._rows = rows
+                self.wall_ms = 12
+                self.queue_ms = 1
+                self.routing_mode = "distributed_cluster"
+                self.needed_workers = 4
+                self.bytes_scanned = 4096
+                self.profile = {"metrics": {"bytes_scanned": 4096, "spilled_bytes": 0}}
+                self._record = {"total_rows": len(rows), "profile": self.profile}
+
+            def wait(self, timeout: float | None = None) -> "_FakeJob":
+                return self
+
+            def result(self) -> _FakeResult:
+                return _FakeResult(self._rows)
+
+        class _FakeSession:
+            def __init__(self, tenant_id: str | None = None) -> None:
+                self.tenant_id = tenant_id
+                self.submitted_limits: list[dict[str, object]] = []
+
+            def __enter__(self) -> "_FakeSession":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self.close()
+
+            def close(self) -> None:
+                pass
+
+            def register(self, name: str, source: Path) -> None:
+                self.assert_source = Path(source).read_text()
+                uploaded_names.append(name)
+
+            def unregister(self, name: str) -> None:
+                unregistered_names.append(name)
+
+            def sql(self, sql: str) -> _FakeResult:
+                return _FakeResult([[3]])
+
+            def submit(
+                self,
+                sql: str,
+                *,
+                stage_execution_mode: str | None = None,
+                limits: dict[str, object] | None = None,
+            ) -> _FakeJob:
+                self.submitted_limits.append(limits or {})
+                return _FakeJob("job_01", [[42]])
+
+        sess = _FakeSession(tenant_id="bench_primary")
+        res, rows = submit_flock_query(sess, "SELECT 42", fetch_rows=True)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["io_read_bytes"], 4096)
+        self.assertEqual(rows, [[42]])
+        self.assertNotIn("memory_limit", sess.submitted_limits[0])
+
+        smoke = run_remote_upload_smoke(sess)
+        self.assertTrue(smoke["passed"])
+        self.assertEqual(uploaded_names, ["bench_upload_smoke"])
+        self.assertEqual(unregistered_names, ["bench_upload_smoke"])
+
+        fake_cli = subprocess.CompletedProcess(["goose", "sql"], 0, '[{"smoke_ok":1}]\n', "")
+        with mock.patch("benchmarks.runners.distributed_flock.subprocess.run", return_value=fake_cli):
+            cli_res = run_cli_connect_smoke("/usr/bin/goose", "http://127.0.0.1:8080", token="tok")
+        self.assertTrue(cli_res["passed"])
+
+        def _fake_open(origin: str, **kwargs: object) -> _FakeSession:
+            tid = str(kwargs.get("tenant_id"))
+            created_tenants.append(tid)
+            return _FakeSession(tenant_id=tid)
+
+        with mock.patch("benchmarks.runners.distributed_flock.open_remote_session", side_effect=_fake_open):
+            conc = run_flock_concurrency(
+                "http://127.0.0.1:8080",
+                {"Q01": "SELECT 1", "Q02": "SELECT 2"},
+                levels=[4],
+                duration_s=1,
+            )
+        self.assertEqual(conc["4"]["distinct_tenants"], 4)
+        self.assertEqual(len(set(created_tenants)), 4)
+        self.assertGreater(conc["4"]["completed_queries"], 0)
+
+    def test_observability_metrics_and_dogfooding_health_gate(self) -> None:
+        refs = load_observability_metric_names()
+        self.assertIn("goose_healthy_workers", refs["grafana"])
+        self.assertIn("goose_queries_total", refs["grafana"])
+        self.assertIn("goose_draining", refs["alerts"])
+
+        before_lines = [f"{name} 0" for name in sorted(CORE_OBSERVABILITY_METRICS)]
+        before_lines.append("goose_healthy_workers 4")
+        before_text = "\n".join(before_lines) + "\n"
+
+        after_lines = [f"{name} 0" for name in sorted(CORE_OBSERVABILITY_METRICS)]
+        after_lines.extend([
+            "goose_healthy_workers 4",
+            "goose_queries_total 22",
+            "goose_spill_bytes_total 1048576",
+            'goose_tenant_queries_total{tenant="bench_tenant_00"} 11',
+            'goose_tenant_queries_total{tenant="bench_tenant_01"} 11',
+        ])
+        after_text = "\n".join(after_lines) + "\n"
+
+        parsed = parse_prometheus_metrics(after_text)
+        self.assertIn("goose_queries_total", parsed)
+        cov = verify_observability_metrics(after_text)
+        self.assertTrue(cov["passed"], cov)
+
+        cov_missing = verify_observability_metrics("goose_healthy_workers 4\n")
+        self.assertFalse(cov_missing["passed"])
+        self.assertIn("goose_queries_total", cov_missing["missing_core"])
+
+        delta = summarize_metrics_delta(before_text, after_text)
+        self.assertEqual(delta["queries_delta"], 22)
+        self.assertEqual(delta["spill_bytes_delta"], 1048576)
+        self.assertEqual(delta["tenants_observed"], ["bench_tenant_00", "bench_tenant_01"])
+
+        overhead_ok = compute_flock_overhead_pct(100.0, 102.5)
+        self.assertAlmostEqual(overhead_ok, 2.5, places=4)
+        gate_pass = evaluate_dogfooding_health_gate(
+            unexpected_http_5xx=0,
+            worker_disconnects=0,
+            orphan_spill_count=0,
+            worker_memory_budget_ok=True,
+            s64_flock_overhead_pct=overhead_ok,
+            metrics_coverage_ok=True,
+            upload_smoke_ok=True,
+            cli_connect_smoke_ok=True,
+        )
+        self.assertTrue(gate_pass["passed"])
+
+        gate_fail = evaluate_dogfooding_health_gate(
+            unexpected_http_5xx=1,
+            worker_disconnects=1,
+            orphan_spill_count=2,
+            worker_memory_budget_ok=False,
+            s64_flock_overhead_pct=compute_flock_overhead_pct(100.0, 105.0),
+            metrics_coverage_ok=False,
+        )
+        self.assertFalse(gate_fail["passed"])
+        self.assertEqual(
+            set(gate_fail["failed_checks"]),
+            {
+                "zero_http_5xx",
+                "zero_worker_disconnects",
+                "zero_orphan_spill_files",
+                "worker_memory_budget_78_82_pct",
+                "s64_flock_overhead_lte_3pct",
+                "observability_metrics_present",
+            },
+        )
 
 
 if __name__ == "__main__":

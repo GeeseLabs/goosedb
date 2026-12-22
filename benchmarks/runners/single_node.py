@@ -34,6 +34,7 @@ import pickle
 import resource
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -42,11 +43,16 @@ from pathlib import Path
 from typing import Any
 
 BENCH_ROOT = Path(__file__).resolve().parent.parent
-if str(BENCH_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(BENCH_ROOT.parent))
+REPO_ROOT = BENCH_ROOT.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+PYTHON_SDK_SRC = REPO_ROOT / "python/src"
+if PYTHON_SDK_SRC.is_dir() and str(PYTHON_SDK_SRC) not in sys.path:
+    sys.path.insert(0, str(PYTHON_SDK_SRC))
 
 from benchmarks.datasets.manifest import load_suite_queries
 from benchmarks.datasets.tpcds_ds39_split import rollup_ds39_results
+from benchmarks.datasets.workspaces import materialize_and_check_workspace, render_workspace_toml
 from benchmarks.profiles.cache import evict_and_verify_cold, list_data_files
 from benchmarks.profiles.metrics import (
     compute_suite_scorecard,
@@ -54,7 +60,22 @@ from benchmarks.profiles.metrics import (
     percentile,
     render_scorecard_markdown,
 )
-from benchmarks.profiles.telemetry import read_proc_io, read_vmrss_bytes
+from benchmarks.profiles.telemetry import (
+    evaluate_dogfooding_health_gate,
+    read_proc_io,
+    read_vmrss_bytes,
+    scrape_prometheus_metrics,
+    summarize_metrics_delta,
+    verify_observability_metrics,
+)
+from benchmarks.runners.distributed_flock import (
+    open_remote_session,
+    run_cli_connect_smoke,
+    run_flock_concurrency,
+    run_remote_upload_smoke,
+    submit_flock_query,
+)
+from benchmarks.runners.flock_cluster import FlockClusterManager
 from benchmarks.verify.oracle import normalized_rows_digest, verify_query_results
 
 
@@ -66,7 +87,22 @@ def quote_sql_str(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def build_local_goosefile(data_dir: Path) -> str:
+def _pick_free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def compute_flock_overhead_pct(embedded_wall_s: float, flock_wall_s: float) -> float:
+    """Return control-plane overhead percentage relative to embedded S-64 baseline."""
+    if embedded_wall_s <= 0:
+        raise ValueError("embedded_wall_s must be positive")
+    return ((flock_wall_s - embedded_wall_s) / embedded_wall_s) * 100.0
+
+
+def build_local_goosefile(data_dir: Path, *, suite: str | None = None, fmt: str = "parquet") -> str:
+    if suite is not None:
+        return render_workspace_toml(suite, data_dir.resolve(), fmt=fmt)
     return (
         '[defaults]\n'
         'catalog = "data"\n\n'
@@ -329,6 +365,8 @@ def convert_directory_to_goose(
     goose_dir: Path,
     scratch_dir: Path,
     *,
+    suite: str | None = None,
+    goose_bin: Path | None = None,
     goose_lib: str | None = None,
 ) -> dict[str, Any]:
     """Convert all Parquet tables in `parquet_dir` to `.goose` v3 and return timing/size stats."""
@@ -336,7 +374,10 @@ def convert_directory_to_goose(
     goose_dir.mkdir(parents=True, exist_ok=True)
     ws_file = scratch_dir / "Goosefile-convert.toml"
     ws_file.parent.mkdir(parents=True, exist_ok=True)
-    ws_file.write_text(build_local_goosefile(parquet_dir))
+    if suite is not None:
+        materialize_and_check_workspace(suite, parquet_dir.resolve(), ws_file, fmt="parquet", goose_bin=goose_bin)
+    else:
+        ws_file.write_text(build_local_goosefile(parquet_dir))
 
     db = open_engine_session(
         "goose",
@@ -445,7 +486,13 @@ def run_cold_profile(
     work_dir = Path(args.scratch_dir).resolve() / f"work-{args.suite}-{args.profile}"
     work_dir.mkdir(parents=True, exist_ok=True)
     ws_file = work_dir / "Goosefile.toml"
-    ws_file.write_text(build_local_goosefile(data_dir))
+    materialize_and_check_workspace(
+        args.suite,
+        data_dir.resolve(),
+        ws_file,
+        fmt=data_ext,
+        goose_bin=getattr(args, "goose_bin", None),
+    )
 
     timeout_s = int(args.timeout or load_profiles_config()["query_timeout_s"])
     rounds_base = int(args.rounds or prof_cfg.get("timed_rounds", 2))
@@ -525,7 +572,13 @@ def run_hot_profile(
     work_dir = Path(args.scratch_dir).resolve() / f"work-{args.suite}-{args.profile}"
     work_dir.mkdir(parents=True, exist_ok=True)
     ws_file = work_dir / "Goosefile.toml"
-    ws_file.write_text(build_local_goosefile(data_dir))
+    materialize_and_check_workspace(
+        args.suite,
+        data_dir.resolve(),
+        ws_file,
+        fmt="parquet",
+        goose_bin=getattr(args, "goose_bin", None),
+    )
     q_file = work_dir / "queries.json"
     q_file.write_text(json.dumps(queries, indent=2) + "\n")
 
@@ -573,60 +626,210 @@ def run_concurrency_profile(
     data_dir: Path,
     prof_cfg: dict[str, Any],
 ) -> dict[str, Any]:
-    """P5 mixed concurrency sweep across configured concurrency levels."""
+    """P5 mixed concurrency sweep via real local `goose serve` + per-tenant `RemoteSession`s."""
     work_dir = Path(args.scratch_dir).resolve() / f"work-{args.suite}-P5"
     work_dir.mkdir(parents=True, exist_ok=True)
     ws_file = work_dir / "Goosefile.toml"
-    ws_file.write_text(build_local_goosefile(data_dir))
-    q_list = list(queries.items())
+    ws_file, ws_check = materialize_and_check_workspace(
+        args.suite,
+        data_dir.resolve(),
+        ws_file,
+        fmt="parquet",
+        goose_bin=args.goose_bin,
+    )
     levels = [int(x) for x in args.concurrency.split(",")] if args.concurrency else prof_cfg["concurrency_levels"]
     duration_s = int(args.duration_s or prof_cfg["duration_s"])
+    port = _pick_free_local_port()
+    token = args.token or None
 
-    sweep: dict[str, Any] = {}
-    for conc in levels:
-        latencies: list[float] = []
-        errors = 0
-        deadline = time.monotonic() + duration_s
+    metrics_before = ""
+    metrics_after = ""
+    cli_smoke = None
+    upload_smoke = None
+    with FlockClusterManager(
+        goose_bin=args.goose_bin,
+        workspace=ws_file,
+        http_addr=f"127.0.0.1:{port}",
+        scratch_dir=work_dir / "flock-p5",
+        token=token,
+        worker_count=0,
+    ) as cluster:
+        try:
+            metrics_before = scrape_prometheus_metrics(cluster.origin, token=token)
+        except Exception:
+            metrics_before = ""
+        cli_smoke = run_cli_connect_smoke(args.goose_bin, cluster.origin, token=token)
+        with open_remote_session(cluster.origin, token=token, tenant_id="bench_smoke", timeout=60.0) as sess:
+            upload_smoke = run_remote_upload_smoke(sess)
+        sweep = run_flock_concurrency(
+            cluster.origin,
+            queries,
+            token=token,
+            levels=levels,
+            duration_s=duration_s,
+        )
+        try:
+            metrics_after = scrape_prometheus_metrics(cluster.origin, token=token)
+        except Exception:
+            metrics_after = ""
 
-        def worker_loop(wid: int) -> tuple[list[float], int]:
-            local_lat: list[float] = []
-            local_err = 0
-            db = open_engine_session(
-                "goose",
-                data_dir=data_dir,
-                scratch_dir=work_dir / f"p5-c{conc}-w{wid}",
-                workspace_file=ws_file,
-                goose_lib=args.goose_lib or None,
-            )
-            step = wid
-            while time.monotonic() < deadline:
-                _, sql = q_list[step % len(q_list)]
-                step += 1
-                t0 = time.monotonic()
-                try:
-                    db.sql(sql).fetchall()
-                    local_lat.append(time.monotonic() - t0)
-                except Exception:
-                    local_err += 1
-            return local_lat, local_err
+    cov = verify_observability_metrics(metrics_after) if metrics_after else {"passed": False}
+    delta = summarize_metrics_delta(metrics_before, metrics_after) if metrics_after else {}
+    http_5xx = sum(int(v.get("http_5xx", 0)) for v in sweep.values())
+    teardown = cluster.teardown_info
+    health_gate = evaluate_dogfooding_health_gate(
+        unexpected_http_5xx=http_5xx,
+        worker_disconnects=0,
+        orphan_spill_count=int(teardown.get("orphan_spill_count", 0)),
+        metrics_coverage_ok=bool(cov.get("passed")),
+        upload_smoke_ok=bool(upload_smoke and upload_smoke.get("passed")),
+        cli_connect_smoke_ok=(None if (cli_smoke is None or cli_smoke.get("skipped")) else bool(cli_smoke.get("passed"))),
+    )
+    return {
+        "mode": "local_goose_serve_flock",
+        "workspace_check": ws_check,
+        "cli_connect_smoke": cli_smoke,
+        "remote_upload_smoke": upload_smoke,
+        "levels": sweep,
+        "observability_metrics": {"coverage": cov, "delta": delta},
+        "teardown": teardown,
+        "dogfooding_health_gate": health_gate,
+    }
 
-        t_start = time.monotonic()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
-            for lats, errs in ex.map(worker_loop, range(conc)):
-                latencies.extend(lats)
-                errors += errs
-        elapsed = max(1e-6, time.monotonic() - t_start)
-        sweep[f"c{conc}"] = {
-            "concurrency": conc,
-            "duration_s": round(elapsed, 2),
-            "completed_queries": len(latencies),
-            "errors": errors,
-            "qps": round(len(latencies) / elapsed, 3),
-            "p50_s": round(percentile(latencies, 50.0), 4),
-            "p95_s": round(percentile(latencies, 95.0), 4),
-            "p99_s": round(percentile(latencies, 99.0), 4),
-        }
-    return sweep
+
+def run_s64_flock_control(
+    args: argparse.Namespace,
+    queries: dict[str, str],
+    *,
+    data_dir: Path,
+    external_oracle: dict[str, list[list[Any]]],
+) -> dict[str, Any]:
+    """Run S-64-Flock control arm (`goose serve` local mode + `RemoteSession`) and check <= 3% overhead."""
+    work_dir = Path(args.scratch_dir).resolve() / f"work-{args.suite}-S64-Flock"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    ws_file = work_dir / "Goosefile.toml"
+    ws_file, ws_check = materialize_and_check_workspace(
+        args.suite,
+        data_dir.resolve(),
+        ws_file,
+        fmt="parquet",
+        goose_bin=args.goose_bin,
+    )
+    port = _pick_free_local_port()
+    token = args.token or None
+    timeout_ms = int(args.timeout or load_profiles_config()["query_timeout_s"]) * 1000
+    rounds = int(args.rounds or 1)
+
+    q_results: dict[str, dict[str, Any]] = {}
+    unexpected_http_5xx = 0
+    metrics_before = ""
+    metrics_after = ""
+    cli_smoke = None
+    upload_smoke = None
+
+    with FlockClusterManager(
+        goose_bin=args.goose_bin,
+        workspace=ws_file,
+        http_addr=f"127.0.0.1:{port}",
+        scratch_dir=work_dir / "flock-s64",
+        token=token,
+        worker_count=0,
+    ) as cluster:
+        try:
+            metrics_before = scrape_prometheus_metrics(cluster.origin, token=token)
+        except Exception:
+            metrics_before = ""
+        cli_smoke = run_cli_connect_smoke(args.goose_bin, cluster.origin, token=token)
+        with open_remote_session(
+            cluster.origin,
+            token=token,
+            tenant_id="bench_s64_flock",
+            timeout=max(60.0, min(180.0, timeout_ms / 1000.0)),
+        ) as session:
+            upload_smoke = run_remote_upload_smoke(session)
+            for qid, sql in queries.items():
+                submit_flock_query(session, sql, token=token, timeout_ms=timeout_ms, fetch_rows=False)
+                samples: list[dict[str, Any]] = []
+                first_rows: list[list[Any]] | None = None
+                need_rows = qid in external_oracle
+                for r in range(rounds):
+                    res, rows = submit_flock_query(
+                        session,
+                        sql,
+                        token=token,
+                        timeout_ms=timeout_ms,
+                        fetch_rows=(need_rows and r == 0),
+                    )
+                    samples.append(res)
+                    if res.get("http_5xx"):
+                        unexpected_http_5xx += 1
+                    if r == 0 and rows is not None:
+                        first_rows = rows
+                    if res["status"] != "ok":
+                        break
+                failed = [s for s in samples if s["status"] != "ok" or s["wall_s"] is None]
+                if failed:
+                    q_results[qid] = {**failed[0], "verified": False, "rounds": samples}
+                    continue
+                med = statistics.median(float(s["wall_s"]) for s in samples)
+                rec = {**samples[0], "wall_s": med, "rounds": samples}
+                if qid in external_oracle and first_rows is not None:
+                    try:
+                        rec["verify_mode"] = verify_query_results(
+                            qid, sql, external_oracle[qid], first_rows, suite=args.suite
+                        )
+                        rec["verified"] = True
+                    except Exception as exc:
+                        rec["verified"] = False
+                        rec["status"] = "mismatch"
+                        rec["verify_error"] = str(exc)
+                else:
+                    rec["verified"] = False
+                    rec["verify_mode"] = "unverified"
+                q_results[qid] = rec
+        try:
+            metrics_after = scrape_prometheus_metrics(cluster.origin, token=token)
+        except Exception:
+            metrics_after = ""
+
+    rolled = rollup_ds39_results(q_results) if args.suite == "tpcds" else q_results
+    logical_q_count = len(rollup_ds39_results({k: {"status": "ok", "wall_s": 0.0} for k in queries}))
+    sc = compute_suite_scorecard(rolled, tier_name=args.tier, total_expected_queries=logical_q_count)
+
+    overhead_pct: float | None = None
+    embedded_wall_s: float | None = None
+    if args.embedded_baseline and args.embedded_baseline.is_file():
+        base_doc = json.loads(args.embedded_baseline.read_text())
+        base_sc = (base_doc.get("scorecards") or {}).get("goose") or base_doc.get("scorecard") or {}
+        if isinstance(base_sc.get("total_wall_s"), (int, float)) and float(base_sc["total_wall_s"]) > 0:
+            embedded_wall_s = float(base_sc["total_wall_s"])
+            overhead_pct = round(compute_flock_overhead_pct(embedded_wall_s, float(sc["total_wall_s"])), 3)
+
+    cov = verify_observability_metrics(metrics_after) if metrics_after else {"passed": False}
+    delta = summarize_metrics_delta(metrics_before, metrics_after) if metrics_after else {}
+    teardown = cluster.teardown_info
+    health_gate = evaluate_dogfooding_health_gate(
+        unexpected_http_5xx=unexpected_http_5xx,
+        worker_disconnects=0,
+        orphan_spill_count=int(teardown.get("orphan_spill_count", 0)),
+        s64_flock_overhead_pct=overhead_pct,
+        max_s64_flock_overhead_pct=3.0,
+        metrics_coverage_ok=bool(cov.get("passed")),
+        upload_smoke_ok=bool(upload_smoke and upload_smoke.get("passed")),
+        cli_connect_smoke_ok=(None if (cli_smoke is None or cli_smoke.get("skipped")) else bool(cli_smoke.get("passed"))),
+    )
+    return {
+        "workspace_check": ws_check,
+        "cli_connect_smoke": cli_smoke,
+        "remote_upload_smoke": upload_smoke,
+        "engines": {"goose_flock": rolled},
+        "scorecards": {"goose_flock": sc},
+        "embedded_baseline_wall_s": embedded_wall_s,
+        "control_plane_overhead_pct": overhead_pct,
+        "observability_metrics": {"coverage": cov, "delta": delta},
+        "teardown": teardown,
+        "dogfooding_health_gate": health_gate,
+    }
 
 
 def main() -> None:
@@ -634,13 +837,16 @@ def main() -> None:
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--hot-worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--tier", default="S-32", choices=["S-32", "S-64"])
-    ap.add_argument("--profile", default="P1", choices=["P1", "P2", "P4", "P5"])
+    ap.add_argument("--profile", default="P1", choices=["P1", "P2", "P4", "P5", "S64-Flock"])
     ap.add_argument("--suite", default="tpch", choices=["tpch", "tpcds", "clickbench"])
     ap.add_argument("--scale", default="1000")
     ap.add_argument("--data-dir", type=Path)
     ap.add_argument("--goose-data-dir", type=Path, default=None)
     ap.add_argument("--scratch-dir", type=Path, default=Path("/mnt/nvme/scratch"))
     ap.add_argument("--oracle-json", type=Path, default=None)
+    ap.add_argument("--embedded-baseline", type=Path, default=None, help="S-64 embedded JSON for <=3% overhead check")
+    ap.add_argument("--goose-bin", type=Path, default=None, help="Path to `goose` CLI binary for workspace check / Flock")
+    ap.add_argument("--token", default="", help="Optional bearer token for local `goose serve` (P5 / S64-Flock)")
     ap.add_argument("--engines", default="goose,duckdb")
     ap.add_argument("--goose-lib", default="")
     ap.add_argument("--rounds", type=int, default=0)
@@ -672,7 +878,7 @@ def main() -> None:
 
     assert args.data_dir is not None, "--data-dir is required"
     prof_all = load_profiles_config()
-    prof_cfg = prof_all["profiles"][args.profile]
+    prof_cfg = prof_all["profiles"]["P2"] if args.profile == "S64-Flock" else prof_all["profiles"][args.profile]
     queries = load_suite_queries(args.suite, args.data_dir)
     if args.queries_csv:
         allow = {q.strip() for q in args.queries_csv.split(",") if q.strip()}
@@ -684,7 +890,7 @@ def main() -> None:
     report: dict[str, Any] = {
         "tier": args.tier,
         "profile": args.profile,
-        "profile_name": prof_cfg["name"],
+        "profile_name": "S-64-Flock Control Arm" if args.profile == "S64-Flock" else prof_cfg["name"],
         "suite": args.suite,
         "scale": args.scale,
         "zero_tuning": True,
@@ -692,12 +898,19 @@ def main() -> None:
         "query_count": logical_q_count,
     }
 
-    if args.profile == "P5":
+    if args.profile == "S64-Flock":
+        report.update(run_s64_flock_control(args, queries, data_dir=args.data_dir, external_oracle=external_oracle))
+    elif args.profile == "P5":
         report["concurrency"] = run_concurrency_profile(args, queries, data_dir=args.data_dir, prof_cfg=prof_cfg)
     elif args.profile == "P4":
         gs_dir = args.goose_data_dir or (args.scratch_dir / f"{args.suite}-sf{args.scale}-goose")
         report["conversion"] = convert_directory_to_goose(
-            args.data_dir, gs_dir, args.scratch_dir, goose_lib=args.goose_lib or None
+            args.data_dir,
+            gs_dir,
+            args.scratch_dir,
+            suite=args.suite,
+            goose_bin=args.goose_bin,
+            goose_lib=args.goose_lib or None,
         )
         per_engine = run_cold_profile(
             args,
