@@ -28,6 +28,8 @@ extend-exclude = [
   "/crates/goose-control/tests/it/auth_vectors.json",
   # Benchmark SQL kept byte-identical to what ran (TPC-DS spells `asceding`, state code `ND`).
   "/docs/.vitepress/theme/components/blog/data/perfSql.ts",
+  # Official ClickBench queries kept byte-identical to upstream (column name `TraficSourceID`).
+  "/benchmarks/datasets/clickbench_queries.sql",
   # Extracted TPC-H/TPC-DS Parquet column stats and SQL/plan snapshots contain upstream benchmark strings.
   "/tests/optimizer/real_stats/*.json",
   "/crates/goose-dataframe/tests/snapshots/physical_plans_*.snap",
