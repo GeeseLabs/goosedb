@@ -29,7 +29,12 @@ export type QueryLimits = {
   maxScanBytes?: number;
   maxInflightReads?: number;
 };
+export type UploadFormat = "parquet" | "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "goose" | "arrow";
+export type UploadHandle = {
+  upload_id: string; coordinator_id: string; format: UploadFormat; bytes: number; expires_at_ms: number;
+};
 export type QueryOptions = {
+  inputs?: Record<string, string>;
   params?: Record<string, unknown>;
   signal?: AbortSignal;
   idempotencyKey?: string;
@@ -39,7 +44,7 @@ export type QueryOptions = {
 type Field = { name: string; data_type: string };
 type JobRecord = { job_id: string; state: string; progress: Row; schema: Field[];
   coordinator_id?: string; error?: string; error_code?: string };
-type RequestOpts = { body?: string; signal?: AbortSignal; coordinator?: string; accept?: string };
+type RequestOpts = { body?: BodyInit | AsyncIterable<Uint8Array>; upload?: boolean; signal?: AbortSignal; coordinator?: string; accept?: string };
 type Requester = (method: string, path: string, opts?: RequestOpts) => Promise<Response>;
 
 const terminal = new Set(["SUCCEEDED", "CANCELLED", "FAILED"]);
@@ -210,10 +215,14 @@ export class Client {
   async #request(method: string, path: string, opts: RequestOpts = {}): Promise<Response> {
     const headers = new Headers(this.headers);
     headers.set("Accept", opts.accept ?? "application/json");
-    if (opts.body !== undefined) headers.set("Content-Type", "application/json");
+    if (opts.body !== undefined) headers.set("Content-Type", opts.upload ? "application/octet-stream" : "application/json");
     const affinity = opts.coordinator ?? this.coordinator;
     if (affinity) headers.set("X-Goose-Coordinator-Id", affinity);
-    const res = await fetch(this.base + path, {method, headers, body: opts.body, signal: opts.signal, redirect: "error"});
+    const base = opts.upload ? this.base.slice(0, -"/jobs".length) : this.base;
+    const init: RequestInit & {duplex?: "half"} = {method, headers, body: opts.body as BodyInit,
+      signal: opts.signal, redirect: "error"};
+    if (opts.upload && opts.body) init.duplex = "half";
+    const res = await fetch(base + path, init);
     const id = res.headers.get("X-Goose-Coordinator-Id");
     // Only successful status and result reads can cross a coordinator restart.
     const jobRead = method === "GET" && res.status === 200 && /^\/[A-Za-z0-9_-]{1,64}(?:\/results)?(?:\?.*)?$/.test(path);
@@ -226,12 +235,30 @@ export class Client {
     return res;
   }
 
+  async upload(body: BodyInit | AsyncIterable<Uint8Array>, opts: {format: UploadFormat; signal?: AbortSignal}): Promise<UploadHandle> {
+    const response = await this.#request("POST", "/uploads?format=" + encodeURIComponent(opts.format),
+      {body, signal: opts.signal, upload: true, coordinator: this.coordinator});
+    let raw: unknown;
+    try { raw = await response.json(); } catch { throw new Error("Invalid upload handle"); }
+    const handle = raw as UploadHandle | null;
+    if (!handle || typeof handle !== "object" || typeof handle.upload_id !== "string" ||
+        !/^upl_[A-Za-z0-9_-]+$/.test(handle.upload_id) || typeof handle.coordinator_id !== "string" || !handle.coordinator_id)
+      throw new Error("Invalid upload handle");
+    return handle;
+  }
+
+  async deleteUpload(id: string, signal?: AbortSignal): Promise<void> {
+    if (!/^upl_[A-Za-z0-9_-]+$/.test(id)) throw new Error("Invalid upload ID");
+    await this.#request("DELETE", "/uploads/" + id, {upload: true, coordinator: this.coordinator, signal});
+  }
+
   /** Aborting the submission signal also requests cancellation of the remote job. */
   async submit(sql: string, opts: QueryOptions = {}): Promise<JobHandle> {
     opts.signal?.throwIfAborted();
     const body = JSON.stringify({
       sql,
       params: opts.params,
+      inputs: opts.inputs,
       workspace: this.workspace,
       wait_ms: 0,
       stage_execution_mode: opts.stageExecutionMode,

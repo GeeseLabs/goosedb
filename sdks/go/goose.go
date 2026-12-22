@@ -122,28 +122,86 @@ func (l Limits) empty() bool {
 	return l.TimeoutMs == 0 && l.MemoryLimit == 0 && l.MaxScanBytes == 0 && l.MaxInflightReads == 0
 }
 
-type queryOptions struct {
+type QueryOptions struct {
+	Inputs    map[string]string
 	params    map[string]any
 	key       string
 	stageMode string
 	limits    *Limits
 }
-type QueryOption func(*queryOptions)
+type QueryOption func(*QueryOptions)
+
+// WithInputs binds aliases to job IDs or upload:<id> handles.
+func WithInputs(inputs map[string]string) QueryOption {
+	return func(o *QueryOptions) { o.Inputs = inputs }
+}
 
 // WithParams sends fractional and out-of-range json.Number values as exact
 // text. Bind these with CAST($name AS DECIMAL(precision,scale)) in the SQL.
 func WithParams(params map[string]any) QueryOption {
-	return func(o *queryOptions) { o.params = params }
+	return func(o *QueryOptions) { o.params = params }
 }
 func WithStageExecutionMode(mode string) QueryOption {
-	return func(o *queryOptions) { o.stageMode = mode }
+	return func(o *QueryOptions) { o.stageMode = mode }
 }
-func WithIdempotencyKey(key string) QueryOption { return func(o *queryOptions) { o.key = key } }
+func WithIdempotencyKey(key string) QueryOption { return func(o *QueryOptions) { o.key = key } }
 func WithLimits(limits Limits) QueryOption {
-	return func(o *queryOptions) {
+	return func(o *QueryOptions) {
 		l := limits
 		o.limits = &l
 	}
+}
+
+type UploadFormat string
+
+const (
+	Parquet UploadFormat = "parquet"
+	Arrow   UploadFormat = "arrow"
+	CSV     UploadFormat = "csv"
+	JSONL   UploadFormat = "jsonl"
+	Goose   UploadFormat = "goose"
+)
+
+type UploadHandle struct {
+	UploadID      string       `json:"upload_id"`
+	CoordinatorID string       `json:"coordinator_id"`
+	Format        UploadFormat `json:"format"`
+	Bytes         int64        `json:"bytes"`
+	ExpiresAtMs   int64        `json:"expires_at_ms"`
+}
+
+func (c *Client) coordinatorID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.coordinator
+}
+
+func (c *Client) Upload(ctx context.Context, body io.Reader, format UploadFormat) (*UploadHandle, error) {
+	path := "/uploads?format=" + url.QueryEscape(string(format))
+	res, err := c.send(ctx, http.MethodPost, path, body, c.coordinatorID(), "application/json", true)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	var handle UploadHandle
+	if err = json.NewDecoder(io.LimitReader(res.Body, maxErrorBodyBytes)).Decode(&handle); err != nil {
+		return nil, err
+	}
+	if !jobIDText.MatchString(handle.UploadID) || !strings.HasPrefix(handle.UploadID, "upl_") || handle.CoordinatorID == "" {
+		return nil, errors.New("invalid upload handle")
+	}
+	return &handle, nil
+}
+
+func (c *Client) DeleteUpload(ctx context.Context, id string) error {
+	if !jobIDText.MatchString(id) || !strings.HasPrefix(id, "upl_") {
+		return errors.New("invalid upload ID")
+	}
+	res, err := c.send(ctx, http.MethodDelete, "/uploads/"+id, nil, c.coordinatorID(), "application/json", true)
+	if err != nil {
+		return err
+	}
+	return res.Body.Close()
 }
 
 type Field struct {
@@ -180,13 +238,23 @@ func terminal(state string) bool {
 }
 
 func (c *Client) request(ctx context.Context, method, path string, body []byte, coord, accept string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+path, bytes.NewReader(body))
+	return c.send(ctx, method, path, bytes.NewReader(body), coord, accept, false)
+}
+
+func (c *Client) send(ctx context.Context, method, path string, body io.Reader, coord, accept string, upload bool) (*http.Response, error) {
+	base := c.endpoint
+	if upload {
+		base = strings.TrimSuffix(base, "/jobs")
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header = c.headers.Clone()
 	req.Header.Set("Accept", accept)
-	if body != nil {
+	if upload && body != nil {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	} else if !upload && method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	c.mu.Lock()
@@ -195,6 +263,9 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 		affinity = c.coordinator
 	}
 	c.mu.Unlock()
+	if upload && coord == "" {
+		coord = affinity
+	}
 	if affinity != "" {
 		req.Header.Set("X-Goose-Coordinator-Id", affinity)
 	}
@@ -205,7 +276,7 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 	id := res.Header.Get("X-Goose-Coordinator-Id")
 	// Paths here are relative to /api/v1/jobs. The server can serve durable
 	// status and results on a replacement coordinator.
-	jobRead := method == http.MethodGet && res.StatusCode == http.StatusOK && jobReadPath.MatchString(path)
+	jobRead := !upload && method == http.MethodGet && res.StatusCode == http.StatusOK && jobReadPath.MatchString(path)
 	if coord != "" && id != "" && id != coord && !jobRead {
 		res.Body.Close()
 		return nil, errors.New("job coordinator changed")
@@ -274,7 +345,7 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var o queryOptions
+	var o QueryOptions
 	for _, opt := range opts {
 		opt(&o)
 	}
@@ -288,6 +359,9 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 		o.key = fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
 	}
 	payload := map[string]any{"sql": sql, "wait_ms": 0, "idempotency_key": o.key}
+	if len(o.Inputs) != 0 {
+		payload["inputs"] = o.Inputs
+	}
 	if o.stageMode != "" {
 		payload["stage_execution_mode"] = o.stageMode
 	}
@@ -329,11 +403,15 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 		r   Record
 		err error
 	}
+	submitCoord := ""
+	if len(o.Inputs) != 0 {
+		submitCoord = c.coordinatorID()
+	}
 	acked := make(chan ack, 1)
 	go func() {
 		actx, done := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer done()
-		r, err := c.record(actx, "POST", "", body, "")
+		r, err := c.record(actx, "POST", "", body, submitCoord)
 		acked <- ack{r, err}
 	}()
 	var a ack

@@ -767,7 +767,7 @@ async fn result_formats_and_workspace_bound_retries() {
     assert!(
         std::fs::read_dir(&dir)
             .unwrap()
-            .all(|p| p.unwrap().file_name() == "results")
+            .all(|p| matches!(p.unwrap().file_name().to_str(), Some("results" | "uploads")))
     );
     let (_, history) = call(&base, "GET", "/api/v1/jobs", None).await;
     assert!(!history.to_string().contains("fixture-only"));
@@ -3425,4 +3425,334 @@ read_only=false
         assert_eq!(status, expected, "{page}");
     }
     server.stop().await;
+}
+
+#[tokio::test]
+async fn uploads_are_private_and_independent_of_cell_limits() {
+    let mut tokens = StaticTokens::default();
+    for (key, tenant, subject) in [
+        ("test-only", "team", "a"),
+        ("other", "team", "b"),
+        ("tenant", "other", "a"),
+    ] {
+        let mut p = Principal::operator();
+        p.tenant = tenant.into();
+        p.subject = subject.into();
+        p.scopes = ["query:read".to_owned()].into();
+        tokens.add(key, p).unwrap();
+    }
+    let opts = JobOptions {
+        authenticator: Some(Authenticator::Static(tokens)),
+        max_upload_bytes: Some(8),
+        max_input_rows: 1,
+        max_input_bytes: 1,
+        ..Default::default()
+    };
+    let server = TestHttpServer::start(
+        ControlPlane::new(Default::default())
+            .with_job_store(Arc::new(MemoryJobStore::new(8)), opts)
+            .unwrap(),
+    )
+    .await;
+    let base = server.url();
+    let post = format!("{base}/api/v1/uploads?format=csv");
+    let headers = [("Authorization", "Bearer test-only")];
+    assert_eq!(
+        http_request("POST", &post, Some(b"id\n1\n2\n3\n"), &headers)
+            .await
+            .unwrap()
+            .status,
+        413
+    );
+    let r = http_request("POST", &post, Some(b"id\n1\n2\n"), &headers)
+        .await
+        .unwrap();
+    assert_eq!(r.status, 201);
+    let data: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(data["bytes"], 7);
+    let id = data["upload_id"].as_str().unwrap();
+    let delete = format!("{base}/api/v1/uploads/{id}");
+    let body =
+        |sql: &str| json!({"sql":sql,"wait_ms":5000,"inputs":{"raw":format!("upload:{id}")}});
+    let query = body("SELECT * FROM raw");
+    let path = "/api/v1/jobs";
+    for key in ["Bearer other", "Bearer tenant"] {
+        let headers = [("Authorization", key)];
+        assert_eq!(
+            http_request(
+                "POST",
+                &format!("{base}{path}"),
+                Some(query.to_string().as_bytes()),
+                &headers
+            )
+            .await
+            .unwrap()
+            .status,
+            404
+        );
+        assert_eq!(
+            http_request("DELETE", &delete, None, &headers)
+                .await
+                .unwrap()
+                .status,
+            404
+        );
+    }
+    assert_eq!(
+        call(
+            &base,
+            "POST",
+            path,
+            Some(body("CREATE TABLE denied AS SELECT * FROM raw"))
+        )
+        .await
+        .0,
+        403
+    );
+    let (_, job) = call(&base, "POST", path, Some(query.clone())).await;
+    assert_eq!(job["total_rows"], 2, "{job}");
+    assert_eq!(
+        http_request("DELETE", &delete, None, &headers)
+            .await
+            .unwrap()
+            .status,
+        204
+    );
+    assert_eq!(call(&base, "POST", path, Some(query)).await.0, 404);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_uploads_scan_on_workers() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let root = format!("s3://{JOB_BUCKET}/state");
+    let control = ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        scale_out_threshold_bytes: 0,
+        num_threads: 2,
+        ..Default::default()
+    })
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(8)),
+        JobOptions {
+            job_store_tier: JobStoreTier::ObjectStore,
+            state_credentials: Some(s3_credentials(addr, &root)),
+            state_uri: Some(root),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _workers = ["left", "right"].map(|id| crate::common::registered_worker(&control, id, None));
+    let server = TestHttpServer::start(control).await;
+    let file = crate::common::sales::encode_sales_parquet(&[1, 2], &[10, 20]);
+    let r = http_request(
+        "POST",
+        &format!("{}/api/v1/uploads?format=parquet", server.url()),
+        Some(&file),
+        &[],
+    )
+    .await
+    .unwrap();
+    let handle: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(r.status, 201, "{handle}");
+    let id = handle["upload_id"].as_str().unwrap();
+    assert_eq!(
+        data.objects.read().unwrap()[&format!("state/uploads/{id}.parquet")],
+        file
+    );
+    let query = json!({"sql":"SELECT sum(amount) FROM raw","inputs":{"raw":format!("upload:{id}")},"wait_ms":5000});
+    let (_, job) = call(&server.url(), "POST", "/api/v1/jobs", Some(query)).await;
+    assert_eq!(job["state"], "SUCCEEDED", "{job}");
+    assert_eq!(job["routing_mode"], "DistributedCluster", "{job}");
+    server.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_early_validation_stage_error_propagation_and_memory_scratch_sweep() {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let scratch = dir.path().join("scratch");
+    let uploads_dir = scratch.join("uploads");
+    std::fs::create_dir_all(uploads_dir.join("stale_dir")).unwrap();
+    std::fs::write(uploads_dir.join("upl_orphan.csv"), b"stale").unwrap();
+    std::fs::write(uploads_dir.join("stale_dir/nested.csv"), b"stale").unwrap();
+    std::fs::write(scratch.join("keep"), b"keep").unwrap();
+
+    // --scratch-dir combined with --job-store-tier memory must initialize <scratch>/uploads
+    // and sweep orphaned files on startup while leaving sibling files untouched.
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(8)),
+            JobOptions {
+                job_store_tier: JobStoreTier::Memory,
+                scratch_dir: Some(scratch.clone()),
+                max_upload_bytes: Some(512 * 1024),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(uploads_dir.is_dir());
+    assert!(!uploads_dir.join("upl_orphan.csv").exists());
+    assert!(!uploads_dir.join("stale_dir").exists());
+    assert!(scratch.join("keep").is_file());
+    assert!(!scratch.join("results").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&uploads_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    let server = TestHttpServer::start(control).await;
+    let base = server.url();
+    let only_lock_in_uploads = || {
+        let mut names: Vec<String> = std::fs::read_dir(&uploads_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names == vec![".owner.lock".to_string()]
+    };
+
+    // 1. Oversized Content-Length (413) rejects before touching storage.
+    let addr = base.trim_start_matches("http://");
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(
+        b"POST /api/v1/uploads?format=csv HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut raw_resp = Vec::new();
+    tcp.read_to_end(&mut raw_resp).await.unwrap();
+    let resp_text = String::from_utf8_lossy(&raw_resp);
+    assert!(resp_text.starts_with("HTTP/1.1 413 "), "{resp_text}");
+    assert!(only_lock_in_uploads());
+
+    // 2. Headerless POST (neither Content-Length nor Transfer-Encoding) rejects with 400
+    // before touching storage.
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(b"POST /api/v1/uploads?format=csv HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw_resp = Vec::new();
+    tcp.read_to_end(&mut raw_resp).await.unwrap();
+    let resp_text = String::from_utf8_lossy(&raw_resp);
+    assert!(resp_text.starts_with("HTTP/1.1 400 "), "{resp_text}");
+    assert!(only_lock_in_uploads());
+
+    // 3. Large invalid Arrow IPC payload (> bounded channel capacity) propagates the actual
+    // Arrow error from stage_upload instead of masking it as "Incomplete or invalid upload body".
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut bad_arrow_req =
+        b"POST /api/v1/uploads?format=arrow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 262144\r\n\r\n"
+            .to_vec();
+    bad_arrow_req.extend(std::iter::repeat_n(0x11u8, 262_144));
+    let _ = tcp.write_all(&bad_arrow_req).await;
+    let mut raw_resp = Vec::new();
+    let _ = tcp.read_to_end(&mut raw_resp).await;
+    let resp_text = String::from_utf8_lossy(&raw_resp);
+    let (head, body_str) = resp_text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("expected HTTP response, got: {resp_text}"));
+    assert!(head.starts_with("HTTP/1.1 500 "), "{resp_text}");
+    let body: Value = serde_json::from_str(body_str).unwrap();
+    let msg = body["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("Invalid Arrow IPC stream"),
+        "expected real Arrow IPC error, got: {body}"
+    );
+    assert!(
+        !msg.contains("Incomplete or invalid upload body"),
+        "must not mask stage_upload error: {body}"
+    );
+    assert!(only_lock_in_uploads());
+
+    // 4. Coordinator mismatch on upload returns 409 with reason == "state_id_mismatch".
+    let r = http_request(
+        "POST",
+        &format!("{base}/api/v1/uploads?format=csv"),
+        Some(b"id\n1\n"),
+        &[("X-Goose-Coordinator-Id", "other-coordinator")],
+    )
+    .await
+    .unwrap();
+    let body: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(r.status, 409, "{body}");
+    assert_eq!(body["error"]["reason"], "state_id_mismatch", "{body}");
+
+    // 5. Valid upload with --scratch-dir + --job-store-tier memory stages into <scratch>/uploads,
+    // is queryable, and cleans up on DELETE.
+    let r = http_request(
+        "POST",
+        &format!("{base}/api/v1/uploads?format=csv"),
+        Some(b"id\n10\n20\n"),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 201);
+    let handle: Value = serde_json::from_slice(&r.body).unwrap();
+    let id = handle["upload_id"].as_str().unwrap();
+    assert!(uploads_dir.join(format!("{id}.csv")).is_file());
+    let (_, job) = call(
+        &base,
+        "POST",
+        "/api/v1/jobs",
+        Some(json!({"sql":"SELECT sum(id) AS s FROM raw","inputs":{"raw":format!("upload:{id}")},"wait_ms":5000})),
+    )
+    .await;
+    assert_eq!(job["state"], "SUCCEEDED", "{job}");
+    assert_eq!(job["total_rows"], 1);
+    let del = http_request("DELETE", &format!("{base}/api/v1/uploads/{id}"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(del.status, 204);
+    assert!(only_lock_in_uploads());
+    server.stop().await;
+
+    // 6. On object-store tier, 413 rejects before issuing any S3 PUT/DELETE requests.
+    let s3_data = Arc::new(mock_s3::MockS3Server::default());
+    let (s3_addr, s3_shutdown, s3_task) = mock_s3::start(s3_data.clone(), JOB_BUCKET, None).await;
+    let root = format!("s3://{JOB_BUCKET}/state");
+    let s3_control = ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(8)),
+            JobOptions {
+                job_store_tier: JobStoreTier::ObjectStore,
+                state_credentials: Some(s3_credentials(s3_addr, &root)),
+                state_uri: Some(root),
+                max_upload_bytes: Some(8),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let s3_server = TestHttpServer::start(s3_control).await;
+    let puts_before = s3_data.put_requests.load(Ordering::Relaxed);
+    let deletes_before = s3_data.delete_requests.load(Ordering::Relaxed);
+    let r = http_request(
+        "POST",
+        &format!("{}/api/v1/uploads?format=csv", s3_server.url()),
+        Some(b"0123456789"),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 413);
+    assert_eq!(s3_data.put_requests.load(Ordering::Relaxed), puts_before);
+    assert_eq!(
+        s3_data.delete_requests.load(Ordering::Relaxed),
+        deletes_before
+    );
+    s3_server.stop().await;
+    s3_shutdown.request_shutdown();
+    s3_task.await.unwrap();
 }

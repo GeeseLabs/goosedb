@@ -894,6 +894,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         read_only: resolved.read_only,
         default_timeout_ms: resolved.default_timeout_ms,
         default_max_scan_bytes: resolved.default_max_scan_bytes,
+        max_upload_bytes: args.max_upload_bytes.map(|size| size.0),
         max_input_rows: resolved
             .max_cell_input_rows
             .or(ws_max_rows)

@@ -69,6 +69,7 @@ fn clap_command_tree_exposes_the_supported_subcommands() {
         names,
         vec![
             "inspect",
+            "copy",
             "sql",
             "perf",
             "ui",

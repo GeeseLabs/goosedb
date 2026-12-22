@@ -163,12 +163,14 @@ pub struct ArrowIpcStreamReader<R: Read> {
     decoder: StreamDecoder,
     schema: Arc<Schema>,
     ended: bool,
+    batch_limit: usize,
 }
 
 // Bound frame sizes before the decoder allocates any Arrow buffers.
 fn read_frame(
     input: &mut impl Read,
     decoder: &mut StreamDecoder,
+    batch_limit: usize,
 ) -> exn::Result<Option<Option<arrow_array::RecordBatch>>, IoError> {
     let mut header = [0; 4];
     let mut prefix = Vec::with_capacity(8);
@@ -199,7 +201,7 @@ fn read_frame(
     input.read_exact(&mut prefix[offset..]).map_err(invalid)?;
     let msg = arrow_ipc::root_as_message(&prefix[offset..]).map_err(invalid)?;
     let data_len = usize::try_from(msg.bodyLength()).map_err(invalid)?;
-    if data_len > MAX_DATA {
+    if data_len > batch_limit {
         exn::bail!(invalid("body exceeds size limit"));
     }
     if let Some(batch) = msg.header_as_record_batch() {
@@ -220,7 +222,7 @@ fn read_frame(
             }
             logical = logical.saturating_add(length);
         }
-        if logical > MAX_DATA {
+        if logical > batch_limit {
             exn::bail!(invalid("batch buffers exceed limit"));
         }
     } else if msg.header_as_schema().is_none() || data_len != 0 {
@@ -243,22 +245,28 @@ fn read_frame(
 }
 
 impl<R: Read> ArrowIpcStreamReader<R> {
-    pub fn new(mut input: R) -> exn::Result<Self, IoError> {
+    pub fn new(input: R) -> exn::Result<Self, IoError> {
+        Self::with_batch_limit(input, MAX_DATA)
+    }
+    /// Limit both wire buffers and decoded data per batch independently of stream length.
+    pub fn with_batch_limit(mut input: R, limit: usize) -> exn::Result<Self, IoError> {
+        let batch_limit = limit.min(MAX_DATA);
         let mut decoder = StreamDecoder::new();
-        read_frame(&mut input, &mut decoder)?;
+        read_frame(&mut input, &mut decoder, batch_limit)?;
         let schema = decoder.schema().ok_or_else(|| invalid("missing schema"))?;
         Ok(Self {
             input,
             decoder,
             schema: Arc::new(goose_schema(&schema)?),
             ended: false,
+            batch_limit,
         })
     }
     pub fn schema(&self) -> &Schema {
         &self.schema
     }
     pub fn next_batch(&mut self) -> exn::Result<Option<RowVector>, IoError> {
-        self.next_with_budget(MAX_DATA, MAX_ROWS as usize)
+        self.next_with_budget(self.batch_limit, MAX_ROWS as usize)
     }
     fn next_with_budget(
         &mut self,
@@ -268,7 +276,7 @@ impl<R: Read> ArrowIpcStreamReader<R> {
         if self.ended {
             return Ok(None);
         }
-        match read_frame(&mut self.input, &mut self.decoder)? {
+        match read_frame(&mut self.input, &mut self.decoder, self.batch_limit)? {
             None => {
                 self.decoder.finish().map_err(invalid)?;
                 self.ended = true;

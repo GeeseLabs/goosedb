@@ -29,6 +29,7 @@ pub mod results;
 #[cfg(not(feature = "test-utils"))]
 mod results;
 mod store;
+pub(crate) mod uploads;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod view;
@@ -792,6 +793,7 @@ pub struct JobOptions {
     pub default_timeout_ms: Option<u64>,
     pub default_max_scan_bytes: Option<u64>,
     pub max_inline_result_bytes: usize,
+    pub max_upload_bytes: Option<u64>,
     pub max_cached_result_bytes: usize,
     pub max_input_rows: usize,
     pub max_input_bytes: usize,
@@ -904,6 +906,7 @@ impl Default for JobOptions {
             default_timeout_ms: None,
             default_max_scan_bytes: None,
             max_inline_result_bytes: 16 << 20,
+            max_upload_bytes: None,
             max_cached_result_bytes: 64 << 20,
             max_input_rows: DEFAULT_MAX_INPUT_ROWS,
             max_input_bytes: default_max_input_bytes(),
@@ -922,6 +925,7 @@ pub struct JobManager {
     pub(crate) coordinator_id: String,
     pub store: Arc<dyn JobStore>,
     pub options: JobOptions,
+    pub(crate) uploads: uploads::Uploads,
     results: Results,
     lease: Option<Arc<lease::StateLease>>,
     // Only the local store may be accessed under active.
@@ -1048,7 +1052,14 @@ impl JobManager {
             options.max_inline_result_bytes,
             options.max_cached_result_bytes,
         );
-        Self::with_results(store, options, results, goose_io::new_run_id(), None)
+        Self::with_results(
+            store,
+            options,
+            results,
+            uploads::Uploads::default(),
+            goose_io::new_run_id(),
+            None,
+        )
     }
 
     pub fn new(store: Arc<dyn JobStore>, options: JobOptions) -> exn::Result<Self, ControlError> {
@@ -1066,6 +1077,12 @@ impl JobManager {
                 .filter(|_| tier == JobStoreTier::Scratch),
             options.max_inline_result_bytes,
             options.max_cached_result_bytes,
+        )?;
+        let uploads = uploads::Uploads::new(
+            options
+                .scratch_dir
+                .as_deref()
+                .filter(|_| tier != JobStoreTier::ObjectStore),
         )?;
         let coordinator_id = goose_io::new_run_id();
         let mut lease = None;
@@ -1092,6 +1109,7 @@ impl JobManager {
             store,
             options,
             results,
+            uploads,
             coordinator_id,
             lease,
         ))
@@ -1101,6 +1119,7 @@ impl JobManager {
         hot: Arc<dyn JobStore>,
         options: JobOptions,
         results: Results,
+        uploads: uploads::Uploads,
         coordinator_id: String,
         lease: Option<Arc<lease::StateLease>>,
     ) -> Self {
@@ -1119,6 +1138,7 @@ impl JobManager {
             options,
             results,
             lease,
+            uploads,
             submitted_jobs: AtomicU64::new(0),
             coordinator_id,
             active: Mutex::default(),
@@ -1361,6 +1381,7 @@ impl JobManager {
         self.submitted_jobs.fetch_add(1, Ordering::Relaxed);
         reservation.published = true;
         self.results.prune_expired_files(&*self.store);
+        self.uploads.prune();
         let timeout = deadline.remaining_ms();
         let Some(prepared) = prepared.filter(|_| timeout != Some(0)) else {
             job.finish_error(&StopReason::Timeout.error());
@@ -1622,9 +1643,10 @@ impl JobManager {
         &self,
         control: &ControlPlane,
         req: &JobRequest,
-    ) -> exn::Result<(), ControlError> {
+    ) -> exn::Result<Vec<Arc<uploads::Upload>>, ControlError> {
+        let mut pins = Vec::new();
         if req.inputs.is_empty() {
-            return Ok(());
+            return Ok(pins);
         }
         if req.inputs.len() > MAX_INPUTS_PER_JOB {
             exn::bail!(ControlError::invalid_sql(format!(
@@ -1764,6 +1786,12 @@ impl JobManager {
             Vec::with_capacity(req.inputs.len());
 
         for (alias, upstream_id) in &req.inputs {
+            if let Some(id) = upstream_id.strip_prefix("upload:") {
+                let upload = self.uploads.lookup(control, id)?;
+                bound_sources.push((alias.clone(), upload.open(alias, &self.options)?));
+                pins.push(upload);
+                continue;
+            }
             if !is_valid_job_id(upstream_id) {
                 exn::bail!(ControlError::invalid_sql("Invalid upstream job ID"));
             }
@@ -1838,7 +1866,7 @@ impl JobManager {
             state.session.register_table(alias, source);
         }
         state.memory_epoch = state.memory_epoch.wrapping_add(1);
-        Ok(())
+        Ok(pins)
     }
     fn check_request<'a>(
         &self,
@@ -1935,7 +1963,7 @@ impl JobManager {
         &self,
         control: &ControlPlane,
         req: &JobRequest,
-    ) -> exn::Result<(), ControlError> {
+    ) -> exn::Result<Vec<Arc<uploads::Upload>>, ControlError> {
         if let Some(spec) = &req.workspace {
             control.apply_remote_workspace(spec)?;
         }
@@ -1976,7 +2004,7 @@ impl JobManager {
             )
             .map_err(ControlError::from_io)?;
         let _scan = budget.enter();
-        self.configure_session(&control, &req)?;
+        let _pins = self.configure_session(&control, &req)?;
         let mut preview = QueryPreview {
             read_only: !checks.contains(&false),
             bytes: Some(0),
@@ -2002,7 +2030,7 @@ impl JobManager {
             req.result_mode.as_deref() != Some("stream_arrow") && checks.last() == Some(&true);
         let (r, reservation) = self.reserve(&control, &req, |job| {
             let control = control.clone();
-            self.configure_session(&control, &req)?;
+            let pins = self.configure_session(&control, &req)?;
             if checks.len() > 1 && checks.contains(&false) {
                 control.check_job_script(&bound, None)?;
             } else {
@@ -2019,13 +2047,13 @@ impl JobManager {
                     .as_str()
                     .into(),
             );
-            Ok(control)
+            Ok((control, pins))
         })?;
-        if let Some((guard, control)) = reservation {
+        if let Some((guard, (control, pins))) = reservation {
             let id = r.job_id.clone();
             let m = self.clone();
             runtime().spawn_blocking(move || {
-                let _reservation = guard;
+                let _reservation = (guard, pins);
                 if let Err(e) = m.run(&control, &id, req, None, capture_final_read) {
                     log::debug!("Job {id}: {e}");
                 }

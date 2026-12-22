@@ -16,11 +16,14 @@
 import copy
 import html
 import http.client
+import io
 import json
 import re
 import ssl
 import time
 import uuid
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
 
@@ -156,6 +159,36 @@ class _ResultBody:
             self.connection.close()
 
 
+def _ipc_chunks(source):
+    import pyarrow as pa
+    from . import _frame_producer
+
+    source = _frame_producer(source)
+    if isinstance(source, pa.Table):
+        reader = source.to_reader(max_chunksize=8192)
+    elif isinstance(source, pa.RecordBatchReader):
+        reader = source
+    elif hasattr(source, "__arrow_c_stream__"):
+        reader = pa.RecordBatchReader.from_stream(source)
+    else:
+        reader = pa.RecordBatchReader._import_from_c_capsule(source)
+    # Flush each slice independently while retaining one IPC schema and end marker.
+    buf = io.BytesIO()
+    with pa.ipc.new_stream(buf, reader.schema) as writer:
+        for batch in reader:
+            offset = 0
+            while offset < batch.num_rows:
+                part = batch.slice(offset, 8192)
+                while part.nbytes > 16 << 20 and part.num_rows > 1:
+                    part = part.slice(0, part.num_rows // 2)
+                writer.write_batch(part)
+                offset += part.num_rows
+                yield buf.getvalue()
+                buf.seek(0)
+                buf.truncate()
+    yield buf.getvalue()
+
+
 class RemoteSession:
     def __init__(self, uri, *, token: str | Callable[[], str] | None = None, workspace=None, tenant_id=None, timeout=30,
                  tls_ca_file=None, ssl_context=None, read_only: bool = False):
@@ -173,6 +206,7 @@ class RemoteSession:
         self._tls = ssl_context or (ssl.create_default_context(cafile=tls_ca_file) if endpoint.scheme == "https" else None)
         self._workspace = workspace_spec(workspace)
         self._coordinator = self._last_job = None
+        self._uploads = {}
         self._closed = False
 
     @property
@@ -187,7 +221,47 @@ class RemoteSession:
     def __exit__(self, *args):
         self.close()
 
+    def register(self, name, source):
+        """Stage a local file or Arrow producer for subsequent queries on this session."""
+        if self._closed:
+            raise GooseError("Remote session is closed")
+        if not isinstance(name, str) or len(name) > 64 or not _WORD.fullmatch(name):
+            raise ValueError("Invalid input name")
+        name = name.lower()
+
+        def stage(fmt, chunks):
+            return self._api_request("POST", "/uploads?format=" + fmt, json.loads,
+                                     upload=chunks, coordinator=self._coordinator)
+
+        if isinstance(source, (str, Path)):
+            path = Path(source)
+            fmt = path.suffix[1:].lower()
+            if fmt not in ("parquet", "csv", "tsv", "json", "jsonl", "ndjson", "goose", "arrow"):
+                raise ValueError("Unsupported upload extension")
+            with path.open("rb") as file:
+                handle = stage(fmt, iter(lambda: file.read(65536), b""))
+        else:
+            handle = stage("arrow", _ipc_chunks(source))
+        key = handle.get("upload_id")
+        if not isinstance(key, str) or not _JOB_ID.fullmatch(key) or not key.startswith("upl_"):
+            raise GooseError("Invalid upload handle")
+        self.unregister(name)
+        self._uploads[name] = "upload:" + key
+
+    import_arrow_stream = register
+
+    def unregister(self, name):
+        ref = self._uploads.pop(name.lower(), None)
+        if ref:
+            try:
+                self._api_request("DELETE", "/uploads/" + ref[7:], lambda _: None,
+                                  coordinator=self._coordinator)
+            except (GooseError, OSError, http.client.HTTPException):
+                pass  # Expiry releases the object if cleanup cannot reach the coordinator.
+
     def close(self):
+        for name in list(self._uploads):
+            self.unregister(name)
         self._closed = True
 
     def session(self, *, workspace=None, tenant_id=None, read_only: bool = False):
@@ -195,6 +269,7 @@ class RemoteSession:
             raise TypeError("Expected read_only to be a bool")
         with_options = copy.copy(self)
         with_options._last_job = None
+        with_options._uploads = {}
         with_options._workspace = copy.deepcopy(self._workspace) if workspace is None else workspace_spec(workspace)
         with_options._read_only = self._read_only or read_only
         if tenant_id is not None:
@@ -243,7 +318,7 @@ class RemoteSession:
             raise GooseError("Expected a non-empty printable ASCII coordinator token without spaces")
         return "Bearer " + token
 
-    def _api_request(self, method, path, decode, payload=None, *, arrow=False, coordinator=None, timeout=None):
+    def _api_request(self, method, path, decode, payload=None, *, arrow=False, coordinator=None, timeout=None, upload=None):
         ep = self._endpoint
         headers = {"Accept": _ARROW if arrow else "application/json"}
         if self._token is not None:
@@ -257,7 +332,9 @@ class RemoteSession:
             headers["X-Goose-Coordinator-Id"] = coordinator or self._coordinator
         if self.tenant_id:
             headers["X-Goose-Tenant"] = self.tenant_id
-        body = None
+        body = upload
+        if upload is not None:
+            headers["Content-Type"] = _ARROW if path.endswith("=arrow") else "application/octet-stream"
         if payload is not None:
             body = json.dumps(payload, allow_nan=False).encode()
             headers["Content-Type"] = "application/json"
@@ -313,12 +390,13 @@ class RemoteSession:
             raise GooseError("Worker pool belongs to another coordinator")
         return plan
 
-    def submit(self, sql, params=None, *, stage_execution_mode=None, limits=None, write_origin=None):
+    def submit(self, sql, params=None, *, inputs: Mapping[str, str] | None = None, stage_execution_mode=None, limits=None, write_origin=None):
         return self._submit(
             sql,
             params,
             stage_execution_mode,
             stream=False,
+            inputs=inputs,
             limits=limits,
             write_origin=write_origin,
         )
@@ -360,9 +438,13 @@ class RemoteSession:
         write_origin=None,
     ):
         payload = {"sql": sql, "wait_ms": 0, "idempotency_key": str(uuid.uuid4())}
+        caller_inputs = dict(inputs or {})
+        caller_lower = {k.lower() for k in caller_inputs if isinstance(k, str)}
+        inputs = {
+            **{k: v for k, v in self._uploads.items() if k.lower() not in caller_lower},
+            **caller_inputs,
+        }
         if inputs:
-            if not self._coordinator:
-                raise GooseError("Result reuse requires the original coordinator ID")
             payload["inputs"] = inputs
         if stage_execution_mode is not None:
             payload["stage_execution_mode"] = stage_execution_mode
@@ -389,21 +471,22 @@ class RemoteSession:
             record = self._request("POST", "", payload, **affinity)
         except _HttpError as exc:
             # These two preflight failures occur before a job can be enqueued.
-            if (inputs or not stream or exc.status != 400
+            if (not stream or exc.status != 400
                     or exc.code not in ("invalid_sql", "invalid_request") or
                     exc.reason not in ("Invalid result_mode", "stream_arrow requires a single read-only statement")):
                 raise
             del payload["result_mode"]
-            record = self._request("POST", "", payload)
+            record = self._request("POST", "", payload, **affinity)
         self._last_job = RemoteJob(self, record, stream="result_mode" in payload)
         return self._last_job
 
-    def sql(self, sql, params=None, *, stage_execution_mode=None, limits=None, write_origin=None):
+    def sql(self, sql, params=None, *, inputs: Mapping[str, str] | None = None, stage_execution_mode=None, limits=None, write_origin=None):
         return self._submit(
             sql,
             params,
             stage_execution_mode,
             stream=True,
+            inputs=inputs,
             limits=limits,
             write_origin=write_origin,
         ).result()

@@ -572,7 +572,7 @@ impl TextTableSource {
         Self::open_input_bytes(name, bytes.clone(), format, options)
     }
 
-    pub(crate) fn open_input_bytes(
+    pub fn open_input_bytes(
         name: impl Into<String>,
         bytes: Arc<[u8]>,
         format: Option<TextFormat>,

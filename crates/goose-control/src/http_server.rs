@@ -27,6 +27,7 @@ mod jobs;
 pub mod query;
 #[cfg(not(feature = "test-utils"))]
 mod query;
+mod uploads;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -191,6 +192,8 @@ impl HttpControlServer {
     }
 
     pub async fn serve(self, shutdown: ShutdownWatch) -> exn::Result<(), ControlError> {
+        let sweep = http_delay(Duration::from_secs(60));
+        tokio::pin!(sweep);
         let mut handlers = tokio::task::JoinSet::new();
         let total_connections = self
             .max_external_connections
@@ -203,6 +206,10 @@ impl HttpControlServer {
                 biased;
                 _ = shutdown.shutdown_requested() => {
                     break;
+                }
+                _ = &mut sweep => {
+                    self.control.jobs.uploads.prune();
+                    sweep.set(http_delay(Duration::from_secs(60)));
                 }
                 _ = handlers.join_next(), if !handlers.is_empty() => {}
                 accept_res = self.listener.accept() => {
@@ -229,7 +236,7 @@ impl HttpControlServer {
                         // usable, so back off briefly instead of stopping the coordinator.
                         Err(e) => {
                             log::warn!("HTTP accept error: {e}");
-                            tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                            http_delay(ACCEPT_ERROR_BACKOFF).await;
                         }
                     }
                 }
@@ -238,6 +245,16 @@ impl HttpControlServer {
         handlers.shutdown().await;
         Ok(())
     }
+}
+
+fn http_delay(duration: Duration) -> tokio::time::Sleep {
+    tokio::time::sleep(duration)
+}
+
+async fn http_timeout<T>(
+    future: impl Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    tokio::time::timeout(HTTP_IO_TIMEOUT, future).await
 }
 
 async fn handle_http_connection(
@@ -260,10 +277,11 @@ async fn handle_http_connection(
                 .may_authenticate(internal, authorization)
     };
     loop {
-        let (resp, keep_alive, chunked) = match tokio::time::timeout(
-            HTTP_IO_TIMEOUT,
-            read_http_request(&mut stream, &mut leftover, refuses_credential),
-        )
+        let (resp, keep_alive, chunked) = match http_timeout(read_http_request(
+            &mut stream,
+            &mut leftover,
+            refuses_credential,
+        ))
         .await
         {
             Ok(Ok(Some(req))) => {
@@ -319,6 +337,24 @@ async fn handle_http_connection(
                             return Ok(());
                         }
                     }
+                }
+                if req.method == "POST" && req.path == uploads::PATH {
+                    let http_11 = req.http_11;
+                    let response = route_with_cors(
+                        req,
+                        local,
+                        &control.request_snapshot(),
+                        Some((&mut stream, leftover)),
+                    )
+                    .await;
+                    return write_http_response(
+                        &mut stream,
+                        response
+                            .with_header("X-Goose-Coordinator-Id", &control.jobs.coordinator_id),
+                        false,
+                        http_11,
+                    )
+                    .await;
                 }
                 let ka = req.keep_alive;
                 let chunked = req.http_11;
@@ -431,8 +467,9 @@ pub(crate) async fn route_request(
     let needs_affinity = req.path == query::PATH
         || req.path == "/api/v1/jobs"
         || req.path.starts_with("/api/v1/jobs/")
+        || req.path.starts_with("/api/v1/uploads/")
         || req.path == "/api/v1/cluster/autoscaler";
-    let response = route_with_cors(req, local, &control.request_snapshot()).await;
+    let response = route_with_cors(req, local, &control.request_snapshot(), None).await;
     if !needs_affinity {
         return response;
     }
@@ -447,6 +484,7 @@ async fn route_with_cors(
     req: ParsedHttpRequest,
     local: SocketAddr,
     control: &ControlPlane,
+    upload: Option<(&mut TcpStream, Vec<u8>)>,
 ) -> HttpOut {
     let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
     let internal = req.path.starts_with(WORKER_PREFIX);
@@ -486,7 +524,7 @@ async fn route_with_cors(
     let response = if req.method == "OPTIONS" {
         HttpOut::empty(if origin.is_some() { 204 } else { 403 })
     } else {
-        route_authorized_request(req, local, control).await
+        route_authorized_request(req, local, control, upload).await
     };
     if let Some(origin) = origin {
         response
@@ -507,6 +545,7 @@ async fn route_authorized_request(
     req: ParsedHttpRequest,
     local: SocketAddr,
     control: &ControlPlane,
+    upload: Option<(&mut TcpStream, Vec<u8>)>,
 ) -> HttpOut {
     let started = Instant::now();
     let options = &control.jobs.options;
@@ -590,6 +629,7 @@ async fn route_authorized_request(
         }
     }
     let query_route = req.method == "POST" && req.path == query::PATH;
+    let upload_route = req.path == uploads::PATH || req.path.starts_with("/api/v1/uploads/");
     let job_route = req.path == "/api/v1/jobs" || req.path.starts_with("/api/v1/jobs/");
     let validate_workspace = req.method == "POST" && req.path == "/api/v1/workspaces/validate";
     let admin = principal.scopes.contains("cluster:admin");
@@ -603,6 +643,12 @@ async fn route_authorized_request(
         {
             return HttpOut::error(&ControlError::access_denied(
                 "Workspace validation requires a query or workspace scope",
+            ));
+        }
+    } else if upload_route {
+        if !principal.scopes.contains("query:read") && !principal.scopes.contains("query:write") {
+            return req.api_error(&ControlError::access_denied(
+                "Uploads require a query scope",
             ));
         }
     } else if job_route || query_route {
@@ -745,7 +791,7 @@ async fn route_authorized_request(
         && req.method == "POST"
         && matches!(
             req.path.as_str(),
-            "/api/v1/jobs" | query::PATH | "/api/v1/internal/worker/register"
+            "/api/v1/jobs" | uploads::PATH | query::PATH | "/api/v1/internal/worker/register"
         )
     {
         let draining = ControlError::transport("Coordinator is draining");
@@ -776,6 +822,7 @@ async fn route_authorized_request(
         return route.respond(&req, request_control()).await;
     }
     match (req.method.as_str(), req.path.as_str()) {
+        _ if upload_route => uploads::route(&req, request_control(), upload).await,
         _ if notebook_route => {
             let scoped = request_control();
             crate::notebooks::route(&req, local, &scoped).await

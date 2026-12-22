@@ -150,6 +150,58 @@ func TestExactRowsAndCancellation(t *testing.T) {
 	}
 }
 
+func TestUploadCoordinatorMismatchAndDeleteHeaders(t *testing.T) {
+	coord := "coord-a"
+	var deleteContentType string
+	var seenAffinity []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAffinity = append(seenAffinity, r.Header.Get("X-Goose-Coordinator-Id"))
+		w.Header().Set("X-Goose-Coordinator-Id", coord)
+		if r.Method == http.MethodDelete {
+			deleteContentType = r.Header.Get("Content-Type")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"upload_id":"upl_1","coordinator_id":"%s","format":"csv","bytes":5,"expires_at_ms":1000}`, coord)
+			return
+		}
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+	}))
+	defer srv.Close()
+
+	c, err := Connect(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	handle, err := c.Upload(ctx, strings.NewReader("id\n1\n"), CSV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handle.UploadID != "upl_1" || handle.CoordinatorID != "coord-a" {
+		t.Fatalf("unexpected handle: %+v", handle)
+	}
+	if err := c.DeleteUpload(ctx, handle.UploadID); err != nil {
+		t.Fatal(err)
+	}
+	if deleteContentType != "" {
+		t.Fatalf("expected empty Content-Type on DELETE, got %q", deleteContentType)
+	}
+
+	coord = "coord-b"
+	if _, err := c.Upload(ctx, strings.NewReader("id\n2\n"), CSV); err == nil || !strings.Contains(err.Error(), "coordinator changed") {
+		t.Fatalf("expected coordinator mismatch on Upload, got %v", err)
+	}
+	if err := c.DeleteUpload(ctx, handle.UploadID); err == nil || !strings.Contains(err.Error(), "coordinator changed") {
+		t.Fatalf("expected coordinator mismatch on DeleteUpload, got %v", err)
+	}
+	if len(seenAffinity) != 4 || seenAffinity[0] != "" || seenAffinity[1] != "coord-a" || seenAffinity[2] != "coord-a" || seenAffinity[3] != "coord-a" {
+		t.Fatalf("unexpected coordinator affinity headers: %v", seenAffinity)
+	}
+}
+
 func TestLiveCoordinator(t *testing.T) {
 	binary := "goose"
 	if runtime.GOOS == "windows" {
@@ -187,6 +239,21 @@ func TestLiveCoordinator(t *testing.T) {
 	}
 	ctx, done := context.WithTimeout(context.Background(), 15*time.Second)
 	defer done()
+	upload, err := c.Upload(ctx, strings.NewReader("id\n1\n2\n"), CSV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := c.Query(ctx, "SELECT count(*) AS n FROM raw", WithInputs(map[string]string{"raw": "upload:" + upload.UploadID}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !raw.Next() || raw.Row()["n"] != int64(2) {
+		t.Fatal(raw.Row(), raw.Err())
+	}
+	raw.Close()
+	if err = c.DeleteUpload(ctx, upload.UploadID); err != nil {
+		t.Fatal(err)
+	}
 	job, err := c.Submit(ctx, "SELECT CAST($v AS BIGINT) AS n, CAST('12.340' AS DECIMAL(9,3)) AS d", WithParams(map[string]any{"v": int64(9007199254740993)}))
 	if err != nil {
 		t.Fatal(err)

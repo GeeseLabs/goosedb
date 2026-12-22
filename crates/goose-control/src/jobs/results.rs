@@ -90,7 +90,7 @@ impl Drop for DiskResult {
 pub struct Results {
     pub(super) remote: Option<Arc<OpenDalObjectStore>>,
     pub(super) lease: Option<Arc<super::lease::StateLease>>,
-    directory: Option<PathBuf>,
+    pub(super) directory: Option<PathBuf>,
     directory_lock: Option<Arc<File>>,
     files: Mutex<std::collections::HashMap<String, Arc<DiskResult>>>,
     inline_limit: usize,

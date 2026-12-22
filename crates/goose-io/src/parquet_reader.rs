@@ -549,6 +549,17 @@ struct MemoryBytesStore {
     local_replay: bool,
 }
 
+impl crate::GooseFile {
+    pub fn from_bytes(key: String, data: bytes::Bytes) -> exn::Result<Self, IoError> {
+        let store = MemoryBytesStore {
+            key: key.clone(),
+            data,
+            local_replay: false,
+        };
+        Self::open_with_store(&key, Arc::new(store))
+    }
+}
+
 impl ObjectStore for MemoryBytesStore {
     fn supports_local_replay(&self) -> bool {
         self.local_replay

@@ -106,6 +106,15 @@ test("streams typed results from an authenticated Goose coordinator", async t =>
   const {value:endpoint} = await lines[Symbol.asyncIterator]().next();
   assert.ok(endpoint);
   const client = connect({endpoint, token:"sdk-test-fixture"});
+  const stream = new ReadableStream({start(c) {
+    c.enqueue(new TextEncoder().encode("id\n1\n2\n"));
+    c.close();
+  }});
+  const handle = await client.upload(stream, {format: "csv"});
+  const inputs = {raw: "upload:" + handle.upload_id};
+  assert.deepEqual(await client.query("SELECT count(*) AS n FROM raw", {inputs}), [{n: 2n}]);
+  await client.deleteUpload(handle.upload_id);
+  await assert.rejects(client.query("SELECT * FROM raw", {inputs}), /404/);
   const job = await client.submit("SELECT CAST($v AS BIGINT) AS n, CAST('12.340' AS DECIMAL(9,3)) AS d",
     {params:{v:9007199254740993n}});
   await job.wait();
@@ -170,4 +179,21 @@ test("JobHandle.wait(signal) aborts an in-flight poll immediately", async t => {
   await polling;
   waitAc.abort(new Error("caller-wait-aborted"));
   await assert.rejects(waiting, /caller-wait-aborted/);
+});
+
+test("upload rejects null or malformed handle payloads", async t => {
+  const payloads = ["null", "{}", "not-json", JSON.stringify({upload_id: 123, coordinator_id: "c1"})];
+  let idx = 0;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(201, {"Content-Type": "application/json"});
+    res.end(payloads[idx++]);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const endpoint = "http://127.0.0.1:" + (server.address() as {port: number}).port;
+  const client = connect({endpoint});
+  for (let i = 0; i < payloads.length; i++) {
+    await assert.rejects(client.upload(new TextEncoder().encode("id\n1\n"), {format: "csv"}), /Invalid upload handle/);
+  }
 });
