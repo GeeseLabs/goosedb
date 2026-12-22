@@ -17,12 +17,146 @@ use std::alloc::alloc;
 use std::alloc::alloc_zeroed;
 use std::alloc::dealloc;
 use std::alloc::handle_alloc_error;
+use std::cell::RefCell;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
 pub const CACHE_LINE_ALIGN: usize = 64;
+
+/// Minimum slab size class cached in the per-thread 64-byte-aligned free list (512 B).
+const MIN_SLAB_CLASS_BYTES: usize = 512;
+/// Maximum slab size class cached in the per-thread 64-byte-aligned free list (128 KiB).
+const MAX_SLAB_CLASS_BYTES: usize = 128 * 1024;
+/// Number of power-of-two size classes covering `512 B ..= 128 KiB`.
+const NUM_SLAB_CLASSES: usize = 9;
+/// Per-thread total cached slab memory ceiling (2 MiB).
+const MAX_TLS_SLAB_BYTES: usize = 2 * 1024 * 1024;
+/// Soft per-bucket byte ceiling so no single size class monopolizes the thread budget (512 KiB).
+const MAX_SLAB_CLASS_BUDGET_BYTES: usize = 512 * 1024;
+/// Hard per-bucket entry cap for tiny size classes.
+const MAX_SLABS_PER_BUCKET: usize = 64;
+
+struct TlsSlabPool {
+    buckets: [Vec<NonNull<u8>>; NUM_SLAB_CLASSES],
+    total_bytes: usize,
+}
+
+impl TlsSlabPool {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { Vec::new() }; NUM_SLAB_CLASSES],
+            total_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self, class_idx: usize, class_bytes: usize) -> Option<NonNull<u8>> {
+        let ptr = self.buckets[class_idx].pop()?;
+        self.total_bytes = self.total_bytes.saturating_sub(class_bytes);
+        Some(ptr)
+    }
+
+    #[inline]
+    fn push(&mut self, class_idx: usize, class_bytes: usize, ptr: NonNull<u8>) -> bool {
+        let max_entries = (MAX_SLAB_CLASS_BUDGET_BYTES / class_bytes).min(MAX_SLABS_PER_BUCKET);
+        if self.buckets[class_idx].len() >= max_entries {
+            return false;
+        }
+        while self.total_bytes.saturating_add(class_bytes) > MAX_TLS_SLAB_BYTES {
+            let mut evict_idx = None;
+            let mut evict_total = 0usize;
+            for (idx, bucket) in self.buckets.iter().enumerate() {
+                if idx == class_idx || bucket.is_empty() {
+                    continue;
+                }
+                let bucket_bytes = bucket.len() * (MIN_SLAB_CLASS_BYTES << idx);
+                if bucket_bytes > evict_total {
+                    evict_total = bucket_bytes;
+                    evict_idx = Some(idx);
+                }
+            }
+            let Some(idx) = evict_idx else {
+                return false;
+            };
+            let evict_class_bytes = MIN_SLAB_CLASS_BYTES << idx;
+            let Some(evict_ptr) = self.buckets[idx].pop() else {
+                return false;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evict_class_bytes);
+            let layout = Layout::from_size_align(evict_class_bytes, CACHE_LINE_ALIGN)
+                .expect("valid slab class layout");
+            // SAFETY: `evict_ptr` was allocated with `layout` and exclusively owned by this pool.
+            unsafe {
+                dealloc(evict_ptr.as_ptr(), layout);
+            }
+        }
+        self.buckets[class_idx].push(ptr);
+        self.total_bytes += class_bytes;
+        true
+    }
+}
+
+impl Drop for TlsSlabPool {
+    fn drop(&mut self) {
+        for (idx, bucket) in self.buckets.iter_mut().enumerate() {
+            let class_bytes = MIN_SLAB_CLASS_BYTES << idx;
+            let layout = Layout::from_size_align(class_bytes, CACHE_LINE_ALIGN)
+                .expect("valid slab class layout");
+            for ptr in bucket.drain(..) {
+                // SAFETY: Every pointer in `bucket` was allocated with `layout` and exclusively
+                // owned by this pool after `RawAligned::drop`.
+                unsafe {
+                    dealloc(ptr.as_ptr(), layout);
+                }
+            }
+        }
+        self.total_bytes = 0;
+    }
+}
+
+thread_local! {
+    static TLS_SLAB_POOL: RefCell<TlsSlabPool> = const { RefCell::new(TlsSlabPool::new()) };
+}
+
+#[inline]
+fn pool_class<T>(bytes: usize) -> Option<(usize, usize)> {
+    if std::mem::size_of::<T>() == 0
+        || std::mem::align_of::<T>() > CACHE_LINE_ALIGN
+        || bytes == 0
+        || bytes > MAX_SLAB_CLASS_BYTES
+    {
+        return None;
+    }
+    let class_bytes = bytes.max(MIN_SLAB_CLASS_BYTES).next_power_of_two();
+    let idx = (class_bytes.trailing_zeros() - MIN_SLAB_CLASS_BYTES.trailing_zeros()) as usize;
+    debug_assert!(idx < NUM_SLAB_CLASSES);
+    debug_assert_eq!(MIN_SLAB_CLASS_BYTES << idx, class_bytes);
+    Some((idx, class_bytes))
+}
+
+#[inline]
+fn tls_slab_pop(class_idx: usize, class_bytes: usize) -> Option<NonNull<u8>> {
+    TLS_SLAB_POOL
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .ok()
+                .and_then(|mut pool| pool.pop(class_idx, class_bytes))
+        })
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn tls_slab_push(class_idx: usize, class_bytes: usize, ptr: NonNull<u8>) -> bool {
+    TLS_SLAB_POOL
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .is_ok_and(|mut pool| pool.push(class_idx, class_bytes, ptr))
+        })
+        .unwrap_or(false)
+}
 
 struct RawAligned<T: Copy> {
     ptr: NonNull<T>,
@@ -49,42 +183,86 @@ impl<T: Copy> RawAligned<T> {
     }
 
     fn alloc(cap: usize) -> Self {
-        match Self::layout_for(cap) {
-            None => Self {
+        let elem_size = std::mem::size_of::<T>();
+        if cap == 0 || elem_size == 0 {
+            return Self {
                 ptr: NonNull::dangling(),
                 cap,
                 layout: Layout::new::<u8>(),
-            },
-            Some(layout) => {
-                // SAFETY: `layout` has non-zero size (`cap > 0` and `size_of::<T>() > 0`) and
-                // valid power-of-two alignment from `Layout::from_size_align`.
-                let raw = unsafe { alloc(layout) };
-                let ptr = NonNull::new(raw as *mut T).unwrap_or_else(|| handle_alloc_error(layout));
-                Self { ptr, cap, layout }
-            }
+            };
         }
+        let bytes = cap
+            .checked_mul(elem_size)
+            .expect("AlignedBuffer size overflow");
+        if let Some((class_idx, class_bytes)) = pool_class::<T>(bytes) {
+            let layout = Layout::from_size_align(class_bytes, CACHE_LINE_ALIGN)
+                .expect("Invalid AlignedBuffer slab layout");
+            let ptr = if let Some(cached) = tls_slab_pop(class_idx, class_bytes) {
+                cached.cast::<T>()
+            } else {
+                // SAFETY: `layout` has non-zero size (`class_bytes >= 512`) and valid 64B
+                // alignment.
+                let raw = unsafe { alloc(layout) };
+                NonNull::new(raw as *mut T).unwrap_or_else(|| handle_alloc_error(layout))
+            };
+            return Self { ptr, cap, layout };
+        }
+        let layout = Self::layout_for(cap).expect("non-zero layout");
+        // SAFETY: `layout` has non-zero size (`cap > 0` and `size_of::<T>() > 0`) and
+        // valid power-of-two alignment from `Layout::from_size_align`.
+        let raw = unsafe { alloc(layout) };
+        let ptr = NonNull::new(raw as *mut T).unwrap_or_else(|| handle_alloc_error(layout));
+        Self { ptr, cap, layout }
     }
 
     fn alloc_zeroed(cap: usize) -> Self {
-        match Self::layout_for(cap) {
-            None => Self {
+        let elem_size = std::mem::size_of::<T>();
+        if cap == 0 || elem_size == 0 {
+            return Self {
                 ptr: NonNull::dangling(),
                 cap,
                 layout: Layout::new::<u8>(),
-            },
-            Some(layout) => {
-                // SAFETY: `layout` has non-zero size and valid power-of-two alignment.
-                let raw = unsafe { alloc_zeroed(layout) };
-                let ptr = NonNull::new(raw as *mut T).unwrap_or_else(|| handle_alloc_error(layout));
-                Self { ptr, cap, layout }
-            }
+            };
         }
+        let bytes = cap
+            .checked_mul(elem_size)
+            .expect("AlignedBuffer size overflow");
+        if let Some((class_idx, class_bytes)) = pool_class::<T>(bytes) {
+            let layout = Layout::from_size_align(class_bytes, CACHE_LINE_ALIGN)
+                .expect("Invalid AlignedBuffer slab layout");
+            let ptr = if let Some(cached) = tls_slab_pop(class_idx, class_bytes) {
+                // SAFETY: `cached` owns `class_bytes >= bytes` writable bytes allocated with
+                // `layout`. Zeroing `bytes` covers all `cap` elements before returning.
+                unsafe {
+                    std::ptr::write_bytes(cached.as_ptr(), 0, bytes);
+                }
+                cached.cast::<T>()
+            } else {
+                // SAFETY: `layout` has non-zero size (`class_bytes >= 512`) and valid 64B
+                // alignment.
+                let raw = unsafe { alloc_zeroed(layout) };
+                NonNull::new(raw as *mut T).unwrap_or_else(|| handle_alloc_error(layout))
+            };
+            return Self { ptr, cap, layout };
+        }
+        let layout = Self::layout_for(cap).expect("non-zero layout");
+        // SAFETY: `layout` has non-zero size and valid power-of-two alignment.
+        let raw = unsafe { alloc_zeroed(layout) };
+        let ptr = NonNull::new(raw as *mut T).unwrap_or_else(|| handle_alloc_error(layout));
+        Self { ptr, cap, layout }
     }
 }
 
 impl<T: Copy> Drop for RawAligned<T> {
     fn drop(&mut self) {
         if self.cap > 0 && std::mem::size_of::<T>() > 0 {
+            if let Some((class_idx, class_bytes)) = pool_class::<T>(self.layout.size()) {
+                debug_assert_eq!(self.layout.size(), class_bytes);
+                debug_assert_eq!(self.layout.align(), CACHE_LINE_ALIGN);
+                if tls_slab_push(class_idx, class_bytes, self.ptr.cast::<u8>()) {
+                    return;
+                }
+            }
             // SAFETY: `self.ptr` was allocated by `std::alloc::alloc(self.layout)` with the exact
             // same layout, and `T: Copy` requires no per-element destructors.
             unsafe {
