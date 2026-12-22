@@ -1838,6 +1838,7 @@ impl HashAggExec {
         //   prior groups remain safely in `*state` and any subsequent memory limit error returns
         //   `Ingest::Denied` for normal spill-and-retry without dropping accumulated groups.
         let mut perfect_prepacked = false;
+        let mut precomputed_active_indices: Option<Vec<usize>> = None;
         if let DriverAggState::Perfect(perfect) = state {
             let sparse = batch.selection.as_ref().filter(|s| !s.is_all_selected());
             let mut active_indices = Vec::new();
@@ -1877,6 +1878,9 @@ impl HashAggExec {
                     }
                 }
             }
+            if sparse.is_some() {
+                precomputed_active_indices = Some(active_indices);
+            }
         }
 
         let mut credit =
@@ -1890,6 +1894,7 @@ impl HashAggExec {
             &key_vecs,
             final_stage,
             perfect_prepacked,
+            precomputed_active_indices,
             retained.as_deref_mut(),
             credit.as_mut().map(|c| &mut c.charge),
         );
@@ -1915,6 +1920,7 @@ impl HashAggExec {
         key_vecs: &[Vector],
         final_stage: bool,
         perfect_prepacked: bool,
+        precomputed_active_indices: Option<Vec<usize>>,
         mut retained: Option<&mut MemoryReservation>,
         credit: Option<&mut MemoryReservation>,
     ) -> exn::Result<(), ExecError> {
@@ -1952,6 +1958,7 @@ impl HashAggExec {
                     &keys,
                     final_stage,
                     false,
+                    None,
                     retained.as_deref_mut(),
                     None,
                 )?;
@@ -1970,11 +1977,16 @@ impl HashAggExec {
                     grouped,
                 ))
                 .is_ok();
-        let mut active_indices = Vec::new();
-        if let Some(selected) = sparse {
-            active_indices.reserve_exact(active_n);
-            active_indices.extend(selected.iter_selected());
-        }
+        let active_indices = if let Some(indices) = precomputed_active_indices {
+            indices
+        } else {
+            let mut indices = Vec::new();
+            if let Some(selected) = sparse {
+                indices.reserve_exact(active_n);
+                indices.extend(selected.iter_selected());
+            }
+            indices
+        };
 
         if !final_stage
             && self.fast_paths.enabled(FastPath::AggFusedDecimal)

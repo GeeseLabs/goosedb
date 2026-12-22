@@ -25,10 +25,11 @@ pub struct StringArena {
     /// allocator ABA reuse while the inner `StringBuffer`s are already retained
     /// in `self.buffers`.
     pub adopted_inputs: Vec<(Arc<Vec<StringBuffer>>, u32)>,
-    /// Weak handles to recently seen input `Arc<Vec<StringBuffer>>`s with their copied-byte
-    /// counters, so multi-column string tables track each column's recurring slab independently
-    /// without clobbering each other while still preventing ABA reuse of dropped transient slabs.
-    recent_inputs: Vec<(Weak<Vec<StringBuffer>>, usize)>,
+    /// Weak handles to recently seen input `Arc<Vec<StringBuffer>>`s with their slice pointer
+    /// and copied-byte counters, so multi-column string tables track each column's recurring
+    /// slab independently without clobbering each other and without per-row atomic `Weak::upgrade`
+    /// contention on the hot insert path.
+    recent_inputs: Vec<(Weak<Vec<StringBuffer>>, usize, usize)>,
     // Once distinct inserts justify retaining this batch, the rest of its
     // out-of-line keys can point directly into the original buffers.
     adopt_after: Option<usize>,
@@ -219,14 +220,16 @@ impl StringArena {
             return Some(base);
         }
         let target_ptr = Arc::as_ptr(input_buffers);
+        let slice_ptr = input_buffers.as_slice().as_ptr() as usize;
         let existing_pos = self
             .recent_inputs
             .iter()
-            .position(|(w, _)| std::ptr::eq(w.as_ptr(), target_ptr) && w.strong_count() > 0);
+            .position(|(w, _, _)| std::ptr::eq(w.as_ptr(), target_ptr) && w.strong_count() > 0);
         let (repeated, copied_bytes) = match existing_pos {
             Some(pos) => {
-                let entry = self.recent_inputs.remove(pos);
-                let copied = entry.1;
+                let mut entry = self.recent_inputs.remove(pos);
+                entry.1 = slice_ptr;
+                let copied = entry.2;
                 self.recent_inputs.push(entry);
                 (true, copied)
             }
@@ -235,14 +238,15 @@ impl StringArena {
                     if let Some(dead) = self
                         .recent_inputs
                         .iter()
-                        .position(|(w, _)| w.strong_count() == 0)
+                        .position(|(w, _, _)| w.strong_count() == 0)
                     {
                         self.recent_inputs.remove(dead);
                     } else {
                         self.recent_inputs.remove(0);
                     }
                 }
-                self.recent_inputs.push((Arc::downgrade(input_buffers), 0));
+                self.recent_inputs
+                    .push((Arc::downgrade(input_buffers), slice_ptr, 0));
                 (false, 0)
             }
         };
@@ -426,11 +430,14 @@ pub fn store_str_view_with_base_paged(
         {
             return rebase(input, *base);
         }
-        if let Some((weak, copied)) = arena.recent_inputs.last_mut()
-            && let Some(active) = weak.upgrade()
-            && std::ptr::eq(active.as_slice(), buffers)
+        if let Some((weak, slice_ptr, copied)) = arena.recent_inputs.last_mut()
+            && *slice_ptr == buffers.as_ptr() as usize
         {
-            if arena.adopt_after.is_some_and(|min| *copied >= min) {
+            if let Some(min) = arena.adopt_after
+                && *copied >= min
+                && let Some(active) = weak.upgrade()
+                && std::ptr::eq(active.as_slice(), buffers)
+            {
                 let mut bytes = 0usize;
                 for slab in active.iter() {
                     slab.visit_allocation(&mut |_, n| bytes = bytes.saturating_add(n));

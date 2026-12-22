@@ -1398,7 +1398,35 @@ impl HashJoinTable {
             Vec::new()
         };
 
-        let use_tuple_store = n > TUPLE_STORE_MIN_ROWS && kept_orig.len() >= 2;
+        let preserves_dict_utf8 = n > 0
+            && kept_orig.iter().any(|&orig| {
+                build_schema.field(orig).data_type == DataType::Utf8
+                    && batches
+                        .iter()
+                        .filter(|b| b.active_rows() > 0)
+                        .all(|b| matches!(b.columns[orig], Vector::Dictionary(_)))
+            });
+        let has_plain_varlen_kept = n > 0
+            && kept_orig
+                .iter()
+                .any(|&orig| match build_schema.field(orig).data_type {
+                    DataType::Binary | DataType::Variant => true,
+                    DataType::Utf8 => !batches
+                        .iter()
+                        .filter(|b| b.active_rows() > 0)
+                        .all(|b| matches!(b.columns[orig], Vector::Dictionary(_))),
+                    _ => false,
+                });
+        // Use the paged row-major TupleContainer when payload width justifies row-major
+        // cache locality:
+        // - Keep narrow Dictionary(Utf8) builds (<= 6 cols, no plain varlen) columnar so
+        //   `concat_column_fast` preserves dictionary encoding for downstream HashAgg/Sort.
+        // - Keep pure narrow fixed-width builds (<= 3 cols, no varlen) columnar where parallel
+        //   primitive concat and direct array gather beat row pack/unpack.
+        let use_tuple_store = n > TUPLE_STORE_MIN_ROWS
+            && ((kept_orig.len() >= 4
+                && !(preserves_dict_utf8 && !has_plain_varlen_kept && kept_orig.len() <= 6))
+                || (kept_orig.len() >= 2 && has_plain_varlen_kept));
 
         let mut pre_eval_keys: Vec<Option<Vector>> = vec![None; key_ordinals.len()];
         let mut pre_eval_bytes = 0usize;
