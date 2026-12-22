@@ -432,7 +432,9 @@ pub unsafe extern "C" fn goose_session_import_arrow_stream(
 
 /// # Safety
 /// All non-null pointers must conform to goose.h and the Arrow C Data Interface.
-/// The caller owns the parameter descriptors. out_stream is a writable output slot.
+/// The caller owns the parameter descriptors. A non-null out_stream must point to
+/// writable storage without a live stream. On failure the slot holds an empty
+/// stream with a null release callback. On success the caller owns the stream.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_query_arrow_stream(
     session: *mut GooseSession,

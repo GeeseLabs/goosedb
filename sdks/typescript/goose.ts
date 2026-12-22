@@ -38,7 +38,7 @@ export type QueryOptions = {
 };
 type Field = { name: string; data_type: string };
 type JobRecord = { job_id: string; state: string; progress: Row; schema: Field[];
-  coordinator_id?: string; error?: string };
+  coordinator_id?: string; error?: string; error_code?: string };
 type RequestOpts = { body?: string; signal?: AbortSignal; coordinator?: string; accept?: string };
 type Requester = (method: string, path: string, opts?: RequestOpts) => Promise<Response>;
 
@@ -61,6 +61,21 @@ export class GooseHttpError extends Error {
     this.code = code;
     this.detail = detail;
     this.retryable = retryable;
+  }
+}
+
+/** A job reached a terminal state without producing a result. */
+export class GooseJobError extends Error {
+  readonly jobId: string;
+  readonly code?: string;
+  readonly state: string;
+
+  constructor(record: JobRecord) {
+    super(record.error || record.state);
+    this.name = "GooseJobError";
+    this.jobId = record.job_id;
+    this.code = record.error_code;
+    this.state = record.state;
   }
 }
 
@@ -129,6 +144,11 @@ function decodeRow(line: string, types: Map<string, string>): Row {
       return [k, BigInt(exact)];
     }
     if ((type === "DOUBLE" || type === "REAL" || type === "FLOAT64" || type === "FLOAT32") && typeof v === "string" && nonFinite.test(v)) return [k, Number(v)];
+    if ((type === "TIMESTAMP" || type === "TIMESTAMPTZ") && typeof v === "string") {
+      // Both wire types denote UTC instants. Keep all six fractional digits.
+      const stamp = v.replace(" ", "T");
+      return [k, /(?:Z|[+-]\d\d:\d\d)$/.test(stamp) ? stamp : stamp + "Z"];
+    }
     return [k, ordinary(v)];
   }));
 }
@@ -206,6 +226,7 @@ export class Client {
     return res;
   }
 
+  /** Aborting the submission signal also requests cancellation of the remote job. */
   async submit(sql: string, opts: QueryOptions = {}): Promise<JobHandle> {
     opts.signal?.throwIfAborted();
     const body = JSON.stringify({
@@ -304,6 +325,7 @@ export class JobHandle {
 
   progress(signal?: AbortSignal): Promise<Row> { return this.refresh(signal); }
 
+  /** Aborting this wait alone stops polling. The job can still be awaited or cancelled. */
   async wait(signal?: AbortSignal): Promise<this> {
     const effective = this.combineSignals(signal);
     try {
@@ -318,13 +340,14 @@ export class JobHandle {
       throw error;
     }
     effective?.throwIfAborted();
+    if (this.state === "FAILED") throw new GooseJobError(this.record);
     return this;
   }
 
   async *result(signal?: AbortSignal): AsyncGenerator<Row> {
     const effective = this.combineSignals(signal);
     await this.wait(signal);
-    if (this.state !== "SUCCEEDED") throw new Error(this.record.error ?? this.state);
+    if (this.state !== "SUCCEEDED") throw new GooseJobError(this.record);
     const response = await this.requester("GET", "/" + this.jobId + "/results", {
       coordinator: this.coordinator, signal: effective, accept: "application/x-ndjson"});
     if (!response.body || response.headers.get("content-type")?.split(";")[0] !== "application/x-ndjson") {

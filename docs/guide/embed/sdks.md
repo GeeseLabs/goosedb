@@ -26,7 +26,9 @@ for (const row of rows) {
 }
 ```
 
-Use `query()` to collect rows or `submit()` for a `JobHandle` (`jobId`, `state`, `progress(signal?)`, `wait(signal?)`, `result(signal?)`, `cancel()`). Pass `AbortSignal` to cancel remotely and `limits` to cap job resources; `GooseHttpError` exposes `status`, `code`, `detail`, and `retryable`. `BIGINT`/`UINT64` decode to `bigint` and decimals keep exact text. Nested `Variant` integers outside the safe JavaScript integer range decode to `bigint`. Parameters must contain finite numbers.
+Use `query()` to collect rows or `submit()` for a `JobHandle` (`jobId`, `state`, `progress(signal?)`, `wait(signal?)`, `result(signal?)`, `cancel()`). Pass `limits` to cap job resources. Aborting the signal in `submit(sql, {signal})` requests remote cancellation. A separate signal passed to `wait(signal)` stops only that wait.
+
+HTTP failures throw `GooseHttpError`. Failed jobs throw `GooseJobError` with the job ID and error code. `BIGINT`/`UINT64` decode to `bigint` and decimals keep exact text. Nested `Variant` integers outside the safe JavaScript integer range decode to `bigint`. Parameters must contain finite numbers.
 
 ## Go (Go 1.22+, local `replace` module)
 
@@ -51,6 +53,10 @@ func regions(ctx context.Context) error {
 ```
 
 `Submit` returns a `*Job` (`ID`, `State`, `Progress`, `Wait`, `Rows`, `Cancel`). Cancelling `ctx` cancels the remote job, `WithHTTPClient` customizes TLS and timeouts, 64-bit integers map to `int64`/`uint64`, and decimals return strings.
+
+For exact decimal parameters, pass `json.Number("12345678901234567890.1234")` and use `CAST($amount AS DECIMAL(24,4))` in SQL. The client sends fractional numbers and integers outside the 64-bit range as text. Use `errors.As` with `*goose.JobError` to inspect a failed job's code and ID.
+
+Both clients return timestamp strings with a `T` separator and preserve microseconds. GooseDB stores both `TIMESTAMP` and `TIMESTAMPTZ` in UTC. The clients append `Z` when the coordinator omits the offset.
 
 ## Execution mode and progress
 

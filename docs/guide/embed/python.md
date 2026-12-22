@@ -122,6 +122,12 @@ with pygoose.connect(read_only=True) as db:
     print(enriched)
 ```
 
+`to_pandas()` uses nullable integer dtypes for integer columns with missing values. This preserves integers above 2⁵³ and represents missing values with `pd.NA`. Keyword arguments pass through to PyArrow. Supply `types_mapper` to override the default mapping.
+
+`to_pylist()` and `to_pydict()` consume the remaining rows after a partial fetch. They reserve all original names before suffixing duplicates, so columns named `x, x, x_2` produce keys `x, x_3, x_2`.
+
+Remote sessions bind finite Python floats as `DOUBLE`. When a remote job fails, waiting or reading its result raises `GooseError` with the job ID in `job_id`. Inspect `code` for the reported error code and `category` for the embedded session's error category when available.
+
 Preview methods (`show()`, `format_table()`, and Jupyter HTML previews) retain displayed batches so you can still call `fetchall()`, `to_arrow()`, or `to_polars()` afterward. Once a result stream is consumed, run a new query to produce a fresh stream.
 
 ## Remote Coordinator, Execution Modes & `Job` Diagnostics

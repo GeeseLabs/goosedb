@@ -116,8 +116,7 @@ func TestTypedValuesNullsAndNonFiniteFloats(t *testing.T) {
 	if first["i"] != int64(math.MinInt64) || first["u"] != uint64(0) || !math.IsNaN(float(first["f"])) || !math.IsInf(float(first["g"]), -1) {
 		t.Fatal(first)
 	}
-	// Timestamps, binary hex and text pass through unchanged; the SDK does not reinterpret zones.
-	if first["d"] != "-0.0000000001" || first["ts"] != "2024-02-29 23:59:59.999999" || first["b"] != "00ff" || first["s"] != "é中🪿" {
+	if first["d"] != "-0.0000000001" || first["ts"] != "2024-02-29T23:59:59.999999Z" || first["b"] != "00ff" || first["s"] != "é中🪿" {
 		t.Fatal(first)
 	}
 	for k, v := range nulls {
@@ -514,11 +513,34 @@ func TestConcurrentQueriesShareClient(t *testing.T) {
 	}
 }
 
+func TestTimestampTZ(t *testing.T) {
+	rows, err := serve(t, &fixture{
+		schema:  `[{"name":"ts","data_type":"TIMESTAMPTZ"}]`,
+		results: ndjson(`{"ts":"2024-01-01 00:00:00.123456"}`+"\n", `{"ts":"2024-01-01T08:00:00.123456+08:00"}`+"\n"),
+	}).Query(context.Background(), "select")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := collect(t, rows)
+	if len(got) != 2 || rows.Err() != nil {
+		t.Fatal(got, rows.Err())
+	}
+	for _, row := range got {
+		stamp, err := time.Parse(time.RFC3339Nano, row["ts"].(string))
+		if err != nil || !stamp.Equal(time.Date(2024, 1, 1, 0, 0, 0, 123456000, time.UTC)) {
+			t.Fatal(row, err)
+		}
+	}
+}
+
 func TestFailedJobAndCancelledContext(t *testing.T) {
 	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		io.WriteString(w, `{"job_id":"job_4","state":"FAILED","error":"division by zero"}`)
+		io.WriteString(w, `{"job_id":"job_4","state":"FAILED","error_code":"division_by_zero","error":"division by zero"}`)
 	}))
-	if _, err := c.Query(context.Background(), "select 1/0"); err == nil || err.Error() != "job FAILED: division by zero" {
+	_, err := c.Query(context.Background(), "select 1/0")
+	var failure *JobError
+	if !errors.As(err, &failure) || failure.Code != "division_by_zero" || failure.JobID != "job_4" ||
+		err.Error() != "job FAILED: division by zero" {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -536,5 +558,14 @@ func TestConnectRejectsInvalidEndpoints(t *testing.T) {
 	}
 	if _, err := Connect("http://h", WithHTTPClient(nil)); err == nil {
 		t.Fatal("accepted a nil HTTP client")
+	}
+}
+
+func TestSubmitRejectsEmptyJSONNumberParam(t *testing.T) {
+	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Fatal("unexpected HTTP request for invalid json.Number param")
+	}))
+	if _, err := c.Submit(context.Background(), "select $n", WithParams(map[string]any{"n": json.Number("")})); err == nil || !strings.Contains(err.Error(), "invalid number literal") {
+		t.Fatalf("expected invalid number literal error, got %v", err)
 	}
 }

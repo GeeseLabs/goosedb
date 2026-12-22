@@ -131,7 +131,7 @@ class _HttpError(GooseError):
             if isinstance(self.code, str):
                 message += f" [{self.code}]"
             message += ": " + self.reason
-        super().__init__(message)
+        super().__init__(message, code=self.code)
 
 
 class _ResultBody:
@@ -147,7 +147,7 @@ class _ResultBody:
         except (http.client.IncompleteRead, OSError):
             if self.job_error is None:
                 raise
-        raise GooseError(self.job_error())
+        raise self.job_error()
 
     def close(self):
         try:
@@ -443,7 +443,7 @@ class RemoteJob(Job):
             raise GooseError("Use submit() to retain a result for later queries")
         self.wait()
         if self.state != "SUCCEEDED":
-            raise GooseError(self._record.get("error") or self.state)
+            raise self._failure()
 
     def preview(self, limit=10, *, offset=0):
         """Fetch only the requested page of a materialized result."""
@@ -597,18 +597,21 @@ class RemoteJob(Job):
         except KeyboardInterrupt:
             self._interrupt()
             raise
+        if self.state == "FAILED":
+            raise self._failure()
         return self
+
+    def _failure(self, fallback=None):
+        code = self._record.get("error_code")
+        detail = self._record.get("error") or fallback or self.state
+        return GooseError(f"[{code}] {detail}" if code else detail, code=code, job_id=self.job_id)
 
     def _stream_failure(self):
         try:
             self._record = self._request("GET", timeout=1)
         except (GooseError, OSError, http.client.HTTPException):
             pass
-        detail = self._record.get("error")
-        if detail:
-            code = self._record.get("error_code")
-            return f"[{code}] {detail}" if code else detail
-        return "Arrow IPC result stream ended before completion"
+        return self._failure("Arrow IPC result stream ended before completion")
 
     def result(self):
         if not self._stream:
@@ -625,7 +628,7 @@ class RemoteJob(Job):
                 if not self._stream or source.get("job_id") != self._record["job_id"] or "state" not in source:
                     raise GooseError("Unexpected response while opening an Arrow result")
                 self._record = source
-            raise GooseError(self._record.get("error") or self.state)
+            raise self._failure()
         except KeyboardInterrupt:
             self._interrupt()
             raise

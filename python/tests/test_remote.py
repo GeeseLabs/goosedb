@@ -14,6 +14,7 @@
 
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -285,6 +286,37 @@ class RemoteTest(unittest.TestCase):
             with goose.connect(self.endpoint, token="different-test-fixture") as db:
                 with self.assertRaisesRegex(goose.GooseError, "401.*Bearer authorization required"):
                     db.submit("SELECT 1")
+
+    def test_remote_nullable_pandas_integers(self):
+        try:
+            import pandas as pd
+            import pyarrow
+        except ImportError:
+            self.skipTest("pandas and PyArrow are optional")
+        with self.connect() as db:
+            ids = db.sql("SELECT 9007199254740993::BIGINT AS id UNION ALL SELECT NULL").to_pandas()["id"]
+            self.assertEqual(ids.dtype, pd.Int64Dtype())
+            self.assertEqual(int(ids[0]), 9007199254740993)
+            self.assertIs(ids[1], pd.NA)
+
+    def test_failed_job_diagnostics(self):
+        with self.connect() as db:
+            job = db.submit("SELECT 1/0")
+            for call in (job.wait, job.result):
+                with self.assertRaises(goose.GooseError) as error:
+                    call()
+                self.assertEqual(error.exception.error_code, "division_by_zero")
+                self.assertEqual(error.exception.job_id, job.job_id)
+
+    def test_float_bindings_match_embedded(self):
+        with self.connect() as remote, goose.connect() as local:
+            for db in (local, remote):
+                for value in (1.5, -0.0, 1.2345678901234567, 1e-100):
+                    result = db.sql("SELECT $v", {"v": value})
+                    self.assertEqual(result.schema[0].format, "g")
+                    actual, = result.fetchone()
+                    self.assertEqual(actual, value)
+                    self.assertEqual(math.copysign(1, actual), math.copysign(1, value))
 
     def test_remote_typed_bindings_and_workspace_edits(self):
         with self.connect(workspace='[catalogs.data]\ntype="sample"\ndataset="market"\n[defaults]\ncatalog="data"') as db:

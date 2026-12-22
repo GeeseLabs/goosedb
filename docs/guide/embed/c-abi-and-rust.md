@@ -73,6 +73,8 @@ docker build --target cabi --output dist .   # exports Linux libgoose_dataframe.
 4. **Observe, cancel & inspect errors**: Poll `goose_session_progress` (`GooseProgress`, including `remaining_table_bytes`) or call `goose_session_cancel` concurrently from another thread. When a session call returns `-1`, inspect human-readable text via `goose_session_last_error` or structured diagnostics (`error`, `error_code`, `category`, `retryable`, `context`, `causes`, `truncated`) via `goose_session_last_error_json`.
 5. **Close cleanly**: After all concurrent calls and streams finish, release handles with `goose_session_close` and `goose_db_close`.
 
+Pass an empty or uninitialized output slot to `goose_session_query_arrow_stream`. On failure, GooseDB clears the slot and sets `release` to null. On success, release the stream even if reading a batch fails. A nonzero return from `get_next` signals a read error. Read the message with `get_last_error` before releasing the stream.
+
 ### Workspace input
 
 Both `GooseDbOptions.workspace_dsl` and `goose_session_apply_workspace` accept inline TOML, YAML or JSON. For a file, pass a UTF-8 JSON object containing the original source and the absolute directory containing the file, for example `{"dsl":"[catalogs.lake]\ntype=\"iceberg\"\nuri=\"./warehouse\"","base_dir":"/project"}`. File inputs follow the [Goosefile rules](../../reference/workspace-dsl.md). The caller's existing path restrictions still apply.
@@ -83,7 +85,7 @@ Both `GooseDbOptions.workspace_dsl` and `goose_session_apply_workspace` accept i
 #include <stdio.h>
 #include "goose.h"
 
-int main(void) {
+int main(int argc, char** argv) {
   const char* err = NULL;
   GooseDbOptions db_opts = {
     .struct_size = sizeof(GooseDbOptions),
@@ -109,7 +111,7 @@ int main(void) {
   }
 
   struct ArrowArrayStream stream = {0};
-  const char* sql = "SELECT o_orderstatus, COUNT(*) AS orders FROM sample.tpch.orders GROUP BY 1";
+  const char* sql = argc > 1 ? argv[1] : "SELECT 42";
   if (goose_session_query_arrow_stream(sess, sql, NULL, NULL, &stream) != 0) {
     fprintf(stderr, "error: %s\njson: %s\n",
             goose_session_last_error(sess),
@@ -120,7 +122,15 @@ int main(void) {
   }
 
   struct ArrowArray batch = {0};
-  while (stream.get_next(&stream, &batch) == 0 && batch.release) {
+  int status = 0;
+  for (;;) {
+    if (stream.get_next(&stream, &batch) != 0) {
+      const char* message = stream.get_last_error(&stream);
+      fprintf(stderr, "stream error: %s\n", message ? message : "unknown");
+      status = 1;
+      break;
+    }
+    if (!batch.release) break;
     printf("batch rows: %lld\n", (long long)batch.length);
     batch.release(&batch);
   }
@@ -133,7 +143,7 @@ int main(void) {
 
   goose_session_close(sess);
   goose_db_close(db);
-  return 0;
+  return status;
 }
 ```
 

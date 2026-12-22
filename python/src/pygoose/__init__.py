@@ -249,7 +249,10 @@ class Session(_Handle):
     def _check(self, status, handle):
         if status:
             msg = self._lib.goose_session_last_error(handle)
-            raise GooseError(msg.decode("utf-8", errors="replace") if msg else "Goose session operation failed")
+            diagnostic = getattr(self._lib, "goose_session_last_error_json", None)
+            report = _json.loads(diagnostic(handle) or "{}") if diagnostic else {}
+            raise GooseError(msg.decode("utf-8", errors="replace") if msg else "Goose session operation failed",
+                             code=report.get("error_code"), category=report.get("category"))
 
     def sql(self, sql, params=None) -> QueryResult:
         with self._job_gate:

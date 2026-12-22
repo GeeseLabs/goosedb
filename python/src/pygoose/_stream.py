@@ -111,6 +111,10 @@ def _read_metadata(address: int | None) -> dict[str, str]:
 
 
 def _stream_error(stream: ArrowArrayStream, what: str) -> GooseError:
+    from ._ipc import _owners
+    failure = getattr(_owners.get(stream.private_data), "failure", None)
+    if failure is not None:
+        return failure
     message = stream.get_last_error(C.byref(stream)) if stream.get_last_error else None
     return GooseError(message.decode("utf-8", errors="replace") if message else what)
 
@@ -566,17 +570,57 @@ class QueryResult:
             return frame.struct.unnest()
         return frame
 
-    def to_pandas(self):
-        return self.to_arrow().to_pandas()
+    def to_pandas(self, **kwargs):
+        import pandas as pd
+        import pyarrow as pa
+
+        table = self.to_arrow()
+        if "types_mapper" in kwargs:
+            return table.to_pandas(**kwargs)
+
+        # Arrow otherwise routes nullable integers through float64.
+        nullable = {col.type for col in table.columns if col.null_count and pa.types.is_integer(col.type)}
+        if not nullable:
+            return table.to_pandas(**kwargs)
+        dtypes = {}
+        for t in nullable:
+            prefix = "UInt" if pa.types.is_unsigned_integer(t) else "Int"
+            dtypes[t] = pd.api.types.pandas_dtype(f"{prefix}{t.bit_width}")
+        # A mapper applies to every column of a type, even those without nulls.
+        dense = [(i, dtypes[col.type].numpy_dtype) for i, col in enumerate(table.columns)
+                 if not col.null_count and col.type in dtypes]
+        frame = table.to_pandas(types_mapper=dtypes.get, **kwargs)
+        for i, dtype in dense:
+            frame.isetitem(i, frame.iloc[:, i].to_numpy(dtype=dtype))
+        return frame
+
+    def _mapping_keys(self):
+        # Reserve even later aliases, matching the coordinator's NDJSON keys.
+        names = self.columns
+        reserved = set(names)
+        suffixes = {}
+        keys = []
+        for name in names:
+            suffix = suffixes.get(name, 1)
+            key = name
+            if suffix > 1:
+                while f"{name}_{suffix}" in reserved:
+                    suffix += 1
+                key = f"{name}_{suffix}"
+            suffixes[name] = suffix + 1
+            keys.append(key)
+        return keys
 
     def to_pylist(self) -> list[dict[str, object]]:
-        names = [field.name for field in self.schema]
-        return [dict(zip(names, row)) for row in self]
+        names = self._mapping_keys()
+        rows = self._cursor if self._cursor is not None else self
+        return [dict(zip(names, row)) for row in rows]
 
     def to_pydict(self) -> dict[str, list[object]]:
-        names = [field.name for field in self.schema]
+        names = self._mapping_keys()
         columns: list[list[object]] = [[] for _ in names]
-        for row in self:
+        rows = self._cursor if self._cursor is not None else self
+        for row in rows:
             for column, value in zip(columns, row):
                 column.append(value)
         return dict(zip(names, columns))
