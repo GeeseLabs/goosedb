@@ -1651,6 +1651,121 @@ fn query_options_support_explicit_cancel_epoch_table_bindings_and_timeouts() {
                 .unwrap()
                 .contains("Duplicate table binding")
         );
+
+        // Null pointer with huge count must fail cleanly before any allocation or slice read.
+        let null_tables_opts = GooseQueryOptions {
+            struct_size: std::mem::size_of::<GooseQueryOptions>(),
+            timeout_ms: 0,
+            has_cancel_epoch: 0,
+            cancel_epoch: 0,
+            table_bindings: ptr::null(),
+            num_table_bindings: usize::MAX,
+        };
+        assert_eq!(
+            goose_session_query_arrow_stream_with_options(
+                session,
+                c"SELECT 1".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &null_tables_opts,
+                &mut out,
+            ),
+            -1
+        );
+        assert!(
+            CStr::from_ptr(goose_session_last_error(session))
+                .to_str()
+                .unwrap()
+                .contains("Missing table_bindings array")
+        );
+
+        for bad_count in [usize::MAX, 1usize << 34] {
+            let null_batches_binding = [GooseTableBinding {
+                name: c"null_batches".as_ptr(),
+                schema: &tbl_c_schema,
+                batches: ptr::null(),
+                num_batches: bad_count,
+            }];
+            let null_batches_opts = GooseQueryOptions {
+                struct_size: std::mem::size_of::<GooseQueryOptions>(),
+                timeout_ms: 0,
+                has_cancel_epoch: 0,
+                cancel_epoch: 0,
+                table_bindings: null_batches_binding.as_ptr(),
+                num_table_bindings: null_batches_binding.len(),
+            };
+            assert_eq!(
+                goose_session_query_arrow_stream_with_options(
+                    session,
+                    c"SELECT * FROM null_batches".as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    &null_batches_opts,
+                    &mut out,
+                ),
+                -1
+            );
+            assert!(
+                CStr::from_ptr(goose_session_last_error(session))
+                    .to_str()
+                    .unwrap()
+                    .contains("Missing table binding batches array")
+            );
+        }
+
+        // Parent struct validity bitmap in a batch relaxes non-nullable schema across all batches.
+        let mut null_parent_arr = std::mem::ManuallyDrop::new(ptr::read(&tbl_c_arr2));
+        let null_bit: u8 = 0;
+        let null_bufs = [(&raw const null_bit).cast::<std::ffi::c_void>()];
+        null_parent_arr.null_count = 1;
+        null_parent_arr.buffers = null_bufs.as_ptr().cast_mut();
+        for pair in [
+            [
+                std::mem::ManuallyDrop::new(ptr::read(&tbl_c_arr1)),
+                std::mem::ManuallyDrop::new(ptr::read(&*null_parent_arr)),
+            ],
+            [
+                std::mem::ManuallyDrop::new(ptr::read(&*null_parent_arr)),
+                std::mem::ManuallyDrop::new(ptr::read(&tbl_c_arr1)),
+            ],
+        ] {
+            let nullable_binding = [GooseTableBinding {
+                name: c"mixed_null_parent".as_ptr(),
+                schema: &tbl_c_schema,
+                batches: pair.as_ptr().cast::<ArrowArray>(),
+                num_batches: pair.len(),
+            }];
+            let nullable_opts = GooseQueryOptions {
+                struct_size: std::mem::size_of::<GooseQueryOptions>(),
+                timeout_ms: 0,
+                has_cancel_epoch: 0,
+                cancel_epoch: 0,
+                table_bindings: nullable_binding.as_ptr(),
+                num_table_bindings: nullable_binding.len(),
+            };
+            assert_eq!(
+                goose_session_query_arrow_stream_with_options(
+                    session,
+                    c"SELECT COUNT(*), COUNT(x), SUM(x) FROM mixed_null_parent".as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    &nullable_opts,
+                    &mut out,
+                ),
+                0,
+                "{:?}",
+                CStr::from_ptr(goose_session_last_error(session))
+            );
+            let (_, mixed_batches) = goose_io::import_arrow_stream(&mut out).unwrap();
+            assert_eq!(
+                mixed_batches[0].get_row(0),
+                [
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(10),
+                ]
+            );
+        }
         goose_session_close(session);
     }
 

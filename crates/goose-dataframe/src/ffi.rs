@@ -51,20 +51,23 @@ pub const GOOSE_ABI_VERSION: u32 = 1;
 const MAX_EXTENSIBLE_STRUCT_SIZE: usize = 4096;
 
 #[derive(Default)]
-struct SessionErrorSlot {
-    error: Mutex<Option<CString>>,
-    error_json: Mutex<Option<CString>>,
-}
+struct SessionErrorSlot(Mutex<Option<(CString, CString)>>);
 
 impl SessionErrorSlot {
     fn clear(&self) {
-        *self.error.lock() = None;
-        *self.error_json.lock() = None;
+        *self.0.lock() = None;
     }
 
     fn set(&self, text: CString, json: CString) {
-        *self.error.lock() = Some(text);
-        *self.error_json.lock() = Some(json);
+        *self.0.lock() = Some((text, json));
+    }
+
+    fn text(&self) -> Option<CString> {
+        self.0.lock().as_ref().map(|(text, _)| text.clone())
+    }
+
+    fn json(&self) -> Option<CString> {
+        self.0.lock().as_ref().map(|(_, json)| json.clone())
     }
 
     fn set_exn(&self, err: &exn::Exn<DataFrameError>) {
@@ -491,12 +494,19 @@ unsafe fn import_table_bindings(
     if opts.table_bindings.is_null() {
         exn::bail!(DataFrameError::invalid_sql("Missing table_bindings array"));
     }
+    if opts
+        .num_table_bindings
+        .checked_mul(std::mem::size_of::<GooseTableBinding>())
+        .is_none_or(|bytes| bytes > isize::MAX as usize)
+    {
+        exn::bail!(DataFrameError::invalid_sql("Invalid num_table_bindings"));
+    }
     // SAFETY: Caller guarantees opts.num_table_bindings readable GooseTableBinding entries.
     let raw_bindings =
         unsafe { std::slice::from_raw_parts(opts.table_bindings, opts.num_table_bindings) };
-    let mut seen = HashSet::with_capacity(raw_bindings.len());
+    let mut seen = HashSet::new();
     let mut budget = session.query_binding_budget();
-    let mut tables = Vec::with_capacity(raw_bindings.len());
+    let mut tables = Vec::new();
     for binding in raw_bindings {
         // SAFETY: Caller guarantees borrowed NUL-terminated UTF-8 name when non-null.
         let name = unsafe { optional_text(binding.name)? }
@@ -510,13 +520,23 @@ unsafe fn import_table_bindings(
         // SAFETY: Caller guarantees live ArrowSchema when non-null.
         let schema_ref = unsafe { binding.schema.as_ref() }
             .ok_or_else(|| DataFrameError::invalid_sql("Missing table binding schema"))?;
-        let logical = goose_io::arrow_ffi::import_arrow_schema(schema_ref)
+        let mut logical = goose_io::arrow_ffi::import_arrow_schema(schema_ref)
             .map_err(DataFrameError::from_io)?;
-        let mut batches = Vec::with_capacity(binding.num_batches);
+        let mut relaxed_schema: Option<Arc<goose_ir::Schema>> = None;
+        let mut batches: Vec<RowVector> = Vec::new();
         if binding.num_batches > 0 {
             if binding.batches.is_null() {
                 exn::bail!(DataFrameError::invalid_sql(
                     "Missing table binding batches array"
+                ));
+            }
+            if binding
+                .num_batches
+                .checked_mul(std::mem::size_of::<ArrowArray>())
+                .is_none_or(|bytes| bytes > isize::MAX as usize)
+            {
+                exn::bail!(DataFrameError::invalid_sql(
+                    "Invalid table binding num_batches"
                 ));
             }
             // SAFETY: Caller guarantees binding.num_batches readable ArrowArray descriptors.
@@ -527,9 +547,26 @@ unsafe fn import_table_bindings(
                     continue;
                 }
                 // SAFETY: Borrowed schema and batch descriptors conform to Arrow C Data Interface.
-                let batch =
+                let mut batch =
                     unsafe { goose_io::arrow_ffi::import_arrow_batch(schema_ref, raw_batch) }
                         .map_err(DataFrameError::from_io)?;
+                if batch.schema.as_ref() != &logical {
+                    let widens_nullability = logical
+                        .fields
+                        .iter()
+                        .zip(&batch.schema.fields)
+                        .any(|(existing, incoming)| !existing.nullable && incoming.nullable);
+                    if widens_nullability {
+                        logical = batch.schema.as_ref().clone();
+                        let shared = Arc::clone(&batch.schema);
+                        for previous in &mut batches {
+                            previous.schema = Arc::clone(&shared);
+                        }
+                        relaxed_schema = Some(shared);
+                    } else if let Some(relaxed) = &relaxed_schema {
+                        batch.schema = Arc::clone(relaxed);
+                    }
+                }
                 budget(&batch).map_err(DataFrameError::from_io)?;
                 batches.push(batch);
             }
@@ -884,7 +921,7 @@ pub unsafe extern "C" fn goose_session_job_progress(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_last_error(session: *const GooseSession) -> *const c_char {
     // SAFETY: The caller retains the session while obtaining the error snapshot.
-    unsafe { session_error_slot(session, &ERROR, |s| s.last_error.error.lock().clone()) }
+    unsafe { session_error_slot(session, &ERROR, |s| s.last_error.text()) }
 }
 
 /// # Safety
@@ -894,11 +931,7 @@ pub unsafe extern "C" fn goose_session_last_error_json(
     session: *const GooseSession,
 ) -> *const c_char {
     // SAFETY: The caller retains the session while obtaining the error snapshot.
-    unsafe {
-        session_error_slot(session, &ERROR_JSON, |s| {
-            s.last_error.error_json.lock().clone()
-        })
-    }
+    unsafe { session_error_slot(session, &ERROR_JSON, |s| s.last_error.json()) }
 }
 
 /// Returns the thread-local structured JSON error from the last `goose_db_open`,
