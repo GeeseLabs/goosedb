@@ -35,6 +35,48 @@ use crate::metrics::metric;
 /// Projected scan work, including filter-only columns and pushed predicate selectivity.
 pub const DEFAULT_SCALE_OUT_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_STALE_TIMEOUT_MS: u64 = 30_000;
+/// Distributed wire protocol version required for worker registration.
+pub const WORKER_PROTOCOL_VERSION: u32 = goose_exec::distributed::protocol::PROTOCOL_VERSION;
+/// Engine version required for worker registration.
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Validates that a registering worker matches this coordinator's distributed wire protocol
+/// and engine version before it can receive query fragments.
+pub fn validate_worker_version(
+    protocol_version: Option<u32>,
+    engine_version: Option<&str>,
+) -> exn::Result<(), ControlError> {
+    match protocol_version {
+        None => exn::bail!(
+            ControlError::invalid_request(format!(
+                "Worker registration missing protocol_version (coordinator expects {WORKER_PROTOCOL_VERSION})"
+            ))
+            .with_hint("Upgrade or align worker and coordinator GooseDB versions.")
+        ),
+        Some(version) if version != WORKER_PROTOCOL_VERSION => exn::bail!(
+            ControlError::conflict(format!(
+                "Incompatible worker protocol_version {version} (coordinator expects {WORKER_PROTOCOL_VERSION})"
+            ))
+            .with_hint("Upgrade or align worker and coordinator GooseDB versions.")
+        ),
+        Some(_) => {}
+    }
+    match engine_version.map(str::trim).filter(|v| !v.is_empty()) {
+        None => exn::bail!(
+            ControlError::invalid_request(format!(
+                "Worker registration missing engine_version (coordinator expects '{ENGINE_VERSION}')"
+            ))
+            .with_hint("Upgrade or align worker and coordinator GooseDB versions.")
+        ),
+        Some(version) if version != ENGINE_VERSION => exn::bail!(
+            ControlError::conflict(format!(
+                "Incompatible worker engine_version '{version}' (coordinator expects '{ENGINE_VERSION}')"
+            ))
+            .with_hint("Upgrade or align worker and coordinator GooseDB versions.")
+        ),
+        Some(_) => Ok(()),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerLifecycleState {

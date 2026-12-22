@@ -103,7 +103,13 @@ async fn test_coordinator_workers_adaptive_routing_and_metrics_e2e() {
     for (wid, addr) in [("w1", w1.addr()), ("w2", w2.addr())] {
         let resp = http_post_json(
             &format!("{base}/api/v1/internal/worker/register"),
-            &json!({ "worker_id": wid, "rpc_addr": addr, "cpu_cores": 2 }),
+            &json!({
+                "worker_id": wid,
+                "rpc_addr": addr,
+                "cpu_cores": 2,
+                "protocol_version": goose_control::WORKER_PROTOCOL_VERSION,
+                "engine_version": goose_control::ENGINE_VERSION
+            }),
         )
         .await
         .unwrap();
@@ -1028,7 +1034,13 @@ async fn http_worker_heartbeat_drain_register_and_missing_table_status_codes() {
     // Empty rpc_addr must return 400.
     let bad_reg = http_post_json(
         &format!("{base}/api/v1/internal/worker/register"),
-        &json!({ "worker_id": "w1", "rpc_addr": "   ", "cpu_cores": 2 }),
+        &json!({
+            "worker_id": "w1",
+            "rpc_addr": "   ",
+            "cpu_cores": 2,
+            "protocol_version": goose_control::WORKER_PROTOCOL_VERSION,
+            "engine_version": goose_control::ENGINE_VERSION
+        }),
     )
     .await
     .unwrap();
@@ -1039,7 +1051,13 @@ async fn http_worker_heartbeat_drain_register_and_missing_table_status_codes() {
     let mut w1 = common::start_local_worker(1);
     let reg = http_post_json(
         &format!("{base}/api/v1/internal/worker/register"),
-        &json!({ "worker_id": "w1", "rpc_addr": w1.addr(), "cpu_cores": 1 }),
+        &json!({
+            "worker_id": "w1",
+            "rpc_addr": w1.addr(),
+            "cpu_cores": 1,
+            "protocol_version": goose_control::WORKER_PROTOCOL_VERSION,
+            "engine_version": goose_control::ENGINE_VERSION
+        }),
     )
     .await
     .unwrap();
@@ -1052,7 +1070,13 @@ async fn http_worker_heartbeat_drain_register_and_missing_table_status_codes() {
 
     let dup_rpc = http_post_json(
         &format!("{base}/api/v1/internal/worker/register"),
-        &json!({ "worker_id": "w2", "rpc_addr": w1.addr(), "cpu_cores": 1 }),
+        &json!({
+            "worker_id": "w2",
+            "rpc_addr": w1.addr(),
+            "cpu_cores": 1,
+            "protocol_version": goose_control::WORKER_PROTOCOL_VERSION,
+            "engine_version": goose_control::ENGINE_VERSION
+        }),
     )
     .await
     .unwrap();

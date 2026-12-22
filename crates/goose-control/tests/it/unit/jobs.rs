@@ -407,7 +407,7 @@ fn inline_lru_and_spill_page_boundaries() {
     let sql = "select i, i as i, NULL as z from nums order by i";
     let error = c.jobs.execute(&c, sql, None).unwrap_err();
     assert_eq!(error.code, goose_ir::ErrorCode::MemoryLimitExceeded);
-    assert!(error.message.contains("stream_arrow"));
+    assert!(error.message.contains("result_mode='stream'"));
     let failed = c.jobs.store.list(None, 1).pop().unwrap();
     assert_eq!(failed.state, JobState::Failed);
     assert!(failed.result_uri.is_none());

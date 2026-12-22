@@ -219,6 +219,20 @@ pub struct JobRequest {
     pub read_only: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum QueryInclude {
+    Plan,
+    Profile,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SubmissionOptions {
+    pub dry_run: bool,
+    pub max_rows: Option<usize>,
+    pub include: Vec<QueryInclude>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct JobEnvelope {
@@ -226,10 +240,15 @@ pub(crate) struct JobEnvelope {
     write_origin: goose_ir::WriteOriginWire,
     sql: String,
     #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
     params: BTreeMap<String, Value>,
     idempotency_key: Option<String>,
     workspace: Option<Box<serde_json::value::RawValue>>,
     wait_ms: Option<u64>,
+    max_rows: Option<usize>,
+    #[serde(default)]
+    include: Vec<QueryInclude>,
     #[serde(default)]
     limits: JobLimits,
     result_mode: Option<String>,
@@ -243,23 +262,35 @@ pub(crate) struct JobEnvelope {
     read_only: bool,
 }
 
+impl JobEnvelope {
+    pub(crate) fn into_request(self) -> exn::Result<(JobRequest, SubmissionOptions), ControlError> {
+        let options = SubmissionOptions {
+            dry_run: self.dry_run,
+            max_rows: self.max_rows,
+            include: self.include,
+        };
+        let req = JobRequest {
+            sql: self.sql,
+            write_origin: self.write_origin,
+            params: self.params,
+            idempotency_key: self.idempotency_key,
+            wait_ms: self.wait_ms,
+            limits: self.limits,
+            result_mode: self.result_mode,
+            stage_execution_mode: self.stage_execution_mode,
+            inputs: self.inputs,
+            read_only: self.read_only,
+            ..Default::default()
+        }
+        .with_remote_workspace(self.workspace)?;
+        Ok((req, options))
+    }
+}
+
 impl TryFrom<JobEnvelope> for JobRequest {
     type Error = exn::Exn<ControlError>;
     fn try_from(wire: JobEnvelope) -> Result<Self, Self::Error> {
-        Self {
-            sql: wire.sql,
-            write_origin: wire.write_origin,
-            params: wire.params,
-            idempotency_key: wire.idempotency_key,
-            wait_ms: wire.wait_ms,
-            limits: wire.limits,
-            result_mode: wire.result_mode,
-            stage_execution_mode: wire.stage_execution_mode,
-            inputs: wire.inputs,
-            read_only: wire.read_only,
-            ..Default::default()
-        }
-        .with_remote_workspace(wire.workspace)
+        wire.into_request().map(|(req, _)| req)
     }
 }
 
@@ -314,11 +345,23 @@ impl JobRequest {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobLimits {
     pub memory_limit: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub max_scan_bytes: Option<u64>,
     pub max_inflight_reads: Option<std::num::NonZeroU32>,
+}
+
+pub(crate) fn is_stream_result_mode(mode: Option<&str>) -> bool {
+    matches!(mode, Some("stream" | "stream_arrow"))
+}
+
+pub(crate) fn normalize_result_mode(mode: Option<&str>) -> Option<&str> {
+    match mode {
+        Some("stream_arrow") => Some("stream"),
+        other => other,
+    }
 }
 
 fn invalid_job_syntax(
@@ -533,6 +576,8 @@ pub struct JobRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<Box<crate::error::ErrorDetailDto>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_envelope: Option<Box<crate::error::ErrorEnvelope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql_location: Option<Box<crate::error::SqlLocation>>,
     pub explain_text: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -653,6 +698,7 @@ impl JobRecord {
             error: None,
             error_code: None,
             error_detail: None,
+            error_envelope: None,
             sql_location: None,
             explain_text: None,
             source_versions: Vec::new(),
@@ -664,6 +710,15 @@ impl JobRecord {
         } else {
             JobState::Failed
         };
+        if self.sql_location.is_none() {
+            self.sql_location = error.sql_location.clone();
+        }
+        let mut envelope =
+            crate::error::ErrorEnvelope::from_control_error(error.code.http_status(), error);
+        if let Some(detail) = &self.error_detail {
+            envelope.detail = Some((**detail).clone());
+        }
+        self.error_envelope = Some(Box::new(envelope));
         self.finish(state, Some((error.code, error.message.clone())));
     }
 
@@ -679,6 +734,18 @@ impl JobRecord {
             self.error_detail = Some(Box::new(crate::http_protocol::sanitize_http_error_detail(
                 crate::error::ErrorDetailDto::from_report(&report),
             )));
+        }
+        if self.error_envelope.is_none()
+            && let Some((code, message)) = &error
+        {
+            let mut err = ControlError::new(*code, message.clone());
+            err.sql_location = self.sql_location.clone();
+            let mut envelope =
+                crate::error::ErrorEnvelope::from_control_error(code.http_status(), &err);
+            if let Some(detail) = &self.error_detail {
+                envelope.detail = Some((**detail).clone());
+            }
+            self.error_envelope = Some(Box::new(envelope));
         }
         self.error = error.map(|(code, message)| {
             goose_io::opendal_store::redact_storage_error(
@@ -1185,11 +1252,14 @@ impl JobManager {
                     req.limits.timeout_ms,
                     req.limits.memory_limit,
                     req.limits.max_scan_bytes,
-                    &req.result_mode,
+                    normalize_result_mode(req.result_mode.as_deref()),
                     &req.inputs,
                 ),
             )
             .map_err(|e| ControlError::internal(e.to_string()))?;
+            if req.read_only {
+                h.update(b"read_only:1");
+            }
             // The label alone cannot distinguish a managed owner named "adhoc".
             let kind = match &req.write_origin {
                 goose_ir::WriteOriginWire::Adhoc => 0,
@@ -1243,7 +1313,7 @@ impl JobManager {
         }
         if !matches!(
             req.result_mode.as_deref(),
-            None | Some("auto" | "spill_parquet" | "stream_arrow")
+            None | Some("auto" | "spill_parquet" | "stream" | "stream_arrow")
         ) {
             return Err(exn::Exn::new(ControlError::invalid_request(
                 "Invalid result_mode",
@@ -1263,7 +1333,8 @@ impl JobManager {
         let mut job = JobRecord::new(id, req);
         job.state_id = self.state_id().map(str::to_owned);
         job.owner_subject = control.principal.subject.clone();
-        if req.result_mode.as_deref() == Some("stream_arrow") {
+        let streaming = is_stream_result_mode(req.result_mode.as_deref());
+        if streaming {
             job.result_uri = Some("stream://pending".into());
         }
         job.coordinator_id = self.coordinator_id.clone();
@@ -1301,8 +1372,7 @@ impl JobManager {
                 cluster: Arc::downgrade(&control.cluster),
                 durable_mode: None,
                 attempt: None,
-                live: (req.result_mode.as_deref() == Some("stream_arrow"))
-                    .then(|| Arc::new(live::LiveArrow::new(flag.clone()))),
+                live: streaming.then(|| Arc::new(live::LiveArrow::new(flag.clone()))),
                 budget,
                 flag,
                 deadline,
@@ -1891,11 +1961,14 @@ impl JobManager {
         if statements.is_empty() {
             exn::bail!(ControlError::invalid_sql("SQL is empty"));
         }
-        let stream = req.result_mode.as_deref() == Some("stream_arrow");
+        let stream = is_stream_result_mode(req.result_mode.as_deref());
+        let stream_err_msg = if req.result_mode.as_deref() == Some("stream_arrow") {
+            "stream_arrow requires a single read-only statement"
+        } else {
+            "stream result_mode requires a single read-only statement"
+        };
         if stream && statements.len() != 1 {
-            exn::bail!(ControlError::invalid_sql(
-                "stream_arrow requires a single read-only statement"
-            ));
+            exn::bail!(ControlError::invalid_sql(stream_err_msg));
         }
         let scopes = &control.principal.scopes;
 
@@ -1915,10 +1988,7 @@ impl JobManager {
                 .into());
             }
             if stream && !read_only {
-                return Err(ControlError::invalid_sql(
-                    "stream_arrow requires a single read-only statement",
-                )
-                .into());
+                return Err(ControlError::invalid_sql(stream_err_msg).into());
             }
             if self.options.read_only && !read_only {
                 return Err(ControlError::access_denied(
@@ -2039,7 +2109,7 @@ impl JobManager {
         let _tenant = control.enter_tenant();
         let (bound, checks) = self.check_request(&control, &req)?;
         let capture_final_read =
-            req.result_mode.as_deref() != Some("stream_arrow") && checks.last() == Some(&true);
+            !is_stream_result_mode(req.result_mode.as_deref()) && checks.last() == Some(&true);
         let (r, reservation) = self.reserve(&control, &req, |job| {
             let control = control.clone();
             let pins = self.configure_session(&control, &req)?;
@@ -2433,6 +2503,11 @@ fn bind_params_mapped<'a>(
     sql: &'a str,
     params: &BTreeMap<String, Value>,
 ) -> exn::Result<goose_sql::BoundSql<'a>, ControlError> {
+    for (name, value) in params {
+        if let Value::Object(map) = value {
+            let _ = bind_typed_param(name, map)?;
+        }
+    }
     goose_sql::bind_named_literals_mapped(sql, |name| {
         let v = params.get(name).ok_or_else(|| {
             goose_sql::SqlError::invalid_sql(format!("Missing parameter '{name}'"))
@@ -2445,12 +2520,457 @@ fn bind_params_mapped<'a>(
             Value::Number(n) => Ok(n.to_string()),
             Value::Bool(b) => Ok(if *b { "TRUE" } else { "FALSE" }.into()),
             Value::Null => Ok("NULL".into()),
+            Value::Object(map) => bind_typed_param(name, map)
+                .map_err(|e| exn::Exn::new(goose_sql::SqlError::new(e.code, e.message.clone()))),
             _ => exn::bail!(goose_sql::SqlError::type_mismatch(format!(
-                "Parameter '{name}' must be scalar"
+                "Parameter '{name}' must be scalar or a typed parameter object"
             ))),
         }
     })
     .map_err(ControlError::from_sql)
+}
+
+fn bind_typed_param(
+    name: &str,
+    map: &serde_json::Map<String, Value>,
+) -> exn::Result<String, ControlError> {
+    if map.len() != 2 || !map.contains_key("type") || !map.contains_key("value") {
+        exn::bail!(ControlError::invalid_request(format!(
+            "Parameter '{name}' typed object must contain only 'type' and 'value' fields"
+        )));
+    }
+    let Some(raw_type) = map.get("type").and_then(Value::as_str) else {
+        exn::bail!(ControlError::invalid_request(format!(
+            "Parameter '{name}' typed object 'type' must be a string"
+        )));
+    };
+    let value = map.get("value").expect("checked contains_key");
+    let ty = raw_type.trim().to_ascii_uppercase();
+    if ty.is_empty() {
+        exn::bail!(ControlError::invalid_request(format!(
+            "Parameter '{name}' typed object 'type' must not be empty"
+        )));
+    }
+
+    if let Some(spec) = parse_decimal_type(&ty, name)? {
+        if value.is_null() {
+            let (p, s) = match spec {
+                DecimalSpec::Auto => (38, 0),
+                DecimalSpec::Fixed(p, s) => (p, s),
+            };
+            return Ok(format!("CAST(NULL AS DECIMAL({p}, {s}))"));
+        }
+        let raw = value_as_numeric_text(name, value, &ty)?;
+        let (p, s) = validate_decimal_literal(name, &raw, spec)?;
+        return Ok(format!("CAST('{raw}' AS DECIMAL({p}, {s}))"));
+    }
+
+    let canonical_sql_type = match ty.as_str() {
+        "BOOL" | "BOOLEAN" => "BOOLEAN",
+        "INT8" | "TINYINT" => "TINYINT",
+        "INT16" | "SMALLINT" => "SMALLINT",
+        "INT32" | "INT" | "INTEGER" => "INTEGER",
+        "INT64" | "BIGINT" => "BIGINT",
+        "UINT8" => "UINT8",
+        "UINT16" => "UINT16",
+        "UINT32" => "UINT32",
+        "UINT64" => "UINT64",
+        "FLOAT" | "FLOAT32" | "REAL" => "FLOAT",
+        "DOUBLE" | "FLOAT64" => "DOUBLE",
+        "STRING" | "VARCHAR" | "TEXT" => "VARCHAR",
+        "DATE" => "DATE",
+        "TIMESTAMP" => "TIMESTAMP",
+        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => "TIMESTAMPTZ",
+        "BINARY" | "VARBINARY" | "BLOB" => "VARBINARY",
+        _ => {
+            exn::bail!(ControlError::invalid_request(format!(
+                "Unsupported parameter type '{raw_type}' for parameter '{name}'"
+            )));
+        }
+    };
+
+    if value.is_null() {
+        return Ok(format!("CAST(NULL AS {canonical_sql_type})"));
+    }
+
+    match canonical_sql_type {
+        "BOOLEAN" => {
+            let b = match value {
+                Value::Bool(b) => *b,
+                Value::String(s) if s.eq_ignore_ascii_case("true") => true,
+                Value::String(s) if s.eq_ignore_ascii_case("false") => false,
+                _ => exn::bail!(ControlError::invalid_request(format!(
+                    "Invalid BOOLEAN value for parameter '{name}'"
+                ))),
+            };
+            Ok(if b { "TRUE" } else { "FALSE" }.to_owned())
+        }
+        "TINYINT" => parse_int_param::<i8>(name, value, "TINYINT"),
+        "SMALLINT" => parse_int_param::<i16>(name, value, "SMALLINT"),
+        "INTEGER" => parse_int_param::<i32>(name, value, "INTEGER"),
+        "BIGINT" => parse_int_param::<i64>(name, value, "BIGINT"),
+        "UINT8" => parse_uint_param::<u8>(name, value, "UINT8"),
+        "UINT16" => parse_uint_param::<u16>(name, value, "UINT16"),
+        "UINT32" => parse_uint_param::<u32>(name, value, "UINT32"),
+        "UINT64" => parse_uint_param::<u64>(name, value, "UINT64"),
+        "FLOAT" => parse_float_param::<f32>(name, value, "FLOAT"),
+        "DOUBLE" => parse_float_param::<f64>(name, value, "DOUBLE"),
+        "VARCHAR" => {
+            let Some(s) = value.as_str() else {
+                exn::bail!(ControlError::invalid_request(format!(
+                    "Invalid STRING value for parameter '{name}': expected string"
+                )));
+            };
+            Ok(format!("'{}'", s.replace('\'', "''")))
+        }
+        "DATE" => {
+            let s = expect_param_str(name, value, "DATE")?;
+            validate_iso_date(s).ok_or_else(|| {
+                ControlError::invalid_request(format!(
+                    "Invalid DATE value '{s}' for parameter '{name}' (expected YYYY-MM-DD)"
+                ))
+            })?;
+            Ok(format!("DATE '{s}'"))
+        }
+        "TIMESTAMP" => {
+            let s = expect_param_str(name, value, "TIMESTAMP")?;
+            let normalized = normalize_iso_timestamp(s, false).ok_or_else(|| {
+                ControlError::invalid_request(format!(
+                    "Invalid TIMESTAMP value '{s}' for parameter '{name}'"
+                ))
+            })?;
+            Ok(format!("TIMESTAMP '{normalized}'"))
+        }
+        "TIMESTAMPTZ" => {
+            let s = expect_param_str(name, value, "TIMESTAMPTZ")?;
+            let normalized = normalize_iso_timestamp(s, true).ok_or_else(|| {
+                ControlError::invalid_request(format!(
+                    "Invalid TIMESTAMPTZ value '{s}' for parameter '{name}'"
+                ))
+            })?;
+            Ok(format!("TIMESTAMPTZ '{normalized}'"))
+        }
+        "VARBINARY" => {
+            let s = expect_param_str(name, value, "BINARY")?;
+            let hex = s
+                .strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+                .unwrap_or(s);
+            if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                exn::bail!(ControlError::invalid_request(format!(
+                    "Invalid BINARY value for parameter '{name}': expected even-length hex string"
+                )));
+            }
+            Ok(format!("X'{hex}'"))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn expect_param_str<'a>(
+    name: &str,
+    value: &'a Value,
+    ty: &str,
+) -> exn::Result<&'a str, ControlError> {
+    value.as_str().map(str::trim).ok_or_else(|| {
+        exn::Exn::new(ControlError::invalid_request(format!(
+            "Invalid {ty} value for parameter '{name}': expected string"
+        )))
+    })
+}
+
+fn value_as_numeric_text(name: &str, value: &Value, ty: &str) -> exn::Result<String, ControlError> {
+    match value {
+        Value::String(s) => Ok(s.trim().to_owned()),
+        Value::Number(n) => Ok(n.to_string()),
+        _ => exn::bail!(ControlError::invalid_request(format!(
+            "Invalid {ty} value for parameter '{name}': expected string or number"
+        ))),
+    }
+}
+
+fn parse_int_param<T>(
+    name: &str,
+    value: &Value,
+    sql_type: &str,
+) -> exn::Result<String, ControlError>
+where
+    T: std::str::FromStr + std::fmt::Display,
+{
+    let text = value_as_numeric_text(name, value, sql_type)?;
+    let parsed = text.parse::<T>().map_err(|_| {
+        ControlError::invalid_request(format!(
+            "Invalid {sql_type} value '{text}' for parameter '{name}'"
+        ))
+    })?;
+    Ok(format!("CAST('{parsed}' AS {sql_type})"))
+}
+
+fn parse_uint_param<T>(
+    name: &str,
+    value: &Value,
+    sql_type: &str,
+) -> exn::Result<String, ControlError>
+where
+    T: std::str::FromStr + std::fmt::Display,
+{
+    let text = value_as_numeric_text(name, value, sql_type)?;
+    let parsed = text.parse::<T>().map_err(|_| {
+        ControlError::invalid_request(format!(
+            "Invalid {sql_type} value '{text}' for parameter '{name}'"
+        ))
+    })?;
+    Ok(format!("CAST('{parsed}' AS {sql_type})"))
+}
+
+trait FloatParam: std::str::FromStr + Copy {
+    fn is_finite_value(self) -> bool;
+}
+
+impl FloatParam for f32 {
+    fn is_finite_value(self) -> bool {
+        self.is_finite()
+    }
+}
+
+impl FloatParam for f64 {
+    fn is_finite_value(self) -> bool {
+        self.is_finite()
+    }
+}
+
+fn parse_float_param<T>(
+    name: &str,
+    value: &Value,
+    sql_type: &str,
+) -> exn::Result<String, ControlError>
+where
+    T: FloatParam,
+{
+    let text = value_as_numeric_text(name, value, sql_type)?;
+    let normalized = match text.to_ascii_lowercase().as_str() {
+        "nan" | "+nan" | "-nan" => "NaN".to_owned(),
+        "inf" | "+inf" | "infinity" | "+infinity" => "Infinity".to_owned(),
+        "-inf" | "-infinity" => "-Infinity".to_owned(),
+        _ => {
+            if !text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
+            {
+                exn::bail!(ControlError::invalid_request(format!(
+                    "Invalid {sql_type} value '{text}' for parameter '{name}'"
+                )));
+            }
+            let parsed = text.parse::<T>().map_err(|_| {
+                ControlError::invalid_request(format!(
+                    "Invalid {sql_type} value '{text}' for parameter '{name}'"
+                ))
+            })?;
+            if !parsed.is_finite_value() {
+                exn::bail!(ControlError::invalid_request(format!(
+                    "{sql_type} value '{text}' overflows finite range for parameter '{name}' (use 'Infinity' or '-Infinity' explicitly)"
+                )));
+            }
+            text
+        }
+    };
+    Ok(format!("CAST('{normalized}' AS {sql_type})"))
+}
+
+#[derive(Clone, Copy)]
+enum DecimalSpec {
+    Auto,
+    Fixed(u8, u8),
+}
+
+fn parse_decimal_type(ty: &str, name: &str) -> exn::Result<Option<DecimalSpec>, ControlError> {
+    if ty == "DECIMAL" || ty == "NUMERIC" {
+        return Ok(Some(DecimalSpec::Auto));
+    }
+    let rest = ty
+        .strip_prefix("DECIMAL")
+        .or_else(|| ty.strip_prefix("NUMERIC"));
+    let Some(rest) = rest else {
+        return Ok(None);
+    };
+    let rest = rest.trim();
+    let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return Ok(None);
+    };
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.is_empty() || parts.len() > 2 {
+        exn::bail!(ControlError::invalid_request(format!(
+            "Invalid DECIMAL type '{ty}' for parameter '{name}'"
+        )));
+    }
+    if !parts[0].bytes().all(|b| b.is_ascii_digit())
+        || (parts.len() == 2 && !parts[1].bytes().all(|b| b.is_ascii_digit()))
+    {
+        exn::bail!(ControlError::invalid_request(format!(
+            "Invalid DECIMAL type '{ty}' for parameter '{name}'"
+        )));
+    }
+    let p: u8 = parts[0].parse().map_err(|_| {
+        ControlError::invalid_request(format!(
+            "Invalid DECIMAL precision in '{ty}' for parameter '{name}'"
+        ))
+    })?;
+    let s: u8 = if parts.len() == 2 {
+        parts[1].parse().map_err(|_| {
+            ControlError::invalid_request(format!(
+                "Invalid DECIMAL scale in '{ty}' for parameter '{name}'"
+            ))
+        })?
+    } else {
+        0
+    };
+    if p == 0 || p > 38 || s > p {
+        exn::bail!(ControlError::invalid_request(format!(
+            "Invalid DECIMAL({p}, {s}) for parameter '{name}' (precision must be 1..=38 and scale <= precision)"
+        )));
+    }
+    Ok(Some(DecimalSpec::Fixed(p, s)))
+}
+
+fn validate_decimal_literal(
+    name: &str,
+    raw: &str,
+    spec: DecimalSpec,
+) -> exn::Result<(u8, u8), ControlError> {
+    let body = raw
+        .strip_prefix('+')
+        .or_else(|| raw.strip_prefix('-'))
+        .unwrap_or(raw);
+    if body.is_empty() {
+        exn::bail!(ControlError::invalid_request(format!(
+            "Invalid DECIMAL value '{raw}' for parameter '{name}'"
+        )));
+    }
+    let (int_part, frac_part) = match body.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (body, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        exn::bail!(ControlError::invalid_request(format!(
+            "Invalid DECIMAL value '{raw}' for parameter '{name}'"
+        )));
+    }
+    let sig_int = int_part.trim_start_matches('0').len();
+    let frac_len = frac_part.len();
+    match spec {
+        DecimalSpec::Fixed(p, s) => {
+            if frac_len > usize::from(s) || sig_int > usize::from(p - s) {
+                exn::bail!(ControlError::invalid_request(format!(
+                    "DECIMAL value '{raw}' exceeds DECIMAL({p}, {s}) for parameter '{name}'"
+                )));
+            }
+            Ok((p, s))
+        }
+        DecimalSpec::Auto => {
+            let total = sig_int.max(1).saturating_add(frac_len);
+            if total > 38 || frac_len > 38 {
+                exn::bail!(ControlError::invalid_request(format!(
+                    "DECIMAL value '{raw}' exceeds maximum precision 38 for parameter '{name}'"
+                )));
+            }
+            Ok((total as u8, frac_len as u8))
+        }
+    }
+}
+
+fn validate_iso_date(s: &str) -> Option<()> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    goose_ir::types::parse_date32(s).ok().map(|_| ())
+}
+
+fn validate_iso_time(s: &str) -> Option<()> {
+    let (hms, frac) = match s.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (s, None),
+    };
+    let bytes = hms.as_bytes();
+    if bytes.len() != 8
+        || bytes[2] != b':'
+        || bytes[5] != b':'
+        || !bytes[0..2].iter().all(u8::is_ascii_digit)
+        || !bytes[3..5].iter().all(u8::is_ascii_digit)
+        || !bytes[6..8].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let hour: u32 = hms[0..2].parse().ok()?;
+    let minute: u32 = hms[3..5].parse().ok()?;
+    let second: u32 = hms[6..8].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    if let Some(f) = frac
+        && (f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(())
+}
+
+fn normalize_iso_timestamp(s: &str, require_tz: bool) -> Option<String> {
+    if s.len() < 19 || !s.is_char_boundary(10) || !s.is_char_boundary(11) {
+        return None;
+    }
+    let sep = s.as_bytes()[10];
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    let date_part = &s[0..10];
+    validate_iso_date(date_part)?;
+    let time_and_tz = &s[11..];
+    let normalized = if !require_tz {
+        validate_iso_time(time_and_tz)?;
+        format!("{date_part}T{time_and_tz}")
+    } else if let Some(time_part) = time_and_tz
+        .strip_suffix('Z')
+        .or_else(|| time_and_tz.strip_suffix('z'))
+    {
+        validate_iso_time(time_part)?;
+        format!("{date_part}T{time_part}Z")
+    } else {
+        let tz_pos = time_and_tz.rfind(['+', '-'])?;
+        let (time_part, tz_part) = time_and_tz.split_at(tz_pos);
+        validate_iso_time(time_part)?;
+        let sign = &tz_part[0..1];
+        let offset = &tz_part[1..];
+        let (hh_s, mm_s) = match offset.len() {
+            2 if offset.bytes().all(|b| b.is_ascii_digit()) => (offset, "00"),
+            4 if offset.bytes().all(|b| b.is_ascii_digit()) => (&offset[0..2], &offset[2..4]),
+            5 if offset.as_bytes()[2] == b':'
+                && offset[0..2].bytes().all(|b| b.is_ascii_digit())
+                && offset[3..5].bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (&offset[0..2], &offset[3..5])
+            }
+            _ => return None,
+        };
+        let hh: u32 = hh_s.parse().ok()?;
+        let mm: u32 = mm_s.parse().ok()?;
+        if hh > 23 || mm > 59 {
+            return None;
+        }
+        format!("{date_part}T{time_part}{sign}{hh_s}:{mm_s}")
+    };
+    // Verify against the exact engine timestamp parser used at SQL bind time.
+    goose_ir::types::parse_iso_timestamp_micros(&normalized).ok()?;
+    Some(normalized)
 }
 
 #[cfg(feature = "test-utils")]
