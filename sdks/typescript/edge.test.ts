@@ -17,7 +17,7 @@ import http from "node:http";
 import {getEventListeners, once} from "node:events";
 import {setImmediate as tick} from "node:timers/promises";
 import test, {type TestContext} from "node:test";
-import {connect, GooseHttpError, type Client} from "./goose.ts";
+import {connect, GooseHttpError, GooseJobError, type Client} from "./goose.ts";
 
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>;
 
@@ -92,11 +92,11 @@ test("decodes NULL, non-finite floats, 64-bit integers and exact decimals", asyn
   ].join("\n"))));
   const [first, nulls, last] = await client.query("select");
   assert.deepEqual(first, {i: -9223372036854775808n, u: 18446744073709551615n, f: NaN, g: -Infinity, d: "-0.0000000001",
-    s: "<b>&'\"", ts: "2024-02-29 23:59:59.999999", n: -1});
+    s: "<b>&'\"", ts: "2024-02-29T23:59:59.999999Z", n: -1});
   assert.deepEqual(nulls, {i: null, u: null, f: null, g: Infinity, d: null, s: null, ts: null, n: null});
   // Only float columns reinterpret the non-finite spellings; text stays text.
   assert.deepEqual(last, {i: 9007199254740993n, u: 0n, f: 1.5e300, g: -0, d: "12345678901234567890.1234567890",
-    s: "NaN", ts: "1970-01-01 00:00:00", n: 2147483647});
+    s: "NaN", ts: "1970-01-01T00:00:00Z", n: 2147483647});
 });
 
 test("rejects integer results that are not plain decimal integers", async t => {
@@ -305,13 +305,30 @@ test("breaking out of a result closes the stream without cancelling the job", as
   assert.ok(!getEventListeners(ac.signal, "abort").includes(onAbort));
 });
 
+test("TIMESTAMPTZ preserves UTC instants and explicit offsets", async t => {
+  const client = await serve(t, job([{name: "ts", data_type: "TIMESTAMPTZ"}], res =>
+    res.end('{"ts":"2024-01-01 00:00:00.123456"}\n{"ts":"2024-01-01T08:00:00.123456+08:00"}')));
+  const [utc, offset] = await client.query("select");
+  assert.equal(utc.ts, "2024-01-01T00:00:00.123456Z");
+  assert.equal(Date.parse(utc.ts as string), Date.parse(offset.ts as string));
+});
+
 test("a failed job reports its error and an already-aborted signal submits nothing", async t => {
   let submits = 0;
   const client = await serve(t, (_req, res) => {
     submits++;
-    res.end(JSON.stringify({job_id: "job_3", state: "FAILED", error: "division by zero", progress: {}, schema: []}));
+    res.end(JSON.stringify({job_id: "job_3", state: "FAILED", error_code: "division_by_zero", error: "division by zero", progress: {}, schema: []}));
   });
-  await assert.rejects(client.query("select 1/0"), /^Error: division by zero$/);
+  const handle = await client.submit("select 1/0");
+  for (const attempt of [() => handle.wait(), () => handle.result().next()]) {
+    await assert.rejects(attempt(), (err: unknown) => {
+      assert.ok(err instanceof GooseJobError);
+      assert.equal(err.message, "division by zero");
+      assert.equal(err.code, "division_by_zero");
+      assert.equal(err.jobId, handle.jobId);
+      return true;
+    });
+  }
   const ac = new AbortController();
   ac.abort();
   await assert.rejects(client.submit("select", {signal: ac.signal}), {name: "AbortError"});

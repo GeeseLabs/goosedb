@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -56,6 +57,15 @@ func (e *Error) Error() string {
 		msg += ": " + e.Message
 	}
 	return msg
+}
+
+// JobError reports a failed or cancelled job after a successful HTTP request.
+type JobError struct {
+	JobID, State, Code, Message string
+}
+
+func (e *JobError) Error() string {
+	return fmt.Sprintf("job %s: %s", e.State, e.Message)
 }
 
 type Client struct {
@@ -120,6 +130,8 @@ type queryOptions struct {
 }
 type QueryOption func(*queryOptions)
 
+// WithParams sends fractional and out-of-range json.Number values as exact
+// text. Bind these with CAST($name AS DECIMAL(precision,scale)) in the SQL.
 func WithParams(params map[string]any) QueryOption {
 	return func(o *queryOptions) { o.params = params }
 }
@@ -139,6 +151,7 @@ type Field struct {
 	DataType string `json:"data_type"`
 }
 
+var timestampZone = regexp.MustCompile(`(Z|[+-]\d\d:\d\d)$`)
 var jobIDText = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
 var jobReadPath = regexp.MustCompile(`^/[A-Za-z0-9_-]{1,64}(/results)?(\?.*)?$`)
 
@@ -149,6 +162,7 @@ type Record struct {
 	Schema      []Field        `json:"schema"`
 	Coordinator string         `json:"coordinator_id"`
 	Error       string         `json:"error"`
+	ErrorCode   string         `json:"error_code"`
 }
 type Job struct {
 	client *Client
@@ -281,7 +295,26 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 		payload["limits"] = o.limits
 	}
 	if o.params != nil {
-		payload["params"] = o.params
+		params := maps.Clone(o.params)
+		for name, value := range params {
+			n, ok := value.(json.Number)
+			if !ok {
+				continue
+			}
+			// JSON numbers outside the coordinator's integer range pass through float64.
+			_, signedErr := n.Int64()
+			_, unsignedErr := strconv.ParseUint(n.String(), 10, 64)
+			if signedErr != nil && unsignedErr != nil {
+				if n == "" {
+					return nil, fmt.Errorf("json: invalid number literal %q", n)
+				}
+				if _, err := json.Marshal(n); err != nil {
+					return nil, err
+				}
+				params[name] = n.String()
+			}
+		}
+		payload["params"] = params
 	}
 	if c.workspace != nil {
 		payload["workspace"] = c.workspace
@@ -371,7 +404,7 @@ func (j *Job) Wait(ctx context.Context) error {
 			if r.State == "SUCCEEDED" {
 				return nil
 			}
-			return fmt.Errorf("job %s: %s", r.State, r.Error)
+			return &JobError{JobID: r.JobID, State: r.State, Code: r.ErrorCode, Message: r.Error}
 		}
 		wait := 5 * time.Second
 		if timeout := j.client.http.Timeout; timeout > 0 && timeout/2 < wait {
@@ -479,6 +512,12 @@ func (r *Rows) Next() bool {
 				row[k], r.err = strconv.ParseInt(raw, 10, 64)
 			case t == "UINT64":
 				row[k], r.err = strconv.ParseUint(raw, 10, 64)
+			case t == "TIMESTAMP" || t == "TIMESTAMPTZ":
+				stamp := strings.Replace(raw, " ", "T", 1)
+				if !timestampZone.MatchString(stamp) {
+					stamp += "Z"
+				}
+				row[k] = stamp
 			case strings.HasPrefix(t, "DECIMAL("):
 				row[k] = raw
 			case t == "DOUBLE" || t == "REAL" || t == "FLOAT64" || t == "FLOAT32":

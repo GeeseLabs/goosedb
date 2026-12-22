@@ -188,8 +188,12 @@ def _binding(value, remote):
         return json.dumps(value, allow_nan=False, separators=(",", ":")), "parse_json({})"
     if remote and isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value).hex(), "unhex({})"
-    if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError("Non-finite numeric parameter")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Non-finite numeric parameter")
+        if remote:
+            # Parse the round-trip text directly as DOUBLE, including signed zero.
+            return repr(float(value)), "CAST({} AS DOUBLE)"
     return value, "{}"
 
 

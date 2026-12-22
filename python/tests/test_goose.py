@@ -203,6 +203,48 @@ class DatabaseTest(unittest.TestCase):
             with self.assertRaisesRegex(goose.GooseError, "already consumed"):
                 result.fetchall()
 
+    def test_mapping_keys_and_remaining_rows(self):
+        with goose.connect() as db:
+            sql = "SELECT i AS x, i+1 AS x, i+2 AS x_2 FROM generate_series(1, 2) t(i) ORDER BY i"
+            result = db.sql(sql)
+            self.assertEqual(result.columns, ("x", "x", "x_2"))
+            self.assertEqual(result.fetchone(), (1, 2, 3))
+            self.assertEqual(result.to_pylist(), [{"x": 2, "x_3": 3, "x_2": 4}])
+            self.assertEqual(result.fetchall(), [])
+            result = db.sql(sql)
+            result.fetchmany(1)
+            self.assertEqual(result.to_pydict(), {"x": [2], "x_3": [3], "x_2": [4]})
+            self.assertIsNone(result.fetchone())
+            self.assertEqual(db.sql("SELECT 1 AS x, 2 AS x").to_pylist(), [{"x": 1, "x_2": 2}])
+
+    @unittest.skipUnless(pa is not None, "PyArrow is optional")
+    def test_nullable_pandas_integers(self):
+        try:
+            import pandas as pd
+        except ImportError:
+            self.skipTest("pandas is optional")
+        with goose.connect() as db:
+            sql = "SELECT 9007199254740993::BIGINT AS id UNION ALL SELECT NULL"
+            ids = db.sql(sql).to_pandas()["id"]
+            self.assertEqual(ids.dtype, pd.Int64Dtype())
+            self.assertEqual(int(ids[0]), 9007199254740993)
+            self.assertIs(ids[1], pd.NA)
+            self.assertEqual(db.sql(sql).to_pandas(types_mapper=pd.ArrowDtype)["id"].dtype,
+                             pd.ArrowDtype(pa.int64()))
+            frame = db.sql("SELECT 18446744073709551615::UBIGINT AS u, 1::UBIGINT AS n "
+                           "UNION ALL SELECT NULL, 2::UBIGINT").to_pandas()
+            self.assertEqual(frame.u.dtype, pd.UInt64Dtype())
+            self.assertEqual(int(frame.u[0]), 18446744073709551615)
+            self.assertIs(frame.u[1], pd.NA)
+            self.assertEqual(str(frame.n.dtype), "uint64")
+
+    def test_session_error_report(self):
+        with goose.connect() as db:
+            with self.assertRaises(goose.GooseError) as error:
+                db.sql("SELECT * FROM missing_table")
+            self.assertEqual(error.exception.code, "table_not_found")
+            self.assertEqual(error.exception.category, "user")
+
     def test_capsule_transfer_gc_and_partial_iteration(self):
         before = set(_stream._LIVE_STREAMS)
         with goose.Database() as sandbox:

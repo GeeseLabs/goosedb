@@ -202,6 +202,16 @@ func TestLiveCoordinator(t *testing.T) {
 	if !rows.Next() || rows.Row()["n"] != int64(9007199254740993) || rows.Row()["d"] != "12.340" {
 		t.Fatal(rows.Row(), rows.Err())
 	}
+	const exact = "12345678901234567890.12345678"
+	rows, err = c.Query(ctx, "SELECT CAST($v AS DECIMAL(28,8)) AS d, CAST($amount AS DECIMAL(24,4)) AS amount",
+		WithParams(map[string]any{"v": json.Number(exact), "amount": json.Number("12345678901234567890.1234")}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() || rows.Row()["d"] != exact || rows.Row()["amount"] != "12345678901234567890.1234" {
+		t.Fatal(rows.Row(), rows.Err())
+	}
 	run, cancel := context.WithCancel(ctx)
 	job, err = c.Submit(run, "SELECT SUM(a.l_orderkey + b.l_orderkey) FROM sample.tpch.lineitem a CROSS JOIN sample.tpch.lineitem b")
 	cancel()

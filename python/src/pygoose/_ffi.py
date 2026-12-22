@@ -64,7 +64,17 @@ class NotSupportedError(DatabaseError):
 
 
 class GooseError(DatabaseError, RuntimeError):
-    """A Goose operation failed."""
+    """A Goose operation failed. Diagnostics are present when supplied by the engine."""
+
+    def __init__(self, *args, code=None, category=None, job_id=None):
+        super().__init__(*args)
+        self.code = code
+        self.category = category
+        self.job_id = job_id
+
+    @property
+    def error_code(self):
+        return self.code
 
 
 class ArrowSchema(C.Structure):
@@ -226,4 +236,7 @@ def library() -> C.CDLL:
             raise GooseError(f"Goose library {path} is missing C symbol {name}") from exc
         function.argtypes = args
         function.restype = result
+    if hasattr(lib, "goose_session_last_error_json"):
+        lib.goose_session_last_error_json.argtypes = (C.c_void_p,)
+        lib.goose_session_last_error_json.restype = C.c_char_p
     return lib

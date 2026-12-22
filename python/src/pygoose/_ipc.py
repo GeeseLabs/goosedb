@@ -336,6 +336,8 @@ class Reader:
 
     def error(self, exc):
         self.close()
+        if isinstance(exc, GooseError):
+            self.failure = exc.with_traceback(None)
         self.message = C.create_string_buffer((str(exc) or "Arrow stream interrupted").encode())
         return errno.EIO
 

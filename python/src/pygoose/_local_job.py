@@ -118,6 +118,8 @@ class LocalJob(Job):
             traceback.clear_frames(exc.__traceback__)
             with self._lock:
                 self._state = "CANCELLED" if self._cancelled.is_set() else "FAILED"
+                if isinstance(exc, GooseError):
+                    exc.job_id = self.job_id
                 self._error = exc
         finally:
             if reader is not None:
