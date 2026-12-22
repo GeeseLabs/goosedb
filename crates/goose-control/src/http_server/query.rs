@@ -36,6 +36,7 @@ use crate::jobs::format::Format;
 
 pub(super) const PATH: &str = "/api/v1/query";
 pub(super) const MAX_WAIT_MS: u64 = 30_000;
+const TIMEOUT_WAIT_GRACE_MS: u64 = 250;
 const DEFAULT_ROWS: usize = 1_000;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_QUERY_ERROR_BYTES: usize = 1023;
@@ -175,8 +176,22 @@ pub(super) fn parse_submission(
     Ok((request, options))
 }
 
-pub(super) fn effective_wait_ms(requested: Option<u64>, default_ms: u64) -> u64 {
-    requested.unwrap_or(default_ms).min(MAX_WAIT_MS)
+pub(super) fn effective_wait_ms(
+    requested: Option<u64>,
+    default_ms: u64,
+    request: &JobRequest,
+    control: &ControlPlane,
+) -> u64 {
+    let base = requested.unwrap_or(default_ms).min(MAX_WAIT_MS);
+    let timeout_bound = request
+        .limits
+        .timeout_ms
+        .into_iter()
+        .chain(control.jobs.options.default_timeout_ms)
+        .chain(control.principal.quota.max_timeout_ms)
+        .min()
+        .map(|t| t.saturating_add(TIMEOUT_WAIT_GRACE_MS));
+    timeout_bound.map_or(base, |bound| base.min(bound))
 }
 
 pub(super) async fn run_dry_run(
@@ -260,7 +275,7 @@ async fn execute(
     if options.dry_run {
         return run_dry_run(control, request).await;
     }
-    let wait_ms = effective_wait_ms(request.wait_ms, 5_000);
+    let wait_ms = effective_wait_ms(request.wait_ms, 5_000, &request, control);
     let ctrl = control.clone();
     let mut job = spawn_checked("Query submission failed", move || {
         ctrl.jobs.submit(ctrl.clone(), request)
