@@ -1498,10 +1498,21 @@ impl LogicalProperties {
                             let (nn, d) = derive_expr_domain(arg, &input, &child, &|e| {
                                 column_slot(e, &input)
                             });
+                            let nullable = (group_exprs.is_empty() && child.min_rows == 0)
+                                || !nn
+                                || filter.is_some();
+                            if !nullable {
+                                p.non_null.insert(slot);
+                            }
+                            if (!group_exprs.is_empty() || child.min_rows > 0)
+                                && filter.is_none()
+                                && let Some(v) = expression_constant(arg, &input, &child.constants)
+                                && *dt == v.data_type()
+                            {
+                                p.constants.insert(slot, v.clone());
+                                p.non_null.insert(slot);
+                            }
                             if let Some(d) = d.filter(|d| d.data_type() == dt) {
-                                let nullable = (group_exprs.is_empty() && child.min_rows == 0)
-                                    || !nn
-                                    || filter.is_some();
                                 p.record_domain(
                                     slot,
                                     if nullable { nullable_domain(&d) } else { d },
