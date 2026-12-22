@@ -268,7 +268,7 @@ SELECT k FROM x UNION ALL SELECT k FROM x";
     JOIN (VALUES (1), (2)) b(y) ON a.x = b.y
     JOIN (VALUES (1), (2)) c(z) ON b.y = c.z
 
-    {"operator":"Execution Profile","attributes":{},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"1200","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"2","operators":"8","zero_actual":"0","output_rows":"2"},"children":[
+    {"operator":"Execution Profile","attributes":{},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"3680","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"2","operators":"8","zero_actual":"0","output_rows":"2"},"children":[
     {"operator":"HashJoinExec (Inner)","attributes":{"id":"1","detail":"y = z"},"metrics":{"rows_in":"4","rows_out":"2","wall_ms":"<time>","estimated":"2","actual":"2","q_error":"1","basis":"model with defaults"},"children":[
     {"operator":"HashJoinExec (Inner)","attributes":{"id":"2","detail":"x = y"},"metrics":{"rows_in":"4","rows_out":"2","wall_ms":"<time>","estimated":"2","actual":"2","q_error":"1","basis":"model with defaults"},"children":[
     {"operator":"ProjectExec","attributes":{"id":"3"},"metrics":{"rows_in":"2","rows_out":"2","wall_ms":"<time>"},"children":[
@@ -306,7 +306,7 @@ SELECT k FROM x UNION ALL SELECT k FROM x";
     EXPLAIN ANALYZE FORMAT JSON WITH x(k) AS MATERIALIZED (VALUES (1), (2))
     SELECT k FROM x UNION ALL SELECT k FROM x
 
-    {"operator":"Execution Profile","attributes":{},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"784","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"3","operators":"5","zero_actual":"0","output_rows":"4"},"children":[
+    {"operator":"Execution Profile","attributes":{},"metrics":{"elapsed_ms":"<time>","peak_reserved_bytes":"1280","spilled_bytes":"0","bound_violations":"0","max_q_error":"1","matched":"3","operators":"5","zero_actual":"0","output_rows":"4"},"children":[
     {"operator":"UnionExec","attributes":{"id":"1"},"metrics":{"rows_in":"0","rows_out":"4","wall_ms":"<time>","estimated":"4","actual":"4","q_error":"1","basis":"model"},"children":[
     {"operator":"MaterializeCte","attributes":{"cte":"1","id":"2"},"metrics":{"rows_in":"2","rows_out":"2","wall_ms":"<time>"},"children":[
     {"operator":"ProjectExec","attributes":{"id":"3"},"metrics":{"rows_in":"2","rows_out":"2","wall_ms":"<time>","estimated":"2","actual":"2","q_error":"1","basis":"exact","bound":"2","within_bound":"true"},"children":[
