@@ -368,12 +368,33 @@ fn is_unique_on_keys(
             else {
                 return false;
             };
-            let Some(goose_ir::stats::Estimate::Exact { value: ndv, .. }) =
-                table.distinct_estimate(col_name)
-            else {
+            if rows == 0 {
                 return false;
-            };
-            rows > 0 && ndv >= rows
+            }
+            match table.distinct_estimate(col_name) {
+                Some(goose_ir::stats::Estimate::Exact { value: ndv, .. }) => ndv >= rows,
+                Some(
+                    goose_ir::stats::Estimate::Point { value: ndv, .. }
+                    | goose_ir::stats::Estimate::Capped { point: ndv, .. }
+                    | goose_ir::stats::Estimate::Sketch { point: ndv, .. },
+                ) => {
+                    if rows >= 16 {
+                        ndv >= rows.saturating_mul(95) / 100
+                    } else {
+                        ndv >= rows
+                    }
+                }
+                // Native catalog stats collapse near-unique HLL columns (NDV >= 80% of rows)
+                // into `Estimate::Upper` with `Provenance::NativeCatalog`, while skewed small
+                // columns (<= 4,096 rows) report `Estimate::Capped` instead. Restricting this
+                // fallback to `rows <= 4_096` guarantees near-uniqueness without trusting
+                // domain-span upper bounds on large skewed tables or Parquet footers.
+                Some(goose_ir::stats::Estimate::Upper {
+                    limit: ndv,
+                    source: goose_ir::stats::Provenance::NativeCatalog,
+                }) => rows <= 4_096 && ndv >= rows,
+                _ => false,
+            }
         }
         P::HashJoin {
             left,

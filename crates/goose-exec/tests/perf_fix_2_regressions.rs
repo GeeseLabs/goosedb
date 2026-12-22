@@ -197,7 +197,9 @@ fn hash_join_preserves_dict_utf8_and_skips_narrow_fixed_tuple_store() {
         "pure narrow 3-col fixed-width build must keep columnar parallel concat"
     );
 
-    // 3. Build with plain Utf8 payload (> 16,384 rows, 2+ cols) must still use TupleContainer.
+    // 3. Narrow plain Utf8 payload (<= 3 cols, <= 65,536 rows) stays columnar so build-side
+    //    dictionary encoding and direct columnar gather stay active; wide plain Utf8 payload (>= 4
+    //    cols, > 16,384 rows) uses TupleContainer.
     let plain_schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Utf8, false),
@@ -236,8 +238,60 @@ fn hash_join_preserves_dict_utf8_and_skips_narrow_fixed_tuple_store() {
     )
     .unwrap();
     assert!(
-        plain_table.uses_tuple_store(),
-        "plain varlen multi-column build (> 16,384 rows) must continue using TupleContainer"
+        !plain_table.uses_tuple_store(),
+        "narrow plain varlen build (<= 3 cols, <= 65,536 rows) must stay columnar"
+    );
+
+    let wide_plain_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v1", DataType::Utf8, false),
+        Field::new("v2", DataType::Utf8, false),
+        Field::new("v3", DataType::Int64, false),
+    ]));
+    let mut wide_plain_batches = Vec::new();
+    for b in 0..8usize {
+        let n = 2_560usize;
+        let keys: Vec<i64> = (0..n).map(|r| (b * n + r) as i64).collect();
+        let vals1: Vec<ScalarValue> = (0..n)
+            .map(|r| ScalarValue::Utf8(format!("wide_varlen_v1_{b}_{r:05}")))
+            .collect();
+        let vals2: Vec<ScalarValue> = (0..n)
+            .map(|r| ScalarValue::Utf8(format!("wide_varlen_v2_{b}_{r:05}")))
+            .collect();
+        wide_plain_batches.push(
+            RowVector::new(
+                Arc::clone(&wide_plain_schema),
+                vec![
+                    Vector::Flat(FlatVector::Int64 {
+                        values: AlignedBuffer::from_slice(&keys),
+                        nulls: None,
+                    }),
+                    Vector::from_scalars(&DataType::Utf8, &vals1).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &vals2).unwrap(),
+                    Vector::Flat(FlatVector::Int64 {
+                        values: AlignedBuffer::from_slice(&keys),
+                        nulls: None,
+                    }),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let wide_plain_table = HashJoinTable::build_with_drivers_and_pool(
+        wide_plain_batches,
+        Arc::clone(&wide_plain_schema),
+        &[col("k")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        4,
+        Some(MemoryPool::new(64 * 1024 * 1024)),
+        &[false],
+    )
+    .unwrap();
+    assert!(
+        wide_plain_table.uses_tuple_store(),
+        "wide plain varlen build (>= 4 cols, > 16,384 rows) must use TupleContainer"
     );
 }
 

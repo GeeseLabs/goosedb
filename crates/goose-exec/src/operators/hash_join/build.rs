@@ -1423,10 +1423,15 @@ impl HashJoinTable {
         //   `concat_column_fast` preserves dictionary encoding for downstream HashAgg/Sort.
         // - Keep pure narrow fixed-width builds (<= 3 cols, no varlen) columnar where parallel
         //   primitive concat and direct array gather beat row pack/unpack.
+        // - Keep small narrow varlen builds (<= 3 cols, <= 65,536 rows) columnar so build-side
+        //   dictionary encoding and direct columnar gather stay active without row pack/unpack.
+        const NARROW_VARLEN_COLUMNAR_MAX_ROWS: usize = 65_536;
         let use_tuple_store = n > TUPLE_STORE_MIN_ROWS
             && ((kept_orig.len() >= 4
                 && !(preserves_dict_utf8 && !has_plain_varlen_kept && kept_orig.len() <= 6))
-                || (kept_orig.len() >= 2 && has_plain_varlen_kept));
+                || (kept_orig.len() >= 2
+                    && has_plain_varlen_kept
+                    && n > NARROW_VARLEN_COLUMNAR_MAX_ROWS));
 
         let mut pre_eval_keys: Vec<Option<Vector>> = vec![None; key_ordinals.len()];
         let mut pre_eval_bytes = 0usize;
@@ -2131,6 +2136,54 @@ impl HashJoinTable {
         self.index
             .as_ref()
             .is_some_and(super::lookup::Lookup::unique_single_int_checked)
+    }
+
+    pub(crate) fn has_tuple_store(&self) -> bool {
+        self.tuple_store.is_some()
+    }
+
+    /// Converts a `TupleContainer`-backed build table into columnar `build_batch` storage and
+    /// clears `tuple_store`, preserving reservation accounting. Returns `false` if materialization
+    /// is declined (e.g. row count exceeds `u32::MAX` or memory pool budget would be exceeded).
+    pub(crate) fn materialize_tuple_store_to_batch(&mut self) -> bool {
+        let Some(tc) = self.tuple_store.as_ref() else {
+            return true;
+        };
+        let n = self.build_batch.num_rows;
+        let Ok(n_u32) = u32::try_from(n) else {
+            return false;
+        };
+        let slots: Vec<usize> = (0..self.build_batch.columns.len()).collect();
+        let row_ids: Vec<u32> = (0..n_u32).collect();
+        let cols = tc.gather_columns(&slots, &row_ids, false, true);
+        let Ok(new_batch) = RowVector::new_with_rows(Arc::clone(&self.build_batch.schema), cols, n)
+        else {
+            return false;
+        };
+        let old_payload = tc.approx_memory_bytes();
+        let new_payload = new_batch.approx_memory_bytes();
+        if new_payload > old_payload
+            && self
+                ._reservation
+                .try_grow(new_payload - old_payload)
+                .is_err()
+        {
+            return false;
+        }
+        self.build_batch = new_batch;
+        self.tuple_store = None;
+        if old_payload > new_payload {
+            self._reservation.shrink(old_payload - new_payload);
+        }
+        true
+    }
+
+    /// Materializes a single physical build column from `TupleContainer` when present.
+    pub(crate) fn gather_tuple_store_column(&self, phys_col: usize) -> Option<Vector> {
+        let tc = self.tuple_store.as_ref()?;
+        let n = u32::try_from(self.build_batch.num_rows).ok()?;
+        let row_ids: Vec<u32> = (0..n).collect();
+        Some(tc.gather_column(phys_col, &row_ids, false, true))
     }
 
     /// Attempts to build ONLY an exact bitset (or empty) `RuntimeFilter` for an Inner or LeftSemi

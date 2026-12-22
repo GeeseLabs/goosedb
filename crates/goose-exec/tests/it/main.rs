@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod arithmetic_equijoin;
+mod build_dict_and_broadcast_regressions;
 mod common;
 mod cross_join_fanout;
 mod distributed_and_exchange;

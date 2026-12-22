@@ -3808,3 +3808,93 @@ fn parquet_split_sort_bounds_reserve_decoded_uuid_text() {
     let refused = table.split_sort_bounds(&splits[0], 0, &mut |bytes| bytes <= 32);
     assert_eq!(refused, None);
 }
+
+#[test]
+fn parquet_small_and_large_dictionary_pages_decode_identically_across_morsels() {
+    use std::sync::Arc;
+
+    use goose_io::ParquetTableSource;
+    use goose_io::TableSource;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::FlatVector;
+    use goose_vector::MorselPoll;
+    use goose_vector::RowVector;
+    use goose_vector::StringViewBuilder;
+    use goose_vector::Vector;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dict_bypass_and_cache.parquet");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("small_dict", DataType::Utf8, false),
+        Field::new("large_dict", DataType::Utf8, false),
+    ]);
+
+    let small_vocab = ["1-URGENT", "2-HIGH", "3-MEDIUM", "4-NOT SPECIFIED", "5-LOW"];
+    let large_vocab: Vec<String> = (0..320)
+        .map(|k| format!("parquet_large_dictionary_entry_{k:04}_padding_payload"))
+        .collect();
+
+    let n = 8_192usize;
+    let ids: Vec<i64> = (0..n as i64).collect();
+    let mut small_b = StringViewBuilder::with_capacity(n);
+    let mut large_b = StringViewBuilder::with_capacity(n);
+    for i in 0..n {
+        small_b.append_str(small_vocab[i % small_vocab.len()]);
+        large_b.append_str(&large_vocab[i % large_vocab.len()]);
+    }
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![
+            Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&ids),
+                nulls: None,
+            }),
+            Vector::Flat(small_b.finish()),
+            Vector::Flat(large_b.finish()),
+        ],
+    )
+    .unwrap();
+    goose_io::write_parquet_file(&path, &schema, &[batch], 4_096).unwrap();
+
+    let src = ParquetTableSource::open("dict_t", vec![path]).unwrap();
+    let (morsels, _) = src.plan_morsels(None, &[], 1_024).unwrap();
+    assert!(morsels.len() >= 2, "expected multiple row-group morsels");
+
+    // Scan twice to exercise both bypass (<= 4096 compressed bytes) and global cache hit
+    // (> 4096 compressed bytes with discriminant compression key).
+    for _pass in 0..2 {
+        let mut seen = 0usize;
+        for m in &morsels {
+            let mut cur = src
+                .open_morsel_cursor(m, 1_024, usize::MAX)
+                .unwrap()
+                .unwrap();
+            loop {
+                match cur.poll_next_batch().unwrap() {
+                    MorselPoll::Batch(b) => {
+                        for r in 0..b.num_rows {
+                            let idx = seen + r;
+                            assert_eq!(b.columns[0].get_scalar(r), ScalarValue::Int64(idx as i64));
+                            assert_eq!(
+                                b.columns[1].get_scalar(r),
+                                ScalarValue::Utf8(small_vocab[idx % small_vocab.len()].to_owned())
+                            );
+                            assert_eq!(
+                                b.columns[2].get_scalar(r),
+                                ScalarValue::Utf8(large_vocab[idx % large_vocab.len()].clone())
+                            );
+                        }
+                        seen += b.num_rows;
+                    }
+                    MorselPoll::PendingIo { .. } => panic!("local Parquet scan must not pend"),
+                    MorselPoll::Done => break,
+                }
+            }
+        }
+        assert_eq!(seen, n);
+    }
+}

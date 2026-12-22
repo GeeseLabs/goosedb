@@ -3171,6 +3171,8 @@ fn maybe_build_stage_work_lease(
 
     // Mode A: zero-footer-IO file/stripe dynamic work leasing when `plan_worker_files` lists
     // more than `threshold` files/stripes.
+    let mut mode_a_listed = false;
+    let mut mode_a_stripe_level = false;
     let mut listed_files: Vec<(u64, u128)> = Vec::new();
     let _ = ts.plan_worker_files(
         shared_projection,
@@ -3180,6 +3182,9 @@ fn maybe_build_stage_work_lease(
         morsel_size,
         target_drivers,
         &mut |files| {
+            mode_a_listed = true;
+            mode_a_stripe_level =
+                !files.is_empty() && files.iter().all(|(name, _)| name.contains("#stripe="));
             listed_files.clear();
             listed_files.extend(files.iter().map(|&(name, bytes)| {
                 (
@@ -3190,6 +3195,25 @@ fn maybe_build_stage_work_lease(
             None
         },
     );
+    if mode_a_listed && listed_files.len() <= threshold {
+        // When Mode A already enumerated fine-grained stripes and even worst-case sub-stripe
+        // page splitting (`listed + 2 * target_drivers` when `listed < 2 * target_drivers`,
+        // or `listed` otherwise) cannot exceed `threshold`, skip Mode B so the coordinator
+        // does not synchronously rescan every stripe and probe Bloom filters only to decline
+        // leasing again. Multi-file listings (`> 1`) also skip Mode B, while a single
+        // multi-row-group local file still falls through to Mode B for row-group leasing.
+        let target_morsels = target_drivers.saturating_mul(2);
+        let max_stripe_morsels = if listed_files.len() >= target_morsels {
+            listed_files.len()
+        } else {
+            listed_files.len().saturating_add(target_morsels)
+        };
+        if (mode_a_stripe_level && max_stripe_morsels <= threshold)
+            || (!mode_a_stripe_level && listed_files.len() > 1)
+        {
+            return None;
+        }
+    }
     if listed_files.len() > threshold
         && let Ok(total_units) = u32::try_from(listed_files.len())
     {
