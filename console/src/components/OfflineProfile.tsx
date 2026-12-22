@@ -345,7 +345,7 @@ function CriticalPathReport({analysis}: {analysis?: CriticalPath}) {
 
 function AttemptTable({attempts}: {attempts: TaskAttempt[]}) {
   return <table className="goose-table"><thead><tr><th>Worker / shard</th><th>Start–end (ms)</th><th>Input rows</th><th>Wall (ms)</th>{phaseNames.map(p=><th key={p}>{p} (ms)</th>)}<th>Largest driver spread (ms)</th><th>Last driver</th></tr></thead>
-    <tbody>{attempts.map(a=><tr key={a.attempt ?? a.worker + "/" + a.shard + "/" + a.start_ns}><td>{a.worker} / {a.shard}{a.replay && " · replay"}{!a.success && " · failed"}</td>
+    <tbody>{attempts.map(a=><tr key={a.attempt ?? a.worker + "/" + a.shard + "/" + a.start_ns}><td>{a.worker} / {a.shard}{a.attempt != null && <> · #{a.attempt}</>}{a.replay && " · replay"}{!a.success && " · failed"}</td>
       <td>{ms(a.start_ns)}–{ms(a.end_ns)}</td><td>{a.input_rows == null ? "–" : number(a.input_rows)}</td><td>{ms(a.wall_ns)}</td>
       {phaseNames.map((p,i)=><td key={p}>{ms(a.phase_ns[i])}</td>)}<td>{ms(a.driver_skew_ns)}</td><td>{a.slowest_driver ?? "–"}</td></tr>)}</tbody></table>;
 }

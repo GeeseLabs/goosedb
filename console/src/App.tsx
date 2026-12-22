@@ -14,9 +14,10 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
-  ApiError,
+  type CoordinatorStatus,
   clearBearerToken,
   getBearerToken,
+  pollConsole,
   registerUnauthorizedHandler,
 } from "./api";
 import { AuthDialog } from "./components/AuthDialog";
@@ -29,7 +30,7 @@ import {
 import { CommandPalette } from "./components/CommandPalette";
 import { RefreshControl } from "./components/RefreshControl";
 import { getConsoleCapabilities } from "./lib/posture";
-import { fmtBytes } from "./lib/format";
+import { fmtBytes, statePillTone } from "./lib/format";
 import { readInitialPage, resolvePageId, WORKSPACE_META, WORKSPACE_ORDER } from "./lib/routing";
 import { ClusterPage } from "./pages/ClusterPage";
 import { JobsPage } from "./pages/JobsPage";
@@ -37,7 +38,6 @@ import { SqlStudioPage, type SqlDockTab, type SqlWorksheetTab } from "./pages/Sq
 import type {
   CatalogView,
   ClusterResponse,
-  HealthResponse,
   JobRecord,
   LocalFilesResponse,
   PageId,
@@ -112,8 +112,7 @@ export function App() {
   const [cmdkOpen, setCmdkOpen] = useState(false);
 
   // Shared live state
-  const [healthz, setHealthz] = useState<HealthResponse | null>(null);
-  const [readyz, setReadyz] = useState<HealthResponse | null>(null);
+  const [coordinatorStatus, setCoordinatorStatus] = useState<CoordinatorStatus>("Connecting...");
   const [cluster, setCluster] = useState<ClusterResponse | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
   const [localFiles, setLocalFiles] = useState<LocalFilesResponse | null>(null);
@@ -207,28 +206,13 @@ export function App() {
     setRefreshing(true);
     if (manual) setPollResetTick((t) => t + 1);
 
-    const safe = async <T,>(fn: () => Promise<T>): Promise<{ ok: true; data: T } | { ok: false; status: number }> => {
-      try {
-        const data = await fn();
-        return { ok: true, data };
-      } catch (err) {
-        return { ok: false, status: err instanceof ApiError ? err.status : 0 };
-      }
-    };
-
-    const [hRes, rRes, tblRes, filesRes, jobRes, cluRes] = await Promise.all([
-      safe(() => api.healthz(ctrl.signal)),
-      safe(() => api.readyz(ctrl.signal)),
-      safe(() => api.tables(ctrl.signal)),
-      safe(() => api.localFiles(ctrl.signal)),
-      safe(() => api.jobs(200, ctrl.signal)),
-      safe(() => api.cluster(ctrl.signal)),
-    ]);
-
+    const { status, hasPayload, tables: tblRes, files: filesRes, jobs: jobRes, cluster: cluRes } =
+      await pollConsole(AbortSignal.any([ctrl.signal, AbortSignal.timeout(10_000)]));
     if (ctrl.signal.aborted || epoch !== authEpochRef.current) return;
+    refreshAbortRef.current = null;
 
-    if (hRes.ok) setHealthz(hRes.data);
-    if (rRes.ok) setReadyz(rRes.data);
+    setCoordinatorStatus(status);
+    if (hasPayload) setLastUpdatedMs(Date.now());
     if (tblRes.ok) setCatalog(tblRes.data);
     if (filesRes.ok) setLocalFiles(filesRes.data);
     if (jobRes.ok) {
@@ -258,7 +242,6 @@ export function App() {
       }
     }
     setAdminForbidden(!cluRes.ok && cluRes.status === 403);
-    setLastUpdatedMs(Date.now());
     setRefreshing(false);
   }, []);
 
@@ -269,7 +252,7 @@ export function App() {
   useEffect(() => {
     if (pollIntervalMs <= 0) return;
     const id = window.setInterval(() => {
-      if (document.hidden || authOpen) return;
+      if (document.hidden || authOpen || refreshAbortRef.current) return;
       void refreshAll(false);
     }, pollIntervalMs);
     return () => window.clearInterval(id);
@@ -327,6 +310,7 @@ export function App() {
     setJobsNextCursor(null);
     setWorkerHistory([]);
     setLastUpdatedMs(null);
+    setCoordinatorStatus("Connecting...");
     setAuthEpoch((e) => e + 1);
     setAuthOpen(true);
     pushToast("Signed out and cleared session token", "warn");
@@ -412,15 +396,12 @@ export function App() {
     },
   ];
 
-  const healthy = healthz?.status === "ok" && !readyz?.draining;
+  const healthy = coordinatorStatus === "Ready";
+  const tone = statePillTone(coordinatorStatus);
   const agoSec = lastUpdatedMs != null ? Math.max(0, Math.floor((Date.now() - lastUpdatedMs) / 1000)) : null;
-  const updatedLabel = refreshing
-    ? "Updating..."
-    : agoSec == null
-      ? "Not synced"
-      : agoSec < 2
-        ? "Updated just now"
-        : `Updated ${agoSec}s ago`;
+  const updatedLabel = agoSec == null
+    ? refreshing ? "Updating..." : "Not synced"
+    : agoSec < 2 ? "Updated just now" : `Updated ${agoSec}s ago`;
 
   return (
     <div className="flex h-screen w-screen overflow-hidden">
@@ -553,12 +534,12 @@ export function App() {
             <span
               className="inline-block h-2 w-2 shrink-0 rounded-full"
               style={{
-                background: healthy ? "var(--ok)" : readyz?.draining ? "var(--warn)" : "var(--ink-muted)",
+                background: `var(--${tone || "ink-muted"})`,
               }}
             />
             {!sidebarCollapsed && (
               <span className="truncate font-medium">
-                {readyz?.draining ? "Draining" : healthy ? "Ready" : "Connecting..."}
+                {coordinatorStatus}
               </span>
             )}
           </div>
@@ -591,12 +572,14 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2">
-            {cluster && !adminForbidden && (() => {
+            {!healthy ? (
+              <span role="status" className={"pill " + tone}>{coordinatorStatus}</span>
+            ) : cluster && !adminForbidden && (() => {
               const activeQueries = jobs.filter((j) => {
                 const st = j.state.toUpperCase();
                 return st === "RUNNING" || st === "QUEUED";
               }).length;
-              const vuLevel = activeQueries > 0 ? Math.min(10, 4 + activeQueries * 2) : healthy ? 2 : 0;
+              const vuLevel = activeQueries > 0 ? Math.min(10, 4 + activeQueries * 2) : 2;
               return (
                 <button
                   id="btn-engine-status"
@@ -605,7 +588,7 @@ export function App() {
                   onClick={() => setPage("cluster")}
                 >
                   <span
-                    className={`studio-led ${activeQueries > 0 ? "hot" : healthy ? "ok" : "warn"}`}
+                    className={`studio-led ${activeQueries > 0 ? "hot" : "ok"}`}
                   />
                   {workerCount > 0 ? (
                     <span>
@@ -678,6 +661,7 @@ export function App() {
           {(() => {
             const refreshControl = (
               <RefreshControl
+                coordinatorStatus={coordinatorStatus}
                 updatedLabel={updatedLabel}
                 lastUpdatedMs={lastUpdatedMs}
                 pollIntervalMs={pollIntervalMs}
@@ -747,8 +731,7 @@ export function App() {
                   <ClusterPage
                     cluster={cluster}
                     workerHistory={workerHistory}
-                    healthz={healthz}
-                    readyz={readyz}
+                    coordinatorStatus={coordinatorStatus}
                     timeRange={timeRange}
                     onTimeRangeChange={setTimeRange}
                     refreshControl={refreshControl}

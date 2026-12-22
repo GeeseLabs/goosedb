@@ -1,6 +1,9 @@
 import { RefreshCw } from "lucide-react";
+import type { CoordinatorStatus } from "../api";
+import { statePillTone } from "../lib/format";
 
 export interface RefreshControlProps {
+  coordinatorStatus: CoordinatorStatus;
   updatedLabel: string;
   lastUpdatedMs: number | null;
   pollIntervalMs: number;
@@ -10,6 +13,7 @@ export interface RefreshControlProps {
 }
 
 export function RefreshControl({
+  coordinatorStatus,
   updatedLabel,
   lastUpdatedMs,
   pollIntervalMs,
@@ -28,7 +32,8 @@ export function RefreshControl({
     >
       <span
         className="inline-block h-2 w-2 shrink-0 rounded-full"
-        style={{ background: pollIntervalMs > 0 ? "var(--ok)" : "var(--ink-muted)" }}
+        title={coordinatorStatus}
+        style={{ background: `var(--${statePillTone(coordinatorStatus) || "ink-muted"})` }}
       />
       <span
         className="mono hidden text-[11px] sm:inline"

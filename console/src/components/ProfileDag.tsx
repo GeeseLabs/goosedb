@@ -97,11 +97,12 @@ function classifyOperator(op: string): {
   badgeBg: string;
   badgeFg: string;
 } {
-  const l = op.toLowerCase();
+  // Only the operator name identifies its kind. Arguments can name other operators.
+  const l = op.trim().split(/[\s[(:]/, 1)[0].toLowerCase();
   if (l.includes("scan") || l.includes("source") || l.includes("parquet") || l.includes("iceberg")) {
     return { category: "scan", accent: "var(--ok)", badgeBg: "var(--ok-soft)", badgeFg: "var(--ok-text)" };
   }
-  if (l.includes("join") || l.includes("exchange") || l.includes("broadcast")) {
+  if (/join(?:exec)?$/.test(l) || l.includes("exchange") || l.includes("broadcast")) {
     return { category: "join", accent: "var(--purple)", badgeBg: "var(--purple-soft)", badgeFg: "var(--purple-text)" };
   }
   if (l.includes("agg") || l.includes("group") || l.includes("distinct")) {
@@ -291,7 +292,7 @@ function OperatorDetailPane({ entry, rootWall }: { entry: EnrichedNode; rootWall
         <div className="mb-1.5 flex items-center justify-between text-[11px]" style={{ color: "var(--ink-3)" }}>
           <span className="mono font-bold uppercase">Time Breakdown</span>
           <span className="mono font-bold" style={{ color: "var(--ink)" }}>
-            {entry.totalSharePct.toFixed(1)}% of query
+            {entry.totalSharePct.toFixed(1)}% of operator time
           </span>
         </div>
         <div className="bar-track mb-2" style={{ height: 8 }}>
@@ -389,12 +390,17 @@ function OperatorDetailPane({ entry, rootWall }: { entry: EnrichedNode; rootWall
   );
 }
 
+export function fragmentAttempts(job?: JobRecord | null) {
+  return [job?.progress?.fragment_attempts, job?.progress?.attempts, job?.attempts]
+    .find((attempts) => attempts?.length) ?? [];
+}
+
 export function FragmentAttemptsTable({ job, framed = false }: { job?: JobRecord | null; framed?: boolean }) {
-  const attempts = job?.progress?.fragment_attempts ?? [];
+  const attempts = fragmentAttempts(job);
   if (attempts.length === 0) {
     return (
       <div className={framed ? "text-[12px]" : "p-6 text-center text-[12px]"} style={{ color: "var(--ink-3)" }}>
-        Executed locally on coordinator (no distributed fragment attempts recorded).
+        No distributed fragment attempts recorded.
       </div>
     );
   }
@@ -435,8 +441,9 @@ export function FragmentAttemptsTable({ job, framed = false }: { job?: JobRecord
               </td>
               <td>
                 <span className={`pill ${f.committed ? "ok" : "err"}`}>
-                  {f.committed ? "Committed" : "Superseded"}
+                  {f.committed ? "Committed" : f.error || f.failed_at_ms != null ? "Failed" : "Superseded"}
                 </span>
+                {f.error && <div className="mt-1 max-w-sm whitespace-normal break-words">{f.error}</div>}
               </td>
               <td className="mono num">{fmtNum(f.scanned_splits)}</td>
               <td className="mono num">{fmtNum(f.output_chunks)}</td>
@@ -476,11 +483,11 @@ function JobDiagnosticsStrip({
       <span className="pill accent">
         {telemetry.activeWorkers > 0
           ? `Distributed · ${telemetry.activeWorkers} workers`
-          : `Engine: ${telemetry.routingLabel}`}
+          : fragmentAttempts(job).length > 0 ? "Distributed" : `Engine: ${telemetry.routingLabel}`}
       </span>
-      <span className="pill">Wall {fmtMs(telemetry.wallMs)}</span>
+      <span className="pill">Elapsed {fmtMs(telemetry.wallMs)}</span>
       {telemetry.rowsScanned > 0 && <span className="pill">Scanned {fmtNum(telemetry.rowsScanned)} rows</span>}
-      {telemetry.bytesScanned > 0 && <span className="pill">Scan {fmtBytes(telemetry.bytesScanned)}</span>}
+      {telemetry.bytesScanned > 0 && <span className="pill">Job scan {fmtBytes(telemetry.bytesScanned)}</span>}
       <span className="pill">
         Mem Budget {telemetry.memoryLimitBytes != null ? fmtBytes(telemetry.memoryLimitBytes) : "Auto"}
       </span>
@@ -549,7 +556,7 @@ export function ProfileDag({
     }
     return m;
   }, [shuffleSummary]);
-  const fragmentCount = job?.progress?.fragment_attempts?.length ?? 0;
+  const fragmentCount = fragmentAttempts(job).length;
 
   const fitToScreen = useCallback(() => {
     const el = canvasRef.current;
@@ -608,9 +615,16 @@ export function ProfileDag({
     return (
       <div className="flex h-full flex-col">
         <JobDiagnosticsStrip job={job} sandbox={sandbox} />
-        <div className="p-8 text-center text-[12.5px]" style={{ color: "var(--ink-3)" }}>
-          No execution profile recorded for this query. Run a query or <code>EXPLAIN ANALYZE</code> to inspect the White-Box Profile DAG.
-        </div>
+        {fragmentCount > 0 ? (
+          <>
+            <h3 className="px-4 py-2 text-[12.5px] font-bold">Fragment attempts ({fragmentCount})</h3>
+            <FragmentAttemptsTable job={job} />
+          </>
+        ) : (
+          <div className="p-8 text-center text-[12.5px]" style={{ color: "var(--ink-3)" }}>
+            No execution profile recorded for this query. Run a query or <code>EXPLAIN ANALYZE</code> to inspect the White-Box Profile DAG.
+          </div>
+        )}
       </div>
     );
   }
@@ -640,7 +654,9 @@ export function ProfileDag({
         style={{ background: "var(--bg)", borderBottom: "1px solid var(--border-soft)" }}
       >
         <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
-          <span className="pill ok">Wall {fmtMs(model.rootWall)}</span>
+          <span className="pill ok" title="Parallel operators can overlap, so their times can add up to more than elapsed time.">
+            Operator time (sum) {fmtMs(model.nodes[0].wallMs)}
+          </span>
           <span className="pill">{model.nodes.length} operators</span>
           {hotspot && (
             <button
@@ -651,7 +667,7 @@ export function ProfileDag({
               Hotspot: {hotspot.node.operator.slice(0, 26)} ({fmtMs(hotspot.selfMs)})
             </button>
           )}
-          {model.totalBytes > 0 && <span className="pill info">Scan {fmtBytes(model.totalBytes)}</span>}
+          {model.totalBytes > 0 && <span className="pill info">Operator scan (sum) {fmtBytes(model.totalBytes)}</span>}
           {shuffleSummary && (
             <button
               className="pill warn cursor-pointer"

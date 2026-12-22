@@ -103,6 +103,9 @@ export interface CacheStats {
   inner_bytes_transferred: number;
 }
 
+// Decimal strings preserve the full u64 range. Older coordinators send numbers.
+type WireId = string | number;
+
 export interface WorkerEntry {
   worker_id: string;
   rpc_addr: string;
@@ -113,8 +116,8 @@ export interface WorkerEntry {
   last_heartbeat_ms: number;
   registered_at_ms: number;
   state: string;
-  generation: string;
-  instance_id: number;
+  generation: WireId;
+  instance_id: WireId;
   cache?: CacheStats | null;
 }
 
@@ -247,7 +250,7 @@ export interface ShuffleEdge {
 
 export interface TaskDistribution { n: number; p50: number | null; p90: number | null; max: number; approximate: boolean }
 export interface TaskAttempt {
-  shard: number; worker: string; attempt: string | null; start_ns: number; end_ns: number;
+  shard: number; worker: string; attempt: WireId | null; start_ns: number; end_ns: number;
   wall_ns: number; input_rows: number | null; phase_ns: number[]; driver_skew_ns?: number | null; slowest_driver?: number | null; replay: boolean; success: boolean;
 }
 export interface TaskStage {
@@ -306,7 +309,9 @@ export interface FragmentAttemptDto {
   stage: number;
   shard: number;
   width: number;
-  attempt: number;
+  attempt: WireId;
+  error?: string | null;
+  failed_at_ms?: number | null;
   worker: string;
   replay: boolean;
   committed: boolean;
@@ -316,7 +321,8 @@ export interface FragmentAttemptDto {
 
 export interface JobProgressDto {
   fragment_attempts?: FragmentAttemptDto[];
-  distributed_execution_id?: number | null;
+  attempts?: FragmentAttemptDto[];
+  distributed_execution_id?: WireId | null;
   phase?: string | null;
   current_stage: number;
   total_stages: number;
@@ -422,6 +428,7 @@ export interface JobRecord {
   coordinator_id: string;
   result?: JobResultManifestDto | null;
   progress?: JobProgressDto | null;
+  attempts?: FragmentAttemptDto[];
   logical_plan?: string | null;
   optimized_plan?: string | null;
   physical_plan?: string | null;
@@ -542,7 +549,7 @@ export interface WorkerSlotEvent {
 
 export interface WorkerSlotsResponse {
   worker_id: string;
-  instance_id: number;
+  instance_id: WireId;
   capacity: number;
   occupied: number;
   pending: number;

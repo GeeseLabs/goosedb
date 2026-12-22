@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { api, ApiError, errorFromResponse } from "../src/api.ts";
+import { api, ApiError, errorFromResponse, pollConsole, registerUnauthorizedHandler } from "../src/api.ts";
 
 function respond(t: TestContext, status: number, body: string, contentType = "application/json") {
   const original = globalThis.fetch;
@@ -79,6 +79,60 @@ test("list cursors and notebook tags pass through unchanged", async (t) => {
   }
 });
 
+test("polling replaces stale readiness, preserves freshness on failure and recovers", async (t) => {
+  const ok = () => Response.json({ status: "ok" });
+  let health = ok;
+  let ready = ok;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === "/healthz") return health();
+    if (url === "/readyz") return ready();
+    return new Response(null, { status: 403 });
+  });
+  const check = async (status: string, hasPayload: boolean) => {
+    const result = await pollConsole(new AbortController().signal);
+    assert.equal(result.status, status);
+    assert.equal(result.hasPayload, hasPayload);
+  };
+  await check("Ready", true);
+  ready = () => new Response(null, { status: 503 });
+  await check("Draining", true);
+  health = () => new Response(null, { status: 503 });
+  await check("Not ready", false);
+  ready = ok;
+  health = () => Response.json({ status: "ok", draining: true });
+  await check("Draining", true);
+  health = ready = () => { throw new TypeError("Network unavailable"); };
+  await check("Unreachable", false);
+  health = ok;
+  await check("Unreachable", true);
+  ready = ok;
+  await check("Ready", true);
+});
+
+test("401 triggers the unauthorized handler without masking status as Unreachable", async (t) => {
+  let unauthorizedCount = 0;
+  registerUnauthorizedHandler(() => {
+    unauthorizedCount += 1;
+  });
+  t.after(() => registerUnauthorizedHandler(() => {}));
+
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === "/healthz" || url === "/readyz") return Response.json({ status: "ok", draining: false });
+    return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+  });
+  const res = await pollConsole(new AbortController().signal);
+  assert.equal(res.status, "Ready");
+  assert.ok(unauthorizedCount > 0);
+});
+
+test("legacy numeric IDs retain their exact digits alongside string IDs", async (t) => {
+  respond(t, 200, `{"progress":{"distributed_execution_id":18446744073709551615,
+    "fragment_attempts":[{"attempt":9007199254740993},{"attempt":"9007199254740992"},{"attempt":7}]}}`);
+  const { progress } = await api.pollJob("j1");
+  assert.equal(progress?.distributed_execution_id, "18446744073709551615");
+  assert.deepEqual(progress?.fragment_attempts?.map((a) => a.attempt), ["9007199254740993", "9007199254740992", 7]);
+});
+
 test("worker inspection and drain target the observed registration", async (t) => {
   const calls = respond(t, 200, "{}");
   const generation = "18446744073709551615";
@@ -88,6 +142,9 @@ test("worker inspection and drain target the observed registration", async (t) =
   assert.equal(calls[1].url, "/api/v1/workers/worker%2B1");
   assert.equal(calls[1].init?.method, "PATCH");
   assert.equal(calls[1].init?.body, JSON.stringify({ state: "draining", generation }));
+  await api.drainWorker({ worker_id: "legacy", generation: 7 });
+  assert.equal(calls[2].init?.body, JSON.stringify({ state: "draining", generation: "7" }));
+  assert.throws(() => api.drainWorker({ worker_id: "legacy", generation: 2 ** 53 }));
 });
 
 test("table inspection, workspace validation and column statistics use v1 resources", async (t) => {

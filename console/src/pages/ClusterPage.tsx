@@ -1,6 +1,6 @@
 import { Copy, RefreshCw, Terminal } from "lucide-react";
 import { type ReactNode, useState } from "react";
-import { api } from "../api";
+import { api, type CoordinatorStatus } from "../api";
 import { CacheSummaryCard } from "../components/cluster/CacheSummaryCard";
 import {
   computeCacheHitPct,
@@ -13,13 +13,12 @@ import { WorkerSlotsDrawer } from "../components/WorkerSlotsDrawer";
 import { fmtBytes, fmtMs, fmtNum, fmtPct, statePillTone } from "../lib/format";
 import { canReloadCluster, getConsoleCapabilities } from "../lib/posture";
 import { getRuntimeOrigin } from "../lib/sql";
-import type { ClusterResponse, HealthResponse, WorkerEntry } from "../types";
+import type { ClusterResponse, WorkerEntry } from "../types";
 
 interface ClusterPageProps {
   cluster: ClusterResponse | null;
   workerHistory: WorkerSamplePoint[];
-  healthz: HealthResponse | null;
-  readyz: HealthResponse | null;
+  coordinatorStatus: CoordinatorStatus;
   timeRange: TimeRangeKey;
   onTimeRangeChange: (next: TimeRangeKey) => void;
   refreshControl: ReactNode;
@@ -40,8 +39,7 @@ df = con.sql("CALL sample_query('tpch', 6)").to_polars()`;
 export function ClusterPage({
   cluster,
   workerHistory,
-  healthz,
-  readyz,
+  coordinatorStatus,
   timeRange,
   onTimeRangeChange,
   refreshControl,
@@ -80,17 +78,17 @@ export function ClusterPage({
   const canReload = canReloadCluster(sb, adminForbidden);
   const workers = cluster?.workers ?? [];
   const auto = cluster?.autoscaler;
-  const totalCap = workers.reduce((acc, w) => acc + w.slot_capacity, 0);
-  const totalTasks = workers.reduce((acc, w) => acc + w.active_tasks, 0);
+  const healthy: WorkerEntry[] = [];
+  const attention: WorkerEntry[] = [];
+  for (const worker of workers) {
+    const ready = /^(healthy|ready)$/i.test(worker.state);
+    (ready ? healthy : attention).push(worker);
+  }
+  const orderedWorkers = [...attention, ...healthy];
+  const offline = attention.filter((w) => w.state.toLowerCase() === "offline").length;
+  const totalCap = healthy.reduce((acc, w) => acc + w.slot_capacity, 0);
+  const totalTasks = healthy.reduce((acc, w) => acc + w.active_tasks, 0);
   const slotPct = totalCap > 0 ? Math.min(100, (totalTasks / totalCap) * 100) : 0;
-
-  const attention = workers.filter((w) => w.state.toUpperCase() !== "HEALTHY");
-  const orderedWorkers = [...attention, ...workers.filter((w) => w.state.toUpperCase() === "HEALTHY")];
-  const coordinatorStatus = readyz?.draining
-    ? "draining"
-    : healthz?.status === "ok"
-      ? "healthy"
-      : (healthz?.status ?? "connecting");
 
   const origin = getRuntimeOrigin();
   const authRequired = Boolean(sb?.auth_required);
@@ -196,13 +194,14 @@ export function ClusterPage({
               <>
                 <div className="ops-summary">
                   <div>
-                    <span>Healthy workers</span>
+                    <span>Healthy / registered workers</span>
                     <strong>
-                      {workers.length - attention.length} / {workers.length}
+                      {healthy.length} / {workers.length}
                     </strong>
+                    <span>{offline} offline</span>
                   </div>
                   <div>
-                    <span>Tasks / slots</span>
+                    <span>Tasks / slots on healthy workers</span>
                     <strong>
                       {totalTasks} / {totalCap}
                     </strong>
