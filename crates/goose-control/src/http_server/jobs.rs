@@ -415,7 +415,7 @@ pub(super) async fn route(
                 } else {
                     1_000
                 };
-                let wait = query::effective_wait_ms(q.wait_ms, default_wait, &q, control);
+                let wait = query::effective_wait_ms(q.wait_ms, default_wait);
                 let ctrl = control.clone();
                 let mut j = match spawn_checked("Job submission failed", move || {
                     ctrl.jobs.submit(ctrl.clone(), q)

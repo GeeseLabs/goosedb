@@ -175,19 +175,8 @@ pub(super) fn parse_submission(
     Ok((request, options))
 }
 
-pub(super) fn effective_wait_ms(
-    requested: Option<u64>,
-    default_ms: u64,
-    request: &JobRequest,
-    control: &ControlPlane,
-) -> u64 {
-    request
-        .limits
-        .timeout_ms
-        .into_iter()
-        .chain(control.jobs.options.default_timeout_ms)
-        .chain(control.principal.quota.max_timeout_ms)
-        .fold(requested.unwrap_or(default_ms).min(MAX_WAIT_MS), u64::min)
+pub(super) fn effective_wait_ms(requested: Option<u64>, default_ms: u64) -> u64 {
+    requested.unwrap_or(default_ms).min(MAX_WAIT_MS)
 }
 
 pub(super) async fn run_dry_run(
@@ -271,7 +260,7 @@ async fn execute(
     if options.dry_run {
         return run_dry_run(control, request).await;
     }
-    let wait_ms = effective_wait_ms(request.wait_ms, 5_000, &request, control);
+    let wait_ms = effective_wait_ms(request.wait_ms, 5_000);
     let ctrl = control.clone();
     let mut job = spawn_checked("Query submission failed", move || {
         ctrl.jobs.submit(ctrl.clone(), request)
