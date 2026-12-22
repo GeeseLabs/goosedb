@@ -758,7 +758,10 @@ pub fn try_plan_bucket_coalescing(
     let byte_target = env
         .config
         .aqe_target_stage_bytes_per_worker
-        .min(env.memory_limit_bytes.map_or(u64::MAX, |n| n / 4))
+        .min(
+            env.effective_worker_memory_limit_bytes()
+                .map_or(u64::MAX, |n| n / 4),
+        )
         .max(1);
     let row_target = env.config.morsel_size.max(1) as u64;
     let any_object_store = env.shuffle_spec.is_some()
