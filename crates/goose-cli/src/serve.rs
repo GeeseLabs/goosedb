@@ -307,7 +307,9 @@ pub fn resolve_serve_config(
             .or(file.pool.provisioner)
             .unwrap_or(ProvisionerKind::Manual),
     };
-    pool.auto_provision = matches!(provisioner, ProvisionerKind::Webhook);
+    pool.auto_provision = matches!(provisioner, ProvisionerKind::Webhook)
+        || pool.min_workers > 0
+        || pool.max_local_scan_bytes.is_some();
     if !pool.auto_provision {
         pool.prewarm_enabled = false;
     }

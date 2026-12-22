@@ -1069,4 +1069,11 @@ fn serve_disables_auto_provision_by_default_and_enables_for_webhook() {
     let resolved_webhook = api::serve::resolve_serve_config(&webhook_args, &file).unwrap();
     assert!(resolved_webhook.pool.auto_provision);
     assert!(resolved_webhook.pool.prewarm_enabled);
+
+    let min_workers_cli = Cli::try_parse_from(["goose", "serve", "--min-workers", "1"]).unwrap();
+    let Command::Serve(min_workers_args) = min_workers_cli.command else {
+        panic!("expected serve");
+    };
+    let resolved_min_workers = api::serve::resolve_serve_config(&min_workers_args, &file).unwrap();
+    assert!(resolved_min_workers.pool.auto_provision);
 }
