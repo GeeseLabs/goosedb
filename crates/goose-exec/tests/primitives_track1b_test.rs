@@ -13,11 +13,12 @@
 // limitations under the License.
 
 //! End-to-end correctness and parity tests for Track 1B:
-//! 1. `FusedAggPlan` support for `HashAggMode::Partial` (global empty/non-empty + grouped
-//!    64/128-bit multi-driver Partial -> Final).
-//! 2. Late-fused `StreamStep::FusedFilterProject` (`Filter+ -> Project` single-pass evaluation,
-//!    dictionary pass-through & fast path, error replay, `EvalScratchGuard` OOM propagation, and
-//!    `FilterExec -> ProjectExec` profile tree restoration).
+//! 1. Late-fused `StreamStep::FusedFilterProject` (`Filter+ -> Project` single-pass evaluation,
+//!    dictionary pass-through & fast path, `NotIn -> Filter -> Project` mark-column schema
+//!    tracking, error replay, `EvalScratchGuard` OOM propagation, and `FilterExec -> ProjectExec`
+//!    profile tree restoration).
+//! 2. `HashAggMode::Partial -> Final` multi-driver parity with `FusedFilterProject` upstream and
+//!    defensive empty-global partial emit coverage.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,6 +31,7 @@ use goose_exec::HashAggMode;
 use goose_exec::PhysicalPlan;
 use goose_exec::ProfileOperatorKind;
 use goose_exec::execute_physical_plan;
+use goose_exec::planner::BuildSide;
 use goose_exec::test_utils::operators::hash_agg::AggSpec;
 use goose_io::MemoryTableSource;
 use goose_ir::AggFunc;
@@ -39,9 +41,11 @@ use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::GlobalContext;
+use goose_ir::JoinType;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
 use goose_ir::TableScanSpec;
+use goose_ir::UnaryOp;
 use goose_ir::col;
 use goose_ir::col_ref;
 use goose_ir::lit;
@@ -950,7 +954,203 @@ fn fused_filter_project_handles_upstream_sparse_and_dense_selection() {
 }
 
 #[test]
-#[ignore = "release A/B benchmark for Track 1B Partial FusedAggPlan and FusedFilterProject"]
+fn fused_filter_project_after_not_in_mark_step_parity_and_profile() {
+    let left_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let right_schema = Schema::new(vec![Field::new("rk", DataType::Int64, true)]);
+    let mark_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+        Field::new("__mark", DataType::Boolean, true),
+    ]);
+
+    let n = 512usize;
+    let left_batch = RowVector::new(
+        Arc::new(left_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n)
+                    .map(|i| {
+                        if i % 41 == 0 {
+                            V::Null(DataType::Int64)
+                        } else {
+                            V::Int64((i % 100) as i64)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..n).map(|i| V::Int64(i as i64)).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let right_batch = RowVector::new(
+        Arc::new(right_schema.clone()),
+        vec![
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..25i64).map(|i| V::Int64(i * 2)).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let not_in_step = PhysicalPlan::Filter {
+        input: Box::new(PhysicalPlan::HashJoin {
+            build_side: BuildSide::Right,
+            left: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("left_t", left_schema.clone()),
+            }),
+            right: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("right_t", right_schema.clone()),
+            }),
+            join_type: JoinType::LeftMarkIn,
+            on: vec![(col("k"), col("rk"))],
+            null_equals_null: vec![false],
+            filter: None,
+            schema: mark_schema,
+            output_projection: None,
+        }),
+        predicate: Expr::UnaryExpr {
+            op: UnaryOp::Not,
+            expr: Box::new(col("__mark")),
+            data_type: DataType::Boolean,
+        },
+    };
+    let plan = PhysicalPlan::Project {
+        input: Box::new(PhysicalPlan::Filter {
+            input: Box::new(not_in_step),
+            predicate: col("v").gt(lit(50i64)).and(col("v").lt(lit(450i64))),
+        }),
+        exprs: vec![
+            col("k"),
+            col("v").mul(lit(2i64)).add(lit(1i64)),
+            col("__mark"),
+        ],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("v2p1", DataType::Int64, false),
+            Field::new("mark_out", DataType::Boolean, true),
+        ]),
+    };
+
+    let left_src: Arc<dyn TableSource> = Arc::new(MemoryTableSource::new(
+        "left_t",
+        left_schema.clone(),
+        vec![left_batch.clone()],
+    ));
+    let right_src: Arc<dyn TableSource> = Arc::new(MemoryTableSource::new(
+        "right_t",
+        right_schema.clone(),
+        vec![right_batch.clone()],
+    ));
+
+    let run = |primitives_on: bool| -> (SortedRows, ExecutionProfileNode) {
+        let global = GlobalContext::isolated()
+            .env(
+                "GOOSE_EXEC_PRIMITIVES",
+                if primitives_on { "1" } else { "0" },
+            )
+            .build();
+        let _guard = global.enter();
+        let cfg = ExecutionConfig::default()
+            .with_num_drivers(2)
+            .with_batch_size(128)
+            .with_morsel_size(128);
+        let catalog = HashMap::from([
+            ("left_t".to_string(), Arc::clone(&left_src)),
+            ("right_t".to_string(), Arc::clone(&right_src)),
+        ]);
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+        let (batches, profile) = execute_physical_plan(&plan, &ctx).unwrap();
+        (
+            collect_sorted_rows(&batches),
+            profile.root.expect("profile root"),
+        )
+    };
+
+    let (rows_on, prof_on) = run(true);
+    let (rows_off, _) = run(false);
+    assert_eq!(rows_on, rows_off);
+    assert!(!rows_on.is_empty());
+    // Every surviving row must have `__mark == false` (not in right_t, non-null key).
+    for row in &rows_on {
+        assert_eq!(row[2].0, V::Boolean(false));
+    }
+
+    let mut nodes = Vec::new();
+    find_profile_kinds(&prof_on, &mut nodes);
+    assert_eq!(nodes[0].0, ProfileOperatorKind::Project);
+    assert_eq!(nodes[0].2, rows_on.len() as u64);
+    assert_eq!(nodes[1].0, ProfileOperatorKind::Filter);
+    assert_eq!(nodes[1].2, rows_on.len() as u64);
+
+    // Also verify end-to-end SQL NOT IN -> Filter -> Project parity.
+    let sql = "SELECT k, v * 2 + 1 AS v2p1 FROM left_t WHERE k NOT IN (SELECT rk FROM right_t) AND v > 50 AND v < 450";
+    let (sql_on, _) = run_sql_with_profile(
+        sql,
+        vec![
+            ("left_t", left_schema.clone(), vec![left_batch.clone()]),
+            ("right_t", right_schema.clone(), vec![right_batch.clone()]),
+        ],
+        2,
+        128,
+        true,
+    )
+    .unwrap();
+    let (sql_off, _) = run_sql_with_profile(
+        sql,
+        vec![
+            ("left_t", left_schema.clone(), vec![left_batch]),
+            ("right_t", right_schema, vec![right_batch]),
+        ],
+        2,
+        128,
+        false,
+    )
+    .unwrap();
+    let left_schema_for_const = left_schema;
+    assert_eq!(sql_on, sql_off);
+    assert_eq!(sql_on.len(), rows_on.len());
+
+    // Regression check: constant-only filter predicate (`filter_used_cols.is_empty()`) must not
+    // panic during `FusedFilterProjectOp::try_compile`.
+    let const_pred_plan = PhysicalPlan::Project {
+        input: Box::new(PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("left_t", left_schema_for_const),
+            }),
+            predicate: lit(1i64).eq(lit(0i64)),
+        }),
+        exprs: vec![col("k"), col("v").add(lit(1i64))],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("v1", DataType::Int64, false),
+        ]),
+    };
+    let (const_on, _) = {
+        let global = GlobalContext::isolated()
+            .env("GOOSE_EXEC_PRIMITIVES", "1")
+            .build();
+        let _guard = global.enter();
+        let cfg = ExecutionConfig::default().with_num_drivers(1);
+        let catalog = HashMap::from([("left_t".to_string(), Arc::clone(&left_src))]);
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+        execute_physical_plan(&const_pred_plan, &ctx).unwrap()
+    };
+    assert!(collect_sorted_rows(&const_on).is_empty());
+}
+
+#[test]
+#[ignore = "release A/B benchmark for Track 1B FusedFilterProject"]
 fn bench_track1b_release() {
     use fastant::Instant;
 

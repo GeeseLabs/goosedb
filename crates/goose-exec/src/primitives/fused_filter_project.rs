@@ -616,7 +616,7 @@ impl FusedFilterProjectOp {
             .collect();
         let simple_single_dict_filter_col = (filter_used_cols.len() == 1
             && filter_prog.insts.len() <= 5)
-            .then_some(filter_used_cols[0]);
+            .then(|| filter_used_cols[0]);
 
         let mut slots = Vec::with_capacity(project.exprs.len());
         let mut lane_outputs = Vec::new();
@@ -1165,8 +1165,8 @@ fn step_output_schema(cur: &Schema, step: &StreamStep) -> Option<Schema> {
         | StreamStep::UnionSemiFilter { .. }
         | StreamStep::Filter { .. }
         | StreamStep::Limit { .. }
-        | StreamStep::NotIn(_)
         | StreamStep::CandidateJoin(_) => Some(cur.clone()),
+        StreamStep::NotIn(op) => Some(op.output_schema().clone()),
         StreamStep::Project { op, .. } => Some(op.output_schema.as_ref().clone()),
         StreamStep::FusedFilterProject(op) => Some(op.output_schema().as_ref().clone()),
         StreamStep::ElidedJoinProject { output_schema, .. }

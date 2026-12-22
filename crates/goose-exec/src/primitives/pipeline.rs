@@ -117,23 +117,14 @@ impl FusedAggPlan {
         tail_steps: &[StreamStep],
         num_drivers: usize,
     ) -> Option<Arc<Self>> {
+        // Keep `FusedAggPlan` restricted to `HashAggMode::Single`: `HashAggExec(Partial)`
+        // preserves its L2-bounded `Partitioned` promotion and high-cardinality protection while
+        // avoiding dead-lane `Project`/`PackKey`/`HashMix` work on low-selectivity inputs.
         if !primitives_enabled()
-            || !matches!(agg_exec.mode, HashAggMode::Single | HashAggMode::Partial)
+            || agg_exec.mode != HashAggMode::Single
             || agg_exec.positional_groups
+            || agg_exec.output_schema.len() != agg_exec.key_types.len() + agg_exec.agg_specs.len()
         {
-            return None;
-        }
-        let expected_output_cols = agg_exec.key_types.len()
-            + match agg_exec.mode {
-                HashAggMode::Single => agg_exec.agg_specs.len(),
-                HashAggMode::Partial => agg_exec
-                    .agg_specs
-                    .iter()
-                    .map(crate::operators::hash_agg::AggSpec::partial_col_count)
-                    .sum(),
-                _ => return None,
-            };
-        if agg_exec.output_schema.len() != expected_output_cols {
             return None;
         }
 
