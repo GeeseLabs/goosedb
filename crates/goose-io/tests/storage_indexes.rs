@@ -195,11 +195,16 @@ fn dense_dictionary_reuses_values_until_payload_changes() {
     let path = dir.path().join("dictionary.parquet");
     let write_values = |first: &str| {
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        // Use enough distinct entries (> 4096 compressed dictionary bytes) so this test exercises
+        // the global `decoded_cache` reuse and payload-invalidation path rather than the tiny-dict
+        // local-decode bypass.
+        let mut dict: Vec<String> = Vec::with_capacity(256);
+        dict.push(first.to_owned());
+        for i in 1..256usize {
+            dict.push(format!("entry_{i:04}_string_longer_than_an_inline_view"));
+        }
         let strings = arrow_array::StringArray::from_iter_values(
-            [first, "second string longer than an inline view"]
-                .into_iter()
-                .cycle()
-                .take(4096),
+            (0..4096usize).map(|i| dict[i % dict.len()].as_str()),
         );
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(strings)]).unwrap();
         let mut writer =
@@ -213,8 +218,8 @@ fn dense_dictionary_reuses_values_until_payload_changes() {
         let (splits, _) = table.plan_morsels(None, &[], 4096).unwrap();
         table.read_morsel(&splits[0], 4096).unwrap()[0].columns[0].clone()
     };
-    let original = "first string longer than an inline view";
-    let replacement = "other string longer than an inline view";
+    let original = "first_0000_string_longer_than_an_inline_view";
+    let replacement = "other_0000_string_longer_than_an_inline_view";
     let len = write_values(original);
     let cold = scan();
     let warm = scan();

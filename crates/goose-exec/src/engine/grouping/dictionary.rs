@@ -461,6 +461,12 @@ pub fn prepare(
         if candidates.is_empty() {
             continue;
         }
+        if table.has_tuple_store()
+            && (build_rows > MAX_UNIQUE_BUILD_DICT_ROWS
+                || !table.materialize_tuple_store_to_batch())
+        {
+            continue;
+        }
         let encoded_results: Vec<(Option<EncodedColumn>, u128)> = if split_dictionary_rows(
             build_rows,
             ctx.config.num_drivers,

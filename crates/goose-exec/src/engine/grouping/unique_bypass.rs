@@ -240,7 +240,23 @@ pub(super) fn check_unique_final_agg_pipeline(
         }
         let mut proved = false;
         for &(table, phys_col, col_name) in &build_candidates[o] {
-            let col = &table.build_batch.columns[phys_col];
+            let gathered;
+            let col = if table.has_tuple_store() {
+                let within_budget = ctx.memory_pool.as_ref().is_none_or(|p| {
+                    !p.is_bounded()
+                        || table.build_batch.num_rows.saturating_mul(16) <= p.available_bytes() / 2
+                });
+                let Some(v) = within_budget
+                    .then(|| table.gather_tuple_store_column(phys_col))
+                    .flatten()
+                else {
+                    continue;
+                };
+                gathered = v;
+                &gathered
+            } else {
+                &table.build_batch.columns[phys_col]
+            };
             let status =
                 super::unique::verify_build_column_unique(col, table.build_batch.num_rows, ctx)?;
             checked_any = true;

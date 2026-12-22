@@ -678,6 +678,12 @@ struct ParquetMorselCursor {
     release: TicketReleaseOnDrop,
 }
 
+/// Dictionaries at or below this compressed size decode directly without hashing or locking the
+/// global `decoded_cache` (small low-cardinality dictionaries such as `o_orderpriority`,
+/// `c_mktsegment`, or `l_returnflag` decode in sub-microsecond time locally, whereas BLAKE3
+/// hashing and mutex contention across scan threads dominate).
+const MIN_CACHED_DICT_BYTES: usize = 4096;
+
 struct PayloadDictionary<'a> {
     cursor: &'a ParquetMorselCursor,
     col: usize,
@@ -690,6 +696,9 @@ impl crate::parquet_decoder::DictionaryCache for PayloadDictionary<'_> {
         page: &crate::parquet_decoder::PendingDict<'_>,
         decode: &mut dyn FnMut() -> exn::Result<Vector, IoError>,
     ) -> exn::Result<Vector, IoError> {
+        if page.compressed.len() <= MIN_CACHED_DICT_BYTES {
+            return decode();
+        }
         use crate::decoded_cache::Cache;
         use crate::decoded_cache::Key;
         let m = &self.cursor.morsel;
@@ -707,7 +716,7 @@ impl crate::parquet_decoder::DictionaryCache for PayloadDictionary<'_> {
                 m.row_group_idx,
                 self.col,
                 self.dt,
-                column.compression().to_string(),
+                std::mem::discriminant(&column.compression()),
                 page.num_values,
                 page.uncompressed_size,
             ),

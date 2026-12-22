@@ -20,7 +20,7 @@ fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
     let limit = 32 * 1024 * 1024;
     // Zero limit disables promotion unconditionally.
     assert!(!aqe_broadcast_worthwhile(1024, 1024, 0, 4, Some(1 << 30)));
-    // Tiny builds (<= limit / 8) always promote even when probe cardinality is unknown.
+    // Tiny builds (<= limit / 4) always promote even when probe cardinality is unknown.
     assert!(aqe_broadcast_worthwhile(
         512 * 1024,
         1024 * 1024,
@@ -33,6 +33,20 @@ fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
         4 * 1024 * 1024,
         limit,
         64,
+        None
+    ));
+    assert!(aqe_broadcast_worthwhile(
+        4 * 1024 * 1024,
+        8 * 1024 * 1024,
+        limit,
+        64,
+        None
+    ));
+    assert!(!aqe_broadcast_worthwhile(
+        4 * 1024 * 1024,
+        9 * 1024 * 1024,
+        limit,
+        8,
         None
     ));
     // A 13 MiB wire / 20 MiB build fanned out across 8 workers (91 MiB wire + 70 MiB build

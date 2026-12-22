@@ -3171,6 +3171,8 @@ fn maybe_build_stage_work_lease(
 
     // Mode A: zero-footer-IO file/stripe dynamic work leasing when `plan_worker_files` lists
     // more than `threshold` files/stripes.
+    let mut mode_a_listed = false;
+    let mut mode_a_stripe_level = false;
     let mut listed_files: Vec<(u64, u128)> = Vec::new();
     let _ = ts.plan_worker_files(
         shared_projection,
@@ -3180,6 +3182,9 @@ fn maybe_build_stage_work_lease(
         morsel_size,
         target_drivers,
         &mut |files| {
+            mode_a_listed = true;
+            mode_a_stripe_level =
+                !files.is_empty() && files.iter().all(|(name, _)| name.contains("#stripe="));
             listed_files.clear();
             listed_files.extend(files.iter().map(|&(name, bytes)| {
                 (
@@ -3190,6 +3195,23 @@ fn maybe_build_stage_work_lease(
             None
         },
     );
+    if mode_a_listed && mode_a_stripe_level && listed_files.len() <= threshold {
+        // When Mode A already enumerated fine-grained stripes, conservatively bound the worst-case
+        // morsel count Mode B could produce even if Bloom pruning reduces surviving stripes below
+        // `target_morsels = 2 * target_drivers` and triggers sub-stripe page splitting. Skip Mode B
+        // only when that worst-case bound cannot exceed `threshold`, while keeping local multi-file
+        // Parquet/Iceberg scans on Mode B so multi-row-group files can still lease row groups.
+        let listed = listed_files.len();
+        let target_morsels = target_drivers.saturating_mul(2);
+        let max_stripe_morsels = listed.max(
+            listed
+                .min(target_morsels.saturating_sub(1))
+                .saturating_add(target_morsels),
+        );
+        if max_stripe_morsels <= threshold {
+            return None;
+        }
+    }
     if listed_files.len() > threshold
         && let Ok(total_units) = u32::try_from(listed_files.len())
     {
