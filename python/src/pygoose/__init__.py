@@ -230,7 +230,13 @@ def _timeout_ms(timeout: float | int | None) -> int | None:
         raise TypeError("timeout must be a number of seconds or None")
     if not _math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be a positive finite number of seconds")
-    return max(1, int(_math.ceil(timeout * 1000)))
+    scaled = timeout * 1000
+    if not _math.isfinite(scaled):
+        raise ValueError("timeout exceeds the 64-bit millisecond range")
+    ms = max(1, int(_math.ceil(scaled)))
+    if ms >= (1 << 64):
+        raise ValueError("timeout exceeds the 64-bit millisecond range")
+    return ms
 
 
 def _open_error(lib, error, fallback: str) -> GooseError:

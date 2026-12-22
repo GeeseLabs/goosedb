@@ -129,8 +129,14 @@ test("streams typed results from an authenticated Goose coordinator", async t =>
   );
   assert.deepEqual(typed, {blen: 4n, has_ts: true});
   const streamed = [];
-  for await (const row of client.queryStream("SELECT x FROM range(1, 4) t(x) ORDER BY x")) streamed.push(row);
-  assert.equal(streamed.length, 3);
+  for await (const row of client.queryStream(
+    "SELECT CAST(9007199254740993 AS BIGINT) AS n, CAST('12345678901234567890.12345678' AS DECIMAL(28,8)) AS d, TIMESTAMP '2026-03-15 12:30:00.123456' AS ts",
+  )) streamed.push(row);
+  assert.deepEqual(streamed, [{
+    n: 9007199254740993n,
+    d: "12345678901234567890.12345678",
+    ts: "2026-03-15T12:30:00.123456Z",
+  }]);
   const ac = new AbortController();
   const longJob = await client.submit("SELECT SUM(a.l_orderkey + b.l_orderkey) FROM sample.tpch.lineitem a CROSS JOIN sample.tpch.lineitem b", {signal:ac.signal});
   ac.abort();

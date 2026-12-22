@@ -524,7 +524,20 @@ export class JobHandle {
       await response.body?.cancel();
       throw new Error("Expected an NDJSON result stream");
     }
-    const types = fieldTypes(this.record.schema ?? []);
+    let schema = this.record.schema ?? [];
+    if (schema.length === 0) {
+      const rawSchema = response.headers.get("x-goose-schema");
+      if (rawSchema) {
+        try {
+          const parsed = JSON.parse(rawSchema);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            schema = parsed as Field[];
+            this.record.schema = schema;
+          }
+        } catch { /* Fall back to untyped decoding if header is malformed. */ }
+      }
+    }
+    const types = fieldTypes(schema);
     const reader = response.body.pipeThrough(new TextDecoderStream("utf-8", {fatal: true})).getReader();
     let received = 0;
     let pending = "";
@@ -553,6 +566,7 @@ export class JobHandle {
       if (expected != null && received < expected) {
         throw new Error("Truncated NDJSON result: received " + received + " of " + expected + " rows");
       }
+      if (this.streaming) this.detach();
     } catch (error) {
       if (this.streaming && !effective?.aborted) {
         try {

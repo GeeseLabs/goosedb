@@ -583,6 +583,14 @@ async fn stream_result_mode_and_idempotency_key_header_canonicalization() {
     .await
     .unwrap();
     assert_eq!(stream_resp.status, 200);
+    let schema_header = stream_resp
+        .headers
+        .get("x-goose-schema")
+        .expect("live NDJSON response must include X-Goose-Schema");
+    let schema_json: Value =
+        serde_json::from_str(schema_header).expect("valid X-Goose-Schema JSON");
+    assert_eq!(schema_json[0]["name"], "x");
+    assert_eq!(schema_json[0]["data_type"], "BIGINT");
     let lines: Vec<Value> = String::from_utf8(stream_resp.body)
         .unwrap()
         .lines()

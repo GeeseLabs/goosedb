@@ -528,12 +528,12 @@ func encodeParam(name string, value any) (any, error) {
 		}
 		return encodeFloatParam("DOUBLE", *v, 64), nil
 	case time.Time:
-		return TypedParam{Type: "TIMESTAMPTZ", Value: v.UTC().Format(time.RFC3339Nano)}, nil
+		return TypedParam{Type: "TIMESTAMPTZ", Value: v.UTC().Truncate(time.Microsecond).Format("2006-01-02T15:04:05.999999Z")}, nil
 	case *time.Time:
 		if v == nil {
 			return nil, nil
 		}
-		return TypedParam{Type: "TIMESTAMPTZ", Value: v.UTC().Format(time.RFC3339Nano)}, nil
+		return TypedParam{Type: "TIMESTAMPTZ", Value: v.UTC().Truncate(time.Microsecond).Format("2006-01-02T15:04:05.999999Z")}, nil
 	case json.Number:
 		// JSON numbers outside the coordinator's integer range pass through float64.
 		_, signedErr := v.Int64()
@@ -696,6 +696,14 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 	}
 	return j, nil
 }
+func (j *Job) detach() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.stop != nil {
+		j.stop()
+		j.stop = nil
+	}
+}
 func (j *Job) cleanup(ctx context.Context) {
 	cc, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer done()
@@ -833,6 +841,15 @@ func (j *Job) Rows(ctx context.Context) (*Rows, error) {
 	}
 	j.mu.Lock()
 	schema, expected := j.record.Schema, j.record.TotalRows
+	if len(schema) == 0 {
+		if raw := res.Header.Get("X-Goose-Schema"); raw != "" {
+			var headerSchema []Field
+			if json.Unmarshal([]byte(raw), &headerSchema) == nil && len(headerSchema) > 0 {
+				schema = headerSchema
+				j.record.Schema = headerSchema
+			}
+		}
+	}
 	j.mu.Unlock()
 	types := map[string]string{}
 	reserved := map[string]bool{}
@@ -938,6 +955,8 @@ func (r *Rows) Next() bool {
 			r.err = nil
 			if r.expected != nil && r.received < *r.expected {
 				r.err = fmt.Errorf("truncated NDJSON result: received %d of %d rows: %w", r.received, *r.expected, io.ErrUnexpectedEOF)
+			} else if r.stream && r.job != nil {
+				r.job.detach()
 			}
 		} else if r.stream && r.ctx.Err() == nil && r.job != nil {
 			checkCtx, done := context.WithTimeout(context.WithoutCancel(r.ctx), 2*time.Second)

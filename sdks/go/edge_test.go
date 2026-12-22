@@ -606,7 +606,7 @@ func TestTypedParamsAndUnsupportedRejection(t *testing.T) {
 		received = body.Params
 		io.WriteString(w, `{"job_id":"job_typed","state":"SUCCEEDED"}`)
 	}))
-	ts := time.Date(2026, 3, 15, 12, 30, 0, 123456000, time.UTC)
+	ts := time.Date(2026, 3, 15, 12, 30, 0, 123456789, time.UTC)
 	_, err := c.Submit(context.Background(), "SELECT 1", WithParams(map[string]any{
 		"bin":   []byte{0xde, 0xad, 0xbe, 0xef},
 		"empty": []byte{},
@@ -736,5 +736,45 @@ func TestLiveNDJSONStreamAndFallback(t *testing.T) {
 	_ = collect(t, ddlRows)
 	if ddlRows.Err() != nil {
 		t.Fatal(ddlRows.Err())
+	}
+}
+
+func TestLiveNDJSONSchemaHeaderFastPathAndEOFDetach(t *testing.T) {
+	var deletes atomic.Int32
+	c := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			io.WriteString(w, `{"job_id":"job_fast","state":"RUNNING","schema":[]}`)
+		case strings.HasSuffix(r.URL.Path, "/results"):
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.Header().Set("X-Goose-Schema", `[{"name":"n","data_type":"BIGINT"},{"name":"d","data_type":"DECIMAL(28,8)"},{"name":"ts","data_type":"TIMESTAMP"}]`)
+			fmt.Fprintln(w, `{"n":9007199254740993,"d":"12345678901234567890.12345678","ts":"2026-03-15 12:30:00.123456"}`)
+		case r.Method == http.MethodDelete:
+			deletes.Add(1)
+			io.WriteString(w, `{"job_id":"job_fast","state":"CANCELLED"}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	ctx, cancel := context.WithCancel(context.Background())
+	rows, err := c.QueryStream(ctx, "SELECT 1")
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	got := collect(t, rows)
+	if rows.Err() != nil || len(got) != 1 {
+		cancel()
+		t.Fatalf("got=%#v err=%v", got, rows.Err())
+	}
+	if got[0]["n"] != int64(9007199254740993) || got[0]["d"] != "12345678901234567890.12345678" || got[0]["ts"] != "2026-03-15T12:30:00.123456Z" {
+		cancel()
+		t.Fatalf("unexpected typed row from X-Goose-Schema: %#v", got[0])
+	}
+	// After clean EOF, cancelling ctx must not send DELETE to the coordinator.
+	cancel()
+	time.Sleep(50 * time.Millisecond)
+	if deletes.Load() != 0 {
+		t.Fatalf("expected 0 DELETE requests after clean live-stream EOF, got %d", deletes.Load())
 	}
 }

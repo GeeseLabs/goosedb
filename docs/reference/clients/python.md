@@ -138,7 +138,7 @@ Both `connect` and `RemoteSession` accept a bearer token string or a zero-argume
 | Method / Signature | Return Type | Description |
 | --- | --- | --- |
 | `RemoteSession(uri, *, token=None, workspace=None, tenant_id=None, timeout=30, tls_ca_file=None, ssl_context=None, read_only=False)` | `RemoteSession` | Connects to an HTTP(S) coordinator (`timeout` sets per-socket timeout in seconds; `tls_ca_file` or `ssl_context` customizes TLS verification; `read_only=True` blocks writes on the coordinator). |
-| `sql(sql, params=None, *, stage_execution_mode=None)` | `QueryResult` | Submits `sql` with `result_mode="stream_arrow"` (falling back automatically for multi-statement or DDL/DML scripts) and returns a streaming `QueryResult`. |
+| `sql(sql, params=None, *, stage_execution_mode=None, timeout=None)` | `QueryResult` | Submits `sql` with `result_mode="stream_arrow"` (falling back automatically for multi-statement or DDL/DML scripts; optional positive `timeout` seconds forwards to `limits.timeout_ms`) and returns a streaming `QueryResult`. |
 | `submit(sql, params=None, *, stage_execution_mode=None)` | `Job` | Submits an asynchronous remote job (`stage_execution_mode`: `"auto"`, `"interactive"`, or `"batch"`) and returns its `Job` handle immediately. |
 | `resume(job_id, *, coordinator_id)` | `Job` | Retrieve metadata for the original job with `remote.resume(**job.reference)`. |
 | `apply_workspace(workspace)` | `None` | Applies Goosefile text, a file path, or a JSON-compatible `dict` into the session's per-request `workspace` overlay (validated under `RemoteUntrusted` rules). |

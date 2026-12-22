@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 
 from . import Session, _timeout_ms
 from ._cursor import Cursor
-from ._ffi import GooseError
+from ._ffi import GooseError, NotSupportedError
 from ._params import prepare
 from ._remote import RemoteSession, _validate_job_reference
 
@@ -246,6 +246,19 @@ class FlockSession(Session):
     @property
     def read_only(self) -> bool:
         return self._read_only
+
+    @property
+    def tenant_id(self):
+        return None
+
+    def apply_workspace(self, workspace):
+        raise NotSupportedError("FlockSession uses the workspace configured on its Flock binding")
+
+    def register(self, name, obj):
+        raise NotSupportedError("FlockSession does not support local table registration")
+
+    def import_arrow_stream(self, name, obj):
+        raise NotSupportedError("FlockSession does not support local table registration")
 
     def _check_open(self):
         if self._closed:

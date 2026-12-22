@@ -48,6 +48,13 @@ class UnifiedContractsTest(unittest.TestCase):
         self.addCleanup(flock_session.close)
         self.assertIsInstance(flock_session, goose.Session)
         self.assertIsInstance(flock_session, FlockSession)
+        self.assertIsNone(flock_session.tenant_id)
+        with self.assertRaises(goose.NotSupportedError):
+            flock_session.apply_workspace({})
+        with self.assertRaises(goose.NotSupportedError):
+            flock_session.register("t", object())
+        with self.assertRaises(goose.NotSupportedError):
+            flock_session.import_arrow_stream("t", object())
 
     def test_remote_error_envelope_fields_preserved(self):
         http_err = _HttpError(
@@ -105,7 +112,7 @@ class UnifiedContractsTest(unittest.TestCase):
     def test_remote_sql_forwards_timeout_and_validates_bounds(self):
         remote = goose.connect("http://127.0.0.1:8080")
         self.addCleanup(remote.close)
-        for bad in (0, -1, float("nan"), float("inf")):
+        for bad in (0, -1, float("nan"), float("inf"), float(1 << 64) / 1000.0, (1 << 64) // 1000 + 1, 1e308):
             with self.assertRaises(ValueError):
                 remote.sql("SELECT 1", timeout=bad)
         for bad_type in (True, "5"):

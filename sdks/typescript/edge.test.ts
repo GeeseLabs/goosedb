@@ -486,3 +486,41 @@ test("streams live NDJSON via resultMode='stream' without waiting for completion
   for await (const row of client.queryStream("ddl")) ddlRows.push(row);
   assert.deepEqual(ddlRows, []);
 });
+
+test("live NDJSON 0-202 fast path decodes X-Goose-Schema and detaches abort listener at EOF", async t => {
+  let deletes = 0;
+  const client = await serve(t, (req, res) => {
+    if (req.method === "POST") {
+      res.end(record([], "RUNNING"));
+      return;
+    }
+    if (req.url!.startsWith("/api/v1/jobs/job_5/results")) {
+      res.writeHead(200, {
+        "Content-Type": "application/x-ndjson",
+        "X-Goose-Schema": JSON.stringify([
+          {name: "n", data_type: "BIGINT"},
+          {name: "d", data_type: "DECIMAL(28,8)"},
+          {name: "ts", data_type: "TIMESTAMP"},
+        ]),
+      });
+      res.end('{"n":9007199254740993,"d":"12345678901234567890.12345678","ts":"2026-03-15 12:30:00.123456"}\n');
+      return;
+    }
+    if (req.method === "DELETE") {
+      deletes++;
+      res.end(record([], "CANCELLED"));
+    }
+  });
+  const ac = new AbortController();
+  const rows: unknown[] = [];
+  for await (const row of client.queryStream("SELECT 1", {signal: ac.signal})) rows.push(row);
+  assert.deepEqual(rows, [{
+    n: 9007199254740993n,
+    d: "12345678901234567890.12345678",
+    ts: "2026-03-15T12:30:00.123456Z",
+  }]);
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+  ac.abort();
+  await tick();
+  assert.equal(deletes, 0);
+});
