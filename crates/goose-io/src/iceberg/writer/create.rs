@@ -228,7 +228,7 @@ fn build_empty_table_metadata(
         let mut updated = prev_meta;
         super::prepare::replace_properties(&mut updated, spec.options);
         updated.apply_requested_data_format(spec.options)?;
-        upgrade_table_format(&mut updated, spec.format_version);
+        upgrade_table_format(&mut updated, spec.options.format_version.unwrap_or(2));
         if spec.force_file_uri_location && !updated.location.starts_with("file://") {
             updated.location = spec.table_uri;
         }

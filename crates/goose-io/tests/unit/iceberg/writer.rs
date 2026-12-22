@@ -496,6 +496,50 @@ fn v1_maintenance_rejects_live_tables_before_writing_artifacts() {
 }
 
 #[test]
+fn replacement_inherits_version_and_empty_replacement_clears_main() {
+    let root = tempfile::tempdir().unwrap();
+    let table = root.path().join("table");
+    let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+    let commit = |options: &SinkOptions| {
+        IcebergTableWriter::commit_parquet_files_with_options(
+            &table,
+            &schema,
+            &[],
+            &[],
+            IcebergCommitMode::Overwrite,
+            options,
+        )
+        .unwrap();
+        load_existing_metadata_version(&table).unwrap().unwrap().2
+    };
+    commit(&SinkOptions::default().with_format_version(2));
+    let before = commit(&SinkOptions::default());
+    assert_eq!(before.format_version, 2);
+    assert_eq!(
+        before.extra["refs"]["main"]["snapshot-id"],
+        before.current_snapshot_id.unwrap()
+    );
+    IcebergTableWriter::create_empty_table_with_options(
+        table.to_str().unwrap(),
+        &schema,
+        &[],
+        &SinkOptions::default(),
+        true,
+        &StorageCredentials::default(),
+    )
+    .unwrap();
+    let (_, _, empty) = load_existing_metadata_version(&table).unwrap().unwrap();
+    assert_eq!(empty.format_version, 2);
+    assert_eq!(empty.current_snapshot_id, None);
+    assert!(empty.extra["refs"].get("main").is_none());
+    assert_eq!(empty.snapshots.len(), before.snapshots.len());
+    assert_eq!(
+        commit(&SinkOptions::default().with_format_version(3)).format_version,
+        3
+    );
+}
+
+#[test]
 fn replacing_a_uuid_less_v1_table_persists_a_writable_identity() {
     for version in [2, 3] {
         let root = tempfile::tempdir().unwrap();
@@ -1062,7 +1106,7 @@ fn staged_time_requires_valid_bounds_in_every_non_null_row_group() {
 }
 
 #[test]
-fn append_inherits_temporal_types_and_rejects_conflicting_hints() {
+fn writes_inherit_temporal_types_and_append_rejects_conflicting_hints() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("clocks");
     let location = path.to_str().unwrap();
@@ -1104,6 +1148,22 @@ fn append_inherits_temporal_types_and_rejects_conflicting_hints() {
     assert_eq!(ice.fields[0].primitive_type(), Some("time"));
     assert_eq!(ice.fields[1].primitive_type(), Some("timestamptz"));
     assert_eq!(ice.fields[2].primitive_type(), Some("timestamp"));
+    let (overwrite, _) = resolve_iceberg_write_layout_location(
+        location,
+        &schema,
+        SinkWriteMode::Overwrite,
+        &credentials,
+        None,
+        &options,
+    )
+    .unwrap();
+    for i in [1, 2] {
+        assert_eq!(
+            overwrite.fields[i].primitive_type(),
+            ice.fields[i].primitive_type()
+        );
+        assert_eq!(overwrite.fields[i].id, ice.fields[i].id);
+    }
     options
         .iceberg_temporal_columns
         .insert("local_ts".into(), IcebergTemporalType::Timestamptz);

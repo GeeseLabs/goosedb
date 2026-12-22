@@ -20,7 +20,11 @@ use goose_io::workspace::WorkspaceSpec;
 #[test]
 fn dot_commands_match_without_regard_to_case() {
     let posture = WorkspacePosture::TrustedHost;
-    let current = parse_text("[defaults]\ntimezone=\"UTC\"", posture.clone()).unwrap();
+    let current = parse_text(
+        "[defaults]\nstage_execution_mode = \"batch\"",
+        posture.clone(),
+    )
+    .unwrap();
     let baseline = WorkspaceSpec::default();
     let run = |command: &str| {
         let mut layers = SessionSettings::default();
@@ -40,15 +44,18 @@ fn dot_commands_match_without_regard_to_case() {
         );
         handled.map(|handled| (handled, String::from_utf8(out).unwrap(), applied))
     };
-    for command in [".SETTINGS", ".Settings timezone", ".settings;"] {
+    for command in [".SETTINGS", ".Settings stage_execution_mode", ".settings;"] {
         let (handled, out, applied) = run(command).unwrap();
         assert!(handled && !applied, "{command}");
-        assert!(out.starts_with("timezone = "), "{command}: {out}");
+        assert!(
+            out.starts_with("stage_execution_mode = "),
+            "{command}: {out}"
+        );
     }
     for command in [".WORKSPACE", ".Workspace SHOW", ".workspace show;"] {
         let (handled, out, applied) = run(command).unwrap();
         assert!(handled && !applied, "{command}");
-        assert!(out.contains("timezone"), "{command}: {out}");
+        assert!(out.contains("stage_execution_mode"), "{command}: {out}");
     }
     let (handled, out, applied) = run(".workspace RESET").unwrap();
     assert!(handled && applied && out.is_empty());

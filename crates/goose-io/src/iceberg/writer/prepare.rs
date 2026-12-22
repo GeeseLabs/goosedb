@@ -593,7 +593,7 @@ pub(super) fn prepare_commit_state(
     let minimum_version = if mode == IcebergCommitMode::Append || bound {
         2
     } else {
-        requested_format_version
+        options.format_version.unwrap_or(2)
     };
     let eff_ver = upgrade_table_format(&mut updated, minimum_version);
     updated.apply_requested_data_format(options)?;

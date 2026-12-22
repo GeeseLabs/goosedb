@@ -24,7 +24,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -339,7 +339,7 @@ class RemoteTest(unittest.TestCase):
                 self.assertIsInstance(job.profile, dict)
                 self.assertIn("SUCCEEDED", job._repr_html_())
                 self.assertEqual(job.result().fetchall(), [(9007199254740993, Decimal("123456789012345.67"),
-                                                            None, datetime(2020, 1, 2, 3, 4, 5))])
+                                                            None, datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone.utc))])
             with goose.connect(self.endpoint, token="different-test-fixture") as db:
                 with self.assertRaisesRegex(goose.GooseError, "401.*Bearer authorization required"):
                     db.submit("SELECT 1")

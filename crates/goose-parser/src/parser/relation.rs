@@ -319,21 +319,21 @@ fn join(i: Grammar<'_>) -> Parsed<'_, Join> {
         .map(|(_, _, v, _)| JoinConstraint::Using(v));
     let (rest, (natural, make, _, relation)) =
         rule! {"NATURAL"? ~ #kind ~ ^"JOIN" ~ ^#relation}.parse(i)?;
-    if natural.is_some() {
-        return Ok((
-            rest,
-            Join {
-                relation,
-                join_operator: make(JoinConstraint::Natural),
-            },
-        ));
+    let (rest, constraint) = if natural.is_some() {
+        (rest, JoinConstraint::Natural)
+    } else {
+        let (rest, constraint) = rule! {(#on | #using)?}.parse(rest)?;
+        (rest, constraint.unwrap_or(JoinConstraint::None))
+    };
+    let join_operator = make(constraint);
+    if let Err(message) = join_operator.validate_constraint() {
+        return Err(nom::Err::Failure(rest.error(message)));
     }
-    let (rest, constraint) = rule! {(#on | #using)?}.parse(rest)?;
     Ok((
         rest,
         Join {
             relation,
-            join_operator: make(constraint.unwrap_or(JoinConstraint::None)),
+            join_operator,
         },
     ))
 }

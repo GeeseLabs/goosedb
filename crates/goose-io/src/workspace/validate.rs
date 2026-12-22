@@ -293,13 +293,8 @@ impl WorkspaceSpec {
                 )));
             }
         }
-        if self
-            .defaults
-            .timezone
-            .as_ref()
-            .is_some_and(|zone| zone.trim().is_empty())
-        {
-            exn::bail!(IoError::invalid_sql("Empty workspace timezone"));
+        if self.defaults.timezone.is_some() {
+            exn::bail!(IoError::invalid_sql(super::codec::UNSUPPORTED_TIMEZONE));
         }
         if let Some(mode) = &self.defaults.stage_execution_mode {
             mode.parse::<goose_ir::StageExecutionMode>()

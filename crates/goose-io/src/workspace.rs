@@ -117,7 +117,11 @@ impl Default for WorkspaceSpec {
 pub struct WorkspaceDefaults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "codec::reject_timezone"
+    )]
     pub timezone: Option<String>,
     #[schemars(extend("enum"=["auto","interactive","batch",null]))]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,7 +133,11 @@ pub struct WorkspaceDefaults {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceLimits {
-    #[serde(rename = "timeout", deserialize_with = "codec::duration_ms")]
+    #[serde(
+        rename = "timeout",
+        deserialize_with = "codec::duration_ms",
+        serialize_with = "codec::serialize_duration_ms"
+    )]
     #[schemars(schema_with = "tooling::duration_ms_schema")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,

@@ -495,6 +495,13 @@ impl SchemaProvider for TestCatalog {
         &self,
         spec: &TableFunctionSpec,
     ) -> exn::Result<Option<ResolvedTableSource>, SqlError> {
+        if let TableFunctionSpec::File { location, .. } = spec {
+            return Ok(self
+                .tables
+                .get(location)
+                .cloned()
+                .map(|schema| ResolvedTableSource::new(location.clone(), schema)));
+        }
         let TableFunctionSpec::CustomFormat {
             driver,
             location,
@@ -1348,6 +1355,88 @@ fn create_and_copy_reject_empty_names_and_temp_storage_clauses() {
         let error = sql_to_plan(sql, &catalog).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidSql, "{sql}");
         assert!(error.message.contains(message), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn copy_from_matches_source_names_unless_positional() {
+    let mut catalog = custom_catalog();
+    let schema = |names: &[&str]| {
+        Schema::new(
+            names
+                .iter()
+                .map(|n| Field::new(*n, DataType::Int64, false))
+                .collect(),
+        )
+    };
+    catalog
+        .tables
+        .insert("loaded".into(), schema(&["id", "Value"]));
+    for ext in ["csv", "tsv", "parquet", "goose", "json", "ndjson", "avro"] {
+        let path = format!("source.{ext}");
+        catalog
+            .tables
+            .insert(path.clone(), schema(&["value", "ID"]));
+        let sql = format!("COPY loaded FROM '{path}'");
+        for (options, order) in [("", [1, 0]), (" WITH (BY POSITION)", [0, 1])] {
+            let stmt = sql_to_plan(&format!("{sql}{options}"), &catalog).unwrap();
+            let (
+                LogicalPlan::Project {
+                    input,
+                    exprs,
+                    schema,
+                },
+                _,
+            ) = sink(&stmt)
+            else {
+                panic!("expected alignment for {sql}");
+            };
+            assert!(schema.same_layout(&catalog.tables["loaded"]));
+            assert_eq!(
+                *exprs,
+                order.map(|i| goose_ir::col_ref(input.schema().field(i))),
+                "{sql}{options}"
+            );
+        }
+    }
+    for (names, message) in [
+        (vec!["id"], "missing"),
+        (vec!["id", "ID"], "Duplicate"),
+        (vec!["id", "value", "extra"], "Unmatched"),
+        (vec!["column0", "column1"], "missing"),
+    ] {
+        catalog.tables.insert("source.csv".into(), schema(&names));
+        let err = sql_to_plan("COPY loaded FROM 'source.csv' (HEADER TRUE)", &catalog).unwrap_err();
+        assert!(err.message.contains(message), "{err}");
+    }
+    sql_to_plan("COPY loaded FROM 'source.csv' (HEADER FALSE)", &catalog).unwrap();
+    for bad in ["BY other", "BY POSITION, BY POSITION"] {
+        assert!(sql_to_plan(&format!("COPY loaded FROM 'source.csv' ({bad})"), &catalog).is_err());
+    }
+    catalog
+        .tables
+        .insert("loaded".into(), schema(&["column0", "COLUMN0"]));
+    let err = sql_to_plan("COPY loaded FROM 'source.csv'", &catalog).unwrap_err();
+    assert!(err.message.contains("Duplicate COPY FROM target"), "{err}");
+}
+
+#[test]
+fn copy_text_rejects_compression_and_row_groups() {
+    let catalog = test_catalog();
+    for format in ["csv", "json", "ndjson", "jsonl"] {
+        let sql = format!("COPY (SELECT 1) TO 'out' (FORMAT {format}");
+        sql_to_plan(&format!("{sql})"), &catalog).unwrap();
+        for option in [
+            "compression 'gzip'",
+            "row_group_rows 1",
+            "row_group_size '1MiB'",
+        ] {
+            let err = sql_to_plan(&format!("{sql}, {option})"), &catalog).unwrap_err();
+            assert!(
+                err.message.contains(option.split_once(' ').unwrap().0),
+                "{err}"
+            );
+        }
     }
 }
 

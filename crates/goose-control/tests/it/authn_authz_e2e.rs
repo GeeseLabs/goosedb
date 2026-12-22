@@ -277,7 +277,9 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
             jobs,
             "first",
             None,
-            Some(json!({"sql":"SELECT 1","workspace":{"defaults":{"timezone":"UTC"}}}))
+            Some(
+                json!({"sql":"SELECT 1","workspace":{"defaults":{"stage_execution_mode":"batch"}}})
+            )
         )
         .await
         .0,
@@ -982,7 +984,7 @@ read_only=false"#,
         );
     }
     let jobs = "/api/v1/jobs";
-    let workspace = json!({"defaults":{"timezone":"UTC"}});
+    let workspace = json!({"defaults":{"stage_execution_mode":"batch"}});
     for (key, status) in [("sql-key", 403), ("overlay-key", 200)] {
         assert_eq!(
             request(

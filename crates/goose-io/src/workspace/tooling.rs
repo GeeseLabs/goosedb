@@ -153,7 +153,7 @@ pub(super) fn byte_size_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 pub(super) fn duration_ms_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"anyOf":[{"type":"integer","minimum":1,"maximum":u64::MAX},{"type":"string","pattern":r"^\s*[0-9]+\s*(?:[mM][sS]|[mM][sS][eE][cC][sS]?|[sS]|[sS][eE][cC][sS]?|[mM]|[mM][iI][nN][sS]?|[hH]|[hH][rR][sS]?|[dD]|[dD][aA][yY][sS]?)?\s*$"},{"type":"null"}]})
+    json_schema!({"anyOf":[{"type":"string","pattern":r"^\s*[0-9]+\s*(?:[mM][sS]|[mM][sS][eE][cC][sS]?|[sS]|[sS][eE][cC][sS]?|[mM]|[mM][iI][nN][sS]?|[hH]|[hH][rR][sS]?|[dD]|[dD][aA][yY][sS]?)\s*$"},{"type":"null"}]})
 }
 
 /// Derive the editor schema from the wire types. Profile entries use the same

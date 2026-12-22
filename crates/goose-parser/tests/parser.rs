@@ -33,6 +33,34 @@ fn json_arrows_suggest_the_matching_extraction_function() {
 }
 
 #[test]
+fn join_conditions_follow_the_operator() {
+    for kind in [
+        "",
+        "INNER",
+        "LEFT",
+        "RIGHT OUTER",
+        "FULL",
+        "SEMI",
+        "LEFT ANTI",
+    ] {
+        let sql = format!("SELECT * FROM a {kind} JOIN b");
+        for suffix in ["", " WHERE true", " JOIN c ON true"] {
+            let error = parse(&format!("{sql}{suffix}")).unwrap_err();
+            assert!(error.to_string().contains("ON or USING"), "{error}");
+        }
+        parse(&format!("{sql} USING (id)")).unwrap();
+        parse(&format!("{sql} ON a.id = b.id")).unwrap();
+    }
+    for kind in ["CROSS", "NATURAL", "NATURAL LEFT"] {
+        let sql = format!("SELECT * FROM a {kind} JOIN b");
+        parse(&sql).unwrap();
+        for suffix in [" ON true", " USING (id)"] {
+            assert!(parse(&format!("{sql}{suffix}")).is_err());
+        }
+    }
+}
+
+#[test]
 fn parses_nested_queries_and_quoted_unicode_names() {
     let sql = r#"WITH t AS (SELECT 2 AS "列") SELECT sum("列") OVER () FROM t"#;
     let statement = parse(sql).unwrap();

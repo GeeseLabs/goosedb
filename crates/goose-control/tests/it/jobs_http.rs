@@ -2507,7 +2507,7 @@ async fn dry_run_checks_server_and_caller_permissions() {
         let server = TestHttpServer::start(control.clone()).await;
         for body in [
             json!({"sql":"SELECT 1; CREATE TABLE blocked (n BIGINT)","dry_run":true}),
-            json!({"sql":"SELECT 1","workspace":{"defaults":{"timezone":"UTC"}},"dry_run":true}),
+            json!({"sql":"SELECT 1","workspace":{"defaults":{"stage_execution_mode":"batch"}},"dry_run":true}),
         ] {
             let (status, page) = call(&server.url(), "POST", "/api/v1/query", Some(body)).await;
             assert_eq!(status, 403, "{page}");
@@ -3117,8 +3117,7 @@ async fn workspace_settings_match_validation_and_query() {
     assert_eq!(preview["error"]["code"], validation["error"]["code"]);
     assert_eq!(preview["error"]["message"], validation["error"]["message"]);
     for mode in ["batch", "interactive", "auto"] {
-        let workspace =
-            json!({"version":1, "defaults":{"timezone":"UTC","stage_execution_mode":mode}});
+        let workspace = json!({"version":1, "defaults":{"stage_execution_mode":mode}});
         let (status, checked) = call(
             &base,
             "POST",

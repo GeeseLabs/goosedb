@@ -336,15 +336,14 @@ token.file='/tmp/some-file'"#,
 type='bearer'
 token.literal="sample-client-value"
 [defaults]
-catalog="lake.events"
-timezone="UTC""#,
+catalog="lake.events""#,
         )
         .unwrap();
     assert!(baseline.secrets().get("host").is_some());
     assert!(baseline.secrets().get("client").is_none());
     assert!(baseline.database().is_none());
     assert_eq!(session.runtime_context().namespace(), Some("events"));
-    assert_eq!(session.runtime_context().setting("timezone"), Some("UTC"));
+    assert_eq!(session.runtime_context().setting("timezone"), None);
     assert!(!format!("{:?}", session.runtime_context()).contains("sample-client-value"));
     let mut readonly = operator.fork().with_read_only(true);
     assert!(readonly.execute_etl_sql("SHOW CATALOGS").is_ok());
@@ -615,7 +614,7 @@ fn workspace_credentials_defaults_and_mount_authority() {
     let source = format!(
         r#"
 version: 1
-defaults: {{catalog: demo, stage_execution_mode: batch, timezone: UTC, read_only: true}}
+defaults: {{catalog: demo, stage_execution_mode: batch, read_only: true}}
 auth:
   store: {{type: s3, access_key_id: {{env: WORKSPACE_KEY}}, secret_access_key: {{file: '{}'}}, scope: 's3://bucket/root'}}
   api: {{type: bearer, token: {{literal: fixture-token}}}}
@@ -631,7 +630,7 @@ catalogs:
         .unwrap();
     let runtime = ctx.runtime_context();
     assert_eq!(runtime.database(), Some("demo"));
-    assert_eq!(runtime.setting("timezone"), Some("UTC"));
+    assert_eq!(runtime.setting("timezone"), None);
     assert_eq!(
         ctx.config().stage_execution_mode,
         goose_ir::StageExecutionMode::Batch

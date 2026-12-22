@@ -574,6 +574,23 @@ impl EtlOptionBuilder {
                     .with_span(*span)
             );
         }
+        if matches!(self.format, SinkFormat::Csv | SinkFormat::Jsonl) {
+            for (name, supplied) in [
+                ("compression", self.options.compression.is_some()),
+                (
+                    "row_group_size",
+                    self.options.target_row_group_bytes.is_some(),
+                ),
+                ("row_group_rows", self.options.row_group_rows.is_some()),
+            ] {
+                if supplied {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "Option '{name}' is unsupported for text output (FORMAT {})",
+                        self.format.as_str()
+                    )));
+                }
+            }
+        }
         self.options
             .validate_format_options(&self.format)
             .map_err(SqlError::from)?;

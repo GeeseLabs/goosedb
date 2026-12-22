@@ -23,8 +23,8 @@ use serde_json::json;
 use tempfile::tempdir;
 
 const WORKSPACE: &str = r#"version: 1
-defaults: {catalog: lake, timezone: UTC, stage_execution_mode: auto, read_only: true}
-limits: {max_scan: 50 GiB, timeout: 1000, max_inflight_reads: 3}
+defaults: {catalog: lake, stage_execution_mode: auto, read_only: true}
+limits: {max_scan: 50 GiB, timeout: 1000ms, max_inflight_reads: 3}
 auth:
   store:
     type: s3
@@ -159,7 +159,7 @@ fn rejects_unknown_keys_versions_and_invalid_values() {
         );
     }
     for body in [
-        "limits: {timeout: 0}",
+        "limits: {timeout: 0ms}",
         "tables: {t: {uri: p, limits: {max_scan: 0}}}",
         "catalogs: {c: {type: directory, uri: p, limits: {max_inflight_reads: 0}}}",
         "tables: {t: {uri: p, auth: missing}}",
@@ -214,7 +214,7 @@ fn mixed_includes_anchor_declared_paths_before_overlay() {
     fs::write(
         sub.join("base.yaml"),
         r#"version: 1
-defaults: {catalog: b, timezone: UTC}
+defaults: {catalog: b, read_only: true}
 auth:
   api: {type: bearer, token: {file: api.key}}
   g: {type: gcs, credential_file: account.json}
@@ -229,7 +229,7 @@ profiles:
     catalogs: {local: {auth: none}}
     views: {v: null}
     auth: {api: {remove: true}}
-    limits: {timeout: 10}
+    limits: {timeout: 10ms}
 "#,
     )
     .unwrap();
@@ -278,7 +278,7 @@ profiles.prod.auth.api.token = {file = "override"}
     }
     assert_eq!(dev.limits.timeout_ms, Some(10));
     assert_eq!(dev.limits.max_inflight_reads, Some(3));
-    assert_eq!(dev.defaults.timezone.as_deref(), Some("UTC"));
+    assert_eq!(dev.defaults.read_only, Some(true));
     assert_eq!(dev.defaults.catalog.as_deref(), Some("a"));
     assert!(load_from_path(&file, Some("missing"), TrustedHost).is_err());
 }
@@ -579,9 +579,9 @@ fn yaml_edge_cases_flow_sniff_large_toml_bytes_and_diff_includes_profiles() {
     assert_eq!(WorkspaceFormat::sniff(r#"{"version": 1}"#), Json);
 
     // YAML 1.2 Norway-problem scalars stay strings; non-string map keys fail.
-    let norway = "version: 1\ndefaults:\n  timezone: NO\nviews:\n  v:\n    sql: SELECT 1\n    description: yes\n  w:\n    sql: SELECT 2\n    description: on\n";
+    let norway = "version: 1\ndefaults:\n  catalog: NO\nviews:\n  v:\n    sql: SELECT 1\n    description: yes\n  w:\n    sql: SELECT 2\n    description: on\n";
     let parsed = parse_str(norway, Yaml).unwrap();
-    assert_eq!(parsed.defaults.timezone.as_deref(), Some("NO"));
+    assert_eq!(parsed.defaults.catalog.as_deref(), Some("NO"));
     assert_eq!(parsed.views["v"].description.as_deref(), Some("yes"));
     assert_eq!(parsed.views["w"].description.as_deref(), Some("on"));
     let non_string_key = "version: 1\nviews:\n  123:\n    sql: SELECT 1\n";
@@ -781,7 +781,7 @@ fn origins_follow_include_order_and_only_the_active_profile() {
         r#"
 [defaults]
 catalog="lake"
-timezone="UTC"
+read_only=true
 [catalogs.lake]
 uri="./lake"
 description="historical"
@@ -800,15 +800,11 @@ remove=true
     )
     .unwrap();
     let file = dir.path().join("main.toml");
-    fs::write(
-        &file,
-        "include=['base.toml']\n[defaults]\ntimezone='Asia/Shanghai'",
-    )
-    .unwrap();
+    fs::write(&file, "include=['base.toml']\n[defaults]\nread_only=false").unwrap();
     let (loaded, sources) = load_with_sources(&file, Some("dev"), TrustedHost).unwrap();
     assert_eq!(sources["/version"], "default");
     assert!(sources["/defaults/catalog"].ends_with("base.toml"));
-    assert!(sources["/defaults/timezone"].ends_with("main.toml"));
+    assert!(sources["/defaults/read_only"].ends_with("main.toml"));
     assert_eq!(sources["/catalogs/lake/type"], "inferred from uri");
     assert!(sources["/catalogs/lake/description"].ends_with("base.toml (profile dev)"));
     assert!(sources["/auth/storage/token/file"].ends_with("base.toml (profile dev)"));
@@ -1020,6 +1016,20 @@ fn limits_use_bsize64_si_vs_iec_and_duration_spec() {
     let day = parse_str("version: 1\nlimits:\n  timeout: 24h\n", Yaml).unwrap();
     assert_eq!(day.limits.timeout_ms, Some(86_400_000));
 
+    for timeout in ["30", "'30'", "'18446744073709551615d'"] {
+        let err = parse_str(&format!("[limits]\ntimeout = {timeout}"), Toml).unwrap_err();
+        assert!(err.message.contains("unit suffix"), "{err}");
+    }
+    for input in [
+        "[defaults]\ntimezone='UTC'",
+        "[profiles.dev.defaults]\ntimezone='Asia/Shanghai'",
+    ] {
+        let err = parse_str(input, Toml).unwrap_err();
+        assert!(
+            err.message.contains("GooseDB operates in UTC only"),
+            "{err}"
+        );
+    }
     for bad in [
         "version = 1\n[limits]\nmax_scan = \"-5 MiB\"\n",
         "version = 1\n[limits]\ntimeout = \"-10s\"\n",

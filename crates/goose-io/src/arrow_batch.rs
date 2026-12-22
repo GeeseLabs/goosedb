@@ -71,7 +71,9 @@ fn arrow_type(data_type: &DataType) -> ArrowDataType {
         DataType::Float64 => ArrowDataType::Float64,
         DataType::Utf8 | DataType::Variant => ArrowDataType::Utf8,
         DataType::Date32 => ArrowDataType::Date32,
-        DataType::TimestampMicros => ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::TimestampMicros => {
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+        }
         DataType::Null => ArrowDataType::Null,
     }
 }

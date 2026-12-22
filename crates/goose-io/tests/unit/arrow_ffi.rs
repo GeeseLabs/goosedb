@@ -419,6 +419,18 @@ fn import_columns(
     unsafe { import_arrow_batch(&schema.raw, &array.raw) }
 }
 
+#[test]
+fn timestamp_formats_import_signed_utc_microseconds() {
+    let values = [-1_i64, 0, 1_700_000_000_123_456];
+    for format in ["tsu:", "tsu:UTC"] {
+        let column = array_node(3, 0, vec![ptr::null(), buf(&values)], vec![]);
+        let batch = import_columns(vec![leaf(format, "ts")], vec![column], 3).unwrap();
+        for (row, value) in values.into_iter().enumerate() {
+            assert_eq!(batch.get_row(row), [ScalarValue::TimestampMicros(value)]);
+        }
+    }
+}
+
 fn variant(json: &str) -> ScalarValue {
     ScalarValue::Variant(goose_ir::variant::parse_json(json).unwrap())
 }

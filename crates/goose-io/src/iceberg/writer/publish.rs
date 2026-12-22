@@ -148,10 +148,10 @@ pub(crate) fn serialize_iceberg_metadata_json(
         serde_json::json!(last_partition_id),
     );
 
-    if let Some(id) = metadata.current_snapshot_id {
-        let refs_obj = fields
-            .entry("refs")
-            .or_insert_with(|| serde_json::json!({}));
+    let refs_obj = fields
+        .entry("refs")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(id) = metadata.current_snapshot_id.filter(|id| *id >= 0) {
         if let Some(refs_map) = refs_obj.as_object_mut() {
             let main_entry = refs_map
                 .entry("main")
@@ -180,9 +180,9 @@ pub(crate) fn serialize_iceberg_metadata_json(
             }
         }
     } else {
-        fields
-            .entry("refs")
-            .or_insert_with(|| serde_json::json!({}));
+        if let Some(refs) = refs_obj.as_object_mut() {
+            refs.remove("main");
+        }
         fields
             .entry("snapshot-log")
             .or_insert_with(|| serde_json::json!([]));

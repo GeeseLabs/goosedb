@@ -49,6 +49,11 @@ use crate::syntax::ast::ObjectName;
 use crate::syntax::ddl as syntax;
 use crate::syntax::ddl::OptionValue;
 
+enum InsertColumns<'a> {
+    List(&'a [ObjectName]),
+    ByName,
+}
+
 fn copy_location(
     (path, span): (String, goose_parser::SourceSpan),
 ) -> exn::Result<String, SqlError> {
@@ -301,7 +306,13 @@ impl SqlBinder<'_> {
         } else {
             SinkWriteMode::Append
         };
-        self.plan_insert_into(table_name, target, input_plan, columns, write_mode)
+        self.plan_insert_into(
+            table_name,
+            target,
+            input_plan,
+            InsertColumns::List(columns),
+            write_mode,
+        )
     }
 
     fn resolve_insert_target(&self, name: &str) -> exn::Result<SinkTableTarget, SqlError> {
@@ -324,11 +335,15 @@ impl SqlBinder<'_> {
         table_name: String,
         target: SinkTableTarget,
         mut input_plan: LogicalPlan,
-        columns: &[ObjectName],
+        columns: InsertColumns<'_>,
         write_mode: SinkWriteMode,
     ) -> exn::Result<SqlStatement, SqlError> {
         if let Some(target_schema) = self.provider.table_schema_checked(&table_name)? {
             input_plan = align_insert_source(input_plan, &table_name, columns, &target_schema)?;
+        } else if matches!(columns, InsertColumns::ByName) {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "COPY FROM requires the target schema for '{table_name}' to match columns by name"
+            )));
         }
         let normalized_parts = normalize_partition_cols(
             target.partition_by.iter().map(|value| IdentRef {
@@ -422,6 +437,7 @@ impl SqlBinder<'_> {
         let mut seen = std::collections::HashSet::new();
         let mut format_opt: Option<String> = None;
         let mut write_mode = SinkWriteMode::Append;
+        let mut by_position = false;
 
         for opt in copy.options {
             let key = opt.key_text().to_ascii_lowercase();
@@ -454,6 +470,16 @@ impl SqlBinder<'_> {
                 );
             }
             match key.as_str() {
+                "by" => {
+                    if !matches!(opt.value, OptionValue::Scalar(syntax::OptionAtom::Identifier(id)) if id.value.eq_ignore_ascii_case("position"))
+                    {
+                        exn::bail!(
+                            SqlError::invalid_sql("Expected COPY FROM option BY POSITION")
+                                .with_span(span)
+                        );
+                    }
+                    by_position = true;
+                }
                 "format" => {
                     let OptionValue::Scalar(value) = opt.value else {
                         exn::bail!(
@@ -604,6 +630,9 @@ impl SqlBinder<'_> {
                                     .with_span(span)
                             ),
                         };
+                        if canonical == "header" && !flag {
+                            by_position = true;
+                        }
                         file_options.push((canonical.to_owned(), flag.to_string()));
                     }
                     ("csv" | "tsv", "nullstr") => match value {
@@ -645,7 +674,12 @@ impl SqlBinder<'_> {
             resolved.table_name,
             resolved.schema.with_global_ids(),
         ));
-        self.plan_insert_into(table_name, target, input, &[], write_mode)
+        let columns = if by_position {
+            InsertColumns::List(&[])
+        } else {
+            InsertColumns::ByName
+        };
+        self.plan_insert_into(table_name, target, input, columns, write_mode)
     }
 
     pub(super) fn bind_create_table(
@@ -902,14 +936,51 @@ fn align_ctas_schema(input: LogicalPlan, schema: &Schema) -> exn::Result<Logical
     })
 }
 
+fn copy_positions(source: &Schema, target: &Schema) -> exn::Result<Vec<usize>, SqlError> {
+    let mut indices = HashMap::with_capacity(source.len());
+    for (index, field) in source.fields.iter().enumerate() {
+        if indices
+            .insert(field.name.to_ascii_lowercase(), Some(index))
+            .is_some()
+        {
+            exn::bail!(SqlError::ambiguous_column(format!(
+                "Duplicate COPY FROM source column '{}'",
+                field.name
+            )));
+        }
+    }
+    let mut positions = Vec::with_capacity(target.len());
+    for field in &target.fields {
+        let key = field.name.to_ascii_lowercase();
+        let index = indices.get_mut(&key).ok_or_else(|| {
+            SqlError::invalid_sql(format!("COPY FROM missing source column '{}'", field.name))
+        })?;
+        positions.push(index.take().ok_or_else(|| {
+            SqlError::ambiguous_column(format!(
+                "Duplicate COPY FROM target column '{}'",
+                field.name
+            ))
+        })?);
+    }
+    if let Some(index) = indices.values().flatten().min() {
+        exn::bail!(SqlError::invalid_sql(format!(
+            "Unmatched COPY FROM source column '{}'",
+            source.fields[*index].name
+        )));
+    }
+    Ok(positions)
+}
+
 fn align_insert_source(
     input_plan: LogicalPlan,
     table_name: &str,
-    columns: &[ObjectName],
+    columns: InsertColumns<'_>,
     target_schema: &Schema,
 ) -> exn::Result<LogicalPlan, SqlError> {
     let src_schema = input_plan.schema();
-    let positions: Vec<usize> = if !columns.is_empty() {
+    let positions = if let InsertColumns::List(columns) = columns
+        && !columns.is_empty()
+    {
         if columns.len() != src_schema.len() {
             exn::bail!(SqlError::invalid_sql(format!(
                 "INSERT column list has {} columns but source query produces {}",
@@ -952,6 +1023,8 @@ fn align_insert_source(
             positions[target] = source;
         }
         positions
+    } else if matches!(columns, InsertColumns::ByName) {
+        copy_positions(&src_schema, target_schema)?
     } else {
         if src_schema.len() != target_schema.len() {
             exn::bail!(SqlError::invalid_sql(format!(
@@ -960,18 +1033,12 @@ fn align_insert_source(
                 src_schema.len()
             )));
         }
-        let needs_align = src_schema
-            .fields
-            .iter()
-            .zip(&target_schema.fields)
-            .any(|(sf, tf)| {
-                sf.name != tf.name || sf.data_type != tf.data_type || sf.nullable != tf.nullable
-            });
-        if !needs_align {
-            return Ok(input_plan);
-        }
         (0..target_schema.len()).collect()
     };
+    if positions.iter().copied().eq(0..target_schema.len()) && src_schema.same_layout(target_schema)
+    {
+        return Ok(input_plan);
+    }
 
     let mut exprs = Vec::with_capacity(target_schema.len());
     let mut fields = Vec::with_capacity(target_schema.len());
@@ -1178,7 +1245,7 @@ fn infer_copy_from_format(location: &str) -> Option<String> {
         "parquet" => Some("parquet".to_owned()),
         "csv" => Some("csv".to_owned()),
         "tsv" => Some("tsv".to_owned()),
-        "jsonl" | "ndjson" => Some("jsonl".to_owned()),
+        "jsonl" | "ndjson" | "json" => Some("jsonl".to_owned()),
         "avro" => Some("avro".to_owned()),
         "goose" => Some("goose".to_owned()),
         _ => None,

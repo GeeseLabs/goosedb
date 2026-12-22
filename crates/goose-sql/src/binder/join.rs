@@ -60,22 +60,19 @@ impl SqlBinder<'_> {
         joins: &[ast::Join],
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
         for join in joins {
+            join.join_operator
+                .validate_constraint()
+                .map_err(SqlError::invalid_sql)?;
             if is_unnest(&join.relation) || is_flatten(&join.relation) {
                 let lateral = match &join.join_operator {
-                    JoinOperator::CrossJoin(c) | JoinOperator::Join(c) | JoinOperator::Inner(c) => {
-                        Some((false, c))
-                    }
-                    JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => Some((true, c)),
+                    JoinOperator::CrossJoin(JoinConstraint::None) => Some((false, None)),
+                    JoinOperator::Join(JoinConstraint::On(expr))
+                    | JoinOperator::Inner(JoinConstraint::On(expr)) => Some((false, Some(expr))),
+                    JoinOperator::Left(JoinConstraint::On(expr))
+                    | JoinOperator::LeftOuter(JoinConstraint::On(expr)) => Some((true, Some(expr))),
                     _ => None,
                 };
-                if let Some((outer, constraint @ (JoinConstraint::On(_) | JoinConstraint::None))) =
-                    lateral
-                {
-                    let on = if let JoinConstraint::On(expr) = constraint {
-                        Some(expr)
-                    } else {
-                        None
-                    };
+                if let Some((outer, on)) = lateral {
                     (left_plan, left_scope) = if is_flatten(&join.relation) {
                         self.bind_flatten_join(left_plan, left_scope, &join.relation, outer, on)?
                     } else {
