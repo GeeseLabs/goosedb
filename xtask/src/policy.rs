@@ -1657,6 +1657,379 @@ fn check_unmanaged_allowlist(
     Ok(())
 }
 
+/// Reviewed legacy call sites in `crates/*/src/**/*.rs` that silently discard a
+/// `MemoryReservation::try_grow` or `try_resize` result (`(path, count)`).
+///
+/// Each count is exact for its file (strictly ratcheted): adding a new discarded
+/// reservation anywhere fails `cargo x policy`, and removing an existing one requires
+/// lowering or deleting its entry.
+///
+/// Existing entries fall into two groups left untouched so this policy guard stays
+/// decoupled from active execution branches:
+/// - Infallible shrinks/resets (`hash_join/build.rs`, `sort/merge.rs`): migrate to `clear()` or
+///   `shrink(...)`.
+/// - Unchecked grows/resizes (`ie_join.rs`, `primitives/pipeline.rs`): propagate admission errors
+///   with `?` or fall back cleanly on failure.
+const DISCARDED_RESERVATION_ALLOWLIST: &[(&str, usize)] = &[
+    ("crates/goose-exec/src/operators/hash_join/build.rs", 5),
+    ("crates/goose-exec/src/operators/ie_join.rs", 1),
+    ("crates/goose-exec/src/operators/sort/merge.rs", 5),
+    ("crates/goose-exec/src/primitives/pipeline.rs", 5),
+];
+
+fn is_reservation_method(name: &str) -> bool {
+    matches!(name, "try_grow" | "try_resize")
+}
+
+/// Matches `let _ = ...`, `let (_) = ...`, or `let _: Type = ...` starting at `let`,
+/// returning the token index right after `=`.
+fn let_wildcard_rhs_start(tokens: &[Token<'_>], start: usize) -> Option<usize> {
+    if text_at(tokens, start) != "let" {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut parens = 0_usize;
+    while text_at(tokens, i) == "(" {
+        parens += 1;
+        i += 1;
+    }
+    if text_at(tokens, i) != "_" {
+        return None;
+    }
+    i += 1;
+    while parens > 0 {
+        if text_at(tokens, i) != ")" {
+            return None;
+        }
+        parens -= 1;
+        i += 1;
+    }
+    if text_at(tokens, i) == ":" {
+        i += 1;
+        let mut angle = 0_usize;
+        while let Some(token) = tokens.get(i) {
+            match token.text {
+                "=" if angle == 0 => break,
+                "<" => {
+                    angle += 1;
+                    i += 1;
+                }
+                ">" if i > 0 && tokens[i - 1].text != "-" => {
+                    angle = angle.saturating_sub(1);
+                    i += 1;
+                }
+                "(" => i = after_pair(tokens, i, "(", ")"),
+                "[" => i = after_pair(tokens, i, "[", "]"),
+                "{" => i = after_pair(tokens, i, "{", "}"),
+                ";" => return None,
+                _ => i += 1,
+            }
+        }
+    }
+    (text_at(tokens, i) == "=").then_some(i + 1)
+}
+
+/// Returns the index of the statement-terminating `;` at delimiter depth 0 starting at
+/// `start`, or the enclosing closing delimiter / end of stream.
+fn statement_end(tokens: &[Token<'_>], start: usize) -> usize {
+    let mut i = start;
+    while let Some(token) = tokens.get(i) {
+        match token.text {
+            ";" | "}" | ")" | "]" => return i,
+            "(" => i = after_pair(tokens, i, "(", ")"),
+            "[" => i = after_pair(tokens, i, "[", "]"),
+            "{" => i = after_pair(tokens, i, "{", "}"),
+            _ => i += 1,
+        }
+    }
+    tokens.len()
+}
+
+/// Returns whether a `.try_grow(...)` or `.try_resize(...)` call ending at `after_call`
+/// immediately propagates or asserts on admission failure (`?`, `.ok()?`, `.unwrap()`,
+/// or `.expect(...)`).
+fn call_handles_reservation_error(tokens: &[Token<'_>], after_call: usize) -> bool {
+    let tail = &tokens[after_call..];
+    text_at(tail, 0) == "?"
+        || starts_with(tail, &[".", "ok", "(", ")", "?"])
+        || starts_with(tail, &[".", "unwrap", "("])
+        || starts_with(tail, &[".", "expect", "("])
+}
+
+/// Returns the tail expression of a block body (tokens inside `{ ... }`), after the
+/// last top-level statement separator (`;` or the closing `}` of a block-terminated
+/// statement such as `if ... { ... }`).
+fn block_tail_expr<'t, 'a>(inner: &'t [Token<'a>]) -> &'t [Token<'a>] {
+    let mut tail_start = 0;
+    let mut i = 0;
+    while i < inner.len() {
+        match inner[i].text {
+            ";" => {
+                tail_start = i + 1;
+                i += 1;
+            }
+            "(" => i = after_pair(inner, i, "(", ")"),
+            "[" => i = after_pair(inner, i, "[", "]"),
+            "{" => {
+                let after = after_pair(inner, i, "{", "}");
+                // A block followed by another expression/statement (not `else`, `.`,
+                // `?`, `;`, `,`, or a binary operator) ends a statement without `;`.
+                if after < inner.len()
+                    && !matches!(
+                        inner[after].text,
+                        "else"
+                            | "."
+                            | "?"
+                            | ";"
+                            | ","
+                            | "+"
+                            | "-"
+                            | "*"
+                            | "/"
+                            | "%"
+                            | "&"
+                            | "|"
+                            | "^"
+                            | "="
+                            | "!"
+                            | "<"
+                            | ">"
+                            | ":"
+                            | "as"
+                    )
+                {
+                    tail_start = after;
+                }
+                i = after;
+            }
+            _ => i += 1,
+        }
+    }
+    &inner[tail_start..]
+}
+
+/// Finds non-propagated `.try_grow(...)` / `.try_resize(...)` calls inside an expression
+/// whose value is discarded (`let _ = <expr>;` or `drop(<expr>)`).
+fn discarded_expr_reservation_offsets(mut expr: &[Token<'_>]) -> Vec<usize> {
+    loop {
+        if expr.len() >= 2 && expr[0].text == "(" && after_pair(expr, 0, "(", ")") == expr.len() {
+            expr = &expr[1..expr.len() - 1];
+            continue;
+        }
+        if expr.len() >= 2 && expr[0].text == "{" && after_pair(expr, 0, "{", "}") == expr.len() {
+            expr = block_tail_expr(&expr[1..expr.len() - 1]);
+            continue;
+        }
+        break;
+    }
+
+    if expr.is_empty() {
+        return Vec::new();
+    }
+
+    // `if <cond> { <then> } [else if ... | else { <else> }]`: the condition is
+    // evaluated and branched on (not discarded), while each branch tail flows into `_`.
+    if expr[0].text == "if" {
+        let mut offsets = Vec::new();
+        let mut i = 1;
+        while i < expr.len() {
+            // Skip condition tokens up to the branch `{`.
+            while i < expr.len() && expr[i].text != "{" {
+                match expr[i].text {
+                    "(" => i = after_pair(expr, i, "(", ")"),
+                    "[" => i = after_pair(expr, i, "[", "]"),
+                    _ => i += 1,
+                }
+            }
+            if i >= expr.len() {
+                break;
+            }
+            let after_branch = after_pair(expr, i, "{", "}");
+            offsets.extend(discarded_expr_reservation_offsets(&expr[i..after_branch]));
+            i = after_branch;
+            if text_at(expr, i) != "else" {
+                break;
+            }
+            i += 1;
+            if text_at(expr, i) == "if" {
+                i += 1;
+                continue;
+            }
+            if text_at(expr, i) == "{" {
+                let after_else = after_pair(expr, i, "{", "}");
+                offsets.extend(discarded_expr_reservation_offsets(&expr[i..after_else]));
+            }
+            break;
+        }
+        return offsets;
+    }
+
+    // `match <scrutinee> { ... }`, `while <cond> { ... }`, `for ... in <iter> { ... }`,
+    // `loop { ... }`: header expressions are consumed by control flow, not discarded.
+    if matches!(expr[0].text, "match" | "while" | "for" | "loop") {
+        return Vec::new();
+    }
+
+    let mut offsets = Vec::new();
+    let mut i = 0;
+    while i < expr.len() {
+        if let Some(end) = inert_macro_end(expr, i) {
+            i = end;
+            continue;
+        }
+        if expr[i].text == "{" {
+            i = after_pair(expr, i, "{", "}");
+            continue;
+        }
+        if expr[i].text == "."
+            && expr
+                .get(i + 1)
+                .is_some_and(|token| is_reservation_method(token.text))
+            && let Some(open) = call_open(expr, i + 2)
+        {
+            let after_call = after_pair(expr, open, "(", ")");
+            if !call_handles_reservation_error(expr, after_call) {
+                offsets.push(expr[i + 1].offset);
+            }
+            i = after_call;
+            continue;
+        }
+        i += 1;
+    }
+    offsets
+}
+
+/// Finds production call sites in `tokens` that silently discard a
+/// `MemoryReservation::try_grow` or `try_resize` result via `let _ = ...`, bare
+/// `.ok()` (without `?`), or `drop(...)`, returning byte offsets in source order.
+fn discarded_reservation_sites(tokens: &[Token<'_>]) -> Vec<usize> {
+    let mut seen = BTreeSet::new();
+    let mut sites = Vec::new();
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        if token.text == "#" {
+            let open = index + 1 + usize::from(text_at(tokens, index + 1) == "!");
+            if text_at(tokens, open) == "[" {
+                index = after_pair(tokens, open, "[", "]");
+                continue;
+            }
+        }
+        if let Some(end) = inert_macro_end(tokens, index) {
+            index = end;
+            continue;
+        }
+        if token.text == "use"
+            && let Some(end) = use_item_end(tokens, index)
+        {
+            index = end + 1;
+            continue;
+        }
+        if let Some(rhs_start) = let_wildcard_rhs_start(tokens, index) {
+            let rhs_end = statement_end(tokens, rhs_start);
+            for offset in discarded_expr_reservation_offsets(&tokens[rhs_start..rhs_end]) {
+                if seen.insert(offset) {
+                    sites.push(offset);
+                }
+            }
+            index = rhs_start;
+            continue;
+        }
+        if token.text == "drop"
+            && index
+                .checked_sub(1)
+                .is_none_or(|prev| !matches!(tokens[prev].text, "fn" | "."))
+            && let Some(open) = call_open(tokens, index + 1)
+        {
+            let after_drop = after_pair(tokens, open, "(", ")");
+            if after_drop > open + 1 {
+                for offset in discarded_expr_reservation_offsets(&tokens[open + 1..after_drop - 1])
+                {
+                    if seen.insert(offset) {
+                        sites.push(offset);
+                    }
+                }
+            }
+            index = open + 1;
+            continue;
+        }
+        if token.text == "."
+            && tokens
+                .get(index + 1)
+                .is_some_and(|next| is_reservation_method(next.text))
+            && let Some(open) = call_open(tokens, index + 2)
+        {
+            let after_call = after_pair(tokens, open, "(", ")");
+            if starts_with(&tokens[after_call..], &[".", "ok", "(", ")"])
+                && text_at(tokens, after_call + 4) != "?"
+            {
+                let offset = tokens[index + 1].offset;
+                if seen.insert(offset) {
+                    sites.push(offset);
+                }
+            }
+            index = after_call;
+            continue;
+        }
+        index += 1;
+    }
+    sites.sort_unstable();
+    sites
+}
+
+fn check_discarded_reservations(
+    path: &str,
+    source: &str,
+    tokens: &[Token<'_>],
+) -> Result<(), String> {
+    let allowed = DISCARDED_RESERVATION_ALLOWLIST
+        .iter()
+        .find(|(entry, _)| *entry == path)
+        .map_or(0, |&(_, count)| count);
+    let sites = discarded_reservation_sites(tokens);
+    if sites.len() > allowed {
+        let offset = sites[allowed];
+        return Err(source_violation(
+            path,
+            source,
+            offset,
+            &format!(
+                "do not silently discard MemoryReservation::try_grow/try_resize results (via `let _ =`, bare `.ok()`, or `drop(...)`); propagate with `?`, branch explicitly on admission failure (e.g. spill or `.ok()?` in an `Option`-returning helper), or use `shrink(...)`/`clear()` when releasing bytes ({allowed} reviewed in this file; see DISCARDED_RESERVATION_ALLOWLIST in xtask/src/policy.rs)"
+            ),
+        ));
+    }
+    if sites.len() == allowed {
+        return Ok(());
+    }
+    let found = sites.len();
+    let fix = if found == 0 {
+        "remove the entry".to_owned()
+    } else {
+        format!("lower the entry to (\"{path}\", {found})")
+    };
+    Err(format!(
+        "{path}: {found} discarded MemoryReservation try_grow/try_resize call sites remain, fewer than the {allowed} reviewed in DISCARDED_RESERVATION_ALLOWLIST in xtask/src/policy.rs; {fix}"
+    ))
+}
+
+fn check_discarded_reservation_allowlist(
+    allowlist: &[(&str, usize)],
+    checked_src: &BTreeSet<&str>,
+) -> Result<(), String> {
+    for &(path, count) in allowlist {
+        if !checked_src.contains(path) {
+            return Err(format!(
+                "{path}: DISCARDED_RESERVATION_ALLOWLIST in xtask/src/policy.rs names a file that is missing or not a production crate source; remove the entry"
+            ));
+        }
+        if count == 0 {
+            return Err(format!(
+                "{path}: DISCARDED_RESERVATION_ALLOWLIST in xtask/src/policy.rs reviews no call site; remove the entry"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn check_source(path: &str, source: &str) -> Result<(), String> {
     check_file(path, source, false)
@@ -1679,6 +2052,7 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
         return Ok(());
     }
     let tokens = production_tokens(source);
+    check_discarded_reservations(path, source, &tokens)?;
     if counts_unmanaged(path, test_only) {
         check_unmanaged(path, source, &tokens)?;
     }
@@ -1961,16 +2335,21 @@ fn check_repository() -> Result<(), String> {
         .flat_map(|(path, source)| test_module_paths(path, source))
         .collect();
     let mut counted = BTreeSet::new();
+    let mut checked_src = BTreeSet::new();
     for (path, source) in &sources {
         let test_only = test_modules.iter().any(|module| {
             module == path || (module.ends_with('/') && path.starts_with(module.as_str()))
         });
         check_file(path, source, test_only)?;
+        if !test_only && crate_source_path(path).is_some() {
+            checked_src.insert(path.as_str());
+        }
         if counts_unmanaged(path, test_only) {
             counted.insert(path.as_str());
         }
     }
     check_unmanaged_allowlist(UNMANAGED_ALLOWLIST, &counted)?;
+    check_discarded_reservation_allowlist(DISCARDED_RESERVATION_ALLOWLIST, &checked_src)?;
     for path in git_files(&[
         "--cached",
         "--others",
@@ -2905,5 +3284,111 @@ mod tests {
         ] {
             assert!(check_src_snapshot_path(good).is_ok(), "{good}");
         }
+    }
+
+    #[test]
+    fn rejects_silently_discarded_memory_reservation_results() {
+        for bad in [
+            "fn f(r: &mut R) { let _ = r.try_grow(16); }",
+            "fn f(r: &mut R) { let _ = r.try_resize(0); }",
+            "fn f(r: &mut R) { let (_) = r.try_grow(16); }",
+            "fn f(r: &mut R) { let _: Result<(), E> = r.try_resize(16); }",
+            "fn f(r: &mut R) { let _ = r.try_grow(16).ok(); }",
+            "fn f(r: &mut R) { let _ = r.try_resize(16).is_ok(); }",
+            "fn f(r: &mut R) { r.try_grow(16).ok(); }",
+            "fn f(r: &mut R) { r.try_resize(16).ok(); }",
+            "fn f(r: &mut R) { drop(r.try_grow(16)); }",
+            "fn f(r: &mut R) { std::mem::drop(r.try_resize(16)); }",
+            "fn f(r: &mut R) { let _ = { work(); r.try_grow(16) }; }",
+            "fn f(r: &mut R) { let _ = { r.try_resize(16).ok(); 0 }; }",
+            "fn f(r: &mut R) { let _ = if cond { r.try_grow(16) } else { Ok(()) }; }",
+            "fn f(r: &mut R) { let _ = if cond { Ok(()) } else { r.try_resize(16) }; }",
+        ] {
+            let err = check_source(LIB, bad).unwrap_err();
+            assert!(
+                err.contains("do not silently discard MemoryReservation::try_grow/try_resize"),
+                "{bad}: {err}"
+            );
+            assert!(
+                check_source("crates/goose-exec/tests/a.rs", bad).is_ok(),
+                "{bad}"
+            );
+            assert!(check_file(LIB, bad, true).is_ok(), "{bad}");
+            let in_test = format!("#[cfg(test)] mod tests {{ {bad} }}");
+            assert!(check_source(LIB, &in_test).is_ok(), "{bad}");
+        }
+
+        // `let _ = r.try_grow(16).ok();` counts as one site, not two.
+        assert_eq!(
+            discarded_reservation_sites(&production_tokens(
+                "fn f(r: &mut R) { let _ = r.try_grow(16).ok(); }"
+            ))
+            .len(),
+            1
+        );
+
+        for good in [
+            "fn f(r: &mut R) -> Result<(), E> { r.try_grow(16)?; Ok(()) }",
+            "fn f(r: &mut R) -> Result<(), E> { r.try_resize(16)?; Ok(()) }",
+            "fn f(r: &mut R) -> Option<()> { r.try_grow(16).ok()?; Some(()) }",
+            "fn f(r: &mut R) -> Option<()> { r.try_resize(16).ok()?; Some(()) }",
+            "fn f(r: &mut R) { if r.try_grow(16).is_ok() { work(); } }",
+            "fn f(r: &mut R) { if let Err(e) = r.try_resize(16) { handle(e); } }",
+            "fn f(r: &mut R) -> Result<(), E> { let _ = r.try_grow(16)?; Ok(()) }",
+            "fn f(r: &mut R) { let _ = { if r.try_grow(16).is_ok() { work(); } 42 }; }",
+            "fn f(r: &mut R) { let _ = if r.try_grow(16).is_ok() { 1 } else { 2 }; }",
+            "fn f(r: &mut R) { let _ = if let Err(e) = r.try_grow(16) { handle(e); }; }",
+            "fn f(r: &mut R) { let _ = match r.try_resize(16) { Ok(()) => 1, Err(_) => 2 }; }",
+            "fn f(r: &mut R) { r.shrink(16); r.clear(); }",
+            "fn f() { let _ = stringify!(let _ = r.try_grow(16); r.try_resize(16).ok();); }",
+            "// let _ = r.try_grow(16);\nconst S: &str = \"r.try_resize(0).ok()\";",
+        ] {
+            assert!(check_source(LIB, good).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
+    fn discarded_reservation_allowlist_is_sorted_and_exact() {
+        assert!(
+            DISCARDED_RESERVATION_ALLOWLIST
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0),
+            "sorted without duplicates"
+        );
+        let &(path, count) = DISCARDED_RESERVATION_ALLOWLIST.first().unwrap();
+        let exact = "fn f(r: &mut R) { let _ = r.try_resize(0); }".repeat(count);
+        // Only check the reservation rule directly so unrelated allowlists on `path`
+        // do not interfere.
+        assert!(check_discarded_reservations(path, &exact, &production_tokens(&exact)).is_ok());
+
+        let too_many = format!("{exact} fn g(r: &mut R) {{ r.try_grow(1).ok(); }}");
+        assert!(
+            check_discarded_reservations(path, &too_many, &production_tokens(&too_many)).is_err()
+        );
+
+        let too_few = "fn f(r: &mut R) { let _ = r.try_resize(0); }".repeat(count - 1);
+        let err =
+            check_discarded_reservations(path, &too_few, &production_tokens(&too_few)).unwrap_err();
+        assert!(
+            err.contains("lower the entry") || err.contains("remove the entry"),
+            "{err}"
+        );
+
+        let checked: BTreeSet<_> = DISCARDED_RESERVATION_ALLOWLIST
+            .iter()
+            .map(|(p, _)| *p)
+            .collect();
+        assert!(
+            check_discarded_reservation_allowlist(DISCARDED_RESERVATION_ALLOWLIST, &checked)
+                .is_ok()
+        );
+        assert!(
+            check_discarded_reservation_allowlist(
+                &[("crates/goose-exec/src/gone.rs", 1)],
+                &checked
+            )
+            .is_err()
+        );
+        assert!(check_discarded_reservation_allowlist(&[(path, 0)], &checked).is_err());
     }
 }
