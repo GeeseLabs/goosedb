@@ -964,6 +964,25 @@ impl JoinAlignment {
             typed_keys(&lk, &left.schema()),
             typed_keys(&rk, &right.schema()),
         ) {
+            // A repeated key can participate in a different equality at each hash position.
+            if let (Distribution::Hash(l, lw), Distribution::Hash(r, rw)) =
+                (&left_layout, &right_layout)
+                && *lw == n
+                && *rw == n
+                && !l.is_empty()
+                && l.len() == r.len()
+                && l.iter().zip(r).all(|(a, b)| {
+                    ls.iter().zip(&rs).any(|(x, y)| {
+                        a.contains(x) && b.contains(y) && compatible_types(&x.1, &y.1)
+                    })
+                })
+            {
+                return Self {
+                    workers: n,
+                    left: None,
+                    right: None,
+                };
+            }
             let compatible =
                 |idx: &Vec<usize>| idx.iter().all(|&i| compatible_types(&ls[i].1, &rs[i].1));
             let l = left_layout.positions(&ls, n).filter(compatible);

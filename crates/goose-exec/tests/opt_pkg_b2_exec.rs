@@ -719,3 +719,98 @@ fn hypergraph_non_inner_join_reorder_sql_parity() {
         assert!(!rows.is_empty());
     }
 }
+
+#[test]
+fn grouping_sets_preserve_join_column_identity() {
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql("CREATE TEMP TABLE a AS SELECT * FROM (VALUES (1,10),(1,20),(2,5)) t(k,v)")
+        .unwrap();
+    ctx.execute_etl_sql("CREATE TEMP TABLE b AS SELECT * FROM (VALUES (1,100),(2,300)) t(k,v)")
+        .unwrap();
+    for groups in ["ROLLUP(a.k)", "CUBE(a.k)", "GROUPING SETS ((a.k), ())"] {
+        let sql = format!(
+            "query IIII
+             SELECT a.k, SUM(a.v) AS sa, SUM(b.v) AS sb, SUM(b.v - a.v) AS d
+             FROM a JOIN b ON a.k=b.k GROUP BY {groups} ORDER BY 1
+             ----
+             1 30 200 170
+             2 5 300 295
+             NULL 35 500 465
+
+             query IIIRI
+             SELECT a.k, MIN(b.v), MAX(b.v), AVG(b.v), COUNT(b.v)
+             FROM a JOIN b ON a.k=b.k GROUP BY {groups} ORDER BY 1
+             ----
+             1 100 100 100 2
+             2 300 300 300 1
+             NULL 100 300 166.66666666666666 3"
+        );
+        goose_test_utils::run_slt_str(&mut ctx, &sql, groups).unwrap();
+    }
+}
+
+#[test]
+fn split_sum_narrows_after_join_and_regrouping() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().display();
+    let mut ctx = SessionContext::new();
+    for (name, cols) in [
+        (
+            "l",
+            "i%10 k, i%2 g, CASE WHEN i%10=9 THEN 9223372036854775807 ELSE i%5 END x",
+        ),
+        ("r", "i%8 k, i%2 g, i%7 y"),
+        (
+            "c",
+            "i%8 k, i%2 g, CASE WHEN i%8<4 THEN 9223372036854775807 ELSE -9223372036854775807 END x",
+        ),
+    ] {
+        ctx.execute_etl_sql(&format!(
+            "COPY (SELECT {cols} FROM generate_series(0,1999) q(i))
+             TO '{root}/{name}.parquet' (FORMAT PARQUET)"
+        ))
+        .unwrap();
+    }
+    for mode in [
+        goose_exec::ExecutionMode::Local,
+        goose_exec::ExecutionMode::DistributedInProcess { num_workers: 4 },
+    ] {
+        let mut ctx =
+            SessionContext::with_config(ExecutionConfig::default().with_execution_mode(mode));
+        let l = format!("'{root}/l.parquet' l");
+        let r = format!("'{root}/r.parquet' r");
+        let c = format!("'{root}/c.parquet' l");
+        let matched = "0 0 350000 200000\n1 1 300000 200000";
+        let query = |from: &str| {
+            format!(
+                "SELECT l.g, r.g, SUM(l.x), COUNT(*) FROM {from}
+                                          ON l.k=r.k GROUP BY l.g, r.g"
+            )
+        };
+        for (from, expected) in [
+            (format!("{l} JOIN {r}"), matched),
+            (format!("{r} LEFT JOIN {l}"), matched),
+            (format!("{c} LEFT JOIN {r}"), "0 0 0 250000\n1 1 0 250000"),
+        ] {
+            let sql = format!("query IIII rowsort\n{}\n----\n{expected}", query(&from));
+            goose_test_utils::run_slt_str(&mut ctx, &sql, &from).unwrap();
+        }
+        let overflow = query(&format!("{l} LEFT JOIN {r}"));
+        let sql = format!("statement error Overflow\n{overflow}");
+        goose_test_utils::run_slt_str(&mut ctx, &sql, "preserved key").unwrap();
+    }
+}
+
+#[test]
+fn repeated_join_keys_align_by_hash_position() {
+    let cfg = ExecutionConfig::default()
+        .with_execution_mode(goose_exec::ExecutionMode::DistributedInProcess { num_workers: 4 });
+    assert_eq!(
+        collect_with_config(
+            &cfg,
+            "SELECT COUNT(*) FROM (VALUES (1),(2),(3)) l(k)
+        FULL JOIN (VALUES (1,1),(2,1),(4,4)) r(k,w) ON l.k=r.k AND l.k=r.w"
+        ),
+        [vec![ScalarValue::Int64(5)]]
+    );
+}

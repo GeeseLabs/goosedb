@@ -904,3 +904,28 @@ fn parquet_time_values_enforce_day_range_across_all_units() {
     );
     assert!(ipc_array_to_vector(&ok_arrow_us, &DataType::Int64).is_ok());
 }
+
+#[test]
+fn fallback_checks_pages_after_checksum_and_plain_lengths() {
+    let mut page = build_v1_data_page(1, 0, &[0; 4]);
+    let mut crc = vec![0x15];
+    thrift_zigzag_i32(0x2144df1c, &mut crc); // Checksum of four zero bytes.
+    crc.push(0x1c);
+    page.splice(6..7, crc);
+    for payload in [&[0, 0, 0, 0][..], &[1, 0, 0, 0], &[0, 0, 0]] {
+        let mut pages = page.clone();
+        pages.extend(build_v1_data_page(1, 0, payload));
+        let rg = single_col_rg(
+            "message s { REQUIRED BYTE_ARRAY x; }",
+            2,
+            pages.len() as i64,
+        );
+        let chunk = ColumnChunkSlice::from_bytes(Bytes::from(pages), 4, 1024);
+        let result = open_slice_column_reader(&rg, 0, chunk);
+        if payload == [0; 4] {
+            result.unwrap();
+        } else {
+            assert_eq!(result.err().unwrap().code, ErrorCode::DataCorruption);
+        }
+    }
+}
