@@ -1,0 +1,91 @@
+{
+  "region": "us-east-1",
+  "pricing_basis": "aws_linux_on_demand_us_east_1_usd_per_hour",
+  "bandwidth_weighting": "network-1",
+  "nvme_filesystem": "xfs",
+  "multi_nvme_raid": "raid0",
+  "control_plane": {
+    "instance_type": "c8g.xlarge",
+    "arch": "arm64",
+    "vcpus": 4,
+    "memory_gib": 8,
+    "on_demand_usd_per_hr": 0.1588
+  },
+  "tiers": {
+    "S-32": {
+      "kind": "single_node",
+      "worker_instance_type": "m8gd.8xlarge",
+      "worker_count": 1,
+      "has_control_node": false,
+      "arch": "arm64",
+      "vcpus_per_worker": 32,
+      "memory_gib_per_worker": 128,
+      "nvme_disks_per_worker": 1,
+      "nvme_gb_per_worker": 1900,
+      "network_gbps_per_worker": 15,
+      "worker_on_demand_usd_per_hr": 1.8451,
+      "total_on_demand_usd_per_hr": 1.8451,
+      "description": "Single-node standard tier; constrained-memory SF1000 spill validation and ClickBench/SF100 baseline."
+    },
+    "S-64": {
+      "kind": "single_node",
+      "worker_instance_type": "m8gd.16xlarge",
+      "worker_count": 1,
+      "has_control_node": false,
+      "arch": "arm64",
+      "vcpus_per_worker": 64,
+      "memory_gib_per_worker": 256,
+      "nvme_disks_per_worker": 2,
+      "nvme_gb_per_worker": 3800,
+      "network_gbps_per_worker": 30,
+      "worker_on_demand_usd_per_hr": 3.6902,
+      "total_on_demand_usd_per_hr": 3.6902,
+      "description": "Flagship single-node SF1000 in-memory tier with 2x 1.9 TB NVMe RAID-0."
+    },
+    "D-64": {
+      "kind": "distributed",
+      "worker_instance_type": "m8gd.4xlarge",
+      "worker_count": 4,
+      "has_control_node": true,
+      "arch": "arm64",
+      "vcpus_per_worker": 16,
+      "memory_gib_per_worker": 64,
+      "nvme_disks_per_worker": 1,
+      "nvme_gb_per_worker": 950,
+      "network_gbps_per_worker": 15,
+      "worker_on_demand_usd_per_hr": 0.9226,
+      "total_on_demand_usd_per_hr": 3.8492,
+      "description": "Equal-budget 4-worker distributed anchor against S-64 (64 worker vCPU / 256 GiB + c8g.xlarge control plane)."
+    },
+    "D-128": {
+      "kind": "distributed",
+      "worker_instance_type": "m8gd.4xlarge",
+      "worker_count": 8,
+      "has_control_node": true,
+      "arch": "arm64",
+      "vcpus_per_worker": 16,
+      "memory_gib_per_worker": 64,
+      "nvme_disks_per_worker": 1,
+      "nvme_gb_per_worker": 950,
+      "network_gbps_per_worker": 15,
+      "worker_on_demand_usd_per_hr": 0.9226,
+      "total_on_demand_usd_per_hr": 7.5396,
+      "description": "Primary SF1000 8-worker distributed tier (128 worker vCPU / 512 GiB + c8g.xlarge control plane)."
+    },
+    "D-256": {
+      "kind": "distributed",
+      "worker_instance_type": "m8gd.4xlarge",
+      "worker_count": 16,
+      "has_control_node": true,
+      "arch": "arm64",
+      "vcpus_per_worker": 16,
+      "memory_gib_per_worker": 64,
+      "nvme_disks_per_worker": 1,
+      "nvme_gb_per_worker": 950,
+      "network_gbps_per_worker": 15,
+      "worker_on_demand_usd_per_hr": 0.9226,
+      "total_on_demand_usd_per_hr": 14.9204,
+      "description": "Flagship SF10000 (10 TB) 16-worker distributed tier (256 worker vCPU / 1024 GiB + c8g.xlarge control plane)."
+    }
+  }
+}

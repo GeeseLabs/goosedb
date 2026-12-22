@@ -1,0 +1,65 @@
+{
+  "query_timeout_s": 1800,
+  "float_relative_tolerance": 1e-4,
+  "profiles": {
+    "P1": {
+      "name": "Cold-NVMe",
+      "storage": "local_nvme",
+      "format": "parquet",
+      "drop_caches_before_query": true,
+      "verify_mincore_zero": true,
+      "fresh_process_per_query": true,
+      "warmup_runs": 0,
+      "timed_rounds": 2,
+      "extra_round_if_spread_pct_gt": 5.0,
+      "split_compile_time": false
+    },
+    "P2": {
+      "name": "Hot-Memory",
+      "storage": "local_nvme",
+      "format": "parquet",
+      "drop_caches_before_query": false,
+      "verify_mincore_zero": false,
+      "fresh_process_per_query": false,
+      "warmup_runs": 1,
+      "timed_rounds": 3,
+      "extra_round_if_spread_pct_gt": null,
+      "split_compile_time": true
+    },
+    "P3": {
+      "name": "Cold-S3-Direct",
+      "storage": "s3_standard",
+      "format": "parquet",
+      "drop_caches_before_query": true,
+      "verify_mincore_zero": false,
+      "fresh_process_per_query": true,
+      "warmup_runs": 0,
+      "timed_rounds": 1,
+      "extra_round_if_spread_pct_gt": null,
+      "split_compile_time": false,
+      "record_s3_stats": true
+    },
+    "P4": {
+      "name": "Native-Goose",
+      "storage": "local_nvme",
+      "format": "goose",
+      "drop_caches_before_query": true,
+      "verify_mincore_zero": true,
+      "fresh_process_per_query": true,
+      "warmup_runs": 0,
+      "timed_rounds": 2,
+      "extra_round_if_spread_pct_gt": 5.0,
+      "split_compile_time": false,
+      "record_conversion_stats": true
+    },
+    "P5": {
+      "name": "Flock-Concurrency",
+      "storage": "local_nvme",
+      "format": "parquet",
+      "concurrency_levels": [1, 8, 16, 32],
+      "duration_s": 300,
+      "drop_caches_before_query": false,
+      "fresh_process_per_query": false
+    }
+  }
+}
