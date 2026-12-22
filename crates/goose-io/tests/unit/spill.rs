@@ -78,7 +78,7 @@ fn recovery_reclaims_abandoned_queries_and_preserves_live_owners() {
 #[test]
 fn bounded_writer_splits_selected_dictionary_without_losing_order() {
     let context = goose_ir::GlobalContext::isolated()
-        .cgroup_memory_limit_bytes(Some(2 << 20))
+        .cgroup_memory_limit_bytes(Some(1280 << 10))
         .build();
     let _guard = context.enter();
     let root = std::env::temp_dir().join(format!("goose_split_writer_{}", std::process::id()));

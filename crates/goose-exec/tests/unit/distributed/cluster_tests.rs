@@ -1829,14 +1829,14 @@ fn tight_worker_budget_spills_high_cardinality_final_aggregation() {
 
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     std::fs::create_dir_all(&dir).unwrap();
-    // Each worker models its own 16 MiB container: half of it is the worker budget, and
+    // Each worker models its own 10 MiB container: 80% (8 MiB) is the worker budget, and
     // the container accounting that spill and receive buffers share is not shared with
     // the other worker in this process.
     let workers: Vec<_> = (0..2)
         .map(|_| {
             let host = goose_ir::GlobalContext::isolated()
                 .parallelism(4)
-                .cgroup_memory_limit_bytes(Some(16 << 20))
+                .cgroup_memory_limit_bytes(Some(10 << 20))
                 .build();
             let _host = host.enter();
             WorkerNode::start_with_storage(

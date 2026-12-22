@@ -129,7 +129,7 @@ fn idle_stages_borrow_capacity_and_siblings_share_one_worker_limit() {
     const MIB: usize = 1 << 20;
     let host = goose_ir::GlobalContext::isolated()
         .parallelism(8)
-        .cgroup_memory_limit_bytes(Some(128 * MIB))
+        .cgroup_memory_limit_bytes(Some(80 * MIB))
         .build();
     let _host = host.enter();
     let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
@@ -194,7 +194,8 @@ fn shuffle_pool_scales_with_stage_memory_limit_and_honors_explicit_inbox_limit()
     let cfg = ExecutionConfig::default().with_memory_limit_bytes(Some(6 * 1024 * MIB));
     let worker = WorkerNode::start("127.0.0.1:0", cfg).unwrap();
     let (root, shuffle, stage) = worker.memory_limits();
-    assert_eq!(root, 8 * 1024 * MIB);
+    let expected_root = (16 * 1024 * MIB) / 100 * 80 + (16 * 1024 * MIB) % 100 * 80 / 100;
+    assert_eq!(root, expected_root);
     assert_eq!(stage, 6 * 1024 * MIB);
     assert_eq!(shuffle, 3 * 1024 * MIB);
     let cancelled = Arc::new(AtomicBool::new(false));

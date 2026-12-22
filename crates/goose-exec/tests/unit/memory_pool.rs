@@ -69,7 +69,7 @@ fn memory_reservation_enforces_limit_and_releases_on_drop() {
 #[test]
 fn separate_queries_share_container_capacity_and_roll_back_failed_growth() {
     let host = goose_ir::GlobalContext::isolated()
-        .cgroup_memory_limit_bytes(Some(4096))
+        .cgroup_memory_limit_bytes(Some(2560))
         .build();
     let _host = host.enter();
     let first = MemoryPool::new(1024);
