@@ -58,11 +58,16 @@ def compute_suite_scorecard(
     tier_name: str,
     total_expected_queries: int | None = None,
     hourly_rate_usd: float | None = None,
+    require_verified: bool = False,
 ) -> dict[str, Any]:
     """Compute the 7 standard public metrics from per-query result records.
 
-    Failed, mismatched, OOM, or timed-out queries are excluded from wall-time totals
-    and geometric mean denominators, and reported explicitly in `failed_queries`.
+    Failed, mismatched (`status="mismatch"`), OOM, or timed-out queries are excluded
+    from wall-time totals and geometric mean denominators, and reported explicitly in
+    `failed_queries`. Passing unverified queries (e.g., single-engine runs without an
+    external oracle, or paired runs where the peer engine OOMed) remain counted in
+    `completed` unless `require_verified=True`, and are tracked separately in
+    `verified_queries` / `unverified_queries`.
     """
     hw = load_hardware_config()
     if hourly_rate_usd is None:
@@ -73,10 +78,16 @@ def compute_suite_scorecard(
     failed_qids: list[str] = []
 
     for qid, rec in sorted(query_records.items()):
-        if rec.get("status") == "ok" and rec.get("verified", True) and rec.get("wall_s") is not None:
+        is_ok = rec.get("status") == "ok" and rec.get("wall_s") is not None
+        if require_verified:
+            is_ok = is_ok and rec.get("verified") is True
+        if is_ok:
             ok_items.append((qid, rec))
         else:
             failed_qids.append(qid)
+
+    verified_count = sum(1 for _, r in ok_items if r.get("verified") is True)
+    unverified_count = len(ok_items) - verified_count
 
     walls = [float(r["wall_s"]) for _, r in ok_items]
     total_wall_s = sum(walls)
@@ -100,6 +111,8 @@ def compute_suite_scorecard(
         "completed": len(ok_items),
         "total_queries": total_n,
         "completed_label": f"{len(ok_items)}/{total_n}",
+        "verified_queries": verified_count,
+        "unverified_queries": unverified_count,
         "failed_queries": failed_qids,
         "geomean_s": round(geomean_s, 4),
         "total_wall_s": round(total_wall_s, 2),

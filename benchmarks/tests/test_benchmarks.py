@@ -195,6 +195,8 @@ class TestPublicBenchmarks(unittest.TestCase):
         }
         sc = compute_suite_scorecard(records, tier_name="S-32", total_expected_queries=3)
         self.assertEqual(sc["completed_label"], "2/3")
+        self.assertEqual(sc["verified_queries"], 2)
+        self.assertEqual(sc["unverified_queries"], 0)
         self.assertEqual(sc["failed_queries"], ["Q03"])
         self.assertAlmostEqual(sc["total_wall_s"], 50.0, places=2)
         self.assertAlmostEqual(sc["geomean_s"], 20.0, places=3)
@@ -204,6 +206,23 @@ class TestPublicBenchmarks(unittest.TestCase):
         self.assertAlmostEqual(sc["on_demand_cost_usd_per_suite"], round((50.0 / 3600.0) * 1.8451, 4), places=4)
         md = render_scorecard_markdown("Demo", [("GooseDB (S-32)", sc)])
         self.assertIn("`2/3`", md)
+
+        # Passing unverified queries (e.g., P4 without --oracle-json or peer engine OOM on DS78)
+        # remain completed unless require_verified=True; actual mismatches (status="mismatch") fail.
+        mixed = {
+            "DS01": {"status": "ok", "verified": True, "wall_s": 4.0},
+            "DS78": {"status": "ok", "verified": False, "verify_mode": "unverified", "wall_s": 16.0},
+            "DS79": {"status": "mismatch", "verified": False, "wall_s": 2.0},
+        }
+        sc_mixed = compute_suite_scorecard(mixed, tier_name="S-32", total_expected_queries=3)
+        self.assertEqual(sc_mixed["completed_label"], "2/3")
+        self.assertEqual(sc_mixed["verified_queries"], 1)
+        self.assertEqual(sc_mixed["unverified_queries"], 1)
+        self.assertEqual(sc_mixed["failed_queries"], ["DS79"])
+        self.assertAlmostEqual(sc_mixed["total_wall_s"], 20.0, places=2)
+        sc_strict = compute_suite_scorecard(mixed, tier_name="S-32", total_expected_queries=3, require_verified=True)
+        self.assertEqual(sc_strict["completed_label"], "1/3")
+        self.assertEqual(sc_strict["failed_queries"], ["DS78", "DS79"])
 
     def test_oracle_exact_int64_str_suite_scoped_ties_and_top_level_order_by(self) -> None:
         # 64-bit hashes differing in low bits must NOT collapse via float rounding.
