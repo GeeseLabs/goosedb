@@ -226,3 +226,18 @@ fn a_queued_spill_read_stops_when_its_scope_is_interrupted() {
     drop(runtime);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn local_access_error_permission_denied_is_internal_with_local_path() {
+    let path = std::path::Path::new("/var/lib/goose/secret-file.parquet");
+    let err = goose_io::local_access_error(
+        path,
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+    );
+    assert_eq!(err.code, ErrorCode::Internal);
+    assert!(
+        err.message.contains("secret-file.parquet"),
+        "{}",
+        err.message
+    );
+}

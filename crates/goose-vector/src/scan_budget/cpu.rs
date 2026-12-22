@@ -346,6 +346,28 @@ impl ScanByteBudget {
         Some((state.retired_ns, state.capacity))
     }
 
+    /// Sums cumulative CPU observed from all reporting workers, even if some leased workers
+    /// never reported or disconnected mid-query.
+    pub fn observed_query_cpu(&self) -> Option<(u64, u64)> {
+        let state = self.1.as_ref()?.cpu.lock().expect("CPU ledger");
+        if let Some(workers) = &state.workers {
+            let mut seen = false;
+            let mut total = (0u64, 0u64);
+            for sample in workers.values() {
+                if let Some((ns, cores)) = sample.last {
+                    seen = true;
+                    total.0 = total.0.saturating_add(ns);
+                    total.1 = total.1.saturating_add(cores);
+                }
+            }
+            return seen.then_some(total);
+        }
+        if !state.supported || state.capacity == 0 {
+            return None;
+        }
+        Some((state.retired_ns, state.capacity))
+    }
+
     pub fn query_thread_cpus(&self) -> Option<Vec<ThreadCpuSnapshot>> {
         let state = self.1.as_ref()?.cpu.lock().expect("CPU ledger");
         if state.workers.is_some() || !state.supported || state.capacity == 0 {

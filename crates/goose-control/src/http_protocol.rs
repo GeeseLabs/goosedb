@@ -488,10 +488,10 @@ impl HttpOut {
         let retryable = err.is_retryable();
         let mut error = json!({
             "code": code.as_str(),
-            "message": goose_io::redact_uri_in_text(&err.message),
+            "message": sanitize_http_error_message(code, &err.message),
             "retryable": retryable,
             "next_action": error_next_action(code, retryable),
-            "detail": err.error_detail(),
+            "detail": sanitize_http_error_detail(err.error_detail()),
         });
         if status == 409 {
             error["reason"] = json!(conflict_reason(err));
@@ -536,6 +536,26 @@ pub(crate) fn conflict_reason(err: &ControlError) -> &'static str {
         ) => "state_id_mismatch",
         _ => err.code.as_str(),
     }
+}
+
+pub(crate) fn sanitize_http_error_message(code: goose_ir::ErrorCode, message: &str) -> String {
+    if code == goose_ir::ErrorCode::Internal && message.contains("Cannot access '") {
+        return "Server filesystem permission denied".to_owned();
+    }
+    goose_io::redact_uri_in_text(message)
+}
+
+pub(crate) fn sanitize_http_error_detail(
+    mut detail: crate::error::ErrorDetailDto,
+) -> crate::error::ErrorDetailDto {
+    for frame in &mut detail.causes {
+        if frame.code == goose_ir::ErrorCode::Internal.as_str()
+            && frame.message.contains("Cannot access '")
+        {
+            frame.message = "Server filesystem permission denied".to_owned();
+        }
+    }
+    detail
 }
 
 pub(crate) fn error_next_action(code: goose_ir::ErrorCode, retryable: bool) -> &'static str {

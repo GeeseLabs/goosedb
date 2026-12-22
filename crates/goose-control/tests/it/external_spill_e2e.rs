@@ -215,10 +215,21 @@ fn radix_hash_agg_spill_single_and_distributed_final_matches_oracle() {
     cp.register_worker("w1".into(), w1.addr(), None, 2).unwrap();
     cp.register_worker("w2".into(), w2.addr(), None, 2).unwrap();
 
+    let cp = cp.with_tenant(goose_ir::TenantTag::new("spill_test", 1).unwrap());
     let dir_copy = dir.path().join("control_results");
     let copy = format!("COPY ({sql}) TO '{}' (FORMAT PARQUET)", dir_copy.display());
     let cp_res = cp.execute_sql(&copy, Some(10)).unwrap();
     assert_eq!(cp_res.sink_summary.unwrap().rows_written, 30_000);
+    let metrics = cp.prometheus_metrics();
+    let cpu = metrics
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(r#"goose_tenant_cpu_seconds_total{tenant="spill_test"} "#)
+        })
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    assert!(cpu > 0.0, "{cpu}");
 
     let explain = cp
         .execute_sql(&format!("EXPLAIN ANALYZE {copy}"), None)
@@ -234,6 +245,85 @@ fn radix_hash_agg_spill_single_and_distributed_final_matches_oracle() {
     assert_dir_empty_or_missing(&dist_coord_spill);
     assert_dir_empty_or_missing(&dist_w1_spill);
     assert_dir_empty_or_missing(&dist_w2_spill);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_spill_is_a_sanitized_server_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new("readonly_spill");
+    let spill = dir.path().join("private-scratch");
+    std::fs::create_dir(&spill).unwrap();
+    std::fs::set_permissions(&spill, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let control = ControlPlane::new(ControlPlaneConfig {
+        memory_limit_bytes: Some(2 << 20),
+        spill_dir: Some(spill.clone()),
+        num_threads: 1,
+        ..Default::default()
+    });
+    let server = crate::common::TestHttpServer::start(control).await;
+    let payload = serde_json::json!({"sql":"SELECT i FROM generate_series(1,500000) AS t(i) ORDER BY i DESC"});
+    let response =
+        goose_control::http_post_json(&format!("{}/api/v1/query", server.url()), &payload)
+            .await
+            .unwrap();
+    let job_response =
+        goose_control::http_post_json(&format!("{}/api/v1/jobs", server.url()), &payload)
+            .await
+            .unwrap();
+    server.stop().await;
+    std::fs::set_permissions(&spill, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let body = String::from_utf8(response.body).unwrap();
+    assert_eq!(response.status, 500, "{body}");
+    assert!(body.contains("permission denied"), "{body}");
+    assert!(
+        !body.contains("private-scratch") && !body.contains("bearer"),
+        "{body}"
+    );
+    let job_body = String::from_utf8(job_response.body).unwrap();
+    assert!(job_body.contains("permission denied"), "{job_body}");
+    assert!(
+        !job_body.contains("private-scratch") && !job_body.contains("bearer"),
+        "{job_body}"
+    );
+}
+
+#[tokio::test]
+async fn failed_aggregate_retains_spill_charges() {
+    let dir = TestDir::new("failed_spill");
+    let path = dir.path().join("input.parquet");
+    build_agg_dataset(&path, 90_000, 30_000);
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        num_threads: 2,
+        memory_limit_bytes: Some(2 << 20),
+        spill_dir: Some(dir.path().join("spill")),
+        ..Default::default()
+    });
+    control.catalog.register_parquet("t", vec![path]).unwrap();
+    let request =
+        goose_control::JobRequest::sql("SELECT g_str, 1 / (COUNT(*) - 3) FROM t GROUP BY g_str");
+    let job = control.jobs.submit(control.clone(), request).unwrap();
+    let job = control
+        .jobs
+        .wait(&job.job_id, std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(
+        job.error_code.as_deref(),
+        Some("division_by_zero"),
+        "{:?}",
+        job.error
+    );
+    let bytes = job.progress.spilled_bytes;
+    assert!(bytes > 0);
+    assert!(
+        control
+            .prometheus_metrics()
+            .lines()
+            .any(|line| line == format!("goose_spill_bytes_total {bytes}"))
+    );
 }
 
 #[test]

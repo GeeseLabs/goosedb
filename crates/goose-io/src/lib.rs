@@ -296,7 +296,7 @@ pub fn local_access_error(path: &std::path::Path, error: std::io::Error) -> IoEr
     let message = format!("Cannot access '{}': {error}", path.display());
     match error.kind() {
         std::io::ErrorKind::NotFound => IoError::table_not_found(message),
-        std::io::ErrorKind::PermissionDenied => IoError::auth_required(message),
+        std::io::ErrorKind::PermissionDenied => IoError::internal(message),
         std::io::ErrorKind::StorageFull => {
             IoError::new(goose_ir::ErrorCode::QuotaExceeded, message)
         }

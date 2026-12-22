@@ -354,6 +354,55 @@ dataset="tpch""#,
     assert!(local.contains("client_demo") && !local.contains("sample-value"));
 }
 
+#[tokio::test]
+async fn serve_applies_workspace_limits_across_reload() {
+    let home = CliFixture::new();
+    let path = home.0.join("Goosefile.toml");
+    let configure = |limits: &str| {
+        let spec = format!("[limits]\n{limits}\n[tables.t]\nuri = 'data.csv'");
+        std::fs::write(&path, spec).unwrap();
+    };
+    std::fs::write(home.0.join("data.csv"), "n\n1\n2\n").unwrap();
+    configure("max_scan = '1B'");
+    let (_server, endpoint) = start_server(command(&home.0), &["-w", path.to_str().unwrap()]);
+    let url = format!("{endpoint}/api/v1/query");
+    let query = json!({"sql":"SELECT n FROM t ORDER BY n","limits":{"max_scan_bytes":10000000}});
+    let reload = async |limits: &str| {
+        configure(limits);
+        let url = format!("{endpoint}/api/v1/cluster/reload");
+        let reply = http_post_json(&url, &json!({})).await.unwrap();
+        assert_eq!(
+            reply.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+    };
+    let error = async |payload: &Value| {
+        let reply = http_post_json(&url, payload).await.unwrap();
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        body["error"]["code"].clone()
+    };
+    assert_eq!(error(&query).await, "quota_exceeded");
+    reload("memory = '1B'").await;
+    assert_eq!(error(&query).await, "memory_limit_exceeded");
+    reload("timeout = '1ms'").await;
+    let slow = json!({"sql":"SELECT sum(i % 13) FROM generate_series(1,10000000) AS t(i)"});
+    let job = http_post_json(&format!("{endpoint}/api/v1/jobs"), &slow)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&job.body).unwrap();
+    assert_eq!(body["error_code"], "timeout", "{body}");
+    reload("max_scan = '1MiB'").await;
+    let allowed = http_post_json(&url, &query).await.unwrap();
+    assert_eq!(
+        allowed.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&allowed.body)
+    );
+}
+
 #[cfg(unix)]
 fn signal(child: &ServerGuard, signal: &str) {
     assert!(

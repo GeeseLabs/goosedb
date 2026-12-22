@@ -110,11 +110,26 @@ struct SandboxPosture {
     notebooks_enabled: bool,
 }
 
+impl ControlPlane {
+    /// Stage a new operator baseline without tightening the running generation.
+    pub fn workspace_loader(&self, memory: Option<usize>) -> Self {
+        let mut loader = self.clone();
+        if let Some(bytes) = memory {
+            let mut session = self.catalog.read_session().fork();
+            session.clamp_memory_limit(bytes);
+            loader.catalog = crate::ControlCatalog::from_session(session);
+        }
+        loader
+    }
+}
+
 impl SandboxPosture {
     fn from_control(control: &ControlPlane) -> Self {
         let _global = control.global_context().enter();
         let session = control.catalog.read_session();
         let job = &control.jobs.options;
+        let baseline = control.baseline();
+        let limits = baseline.runtime.workspace_limits();
         Self {
             local_path_confinement: matches!(
                 session.location_policy().local,
@@ -122,9 +137,12 @@ impl SandboxPosture {
             ),
             auth_required: control.auth_state().requires_auth(),
             read_only: job.read_only,
-            memory_limit_bytes: session.config().memory_limit_bytes,
-            default_max_scan_bytes: job.default_max_scan_bytes,
-            default_timeout_ms: job.default_timeout_ms,
+            memory_limit_bytes: baseline.tables.as_ref().map_or_else(
+                || session.config().memory_limit_bytes,
+                |tables| tables.config().memory_limit_bytes,
+            ),
+            default_max_scan_bytes: job.default_max_scan_bytes.or(limits.max_scan_bytes),
+            default_timeout_ms: job.default_timeout_ms.or(limits.timeout_ms),
             scratch_enabled: control.spill_dir.is_some(),
             job_store_tier: job.job_store_tier.as_str().into(),
             object_cache_enabled: goose_io::caching::process_cache().is_some(),
@@ -639,6 +657,33 @@ async fn route_authorized_request(
             return HttpOut::error(&ControlError::access_denied(format!("Requires {scope}")));
         }
     }
+    // Use the same pinned generation as authentication, including across reloads.
+    // Explicit server limits replace workspace defaults. A request or quota can
+    // only tighten the effective ceiling.
+    let baseline = control.baseline();
+    let limits = baseline.runtime.workspace_limits();
+    let quota = &mut principal.quota;
+    if let Some(bytes) = baseline
+        .tables
+        .as_ref()
+        .and_then(|tables| tables.config().remote_stage_memory_limit_bytes)
+    {
+        quota.max_memory_bytes = Some(quota.max_memory_bytes.unwrap_or(u64::MAX).min(bytes as u64));
+    }
+    if options.default_timeout_ms.is_none() {
+        quota.max_timeout_ms = quota
+            .max_timeout_ms
+            .into_iter()
+            .chain(limits.timeout_ms)
+            .min();
+    }
+    if options.default_max_scan_bytes.is_none() {
+        quota.max_scan_bytes = quota
+            .max_scan_bytes
+            .into_iter()
+            .chain(limits.max_scan_bytes)
+            .min();
+    }
     principal.tenant = tenant.id().into();
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/v1") => return query::manifest(control),
@@ -892,6 +937,7 @@ async fn route_authorized_request(
                     deserialize_with = "crate::cluster::generation_json::optional"
                 )]
                 generation: Option<u64>,
+                active_tasks: Option<usize>,
             }
             let request = if req.body.is_empty() {
                 DrainRequest::default()
@@ -901,6 +947,14 @@ async fn route_authorized_request(
                     Err(resp) => return resp,
                 }
             };
+            if let (Some(generation), Some(active)) = (request.generation, request.active_tasks)
+                && let Err(e) =
+                    control
+                        .cluster
+                        .heartbeat_generation(id, Some(generation), active, None)
+            {
+                return HttpOut::error(&e);
+            }
             drain_worker(id, request.generation, control)
         }
         _ => unknown_route(&req),
@@ -1007,7 +1061,24 @@ fn patch_worker(id: &str, body: &[u8], control: &ControlPlane) -> HttpOut {
 
 fn drain_worker(id: &str, generation: Option<u64>, control: &ControlPlane) -> HttpOut {
     match control.cluster.drain_worker_generation(id, generation) {
-        Ok(entry) => HttpOut::json(200, &entry),
+        Ok(entry) => {
+            let cluster = &control.cluster;
+            let releasable = cluster.pool.get().map_or_else(
+                || entry.idle_for_extra_work() && cluster.active_queries() == 0,
+                |pool| {
+                    pool.metrics_for(cluster, &cluster.list_workers())
+                        .plan
+                        .workers
+                        .iter()
+                        .any(|w| {
+                            w.worker_id == id && w.generation == entry.generation && w.releasable
+                        })
+                },
+            );
+            let mut response = json!(entry);
+            response["releasable"] = json!(releasable);
+            HttpOut::json(200, &response)
+        }
         Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => HttpOut::not_found(&e.message),
         Err(e) => HttpOut::error(&e),
     }
