@@ -2169,3 +2169,49 @@ fn aqe_default_swap_ratio_and_left_broadcast_inner_alignment() {
         "replicated left broadcast exchange 1 must become the hash-table build side"
     );
 }
+
+#[test]
+fn bucket_coalescing_uses_effective_worker_memory_limit_not_coordinator_limit() {
+    let addrs: Vec<String> = (0..4).map(|i| format!("w{i}:7000")).collect();
+    let catalog = HashMap::new();
+    // 8 buckets * 1 MiB = 8 MiB total, small row counts so byte_target governs coalescing.
+    let exchange =
+        hash_exchange_with_buckets(8, vec![1 << 20; 8], vec![64; 8], true, Vec::new(), 4);
+
+    // Small coordinator (4 MiB) + large workers (64 MiB): byte_target = min(16 MiB, 64 MiB / 4),
+    // so all 8 MiB coalesce onto 1 worker instead of being throttled by coordinator's 4 MiB / 4.
+    let mut cfg = ExecutionConfig {
+        aqe_enabled: true,
+        aqe_target_stage_bytes_per_worker: 16 << 20,
+        morsel_size: 4_096,
+        memory_limit_bytes: Some(4 << 20),
+        distributed_worker_memory_limit_bytes: Some(Some(64 << 20)),
+        ..ExecutionConfig::default()
+    };
+    let (plan, aqe) = with_test_tcp_env(
+        &addrs,
+        &cfg,
+        &catalog,
+        HashMap::from([(10, exchange.clone())]),
+        true,
+        Some(4 << 20),
+        |env| try_plan_bucket_coalescing(&[10], env).unwrap(),
+    );
+    let plan = plan.expect("worker budget allows coalescing 8 MiB onto 1 worker");
+    assert_eq!(plan.active_workers, 1);
+    assert_eq!(aqe.bucket_coalesces, 1);
+
+    // Explicit per-job remote_stage_memory_limit_bytes still clamps tighter (4 MiB / 4 = 1 MiB).
+    cfg.remote_stage_memory_limit_bytes = Some(4 << 20);
+    let (clamped, _) = with_test_tcp_env(
+        &addrs,
+        &cfg,
+        &catalog,
+        HashMap::from([(10, exchange)]),
+        true,
+        Some(4 << 20),
+        |env| try_plan_bucket_coalescing(&[10], env).unwrap(),
+    );
+    let clamped = clamped.expect("clamped plan still builds contiguous object-store buckets");
+    assert_eq!(clamped.active_workers, 4);
+}

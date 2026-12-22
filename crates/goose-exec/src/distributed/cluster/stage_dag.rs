@@ -1434,7 +1434,7 @@ impl StageDag {
             let discover = env.roster.discovers_members();
             let auto = env.config.stage_execution_mode == goose_ir::StageExecutionMode::Auto;
             let stage_mem_limit = effective_stage_memory_limit(
-                env.memory_limit_bytes,
+                env.effective_worker_memory_limit_bytes(),
                 env.config.remote_stage_memory_limit_bytes,
             );
             let cluster_workers = env.worker_addrs.len().max(1);
