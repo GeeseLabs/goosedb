@@ -1745,15 +1745,96 @@ fn statement_end(tokens: &[Token<'_>], start: usize) -> usize {
     tokens.len()
 }
 
-/// Returns whether a `.try_grow(...)` or `.try_resize(...)` call ending at `after_call`
-/// immediately propagates or asserts on admission failure (`?`, `.ok()?`, `.unwrap()`,
-/// or `.expect(...)`).
+/// Walks the postfix chain after a `.try_grow(...)` / `.try_resize(...)` call ending at
+/// `after_call` and returns whether admission failure is explicitly propagated or
+/// handled (`?`, `.unwrap()`, `.expect(...)`, `.or_else(...)`, or `.unwrap_or_else(...)`),
+/// even after intermediate adapters such as `.map_err(...)`, `.inspect_err(...)`, or
+/// `.ok()`.
 fn call_handles_reservation_error(tokens: &[Token<'_>], after_call: usize) -> bool {
-    let tail = &tokens[after_call..];
-    text_at(tail, 0) == "?"
-        || starts_with(tail, &[".", "ok", "(", ")", "?"])
-        || starts_with(tail, &[".", "unwrap", "("])
-        || starts_with(tail, &[".", "expect", "("])
+    let mut i = after_call;
+    while let Some(token) = tokens.get(i) {
+        if token.text == "?" {
+            return true;
+        }
+        if token.text != "." {
+            return false;
+        }
+        let Some(method) = tokens.get(i + 1) else {
+            return false;
+        };
+        if method.text == "await" {
+            i += 2;
+            continue;
+        }
+        let Some(open) = call_open(tokens, i + 2) else {
+            return false;
+        };
+        let after_method = after_pair(tokens, open, "(", ")");
+        if matches!(
+            method.text,
+            "unwrap" | "expect" | "or_else" | "unwrap_or_else"
+        ) {
+            return true;
+        }
+        if matches!(method.text, "unwrap_or" | "unwrap_or_default") {
+            return false;
+        }
+        i = after_method;
+    }
+    false
+}
+
+/// Returns whether a `.try_grow(...)` / `.try_resize(...)` call ending at `after_call`
+/// silently drops its unit result via a bare statement-ending `.ok();`, `.unwrap_or(())`,
+/// or `.unwrap_or_default()` (including after `.map_err(...)` / `.inspect_err(...)` /
+/// `.ok()`).
+fn call_chain_silently_discards_unit(tokens: &[Token<'_>], after_call: usize) -> bool {
+    let mut i = after_call;
+    let mut still_unit_result = true;
+    while let Some(token) = tokens.get(i) {
+        if token.text == "?" {
+            return false;
+        }
+        if token.text != "." {
+            return false;
+        }
+        let Some(method) = tokens.get(i + 1) else {
+            return false;
+        };
+        if method.text == "await" {
+            i += 2;
+            continue;
+        }
+        let Some(open) = call_open(tokens, i + 2) else {
+            return false;
+        };
+        let after_method = after_pair(tokens, open, "(", ")");
+        match method.text {
+            "ok" if after_method == open + 2 => {
+                if text_at(tokens, after_method) == ";" {
+                    return true;
+                }
+                i = after_method;
+            }
+            "unwrap_or_default" if still_unit_result && after_method == open + 2 => {
+                return true;
+            }
+            "unwrap_or" if still_unit_result => {
+                return true;
+            }
+            "map_err" | "inspect_err" | "inspect" => {
+                i = after_method;
+            }
+            "unwrap" | "expect" | "or_else" | "unwrap_or_else" => {
+                return false;
+            }
+            _ => {
+                still_unit_result = false;
+                i = after_method;
+            }
+        }
+    }
+    false
 }
 
 /// Returns the tail expression of a block body (tokens inside `{ ... }`), after the
@@ -1870,6 +1951,13 @@ fn discarded_expr_reservation_offsets(mut expr: &[Token<'_>]) -> Vec<usize> {
         return Vec::new();
     }
 
+    // Closure literals (`|...| ...` or `move |...| ...`) produce a closure value rather
+    // than discarding an immediate reservation result; any `let _ =` or `.ok();` inside
+    // the closure body is still checked independently by the outer scan.
+    if expr[0].text == "|" || starts_with(expr, &["move", "|"]) {
+        return Vec::new();
+    }
+
     let mut offsets = Vec::new();
     let mut i = 0;
     while i < expr.len() {
@@ -1877,9 +1965,23 @@ fn discarded_expr_reservation_offsets(mut expr: &[Token<'_>]) -> Vec<usize> {
             i = end;
             continue;
         }
-        if expr[i].text == "{" {
-            i = after_pair(expr, i, "{", "}");
-            continue;
+        match expr[i].text {
+            "{" => {
+                i = after_pair(expr, i, "{", "}");
+                continue;
+            }
+            "(" => {
+                // Skip function/method argument lists (e.g. `arbiter.retry(|| r.try_resize(n))`
+                // or `foo(r.try_grow(n))`) so calls passed to another function or closure are
+                // not misclassified as discarded by the enclosing `let _ =` / `drop(...)`.
+                i = after_pair(expr, i, "(", ")");
+                continue;
+            }
+            "[" => {
+                i = after_pair(expr, i, "[", "]");
+                continue;
+            }
+            _ => {}
         }
         if expr[i].text == "."
             && expr
@@ -1901,7 +2003,8 @@ fn discarded_expr_reservation_offsets(mut expr: &[Token<'_>]) -> Vec<usize> {
 
 /// Finds production call sites in `tokens` that silently discard a
 /// `MemoryReservation::try_grow` or `try_resize` result via `let _ = ...`, bare
-/// `.ok()` (without `?`), or `drop(...)`, returning byte offsets in source order.
+/// statement-ending `.ok();`, `.unwrap_or(())` / `.unwrap_or_default()`, or `drop(...)`,
+/// returning byte offsets in source order.
 fn discarded_reservation_sites(tokens: &[Token<'_>]) -> Vec<usize> {
     let mut seen = BTreeSet::new();
     let mut sites = Vec::new();
@@ -1959,9 +2062,7 @@ fn discarded_reservation_sites(tokens: &[Token<'_>]) -> Vec<usize> {
             && let Some(open) = call_open(tokens, index + 2)
         {
             let after_call = after_pair(tokens, open, "(", ")");
-            if starts_with(&tokens[after_call..], &[".", "ok", "(", ")"])
-                && text_at(tokens, after_call + 4) != "?"
-            {
+            if call_chain_silently_discards_unit(tokens, after_call) {
                 let offset = tokens[index + 1].offset;
                 if seen.insert(offset) {
                     sites.push(offset);
@@ -1993,7 +2094,7 @@ fn check_discarded_reservations(
             source,
             offset,
             &format!(
-                "do not silently discard MemoryReservation::try_grow/try_resize results (via `let _ =`, bare `.ok()`, or `drop(...)`); propagate with `?`, branch explicitly on admission failure (e.g. spill or `.ok()?` in an `Option`-returning helper), or use `shrink(...)`/`clear()` when releasing bytes ({allowed} reviewed in this file; see DISCARDED_RESERVATION_ALLOWLIST in xtask/src/policy.rs)"
+                "do not silently discard MemoryReservation::try_grow/try_resize results (via `let _ =`, bare `.ok();`, `.unwrap_or(())`/`.unwrap_or_default()`, or `drop(...)`); propagate with `?`, branch explicitly on admission failure (e.g. spill, `.unwrap_or_else(|e| ...)`, or `.ok()?` in an `Option`-returning helper), or use `shrink(...)`/`clear()` when releasing bytes ({allowed} reviewed in this file; see DISCARDED_RESERVATION_ALLOWLIST in xtask/src/policy.rs)"
             ),
         ));
     }
@@ -3297,7 +3398,14 @@ mod tests {
             "fn f(r: &mut R) { let _ = r.try_resize(16).is_ok(); }",
             "fn f(r: &mut R) { r.try_grow(16).ok(); }",
             "fn f(r: &mut R) { r.try_resize(16).ok(); }",
+            "fn f(r: &mut R) { r.try_grow(16).map_err(wrap).ok(); }",
+            "fn f(r: &mut R) { r.try_grow(16).unwrap_or(()); }",
+            "fn f(r: &mut R) { r.try_resize(16).unwrap_or_default(); }",
+            "fn f(r: &mut R) { r.try_grow(16).map_err(wrap).unwrap_or(()); }",
+            "fn f(r: &mut R) { r.try_resize(16).ok().unwrap_or_default(); }",
+            "fn f(r: &mut R) { let _ = r.try_grow(16).map_err(wrap); }",
             "fn f(r: &mut R) { drop(r.try_grow(16)); }",
+            "fn f(r: &mut R) { drop(r.try_grow(16).ok()); }",
             "fn f(r: &mut R) { std::mem::drop(r.try_resize(16)); }",
             "fn f(r: &mut R) { let _ = { work(); r.try_grow(16) }; }",
             "fn f(r: &mut R) { let _ = { r.try_resize(16).ok(); 0 }; }",
@@ -3318,23 +3426,39 @@ mod tests {
             assert!(check_source(LIB, &in_test).is_ok(), "{bad}");
         }
 
-        // `let _ = r.try_grow(16).ok();` counts as one site, not two.
-        assert_eq!(
-            discarded_reservation_sites(&production_tokens(
-                "fn f(r: &mut R) { let _ = r.try_grow(16).ok(); }"
-            ))
-            .len(),
-            1
-        );
+        // `let _ = r.try_grow(16).ok();` and `let _ = r.try_grow(16).unwrap_or(());`
+        // each count as one site, not two.
+        for single in [
+            "fn f(r: &mut R) { let _ = r.try_grow(16).ok(); }",
+            "fn f(r: &mut R) { let _ = r.try_grow(16).unwrap_or(()); }",
+            "fn f(r: &mut R) { let _ = r.try_resize(16).unwrap_or_default(); }",
+        ] {
+            assert_eq!(
+                discarded_reservation_sites(&production_tokens(single)).len(),
+                1,
+                "{single}"
+            );
+        }
 
         for good in [
             "fn f(r: &mut R) -> Result<(), E> { r.try_grow(16)?; Ok(()) }",
             "fn f(r: &mut R) -> Result<(), E> { r.try_resize(16)?; Ok(()) }",
             "fn f(r: &mut R) -> Option<()> { r.try_grow(16).ok()?; Some(()) }",
             "fn f(r: &mut R) -> Option<()> { r.try_resize(16).ok()?; Some(()) }",
+            "fn f(r: &mut R) -> Option<()> { r.try_grow(16).ok() }",
+            "fn f(r: &mut R) { if let Some(()) = r.try_grow(16).ok() { work(); } }",
+            "fn f(r: &mut R) { if r.try_grow(16).ok().is_some() { work(); } }",
             "fn f(r: &mut R) { if r.try_grow(16).is_ok() { work(); } }",
             "fn f(r: &mut R) { if let Err(e) = r.try_resize(16) { handle(e); } }",
+            "fn f(r: &mut R) { r.try_grow(16).unwrap_or_else(|e| handle(e)); }",
+            "fn f(r: &mut R) -> bool { r.try_grow(16).map(|()| true).unwrap_or(false) }",
             "fn f(r: &mut R) -> Result<(), E> { let _ = r.try_grow(16)?; Ok(()) }",
+            "fn f(r: &mut R) -> Result<(), E> { let _ = r.try_grow(16).map_err(wrap)?; Ok(()) }",
+            "fn f(r: &mut R) -> Result<(), E> { let _ = r.try_resize(16).or_else(|_| spill())?; Ok(()) }",
+            "fn f(r: &mut R) { let _ = r.try_grow(16).unwrap_or_else(|e| handle(e)); }",
+            "fn f(r: &mut R) -> Result<(), E> { let _ = arbiter.retry(|| r.try_resize(16), check)?; Ok(()) }",
+            "fn f(r: &mut R) { let _ = helper(r.try_grow(16)); }",
+            "fn f(r: &mut R) { let _ = |x: usize| r.try_grow(x); }",
             "fn f(r: &mut R) { let _ = { if r.try_grow(16).is_ok() { work(); } 42 }; }",
             "fn f(r: &mut R) { let _ = if r.try_grow(16).is_ok() { 1 } else { 2 }; }",
             "fn f(r: &mut R) { let _ = if let Err(e) = r.try_grow(16) { handle(e); }; }",
