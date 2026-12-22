@@ -25,7 +25,6 @@ use goose_exec::test_utils::operators::hash_agg::exec::est_agg_entry_bytes;
 use goose_exec::test_utils::operators::hash_agg::exec::should_use_radix_scatter;
 use goose_exec::test_utils::operators::hash_agg::table::I64AggTable;
 use goose_exec::test_utils::operators::hash_agg::table::ResolvedKeyVec;
-use goose_exec::test_utils::operators::hash_agg::table::StoredKeyCol;
 use goose_exec::test_utils::operators::hash_agg::table::Utf8AggTable;
 use goose_exec::test_utils::operators::hash_agg::*;
 use goose_ir::AggFunc;
@@ -82,7 +81,7 @@ fn batch_probe_checks_keys_at_wrapped_neighbor_before_reusing_a_group() {
 
     table.probe_batch(None, &readers, &hashes, &[0, 1], &mut groups);
     assert_eq!(groups, [0, 1]);
-    assert_eq!(table.slots[0], 1);
+    assert_eq!(table.slots[0] & mask as u32, 1);
 
     groups.clear();
     table.probe_batch(None, &readers, &hashes, &[2, 1, 2, 0], &mut groups);
@@ -398,9 +397,7 @@ fn shared_utf8_slabs_adopt_zero_copy_while_transient_slabs_copy() {
                 }
                 DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => {
                     for p in partitions {
-                        let StoredKeyCol::Bytes { arena, .. } = &p.keys.key_cols[0] else {
-                            unreachable!()
-                        };
+                        let arena = &p.keys.row_store.var_arena;
                         assert_eq!(arena.adopted_inputs.len(), 1);
                         assert!(arena.tail.is_empty());
                     }
@@ -3195,5 +3192,128 @@ fn tight_pool_raw_radix_negative_nullable_i32_duplicates_do_not_oom_on_speculati
             assert!(got.insert((a, b), cnt).is_none());
         }
     }
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn packed_to_row_store_transition_does_not_rebase_stale_adopted_slab() {
+    let key_types = vec![DataType::Utf8, DataType::Int32];
+    let mut table = GenericAggTable::new(key_types, Arc::new(vec![]), 16);
+
+    // Pre-adopt `arc_a` into `row_store.var_arena`, matching `pre_adopt_partition_utf8_slabs`.
+    let arc_a = Arc::new(vec![goose_vector::StringBuffer::from(
+        b"STALE_SLAB_A_001".to_vec(),
+    )]);
+    let _ = table
+        .keys
+        .row_store
+        .var_arena
+        .prepare_shared_input(&arc_a, usize::MAX);
+    assert!(
+        table
+            .keys
+            .row_store
+            .var_arena
+            .prepare_shared_input(&arc_a, usize::MAX)
+            .is_some(),
+        "expected arc_a to be pre-adopted into row_store.var_arena"
+    );
+
+    // Piece 0 carries `arc_a`, but its active strings are all <= 3 bytes so `Packed::batch`
+    // succeeds and stores groups into `key_cols` + `packed` while leaving `row_store` empty.
+    let short_keys = ["a", "bc", "def"];
+    let mut views0 = goose_vector::MutableBuffer::<StringView>::with_capacity(short_keys.len());
+    for s in short_keys {
+        views0.push(StringView::new_inline(s.as_bytes()));
+    }
+    let key0_utf8 = Vector::Flat(FlatVector::Utf8 {
+        views: views0.freeze(),
+        buffers: Arc::clone(&arc_a),
+        nulls: None,
+    });
+    let key0_i32 =
+        Vector::from_scalars(&DataType::Int32, &[1, 2, 3].map(ScalarValue::Int32)).unwrap();
+    let vecs0 = [key0_utf8, key0_i32];
+    let resolved0: Vec<ResolvedKeyVec<'_>> =
+        vecs0.iter().map(ResolvedKeyVec::from_vector).collect();
+    let readers0: Vec<_> = resolved0.iter().map(ResolvedKeyVec::as_reader).collect();
+    table.keys.prepare_batch_readers(&readers0, usize::MAX);
+    let packed0 = packed::Packed::batch(std::slice::from_ref(&table), &readers0, 3, None)
+        .expect("short <=3B strings + Int32 must pack");
+    let mut hashes0 = vec![0u64; 3];
+    for (col_idx, v) in vecs0.iter().enumerate() {
+        goose_function::hash_key_column(v, &mut hashes0, col_idx, vecs0.len());
+    }
+    let mut gids = Vec::new();
+    table.probe_batch(Some(&packed0), &readers0, &hashes0, &[], &mut gids);
+    assert!(table.keys.packed.is_some());
+    assert!(table.keys.row_store.is_empty());
+
+    // Piece 1 carries a distinct `arc_b` with long (> 12B) out-of-line strings whose byte offsets
+    // exceed `arc_a`'s length; `Packed::batch` returns None and transitions into `RowTupleStore`.
+    let long_keys = [
+        "piece1_long_string_payload_alpha_0001",
+        "piece1_long_string_payload_beta__0002",
+        "piece1_long_string_payload_gamma_0003",
+    ];
+    let mut slab_b = Vec::new();
+    let mut views1 = goose_vector::MutableBuffer::<StringView>::with_capacity(long_keys.len());
+    for s in long_keys {
+        let off = slab_b.len() as u32;
+        slab_b.extend_from_slice(s.as_bytes());
+        views1.push(StringView::new_out_of_line(s.as_bytes(), 0, off));
+    }
+    let arc_b = Arc::new(vec![goose_vector::StringBuffer::from(slab_b)]);
+    let key1_utf8 = Vector::Flat(FlatVector::Utf8 {
+        views: views1.freeze(),
+        buffers: Arc::clone(&arc_b),
+        nulls: None,
+    });
+    let key1_i32 =
+        Vector::from_scalars(&DataType::Int32, &[10, 20, 30].map(ScalarValue::Int32)).unwrap();
+    let vecs1 = [key1_utf8, key1_i32];
+    let resolved1: Vec<ResolvedKeyVec<'_>> =
+        vecs1.iter().map(ResolvedKeyVec::from_vector).collect();
+    let readers1: Vec<_> = resolved1.iter().map(ResolvedKeyVec::as_reader).collect();
+    table.keys.prepare_batch_readers(&readers1, usize::MAX);
+    assert!(
+        packed::Packed::batch(std::slice::from_ref(&table), &readers1, 3, None).is_none(),
+        "long out-of-line strings must trigger fallback to RowTupleStore"
+    );
+    let mut hashes1 = vec![0u64; 3];
+    for (col_idx, v) in vecs1.iter().enumerate() {
+        goose_function::hash_key_column(v, &mut hashes1, col_idx, vecs1.len());
+    }
+    gids.clear();
+    table.probe_batch(None, &readers1, &hashes1, &[], &mut gids);
+    assert_eq!(table.num_groups, 6);
+    assert_eq!(table.keys.row_store.len(), 6);
+
+    use goose_exec::test_utils::operators::hash_agg::table::GroupKeyStore;
+    let backing = table
+        .keys
+        .emit_slice_direct(table.num_groups)
+        .expect("RowTupleStore should emit directly");
+    let cols = table.keys.emit_keys_direct(0, table.num_groups, &backing);
+    let mut got: Vec<(String, i32)> = Vec::new();
+    for r in 0..table.num_groups {
+        let ScalarValue::Utf8(s) = cols[0].get_scalar(r) else {
+            panic!("unexpected utf8: {:?}", cols[0].get_scalar(r));
+        };
+        let ScalarValue::Int32(n) = cols[1].get_scalar(r) else {
+            panic!("unexpected i32: {:?}", cols[1].get_scalar(r));
+        };
+        got.push((s, n));
+    }
+    got.sort();
+    let mut expected = vec![
+        ("a".to_string(), 1),
+        ("bc".to_string(), 2),
+        ("def".to_string(), 3),
+        ("piece1_long_string_payload_alpha_0001".to_string(), 10),
+        ("piece1_long_string_payload_beta__0002".to_string(), 20),
+        ("piece1_long_string_payload_gamma_0003".to_string(), 30),
+    ];
+    expected.sort();
     assert_eq!(got, expected);
 }

@@ -119,7 +119,7 @@ pub(super) fn signed_sum_from_parts(lo: i64, hi: i64) -> i128 {
     (i128::from(hi) << 64) | i128::from(lo as u64)
 }
 
-fn finish_signed_sum(sum: i128) -> Result<i64, ExecError> {
+pub(super) fn finish_signed_sum(sum: i128) -> Result<i64, ExecError> {
     i64::try_from(sum).map_err(|_| ExecError::overflow("Integer SUM overflow"))
 }
 
@@ -134,7 +134,7 @@ fn signed_sum_scalar(sum: i128, output_type: &DataType) -> Result<ScalarValue, E
 }
 
 #[inline]
-fn build_validity_from_flags(has_val: &[u8]) -> Option<Bitmap> {
+pub(super) fn build_validity_from_flags(has_val: &[u8]) -> Option<Bitmap> {
     if has_val.iter().all(|&h| h != 0) {
         return None;
     }

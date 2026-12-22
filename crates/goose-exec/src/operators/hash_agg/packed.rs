@@ -306,6 +306,9 @@ impl Layout {
         tables: &[GenericAggTable],
         mut fields: Vec<FieldBits>,
     ) -> Option<Self> {
+        if tables.iter().any(|t| !t.keys.row_store.is_empty()) {
+            return None;
+        }
         fields.clear();
         let mut bits = 0;
         for (i, (ty, reader)) in types.iter().zip(readers).enumerate() {
@@ -803,6 +806,10 @@ impl GenericAggTable {
         rows: &[usize],
         gids: &mut Vec<u32>,
     ) {
+        if !self.keys.row_store.is_empty() {
+            probe::batch(self, readers, hashes, rows, gids);
+            return;
+        }
         let Some(batch) = batch else {
             probe::batch(self, readers, hashes, rows, gids);
             return;
@@ -878,10 +885,11 @@ impl GenericAggTable {
             let slot_key = Self::slot_key(h);
             let key = keys[r];
             let mask = self.slots.len() - 1;
+            let (ids, tag) = Self::slot_bits(mask, slot_key);
             let mut idx = slot_key as usize & mask;
             loop {
-                let gid = self.slots[idx];
-                if gid == u32::MAX {
+                let entry = self.slots[idx];
+                if entry == u32::MAX {
                     if (self.num_groups + 1) * 10 >= self.slots.len() * 7 {
                         self.rehash();
                         let mask = self.slots.len() - 1;
@@ -894,7 +902,8 @@ impl GenericAggTable {
                     stored.push(key);
                     break;
                 }
-                if stored[gid as usize] == key {
+                let gid = entry & ids;
+                if entry & !ids == tag && stored[gid as usize] == key {
                     gids.push(gid);
                     break;
                 }
@@ -939,6 +948,7 @@ impl GenericAggTable {
                     signed64,
                     or_bits,
                     i32_ok,
+                    ..
                 } => {
                     match field.enc {
                         IntEnc::U8 => *or_bits |= 0xFF,

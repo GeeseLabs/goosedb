@@ -532,9 +532,16 @@ pub(in super::super) fn finalize_radix(
                     {
                         tbl.keys.packed = Some(packed::Packed::empty_static(layout.clone()));
                     }
-                    for (ci, col) in tbl.keys.key_cols.iter_mut().enumerate() {
-                        if let StoredKeyCol::Bytes { arena, .. } = col {
-                            pre_adopt_partition_utf8_slabs(arena, stages, ci, headroom());
+                    if static_layout.is_none() {
+                        for (ci, col) in tbl.keys.key_cols.iter().enumerate() {
+                            if matches!(col, StoredKeyCol::Bytes { .. }) {
+                                pre_adopt_partition_utf8_slabs(
+                                    &mut tbl.keys.row_store.var_arena,
+                                    stages,
+                                    ci,
+                                    headroom(),
+                                );
+                            }
                         }
                     }
                 },

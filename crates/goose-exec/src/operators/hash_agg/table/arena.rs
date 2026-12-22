@@ -25,11 +25,10 @@ pub struct StringArena {
     /// allocator ABA reuse while the inner `StringBuffer`s are already retained
     /// in `self.buffers`.
     pub adopted_inputs: Vec<(Arc<Vec<StringBuffer>>, u32)>,
-    /// Weak handle to the last seen input `Arc<Vec<StringBuffer>>`. Using `Weak`
-    /// prevents retaining dropped transient morsel buffers while guaranteeing
-    /// that a freed-and-reused heap address can never spoof a shared `Arc`.
-    last_input_arc: Option<Weak<Vec<StringBuffer>>>,
-    copied_input_bytes: usize,
+    /// Weak handles to recently seen input `Arc<Vec<StringBuffer>>`s with their copied-byte
+    /// counters, so multi-column string tables track each column's recurring slab independently
+    /// without clobbering each other while still preventing ABA reuse of dropped transient slabs.
+    recent_inputs: Vec<(Weak<Vec<StringBuffer>>, usize)>,
     // Once distinct inserts justify retaining this batch, the rest of its
     // out-of-line keys can point directly into the original buffers.
     adopt_after: Option<usize>,
@@ -37,6 +36,7 @@ pub struct StringArena {
     slab_index: goose_ir::hash::TableMap<(usize, usize), u32>,
     indexed: usize,
     active_batch: Option<(Arc<Vec<StringBuffer>>, u32)>,
+    has_external_slabs: bool,
 }
 
 impl StringArena {
@@ -102,6 +102,7 @@ impl StringArena {
         let prev_len = self.buffers.len();
         let base = u32::try_from(prev_len).expect("too many string buffers");
         self.buffers.extend_from_slice(&source.buffers);
+        self.has_external_slabs |= source.has_external_slabs;
         (base, prev_len)
     }
 
@@ -164,32 +165,87 @@ impl StringArena {
             .map_or(usize::MAX, |p| p.available_bytes() / 4)
     }
 
+    pub fn adopt_from_other_column(&mut self, other: &mut Self) {
+        other.seal();
+        if other.buffers.is_empty() {
+            return;
+        }
+        let (base, _) = self.adopt(other);
+        for (arc, src_base) in other.adopted_inputs.drain(..) {
+            if self.adopted_inputs.len() < MAX_ADOPTED_INPUT_GROUPS
+                && !self
+                    .adopted_inputs
+                    .iter()
+                    .any(|(existing, _)| Arc::ptr_eq(existing, &arc))
+            {
+                let rebased = src_base.checked_add(base).expect("too many string buffers");
+                self.adopted_inputs.push((arc, rebased));
+            }
+        }
+        other.buffers.clear();
+        other.slab_index.clear();
+        other.indexed = 0;
+        other.retained_input_bytes = 0;
+        other.active_batch = None;
+        other.recent_inputs.clear();
+    }
+
     pub fn prepare_shared_input(
         &mut self,
         input_buffers: &Arc<Vec<StringBuffer>>,
         large_slab_headroom: usize,
     ) -> Option<u32> {
         self.adopt_after = None;
-        self.active_batch = None;
         if input_buffers.is_empty() {
+            self.active_batch = None;
             return None;
         }
+        if let Some((active, base)) = &self.active_batch
+            && Arc::ptr_eq(active, input_buffers)
+        {
+            return Some(*base);
+        }
+        self.active_batch = None;
         let cached_base = self
             .adopted_inputs
             .iter()
             .find_map(|(arc, base)| Arc::ptr_eq(arc, input_buffers).then_some(*base));
-        if let Some(base) = cached_base.or_else(|| self.find_contiguous_slice(input_buffers)) {
+        if let Some(base) = cached_base.or_else(|| {
+            self.has_external_slabs
+                .then(|| self.find_contiguous_slice(input_buffers))
+                .flatten()
+        }) {
             self.active_batch = Some((input_buffers.clone(), base));
             return Some(base);
         }
-        let repeated = self
-            .last_input_arc
-            .as_ref()
-            .is_some_and(|prev| std::ptr::eq(prev.as_ptr(), Arc::as_ptr(input_buffers)));
-        if !repeated {
-            self.last_input_arc = Some(Arc::downgrade(input_buffers));
-            self.copied_input_bytes = 0;
-        }
+        let target_ptr = Arc::as_ptr(input_buffers);
+        let existing_pos = self
+            .recent_inputs
+            .iter()
+            .position(|(w, _)| std::ptr::eq(w.as_ptr(), target_ptr) && w.strong_count() > 0);
+        let (repeated, copied_bytes) = match existing_pos {
+            Some(pos) => {
+                let entry = self.recent_inputs.remove(pos);
+                let copied = entry.1;
+                self.recent_inputs.push(entry);
+                (true, copied)
+            }
+            None => {
+                if self.recent_inputs.len() >= MAX_ADOPTED_INPUT_GROUPS {
+                    if let Some(dead) = self
+                        .recent_inputs
+                        .iter()
+                        .position(|(w, _)| w.strong_count() == 0)
+                    {
+                        self.recent_inputs.remove(dead);
+                    } else {
+                        self.recent_inputs.remove(0);
+                    }
+                }
+                self.recent_inputs.push((Arc::downgrade(input_buffers), 0));
+                (false, 0)
+            }
+        };
         if large_slab_headroom == 0 {
             return None;
         }
@@ -215,7 +271,7 @@ impl StringArena {
             2
         };
         let threshold = bytes.div_ceil(density);
-        if self.copied_input_bytes >= threshold {
+        if copied_bytes >= threshold {
             return Some(self.adopt_batch(input_buffers, bytes));
         }
         self.adopt_after = Some(threshold);
@@ -232,6 +288,7 @@ impl StringArena {
         self.retained_input_bytes = self.retained_input_bytes.saturating_add(bytes);
         self.active_batch = Some((input.clone(), base));
         self.adopt_after = None;
+        self.has_external_slabs = true;
         base
     }
 
@@ -242,9 +299,9 @@ impl StringArena {
         self.adopt_after = None;
         self.slab_index = Default::default();
         self.indexed = 0;
-        self.last_input_arc = None;
-        self.copied_input_bytes = 0;
+        self.recent_inputs.clear();
         self.active_batch = None;
+        self.has_external_slabs = false;
         Arc::new(std::mem::take(&mut self.buffers))
     }
 }
@@ -262,7 +319,32 @@ pub(in super::super) fn rebase(mut view: StringView, base: u32) -> StringView {
     view
 }
 
-#[inline]
+#[inline(always)]
+pub(super) fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    debug_assert_eq!(len, b.len());
+    debug_assert!(len >= 8);
+    if a.as_ptr() == b.as_ptr() {
+        return true;
+    }
+    if len <= 16 {
+        let a0 = u64::from_ne_bytes(a[..8].try_into().unwrap());
+        let b0 = u64::from_ne_bytes(b[..8].try_into().unwrap());
+        let a1 = u64::from_ne_bytes(a[len - 8..].try_into().unwrap());
+        let b1 = u64::from_ne_bytes(b[len - 8..].try_into().unwrap());
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+    }
+    if len <= 32 {
+        let a0 = u128::from_ne_bytes(a[..16].try_into().unwrap());
+        let b0 = u128::from_ne_bytes(b[..16].try_into().unwrap());
+        let a1 = u128::from_ne_bytes(a[len - 16..].try_into().unwrap());
+        let b1 = u128::from_ne_bytes(b[len - 16..].try_into().unwrap());
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+    }
+    a == b
+}
+
+#[inline(always)]
 pub(in super::super) fn eq_stored_str_view(
     stored: StringView,
     arena: &StringArena,
@@ -279,7 +361,7 @@ pub(in super::super) fn eq_stored_str_view(
     } else {
         let a = stored_view_bytes(&stored, arena);
         let b = input.as_bytes(buffers);
-        a.as_ptr() == b.as_ptr() || a == b
+        eq_bytes_fast(a, b)
     }
 }
 
@@ -313,40 +395,80 @@ pub fn store_str_view_with_base(
     adopted_base: Option<u32>,
     arena: &mut StringArena,
 ) -> StringView {
+    store_str_view_with_base_paged(input, buffers, adopted_base, arena, 1024 * 1024)
+}
+
+#[inline]
+pub fn store_str_view_with_base_paged(
+    input: StringView,
+    buffers: &[StringBuffer],
+    adopted_base: Option<u32>,
+    arena: &mut StringArena,
+    page_bytes: usize,
+) -> StringView {
     if input.is_inline() {
         input
     } else if let Some(base) = adopted_base {
-        rebase(input, base)
+        let (src_idx, _) = input.out_of_line_loc();
+        let dst_idx = src_idx.checked_add(base).expect("too many string buffers") as usize;
+        if arena
+            .buffers
+            .get(dst_idx)
+            .is_some_and(|dst| dst.identity_key() == buffers[src_idx as usize].identity_key())
+        {
+            rebase(input, base)
+        } else {
+            store_str_bytes_paged(input.as_bytes(buffers), arena, page_bytes)
+        }
     } else {
         if let Some((active, base)) = &arena.active_batch
             && std::ptr::eq(active.as_slice(), buffers)
         {
             return rebase(input, *base);
         }
-        if arena
-            .adopt_after
-            .is_some_and(|min| arena.copied_input_bytes >= min)
-            && let Some(active) = arena.last_input_arc.as_ref().and_then(Weak::upgrade)
+        if let Some((weak, copied)) = arena.recent_inputs.last_mut()
+            && let Some(active) = weak.upgrade()
             && std::ptr::eq(active.as_slice(), buffers)
         {
-            let mut bytes = 0usize;
-            for slab in active.iter() {
-                slab.visit_allocation(&mut |_, n| bytes = bytes.saturating_add(n));
+            if arena.adopt_after.is_some_and(|min| *copied >= min) {
+                let mut bytes = 0usize;
+                for slab in active.iter() {
+                    slab.visit_allocation(&mut |_, n| bytes = bytes.saturating_add(n));
+                }
+                return rebase(input, arena.adopt_batch(&active, bytes));
             }
-            return rebase(input, arena.adopt_batch(&active, bytes));
+            *copied = copied.saturating_add(input.len as usize);
         }
-        arena.copied_input_bytes = arena.copied_input_bytes.saturating_add(input.len as usize);
-        store_str_bytes(input.as_bytes(buffers), arena)
+        store_str_bytes_paged(input.as_bytes(buffers), arena, page_bytes)
     }
 }
 
 #[inline]
 pub fn store_str_bytes(bytes: &[u8], arena: &mut StringArena) -> StringView {
+    store_str_bytes_paged(bytes, arena, 1024 * 1024)
+}
+
+#[inline]
+pub fn store_str_bytes_paged(
+    bytes: &[u8],
+    arena: &mut StringArena,
+    page_bytes: usize,
+) -> StringView {
     if bytes.len() <= StringView::INLINE_MAX {
         return StringView::new_inline(bytes);
     }
-    if !arena.tail.is_empty() && arena.tail.len().saturating_add(bytes.len()) > 1024 * 1024 {
+    if !arena.tail.is_empty() && arena.tail.len().saturating_add(bytes.len()) > page_bytes {
         arena.seal();
+    }
+    if arena.tail.is_empty() && arena.buffers.len() >= 2 {
+        arena.tail.reserve_exact(page_bytes.max(bytes.len()));
+    } else if arena.tail.len().saturating_add(bytes.len()) > arena.tail.capacity()
+        && arena.tail.capacity() >= 16 * 1024
+        && bytes.len() <= page_bytes
+    {
+        let needed = arena.tail.len().saturating_add(bytes.len());
+        let target = needed.next_multiple_of(16 * 1024).min(page_bytes);
+        arena.tail.reserve_exact(target - arena.tail.len());
     }
     let view = StringView::new_out_of_line(
         bytes,

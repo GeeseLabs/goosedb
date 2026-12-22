@@ -574,6 +574,7 @@ pub struct RowKeyStore {
     pub(in super::super) dictionaries: [Weak<FlatVector>; 2],
     pub(in super::super) pair_groups: Vec<u32>,
     pub key_cols: Vec<StoredKeyCol>,
+    pub row_store: Box<RowTupleStore>,
     pub(in super::super) key_types: Vec<DataType>,
     pub compare_order: Vec<usize>,
     pub packed: Option<packed::Packed>,
@@ -616,12 +617,18 @@ impl RowKeyStore {
     }
 
     pub fn prepare_batch_readers(&mut self, readers: &[KeyColReader<'_>], headroom: usize) {
-        for (col, reader) in self.key_cols.iter_mut().zip(readers) {
-            if let (StoredKeyCol::Bytes { arena, .. }, KeyColReader::Utf8 { buffers, .. }) =
-                (col, reader)
-            {
-                arena.prepare_shared_input(buffers, headroom);
+        if self.packed.is_some() && self.row_store.is_empty() {
+            self.row_store.clear_adopted_bases();
+            for (col, reader) in self.key_cols.iter_mut().zip(readers) {
+                if let (StoredKeyCol::Bytes { arena, .. }, KeyColReader::Utf8 { buffers, .. }) =
+                    (col, reader)
+                {
+                    arena.prepare_shared_input(buffers, headroom);
+                }
             }
+        } else {
+            self.row_store
+                .prepare_batch_readers(readers, headroom, &mut self.key_cols);
         }
     }
 }
@@ -630,10 +637,18 @@ pub struct RowMergeCtx {
     bases: Vec<u32>,
     prev_lens: Vec<usize>,
     packed: bool,
+    row_mode: bool,
+    row_var_base: u32,
+    row_var_prev_len: usize,
 }
 
 impl GroupKeyStore for RowKeyStore {
+    const TAG_SLOTS: bool = true;
+
     fn equals_input(&self, group: usize, columns: &[Vector], row: usize) -> bool {
+        if self.row_store.len() > group {
+            return self.row_store.equals_input(group, columns, row);
+        }
         self.compare_order.iter().all(|&i| {
             let (reader, pos) = KeyColReader::cell(&columns[i], row);
             self.key_cols[i].eq_reader(group, &reader, pos)
@@ -650,10 +665,12 @@ impl GroupKeyStore for RowKeyStore {
         let mut compare_order: Vec<_> = (0..key_types.len()).collect();
         compare_order.sort_by_key(|&i| matches!(key_types[i], DataType::Utf8 | DataType::Variant));
         let key_cols = key_types.iter().map(StoredKeyCol::new).collect();
+        let row_store = Box::new(RowTupleStore::new(key_types));
         Self {
             dictionaries: Default::default(),
             pair_groups: Vec::new(),
             key_cols,
+            row_store,
             key_types: key_types.clone(),
             compare_order,
             packed: None,
@@ -680,6 +697,7 @@ impl GroupKeyStore for RowKeyStore {
             })
             .sum::<usize>();
         column_bytes
+            + self.row_store.allocated_bytes(slabs)
             + self.pair_groups.capacity() * size_of::<u32>()
             + self
                 .packed
@@ -694,11 +712,17 @@ impl GroupKeyStore for RowKeyStore {
     }
 
     fn reserve(&mut self, extra: usize) {
-        for col in &mut self.key_cols {
-            col.reserve(extra);
-        }
-        if let Some(p) = &mut self.packed {
-            p.reserve(extra);
+        if self.packed.is_some()
+            || (self.row_store.is_empty() && self.static_packed_layout().is_some())
+        {
+            for col in &mut self.key_cols {
+                col.reserve(extra);
+            }
+            if let Some(p) = &mut self.packed {
+                p.reserve(extra);
+            }
+        } else {
+            self.row_store.reserve(extra);
         }
     }
 
@@ -708,6 +732,32 @@ impl GroupKeyStore for RowKeyStore {
         self_groups: usize,
         other_groups: usize,
     ) -> RowMergeCtx {
+        let use_row_mode = (self_groups > 0 && self.row_store.len() == self_groups)
+            || (other_groups > 0 && other.row_store.len() == other_groups);
+        if use_row_mode {
+            self.packed = None;
+            if self_groups > 0 && self.row_store.len() < self_groups {
+                self.row_store
+                    .backfill_from_key_cols(&mut self.key_cols, self_groups);
+            }
+            if other_groups > 0 && other.row_store.len() < other_groups {
+                other
+                    .row_store
+                    .backfill_from_key_cols(&mut other.key_cols, other_groups);
+                other.packed = None;
+            }
+            other.row_store.var_arena.seal();
+            let (row_var_base, row_var_prev_len) =
+                self.row_store.var_arena.adopt(&other.row_store.var_arena);
+            return RowMergeCtx {
+                bases: Vec::new(),
+                prev_lens: Vec::new(),
+                packed: false,
+                row_mode: true,
+                row_var_base,
+                row_var_prev_len,
+            };
+        }
         let (bases, prev_lens) = self.adopt_keys(other);
         let packed = self
             .packed
@@ -720,6 +770,9 @@ impl GroupKeyStore for RowKeyStore {
             bases,
             prev_lens,
             packed,
+            row_mode: false,
+            row_var_base: 0,
+            row_var_prev_len: 0,
         }
     }
 
@@ -728,6 +781,24 @@ impl GroupKeyStore for RowKeyStore {
         targets: &mut [AggHashTable<Self>],
         self_groups: usize,
     ) -> Vec<RowMergeCtx> {
+        if self_groups > 0 && self.row_store.len() == self_groups {
+            self.row_store.var_arena.seal();
+            return targets
+                .iter_mut()
+                .map(|p| RowMergeCtx {
+                    bases: Vec::new(),
+                    prev_lens: Vec::new(),
+                    packed: false,
+                    row_mode: true,
+                    row_var_base: p
+                        .keys
+                        .row_store
+                        .var_arena
+                        .adopt_for_split(&self.row_store.var_arena),
+                    row_var_prev_len: 0,
+                })
+                .collect();
+        }
         let packed_ref = self.packed.as_ref().filter(|p| p.len() == self_groups);
         for part in targets.iter_mut() {
             part.keys.packed = packed_ref.map(packed::Packed::empty_like);
@@ -739,12 +810,18 @@ impl GroupKeyStore for RowKeyStore {
                 bases: p.keys.adopt_keys_for_split(self),
                 prev_lens: Vec::new(),
                 packed,
+                row_mode: false,
+                row_var_base: 0,
+                row_var_prev_len: 0,
             })
             .collect()
     }
 
     #[inline]
     fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize, ctx: &RowMergeCtx) -> bool {
+        if ctx.row_mode {
+            return self.row_store.eq_stored(gid, &other.row_store, o_gid);
+        }
         if ctx.packed {
             return self
                 .packed
@@ -759,6 +836,15 @@ impl GroupKeyStore for RowKeyStore {
 
     #[inline]
     fn push_from_stored(&mut self, other: &Self, o_gid: usize, ctx: &RowMergeCtx) {
+        if ctx.row_mode {
+            self.row_store.push_from_stored(
+                &other.row_store,
+                o_gid,
+                ctx.row_var_base,
+                &mut self.key_cols,
+            );
+            return;
+        }
         for ((dst_col, src_col), &base) in self
             .key_cols
             .iter_mut()
@@ -777,15 +863,26 @@ impl GroupKeyStore for RowKeyStore {
 
     fn finish_merge(&mut self, before: usize, after: usize, _other: &Self, ctx: RowMergeCtx) {
         if after == before {
-            for (dst, prev_len) in self.key_cols.iter_mut().zip(ctx.prev_lens) {
-                if let StoredKeyCol::Bytes { arena: dst, .. } = dst {
-                    dst.rollback_adoption(prev_len);
+            if ctx.row_mode {
+                self.row_store
+                    .var_arena
+                    .rollback_adoption(ctx.row_var_prev_len);
+            } else {
+                for (dst, prev_len) in self.key_cols.iter_mut().zip(ctx.prev_lens) {
+                    if let StoredKeyCol::Bytes { arena: dst, .. } = dst {
+                        dst.rollback_adoption(prev_len);
+                    }
                 }
             }
         }
     }
 
     fn prepare_emit(&mut self) -> Vec<Arc<Vec<StringBuffer>>> {
+        if !self.row_store.is_empty() {
+            return self
+                .row_store
+                .materialize_into_key_cols(&mut self.key_cols, &self.key_types);
+        }
         let empty = Arc::new(Vec::new());
         self.key_cols
             .iter_mut()
@@ -794,6 +891,23 @@ impl GroupKeyStore for RowKeyStore {
                 _ => Arc::clone(&empty),
             })
             .collect()
+    }
+
+    fn emit_slice_direct(&mut self, total: usize) -> Option<Arc<Vec<StringBuffer>>> {
+        if self.row_store.len() == total && total > 0 {
+            Some(self.row_store.var_arena.finish())
+        } else {
+            None
+        }
+    }
+
+    fn emit_keys_direct(
+        &self,
+        start: usize,
+        len: usize,
+        backing: &Arc<Vec<StringBuffer>>,
+    ) -> Vec<Vector> {
+        self.row_store.emit_slice(start, len, backing)
     }
 
     fn emit_keys(
@@ -816,6 +930,16 @@ impl GenericAggTable {
     #[cfg(feature = "test-utils")]
     pub fn new(key_types: Vec<DataType>, specs: Arc<Vec<AggSpec>>, init_cap: usize) -> Self {
         Self::with_config(&key_types, specs, init_cap)
+    }
+
+    #[inline]
+    pub(in super::super) fn ensure_row_store(&mut self) {
+        if self.num_groups > 0 && self.keys.row_store.len() < self.num_groups {
+            self.keys
+                .row_store
+                .backfill_from_key_cols(&mut self.keys.key_cols, self.num_groups);
+            self.keys.packed = None;
+        }
     }
 
     pub(crate) fn for_set(schema: &Schema) -> Self {
@@ -843,14 +967,19 @@ impl GenericAggTable {
             .map(ResolvedKeyVec::from_vector)
             .collect();
         let readers: Vec<_> = keys.iter().map(ResolvedKeyVec::as_reader).collect();
+        if INSERT {
+            self.ensure_row_store();
+        }
+        let mask = self.slots.len() - 1;
+        let (ids, _) = Self::slot_bits(mask, 0);
         for &row in rows {
             let r = row as usize;
             let group = if INSERT {
                 Some(self.find_or_insert_row(&readers, r, hashes[r]) as usize)
             } else {
                 let slot = self.probe_slot(&readers, r, hashes[r]);
-                let gid = self.slots[slot];
-                (gid != u32::MAX).then_some(gid as usize)
+                let entry = self.slots[slot];
+                (entry != u32::MAX).then_some((entry & ids) as usize)
             };
             visit(row, group);
         }
@@ -889,15 +1018,78 @@ impl GenericAggTable {
         row: usize,
         hash: u64,
     ) -> u32 {
+        self.ensure_row_store();
         let mut slot = self.probe_slot(readers, row, hash);
-        if self.slots[slot] != u32::MAX {
-            return self.slots[slot];
+        let entry = self.slots[slot];
+        if entry != u32::MAX {
+            let mask = self.slots.len() - 1;
+            let (ids, _) = Self::slot_bits(mask, 0);
+            return entry & ids;
         }
         if self.needs_slots(1) {
             self.rehash();
             slot = self.probe_slot(readers, row, hash);
         }
         self.insert_row_at(slot, readers, row, hash)
+    }
+
+    #[inline]
+    pub(in super::super) fn find_or_insert_key_cols_row(
+        &mut self,
+        readers: &[KeyColReader<'_>],
+        row: usize,
+        hash: u64,
+    ) -> u32 {
+        let mut slot = self.probe_slot(readers, row, hash);
+        let entry = self.slots[slot];
+        if entry != u32::MAX {
+            let mask = self.slots.len() - 1;
+            let (ids, _) = Self::slot_bits(mask, 0);
+            return entry & ids;
+        }
+        if self.needs_slots(1) {
+            self.rehash();
+            slot = self.probe_slot(readers, row, hash);
+        }
+        for (col, r) in self.keys.key_cols.iter_mut().zip(readers) {
+            col.push_from_reader(r, row);
+        }
+        self.insert_group_at(slot, hash)
+    }
+
+    #[inline(always)]
+    pub(in super::super) fn find_or_insert_row_prepared(
+        &mut self,
+        prepared: &super::row_store::PreparedRowProbe<'_>,
+        row: usize,
+        hash: u64,
+    ) -> u32 {
+        let mask = self.slots.len() - 1;
+        let slot_key = Self::slot_key(hash);
+        let (ids, tag) = Self::slot_bits(mask, slot_key);
+        let mut idx = (slot_key as usize) & mask;
+        loop {
+            let entry = self.slots[idx];
+            if entry == u32::MAX {
+                break;
+            }
+            if entry & !ids == tag {
+                let gid = entry & ids;
+                if self.keys.row_store.eq_prepared(gid as usize, prepared, row) {
+                    return gid;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+        if self.needs_slots(1) {
+            self.rehash();
+            let new_mask = self.slots.len() - 1;
+            idx = (slot_key as usize) & new_mask;
+            while self.slots[idx] != u32::MAX {
+                idx = (idx + 1) & new_mask;
+            }
+        }
+        self.insert_row_at(idx, prepared.readers, row, hash)
     }
 
     #[inline]
@@ -908,9 +1100,9 @@ impl GenericAggTable {
         row: usize,
         hash: u64,
     ) -> u32 {
-        for (col, r) in self.keys.key_cols.iter_mut().zip(readers) {
-            col.push_from_reader(r, row);
-        }
+        self.keys
+            .row_store
+            .push_from_readers(readers, row, &mut self.keys.key_cols);
         self.insert_group_at(slot, hash)
     }
 
@@ -919,7 +1111,9 @@ impl GenericAggTable {
         let gid = next_group_id(&mut self.num_groups);
         self.hashes.push(hash);
         self.accs.push_group();
-        self.slots[slot] = gid;
+        let mask = self.slots.len() - 1;
+        let (_, tag) = Self::slot_bits(mask, Self::slot_key(hash));
+        self.slots[slot] = gid | tag;
         gid
     }
 
@@ -931,14 +1125,25 @@ impl GenericAggTable {
         hash: u64,
     ) -> usize {
         let mask = self.slots.len() - 1;
-        let mut idx = (Self::slot_key(hash) as usize) & mask;
+        let slot_key = Self::slot_key(hash);
+        let (ids, tag) = Self::slot_bits(mask, slot_key);
+        let mut idx = (slot_key as usize) & mask;
+        let in_row_store = self.keys.row_store.len() == self.num_groups && self.num_groups > 0;
         loop {
             let entry = self.slots[idx];
-            if entry == u32::MAX
-                || (self.hashes[entry as usize] == hash
-                    && self.row_eq_readers(entry as usize, readers, row))
-            {
+            if entry == u32::MAX {
                 return idx;
+            }
+            if entry & !ids == tag {
+                let gid = (entry & ids) as usize;
+                let matched = if in_row_store {
+                    self.keys.row_store.eq_readers(gid, readers, row)
+                } else {
+                    self.hashes[gid] == hash && self.row_eq_readers(gid, readers, row)
+                };
+                if matched {
+                    return idx;
+                }
             }
             idx = (idx + 1) & mask;
         }
