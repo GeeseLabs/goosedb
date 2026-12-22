@@ -1668,13 +1668,12 @@ fn check_unmanaged_allowlist(
 /// decoupled from active execution branches:
 /// - Infallible shrinks/resets (`hash_join/build.rs`, `sort/merge.rs`): migrate to `clear()` or
 ///   `shrink(...)`.
-/// - Unchecked grows/resizes (`ie_join.rs`, `primitives/pipeline.rs`): propagate admission errors
+/// - Unchecked grows/resizes (`primitives/pipeline.rs`): propagate admission errors
 ///   with `?` or fall back cleanly on failure.
 const DISCARDED_RESERVATION_ALLOWLIST: &[(&str, usize)] = &[
     ("crates/goose-exec/src/operators/hash_join/build.rs", 5),
-    ("crates/goose-exec/src/operators/ie_join.rs", 1),
     ("crates/goose-exec/src/operators/sort/merge.rs", 5),
-    ("crates/goose-exec/src/primitives/pipeline.rs", 5),
+    ("crates/goose-exec/src/primitives/pipeline.rs", 4),
 ];
 
 fn is_reservation_method(name: &str) -> bool {
