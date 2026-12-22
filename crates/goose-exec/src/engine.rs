@@ -85,6 +85,7 @@ use crate::operators::distinct::SetResources;
 use crate::operators::exchange::CompiledPartitioning;
 use crate::operators::hash_agg::HashAggMode;
 use crate::operators::hash_agg::rollup;
+use crate::operators::hash_join;
 use crate::operators::limit::LimitOp;
 use crate::operators::ordering::concat_batches;
 use crate::operators::sort::FinishSortParams;
@@ -752,21 +753,240 @@ fn execute_uncorrelated_single_build(
     Ok((batches, pipe_res.profile))
 }
 
+fn subquery_key_vector_has_null(vec: &goose_vector::Vector) -> bool {
+    match vec {
+        goose_vector::Vector::Flat(f) => f.nulls().is_some_and(|bm| bm.count_ones() < f.len()),
+        goose_vector::Vector::Constant(c) => c.len > 0 && c.value().is_null(),
+        goose_vector::Vector::Dictionary(d) => {
+            if d.nulls
+                .as_ref()
+                .is_some_and(|bm| bm.count_ones() < d.indices.len())
+            {
+                return true;
+            }
+            if let Some(vnulls) = d.values.nulls() {
+                for (i, &idx) in d.indices.iter().enumerate() {
+                    if d.nulls.as_ref().is_none_or(|bm| bm.is_set(i))
+                        && !vnulls.is_set(idx as usize)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+struct SubqueryFactTracker<'a> {
+    track_uncorrelated_mark_in: bool,
+    key_col_index: Option<usize>,
+    key_expr: Option<&'a Expr>,
+    key_programs: Option<crate::operators::exchange::KeyPrograms>,
+    total_rows: usize,
+    saw_null_key: bool,
+}
+
+impl<'a> SubqueryFactTracker<'a> {
+    fn new(
+        join_type: JoinType,
+        build_keys: &'a [Expr],
+        right_schema: &Arc<Schema>,
+        pool: Option<&Arc<MemoryPool>>,
+    ) -> Self {
+        let track_uncorrelated_mark_in = join_type == JoinType::LeftMarkIn && build_keys.len() == 1;
+        let key_expr = track_uncorrelated_mark_in.then(|| &build_keys[0]);
+        let key_col_index = key_expr.and_then(|e| match e {
+            Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } => right_schema.resolve_column(*id, qualifier.as_deref(), name),
+            _ => None,
+        });
+        let key_programs = key_expr.filter(|_| key_col_index.is_none()).map(|e| {
+            crate::operators::exchange::KeyPrograms::new(std::slice::from_ref(e), right_schema)
+                .with_pool(pool)
+        });
+        Self {
+            track_uncorrelated_mark_in,
+            key_col_index,
+            key_expr,
+            key_programs,
+            total_rows: 0,
+            saw_null_key: false,
+        }
+    }
+
+    fn observe_batch(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
+        let active = batch.active_rows();
+        if active == 0 {
+            return Ok(());
+        }
+        self.total_rows = self.total_rows.saturating_add(active);
+        if !self.track_uncorrelated_mark_in || self.saw_null_key {
+            return Ok(());
+        }
+        let compact = batch.compact();
+        if let Some(col_idx) = self.key_col_index {
+            if let Some(col) = compact.columns.get(col_idx)
+                && subquery_key_vector_has_null(col)
+            {
+                self.saw_null_key = true;
+            }
+        } else if let (Some(expr), Some(progs)) = (self.key_expr, &self.key_programs) {
+            let key_vec = progs.eval_one(0, expr, &compact)?;
+            if subquery_key_vector_has_null(&key_vec) {
+                self.saw_null_key = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &self,
+        global_facts: Option<crate::operators::subquery_join::MembershipFacts>,
+    ) -> Option<hash_join::spill::SubqueryGraceFacts> {
+        if !self.track_uncorrelated_mark_in {
+            return None;
+        }
+        Some(match global_facts {
+            Some(gf) => hash_join::spill::SubqueryGraceFacts {
+                build_is_empty: gf.right_is_empty,
+                build_has_null: gf.right_has_null,
+            },
+            None => hash_join::spill::SubqueryGraceFacts {
+                build_is_empty: self.total_rows == 0,
+                build_has_null: self.saw_null_key,
+            },
+        })
+    }
+}
+
+struct SpilledSubqueryBuild {
+    build_readers: Vec<Option<Box<dyn goose_vector::SpillFileReader>>>,
+    subquery_facts: Option<hash_join::spill::SubqueryGraceFacts>,
+}
+
+enum SubqueryBuildOutcome {
+    InMemory(RowVector, MemoryReservation),
+    Spilled(SpilledSubqueryBuild),
+}
+
 fn collect_subquery_build(
     build: BatchStream,
     right_schema: Arc<Schema>,
     max_rows: Option<usize>,
-    metrics: &OperatorMetrics,
+    metrics: &Arc<OperatorMetrics>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(RowVector, MemoryReservation), ExecError> {
+    match collect_subquery_build_or_spill(
+        build,
+        right_schema,
+        JoinType::LeftMark,
+        &[],
+        max_rows,
+        false,
+        None,
+        metrics,
+        ctx,
+    )? {
+        SubqueryBuildOutcome::InMemory(batch, charge) => Ok((batch, charge)),
+        SubqueryBuildOutcome::Spilled(_) => {
+            unreachable!("collect_subquery_build disables spill")
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Streams buffered and remaining subquery build batches into Grace spill partitions"
+)]
+fn spill_subquery_build_batches(
+    buffered: Vec<RowVector>,
+    remaining: Option<&BatchStream>,
+    join_type: JoinType,
+    build_keys: &[Expr],
+    right_schema: &Arc<Schema>,
+    global_facts: Option<crate::operators::subquery_join::MembershipFacts>,
+    metrics: &Arc<OperatorMetrics>,
+    spill_rt: Arc<dyn goose_vector::SpillRuntime>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<SpilledSubqueryBuild, ExecError> {
+    let buffered_bytes: usize = buffered.iter().map(RowVector::approx_memory_bytes).sum();
+    let num_parts = crate::primitives::radix_scatter::choose_level1_fanout(
+        buffered_bytes,
+        ctx.memory_pool.as_deref(),
+        ctx.config.num_drivers,
+    );
+    let part_keys = hash_join::spill::grace_partition_keys(join_type, build_keys).to_vec();
+    let writers = hash_join::spill::GracePartitionWriters::new(
+        "grace_subquery_build",
+        part_keys,
+        spill_rt,
+        Arc::clone(metrics),
+        0,
+        num_parts,
+    )
+    .with_memory_pool(ctx.memory_pool.clone())
+    .with_drivers(ctx.config.num_drivers);
+
+    let mut tracker = SubqueryFactTracker::new(
+        join_type,
+        build_keys,
+        right_schema,
+        ctx.memory_pool.as_ref(),
+    );
+    let check = || ctx.check_cancelled();
+    for batch in buffered {
+        if batch.active_rows() == 0 {
+            continue;
+        }
+        tracker.observe_batch(&batch)?;
+        writers.write_batch_checking(batch, &check)?;
+    }
+    if let Some(stream) = remaining {
+        while let Some((batch, existing_charge)) = stream.next_batch_preserving_charge(&check)? {
+            drop(existing_charge);
+            let rows = batch.active_rows();
+            if rows == 0 {
+                continue;
+            }
+            metrics.add_batches_in(1);
+            metrics.add_rows_in(rows as u64);
+            tracker.observe_batch(&batch)?;
+            writers.write_batch_checking(batch, &check)?;
+        }
+    }
+    let build_readers = writers.finish()?;
+    let subquery_facts = tracker.finish(global_facts);
+    Ok(SpilledSubqueryBuild {
+        build_readers,
+        subquery_facts,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Coordinates in-memory subquery build collection with optional Grace spill fallback"
+)]
+fn collect_subquery_build_or_spill(
+    build: BatchStream,
+    right_schema: Arc<Schema>,
+    join_type: JoinType,
+    build_keys: &[Expr],
+    max_rows: Option<usize>,
+    can_spill: bool,
+    global_facts: Option<crate::operators::subquery_join::MembershipFacts>,
+    metrics: &Arc<OperatorMetrics>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<SubqueryBuildOutcome, ExecError> {
     let mut batches = Vec::new();
     let mut charges = Vec::new();
     let mut collected = 0usize;
-    while let Some((mut batch, charge)) =
-        build.next_charged_batch_checking(ctx.memory_pool.clone(), "SubqueryJoinBuild", &|| {
-            ctx.check_cancelled()
-        })?
-    {
+    let check = || ctx.check_cancelled();
+    while let Some((mut batch, existing_charge)) = build.next_batch_preserving_charge(&check)? {
         let active = batch.active_rows();
         if active == 0 {
             continue;
@@ -784,8 +1004,47 @@ fn collect_subquery_build(
         metrics.add_batches_in(1);
         metrics.add_rows_in(rows as u64);
         collected = collected.saturating_add(rows);
-        batches.push(batch);
-        charges.push(charge);
+        let same_pool = existing_charge.as_ref().is_some_and(|c| {
+            c.pool().is_some_and(|p| {
+                ctx.memory_pool
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(p, cur))
+            })
+        });
+        let charge_res = if same_pool {
+            Ok(existing_charge.expect("checked is_some"))
+        } else {
+            drop(existing_charge);
+            charge_batch(&batch, ctx.memory_pool.clone(), "SubqueryJoinBuild", None)
+        };
+        match charge_res {
+            Ok(charge) => {
+                batches.push(batch);
+                charges.push(charge);
+            }
+            Err(err) if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                drop(charges);
+                batches.push(batch);
+                let spill_rt = Arc::clone(
+                    ctx.spill_runtime
+                        .as_ref()
+                        .expect("can_spill requires SpillRuntime"),
+                );
+                let spilled = spill_subquery_build_batches(
+                    batches,
+                    Some(&build),
+                    join_type,
+                    build_keys,
+                    &right_schema,
+                    global_facts,
+                    metrics,
+                    spill_rt,
+                    ctx,
+                )?;
+                return Ok(SubqueryBuildOutcome::Spilled(spilled));
+            }
+            Err(err) => return Err(err),
+        }
         if max_rows.is_some_and(|limit| collected >= limit) {
             break;
         }
@@ -807,16 +1066,211 @@ fn collect_subquery_build(
                 ref dtype => rows.saturating_mul(dtype.nominal_byte_width()),
             })
             .fold(0usize, usize::saturating_add);
-        concat_charge.try_grow(bytes)?;
+        if let Err(err) = concat_charge.try_grow(bytes) {
+            if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                drop(charges);
+                drop(concat_charge);
+                let spill_rt = Arc::clone(
+                    ctx.spill_runtime
+                        .as_ref()
+                        .expect("can_spill requires SpillRuntime"),
+                );
+                let spilled = spill_subquery_build_batches(
+                    batches,
+                    None,
+                    join_type,
+                    build_keys,
+                    &right_schema,
+                    global_facts,
+                    metrics,
+                    spill_rt,
+                    ctx,
+                )?;
+                return Ok(SubqueryBuildOutcome::Spilled(spilled));
+            }
+            return Err(err);
+        }
     }
-    let batch = concat_batches(right_schema, &batches, ctx.config.num_drivers)?;
-    let charge = charge_batch(
+    let batch = concat_batches(Arc::clone(&right_schema), &batches, ctx.config.num_drivers)?;
+    match charge_batch(
         &batch,
         ctx.memory_pool.clone(),
         "SubqueryJoinBuild",
         Some(&mut concat_charge),
-    )?;
-    Ok((batch, charge))
+    ) {
+        Ok(charge) => Ok(SubqueryBuildOutcome::InMemory(batch, charge)),
+        Err(err) if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+            drop(charges);
+            drop(concat_charge);
+            drop(batches);
+            let spill_rt = Arc::clone(
+                ctx.spill_runtime
+                    .as_ref()
+                    .expect("can_spill requires SpillRuntime"),
+            );
+            let spilled = spill_subquery_build_batches(
+                vec![batch],
+                None,
+                join_type,
+                build_keys,
+                &right_schema,
+                global_facts,
+                metrics,
+                spill_rt,
+                ctx,
+            )?;
+            Ok(SubqueryBuildOutcome::Spilled(spilled))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Executes spilled subquery Grace join across probe partitioning and partition probing"
+)]
+fn execute_subquery_grace_spill(
+    initial_probe: Vec<RowVector>,
+    probe: BatchStream,
+    build_readers: Vec<Option<Box<dyn goose_vector::SpillFileReader>>>,
+    subquery_facts: Option<hash_join::spill::SubqueryGraceFacts>,
+    prior_output: Option<SpillableBatchBuffer>,
+    left_schema: Arc<Schema>,
+    right_schema: Arc<Schema>,
+    output_schema: Arc<Schema>,
+    join_type: JoinType,
+    probe_keys: Vec<Expr>,
+    build_keys: Vec<Expr>,
+    null_equals_null: Vec<bool>,
+    filter: Option<Expr>,
+    output_projection: Option<(Vec<usize>, Vec<usize>)>,
+    metrics: Arc<OperatorMetrics>,
+    lp: ExecutionProfileNode,
+    rp: ExecutionProfileNode,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
+    let spill_rt = Arc::clone(
+        ctx.spill_runtime
+            .as_ref()
+            .expect("Grace subquery spill requires SpillRuntime"),
+    );
+    let probe_part_keys = hash_join::spill::grace_partition_keys(join_type, &probe_keys).to_vec();
+    let probe_writers = hash_join::spill::GracePartitionWriters::new(
+        "grace_subquery_probe",
+        probe_part_keys,
+        Arc::clone(&spill_rt),
+        Arc::clone(&metrics),
+        0,
+        build_readers.len(),
+    )
+    .with_memory_pool(ctx.memory_pool.clone())
+    .with_drivers(ctx.config.num_drivers);
+
+    let check = || ctx.check_cancelled();
+    for batch in initial_probe {
+        if batch.active_rows() == 0 {
+            continue;
+        }
+        probe_writers.write_batch_checking(batch, &check)?;
+    }
+    while let Some((batch, existing_charge)) = probe.next_batch_preserving_charge(&check)? {
+        drop(existing_charge);
+        let rows = batch.active_rows();
+        if rows == 0 {
+            continue;
+        }
+        metrics.add_batches_in(1);
+        metrics.add_rows_in(rows as u64);
+        probe_writers.write_batch_checking(batch, &check)?;
+    }
+    let probe_readers = probe_writers.finish()?;
+
+    let partitions: Vec<_> = build_readers
+        .into_iter()
+        .zip(probe_readers)
+        .filter(|(b, p)| b.is_some() || p.is_some())
+        .collect();
+    let grace = hash_join::spill::GraceSource {
+        partitions: Vec::new(),
+        join_type,
+        probe_schema: left_schema,
+        build_schema: right_schema,
+        output_schema,
+        probe_keys: probe_keys.into(),
+        build_keys: build_keys.into(),
+        null_equals_null,
+        residual_filter: filter,
+        output_projection,
+        subquery_facts,
+        metrics: Arc::clone(&metrics),
+        spill_runtime: spill_rt,
+    };
+    let part_ctx = hash_join::spill::GracePartitionContext {
+        batch_size: ctx.config.batch_size,
+        num_drivers: ctx.config.num_drivers,
+        memory_pool: ctx.memory_pool.clone(),
+        cancelled: ctx.effective_cancelled(),
+        parent_cancelled: ctx.parent_cancelled,
+        fast_paths: &ctx.config.fast_paths,
+    };
+    let mut output = prior_output.unwrap_or_else(|| {
+        SpillableBatchBuffer::new(
+            ctx.memory_pool.clone(),
+            ctx.spill_runtime.clone(),
+            Arc::clone(&metrics),
+            "SubqueryJoinOutput",
+        )
+    });
+    let mut emit = |batch: RowVector| -> exn::Result<(), ExecError> {
+        if batch.active_rows() == 0 {
+            return Ok(());
+        }
+        output.extend(vec![batch])
+    };
+    for partition in partitions {
+        let _ = grace.push_partition(partition, &part_ctx, false, &mut emit)?;
+    }
+    let result = output.finish()?;
+    Ok((
+        result,
+        ExecutionProfileNode {
+            kind: Kind::HashJoin,
+            rf_meta: RfMeta {
+                join_id: metrics.join_id,
+                ..Default::default()
+            },
+            operator: format!("{join_type} (grace-spill)"),
+            metrics: metrics.snapshot(),
+            children: vec![lp, rp],
+        },
+    ))
+}
+
+fn flush_subquery_output_for_grace(
+    output: SpillableBatchBuffer,
+    prior_batches_out: u64,
+    metrics: &Arc<OperatorMetrics>,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<SpillableBatchBuffer, ExecError> {
+    if prior_batches_out == 0 || output.is_spilling() {
+        return Ok(output);
+    }
+    // Spill already-emitted in-memory probe batches to disk before Grace partitioning so they
+    // do not pin `MemoryPool` headroom during build/probe spill writers.
+    let prior_stream = output.finish()?;
+    let mut spilled = SpillableBatchBuffer::new(
+        ctx.memory_pool.clone(),
+        ctx.spill_runtime.clone(),
+        Arc::clone(metrics),
+        "SubqueryJoinOutput",
+    )
+    .spill_output(true);
+    let check = || ctx.check_cancelled();
+    while let Some((batch, charge)) = prior_stream.next_batch_preserving_charge(&check)? {
+        drop(charge);
+        spilled.push(batch)?;
+    }
+    Ok(spilled)
 }
 
 fn execute_subquery_join(
@@ -831,6 +1285,7 @@ fn execute_subquery_join(
         on,
         null_equals_null,
         filter,
+        output_projection,
         schema,
         ..
     } = plan
@@ -847,13 +1302,72 @@ fn execute_subquery_join(
     let metrics = OperatorMetrics::new_join();
     ctx.register_flow_plan(plan, &metrics);
     let start = Instant::now();
-    let (build, build_charge) = collect_subquery_build(
+    let left_schema = Arc::new(left.schema());
+    let right_schema = Arc::new(right.schema());
+    let (probe_keys, build_keys): (Vec<Expr>, Vec<Expr>) = on.iter().cloned().unzip();
+    let global_facts = crate::planner::can_partition_uncorrelated_mark_in(
+        *join_type,
+        on,
+        filter.as_ref(),
+        null_equals_null,
+    )
+    .then(|| match right.as_ref() {
+        PhysicalPlan::ExchangeSource { exchange_id, .. } => {
+            ctx.exchange_membership_facts.get(exchange_id).copied()
+        }
+        _ => None,
+    })
+    .flatten();
+    let can_spill = !uncorrelated_single
+        && ctx.spill_runtime.is_some()
+        && hash_join::spill::can_grace_spill(
+            *join_type,
+            on,
+            filter.as_ref(),
+            &left_schema,
+            &right_schema,
+            &probe_keys,
+            &build_keys,
+        );
+
+    let (build, build_charge) = match collect_subquery_build_or_spill(
         build,
-        Arc::new(right.schema()),
+        Arc::clone(&right_schema),
+        *join_type,
+        &build_keys,
         uncorrelated_single.then_some(2),
+        can_spill,
+        global_facts,
         &metrics,
         ctx,
-    )?;
+    )? {
+        SubqueryBuildOutcome::InMemory(batch, charge) => (batch, charge),
+        SubqueryBuildOutcome::Spilled(SpilledSubqueryBuild {
+            build_readers,
+            subquery_facts,
+        }) => {
+            return execute_subquery_grace_spill(
+                Vec::new(),
+                probe,
+                build_readers,
+                subquery_facts,
+                None,
+                left_schema,
+                right_schema,
+                Arc::new(schema.clone()),
+                *join_type,
+                probe_keys,
+                build_keys,
+                null_equals_null.clone(),
+                filter.clone(),
+                output_projection.clone(),
+                metrics,
+                lp,
+                rp,
+                ctx,
+            );
+        }
+    };
     if *join_type == JoinType::Single
         && on.is_empty()
         && filter.is_none()
@@ -892,21 +1406,8 @@ fn execute_subquery_join(
             },
         ));
     }
-    let global_facts = crate::planner::can_partition_uncorrelated_mark_in(
-        *join_type,
-        on,
-        filter.as_ref(),
-        null_equals_null,
-    )
-    .then(|| match right.as_ref() {
-        PhysicalPlan::ExchangeSource { exchange_id, .. } => {
-            ctx.exchange_membership_facts.get(exchange_id).copied()
-        }
-        _ => None,
-    })
-    .flatten();
-    let join = subquery_join::SubqueryJoin::build(
-        &left.schema(),
+    let join = match subquery_join::SubqueryJoin::build(
+        &left_schema,
         &build,
         *join_type,
         on,
@@ -917,34 +1418,219 @@ fn execute_subquery_join(
         ctx.memory_pool.clone(),
         &ctx.config.fast_paths,
         global_facts,
-    )?;
+    ) {
+        Ok(join) => join,
+        Err(err)
+            if can_spill
+                && matches!(
+                    err.code,
+                    goose_ir::ErrorCode::MemoryLimitExceeded | goose_ir::ErrorCode::Overflow
+                ) =>
+        {
+            drop(build_charge);
+            let spill_rt = Arc::clone(
+                ctx.spill_runtime
+                    .as_ref()
+                    .expect("can_spill requires SpillRuntime"),
+            );
+            let SpilledSubqueryBuild {
+                build_readers,
+                subquery_facts,
+            } = spill_subquery_build_batches(
+                vec![build],
+                None,
+                *join_type,
+                &build_keys,
+                &right_schema,
+                global_facts,
+                &metrics,
+                spill_rt,
+                ctx,
+            )?;
+            return execute_subquery_grace_spill(
+                Vec::new(),
+                probe,
+                build_readers,
+                subquery_facts,
+                None,
+                left_schema,
+                right_schema,
+                Arc::new(schema.clone()),
+                *join_type,
+                probe_keys,
+                build_keys,
+                null_equals_null.clone(),
+                filter.clone(),
+                output_projection.clone(),
+                metrics,
+                lp,
+                rp,
+                ctx,
+            );
+        }
+        Err(err) => return Err(err),
+    };
     let mut output = SpillableBatchBuffer::new(
         ctx.memory_pool.clone(),
         ctx.spill_runtime.clone(),
         metrics.clone(),
         "SubqueryJoinOutput",
     );
+    let mut prior_batches_out = 0u64;
+    let mut prior_rows_out = 0u64;
     loop {
         let mut batches = Vec::new();
         let mut charges = Vec::new();
+        let mut probe_oom = false;
         for _ in 0..ctx.config.num_drivers.max(1) {
-            let Some((batch, charge)) = probe.next_charged_batch_checking(
-                ctx.memory_pool.clone(),
-                "SubqueryJoinProbe",
-                &|| ctx.check_cancelled(),
-            )?
+            let Some((batch, existing_charge)) =
+                probe.next_batch_preserving_charge(&|| ctx.check_cancelled())?
             else {
                 break;
             };
             metrics.add_batches_in(1);
             metrics.add_rows_in(batch.active_rows() as u64);
-            batches.push(batch);
-            charges.push(charge);
+            let same_pool = existing_charge.as_ref().is_some_and(|c| {
+                c.pool().is_some_and(|p| {
+                    ctx.memory_pool
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(p, cur))
+                })
+            });
+            let charge_res = if same_pool {
+                Ok(existing_charge.expect("checked is_some"))
+            } else {
+                drop(existing_charge);
+                charge_batch(&batch, ctx.memory_pool.clone(), "SubqueryJoinProbe", None)
+            };
+            match charge_res {
+                Ok(charge) => {
+                    batches.push(batch);
+                    charges.push(charge);
+                }
+                Err(err) if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                    batches.push(batch);
+                    probe_oom = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if probe_oom {
+            drop(charges);
+            drop(join);
+            drop(build_charge);
+            let prior_output =
+                flush_subquery_output_for_grace(output, prior_batches_out, &metrics, ctx)?;
+            if prior_batches_out > 0 {
+                metrics.add_batches_out(prior_batches_out);
+                metrics.add_rows_out(prior_rows_out);
+            }
+            let spill_rt = Arc::clone(
+                ctx.spill_runtime
+                    .as_ref()
+                    .expect("can_spill requires SpillRuntime"),
+            );
+            let SpilledSubqueryBuild {
+                build_readers,
+                subquery_facts,
+            } = spill_subquery_build_batches(
+                vec![build],
+                None,
+                *join_type,
+                &build_keys,
+                &right_schema,
+                global_facts,
+                &metrics,
+                spill_rt,
+                ctx,
+            )?;
+            return execute_subquery_grace_spill(
+                batches,
+                probe,
+                build_readers,
+                subquery_facts,
+                Some(prior_output),
+                left_schema,
+                right_schema,
+                Arc::new(schema.clone()),
+                *join_type,
+                probe_keys,
+                build_keys,
+                null_equals_null.clone(),
+                filter.clone(),
+                output_projection.clone(),
+                metrics,
+                lp,
+                rp,
+                ctx,
+            );
         }
         if batches.is_empty() {
             break;
         }
-        output.extend(join.probe(&batches)?)?;
+        match join.probe(&batches) {
+            Ok(out) => {
+                for b in &out {
+                    if b.active_rows() > 0 {
+                        prior_batches_out += 1;
+                        prior_rows_out += b.active_rows() as u64;
+                    }
+                }
+                output.extend(out)?;
+            }
+            Err(err) if can_spill && err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                drop(charges);
+                drop(join);
+                drop(build_charge);
+                let prior_output =
+                    flush_subquery_output_for_grace(output, prior_batches_out, &metrics, ctx)?;
+                if prior_batches_out > 0 {
+                    metrics.add_batches_out(prior_batches_out);
+                    metrics.add_rows_out(prior_rows_out);
+                }
+                let spill_rt = Arc::clone(
+                    ctx.spill_runtime
+                        .as_ref()
+                        .expect("can_spill requires SpillRuntime"),
+                );
+                let SpilledSubqueryBuild {
+                    build_readers,
+                    subquery_facts,
+                } = spill_subquery_build_batches(
+                    vec![build],
+                    None,
+                    *join_type,
+                    &build_keys,
+                    &right_schema,
+                    global_facts,
+                    &metrics,
+                    spill_rt,
+                    ctx,
+                )?;
+                return execute_subquery_grace_spill(
+                    batches,
+                    probe,
+                    build_readers,
+                    subquery_facts,
+                    Some(prior_output),
+                    left_schema,
+                    right_schema,
+                    Arc::new(schema.clone()),
+                    *join_type,
+                    probe_keys,
+                    build_keys,
+                    null_equals_null.clone(),
+                    filter.clone(),
+                    output_projection.clone(),
+                    metrics,
+                    lp,
+                    rp,
+                    ctx,
+                );
+            }
+            Err(err) => return Err(err),
+        }
     }
     let result = output.finish()?;
     metrics.add_batches_out(result.num_batches() as u64);

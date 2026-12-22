@@ -117,6 +117,7 @@ pub(super) fn decompose_for_sink<'plan>(
         }
         if ctx.config.fast_paths.enabled(FastPath::JoinNotInFused)
             && let Some(spec) = crate::engine::not_in::Spec::new(plan)
+            && spec.admitted(ctx)
         {
             // Collect the membership subtree before an enclosing LIMIT can stop
             // reading it: the historical mark evaluates the whole probe input.

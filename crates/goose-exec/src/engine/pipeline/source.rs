@@ -1190,7 +1190,24 @@ pub fn build_scan_source(
     let ts = ctx.catalog.get(&spec.table_name).ok_or_else(|| {
         ExecError::table_not_found(format!("Table '{}' not found in catalog", spec.table_name))
     })?;
-    let effective_proj = if ts.supports_unprojected_filters() {
+    // Only the committed exchange domain and static predicates are shared
+    // across shards. Keep them together for scan sizing and ownership.
+    runtime_filters.sort_by_key(|rf| rf.producer_join_id != Some(0));
+    let shared_count = runtime_filters.partition_point(|rf| rf.producer_join_id == Some(0));
+    let active_work_lease = ctx
+        .stage_split_policy
+        .as_ref()
+        .and_then(|p| p.work_lease.as_ref())
+        .filter(|l| !l.is_static)
+        .filter(|_| ctx.worker_shard.is_some_and(|(_, width)| width > 1));
+    // Dynamic Morsels work-leasing with worker-local runtime filters may replan
+    // boundary-shifted subdivisions under shared filters and apply local RFs in
+    // `StreamStep::RuntimeFilter`. Keep elided-join key columns in the scan
+    // output so stream-level exact RFs can resolve them before `ElidedJoinProject`.
+    let preserve_elided_rf_cols = active_work_lease
+        .is_some_and(|l| l.unit_kind == WorkLeaseUnitKind::Morsels)
+        && runtime_filters.len() > shared_count;
+    let effective_proj = if ts.supports_unprojected_filters() && !preserve_elided_rf_cols {
         fold_elided_join_projections(spec, steps)?
     } else {
         spec.projection.clone()
@@ -1234,10 +1251,6 @@ pub fn build_scan_source(
             })
         })
         .collect();
-    // Only the committed exchange domain and static predicates are shared
-    // across shards. Keep them together for scan sizing and ownership.
-    runtime_filters.sort_by_key(|rf| rf.producer_join_id != Some(0));
-    let shared_count = runtime_filters.partition_point(|rf| rf.producer_join_id == Some(0));
     let shared_filters = &runtime_filters[..shared_count];
     let (morsel_size, target_drivers) = match &ctx.stage_split_policy {
         Some(policy) => (
@@ -1255,12 +1268,6 @@ pub fn build_scan_source(
             ctx.config.num_drivers.max(1),
         ),
     };
-    let active_work_lease = ctx
-        .stage_split_policy
-        .as_ref()
-        .and_then(|p| p.work_lease.as_ref())
-        .filter(|l| !l.is_static)
-        .filter(|_| ctx.worker_shard.is_some_and(|(_, width)| width > 1));
 
     let mut name = format!("MorselScanExec ({})", spec.table_name);
     if !runtime_filters.is_empty() {
@@ -1390,9 +1397,26 @@ pub fn build_scan_source(
                                 target_drivers,
                             )
                             .map_err(ExecError::from_io)?;
-                        // Group pruned morsels by storage-group key (excluding `locality_offset`)
-                        // so re-subdivided sub-morsels of a surviving row group stay together
-                        // inside that group's leased unit with zero silent drops.
+                        // Keep lease-slot ownership 100% consistent across workers whether or not
+                        // a worker applies local runtime filters (e.g. when a peer spilled or
+                        // skipped its local RF):
+                        // - For an un-subdivided storage group (1 lease slot), all surviving pruned
+                        //   sub-morsels of that group belong exclusively to that slot.
+                        // - For a subdivided storage group (K > 1 lease slots), never collapse all
+                        //   subdivisions onto the group's first lease slot:
+                        //     * If RF pruned the entire group, every slot gets empty.
+                        //     * If RF preserved exact 1-to-1 `(locality_offset, estimated_rows)`
+                        //       subdivisions, map each slot to its own matching subdivision.
+                        //     * If RF changed subdivision count/boundaries, fall back for those
+                        //       slots to the shared-filter plan (identical spans across workers)
+                        //       and apply worker-local RFs in `StreamStep::RuntimeFilter`.
+                        let subdivision_span = |m: &IoMorsel| -> (u64, usize) {
+                            let offset = match m {
+                                IoMorsel::Custom(c) => c.locality_offset(),
+                                IoMorsel::Memory(mem) => mem.offset as u64,
+                            };
+                            (offset, m.estimated_rows())
+                        };
                         let can_group_map = shared_inv.len() == total
                             && shared_inv
                                 .iter()
@@ -1401,6 +1425,13 @@ pub fn build_scan_source(
                                 .iter()
                                 .all(|m| crate::engine::affinity::key(m, false).is_some());
                         let mapped = if can_group_map {
+                            let mut shared_group_slots: std::collections::HashMap<u64, Vec<usize>> =
+                                std::collections::HashMap::new();
+                            for (idx, sm) in shared_inv.iter().enumerate() {
+                                let k = crate::engine::affinity::key(sm, false)
+                                    .expect("checked is_some");
+                                shared_group_slots.entry(k).or_default().push(idx);
+                            }
                             let mut by_group: std::collections::HashMap<u64, Vec<IoMorsel>> =
                                 std::collections::HashMap::new();
                             for m in pruned {
@@ -1409,13 +1440,91 @@ pub fn build_scan_source(
                                 by_group.entry(k).or_default().push(m);
                             }
                             let mut grouped: Vec<Vec<IoMorsel>> =
-                                Vec::with_capacity(shared_inv.len());
-                            for sm in &shared_inv {
-                                let k = crate::engine::affinity::key(sm, false)
-                                    .expect("checked is_some");
-                                grouped.push(by_group.remove(&k).unwrap_or_default());
+                                (0..total).map(|_| Vec::new()).collect();
+                            let mut replan_slots: Vec<usize> = Vec::new();
+                            for (k, slot_indices) in &shared_group_slots {
+                                let pruned_group = by_group.remove(k).unwrap_or_default();
+                                if slot_indices.len() == 1 {
+                                    grouped[slot_indices[0]] = pruned_group;
+                                } else if pruned_group.is_empty() {
+                                    // Whole subdivided row group pruned by RF: all K slots stay
+                                    // empty.
+                                } else if pruned_group.len() == slot_indices.len() {
+                                    let mut by_span: std::collections::HashMap<
+                                        (u64, usize),
+                                        IoMorsel,
+                                    > = std::collections::HashMap::with_capacity(
+                                        pruned_group.len(),
+                                    );
+                                    let mut unique_spans = true;
+                                    for m in pruned_group {
+                                        if by_span.insert(subdivision_span(&m), m).is_some() {
+                                            unique_spans = false;
+                                            break;
+                                        }
+                                    }
+                                    let exact_subdivisions = unique_spans
+                                        && slot_indices.iter().all(|&slot_idx| {
+                                            by_span.contains_key(&subdivision_span(
+                                                &shared_inv[slot_idx],
+                                            ))
+                                        });
+                                    if exact_subdivisions {
+                                        for &slot_idx in slot_indices {
+                                            let span = subdivision_span(&shared_inv[slot_idx]);
+                                            grouped[slot_idx].push(
+                                                by_span
+                                                    .remove(&span)
+                                                    .expect("checked contains_key"),
+                                            );
+                                        }
+                                    } else {
+                                        replan_slots.extend_from_slice(slot_indices);
+                                    }
+                                } else {
+                                    replan_slots.extend_from_slice(slot_indices);
+                                }
                             }
-                            by_group.is_empty().then_some(grouped)
+                            if !by_group.is_empty() {
+                                None
+                            } else if replan_slots.is_empty() {
+                                Some(grouped)
+                            } else {
+                                let (fallback, _) = ts
+                                    .plan_morsels_for_drivers(
+                                        projection,
+                                        &spec.filters,
+                                        shared_filters,
+                                        morsel_size,
+                                        target_drivers,
+                                    )
+                                    .map_err(ExecError::from_io)?;
+                                let fallback_matches = fallback.len() == total
+                                    && replan_slots.iter().all(|&slot_idx| {
+                                        crate::engine::affinity::key(&fallback[slot_idx], false)
+                                            == crate::engine::affinity::key(
+                                                &shared_inv[slot_idx],
+                                                false,
+                                            )
+                                            && subdivision_span(&fallback[slot_idx])
+                                                == subdivision_span(&shared_inv[slot_idx])
+                                    });
+                                if fallback_matches {
+                                    let mut fallback_opts: Vec<Option<IoMorsel>> =
+                                        fallback.into_iter().map(Some).collect();
+                                    for slot_idx in replan_slots {
+                                        if let Some(m) = fallback_opts[slot_idx].take() {
+                                            grouped[slot_idx].push(m);
+                                        }
+                                    }
+                                    if runtime_filters.len() > shared_count {
+                                        needs_stream_rf = true;
+                                    }
+                                    Some(grouped)
+                                } else {
+                                    None
+                                }
+                            }
                         } else {
                             None
                         };

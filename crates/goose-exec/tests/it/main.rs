@@ -28,6 +28,7 @@ mod memory_pool;
 mod operators_and_rf;
 mod parallel_sink;
 mod pull_shuffle;
+mod r5_02_and_subquery_spill;
 #[path = "../common/rows.rs"]
 mod rows;
 mod scale_components;
