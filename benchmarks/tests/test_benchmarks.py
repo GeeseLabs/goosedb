@@ -81,6 +81,7 @@ from benchmarks.runners.single_node import (
     aggregate_cold_samples,
     build_local_goosefile,
     compute_flock_overhead_pct,
+    convert_directory_to_goose,
 )
 from benchmarks.verify.oracle import (
     has_top_level_order_by,
@@ -681,6 +682,86 @@ class TestPublicBenchmarks(unittest.TestCase):
                 "observability_metrics_present",
             },
         )
+
+    def test_clickbench_oracle_temporal_and_limit_ties_and_p4_copy(self) -> None:
+        import datetime as dt
+
+        # ISO timestamp/date string matches Python datetime/date objects.
+        self.assertTrue(values_equal("2013-07-01T20:01:09", dt.datetime(2013, 7, 1, 20, 1, 9)))
+        self.assertTrue(values_equal("2013-07-01 20:01:09", dt.datetime(2013, 7, 1, 20, 1, 9)))
+        self.assertTrue(values_equal("2013-07-01", dt.date(2013, 7, 1)))
+        self.assertFalse(values_equal("2013-07-01T20:01:10", dt.datetime(2013, 7, 1, 20, 1, 9)))
+
+        # ClickBench Q21 boundary tie on count passes; interior mismatch or sort-key mismatch fails.
+        q21_sql = "SELECT SearchPhrase, MIN(URL), COUNT(*) AS c FROM hits GROUP BY SearchPhrase ORDER BY c DESC LIMIT 3"
+        exp_q21 = [["alpha", "u1", 50], ["beta", "u2", 20], ["gamma", "u3", 10]]
+        act_q21_tie = [["alpha", "u1", 50], ["beta", "u2", 20], ["delta", "u4", 10]]
+        self.assertEqual(
+            verify_query_results("Q21", q21_sql, exp_q21, act_q21_tie, suite="clickbench"),
+            "exact_clickbench_limit_tie",
+        )
+        act_q21_bad_interior = [["alpha", "u1", 50], ["WRONG", "u2", 20], ["delta", "u4", 10]]
+        with self.assertRaises(ValueError):
+            verify_query_results("Q21", q21_sql, exp_q21, act_q21_bad_interior, suite="clickbench")
+        act_q21_bad_key = [["alpha", "u1", 50], ["beta", "u2", 20], ["delta", "u4", 9]]
+        with self.assertRaises(ValueError):
+            verify_query_results("Q21", q21_sql, exp_q21, act_q21_bad_key, suite="clickbench")
+
+        # ClickBench Q38 OFFSET boundary tie passes on matching PageViews, rejects wrong counts.
+        q38_sql = "SELECT URL, COUNT(*) AS PageViews FROM hits GROUP BY URL ORDER BY PageViews DESC LIMIT 2 OFFSET 1000"
+        self.assertEqual(
+            verify_query_results("Q38", q38_sql, [["u1", 1], ["u2", 1]], [["u9", 1], ["u8", 1]], suite="clickbench"),
+            "exact_clickbench_limit_tie",
+        )
+        with self.assertRaises(ValueError):
+            verify_query_results("Q38", q38_sql, [["u1", 1], ["u2", 1]], [["u9", 2], ["u8", 1]], suite="clickbench")
+
+        # ClickBench Q17 unordered LIMIT and Q24 non-projected ORDER BY LIMIT.
+        q17_sql = "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase LIMIT 2"
+        self.assertEqual(
+            verify_query_results("Q17", q17_sql, [[1, "a", 3], [2, "b", 1]], [[9, "z", 5], [8, "y", 2]], suite="clickbench"),
+            "exact_clickbench_unordered_limit",
+        )
+        with self.assertRaises(ValueError):
+            verify_query_results("Q17", q17_sql, [[1, "a", 3]], [[9, "z", 0]], suite="clickbench")
+
+        q24_sql = "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime LIMIT 2"
+        self.assertEqual(
+            verify_query_results("Q24", q24_sql, [["a"], ["b"]], [["x"], ["y"]], suite="clickbench"),
+            "exact_clickbench_limit_tie",
+        )
+        with self.assertRaises(ValueError):
+            verify_query_results("Q24", q24_sql, [["a"]], [[""]], suite="clickbench")
+
+        # P4 COPY TO .goose must omit unsupported TABLE option.
+        executed_sql: list[str] = []
+
+        class _FakeCur:
+            def fetchall(self) -> list[list[object]]:
+                return []
+
+        class _FakeDB:
+            def sql(self, q: str) -> _FakeCur:
+                executed_sql.append(q)
+                import re as _re
+
+                m = _re.search(r"TO '([^']+)'", q)
+                assert m is not None
+                Path(m.group(1)).write_bytes(b"GOOSEv3")
+                return _FakeCur()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pq_dir = Path(tmp) / "pq"
+            gs_dir = Path(tmp) / "gs"
+            sc_dir = Path(tmp) / "scratch"
+            pq_dir.mkdir()
+            (pq_dir / "hits.parquet").write_bytes(b"PAR1")
+            with mock.patch("benchmarks.runners.single_node.open_engine_session", return_value=_FakeDB()):
+                conv = convert_directory_to_goose(pq_dir, gs_dir, sc_dir, suite="clickbench")
+            self.assertEqual(len(executed_sql), 1)
+            self.assertIn("FORMAT GOOSE, OVERWRITE true", executed_sql[0])
+            self.assertNotIn("TABLE ", executed_sql[0])
+            self.assertIn("hits", conv["tables"])
 
 
 if __name__ == "__main__":
