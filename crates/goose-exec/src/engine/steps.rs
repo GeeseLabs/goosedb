@@ -153,6 +153,7 @@ pub enum StreamStep {
         op: ProjectOp,
         name: String,
     },
+    FusedFilterProject(Box<crate::primitives::fused_filter_project::FusedFilterProjectOp>),
     HashJoinProbe {
         table: Arc<HashJoinTable>,
         probe_keys: JoinKeys,
@@ -199,6 +200,7 @@ impl StreamStep {
             Self::UnionSemiFilter { metrics, .. } => ("UnionSemiFilter", metrics),
             Self::Filter { op, .. } => ("Filter", &op.metrics),
             Self::Project { op, .. } => ("Project", &op.metrics),
+            Self::FusedFilterProject(op) => ("FusedFilterProject", op.metrics()),
             Self::HashJoinProbe { table, .. } => ("HashJoinProbe", &table.metrics),
             Self::NotIn(join) => ("NotIn", &join.metrics),
             Self::SetOpDedup(op) => ("SetOpDedup", &op.join_metrics),
@@ -680,6 +682,10 @@ pub(super) fn apply_steps_and_feed_with_fanout(
             StreamStep::Project { op, .. } => {
                 batch = op.process(batch)?;
             }
+            StreamStep::FusedFilterProject(op) => match op.process(batch)? {
+                Some(b) => batch = b,
+                None => return Ok(()),
+            },
             StreamStep::HashJoinProbe {
                 table,
                 probe_keys,
@@ -1139,6 +1145,7 @@ pub(super) fn step_profile_node(
             metrics: op.metrics.snapshot(),
             children: vec![child],
         },
+        StreamStep::FusedFilterProject(op) => op.profile_node(child),
         StreamStep::RowNumbers { metrics, .. } => ExecutionProfileNode {
             kind: Kind::Window,
             rf_meta: Default::default(),
