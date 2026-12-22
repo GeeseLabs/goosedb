@@ -27,6 +27,7 @@ mod heterogeneous_workers;
 mod memory_pool;
 mod operators_and_rf;
 mod parallel_sink;
+mod perf_fix_1;
 mod pull_shuffle;
 mod r5_02_and_subquery_spill;
 #[path = "../common/rows.rs"]

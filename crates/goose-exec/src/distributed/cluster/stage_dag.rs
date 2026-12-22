@@ -1769,34 +1769,61 @@ impl StageDag {
                         env.worker_addrs.len(),
                     )
                     .min(env.replication_budget());
-                    let small = limit > 0
-                        && env
-                            .stages
-                            .completed_exchanges
-                            .lock()
-                            .get(&eid)
-                            .is_some_and(|ce| {
-                                let build_est = ce
-                                    .total_bytes
-                                    .saturating_add(ce.total_rows.saturating_mul(20));
-                                let probe_bytes =
-                                    crate::planner::cardinality::estimated_filter_rows(
-                                        &plan,
-                                        env.stages.catalog,
-                                    )
-                                    .map(|rows| {
-                                        (rows * plan.schema().nominal_row_bytes() as f64).ceil()
-                                            as u64
-                                    });
-                                build_est <= limit
-                                    && aqe_broadcast_worthwhile(
-                                        ce.total_bytes,
-                                        build_est,
-                                        limit,
-                                        env.worker_addrs.len(),
-                                        probe_bytes,
-                                    )
+                    let small = if limit > 0 {
+                        let completed = env.stages.completed_exchanges.lock();
+                        completed.get(&eid).is_some_and(|ce| {
+                            let build_est = ce
+                                .total_bytes
+                                .saturating_add(ce.total_rows.saturating_mul(20));
+                            let probe_bytes = crate::planner::cardinality::estimated_filter_rows(
+                                &plan,
+                                env.stages.catalog,
+                            )
+                            .map(|rows| {
+                                (rows * plan.schema().nominal_row_bytes() as f64).ceil() as u64
+                            })
+                            .or_else(|| {
+                                let exchange_info: HashMap<
+                                    u64,
+                                    (StageMemoryEstimate, Partitioning),
+                                > = completed
+                                    .iter()
+                                    .map(|(&id, stats)| {
+                                        (
+                                            id,
+                                            (
+                                                StageMemoryEstimate {
+                                                    stateful_bytes_per_worker: 0,
+                                                    output_rows: Some(stats.total_rows as f64),
+                                                    output_bytes: Some(stats.total_bytes),
+                                                    has_stateful_op: false,
+                                                    low_confidence: false,
+                                                },
+                                                Partitioning::Single,
+                                            ),
+                                        )
+                                    })
+                                    .collect();
+                                estimate_plan_memory(
+                                    &plan,
+                                    env.worker_addrs.len(),
+                                    env.stages.catalog,
+                                    &exchange_info,
+                                )
+                                .output_bytes
                             });
+                            build_est <= limit
+                                && aqe_broadcast_worthwhile(
+                                    ce.total_bytes,
+                                    build_est,
+                                    limit,
+                                    env.worker_addrs.len(),
+                                    probe_bytes,
+                                )
+                        })
+                    } else {
+                        false
+                    };
                     if small {
                         super::aqe::promote_exchange_to_broadcast(eid, env)?;
                         env.stages.replicated.lock().insert(eid);

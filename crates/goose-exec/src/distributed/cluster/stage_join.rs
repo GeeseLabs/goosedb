@@ -284,6 +284,245 @@ fn plan_has_single_or_ordered(plan: &P) -> bool {
     found
 }
 
+fn is_unique_on_keys(
+    plan: &P,
+    keys: &[Expr],
+    null_equals_null: &[bool],
+    catalog: &std::collections::HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
+) -> bool {
+    if keys.is_empty() {
+        return false;
+    }
+    match plan {
+        P::Filter { input, .. }
+        | P::Exchange { input, .. }
+        | P::Sort { input, .. }
+        | P::Limit { input, .. }
+        | P::TopN { input, .. }
+        | P::OrderedProducer { input } => is_unique_on_keys(input, keys, null_equals_null, catalog),
+        P::Project {
+            input,
+            schema,
+            exprs,
+        } => {
+            let mut mapped = Vec::with_capacity(keys.len());
+            for key in keys {
+                let Some(name) = crate::planner::cardinality::bare(key) else {
+                    return false;
+                };
+                let Some(idx) = schema.index_of(name) else {
+                    return false;
+                };
+                let Some(expr) = exprs.get(idx) else {
+                    return false;
+                };
+                if crate::planner::cardinality::bare(expr).is_none() {
+                    return false;
+                }
+                mapped.push(expr.clone());
+            }
+            is_unique_on_keys(input, &mapped, null_equals_null, catalog)
+        }
+        P::HashAgg {
+            group_exprs,
+            default_groups,
+            mode:
+                crate::operators::hash_agg::HashAggMode::Single
+                | crate::operators::hash_agg::HashAggMode::Final,
+            schema,
+            ..
+        } => {
+            if !default_groups.is_empty() {
+                return false;
+            }
+            if group_exprs.is_empty() {
+                return true;
+            }
+            let key_names: Vec<&str> = keys
+                .iter()
+                .filter_map(crate::planner::cardinality::bare)
+                .collect();
+            if key_names.len() != keys.len() {
+                return false;
+            }
+            (0..group_exprs.len()).all(|idx| {
+                schema
+                    .fields
+                    .get(idx)
+                    .is_some_and(|f| key_names.contains(&f.name.as_str()))
+            })
+        }
+        P::Scan { spec } => {
+            if keys.len() != 1 || null_equals_null.first().copied().unwrap_or(false) {
+                return false;
+            }
+            let Some(col_name) = crate::planner::cardinality::bare(&keys[0]) else {
+                return false;
+            };
+            let Some(table) = catalog.get(&spec.table_name) else {
+                return false;
+            };
+            let Some(rows) = table
+                .row_count_upper_bound()
+                .or_else(|| table.estimated_row_count()?.upper_bound())
+            else {
+                return false;
+            };
+            let Some(goose_ir::stats::Estimate::Exact { value: ndv, .. }) =
+                table.distinct_estimate(col_name)
+            else {
+                return false;
+            };
+            rows > 0 && ndv >= rows
+        }
+        P::HashJoin {
+            left,
+            right,
+            join_type,
+            on,
+            null_equals_null: inner_null_eq,
+            ..
+        } => {
+            let ls = left.schema();
+            let rs = right.schema();
+            let all_in_left = keys.iter().all(|k| {
+                crate::planner::cardinality::bare(k).is_some_and(|n| ls.index_of(n).is_some())
+            });
+            let all_in_right = keys.iter().all(|k| {
+                crate::planner::cardinality::bare(k).is_some_and(|n| rs.index_of(n).is_some())
+            });
+            match join_type {
+                JoinType::LeftSemi | JoinType::LeftAnti if all_in_left => {
+                    is_unique_on_keys(left, keys, null_equals_null, catalog)
+                }
+                JoinType::RightSemi if all_in_right => {
+                    is_unique_on_keys(right, keys, null_equals_null, catalog)
+                }
+                JoinType::Inner | JoinType::Left if all_in_left => {
+                    let right_on: Vec<Expr> = on.iter().map(|(_, rk)| rk.clone()).collect();
+                    is_unique_on_keys(right, &right_on, inner_null_eq, catalog)
+                        && is_unique_on_keys(left, keys, null_equals_null, catalog)
+                }
+                JoinType::Right if all_in_right => {
+                    let left_on: Vec<Expr> = on.iter().map(|(lk, _)| lk.clone()).collect();
+                    is_unique_on_keys(left, &left_on, inner_null_eq, catalog)
+                        && is_unique_on_keys(right, keys, null_equals_null, catalog)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Sound recursive worst-case output row bound for low-confidence Broadcast safety checks.
+///
+/// Unlike single-side `plan_base_rows`, this accounts for both sides and potential many-to-many
+/// fanout of `HashJoin` subtrees unless uniqueness is proven on the opposite equi-join keys.
+/// Returns `None` (fail closed) for operators without a reliable upper bound.
+fn worst_case_rows(
+    plan: &P,
+    catalog: &std::collections::HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
+) -> Option<u64> {
+    match plan {
+        P::Scan { spec } => {
+            let table = catalog.get(&spec.table_name)?;
+            table
+                .row_count_upper_bound()
+                .or_else(|| table.estimated_row_count()?.upper_bound())
+        }
+        P::Values { rows, .. } => Some(rows.len() as u64),
+        P::EmptyRelation {
+            produce_one_row, ..
+        } => Some(u64::from(*produce_one_row)),
+        P::Filter { input, .. }
+        | P::Project { input, .. }
+        | P::Exchange { input, .. }
+        | P::Sort { input, .. }
+        | P::Distinct { input, .. }
+        | P::OrderedProducer { input }
+        | P::Window { input, .. } => worst_case_rows(input, catalog),
+        P::Limit { input, fetch, .. } => {
+            let base = worst_case_rows(input, catalog)?;
+            Some(fetch.map_or(base, |f| base.min(f as u64)))
+        }
+        P::TopN { input, fetch, .. } => Some(worst_case_rows(input, catalog)?.min(*fetch as u64)),
+        P::HashAgg {
+            input,
+            group_exprs,
+            default_groups,
+            ..
+        } => {
+            let defaults = default_groups.len() as u64;
+            if group_exprs.is_empty() {
+                Some(defaults.max(1))
+            } else {
+                Some(worst_case_rows(input, catalog)?.max(defaults))
+            }
+        }
+        P::Union { inputs, .. } if !inputs.is_empty() => {
+            inputs.iter().try_fold(0u64, |acc, input| {
+                Some(acc.saturating_add(worst_case_rows(input, catalog)?))
+            })
+        }
+        P::HashJoin {
+            left,
+            right,
+            join_type,
+            on,
+            null_equals_null,
+            ..
+        } => match join_type {
+            JoinType::LeftSemi
+            | JoinType::LeftAnti
+            | JoinType::LeftMark
+            | JoinType::LeftMarkIn
+            | JoinType::Single => worst_case_rows(left, catalog),
+            JoinType::RightSemi => worst_case_rows(right, catalog),
+            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {
+                let l = worst_case_rows(left, catalog)?;
+                let r = worst_case_rows(right, catalog)?;
+                let left_keys: Vec<Expr> = on.iter().map(|(lk, _)| lk.clone()).collect();
+                let right_keys: Vec<Expr> = on.iter().map(|(_, rk)| rk.clone()).collect();
+                let left_unique = is_unique_on_keys(left, &left_keys, null_equals_null, catalog);
+                let right_unique = is_unique_on_keys(right, &right_keys, null_equals_null, catalog);
+                let bound = match (left_unique, right_unique) {
+                    (true, true) => match join_type {
+                        JoinType::Inner => l.min(r),
+                        JoinType::Left => l,
+                        JoinType::Right => r,
+                        JoinType::Full => l.saturating_add(r),
+                        _ => unreachable!(),
+                    },
+                    (false, true) => match join_type {
+                        JoinType::Inner | JoinType::Left => l,
+                        JoinType::Right | JoinType::Full => l.saturating_add(r),
+                        _ => unreachable!(),
+                    },
+                    (true, false) => match join_type {
+                        JoinType::Inner | JoinType::Right => r,
+                        JoinType::Left | JoinType::Full => l.saturating_add(r),
+                        _ => unreachable!(),
+                    },
+                    (false, false) => {
+                        let prod = l.saturating_mul(r);
+                        match join_type {
+                            JoinType::Inner => prod,
+                            JoinType::Left => prod.max(l),
+                            JoinType::Right => prod.max(r),
+                            JoinType::Full => prod.saturating_add(l).saturating_add(r),
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                Some(bound)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn is_low_confidence_broadcast_build(
     build_input: &P,
     broadcast_limit: u64,
@@ -299,18 +538,24 @@ fn is_low_confidence_broadcast_build(
         catalog,
         &std::collections::HashMap::new(),
     );
-    if est.low_confidence || est.output_bytes.is_none_or(|b| b > broadcast_limit) {
+    let Some(est_bytes) = est.output_bytes else {
+        return true;
+    };
+    if est_bytes > broadcast_limit {
         return true;
     }
-    if crate::planner::cardinality::plan_has_filter_or_reduction(build_input) {
+    if est.low_confidence || crate::planner::cardinality::plan_has_filter_or_reduction(build_input)
+    {
         let row_bytes = build_input.schema().nominal_row_bytes().max(1) as u64;
-        let base_bytes = crate::planner::cardinality::plan_base_rows(build_input, catalog)
-            .map(|r| r.saturating_mul(row_bytes));
-        if base_bytes.is_none_or(|b| b > broadcast_limit) {
+        let max_bytes = worst_case_rows(build_input, catalog).map(|r| r.saturating_mul(row_bytes));
+        if max_bytes.is_none_or(|b| b > broadcast_limit) {
             return true;
         }
     }
-    false
+    // `estimate_plan_memory` marks every `HashJoin` subtree low-confidence even when both its
+    // worst-case output and estimated output are small (e.g. `supplier JOIN nation`, `customer
+    // JOIN nation`). Keep small join subtrees as direct Broadcast only when both bounds hold.
+    est.low_confidence && est_bytes > broadcast_limit / 4
 }
 
 fn compatible_hash_fallback_keys(
@@ -632,25 +877,25 @@ pub(super) fn join_edge(
             return Some(edge);
         }
     }
-    // Symmetric left-side runtime broadcast promotion for `Right`, `RightSemi`, and left-smaller
-    // `Inner` joins when both inputs are hash exchanges.
+    // Symmetric left-side runtime broadcast promotion for `Right`, `RightSemi`, and `Inner`
+    // joins when both inputs are hash exchanges and the left side is estimated smaller and within
+    // the broadcast limit. Never cut a larger left side before a smaller right side (e.g. Q04
+    // `lineitem RIGHT SEMI orders`), which would skip cross-stage RF pushdown from the right.
     if lh && rh && left_can_broadcast {
         let left_filtered = crate::planner::cardinality::plan_has_filter_or_reduction(left);
         let right_filtered = crate::planner::cardinality::plan_has_filter_or_reduction(right);
-        let prefer_left = matches!(join_type, JoinType::Right | JoinType::RightSemi) || {
-            if right_filtered && !left_filtered {
-                false
-            } else {
-                let l_est =
-                    crate::planner::cardinality::estimated_filter_rows(left, env.stages.catalog)
-                        .map(|r| r * left.schema().nominal_row_bytes().max(1) as f64);
-                let r_est =
-                    crate::planner::cardinality::estimated_filter_rows(right, env.stages.catalog)
-                        .map(|r| r * right.schema().nominal_row_bytes().max(1) as f64);
-                match (l_est, r_est) {
-                    (Some(lb), Some(rb)) => lb < rb && lb <= broadcast_limit as f64,
-                    _ => left_filtered && !right_filtered,
-                }
+        let prefer_left = if right_filtered && !left_filtered {
+            false
+        } else {
+            let l_est =
+                crate::planner::cardinality::estimated_filter_rows(left, env.stages.catalog)
+                    .map(|r| r * left.schema().nominal_row_bytes().max(1) as f64);
+            let r_est =
+                crate::planner::cardinality::estimated_filter_rows(right, env.stages.catalog)
+                    .map(|r| r * right.schema().nominal_row_bytes().max(1) as f64);
+            match (l_est, r_est) {
+                (Some(lb), Some(rb)) => lb < rb && lb <= broadcast_limit as f64,
+                _ => left_filtered && !right_filtered,
             }
         };
         if prefer_left {

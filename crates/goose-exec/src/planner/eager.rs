@@ -182,12 +182,20 @@ fn cheaper_partial_costed(
     let post_extra = expand_state_width.map_or(0, |sw| final_width + sw * 2);
 
     let fact_agg_in_bytes = (fact_rows * (partial_width + base_state).max(8) as f64).ceil() as u64;
-    let fact_probe_bytes = (fact_rows * (join_width + partial_width).max(8) as f64).ceil() as u64;
+    // Key probing touches only the join key (`partial_width`) for every probe row; wide
+    // dimension payloads (`join_width`) are materialized only for matched rows below.
+    let fact_probe_bytes = (fact_rows * partial_width.max(8) as f64).ceil() as u64;
     let partial_state_bytes =
         (partial_groups_clamped * (partial_width + base_state).max(8) as f64).ceil() as u64;
-    let partial_probe_bytes =
-        (partial_groups_clamped * (join_width + partial_width).max(8) as f64).ceil() as u64;
+    let partial_probe_bytes = (partial_groups_clamped * partial_width.max(8) as f64).ceil() as u64;
     let dim_bytes = (dim_rows.max(1.0) * join_width.max(8) as f64).ceil() as u64;
+
+    // Each matched join row gathers and materializes `join_width` bytes of dimension payload
+    // columns (wide string/decimal attributes such as `customer` in Q10).
+    let join_mat_no_push_bytes =
+        (joined_rows_no_push.max(1.0) * join_width.max(8) as f64).ceil() as u64;
+    let join_mat_with_push_bytes =
+        (joined_rows_with_push.max(1.0) * join_width.max(8) as f64).ceil() as u64;
 
     let joined_no_push_bytes =
         (joined_rows_no_push.max(1.0) * (final_width + base_state).max(8) as f64).ceil() as u64;
@@ -196,19 +204,38 @@ fn cheaper_partial_costed(
     let final_groups = partial_groups_clamped.min(joined_rows_no_push.max(1.0));
     let final_state_bytes = (final_groups * final_width.max(8) as f64).ceil() as u64;
 
+    // Narrow fixed-width integer group keys (`width <= 16`, e.g. single/pair Int32/Int64 keys)
+    // use compact flat/direct-mapped integer tables rather than general varlen row-tuple state.
+    // Apply the same compact state weight symmetrically to both `Partial` and `Final` so a narrow
+    // pre-join partial never gets an artificial advantage over an equally narrow post-join agg
+    // (e.g. TPC-H Q03 where a selective dimension filters 90% of fact rows before aggregation).
+    let compact_profile = |width: usize| {
+        if width <= 16 && expand_state_width.is_none() {
+            CostProfile {
+                hash_agg_state_per_byte_milli: profile.hash_agg_state_per_byte_milli / 4,
+                ..profile
+            }
+        } else {
+            profile
+        }
+    };
+    let partial_profile = compact_profile(partial_width);
+    let final_profile = compact_profile(final_width);
+
     match placement {
         AggregatePlacement::Local => {
             // Local baseline runs a single HashAgg above the join; eager pushdown adds a Partial
             // HashAgg before the join and a Final HashAgg above it.
             let no_push = profile
                 .hash_join_repartition_cost(0, dim_bytes, fact_probe_bytes, memory_limit)
-                .saturating_add(profile.hash_agg_cost(
+                .saturating_add(profile.scan_cost(join_mat_no_push_bytes))
+                .saturating_add(final_profile.hash_agg_cost(
                     0,
                     joined_no_push_bytes,
                     final_state_bytes,
                     memory_limit,
                 ));
-            let with_push = profile
+            let with_push = partial_profile
                 .hash_agg_cost(0, fact_agg_in_bytes, partial_state_bytes, memory_limit)
                 .saturating_add(profile.hash_join_repartition_cost(
                     0,
@@ -216,7 +243,8 @@ fn cheaper_partial_costed(
                     partial_probe_bytes,
                     memory_limit,
                 ))
-                .saturating_add(profile.hash_agg_cost(
+                .saturating_add(profile.scan_cost(join_mat_with_push_bytes))
+                .saturating_add(final_profile.hash_agg_cost(
                     0,
                     joined_with_push_bytes,
                     final_state_bytes,
@@ -229,34 +257,14 @@ fn cheaper_partial_costed(
             // the post-exchange Final HashAgg, so compare the pre-exchange Join+Partial stages.
             let no_push = profile
                 .hash_join_repartition_cost(0, dim_bytes, fact_probe_bytes, memory_limit)
-                .saturating_add(profile.hash_agg_cost(
+                .saturating_add(profile.scan_cost(join_mat_no_push_bytes))
+                .saturating_add(final_profile.hash_agg_cost(
                     0,
                     joined_no_push_bytes,
                     final_state_bytes,
                     memory_limit,
                 ));
-            let with_push = profile
-                .hash_agg_cost(0, fact_agg_in_bytes, partial_state_bytes, memory_limit)
-                .saturating_add(profile.hash_join_repartition_cost(
-                    0,
-                    dim_bytes,
-                    partial_probe_bytes,
-                    memory_limit,
-                ));
-            with_push < no_push
-        }
-        AggregatePlacement::UnderExpand => {
-            // Under Expand/rollup, declining pushdown lets one post-join Partial double as Level 0,
-            // so eager pushdown must pay for both the pre-join Partial and post-join rollup pass.
-            let no_push = profile
-                .hash_join_repartition_cost(0, dim_bytes, fact_probe_bytes, memory_limit)
-                .saturating_add(profile.hash_agg_cost(
-                    0,
-                    joined_no_push_bytes,
-                    final_state_bytes,
-                    memory_limit,
-                ));
-            let with_push = profile
+            let with_push = partial_profile
                 .hash_agg_cost(0, fact_agg_in_bytes, partial_state_bytes, memory_limit)
                 .saturating_add(profile.hash_join_repartition_cost(
                     0,
@@ -264,7 +272,31 @@ fn cheaper_partial_costed(
                     partial_probe_bytes,
                     memory_limit,
                 ))
-                .saturating_add(profile.hash_agg_cost(
+                .saturating_add(profile.scan_cost(join_mat_with_push_bytes));
+            with_push < no_push
+        }
+        AggregatePlacement::UnderExpand => {
+            // Under Expand/rollup, declining pushdown lets one post-join Partial double as Level 0,
+            // so eager pushdown must pay for both the pre-join Partial and post-join rollup pass.
+            let no_push = profile
+                .hash_join_repartition_cost(0, dim_bytes, fact_probe_bytes, memory_limit)
+                .saturating_add(profile.scan_cost(join_mat_no_push_bytes))
+                .saturating_add(final_profile.hash_agg_cost(
+                    0,
+                    joined_no_push_bytes,
+                    final_state_bytes,
+                    memory_limit,
+                ));
+            let with_push = partial_profile
+                .hash_agg_cost(0, fact_agg_in_bytes, partial_state_bytes, memory_limit)
+                .saturating_add(profile.hash_join_repartition_cost(
+                    0,
+                    dim_bytes,
+                    partial_probe_bytes,
+                    memory_limit,
+                ))
+                .saturating_add(profile.scan_cost(join_mat_with_push_bytes))
+                .saturating_add(final_profile.hash_agg_cost(
                     0,
                     joined_with_push_bytes,
                     final_state_bytes,
