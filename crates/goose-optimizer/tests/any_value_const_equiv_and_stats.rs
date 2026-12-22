@@ -122,12 +122,7 @@ fn narrow_fk_clamp_preserves_filtered_pk_selectivity_on_capped_fk() {
         None,
     );
     let expected = 1_440_000_000. * 384_160. / 1_920_800.;
-    assert!(
-        (forward.est_rows - expected).abs() < 1.0,
-        "capped FK must keep 0.20 filtered PK selectivity: got {}, expected {}",
-        forward.est_rows,
-        expected
-    );
+    assert_eq!(forward.est_rows, expected);
 
     // Symmetric orientation (filtered PK on the left).
     let reverse = estimate_join_cardinality_with_ndvs(
@@ -138,12 +133,7 @@ fn narrow_fk_clamp_preserves_filtered_pk_selectivity_on_capped_fk() {
         &[(Some(1_920_800), Some(122_000))],
         None,
     );
-    assert!(
-        (reverse.est_rows - expected).abs() < 1.0,
-        "symmetric capped FK must keep 0.20 filtered PK selectivity: got {}, expected {}",
-        reverse.est_rows,
-        expected
-    );
+    assert_eq!(reverse.est_rows, expected);
 
     // True narrow active FK domain (5-year sales dates = 1,823 vs 200-year calendar = 73,049
     // filtered to 1 year = 365 rows): r.est_rows (365) < nl (1,823) < nr (73,049) still clamps.
