@@ -17,8 +17,9 @@
 //!    Runtime Filters down to the large left scan instead of cutting the large left side without
 //!    RF.
 //! 2. Small `HashJoin` build subtrees (e.g. `supplier JOIN nation`) keep direct static Broadcast
-//!    without low-confidence Hash downgrade, and `aqe_broadcast_worthwhile` promotes `<= limit/2`
-//!    builds when `probe_bytes` is unknown (`None`).
+//!    without low-confidence Hash downgrade, and multi-join probes with catalog/runtime estimates
+//!    promote medium builds (`> limit/8`) via `estimate_plan_memory` while preserving unknown-probe
+//!    (`None`) decline semantics.
 //! 3. Single-node wide-dimension joins (Q10 shape) push eager `HashAgg(Partial)` below the wide
 //!    dimension join while preserving `<10%` reduction and selective-dimension negative guards.
 
@@ -405,8 +406,9 @@ fn small_join_subtree_broadcast_preserved_and_unknown_probe_aqe_promotes() {
     );
 
     // Part B: Hash-exchanged build whose runtime size is in `(limit / 8, limit / 2]` joined with
-    // a multi-join probe (where `estimated_filter_rows(probe)` is `None`) must promote to
-    // Broadcast via `aqe_broadcast_worthwhile` rather than shuffling the probe.
+    // a multi-join probe (where `estimated_filter_rows(probe)` returns `None`, so `stage_dag`
+    // falls back to `estimate_plan_memory` over catalog + completed exchanges) must promote to
+    // Broadcast via `aqe_broadcast_worthwhile` rather than shuffling the larger multi-join probe.
     let fact2_schema = Schema::new(vec![
         Field::new("f2k", DataType::Int64, false),
         Field::new("f2v", DataType::Int64, false),
