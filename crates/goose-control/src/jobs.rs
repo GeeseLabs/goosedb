@@ -1262,6 +1262,10 @@ impl JobManager {
                 "spill_parquet requires a scratch or object-store job store"
             ));
         }
+        // Pair admission under the active lock with the drain's final cancellation sweep.
+        if control.is_draining() {
+            exn::bail!(ControlError::transport("Coordinator is draining"));
+        }
         let mut job = JobRecord::new(id, req);
         job.state_id = self.state_id().map(str::to_owned);
         job.owner_subject = control.principal.subject.clone();
@@ -1592,6 +1596,23 @@ impl JobManager {
         match &self.lease {
             Some(lease) => lease.wait_lost().await,
             None => std::future::pending().await,
+        }
+    }
+
+    /// Signal every reservation synchronously, including preflight and unattached streams.
+    pub fn cancel_all(&self) {
+        let mut active = self.active.lock();
+        let cluster = active.values().find_map(|job| job.cluster.upgrade());
+        for job in active.values_mut() {
+            job.reason.get_or_insert(StopReason::Cancelled);
+            job.flag.store(true, Ordering::Release);
+            if let Some(stream) = &job.live {
+                stream.cancel_unattached();
+            }
+        }
+        drop(active);
+        if let Some(cluster) = cluster {
+            cluster.wake_pool();
         }
     }
 
@@ -2291,7 +2312,7 @@ impl JobManager {
             }
             _ => Vec::new(),
         };
-        // Persist the terminal record and clean up even after the query deadline.
+        // Cleanup and failure publication must outlive the query deadline.
         drop(deadline_scope);
         let _publishing = publish_lock.lock();
         let mut active = self.active.lock();
@@ -2314,7 +2335,6 @@ impl JobManager {
         }
         a.observe_pool_wait(&mut r.progress);
         r.observe_scan(&budget);
-        a.stop_timers();
         let reason = a.reason;
         drop(active);
         // A queued cancellation already published the terminal record.
@@ -2391,6 +2411,11 @@ impl JobManager {
         let update = if cancelled_while_queued {
             Ok(())
         } else {
+            // A committed mutation cannot be rolled back on a publication timeout.
+            let _deadline = answer
+                .as_ref()
+                .is_ok_and(|q| !q.committed)
+                .then(|| deadline.enter());
             self.store.update(&r)
         };
         self.release(id, update.is_ok() && answer.is_ok());

@@ -368,10 +368,11 @@ pub(crate) async fn drain_coordinator(control: &ControlPlane, drain_timeout: Dur
             && control.jobs.active_job_count() == 0
             && control.job_requests.quiet_for(RESULT_PICKUP)
         {
-            break;
+            return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    control.jobs.cancel_all();
 }
 
 pub(crate) async fn wait_for_coordinator_idle(idle_exit: Option<Duration>, control: ControlPlane) {
@@ -381,7 +382,10 @@ pub(crate) async fn wait_for_coordinator_idle(idle_exit: Option<Duration>, contr
     let mut idle_since: Option<tokio::time::Instant> = None;
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if control.cluster.active_queries() == 0 && control.jobs.active_job_count() == 0 {
+        if control.cluster.active_queries() == 0
+            && control.jobs.active_job_count() == 0
+            && control.job_requests.quiet_for(Duration::ZERO)
+        {
             let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
             let elapsed = Duration::from_millis(control.cluster.idle_elapsed_ms());
             if since.elapsed() >= exit_after && elapsed >= exit_after {
@@ -1027,6 +1031,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     let jobs = control.jobs.clone();
     let http_result = tokio::select! {
         result = &mut h_http => {
+            jobs.cancel_all();
             shutdown.request_shutdown();
             result
         }
@@ -1042,6 +1047,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
             // A newer coordinator owns the state root. Draining would only attempt
             // writes that now fail, so stop serving and exit with an error.
             eprintln!("Goose {} lost its state root to a newer coordinator; exiting.", control.mode);
+            jobs.cancel_all();
             shutdown.request_shutdown();
             let _ = h_http.await;
             Ok(Err(exn::Exn::new(ControlError::cas_conflict(

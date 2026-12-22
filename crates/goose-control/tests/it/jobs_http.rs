@@ -3756,3 +3756,100 @@ async fn upload_early_validation_stage_error_propagation_and_memory_scratch_swee
     s3_shutdown.request_shutdown();
     s3_task.await.unwrap();
 }
+
+async fn pause_terminal_put(
+    data: &mock_s3::MockS3Server,
+    url: &str,
+    body: Value,
+) -> (String, Arc<mock_s3::RequestGate>) {
+    let spill = data.pause_next("PUT", "state/results/");
+    let (_, job) = call(url, "POST", "/api/v1/jobs", Some(body)).await;
+    spill.wait().await;
+    let publish = data.pause_next("PUT", "state/jobs/");
+    spill.release.set();
+    publish.wait().await;
+    (job["job_id"].as_str().unwrap().into(), publish)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_fences_delayed_terminal_put() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let first = TestHttpServer::start(durable_plane(addr, Duration::from_secs(3600))).await;
+    let (id, put) =
+        pause_terminal_put(&data, &first.url(), json!({"sql":"SELECT 42","wait_ms":0})).await;
+    let second = durable_server(addr).await;
+    assert_eq!(
+        terminal(&second.url(), &id).await["recovered_interrupted"],
+        true
+    );
+    put.release.set();
+    assert_eq!(terminal(&first.url(), &id).await["state"], "FAILED");
+    first.stop().await;
+    second.stop().await;
+    let cold = durable_server(addr).await;
+    assert_eq!(
+        terminal(&cold.url(), &id).await["recovered_interrupted"],
+        true
+    );
+    cold.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_put_obeys_job_deadline() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let server = durable_server(addr).await;
+    let body = json!({"sql":"SELECT 42","wait_ms":0,"limits":{"timeout_ms":1500}});
+    let (id, put) = pause_terminal_put(&data, &server.url(), body).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    put.release.set();
+    let job = terminal(&server.url(), &id).await;
+    assert_eq!(job["error_code"], "timeout", "{job}");
+    server.stop().await;
+    let cold = durable_server(addr).await;
+    assert_eq!(terminal(&cold.url(), &id).await["error_code"], "timeout");
+    cold.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_rebind_restores_original_binding() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let hot = TestHttpServer::start(durable_plane(addr, Duration::from_secs(3600))).await;
+    let body = json!({"sql":"SELECT 1/0","idempotency_key":"retry","wait_ms":5000});
+    let (_, first) = call(&hot.url(), "POST", "/api/v1/jobs", Some(body.clone())).await;
+    assert_eq!(first["state"], "FAILED");
+    let key = data.keys_with_prefix("state/idempotency/").pop().unwrap();
+    let original = data.objects.read().unwrap()[&key].clone();
+    let claim = data.pause_next("PUT", "state/idempotency/");
+    let url = hot.url();
+    let retry = tokio::spawn(async move { call(&url, "POST", "/api/v1/jobs", Some(body)).await });
+    claim.wait().await;
+    *data.head_errors.lock() = vec![("lease.json", "403 Forbidden")];
+    claim.release.set();
+    assert!(retry.await.unwrap().0 >= 400);
+    assert_eq!(data.objects.read().unwrap()[&key], original);
+    let mismatch = json!({"sql":"SELECT 2","idempotency_key":"retry"});
+    assert_eq!(
+        call(&hot.url(), "POST", "/api/v1/jobs", Some(mismatch.clone()))
+            .await
+            .0,
+        409
+    );
+    hot.stop().await;
+    let cold = durable_server(addr).await;
+    assert_eq!(
+        call(&cold.url(), "POST", "/api/v1/jobs", Some(mismatch))
+            .await
+            .0,
+        409
+    );
+    cold.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}

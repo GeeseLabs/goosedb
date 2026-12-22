@@ -246,7 +246,7 @@ enum ReadyItem {
 struct StreamState {
     slices: VecDeque<ActiveSlice>,
     ready_items: VecDeque<ReadyItem>,
-    ready_batches: VecDeque<RowVector>,
+    ready_batches: VecDeque<(RowVector, MemoryReservation)>,
     buffered_wire_bytes: usize,
     inflight_fetch_bytes: usize,
     inflight_requests: usize,
@@ -811,7 +811,7 @@ impl PullInner {
         loop {
             let item = {
                 let mut st = self.state.lock();
-                if let Some(batch) = st.ready_batches.pop_front() {
+                if let Some((batch, _charge)) = st.ready_batches.pop_front() {
                     return Ok(Some(batch));
                 }
                 if let Some(err) = st.fatal_error.clone() {
@@ -846,15 +846,29 @@ impl PullInner {
                         .retry(|| decode_charge.try_grow(decode_bytes), check_cancelled)?;
                     let mut batches =
                         decode_row_vector_chunk(&payload).map_err(ExecError::from_vector)?;
+                    drop(payload);
                     drop(_reservation);
-                    drop(decode_charge);
                     batches.retain(|b| b.num_rows > 0);
                     let mut iter = batches.into_iter();
                     let Some(first) = iter.next() else {
                         continue;
                     };
-                    let mut st = self.state.lock();
-                    st.ready_batches.extend(iter);
+                    let mut tail = VecDeque::with_capacity(iter.len());
+                    for batch in iter {
+                        let charge = self.pool.spill_arbiter.retry(
+                            || {
+                                crate::spill_buffer::charge_batch(
+                                    &batch,
+                                    Some(self.pool.clone()),
+                                    "PullShuffleDecode",
+                                    Some(&mut decode_charge),
+                                )
+                            },
+                            check_cancelled,
+                        )?;
+                        tail.push_back((batch, charge));
+                    }
+                    self.state.lock().ready_batches.append(&mut tail);
                     return Ok(Some(first));
                 }
             }

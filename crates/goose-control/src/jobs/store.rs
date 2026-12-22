@@ -205,6 +205,12 @@ struct Binding {
     payload_hash: Option<String>,
 }
 
+struct BindingClaim {
+    path: String,
+    etag: String,
+    prior: Option<bytes::Bytes>,
+}
+
 const INTERRUPTED: &str = "Coordinator restarted before job completed";
 
 impl ObjectStoreJobStore {
@@ -257,7 +263,7 @@ impl ObjectStoreJobStore {
         Ok(record)
     }
 
-    fn claim_binding(&self, job: &JobRecord) -> exn::Result<Option<String>, ControlError> {
+    fn claim_binding(&self, job: &JobRecord) -> exn::Result<Option<BindingClaim>, ControlError> {
         let Some(key) = &job.idempotency_key else {
             return Ok(None);
         };
@@ -272,7 +278,7 @@ impl ObjectStoreJobStore {
             let key = path.clone();
             let previous = goose_io::run_io(async move { store.read_with_etag(&key).await })
                 .map_err(ControlError::from_io)?;
-            let expected = if let Some((etag, data)) = previous {
+            let (expected, prior) = if let Some((etag, data)) = previous {
                 let binding: Binding = serde_json::from_slice(&data)
                     .map_err(|e| ControlError::internal(format!("Invalid job binding: {e}")))?;
                 if !super::is_valid_job_id(&binding.job_id) {
@@ -300,35 +306,66 @@ impl ObjectStoreJobStore {
                 }) {
                     break;
                 }
-                Some(etag)
+                (Some(etag), Some(data))
             } else {
-                None
+                (None, None)
             };
-            self.lease.ensure_held()?;
-            let store = self.remote.clone();
-            let key = path.clone();
-            let body = bytes.clone();
-            let claimed = goose_io::run_io(async move {
-                match expected {
-                    Some(etag) => store.write_if_match_returning_etag(&key, &etag, body).await,
-                    None => store.write_if_not_exists_returning_etag(&key, body).await,
-                }
-            })
-            .map_err(ControlError::from_io)?;
-            if claimed.is_some() {
-                return Ok(Some(path));
+            if let Some(etag) = self.write(&path, expected, bytes.clone())? {
+                return Ok(Some(BindingClaim { path, etag, prior }));
             }
         }
         Err(ControlError::cas_conflict("Job idempotency key already exists").into())
     }
 
-    fn persist(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
+    fn write(
+        &self,
+        path: &str,
+        expected: Option<String>,
+        bytes: Vec<u8>,
+    ) -> exn::Result<Option<String>, ControlError> {
         self.lease.ensure_held()?;
-        let path = self.job_path(&job.job_id);
-        let bytes = serde_json::to_vec(job).map_err(|e| ControlError::internal(e.to_string()))?;
+        let path = path.to_owned();
         let store = self.remote.clone();
-        goose_io::run_io(async move { store.write_all(&path, bytes).await })
-            .map_err(ControlError::from_io)
+        goose_io::run_io(async move {
+            match expected {
+                Some(etag) => {
+                    store
+                        .write_if_match_returning_etag(&path, &etag, bytes)
+                        .await
+                }
+                None => store.write_if_not_exists_returning_etag(&path, bytes).await,
+            }
+        })
+        .map_err(ControlError::from_io)
+    }
+
+    // Recovery and completion race for the same unfinished version. A terminal
+    // record is immutable, including when the first PUT lost its acknowledgement.
+    fn publish(&self, job: &JobRecord) -> exn::Result<Option<JobRecord>, ControlError> {
+        let path = self.job_path(&job.job_id);
+        let store = self.remote.clone();
+        let key = path.clone();
+        let current = goose_io::run_io(async move { store.read_with_etag(&key).await })
+            .map_err(ControlError::from_io)?;
+        let expected = if let Some((etag, data)) = current {
+            let saved: JobRecord =
+                serde_json::from_slice(&data).map_err(|e| ControlError::internal(e.to_string()))?;
+            if saved.state.terminal() {
+                return Ok(Some(saved));
+            }
+            Some(etag)
+        } else {
+            None
+        };
+        let bytes = serde_json::to_vec(job).map_err(|e| ControlError::internal(e.to_string()))?;
+        if self.write(&path, expected, bytes)?.is_some() {
+            return Ok(None);
+        }
+        let winner = self
+            .read_job(&job.job_id)?
+            .filter(|r| r.state.terminal())
+            .ok_or_else(|| ControlError::cas_conflict("Concurrent job update"))?;
+        Ok(Some(winner))
     }
 
     fn discard(&self, path: String) {
@@ -357,8 +394,10 @@ impl ObjectStoreJobStore {
             Some((ErrorCode::Transport, INTERRUPTED.into())),
         );
         Self::mark_interrupted(&mut job);
-        if let Err(e) = self.persist(&job) {
-            log::warn!("Cannot persist recovered job: {e}");
+        match self.publish(&job) {
+            Ok(Some(winner)) => return winner,
+            Ok(None) => {}
+            Err(e) => log::warn!("Cannot persist recovered job: {e}"),
         }
         job
     }
@@ -399,14 +438,27 @@ impl ObjectStoreJobStore {
 impl JobStore for ObjectStoreJobStore {
     fn create(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
         // Even without a key, a successor must be able to find an in-flight job by ID.
-        self.persist(job)?;
+        let bytes = serde_json::to_vec(job).map_err(|e| ControlError::internal(e.to_string()))?;
+        if self
+            .write(&self.job_path(&job.job_id), None, bytes)?
+            .is_none()
+        {
+            exn::bail!(ControlError::cas_conflict("Job ID conflict"));
+        }
         let binding = self
             .claim_binding(job)
             .inspect_err(|_| self.discard(self.job_path(&job.job_id)))?;
-        let rollback = |binding: Option<String>| {
+        let rollback = |binding: Option<BindingClaim>| {
             if !self.lease.is_lost() {
-                if let Some(path) = binding {
-                    self.discard(path);
+                if let Some(BindingClaim { path, etag, prior }) = binding {
+                    if let Some(bytes) = prior {
+                        if let Err(e) = self.write(&path, Some(etag), bytes.to_vec()) {
+                            log::warn!("Cannot restore job binding: {e}");
+                            return;
+                        }
+                    } else {
+                        self.discard(path);
+                    }
                 }
                 self.discard(self.job_path(&job.job_id));
             }
@@ -421,19 +473,44 @@ impl JobStore for ObjectStoreJobStore {
     }
 
     fn update(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
-        if job.state.terminal()
-            && let Err(e) = self.persist(job)
-        {
-            let mut failed = job.clone();
-            failed.result_uri = None;
-            failed.finish(
-                JobState::Failed,
-                Some((e.code, "Cannot persist job state".into())),
-            );
-            self.hot.update(&failed)?;
-            return Err(e);
+        if !job.state.terminal() {
+            return self.hot.update(job);
         }
-        self.hot.update(job)
+        let (winner, error) = match self.publish(job) {
+            Ok(None) => return self.hot.update(job),
+            Ok(Some(winner)) => (
+                winner,
+                ControlError::cas_conflict("Job already finished").into(),
+            ),
+            Err(e) => {
+                let mut failed = job.clone();
+                failed.result_uri = None;
+                if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
+                    // The server may have committed before the response timed out.
+                    // Fence a delayed PUT with the failure against the same version.
+                    let _cleanup = goose_vector::QueryDeadline::default().replace();
+                    let timeout = super::StopReason::Timeout.error();
+                    failed.finish_error(&timeout);
+                    match self.publish(&failed) {
+                        Ok(Some(winner)) => failed = winner,
+                        Ok(None) => {}
+                        Err(e) => log::warn!("Cannot persist job timeout: {e}"),
+                    }
+                    (failed, timeout.into())
+                } else {
+                    failed.finish(
+                        JobState::Failed,
+                        Some((e.code, "Cannot persist job state".into())),
+                    );
+                    (failed, e)
+                }
+            }
+        };
+        self.hot.update(&winner)?;
+        if winner.state == JobState::Succeeded && job.state == JobState::Succeeded {
+            return Ok(());
+        }
+        Err(error)
     }
 
     fn get(&self, id: &str) -> Option<JobRecord> {

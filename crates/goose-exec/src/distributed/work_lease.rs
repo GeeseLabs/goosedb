@@ -799,6 +799,8 @@ pub struct ResultPartitionPager {
     streams: Mutex<std::collections::VecDeque<PullShuffleStream>>,
     completed_stats: Mutex<PullShuffleStats>,
     carry: Mutex<Option<RowVector>>,
+    cancelled: Arc<AtomicBool>,
+    deadline: QueryDeadline,
 }
 
 impl ResultPartitionPager {
@@ -814,14 +816,23 @@ impl ResultPartitionPager {
     ) -> Self {
         let all_parts: Vec<u16> = (0..directory.num_partitions).collect();
         let slices = directory.plan_worker_slices(&all_parts, 0, false);
-        let stream =
-            PullShuffleStream::new(job_id, slices, pool, fetcher, local, cancelled, config);
+        let stream = PullShuffleStream::new(
+            job_id,
+            slices,
+            pool,
+            fetcher,
+            local,
+            cancelled.clone(),
+            config,
+        );
         let mut streams = std::collections::VecDeque::with_capacity(1);
         streams.push_back(stream);
         Self {
             streams: Mutex::new(streams),
             completed_stats: Mutex::new(PullShuffleStats::default()),
             carry: Mutex::new(None),
+            cancelled,
+            deadline: QueryDeadline::current(),
         }
     }
 
@@ -855,6 +866,8 @@ impl ResultPartitionPager {
             streams: Mutex::new(streams),
             completed_stats: Mutex::new(PullShuffleStats::default()),
             carry: Mutex::new(None),
+            cancelled,
+            deadline: QueryDeadline::current(),
         }
     }
 
@@ -893,6 +906,16 @@ impl ResultPartitionPager {
 
     /// Reads the next page containing at most `max_rows` rows (`Ok(Vec::new())` at EOF).
     pub fn next_page(&self, max_rows: usize) -> exn::Result<Vec<RowVector>, ExecError> {
+        let _deadline = self.deadline.enter();
+        let check = || -> exn::Result<(), ExecError> {
+            if self.cancelled.load(Ordering::Acquire)
+                || QueryDeadline::current().remaining_ms() == Some(0)
+            {
+                exn::bail!(ExecError::cancelled("Result paging cancelled"));
+            }
+            Ok(())
+        };
+        check()?;
         if max_rows == 0 {
             return Ok(Vec::new());
         }
@@ -900,6 +923,7 @@ impl ResultPartitionPager {
         let mut out = Vec::new();
         let mut remaining = max_rows;
         while remaining > 0 {
+            check()?;
             let batch = if let Some(pending) = carry.take() {
                 pending
             } else {
@@ -924,6 +948,7 @@ impl ResultPartitionPager {
                 break;
             }
         }
+        check()?;
         Ok(out)
     }
 
