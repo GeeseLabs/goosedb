@@ -345,8 +345,8 @@ fn fused_partial_global_empty_input_matches_multi_column_schema_and_finalizes() 
     assert_eq!(final_on[0].num_rows, 1);
     assert_eq!(final_on[0].columns[0].get_scalar(0), V::Int64(0));
     assert_eq!(final_on[0].columns[1].get_scalar(0), V::Int64(0));
-    for ci in 2..9 {
-        assert!(final_on[0].columns[ci].get_scalar(0).is_null(), "col {ci}");
+    for (ci, col) in final_on[0].columns.iter().enumerate().take(9).skip(2) {
+        assert!(col.get_scalar(0).is_null(), "col {ci}");
     }
 }
 
