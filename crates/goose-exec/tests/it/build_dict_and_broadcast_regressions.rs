@@ -585,7 +585,7 @@ fn native_goose_small_dim_join_preserves_static_broadcast_and_rejects_skewed_bui
         });
     cfg_tcp.aqe_enabled = true;
     // 256 KiB comfortably holds `customer` (1,200 rows * ~48 B = 57 KiB) while catching a
-    // cartesian-product mis-estimate (`1,200 * 25 * 48 B = 1.44 MiB >> 256 KiB`).
+    // cartesian-product overestimate (`1,200 * 25 * 48 B = 1.44 MiB >> 256 KiB`).
     cfg_tcp.aqe_broadcast_join_threshold_bytes = 256 * 1024;
 
     let (lb, _) = coord.execute_plan(&local_plan, &cfg_local, &cat).unwrap();
