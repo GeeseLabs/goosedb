@@ -22,8 +22,6 @@
 
 use std::sync::Arc;
 
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
 use goose_vector::ColumnBuilder;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
@@ -35,113 +33,19 @@ use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::ColumnarAccs;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
+use crate::operators::ie_join::cmp_flat_nonnull;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
-#[inline]
-fn is_null(v: &FlatVector, r: usize) -> bool {
-    v.nulls().is_some_and(|bm| !bm.is_set(r))
-}
-
-/// Canonical SQL `GROUP BY` cell equality (`NULL == NULL`, `-0.0 == +0.0`, `NaN == NaN`).
-#[inline]
-fn eq_flat_cell(a: &FlatVector, ra: usize, b: &FlatVector, rb: usize) -> bool {
-    let na = is_null(a, ra);
-    let nb = is_null(b, rb);
-    if na || nb {
-        return na == nb;
-    }
-    match (a, b) {
-        (FlatVector::Boolean { values: va, .. }, FlatVector::Boolean { values: vb, .. }) => {
-            va.is_set(ra) == vb.is_set(rb)
-        }
-        (FlatVector::Int8 { values: va, .. }, FlatVector::Int8 { values: vb, .. }) => {
-            va[ra] == vb[rb]
-        }
-        (FlatVector::Int16 { values: va, .. }, FlatVector::Int16 { values: vb, .. }) => {
-            va[ra] == vb[rb]
-        }
-        (FlatVector::Int32 { values: va, .. }, FlatVector::Int32 { values: vb, .. })
-        | (FlatVector::Date32 { values: va, .. }, FlatVector::Date32 { values: vb, .. }) => {
-            va[ra] == vb[rb]
-        }
-        (FlatVector::Int64 { values: va, .. }, FlatVector::Int64 { values: vb, .. })
-        | (
-            FlatVector::TimestampMicros { values: va, .. },
-            FlatVector::TimestampMicros { values: vb, .. },
-        ) => va[ra] == vb[rb],
-        (FlatVector::UInt8 { values: va, .. }, FlatVector::UInt8 { values: vb, .. }) => {
-            va[ra] == vb[rb]
-        }
-        (FlatVector::UInt16 { values: va, .. }, FlatVector::UInt16 { values: vb, .. }) => {
-            va[ra] == vb[rb]
-        }
-        (FlatVector::UInt32 { values: va, .. }, FlatVector::UInt32 { values: vb, .. }) => {
-            va[ra] == vb[rb]
-        }
-        (FlatVector::UInt64 { values: va, .. }, FlatVector::UInt64 { values: vb, .. }) => {
-            va[ra] == vb[rb]
-        }
-        (FlatVector::Float32 { values: va, .. }, FlatVector::Float32 { values: vb, .. }) => {
-            canonical_f32_bits(va[ra]) == canonical_f32_bits(vb[rb])
-        }
-        (FlatVector::Float64 { values: va, .. }, FlatVector::Float64 { values: vb, .. }) => {
-            canonical_f64_bits(va[ra]) == canonical_f64_bits(vb[rb])
-        }
-        (
-            FlatVector::Decimal128 {
-                values: va,
-                scale: sa,
-                ..
-            },
-            FlatVector::Decimal128 {
-                values: vb,
-                scale: sb,
-                ..
-            },
-        ) => {
-            if sa == sb {
-                va[ra] == vb[rb]
-            } else {
-                goose_ir::decimal::compare(va[ra], *sa, vb[rb], *sb).is_eq()
-            }
-        }
-        (
-            FlatVector::Utf8 {
-                views: va,
-                buffers: bufs_a,
-                ..
-            },
-            FlatVector::Utf8 {
-                views: vb,
-                buffers: bufs_b,
-                ..
-            },
-        ) => va[ra].as_bytes(bufs_a) == vb[rb].as_bytes(bufs_b),
-        (
-            FlatVector::Binary {
-                views: va,
-                buffers: bufs_a,
-                ..
-            },
-            FlatVector::Binary {
-                views: vb,
-                buffers: bufs_b,
-                ..
-            },
-        ) => va[ra].0.as_bytes(bufs_a) == vb[rb].0.as_bytes(bufs_b),
-        _ => a.get_scalar(ra) == b.get_scalar(rb),
-    }
-}
-
+/// Group adjacent NULLs together and use the same SQL ordering as the sorted input.
 #[inline]
 fn eq_tuple(a: &[FlatVector], ra: usize, b: &[FlatVector], rb: usize) -> bool {
-    for (va, vb) in a.iter().zip(b.iter()) {
-        if !eq_flat_cell(va, ra, vb, rb) {
-            return false;
-        }
-    }
-    true
+    a.iter()
+        .zip(b)
+        .all(|(a, b)| match (a.is_null(ra), b.is_null(rb)) {
+            (false, false) => cmp_flat_nonnull(a, ra, b, rb).is_eq(),
+            (na, nb) => na == nb,
+        })
 }
 
 fn append_key_rows(

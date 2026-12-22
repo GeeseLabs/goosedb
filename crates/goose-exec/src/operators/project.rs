@@ -93,57 +93,54 @@ impl ProjectOp {
                 &self.output_schema,
             )
         });
-        let (cols, out_rows, out_selection) =
-            if let Some(result) = lane.as_ref().and_then(|lp| lp.try_eval(&batch)) {
-                (result?, batch.num_rows, batch.selection)
-            } else {
-                let compiled = self.compiled.get_or_init(|| {
-                    ExprCompiler::compile_arc(&self.exprs, Arc::clone(&batch.schema), None).ok()
-                });
-                let program = compiled.as_ref().filter(|p| p.matches_batch_schema(&batch));
-                if let Some(program) = program {
-                    // Pass the lazy selection straight to the compiled evaluator instead of
-                    // eagerly compacting (deep-copying all wide pass-through columns). If a
-                    // fallible expression fails on a partially selected batch, lazily retry on
-                    // the compacted active rows so dead-lane errors never leak.
-                    match program.eval_checked_active(&batch, batch.selection.as_ref()) {
-                        Ok(cols) => (cols, batch.num_rows, batch.selection),
-                        Err(err)
-                            if batch.selection.is_some()
-                                && !program.is_infallible()
-                                && !matches!(
-                                    err.code,
-                                    goose_ir::ErrorCode::Cancelled
-                                        | goose_ir::ErrorCode::MemoryLimitExceeded
-                                ) =>
-                        {
-                            let compacted = batch.compact();
-                            let cols = program.eval_checked_active(&compacted, None)?;
-                            (cols, compacted.num_rows, None)
-                        }
-                        Err(err) => return Err(err),
-                    }
-                } else {
-                    if batch.selection.is_some()
-                        && !self
-                            .exprs
-                            .iter()
-                            .all(|e| goose_function::expr_is_infallible(e, Some(&batch.schema)))
+        let cols = if let Some(result) = lane.as_ref().and_then(|lp| lp.try_eval(&batch)) {
+            result?
+        } else {
+            let compiled = self.compiled.get_or_init(|| {
+                ExprCompiler::compile_arc(&self.exprs, Arc::clone(&batch.schema), None).ok()
+            });
+            let program = compiled.as_ref().filter(|p| p.matches_batch_schema(&batch));
+            if let Some(program) = program {
+                // Pass the lazy selection straight to the compiled evaluator instead of
+                // eagerly compacting (deep-copying all wide pass-through columns). If a
+                // fallible expression fails on a partially selected batch, lazily retry on
+                // the compacted active rows so dead-lane errors never leak.
+                match program.eval_checked_active(&batch, batch.selection.as_ref()) {
+                    Ok(cols) => cols,
+                    Err(err)
+                        if batch.selection.is_some()
+                            && !program.is_infallible()
+                            && !matches!(
+                                err.code,
+                                goose_ir::ErrorCode::Cancelled
+                                    | goose_ir::ErrorCode::MemoryLimitExceeded
+                            ) =>
                     {
-                        batch = batch.compact();
+                        batch = batch.into_compact();
+                        program.eval_checked_active(&batch, None)?
                     }
-                    let cols = self
+                    Err(err) => return Err(err),
+                }
+            } else {
+                if batch.selection.is_some()
+                    && !self
                         .exprs
                         .iter()
-                        .map(|e| eval_expr(e, &batch))
-                        .collect::<Result<_, _>>()?;
-                    (cols, batch.num_rows, batch.selection)
+                        .all(|e| goose_function::expr_is_infallible(e, Some(&batch.schema)))
+                {
+                    batch = batch.into_compact();
                 }
-            };
+                self.exprs
+                    .iter()
+                    .map(|e| eval_expr(e, &batch))
+                    .collect::<Result<_, _>>()?
+            }
+        };
 
-        let mut out = RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, out_rows)
-            .map_err(ExecError::from_vector)?;
-        if let Some(sel) = out_selection {
+        let mut out =
+            RowVector::new_with_rows(Arc::clone(&self.output_schema), cols, batch.num_rows)
+                .map_err(ExecError::from_vector)?;
+        if let Some(sel) = batch.selection {
             out = out.with_selection(sel);
         }
 

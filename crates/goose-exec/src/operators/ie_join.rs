@@ -231,17 +231,6 @@ fn try_extract_binary_ineq(
     }
 }
 
-fn conjoin(exprs: Vec<Expr>) -> Option<Expr> {
-    let mut iter = exprs.into_iter();
-    let first = iter.next()?;
-    Some(iter.fold(first, |acc, e| Expr::BinaryExpr {
-        left: Box::new(acc),
-        op: BinaryOp::And,
-        right: Box::new(e),
-        data_type: DataType::Boolean,
-    }))
-}
-
 impl IeJoinPlan {
     /// Inspects a join's equi-keys and filter predicate to decide whether `IEJoin` applies.
     ///
@@ -366,7 +355,7 @@ impl IeJoinPlan {
             equi_left,
             equi_right,
             inequalities,
-            residual: conjoin(residuals),
+            residual: goose_ir::combine_conjunction(residuals),
         })
     }
 

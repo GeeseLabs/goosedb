@@ -116,12 +116,12 @@ impl FilterOp {
             return Ok(None);
         }
 
+        let selection = batch.selection.as_ref();
         let lane = self.lane_filter.get_or_init(|| {
             LaneFilterEval::try_compile(&self.predicate, Arc::clone(&batch.schema))
         });
-        let combined = if let Some(result) = lane
-            .as_ref()
-            .and_then(|lf| lf.try_eval(&batch, batch.selection.as_ref()))
+        let combined = if let Some(result) =
+            lane.as_ref().and_then(|lf| lf.try_eval(&batch, selection))
         {
             result?
         } else {
@@ -129,11 +129,12 @@ impl FilterOp {
                 ExprCompiler::compile_filter_arc(&self.predicate, Arc::clone(&batch.schema), None)
                     .ok()
             });
-            match compiled.as_ref().and_then(|program| {
-                program.try_eval_filter_trusted(&batch, batch.selection.as_ref())
-            }) {
+            match compiled
+                .as_ref()
+                .and_then(|program| program.try_eval_filter_trusted(&batch, selection))
+            {
                 Some(result) => result?,
-                None => eval_filter_with_active(&self.predicate, &batch, batch.selection.as_ref())?,
+                None => eval_filter_with_active(&self.predicate, &batch, selection)?,
             }
         };
         let active = combined.active_count();
@@ -145,7 +146,7 @@ impl FilterOp {
         let mut out = batch.with_selection(combined);
         let ratio = (active as f64) / (out.num_rows as f64);
         if ratio < self.compaction_threshold {
-            out = out.compact();
+            out = out.into_compact();
         }
 
         self.metrics.add_output_bytes(out.decoded_bytes() as u64);

@@ -1928,11 +1928,6 @@ pub(crate) unsafe fn eval_tile_masked(
             } => {
                 let (d, s) = (dst.0 as usize, src.0 as usize);
                 let mut vmask = regs.valid[s] & active_mask;
-                let divisor = if to == LaneType::F64 {
-                    10f64.powi(i32::from(decimal_scale))
-                } else {
-                    1.0
-                };
                 for i in 0..tile_len {
                     let v = Wide128 {
                         lo: regs.lo[s][i],
@@ -1961,7 +1956,7 @@ pub(crate) unsafe fn eval_tile_masked(
                             }
                         },
                         LaneType::F64 => {
-                            regs.lo[d][i] = ((v as f64) / divisor).to_bits();
+                            regs.lo[d][i] = goose_ir::decimal::to_f64(v, decimal_scale).to_bits();
                             true
                         }
                         _ => {
@@ -4180,33 +4175,11 @@ impl LaneFilterEval {
                 None
             }
         });
-        let use_dense = active.is_none() || dense_active_bm.is_some();
-
-        let scoped_holder;
-        let view_batch = if use_dense {
-            if batch.selection.is_none() {
-                batch
-            } else {
-                let mut cloned = batch.clone();
-                cloned.selection = None;
-                scoped_holder = cloned;
-                &scoped_holder
-            }
-        } else {
-            let same_selection = match (active, batch.selection.as_ref()) {
-                (Some(a), Some(b)) => std::ptr::eq(a, b),
-                _ => false,
-            };
-            if same_selection {
-                batch
-            } else {
-                let mut cloned = batch.clone();
-                cloned.selection = active.cloned();
-                scoped_holder = cloned;
-                &scoped_holder
-            }
-        };
-        let view = HostBatchView::from_row_vector(view_batch, Some(&self.program.used_cols))?;
+        let view = HostBatchView::with_selection(
+            batch,
+            Some(&self.program.used_cols),
+            active.filter(|_| dense_active_bm.is_none()),
+        )?;
 
         if let Some(sel_indices) = view.sel_slice() {
             let active_n = sel_indices.len();
@@ -4872,16 +4845,11 @@ impl LaneProjectEval {
                 None
             }
         });
-        let dense_holder;
-        let view_batch = if dense_sel_bm.is_some() {
-            let mut cloned = batch.clone();
-            cloned.selection = None;
-            dense_holder = cloned;
-            &dense_holder
-        } else {
-            batch
-        };
-        let view = HostBatchView::from_row_vector(view_batch, Some(&self.program.used_cols))?;
+        let view = HostBatchView::with_selection(
+            batch,
+            Some(&self.program.used_cols),
+            batch.selection.as_ref().filter(|_| dense_sel_bm.is_none()),
+        )?;
 
         let num_words = num_rows.div_ceil(64);
         let mut est_bytes = 0usize;

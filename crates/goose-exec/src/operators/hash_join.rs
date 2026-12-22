@@ -114,54 +114,33 @@ pub fn hash_bucket_count(rows: usize) -> exn::Result<usize, ExecError> {
         .ok_or_else(|| exn::Exn::new(ExecError::overflow("Hash join bucket count overflow")))
 }
 
-/// Allocate `len` bucket slots initialized to `EMPTY_BUCKET`. Large tables fill
-/// disjoint chunks across `workers` so page faults and writes run in parallel
-/// without single-threaded pre-zeroing.
+/// Initialize disjoint chunks in parallel so large builds distribute first-touch page faults.
+fn parallel_init<T: Send>(len: usize, workers: usize, init: impl Fn() -> T + Sync) -> Vec<T> {
+    let mut values = Vec::with_capacity(len);
+    let pieces: Vec<_> = values.spare_capacity_mut()[..len]
+        .chunks_mut(len.div_ceil(workers))
+        .map(Mutex::new)
+        .collect();
+    MorselThreadPool::global().scope(pieces.len(), &|i| {
+        pieces[i].lock().fill_with(|| MaybeUninit::new(init()));
+    });
+    // SAFETY: All disjoint chunks were initialized before scope returned.
+    unsafe { values.set_len(len) };
+    values
+}
+
 pub(super) fn alloc_empty_buckets(len: usize, workers: usize) -> Vec<u32> {
     if workers <= 1 || len < PARALLEL_INIT_MIN_ELEMS {
         return vec![EMPTY_BUCKET; len];
     }
-    let mut buckets = Vec::<u32>::with_capacity(len);
-    let chunk = len.div_ceil(workers);
-    let pieces: Vec<_> = buckets.spare_capacity_mut()[..len]
-        .chunks_mut(chunk)
-        .map(Mutex::new)
-        .collect();
-    MorselThreadPool::global().scope(pieces.len(), &|i| {
-        pieces[i].lock().fill(MaybeUninit::new(EMPTY_BUCKET));
-    });
-    // SAFETY: Every element in `0..len` belongs to one disjoint chunk in `pieces`
-    // and was initialized to `EMPTY_BUCKET` before `scope` returned.
-    unsafe {
-        buckets.set_len(len);
-    }
-    buckets
+    parallel_init(len, workers, || EMPTY_BUCKET)
 }
 
-/// Allocate `len` build-row match flags initialized to `false`. Large outer/right-semi
-/// builds populate disjoint chunks across `workers` so page faults and writes run in
-/// parallel instead of faulting hundreds of megabytes on one thread.
 pub fn alloc_unmatched_flags(len: usize, workers: usize) -> Vec<AtomicBool> {
     if workers <= 1 || len < PARALLEL_INIT_MIN_ELEMS {
         return (0..len).map(|_| AtomicBool::new(false)).collect();
     }
-    let mut flags = Vec::<AtomicBool>::with_capacity(len);
-    let chunk = len.div_ceil(workers);
-    let pieces: Vec<_> = flags.spare_capacity_mut()[..len]
-        .chunks_mut(chunk)
-        .map(Mutex::new)
-        .collect();
-    MorselThreadPool::global().scope(pieces.len(), &|i| {
-        pieces[i]
-            .lock()
-            .fill_with(|| MaybeUninit::new(AtomicBool::new(false)));
-    });
-    // SAFETY: Every element in `0..len` belongs to one disjoint chunk in `pieces`
-    // and was initialized to `AtomicBool::new(false)` before `scope` returned.
-    unsafe {
-        flags.set_len(len);
-    }
-    flags
+    parallel_init(len, workers, || AtomicBool::new(false))
 }
 
 pub(super) enum DirectIntKey<'a> {
