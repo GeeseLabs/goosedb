@@ -1074,12 +1074,21 @@ pub(super) fn remote_metadata_names(
 pub(super) fn discover_local_metadata(
     meta_dir: &Path,
 ) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
-    discover_local_metadata_checked(meta_dir, &crate::LocalPathPolicy::Unrestricted)
+    // Catalog probes and writers need to distinguish an absent standalone commit.
+    discover_local_metadata_impl(meta_dir, &crate::LocalPathPolicy::Unrestricted, false)
 }
 
 pub(super) fn discover_local_metadata_checked(
     meta_dir: &Path,
     policy: &crate::LocalPathPolicy,
+) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
+    discover_local_metadata_impl(meta_dir, policy, true)
+}
+
+fn discover_local_metadata_impl(
+    meta_dir: &Path,
+    policy: &crate::LocalPathPolicy,
+    standalone_read: bool,
 ) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
     let names = local_metadata_names(meta_dir, policy)?;
     let hint_path = meta_dir.join("version-hint.text");
@@ -1094,12 +1103,27 @@ pub(super) fn discover_local_metadata_checked(
             "Failed to read Iceberg version hint: {e}"
         ))),
     };
+    let managed = standalone_read
+        && hint.is_none()
+        && names.iter().any(|name| {
+            catalog_metadata_version(name).is_some()
+                || name
+                    .strip_prefix('v')
+                    .and_then(|s| s.strip_suffix(".metadata.json"))
+                    .and_then(|s| s.split_once('-'))
+                    .is_some_and(|(version, id)| version.parse::<u64>().is_ok() && !id.is_empty())
+        });
     let selected = select_metadata_file(
         names.into_iter(),
         hint.as_deref(),
         |name| Ok(meta_dir.join(name).is_file()),
         |name| Ok(IcebergTableMetadata::load_from_file(&meta_dir.join(name))?.last_updated_ms),
     )?;
+    if selected.is_none() && managed {
+        exn::bail!(IoError::invalid_sql(
+            "Found catalog-managed Iceberg metadata (vNNNNN-*.metadata.json) without version-hint.text. Query <catalog>.<namespace>.<table> or pass the explicit path to a committed metadata JSON file"
+        ));
+    }
     if selected.is_none() && hint.is_some() {
         exn::bail!(IoError::data_corruption(format!(
             "Iceberg version hint has no matching metadata in {}",
@@ -1112,12 +1136,14 @@ pub(super) fn discover_local_metadata_checked(
 pub fn find_latest_metadata_file_with_version(
     meta_dir: &Path,
 ) -> exn::Result<(u64, PathBuf), IoError> {
-    discover_local_metadata(meta_dir)?.ok_or_else(|| {
-        exn::Exn::new(IoError::data_corruption(format!(
-            "No Iceberg *.metadata.json found in {}",
-            meta_dir.display()
-        )))
-    })
+    discover_local_metadata_checked(meta_dir, &crate::LocalPathPolicy::Unrestricted)?.ok_or_else(
+        || {
+            exn::Exn::new(IoError::data_corruption(format!(
+                "No Iceberg *.metadata.json found in {}",
+                meta_dir.display()
+            )))
+        },
+    )
 }
 
 /// Reads an explicit metadata object exactly, or discovers the current metadata at a table root.

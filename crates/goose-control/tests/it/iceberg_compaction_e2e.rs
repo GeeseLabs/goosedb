@@ -262,6 +262,48 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
     w2.stop();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_iceberg_workspace_allows_queries_and_table_inspection() {
+    for file_uri in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("my lake%20x");
+        let uri = if file_uri {
+            goose_io::iceberg::metadata::path_to_file_uri(&root).unwrap()
+        } else {
+            root.to_string_lossy().into_owned()
+        };
+        let spec = goose_io::workspace::WorkspaceSpec::parse(&format!(
+            "[catalogs.lake]\ntype='iceberg'\nuri={}\nread_only=false",
+            json!(uri)
+        ))
+        .unwrap();
+        let control = ControlPlane::new(ControlPlaneConfig::default());
+        control.reload_workspace(None, Some(&spec)).unwrap();
+        let server = crate::common::TestHttpServer::start(control).await;
+        let query = format!("{}/api/v1/query", server.url());
+        for sql in [
+            "CREATE TABLE lake.sales.events (id INT)",
+            "INSERT INTO lake.sales.events VALUES (42)",
+            "SELECT id FROM lake.sales.events",
+        ] {
+            let response = goose_control::http_post_json(&query, &json!({"sql":sql}))
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(response.status, 200, "{uri}: {sql}: {body}");
+            if sql.starts_with("SELECT") {
+                assert_eq!(body["rows"], json!([[42]]));
+            }
+        }
+        let url = format!("{}/api/v1/tables/lake.sales.events", server.url());
+        let report = http_request("GET", &url, None, &[]).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&report.body).unwrap();
+        assert_eq!(report.status, 200, "{body}");
+        assert_eq!(body["format"], "iceberg");
+        server.stop().await;
+    }
+}
+
 /// `OPTIMIZE TABLE` compacts a table in a local `type = "iceberg"` catalog, including one
 /// whose warehouse path needs percent-encoding in a `file://` URI.
 #[test]

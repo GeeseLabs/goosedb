@@ -177,6 +177,14 @@ fn named_iceberg_writes_survive_independent_cli_processes() {
     stdout(query("CREATE TABLE events (id BIGINT)"));
     stdout(query("INSERT INTO events VALUES (41)"));
     stdout(query("INSERT INTO lake.sales.events VALUES (1)"));
+    let scan = query(&format!(
+        "SELECT * FROM iceberg_scan('{}')",
+        root.join("sales/events").display()
+    ));
+    assert!(!scan.status.success());
+    let error = String::from_utf8_lossy(&scan.stderr);
+    assert!(error.contains("catalog-managed"), "{error}");
+    assert!(error.contains("<catalog>.<namespace>.<table>"), "{error}");
     let copy = root.join("imports/archive");
     stdout(query(&format!(
         "CREATE TABLE archive LOCATION '{}' AS SELECT SUM(id) AS total FROM events",
@@ -341,6 +349,42 @@ fn modern_sample_metadata_lists_four_executable_queries_per_dataset() {
             );
         }
     }
+}
+
+#[test]
+fn copy_goose_requires_explicit_replacement_and_rejects_table() {
+    let fixture = CliFixture::new();
+    let file = fixture.0.join("bundle.goose");
+    let copy = |value, options: &str| {
+        let sql = format!(
+            "COPY (SELECT {value} AS id) TO '{}' {options}",
+            file.display()
+        );
+        goose().args(["-c", &sql]).output().unwrap()
+    };
+    stdout(copy(1, "(FORMAT GOOSE)"));
+    let original = std::fs::read(&file).unwrap();
+    for options in [
+        "(FORMAT GOOSE, TABLE 'b')",
+        "(TABLE 'b', FORMAT GOOSE, OVERWRITE true)",
+        "(FORMAT GOOSE)",
+        "",
+    ] {
+        let out = copy(2, options);
+        assert!(!out.status.success(), "{options}");
+        if options.contains("TABLE") {
+            let message = String::from_utf8_lossy(&out.stderr);
+            assert!(message.contains("TABLE option is unsupported"), "{message}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+    stdout(copy(2, "(FORMAT GOOSE, OVERWRITE true)"));
+    let sql = format!("SELECT id FROM read_goose('{}')", file.display());
+    let rows = run(&["-c", &sql, "--format", "jsonl"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&rows).unwrap(),
+        json!({"id":2})
+    );
 }
 
 #[test]

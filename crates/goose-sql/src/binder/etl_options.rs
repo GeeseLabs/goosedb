@@ -447,12 +447,9 @@ impl EtlOptionBuilder {
                 "Empty {ctx_name} option name"
             ))),
             "format" => self.set_format(raw)?,
-            "table" if ctx_name == "COPY" => {
-                if raw.trim().is_empty() {
-                    exn::bail!(SqlError::invalid_sql("COPY TABLE requires a nonempty name"));
-                }
-                self.options.goose_table = Some(raw.to_owned());
-            }
+            "table" if ctx_name == "COPY" => exn::bail!(SqlError::invalid_sql(
+                "Single .goose files contain one table; TABLE option is unsupported. Write separate .goose files per table"
+            )),
             "profile" | "encoder_profile" => {
                 self.options.profile =
                     ParquetEncoderProfile::from_str_name(raw).map_err(SqlError::from)?;

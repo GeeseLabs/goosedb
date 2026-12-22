@@ -195,7 +195,7 @@ fn partition_columns_resolve_once_with_identifier_case_rules() {
 fn scalar_options_validate_numbers_modes_and_names() {
     let catalog = options_catalog();
     let spec = bind_sink(
-        "COPY plain_tbl TO '/tmp/out.goose' (FORMAT GOOSE, TABLE 'events', \
+        "COPY plain_tbl TO '/tmp/out.goose' (FORMAT GOOSE, \
          ROW_GROUP_ROWS 1024, row_group_size '4KiB', max_file_size '1MiB', \
          compression '  ZSTD ', overwrite = true)",
         &catalog,
@@ -204,7 +204,10 @@ fn scalar_options_validate_numbers_modes_and_names() {
     assert_eq!(spec.options.target_row_group_bytes, Some(4096));
     assert_eq!(spec.options.max_file_size_bytes, Some(1 << 20));
     assert_eq!(spec.options.compression.as_deref(), Some("zstd"));
-    assert_eq!(spec.options.goose_table.as_deref(), Some("events"));
+    assert_eq!(
+        bind_sink("COPY plain_tbl TO '/tmp/out.goose'", &catalog).write_mode,
+        SinkWriteMode::ErrorIfExists
+    );
     assert_eq!(spec.write_mode, SinkWriteMode::Overwrite);
 
     for (raw, mode) in [
@@ -289,8 +292,8 @@ fn scalar_options_validate_numbers_modes_and_names() {
             "Option 'compression' cannot be empty",
         ),
         (
-            "COPY plain_tbl TO '/tmp/out.goose' (FORMAT GOOSE, table ' ')",
-            "COPY TABLE requires a nonempty name",
+            "COPY plain_tbl TO '/tmp/out.goose' (FORMAT GOOSE, TABLE 'events')",
+            "Single .goose files contain one table; TABLE option is unsupported. Write separate .goose files per table",
         ),
         (
             "COPY plain_tbl TO '/tmp/out.parquet' (profile 'bogus')",

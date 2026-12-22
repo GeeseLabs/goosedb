@@ -281,6 +281,14 @@ impl WorkspaceSpec {
         {
             exn::bail!(IoError::invalid_sql("Empty workspace name"));
         }
+        let mut relations = std::collections::BTreeSet::new();
+        for name in self.tables.keys().chain(self.views.keys()) {
+            if !relations.insert(name.to_ascii_lowercase()) {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Invalid or conflicting workspace relation '{name}'. Tables and views must have distinct names"
+                )));
+            }
+        }
         if self
             .defaults
             .timezone

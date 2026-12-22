@@ -795,8 +795,26 @@ fn workspace_online_reads_catalogs_and_binds_views_only_on_request() {
         "[auth.local]\ntype='bearer'\ntoken.file='missing.txt'",
     )
     .unwrap();
-    assert!(check(&[]).status.success());
+    let auth = check(&[]);
+    assert!(auth.status.success());
+    assert!(String::from_utf8_lossy(&auth.stdout).contains("-w Goosefile.toml"));
     assert!(!check(&["--online"]).status.success());
+    std::fs::write(&path, "[catalogs.events]\nuri='./data'\nread_only=false").unwrap();
+    let result = check(&["--format", "json"]);
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    assert!(report["note"].as_str().unwrap().contains("read-only"));
+    std::fs::write(
+        &path,
+        "[tables.events]\nuri='./data'\n[views.Events]\nsql='SELECT 1'",
+    )
+    .unwrap();
+    let collision = check(&["--format", "json"]);
+    assert!(!collision.status.success());
+    assert!(
+        String::from_utf8_lossy(&collision.stdout)
+            .contains("Invalid or conflicting workspace relation")
+    );
 }
 
 #[test]

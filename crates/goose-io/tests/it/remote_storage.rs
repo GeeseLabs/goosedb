@@ -374,6 +374,28 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
     handle.await.unwrap();
 }
 
+#[test]
+fn unhinted_catalog_metadata_is_never_selected_by_a_directory_scan() {
+    use goose_io::iceberg::metadata::find_latest_metadata_file_with_version;
+    let dir = TestDir::new("managed-metadata");
+    for prefix in ["v00001", "catalog-v1"] {
+        let metadata = dir.path().join(prefix);
+        std::fs::create_dir(&metadata).unwrap();
+        let staged = format!("{prefix}-12345678-1234-1234-1234-123456789012.metadata.json");
+        std::fs::write(metadata.join(&staged), b"uncommitted").unwrap();
+        let error = find_latest_metadata_file_with_version(&metadata).unwrap_err();
+        assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+        assert!(error.message.contains("version-hint.text"));
+        assert!(error.message.contains("committed metadata JSON"));
+        let standalone = metadata.join("v1.metadata.json");
+        std::fs::write(&standalone, b"committed").unwrap();
+        assert_eq!(
+            find_latest_metadata_file_with_version(&metadata).unwrap(),
+            (1, standalone)
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn iceberg_readers_and_writer_resolve_highest_metadata_with_stale_hint() {
     use goose_io::IcebergTableWriter;

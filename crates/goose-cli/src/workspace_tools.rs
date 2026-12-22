@@ -39,6 +39,8 @@ pub enum Tools {
     Check {
         #[command(flatten)]
         inspect: Inspect,
+        #[command(flatten)]
+        files: crate::cli::ConfigFiles,
         /// Resolve credentials, bind tables and views, and check catalog read access
         #[arg(long)]
         online: bool,
@@ -101,7 +103,8 @@ enum Format {
 }
 
 fn online(
-    spec: &WorkspaceSpec,
+    spec: &mut WorkspaceSpec,
+    files: &crate::cli::ConfigFiles,
     path: Option<&Path>,
     posture: TrustPosture,
 ) -> exn::Result<(), CliError> {
@@ -113,8 +116,15 @@ fn online(
             remote_targets.insert((endpoint.to_owned(), auth.map(str::to_owned)));
         }
     }
-    let runtime = if !remote_targets.is_empty() {
-        if path.is_none() {
+    let job_tables = spec.tables.values().any(|table| {
+        table
+            .uri
+            .as_ref()
+            .iter()
+            .any(|uri| uri.starts_with(crate::job_ref::TABLE_URI_PREFIX))
+    });
+    let runtime = if job_tables || !remote_targets.is_empty() {
+        if path.is_none() && !remote_targets.is_empty() {
             exn::bail!(CliError::invalid_arg(
                 "Specify a Goosefile explicitly to check remote catalogs"
             ));
@@ -123,6 +133,18 @@ fn online(
             .enable_all()
             .build()
             .map_err(|e| CliError::internal(e.to_string()))?;
+        if job_tables {
+            let config = crate::config::layers::Settings::load(files, false)?.file;
+            let scratch =
+                crate::platform::resolve_scratch_dir(None, config.client.scratch_dir.as_deref());
+            let cache = crate::platform::resolve_cache_settings(
+                &Default::default(),
+                &config.cache,
+                scratch.as_deref(),
+            )?;
+            let cache = crate::job_ref::ResultCache::new(&cache);
+            runtime.block_on(crate::job::bind_job_tables(spec, files, &cache))?;
+        }
         for (endpoint, auth) in &remote_targets {
             runtime.block_on(async {
                 crate::client::Remote::from_workspace_route(
@@ -286,18 +308,44 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
                 Posture::Remote => TrustPosture::RemoteUntrusted,
             };
             let profile = opts.profile.as_deref();
-            if let Tools::Check { online: probe, .. } = args {
-                let loaded = workspace::load_from_path(&path, profile, posture.clone())
-                    .map_err(CliError::from_io)?;
+            if let Tools::Check {
+                online: probe,
+                files,
+                ..
+            } = args
+            {
+                let mut spec = workspace::load_from_path(&path, profile, posture.clone())
+                    .map_err(CliError::from_io)?
+                    .spec;
+                let requires_trust = !spec.auth.is_empty()
+                    || spec
+                        .catalogs
+                        .values()
+                        .any(|catalog| !catalog.is_read_only())
+                    || spec.tables.values().any(|table| !table.read_only);
                 if *probe {
-                    online(&loaded.spec, explicit.map(PathBuf::as_path), posture)?;
+                    online(&mut spec, files, explicit.map(PathBuf::as_path), posture)?;
                 }
+                let note = requires_trust.then(|| {
+                    format!(
+                        "Auto-discovery treats projects as untrusted and read-only. After review, use -w {} to allow writes or authentication.",
+                        path.strip_prefix(".").unwrap_or(&path).display()
+                    )
+                });
                 return Ok(match opts.format {
-                    Format::Text => format!("{}: OK", path.display()),
-                    Format::Json => {
-                        json!({"file":path,"valid":true,"online":probe,"diagnostics":[]})
-                            .to_string()
+                    Format::Text => {
+                        let mut text = format!("{}: OK", path.display());
+                        if let Some(note) = note {
+                            text.push('\n');
+                            text.push_str(&note);
+                        }
+                        text
                     }
+                    Format::Json => json!({
+                        "file":path, "valid":true, "online":probe, "diagnostics":[],
+                        "note":note
+                    })
+                    .to_string(),
                 });
             }
             let (loaded, sources) =

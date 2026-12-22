@@ -713,6 +713,7 @@ impl ControlPlane {
             .fork()
             .with_runtime_context(Arc::default());
         session.set_location_policy(goose_io::LocationPolicy::default());
+        use goose_io::mounts::MountKind;
         use goose_io::workspace::CatalogSpec;
         use goose_io::workspace::TrustPosture;
         let mut full = spec.cloned().unwrap_or_default();
@@ -741,7 +742,7 @@ impl ControlPlane {
         let runtime = session.runtime_context();
         let mut local_roots = Vec::new();
         for mount in runtime.mounts().iter() {
-            if mount.kind == goose_io::mounts::MountKind::Directory
+            if matches!(mount.kind, MountKind::Directory | MountKind::Iceberg)
                 && !goose_io::is_remote_uri(&mount.source)
             {
                 let path = goose_io::local_path_from_location(&mount.source)
