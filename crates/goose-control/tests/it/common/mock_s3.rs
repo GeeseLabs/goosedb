@@ -42,6 +42,8 @@ pub struct MockS3Server {
     pub put_requests: AtomicUsize,
     /// Matching PUTs consume responses in order. None stalls until the client cancels.
     pub put_errors: Mutex<Vec<(&'static str, Option<&'static str>)>>,
+    /// Matching HEADs consume error statuses in order.
+    pub head_errors: Mutex<Vec<(&'static str, &'static str)>>,
     pub sibling: Mutex<Option<Arc<StalledPut>>>,
     pub delete_requests: AtomicUsize,
     pub bytes_served: AtomicU64,
@@ -603,6 +605,23 @@ async fn handle_s3_conn(
                 return;
             }
             continue;
+        }
+
+        if method == "HEAD" {
+            let failure = {
+                let mut errors = state.head_errors.lock();
+                errors
+                    .iter()
+                    .position(|(suffix, _)| obj_key.ends_with(suffix))
+                    .map(|i| errors.remove(i).1)
+            };
+            if let Some(status) = failure {
+                state.head_requests.fetch_add(1, Ordering::Relaxed);
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = sock.write_all(reply.as_bytes()).await;
+                return;
+            }
         }
 
         let maybe_data = state.objects.read().unwrap().get(&obj_key).cloned();

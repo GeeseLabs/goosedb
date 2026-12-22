@@ -29,3 +29,39 @@ fn compact_error_bounds_escaped_utf8_and_preserves_the_hint() {
     assert!(!message.is_empty() && text.starts_with(message));
     assert_eq!(body["error"]["suggestions"], json!([hint]));
 }
+
+#[test]
+fn compact_error_emits_conflict_reason_and_preserves_non_retryable_report() {
+    let mismatch = ControlError::conflict("Idempotency key already binds a different request");
+    let resp = error(&mismatch);
+    assert_eq!(resp.status, 409);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["error"]["code"], "conflict");
+    assert_eq!(body["error"]["reason"], "idempotency_mismatch");
+
+    let state = ControlError::conflict("Job inputs belong to another coordinator");
+    let resp = error(&state);
+    assert_eq!(resp.status, 409);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["error"]["reason"], "state_id_mismatch");
+
+    let cas = ControlError::cas_conflict("Coordinator lease was taken by a newer coordinator");
+    let resp = error(&cas);
+    assert_eq!(resp.status, 409);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["error"]["reason"], "cas_conflict");
+
+    let mut report = goose_ir::ErrorReport::new(
+        goose_ir::ErrorCode::Transport,
+        "Coordinator restarted before job completed",
+    );
+    report.retryable = false;
+    let interrupted =
+        ControlError::transport("Coordinator restarted before job completed").with_report(report);
+    let resp = error(&interrupted);
+    assert_eq!(resp.status, 503);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["error"]["code"], "transport");
+    assert_eq!(body["error"]["retryable"], false);
+    assert_ne!(body["error"]["next_action"], "Retry after a delay.");
+}

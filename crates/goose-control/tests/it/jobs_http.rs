@@ -195,6 +195,7 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
         .await;
         assert_eq!(conflict, 409);
         assert_eq!(error["error"]["code"], "conflict");
+        assert_eq!(error["error"]["reason"], "idempotency_mismatch");
         assert_eq!(error["error"]["retryable"], false);
         // Verify Idempotency-Key header deduplication, conflict (409), and header/body mismatch
         // (400).
@@ -1197,6 +1198,7 @@ async fn job_and_query_cursors_walk_newest_first() {
             assert_eq!(row["job_id"], id.as_str());
         }
         let more = page < 2;
+        assert_eq!(body["listing_scope"], "memory");
         assert_eq!(body["total_count"], ids.len());
         assert_eq!(body["returned_count"], rows.len());
         assert_eq!(body["truncated"], more);
@@ -1514,7 +1516,247 @@ async fn terminal_results_and_idempotency_survive_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interrupted_and_dangling_claims_can_be_retried() {
+async fn takeover_recovers_running_jobs_with_and_without_a_key() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    for key in [None, Some("takeover")] {
+        let first = TestHttpServer::start(durable_plane(addr, Duration::from_secs(3600))).await;
+        let spill = data.pause_next("PUT", "state/results/");
+        let body = json!({"sql":"SELECT 42", "idempotency_key":key, "wait_ms":0});
+        let (_, job) = call(&first.url(), "POST", "/api/v1/jobs", Some(body.clone())).await;
+        let id = job["job_id"].as_str().unwrap();
+        let path = format!("/api/v1/jobs/{id}");
+        spill.wait().await;
+        let (_, running) = call(&first.url(), "GET", &path, None).await;
+        assert_eq!(running["state"], "RUNNING");
+
+        let second = durable_server(addr).await;
+        let (_, list) = call(&second.url(), "GET", "/api/v1/jobs", None).await;
+        assert_eq!(list["listing_scope"], "hot_cache");
+        assert_eq!(list["total_count"], 0);
+        let (status, failed) = call(&second.url(), "GET", &path, None).await;
+        assert_eq!(status, 200, "{failed}");
+        assert_eq!(failed["state"], "FAILED");
+        assert_eq!(failed["error_code"], "transport");
+        assert_eq!(failed["recovered_interrupted"], true);
+        assert_eq!(failed["error_detail"]["retryable"], false);
+        spill.release.set();
+        first.stop().await;
+        second.stop().await;
+
+        if key.is_some() {
+            let third = durable_server(addr).await;
+            let (status, replay) = call(&third.url(), "POST", "/api/v1/jobs", Some(body)).await;
+            assert_eq!(status, 200);
+            assert_eq!(replay["job_id"], id);
+            assert_eq!(replay["state"], "FAILED");
+            third.stop().await;
+        }
+    }
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_failure_allows_a_new_attempt_after_takeover() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data, JOB_BUCKET, None).await;
+    let body = json!({"sql":"SELECT 1/0", "idempotency_key":"retry", "wait_ms":5000});
+    let first = durable_server(addr).await;
+    let (_, failed) = call(&first.url(), "POST", "/api/v1/jobs", Some(body.clone())).await;
+    assert_eq!(failed["state"], "FAILED");
+    first.stop().await;
+
+    let second = durable_server(addr).await;
+    let (_, retry) = call(&second.url(), "POST", "/api/v1/jobs", Some(body)).await;
+    assert_eq!(retry["state"], "FAILED");
+    assert_ne!(retry["job_id"], failed["job_id"]);
+    second.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_initial_put_rejects_keyless_job_before_dispatch() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let server = durable_server(addr).await;
+    *data.put_errors.lock() = vec![(".json", Some("403 Forbidden"))];
+    let body = json!({"sql":"SELECT 42", "wait_ms":5000});
+    let (status, error) = call(&server.url(), "POST", "/api/v1/jobs", Some(body)).await;
+    assert!(status >= 400, "{error}");
+    let (_, list) = call(&server.url(), "GET", "/api/v1/jobs", None).await;
+    assert_eq!(list["total_count"], 0);
+    assert!(data.keys_with_prefix("state/jobs/").is_empty());
+    assert!(data.keys_with_prefix("state/results/").is_empty());
+    server.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_lease_check_io_error_rolls_back_so_same_key_retry_succeeds() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let server = TestHttpServer::start(durable_plane(addr, Duration::from_secs(3600))).await;
+    let body = json!({"sql":"SELECT 42", "idempotency_key":"transient-lease", "wait_ms":5000});
+
+    // Fail the post-claim lease verification with a transient storage error (lease not lost).
+    let claim = data.pause_next("PUT", "state/idempotency/");
+    let submit = tokio::spawn({
+        let url = server.url();
+        let body = body.clone();
+        async move { call(&url, "POST", "/api/v1/jobs", Some(body)).await }
+    });
+    claim.wait().await;
+    *data.head_errors.lock() = vec![("lease.json", "403 Forbidden")];
+    claim.release.set();
+
+    let (status, error) = submit.await.unwrap();
+    assert!(status >= 400 && status != 409, "{status} {error}");
+    assert!(data.keys_with_prefix("state/jobs/").is_empty());
+    assert!(data.keys_with_prefix("state/idempotency/").is_empty());
+    assert!(data.keys_with_prefix("state/results/").is_empty());
+
+    // Immediate retry with the same idempotency key on the same coordinator must succeed cleanly.
+    let (status, job) = call(&server.url(), "POST", "/api/v1/jobs", Some(body)).await;
+    assert_eq!(status, 200, "{job}");
+    assert_eq!(job["state"], "SUCCEEDED", "{job}");
+
+    // Contrast: if a newer coordinator takes the lease during the slow claim PUT,
+    // the superseded coordinator must fence without deleting the persisted objects.
+    let takeover_body =
+        json!({"sql":"SELECT 99", "idempotency_key":"takeover-mid-claim", "wait_ms":5000});
+    let deletes_before = data.delete_requests.load(Ordering::Relaxed);
+    let claim = data.pause_next("PUT", "state/idempotency/");
+    let submit = tokio::spawn({
+        let url = server.url();
+        let body = takeover_body.clone();
+        async move { call(&url, "POST", "/api/v1/jobs", Some(body)).await }
+    });
+    claim.wait().await;
+    let second = durable_server(addr).await;
+    claim.release.set();
+
+    let (status, conflict) = submit.await.unwrap();
+    assert_eq!(status, 409, "{conflict}");
+    assert_eq!(conflict["error"]["reason"], "cas_conflict", "{conflict}");
+    assert_eq!(
+        data.delete_requests.load(Ordering::Relaxed),
+        deletes_before,
+        "lost lease must not delete persisted objects"
+    );
+
+    let (status, recovered) =
+        call(&second.url(), "POST", "/api/v1/jobs", Some(takeover_body)).await;
+    assert_eq!(status, 200, "{recovered}");
+    assert_eq!(recovered["state"], "FAILED", "{recovered}");
+    assert_eq!(recovered["recovered_interrupted"], true, "{recovered}");
+
+    server.stop().await;
+    second.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_endpoint_idempotency_conflict_reason_and_interrupted_non_retryable() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let first = TestHttpServer::start(durable_plane(addr, Duration::from_secs(3600))).await;
+
+    // 1. Mismatched payload with the same Idempotency-Key returns 409 with error.reason.
+    let body_a = serde_json::to_vec(&json!({"sql":"SELECT 42"})).unwrap();
+    let ok = http_request(
+        "POST",
+        &format!("{}/api/v1/query", first.url()),
+        Some(body_a.as_slice()),
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "query-idem"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+
+    let body_b = serde_json::to_vec(&json!({"sql":"SELECT 43"})).unwrap();
+    let conflict = http_request(
+        "POST",
+        &format!("{}/api/v1/query", first.url()),
+        Some(body_b.as_slice()),
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "query-idem"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(conflict.status, 409);
+    let conflict_json: Value = serde_json::from_slice(&conflict.body).unwrap();
+    assert_eq!(conflict_json["error"]["code"], "conflict");
+    assert_eq!(conflict_json["error"]["reason"], "idempotency_mismatch");
+    assert_eq!(conflict_json["error"]["retryable"], false);
+
+    // 2. Replaying a recovered_interrupted job via POST /api/v1/query preserves retryable: false.
+    let spill = data.pause_next("PUT", "state/results/");
+    let initial_body = serde_json::to_vec(&json!({"sql":"SELECT 42", "wait_ms": 0})).unwrap();
+    let accepted = http_request(
+        "POST",
+        &format!("{}/api/v1/query", first.url()),
+        Some(initial_body.as_slice()),
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "query-interrupted"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        accepted.status,
+        202,
+        "{}",
+        String::from_utf8_lossy(&accepted.body)
+    );
+    spill.wait().await;
+
+    let second = durable_server(addr).await;
+    spill.release.set();
+    first.stop().await;
+
+    let replay_body = serde_json::to_vec(&json!({"sql":"SELECT 42"})).unwrap();
+    let replay = http_request(
+        "POST",
+        &format!("{}/api/v1/query", second.url()),
+        Some(replay_body.as_slice()),
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "query-interrupted"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replay.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&replay.body)
+    );
+    let replay_json: Value = serde_json::from_slice(&replay.body).unwrap();
+    assert_eq!(replay_json["error"]["code"], "transport");
+    assert_eq!(replay_json["error"]["retryable"], false);
+    assert_ne!(
+        replay_json["error"]["next_action"], "Retry after a delay.",
+        "{replay_json}"
+    );
+
+    second.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_and_dangling_claims_replay_the_original_failure() {
     let data = Arc::new(mock_s3::MockS3Server::default());
     let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
     let first = durable_server(addr).await;
@@ -1572,8 +1814,9 @@ async fn interrupted_and_dangling_claims_can_be_retried() {
         );
         let (status, retry) = call(&url, "POST", "/api/v1/jobs", Some(body.clone())).await;
         assert_eq!(status, 200, "{retry}");
-        assert_ne!(retry["job_id"], queued["job_id"]);
-        assert_eq!(retry["state"], "SUCCEEDED", "{retry}");
+        assert_eq!(retry["job_id"], queued["job_id"]);
+        assert_eq!(retry["state"], "FAILED", "{retry}");
+        assert_eq!(retry["recovered_interrupted"], true);
         assert_eq!(
             call(&url, "POST", "/api/v1/jobs", Some(body.clone()))
                 .await
@@ -1608,8 +1851,8 @@ async fn slow_state_requests_do_not_serialize_unrelated_jobs() {
         }
     });
     lookup.wait().await;
-    // Without a key the only job PUT is the terminal write.
-    let publish = data.pause_next("PUT", "state/jobs/");
+    // Catch the terminal PUT after admission has persisted the initial record.
+    let spill = data.pause_next("PUT", "state/results/");
     let (_, running) = tokio::time::timeout(
         Duration::from_secs(5),
         call(
@@ -1621,6 +1864,9 @@ async fn slow_state_requests_do_not_serialize_unrelated_jobs() {
     )
     .await
     .expect("unrelated submission blocked on key lookup");
+    spill.wait().await;
+    let publish = data.pause_next("PUT", "state/jobs/");
+    spill.release.set();
     publish.wait().await;
     let id = running["job_id"].as_str().unwrap();
     let (_, waiting) = call(&url, "GET", &format!("/api/v1/jobs/{id}?wait_ms=1"), None).await;
@@ -1748,18 +1994,17 @@ async fn state_root_lease_advances_epochs_and_scopes_references() {
     assert_eq!(derived["state"], "SUCCEEDED");
     let new = derived["job_id"].as_str().unwrap();
     assert!(new > old.as_str(), "{new} must sort after {old}");
-    assert_eq!(
-        scoped(
-            &second.url(),
-            "POST",
-            "/api/v1/jobs",
-            "other-state",
-            Some(json!({"sql":"SELECT 1 FROM prior","inputs":{"prior":old}}))
-        )
-        .await
-        .0,
-        409
-    );
+    let (status, error) = scoped(
+        &second.url(),
+        "POST",
+        "/api/v1/jobs",
+        "other-state",
+        Some(json!({"sql":"SELECT 1 FROM prior","inputs":{"prior":old}})),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(error["error"]["code"], "conflict");
+    assert_eq!(error["error"]["reason"], "state_id_mismatch");
     second.stop().await;
     shutdown.request_shutdown();
     task.await.unwrap();
@@ -1802,9 +2047,23 @@ async fn earlier_epoch_unfinished_jobs_fail_on_first_read() {
     assert_eq!(status, 200);
     assert_eq!(failed["state"], "FAILED");
     assert_eq!(failed["error_code"], "transport");
-    let saved: Value = serde_json::from_slice(&data.objects.read().unwrap()[&path]).unwrap();
+    let mut saved: Value = serde_json::from_slice(&data.objects.read().unwrap()[&path]).unwrap();
     assert_eq!(saved["state"], "FAILED");
+    assert_eq!(saved["recovered_interrupted"], true);
     second.stop().await;
+
+    // A replacement must also recognize recoveries persisted before the flag existed.
+    saved
+        .as_object_mut()
+        .unwrap()
+        .remove("recovered_interrupted");
+    data.insert(&path, serde_json::to_vec(&saved).unwrap());
+    let third = durable_server(addr).await;
+    let body = json!({"sql":"SELECT 1","idempotency_key":"stale","wait_ms":5000});
+    let (_, retry) = call(&third.url(), "POST", "/api/v1/jobs", Some(body)).await;
+    assert_eq!(retry["job_id"], id);
+    assert_eq!(retry["recovered_interrupted"], true);
+    third.stop().await;
     shutdown.request_shutdown();
     task.await.unwrap();
 }
@@ -1878,6 +2137,7 @@ async fn replaced_coordinator_rejects_keyless_submission_before_dispatch() {
     )
     .await;
     assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["reason"], "cas_conflict");
     assert_eq!(data.count_puts_with_prefix("state/"), writes);
     assert!(data.keys_with_prefix("state/results/").is_empty());
     assert!(data.keys_with_prefix("state/jobs/").is_empty());

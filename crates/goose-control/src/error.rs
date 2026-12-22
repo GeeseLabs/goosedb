@@ -99,6 +99,7 @@ impl ErrorDetailDto {
 
     pub fn to_report(&self, code: ErrorCode, message: impl Into<String>) -> ErrorReport {
         let mut report = ErrorReport::new(code, message);
+        report.retryable = self.retryable;
         if let Some(ctx) = &self.context {
             report = report.with_context(ErrorContext {
                 query_id: ctx.query_id.clone(),
@@ -195,6 +196,12 @@ impl ControlError {
 
     pub fn error_detail(&self) -> ErrorDetailDto {
         ErrorDetailDto::from_report(&self.error_report())
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        self.report
+            .as_deref()
+            .map_or_else(|| self.code.is_retryable(), |r| r.retryable)
     }
 
     pub fn invalid_sql(message: impl Into<String>) -> Self {

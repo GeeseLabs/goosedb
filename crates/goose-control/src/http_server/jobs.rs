@@ -147,8 +147,20 @@ pub(super) fn failed_job_error(job: &JobRecord, default_message: &str) -> Contro
         .as_deref()
         .and_then(goose_ir::ErrorCode::from_str_name)
         .unwrap_or(goose_ir::ErrorCode::Internal);
-    let mut err = ControlError::new(code, job.error.as_deref().unwrap_or(default_message));
+    let message = job.error.as_deref().unwrap_or(default_message);
+    let mut err = ControlError::new(code, message);
     err.sql_location = job.sql_location.clone();
+    if job.error_detail.is_some() || job.recovered_interrupted {
+        let mut report = job
+            .error_detail
+            .as_deref()
+            .map(|detail| detail.to_report(code, message))
+            .unwrap_or_else(|| goose_ir::ErrorReport::new(code, message));
+        if job.recovered_interrupted {
+            report.retryable = false;
+        }
+        err = err.with_report(report);
+    }
     err
 }
 

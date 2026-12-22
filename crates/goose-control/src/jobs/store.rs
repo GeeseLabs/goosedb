@@ -86,8 +86,8 @@ fn keyed(index: &Index, tenant: &str, subject: Option<&str>, key: &str) -> Optio
                 && subject.is_none_or(|s| s == j.owner_subject)
                 && j.idempotency_key.as_deref() == Some(key)
         })
-        // Old attempts remain addressable by ID. Prefer the live or successful binding.
-        .max_by_key(|j| (!j.state.retryable(), &j.job_id))
+        // Old attempts remain addressable by ID. Prefer a binding that cannot be replaced.
+        .max_by_key(|j| (!j.can_rebind(), &j.job_id))
         .cloned()
 }
 fn check(index: &Index, job: &JobRecord, create: bool) -> exn::Result<(), ControlError> {
@@ -101,11 +101,9 @@ fn check(index: &Index, job: &JobRecord, create: bool) -> exn::Result<(), Contro
             .and_then(|k| keyed(index, &job.tenant_id, Some(&job.owner_subject), k))
     {
         if prior.payload_hash != job.payload_hash {
-            return Err(exn::Exn::new(ControlError::conflict(
-                "Idempotency key already binds a different request",
-            )));
+            return Err(ControlError::conflict(super::IDEMPOTENCY_MISMATCH).into());
         }
-        if !prior.state.retryable() {
+        if !prior.can_rebind() {
             return Err(exn::Exn::new(ControlError::cas_conflict(
                 "Job idempotency key already exists",
             )));
@@ -207,6 +205,8 @@ struct Binding {
     payload_hash: Option<String>,
 }
 
+const INTERRUPTED: &str = "Coordinator restarted before job completed";
+
 impl ObjectStoreJobStore {
     fn root(&self) -> &str {
         self.remote.root_uri().expect("state root")
@@ -244,15 +244,32 @@ impl ObjectStoreJobStore {
         }
     }
 
-    fn claim_binding(
-        &self,
-        path: &str,
-        bytes: Vec<u8>,
-        job: &JobRecord,
-    ) -> exn::Result<(), ControlError> {
+    fn read_job(&self, id: &str) -> exn::Result<Option<JobRecord>, ControlError> {
+        let mut record = self.read::<JobRecord>(self.job_path(id))?;
+        // Older coordinators persisted only the transport code and recovery message.
+        if let Some(job) = &mut record
+            && job.state == JobState::Failed
+            && job.error_code.as_deref() == Some(ErrorCode::Transport.as_str())
+            && job.error.as_deref() == Some(INTERRUPTED)
+        {
+            Self::mark_interrupted(job);
+        }
+        Ok(record)
+    }
+
+    fn claim_binding(&self, job: &JobRecord) -> exn::Result<Option<String>, ControlError> {
+        let Some(key) = &job.idempotency_key else {
+            return Ok(None);
+        };
+        let path = self.binding(&job.tenant_id, &job.owner_subject, key);
+        let bytes = serde_json::to_vec(&Binding {
+            job_id: job.job_id.clone(),
+            payload_hash: job.payload_hash.clone(),
+        })
+        .map_err(|e| ControlError::internal(e.to_string()))?;
         for _ in 0..2 {
             let store = self.remote.clone();
-            let key = path.to_owned();
+            let key = path.clone();
             let previous = goose_io::run_io(async move { store.read_with_etag(&key).await })
                 .map_err(ControlError::from_io)?;
             let expected = if let Some((etag, data)) = previous {
@@ -261,7 +278,7 @@ impl ObjectStoreJobStore {
                 if !super::is_valid_job_id(&binding.job_id) {
                     exn::bail!(ControlError::internal("Invalid bound job ID"));
                 }
-                let prior = self.read::<JobRecord>(self.job_path(&binding.job_id))?;
+                let prior = self.read_job(&binding.job_id)?;
                 if binding.payload_hash != job.payload_hash
                     && prior.as_ref().is_some_and(|p| {
                         p.job_id == binding.job_id
@@ -270,10 +287,7 @@ impl ObjectStoreJobStore {
                             && p.idempotency_key == job.idempotency_key
                     })
                 {
-                    return Err(ControlError::conflict(
-                        "Idempotency key already binds a different request",
-                    )
-                    .into());
+                    return Err(ControlError::conflict(super::IDEMPOTENCY_MISMATCH).into());
                 }
                 if !prior.is_some_and(|prior| {
                     prior.job_id == binding.job_id
@@ -282,7 +296,7 @@ impl ObjectStoreJobStore {
                         && prior.idempotency_key == job.idempotency_key
                         && prior.payload_hash == binding.payload_hash
                         && binding.payload_hash == job.payload_hash
-                        && prior.state.retryable()
+                        && prior.can_rebind()
                 }) {
                     break;
                 }
@@ -292,7 +306,7 @@ impl ObjectStoreJobStore {
             };
             self.lease.ensure_held()?;
             let store = self.remote.clone();
-            let key = path.to_owned();
+            let key = path.clone();
             let body = bytes.clone();
             let claimed = goose_io::run_io(async move {
                 match expected {
@@ -302,7 +316,7 @@ impl ObjectStoreJobStore {
             })
             .map_err(ControlError::from_io)?;
             if claimed.is_some() {
-                return Ok(());
+                return Ok(Some(path));
             }
         }
         Err(ControlError::cas_conflict("Job idempotency key already exists").into())
@@ -318,9 +332,19 @@ impl ObjectStoreJobStore {
     }
 
     fn discard(&self, path: String) {
+        if self.lease.is_lost() {
+            return;
+        }
         let store = self.remote.clone();
         if let Err(e) = goose_io::run_io(async move { store.delete_object(&path).await }) {
             log::warn!("Cannot remove unclaimed coordinator state: {e}");
+        }
+    }
+
+    fn mark_interrupted(job: &mut JobRecord) {
+        job.recovered_interrupted = true;
+        if let Some(detail) = &mut job.error_detail {
+            detail.retryable = false;
         }
     }
 
@@ -330,11 +354,9 @@ impl ObjectStoreJobStore {
             .get_or_insert_with(|| self.lease.state_id().to_owned());
         job.finish(
             JobState::Failed,
-            Some((
-                ErrorCode::Transport,
-                "Coordinator restarted before job completed".into(),
-            )),
+            Some((ErrorCode::Transport, INTERRUPTED.into())),
         );
+        Self::mark_interrupted(&mut job);
         if let Err(e) = self.persist(&job) {
             log::warn!("Cannot persist recovered job: {e}");
         }
@@ -357,7 +379,7 @@ impl ObjectStoreJobStore {
         if !super::is_valid_job_id(id) {
             return None;
         }
-        let job = match self.read::<JobRecord>(self.job_path(id)) {
+        let job = match self.read_job(id) {
             Ok(Some(job)) if job.job_id != id => return None,
             Ok(Some(job)) if job.state.terminal() => job,
             // Our initial PUT may be visible before the claim or hot insertion.
@@ -376,30 +398,26 @@ impl ObjectStoreJobStore {
 
 impl JobStore for ObjectStoreJobStore {
     fn create(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
-        // Reject submissions before dispatch when a newer coordinator owns the
-        // state root, including keyless requests that skip the persisted claim.
-        self.lease.ensure_held()?;
-        let Some(key) = &job.idempotency_key else {
-            return self.hot.create(job);
-        };
-        let path = self.binding(&job.tenant_id, &job.owner_subject, key);
-        let bytes = serde_json::to_vec(&Binding {
-            job_id: job.job_id.clone(),
-            payload_hash: job.payload_hash.clone(),
-        })
-        .map_err(|e| ControlError::internal(e.to_string()))?;
-        // Every visible claim must point to a recoverable record before dispatch.
+        // Even without a key, a successor must be able to find an in-flight job by ID.
         self.persist(job)?;
-        if let Err(e) = self.claim_binding(&path, bytes, job) {
-            self.discard(self.job_path(&job.job_id));
-            return Err(e);
+        let binding = self
+            .claim_binding(job)
+            .inspect_err(|_| self.discard(self.job_path(&job.job_id)))?;
+        let rollback = |binding: Option<String>| {
+            if !self.lease.is_lost() {
+                if let Some(path) = binding {
+                    self.discard(path);
+                }
+                self.discard(self.job_path(&job.job_id));
+            }
+        };
+        // A takeover during a slow PUT must fence dispatch and leave recovery to the new owner.
+        // A transient lease-check error must still roll back the unpublished objects.
+        if let Err(err) = self.lease.ensure_held() {
+            rollback(binding);
+            return Err(err);
         }
-        if let Err(e) = self.hot.create(job) {
-            self.discard(path);
-            self.discard(self.job_path(&job.job_id));
-            return Err(e);
-        }
-        Ok(())
+        self.hot.create(job).inspect_err(|_| rollback(binding))
     }
 
     fn update(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
@@ -429,7 +447,7 @@ impl JobStore for ObjectStoreJobStore {
     fn find_for_owner(&self, tenant: &str, subject: &str, key: &str) -> Option<JobRecord> {
         self.hot
             .find_for_owner(tenant, subject, key)
-            .filter(|j| !j.state.retryable())
+            .filter(|j| !j.can_rebind())
             .or_else(|| {
                 let entry: Binding = self
                     .read(self.binding(tenant, subject, key))
@@ -437,7 +455,7 @@ impl JobStore for ObjectStoreJobStore {
                     .ok()??;
                 self.load(&entry.job_id, || {
                     // Older claims can outlive their record. Preserve the original ID
-                    // and hash for history and conflict checks before rebinding.
+                    // and hash to prevent an unverified second execution.
                     let mut job =
                         JobRecord::new(entry.job_id.clone(), &super::JobRequest::default());
                     job.coordinator_id = self.coordinator_id.clone();

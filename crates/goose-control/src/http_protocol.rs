@@ -485,13 +485,17 @@ impl HttpOut {
 
     pub(super) fn error_with_status(status: u16, err: &ControlError) -> Self {
         let code = err.code;
+        let retryable = err.is_retryable();
         let mut error = json!({
             "code": code.as_str(),
             "message": goose_io::redact_uri_in_text(&err.message),
-            "retryable": code.is_retryable(),
-            "next_action": error_next_action(code),
+            "retryable": retryable,
+            "next_action": error_next_action(code, retryable),
             "detail": err.error_detail(),
         });
+        if status == 409 {
+            error["reason"] = json!(conflict_reason(err));
+        }
         if let Some(site) = &err.sql_location {
             error["location"] = json!(site.primary);
             error["sql_location"] = json!(site);
@@ -519,7 +523,22 @@ impl HttpOut {
     }
 }
 
-pub(crate) fn error_next_action(code: goose_ir::ErrorCode) -> &'static str {
+pub(crate) fn conflict_reason(err: &ControlError) -> &'static str {
+    match (err.code, err.message.as_str()) {
+        (goose_ir::ErrorCode::Conflict, crate::jobs::IDEMPOTENCY_MISMATCH) => {
+            "idempotency_mismatch"
+        }
+        (
+            goose_ir::ErrorCode::Conflict,
+            "Job inputs belong to another coordinator"
+            | "Job belongs to another coordinator"
+            | "Worker pool belongs to another coordinator",
+        ) => "state_id_mismatch",
+        _ => err.code.as_str(),
+    }
+}
+
+pub(crate) fn error_next_action(code: goose_ir::ErrorCode, retryable: bool) -> &'static str {
     match code {
         goose_ir::ErrorCode::AuthRequired => "Supply a bearer token.",
         goose_ir::ErrorCode::AccessDenied => "Check permissions and tenant.",
@@ -529,7 +548,7 @@ pub(crate) fn error_next_action(code: goose_ir::ErrorCode) -> &'static str {
         goose_ir::ErrorCode::Internal | goose_ir::ErrorCode::DataCorruption => {
             "Contact the server operator."
         }
-        _ if code.is_retryable() => "Retry after a delay.",
+        _ if retryable => "Retry after a delay.",
         _ => "Check the request and SQL before resubmitting.",
     }
 }
