@@ -27,6 +27,7 @@ WORKSPACES_DIR = Path(__file__).resolve().parent.parent / "workspaces"
 
 WORKSPACE_TEMPLATES: dict[tuple[str, str], str] = {
     ("tpcds", "parquet"): "tpcds_sf1000.Goosefile.toml",
+    ("tpcds", "goose"): "tpcds_sf1000.Goosefile.toml",
     ("tpch", "parquet"): "tpch_sf1000.Goosefile.toml",
     ("tpch", "goose"): "tpch_sf1000_goose.Goosefile.toml",
     ("clickbench", "parquet"): "clickbench.Goosefile.toml",
@@ -65,9 +66,16 @@ def render_workspace_toml(
     template_path = workspace_template_path(suite, fmt=fmt)
     text = template_path.read_text()
 
-    # ClickBench native .goose shares the clickbench template with hits.goose + format = "goose".
+    # ClickBench & TPC-DS native .goose derive `.goose` URIs + `format = "goose"` from their templates.
     if suite.lower() == "clickbench" and fmt.lower() == "goose":
-        text = text.replace("/hits.parquet\"", "/hits.goose\"").replace('format = "parquet"', 'format = "goose"')
+        text = text.replace('/hits.parquet"', '/hits.goose"').replace('format = "parquet"', 'format = "goose"')
+    elif suite.lower() == "tpcds" and fmt.lower() == "goose":
+        text = re.sub(
+            r'^(uri = "\$\{GOOSE_BENCH_DATA_URI\}/[A-Za-z0-9_]+)"$',
+            r'\1.goose"',
+            text,
+            flags=re.MULTILINE,
+        ).replace('format = "parquet"', 'format = "goose"')
 
     rendered = text.replace("${GOOSE_BENCH_DATA_URI}", resolved_uri)
 

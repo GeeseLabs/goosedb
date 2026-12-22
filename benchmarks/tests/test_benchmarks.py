@@ -62,14 +62,17 @@ from benchmarks.runners.cloud_provisioner import build_nvme_raid0_userdata, buil
 from benchmarks.runners.distributed_flock import (
     build_distributed_goosefile,
     build_job_payload,
+    inspect_worker_memory_budgets,
     run_cli_connect_smoke,
     run_flock_concurrency,
     run_remote_upload_smoke,
     submit_flock_query,
 )
 from benchmarks.runners.flock_cluster import (
+    FlockClusterManager,
     build_serve_command,
     build_worker_command,
+    read_host_memory_bytes,
     scan_orphan_spill_files,
     shutdown_and_verify_clean,
     validate_worker_memory_budgets,
@@ -323,9 +326,11 @@ class TestPublicBenchmarks(unittest.TestCase):
     def test_declarative_workspaces_render_local_and_s3_and_check(self) -> None:
         for suite, fmt, expected_tables in [
             ("tpcds", "parquet", 24),
+            ("tpcds", "goose", 24),
             ("tpch", "parquet", 8),
             ("tpch", "goose", 8),
             ("clickbench", "parquet", 1),
+            ("clickbench", "goose", 1),
         ]:
             tpl = workspace_template_path(suite, fmt=fmt)
             self.assertTrue(tpl.is_file(), f"missing workspace template {tpl}")
@@ -335,6 +340,10 @@ class TestPublicBenchmarks(unittest.TestCase):
             self.assertEqual(local_doc["version"], 1)
             self.assertEqual(len(local_doc["tables"]), expected_tables)
             self.assertNotIn("auth", local_doc)
+            for tbl in local_doc["tables"].values():
+                self.assertEqual(tbl["format"], fmt)
+                if fmt == "goose":
+                    self.assertTrue(tbl["uri"].endswith(".goose"), tbl["uri"])
 
             s3_toml = render_workspace_toml(
                 suite, f"s3://{PLACEHOLDER_BUCKET}/datasets/{suite}", fmt=fmt
@@ -416,6 +425,87 @@ class TestPublicBenchmarks(unittest.TestCase):
             orphan = spill / "leftover_01.spill"
             orphan.write_bytes(b"stale")
             self.assertEqual(scan_orphan_spill_files([scratch]), [str(orphan)])
+
+            # FlockClusterManager defaults host_memory_bytes when worker_count > 0 and logs stderr to files.
+            ws = Path(tmp) / "Goosefile.toml"
+            ws.write_text('version = 1\n')
+            mgr = FlockClusterManager(
+                goose_bin=sys.executable,
+                workspace=ws,
+                scratch_dir=Path(tmp) / "mgr-scratch",
+                worker_count=1,
+            )
+            self.assertEqual(mgr.host_memory_bytes, read_host_memory_bytes())
+            seen_stderr: list[object] = []
+
+            class _DummyProc:
+                pid = 12345
+                stderr = None
+
+                def poll(self) -> int | None:
+                    return 0
+
+                def send_signal(self, sig: int) -> None:
+                    pass
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0
+
+            def _fake_popen(*args: object, **kwargs: object) -> _DummyProc:
+                seen_stderr.append(kwargs.get("stderr"))
+                return _DummyProc()
+
+            with (
+                mock.patch("benchmarks.runners.flock_cluster.subprocess.Popen", side_effect=_fake_popen),
+                mock.patch(
+                    "benchmarks.runners.flock_cluster.wait_for_flock_ready",
+                    return_value={"healthy_workers": 1, "total_slots": 4},
+                ),
+            ):
+                with mgr:
+                    self.assertEqual(len(seen_stderr), 2)
+                    for stream in seen_stderr:
+                        self.assertNotEqual(stream, subprocess.PIPE)
+                        self.assertTrue(hasattr(stream, "name"))
+                self.assertEqual(len(mgr.log_files), 0)
+                self.assertEqual(len(mgr.stderr_log_paths), 2)
+                for lp in mgr.stderr_log_paths:
+                    self.assertTrue(lp.exists())
+
+        # inspect_worker_memory_budgets validates /api/v1/cluster budgets without fabricating passes.
+        remote_snap = {
+            "workers": [
+                {
+                    "worker_id": "w0",
+                    "state": "healthy",
+                    "rpc_addr": "10.0.1.10:4000",
+                    "memory_budget_bytes": int(host_64g * 0.80),
+                }
+            ]
+        }
+        with mock.patch("benchmarks.runners.distributed_flock.fetch_cluster_snapshot", return_value=remote_snap):
+            r_explicit = inspect_worker_memory_budgets(
+                "http://127.0.0.1:8080", worker_host_memory_bytes=host_64g, tier="D-64"
+            )
+            self.assertTrue(r_explicit["passed"])
+            r_remote_no_hint = inspect_worker_memory_budgets("http://127.0.0.1:8080", tier="D-64")
+            self.assertIsNone(r_remote_no_hint["passed"])
+            self.assertTrue(r_remote_no_hint["skipped"])
+
+        local_mem = read_host_memory_bytes() or (32 << 30)
+        local_snap = {
+            "workers": [
+                {
+                    "worker_id": "local-w0",
+                    "state": "healthy",
+                    "rpc_addr": "127.0.0.1:4000",
+                    "memory_budget_bytes": int(local_mem * 0.80),
+                }
+            ]
+        }
+        with mock.patch("benchmarks.runners.distributed_flock.fetch_cluster_snapshot", return_value=local_snap):
+            r_local = inspect_worker_memory_budgets("http://127.0.0.1:8080", tier="S-64")
+            self.assertTrue(r_local["passed"])
 
     def test_remote_session_client_upload_smoke_and_per_tenant_concurrency(self) -> None:
         created_tenants: list[str] = []
@@ -561,6 +651,15 @@ class TestPublicBenchmarks(unittest.TestCase):
             cli_connect_smoke_ok=True,
         )
         self.assertTrue(gate_pass["passed"])
+
+        gate_no_spill_scan = evaluate_dogfooding_health_gate(
+            unexpected_http_5xx=0,
+            worker_disconnects=0,
+            orphan_spill_count=None,
+            worker_memory_budget_ok=True,
+        )
+        self.assertTrue(gate_no_spill_scan["passed"])
+        self.assertNotIn("zero_orphan_spill_files", gate_no_spill_scan["checks"])
 
         gate_fail = evaluate_dogfooding_health_gate(
             unexpected_http_5xx=1,

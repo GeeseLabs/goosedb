@@ -167,7 +167,7 @@ def evaluate_dogfooding_health_gate(
     *,
     unexpected_http_5xx: int = 0,
     worker_disconnects: int = 0,
-    orphan_spill_count: int = 0,
+    orphan_spill_count: int | None = None,
     worker_memory_budget_ok: bool | None = None,
     s64_flock_overhead_pct: float | None = None,
     max_s64_flock_overhead_pct: float = 3.0,
@@ -187,12 +187,13 @@ def evaluate_dogfooding_health_gate(
             "value": worker_disconnects,
             "threshold": 0,
         },
-        "zero_orphan_spill_files": {
+    }
+    if orphan_spill_count is not None:
+        checks["zero_orphan_spill_files"] = {
             "passed": orphan_spill_count == 0,
             "value": orphan_spill_count,
             "threshold": 0,
-        },
-    }
+        }
     if worker_memory_budget_ok is not None:
         checks["worker_memory_budget_78_82_pct"] = {
             "passed": bool(worker_memory_budget_ok),

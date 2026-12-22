@@ -65,7 +65,60 @@ from benchmarks.profiles.telemetry import (
     summarize_metrics_delta,
     verify_observability_metrics,
 )
+from benchmarks.runners.flock_cluster import (
+    fetch_cluster_snapshot,
+    read_host_memory_bytes,
+    scan_orphan_spill_files,
+    validate_worker_memory_budgets,
+)
 from benchmarks.verify.oracle import normalized_rows_digest, verify_query_results
+
+
+def _is_loopback_addr(addr: str) -> bool:
+    host = addr.strip().lower()
+    return (
+        host.startswith("127.0.0.1:")
+        or host.startswith("localhost:")
+        or host.startswith("[::1]:")
+        or host in ("127.0.0.1", "localhost", "::1")
+    )
+
+
+def inspect_worker_memory_budgets(
+    origin: str,
+    *,
+    token: str | None = None,
+    worker_host_memory_bytes: int | None = None,
+    tier: str = "",
+) -> dict[str, Any]:
+    """Query `GET /api/v1/cluster` and validate worker `memory_budget_bytes` (78%–82%)."""
+    snap = fetch_cluster_snapshot(origin, token=token)
+    healthy = [
+        w for w in snap.get("workers", []) if str(w.get("state", "")).lower() == "healthy"
+    ]
+    if not healthy:
+        return {
+            "skipped": True,
+            "reason": "no healthy workers registered",
+            "healthy_workers": 0,
+            "passed": None,
+        }
+
+    host_mem = worker_host_memory_bytes if (worker_host_memory_bytes and worker_host_memory_bytes > 0) else None
+    if host_mem is None:
+        rpc_addrs = [str(w.get("rpc_addr", "")) for w in healthy if w.get("rpc_addr")]
+        all_local = bool(rpc_addrs) and all(_is_loopback_addr(a) for a in rpc_addrs)
+        if all_local or tier.startswith("S-"):
+            host_mem = read_host_memory_bytes()
+
+    if host_mem is None or host_mem <= 0:
+        return {
+            "skipped": True,
+            "reason": "remote workers detected; pass --worker-host-memory-bytes to validate 78%-82% budget",
+            "healthy_workers": len(healthy),
+            "passed": None,
+        }
+    return validate_worker_memory_budgets(snap, host_mem)
 
 
 def build_distributed_goosefile(
@@ -417,6 +470,17 @@ def main() -> None:
     ap.add_argument("--duration-s", type=int, default=0)
     ap.add_argument("--fetch-rows", action="store_true")
     ap.add_argument("--skip-smoke", action="store_true")
+    ap.add_argument(
+        "--worker-host-memory-bytes",
+        type=int,
+        default=0,
+        help="Worker host/cgroup usable RAM bytes for 78%-82% memory_budget_bytes validation",
+    )
+    ap.add_argument(
+        "--scratch-dir",
+        default="",
+        help="Optional comma-separated local scratch directories to scan for orphan spill files",
+    )
     ap.add_argument("--out", type=Path, default=Path("results/distributed_flock.json"))
     args = ap.parse_args()
 
@@ -599,10 +663,33 @@ def main() -> None:
         report["observability_metrics"] = {"error": str(exc)}
         metrics_coverage_ok = False
 
+    worker_memory_budget_ok: bool | None = None
+    try:
+        budget_res = inspect_worker_memory_budgets(
+            args.origin,
+            token=token,
+            worker_host_memory_bytes=(args.worker_host_memory_bytes or None),
+            tier=args.tier,
+        )
+        report["worker_memory_budget_check"] = budget_res
+        if budget_res.get("passed") is not None:
+            worker_memory_budget_ok = bool(budget_res["passed"])
+    except Exception as exc:
+        report["worker_memory_budget_check"] = {"error": str(exc), "passed": False}
+        worker_memory_budget_ok = False
+
+    orphan_spill_count: int | None = None
+    if args.scratch_dir:
+        scratch_paths = [Path(p.strip()) for p in args.scratch_dir.split(",") if p.strip()]
+        orphans = scan_orphan_spill_files(scratch_paths)
+        orphan_spill_count = len(orphans)
+        report["orphan_spill_files"] = orphans
+
     report["dogfooding_health_gate"] = evaluate_dogfooding_health_gate(
         unexpected_http_5xx=unexpected_http_5xx,
         worker_disconnects=worker_disconnects,
-        orphan_spill_count=0,
+        orphan_spill_count=orphan_spill_count,
+        worker_memory_budget_ok=worker_memory_budget_ok,
         metrics_coverage_ok=metrics_coverage_ok,
         upload_smoke_ok=(None if upload_smoke is None else bool(upload_smoke.get("passed"))),
         cli_connect_smoke_ok=(

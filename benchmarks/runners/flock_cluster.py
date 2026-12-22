@@ -134,6 +134,23 @@ def _http_get_text(url: str, *, token: str | None = None, timeout: float = 5.0) 
         return int(exc.code), body
 
 
+def fetch_cluster_snapshot(
+    origin: str,
+    *,
+    token: str | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Fetch and parse `GET /api/v1/cluster` from a running Flock coordinator."""
+    base = origin.rstrip("/")
+    status, body = _http_get_text(f"{base}/api/v1/cluster", token=token, timeout=timeout)
+    if status != 200:
+        raise RuntimeError(f"GET /api/v1/cluster returned HTTP {status}: {body[:200]}")
+    data = json.loads(body)
+    if not isinstance(data, dict):
+        raise ValueError("GET /api/v1/cluster returned non-object JSON payload")
+    return data
+
+
 def validate_worker_memory_budgets(
     cluster_snapshot: dict[str, Any],
     host_memory_bytes: int,
@@ -331,10 +348,16 @@ class FlockClusterManager:
         self.token = token
         self.cluster_token_file = cluster_token_file
         self.worker_count = worker_count
-        self.host_memory_bytes = host_memory_bytes
+        self.host_memory_bytes = (
+            host_memory_bytes
+            if host_memory_bytes is not None
+            else (read_host_memory_bytes() if worker_count > 0 else None)
+        )
         self.ready_timeout_s = ready_timeout_s
         self.processes: list[subprocess.Popen[Any]] = []
         self.scratch_dirs: list[Path] = []
+        self.log_files: list[Any] = []
+        self.stderr_log_paths: list[Path] = []
         self.ready_info: dict[str, Any] = {}
         self.teardown_info: dict[str, Any] = {}
 
@@ -345,6 +368,12 @@ class FlockClusterManager:
         for proc in self.processes:
             if proc.stderr is not None:
                 proc.stderr.close()
+        for fh in self.log_files:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        self.log_files.clear()
 
     def __enter__(self) -> "FlockClusterManager":
         coord_scratch = self.scratch_dir / "coord"
@@ -366,10 +395,14 @@ class FlockClusterManager:
                 token=self.token,
                 cluster_token_file=cluster_key_file,
             )
+            coord_log_path = coord_scratch / "coord.stderr.log"
+            coord_log = coord_log_path.open("w", encoding="utf-8")
+            self.log_files.append(coord_log)
+            self.stderr_log_paths.append(coord_log_path)
             coord_proc = subprocess.Popen(
                 serve_cmd,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=coord_log,
                 text=True,
             )
             self.processes.append(coord_proc)
@@ -393,11 +426,15 @@ class FlockClusterManager:
                     worker_id=f"bench-w{idx:02d}",
                     cluster_token_file=cluster_key_file,
                 )
+                w_log_path = w_scratch / f"worker-{idx:02d}.stderr.log"
+                w_log = w_log_path.open("w", encoding="utf-8")
+                self.log_files.append(w_log)
+                self.stderr_log_paths.append(w_log_path)
                 self.processes.append(
                     subprocess.Popen(
                         w_cmd,
                         stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
+                        stderr=w_log,
                         text=True,
                     )
                 )
