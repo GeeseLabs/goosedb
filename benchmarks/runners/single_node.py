@@ -403,7 +403,7 @@ def convert_directory_to_goose(
         t0 = time.monotonic()
         db.sql(
             f"COPY (SELECT * FROM {quote_sql_ident(tbl)}) TO {quote_sql_str(str(dst))} "
-            f"(FORMAT GOOSE, TABLE {quote_sql_str(tbl)}, OVERWRITE true)"
+            f"(FORMAT GOOSE, OVERWRITE true)"
         ).fetchall()
         dt = time.monotonic() - t0
         gs_bytes = dst.stat().st_size

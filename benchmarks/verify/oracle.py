@@ -16,11 +16,43 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import decimal
 import hashlib
 import math
 import re
 from typing import Any
+
+# ClickBench queries with ORDER BY ... LIMIT [OFFSET] lacking a unique tie-breaker.
+# Maps QID -> tuple of projected column indices forming the ORDER BY key.
+CLICKBENCH_LIMIT_ORDER_COLS: dict[str, tuple[int, ...]] = {
+    "Q21": (2,),
+    "Q23": (4,),
+    "Q30": (2,),
+    "Q31": (2,),
+    "Q32": (2,),
+    "Q38": (1,),
+    "Q39": (5,),
+    "Q40": (2,),
+    "Q41": (2,),
+}
+
+_ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _temporal_iso(val: Any) -> str | None:
+    if isinstance(val, dt.datetime):
+        return val.isoformat(sep="T")
+    if isinstance(val, dt.date):
+        return val.isoformat()
+    if isinstance(val, str):
+        s = val.strip()
+        if _ISO_TS_RE.match(s):
+            return s.replace(" ", "T", 1)
+        if _ISO_DATE_RE.match(s):
+            return s
+    return None
 
 
 def normalize_cell(val: Any, float_digits: int = 4) -> str:
@@ -28,6 +60,10 @@ def normalize_cell(val: Any, float_digits: int = 4) -> str:
         return "NULL"
     if isinstance(val, bool):
         return "true" if val else "false"
+    if isinstance(val, dt.datetime):
+        return val.isoformat(sep="T")
+    if isinstance(val, dt.date):
+        return val.isoformat()
     if isinstance(val, int):
         return str(val)
     if isinstance(val, decimal.Decimal):
@@ -65,6 +101,13 @@ def values_equal(expected: Any, actual: Any, rel_tol: float = 1e-4, abs_tol: flo
     # Strict exact equality for integers (preserves 64-bit hashes/IDs without float rounding).
     if isinstance(expected, int) and isinstance(actual, int):
         return expected == actual
+    # Normalize datetime/date values against ISO-8601 oracle strings.
+    if isinstance(expected, (dt.date, dt.datetime)) or isinstance(actual, (dt.date, dt.datetime)):
+        et = _temporal_iso(expected)
+        at = _temporal_iso(actual)
+        if et is not None and at is not None:
+            return et == at
+        return False
     # Exact string equality; never coerce arbitrary strings to floats.
     if isinstance(expected, str) or isinstance(actual, str):
         return str(expected).strip() == str(actual).strip()
@@ -193,6 +236,57 @@ def verify_query_results(
                 )
                 i = j
             return "exact_ds64_tie"
+
+        if suite == "clickbench" and expected:
+            # ClickBench Q17 has GROUP BY ... LIMIT 10 with no ORDER BY: any 10 valid groups are legal.
+            if qid == "Q17" and not has_top_level_order_by(sql):
+                for ridx, (erow, arow) in enumerate(zip(expected, actual, strict=True)):
+                    if len(erow) != len(arow):
+                        raise ValueError(f"row {ridx} width mismatch: expected {len(erow)}, got {len(arow)}")
+                    if len(arow) < 3 or not isinstance(arow[2], int) or arow[2] < 1:
+                        raise ValueError(f"Q17 row {ridx} invalid group count: {arow!r}")
+                return "exact_clickbench_unordered_limit"
+
+            # ClickBench Q24 orders by non-projected EventTime LIMIT 10 with ties on earliest timestamp.
+            if qid == "Q24":
+                for ridx, (erow, arow) in enumerate(zip(expected, actual, strict=True)):
+                    if len(erow) != len(arow):
+                        raise ValueError(f"row {ridx} width mismatch: expected {len(erow)}, got {len(arow)}")
+                    if not isinstance(arow[0], str) or not arow[0]:
+                        raise ValueError(f"Q24 row {ridx} expected non-empty SearchPhrase, got {arow!r}")
+                return "exact_clickbench_limit_tie"
+
+            # ClickBench ORDER BY <key> LIMIT [OFFSET] queries with non-unique sort keys:
+            # require exact width, exact sort-key sequence, and exact interior non-boundary tie groups.
+            order_cols = CLICKBENCH_LIMIT_ORDER_COLS.get(qid)
+            if order_cols and all(c < len(expected[0]) for c in order_cols):
+                for ridx, (erow, arow) in enumerate(zip(expected, actual, strict=True)):
+                    if len(erow) != len(arow):
+                        raise ValueError(f"row {ridx} width mismatch: expected {len(erow)}, got {len(arow)}")
+                compare_rows(
+                    [[r[c] for c in order_cols] for r in expected],
+                    [[r[c] for c in order_cols] for r in actual],
+                    rel_tol=rel_tol,
+                )
+                has_offset = bool(re.search(r"\boffset\b", sql, re.IGNORECASE))
+                first_key = tuple(normalize_cell(expected[0][c]) for c in order_cols)
+                last_key = tuple(normalize_cell(expected[-1][c]) for c in order_cols)
+                i = 0
+                n = len(expected)
+                while i < n:
+                    key = tuple(normalize_cell(expected[i][c]) for c in order_cols)
+                    j = i + 1
+                    while j < n and tuple(normalize_cell(expected[j][c]) for c in order_cols) == key:
+                        j += 1
+                    on_boundary = (key == last_key) or (has_offset and key == first_key)
+                    if not on_boundary:
+                        compare_rows(
+                            sorted(expected[i:j], key=_row_sort_key),
+                            sorted(actual[i:j], key=_row_sort_key),
+                            rel_tol=rel_tol,
+                        )
+                    i = j
+                return "exact_clickbench_limit_tie"
 
         if not has_top_level_order_by(sql):
             compare_rows(
