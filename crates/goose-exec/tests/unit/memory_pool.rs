@@ -19,7 +19,68 @@ use std::sync::atomic::Ordering;
 use goose_exec::test_utils::ext::MemoryPoolTestExt;
 use goose_exec::test_utils::ext::MemoryReservationTestExt;
 use goose_exec::test_utils::memory_pool::*;
+use goose_exec::test_utils::operators::ie_join::build_r2_index;
 use goose_exec::test_utils::spill_arbiter::SpillArbiter;
+use goose_vector::AlignedBuffer;
+use goose_vector::FlatVector;
+use goose_vector::VariantVectorBuilder;
+use goose_vector::eval_memory::EvalScratchGuard;
+
+#[test]
+fn ie_join_rejects_unfunded_secondary_index() {
+    let key = FlatVector::Int64 {
+        values: AlignedBuffer::from_slice(&[1]),
+        nulls: None,
+    };
+    // Fail first on the two indices and then on the active bitmap.
+    for limit in [1, 8] {
+        let pool = MemoryPool::new(limit);
+        let err = build_r2_index(&key, 1, Some(pool.clone())).err().unwrap();
+        assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn variant_null_requires_slot_admission() {
+    let pool = MemoryPool::new(1);
+    let _scope = pool.enter_eval_memory_scope().unwrap();
+    let mut builder = VariantVectorBuilder::try_with_capacity(0).unwrap();
+    builder.append_null();
+    assert_eq!(builder.allocated_bytes(), 0);
+    assert_eq!(
+        builder.try_finish().unwrap_err().code,
+        goose_ir::ErrorCode::MemoryLimitExceeded
+    );
+}
+
+#[test]
+fn late_scratch_transfer_releases_reservation() {
+    let pool = MemoryPool::new(64);
+    let scope = pool.enter_eval_memory_scope().unwrap();
+    let mut guard = EvalScratchGuard::default();
+    guard.try_reserve_total(64).unwrap();
+    drop(scope);
+    assert_eq!(pool.reserved_bytes(), 64);
+    guard.transfer_to_scope();
+    drop(guard);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn small_bigint_charges_full_slab() {
+    let pool = MemoryPool::new(512);
+    let values = AlignedBuffer::from_slice(&[42i64]);
+    let mut slabs = SharedSlabs::default();
+    values.visit_allocation(&mut |id, bytes| {
+        slabs.insert((id, bytes), bytes);
+    });
+    let mut lease = MemoryReservation::new(Some(pool.clone()), "BIGINT");
+    lease.sync_shared_slabs(slabs).unwrap();
+    assert_eq!(pool.reserved_bytes(), 512);
+    drop(lease);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
 
 #[test]
 fn a_child_leaves_headroom_without_bypassing_the_shared_limit() {

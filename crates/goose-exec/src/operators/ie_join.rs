@@ -408,20 +408,17 @@ struct BitTree {
 }
 
 impl BitTree {
-    fn new(len: usize) -> Self {
+    fn try_new(len: usize, reservation: &mut MemoryReservation) -> exn::Result<Self, ExecError> {
         let n0 = len.div_ceil(64).max(1);
         let n1 = n0.div_ceil(64).max(1);
         let n2 = n1.div_ceil(64).max(1);
-        Self {
+        reservation.try_grow((n0 + n1 + n2) * size_of::<u64>())?;
+        Ok(Self {
             len,
             l0: vec![0u64; n0],
             l1: vec![0u64; n1],
             l2: vec![0u64; n2],
-        }
-    }
-
-    fn approx_bytes(&self) -> usize {
-        (self.l0.len() + self.l1.len() + self.l2.len()).saturating_mul(size_of::<u64>())
+        })
     }
 
     #[inline]
@@ -931,14 +928,22 @@ impl SortedSideCursor {
     }
 }
 
-/// Builds `(r2_order, r2_pos)` for the right piece sorted ascending by `ineq2` (`NULLS LAST`).
-/// Returns `(r2_order_valid, r2_pos)` where `r2_order_valid` contains only non-null `R2` rows.
-fn build_r2_index(
+/// Right rows in secondary-key order, reverse positions, and active positions for one sweep.
+pub struct SecondaryIndex {
+    order: Vec<u32>,
+    positions: Vec<u32>,
+    active: BitTree,
+    _reservation: MemoryReservation,
+}
+
+pub fn build_r2_index(
     r2: &FlatVector,
     drivers: usize,
-    reservation: &mut MemoryReservation,
-) -> (Vec<u32>, Vec<u32>) {
+    pool: Option<Arc<MemoryPool>>,
+) -> exn::Result<SecondaryIndex, ExecError> {
+    let mut reservation = MemoryReservation::new(pool, "IEJoinWorkspace");
     let m = r2.len();
+    reservation.try_grow(m.saturating_mul(2 * size_of::<u32>()))?;
     let mut valid_rows = Vec::with_capacity(m);
     for r in 0..m {
         if !is_null_at(r2, r) {
@@ -958,10 +963,13 @@ fn build_r2_index(
             0,
             m,
             drivers,
-            reservation,
+            &mut reservation,
             &tie,
         ) {
-            Some(sorted) => sorted,
+            Some(sorted) => {
+                drop(valid_rows);
+                sorted
+            }
             None => {
                 crate::operators::ordering::sort_row_indices(&mut valid_rows, drivers, |a, b| {
                     cmp_flat_nonnull(r2, *a as usize, r2, *b as usize).then_with(|| a.cmp(b))
@@ -980,7 +988,13 @@ fn build_r2_index(
     for (pos, &r) in order.iter().enumerate() {
         r2_pos[r as usize] = pos as u32;
     }
-    (order, r2_pos)
+    let active = BitTree::try_new(order.len(), &mut reservation)?;
+    Ok(SecondaryIndex {
+        order,
+        positions: r2_pos,
+        active,
+        _reservation: reservation,
+    })
 }
 
 /// Computes the half-open index range `[lo, hi)` in `r2_order` (sorted ASC, non-null) satisfying
@@ -1194,14 +1208,14 @@ impl<'a> OutputEmitter<'a> {
 /// emitting matching pairs (for `Inner`/`Left`) and updating `matched` (for `Left`/`Semi`/`Anti`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "Piecewise sweep threads left/right pieces, predicates, reservation, emitter, match bitmap, and cancellation check"
+    reason = "Piecewise sweep threads left/right pieces, predicates, memory pool, emitter, match bitmap, and cancellation check"
 )]
 fn sweep_piece(
     left: &PreparedSide,
     right: &PreparedSide,
     ineqs: &[IePredicate],
     drivers: usize,
-    reservation: &mut MemoryReservation,
+    pool: &Option<Arc<MemoryPool>>,
     emitter: &mut OutputEmitter<'_>,
     mut matched: Option<&mut MutableBitmap>,
     check: &dyn Fn() -> exn::Result<(), ExecError>,
@@ -1227,12 +1241,12 @@ fn sweep_piece(
         let op2 = ineqs[1].op;
         let l2 = &left.ineq_keys[1];
         let r2 = &right.ineq_keys[1];
-        let (r2_order, r2_pos) = build_r2_index(r2, drivers, reservation);
-        let mut active = BitTree::new(r2_order.len());
-        let index_bytes = (r2_order.len() + r2_pos.len())
-            .saturating_mul(size_of::<u32>())
-            .saturating_add(active.approx_bytes());
-        let _ = reservation.try_grow(index_bytes);
+        let SecondaryIndex {
+            order: r2_order,
+            positions: r2_pos,
+            mut active,
+            _reservation,
+        } = build_r2_index(r2, drivers, pool.clone())?;
 
         let mut r_ptr = 0usize;
         let mut r_valid_end = m;
@@ -1316,7 +1330,6 @@ fn sweep_piece(
             &mut r_buf,
             matched,
         )?;
-        reservation.shrink(index_bytes.min(reservation.bytes()));
     } else {
         // Single-inequality range join (`on.is_empty()`, `ineqs.len() == 1`).
         let mut r_ptr = 0usize;
@@ -1380,7 +1393,6 @@ pub(crate) fn execute_ie_join(
         Arc::clone(&spec.metrics),
         "IEJoinOutput",
     );
-    let mut reservation = MemoryReservation::new(spec.pool.clone(), "IEJoinWorkspace");
     let piece_budget = spec
         .pool
         .as_ref()
@@ -1541,7 +1553,7 @@ pub(crate) fn execute_ie_join(
                     &r_first,
                     &spec.plan.inequalities,
                     spec.drivers,
-                    &mut reservation,
+                    &spec.pool,
                     &mut emitter,
                     mb.as_mut(),
                     check,
@@ -1609,7 +1621,7 @@ pub(crate) fn execute_ie_join(
                         &r_piece,
                         &spec.plan.inequalities,
                         spec.drivers,
-                        &mut reservation,
+                        &spec.pool,
                         &mut emitter,
                         matched_per_left[bi].as_mut(),
                         check,

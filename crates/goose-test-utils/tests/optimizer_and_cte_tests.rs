@@ -3075,11 +3075,12 @@ fn multi_column_build_dictionaries_preserve_groups_and_spill() {
     );
     tight.register_memory("item", item, vec![item_rows]);
     tight.register_memory("cc", cc, vec![cc_rows]);
-    let (spilled_batches, spilled_profile) = tight
-        .fixture_query(sql)
-        .unwrap()
-        .collect_with_profile()
-        .unwrap();
+    let mut spilled_stream = tight.fixture_query(sql).unwrap().execute_stream().unwrap();
+    let mut spilled_got = std::collections::BTreeMap::new();
+    for batch in spilled_stream.by_ref() {
+        spilled_got.extend(extract(vec![batch.unwrap()]));
+    }
+    let spilled_profile = spilled_stream.profile().unwrap();
     let spilled_tree = spilled_profile.format_tree();
     assert!(
         spilled_tree.contains("dictionary group key=cat")
@@ -3088,7 +3089,7 @@ fn multi_column_build_dictionaries_preserve_groups_and_spill() {
             && spilled_profile.aggregate_spilled_bytes() > 0,
         "{spilled_tree}"
     );
-    assert_eq!(extract(spilled_batches), expected_spilled);
+    assert_eq!(spilled_got, expected_spilled);
 }
 
 #[test]

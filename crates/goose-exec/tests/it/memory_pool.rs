@@ -2506,7 +2506,8 @@ fn streaming_partial_string_agg_retries_large_batches_and_merges_in_input_order(
 
 #[test]
 fn streaming_partial_approx_distinct_avoids_over_budget_dense_sketches() {
-    const LIMIT: usize = 32 * 1024;
+    // Admit two 16 KiB input slabs while keeping the dense 64 KiB sketch over budget.
+    const LIMIT: usize = 40 * 1024;
     const BATCH_ROWS: i16 = 6400;
     const FIRST_DISTINCT: i16 = 128;
 
@@ -2828,9 +2829,10 @@ fn centered_int_stddev_partial_spills_under_tight_pool_and_matches_exact() {
     let ctx = ExecutionContext::local(&config, &catalog)
         .with_memory_pool(Arc::clone(&pool))
         .with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(dir.path())));
-    let (res, profile) = execute_physical_plan(&plan, &ctx).unwrap();
+    let mut stream = execute_physical_plan_stream(&plan, &ctx).unwrap();
+    let res: Vec<_> = stream.by_ref().map(Result::unwrap).collect();
     assert!(
-        profile.spilled_bytes > 0,
+        stream.profile().unwrap().spilled_bytes > 0,
         "tight memory pool must spill 4-column centered stddev partial state to disk"
     );
     assert_eq!(pool.reserved_bytes(), 0);

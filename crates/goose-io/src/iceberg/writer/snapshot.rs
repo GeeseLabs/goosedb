@@ -353,8 +353,33 @@ pub(super) fn build_snapshot_artifacts(
         ));
     }
 
-    let new_next_row_id = state.next_row_id_after(total_added_rows)?;
-    let mut manifest_list_entries = state.prior_manifests;
+    let mut manifest_list_entries = std::mem::take(&mut state.prior_manifests);
+    let mut inherited_rows = 0i64;
+    if is_v3 {
+        for manifest in &mut manifest_list_entries {
+            if manifest.content != 0 || manifest.first_row_id.is_some() {
+                continue;
+            }
+            manifest.first_row_id = state.next_row_id_after(inherited_rows)?;
+            // File ID inheritance advances past deleted entries as well.
+            for count in [
+                manifest.added_rows_count,
+                manifest.existing_rows_count,
+                Some(manifest.deleted_rows_count),
+            ] {
+                let rows = count.filter(|&n| n >= 0).ok_or_else(|| {
+                    IoError::data_corruption("Invalid inherited manifest row count")
+                })?;
+                inherited_rows = inherited_rows
+                    .checked_add(rows)
+                    .ok_or_else(|| IoError::overflow("Iceberg inherited row count overflow"))?;
+            }
+        }
+    }
+    let assigned_rows = inherited_rows
+        .checked_add(total_added_rows)
+        .ok_or_else(|| IoError::overflow("Iceberg assigned row count overflow"))?;
+    let new_next_row_id = state.next_row_id_after(assigned_rows)?;
     if !manifest_entries.is_empty() {
         let manifest_rel = format!(
             "metadata/snap-{}-{commit_id}-manifest.avro",
@@ -393,7 +418,7 @@ pub(super) fn build_snapshot_artifacts(
             existing_rows_count: Some(0),
             deleted_rows_count: 0,
             partitions: part_summaries,
-            first_row_id: snapshot_first_row_id,
+            first_row_id: state.next_row_id_after(inherited_rows)?,
         });
     }
 
@@ -435,7 +460,7 @@ pub(super) fn build_snapshot_artifacts(
         state.active_schema.schema_id,
         summary,
         snapshot_first_row_id,
-        is_v3.then_some(total_added_rows),
+        is_v3.then_some(assigned_rows),
         new_next_row_id,
     );
 

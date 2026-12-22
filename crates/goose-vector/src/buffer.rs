@@ -390,7 +390,7 @@ impl AlignedSlab {
 
     pub fn visit_allocation(&self, visit: &mut impl FnMut(usize, usize)) {
         if self.raw.cap != 0 {
-            visit(self.raw.ptr.as_ptr() as usize, self.raw.cap);
+            visit(self.raw.ptr.as_ptr() as usize, self.raw.layout.size());
         }
     }
 }
@@ -657,12 +657,12 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
             BufferBacking::Owned(raw) => {
                 let elem_size = std::mem::size_of::<T>();
                 if raw.cap != 0 && elem_size != 0 && (!EXCLUSIVE || Arc::strong_count(raw) == 1) {
-                    visit(raw.ptr.as_ptr() as usize, raw.cap * elem_size);
+                    visit(raw.ptr.as_ptr() as usize, raw.layout.size());
                 }
             }
             BufferBacking::SharedSlab(slab) => {
                 if slab.cap != 0 && (!EXCLUSIVE || Arc::strong_count(slab) == 1) {
-                    visit(slab.ptr.as_ptr() as usize, slab.cap);
+                    visit(slab.ptr.as_ptr() as usize, slab.layout.size());
                 }
             }
         }
@@ -767,10 +767,22 @@ impl<T: Copy + Default + Send + Sync + 'static> MutableBuffer<T> {
         self.reserve_slow(needed);
     }
 
+    fn growth_capacity(&self) -> usize {
+        self.raw.cap.max(8).saturating_mul(2)
+    }
+
+    pub(crate) fn push_growth_bytes(&self) -> usize {
+        if self.len == self.raw.cap {
+            (self.growth_capacity() - self.raw.cap).saturating_mul(size_of::<T>())
+        } else {
+            0
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn reserve_slow(&mut self, needed: usize) {
-        let new_cap = self.raw.cap.max(8).saturating_mul(2).max(needed);
+        let new_cap = self.growth_capacity().max(needed);
         let new_raw = RawAligned::alloc(new_cap);
         if self.len > 0 && std::mem::size_of::<T>() > 0 {
             // SAFETY: `self.len <= self.raw.cap` and `self.len <= new_cap`, and the old and new

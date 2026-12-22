@@ -432,7 +432,7 @@ fn stage_batch(dir: &Path, name: &str, ids: &[i32], batch: &RowVector) -> Iceber
     }
 }
 
-fn legacy_table(root: &Path) -> (PathBuf, Schema) {
+fn v2_table(root: &Path) -> (PathBuf, Schema) {
     let table = root.join("legacy");
     let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
     let file = stage_scalar(root, &schema, ScalarValue::Int32(42));
@@ -445,6 +445,11 @@ fn legacy_table(root: &Path) -> (PathBuf, Schema) {
         2,
     )
     .unwrap();
+    (table, schema)
+}
+
+fn legacy_table(root: &Path) -> (PathBuf, Schema) {
+    let (table, schema) = v2_table(root);
     // Keep the live snapshot but use the singular v1 schema and spec without a UUID.
     let (_, path, metadata) = load_existing_metadata_version(&table).unwrap().unwrap();
     let legacy = serde_json::json!({
@@ -1383,6 +1388,41 @@ fn commit_rejects_missing_staged_partition_value() {
         error.message.contains("Missing Iceberg partition value"),
         "{error}"
     );
+}
+
+#[test]
+fn v3_append_assigns_inherited_v2_row_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let (table, schema) = v2_table(root.path());
+    let (_, path, mut meta) = load_existing_metadata_version(&table).unwrap().unwrap();
+    meta.format_version = 3;
+    meta.next_row_id = Some(0);
+    std::fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let file = stage_scalar(root.path(), &schema, ScalarValue::Int32(99));
+    IcebergTableWriter::commit_parquet_files(
+        &table,
+        &schema,
+        &[],
+        &[file],
+        IcebergCommitMode::Append,
+        3,
+    )
+    .unwrap();
+    let (_, _, meta) = load_existing_metadata_version(&table).unwrap().unwrap();
+    let snap = meta.resolve_snapshot(None).unwrap().unwrap();
+    let path = goose_io::iceberg::metadata::resolve_iceberg_path_with_location(
+        &table,
+        Some(&meta.location),
+        &snap.manifest_list,
+    );
+    let manifests = goose_io::iceberg::manifest::read_manifest_list(&path).unwrap();
+    assert_eq!(manifests.len(), 2);
+    assert_eq!(manifests[0].first_row_id, Some(0));
+    assert_eq!(manifests[1].first_row_id, Some(1));
+    assert_eq!(snap.first_row_id, Some(0));
+    assert_eq!(snap.added_rows, Some(2));
+    assert_eq!(snap.summary["added-records"], "1");
+    assert_eq!(meta.next_row_id, Some(2));
 }
 
 #[test]

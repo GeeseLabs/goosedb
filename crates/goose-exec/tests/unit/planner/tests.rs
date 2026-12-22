@@ -2274,10 +2274,10 @@ fn lowered_set_operations_spill_under_tight_memory_preserving_null_equality() {
             Arc::new(goose_io::DiskSpillRuntime::new(dir.clone()));
         let ctx =
             crate::engine::ExecutionContext::local(&cfg, &catalog).with_spill_runtime(spill_rt);
-        let (batches, profile) = crate::engine::execute_physical_plan(&plan, &ctx).unwrap();
+        let mut stream = goose_exec::execute_physical_plan_stream(&plan, &ctx).unwrap();
         let mut actual: Vec<Vec<ScalarValue>> = Vec::new();
-        for b in batches {
-            let b = b.compact();
+        for b in stream.by_ref() {
+            let b = b.unwrap().compact();
             for r in 0..b.num_rows {
                 actual.push(vec![b.column(0).get_scalar(r), b.column(1).get_scalar(r)]);
             }
@@ -2287,7 +2287,7 @@ fn lowered_set_operations_spill_under_tight_memory_preserving_null_equality() {
         expected.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         assert_eq!(actual, expected, "spilled {op:?} result rows mismatch");
         assert!(
-            profile.aggregate_spilled_bytes() > 0,
+            stream.profile().unwrap().aggregate_spilled_bytes() > 0,
             "expected tight 512 KiB pool to exercise Grace spill for {op:?}"
         );
     }

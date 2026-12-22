@@ -758,6 +758,9 @@ impl<W: Seek + Write> GooseFileWriter<W> {
                 "GooseFileWriter requires output positioned at offset 0"
             ));
         }
+        if out.seek(std::io::SeekFrom::End(0)).map_err(io_error)? != 0 {
+            exn::bail!(IoError::internal("GooseFileWriter requires empty output"));
+        }
         Self::new_stream(out, schema, options, sort_keys, metadata)
     }
 }

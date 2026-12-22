@@ -4,7 +4,7 @@ source: crates/goose-dataframe/tests/behavior/optimizer_plans.rs
 == SQL ==
 EXPLAIN ANALYZE SELECT * FROM (VALUES (1), (2), (3)) t(i) ORDER BY i;
 
-Execution Profile   elapsed <time> ms   peak reserved 648 B   spilled 0 B
+Execution Profile   elapsed <time> ms   peak reserved 2.1 KiB   spilled 0 B
 Timing is summed per operator across threads. A dash marks an unmeasured field.
 [1] SortExec · order by i ASC NULLS LAST
     rows in 3   out 3   operator wall <time> ms

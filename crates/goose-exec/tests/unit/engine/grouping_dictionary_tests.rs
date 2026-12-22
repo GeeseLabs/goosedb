@@ -66,7 +66,7 @@ fn decoded_batches_share_labels_and_preserve_values_through_disk_spill() {
     let id_schema = Arc::new(id_schema);
     let config = goose_exec::ExecutionConfig::default();
     let catalog = Default::default();
-    let rows = 192;
+    let rows = 126;
     let mut first_charge = 0;
     for batches in [1, 2, 12] {
         let pool = goose_exec::MemoryPool::new(64 << 10);
