@@ -240,7 +240,7 @@ fn dataframe_custom_writer_round_trip_and_write_policy() {
         .unwrap()
         .copy_to("bcol", &location, BTreeMap::new())
         .unwrap_err();
-    assert_eq!(failure.code, ErrorCode::InvalidSql);
+    assert_eq!(failure.code, ErrorCode::AccessDenied);
     assert!(!location.exists());
 
     let outcome = df.copy_to("bcol", &location, BTreeMap::new()).unwrap();

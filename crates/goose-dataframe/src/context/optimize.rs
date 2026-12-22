@@ -112,6 +112,11 @@ impl OptimizeOptions {
                 .map(str::to_owned)
                 .collect()
         });
+        if !expire_snapshots && options.contains_key("retain_last") {
+            exn::bail!(DataFrameError::invalid_sql(
+                "OPTIMIZE RETAIN_LAST requires EXPIRE_SNAPSHOTS"
+            ));
+        }
         let retain_last = read_u64(&mut options, "retain_last")?
             .map(usize::try_from)
             .transpose()

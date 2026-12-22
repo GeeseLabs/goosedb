@@ -29,7 +29,7 @@ fn assert_released(stream: &QueryStream) {
 }
 
 #[test]
-fn concurrent_cancel_and_replacement_are_generation_scoped() {
+fn concurrent_cancellation_is_scoped_to_each_stream() {
     let db = Database::open("", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();
     let start = || {
@@ -58,9 +58,11 @@ fn concurrent_cancel_and_replacement_are_generation_scoped() {
         });
     });
     assert_eq!(session.progress().phase, "cancelled");
-    let replaced = start();
+    let mut second = start();
     let mut current = session.query("SELECT 42", &[]).unwrap();
-    for mut old in [cancelled, replaced] {
+    assert!(second.next_batch().unwrap().is_some());
+    second.cancel_handle().cancel();
+    for mut old in [cancelled, second] {
         assert_eq!(old.next_batch().unwrap_err().code, ErrorCode::Cancelled);
         assert!(old.next_batch().unwrap().is_none());
         assert_released(&old);

@@ -325,6 +325,18 @@ impl SessionContext {
         Ok(())
     }
 
+    pub(super) fn validate_rest_write(&self, name: &str) -> exn::Result<(), DataFrameError> {
+        if self
+            .runtime_mount_for_table(name)
+            .is_some_and(|(mount, _, _)| mount.kind == goose_io::mounts::MountKind::IcebergRest)
+        {
+            exn::bail!(DataFrameError::invalid_sql(
+                "Table writes are unsupported for Iceberg REST catalogs"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_write_mount(
         &self,
         name: Option<&str>,
@@ -345,7 +357,7 @@ impl SessionContext {
 
     pub(crate) fn ensure_writable(&self) -> exn::Result<(), DataFrameError> {
         if self.is_read_only() {
-            exn::bail!(DataFrameError::invalid_sql(
+            exn::bail!(DataFrameError::access_denied(
                 "Read-only SQL session: writes are disabled"
             ));
         }
@@ -551,6 +563,7 @@ impl SessionContext {
             or_replace,
             if_not_exists,
         } = spec;
+        self.validate_rest_write(name)?;
         let creds = self
             .credentials_for_sink(location, Some(name))
             .map_err(DataFrameError::from_io)?;

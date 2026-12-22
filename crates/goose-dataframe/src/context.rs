@@ -556,6 +556,9 @@ impl SchemaProvider for SessionContext {
                 "The information_schema is read-only"
             ));
         }
+        if !temporary {
+            self.validate_rest_write(name).map_err(df_to_sql)?;
+        }
         if (!temporary || name.contains('.'))
             && self
                 .runtime_mount_for_table(name)
@@ -718,6 +721,7 @@ impl SchemaProvider for SessionContext {
         let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) else {
             return Ok(None);
         };
+        self.validate_rest_write(name).map_err(df_to_sql)?;
         if !matches!(mount.kind, goose_io::mounts::MountKind::Iceberg) {
             return Ok(None);
         }
@@ -1502,10 +1506,14 @@ impl SessionContext {
     }
 
     pub(crate) fn bound_sql(&self, query: &str) -> exn::Result<SqlStatement, DataFrameError> {
-        if self.is_read_only() {
-            goose_sql::validate_read_only_sql(query).map_err(|reason| {
-                DataFrameError::invalid_sql(format!("Read-only SQL session: {reason}"))
-            })?;
+        if self.is_read_only()
+            && let Err(reason) = goose_sql::validate_read_only_sql(query)
+        {
+            // The guard parses the statement and can also fail on malformed SQL.
+            goose_sql::validate_sql_syntax(query).map_err(DataFrameError::from_sql)?;
+            exn::bail!(DataFrameError::access_denied(format!(
+                "Read-only SQL session: {reason}"
+            )));
         }
         let statement = sql_to_plan(query, self).map_err(DataFrameError::from_sql)?;
         let statement = self.runtime_statement(statement);

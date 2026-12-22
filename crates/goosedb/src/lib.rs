@@ -61,6 +61,7 @@ pub type Result<T> = exn::Result<T, Error>;
 /// [`Session`], and [`QueryStream`] signatures.
 pub mod types {
     pub use exn::Exn;
+    pub use goose_dataframe::QueryCancelHandle;
     pub use goose_dataframe::internal::ArrowArray;
     pub use goose_dataframe::internal::ArrowArrayStream;
     pub use goose_dataframe::internal::ArrowSchema;

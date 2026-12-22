@@ -265,3 +265,45 @@ async fn state_id_affinity_survives_coordinator_restart_and_rejects_mismatch() {
 
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn only_transient_job_status_failures_are_retried() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = Remote::from_endpoint_and_token(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        None,
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        for (job, statuses) in [
+            ("a", &[0, 503, 200][..]),
+            ("b", &[404]),
+            ("c", &[500; 4]),
+            ("d", &[200]),
+        ] {
+            for status in statuses {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(
+                    line.starts_with(&format!("GET /api/v1/jobs/{job}?wait_ms=")),
+                    "{line}"
+                );
+                if *status == 0 {
+                    continue;
+                }
+                let body = format!(r#"{{"job_id":"{job}","state":"SUCCEEDED"}}"#);
+                let reply = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    for (id, success) in [("a", true), ("b", false), ("c", false), ("d", true)] {
+        let reply = remote.wait(&JobRef::from(id.to_owned()), false).await;
+        assert_eq!(reply.is_ok(), success, "{reply:?}");
+    }
+    server.await.unwrap();
+}

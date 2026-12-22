@@ -67,9 +67,65 @@ fn minimal_facade_is_self_contained_with_params_arrow_and_errors() {
         .query("CREATE TEMP TABLE blocked AS SELECT 1 AS x", &[])
         .err()
         .expect("read-only session must reject writes");
-    assert_eq!(err.code, ErrorCode::InvalidSql, "{err:?}");
+    assert_eq!(err.code, ErrorCode::AccessDenied, "{err:?}");
+    assert_eq!(
+        ro.query("SELECT (", &[]).err().unwrap().code,
+        ErrorCode::InvalidSql
+    );
     assert!(
         err.message.to_ascii_lowercase().contains("read-only"),
         "{err:?}"
     );
+}
+
+#[test]
+fn batch_registration_is_atomic_budgeted_and_session_local() -> Result<()> {
+    let db = Database::open(":memory:", Default::default())?;
+    let s = db.session(Default::default())?;
+    let batch = db
+        .query("SELECT x FROM range(3) t(x)", &[])?
+        .next_batch()?
+        .unwrap();
+    let other = db.query("SELECT 'a' AS x", &[])?.next_batch()?.unwrap();
+    s.register(" nums ", [batch.clone(), batch.clone()])?;
+    assert!(db.query("SELECT * FROM nums", &[]).is_err());
+    assert!(s.register(" ", [batch.clone()]).is_err());
+    assert!(s.register("nums", []).is_err());
+    assert_eq!(
+        s.register("nums", [batch.clone(), other]).unwrap_err().code,
+        ErrorCode::TypeMismatch
+    );
+    let count = s
+        .query("SELECT count(*) FROM nums", &[])?
+        .next_batch()?
+        .unwrap();
+    assert_eq!(count.get_row(0), [ScalarValue::Int64(6)]);
+    // Batches with identical layout but different ColumnIds (e.g. query-produced vs manual)
+    // must be accepted by register.
+    let mut unbound_fields = batch.schema.fields.clone();
+    for field in &mut unbound_fields {
+        field.id = None;
+    }
+    let unbound_batch = RowVector::new(
+        std::sync::Arc::new(Schema::new(unbound_fields)),
+        batch.columns.clone(),
+    )
+    .unwrap();
+    assert_ne!(batch.schema, unbound_batch.schema);
+    assert!(batch.schema.same_layout(&unbound_batch.schema));
+    s.register("mixed_ids", [batch.clone(), unbound_batch])?;
+    let mixed_count = s
+        .query("SELECT count(*) FROM mixed_ids", &[])?
+        .next_batch()?
+        .unwrap();
+    assert_eq!(mixed_count.get_row(0), [ScalarValue::Int64(6)]);
+    let limited = db.session(SessionOptions::new().with_memory_limit_bytes(1))?;
+    assert_eq!(
+        limited
+            .register("nums", std::iter::once(batch))
+            .unwrap_err()
+            .code,
+        ErrorCode::MemoryLimitExceeded
+    );
+    Ok(())
 }

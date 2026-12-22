@@ -94,13 +94,55 @@ impl RenderOptions {
         sql: &str,
         enabled: bool,
     ) -> io::Result<()> {
-        if self.drafts.is_some() {
+        self.render_and_export(result, sql, enabled, None)
+    }
+
+    pub(crate) fn render_and_export(
+        &self,
+        result: &QueryOutput,
+        sql: &str,
+        enabled: bool,
+        output: Option<(&mut dyn Write, bool)>,
+    ) -> io::Result<()> {
+        let drafts = self
+            .drafts
+            .as_deref()
+            .filter(|_| !result.schema.fields.is_empty());
+        let refusal = if drafts.is_some() {
             validate_batch_widths(&result.schema, &result.batches)?;
+            crate::drilldown::check_result(sql, result).err()
+        } else {
+            None
+        };
+        if let Some((out, explain)) = output {
+            // Do not advertise a scratch ID for a filtered result.
+            let filtered;
+            let options = if refusal.is_some() {
+                filtered = Self {
+                    drafts: None,
+                    ..self.clone()
+                };
+                &filtered
+            } else {
+                self
+            };
+            render_sql_output(
+                result,
+                options,
+                explain,
+                enabled,
+                out,
+                &mut io::stderr().lock(),
+            )?;
+            out.flush()?;
         }
-        if let Some(dir) = &self.drafts
-            && !result.schema.fields.is_empty()
-        {
-            crate::drilldown::save(dir, sql, result)?;
+        if let Some(error) = refusal {
+            writeln!(
+                io::stderr().lock(),
+                "warning: scratch result skipped: {error}"
+            )?;
+        } else if let Some(dir) = drafts {
+            crate::drilldown::save(dir, result)?;
             if self.format != OutputFormat::Agent {
                 writeln!(io::stderr().lock(), "scratch: {}.goose", result.query_id)?;
             }
