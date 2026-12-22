@@ -397,13 +397,15 @@ mod tests {
             dict_lens.sort_unstable();
             dict_lens.dedup();
             for dict_len in dict_lens {
-                let dict = Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..dict_len as i64)
-                        .map(ScalarValue::Int64)
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap();
+                let dict = SharedDict::from_vector(
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(0..dict_len as i64)
+                            .map(ScalarValue::Int64)
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                );
                 let mask: Vec<bool> = (0..dict_len).map(|_| next() % 3 == 0).collect();
                 for num_rows in [V2_PAGE_ROWS, 1_000] {
                     let valid_codes = dict_len.min(span) as u64;
@@ -498,7 +500,9 @@ mod tests {
 
         // Constant code pages select every active valid row when code 0 matches, and none
         // otherwise.
-        let dict = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap();
+        let dict = SharedDict::from_vector(
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap(),
+        );
         let (entry, raw) = dict_bitpack_page(&[0; 100], 0, None);
         for (mask, expected) in [(vec![true], 100), (vec![false], 0)] {
             let (sel, _) = eval_v2_page_predicates(

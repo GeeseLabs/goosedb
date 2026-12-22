@@ -722,6 +722,7 @@ use crate::goose_db::paged::PageCodec;
 use crate::goose_db::paged::PageDecodeScratch;
 use crate::goose_db::paged::PageEncoding;
 use crate::goose_db::paged::PageIndex;
+use crate::goose_db::paged::SharedDict;
 use crate::goose_db::paged::V2PageDecompressor;
 use crate::goose_db::paged::V2StripeDecomp;
 use crate::goose_db::paged::decode_dict_vector;
@@ -857,11 +858,17 @@ enum FetchStep {
     },
 }
 
+/// Dictionaries at or below this serialized size decode directly without hashing or locking the
+/// global `decoded_cache` (small low-cardinality dictionaries such as `l_returnflag` or
+/// `l_discount` decode in sub-microsecond time locally, whereas hashing + mutex contention across
+/// scan threads dominates).
+const MIN_CACHED_DICT_BYTES: usize = 4096;
+
 struct V2ColMeta {
     shared: Arc<SharedColMeta>,
     decomp: V2PageDecompressor,
     prefetched_data: Option<Bytes>,
-    narrow_dict: Option<Vector>,
+    narrow_dict: Option<SharedDict>,
 }
 
 enum PayloadSlotData {
@@ -1487,36 +1494,34 @@ impl GooseMorselCursor {
         };
         let index = PageIndex::decode(&idx_bytes, page_count, data_len)?;
         self.register_page_layout(&index)?;
-        use crate::decoded_cache::Cache;
-        use crate::decoded_cache::Key;
-        let m = &self.morsel;
-        let context = (m.stripe_idx, m.needed_cols[col_i], &field_dt, narrow_dec);
         let dict = if let Some(bytes) = dict_bytes {
-            let key = Key::new(&m.location, m.file.file_len, &bytes, ("goose", context));
-            Some(match Cache::<Vector>::current().get(key) {
-                Some(hit) => hit,
-                None => {
-                    let values = decode_dict_vector(&bytes, &field_dt, narrow_dec)?;
-                    crate::decoded_cache::insert_dictionary(key, &values);
-                    values
+            let values = if bytes.len() <= MIN_CACHED_DICT_BYTES {
+                decode_dict_vector(&bytes, &field_dt, narrow_dec)?
+            } else {
+                use crate::decoded_cache::Cache;
+                use crate::decoded_cache::Key;
+                let m = &self.morsel;
+                let context = (m.stripe_idx, m.needed_cols[col_i], &field_dt, narrow_dec);
+                let key = Key::new(&m.location, m.file.file_len, &bytes, ("goose", context));
+                match Cache::<Vector>::current().get(key) {
+                    Some(hit) => hit,
+                    None => {
+                        let values = decode_dict_vector(&bytes, &field_dt, narrow_dec)?;
+                        crate::decoded_cache::insert_dictionary(key, &values);
+                        values
+                    }
                 }
-            })
+            };
+            Some(SharedDict::from_vector(values))
         } else {
             None
         };
-        let fsst = if let Some(bytes) = fsst_bytes {
-            let key = Key::new(&m.location, m.file.file_len, &bytes, context);
-            let cache = Cache::<Arc<FsstTable>>::current();
-            Some(match cache.get(key) {
-                Some(hit) => hit,
-                None => {
-                    let table = Arc::new(FsstTable::deserialize(&bytes)?);
-                    cache.insert(key, table.clone(), size_of::<FsstTable>());
-                    table
-                }
-            })
-        } else {
-            None
+        // A valid FSST symbol table has at most 255 symbols of 1..=8 bytes (<= 2,296 bytes) and
+        // deserializes linearly in nanoseconds without encoder tables, so decode directly rather
+        // than paying BLAKE3 hashing and global decoded_cache mutex contention per stripe.
+        let fsst = match &fsst_bytes {
+            Some(bytes) => Some(Arc::new(FsstTable::deserialize(bytes)?)),
+            None => None,
         };
         let decomp = V2PageDecompressor::new(zdict_bytes.as_deref())?;
         let shared = Arc::new(SharedColMeta {
@@ -1643,7 +1648,7 @@ impl GooseMorselCursor {
                     if dv.data_type() != self.morsel.schema.field(stage.local_col).data_type {
                         None
                     } else {
-                        precompute_dict_pred_mask(dv, &stage.preds)?
+                        precompute_dict_pred_mask(dv.vector(), &stage.preds)?
                     }
                 }
                 None => None,
@@ -1758,15 +1763,15 @@ impl GooseMorselCursor {
         if decode_field.data_type == DataType::Int64
             && meta.narrow_dict.is_none()
             && let Some(Vector::Flat(FlatVector::Decimal128 { values, nulls, .. })) =
-                meta.shared.dict.as_ref()
+                meta.shared.dict.as_ref().map(SharedDict::vector)
         {
             let i64s: Vec<i64> = values.as_slice().iter().map(|&v| v as i64).collect();
-            meta.narrow_dict = Some(Vector::Flat(FlatVector::Int64 {
+            meta.narrow_dict = Some(SharedDict::from_vector(Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&i64s),
                 nulls: nulls.clone(),
-            }));
+            })));
         }
-        let payload_dict: Option<&Vector> =
+        let payload_dict: Option<&SharedDict> =
             if decode_field.data_type == DataType::Int64 && meta.narrow_dict.is_some() {
                 meta.narrow_dict.as_ref()
             } else {

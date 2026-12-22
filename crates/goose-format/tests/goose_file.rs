@@ -37,6 +37,7 @@ use goose_format::file::MAX_FOOTER_BYTES;
 use goose_format::fsst::FsstTable;
 use goose_format::paged::PageDecodeScratch;
 use goose_format::paged::PageIndex;
+use goose_format::paged::SharedDict;
 use goose_format::paged::V2PageDecompressor;
 use goose_format::paged::V2StripeDecomp;
 use goose_format::paged::decode_dict_vector;
@@ -261,7 +262,9 @@ fn multi_stripe_all_types_round_trip_and_page_decode() {
             let dict = meta.dict.map(|span| {
                 let raw = &bytes
                     [span.offset as usize..(span.offset + u64::from(span.compressed_len)) as usize];
-                decode_dict_vector(raw, &field.data_type, narrow_dec).unwrap()
+                SharedDict::from_vector(
+                    decode_dict_vector(raw, &field.data_type, narrow_dec).unwrap(),
+                )
             });
             let fsst = meta.fsst.map(|span| {
                 let raw = &bytes

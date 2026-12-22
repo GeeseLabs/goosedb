@@ -13,13 +13,27 @@
 // limitations under the License.
 
 mod tests {
+    use std::sync::Arc;
+
     use exn::Result;
     use goose_format::IoError;
+    use goose_format::paged::PageDecodeScratch;
+    use goose_format::paged::PageEncoding;
+    use goose_format::paged::PageEntry;
+    use goose_format::paged::PageMinMax;
+    use goose_format::paged::SharedDict;
+    use goose_format::paged::decode_v2_page;
     use goose_format::paged::pack_u64_lanes;
+    use goose_format::paged::unpack_u64_lanes;
     use goose_format::test_utils::decode_dict_codes;
     use goose_format::test_utils::decode_dict_codes_selected;
     use goose_format::test_utils::unpack_u64_selected;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
     use goose_vector::AlignedBuffer;
+    use goose_vector::StringViewBuilder;
+    use goose_vector::Vector;
 
     fn page(codes: &[u64], bw: u8) -> Vec<u8> {
         let mut body = vec![bw];
@@ -97,5 +111,92 @@ mod tests {
                 .as_slice(),
             &[0, 65_535, 300]
         );
+    }
+
+    #[test]
+    fn bitpack_unpack_all_widths_roundtrip() {
+        let mut packed = Vec::new();
+        let mut decoded = Vec::new();
+        let mut state = 0xd1b5_4a32_d192_ed03u64;
+        for bw in 0..=64u8 {
+            let mask = match bw {
+                0 => 0,
+                64 => u64::MAX,
+                _ => (1u64 << bw) - 1,
+            };
+            for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 513] {
+                let expected: Vec<u64> = (0..len)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state & mask
+                    })
+                    .collect();
+                packed.clear();
+                pack_u64_lanes(&expected, bw, &mut packed);
+                unpack_u64_lanes(&packed, len, bw, &mut decoded);
+                assert_eq!(decoded, expected, "bw={bw} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_dict_reuses_single_arc_across_pages() {
+        let mut builder = StringViewBuilder::with_capacity(4);
+        for s in ["ALPHA", "BETA", "GAMMA", "DELTA"] {
+            builder.append_str(s);
+        }
+        let shared = SharedDict::from_vector(Vector::Flat(builder.finish()));
+        let field = Field::new("flag", DataType::Utf8, false);
+        let codes_a: Vec<u64> = (0..256u64).map(|i| i % 4).collect();
+        let codes_b: Vec<u64> = (0..256u64).map(|i| (i + 1) % 4).collect();
+        let make_raw = |codes: &[u64]| {
+            let mut raw = vec![0u8]; // null header: all valid
+            raw.extend_from_slice(&page(codes, 2));
+            raw
+        };
+        let raw_a = make_raw(&codes_a);
+        let raw_b = make_raw(&codes_b);
+        let entry = PageEntry {
+            rel_offset: 0,
+            compressed_len: raw_a.len() as u32,
+            uncompressed_len: raw_a.len() as u32,
+            num_rows: 256,
+            null_count: 0,
+            crc32: 0,
+            encoding: PageEncoding::DictBitPack,
+            codec: goose_format::paged::PageCodec::None,
+            min_max: PageMinMax::None,
+            sub_blocks: Vec::new(),
+        };
+        let mut scratch = PageDecodeScratch::new();
+        let vec_a = decode_v2_page(
+            &raw_a,
+            &entry,
+            &field,
+            false,
+            Some(&shared),
+            None,
+            &mut scratch,
+        )
+        .unwrap();
+        let vec_b = decode_v2_page(
+            &raw_b,
+            &entry,
+            &field,
+            false,
+            Some(&shared),
+            None,
+            &mut scratch,
+        )
+        .unwrap();
+        let (Vector::Dictionary(da), Vector::Dictionary(db)) = (&vec_a, &vec_b) else {
+            panic!("expected DictionaryVector output for compact Utf8 dictionary");
+        };
+        assert!(Arc::ptr_eq(&da.values, &db.values));
+        assert!(Arc::ptr_eq(&da.values, shared.utf8_values().unwrap()));
+        assert_eq!(vec_a.get_scalar(0), ScalarValue::Utf8("ALPHA".into()));
+        assert_eq!(vec_b.get_scalar(0), ScalarValue::Utf8("BETA".into()));
     }
 }

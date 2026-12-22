@@ -41,6 +41,7 @@ use super::PageDecodeScratch;
 use super::PageEncoding;
 use super::PageEntry;
 use super::bitpack::encode_null_header;
+use super::decode_bytes::SharedDict;
 use super::decode_bytes::decode_dict_vector;
 use super::decode_v2_page;
 use super::decode_v2_page_selected;
@@ -369,11 +370,11 @@ pub(super) fn decode(
                 if len == 0 {
                     (PageEncoding::Plain, DataType::Utf8)
                 } else {
-                    dictionary = Some(decode_dict_vector(
+                    dictionary = Some(SharedDict::from_vector(decode_dict_vector(
                         take(&mut body, len as usize)?,
                         &DataType::Utf8,
                         false,
-                    )?);
+                    )?));
                     (PageEncoding::DictBitPack, DataType::Utf8)
                 }
             }
