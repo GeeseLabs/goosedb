@@ -1,12 +1,48 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  compareNumericValues,
   fmtPrunedFiles,
   formatCell,
   formatNumericText,
   isNumericDataType,
   isTerminalJobState,
 } from "../src/lib/format.ts";
+import { parseParamValue, rowsToTsv } from "../src/lib/sql.ts";
+
+test("number and JSON parameters reject unsafe integers", () => {
+  for (const kind of ["number", "json"] as const) {
+    assert.deepEqual(parseParamValue({ kind, raw: "9007199254740993" }), {
+      ok: false,
+      error: "Unsafe integer. Use a string and an explicit SQL cast.",
+    });
+    assert.deepEqual(parseParamValue({ kind, raw: "-9223372036854775808" }), {
+      ok: false,
+      error: "Unsafe integer. Use a string and an explicit SQL cast.",
+    });
+    assert.deepEqual(parseParamValue({ kind, raw: "9007199254740991" }), { ok: true, value: 9007199254740991 });
+  }
+  assert.equal(parseParamValue({ kind: "json", raw: '{"x":[-9007199254740993]}' }).ok, false);
+  assert.deepEqual(parseParamValue({ kind: "json", raw: '["9007199254740993"]' }), { ok: true, value: ["9007199254740993"] });
+  assert.deepEqual(parseParamValue({ kind: "number", raw: "1e20" }), { ok: true, value: 1e20 });
+  assert.deepEqual(parseParamValue({ kind: "number", raw: "6.022e23" }), { ok: true, value: 6.022e23 });
+  assert.deepEqual(parseParamValue({ kind: "number", raw: "10000000000000000.5" }), { ok: true, value: 10000000000000000.5 });
+  assert.deepEqual(parseParamValue({ kind: "json", raw: '{"avogadro": 6.022e23}' }), { ok: true, value: { avogadro: 6.022e23 } });
+  assert.deepEqual(parseParamValue({ kind: "number", raw: "Infinity" }), { ok: false, error: 'invalid number "Infinity"' });
+});
+
+test("grid comparisons preserve exact integer and decimal order", () => {
+  assert.equal(compareNumericValues("9007199254740993", "9007199254740992", "BIGINT"), 1);
+  assert.equal(compareNumericValues("1.00000000000000001", "1", "DECIMAL(20,17)"), 1);
+  assert.equal(compareNumericValues("-1.2", "-1.20", "DECIMAL(3,2)"), 0);
+});
+
+test("TSV distinguishes null, empty text and escaped delimiters", () => {
+  const rows = [[null], [""], ["NULL"], ["\\N"], ["a\tb\r\nc\\d"]];
+  assert.notEqual(formatCell(null).kind, formatCell("NULL").kind);
+  assert.equal(rowsToTsv([{ name: "x", data_type: "UTF8", nullable: true }], rows),
+    "x\n\\N\n\nNULL\n\\\\N\na\\tb\\r\\nc\\\\d");
+});
 
 test("file pruning distinguishes exact counts, lower bounds and unknown totals", () => {
   assert.equal(fmtPrunedFiles(0), null);

@@ -42,7 +42,7 @@ export type QueryOptions = {
   limits?: QueryLimits;
 };
 type Field = { name: string; data_type: string };
-type JobRecord = { job_id: string; state: string; progress: Row; schema: Field[];
+type JobRecord = { job_id: string; state: string; progress: Row; schema: Field[]; total_rows?: number;
   coordinator_id?: string; error?: string; error_code?: string };
 type RequestOpts = { body?: BodyInit | AsyncIterable<Uint8Array>; upload?: boolean; signal?: AbortSignal; coordinator?: string; accept?: string };
 type Requester = (method: string, path: string, opts?: RequestOpts) => Promise<Response>;
@@ -323,8 +323,13 @@ export class JobHandle {
     this.jobId = record.job_id;
     this.coordinator = record.coordinator_id || affinity || undefined;
     this.signal = signal;
-    // An already-aborted signal never fires again; the submitter cancels that job itself.
-    if (!terminal.has(this.state) && !signal?.aborted) signal?.addEventListener("abort", this.onAbort, {once: true});
+    this.attach();
+  }
+
+  private attach() {
+    if (!terminal.has(this.state) && !this.signal?.aborted) {
+      this.signal?.addEventListener("abort", this.onAbort, {once: true});
+    }
   }
 
   get state(): string { return this.record.state; }
@@ -345,9 +350,15 @@ export class JobHandle {
   }
 
   private async refresh(signal?: AbortSignal, query = ""): Promise<Row> {
-    const response = await this.requester("GET", "/" + this.jobId + query, {coordinator: this.coordinator, signal});
-    this.update(await readJobRecord(response));
-    return this.record.progress;
+    this.attach();
+    try {
+      const response = await this.requester("GET", "/" + this.jobId + query, {coordinator: this.coordinator, signal});
+      this.update(await readJobRecord(response));
+      return this.record.progress;
+    } catch (error) {
+      if (!signal?.aborted || this.signal?.aborted) this.detach();
+      throw error;
+    }
   }
 
   progress(signal?: AbortSignal): Promise<Row> { return this.refresh(signal); }
@@ -355,16 +366,9 @@ export class JobHandle {
   /** Aborting this wait alone stops polling. The job can still be awaited or cancelled. */
   async wait(signal?: AbortSignal): Promise<this> {
     const effective = this.combineSignals(signal);
-    try {
-      while (!terminal.has(this.state)) {
-        effective?.throwIfAborted();
-        await this.refresh(effective, "?wait_ms=5000");
-      }
-    } catch (error) {
-      // A failed poll (network error, HTTP error, abort) ends the wait; without detaching, a
-      // long-lived signal would keep this handle and its client reachable.
-      if (!signal?.aborted || this.signal?.aborted) this.detach();
-      throw error;
+    while (!terminal.has(this.state)) {
+      effective?.throwIfAborted();
+      await this.refresh(effective, "?wait_ms=5000");
     }
     effective?.throwIfAborted();
     if (this.state === "FAILED") throw new GooseJobError(this.record);
@@ -383,6 +387,7 @@ export class JobHandle {
     }
     const types = fieldTypes(this.record.schema ?? []);
     const reader = response.body.pipeThrough(new TextDecoderStream("utf-8", {fatal: true})).getReader();
+    let received = 0;
     let pending = "";
     try {
       for (;;) {
@@ -392,14 +397,22 @@ export class JobHandle {
         pending = lines.pop()!;
         for (const line of lines) {
           effective?.throwIfAborted();
-          if (line.trim()) yield decodeRow(line, types);
+          if (line.trim()) {
+            received++;
+            yield decodeRow(line, types);
+          }
         }
         if (pending.length > 64 << 20) throw new Error("NDJSON row is too large");
       }
       effective?.throwIfAborted();
       if (pending.trim()) {
+        received++;
         yield decodeRow(pending, types);
         effective?.throwIfAborted();
+      }
+      const expected = this.record.total_rows;
+      if (expected != null && received < expected) {
+        throw new Error("Truncated NDJSON result: received " + received + " of " + expected + " rows");
       }
     } finally {
       await reader.cancel().catch(() => {});

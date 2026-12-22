@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
@@ -39,6 +39,53 @@ from pygoose.compute import OnDemandCompute
 
 
 class RemoteStreamTest(unittest.TestCase):
+    def test_remote_integer_range(self):
+        with goose.connect("http://localhost") as db, patch.object(db, "_request") as request:
+            for value in (-(1 << 63) - 1, 1 << 64):
+                with self.assertRaises(OverflowError):
+                    db.submit("SELECT $1", [value])
+            request.assert_not_called()
+            request.return_value = {"job_id": "one", "state": "SUCCEEDED"}
+            for value in (-(1 << 63), (1 << 64) - 1):
+                db.submit("SELECT $1", [value])
+                self.assertEqual(request.call_args.args[2]["params"]["1"], value)
+
+    def test_file_content_length(self):
+        with tempfile.TemporaryDirectory() as root, goose.connect("http://localhost") as db:
+            path = Path(root) / "data.csv"
+            path.write_bytes(b"x\n1\n")
+            with patch("http.client.HTTPConnection") as conn:
+                send = conn.return_value.request
+                send.side_effect = OSError
+                with self.assertRaises(OSError):
+                    db.register("data", path)
+                self.assertEqual(send.call_args.args[3]["Content-Length"], "4")
+
+    def test_failed_upload_closes_owned_reader(self):
+        class Reader:
+            schema = None
+            close = MagicMock()
+
+            def __iter__(self):
+                yield MagicMock(num_rows=1, slice=lambda *_: MagicMock(nbytes=1, num_rows=1))
+
+        table = MagicMock()
+        table.to_reader.return_value = Reader()
+        arrow = MagicMock(Table=type(table), RecordBatchReader=Reader)
+        with patch.dict(sys.modules, pyarrow=arrow), goose.connect("http://localhost") as db:
+            def fail(*args, upload, **kwargs):
+                next(upload)
+                raise OSError
+            with patch.object(db, "_api_request", side_effect=fail) as send:
+                for source in (Reader(), table):
+                    with self.assertRaises(OSError):
+                        db.register("data", source)
+                    self.assertIsNone(send.call_args.kwargs["upload"].gi_frame)
+                    if source is not table:
+                        Reader.close.assert_not_called()
+                Reader.close.assert_called_once()
+                self.assertEqual(arrow.ipc.new_stream.return_value.__exit__.call_count, 2)
+
     def test_opaque_job_ids(self):
         for job_id in (1, True, "", "a/b", "x y", "x" * 65):
             with self.assertRaisesRegex(ValueError, "Expected a valid job ID"):

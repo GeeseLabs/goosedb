@@ -54,7 +54,7 @@ export function getRuntimeOrigin(): string {
  * double-quoted identifiers, dollar-quoted strings, line comments (--), and
  * nested block comments.
  */
-export function splitSqlStatements(doc: string): SqlStatementSpan[] {
+export function splitSqlStatements(doc: string, lineComments?: Set<number>): SqlStatementSpan[] {
   const spans: SqlStatementSpan[] = [];
   const len = doc.length;
   let start = 0;
@@ -66,6 +66,7 @@ export function splitSqlStatements(doc: string): SqlStatementSpan[] {
 
     // Line comment: -- ... \n
     if (ch === "-" && next === "-") {
+      lineComments?.add(i);
       i += 2;
       while (i < len && doc[i] !== "\n") i += 1;
       continue;
@@ -121,6 +122,15 @@ export function splitSqlStatements(doc: string): SqlStatementSpan[] {
         i += 1;
       }
       continue;
+    }
+
+    if (ch === "$") {
+      const tag = /^\$(?:[a-z_]\w*)?\$/i.exec(doc.slice(i))?.[0];
+      if (tag) {
+        const end = doc.indexOf(tag, i + tag.length);
+        i = end < 0 ? len : end + tag.length;
+        continue;
+      }
     }
 
     // Statement terminator
@@ -345,6 +355,15 @@ export function parseParamValue(entry: ParamEntry): { ok: true; value: unknown }
   if (entry.kind === "string") {
     return { ok: true, value: raw };
   }
+  if (entry.kind === "number" || entry.kind === "json") {
+    // Skip quoted JSON strings and check integer lexemes before parsing the payload.
+    const tokens = entry.kind === "number" ? [raw.trim()] : raw.match(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g);
+    for (const token of tokens ?? []) {
+      if (token.startsWith('"') || !/^[+-]?\d+$/.test(token)) continue;
+      const magnitude = BigInt(token.replace(/^[+-]/, ""));
+      if (magnitude > Number.MAX_SAFE_INTEGER) return { ok: false, error: "Unsafe integer. Use a string and an explicit SQL cast." };
+    }
+  }
   if (entry.kind === "number") {
     const trimmed = raw.trim();
     if (!trimmed) return { ok: false, error: "number required" };
@@ -462,10 +481,14 @@ export function rowsToMarkdown(schema: FieldDto[], rows: unknown[][]): string {
   return [header, sep, ...body].join("\n");
 }
 
+export function tsvCell(value: unknown): string {
+  if (value == null) return "\\N";
+  return cellToPlainText(value).replaceAll("\\", "\\\\").replaceAll("\t", "\\t").replaceAll("\r", "\\r").replaceAll("\n", "\\n");
+}
+
 export function rowsToTsv(schema: FieldDto[], rows: unknown[][]): string {
-  const clean = (s: string) => s.replaceAll("\t", " ").replaceAll("\r", " ").replaceAll("\n", " ");
-  const header = schema.map((c) => clean(c.name)).join("\t");
-  const body = rows.map((r) => schema.map((_, idx) => clean(cellToPlainText(r[idx]))).join("\t"));
+  const header = schema.map((c) => tsvCell(c.name)).join("\t");
+  const body = rows.map((r) => schema.map((_, idx) => tsvCell(r[idx])).join("\t"));
   return [header, ...body].join("\n");
 }
 

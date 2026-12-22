@@ -18,11 +18,14 @@ import html
 import http.client
 import io
 import json
+import os
 import re
 import ssl
+import stat
 import time
 import uuid
 from collections.abc import Mapping
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
@@ -174,7 +177,8 @@ def _ipc_chunks(source):
         reader = pa.RecordBatchReader._import_from_c_capsule(source)
     # Flush each slice independently while retaining one IPC schema and end marker.
     buf = io.BytesIO()
-    with pa.ipc.new_stream(buf, reader.schema) as writer:
+    owner = nullcontext() if reader is source else closing(reader)
+    with owner, pa.ipc.new_stream(buf, reader.schema) as writer:
         for batch in reader:
             offset = 0
             while offset < batch.num_rows:
@@ -229,9 +233,9 @@ class RemoteSession:
             raise ValueError("Invalid input name")
         name = name.lower()
 
-        def stage(fmt, chunks):
+        def stage(fmt, chunks, length=None):
             return self._api_request("POST", "/uploads?format=" + fmt, json.loads,
-                                     upload=chunks, coordinator=self._coordinator)
+                                     upload=chunks, length=length, coordinator=self._coordinator)
 
         if isinstance(source, (str, Path)):
             path = Path(source)
@@ -239,9 +243,12 @@ class RemoteSession:
             if fmt not in ("parquet", "csv", "tsv", "json", "jsonl", "ndjson", "goose", "arrow"):
                 raise ValueError("Unsupported upload extension")
             with path.open("rb") as file:
-                handle = stage(fmt, iter(lambda: file.read(65536), b""))
+                info = os.fstat(file.fileno())
+                length = info.st_size if stat.S_ISREG(info.st_mode) else None
+                handle = stage(fmt, iter(lambda: file.read(65536), b""), length)
         else:
-            handle = stage("arrow", _ipc_chunks(source))
+            with closing(_ipc_chunks(source)) as chunks:
+                handle = stage("arrow", chunks)
         key = handle.get("upload_id")
         if not isinstance(key, str) or not _JOB_ID.fullmatch(key) or not key.startswith("upl_"):
             raise GooseError("Invalid upload handle")
@@ -318,7 +325,7 @@ class RemoteSession:
             raise GooseError("Expected a non-empty printable ASCII coordinator token without spaces")
         return "Bearer " + token
 
-    def _api_request(self, method, path, decode, payload=None, *, arrow=False, coordinator=None, timeout=None, upload=None):
+    def _api_request(self, method, path, decode, payload=None, *, arrow=False, coordinator=None, timeout=None, upload=None, length=None):
         ep = self._endpoint
         headers = {"Accept": _ARROW if arrow else "application/json"}
         if self._token is not None:
@@ -334,6 +341,8 @@ class RemoteSession:
             headers["X-Goose-Tenant"] = self.tenant_id
         body = upload
         if upload is not None:
+            if length is not None:
+                headers["Content-Length"] = str(length)
             headers["Content-Type"] = _ARROW if path.endswith("=arrow") else "application/octet-stream"
         if payload is not None:
             body = json.dumps(payload, allow_nan=False).encode()

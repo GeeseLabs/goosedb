@@ -119,6 +119,7 @@ pub enum BackendRequest {
 }
 
 pub enum BackendEvent {
+    SqlError(exn::Exn<crate::error::CliError>),
     Progress {
         snapshot: ExecutionProgressSnapshot,
         requested_workers: u64,
@@ -212,6 +213,7 @@ pub struct WorkbenchApp {
     detected_theme: ThemeKind,
     pub(crate) last_sql: String,
     pub should_quit: bool,
+    first_error: Option<exn::Exn<crate::error::CliError>>,
     pending_requests: Vec<BackendRequest>,
     script_queue: std::collections::VecDeque<ScriptQueueItem>,
     script_depth: usize,
@@ -298,6 +300,7 @@ impl WorkbenchApp {
             detected_theme: theme_kind,
             last_sql: String::new(),
             should_quit: false,
+            first_error: None,
             pending_requests: Vec::new(),
             script_queue: std::collections::VecDeque::new(),
             script_depth: 0,
@@ -548,6 +551,10 @@ impl WorkbenchApp {
         }
     }
 
+    pub fn exit_result(self) -> exn::Result<(), crate::error::CliError> {
+        self.first_error.map_or(Ok(()), Err)
+    }
+
     pub fn handle_backend_event(&mut self, event: BackendEvent, now_ns: u64) {
         match event {
             BackendEvent::Progress {
@@ -680,6 +687,22 @@ impl WorkbenchApp {
                         trimmed.to_owned()
                     }));
                 self.pump_script_queue(now_ns);
+            }
+            BackendEvent::SqlError(error) => {
+                let interrupted = error.is_interrupted();
+                let message = error.to_string();
+                if !interrupted && self.first_error.is_none() {
+                    let mut reported = (*error).clone();
+                    reported.reported = true;
+                    self.first_error = Some(error.raise(reported));
+                }
+                self.handle_backend_event(
+                    BackendEvent::Error {
+                        message,
+                        interrupted,
+                    },
+                    now_ns,
+                );
             }
             BackendEvent::Error {
                 message,

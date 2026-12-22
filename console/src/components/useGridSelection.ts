@@ -1,6 +1,5 @@
 import { useState, type KeyboardEvent, type RefObject } from "react";
-import { formatCell } from "../lib/format";
-import type { FieldDto } from "../types";
+import { tsvCell } from "../lib/sql";
 
 type Point = { index: number; column: number };
 type Range = { anchor: Point; focus: Point };
@@ -9,7 +8,6 @@ type Row = { index: number; row: unknown[] };
 export function useGridSelection(
   host: RefObject<HTMLDivElement | null>,
   rows: Row[],
-  schema: FieldDto[],
   order: number[],
   copy: (text: string) => void,
 ) {
@@ -33,15 +31,7 @@ export function useGridSelection(
     if (!bounds) return "";
     const cols = order.slice(bounds.left, bounds.right + 1);
     const block = rows.slice(bounds.top, bounds.bottom + 1);
-    const single = block.length === 1 && cols.length === 1;
-    return block.map(({ row }) => cols.map((i) => {
-      const value = row[i];
-      // Preserve numeric precision and omit presentation separators in TSV.
-      const text = single || typeof value === "object"
-        ? formatCell(value, schema[i].data_type).text
-        : String(value ?? "NULL");
-      return !single && /[\t\n\r"]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
-    }).join("\t")).join("\n");
+    return block.map(({ row }) => cols.map((i) => tsvCell(row[i])).join("\t")).join("\n");
   }
 
   function keyDown(e: KeyboardEvent<HTMLDivElement>) {

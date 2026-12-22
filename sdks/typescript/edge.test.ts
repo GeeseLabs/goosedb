@@ -17,7 +17,7 @@ import http from "node:http";
 import {getEventListeners, once} from "node:events";
 import {setImmediate as tick} from "node:timers/promises";
 import test, {type TestContext} from "node:test";
-import {connect, GooseHttpError, GooseJobError, type Client} from "./goose.ts";
+import {connect, JobHandle, GooseHttpError, GooseJobError, type Client} from "./goose.ts";
 
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>;
 
@@ -333,4 +333,31 @@ test("a failed job reports its error and an already-aborted signal submits nothi
   ac.abort();
   await assert.rejects(client.submit("select", {signal: ac.signal}), {name: "AbortError"});
   assert.equal(submits, 1);
+});
+
+test("truncated NDJSON fails only at natural EOF", async t => {
+  const client = await serve(t, (req, res) => {
+    if (req.url!.endsWith("/results")) {
+      res.setHeader("Content-Type", "application/x-ndjson");
+      res.end("{}\n\n{}");
+    } else res.end(JSON.stringify({job_id: "one", state: "SUCCEEDED", total_rows: 3}));
+  });
+  const handle = await client.submit("select");
+  for await (const row of handle.result()) { assert.deepEqual(row, {}); break; }
+  await assert.rejects(client.query("select"), /received 2 of 3/);
+});
+
+test("resuming after a failed poll restores job cancellation", async () => {
+  const ac = new AbortController();
+  let polls = 0, deletes = 0;
+  const handle = new JobHandle(async method => {
+    if (method === "DELETE") deletes++;
+    if (method === "GET" && ++polls === 1) throw new Error("offline");
+    return new Response(record([], deletes ? "CANCELLED" : "RUNNING"));
+  }, JSON.parse(record([], "RUNNING")), ac.signal);
+  await assert.rejects(handle.wait(), /offline/);
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+  await handle.progress();
+  ac.abort();
+  assert.equal(deletes, 1);
 });

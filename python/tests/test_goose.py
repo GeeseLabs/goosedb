@@ -238,6 +238,18 @@ class DatabaseTest(unittest.TestCase):
             self.assertIs(frame.u[1], pd.NA)
             self.assertEqual(str(frame.n.dtype), "uint64")
 
+    def test_deferred_error_report(self):
+        for text, code in [(b'GooseError:{"error":"failed","error_code":"overflow","category":"user"}', "overflow"),
+                           (b"failed", None)]:
+            stream = _ffi.ArrowArrayStream()
+            buf = C.create_string_buffer(text)
+            callback = type(stream.get_last_error)(lambda _: C.addressof(buf))
+            stream.get_last_error = callback
+            error = _stream._stream_error(stream, "fallback")
+            self.assertEqual(str(error), "failed")
+            self.assertEqual(error.code, code)
+            self.assertEqual(error.category, "user" if code else None)
+
     def test_session_error_report(self):
         with goose.connect() as db:
             with self.assertRaises(goose.GooseError) as error:

@@ -367,8 +367,16 @@ async fn run_sql(args: SqlArgs, format: Option<&str>) -> exn::Result<(), CliErro
             )
             .await?;
             let remote = client::Remote::from_target(&target)?.with_workspace(spec)?;
+            let mut interrupt = repl::Interrupt::new()?;
             let result = async {
-                stage(&remote, &mut parsed_inputs, &mut coordinator_id, format).await?;
+                tokio::select! {
+                    biased;
+                    received = interrupt.recv() => {
+                        received?;
+                        exn::bail!(CliError::interrupted());
+                    }
+                    result = stage(&remote, &mut parsed_inputs, &mut coordinator_id, format) => result?,
+                }
                 let mut out = io::BufWriter::new(io::stdout());
                 for range in statements {
                     let elapsed = remote
@@ -378,7 +386,7 @@ async fn run_sql(args: SqlArgs, format: Option<&str>) -> exn::Result<(), CliErro
                             coordinator_id.as_deref(),
                             &mode,
                             &mut out,
-                            None,
+                            Some(&mut interrupt),
                         )
                         .await
                         .map_err(|e| CliError::at_source(e, sql, range.clone(), &source_name))?;
@@ -1319,10 +1327,7 @@ fn execute_workbench_sql(
                 catalog_dirty = true;
             }
             Err(err) => {
-                return crate::tui::app::BackendEvent::Error {
-                    interrupted: err.is_interrupted(),
-                    message: err.to_string(),
-                };
+                return crate::tui::app::BackendEvent::SqlError(err);
             }
         }
     }
@@ -1379,10 +1384,7 @@ fn execute_workbench_sql(
                 Ok(None) => {}
                 Err(err) => {
                     let located = CliError::at_source(err, sql, range, "SQL");
-                    return crate::tui::app::BackendEvent::Error {
-                        interrupted: located.is_interrupted(),
-                        message: located.to_string(),
-                    };
+                    return crate::tui::app::BackendEvent::SqlError(located);
                 }
             }
         }

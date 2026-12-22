@@ -250,6 +250,21 @@ export function downloadBlob(blob: Blob, filename: string): void {
 const PLAIN_NUMERIC_RE = /^([+-]?)(\d+)(?:\.(\d+))?$/;
 const SCI_OR_SPECIAL_NUMERIC_RE = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+|NaN|[+-]?Infinity)$/;
 
+export function compareNumericValues(a: unknown, b: unknown, type: string): number | null {
+  if (/^(?:u?(?:tiny|small|big|huge)?int|decimal|numeric)/i.test(type.trim())) {
+    const x = PLAIN_NUMERIC_RE.exec(String(a).trim());
+    const y = PLAIN_NUMERIC_RE.exec(String(b).trim());
+    if (!x || !y) return null;
+    const scale = Math.max(x[3]?.length ?? 0, y[3]?.length ?? 0);
+    const units = ([, sign, whole, fraction = ""]: RegExpExecArray) =>
+      BigInt(sign + whole + fraction.padEnd(scale, "0"));
+    const left = units(x), right = units(y);
+    return left < right ? -1 : left > right ? 1 : 0;
+  }
+  const x = Number(a), y = Number(b);
+  return Number.isFinite(x) && Number.isFinite(y) ? x - y : null;
+}
+
 export function formatNumericText(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
