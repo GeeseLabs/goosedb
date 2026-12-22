@@ -1092,6 +1092,7 @@ pub fn descriptor_bytes(ty: &goose_ir::DataType, len: usize) -> usize {
             len.saturating_mul(std::mem::size_of::<goose_vector::StringView>())
         }
         DataType::Variant => len.saturating_mul(std::mem::size_of::<goose_vector::VariantSlice>()),
+        _ => len.saturating_mul(ty.nominal_byte_width()),
     }
 }
 

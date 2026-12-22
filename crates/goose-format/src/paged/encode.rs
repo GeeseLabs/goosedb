@@ -602,7 +602,7 @@ pub struct WriteColOpts {
     pub page_rows: usize,
 }
 
-/// Writes a single column of a stripe using the `.goose` v1 paged format (configurable `page_rows`,
+/// Writes a single column of a stripe using the `.goose` paged format (configurable `page_rows`,
 /// default `4,096`, with extensible `PGI1` per-page zone maps, Pareto-3page adaptive encoding,
 /// byte-capped `SubBlocks` for large binary/string pages, and optional Dict/FSST/PFOR/ALP).
 pub fn write_paged_column(

@@ -300,6 +300,13 @@ impl IcebergTableWriter {
                 uploaded_data_artifacts.keys.clear();
                 if let Err(err) = catalog.publish(meta_bytes) {
                     crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
+                    if err.code == goose_ir::ErrorCode::CommitUnknown {
+                        let detail = err.message.clone();
+                        return Err(err.raise(IoError::commit_unknown(format!(
+                            "Iceberg catalog commit outcome unknown for snapshot_id={}: {detail}",
+                            result.snapshot_id
+                        ))));
+                    }
                     return Err(err);
                 }
                 return Ok(result);
@@ -340,7 +347,12 @@ impl IcebergTableWriter {
                 RemoteMetadataPublish::Ambiguous(error) => {
                     crate::IoGlobalContext::current()
                         .retain_uncertain_uploads(uploads.iter().map(String::as_str));
-                    return Err(error);
+                    let detail = error.message.clone();
+                    return Err(error.raise(IoError::commit_unknown(format!(
+                        "Iceberg commit outcome unknown for snapshot_id={} at '{}': {detail}",
+                        result.snapshot_id,
+                        redact_uri(&meta_uri)
+                    ))));
                 }
             }
         }

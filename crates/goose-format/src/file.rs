@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure self-describing single-table `.goose` v3 columnar file format.
+//! Pure self-describing single-table `.goose` columnar file format (`FILE_VERSION = 1`).
 //!
-//! A v3 `.goose` file is strictly immutable once written and identical across local single-file
+//! A `.goose` file is strictly immutable once written and identical across local single-file
 //! scans, directory workspaces, S3 part datasets, and Iceberg DataFiles:
 //!
 //! ```text
-//! [0 .. 12)                     12-byte FileHeader (magic + version=3 + flags=0, never rewritten)
+//! [0 .. 12)                     12-byte FileHeader (magic + version=1 + flags=0, never rewritten)
 //! [12 .. footer_offset)         Sequential immutable Stripes (paged column chunks + PGI1 + skip indexes)
 //! [footer_offset .. EOF - 56)   rkyv GooseFileFooter (optional LZ4 when > 64 KiB)
 //! [EOF - 56 .. EOF)             56-byte FileTrailer (offsets, lengths, CRCs, feature bits, magic)
@@ -393,7 +393,7 @@ impl GooseFileFooter {
     }
 }
 
-/// Validated zero-copy view over a single-table `.goose` v3 file footer.
+/// Validated zero-copy view over a single-table `.goose` file footer.
 #[derive(Clone, Debug)]
 pub struct GooseFileView {
     bytes: Arc<AlignedVec<16>>,
@@ -709,7 +709,7 @@ impl<W> Seek for CountingWriter<W> {
     }
 }
 
-/// Pure sequential streaming writer for an immutable single-table `.goose` v3 file.
+/// Pure sequential streaming writer for an immutable single-table `.goose` file.
 ///
 /// Writes the 12-byte [`FileHeader`] at offset 0 on creation, streams immutable stripes without
 /// ever seeking back to offset 0, and terminates with a single [`GooseFileFooter`] + 56-byte

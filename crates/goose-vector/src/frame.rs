@@ -196,6 +196,7 @@ fn encode_datatype(buf: &mut Vec<u8>, dt: &DataType) {
         DataType::UInt32 => 15,
         DataType::UInt64 => 16,
         DataType::Binary => 17,
+        _ => unreachable!("unsupported DataType: {dt:?}"),
     };
     write_u8(buf, tag);
 }
@@ -702,6 +703,9 @@ impl<'a> BodyMount<'a> {
             DataType::Null => exn::bail!(VectorError::data_corruption(
                 "Unexpected DataType::Null in GooseFrame flat column"
             )),
+            _ => exn::bail!(VectorError::data_corruption(format!(
+                "Unsupported DataType in GooseFrame: {dt:?}"
+            ))),
         };
         Ok(flat)
     }

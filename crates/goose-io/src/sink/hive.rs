@@ -62,6 +62,7 @@ pub(super) fn scalar_to_partition_string(sv: &ScalarValue) -> Option<String> {
         }
         ScalarValue::TimestampMicros(us) => Some(us.to_string()),
         ScalarValue::Variant(v) => Some(v.to_json_string()),
+        _ => Some(sv.to_string()),
     }
 }
 
@@ -147,6 +148,9 @@ pub(super) fn parse_partition_string_to_scalar(
                 )))
             }),
         DataType::Null => Ok(ScalarValue::Null(DataType::Null)),
+        _ => exn::bail!(IoError::invalid_sql(format!(
+            "Unsupported partition type {dt}"
+        ))),
     }
 }
 

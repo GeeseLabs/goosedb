@@ -372,7 +372,14 @@ pub(crate) fn write_remote_metadata_and_hint(
         RemoteMetadataPublish::Ambiguous(error) => {
             crate::IoGlobalContext::current()
                 .retain_uncertain_uploads(keys.iter().flatten().map(String::as_str));
-            return Err(error);
+            let snapshot_note = metadata
+                .current_snapshot_id
+                .map_or_else(String::new, |id| format!(" for snapshot_id={id}"));
+            let detail = error.message.clone();
+            return Err(error.raise(IoError::commit_unknown(format!(
+                "Iceberg commit outcome unknown{snapshot_note} at '{}': {detail}",
+                redact_uri(&meta_uri)
+            ))));
         }
     }
     write_remote_version_hint(store, publish_root, version);

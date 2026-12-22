@@ -47,10 +47,10 @@ On local disk a writer locks a companion file for the object, compares its SHA-2
 
 ## The native `.goose` format
 
-`.goose` is GooseDB's single-file, multi-table columnar format; its files start with the magic `GOOSEDB1`. For SQL options and compaction usage, see [Native `.goose` Format](../reference/formats/goose-format.md); for the binary wire layout, see [`.goose` v2 Wire Specification](./goose-format-spec.md).
+`.goose` is GooseDB's immutable single-table columnar file format (`FILE_VERSION = 1`); files start and end with the magic `GOOSEDB1`. For SQL options and usage, see [Native `.goose` Format](../reference/formats/goose-format.md); for the binary wire layout, see [`.goose` Wire Specification](./goose-format-spec.md).
 
-- The file has two 80-byte root slots (plus an 80-byte tail footer), written alternately so a crash during a write leaves the other slot valid.
-- On object storage, the table catalog sits near the end of the file and is read with one 512 KiB range request from the tail (catalogs under 64 KiB stay uncompressed), when it fits.
+- Each file consists of a 12-byte `FileHeader`, sequential immutable stripes, an `rkyv` `GooseFileFooter` (optionally LZ4-compressed when larger than 64 KiB), and a 56-byte `FileTrailer`.
+- On object storage, readers fetch the trailer and footer with a single 64 KiB tail range request when the footer fits within the default tail window.
 - Column page encodings:
   - `Constant`, `Plain`, `ForBitPack`, and `PforFastLanes1024`;
   - `DeltaBitPack`, `Rle`, and `DictBitPack`;
@@ -173,8 +173,8 @@ Each of these has its own capacity:
 - `crates/goose-io/src/workspace/`: Goosefile parsing and validation.
 - `crates/goose-io/src/secrets.rs`, `credentials.rs`, `aws_credentials.rs`, `delegation.rs`: secrets.
 - `crates/goose-io/src/mounts.rs`, `sample/`: mounts and samples.
-- `crates/goose-format/src/`: portable `.goose` v2 metadata (`rkyv`), column encodings, and pruning indexes.
-- `crates/goose-io/src/goose_db.rs` and `goose_db/`: `.goose` root slots, atomic commits, and storage scan/write integration.
+- `crates/goose-format/src/`: portable `.goose` (`FILE_VERSION = 1`) metadata (`rkyv`), column encodings, and pruning indexes.
+- `crates/goose-io/src/goose_db.rs` and `goose_db/`: `.goose` storage scan/write integration and atomic file replacement.
 - `crates/goose-parquet/src/` contains the synchronous reader, schema mapping, pruning and decoding.
 - `crates/goose-io/src/parquet_reader.rs` and `parquet_reader/` integrate Parquet scans with engine storage.
 - `crates/goose-io/src/iceberg/`: Iceberg; `reader/statistics.rs` for planning statistics.

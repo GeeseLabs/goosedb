@@ -228,6 +228,7 @@ impl Resolve for HttpUrlPolicy {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocationPolicy {
     pub local: LocalPathPolicy,
@@ -235,6 +236,20 @@ pub struct LocationPolicy {
 }
 
 impl LocationPolicy {
+    pub fn new(local: LocalPathPolicy, http: HttpUrlPolicy) -> Self {
+        Self { local, http }
+    }
+
+    pub fn with_local(mut self, local: LocalPathPolicy) -> Self {
+        self.local = local;
+        self
+    }
+
+    pub fn with_http(mut self, http: HttpUrlPolicy) -> Self {
+        self.http = http;
+        self
+    }
+
     pub fn confined(roots: Vec<PathBuf>) -> Self {
         Self {
             local: LocalPathPolicy::Confined { roots },

@@ -73,6 +73,7 @@ fn arrow_type(data_type: &DataType) -> ArrowDataType {
         DataType::Date32 => ArrowDataType::Date32,
         DataType::TimestampMicros => ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
         DataType::Null => ArrowDataType::Null,
+        _ => unreachable!("unsupported DataType: {data_type:?}"),
     }
 }
 

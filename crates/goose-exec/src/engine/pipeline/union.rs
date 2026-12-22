@@ -366,6 +366,7 @@ fn estimated_row_bytes(schema: &Schema) -> u64 {
             DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::TimestampMicros => 8,
             DataType::Decimal(..) => 16,
             DataType::Utf8 | DataType::Binary | DataType::Variant => 32,
+            _ => f.data_type.nominal_byte_width() as u64,
         })
         .sum::<u64>()
         .max(8)

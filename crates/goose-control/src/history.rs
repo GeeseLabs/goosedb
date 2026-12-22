@@ -508,6 +508,7 @@ pub fn scalar_to_json(val: &ScalarValue) -> Value {
         }
         ScalarValue::Date32(days) => Value::String(format_date32(*days)),
         ScalarValue::TimestampMicros(us) => Value::String(goose_ir::format_timestamp_micros(*us)),
+        _ => Value::String(val.to_string()),
     }
 }
 

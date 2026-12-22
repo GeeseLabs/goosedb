@@ -392,6 +392,7 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 
 /// Compact 1-byte machine-readable error classification shared across wire RPCs,
 /// HTTP status mapping and cluster retry/eviction policies.
+#[non_exhaustive]
 #[repr(u8)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
@@ -416,9 +417,34 @@ pub enum ErrorCode {
     Timeout = 17,
     InvalidRequest = 18,
     Conflict = 19,
+    CommitUnknown = 20,
 }
 
 impl ErrorCode {
+    /// Complete ordered list of all defined error codes.
+    pub const ALL: &'static [Self] = &[
+        Self::InvalidSql,
+        Self::TableNotFound,
+        Self::AmbiguousColumn,
+        Self::TypeMismatch,
+        Self::Overflow,
+        Self::DivisionByZero,
+        Self::AuthRequired,
+        Self::CasConflict,
+        Self::Cancelled,
+        Self::MemoryLimitExceeded,
+        Self::Transport,
+        Self::DataCorruption,
+        Self::Expired,
+        Self::Internal,
+        Self::AccessDenied,
+        Self::QuotaExceeded,
+        Self::Timeout,
+        Self::InvalidRequest,
+        Self::Conflict,
+        Self::CommitUnknown,
+    ];
+
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8
@@ -446,6 +472,7 @@ impl ErrorCode {
             17 => Some(Self::Timeout),
             18 => Some(Self::InvalidRequest),
             19 => Some(Self::Conflict),
+            20 => Some(Self::CommitUnknown),
             _ => None,
         }
     }
@@ -468,12 +495,15 @@ impl ErrorCode {
                 ErrorCategory::Resource
             }
             Self::Transport | Self::CasConflict | Self::Cancelled => ErrorCategory::Transient,
-            Self::DataCorruption => ErrorCategory::Storage,
+            Self::DataCorruption | Self::CommitUnknown => ErrorCategory::Storage,
             Self::Internal => ErrorCategory::Internal,
         }
     }
 
     /// Whether retrying the same operation on a fresh connection/attempt is generally safe.
+    ///
+    /// `CommitUnknown` is explicitly non-retryable because the prior write may already have
+    /// taken effect on storage; retrying blindly risks duplicate writes.
     pub const fn is_retryable(self) -> bool {
         matches!(
             self,
@@ -506,7 +536,7 @@ impl ErrorCode {
             Self::Transport => 503,
             Self::Timeout => 504,
             Self::MemoryLimitExceeded => 507,
-            Self::DataCorruption | Self::Internal => 500,
+            Self::DataCorruption | Self::CommitUnknown | Self::Internal => 500,
         }
     }
 }
@@ -533,13 +563,12 @@ impl ErrorCode {
             Self::DataCorruption => "data_corruption",
             Self::Expired => "expired",
             Self::Internal => "internal",
+            Self::CommitUnknown => "commit_unknown",
         }
     }
 
     pub fn from_str_name(name: &str) -> Option<Self> {
-        (1..=Self::Conflict.as_u8())
-            .filter_map(Self::from_u8)
-            .find(|code| code.as_str() == name)
+        Self::ALL.iter().copied().find(|code| code.as_str() == name)
     }
 }
 

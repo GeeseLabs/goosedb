@@ -408,6 +408,7 @@ fn write_scalar_as_json(out: &mut Vec<u8>, sv: &ScalarValue) {
         }
         // Emit Variant natively as unescaped nested JSON (never double-escaped as a string).
         ScalarValue::Variant(v) => out.extend_from_slice(v.to_json_string().as_bytes()),
+        _ => write_json_escaped_str(out, &sv.to_string()),
     }
 }
 
@@ -469,5 +470,6 @@ fn write_scalar_as_csv(out: &mut Vec<u8>, sv: &ScalarValue, csv: CsvSinkOptions)
             let raw = v.to_json_string();
             write_csv_cell(out, &raw, csv);
         }
+        _ => write_csv_cell(out, &sv.to_string(), csv),
     }
 }

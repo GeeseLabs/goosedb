@@ -188,6 +188,7 @@ impl<'a> EqKeyValue<'a> {
             ScalarValue::UInt32(n) => Self::Integer(i128::from(*n)),
             ScalarValue::UInt64(n) => Self::Integer(i128::from(*n)),
             ScalarValue::Variant(v) => Self::Variant(v.clone()),
+            _ => unreachable!("unsupported ScalarValue: {sv:?}"),
         }
     }
 }

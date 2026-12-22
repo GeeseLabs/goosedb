@@ -38,6 +38,7 @@ use goose_types::types::cmp_integer_f64;
 use goose_variant::VariantBuilder;
 
 /// Typed scalar literal value used in IR expressions, tests, and constants.
+#[non_exhaustive]
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum ScalarValue {
     Boolean(bool),
@@ -785,6 +786,7 @@ pub fn cast_variant_ref(
             }
             ref other => Err(mismatch(other, &"TimestampMicros")),
         },
+        _ => Err(mismatch(&value, target)),
     }
 }
 

@@ -635,6 +635,9 @@ pub fn cast_vector_with_active(
             output.finish()
         }
         DataType::Variant => return cast_flat_to_variant(&flat),
+        _ => exn::bail!(VectorError::type_mismatch(format!(
+            "Unsupported cast target type: {target:?}"
+        ))),
     };
     Ok(Vector::Flat(result))
 }

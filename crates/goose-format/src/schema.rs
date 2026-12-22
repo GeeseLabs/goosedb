@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Dedicated on-disk type system, compact binary scalar encoding, and table-level
-//! 1024-register HyperLogLog sketches for `.goose` v2 files.
+//! 1024-register HyperLogLog sketches for `.goose` files.
 //!
 //! Decoupled from RPC `stage_scan::Wire*` types so RPC changes never alter disk format.
 
@@ -62,7 +62,7 @@ pub fn nanos_to_micros(nanos: i64) -> i64 {
     nanos.div_euclid(NANOS_PER_MICRO)
 }
 
-/// Canonical minimal 64-bit physical type chosen for an IR `DataType` on `.goose` v2 disk.
+/// Canonical minimal 64-bit physical type chosen for an IR `DataType` on `.goose` disk.
 #[inline]
 pub fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
     match dt {
@@ -82,6 +82,7 @@ pub fn physical_type_for_ir(dt: &DataType) -> PhysicalType {
         DataType::Decimal(p, _) if *p <= 18 => PhysicalType::Int64,
         DataType::Decimal(_, _) => PhysicalType::Int128,
         DataType::Binary | DataType::Utf8 | DataType::Variant => PhysicalType::Binary,
+        _ => unreachable!("unsupported DataType: {dt:?}"),
     }
 }
 
@@ -579,6 +580,7 @@ pub fn encode_scalar_bound(val: &ScalarValue, is_upper: bool) -> Result<Vec<u8>,
         ScalarValue::Null(_) | ScalarValue::Variant(_) => {
             // Null and Variant do not carry ordered min/max bounds.
         }
+        _ => {}
     }
     Ok(out)
 }

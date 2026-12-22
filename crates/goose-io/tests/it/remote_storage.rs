@@ -814,10 +814,12 @@ async fn assert_remote_publish_retention(check: PublishCheck) {
             );
         }
         if deny_readback {
-            assert!(
-                result.is_err(),
-                "a failed verification must report uncertainty"
-            );
+            let err = result
+                .as_ref()
+                .expect_err("a failed verification must report uncertainty");
+            assert_eq!(err.code, goose_ir::ErrorCode::CommitUnknown, "{err:?}");
+            assert!(!err.code.is_retryable());
+            assert!(err.message.contains("snapshot_id="), "{err:?}");
         }
         if deny_readback || replay_create {
             cleanup_aborted_remote_sink(&config, &run_id);

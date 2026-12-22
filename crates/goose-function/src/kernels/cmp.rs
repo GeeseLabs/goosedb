@@ -1627,6 +1627,9 @@ fn eval_cmp_bitmaps_inner(
                 }
             }
         }
+        _ => exn::bail!(VectorError::type_mismatch(format!(
+            "Unsupported comparison type: {dt:?}"
+        ))),
     };
     Ok(res)
 }

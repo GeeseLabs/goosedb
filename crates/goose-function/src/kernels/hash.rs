@@ -323,6 +323,7 @@ fn hash_scalar<const PAIR: bool>(v: &ScalarValue) -> u64 {
         ScalarValue::Utf8(s) => hash_bytes(s.as_bytes()),
         ScalarValue::Binary(b) => hash_bytes(b),
         ScalarValue::Variant(v) => hash_value(v.as_ref()),
+        _ => unreachable!("unsupported ScalarValue: {v:?}"),
     }
 }
 

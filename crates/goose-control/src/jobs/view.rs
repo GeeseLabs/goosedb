@@ -378,6 +378,9 @@ fn compile_filter_value(
         }
         DataType::Variant => CompiledValue::VariantText(val.to_owned()),
         DataType::Null => CompiledValue::NullOnly,
+        _ => exn::bail!(ControlError::invalid_sql(format!(
+            "Unsupported filter type {dt} for column \"{col_name}\""
+        ))),
     };
     Ok(Some(compiled))
 }

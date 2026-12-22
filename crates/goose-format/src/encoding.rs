@@ -101,12 +101,7 @@ pub fn fixed_bytes(ty: &DataType, rows: usize) -> usize {
             rows.saturating_mul(8)
         }
         DataType::Decimal(_, _) | DataType::Utf8 | DataType::Binary => rows.saturating_mul(16),
-        DataType::Int8
-        | DataType::Int16
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64 => rows.saturating_mul(ty.nominal_byte_width()),
+        _ => rows.saturating_mul(ty.nominal_byte_width()),
     }
 }
 

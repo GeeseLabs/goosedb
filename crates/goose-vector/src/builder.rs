@@ -229,6 +229,7 @@ macro_rules! columns {
                         bytes,
                     )),
                     DataType::Variant => Storage::Variant(VariantVectorBuilder::with_capacity(cap)),
+                    _ => unreachable!("unsupported DataType: {dt:?}"),
                 };
                 Self {
                     storage,

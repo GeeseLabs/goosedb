@@ -116,7 +116,7 @@ pub(super) fn io_to_anyhow(err: exn::Exn<IoError>) -> anyhow::Error {
 
 fn map_cas_error(err: anyhow::Error) -> exn::Exn<IoError> {
     if err.is::<DurabilityUncertain>() {
-        return IoError::transport(format!("{err:#}")).into();
+        return IoError::commit_unknown(format!("{err:#}")).into();
     }
     if let Some(bridge) = err.downcast_ref::<IoErrBridge>() {
         return IoError::new(bridge.code, bridge.message.clone()).into();
@@ -1054,4 +1054,10 @@ fn check_metadata_location(root: &str, location: &str) -> exn::Result<(), IoErro
         ));
     }
     Ok(())
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn map_cas_error_for_test(err: anyhow::Error) -> exn::Exn<IoError> {
+    map_cas_error(err)
 }

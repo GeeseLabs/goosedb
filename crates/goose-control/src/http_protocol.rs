@@ -586,6 +586,9 @@ pub(crate) fn error_next_action(code: goose_ir::ErrorCode, retryable: bool) -> &
         goose_ir::ErrorCode::MemoryLimitExceeded | goose_ir::ErrorCode::Timeout => {
             "Reduce the query workload."
         }
+        goose_ir::ErrorCode::CommitUnknown => {
+            "Inspect target table state before retrying; the commit may have succeeded."
+        }
         goose_ir::ErrorCode::Internal | goose_ir::ErrorCode::DataCorruption => {
             "Contact the server operator."
         }

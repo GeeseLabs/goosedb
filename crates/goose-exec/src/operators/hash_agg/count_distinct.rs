@@ -860,6 +860,7 @@ impl DistinctCounts {
                 counts: Vec::new(),
                 set: FlatSetBytes::new(true),
             },
+            _ => unreachable!("unsupported DataType: {dt:?}"),
         }
     }
 

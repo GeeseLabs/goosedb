@@ -119,6 +119,7 @@ fn xxh64_scalar(value: &ScalarValue) -> u64 {
             v.hash(&mut h);
             h.digest()
         }
+        _ => unreachable!("unsupported ScalarValue: {value:?}"),
     }
 }
 

@@ -114,7 +114,7 @@ pub fn encode_iceberg_bound(val: &ScalarValue) -> Option<Vec<u8>> {
         ScalarValue::UInt16(v) => SpecLiteral::Int(i32::from(*v)),
         ScalarValue::UInt32(v) => SpecLiteral::Long(i64::from(*v)),
         ScalarValue::UInt64(v) => SpecLiteral::Long(i64::try_from(*v).ok()?),
-        ScalarValue::Variant(_) | ScalarValue::Null(_) => return None,
+        _ => return None,
     };
     goose_iceberg_spec::encode_bound(&lit)
 }
@@ -645,13 +645,7 @@ fn scalar_to_raw_partition(sv: &ScalarValue) -> spec_raw::RawPartitionValue {
         ScalarValue::Variant(v) => {
             spec_raw::RawPartitionValue::String(v.to_json_with_numeric_timestamps())
         }
-        ScalarValue::Int8(_)
-        | ScalarValue::Int16(_)
-        | ScalarValue::UInt8(_)
-        | ScalarValue::UInt16(_)
-        | ScalarValue::UInt32(_)
-        | ScalarValue::UInt64(_)
-        | ScalarValue::Null(_) => spec_raw::RawPartitionValue::Null,
+        _ => spec_raw::RawPartitionValue::Null,
     }
 }
 
