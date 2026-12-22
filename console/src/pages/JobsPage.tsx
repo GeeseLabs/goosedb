@@ -3,6 +3,7 @@ import { Download, Square } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import {
+  fragmentAttempts,
   FragmentAttemptsTable,
   HighlightedSql,
   PlansTabs,
@@ -369,7 +370,10 @@ export function JobsPage({
                     </span>
                   </div>
 
-                  <details>
+                  <details
+                    key={activeJob.job_id}
+                    open={activeJob.state.toUpperCase() === "FAILED" && fragmentAttempts(activeJob).length > 0}
+                  >
                     <summary className="mb-2 cursor-pointer text-[12.5px] font-bold">
                       Fragment attempts and lineage
                     </summary>

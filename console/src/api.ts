@@ -79,9 +79,21 @@ function authHeaders(extra?: Record<string, string>, tokenOverride?: string): Re
   return headers;
 }
 
+// For older coordinators, read large IDs from the original JSON token before
+// a rounded number can be displayed or used to target a worker registration.
+function preserveId(key: string, value: unknown, context?: { source?: string }) {
+  if (typeof value === "number" && !Number.isSafeInteger(value) &&
+      /^(attempt|distributed_execution_id|instance_id|generation)$/.test(key)) {
+    return context?.source ?? "ID unavailable";
+  }
+  return value;
+}
+
 function parseJsonObject(text: string): Record<string, unknown> | null {
   try {
-    const parsed: unknown = text ? JSON.parse(text) : null;
+    if (!text) return null;
+    const legacyIds = /"(attempt|distributed_execution_id|instance_id|generation)"\s*:\s*\d{16}/.test(text);
+    const parsed: unknown = JSON.parse(text, legacyIds ? preserveId : undefined);
     return parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
   } catch {
     return null;
@@ -324,13 +336,13 @@ export const api = {
     return res.blob();
   },
   drainWorker({ worker_id, generation }: Pick<WorkerEntry, "worker_id" | "generation">): Promise<WorkerEntry> {
-    if (!generation || !/^\d+$/.test(generation)) {
+    if ((typeof generation === "number" && !Number.isSafeInteger(generation)) || !/^\d+$/.test(String(generation))) {
       throw new Error("Refresh the worker list to get its current registration.");
     }
     return requestJson(`/api/v1/workers/${encodeURIComponent(worker_id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ state: "draining", generation }),
+      body: JSON.stringify({ state: "draining", generation: String(generation) }),
     });
   },
   workerSlots(workerId: string, after?: number, signal?: AbortSignal): Promise<WorkerSlotsResponse> {
@@ -338,3 +350,38 @@ export const api = {
     return requestJson(`/api/v1/workers/${encodeURIComponent(workerId)}${cursor}`, { signal });
   },
 };
+
+export type CoordinatorStatus = "Connecting..." | "Ready" | "Draining" | "Unreachable" | "Not ready";
+
+async function poll<T>(request: Promise<T>) {
+  try {
+    const data = await request;
+    if (data != null) return { ok: true, data } as const;
+    return { ok: false, status: null } as const;
+  } catch (err) {
+    return { ok: false, status: err instanceof ApiError ? err.status : 0 } as const;
+  }
+}
+
+export async function pollConsole(signal: AbortSignal) {
+  const [health, ready, tables, files, jobs, cluster] = await Promise.all([
+    poll(api.healthz(signal)),
+    poll(api.readyz(signal)),
+    poll(api.tables(signal)),
+    poll(api.localFiles(signal)),
+    poll(api.jobs(200, signal)),
+    poll(api.cluster(signal)),
+  ]);
+
+  // A draining coordinator still answers health checks successfully.
+  let status: CoordinatorStatus = "Not ready";
+  if (health.data?.draining || ready.data?.draining || (health.ok && ready.status === 503)) {
+    status = "Draining";
+  } else if (health.status === 0 || ready.status === 0) {
+    status = "Unreachable";
+  } else if (health.data?.status === "ok" && ready.data?.status === "ok") {
+    status = "Ready";
+  }
+  const hasPayload = [health, ready, tables, files, jobs, cluster].some((result) => result.ok);
+  return { status, hasPayload, tables, files, jobs, cluster };
+}

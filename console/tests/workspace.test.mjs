@@ -67,3 +67,82 @@ test("the stale label joins upstream changes in English", async () => {
     "Stale: cell_1 has new results (#42); New dependency on cell_2",
   );
 });
+
+test("cluster capacity counts only healthy workers and preserves registration IDs", async () => {
+  const { ClusterPage } = await vite.ssrLoadModule("/src/pages/ClusterPage.tsx");
+  const workers = ["Healthy", "READY", "Healthy"].map((state, i) => ({
+    worker_id: "w" + i, state, slot_capacity: 4, active_tasks: i,
+    generation: "18446744073709551615", instance_id: "9007199254740993",
+  }));
+  const render = (coordinatorStatus) => renderToStaticMarkup(createElement(ClusterPage, {
+    cluster: { workers }, coordinatorStatus, workerHistory: [], timeRange: "5m",
+  }));
+  assert.match(render("Ready"), /<strong>3 \/ 12<\/strong>/);
+  workers[2].state = "Offline";
+  const html = render("Draining");
+  assert.match(html, /pill warn">Draining/);
+  assert.match(html, /<strong>2 \/ 3<\/strong><span>1 offline/);
+  assert.match(html, /<strong>1 \/ 8<\/strong>/);
+  assert.match(html, /gen=18446744073709551615 · inst=9007199254740993/);
+  workers[1].state = "Draining";
+  workers[0].state = "Joining";
+  const offline = render("Unreachable");
+  assert.match(offline, /pill err">Unreachable/);
+  assert.match(offline, /<strong>0 \/ 0<\/strong>/);
+});
+
+test("profile categories ignore annotations and operator sums differ from elapsed time", async () => {
+  const { ProfileDag } = await vite.ssrLoadModule("/src/components/ProfileDag.tsx");
+  const metrics = { wall_time_ms: 250, bytes_scanned: 1024, pruned_files: 0, pruned_row_groups: 0 };
+  const profile = {
+    operator: "HashAggExec (Partial) [disjoint key ranges=8]",
+    metrics: { ...metrics, wall_time_ms: 3000 },
+    children: [{ operator: "MorselScanExec", metrics, children: [] }],
+  };
+  const render = () => renderToStaticMarkup(createElement(ProfileDag, {
+    profile, job: { wall_ms: 689, bytes_scanned: 1024 },
+  }));
+  const html = render();
+  assert.match(html, />AGG</);
+  assert.doesNotMatch(html, />JOIN</);
+  assert.match(html, /Elapsed 689.0 ms/);
+  assert.match(html, /Operator time \(sum\) 3.25 s/);
+  assert.match(html, /Job scan 1.00 KiB/);
+  assert.match(html, /Operator scan \(sum\) 2.00 KiB/);
+  for (const op of [
+    "HashJoinExec (Inner, build scan filtered=1)",
+    "HashJoinExec: inner",
+    "NestedLoopJoinExec (Left)",
+    "AsofJoinExec (Left)",
+    "CrossJoinExec",
+  ]) {
+    profile.operator = op;
+    assert.match(render(), />JOIN</);
+  }
+});
+
+test("failed jobs show exact attempt IDs and errors without a completed profile", async () => {
+  const { JobsPage } = await vite.ssrLoadModule("/src/pages/JobsPage.tsx");
+  const { ProfileDag } = await vite.ssrLoadModule("/src/components/ProfileDag.tsx");
+  const attempts = [
+    { attempt: "9007199254740993", stage: 1, shard: 0, width: 2, worker: "w1", committed: false, error: "Lost connection" },
+    { attempt: 42, stage: 1, shard: 0, width: 2, worker: "w2", replay: true, committed: true },
+  ];
+  const job = {
+    job_id: "j1", sql: "SELECT 1", state: "FAILED", profile: null,
+    progress: { distributed_execution_id: "18446744073709551615", fragment_attempts: attempts },
+  };
+  const html = renderToStaticMarkup(createElement(JobsPage, { jobs: [job], totalCount: 1 }));
+  assert.match(html, /exec_id=18446744073709551615/);
+  assert.match(html, /<details open=""/);
+  assert.match(html, /#9007199254740993/);
+  for (const record of [job, { ...job, progress: { fragment_attempts: [], attempts } }, { ...job, progress: null, attempts }]) {
+    const profile = renderToStaticMarkup(createElement(ProfileDag, { job: record }));
+    assert.match(profile, /#9007199254740993/);
+    assert.match(profile, />Distributed</);
+    assert.match(profile, />Failed</);
+    assert.match(profile, /Lost connection/);
+    assert.match(profile, /#42 · Replay/);
+    assert.doesNotMatch(profile, /No execution profile/);
+  }
+});
