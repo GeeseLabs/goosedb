@@ -372,6 +372,7 @@ pub(super) fn decode_at<T: serde::de::DeserializeOwned>(
             || message.starts_with("Invalid max_scan")
             || message.starts_with("Invalid max_cell_input")
             || message.starts_with("Invalid timeout")
+            || message == UNSUPPORTED_TIMEZONE
         {
             &message
         } else {
@@ -488,20 +489,36 @@ pub(super) fn byte_size_usize<'de, D: Deserializer<'de>>(de: D) -> Result<Option
         })
 }
 
+pub(super) const UNSUPPORTED_TIMEZONE: &str =
+    "Unsupported timezone setting. GooseDB operates in UTC only";
+
+pub(super) fn reject_timezone<'de, D: Deserializer<'de>>(_: D) -> Result<Option<String>, D::Error> {
+    Err(D::Error::custom(UNSUPPORTED_TIMEZONE))
+}
+
+pub(super) fn serialize_duration_ms<S: serde::Serializer>(
+    ms: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match ms {
+        Some(value) => serializer.collect_str(&format_args!("{value}ms")),
+        None => serializer.serialize_none(),
+    }
+}
+
 pub(super) fn duration_ms<'de, D: Deserializer<'de>>(de: D) -> Result<Option<u64>, D::Error> {
     let Some(value) = Option::<Value>::deserialize(de)? else {
         return Ok(None);
     };
     let millis = match value {
-        Value::Number(n) => n.as_u64(),
-        Value::String(text) => goose_ir::DurationSpec::parse_millis(&text)
+        Value::String(text) => goose_ir::DurationSpec::parse_str(&text)
             .ok()
             .and_then(goose_ir::DurationSpec::checked_millis),
         _ => None,
     };
     millis.map(Some).ok_or_else(|| {
         D::Error::custom(
-            "Invalid timeout, expected milliseconds or a duration such as 500ms, 30s, or 5m",
+            "Invalid timeout, expected a duration with a unit suffix such as 500ms, 30s, or 5m",
         )
     })
 }

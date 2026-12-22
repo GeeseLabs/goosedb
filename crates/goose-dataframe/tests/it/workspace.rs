@@ -69,7 +69,7 @@ fn external_files_views_and_metadata() {
 catalogs:
   files: {type: directory, uri: .}
   demo: {type: sample, dataset: tpch, sf: 0.01, seed: 2}
-defaults: {catalog: demo, timezone: UTC, stage_execution_mode: batch}
+defaults: {catalog: demo, stage_execution_mode: batch}
 tables:
   pq: {uri: data.parquet, format: parquet}
   parts: {uri: 'part*.csv', format: {type: csv, delimiter: '|', header: true}}
@@ -351,7 +351,7 @@ fn events_workspace(dir: &Path) -> WorkspaceSpec {
     let path = dir.join("events.csv");
     fs::write(&path, "id\n42\n").unwrap();
     spec(&format!(
-        "defaults: {{timezone: UTC, stage_execution_mode: batch}}\ntables: {{events: {{uri: '{}'}}}}\nviews: {{report: {{sql: 'SELECT id FROM events'}}}}",
+        "defaults: {{stage_execution_mode: batch}}\ntables: {{events: {{uri: '{}'}}}}\nviews: {{report: {{sql: 'SELECT id FROM events'}}}}",
         path.display()
     ))
 }
@@ -419,7 +419,7 @@ fn failed_second_external_registration_rolls_back_the_whole_workspace() {
     fs::write(dir.path().join("broken.parquet"), b"bad").unwrap();
     let replacement = spec(&format!(
         r#"
-defaults: {{timezone: Asia/Shanghai, stage_execution_mode: interactive}}
+defaults: {{stage_execution_mode: interactive}}
 tables:
   first_table: {{uri: '{0}/events.csv'}}
   second_table: {{uri: '{0}/broken.parquet'}}

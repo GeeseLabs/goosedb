@@ -61,7 +61,7 @@ class DatabaseTest(unittest.TestCase):
                                  [("green",), (None,), ("red",), (None,)])
             db.register("stamps", pa.table({"t": pa.array([-1], type=pa.timestamp("ns", tz="UTC"))}))
             self.assertEqual(db.sql("SELECT t FROM stamps").fetchall(),
-                             [(datetime(1969, 12, 31, 23, 59, 59, 999999),)])
+                             [(datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc),)])
             with self.assertRaisesRegex(goose.GooseError, "microsecond range"):
                 db.register("stamps", pa.table({"t": pa.array([2**63-1], type=pa.timestamp("s"))}))
 
@@ -194,7 +194,7 @@ class DatabaseTest(unittest.TestCase):
                         "u8": 255, "u16": 65535, "u32": 4294967295, "u64": 18446744073709551615,
                         "raw": b"\xff\0", "absent": None, "empty": b"",
                         "meta": {"ok": True, "tags": [1, 2]}, "text": "é",
-                        "day": date(2026, 1, 2), "moment": datetime(2026, 1, 2, 3, 4, 5, 6),
+                        "day": date(2026, 1, 2), "moment": datetime(2026, 1, 2, 3, 4, 5, 6, tzinfo=timezone.utc),
                         "cost": Decimal("12345678901234567890123456789.0001"),
                         "real_value": 1.25, "float_value": 0.5, "flag": False, "empty_value": None,
                     }],
@@ -452,7 +452,7 @@ class DatabaseTest(unittest.TestCase):
             cur.execute("SELECT $1 AS x, '$1', /* nested /* $2 */ */ $2, $3, $4, $5",
                         [Decimal("0.0010"), stamp, date(2000, 2, 29), uid, [2, None]])
             self.assertEqual(cur.description[0][0], "x")
-            self.assertEqual(cur.fetchone(), (Decimal("0.0010"), "$1", datetime(1970, 1, 1),
+            self.assertEqual(cur.fetchone(), (Decimal("0.0010"), "$1", datetime(1970, 1, 1, tzinfo=timezone.utc),
                                               date(2000, 2, 29), str(uid), [2, None]))
             self.assertEqual(cur.fetchall(), [])
             cur.execute("SELECT $2 + $1 AS total", (40, 2))
@@ -481,8 +481,8 @@ class DatabaseTest(unittest.TestCase):
                 "t": pa.array([0, -1, 1500, None], type=pa.timestamp("ns", tz="UTC")).slice(1),
             }))
             self.assertEqual(db.sql("SELECT * FROM views").fetchall(),
-                             [("a", b"a", datetime(1969, 12, 31, 23, 59, 59, 999999)),
-                              (long, long.encode(), datetime(1970, 1, 1, 0, 0, 0, 1)),
+                             [("a", b"a", datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)),
+                              (long, long.encode(), datetime(1970, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)),
                               (None, None, None)])
             nested = pa.array([None, {"rows": [1, None]}, {"rows": []}, None],
                               type=pa.struct([("rows", pa.list_(pa.int64()))])).slice(1)

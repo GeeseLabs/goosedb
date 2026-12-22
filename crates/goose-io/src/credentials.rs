@@ -145,6 +145,22 @@ fn has_storage_config(config: &HashMap<String, String>) -> bool {
     })
 }
 
+fn has_storage_credentials(config: &HashMap<String, String>) -> bool {
+    config.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "s3.access-key-id"
+                | "s3.secret-access-key"
+                | "s3.session-token"
+                | "gcs.oauth2.token"
+                | "gcs.credential"
+                | "adls.account-key"
+                | "azure.account-key"
+                | "azure.sas-token"
+        ) || key.starts_with("adls.sas-token.")
+    })
+}
+
 fn normalize_scheme(location: &str) -> std::borrow::Cow<'_, str> {
     for (scheme, aliases) in [
         ("s3", &["s3://", "s3a://", "s3n://"][..]),
@@ -317,9 +333,13 @@ impl StorageCredentials {
         prefix: String,
         config: CredentialProperties,
     ) -> exn::Result<Self, IoError> {
-        if has_storage_config(&config) {
+        if has_storage_credentials(&config) {
             grants.push(ScopedGrant { prefix, config });
         }
+        Self::from_grants(grants)
+    }
+
+    fn from_grants(grants: Vec<ScopedGrant>) -> exn::Result<Self, IoError> {
         let mut parsed = Vec::with_capacity(grants.len());
         for mut grant in grants {
             if grant.prefix.is_empty() {
@@ -339,7 +359,14 @@ impl StorageCredentials {
         prefix: impl Into<String>,
         properties: HashMap<String, String>,
     ) -> exn::Result<Self, IoError> {
-        Self::from_catalog(Vec::new(), prefix.into(), CredentialProperties(properties))
+        // A user-supplied region can scope a workload identity before its first lease.
+        if !has_storage_config(&properties) {
+            return Ok(Self::default());
+        }
+        Self::from_grants(vec![ScopedGrant {
+            prefix: prefix.into(),
+            config: CredentialProperties(properties),
+        }])
     }
 
     /// Intersects catalog grants with the table root and the verified caller's lifetime.

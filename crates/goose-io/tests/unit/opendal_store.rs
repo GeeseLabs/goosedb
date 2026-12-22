@@ -402,6 +402,27 @@ fn uri_redaction_preserves_multibyte_prefixes() {
 }
 
 #[test]
+fn catalog_connection_settings_do_not_grant_storage_access() {
+    let catalog = |config| {
+        StorageCredentials::from_catalog(
+            vec![],
+            "s3://bucket".into(),
+            serde_json::from_value(config).unwrap(),
+        )
+        .unwrap()
+    };
+    let mut config = serde_json::json!({"client.region":"west", "s3.region":"west"});
+    assert!(catalog(config.clone()).is_empty());
+    config["s3.endpoint"] = "https://storage.example".into();
+    config["s3.path-style-access"] = "true".into();
+    assert!(catalog(config.clone()).is_empty());
+    config["s3.access-key-id"] = "fixture".into();
+    let grants = catalog(config);
+    let grant = grants.for_location_now("s3://bucket/file").unwrap();
+    assert_eq!(grant.config["s3.region"], "west");
+}
+
+#[test]
 fn scoped_grants_preserve_endpoint_policy_across_session_and_wire_boundaries() {
     let policy = goose_io::LocationPolicy::confined(Vec::new());
     let operator = StorageCredentials::from_properties(

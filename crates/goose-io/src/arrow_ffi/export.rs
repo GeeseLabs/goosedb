@@ -280,7 +280,7 @@ fn datatype_to_arrow_format(dt: &DataType, large_utf8: bool) -> (String, Option<
         DataType::Float32 => ("f".to_owned(), None),
         DataType::Float64 => ("g".to_owned(), None),
         DataType::Date32 => ("tdD".to_owned(), None),
-        DataType::TimestampMicros => ("tsu:".to_owned(), None),
+        DataType::TimestampMicros => ("tsu:UTC".to_owned(), None),
         DataType::Decimal(p, s) => (format!("d:{p},{s}"), None),
         DataType::Utf8 => (utf8_fmt(), None),
         DataType::Null => ("n".to_owned(), None),

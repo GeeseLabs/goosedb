@@ -605,7 +605,7 @@ sf = 0.01
             "--format",
             "jsonl",
             "-c",
-            "USE srv_tpch; SET timezone = 'UTC'; SELECT COUNT(*) AS n FROM region;",
+            "USE srv_tpch; SET stage_execution_mode = 'batch'; SELECT COUNT(*) AS n FROM region;",
         ],
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
@@ -619,7 +619,7 @@ sf = 0.01
     assert_eq!(
         rows,
         vec![json!({"n": 5})],
-        "expected unqualified `region` query to resolve against `srv_tpch` after `SET timezone`, got: {stdout}"
+        "expected unqualified `region` query to resolve against `srv_tpch` after `SET stage_execution_mode`, got: {stdout}"
     );
 }
 

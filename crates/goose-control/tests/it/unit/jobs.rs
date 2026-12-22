@@ -1054,7 +1054,7 @@ fn workspace_limits_only_tighten_host_and_submission() {
         };
         let ws_limits = |value: u64| {
             json!({
-                "timeout": value * 5000,
+                "timeout": format!("{}ms", value * 5000),
                 "max_scan": value * 50,
                 "max_inflight_reads": value
             })
@@ -1088,11 +1088,10 @@ fn workspace_limits_only_tighten_host_and_submission() {
 
 #[test]
 fn workspace_preserves_json_for_strict_decoding() {
-    let duplicate =
-        r#"{"sql":"select 1","workspace":{"version":1,"limits":{"timeout":1,"timeout":2}}}"#;
+    let duplicate = r#"{"sql":"select 1","workspace":{"version":1,"limits":{"timeout":"1ms","timeout":"2ms"}}}"#;
     assert!(serde_json::from_str::<JobRequest>(duplicate).is_err());
     let request: JobRequest = serde_json::from_value(serde_json::json!({
-        "sql": "select 1", "workspace": {"version": 1, "limits": {"timeout": 1}}
+        "sql": "select 1", "workspace": {"version": 1, "limits": {"timeout": "1ms"}}
     }))
     .unwrap();
     assert_eq!(request.workspace.unwrap().limits.timeout_ms, Some(1));

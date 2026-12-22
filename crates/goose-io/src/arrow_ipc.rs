@@ -52,7 +52,17 @@ fn arrow_schema(schema: &Schema) -> ArrowSchema {
         schema
             .fields
             .iter()
-            .map(|f| arrow_field(f, VARIANT_EXTENSION_NAME))
+            .map(|f| {
+                let field = arrow_field(f, VARIANT_EXTENSION_NAME);
+                if f.data_type == DataType::TimestampMicros {
+                    field.with_data_type(A::Timestamp(
+                        arrow_schema::TimeUnit::Microsecond,
+                        Some("UTC".into()),
+                    ))
+                } else {
+                    field
+                }
+            })
             .collect::<Vec<_>>(),
     )
 }

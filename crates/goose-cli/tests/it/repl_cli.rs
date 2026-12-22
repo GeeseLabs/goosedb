@@ -996,7 +996,7 @@ fn workspace_session_save_roundtrips_active_catalogs_views_and_settings() {
     let home = CliFixture::new();
     std::fs::create_dir(home.0.join("my data")).unwrap();
     std::fs::write(home.0.join("my data/sales.csv"), "id\n1\n2\n").unwrap();
-    let commands = "ATTACH 'my data' AS lake; USE lake; SET timezone = 'UTC'; CREATE VIEW totals AS SELECT count(*) AS n FROM lake.sales;";
+    let commands = "ATTACH 'my data' AS lake; USE lake; SET stage_execution_mode = 'batch'; CREATE VIEW totals AS SELECT count(*) AS n FROM lake.sales;";
     let out = pipe(
         command(&home.0),
         &["sql", "--no-workspace", "--format", "jsonl"],
@@ -1020,7 +1020,7 @@ fn workspace_session_save_roundtrips_active_catalogs_views_and_settings() {
     for file in ["Goosefile.toml", "other.toml"] {
         let content = std::fs::read_to_string(home.0.join(file)).unwrap();
         assert!(
-            content.contains("UTC") && content.contains("lake"),
+            content.contains("batch") && content.contains("lake"),
             "{content}"
         );
         let result = command(&home.0)

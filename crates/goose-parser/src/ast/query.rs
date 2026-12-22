@@ -243,6 +243,31 @@ pub enum JoinOperator {
         constraint: JoinConstraint,
     },
 }
+impl JoinOperator {
+    pub fn validate_constraint(&self) -> Result<(), &'static str> {
+        match self {
+            Self::CrossJoin(JoinConstraint::None) | Self::AsOf { .. } => Ok(()),
+            Self::CrossJoin(_) => Err("CROSS JOIN does not accept NATURAL, ON or USING"),
+            Self::Join(c)
+            | Self::Inner(c)
+            | Self::Left(c)
+            | Self::LeftOuter(c)
+            | Self::Right(c)
+            | Self::RightOuter(c)
+            | Self::FullOuter(c)
+            | Self::Semi(c)
+            | Self::LeftSemi(c)
+            | Self::Anti(c)
+            | Self::LeftAnti(c) => {
+                if matches!(c, JoinConstraint::None) {
+                    return Err("JOIN requires ON or USING");
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TableVersion {
     /// `[FOR] VERSION AS OF <expr>` — Iceberg snapshot ID.
