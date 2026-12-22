@@ -22,7 +22,6 @@ use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
 use goose_vector::RowVector;
-use goose_vector::Vector;
 use parking_lot::Mutex;
 
 use crate::engine::ExecutionContext;
@@ -54,7 +53,6 @@ use crate::primitives::lane_ir::TileRegisterFile;
 use crate::primitives::lane_ir::eval_tile;
 use crate::primitives::open_addr::OpenAddrTable64;
 use crate::primitives::open_addr::OpenAddrTable128;
-use crate::primitives::scatter_agg::PrimitiveAccCol;
 use crate::primitives::scatter_agg::PrimitiveAccSpec;
 use crate::primitives::scatter_agg::PrimitiveAccTable;
 use crate::primitives::scatter_agg::global_reduce;
@@ -120,9 +118,22 @@ impl FusedAggPlan {
         num_drivers: usize,
     ) -> Option<Arc<Self>> {
         if !primitives_enabled()
-            || agg_exec.mode != HashAggMode::Single
+            || !matches!(agg_exec.mode, HashAggMode::Single | HashAggMode::Partial)
             || agg_exec.positional_groups
         {
+            return None;
+        }
+        let expected_output_cols = agg_exec.key_types.len()
+            + match agg_exec.mode {
+                HashAggMode::Single => agg_exec.agg_specs.len(),
+                HashAggMode::Partial => agg_exec
+                    .agg_specs
+                    .iter()
+                    .map(crate::operators::hash_agg::AggSpec::partial_col_count)
+                    .sum(),
+                _ => return None,
+            };
+        if agg_exec.output_schema.len() != expected_output_cols {
             return None;
         }
 
@@ -281,6 +292,9 @@ pub(crate) fn prefix_steps_schema(
             | StreamStep::Limit { .. } => {}
             StreamStep::Project { op, .. } => {
                 cur = op.output_schema.as_ref().clone();
+            }
+            StreamStep::FusedFilterProject(op) => {
+                cur = op.output_schema().as_ref().clone();
             }
             StreamStep::ElidedJoinProject { output_schema, .. }
             | StreamStep::HashJoinProbe { output_schema, .. } => {
@@ -523,7 +537,8 @@ impl FusedAggDriver {
         } else {
             0
         };
-        let t0_ns = goose_ir::GlobalContext::current().monotonic_ns();
+        let global = goose_ir::GlobalContext::current();
+        let t0_ns = global.monotonic_ns();
         if flow_active {
             self.plan.agg_exec.metrics.add_bytes_in(batch_bytes);
         }
@@ -700,11 +715,10 @@ impl FusedAggDriver {
                 }
             }
         }
-        self.plan.agg_exec.metrics.add_wall_ns(
-            goose_ir::GlobalContext::current()
-                .monotonic_ns()
-                .saturating_sub(t0_ns),
-        );
+        self.plan
+            .agg_exec
+            .metrics
+            .add_wall_ns(global.monotonic_ns().saturating_sub(t0_ns));
 
         self.rows_seen = self.rows_seen.saturating_add(surviving_rows);
 
@@ -1716,7 +1730,7 @@ pub(crate) fn finalize_fused_primitives(
         if let Some(accs) = merged_accs {
             let mut cols = Vec::with_capacity(output_schema.len());
             for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
-                cols.extend(col.emit_slice(0, 1, spec, HashAggMode::Single)?);
+                cols.extend(col.emit_slice(0, 1, spec, plan.agg_exec.mode.clone())?);
             }
             let batch = RowVector::new_with_rows(Arc::clone(&output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;
@@ -1729,11 +1743,12 @@ pub(crate) fn finalize_fused_primitives(
                 ctx,
             )?;
         } else if !nonowner_global {
-            let cols: Vec<Vector> = plan
-                .agg_specs
-                .iter()
-                .map(PrimitiveAccCol::emit_empty_global)
-                .collect();
+            let mut empty_accs = PrimitiveAccTable::new(&plan.agg_specs, 1);
+            empty_accs.resize_groups(1);
+            let mut cols = Vec::with_capacity(output_schema.len());
+            for (col, spec) in empty_accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
+                cols.extend(col.emit_slice(0, 1, spec, plan.agg_exec.mode.clone())?);
+            }
             let batch = RowVector::new_with_rows(Arc::clone(&output_schema), cols, 1)
                 .map_err(ExecError::from_vector)?;
             push_filtered_output(
@@ -1822,7 +1837,7 @@ fn emit_grouped_64_batches(
             .map(|g| g - start as u32);
         let mut cols = layout.unpack_u64_keys(&table.keys[start..start + len], slice_null);
         for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
-            cols.extend(col.emit_slice(start, len, spec, HashAggMode::Single)?);
+            cols.extend(col.emit_slice(start, len, spec, plan.agg_exec.mode.clone())?);
         }
         let batch = RowVector::new_with_rows(Arc::clone(&plan.agg_exec.output_schema), cols, len)
             .map_err(ExecError::from_vector)?;
@@ -1864,7 +1879,7 @@ fn emit_grouped_128_batches(
             .map(|g| g - start as u32);
         let mut cols = layout.unpack_w128_keys(&table.keys[start..start + len], slice_null);
         for (col, spec) in accs.cols.iter().zip(plan.agg_exec.agg_specs.iter()) {
-            cols.extend(col.emit_slice(start, len, spec, HashAggMode::Single)?);
+            cols.extend(col.emit_slice(start, len, spec, plan.agg_exec.mode.clone())?);
         }
         let batch = RowVector::new_with_rows(Arc::clone(&plan.agg_exec.output_schema), cols, len)
             .map_err(ExecError::from_vector)?;

@@ -454,6 +454,7 @@ fn steps_are_probe_safe(steps: &[StreamStep]) -> bool {
         | StreamStep::UnionSemiFilter { .. }
         | StreamStep::Filter { .. }
         | StreamStep::Project { .. }
+        | StreamStep::FusedFilterProject(_)
         | StreamStep::ElidedJoinProject { .. }
         | StreamStep::Expand(_)
         | StreamStep::Unnest(_)

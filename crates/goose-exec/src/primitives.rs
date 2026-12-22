@@ -32,6 +32,7 @@
 
 pub mod compact;
 pub mod cuda_codegen;
+pub(crate) mod fused_filter_project;
 pub mod hash;
 pub mod key_pack;
 pub mod lane_ir;
