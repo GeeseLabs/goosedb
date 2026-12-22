@@ -78,7 +78,6 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       text: 'Cluster operations',
       items: [
         { text: 'Coordinator & workers', link: '/guide/cluster/coordinator-and-workers' },
-        { text: 'Connect a compute provider', link: '/guide/cluster/provisioning' },
         { text: 'Security & deployment', link: '/guide/cluster/security-and-deployment' },
         { text: 'Operations runbook', link: '/guide/cluster/operations-runbook' },
       ],

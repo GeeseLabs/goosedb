@@ -71,7 +71,7 @@ JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cl
 | `workspace:override` | Supply a non-empty workspace when submitting a job or validating a workspace |
 | `notebook:read` | List and read notebooks and check source versions |
 | `notebook:write` | Save and delete notebooks |
-| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/cluster/autoscaler`, `/api/v1/workers/{id}` (slots and drain), `POST /api/v1/cluster/reload`, cross-caller job inspection and cancellation, and `X-Goose-Tenant*` headers |
+| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/workers/{id}` (slots and drain), `POST /api/v1/cluster/reload`, cross-caller job inspection and cancellation, and `X-Goose-Tenant*` headers |
 
 A write that reads a source table also requires `query:read`. Empty workspace validation accepts a query scope or the workspace scope. The `--read-only` flag blocks SQL writes, non-empty workspace overrides and notebook mutations.
 
@@ -131,6 +131,6 @@ kubectl apply -f deploy/k8s/coordinator.yaml
 kubectl apply -f deploy/k8s/worker.yaml
 ```
 
-`coordinator.yaml` mounts both `token` and `cluster-token`; `worker.yaml` mounts only `cluster-token`. Default `--provisioner manual` pairs with KEDA (`GET /api/v1/cluster/autoscaler` + `deploy/k8s/keda-scaledobject.yaml`) or `--provisioner webhook`.
+`coordinator.yaml` mounts both `token` and `cluster-token`; `worker.yaml` mounts only `cluster-token` and deploys a static worker pool (`replicas: 2`).
 
 On `4Gi` pods, omitting `--memory-limit` gives concurrent worker stages a shared `2048MiB` pool. Mount a disk-backed `emptyDir` (`8Gi`) on `--scratch-dir /scratch` rather than `Memory`-medium `tmpfs` so external spills stay outside the RAM envelope.

@@ -51,7 +51,7 @@ export function statePillTone(state: string): "ok" | "info" | "warn" | "err" | "
   const s = state.toUpperCase();
   if (s === "SUCCEEDED" || s === "HEALTHY" || s === "OK" || s === "READY" || s === "WARM") return "ok";
   if (s === "RUNNING" || s === "JOINING" || s === "MIXED") return "info";
-  if (s === "QUEUED" || s === "PROVISIONING" || s === "DRAINING") return "warn";
+  if (s === "QUEUED" || s === "DRAINING") return "warn";
   if (s === "UNREACHABLE" || s === "NOT READY") return "err";
   if (s === "FAILED" || s === "ERROR" || s === "OFFLINE" || s === "CANCELLED") return "err";
   return "";

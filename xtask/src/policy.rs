@@ -967,7 +967,6 @@ const MANAGED_HARNESS: &[&str] = &[
 const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-cli/src/client.rs", 5, 0, 1),
     ("crates/goose-cli/src/execution_log.rs", 4, 0, 1),
-    ("crates/goose-cli/src/flock.rs", 0, 0, 1),
     ("crates/goose-cli/src/flock/managed.rs", 6, 0, 2),
     ("crates/goose-cli/src/profile/export/heap.rs", 0, 0, 2),
     ("crates/goose-cli/src/profile/memory.rs", 0, 0, 1),
@@ -985,7 +984,7 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-control/src/jobs/lease.rs", 1, 0, 1),
     ("crates/goose-control/src/jobs/live.rs", 2, 0, 2),
     ("crates/goose-control/src/lib.rs", 0, 0, 1),
-    ("crates/goose-control/src/pool.rs", 13, 0, 1),
+    ("crates/goose-control/src/pool.rs", 3, 0, 0),
     ("crates/goose-control/src/worker_channel.rs", 4, 0, 3),
     ("crates/goose-dataframe/src/context/optimize.rs", 0, 0, 1),
     ("crates/goose-dataframe/src/stream.rs", 0, 0, 1),

@@ -72,44 +72,6 @@ fn drain_samples_never_order_against_heartbeats_by_host_time_under_a_simulation(
 }
 
 #[test]
-fn idle_eviction_follows_virtual_time_under_a_simulation() {
-    let runtime = goose_ir::runtime::SimRuntime::from_seed(5);
-    let context = goose_ir::GlobalContext::isolated()
-        .simulation(runtime.clone())
-        .build();
-    let _entered = context.enter();
-    let state = ClusterState::new(0);
-    let worker = state
-        .start_worker_registration_for_test("w".into(), "addr".into(), None, (2, 2), 7, None)
-        .unwrap();
-    let worker = state.finish_worker_registration_for_test(&worker).unwrap();
-    let ttl = std::time::Duration::from_millis(500);
-    let worker_state = || state.list_workers()[0].state;
-
-    runtime.advance_by(duration_ns_for_test(ttl) - 1);
-    state.drain_if_idle_for_test(&worker, ttl);
-    assert_eq!(worker_state(), WorkerLifecycleState::Healthy);
-
-    // Busy heartbeats clear the idle stamp; becoming idle again restarts it.
-    state
-        .heartbeat_generation_for_test("w", Some(worker.generation), 1, None)
-        .unwrap();
-    runtime.advance_by(duration_ns_for_test(ttl));
-    state.drain_if_idle_for_test(&worker, ttl);
-    assert_eq!(worker_state(), WorkerLifecycleState::Healthy);
-    state
-        .heartbeat_generation_for_test("w", Some(worker.generation), 0, None)
-        .unwrap();
-    runtime.advance_by(duration_ns_for_test(ttl) - 1);
-    state.drain_if_idle_for_test(&worker, ttl);
-    assert_eq!(worker_state(), WorkerLifecycleState::Healthy);
-
-    runtime.advance_by(1);
-    state.drain_if_idle_for_test(&worker, ttl);
-    assert_eq!(worker_state(), WorkerLifecycleState::Draining);
-}
-
-#[test]
 fn routing_estimate_charges_projected_and_filter_columns_once_per_cte() {
     use goose_ir::DataType;
     use goose_ir::Field;

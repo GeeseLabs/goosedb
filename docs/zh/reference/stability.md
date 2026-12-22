@@ -13,17 +13,17 @@ source: /reference/stability
 所有 `1.x` 版本严格遵守以下五项核心不变量：
 
 1. **一套引擎，零客户端 Sizing**：客户端只连接逻辑端点或 Flock（`--connect` 或 `pygoose.connect(...)`），绝不在查询侧传 `XS`/`S`/`M`/`L` 或节点数。
-2. **双轴物理运维模型**：运维只在启动/编排层声明两个正交轴——单节点物理规格（`--threads`、`--memory-limit` 或推荐预设 `--profile`）× 弹性池边界（`--min-workers`..`--max-workers`、`--idle-ttl-secs`、`--idle-exit`）。
-3. **单 Flock 轻控制面**：GooseDB 核心严格止步于“1 个无外部数据库依赖的轻量 Coordinator + 弹性 Worker 池”；多 Flock 舰队编排、计费与控制面留在外部平台层。
+2. **物理节点运维模型**：运维在启动/编排层声明单节点物理规格（`--threads`、`--memory-limit` 或推荐预设 `--profile`）与静态 Worker 数量（本地 Flock 通过 `--workers`，Kubernetes/Compose 通过静态副本数）。
+3. **单 Flock 轻控制面**：GooseDB 核心严格止步于“1 个无外部数据库依赖的轻量 Coordinator + 静态 Worker 池”；多 Flock 舰队编排、自动扩缩容、计费与控制面留在外部平台层。
 4. **本地暂存与远端对象存储严格解耦**：`--scratch-dir` 仅用于单节点本地易失状态（对象缓存、算子溢写、本地模式结果）；远端 Shuffle 走 `--shuffle-uri`，跨重启作业状态与结果持久化走 `--state-uri`（`--job-store-tier object-store`）。
-5. **三层凭据与路径隔离**：只读或非受信远端客户端无法触碰宿主机路径及服务端 `Goosefile` 中的 `internal = true` 运营密钥；Coordinator 与外部编排器只通过 `ProvisioningPlan` + `--transport direct|tunnel` 窄腰衔接。
+5. **三层凭据与路径隔离**：只读或非受信远端客户端无法触碰宿主机路径及服务端 `Goosefile` 中的 `internal = true` 运营密钥；Worker 通过 `--transport direct|tunnel` 接入 Coordinator。
 
 ## 三级稳定承诺
 
 | 层级 | 覆盖范围 | `1.x` 兼容承诺 |
 | --- | --- | --- |
 | **Tier 1 · Stable（稳定）** | `goose` CLI 公开子命令与参数（不含 `goose flock`）；HTTP `/api/v1/*` 核心公开路由、请求/响应头、状态码与 18 个 `ErrorCode`（含 `invalid_request`）；`Goosefile.toml` 工作区声明（含 `Goosefile` / `.yaml` / `.json` 别名）；`config.toml` 与公开 `GOOSE_*` 环境变量白名单；Rust 极简嵌入门面（`goosedb`：`Database`、`DatabaseOptions`、`Session`、`SessionOptions`、`QueryStream`、`ExecutionProgressSnapshot`、`Error`、`Result`）与 C11 ABI（`goose-dataframe::ffi` / `include/goose.h`）；`pygoose` 核心 API（`connect`、`sql`、`Database`、`Session`、`RemoteSession`、`QueryResult`、`SchemaField`、`GooseError`、DB-API 2.0 常量与异常、`version`）；核心 Prometheus `/metrics` 指标名。 | **严格向后兼容。** 次版本仅做增量扩展（新增可选字段、端点、编码或错误码）。移除废弃项至少提前一个次版本公告，并推迟到 `2.0` 移除。 |
-| **Tier 2 · Provisional（演进中）** | 控制台配套 HTTP 路由（`/api/v1/notebooks*`、`/api/v1/local-files`、`/api/v1/workspaces/validate`、`/api/v1/workers/{id}`）、Rust 内部导出模块（`goose-dataframe` 中除顶层 `Database`/`Session` 与 C11 ABI 之外的导出模块）、Go SDK（`github.com/GeeseLabs/GooseDB/sdks/go`）、TypeScript SDK（`sdks/typescript`）、`goose flock` 子命令、`pygoose.Flock` 与 `pygoose.provisioning` 编排工具、内置 Web Console UI 细节与离线 Profile HTML 结构。 | 尽量保持平滑演进，允许在次版本经发版说明后调整，成熟后晋升 Tier 1。 |
+| **Tier 2 · Provisional（演进中）** | 控制台配套 HTTP 路由（`/api/v1/notebooks*`、`/api/v1/local-files`、`/api/v1/workspaces/validate`、`/api/v1/workers/{id}`）、Rust 内部导出模块（`goose-dataframe` 中除顶层 `Database`/`Session` 与 C11 ABI 之外的导出模块）、Go SDK（`github.com/GeeseLabs/GooseDB/sdks/go`）、TypeScript SDK（`sdks/typescript`）、`goose flock` 子命令、`pygoose.Flock` 编排工具、内置 Web Console UI 细节与离线 Profile HTML 结构。 | 尽量保持平滑演进，允许在次版本经发版说明后调整，成熟后晋升 Tier 1。 |
 | **Tier 3 · Internal & Unstable（内部与不稳定）** | 原生 `.goose` 文件格式（实验性 / 不稳定，不纳入 `v1.0` 稳定承诺；`1.x` 持久化存储请使用 Parquet 或 Apache Iceberg）、`/api/v1/internal/*` 路由（含 `/api/v1/internal/worker/*`）、Coordinator-Worker TCP/WebSocket 线协议、远端 Shuffle 临时对象布局、其余内部 Rust crate（`publish = false`）及调试/测试类 `GOOSE_*` 环境变量。 | 无跨版本兼容承诺。同一 Flock 内的 Coordinator 与 Worker 须保持版本一致。 |
 
 ## 演进与线协议约定
@@ -45,4 +45,4 @@ source: /reference/stability
 | **输出与诊断** | `GOOSE_FORMAT`、`GOOSE_TIMING`、`GOOSE_HISTORY`、`GOOSE_ERROR_TRACE`、`GOOSE_AGENT_MODE` |
 | **执行与存储** | `GOOSE_THREADS`、`GOOSE_MEMORY_LIMIT`、`GOOSE_SCRATCH_DIR`、`GOOSE_CACHE_DIR`、`GOOSE_CACHE_DISK`、`GOOSE_CACHE_MEMORY`、`GOOSE_NOTEBOOKS_DIR`、`GOOSE_STATE_URI`、`GOOSE_JOB_STORE_TIER` |
 | **服务端与安全** | `GOOSE_HTTP_ADDR`、`GOOSE_READ_ONLY`、`GOOSE_ALLOW_LOCAL_PATHS`、`GOOSE_INSECURE_NO_AUTH`、`GOOSE_CORS_ALLOW_ORIGIN`、`GOOSE_CLUSTER_TOKEN_FILE`、`GOOSE_HMAC_SECRET`、`GOOSE_HMAC_SECRET_FILE`、`GOOSE_HMAC_ISSUER`、`GOOSE_HMAC_AUDIENCE`、`GOOSE_OIDC_ISSUER`、`GOOSE_OIDC_AUDIENCE`、`GOOSE_OIDC_JWKS_URI`、`GOOSE_TENANT_CLAIM`、`GOOSE_DEFAULT_MAX_SCAN`、`GOOSE_MAX_CELL_INPUT_ROWS`、`GOOSE_MAX_CELL_INPUT_BYTES`、`GOOSE_DRAIN_TIMEOUT_SECS`、`GOOSE_IDLE_EXIT_SECS` |
-| **集群与弹性** | `GOOSE_COORDINATOR_URL`、`GOOSE_WORKER_TRANSPORT`、`GOOSE_ADVERTISE_HOST`（及 K8s `POD_IP`）、`GOOSE_MIN_WORKERS`、`GOOSE_MAX_WORKERS`、`GOOSE_IDLE_TTL_SECS`、`GOOSE_SCALE_OUT_THRESHOLD`、`GOOSE_MAX_LOCAL_SCAN`、`GOOSE_SHUFFLE_MODE`、`GOOSE_SHUFFLE_COMPRESSION`、`GOOSE_SHUFFLE_URI`、`GOOSE_PROVISIONER`、`GOOSE_PROVISIONER_WEBHOOK_TOKEN` |
+| **集群与路由** | `GOOSE_COORDINATOR_URL`、`GOOSE_WORKER_TRANSPORT`、`GOOSE_ADVERTISE_HOST`（及 K8s `POD_IP`）、`GOOSE_SCALE_OUT_THRESHOLD`、`GOOSE_MAX_LOCAL_SCAN`、`GOOSE_SHUFFLE_MODE`、`GOOSE_SHUFFLE_COMPRESSION`、`GOOSE_SHUFFLE_URI` |

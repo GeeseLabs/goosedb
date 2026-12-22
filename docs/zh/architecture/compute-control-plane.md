@@ -1,6 +1,6 @@
 ---
 title: Flock 算力控制面
-description: 本地 Flock 如何按需启动 Coordinator、扩缩 Worker，以及作业引用如何随原实例失效。
+description: 本地 Flock 如何启动 Coordinator 与静态 Worker，以及作业引用如何随原实例失效。
 source: /architecture/compute-control-plane
 ---
 
@@ -8,13 +8,13 @@ source: /architecture/compute-control-plane
 
 Flock 是共享的托管计算池，把运维侧与客户端会话彻底分离：任意 CLI、Python 或 Goosefile 客户端都可以随时加入一个具名 Flock 并在用完后离开，不拥有计算池生命周期。作业引用在原 Coordinator 仍保留结果时有效。
 
-运维侧只配置物理资源上限（`threads`、`memory_limit` 或推荐 `profile`）以及是否弹性扩缩（`min_workers`、`max_workers`、`idle_secs`），客户端不感知规格。跨越本地进程、Compose、Kubernetes、云主机/Spot 与 Serverless 容器等不同计算基础设施，Coordinator 保持基础设施无关，仅暴露 `GET /api/v1/cluster/autoscaler`（含每个 Worker 的 `releasable` 安全释放信号），由各基础设施的薄控制器负责扩缩和回收。
+运维侧配置单节点物理资源上限（`threads`、`memory_limit` 或推荐 `profile`）、静态 Worker 数量（`workers`）与可选空闲退出时长（`idle_secs`），客户端不感知规格。
 
 <ArchDiagram id="compute-control-plane" />
 
 ## 选择执行位置
 
-要按目录路由，使用嵌入式连接。要把所有语句都交给一个计算组，显式连接 Flock。两种方式都可以使用同一个[算力提供方](../guide/cluster/provisioning.md)。
+要按目录路由，使用嵌入式连接。要把所有语句都交给一个计算组，显式连接 Flock。两种方式都可以使用同一个算力提供方接口（`pygoose.compute.ComputeProvider`）。
 
 | 语句 | 嵌入式连接绑定远端目录 | 显式连接 Flock |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ Flock 是共享的托管计算池，把运维侧与客户端会话彻底分离�
 
 ## 计算进程的生命周期
 
-本地提供方串行处理并发启动请求。Coordinator 只监听回环地址，由操作系统分配端口。提供方成功读取 Worker 计划后才向查询开放连接。Coordinator 负责物理计划准入、执行和临时结果管理。
+本地后端串行处理并发启动请求。Coordinator 只监听回环地址，由操作系统分配端口，并启动指定数量的静态 Worker 等待其注册就绪后再向查询开放连接。Coordinator 负责物理计划准入、执行和临时结果管理。
 
 | 状态变化 | 触发条件 |
 | --- | --- |
@@ -36,11 +36,11 @@ Flock 是共享的托管计算池，把运维侧与客户端会话彻底分离�
 | 运行到休眠 | Coordinator 空闲超时退出或进程终止。提供方回收自己创建的 Worker 和临时文件。 |
 | 任意状态到关闭 | 关闭匿名连接或退出命名 Flock 上下文。关闭借用会话不会关闭命名计算组。 |
 
-Worker 控制器读取 Coordinator 给出的期望总数，跟踪正在启动和停止的进程。缩容时，控制器只释放计划中允许回收的 Worker。轮询扩缩计划和指标不会刷新 Coordinator 的空闲计时。有活跃作业或分布式查询时，Coordinator 不会因空闲退出。
+有活跃作业或分布式查询时，Coordinator 不会因空闲退出。
 
 ## 凭据与结果的有效范围
 
-每次启动分别生成查询、运维和 Worker 注册凭据。查询会话只获得 `query:read` 权限。控制器使用 `cluster:admin` 读取 Worker 计划。Coordinator 的临时配置保存用户令牌的哈希。Worker 只获得集群凭据和必要的进程环境。
+每次启动分别生成查询、运维和 Worker 注册凭据。查询会话只获得 `query:read` 权限。Coordinator 的临时配置保存用户令牌的哈希。Worker 只获得集群凭据和必要的进程环境。
 
 作业引用只包含 `coordinator_id` 和 `job_id`。恢复时，`attach()` 只查找原实例。实例已退出或结果已被回收时，客户端返回错误，禁止自动重放 SQL。用户重新提交时读到的数据可能已经变化。
 
@@ -51,6 +51,5 @@ Flock 不持久化名称注册、作业队列或查询结果。执行时仍可�
 - `crates/goose-cli/src/flock.rs` 解析本机规格并管理命令行计算组。
 - `crates/goose-dataframe/src/database/placement.rs` 解析目录路由。
 - `python/src/pygoose/compute.py` 实现 Flock 会话和提供方选择。
-- `python/src/pygoose/flock.py` 管理本地 Coordinator 的生命周期。
-- `python/src/pygoose/provisioning.py` 和 `python/src/pygoose/_local_workers.py` 管理 Worker 扩缩。
+- `python/src/pygoose/flock.py` 和 `python/src/pygoose/_local_workers.py` 管理本地 Coordinator 与静态 Worker 生命周期。
 - `crates/goose-cli/src/serve.rs` 和 `crates/goose-control/src/http_server.rs` 负责空闲退出和活动计时。

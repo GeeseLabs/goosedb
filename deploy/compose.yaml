@@ -19,9 +19,7 @@
 #
 # Then open the embedded Web Console at http://127.0.0.1:8080 (default dev token:
 # "goose-dev-token"; override via GOOSE_CLIENT_TOKEN and GOOSE_CLUSTER_TOKEN).
-# The coordinator keeps two workers warm. Match --min-workers below to the
-# replica count if you want a different fixed size.
-# Start extra workers:
+# Adjust the static worker count:
 #   docker compose -f deploy/compose.yaml up -d --scale worker=4
 
 # The CLI reads internal credentials from a file. Stage the development
@@ -62,8 +60,6 @@ services:
       - "/scratch"
       - "--http"
       - "0.0.0.0:8080"
-      - "--min-workers"
-      - "2"
     tmpfs:
       - /run/goose:size=64K,mode=0700,uid=10001
     volumes:

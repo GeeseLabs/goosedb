@@ -15,7 +15,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -31,14 +30,11 @@ use serde::Serialize;
 use crate::ControlError;
 use crate::history::RoutingMode;
 use crate::history::now_epoch_ms;
-use crate::metrics::escape_prometheus_label;
 use crate::metrics::metric;
-use crate::metrics::metric_header;
 
 /// Projected scan work, including filter-only columns and pushed predicate selectivity.
 pub const DEFAULT_SCALE_OUT_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_STALE_TIMEOUT_MS: u64 = 30_000;
-pub const DEFAULT_MAX_WORKERS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkerLifecycleState {
@@ -91,10 +87,6 @@ pub struct WorkerEntry {
     seen_ns: u64,
     #[serde(skip)]
     drain_sample: Option<Instant>,
-    /// When the worker last became idle, on the context's monotonic clock, so idle
-    /// eviction follows virtual time under a simulation runtime.
-    #[serde(skip)]
-    idle_since_ns: Option<u64>,
     #[serde(skip)]
     maintenance_leases: usize,
 }
@@ -160,30 +152,24 @@ impl WorkerEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AutoscalerMetrics {
+pub struct ClusterMetrics {
     pub queued_queries: usize,
     pub active_queries: usize,
     pub healthy_workers: usize,
     pub draining_workers: usize,
-    pub desired_workers: usize,
     pub idle_seconds: u64,
-    pub scale_to_zero_ready: bool,
     pub scale_out_threshold_bytes: u64,
     pub total_cluster_cores: usize,
-    pub provisioning_jobs: usize,
     pub queued_jobs: usize,
-    pub min_workers: usize,
-    pub max_workers: usize,
-    pub provisioner: String,
-    pub drain_worker_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterSnapshot {
+    pub coordinator_id: String,
     pub mode: String,
     pub scale_out_threshold_bytes: u64,
     pub workers: Vec<WorkerEntry>,
-    pub autoscaler: AutoscalerMetrics,
+    pub metrics: ClusterMetrics,
 }
 
 /// Registration IDs are opaque decimal strings on the HTTP API so every u64 survives JSON.
@@ -254,7 +240,7 @@ pub(crate) mod id_json {
 }
 
 /// Manages registered workers, heartbeats, graceful drain, stale eviction,
-/// adaptive scale-up-first routing, and Kubernetes autoscaling metrics.
+/// adaptive scale-up-first routing, and cluster metrics.
 pub struct ClusterState {
     pub(crate) pool: std::sync::OnceLock<Arc<crate::pool::Pool>>,
     pub(super) generation: RwLock<crate::ServerGeneration>,
@@ -267,7 +253,6 @@ pub struct ClusterState {
     active_queries: AtomicUsize,
     pub(crate) tenant_queries: parking_lot::Mutex<goose_ir::WfqClock>,
     last_activity_ms: AtomicU64,
-    reconcile_enabled: AtomicBool,
 }
 
 impl goose_exec::distributed::cluster::WorkerActivityObserver for ClusterState {
@@ -316,9 +301,6 @@ impl Drop for WarmWorkerLease<'_> {
                 .filter(|entry| entry.generation == *generation)
             {
                 entry.maintenance_leases = entry.maintenance_leases.saturating_sub(1);
-                if entry.maintenance_leases == 0 && entry.active_tasks == 0 {
-                    entry.idle_since_ns = Some(monotonic_now_ns());
-                }
             }
         }
     }
@@ -341,18 +323,6 @@ impl ClusterState {
             active_queries: AtomicUsize::new(0),
             tenant_queries: parking_lot::Mutex::new(goose_ir::WfqClock::new(0)),
             last_activity_ms: AtomicU64::new(now_epoch_ms()),
-            reconcile_enabled: AtomicBool::new(true),
-        }
-    }
-
-    pub fn reconcile_enabled(&self) -> bool {
-        self.reconcile_enabled.load(Ordering::Acquire)
-    }
-
-    pub fn set_reconcile_enabled(&self, enabled: bool) {
-        let prev = self.reconcile_enabled.swap(enabled, Ordering::Release);
-        if prev != enabled {
-            self.wake_pool();
         }
     }
 
@@ -385,36 +355,12 @@ impl ClusterState {
     pub fn start_pool(
         self: &Arc<Self>,
         cfg: crate::PoolConfig,
-        url: String,
-        p: Box<dyn crate::WorkerProvisioner>,
     ) -> exn::Result<crate::PoolGuard, ControlError> {
-        crate::pool::Pool::start(self, cfg, url, p)
+        crate::pool::Pool::start(self, cfg)
     }
     pub(crate) fn wake_pool(&self) {
         if let Some(p) = self.pool.get() {
             p.wake();
-        }
-    }
-    pub(crate) fn release_idle(&self, ids: &[String]) {
-        let mut w = self.workers.write();
-        for id in ids {
-            if let Some(e) = w.get_mut(id)
-                && e.active_tasks == 0
-            {
-                e.idle_since_ns = Some(monotonic_now_ns());
-            }
-        }
-    }
-    pub(crate) fn drain_if_idle(&self, w: &WorkerEntry, ttl: std::time::Duration) {
-        if let Some(e) = self.workers.write().get_mut(&w.worker_id)
-            && e.generation == w.generation
-            && e.state == WorkerLifecycleState::Healthy
-            && e.active_tasks == 0
-            && e.maintenance_leases == 0
-            && e.idle_since_ns
-                .is_some_and(|since| monotonic_now_ns().saturating_sub(since) >= duration_ns(ttl))
-        {
-            e.state = WorkerLifecycleState::Draining;
         }
     }
 
@@ -528,7 +474,6 @@ impl ClusterState {
             last_seen: Instant::now(),
             seen_ns: monotonic_now_ns(),
             drain_sample: None,
-            idle_since_ns: Some(monotonic_now_ns()),
             maintenance_leases: 0,
         };
         live.insert(worker_id, entry.clone());
@@ -627,7 +572,6 @@ impl ClusterState {
             last_seen: Instant::now(),
             seen_ns: monotonic_now_ns(),
             drain_sample: None,
-            idle_since_ns: None,
             maintenance_leases: 0,
         };
         live.insert(worker_id, entry.clone());
@@ -650,7 +594,6 @@ impl ClusterState {
         entry.state = WorkerLifecycleState::Healthy;
         entry.offline_reason = None;
         let now_ns = monotonic_now_ns();
-        entry.idle_since_ns = Some(now_ns);
         entry.last_seen = Instant::now();
         entry.seen_ns = now_ns;
         entry.last_heartbeat_ms = now_epoch_ms();
@@ -854,11 +797,6 @@ impl ClusterState {
         entry.last_seen = now;
         entry.seen_ns = now_ns;
         entry.last_heartbeat_ms = now_epoch_ms();
-        if active_tasks != 0 {
-            entry.idle_since_ns = None;
-        } else if entry.idle_since_ns.is_none() {
-            entry.idle_since_ns = Some(now_ns);
-        }
         entry.cache = cache;
         entry.active_tasks = active_tasks;
         if let Some(cores) = cpu_cores {
@@ -979,12 +917,12 @@ impl ClusterState {
         }
     }
 
-    pub fn autoscaler_metrics(&self) -> AutoscalerMetrics {
+    pub fn cluster_metrics(&self) -> ClusterMetrics {
         let workers = self.list_workers();
-        self.autoscaler_metrics_for(&workers)
+        self.cluster_metrics_for(&workers)
     }
 
-    fn autoscaler_metrics_for(&self, workers: &[WorkerEntry]) -> AutoscalerMetrics {
+    fn cluster_metrics_for(&self, workers: &[WorkerEntry]) -> ClusterMetrics {
         let healthy_workers = workers
             .iter()
             .filter(|w| w.state == WorkerLifecycleState::Healthy)
@@ -1000,7 +938,7 @@ impl ClusterState {
             .fold(0, usize::saturating_add);
 
         let active_queries = self.active_queries.load(Ordering::Relaxed);
-        let pool = self.pool.get().map(|p| p.metrics_for(self, workers));
+        let pool = self.pool.get().map(|p| p.metrics());
         let queued_queries = pool.as_ref().map_or(0, |p| p.queued);
         let now = now_epoch_ms();
         let last = self.last_activity_ms.load(Ordering::Relaxed);
@@ -1010,36 +948,13 @@ impl ClusterState {
             now.saturating_sub(last) / 1000
         };
 
-        let load = active_queries.saturating_add(queued_queries);
-        let desired_workers = if load == 0 {
-            0
-        } else {
-            load.max(healthy_workers.max(1)).min(DEFAULT_MAX_WORKERS)
-        };
-        let scale_to_zero_ready = active_queries == 0 && queued_queries == 0;
-
-        AutoscalerMetrics {
-            provisioning_jobs: pool.as_ref().map_or(0, |p| p.provisioning),
-            queued_jobs: pool.as_ref().map_or(queued_queries, |p| p.queued),
-            min_workers: pool.as_ref().map_or(0, |p| p.plan.min_workers),
-            max_workers: pool
-                .as_ref()
-                .map_or(DEFAULT_MAX_WORKERS, |p| p.plan.max_workers),
-            provisioner: pool.as_ref().map_or("manual", |p| p.provisioner).into(),
-            drain_worker_ids: pool
-                .as_ref()
-                .map(|p| p.drain_worker_ids.clone())
-                .unwrap_or_default(),
+        ClusterMetrics {
+            queued_jobs: queued_queries,
             queued_queries,
             active_queries,
             healthy_workers,
             draining_workers,
-            desired_workers: pool
-                .as_ref()
-                .map_or(desired_workers, |p| p.plan.desired_workers),
             idle_seconds,
-            scale_to_zero_ready: scale_to_zero_ready
-                && pool.as_ref().is_none_or(|p| p.plan.desired_workers == 0),
             scale_out_threshold_bytes: self.scale_out_threshold_bytes(),
             total_cluster_cores,
         }
@@ -1047,22 +962,20 @@ impl ClusterState {
 
     pub fn snapshot(&self, mode: &str) -> ClusterSnapshot {
         let workers = self.list_workers();
-        let autoscaler = self.autoscaler_metrics_for(&workers);
+        let metrics = self.cluster_metrics_for(&workers);
         ClusterSnapshot {
+            coordinator_id: self.coordinator_id(),
             mode: mode.to_string(),
             scale_out_threshold_bytes: self.scale_out_threshold_bytes(),
             workers,
-            autoscaler,
+            metrics,
         }
     }
 
     pub fn prometheus_metrics(&self) -> String {
-        let m = self.autoscaler_metrics();
+        let m = self.cluster_metrics();
         let mut out = format!(
-            "# HELP goose_desired_workers Desired stateless worker replicas for KEDA/HPA.\n\
-             # TYPE goose_desired_workers gauge\n\
-             goose_desired_workers {}\n\
-             # HELP goose_healthy_workers Currently healthy registered workers.\n\
+            "# HELP goose_healthy_workers Currently healthy registered workers.\n\
              # TYPE goose_healthy_workers gauge\n\
              goose_healthy_workers {}\n\
              # HELP goose_draining_workers Workers currently draining.\n\
@@ -1076,65 +989,20 @@ impl ClusterState {
              goose_queued_queries {}\n\
              # HELP goose_idle_seconds Seconds since last query activity.\n\
              # TYPE goose_idle_seconds gauge\n\
-             goose_idle_seconds {}\n\
-             # HELP goose_scale_to_zero_ready Whether cluster is idle and safe to scale to zero (1=yes, 0=no).\n\
-             # TYPE goose_scale_to_zero_ready gauge\n\
-             goose_scale_to_zero_ready {}\n",
-            m.desired_workers,
+             goose_idle_seconds {}\n",
             m.healthy_workers,
             m.draining_workers,
             m.active_queries,
             m.queued_queries,
             m.idle_seconds,
-            usize::from(m.scale_to_zero_ready),
         );
-        use std::fmt::Write;
-        for (name, help, value) in [
-            (
-                "goose_provisioning_jobs",
-                "Jobs waiting for workers to start.",
-                m.provisioning_jobs,
-            ),
-            (
-                "goose_queued_jobs",
-                "Jobs waiting for admission.",
-                m.queued_jobs,
-            ),
-            (
-                "goose_min_workers",
-                "Configured minimum worker replicas.",
-                m.min_workers,
-            ),
-            (
-                "goose_max_workers",
-                "Configured maximum worker replicas.",
-                m.max_workers,
-            ),
-        ] {
-            metric(&mut out, name, "gauge", help, value);
-        }
-        metric_header(
+        metric(
             &mut out,
-            "goose_provisioner",
+            "goose_queued_jobs",
             "gauge",
-            "Active worker provisioner.",
+            "Jobs waiting for admission.",
+            m.queued_jobs,
         );
-        writeln!(
-            out,
-            "goose_provisioner{{name=\"{}\"}} 1",
-            escape_prometheus_label(&m.provisioner)
-        )
-        .unwrap();
-        metric_header(
-            &mut out,
-            "goose_drain_worker",
-            "gauge",
-            "Worker selected to drain.",
-        );
-        for id in m.drain_worker_ids {
-            let id = escape_prometheus_label(&id);
-            writeln!(out, "goose_drain_worker{{worker_id=\"{id}\"}} 1").unwrap();
-        }
         out
     }
 }
@@ -1212,10 +1080,6 @@ pub fn duration_ns_for_test(duration: std::time::Duration) -> u64 {
 impl ClusterState {
     pub fn set_worker_generation_for_test(&self, generation: u64) {
         self.worker_generation.store(generation, Ordering::Relaxed);
-    }
-
-    pub fn drain_if_idle_for_test(&self, w: &WorkerEntry, ttl: std::time::Duration) {
-        self.drain_if_idle(w, ttl);
     }
 
     pub fn registration_snapshot_for_test(&self, worker_id: &str) -> Option<WorkerEntry> {

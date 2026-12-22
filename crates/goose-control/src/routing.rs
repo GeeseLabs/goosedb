@@ -86,7 +86,7 @@ pub(crate) fn plan_affinity_keys(plan: &LogicalPlan, state: &catalog::CatalogSta
     keys
 }
 
-/// The provisioning target is stable while the execution width depends on idle
+/// The baseline worker target is stable while the execution width depends on idle
 /// capacity at admission. Unknown split counts never justify borrowing workers.
 #[derive(Clone, Default)]
 pub struct WorkerDemand {
@@ -141,7 +141,7 @@ impl WorkerDemand {
         required: usize,
     ) -> usize {
         let base = required.min(workers.len());
-        let limit = base.max(self.warm_limit.min(cfg.max_workers).min(idle));
+        let limit = base.max(self.warm_limit.min(idle));
         let base_cores = workers[..base]
             .iter()
             .map(|w| w.cpu_cores.max(1))
@@ -166,12 +166,11 @@ impl WorkerDemand {
                 capacity = cores;
             }
         }
-        // In the prewarm window, already-idle workers can take work off the
-        // coordinator at equal capacity. Require a warm threshold of work per
-        // exchange barrier before paying that transfer cost.
+        // Already-idle workers can take work off the coordinator at equal
+        // capacity. Require a threshold of work per exchange barrier before
+        // paying that transfer cost.
         let threshold = cfg.scale_out_threshold_bytes;
-        let warm_offload = self.bytes < cfg.effective_cold_threshold_bytes()
-            && self.bytes >= threshold.saturating_mul(self.barriers.max(1) as u64);
+        let warm_offload = self.bytes >= threshold.saturating_mul(self.barriers.max(1) as u64);
         if cfg.requires_workers(self.bytes)
             || threshold <= 1
             || (warm_offload && capacity >= self.local_drivers)
@@ -261,10 +260,9 @@ impl ControlPlane {
         let effective = session.effective_catalog();
         let splits = pool::split_count(plan, &effective, session.config().morsel_size);
         let workers = self.cluster.healthy_workers();
-        // With speculative provisioning disabled, EXPLAIN, admission and
-        // the worker plan must agree that a cold local query needs no nodes.
-        let cold_local =
-            !cfg.prewarm_enabled && workers.is_empty() && cfg.runs_locally_when_cold(bytes);
+        // Without remote workers, EXPLAIN, admission and the worker plan agree
+        // that a local-eligible query needs no remote nodes.
+        let cold_local = workers.is_empty() && cfg.runs_locally_when_cold(bytes);
         let need = cfg.needed(
             !cold_local
                 && state.can_distribute_with_session(plan, sink, session)
@@ -289,7 +287,7 @@ impl ControlPlane {
         )
         .with_affinity_keys(plan_affinity_keys(plan, state))
         .with_estimated_memory_bytes(estimate_distributed_query_memory_bytes(plan, bytes));
-        if need > 0 && demand.warm_limit.min(cfg.max_workers).min(workers.len()) > need {
+        if need > 0 && demand.warm_limit.min(workers.len()) > need {
             let shaped = goose_optimizer::rules::JoinReorder::admission_shape_with_trace(
                 plan, session, trace,
             );
@@ -303,7 +301,7 @@ impl ControlPlane {
         demand
     }
 
-    /// Estimates the worker count the elastic pool would request for this query.
+    /// Estimates the worker count the static pool would request for this query.
     pub fn estimate_needed_workers(
         &self,
         sql: &str,
@@ -357,8 +355,7 @@ impl ControlPlane {
             let demand = self.worker_demand(plan, sink, bytes, &pool.cfg, state, session, trace);
             let n = pool.preview_width(&self.cluster, &demand);
             if n > 0 {
-                // Physical planning only needs the partition count. EXPLAIN never provisions
-                // workers.
+                // Physical planning only needs the partition count.
                 return (
                     RoutingMode::DistributedCluster,
                     ExecutionMode::DistributedInProcess { num_workers: n },

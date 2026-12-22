@@ -60,16 +60,15 @@ When client authentication is enabled, `/api/v1/*` and `/metrics` require `Autho
 
 For access to a specific job or a submission with `inputs`, send the original `X-Goose-Coordinator-Id` header. With an object-store job tier, the `X-Goose-State-Id` value from any earlier response is also accepted there and survives coordinator restarts. A mismatched scope returns HTTP 409, except for status and result reads of terminal jobs in the object store. A submission can bind previously materialized results with `"inputs":{"prior":"job_01ARZ3NDEKTSV4RRFFQ69G5FAV"}`. Job ownership, availability, row limits and byte limits apply.
 
-A job's `progress.pool_wait_ms` includes time waiting for capacity across attempts. Its `provisioning_ms` counts only the intervals in `PROVISIONING`. The CLI and Python use these job endpoints without requiring access to cluster metrics.
+A job's `progress.pool_wait_ms` includes time waiting for worker slots across attempts. The CLI and Python use these job endpoints without requiring access to cluster metrics.
 
 After dispatch, `progress.routing_reason` describes the decision.
 
 | Value | Meaning |
 | --- | --- |
-| `warm_lease`, `pool_lease` | The pool granted workers immediately or through the admission queue. |
+| `warm_lease`, `pool_lease` | The static pool granted healthy workers immediately or through the admission queue. |
 | `below_threshold`, `local_cost` | A small scan or estimated execution cost favored the coordinator. |
-| `cold_prewarm`, `provision_timeout` | The coordinator ran the plan while requesting warm capacity or after a timeout allowed by policy. |
-| `workers_disabled`, `local_only` | The worker limit was zero or the plan could only run on the coordinator. |
+| `local_only` | No healthy workers were registered or the plan could only run on the coordinator. |
 | `automatic`, `direct`, `sample_load`, `explain` | Routing without a pool, a direct statement, sample loading or a plan preview. |
 
 | Method & Route | Plane | Scope / Auth | Purpose |
@@ -95,15 +94,14 @@ After dispatch, `progress.routing_reason` describes the decision.
 | `PUT /api/v1/notebooks/{name}`, `DELETE /api/v1/notebooks/{name}` | Console | `notebook:write` (or same-origin local browser) | Save or delete a SQL Studio notebook; see local `Origin` policy below |
 | `POST /api/v1/notebooks/check-versions` | Console | `notebook:read` | Check notebook source versions against the current catalog |
 | `POST /api/v1/cluster/reload` | Admin | `cluster:admin` | Reload server workspace and credentials. Send an empty body or JSON `{}` |
-| `GET /api/v1/cluster` | Introspection | `cluster:admin` | Worker registrations, sandbox posture, object cache diagnostics (`cache`) and pool metrics (`autoscaler`) |
+| `GET /api/v1/cluster` | Introspection | `cluster:admin` | Worker registrations, sandbox posture, object cache diagnostics (`cache`) and cluster metrics (`metrics`) |
 | `GET /api/v1/workers/{id}?after={seq}` | Introspection | `cluster:admin` | Slot occupancy, WFQ drivers and events after an optional sequence number |
 | `PATCH /api/v1/workers/{id}` | Admin | `cluster:admin` | Send `{"state":"draining"}` to stop new assignments. Include the observed `generation` to target a specific registration |
-| `GET /api/v1/cluster/autoscaler` | Worker pool | `cluster:admin` | Absolute target and per-registration release decisions for an [external controller](../../guide/cluster/provisioning.md) |
 | `/api/v1/internal/worker/*` | Internal | Cluster token (`--cluster-token-file`) | Worker bootstrap, registration, WebSocket control channel (`/channel`), heartbeat, internal drain |
 
 All non-2xx HTTP responses across `/api/v1/*` return the single nested JSON error envelope `{"error": {"code": "...", "message": "...", "retryable": bool, ...}}` (including `404` with `code: "not_found"`). Send JSON request bodies with `Content-Type: application/json`. Browser writes require a matching or explicitly allowed origin. Worker updates accept a generation as an unsigned integer or the decimal string from the cluster snapshot. A stale generation returns HTTP 404. Unsupported states return HTTP 400 with `invalid_request`.
 
-The cluster response groups coordinator and worker cache statistics under `cache`. The `autoscaler` object reports worker demand, active and queued queries, readiness to scale to zero and workers to drain.
+The cluster response groups coordinator and worker cache statistics under `cache`. The `metrics` object reports healthy and draining workers, active and queued queries, idle time, and total cluster cores.
 
 ### Stage a client file for a query
 
@@ -122,27 +120,6 @@ Send the raw body to `POST /api/v1/uploads?format=parquet` with a content length
 Uploads require `query:read` or `query:write` and belong to the submitting tenant and subject. SQL writes still require `query:write`. The per-upload limit (`--max-upload-bytes`) defaults to 4 GiB with scratch or shared state storage and to the inline result limit in memory. Notebook result limits apply only to job references. Shared storage enables distributed Parquet scans.
 
 Handles expire after one hour or on coordinator restart. Running jobs retain their inputs through completion. The CLI releases uploads after use and leaves detached submissions to expire. Configure object lifecycle cleanup under the state root's `uploads/` prefix for objects left by a crash, allowing enough time for the longest running job after handle expiry.
-
-### Worker provisioning plan
-
-`GET /api/v1/cluster/autoscaler` returns the coordinator ID, the absolute worker target, pool bounds and live registrations. The coordinator ID also appears in `X-Goose-Coordinator-Id`. Echo it on subsequent reads. A different coordinator or an inactive pool returns HTTP 409. Discard the previous plan on any error. The plan carries `Cache-Control: no-store`. Polling it leaves the coordinator idle timer unchanged.
-
-```json
-{
-  "coordinator_id": "site-1",
-  "min_workers": 0,
-  "max_workers": 2,
-  "desired_workers": 1,
-  "workers": [
-    {"worker_id": "a", "generation": "91", "state": "Healthy", "releasable": false},
-    {"worker_id": "b", "generation": "92", "state": "Draining", "releasable": true}
-  ]
-}
-```
-
-- `Joining` and `Healthy` count toward the target. Only healthy workers can receive query work. Count resources still starting in the provider inventory as well, deduplicating by worker ID.
-- `Draining` blocks new work. `releasable` is true only after active tasks, pool slots and maintenance leases are clear. The generation is an opaque decimal string. Act only on an owned resource with the same worker identity. Omitted or offline workers have no release authorization.
-- The `GET /api/v1/cluster/autoscaler` snapshot excludes credentials and bootstrap settings; configure worker networking and internal authentication with the provider. `webhook` pushes the same `ProvisioningPlan` schema with optional `coordinator_http_url` and `shuffle_uri` bootstrap fields.
 
 ### Job Control Guarantees
 
@@ -218,9 +195,9 @@ Automation scripts or `curl` callers without a browser `Origin` header should st
 
 `GET /metrics` (`cluster:admin`) exposes Prometheus text format (`0.0.4`) across five metric families:
 
-- **Build & lifecycle**: `goose_build_info`, `goose_draining`, and `goose_scale_to_zero_ready`.
-- **Query & job throughput**: `goose_queries_total`, `goose_active_queries`, `goose_queued_queries`, `goose_queued_jobs`, and `goose_provisioning_jobs`.
-- **Worker pool**: `goose_desired_workers`, `goose_healthy_workers`, and `goose_draining_workers`.
+- **Build & lifecycle**: `goose_build_info`, `goose_draining`, and `goose_idle_seconds`.
+- **Query & job throughput**: `goose_queries_total`, `goose_active_queries`, `goose_queued_queries`, and `goose_queued_jobs`.
+- **Worker pool**: `goose_healthy_workers` and `goose_draining_workers`.
 - **Memory, spill & WFQ**: `goose_spill_bytes_total` and `goose_tenant_*` fairness counters.
 - **Storage & cache**: `goose_io_queue_*`, `goose_object_read_*`, and `goose_object_cache_*` L1/L2 counters.
 
@@ -232,4 +209,4 @@ Automation scripts or `curl` callers without a browser `Origin` header should st
 | --- | --- |
 | **SQL** *(default)* |<ul><li>Collapsible left sidebar with the searchable Catalog/Mount tree (schema, samples, maintenance stats) and `.goose.sql` Notebooks (`notebooks_enabled=false` hides Notebooks automatically).</li><li>Multi-tab CodeMirror SQL editor with `Cmd/Ctrl+Enter` execution, live catalog autocomplete, Goosefile Workspace drawer (`Check`, `Plan`, `Format` via `POST /api/v1/workspaces/validate`), and read-only guardrails (`--read-only` hides write actions and workspace overrides).</li><li>Viewport-windowed `/results` grid with column distribution sparklines, CSV/JSONL/TSV/JSON exports, and on-demand execution profile / optimizer trace drawers (plus offline profile HTML export).</li></ul> |
 | **Jobs** | State-filtered cursor-paginated job history (`QUEUED` through `CANCELLED`), live progress counters, cancellation, paged result viewer, and profile links (scoped to caller `owner_subject` unless `cluster:admin`). |
-| **Cluster** | Unified coordinator posture bar (`Read-Only`, `Job Store`, limits, and live reload via `POST /api/v1/cluster/reload`), worker list with graceful drain and slot-arbitration drawer (`GET /api/v1/workers/{id}`), autoscaler demand, and L1/L2 object cache hit ratios. |
+| **Cluster** | Unified coordinator posture bar (`Read-Only`, `Job Store`, limits, and live reload via `POST /api/v1/cluster/reload`), worker list with graceful drain and slot-arbitration drawer (`GET /api/v1/workers/{id}`), cluster metrics, and L1/L2 object cache hit ratios. |

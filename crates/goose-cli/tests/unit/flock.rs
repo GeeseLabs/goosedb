@@ -18,13 +18,12 @@ use api::flock::profile::NodeLimits;
 use api::flock::*;
 use goose_cli::test_utils as api;
 use goose_control::ControlPlane;
-use goose_control::ProvisioningPlan;
 use goose_exec::distributed::transport::RpcAuthToken;
 use goose_io::auth::generate_dev_token;
 use parking_lot::Mutex;
 
 #[test]
-fn local_workers_register_at_the_requested_width_and_drain() {
+fn local_workers_register_at_the_requested_width_and_heartbeat() {
     let secret = generate_dev_token().unwrap();
     let control = ControlPlane::new(Default::default())
         .with_job_store(
@@ -48,30 +47,10 @@ fn local_workers_register_at_the_requested_width_and_drain() {
         spill_dir: dir.path().join("spill"),
         workers: Mutex::default(),
     };
-    let mut plan = ProvisioningPlan {
-        coordinator_id: String::new(),
-        desired_workers: 1,
-        min_workers: 0,
-        max_workers: 1,
-        workers: vec![],
-        coordinator_http_url: None,
-        shuffle_uri: None,
-    };
-    nodes.apply(&plan).unwrap();
-    nodes.apply(&plan).unwrap();
+    nodes.start_fixed(1).unwrap();
+    nodes.start_fixed(1).unwrap();
+    nodes.heartbeat_all().unwrap();
     let active = control.cluster.healthy_workers();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].cpu_cores, 1);
-    let id = active[0].worker_id.clone();
-    let generation = active[0].generation;
-    control.cluster.drain_worker(&id).unwrap();
-    plan.desired_workers = 0;
-    plan.workers.push(goose_control::PoolWorker {
-        worker_id: id,
-        generation,
-        state: goose_control::WorkerLifecycleState::Draining,
-        releasable: true,
-    });
-    nodes.apply(&plan).unwrap();
-    assert!(nodes.workers.lock().is_empty());
 }

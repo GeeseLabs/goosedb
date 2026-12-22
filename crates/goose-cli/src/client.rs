@@ -101,7 +101,6 @@ impl RemoteCatalogCache {
     }
 }
 
-const PROVISIONING_NOTICE_AFTER_NS: u64 = 3_000_000_000;
 const COORDINATOR_HEADER: &str = "X-Goose-Coordinator-Id";
 const STATE_HEADER: &str = "X-Goose-State-Id";
 
@@ -538,7 +537,7 @@ impl Remote {
                             .into(),
                     );
                 }
-                Some("QUEUED" | "RUNNING" | "PROVISIONING") => {
+                Some("QUEUED" | "RUNNING") => {
                     on_progress(
                         &Self::scan_progress(&j["progress"]),
                         j["needed_workers"].as_u64().unwrap_or(0),
@@ -554,10 +553,6 @@ impl Remote {
     pub async fn wait(&self, reference: &JobRef, color: bool) -> exn::Result<Value, CliError> {
         let mut progress = repl::ProgressLine::new(color);
         let wait_ms = if progress.enabled() { 150 } else { 1000 };
-        // Without a terminal there is no progress line, so say once why nothing is happening.
-        let clock = goose_ir::GlobalContext::current();
-        let mut provisioning_since = None;
-        let mut noticed = false;
         let record = self
             .wait_with_progress(reference, wait_ms, None, &mut |snap, workers, done| {
                 if progress.enabled() {
@@ -566,22 +561,9 @@ impl Remote {
                     } else {
                         progress.update_remote(snap, workers);
                     }
-                } else if snap.phase == "provisioning" {
-                    let now = clock.monotonic_ns();
-                    let since = *provisioning_since.get_or_insert(now);
-                    if !noticed && now.saturating_sub(since) >= PROVISIONING_NOTICE_AFTER_NS {
-                        noticed = true;
-                        eprintln!("Waiting for {workers} worker(s) to join the coordinator...");
-                    }
                 }
             })
             .await?;
-        if record["progress"]["routing_reason"].as_str() == Some("provision_timeout") {
-            eprintln!(
-                "Warning: no workers became available within {}s; the query ran on the coordinator.",
-                record["progress"]["provisioning_ms"].as_u64().unwrap_or(0) / 1000
-            );
-        }
         Ok(record)
     }
 

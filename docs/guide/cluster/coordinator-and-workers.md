@@ -1,6 +1,6 @@
 ---
 title: Coordinator & Workers
-description: Start a coordinator, keep a fixed worker pool or verify a cold start, and inspect how each job used workers.
+description: Start a coordinator and a static worker pool, and inspect how each job used workers.
 ---
 
 # Coordinator & Workers
@@ -11,19 +11,19 @@ Coordinators plan against mounted catalogs and dispatch stage fragments with sco
 
 ## Starting a Coordinator & Workers
 
-Use two terminals for a fixed local pool. Run one command in each, then press Ctrl+C in the worker terminal first when finished.
+Use two terminals for a static local pool. Run one command in each, then press Ctrl+C in the worker terminal first when finished.
 
 ```sh
-goose serve --http 127.0.0.1:8080 --min-workers 1
+goose serve --http 127.0.0.1:8080
 ```
 
 ```sh
 goose worker --join http://127.0.0.1:8080
 ```
 
-`--min-workers` sets the warm capacity to keep. With the default `manual` provisioner, you or an external controller manage processes. For a fixed pool, start that many workers and leave worker idle exit disabled.
+Start as many worker processes as your cluster needs. With zero workers registered, local-eligible queries run immediately on the coordinator; once workers join, the coordinator dispatches distributed queries across the healthy pool.
 
-For two warm workers, use [Docker Compose](./operations-runbook.md) from the repository root. For a shared deployment, configure [authentication and shared storage](./security-and-deployment.md). The next example assumes the workspace and token files already exist. Run the commands in separate terminals with a controller that can replace idle workers.
+For a 1-coordinator + 2-worker local cluster, use [Docker Compose](./operations-runbook.md) from the repository root. For a shared deployment, configure [authentication and shared storage](./security-and-deployment.md). The next example assumes the workspace and token files already exist.
 
 ```sh
 goose serve -w /etc/goose/Goosefile --http 127.0.0.1:8080 \
@@ -32,7 +32,7 @@ goose serve -w /etc/goose/Goosefile --http 127.0.0.1:8080 \
 
 goose worker --join http://127.0.0.1:8080 \
   --cluster-token-file /etc/goose-auth/cluster-token \
-  --threads 4 --scratch-dir /var/tmp/goose-worker --idle-exit 120
+  --threads 4 --scratch-dir /var/tmp/goose-worker
 ```
 
 - **Shared write targets**: `goose serve` rejects relative local sink paths (`COPY ... TO './out.parquet'`). Write distributed outputs to object-store URIs, mounted catalogs, or absolute shared paths.
@@ -48,16 +48,16 @@ Workers receive scoped storage grants for their work and support two control-pla
 
 ## Adaptive Routing & Shuffle Modes
 
-The default `--scale-out-threshold` determines when to consider distributed execution. Even with warm workers, the coordinator can choose to run a plan itself based on CPU capacity, exchange cost and plan shape. Setting `--max-local-scan` requires workers above that estimate.
+The default `--scale-out-threshold` determines when to consider distributed execution. Even with healthy workers registered, the coordinator can choose to run a plan itself based on CPU capacity, exchange cost and plan shape. Setting `--max-local-scan` requires workers above that estimate.
 
 | Job field `progress.routing_reason` | What happened |
 | --- | --- |
-| `below_threshold` | The scan estimate fell below the normal scale-out threshold, 64 MiB by default. |
-| `cold_prewarm` | The pool was cold and the scan was below the cold threshold. The coordinator ran the query and requested capacity for later work. |
+| `below_threshold` | The scan estimate fell below the scale-out threshold, 64 MiB by default. |
 | `local_cost` | Workers were available but the cost model favored execution on the coordinator. |
-| `warm_lease` / `pool_lease` | The job obtained workers directly from warm capacity or through pool admission. |
+| `local_only` | No healthy workers were registered or the plan could only run on the coordinator. |
+| `warm_lease` / `pool_lease` | The job obtained workers directly from idle capacity or through the static pool queue. |
 
-The default cold threshold is the larger of 1 GiB and the scale-out threshold. Initial demand targets 256 MiB per worker, capped by pool size. A distributed read that runs out of memory can retry once with twice the workers up to that cap.
+Initial width targets 256 MiB per worker, capped by the number of healthy registered workers. A distributed read that runs out of memory can retry once with twice the workers up to the healthy worker count.
 
 | `--shuffle-mode` (`GOOSE_SHUFFLE_MODE`) | Behavior |
 | --- | --- |
@@ -73,26 +73,15 @@ Multi-tenant workloads share CPU, remote object-store range permits, and worker 
 
 ## Protect a small coordinator
 
-Set `--max-local-scan 32MiB` on the coordinator to require a worker lease when a plan's estimated scan exceeds 32 MiB. This takes precedence over warm and cold thresholds. A plan with local-only inputs fails with `quota_exceeded` above the limit. A provisioning timeout returns a transport error. The default leaves local execution unrestricted by this estimate.
+Set `--max-local-scan 32MiB` on the coordinator to require a worker lease when a plan's estimated scan exceeds 32 MiB. A plan with local-only inputs fails with `quota_exceeded` above the limit. If no healthy workers are registered, execution returns a transport error immediately. The default leaves local execution unrestricted by this estimate.
 
 Use the job's `max_scan_bytes` for scan accounting and `--memory-limit` for memory. The placement check uses estimates and cannot bound actual reads or memory usage.
 
-A retained inline result can join another table on workers. All aliases share a transfer budget based on the configured pool width, broadcast threshold and memory limits. Results spilled to Parquet and inline inputs that exceed this budget require coordinator execution.
-
-### Try a cold pool on one machine
-
-From the repository root, run the following commands with Python 3.10 or newer. The script uses a temporary authenticated loopback webhook to start two worker processes on demand.
-
-```sh
-cargo build --bin goose
-python3 scripts/verify-provisioning.py
-```
-
-The test sets `--max-local-scan 4MiB` so the first aggregate must wait for workers. The script starts two processes in response to the webhook. Expect `pool_lease` on the first query and `warm_lease` on the second. The script stops workers after idle drain and checks that the coordinator can still answer a small query.
+A retained inline result can join another table on workers. All aliases share a transfer budget based on the healthy worker count, broadcast threshold and memory limits. Results spilled to Parquet and inline inputs that exceed this budget require coordinator execution.
 
 ### Compare a job with its worker pool
 
-With the unauthenticated loopback server above running, inspect a small job and the entire pool from a third terminal. On an authenticated deployment, the pool endpoint requires `cluster:admin`.
+With the unauthenticated loopback server above running, inspect a small job and the entire pool from a third terminal. On an authenticated deployment, the cluster endpoint requires `cluster:admin`.
 
 ```sh
 export GOOSE_CONNECT=http://127.0.0.1:8080
@@ -101,23 +90,16 @@ goose job wait "$job_id"
 curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 ```
 
-The job's `needed_workers` describes that query. The cluster response field `autoscaler.desired_workers` gives the target total. During prewarming, the first can be zero while the second is positive. The [job timings](../../reference/api/protocols-and-console.md) include `provisioning_ms` within `pool_wait_ms`.
+The job's `needed_workers` describes that query and `progress.pool_wait_ms` reports time spent waiting in the admission queue when workers were saturated. The cluster response field `metrics` summarizes healthy/draining workers, active/queued queries, and total cores.
 
-The `manual` provisioner exposes demand on `GET /api/v1/cluster/autoscaler` and `webhook` pushes the same `ProvisioningPlan` payload (including `coordinator_id`, `desired_workers`, and per-worker `generation` / `releasable`) to an external service. Controllers should reconcile against `desired_workers` and terminate only workers marked `releasable: true`. Idle expiry marks excess workers for drain. Check the process manager or container runtime to confirm they exited.
+## Pool Routing & Lifecycle Flags
 
-To run a local controller or write an adapter, see [Connect a compute provider](./provisioning.md).
-
-## Autoscaling & Pool Flags
-
-Configure elastic worker scaling via CLI flags, environment variables, or `[pool]` in `server.toml`:
+Configure static pool routing via CLI flags, environment variables, or `[pool]` in `server.toml`:
 
 | Flag | Env Var | Default | Purpose |
 | --- | --- | --- | --- |
-| `--provisioner <KIND>` | `GOOSE_PROVISIONER` | `manual` | `manual` exposes `desired_workers` at `GET /api/v1/cluster/autoscaler` (for KEDA); `webhook` posts pool state changes to `--provisioner-webhook <URL>` |
-| `--min-workers` / `--max-workers` | `GOOSE_MIN_WORKERS` / `GOOSE_MAX_WORKERS` | `0` / `16` | Minimum warm workers (`0` enables scale-to-zero) and upper pool bound |
-| `--idle-ttl-secs <N>` | `GOOSE_IDLE_TTL_SECS` | `120` | Seconds before idle warm workers are marked for scale-down |
-| `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | unset | Require workers above this estimated scan size |
-| `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `64MiB` | Scan estimate at which to consider warm workers |
+| `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | unset | Require remote workers above this estimated scan size |
+| `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `64MiB` | Scan estimate at which to consider healthy workers |
 | `--drain-timeout-secs <N>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `25` | Graceful drain window on `SIGTERM` / `SIGINT` |
 | `--idle-exit <N>` | `GOOSE_IDLE_EXIT_SECS` | none | Optional self-exit timeout when a coordinator or worker is completely idle |
 
@@ -144,10 +126,7 @@ threads = 4
 cache_disk = "4GiB"
 
 [pool]
-provisioner = "manual"
-min_workers = 0
-max_workers = 16
-idle_ttl = "120s"
+scale_out_threshold = "64MiB"
 ```
 
 - **Atomic `Goosefile` reload**: Sending `SIGHUP` to `goose serve` on Unix re-validates `-w` / `workspace` and swaps mounts and secrets atomically for new jobs while in-flight queries finish undisturbed.

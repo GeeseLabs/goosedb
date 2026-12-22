@@ -384,20 +384,11 @@ class RemoteSession:
             if conn is not None:
                 conn.close()
 
-    def provisioning_plan(self, *, coordinator_id=None):
-        """Read the worker target and release decisions. Requires cluster:admin."""
-        from .provisioning import ProvisioningPlan
-
+    def _cluster_snapshot(self):
+        """Read the cluster snapshot from GET /api/v1/cluster. Requires cluster:admin."""
         if self._closed:
             raise GooseError("Remote session is closed")
-        if coordinator_id is not None and (not isinstance(coordinator_id, str)
-                                           or not re.fullmatch(r"[A-Za-z0-9_.:-]+", coordinator_id)):
-            raise ValueError("Expected a coordinator ID")
-        coordinator_id = coordinator_id or self._coordinator
-        plan = self._api_request("GET", "/cluster/autoscaler", ProvisioningPlan._decode, coordinator=coordinator_id)
-        if any(value and plan.coordinator_id != value for value in (coordinator_id, self._coordinator)):
-            raise GooseError("Worker pool belongs to another coordinator")
-        return plan
+        return self._api_request("GET", "/cluster", json.loads)
 
     def submit(self, sql, params=None, *, inputs: Mapping[str, str] | None = None, stage_execution_mode=None, limits=None, write_origin=None):
         return self._submit(
@@ -633,10 +624,6 @@ class RemoteJob(Job):
         return self._record.get("progress", {}).get("pool_wait_ms")
 
     @property
-    def provisioning_ms(self):
-        return self._record.get("progress", {}).get("provisioning_ms")
-
-    @property
     def bytes_scanned(self):
         return max(self._record.get("bytes_scanned", 0),
                    self._record.get("progress", {}).get("bytes_scanned", 0))
@@ -654,7 +641,6 @@ class RemoteJob(Job):
                   ("Elapsed (ms)", self.elapsed_ms), ("Queue (ms)", self.queue_ms),
                   ("Route", self.routing_mode), ("Reason", self.routing_reason),
                   ("Workers", self.needed_workers), ("Pool wait (ms)", self.pool_wait_ms),
-                  ("Provisioning (ms)", self.provisioning_ms),
                   ("Wall time (ms)", self.wall_ms if self.state in _DONE else None),
                   ("Scanned (bytes)", self.bytes_scanned))
         return "<table>" + "".join(

@@ -121,29 +121,23 @@ export interface WorkerEntry {
   cache?: CacheStats | null;
 }
 
-export interface AutoscalerMetrics {
+export interface ClusterMetrics {
   queued_queries: number;
   active_queries: number;
   healthy_workers: number;
   draining_workers: number;
-  desired_workers: number;
   idle_seconds: number;
-  scale_to_zero_ready: boolean;
   scale_out_threshold_bytes: number;
   total_cluster_cores: number;
-  provisioning_jobs: number;
   queued_jobs: number;
-  min_workers: number;
-  max_workers: number;
-  provisioner: string;
-  drain_worker_ids: string[];
 }
 
 export interface ClusterResponse {
+  coordinator_id?: string;
   mode: string;
   scale_out_threshold_bytes: number;
   workers: WorkerEntry[];
-  autoscaler: AutoscalerMetrics;
+  metrics: ClusterMetrics;
   cache: CacheStatsResponse;
   sandbox: SandboxPosture;
   local_engine?: LocalEngineStatus | null;

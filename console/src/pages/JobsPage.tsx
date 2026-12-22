@@ -30,7 +30,7 @@ interface JobsPageProps {
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
 }
 
-const JOB_STATES = ["ALL", "RUNNING", "QUEUED", "PROVISIONING", "SUCCEEDED", "FAILED", "CANCELLED"] as const;
+const JOB_STATES = ["ALL", "RUNNING", "QUEUED", "SUCCEEDED", "FAILED", "CANCELLED"] as const;
 
 export function JobsPage({
   jobs,
@@ -194,7 +194,7 @@ export function JobsPage({
                   </tr>
                 ) : (
                   filtered.map((j) => {
-                    const active = ["QUEUED", "PROVISIONING", "RUNNING"].includes(j.state.toUpperCase());
+                    const active = ["QUEUED", "RUNNING"].includes(j.state.toUpperCase());
                     return (
                       <tr
                         key={j.job_id}

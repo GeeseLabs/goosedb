@@ -514,8 +514,7 @@ pub(crate) async fn route_request(
     let needs_affinity = req.path == query::PATH
         || req.path == "/api/v1/jobs"
         || req.path.starts_with("/api/v1/jobs/")
-        || req.path.starts_with("/api/v1/uploads/")
-        || req.path == "/api/v1/cluster/autoscaler";
+        || req.path.starts_with("/api/v1/uploads/");
     let response = route_with_cors(req, local, &control.request_snapshot(), None).await;
     if !needs_affinity {
         return response;
@@ -729,10 +728,7 @@ async fn route_authorized_request(
             "query:read"
         } else if matches!(
             req.path.as_str(),
-            "/metrics"
-                | "/api/v1/cluster"
-                | "/api/v1/cluster/autoscaler"
-                | "/api/v1/cluster/reload"
+            "/metrics" | "/api/v1/cluster" | "/api/v1/cluster/reload"
         ) || worker_id.is_some()
             || req.path == "/api/v1/tables"
             || req.path.starts_with("/api/v1/tables/")
@@ -847,11 +843,7 @@ async fn route_authorized_request(
         }
         return HttpOut::error(&draining);
     }
-    // A controller polls even when demand is zero. Observing the pool must
-    // not keep an otherwise idle coordinator alive indefinitely.
-    if req.method != "GET" || req.path != "/api/v1/cluster/autoscaler" {
-        control.cluster.touch_activity();
-    }
+    control.cluster.touch_activity();
     if let Some(id) = worker_id {
         return match req.method.as_str() {
             "GET" => worker_slots(id, &req, control).await,
@@ -991,29 +983,6 @@ async fn route_authorized_request(
             ) {
                 Ok(entry) => HttpOut::json(200, &entry),
                 Err(e) => HttpOut::error(&e),
-            }
-        }
-        ("GET", "/api/v1/cluster/autoscaler") => {
-            let id = &control.jobs.coordinator_id;
-            if req
-                .headers
-                .get("x-goose-coordinator-id")
-                .is_some_and(|v| v != id)
-            {
-                return HttpOut::error(&ControlError::conflict(
-                    "Worker pool belongs to another coordinator",
-                ));
-            }
-            match control
-                .cluster
-                .pool
-                .get()
-                .and_then(|pool| pool.provisioning_plan(&control.cluster, id))
-            {
-                Some(plan) => HttpOut::json(200, &plan).with_header("Cache-Control", "no-store"),
-                None => HttpOut::error(&ControlError::conflict(
-                    "Worker pool reconciliation is inactive",
-                )),
             }
         }
         ("POST", path) if internal => {
@@ -1159,15 +1128,7 @@ fn drain_worker(id: &str, generation: Option<u64>, control: &ControlPlane) -> Ht
             let cluster = &control.cluster;
             let releasable = cluster.pool.get().map_or_else(
                 || entry.idle_for_extra_work() && cluster.active_queries() == 0,
-                |pool| {
-                    pool.metrics_for(cluster, &cluster.list_workers())
-                        .plan
-                        .workers
-                        .iter()
-                        .any(|w| {
-                            w.worker_id == id && w.generation == entry.generation && w.releasable
-                        })
-                },
+                |pool| pool.is_worker_idle(&entry),
             );
             let mut response = json!(entry);
             response["releasable"] = json!(releasable);

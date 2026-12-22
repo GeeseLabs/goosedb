@@ -674,7 +674,7 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
                 .await
                 .unwrap();
             let cluster: Value = serde_json::from_slice(&reply.body).unwrap();
-            if cluster["autoscaler"]["healthy_workers"] == 1 {
+            if cluster["metrics"]["healthy_workers"] == 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -843,7 +843,7 @@ quota = { max_memory = "640MiB" }
                 .unwrap();
             assert_eq!(reply.status, 200);
             let body: Value = serde_json::from_slice(&reply.body).unwrap();
-            if body["autoscaler"]["healthy_workers"] == 1 {
+            if body["metrics"]["healthy_workers"] == 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -924,8 +924,7 @@ fn flock_profiles_and_client_rejects_removed_size_flags() {
     .unwrap();
     assert_eq!(details["resolved"]["threads"], 1);
     assert_eq!(details["resolved"]["memory_bytes"], 128 << 20);
-    assert_eq!(details["resolved"]["min_workers"], 0);
-    assert_eq!(details["resolved"]["max_workers"], 0);
+    assert_eq!(details["resolved"]["workers"], 0);
     assert!(!details["profiles"].as_array().unwrap().is_empty());
 
     // Client SQL commands must not accept sizing flags; capacity belongs to Flock management.
@@ -933,16 +932,8 @@ fn flock_profiles_and_client_rejects_removed_size_flags() {
         &["--size", "XS", "SELECT 1"][..],
         &["--max-nodes", "2", "SELECT 1"],
         &["flock", "profiles", "--profile", "unknown"],
-        &[
-            "flock",
-            "profiles",
-            "--threads",
-            "1",
-            "--min-workers",
-            "2",
-            "--max-workers",
-            "1",
-        ],
+        &["flock", "profiles", "--min-workers", "1"],
+        &["flock", "profiles", "--max-workers", "1"],
     ] {
         assert!(!run(options).status.success(), "{options:?}");
     }
@@ -978,8 +969,7 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     assert_eq!(started["state"], "Running");
     assert_eq!(started["threads"], 1);
     assert_eq!(started["memory_bytes"], 128 << 20);
-    assert_eq!(started["min_workers"], 0);
-    assert_eq!(started["max_workers"], 0);
+    assert_eq!(started["workers"], 0);
 
     let listed: Value =
         serde_json::from_str(&checked_output(run(&["flock", "ls", "--format", "json"]))).unwrap();
@@ -996,7 +986,7 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     .unwrap();
     assert_eq!(status["coordinator_id"], coordinator_id);
     assert_eq!(status["workers"], 0);
-    assert_eq!(status["max_workers"], 0);
+    assert_eq!(status["configured_workers"], 0);
 
     // EXPLAIN PLACEMENT works cleanly when targeting a Flock directly.
     let explain: Value = serde_json::from_str(&checked_output(run(&[

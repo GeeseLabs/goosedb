@@ -14,8 +14,6 @@
 
 //! Operator-facing lifecycle of local Flocks, coordinators and workers.
 
-use std::io::BufRead;
-use std::io::BufReader;
 use std::path::Path;
 use std::process::Command;
 use std::process::Output;
@@ -32,8 +30,6 @@ use crate::common::start_server;
 
 // Still running in a debug build when the coordinator is told to stop.
 const SLOW_SQL: &str = "SELECT count(*) FROM range(0, 10000000) t(x) WHERE sqrt(x) >= 0";
-// Above the 64 MiB scale-out threshold and the 1 GiB cold-pool threshold.
-const NEEDS_WORKERS_SQL: &str = "SELECT sum(x) FROM range(0, 140000000) t(x)";
 
 fn goose(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_goose"));
@@ -158,7 +154,7 @@ fn worker_survives_a_reload_signal_meant_for_the_coordinator() {
             .unwrap(),
     );
     wait_until("the worker to register", || {
-        get(&url, "/api/v1/cluster/autoscaler").contains("\"hup\"")
+        get(&url, "/api/v1/cluster").contains("\"hup\"")
     });
     let pid = worker.0.id().to_string();
     assert!(
@@ -208,23 +204,4 @@ fn coordinator_shutdown_delivers_the_result_of_a_running_query() {
     assert!(query.status.success(), "{}", stderr(&query));
     assert_eq!(String::from_utf8_lossy(&query.stdout).trim(), "10000000");
     assert!(server.0.wait().unwrap().success());
-}
-
-#[test]
-fn a_query_waiting_for_workers_says_so_without_a_terminal() {
-    let home = CliFixture::new();
-    let (_server, url) = start_server(goose(&home.0), &["--threads", "1", "--min-workers", "1"]);
-    let mut query = ServerGuard(
-        goose(&home.0)
-            .args(["--connect", &url, NEEDS_WORKERS_SQL])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut line = String::new();
-    BufReader::new(query.0.stderr.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert!(line.contains("worker(s) to join the coordinator"), "{line}");
 }

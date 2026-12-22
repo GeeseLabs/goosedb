@@ -110,9 +110,7 @@ pub(super) fn status(req: &ParsedHttpRequest, control: &ControlPlane, job: JobRe
     }
     let limit = page_limit(req.query.get("limit").and_then(|n| n.parse().ok()));
     let next = match job.state {
-        JobState::Queued | JobState::Provisioning | JobState::Running => {
-            Some(poll(control, &job.job_id, limit))
-        }
+        JobState::Queued | JobState::Running => Some(poll(control, &job.job_id, limit)),
         JobState::Succeeded if job.result_uri.as_deref() != Some("stream://consumed") => {
             Some(results_link(control, &job.job_id, 0, limit))
         }

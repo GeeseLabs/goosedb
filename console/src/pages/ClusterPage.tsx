@@ -77,7 +77,7 @@ export function ClusterPage({
   const { canMutate, canDrainWorkers, jobStoreTierLabel } = getConsoleCapabilities(sb);
   const canReload = canReloadCluster(sb, adminForbidden);
   const workers = cluster?.workers ?? [];
-  const auto = cluster?.autoscaler;
+  const metrics = cluster?.metrics;
   const healthy: WorkerEntry[] = [];
   const attention: WorkerEntry[] = [];
   for (const worker of workers) {
@@ -177,9 +177,9 @@ export function ClusterPage({
                         Memory limit <b>{fmtBytes(sb.memory_limit_bytes)}</b>
                       </span>
                     )}
-                    {auto && (
+                    {metrics && (
                       <span>
-                        Queued queries <b>{fmtNum(auto.queued_queries)}</b>
+                        Queued queries <b>{fmtNum(metrics.queued_queries)}</b>
                       </span>
                     )}
                     {cluster.local_engine?.local_files_root && (
@@ -211,11 +211,11 @@ export function ClusterPage({
                   </div>
                   <div>
                     <span>Queued queries</span>
-                    <strong>{auto?.queued_queries ?? "—"}</strong>
+                    <strong>{metrics?.queued_queries ?? "—"}</strong>
                   </div>
                   <div>
                     <span>Running queries</span>
-                    <strong>{auto?.active_queries ?? "—"}</strong>
+                    <strong>{metrics?.active_queries ?? "—"}</strong>
                   </div>
                 </div>
                 <div className="nb-card">
@@ -357,31 +357,22 @@ export function ClusterPage({
                   <span className="pill">{sb.local_path_confinement ? "Paths Confined" : "Local Paths Open"}</span>
                 )}
               </div>
-              {auto && (
+              {metrics && (
                 <div className="ops-facts">
                   <span>
-                    Provisioner <b>{auto.provisioner}</b>
+                    Healthy <b>{metrics.healthy_workers}</b>
                   </span>
                   <span>
-                    Workers{" "}
-                    <b>
-                      {auto.min_workers}–{auto.max_workers}
-                    </b>
+                    Draining <b>{metrics.draining_workers}</b>
                   </span>
                   <span>
-                    Desired <b>{auto.desired_workers}</b>
-                  </span>
-                  <span>
-                    Draining <b>{auto.draining_workers}</b>
-                  </span>
-                  <span>
-                    Idle <b>{auto.idle_seconds}s</b>
+                    Idle <b>{metrics.idle_seconds}s</b>
                   </span>
                   <span>
                     Scale out <b>{fmtBytes(cluster.scale_out_threshold_bytes)}</b>
                   </span>
                   <span>
-                    Cores <b>{auto.total_cluster_cores}</b>
+                    Cores <b>{metrics.total_cluster_cores}</b>
                   </span>
                 </div>
               )}

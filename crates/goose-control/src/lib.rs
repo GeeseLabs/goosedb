@@ -90,7 +90,6 @@ mod planning;
 pub mod pool;
 #[cfg(not(feature = "test-utils"))]
 mod pool;
-pub mod provisioner;
 pub mod result_cache;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
@@ -116,7 +115,7 @@ pub use catalog::SMALL_FILE_THRESHOLD_BYTES;
 pub use catalog::TableKind;
 pub use catalog::TableMaintenanceReport;
 pub use catalog::TableRecord;
-pub use cluster::AutoscalerMetrics;
+pub use cluster::ClusterMetrics;
 pub use cluster::ClusterSnapshot;
 pub use cluster::ClusterState;
 pub use cluster::DEFAULT_SCALE_OUT_THRESHOLD_BYTES;
@@ -169,11 +168,6 @@ pub use http_server::LocalFilesResponse;
 pub use http_server::scan_local_data_files;
 pub use pool::PoolConfig;
 pub use pool::PoolGuard;
-pub use provisioner::ManualProvisioner;
-pub use provisioner::PoolWorker;
-pub use provisioner::ProvisioningPlan;
-pub use provisioner::WebhookProvisioner;
-pub use provisioner::WorkerProvisioner;
 pub use result_cache::ResultCacheConfig;
 pub use result_cache::ResultCacheStats;
 use serde::Deserialize;
@@ -1034,7 +1028,6 @@ impl ControlPlane {
     pub fn begin_drain(&self) {
         self.draining
             .store(true, std::sync::atomic::Ordering::Release);
-        self.cluster.set_reconcile_enabled(false);
     }
 
     pub fn is_draining(&self) -> bool {

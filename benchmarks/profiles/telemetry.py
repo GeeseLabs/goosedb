@@ -30,14 +30,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 # deploy/observability/{grafana-dashboard.json,prometheus-alerts.yaml}.
 CORE_OBSERVABILITY_METRICS: frozenset[str] = frozenset({
     "goose_healthy_workers",
-    "goose_desired_workers",
     "goose_draining_workers",
     "goose_active_queries",
     "goose_queued_queries",
     "goose_queued_jobs",
-    "goose_provisioning_jobs",
     "goose_draining",
-    "goose_scale_to_zero_ready",
     "goose_queries_total",
     "goose_spill_bytes_total",
     "goose_io_queue_in_flight",

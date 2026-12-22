@@ -31,20 +31,20 @@ Native library lookup checks `GOOSE_LIB_PATH`, the wheel's bundled `pygoose/_lib
 
 ### Flock sessions
 
-Use `pygoose.connect(flock="analytics")` inside a [local Flock context](../../guide/cluster/provisioning.md#run-a-local-flock). Alternatively pass a `compute` mapping to resolve the name explicitly against a URL, remote session or provider. Unknown names fail before any query. Configure credentials, server workspace and connection options on the binding.
+Use `pygoose.connect(flock="analytics")` inside a `pygoose.Flock` context or against a running CLI-managed local Flock. Alternatively pass a `compute` mapping to resolve the name explicitly against a URL, remote session or provider. Unknown names fail before any query. Configure credentials, server workspace and connection options on the binding.
 
 The session supports `sql`, `submit`, `resume`, `session`, `cursor`, `progress`, `cancel` and `close`. Call `db.resume(**job.reference)` while the original coordinator retains the result. Closing a borrowed session leaves the Flock alive. Closing the anonymous owner also ends access for child sessions.
 
-`pygoose.Flock(name=None, *, threads=None, memory_limit=None, profile=None, min_workers=0, max_workers=0, provider=None, idle_secs=60)` manages a compute pool configured with physical per-node limits (`threads`, `memory_limit`, or a recommended `profile` such as `"dev"` / `"small"`) and elasticity (`min_workers`, `max_workers`, `idle_secs`). Pass the object or its name to `pygoose.connect(flock=...)` or call `pool.connect()`; clients can also join a CLI-started Flock directly by name (`pygoose.connect(flock="<cli-flock>")`).
+`pygoose.Flock(name=None, *, threads=None, memory_limit=None, profile=None, workers=0, provider=None, idle_secs=60)` manages a static compute pool configured with physical per-node limits (`threads`, `memory_limit`, or a recommended `profile` such as `"dev"` / `"small"`), a static worker count (`workers`), and idle shutdown timeout (`idle_secs`). Pass the object or its name to `pygoose.connect(flock=...)` or call `pool.connect()`; clients can also join a CLI-started Flock directly by name (`pygoose.connect(flock="<cli-flock>")`).
 
-Use `pygoose.compute.profiles(provider=...)` to list recommended physical profiles. The default local provider uses [the CLI profile resolver](../cli.md#goose-flock-profiles). Local limits apply to engine execution and do not reserve physical memory or processors.
+Use `pygoose.compute.profiles(provider=...)` to list recommended physical profiles. The default local backend uses [the CLI profile resolver](../cli.md#goose-flock-profiles). Local limits apply to engine execution and do not reserve physical memory or processors.
 
-A custom `pygoose.flock.Provisioner` supplies `profiles()` and resolves each request with `resolve(profile=..., threads=..., memory_limit=..., min_workers=..., max_workers=...)` returning `NodeLimits`. The first query calls `start(spec)` with the resolved physical spec (`FlockSpec`). Return a `RunningFlock` with a reader session, coordinator ID, and worker count. Its liveness check must never restart compute. Its close method releases that incarnation.
+A custom `pygoose.flock.FlockBackend` supplies `profiles()` and resolves each request with `resolve(profile=..., threads=..., memory_limit=..., workers=...)` returning `NodeLimits`. The first query calls `start(spec)` with the resolved physical spec (`FlockSpec`). Return a `RunningFlock` with a reader session, coordinator ID, and worker count. Its liveness check must never restart compute. Its close method releases that incarnation.
 
-| Local provider | Contract |
+| Local backend | Contract |
 | --- | --- |
-| `pygoose.flock.LocalFlock(name, *, threads=None, memory_limit=None, profile=None, min_workers=0, max_workers=0, workspace=None, binary=None, idle_secs=60, max_local_scan=None)` | Context manager and compute provider backed by `LocalProvisioner`. Use a lowercase name, physical per-node limits (or recommended `profile`), optional server Goosefile path, and matching CLI executable (`GOOSE_BIN`, then `goose` on PATH). Set `idle_secs=0` for a fixed resident pool. A local scan threshold requires `max_workers > 0`. |
-| `pool.describe()` or `pool.status()` | Return the name, state (`Suspended`, `Running`, or `Closed`), coordinator ID, active worker count, physical `threads`/`memory_limit`, and `min_workers`/`max_workers`. This call cannot wake compute. |
+| `pygoose.flock.LocalFlock(name, *, threads=None, memory_limit=None, profile=None, workers=0, workspace=None, binary=None, idle_secs=60, max_local_scan=None)` | Context manager and compute provider backed by `LocalFlockBackend`. Use a lowercase name, physical per-node limits (or recommended `profile`), optional server Goosefile path, and matching CLI executable (`GOOSE_BIN`, then `goose` on PATH). Set `idle_secs=0` for a fixed resident pool. A local scan threshold requires `workers > 0`. |
+| `pool.describe()` or `pool.status()` | Return the name, state (`Suspended`, `Running`, or `Closed`), coordinator ID, active worker count, and physical `threads`/`memory_limit`. This call cannot wake compute. |
 
 ### Catalog placement
 
@@ -57,7 +57,7 @@ Set `compute` on an embedded database to map [remote catalog endpoints](../works
 | `OnDemandCompute(start)` | Share one lazy target across databases. The zero-argument factory returns a context manager yielding a ready session. Concurrent first reads serialize startup. After a failed start a new query may retry. |
 | `OnDemandCompute.close()` | Exit the factory context once. The provider cannot reopen. Closing a database leaves the provider and other databases intact. |
 
-Providers are trusted application objects. They receive no SQL, parameters or workspace declarations. They own resource cleanup. Keep the provider open for as long as jobs or result streams need the service. See [Open a coordinator on demand](../../guide/cluster/provisioning.md#open-a-coordinator-on-demand).
+Providers are trusted application objects. They receive no SQL, parameters or workspace declarations. They own resource cleanup. Keep the provider open for as long as jobs or result streams need the service.
 
 With this mapping, pass one statement per parameterized call or asynchronous submission. Each unparameterized script statement is routed independently. Use `EXPLAIN PLACEMENT` to inspect the destination offline. See [the end-to-end example](../../guide/embed/python.md#run-local-and-remote-queries-in-one-connection).
 
@@ -78,19 +78,6 @@ The methods below are available identically on both `Database` (delegating to it
 | `close()` | `None` | Releases the native session or database handle once in-flight calls complete. |
 
 **Parameter bindings (`params`)**: Pass a `dict` for named `$key` placeholders or a sequence (`list` / `tuple`) for positional `$1`, `$2`, ... placeholders. Supported Python values include `None`, `bool`, integers, finite `float`, `Decimal`, `str`, `bytes`, `datetime.date`, `datetime.datetime` (normalized to UTC microseconds), `uuid.UUID`, and homogeneous lists.
-
-## Worker provisioning
-
-`RemoteSession.provisioning_plan(*, coordinator_id=None)` returns a `ProvisioningPlan` from the [admin API](../api/protocols-and-console.md). The current Python source includes `pygoose.provisioning` for writing external controllers. It has no cloud SDK dependencies.
-
-| Type or method | Contract |
-| --- | --- |
-| `ProvisioningPlan` | Immutable coordinator ID, desired count, minimum, maximum and a tuple of registrations. |
-| `Registration` | Worker ID, generation string, state and a boolean release decision. |
-| `Allocation(slot, worker_id, resource_id, stopping=False)` | One resource known to the provider. Use a unique non-negative integer slot per live allocation. Retain a stopping resource until termination is confirmed. |
-| `WorkerProvider` | Protocol for inventory, idempotent creation and targeted release. See [adapter responsibilities](../../guide/cluster/provisioning.md). |
-| `WorkerController(session, provider, *, max_workers)` | Serializes reconciliations on this controller and pins the first coordinator ID. The lower of the coordinator and controller limits caps new starts. Only explicit release decisions can trigger stops. |
-| `controller.reconcile()` | Reads a fresh plan and inventory, validates ownership records, requests changes and returns the observed plan. Exceptions propagate. After an ambiguous failure, call again to reconcile against current state. |
 
 ## `Cursor` (DB-API Style)
 
@@ -173,14 +160,13 @@ Both `connect` and `RemoteSession` accept a bearer token string or a zero-argume
 | `sql(sql, params=None, *, alias="prior")` | `QueryResult` | Remote | Execute a read query using the retained result as a table. The coordinator enforces input size and ownership checks. |
 | `to_local(target, alias, *, max_bytes=64<<20, max_rows=None)` | `dict` | Remote | Explicitly materialize a bounded retained result into an embedded `Database` or `Session` as table `alias`; rejects oversized results before transfer and on the wire. |
 | `.job_id` | `str` | Local & Remote | Coordinator or local session job identifier. |
-| `.state` | `str` | Local & Remote | Last observed lifecycle state (`"QUEUED"`, `"PROVISIONING"`, `"RUNNING"`, `"SUCCEEDED"`, `"FAILED"`, or `"CANCELLED"`). |
+| `.state` | `str` | Local & Remote | Last observed lifecycle state (`"QUEUED"`, `"RUNNING"`, `"SUCCEEDED"`, `"FAILED"`, or `"CANCELLED"`). |
 | `.elapsed_ms` | `int \| None` | Remote | Total milliseconds from job submission until completion (or current wall clock while running). |
 | `.queue_ms` | `int \| None` | Remote | Time from submission to the start of job processing, before pool admission. |
 | `.routing_mode` | `str \| None` | Remote | `LocalScaleUp` on the coordinator or `DistributedCluster` on workers. |
-| `.routing_reason` | `str \| None` | Remote | Last dispatch decision, such as `cold_prewarm`, `pool_lease` or `warm_lease`. |
+| `.routing_reason` | `str \| None` | Remote | Last dispatch decision, such as `warm_lease`, `pool_lease`, or `local_only`. |
 | `.needed_workers` | `int \| None` | Remote | Requested width while waiting, granted width after dispatch. |
-| `.pool_wait_ms` | `int \| None` | Remote | Cumulative wait for worker slots and provisioning across attempts, included in wall time. |
-| `.provisioning_ms` | `int \| None` | Remote | Portion of pool wait spent in `PROVISIONING`. |
+| `.pool_wait_ms` | `int \| None` | Remote | Cumulative wait for worker slots across attempts, included in wall time. |
 | `.wall_ms` | `int \| None` | Remote | Coordinator-reported execution wall time in milliseconds. |
 | `.bytes_scanned` | `int` | Remote | Maximum observed scan byte counter across job progress and terminal summary. |
 | `.profile` | `dict \| None` | Remote | Operator execution profile dictionary once completed (when captured). |

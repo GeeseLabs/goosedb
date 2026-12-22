@@ -185,12 +185,11 @@ impl DisplayState {
         } else {
             format!("{:2}:{:02}", secs / 60, secs % 60)
         };
-        if !finished && matches!(p.phase.as_str(), "queued" | "provisioning") {
-            let label = match (p.phase.as_str(), self.requested_workers) {
-                ("provisioning", 1) => "provisioning 1 worker".to_owned(),
-                ("provisioning", n) => format!("provisioning {n} workers"),
-                (_, 0) => "queued".to_owned(),
-                _ => "waiting for worker slots".to_owned(),
+        if !finished && p.phase == "queued" {
+            let label = if self.requested_workers == 0 {
+                "queued"
+            } else {
+                "waiting for worker slots"
             };
             return Some(format!("{time}  {label}").chars().take(width).collect());
         }

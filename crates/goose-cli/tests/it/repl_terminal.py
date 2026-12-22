@@ -89,7 +89,7 @@ def repl(binary, endpoint):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         with urlopen(endpoint + "/api/v1/cluster", timeout=5) as response:
-            if json.load(response)["autoscaler"]["healthy_workers"] == 2:
+            if json.load(response)["metrics"]["healthy_workers"] == 2:
                 break
         time.sleep(0.05)
     else:

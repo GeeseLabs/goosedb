@@ -36,11 +36,11 @@ with pygoose.connect("http://127.0.0.1:8080", token=token) as db:
 PY
 ```
 
-总和应为 `(577999983000000,)`。若第一行是 `DistributedCluster warm_lease 2`，说明这次查询复用了两个 Worker。若看到 `LocalScaleUp`，请根据[调度原因](./coordinator-and-workers.md)检查预热进度或成本判断。
+总和应为 `(577999983000000,)`。若第一行是 `DistributedCluster warm_lease 2`，说明这次查询使用了两个 Worker。若看到 `LocalScaleUp`，请根据[调度原因](./coordinator-and-workers.md)检查阈值或成本判断。
 
 ### 调整容量和停止服务
 
-可以临时增加两个 Worker。若需长期保留四个，请同步把 Compose 文件中 Coordinator 的 `--min-workers` 改为 4。
+如需调整静态 Worker 数量，直接扩缩 `worker` 服务副本数：
 
 ```sh
 docker compose -f deploy/compose.yaml up -d --scale worker=4
@@ -50,10 +50,7 @@ docker compose -f deploy/compose.yaml up -d --scale worker=4
 
 ## 2. 生产级 Kubernetes 部署与健康探针
 
-两个 Deployment 默认使用 `goose:local`。先让节点能获取该镜像，或把两个清单改成可访问的同一版本。Worker 初始副本数为零。选择一种容量管理方式。
-
-- **固定两个 Worker**。先在 `worker.yaml` 的 `args` 中移除 `--idle-exit` 及其值 `120`，避免空闲进程退出后被 Deployment 反复重启。应用清单后，按下文设置最小容量和副本数。
-- **按需扩缩**。保留默认副本数，并准备好 KEDA 或其他控制器来读取目标容量。
+两个 Deployment 默认使用 `goose:local`。先让节点能获取该镜像，或把两个清单改成可访问的同一版本。Worker Deployment 默认运行固定静态池（`replicas: 2`）。
 
 创建客户端和内部集群凭据，然后应用三个清单。
 
@@ -65,22 +62,12 @@ kubectl create secret generic goose-auth \
 kubectl apply -f deploy/k8s/coordinator.yaml \
               -f deploy/k8s/worker.yaml \
               -f deploy/k8s/networkpolicy.yaml
-```
 
-固定容量时，等待 Coordinator 更新完成后再启动 Worker。
-
-```sh
-kubectl set env deployment/goose-coordinator GOOSE_MIN_WORKERS=2
 kubectl rollout status deployment/goose-coordinator
-kubectl scale deployment/goose-worker --replicas=2
 kubectl rollout status deployment/goose-worker
 ```
 
-若选择 KEDA，跳过上面的固定容量命令。在已安装 KEDA 的集群应用下面的清单，允许在 0 到 16 个副本之间调整。
-
-```sh
-kubectl apply -f deploy/k8s/keda-scaledobject.yaml
-```
+可随时通过 `kubectl scale deployment/goose-worker --replicas=<N>` 调整静态 Worker 数量。
 
 内置清单遵循以下生产基线：
 
@@ -149,7 +136,7 @@ goose job --no-config --connect "$url" result "$job_id" --format jsonl
 - **协议版本与布局标记未变**：先按 `RollingUpdate` 滚动升级 `goose-coordinator`，再滚动升级 `goose-worker`。
 - **跨越协议版本或布局变更**：
   1. 确保入口网关按 `X-Goose-Coordinator-Id` 开启粘性路由，或部署一套短暂并行的蓝绿集群。
-  2. 将 Coordinator 与 Worker 同步切换至同一镜像版本，随后在 Web Console 的 **Cluster** 页面或通过指标 `goose_healthy_workers == goose_desired_workers` 确认所有节点处于 `HEALTHY` 状态。
+  2. 将 Coordinator 与 Worker 同步切换至同一镜像版本，随后在 Web Console 的 **Cluster** 页面或通过指标 `goose_healthy_workers` 确认所有节点处于 `HEALTHY` 状态。
 
 ## 4. 无重启热重载 `Goosefile`
 
@@ -172,7 +159,7 @@ curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
   -d '{"state":"draining"}'
 ```
 
-在请求体中传入 `GET /api/v1/cluster` 返回的十进制字符串 `generation`，可避免误排空同名的新实例。进入排空状态后，Worker 不再接收新任务。等待活跃分片完成，再停止进程或由控制器删除实例。池的 `--idle-ttl-secs` 负责标记需要排空的空闲 Worker。进程自身的空闲退出由 `--idle-exit` 控制。当池的目标容量为零且没有活跃或排队的查询时，`scale_to_zero_ready` 为真。实际副本数需要另外核对。
+在请求体中传入 `GET /api/v1/cluster` 返回的十进制字符串 `generation`，可避免误排空同名的新实例。进入排空状态后，Worker 不再接收新任务。等待活跃分片完成后即可停止进程。
 
 ## 6. 无停机凭据轮换
 
@@ -183,8 +170,8 @@ curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
 
 `goose serve` 在 `GET /metrics` 暴露 Prometheus 文本格式指标（需 `cluster:admin` 权限，`deploy/k8s/coordinator.yaml` 已预置抓取注解）：
 
-- **Prometheus 告警规则**：应用 [`deploy/observability/prometheus-alerts.yaml`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/prometheus-alerts.yaml)，覆盖 Coordinator 存活、排空卡死、扩容超时、队列积压、I/O 争用与 L2 磁盘缓存过载告警。
-- **Grafana 监控看板**：导入 [`deploy/observability/grafana-dashboard.json`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/grafana-dashboard.json)，实时观测 Worker 弹性副本、活跃/排队并发、L1/L2 对象缓存命中率、查询延迟与磁盘溢写速率、I/O 队列压力及多租户 WFQ 资源占比。
+- **Prometheus 告警规则**：应用 [`deploy/observability/prometheus-alerts.yaml`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/prometheus-alerts.yaml)，覆盖 Coordinator 存活、排空卡死、队列积压、I/O 争用与 L2 磁盘缓存过载告警。
+- **Grafana 监控看板**：导入 [`deploy/observability/grafana-dashboard.json`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/grafana-dashboard.json)，实时观测 Worker 健康数、活跃/排队并发、L1/L2 对象缓存命中率、查询延迟与磁盘溢写速率、I/O 队列压力及多租户 WFQ 资源占比。
 
 ## 8. 分布式 `logforth` JSON 日志关联排障
 
@@ -209,7 +196,7 @@ jq -Rc 'fromjson? | select(.event != null)' coordinator.stderr > coordinator.jso
 | 故障现象 | 常见原因 | 排查与处理措施 |
 | --- | --- | --- |
 | 启动报错 `non-loopback bind requires auth` | 监听 `0.0.0.0` 但未配置客户端或集群认证参数 | 挂载 `--token-file` 与 `--cluster-token-file`（本地测试可用 `--dev-token`） |
-| 作业长时间停留在 `PROVISIONING` | 外部伸缩器未拉起 Worker、`cluster-token` 不一致、Worker 广播的 `POD_IP` 不可达或端口 `9001` 被拦截 | 对比 `goose_desired_workers` 与 `goose_healthy_workers`，检查 Worker 日志、`POD_IP` 与 `networkpolicy.yaml` |
+| Worker 无法加入集群 | `cluster-token` 不一致、Worker 广播的 `POD_IP` 不可达或端口 `9001` 被拦截 | 检查 `goose_healthy_workers`、Worker 日志、`POD_IP` 与 `networkpolicy.yaml` |
 | 返回 `401 Unauthorized` 或 `403 AccessDenied` | 令牌缺失/过期、权限作用域不足（`/api/v1/cluster*`、`/api/v1/workers/{id}` 需 `cluster:admin`），或请求内含受限的本地/内网路径 | 核对令牌作用域；将共享目录挂载声明在服务端 `Goosefile` 中，不要在客户端请求里传本地路径 |
 | `POST /api/v1/jobs` 返回 `409 Conflict` | 复用了相同的 `idempotency_key`，但 SQL、参数、`workspace` 或 `stage_execution_mode` 发生变化 | 每次修改查询文本或会话参数时生成新的 `idempotency_key` |
 | 返回 `429 Too Many Requests` | 达到租户或调用方主体的并发配额上限 | 查看 `goose_tenant_active_queries` 与 `goose_queued_jobs`，或调高 `PrincipalQuota.max_concurrency` |

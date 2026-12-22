@@ -29,7 +29,7 @@
   "panels": [
     {
       "type": "row",
-      "title": "Fleet & Elasticity",
+      "title": "Cluster Fleet & Concurrency",
       "gridPos": { "x": 0, "y": 0, "w": 24, "h": 1 },
       "collapsed": false
     },
@@ -38,33 +38,25 @@
       "type": "stat",
       "title": "Healthy Workers",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "x": 0, "y": 1, "w": 4, "h": 4 },
+      "gridPos": { "x": 0, "y": 1, "w": 6, "h": 4 },
       "targets": [{ "expr": "sum(goose_healthy_workers{instance=~\"$instance\"})", "legendFormat": "healthy" }]
-    },
-    {
-      "id": 2,
-      "type": "stat",
-      "title": "Desired Workers",
-      "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "x": 4, "y": 1, "w": 4, "h": 4 },
-      "targets": [{ "expr": "sum(goose_desired_workers{instance=~\"$instance\"})", "legendFormat": "desired" }]
     },
     {
       "id": 3,
       "type": "stat",
       "title": "Active Queries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "x": 8, "y": 1, "w": 4, "h": 4 },
+      "gridPos": { "x": 6, "y": 1, "w": 6, "h": 4 },
       "targets": [{ "expr": "sum(goose_active_queries{instance=~\"$instance\"})", "legendFormat": "active" }]
     },
     {
       "id": 4,
       "type": "stat",
-      "title": "Queued / Provisioning Jobs",
+      "title": "Queued Jobs",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "x": 12, "y": 1, "w": 4, "h": 4 },
+      "gridPos": { "x": 12, "y": 1, "w": 6, "h": 4 },
       "targets": [
-        { "expr": "sum(goose_queued_jobs{instance=~\"$instance\"}) + sum(goose_provisioning_jobs{instance=~\"$instance\"})", "legendFormat": "waiting" }
+        { "expr": "sum(goose_queued_jobs{instance=~\"$instance\"})", "legendFormat": "queued" }
       ]
     },
     {
@@ -72,41 +64,30 @@
       "type": "stat",
       "title": "Coordinator Draining",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "x": 16, "y": 1, "w": 4, "h": 4 },
+      "gridPos": { "x": 18, "y": 1, "w": 6, "h": 4 },
       "targets": [{ "expr": "max(goose_draining{instance=~\"$instance\"})", "legendFormat": "draining" }]
-    },
-    {
-      "id": 6,
-      "type": "stat",
-      "title": "Scale-to-Zero Ready",
-      "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "x": 20, "y": 1, "w": 4, "h": 4 },
-      "targets": [{ "expr": "min(goose_scale_to_zero_ready{instance=~\"$instance\"})", "legendFormat": "ready" }]
     },
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Worker Pool: Healthy vs Desired vs Draining",
+      "title": "Worker Pool: Healthy vs Draining",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "x": 0, "y": 5, "w": 12, "h": 8 },
       "targets": [
         { "expr": "sum(goose_healthy_workers{instance=~\"$instance\"})", "legendFormat": "Healthy" },
-        { "expr": "sum(goose_desired_workers{instance=~\"$instance\"})", "legendFormat": "Desired" },
-        { "expr": "sum(goose_draining_workers{instance=~\"$instance\"})", "legendFormat": "Draining" },
-        { "expr": "max(goose_max_workers{instance=~\"$instance\"})", "legendFormat": "Max Bound" }
+        { "expr": "sum(goose_draining_workers{instance=~\"$instance\"})", "legendFormat": "Draining" }
       ]
     },
     {
       "id": 8,
       "type": "timeseries",
-      "title": "Active, Queued & Provisioning Concurrency",
+      "title": "Active & Queued Concurrency",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "x": 12, "y": 5, "w": 12, "h": 8 },
       "targets": [
         { "expr": "sum(goose_active_queries{instance=~\"$instance\"})", "legendFormat": "Active Queries" },
         { "expr": "sum(goose_queued_queries{instance=~\"$instance\"})", "legendFormat": "Queued Queries" },
-        { "expr": "sum(goose_queued_jobs{instance=~\"$instance\"})", "legendFormat": "Queued Jobs" },
-        { "expr": "sum(goose_provisioning_jobs{instance=~\"$instance\"})", "legendFormat": "Provisioning Jobs" }
+        { "expr": "sum(goose_queued_jobs{instance=~\"$instance\"})", "legendFormat": "Queued Jobs" }
       ]
     },
     {

@@ -13,9 +13,9 @@
 // limitations under the License.
 
 //! Managed local Flocks: shared loopback pools configured with physical resources
-//! (`--threads`, `--memory-limit`, optional `--profile`) and elasticity (`--min-workers`,
-//! `--max-workers`, `--idle-secs`). Any CLI, Python, or Goosefile session joins via
-//! `--connect flock://<name>` / `connect(flock=...)` and leaves at any time.
+//! (`--threads`, `--memory-limit`, optional `--profile`) and a static worker count (`--workers`).
+//! Any CLI, Python, or Goosefile session joins via `--connect flock://<name>` /
+//! `connect(flock=...)` and leaves at any time.
 
 use std::fs;
 use std::path::Path;
@@ -38,7 +38,6 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::LocalProvisioner;
 use super::LocalWorkers;
 use super::profile::LocalFlockSpec;
 use super::profile::NodeLimits;
@@ -68,8 +67,7 @@ struct FlockRecord {
     profile: Option<String>,
     threads: usize,
     memory_bytes: Option<usize>,
-    min_workers: usize,
-    max_workers: usize,
+    workers: usize,
     idle_secs: u64,
     reader_token_file: PathBuf,
     admin_token_file: PathBuf,
@@ -233,24 +231,21 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             profile,
             threads,
             memory_limit,
-            min_workers,
-            max_workers,
+            workers,
             format,
         } => show_profiles(
             wants_json(format),
             profile.as_deref(),
             threads,
             memory_limit,
-            min_workers,
-            max_workers,
+            workers,
         ),
         FlockCommand::Up {
             name,
             profile,
             threads,
             memory_limit,
-            min_workers,
-            max_workers,
+            workers,
             idle_exit,
             workspace,
             format,
@@ -260,8 +255,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 profile,
                 threads,
                 memory_limit,
-                min_workers,
-                max_workers,
+                workers,
                 idle_secs: idle_exit.as_secs(),
                 workspace,
                 json: wants_json(format),
@@ -276,8 +270,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             profile,
             threads,
             memory_bytes,
-            min_workers,
-            max_workers,
+            workers,
             idle_exit,
             state_dir,
             workspace,
@@ -287,8 +280,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 profile,
                 threads,
                 memory_bytes,
-                min_workers,
-                max_workers,
+                workers,
                 idle_secs: idle_exit,
                 state_dir,
                 workspace,
@@ -303,8 +295,7 @@ struct StartFlockArgs {
     profile: Option<String>,
     threads: Option<usize>,
     memory_limit: Option<ByteSize>,
-    min_workers: usize,
-    max_workers: usize,
+    workers: usize,
     idle_secs: u64,
     workspace: Option<String>,
     json: bool,
@@ -316,20 +307,13 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
         profile,
         threads,
         memory_limit,
-        min_workers,
-        max_workers,
+        workers,
         idle_secs,
         workspace,
         json,
     } = args;
     validate_name(&name)?;
-    let spec = LocalFlockSpec::resolve(
-        profile.as_deref(),
-        threads,
-        memory_limit,
-        min_workers,
-        max_workers,
-    )?;
+    let spec = LocalFlockSpec::resolve(profile.as_deref(), threads, memory_limit, workers)?;
     let _lock = lock_flock(&name)?;
     if read_live_record(&name).is_some() {
         exn::bail!(CliError::invalid_arg(format!(
@@ -351,10 +335,8 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
         &name,
         "--threads",
         &spec.threads.to_string(),
-        "--min-workers",
-        &spec.min_workers.to_string(),
-        "--max-workers",
-        &spec.max_workers.to_string(),
+        "--workers",
+        &spec.workers.to_string(),
         "--idle-exit",
         &idle_secs.to_string(),
         "--state-dir",
@@ -403,8 +385,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
                         "profile": record.profile,
                         "threads": record.threads,
                         "memory_bytes": record.memory_bytes,
-                        "min_workers": record.min_workers,
-                        "max_workers": record.max_workers,
+                        "workers": record.workers,
                         "idle_secs": record.idle_secs,
                     })
                 ));
@@ -419,14 +400,13 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
                 format!("idle {}s", record.idle_secs)
             };
             return stdout_line(format_args!(
-                "Flock '{}' running at {} (coordinator {}, {} threads, {} memory/node, workers {}..{}, {}). Join with: goose --connect flock://{}",
+                "Flock '{}' running at {} (coordinator {}, {} threads, {} memory/node, {} workers, {}). Join with: goose --connect flock://{}",
                 record.name,
                 record.endpoint,
                 record.coordinator_id,
                 record.threads,
                 mem,
-                record.min_workers,
-                record.max_workers,
+                record.workers,
                 idle,
                 record.name
             ));
@@ -481,8 +461,7 @@ fn list_flocks(json: bool) -> exn::Result<(), CliError> {
                     "profile": r.profile,
                     "threads": r.threads,
                     "memory_bytes": r.memory_bytes,
-                    "min_workers": r.min_workers,
-                    "max_workers": r.max_workers,
+                    "workers": r.workers,
                     "idle_secs": r.idle_secs,
                 })
             })
@@ -500,7 +479,7 @@ fn list_flocks(json: bool) -> exn::Result<(), CliError> {
             .memory_bytes
             .map(format_bytes)
             .unwrap_or_else(|| "unlimited".to_owned());
-        let workers = format!("{}..{}", r.min_workers, r.max_workers);
+        let workers = r.workers.to_string();
         let idle = if r.idle_secs == 0 {
             "fixed".to_owned()
         } else {
@@ -524,23 +503,15 @@ async fn status_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
         endpoint: record.endpoint.clone(),
         token: Some(admin),
     })?;
-    let plan = remote
+    let cluster = remote
         .call_on(
             Method::GET,
-            "/api/v1/cluster/autoscaler",
+            "/api/v1/cluster",
             None,
             Some(&record.coordinator_id),
         )
         .await?;
-    let workers_arr = plan["workers"].as_array();
-    let healthy_workers = workers_arr
-        .map(|arr| {
-            arr.iter()
-                .filter(|w| w["state"].as_str() == Some("Healthy"))
-                .count()
-        })
-        .unwrap_or(0);
-    let desired_workers = plan["desired_workers"].as_u64().unwrap_or(0);
+    let healthy_workers = cluster["metrics"]["healthy_workers"].as_u64().unwrap_or(0) as usize;
     if json {
         return stdout_line(format_args!(
             "{}",
@@ -553,10 +524,8 @@ async fn status_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
                 "profile": record.profile,
                 "threads": record.threads,
                 "memory_bytes": record.memory_bytes,
-                "min_workers": record.min_workers,
-                "max_workers": record.max_workers,
+                "configured_workers": record.workers,
                 "workers": healthy_workers,
-                "desired_workers": desired_workers,
                 "idle_secs": record.idle_secs,
             })
         ));
@@ -571,16 +540,14 @@ async fn status_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
         format!("idle {}s", record.idle_secs)
     };
     stdout_line(format_args!(
-        "Flock '{}': Running at {} (coordinator {}, {} threads, {} memory/node, workers {}/{} [min {}, desired {}], {})",
+        "Flock '{}': Running at {} (coordinator {}, {} threads, {} memory/node, workers {}/{}, {})",
         record.name,
         record.endpoint,
         record.coordinator_id,
         record.threads,
         mem,
         healthy_workers,
-        record.max_workers,
-        record.min_workers,
-        desired_workers,
+        record.workers,
         idle
     ))
 }
@@ -628,11 +595,16 @@ async fn stop_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
     stdout_line(format_args!("Stopped local Flock '{name}'."))
 }
 
-async fn wait_for_stop_file(path: &Path) {
+async fn wait_for_stop_file(path: &Path, local_workers: &LocalWorkers, worker_count: usize) {
+    let mut ticks = 0u32;
     loop {
         if path.exists() {
             return;
         }
+        if worker_count > 0 && ticks.is_multiple_of(50) {
+            let _ = local_workers.heartbeat_all();
+        }
+        ticks = ticks.wrapping_add(1);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -642,8 +614,7 @@ struct ServeFlockArgs {
     profile: Option<String>,
     threads: usize,
     memory_bytes: Option<usize>,
-    min_workers: usize,
-    max_workers: usize,
+    workers: usize,
     idle_secs: u64,
     state_dir: PathBuf,
     workspace: Option<String>,
@@ -674,8 +645,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         profile,
         threads,
         memory_bytes,
-        min_workers,
-        max_workers,
+        workers: worker_count,
         idle_secs,
         state_dir,
         workspace: workspace_path,
@@ -743,7 +713,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     let endpoint = format!("http://{}", server.local_addr());
     control.set_coordinator_http_url(endpoint.clone());
 
-    let workers = LocalWorkers {
+    let local_workers = LocalWorkers {
         control: control.clone(),
         auth: RpcAuthToken::new(secret),
         limits,
@@ -752,18 +722,13 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     };
     let _pool = control
         .cluster
-        .start_pool(
-            goose_control::PoolConfig {
-                min_workers,
-                max_workers,
-                idle_ttl_secs: if idle_secs == 0 { 60 } else { idle_secs },
-                prewarm_enabled: min_workers > 0,
-                ..Default::default()
-            },
-            endpoint.clone(),
-            Box::new(LocalProvisioner(Arc::new(workers))),
-        )
+        .start_pool(goose_control::PoolConfig::default())
         .map_err(CliError::from_control)?;
+    if worker_count > 0 {
+        local_workers
+            .start_fixed(worker_count)
+            .map_err(CliError::from_control)?;
+    }
 
     let reader_token_file = state_dir.join("reader.token");
     let admin_token_file = state_dir.join("admin.token");
@@ -783,8 +748,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         profile,
         threads: limits.threads,
         memory_bytes: limits.memory_bytes,
-        min_workers,
-        max_workers,
+        workers: worker_count,
         idle_secs,
         reader_token_file,
         admin_token_file,
@@ -826,7 +790,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     let reason = tokio::select! {
         _ = crate::platform::wait_for_shutdown_signal() => "signal",
         _ = idle_exit => "idle",
-        _ = wait_for_stop_file(&stop_file) => "flock_down",
+        _ = wait_for_stop_file(&stop_file, &local_workers, worker_count) => "flock_down",
     };
     goose_io::execution_log::event("shutdown", || serde_json::json!({"reason": reason}));
     crate::serve::drain_coordinator(&control, DRAIN_TIMEOUT).await;

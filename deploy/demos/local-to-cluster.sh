@@ -96,7 +96,6 @@ echo "[3/4] Launching 1 coordinator + 2 local workers..."
   -w "$WORK_DIR/Goosefile" \
   --http "127.0.0.1:${PORT}" \
   --scratch-dir "$WORK_DIR/coord-scratch" \
-  --min-workers 2 \
   --scale-out-threshold 1KiB \
   --max-local-scan 1KiB \
   >"$WORK_DIR/coord.log" 2>&1 &

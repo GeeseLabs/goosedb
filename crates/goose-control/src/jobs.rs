@@ -189,7 +189,6 @@ impl BearerToken {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum JobState {
     Queued,
-    Provisioning,
     Running,
     Succeeded,
     Failed,
@@ -416,11 +415,9 @@ impl From<goose_vector::FragmentAttempt> for FragmentAttemptDto {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JobProgressDto {
-    /// Time spent waiting for a worker lease, including provisioning.
+    /// Time spent waiting for a worker lease.
     #[serde(default)]
     pub pool_wait_ms: u64,
-    #[serde(default)]
-    pub provisioning_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -939,7 +936,7 @@ struct DurableAttempt {
 }
 
 struct Active {
-    pool_wait: Option<(JobState, Instant)>,
+    pool_wait: Option<Instant>,
     pending_key: Option<String>,
     admitted: bool,
     // Serialize terminal writes with cancellation and reservation cleanup.
@@ -963,12 +960,9 @@ impl Active {
     // Polling observes the current interval on a copy. Only transitions charge
     // the stored record, including cancellation and failures before dispatch.
     fn observe_pool_wait(&self, progress: &mut JobProgressDto) {
-        if let Some((state, start)) = self.pool_wait {
+        if let Some(start) = self.pool_wait {
             let elapsed = start.elapsed().as_millis() as u64;
             progress.pool_wait_ms += elapsed;
-            if state == JobState::Provisioning {
-                progress.provisioning_ms += elapsed;
-            }
         }
     }
     fn stop_timers(&mut self) {
@@ -1458,7 +1452,7 @@ impl JobManager {
         let cluster = a.cluster.upgrade();
         let reason = *a.reason.get_or_insert(reason);
         a.flag.store(true, Ordering::Release);
-        let queued = matches!(job.state, JobState::Queued | JobState::Provisioning);
+        let queued = matches!(job.state, JobState::Queued);
         if queued {
             a.stop_timers();
             a.observe_pool_wait(&mut job.progress);
@@ -1785,10 +1779,7 @@ impl JobManager {
         // Stage descriptors are replicated to each worker. Charge each alias,
         // even when several aliases refer to the same retained result. Leave
         // space for encoding and decoding under the tighter execution limit.
-        let width = control.cluster.pool.get().map_or_else(
-            || control.cluster.healthy_workers().len(),
-            |pool| pool.cfg.max_workers,
-        );
+        let width = control.cluster.healthy_workers().len();
         let mut stage_budget = {
             let session = control.catalog.read_session();
             let config = session.config();
@@ -2132,7 +2123,7 @@ impl JobManager {
         state: JobState,
     ) -> exn::Result<(), ControlError> {
         self.update_active(id, |a, j| {
-            a.pool_wait = Some((state, Instant::now()));
+            a.pool_wait = Some(Instant::now());
             j.state = state;
             j.progress.routing_reason = None;
             j.progress.active_workers = 0;
