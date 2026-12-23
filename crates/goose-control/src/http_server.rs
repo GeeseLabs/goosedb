@@ -790,7 +790,9 @@ async fn route_authorized_request(
         || ((!req.body.is_empty() || req.headers.contains_key("content-type"))
             && internal
             && (req.path.ends_with("/drain") || req.path.ends_with("/undrain")));
-    if ((req.method == "POST" && json_post) || (req.method == "PATCH" && worker_id.is_some()))
+    if ((req.method == "POST" && json_post)
+        || (req.method == "PATCH" && worker_id.is_some())
+        || (req.method == "PUT" && req.path == "/api/v1/workspace"))
         && !req.is_json_content_type()
     {
         return req.api_error_with_status(
@@ -926,7 +928,7 @@ async fn route_authorized_request(
                 "query:read"
             } else if matches!(
                 req.path.as_str(),
-                "/api/v1/cluster" | "/api/v1/cluster/reload"
+                "/api/v1/cluster" | "/api/v1/cluster/reload" | "/api/v1/workspace"
             ) || worker_id.is_some()
                 || req.path == "/api/v1/tables"
                 || req.path.starts_with("/api/v1/tables/")
@@ -1105,6 +1107,60 @@ async fn route_authorized_request(
                 }
                 response
             }
+            ("GET", "/api/v1/workspace") => {
+                let ctrl = control.clone();
+                match spawn_checked("Read workspace task failed", move || {
+                    crate::workspace_api::get_workspace(&ctrl)
+                })
+                .await
+                {
+                    Ok(doc) => {
+                        let out = HttpOut::json(200, &doc);
+                        if doc.etag.is_empty() {
+                            out
+                        } else {
+                            out.with_header("ETag", format!("\"{}\"", doc.etag))
+                        }
+                    }
+                    Err(error) => HttpOut::error(&error),
+                }
+            }
+            ("PUT", "/api/v1/workspace") => {
+                let dry_run = match req.query.get("dry_run").map(String::as_str) {
+                    None => false,
+                    Some("true" | "1") => true,
+                    Some("false" | "0") => false,
+                    Some(_) => {
+                        return HttpOut::error(&ControlError::invalid_request(
+                            "Invalid dry_run query parameter; expected true or false",
+                        ));
+                    }
+                };
+                let parsed: crate::workspace_api::PutWorkspaceRequest = match parse_json(&req.body)
+                {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                };
+                let ctrl = control.clone();
+                match spawn_checked("Save workspace task failed", move || {
+                    crate::workspace_api::put_workspace(&ctrl, parsed, dry_run)
+                })
+                .await
+                {
+                    Ok(res) => {
+                        let out = HttpOut::json(200, &res);
+                        if res.etag.is_empty() {
+                            out
+                        } else {
+                            out.with_header("ETag", format!("\"{}\"", res.etag))
+                        }
+                    }
+                    Err(error) => HttpOut::error(&error),
+                }
+            }
+            (_, "/api/v1/workspace") => req
+                .api_error_with_status(405, &ControlError::invalid_request("Unsupported method"))
+                .with_header("Allow", "GET, PUT"),
             ("POST", "/api/v1/cluster/reload") => {
                 if !req.body.is_empty()
                     && serde_json::from_slice::<serde_json::Value>(&req.body).ok()

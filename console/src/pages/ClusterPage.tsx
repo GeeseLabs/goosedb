@@ -2,6 +2,7 @@ import { Copy, RefreshCw, Terminal } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { api, type CoordinatorStatus } from "../api";
 import { CacheSummaryCard } from "../components/cluster/CacheSummaryCard";
+import { WorkspaceConfigCard } from "../components/cluster/WorkspaceConfigCard";
 import {
   computeCacheHitPct,
   PerWorkerTimeSeriesChart,
@@ -51,6 +52,8 @@ export function ClusterPage({
 }: ClusterPageProps) {
   const [inspectWorker, setInspectWorker] = useState<WorkerEntry | null>(null);
   const [reloading, setReloading] = useState(false);
+  const [reloadRestartFields, setReloadRestartFields] = useState<string[]>([]);
+  const [reloadWarnings, setReloadWarnings] = useState<string[]>([]);
   const [qcTab, setQcTab] = useState<"cli" | "python" | "http" | "worker">("cli");
 
   if (adminForbidden) {
@@ -120,7 +123,16 @@ export function ClusterPage({
     setReloading(true);
     try {
       const res = await api.reloadCluster();
-      onToast(`Cluster reloaded (${fmtNum(res.mounts)} mounts)`, "ok");
+      const restartFields = res.restart_required_fields ?? [];
+      const warnings = res.warnings ?? [];
+      setReloadRestartFields(restartFields);
+      setReloadWarnings(warnings);
+      onToast(
+        restartFields.length > 0
+          ? `Cluster reloaded (${fmtNum(res.mounts)} mounts); restart required for: ${restartFields.join(", ")}`
+          : `Cluster reloaded (${fmtNum(res.mounts)} mounts)`,
+        restartFields.length > 0 || warnings.length > 0 ? "warn" : "ok",
+      );
       onReload();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Cluster reload failed", "warn");
@@ -383,18 +395,28 @@ export function ClusterPage({
                   disabled={!canReload || reloading}
                   title={
                     canReload
-                      ? "Reload workspace mounts and auth configuration (POST /api/v1/cluster/reload)"
-                      : "Reload is disabled in read-only mode"
+                      ? "Reload workspace mounts and auth configuration from disk (POST /api/v1/cluster/reload)"
+                      : "Reload requires cluster:admin"
                   }
                   onClick={() => void handleClusterReload()}
                 >
                   <RefreshCw size={12} className={reloading ? "animate-spin" : ""} />
-                  Reload configuration
+                  Reload from Disk
                 </button>
               </div>
             </details>
           </>
         )}
+
+        <WorkspaceConfigCard
+          authEpoch={authEpoch}
+          canReload={canReload}
+          externalRestartFields={reloadRestartFields}
+          externalWarnings={reloadWarnings}
+          onReloadCluster={handleClusterReload}
+          onClusterChanged={onReload}
+          onToast={onToast}
+        />
 
         {/* Merged Object Cache Card */}
         <CacheSummaryCard cache={cluster?.cache ?? null} />

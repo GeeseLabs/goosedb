@@ -178,6 +178,7 @@ where
                 | "--format"
                 | "--catalog"
                 | "--connect"
+                | "--url"
                 | "--token"
                 | "--token-file"
                 | "--config"
@@ -204,6 +205,7 @@ where
                 "--format=",
                 "--catalog=",
                 "--connect=",
+                "--url=",
                 "--token=",
                 "--token-file=",
                 "--config=",
@@ -273,7 +275,10 @@ where
                     .get(index + 1)
                     .and_then(|v| v.to_str())
                     .is_some_and(|v| {
-                        matches!(v, "init" | "check" | "save" | "plan" | "diff" | "schema")
+                        matches!(
+                            v,
+                            "init" | "check" | "save" | "plan" | "diff" | "schema" | "reload"
+                        )
                     }) =>
             {
                 2
@@ -515,6 +520,9 @@ pub enum FlockCommand {
         /// Optional server Goosefile loaded by the coordinator
         #[arg(short = 'w', long, value_name = "PATH_OR_URI")]
         workspace: Option<String>,
+        /// Watch the workspace file for changes and automatically reload
+        #[arg(long)]
+        watch: bool,
         /// Output format (table or json)
         #[arg(long, value_enum)]
         format: Option<FlockOutputFormat>,
@@ -557,6 +565,8 @@ pub enum FlockCommand {
         state_dir: PathBuf,
         #[arg(long)]
         workspace: Option<String>,
+        #[arg(long)]
+        watch: bool,
     },
 }
 
@@ -1067,6 +1077,9 @@ pub struct UiArgs {
     /// Start the local workbench in read-only mode (env: GOOSE_READ_ONLY)
     #[arg(long)]
     pub read_only: bool,
+    /// Watch the workspace file for changes and automatically reload
+    #[arg(long)]
+    pub watch: bool,
     #[command(flatten)]
     pub files: ConfigFiles,
 }
@@ -1093,6 +1106,9 @@ pub struct ServeArgs {
     /// Select a named workspace profile overlay (env: GOOSE_PROFILE).
     #[arg(help_heading = "Workspace & Data", long, value_name = "NAME")]
     pub profile: Option<String>,
+    /// Watch the workspace and configuration files for changes and automatically reload.
+    #[arg(help_heading = "Workspace & Data", long)]
+    pub watch: bool,
 
     /// Optional local warehouse directory, `:memory:`, or remote catalog URI
     /// to auto-discover on startup and use as the default `CREATE TABLE` location (env:

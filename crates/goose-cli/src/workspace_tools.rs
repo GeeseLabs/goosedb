@@ -69,6 +69,31 @@ pub enum Tools {
     },
     /// Print the JSON schema
     Schema,
+    /// Trigger a live configuration reload on a running coordinator
+    Reload {
+        /// Coordinator HTTP(S) URL or flock://<name> target (env: GOOSE_CONNECT)
+        #[arg(long = "url", visible_alias = "connect", value_name = "URL")]
+        url: Option<String>,
+        /// Bearer token for coordinator authentication (env: GOOSE_TOKEN)
+        #[arg(
+            long,
+            value_name = "TOKEN",
+            conflicts_with = "token_file",
+            allow_hyphen_values = true
+        )]
+        token: Option<String>,
+        /// Path to file containing bearer token (env: GOOSE_TOKEN_FILE)
+        #[arg(long, value_name = "PATH", conflicts_with = "token")]
+        token_file: Option<PathBuf>,
+        /// Output format (text or json)
+        #[arg(long, value_enum, default_value = "text")]
+        format: Format,
+        /// Emit structured JSON output for automation and coding agents
+        #[arg(long)]
+        agent: bool,
+        #[command(flatten)]
+        files: crate::cli::ConfigFiles,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -97,7 +122,7 @@ enum Posture {
     Remote,
 }
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum Format {
+pub enum Format {
     Text,
     Json,
 }
@@ -274,8 +299,114 @@ fn export(
     Ok(format!("Saved {}", path.display()))
 }
 
+fn reload_remote(
+    url: Option<&str>,
+    token: Option<&str>,
+    token_file: Option<&Path>,
+    format: Format,
+    agent: bool,
+    files: &crate::cli::ConfigFiles,
+) -> exn::Result<String, CliError> {
+    let explicit_credential = token.is_some()
+        || token_file.is_some()
+        || crate::config::non_empty_env("GOOSE_TOKEN").is_some()
+        || crate::config::non_empty_env("GOOSE_TOKEN_FILE").is_some();
+
+    let env_connect = crate::config::non_empty_env("GOOSE_CONNECT");
+    let target_hint = url.or(env_connect.as_deref());
+    let remote = if let Some(flock_name) = target_hint.and_then(|u| u.strip_prefix("flock://"))
+        && !explicit_credential
+    {
+        let (endpoint, admin_token_file) = crate::flock::lookup_live_admin(flock_name)
+            .ok_or_else(|| crate::flock::not_running(flock_name))?;
+        let admin_token = crate::config::read_token(&admin_token_file)?;
+        crate::client::Remote::from_target(&crate::config::CoordinatorTarget {
+            endpoint,
+            token: Some(admin_token),
+        })?
+    } else {
+        let opts = crate::cli::SqlOptions {
+            remote: crate::cli::ConnectionArgs {
+                files: crate::cli::ConfigFiles {
+                    config: files.config.clone(),
+                    no_config: files.no_config,
+                },
+                connect: url.map(str::to_owned),
+                token: token.map(str::to_owned),
+                token_file: token_file.map(Path::to_path_buf),
+            },
+            ..Default::default()
+        };
+        let client = crate::config::client::ClientSettings::resolve(&opts, false, false)?;
+        let target = client.target()?.ok_or_else(|| {
+            CliError::invalid_arg(
+                "workspace reload requires a coordinator URL. Pass --url <URL> (or --connect <URL>) or configure [client].connect.",
+            )
+        })?;
+        crate::client::Remote::from_target(&target)?
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::internal(e.to_string()))?;
+    let payload = runtime.block_on(remote.call(
+        reqwest::Method::POST,
+        "/api/v1/cluster/reload",
+        Some(&json!({})),
+    ))?;
+
+    if agent || matches!(format, Format::Json) {
+        return Ok(payload.to_string());
+    }
+
+    let mounts = payload["mounts"].as_u64().unwrap_or(0);
+    let static_tokens = payload["static_tokens"].as_u64().unwrap_or(0);
+    let cluster_tokens = payload["cluster_tokens"].as_u64().unwrap_or(0);
+    let mut lines = vec![format!(
+        "Reloaded coordinator configuration (mounts: {mounts}, static_tokens: {static_tokens}, cluster_tokens: {cluster_tokens})"
+    )];
+    let restart_fields: Vec<&str> = payload["restart_required_fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let warnings: Vec<&str> = payload["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    if !restart_fields.is_empty() {
+        lines.push(format!(
+            "Restart required for startup-only fields: {}",
+            restart_fields.join(", ")
+        ));
+    }
+    for warning in warnings {
+        lines.push(format!("Warning: {warning}"));
+    }
+    Ok(lines.join("\n"))
+}
+
 fn execute(args: &Tools) -> exn::Result<String, CliError> {
     match args {
+        Tools::Reload {
+            url,
+            token,
+            token_file,
+            format,
+            agent,
+            files,
+        } => reload_remote(
+            url.as_deref(),
+            token.as_deref(),
+            token_file.as_deref(),
+            *format,
+            *agent,
+            files,
+        ),
         Tools::Init { file } => {
             crate::workspace::init(file)?;
             Ok(format!("Created {}", file.display()))
@@ -381,6 +512,20 @@ pub fn run(args: &Tools) -> i32 {
                 (
                     json!({"file":opts.explicit_file(),"valid":false,"diagnostics":[{"message":e.message}]})
                         .to_string(),
+                    1,
+                )
+            } else if let Tools::Reload { format, agent, .. } = args
+                && (*agent || matches!(format, Format::Json))
+            {
+                (
+                    json!({
+                        "reloaded": false,
+                        "error": {
+                            "code": e.code.as_str(),
+                            "message": e.message,
+                        }
+                    })
+                    .to_string(),
                     1,
                 )
             } else {

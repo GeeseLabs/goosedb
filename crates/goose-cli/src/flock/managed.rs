@@ -221,6 +221,13 @@ pub(crate) fn lookup_live(name: &str) -> Option<(String, PathBuf)> {
     Some((record.endpoint, record.reader_token_file))
 }
 
+/// Look up a running local managed Flock's admin credential for management commands such as
+/// `goose workspace reload`.
+pub(crate) fn lookup_live_admin(name: &str) -> Option<(String, PathBuf)> {
+    let record = read_live_record(name)?;
+    Some((record.endpoint, record.admin_token_file))
+}
+
 fn wants_json(format: Option<FlockOutputFormat>) -> bool {
     matches!(format, Some(FlockOutputFormat::Json))
 }
@@ -248,6 +255,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             workers,
             idle_exit,
             workspace,
+            watch,
             format,
         } => {
             start_flock(StartFlockArgs {
@@ -258,6 +266,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 workers,
                 idle_secs: idle_exit.as_secs(),
                 workspace,
+                watch,
                 json: wants_json(format),
             })
             .await
@@ -274,6 +283,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             idle_exit,
             state_dir,
             workspace,
+            watch,
         } => {
             serve_internal(ServeFlockArgs {
                 name,
@@ -284,6 +294,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 idle_secs: idle_exit,
                 state_dir,
                 workspace,
+                watch,
             })
             .await
         }
@@ -298,6 +309,7 @@ struct StartFlockArgs {
     workers: usize,
     idle_secs: u64,
     workspace: Option<String>,
+    watch: bool,
     json: bool,
 }
 
@@ -310,6 +322,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
         workers,
         idle_secs,
         workspace,
+        watch,
         json,
     } = args;
     validate_name(&name)?;
@@ -350,6 +363,9 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
     }
     if let Some(ws) = workspace {
         cmd.args(["--workspace", &ws]);
+    }
+    if watch {
+        cmd.arg("--watch");
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -618,6 +634,7 @@ struct ServeFlockArgs {
     idle_secs: u64,
     state_dir: PathBuf,
     workspace: Option<String>,
+    watch: bool,
 }
 
 async fn serve_internal(args: ServeFlockArgs) -> exn::Result<(), CliError> {
@@ -649,6 +666,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         idle_secs,
         state_dir,
         workspace: workspace_path,
+        watch: watch_enabled,
     } = args;
     let state_dir = state_dir.as_path();
     let limits = NodeLimits {
@@ -657,6 +675,22 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     };
     let workspace =
         crate::workspace::load(workspace_path.as_deref(), WorkspacePosture::TrustedHost).await?;
+    let startup_cell_rows = workspace
+        .limits
+        .max_cell_input_rows
+        .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS);
+    let startup_cell_bytes = workspace
+        .limits
+        .max_cell_input_bytes
+        .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES);
+    let local_workspace_path = workspace_path
+        .as_deref()
+        .filter(|raw| !goose_io::is_remote_uri(raw))
+        .map(|raw| goose_io::local_path_from_location(raw).map_err(CliError::from_io))
+        .transpose()?;
+    #[cfg(unix)]
+    let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|error| CliError::internal(format!("Cannot register reload signal: {error}")))?;
     let reader = generate_dev_token().map_err(CliError::from_io)?;
     let admin = generate_dev_token().map_err(CliError::from_io)?;
     let secret = generate_dev_token().map_err(CliError::from_io)?;
@@ -699,6 +733,8 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
             cluster_auth: goose_control::BearerToken::new(secret.clone())
                 .map_err(CliError::from_control)?
                 .into(),
+            max_input_rows: startup_cell_rows,
+            max_input_bytes: startup_cell_bytes,
             job_store_tier: goose_control::JobStoreTier::Scratch,
             scratch_dir: Some(scratch_dir),
             ..Default::default()
@@ -706,6 +742,118 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     )
     .map_err(CliError::from_control)?;
     crate::serve::reload_workspace_blocking(control.clone(), None, workspace).await?;
+
+    let mut control = control;
+    if let Some(ref path) = local_workspace_path {
+        control = control.with_workspace_file(path.clone(), None);
+    }
+    let flock_validator_rows = startup_cell_rows;
+    let flock_validator_bytes = startup_cell_bytes;
+    control = control.with_workspace_validator(Arc::new(move |candidate_text, path_opt| {
+        let spec = if let Some(path) = path_opt {
+            let _ctx = goose_ir::GlobalContext::builder_from_host()
+                .host_file(path, candidate_text)
+                .build()
+                .enter();
+            goose_io::workspace::load_from_path(path, None, WorkspacePosture::TrustedHost)
+                .map(|loaded| loaded.spec)
+                .map_err(|e| {
+                    goose_control::ControlError::invalid_request(goose_io::redact_uri_in_text(
+                        &e.message,
+                    ))
+                })?
+        } else {
+            crate::workspace::parse_text(candidate_text, WorkspacePosture::TrustedHost).map_err(
+                |e| {
+                    goose_control::ControlError::invalid_request(goose_io::redact_uri_in_text(
+                        &e.message,
+                    ))
+                },
+            )?
+        };
+        let mut restart_required_fields = Vec::new();
+        if spec
+            .limits
+            .max_cell_input_rows
+            .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS)
+            != flock_validator_rows
+        {
+            restart_required_fields.push("limits.max_cell_input_rows".into());
+        }
+        if spec
+            .limits
+            .max_cell_input_bytes
+            .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES)
+            != flock_validator_bytes
+        {
+            restart_required_fields.push("limits.max_cell_input".into());
+        }
+        let warnings = crate::serve::format_restart_warning(&restart_required_fields)
+            .into_iter()
+            .collect();
+        Ok(goose_control::WorkspaceCandidateCheck {
+            spec: Some(spec),
+            memory_limit: None,
+            restart_required_fields,
+            warnings,
+        })
+    }));
+    let reload_target = control.clone();
+    let reload_ws_path = workspace_path.clone();
+    let reload_rt = tokio::runtime::Handle::current();
+    let control = control.with_reloader(Arc::new(move || {
+        let spec = reload_rt
+            .block_on(crate::workspace::load(
+                reload_ws_path.as_deref(),
+                WorkspacePosture::TrustedHost,
+            ))
+            .map_err(|error| {
+                let detail = goose_io::redact_uri_in_text(&error.message);
+                log::warn!(
+                    "Flock configuration reload rejected ({}): {detail}",
+                    error.code
+                );
+                goose_control::ControlError::invalid_request(format!(
+                    "Cannot reload Flock configuration: {detail}"
+                ))
+            })?;
+        let mut restart_required_fields = Vec::new();
+        if spec
+            .limits
+            .max_cell_input_rows
+            .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS)
+            != startup_cell_rows
+        {
+            restart_required_fields.push("limits.max_cell_input_rows".into());
+        }
+        if spec
+            .limits
+            .max_cell_input_bytes
+            .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES)
+            != startup_cell_bytes
+        {
+            restart_required_fields.push("limits.max_cell_input".into());
+        }
+        reload_target
+            .reload_workspace_with_summary(None, Some(&spec))
+            .map(|mut summary| {
+                summary.restart_required_fields = restart_required_fields;
+                if let Some(warning) =
+                    crate::serve::format_restart_warning(&summary.restart_required_fields)
+                {
+                    summary.warnings.push(warning);
+                }
+                summary
+            })
+            .map_err(|error| {
+                let detail = goose_io::redact_uri_in_text(&error.message);
+                log::warn!("Flock reload rejected ({}): {detail}", error.code);
+                goose_control::ControlError::invalid_request(format!(
+                    "Flock reload rejected: {detail}"
+                ))
+                .into()
+            })
+    }));
 
     let server = HttpControlServer::bind("127.0.0.1:0", control.clone())
         .await
@@ -738,6 +886,20 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     let (shutdown, guard) = asyncband::shutdown::new();
     let watch = guard.watch();
     let server_task = tokio::spawn(server.serve(watch));
+    let reload_task = crate::serve::spawn_reloader_task(
+        control.clone(),
+        #[cfg(unix)]
+        hup,
+        crate::serve::ReloadWatchSpec {
+            enabled: watch_enabled,
+            source: local_workspace_path.map(|p| {
+                Arc::new(goose_control::LocalWorkspaceSource::new(p))
+                    as Arc<dyn goose_control::WorkspaceSource>
+            }),
+            extra_paths: Vec::new(),
+        },
+        guard.watch(),
+    );
 
     let record = FlockRecord {
         generation: generation.to_owned(),
@@ -761,7 +923,6 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     )?;
     fs::rename(&tmp_state, &state_path).map_err(CliError::from_output)?;
 
-    crate::platform::ignore_hangup();
     crate::execution_log::startup(
         "flock",
         None,
@@ -801,6 +962,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     crate::serve::drain_coordinator(&control, DRAIN_TIMEOUT).await;
 
     shutdown.request_shutdown();
+    let _ = reload_task.await;
     server_task
         .await
         .map_err(|e| CliError::internal(format!("Local Flock server failed: {e}")))?
