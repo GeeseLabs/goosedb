@@ -136,6 +136,34 @@ fn resolve_aws_region() -> Option<String> {
         .or_else(|| host.non_empty_env("AWS_DEFAULT_REGION"))
 }
 
+/// Best-effort region lookup from environment variables or shared AWS config files.
+///
+/// Missing or empty profile files return `None` so dynamic workload chains (for example
+/// EC2 IMDSv2 or ECS container roles) can proceed without static shared credentials.
+pub(crate) fn resolve_aws_region_for_profile(profile: Option<&str>) -> Option<String> {
+    if let Some(region) = resolve_aws_region() {
+        return Some(region);
+    }
+    let host = goose_ir::GlobalContext::current();
+    let ctx = host::profile_context(&host);
+    let mut loader = SharedConfig::new();
+    if let Some(name) = profile {
+        loader = loader.with_profile(name);
+    }
+    crate::object_store::run_io(async move {
+        let ctx = profile_inputs(
+            &ctx,
+            ProfileLookup::Legacy {
+                include_credentials: false,
+            },
+        )
+        .await?;
+        loader.load(&ctx).await
+    })
+    .ok()
+    .and_then(|selected| selected.region().map(str::to_owned))
+}
+
 fn environment_identity(
     host: &goose_ir::GlobalContext,
 ) -> exn::Result<Option<AwsCredentials>, IoError> {

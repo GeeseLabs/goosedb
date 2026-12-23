@@ -544,3 +544,124 @@ async fn join_all_concurrent_lookup_and_signing_does_not_self_deadlock() {
         "unexpected goose-io thread growth: before={before}, after={after}"
     );
 }
+
+#[tokio::test]
+async fn aws_chain_compiles_dynamic_workload_with_imds_and_respects_isolation() {
+    use goose_io::test_utils::secrets::SecretSpecTestExt;
+    use goose_io::workspace::AuthSpec;
+    use goose_io::workspace::TrustPosture;
+    use goose_io::workspace::compile_auth;
+    use goose_ir::ErrorCode;
+
+    let auth = AuthSpec::AwsChain {
+        profile: None,
+        region: Some("us-west-2".into()),
+        endpoint: None,
+        scope: Some("s3://lake/".into()),
+    };
+
+    // Untrusted posture still fails closed before building any workload secret.
+    let denied = compile_auth("ec2", &auth, &TrustPosture::RemoteUntrusted).unwrap_err();
+    assert_eq!(denied.code, ErrorCode::AccessDenied);
+
+    // Hermetic host without static env or ~/.aws/credentials still compiles aws_chain
+    // into a dynamic workload secret that includes EC2 IMDSv2 and WebIdentity/Container.
+    let isolated = goose_ir::GlobalContext::isolated().build();
+    let _guard = isolated.enter();
+    let secret = compile_auth("ec2", &auth, &TrustPosture::TrustedHost)
+        .unwrap()
+        .expect("aws_chain produces an s3 workload secret");
+    let chain = secret
+        .aws_workload_chain()
+        .expect("aws_chain must attach a dynamic workload chain");
+    assert_eq!(
+        chain.sources,
+        vec![
+            Source::Env,
+            Source::WebIdentity,
+            Source::Profile,
+            Source::Container,
+            Source::Imds,
+        ]
+    );
+    assert_eq!(chain.region, "us-west-2");
+    assert!(chain.regional_sts);
+    assert_eq!(chain.refresh_before_ms, 300_000);
+
+    // Under GlobalContext::isolated(), IMDS network probes stay disabled so tests fail
+    // immediately without touching 169.254.169.254.
+    let err = secret.storage_credentials("s3://lake/table").unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthRequired);
+
+    // Running the compiled chain with no static env/profile/container falls through to
+    // EC2 IMDSv2 and resolves temporary instance-profile credentials cleanly.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mock = Mock(calls.clone());
+    let empty_env_ctx = Context::new()
+        .with_env(StaticEnv {
+            home_dir: None,
+            envs: Default::default(),
+        })
+        .with_file_read(mock.clone())
+        .with_http_send(mock);
+    let imds_resolver = Resolver::new(
+        chain.clone(),
+        Contexts {
+            sts: empty_env_ctx.clone(),
+            container: empty_env_ctx.clone(),
+            aliyun_ecs: empty_env_ctx.clone(),
+            imds: empty_env_ctx,
+        },
+        goose_ir::GlobalContext::isolated().build(),
+    );
+    let lease = imds_resolver.get().await.unwrap();
+    assert_eq!(lease.value.access_key_id, "node-id");
+    assert_eq!(lease.value.session_token.as_deref(), Some("session"));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Static environment credentials and region still work end-to-end with zero IMDS calls.
+    drop(_guard);
+    let env_host = goose_ir::GlobalContext::isolated()
+        .env("AWS_ACCESS_KEY_ID", "env-ak")
+        .env("AWS_SECRET_ACCESS_KEY", "env-sk")
+        .env("AWS_REGION", "eu-central-1")
+        .build();
+    let _env_guard = env_host.enter();
+    let env_auth = AuthSpec::AwsChain {
+        profile: None,
+        region: None,
+        endpoint: None,
+        scope: Some("s3://lake/".into()),
+    };
+    let env_secret = compile_auth("env_chain", &env_auth, &TrustPosture::TrustedHost)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        env_secret.aws_workload_chain().unwrap().region,
+        "eu-central-1"
+    );
+    let creds = env_secret.storage_credentials("s3://lake/table").unwrap();
+    let grant = creds.for_location_now("s3://lake/table").unwrap();
+    assert_eq!(grant.config["s3.access-key-id"], "env-ak");
+    assert_eq!(grant.config["s3.region"], "eu-central-1");
+
+    // Profile region from ~/.aws/config is picked up even when no static keys exist in the file.
+    drop(_env_guard);
+    let profile_host = goose_ir::GlobalContext::isolated()
+        .env("AWS_CONFIG_FILE", "/aws/config")
+        .host_file("/aws/config", "[profile ops]\nregion = ap-northeast-1\n")
+        .build();
+    let _profile_guard = profile_host.enter();
+    let profile_auth = AuthSpec::AwsChain {
+        profile: Some("ops".into()),
+        region: None,
+        endpoint: None,
+        scope: None,
+    };
+    let profile_secret = compile_auth("ops_chain", &profile_auth, &TrustPosture::TrustedHost)
+        .unwrap()
+        .unwrap();
+    let profile_chain = profile_secret.aws_workload_chain().unwrap();
+    assert_eq!(profile_chain.region, "ap-northeast-1");
+    assert_eq!(profile_chain.profile.as_deref(), Some("ops"));
+}

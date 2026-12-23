@@ -660,21 +660,12 @@ impl OpenDalObjectStore {
                     .disable_ec2_metadata();
                 // A scoped secret always wins and is never merged with the environment.
                 let scoped = match (prop(&["s3.access-key-id"]), prop(&["s3.secret-access-key"])) {
-                    (Some(id), Some(secret)) => Some((
-                        id,
-                        secret,
-                        prop(&["s3.session-token"]),
-                        prop(&["s3.region", "client.region"]),
-                    )),
+                    (Some(id), Some(secret)) => Some((id, secret, prop(&["s3.session-token"]))),
                     (None, None) if prop(&["s3.session-token"]).is_none() => None,
                     _ => exn::bail!(IoError::auth_required("Incomplete scoped S3 credentials")),
                 };
-                builder = builder.region(
-                    scoped
-                        .as_ref()
-                        .and_then(|(_, _, _, region)| *region)
-                        .unwrap_or("us-east-1"),
-                );
+                builder =
+                    builder.region(prop(&["s3.region", "client.region"]).unwrap_or("us-east-1"));
                 let endpoint = prop(&["s3.endpoint"]);
                 if let Some(endpoint) = endpoint {
                     endpoint_policy.validate_http_url(endpoint)?;
@@ -687,7 +678,7 @@ impl OpenDalObjectStore {
                     builder = builder.enable_virtual_host_style();
                 }
                 match scoped {
-                    Some((id, secret, token, _)) => {
+                    Some((id, secret, token)) => {
                         builder = builder.access_key_id(id).secret_access_key(secret);
                         if let Some(token) = token {
                             builder = builder.session_token(token);

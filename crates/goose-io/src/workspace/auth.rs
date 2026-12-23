@@ -97,14 +97,13 @@ pub fn compile_auth(
             if *posture != TrustPosture::TrustedHost {
                 exn::bail!(IoError::access_denied("AWS credentials require trust"));
             }
-            let identity = crate::aws_credentials::resolve_aws_credentials(profile.as_deref())?;
-            put("region", &region.clone().or(identity.region));
-            put("endpoint", endpoint);
-            put("scope", scope);
-            put("session_token", &identity.session_token);
-            props.insert("key_id", identity.access_key_id);
-            props.insert("secret", identity.secret_access_key);
-            "s3"
+            return Ok(Some(SecretSpec::aws_chain(
+                name,
+                profile.clone(),
+                region.clone(),
+                endpoint.clone(),
+                scope.clone(),
+            )?));
         }
         AuthSpec::Gcs {
             credential_file,

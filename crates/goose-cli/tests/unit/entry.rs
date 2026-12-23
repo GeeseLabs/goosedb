@@ -1063,3 +1063,108 @@ fn serve_job_storage_resolves_cli_env_and_toml() {
     assert_eq!(cli.job_store_tier, Memory);
     assert_eq!(cli.state_uri.as_deref(), Some("s3://bucket/cli"));
 }
+
+#[test]
+fn resolve_worker_id_uses_os_hostname_when_env_missing_and_avoids_collisions() {
+    let pid = std::process::id();
+
+    let host = goose_ir::GlobalContext::isolated().build();
+    let _guard = host.enter();
+
+    // Explicit --id is returned verbatim.
+    assert_eq!(
+        api::worker::resolve_worker_id(Some("custom-worker-1")),
+        "custom-worker-1"
+    );
+
+    // When HOSTNAME env is absent (e.g. under systemd), fall back to the OS hostname plus
+    // pid and random hex suffix so homogeneous nodes with matching PIDs cannot collide.
+    let from_os = api::worker::resolve_worker_id_with(None, Some("ip-10-0-1-42\n"));
+    let prefix = format!("ip-10-0-1-42-{pid}-");
+    assert!(
+        from_os.starts_with(&prefix),
+        "unexpected worker id: {from_os}"
+    );
+    assert_eq!(from_os.len(), prefix.len() + 8);
+
+    // Real OS hostname resolution (without HOSTNAME env) never falls back to bare `worker-<pid>`.
+    let live_os = api::worker::resolve_worker_id(None);
+    assert_ne!(live_os, format!("worker-{pid}"));
+    #[cfg(unix)]
+    assert!(
+        !live_os.starts_with(&format!("worker-{pid}-")),
+        "expected OS hostname prefix on Unix, got: {live_os}"
+    );
+
+    // Even if both HOSTNAME and OS hostname are unavailable, include a random suffix and
+    // produce distinct IDs across calls.
+    let fallback_a = api::worker::resolve_worker_id_with(None, Some("   "));
+    let fallback_b = api::worker::resolve_worker_id_with(None, None);
+    let fallback_prefix = format!("worker-{pid}-");
+    assert!(fallback_a.starts_with(&fallback_prefix), "{fallback_a}");
+    assert!(fallback_b.starts_with(&fallback_prefix), "{fallback_b}");
+    assert_ne!(fallback_a, fallback_b);
+
+    // Explicit HOSTNAME env takes precedence over OS hostname while keeping the unique suffix.
+    drop(_guard);
+    let with_env = goose_ir::GlobalContext::isolated()
+        .env("HOSTNAME", "ec2-node-7")
+        .build();
+    let _env_guard = with_env.enter();
+    let from_env = api::worker::resolve_worker_id_with(None, Some("ignored-os-host"));
+    assert!(
+        from_env.starts_with(&format!("ec2-node-7-{pid}-")),
+        "unexpected env worker id: {from_env}"
+    );
+    drop(_env_guard);
+
+    // Hostnames with spaces, apostrophes, slashes, or Unicode are sanitized to the coordinator's
+    // [A-Za-z0-9._-] character set, falling back to os_host then "worker" when empty.
+    let is_valid_worker_id = |id: &str| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let isolated = goose_ir::GlobalContext::isolated().build();
+    let _iso_guard = isolated.enter();
+    let mac = api::worker::resolve_worker_id_with(None, Some("Alice's MacBook Pro.local"));
+    assert!(is_valid_worker_id(&mac), "invalid worker id: {mac}");
+    assert!(
+        mac.starts_with(&format!("Alice-s-MacBook-Pro.local-{pid}-")),
+        "{mac}"
+    );
+
+    let slashed = api::worker::resolve_worker_id_with(None, Some("..prod/node 01--"));
+    assert!(is_valid_worker_id(&slashed), "invalid worker id: {slashed}");
+    assert!(
+        slashed.starts_with(&format!("prod-node-01-{pid}-")),
+        "{slashed}"
+    );
+
+    let unicode_only = api::worker::resolve_worker_id_with(None, Some("主机名/!!!"));
+    assert!(
+        is_valid_worker_id(&unicode_only),
+        "invalid worker id: {unicode_only}"
+    );
+    assert!(
+        unicode_only.starts_with(&format!("worker-{pid}-")),
+        "{unicode_only}"
+    );
+    drop(_iso_guard);
+
+    // Invalid-only HOSTNAME env falls back to sanitized os_host instead of failing registration.
+    let bad_env = goose_ir::GlobalContext::isolated()
+        .env("HOSTNAME", "主机名///")
+        .build();
+    let _bad_env_guard = bad_env.enter();
+    let recovered = api::worker::resolve_worker_id_with(None, Some("ec2-fallback.internal"));
+    assert!(
+        is_valid_worker_id(&recovered),
+        "invalid worker id: {recovered}"
+    );
+    assert!(
+        recovered.starts_with(&format!("ec2-fallback.internal-{pid}-")),
+        "{recovered}"
+    );
+}

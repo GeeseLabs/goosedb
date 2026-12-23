@@ -215,10 +215,21 @@ impl fmt::Debug for HostEnv {
 
 impl Env for HostEnv {
     fn var(&self, key: &str) -> Option<String> {
-        self.keys
-            .contains(&key)
-            .then(|| self.host.non_empty_env(key))
-            .flatten()
+        if !self.keys.contains(&key) {
+            return None;
+        }
+        if let Some(value) = self.host.non_empty_env(key) {
+            return Some(value);
+        }
+        if self.host.is_isolated()
+            && matches!(
+                key,
+                "AWS_EC2_METADATA_DISABLED" | "ALIBABA_CLOUD_ECS_METADATA_DISABLED"
+            )
+        {
+            return Some("true".to_owned());
+        }
+        None
     }
     fn vars(&self) -> std::collections::HashMap<String, String> {
         self.keys
@@ -298,7 +309,7 @@ pub(super) fn context(
     let builder = if matches!(target, Target::Sts) {
         crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback.configure_client(builder)
     } else {
-        builder.no_proxy()
+        builder.no_proxy().connect_timeout(Duration::from_secs(2))
     };
     let client = builder
         .redirect(reqwest::redirect::Policy::none())
