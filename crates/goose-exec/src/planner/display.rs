@@ -170,7 +170,12 @@ impl PhysicalPlan {
                     BuildSide::Left(LeftBuild::Membership { .. }) => "left (membership filter)",
                     BuildSide::Left(LeftBuild::Witness(_)) => "left (witness)",
                 };
-                ExplainNode::new("HashJoinExec")
+                let operator = if self.range_spec().is_some() {
+                    "RangeJoinExec"
+                } else {
+                    "HashJoinExec"
+                };
+                ExplainNode::new(operator)
                     .attr("join_type", join_type)
                     .attr("on", format!("[{}]", ons.join(", ")))
                     .optional("filter", filter.as_ref())

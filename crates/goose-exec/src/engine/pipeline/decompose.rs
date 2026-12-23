@@ -53,6 +53,39 @@ pub fn decompose_pipeline<'plan>(
     decompose_for_sink(plan, ctx, runtime_filters, None, false)
 }
 
+// Keep the spillable sweep for builds without a reliable in-memory bound.
+fn use_external_sweep(plan: &PhysicalPlan, ctx: &ExecutionContext<'_>) -> bool {
+    if plan.ie_join_plan().is_none() {
+        return false;
+    }
+    if plan.range_spec().is_none() {
+        return true;
+    }
+    let Some(pool) = ctx
+        .memory_pool
+        .as_ref()
+        .filter(|p| p.is_bounded() && ctx.spill_runtime.is_some())
+    else {
+        return false;
+    };
+    let PhysicalPlan::HashJoin { right, .. } = plan else {
+        unreachable!()
+    };
+    let schema = right.schema_ref();
+    // Allow one input copy during compaction and leave half the pool for the probe.
+    let width = schema
+        .nominal_row_bytes()
+        .saturating_add(size_of::<[u32; 2]>());
+    !plan_is_simple_single_stage(right)
+        || schema
+            .fields
+            .iter()
+            .any(|f| f.data_type.is_variable_width())
+        || plan_base_rows(right, ctx.catalog).is_none_or(|rows| {
+            rows.saturating_mul(width as u64) > (pool.available_bytes() / 4) as u64
+        })
+}
+
 pub(super) fn decompose_for_sink<'plan>(
     plan: &'plan PhysicalPlan,
     ctx: &ExecutionContext<'_>,
@@ -171,7 +204,7 @@ pub(super) fn decompose_for_sink<'plan>(
                     && plan.merge_join_delivered_ordering().is_some();
                 if runtime_filters.is_empty()
                     && !crossed_mark
-                    && (plan.ie_join_plan().is_some()
+                    && (use_external_sweep(plan, ctx)
                         || super::source::should_use_merge_join(plan, ctx, downstream_needs_order))
                 {
                     break;

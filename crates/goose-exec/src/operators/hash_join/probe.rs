@@ -500,6 +500,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
                 p_idxs,
             ));
         }
+        let _output_charge = self.table.charge_range_batch(&batch)?;
         self.table.metrics.add_rows_out(batch.active_rows() as u64);
         self.table.metrics.add_batches_out(1);
         p_idxs.clear();
@@ -546,14 +547,14 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
             };
         }
         match self.table.join_type {
-            JoinType::Inner => emit_as!(Inner),
+            JoinType::Inner | JoinType::Cross => emit_as!(Inner),
             JoinType::Left => emit_as!(Left),
             JoinType::Right => emit_as!(Right),
             JoinType::Full => emit_as!(Full),
             JoinType::LeftSemi => emit_as!(LeftSemi),
             JoinType::LeftAnti => emit_as!(LeftAnti),
             JoinType::RightSemi => self.mark_build_rows(keys),
-            _ => unreachable!("cross and subquery joins have dedicated probes"),
+            _ => unreachable!("subquery joins have dedicated probes"),
         }
     }
 
@@ -1148,6 +1149,34 @@ impl HashJoinTable {
             return Ok(());
         }
 
+        if let Some(range) = &self.range {
+            let cap = spec.batch_size.max(1);
+            let mut charge = MemoryReservation::new(self.probe_pool.clone(), "RangeJoin probe");
+            charge.try_grow(cap.saturating_mul(size_of::<[u32; 2]>()))?;
+            let mut p = Vec::with_capacity(cap);
+            let mut b = Vec::with_capacity(cap);
+            let rows = range.matches(probe_batch, &self.build_batch, stop);
+            if range.has_residual() {
+                charge.try_grow(
+                    cap.saturating_mul(size_of::<[u32; 2]>())
+                        .saturating_add(probe_batch.num_rows),
+                )?;
+                return self.probe_candidates(
+                    probe_batch,
+                    &rows,
+                    spec,
+                    (&mut p, &mut b),
+                    t0,
+                    emit_batch,
+                );
+            }
+            let mut emitter = ProbeEmitter::new(self, probe_batch, spec, emit_batch);
+            emitter.probe_matches(&rows, &mut p, &mut b)?;
+            emitter.flush(&mut p, &mut b, false)?;
+            emitter.finish_wall(t0);
+            return Ok(());
+        }
+
         if self.join_type == JoinType::Cross
             || (self.join_type == JoinType::Inner && spec.probe_keys.is_empty())
         {
@@ -1159,16 +1188,8 @@ impl HashJoinTable {
             return self.probe_empty_build(probe_batch, spec, scratch, t0, emit_batch);
         };
 
-        if let Some(flt) = spec.residual_filter {
-            return self.probe_with_residual(
-                probe_batch,
-                index,
-                flt,
-                spec,
-                scratch,
-                t0,
-                emit_batch,
-            );
+        if spec.residual_filter.is_some() {
+            return self.probe_with_residual(probe_batch, index, spec, scratch, t0, emit_batch);
         }
 
         self.probe_equijoin(probe_batch, index, active_in, spec, scratch, t0, emit_batch)
@@ -1577,15 +1598,10 @@ impl HashJoinTable {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Streams candidate pairs in bounded chunks to evaluate residual predicates"
-    )]
     fn probe_with_residual(
         &self,
         probe_batch: &RowVector,
         index: &Lookup,
-        flt: &Expr,
         spec: &ProbeSpec<'_>,
         scratch: &mut JoinProbeScratch,
         t0: Instant,
@@ -1602,17 +1618,49 @@ impl HashJoinTable {
             (&mut scratch.probe_hashes, &mut scratch.packed_wide),
         );
 
+        self.probe_candidates(
+            &compact_probe,
+            &LookupRows {
+                probe: &probe,
+                dictionary: None,
+            },
+            spec,
+            (
+                &mut scratch.out_probe_indices,
+                &mut scratch.out_build_indices,
+            ),
+            t0,
+            emit_batch,
+        )
+    }
+
+    fn probe_candidates(
+        &self,
+        compact_probe: &RowVector,
+        probe: &impl MatchRows,
+        spec: &ProbeSpec<'_>,
+        (out_p, out_b): (&mut Vec<u32>, &mut Vec<u32>),
+        t0: Instant,
+        emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<(), ExecError> {
+        let flt = spec.residual_filter.expect("candidate filter");
+        let probe_rows = compact_probe.num_rows;
         let chunk_limit = spec.batch_size.max(1);
         let (candidate_schema, inputs) =
             residual_inputs(flt, &compact_probe.schema, &self.build_batch.schema);
         let candidate_schema = Arc::new(candidate_schema);
-        let mut cand_p = Vec::with_capacity(chunk_limit.min(probe_rows.saturating_mul(2).max(16)));
+        let capacity = if self.range.is_some() {
+            chunk_limit
+        } else {
+            chunk_limit.min(probe_rows.saturating_mul(2).max(16))
+        };
+        let mut cand_p = Vec::with_capacity(capacity);
         let mut cand_b = Vec::with_capacity(cand_p.capacity());
         let mut matched_probe = vec![false; probe_rows];
-        scratch.out_probe_indices.clear();
-        scratch.out_build_indices.clear();
+        out_p.clear();
+        out_b.clear();
 
-        let mut emitter = ProbeEmitter::new(self, &compact_probe, spec, emit_batch);
+        let mut emitter = ProbeEmitter::new(self, compact_probe, spec, emit_batch);
         let cand_assemble = AssembleSpec {
             probe_is_identity: false,
             build_schema: &self.build_batch.schema,
@@ -1633,7 +1681,8 @@ impl HashJoinTable {
                 return Ok(());
             }
             let cand_batch =
-                assemble_join_batch(&compact_probe, self.build_payload(), cp, cb, &cand_assemble)?;
+                assemble_join_batch(compact_probe, self.build_payload(), cp, cb, &cand_assemble)?;
+            let _candidate_charge = self.charge_range_batch(&cand_batch)?;
             let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
             for i in sel.iter_selected() {
                 let p_row = cp[i];
@@ -1644,7 +1693,7 @@ impl HashJoinTable {
                     JoinType::LeftMark | JoinType::LeftMarkIn | JoinType::Single => {
                         unreachable!("subquery join uses its own probe")
                     }
-                    JoinType::Inner | JoinType::Left => {
+                    JoinType::Inner | JoinType::Left | JoinType::Cross => {
                         out_p.push(p_row);
                         out_b.push(b_row);
                     }
@@ -1665,7 +1714,7 @@ impl HashJoinTable {
                     JoinType::RightSemi => {
                         self.mark_right_semi_row(b_row as usize);
                     }
-                    JoinType::LeftAnti | JoinType::Cross => {}
+                    JoinType::LeftAnti => {}
                 }
                 if out_p.len() >= chunk_limit {
                     emitter.flush(out_p, out_b, false)?;
@@ -1680,6 +1729,14 @@ impl HashJoinTable {
         let marks_build = self.join_type == JoinType::RightSemi;
         let mut visit_err: Option<exn::Exn<ExecError>> = None;
         for p_row in 0..probe_rows {
+            if compact_probe
+                .selection
+                .as_ref()
+                .is_some_and(|s| !s.is_selected(p_row))
+            {
+                matched_probe[p_row] = true;
+                continue;
+            }
             probe.visit(p_row, |br| {
                 if marks_build && self.matched_build[br as usize].load(Ordering::Relaxed) {
                     return true;
@@ -1687,13 +1744,8 @@ impl HashJoinTable {
                 cand_p.push(p_row as u32);
                 cand_b.push(br);
                 if cand_p.len() >= chunk_limit
-                    && let Err(e) = eval_candidates(
-                        &mut cand_p,
-                        &mut cand_b,
-                        &mut matched_probe,
-                        &mut scratch.out_probe_indices,
-                        &mut scratch.out_build_indices,
-                    )
+                    && let Err(e) =
+                        eval_candidates(&mut cand_p, &mut cand_b, &mut matched_probe, out_p, out_b)
                 {
                     visit_err = Some(e);
                     return false;
@@ -1705,13 +1757,7 @@ impl HashJoinTable {
                 return Err(err);
             }
         }
-        eval_candidates(
-            &mut cand_p,
-            &mut cand_b,
-            &mut matched_probe,
-            &mut scratch.out_probe_indices,
-            &mut scratch.out_build_indices,
-        )?;
+        eval_candidates(&mut cand_p, &mut cand_b, &mut matched_probe, out_p, out_b)?;
 
         if matches!(
             self.join_type,
@@ -1719,24 +1765,16 @@ impl HashJoinTable {
         ) {
             for (p_row, &was_matched) in matched_probe.iter().enumerate() {
                 if !was_matched {
-                    scratch.out_probe_indices.push(p_row as u32);
-                    scratch.out_build_indices.push(NULL_ROW_SENTINEL);
-                    if scratch.out_probe_indices.len() >= chunk_limit {
-                        emitter.flush(
-                            &mut scratch.out_probe_indices,
-                            &mut scratch.out_build_indices,
-                            false,
-                        )?;
+                    out_p.push(p_row as u32);
+                    out_b.push(NULL_ROW_SENTINEL);
+                    if out_p.len() >= chunk_limit {
+                        emitter.flush(out_p, out_b, false)?;
                     }
                 }
             }
         }
 
-        emitter.flush(
-            &mut scratch.out_probe_indices,
-            &mut scratch.out_build_indices,
-            false,
-        )?;
+        emitter.flush(out_p, out_b, false)?;
         emitter.finish_wall(t0);
         Ok(())
     }

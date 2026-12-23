@@ -266,6 +266,29 @@ impl IeJoinPlan {
             }
         }
         let filter = filter?;
+        let (inequalities, residuals) = Self::predicates(left_schema, right_schema, filter);
+        let eligible = if on.is_empty() {
+            !inequalities.is_empty()
+        } else {
+            inequalities.len() >= 2
+        };
+        if !eligible {
+            return None;
+        }
+        let (equi_left, equi_right): (Vec<_>, Vec<_>) = on.iter().cloned().unzip();
+        Some(Self {
+            equi_left,
+            equi_right,
+            inequalities,
+            residual: goose_ir::combine_conjunction(residuals),
+        })
+    }
+
+    pub(super) fn predicates(
+        left_schema: &Schema,
+        right_schema: &Schema,
+        filter: &Expr,
+    ) -> (Vec<IePredicate>, Vec<Expr>) {
         let mut conjuncts = Vec::new();
         split_conjuncts(filter, &mut conjuncts);
 
@@ -342,21 +365,7 @@ impl IeJoinPlan {
             }
         }
 
-        let eligible = if on.is_empty() {
-            !inequalities.is_empty()
-        } else {
-            inequalities.len() >= 2
-        };
-        if !eligible {
-            return None;
-        }
-        let (equi_left, equi_right): (Vec<_>, Vec<_>) = on.iter().cloned().unzip();
-        Some(Self {
-            equi_left,
-            equi_right,
-            inequalities,
-            residual: goose_ir::combine_conjunction(residuals),
-        })
+        (inequalities, residuals)
     }
 
     /// Sort order required on the left input: `(equi_left ASC NULLS LAST, ineq[0].left dir1 NULLS
