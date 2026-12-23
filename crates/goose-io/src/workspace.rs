@@ -197,6 +197,8 @@ pub enum AuthSpec {
         scope: Option<String>,
     },
     AwsChain {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        internal: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         profile: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -573,6 +575,26 @@ impl WorkspaceSpec {
                 .values()
                 .any(|t| t.auth.as_deref() == Some(name))
             || !self.dormant_auth.contains(name)
+    }
+
+    pub(crate) fn downgrade_untrusted_writes(&mut self) {
+        if self.defaults.read_only == Some(false) {
+            self.defaults.read_only = Some(true);
+        }
+        for catalog in self.catalogs.values_mut() {
+            match catalog {
+                CatalogSpec::Iceberg { read_only, .. }
+                | CatalogSpec::Directory { read_only, .. }
+                | CatalogSpec::IcebergRest { read_only, .. }
+                | CatalogSpec::Remote { read_only, .. } => {
+                    *read_only = true;
+                }
+                CatalogSpec::Sample { .. } => {}
+            }
+        }
+        for table in self.tables.values_mut() {
+            table.read_only = true;
+        }
     }
 
     pub fn parse(text: &str) -> exn::Result<Self, crate::IoError> {

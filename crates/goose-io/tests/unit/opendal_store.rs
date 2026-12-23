@@ -722,6 +722,94 @@ fn maps_opendal_error_kinds_to_typed_io_errors() {
         .code,
         ErrorCode::Transport
     );
+
+    // Raw OpenDAL HTTP response headers must never leak into diagnostics.
+    let header_err = map_opendal_error(
+        opendal::Error::new(
+            ErrorKind::PermissionDenied,
+            r#"PermissionDenied at stat, context: { uri: https://bucket.s3.amazonaws.com/f.parquet, response: Parts { status: 403, version: HTTP/1.1, headers: {"x-amz-request-id": "REQ123", "server": "AmazonS3"} }, service: s3 } => 403 Forbidden"#,
+        ),
+        "stat",
+        "s3://bucket/f.parquet",
+    );
+    assert_eq!(header_err.code, ErrorCode::AuthRequired);
+    assert!(
+        !header_err.message.contains("x-amz-request-id"),
+        "{}",
+        header_err.message
+    );
+    assert!(
+        !header_err.message.contains("response: Parts"),
+        "{}",
+        header_err.message
+    );
+}
+
+#[test]
+fn s3_403_anonymous_request_explains_auth_config_without_dumping_headers() {
+    use std::io::BufReader;
+    use std::io::Write;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let peer = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = read_headers(&mut BufReader::new(&socket));
+            write!(
+                socket,
+                "HTTP/1.1 403 Forbidden\r\nx-amz-request-id: SECRETREQID\r\nx-amz-id-2: SECRETID2\r\nserver: AmazonS3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        }
+    });
+
+    // Anonymous S3 request (endpoint configured without credentials).
+    let anon_creds = StorageCredentials::from_properties(
+        "s3://fixture-bucket",
+        HashMap::from([
+            ("s3.endpoint".into(), endpoint.clone()),
+            ("s3.region".into(), "us-east-1".into()),
+            ("s3.path-style-access".into(), "true".into()),
+        ]),
+    )
+    .unwrap();
+    let anon_store = OpenDalObjectStore::with_credentials(anon_creds);
+    let anon_err = goose_io::run_io(async move {
+        anon_store
+            .file_len("s3://fixture-bucket/data.parquet")
+            .await
+    })
+    .unwrap_err();
+    assert_eq!(anon_err.code, ErrorCode::AuthRequired);
+    assert!(
+        anon_err.message.contains("anonymous request")
+            && anon_err.message.contains("[auth.<name>]")
+            && anon_err.message.contains("aws_chain")
+            && !anon_err.message.contains("SECRETREQID")
+            && !anon_err.message.contains("response: Parts"),
+        "{}",
+        anon_err.message
+    );
+
+    // Authenticated S3 request returning 403 must strip headers and not claim anonymous.
+    let auth_store = fixture_s3(endpoint);
+    let auth_err = goose_io::run_io(async move {
+        auth_store
+            .file_len("s3://fixture-bucket/data.parquet")
+            .await
+    })
+    .unwrap_err();
+    assert_eq!(auth_err.code, ErrorCode::AuthRequired);
+    assert!(
+        !auth_err.message.contains("anonymous request")
+            && !auth_err.message.contains("SECRETREQID")
+            && !auth_err.message.contains("response: Parts"),
+        "{}",
+        auth_err.message
+    );
+
+    peer.join().unwrap();
 }
 
 #[test]

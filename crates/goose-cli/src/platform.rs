@@ -137,22 +137,55 @@ pub(crate) fn resolve_duration_secs(
     resolve_with(cli, env_key, toml, config::parse_env_duration_secs)
 }
 
+fn resolve_duration_secs_with_alias(
+    cli: Option<DurationSecs>,
+    primary_env: &str,
+    legacy_env: &str,
+    toml: Option<DurationSecs>,
+) -> exn::Result<Option<DurationSecs>, CliError> {
+    if let Some(v) = cli {
+        return Ok(Some(v));
+    }
+    if let Some(v) = config::parse_env_duration_secs(primary_env)? {
+        return Ok(Some(v));
+    }
+    resolve_duration_secs(None, legacy_env, toml)
+}
+
+pub(crate) fn resolve_default_timeout(
+    cli: Option<DurationSecs>,
+    toml: Option<DurationSecs>,
+) -> exn::Result<Option<DurationSecs>, CliError> {
+    resolve_duration_secs_with_alias(
+        cli,
+        "GOOSE_DEFAULT_TIMEOUT",
+        "GOOSE_DEFAULT_TIMEOUT_SECS",
+        toml,
+    )
+}
+
 pub(crate) fn resolve_drain_timeout(
     cli: Option<DurationSecs>,
     toml: Option<DurationSecs>,
 ) -> exn::Result<std::time::Duration, CliError> {
-    Ok(
-        resolve_duration_secs(cli, "GOOSE_DRAIN_TIMEOUT_SECS", toml)?
-            .map(DurationSecs::as_duration)
-            .unwrap_or_else(|| std::time::Duration::from_secs(25)),
-    )
+    Ok(resolve_duration_secs_with_alias(
+        cli,
+        "GOOSE_DRAIN_TIMEOUT",
+        "GOOSE_DRAIN_TIMEOUT_SECS",
+        toml,
+    )?
+    .map(DurationSecs::as_duration)
+    .unwrap_or_else(|| std::time::Duration::from_secs(25)))
 }
 
 pub(crate) fn resolve_idle_exit(
     cli: Option<DurationSecs>,
     toml: Option<DurationSecs>,
 ) -> exn::Result<Option<std::time::Duration>, CliError> {
-    Ok(resolve_duration_secs(cli, "GOOSE_IDLE_EXIT_SECS", toml)?.map(DurationSecs::as_duration))
+    Ok(
+        resolve_duration_secs_with_alias(cli, "GOOSE_IDLE_EXIT", "GOOSE_IDLE_EXIT_SECS", toml)?
+            .map(DurationSecs::as_duration),
+    )
 }
 
 pub(crate) fn resolve_string(

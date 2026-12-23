@@ -379,6 +379,7 @@ impl SecretSpec {
     /// web identity tokens, shared profiles, ECS container credentials, and EC2 IMDSv2.
     pub(crate) fn aws_chain(
         name: &str,
+        internal: bool,
         profile: Option<String>,
         region: Option<String>,
         endpoint: Option<String>,
@@ -413,6 +414,9 @@ impl SecretSpec {
         let mut opts = BTreeMap::new();
         opts.insert("type".to_owned(), "s3".to_owned());
         opts.insert("region".to_owned(), resolved_region);
+        if internal {
+            opts.insert("internal".to_owned(), "true".to_owned());
+        }
         if let Some(endpoint) = endpoint {
             opts.insert("endpoint".to_owned(), endpoint);
         }

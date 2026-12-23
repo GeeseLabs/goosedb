@@ -186,6 +186,7 @@ where
                 | "--coordinator-id"
                 | "--max-rows"
                 | "--profile"
+                | "--node-size"
                 | "--threads"
                 | "--memory-limit"
                 | "--scratch-dir"
@@ -211,6 +212,7 @@ where
                 "--coordinator-id=",
                 "--max-rows=",
                 "--profile=",
+                "--node-size=",
                 "--threads=",
                 "--memory-limit=",
                 "--scratch-dir=",
@@ -471,11 +473,11 @@ pub enum FlockOutputFormat {
 
 #[derive(Debug, Subcommand)]
 pub enum FlockCommand {
-    /// List recommended physical Flock profiles or validate a local capacity request
+    /// List recommended physical Flock node sizes or validate a local capacity request
     Profiles {
-        /// Optional profile name to resolve (dev, small, medium, large)
+        /// Optional physical node-size preset to resolve (dev, small, medium, large)
         #[arg(long)]
-        profile: Option<String>,
+        node_size: Option<String>,
         /// Execution threads per node
         #[arg(long, value_name = "N")]
         threads: Option<usize>,
@@ -493,13 +495,14 @@ pub enum FlockCommand {
     Up {
         /// Lowercase Flock name (used with `--connect flock://<NAME>`)
         name: String,
-        /// Recommended physical profile (dev, small, medium, large); explicit flags override it
+        /// Recommended physical node-size preset (dev, small, medium, large); explicit flags
+        /// override it
         #[arg(long)]
-        profile: Option<String>,
-        /// Execution threads per node (defaults to profile or host share)
+        node_size: Option<String>,
+        /// Execution threads per node (defaults to node size or host share)
         #[arg(long, value_name = "N")]
         threads: Option<usize>,
-        /// Memory limit per node (e.g. 2GiB, 512MiB; defaults to profile or unlimited)
+        /// Memory limit per node (e.g. 2GiB, 512MiB; defaults to node size or unlimited)
         #[arg(long, value_name = "SIZE")]
         memory_limit: Option<ByteSize>,
         /// Number of static local workers (default 0: coordinator-only pool)
@@ -541,7 +544,7 @@ pub enum FlockCommand {
         #[arg(long)]
         name: String,
         #[arg(long)]
-        profile: Option<String>,
+        node_size: Option<String>,
         #[arg(long)]
         threads: usize,
         #[arg(long)]
@@ -1138,9 +1141,15 @@ pub struct ServeArgs {
         conflicts_with = "token"
     )]
     pub token_file: Option<PathBuf>,
-    /// Default job execution deadline (e.g. 30s, 5m, or integer seconds)
-    #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
-    pub default_timeout_secs: Option<DurationSecs>,
+    /// Default job execution deadline (e.g. 30s, 5m, or integer seconds; env:
+    /// GOOSE_DEFAULT_TIMEOUT)
+    #[arg(
+        help_heading = "Execution & Output",
+        long = "default-timeout",
+        alias = "default-timeout-secs",
+        value_name = "DURATION"
+    )]
+    pub default_timeout: Option<DurationSecs>,
     /// Default estimated scan byte limit (e.g. 10GiB; env: GOOSE_DEFAULT_MAX_SCAN)
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub default_max_scan: Option<ByteSize>,
@@ -1196,11 +1205,16 @@ pub struct ServeArgs {
     #[arg(long, value_parser = ["auto", "memory", "scratch", "object-store"])]
     pub job_store_tier: Option<String>,
     /// Maximum duration to drain in-flight queries on SIGTERM/shutdown (default: 25s; e.g. 30s,
-    /// 5m, or integer seconds; env: GOOSE_DRAIN_TIMEOUT_SECS)
-    #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
-    pub drain_timeout_secs: Option<DurationSecs>,
+    /// 5m, or integer seconds; env: GOOSE_DRAIN_TIMEOUT)
+    #[arg(
+        help_heading = "Execution & Output",
+        long = "drain-timeout",
+        alias = "drain-timeout-secs",
+        value_name = "DURATION"
+    )]
+    pub drain_timeout: Option<DurationSecs>,
     /// Self-exit cleanly with code 0 after being idle (0 active queries and jobs) for this
-    /// duration (e.g. 30s, 5m, or integer seconds; env: GOOSE_IDLE_EXIT_SECS)
+    /// duration (e.g. 30s, 5m, or integer seconds; env: GOOSE_IDLE_EXIT)
     #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
     pub idle_exit: Option<DurationSecs>,
     #[command(flatten)]
@@ -1327,13 +1341,18 @@ pub struct WorkerArgs {
     #[arg(help_heading = "Network & Auth", long, value_name = "HOST:PORT")]
     pub advertise: Option<String>,
     /// Self-exit cleanly after being idle with 0 active stages for this duration (e.g. 30s, 5m, or
-    /// integer seconds; env: GOOSE_IDLE_EXIT_SECS)
+    /// integer seconds; env: GOOSE_IDLE_EXIT)
     #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
     pub idle_exit: Option<DurationSecs>,
     /// Maximum duration to drain in-flight stages on SIGTERM (default: 25s; e.g. 30s, 5m, or
-    /// integer seconds; env: GOOSE_DRAIN_TIMEOUT_SECS)
-    #[arg(help_heading = "Execution & Output", long, value_name = "DURATION")]
-    pub drain_timeout_secs: Option<DurationSecs>,
+    /// integer seconds; env: GOOSE_DRAIN_TIMEOUT)
+    #[arg(
+        help_heading = "Execution & Output",
+        long = "drain-timeout",
+        alias = "drain-timeout-secs",
+        value_name = "DURATION"
+    )]
+    pub drain_timeout: Option<DurationSecs>,
     /// Unique worker identifier
     #[arg(help_heading = "Worker Pool", long, value_name = "WORKER_ID")]
     pub id: Option<String>,

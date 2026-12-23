@@ -228,21 +228,21 @@ fn wants_json(format: Option<FlockOutputFormat>) -> bool {
 pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliError> {
     match cmd {
         FlockCommand::Profiles {
-            profile,
+            node_size,
             threads,
             memory_limit,
             workers,
             format,
         } => show_profiles(
             wants_json(format),
-            profile.as_deref(),
+            node_size.as_deref(),
             threads,
             memory_limit,
             workers,
         ),
         FlockCommand::Up {
             name,
-            profile,
+            node_size,
             threads,
             memory_limit,
             workers,
@@ -252,7 +252,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
         } => {
             start_flock(StartFlockArgs {
                 name,
-                profile,
+                profile: node_size,
                 threads,
                 memory_limit,
                 workers,
@@ -267,7 +267,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
         FlockCommand::Down { name, format } => stop_flock(&name, wants_json(format)).await,
         FlockCommand::ServeInternal {
             name,
-            profile,
+            node_size,
             threads,
             memory_bytes,
             workers,
@@ -277,7 +277,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
         } => {
             serve_internal(ServeFlockArgs {
                 name,
-                profile,
+                profile: node_size,
                 threads,
                 memory_bytes,
                 workers,
@@ -343,7 +343,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
     ])
     .arg(&dir);
     if let Some(ref p) = spec.profile {
-        cmd.args(["--profile", p]);
+        cmd.args(["--node-size", p]);
     }
     if let Some(mem) = spec.memory_bytes {
         cmd.args(["--memory-bytes", &mem.to_string()]);

@@ -902,40 +902,56 @@ async fn route_authorized_request(
             ));
         }
     } else if !internal && (req.path.starts_with("/api/v1/") || req.path == "/metrics") {
-        let scope = if notebook_route {
-            match req.method.as_str() {
-                "PUT" | "DELETE" => "notebook:write",
-                _ => "notebook:read",
+        if req.path == "/metrics" {
+            if !principal.scopes.contains("metrics:read") && !admin {
+                audit_auth_failure(
+                    403,
+                    &req.method,
+                    &req.path,
+                    peer,
+                    "insufficient_scope",
+                    header,
+                );
+                return HttpOut::error(&ControlError::access_denied(
+                    "Requires metrics:read or cluster:admin",
+                ));
             }
-        } else if discovery.is_some() {
-            "query:read"
-        } else if matches!(
-            req.path.as_str(),
-            "/metrics" | "/api/v1/cluster" | "/api/v1/cluster/reload"
-        ) || worker_id.is_some()
-            || req.path == "/api/v1/tables"
-            || req.path.starts_with("/api/v1/tables/")
-        {
-            "cluster:admin"
         } else {
-            return unknown_route(&req);
-        };
-        if options.read_only && scope == "notebook:write" {
-            audit_auth_failure(403, &req.method, &req.path, peer, "read_only_mode", header);
-            return HttpOut::error(&ControlError::access_denied(
-                "Server is running in read-only mode",
-            ));
-        }
-        if !principal.scopes.contains(scope) {
-            audit_auth_failure(
-                403,
-                &req.method,
-                &req.path,
-                peer,
-                "insufficient_scope",
-                header,
-            );
-            return HttpOut::error(&ControlError::access_denied(format!("Requires {scope}")));
+            let scope = if notebook_route {
+                match req.method.as_str() {
+                    "PUT" | "DELETE" => "notebook:write",
+                    _ => "notebook:read",
+                }
+            } else if discovery.is_some() {
+                "query:read"
+            } else if matches!(
+                req.path.as_str(),
+                "/api/v1/cluster" | "/api/v1/cluster/reload"
+            ) || worker_id.is_some()
+                || req.path == "/api/v1/tables"
+                || req.path.starts_with("/api/v1/tables/")
+            {
+                "cluster:admin"
+            } else {
+                return unknown_route(&req);
+            };
+            if options.read_only && scope == "notebook:write" {
+                audit_auth_failure(403, &req.method, &req.path, peer, "read_only_mode", header);
+                return HttpOut::error(&ControlError::access_denied(
+                    "Server is running in read-only mode",
+                ));
+            }
+            if !principal.scopes.contains(scope) {
+                audit_auth_failure(
+                    403,
+                    &req.method,
+                    &req.path,
+                    peer,
+                    "insufficient_scope",
+                    header,
+                );
+                return HttpOut::error(&ControlError::access_denied(format!("Requires {scope}")));
+            }
         }
     }
     // Use the same pinned generation as authentication, including across reloads.

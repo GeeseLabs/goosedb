@@ -132,7 +132,9 @@ fn validate_section_patches(
                     "session_token",
                     "scope",
                 ],
-                Some("aws_chain") => &["type", "profile", "region", "endpoint", "scope"],
+                Some("aws_chain") => {
+                    &["type", "internal", "profile", "region", "endpoint", "scope"]
+                }
                 Some("oidc_sts") => &[
                     "type",
                     "role_arn",
@@ -601,8 +603,11 @@ fn load(
 ) -> exn::Result<LoadedWorkspace, IoError> {
     let mut spec = WorkspaceSpec::default();
     compose(path, &posture, &mut BTreeSet::new(), &mut spec, origins)?;
-    let spec = spec.resolve_profile(profile)?;
-    let warnings = spec.validate(posture)?;
+    let mut spec = spec.resolve_profile(profile)?;
+    let warnings = spec.validate(posture.clone())?;
+    if matches!(posture, TrustPosture::UntrustedProject { .. }) {
+        spec.downgrade_untrusted_writes();
+    }
     Ok(LoadedWorkspace { spec, warnings })
 }
 

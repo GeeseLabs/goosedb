@@ -165,7 +165,7 @@ pub fn resolve_worker_config(
         )
     });
     let idle_exit = resolve_idle_exit(args.idle_exit, file.server.idle_exit)?;
-    let drain_timeout = resolve_drain_timeout(args.drain_timeout_secs, file.server.drain_timeout)?;
+    let drain_timeout = resolve_drain_timeout(args.drain_timeout, file.server.drain_timeout)?;
 
     Ok(ResolvedWorkerConfig {
         scratch_dir,
@@ -313,10 +313,11 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
         bound.to_string()
     };
     let cpu_cores = worker.cpu_cores();
-    let worker_pool_budget = {
-        let (pool, _, _) = worker.memory_limits();
-        (pool != usize::MAX).then_some(pool as u64)
-    };
+    let (pool_limit, _, _) = worker.memory_limits();
+    let worker_pool_budget = (pool_limit != usize::MAX).then_some(pool_limit as u64);
+    let banner_memory = resolved
+        .memory_limit_bytes
+        .or_else(|| (pool_limit != usize::MAX).then_some(pool_limit));
     let safe_coord_url = redact_url_for_log(&coord_url);
     crate::execution_log::startup(
         "worker",
@@ -372,7 +373,7 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
         "Goose worker '{wid}' started (version={}, rpc={rpc_addr}, cores={}, memory={}), joined {coord_url}",
         goose_control::BUILD_VERSION,
         cpu_cores,
-        crate::output::memory_limit(resolved.memory_limit_bytes)
+        crate::output::memory_limit(banner_memory)
     ))?;
 
     let mut interval = tokio::time::interval(Duration::from_secs(3));
@@ -524,10 +525,11 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     let cpu_cores = worker.cpu_cores();
     let safe_coord_url = redact_url_for_log(&coord_url);
     let tunnel_rpc = channel.rpc_addr().to_owned();
-    let worker_pool_budget = {
-        let (pool, _, _) = worker.memory_limits();
-        (pool != usize::MAX).then_some(pool as u64)
-    };
+    let (pool_limit, _, _) = worker.memory_limits();
+    let worker_pool_budget = (pool_limit != usize::MAX).then_some(pool_limit as u64);
+    let banner_memory = resolved
+        .memory_limit_bytes
+        .or_else(|| (pool_limit != usize::MAX).then_some(pool_limit));
     crate::execution_log::startup(
         "worker",
         Some(&wid),
@@ -566,7 +568,7 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
         goose_control::BUILD_VERSION,
         channel.rpc_addr(),
         cpu_cores,
-        crate::output::memory_limit(resolved.memory_limit_bytes)
+        crate::output::memory_limit(banner_memory)
     ))?;
 
     let mut interval = tokio::time::interval(Duration::from_secs(3));
@@ -792,8 +794,9 @@ async fn drain_worker(
             let body = json!({"generation": generation.to_string(), "active_tasks": worker.active_tasks()});
             let poll = worker_post(&url, &body, token);
             match tokio::time::timeout(Duration::from_secs(3), poll).await {
-                Ok(Ok(response)) if response.status == 404 => {
-                    // Worker was evicted or coordinator restarted; no leases remain.
+                Ok(Ok(response)) if matches!(response.status, 401 | 403 | 404 | 409) => {
+                    // Worker was evicted, superseded, coordinator restarted, or auth changed;
+                    // stop polling the coordinator and drain any locally running stages.
                     break;
                 }
                 Ok(Ok(response)) if response.status == 200 => {
@@ -807,7 +810,7 @@ async fn drain_worker(
                 }
                 _ => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
-                    if consecutive_errors >= 2 && worker.active_tasks() == 0 {
+                    if consecutive_errors >= 2 {
                         break;
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -820,6 +823,7 @@ async fn drain_worker(
         }
     };
     if tokio::time::timeout(timeout, wait).await.is_err() {
+        worker.begin_drain();
         let remaining = worker.active_tasks();
         log::warn!("Worker '{id}' drain timed out with {remaining} active stages");
         goose_io::execution_log::warning(

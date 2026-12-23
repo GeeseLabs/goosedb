@@ -214,6 +214,32 @@ fn serve_parses_workspace_profile_flag() {
         "goose",
         "serve",
         "--dev-token",
+        "--default-timeout",
+        "5m",
+        "--drain-timeout",
+        "30s",
+        "--idle-exit",
+        "2m",
+    ])
+    .unwrap();
+    let Command::Serve(dur_args) = dur.command else {
+        panic!("expected Serve command");
+    };
+    assert_eq!(
+        dur_args.default_timeout.and_then(|d| d.checked_millis()),
+        Some(300_000)
+    );
+    assert_eq!(
+        dur_args.drain_timeout.and_then(|d| d.checked_millis()),
+        Some(30_000)
+    );
+    assert_eq!(dur_args.idle_exit.map(|d| d.as_secs()), Some(120));
+
+    // Legacy `-secs` names remain accepted as hidden aliases.
+    let legacy = parse_cli_from([
+        "goose",
+        "serve",
+        "--dev-token",
         "--default-timeout-secs",
         "5m",
         "--drain-timeout-secs",
@@ -222,24 +248,41 @@ fn serve_parses_workspace_profile_flag() {
         "30s",
     ])
     .unwrap();
-    let Command::Serve(dur_args) = dur.command else {
+    let Command::Serve(legacy_args) = legacy.command else {
         panic!("expected Serve command");
     };
     assert_eq!(
-        dur_args
-            .default_timeout_secs
-            .and_then(|d| d.checked_millis()),
+        legacy_args.default_timeout.and_then(|d| d.checked_millis()),
         Some(300_000)
     );
     assert_eq!(
-        dur_args.drain_timeout_secs.and_then(|d| d.checked_millis()),
+        legacy_args.drain_timeout.and_then(|d| d.checked_millis()),
         Some(1_000)
     );
-    assert_eq!(dur_args.idle_exit.map(|d| d.as_secs()), Some(30));
+    assert_eq!(legacy_args.idle_exit.map(|d| d.as_secs()), Some(30));
+
+    let serve_help = parse_cli_from(["goose", "serve", "--help"])
+        .unwrap_err()
+        .to_string();
+    assert!(serve_help.contains("--default-timeout"));
+    assert!(serve_help.contains("--drain-timeout"));
+    assert!(!serve_help.contains("--default-timeout-secs"));
+    assert!(!serve_help.contains("--drain-timeout-secs"));
+
+    // Worker accepts canonical --drain-timeout and hidden alias --drain-timeout-secs.
+    for flag in ["--drain-timeout", "--drain-timeout-secs"] {
+        let parsed = parse_cli_from(["goose", "worker", flag, "45s"]).unwrap();
+        let Command::Worker(w_args) = parsed.command else {
+            panic!("expected Worker command");
+        };
+        assert_eq!(w_args.drain_timeout.map(|d| d.as_secs()), Some(45));
+    }
 
     // Sub-second values must be rejected rather than silently truncated to 0 seconds.
     for flag in [
+        "--default-timeout",
         "--default-timeout-secs",
+        "--drain-timeout",
         "--drain-timeout-secs",
         "--idle-exit",
     ] {
@@ -432,15 +475,39 @@ fn cli_unifies_catalog_workspace_shuffle_aliases_flock_idle_and_global_flag_rota
         .is_err()
     );
 
-    // 6. `goose flock up` aligns with `serve`'s `--idle-exit` and DurationSpec.
-    let Command::Flock(api::cli::FlockCommand::Up { idle_exit, .. }) =
-        parse_cli_from(["goose", "flock", "up", "dev", "--idle-exit", "5m"])
-            .unwrap()
-            .command
+    // 6. `goose flock up` and `goose flock profiles` use `--node-size` (disambiguated from
+    //    workspace `--profile`) and align with `serve`'s `--idle-exit` and DurationSpec.
+    let Command::Flock(api::cli::FlockCommand::Up {
+        node_size,
+        idle_exit,
+        ..
+    }) = parse_cli_from([
+        "goose",
+        "flock",
+        "up",
+        "dev",
+        "--node-size",
+        "small",
+        "--idle-exit",
+        "5m",
+    ])
+    .unwrap()
+    .command
     else {
         panic!("expected Flock Up");
     };
+    assert_eq!(node_size.as_deref(), Some("small"));
     assert_eq!(idle_exit.as_secs(), 300);
+    let Command::Flock(api::cli::FlockCommand::Profiles { node_size, .. }) =
+        parse_cli_from(["goose", "flock", "profiles", "--node-size", "small"])
+            .unwrap()
+            .command
+    else {
+        panic!("expected Flock Profiles");
+    };
+    assert_eq!(node_size.as_deref(), Some("small"));
+    assert!(parse_cli_from(["goose", "flock", "up", "dev", "--profile", "small"]).is_err());
+    assert!(parse_cli_from(["goose", "flock", "profiles", "--profile", "small"]).is_err());
     assert!(parse_cli_from(["goose", "flock", "up", "dev", "--idle-secs", "30"]).is_err());
     assert!(parse_cli_from(["goose", "flock", "up", "dev", "--idle-exit-secs", "30"]).is_err());
 

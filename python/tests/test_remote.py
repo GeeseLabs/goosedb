@@ -56,10 +56,43 @@ class RemoteStreamTest(unittest.TestCase):
             path.write_bytes(b"x\n1\n")
             with patch("http.client.HTTPConnection") as conn:
                 send = conn.return_value.request
-                send.side_effect = OSError
-                with self.assertRaises(OSError):
+                send.side_effect = OSError("network down")
+                with self.assertRaises(goose.GooseError) as ctx:
                     db.register("data", path)
+                self.assertEqual(ctx.exception.code, "transport")
+                self.assertEqual(ctx.exception.category, "transport")
+                self.assertTrue(ctx.exception.retryable)
+                self.assertIn("http://localhost", str(ctx.exception))
                 self.assertEqual(send.call_args.args[3]["Content-Length"], "4")
+
+    def test_transport_errors_wrap_as_retryable_goose_error(self):
+        import socket
+        import ssl
+
+        # Real ConnectionRefusedError against a closed local port.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        endpoint = f"http://127.0.0.1:{port}"
+        with goose.connect(endpoint, timeout=1) as db:
+            with self.assertRaises(goose.GooseError) as ctx:
+                db.sql("SELECT 1")
+            err = ctx.exception
+            self.assertEqual(err.code, "transport")
+            self.assertEqual(err.category, "transport")
+            self.assertTrue(err.retryable)
+            self.assertIn(endpoint, str(err))
+
+        # TLS verification errors wrap as GooseError with retryable=False.
+        with goose.connect("https://localhost:8443") as db:
+            with patch("http.client.HTTPSConnection") as conn:
+                conn.return_value.request.side_effect = ssl.SSLCertVerificationError("bad cert")
+                with self.assertRaises(goose.GooseError) as ctx:
+                    db.submit("SELECT 1")
+                self.assertEqual(ctx.exception.code, "transport")
+                self.assertFalse(ctx.exception.retryable)
+                self.assertIn("https://localhost:8443", str(ctx.exception))
 
     def test_failed_upload_closes_owned_reader(self):
         class Reader:

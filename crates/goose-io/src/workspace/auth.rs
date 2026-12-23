@@ -89,6 +89,7 @@ pub fn compile_auth(
             "s3"
         }
         AuthSpec::AwsChain {
+            internal,
             profile,
             region,
             endpoint,
@@ -99,6 +100,7 @@ pub fn compile_auth(
             }
             return Ok(Some(SecretSpec::aws_chain(
                 name,
+                *internal,
                 profile.clone(),
                 region.clone(),
                 endpoint.clone(),

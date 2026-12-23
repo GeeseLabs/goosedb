@@ -103,7 +103,7 @@ pub(super) fn read_document(path: &Path) -> exn::Result<Value, IoError> {
     } else {
         WorkspaceFormat::from_path(path)?
     };
-    document(&src, format)
+    document_with_path(&src, format, Some(path))
 }
 
 struct CheckedValue(Value);
@@ -215,19 +215,85 @@ fn stringify_large_byte_sizes_for_toml(value: &mut Value) {
     }
 }
 
-// Keep decoder snippets and unexpected scalar values out of diagnostics.
+fn line_col_and_snippet(src: &str, offset: usize) -> (usize, usize, Option<String>) {
+    let mut clamped = offset.min(src.len());
+    while clamped > 0 && !src.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &src[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+    let col = src[line_start..clamped].chars().count() + 1;
+    let line_end = src[line_start..]
+        .find('\n')
+        .map_or(src.len(), |rel| line_start + rel);
+    let raw_line = src[line_start..line_end].trim_end_matches('\r').trim();
+    let snippet = if raw_line.is_empty() {
+        None
+    } else {
+        Some(sanitize_toml_snippet(raw_line))
+    };
+    (line, col, snippet)
+}
+
+fn sanitize_toml_snippet(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let sensitive_key = [
+        "secret",
+        "token",
+        "password",
+        "access_key",
+        "key_id",
+        "credential",
+        "literal",
+        "sas_token",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    let safe = if sensitive_key {
+        if let Some((lhs, _)) = line.split_once('=') {
+            format!("{} = [redacted]", lhs.trim_end())
+        } else if let Some((lhs, _)) = line.split_once(':') {
+            format!("{}: [redacted]", lhs.trim_end())
+        } else {
+            "[redacted]".to_owned()
+        }
+    } else {
+        crate::opendal_store::redact_storage_error(line)
+    };
+    goose_ir::error::truncate_utf8(&safe, 120)
+}
+
+// Keep sensitive scalar values out of diagnostics while preserving actionable source locations.
 pub(super) fn document(src: &str, format: WorkspaceFormat) -> exn::Result<Value, IoError> {
+    document_with_path(src, format, None)
+}
+
+fn document_with_path(
+    src: &str,
+    format: WorkspaceFormat,
+    path: Option<&Path>,
+) -> exn::Result<Value, IoError> {
     let src = src.trim_start_matches('\u{feff}');
+    let file_ctx = path
+        .map(|p| format!(" in '{}'", p.display()))
+        .unwrap_or_default();
     let CheckedValue(value) = match format {
         WorkspaceFormat::Toml => toml::from_str::<CheckedValue>(src).map_err(|e| {
-            IoError::invalid_sql(format!(
-                "Invalid TOML at byte {}",
-                e.span().map_or(0, |s| s.start)
-            ))
+            let offset = e.span().map_or(0, |s| s.start);
+            let (line, col, snippet) = line_col_and_snippet(src, offset);
+            let reason = crate::opendal_store::redact_storage_error(e.message());
+            let detail = match snippet {
+                Some(snippet) => {
+                    format!("Invalid TOML{file_ctx} at line {line}, column {col}: {reason} (near `{snippet}`)")
+                }
+                None => format!("Invalid TOML{file_ctx} at line {line}, column {col}: {reason}"),
+            };
+            IoError::invalid_sql(detail)
         })?,
         WorkspaceFormat::Json => serde_json::from_str::<CheckedValue>(src).map_err(|e| {
             IoError::invalid_sql(format!(
-                "Invalid JSON at line {}, column {}",
+                "Invalid JSON{file_ctx} at line {}, column {}",
                 e.line(),
                 e.column()
             ))
@@ -242,7 +308,7 @@ pub(super) fn document(src: &str, format: WorkspaceFormat) -> exn::Result<Value,
                     .location()
                     .map(|l| format!(" at line {}, column {}", l.line(), l.column()))
                     .unwrap_or_default();
-                IoError::invalid_sql(format!("Invalid YAML{pos}"))
+                IoError::invalid_sql(format!("Invalid YAML{file_ctx}{pos}"))
             })?
         }
     };

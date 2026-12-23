@@ -226,6 +226,24 @@ fn classify_agent_error(
                         "Export the referenced environment variable (or verify the credential file path), or switch to a workspace profile that does not require it.",
                     ),
                 )
+            } else if message.contains("Review the Goosefile")
+                || message.contains("select it explicitly with -w")
+                || message.contains("trusted workspace")
+                || message.contains("automatically discovered Goosefile")
+            {
+                (
+                    code.as_str(),
+                    Some(
+                        "Pass -w <path> (or --workspace <path>) to explicitly trust the Goosefile, or pass --no-workspace to ignore it.",
+                    ),
+                )
+            } else if message.contains("aws_chain") || message.contains("[auth.<name>]") {
+                (
+                    code.as_str(),
+                    Some(
+                        "Configure an [auth.<name>] block in Goosefile.toml (for example type = \"aws_chain\") and pass -w <path>.",
+                    ),
+                )
             } else {
                 (
                     code.as_str(),

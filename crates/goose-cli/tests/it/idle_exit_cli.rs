@@ -107,3 +107,154 @@ fn cli_worker_direct_by_default_honors_goose_idle_exit_secs() {
         String::from_utf8_lossy(&worker_out.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_worker_banner_reports_auto_memory_pool_and_sigterm_self_drains() {
+    use std::io::BufRead;
+    use std::io::BufReader;
+    use std::io::Read;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    let bin = env!("CARGO_BIN_EXE_goose");
+    let fixture = CliFixture::new();
+
+    for (worker_id, release_after_polls, drain_timeout_arg, expect_timeout_msg) in [
+        ("sigterm-drain-worker", 2usize, "5s", false),
+        ("sigterm-timeout-worker", usize::MAX, "1s", true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let drain_calls = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let drain_calls_srv = Arc::clone(&drain_calls);
+        let stop_srv = Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut content_len = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n"
+                    {
+                        break;
+                    }
+                    if let Some((k, v)) = hdr.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let (status, resp_body) = if path == "/api/v1/internal/worker/bootstrap" {
+                    (
+                        "200 OK",
+                        format!(r#"{{"coordinator_http_url":"http://{addr}"}}"#),
+                    )
+                } else if path == "/api/v1/internal/worker/register" {
+                    ("200 OK", r#"{"generation":"1"}"#.to_owned())
+                } else if path == "/api/v1/internal/worker/heartbeat" {
+                    ("200 OK", r#"{"state":"healthy"}"#.to_owned())
+                } else if path == format!("/api/v1/internal/worker/{worker_id}/drain") {
+                    let n = drain_calls_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    let releasable = n >= release_after_polls;
+                    ("200 OK", format!(r#"{{"releasable":{releasable}}}"#))
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#.to_owned())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+            }
+        });
+
+        // Omit `--memory-limit` so the worker auto-estimates its memory pool.
+        let mut child = Command::new(bin)
+            .env("HOME", &fixture.0)
+            .env("GOOSE_NO_CONFIG", "true")
+            .env_remove("RUST_LOG")
+            .env_remove("GOOSE_MEMORY_LIMIT")
+            .args([
+                "worker",
+                "--join",
+                &url,
+                "--id",
+                worker_id,
+                "--drain-timeout",
+                drain_timeout_arg,
+                "--threads",
+                "1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn goose worker");
+
+        let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
+        let mut banner = String::new();
+        stdout_reader.read_line(&mut banner).unwrap();
+        assert!(
+            banner.contains("Goose worker")
+                && banner.contains("memory=")
+                && !banner.contains("memory=unlimited"),
+            "worker startup banner should report effective auto-estimated memory pool, got: {banner}"
+        );
+
+        let status = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("send SIGTERM to worker");
+        assert!(status.success());
+
+        let out = child.wait_with_output().unwrap();
+        stop.store(true, Ordering::Release);
+        server_thread.join().unwrap();
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "worker {worker_id} should exit cleanly after SIGTERM drain: status={:?}, stderr={stderr}",
+            out.status
+        );
+        let calls = drain_calls.load(Ordering::Acquire);
+        assert!(
+            calls >= 2,
+            "worker {worker_id} should call POST /api/v1/internal/worker/{worker_id}/drain and poll; got {calls} calls, stderr={stderr}"
+        );
+        if expect_timeout_msg {
+            assert!(
+                stderr.contains("drain timed out"),
+                "expected timeout notice for {worker_id}, stderr={stderr}"
+            );
+        } else {
+            assert!(
+                !stderr.contains("drain timed out"),
+                "did not expect timeout for {worker_id}, stderr={stderr}"
+            );
+        }
+    }
+}

@@ -931,7 +931,8 @@ fn flock_profiles_and_client_rejects_removed_size_flags() {
     for options in [
         &["--size", "XS", "SELECT 1"][..],
         &["--max-nodes", "2", "SELECT 1"],
-        &["flock", "profiles", "--profile", "unknown"],
+        &["flock", "profiles", "--node-size", "unknown"],
+        &["flock", "profiles", "--profile", "small"],
         &["flock", "profiles", "--min-workers", "1"],
         &["flock", "profiles", "--max-workers", "1"],
     ] {

@@ -40,6 +40,7 @@ use crate::platform::default_threads;
 use crate::platform::open_cache;
 use crate::platform::prepare_local_warehouse;
 use crate::platform::resolve_cache_settings;
+use crate::platform::resolve_default_timeout;
 use crate::platform::resolve_drain_timeout;
 use crate::platform::resolve_idle_exit;
 use crate::platform::resolve_memory_limit_bytes;
@@ -224,15 +225,14 @@ pub fn resolve_serve_config(
         ));
     }
 
-    let default_timeout_ms = args
-        .default_timeout_secs
-        .or(file.server.default_timeout)
-        .map(|duration| {
-            duration
-                .checked_millis()
-                .ok_or_else(|| CliError::invalid_arg("Default timeout too large"))
-        })
-        .transpose()?;
+    let default_timeout_ms =
+        resolve_default_timeout(args.default_timeout, file.server.default_timeout)?
+            .map(|duration| {
+                duration
+                    .checked_millis()
+                    .ok_or_else(|| CliError::invalid_arg("Default timeout too large"))
+            })
+            .transpose()?;
     let default_max_scan_bytes = resolve_size(
         args.default_max_scan,
         "GOOSE_DEFAULT_MAX_SCAN",
@@ -266,7 +266,7 @@ pub fn resolve_serve_config(
         .or_else(|| config::non_empty_env("GOOSE_NOTEBOOKS_DIR").map(PathBuf::from))
         .or_else(|| file.server.notebooks_dir.clone());
 
-    let drain_timeout = resolve_drain_timeout(args.drain_timeout_secs, file.server.drain_timeout)?;
+    let drain_timeout = resolve_drain_timeout(args.drain_timeout, file.server.drain_timeout)?;
     let idle_exit = resolve_idle_exit(args.idle_exit, file.server.idle_exit)?;
     let bearer = config::resolve_bearer_credential(
         args.token.as_deref(),
@@ -554,7 +554,7 @@ fn server_auth(
                 Some(scopes) if scopes.is_subset(&supported) => scopes.clone(),
                 Some(_) => {
                     return Err(CliError::invalid_arg(
-                        "Unknown static token scope; valid scopes are: query:read, query:write, cluster:admin, workspace:override, notebook:read, notebook:write",
+                        "Unknown static token scope; valid scopes are: query:read, query:write, cluster:admin, metrics:read, workspace:override, notebook:read, notebook:write",
                     )
                     .into());
                 }
