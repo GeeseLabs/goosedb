@@ -70,6 +70,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### CLI, Profiling, Security & Web Console
 
+- Servers can watch remote Goosefiles and save S3 edits conditionally. Concurrent edits return HTTP 409. Remote workspaces reject local paths and includes.
+
 - **CLI & agent-native job loop**: Added layered TOML config (`goose config show`, `--connection`), offline `Goosefile` tooling (`goose workspace init/check/plan/diff/schema`), detached job workflows (`goose sql --detach --format json`, `goose job list/status/wait/preview/result/cancel`, `goose sql --input ALIAS=JOB_ID`), unified `bsize` byte-size parsing, live stderr scan progress and CPU utilization history, and unified local/remote REPL prompts.
 - **Profiling**: Added `goose profile` local capture and `goose sql --profile --export FILE` self-contained offline HTML/SVG timelines (with `--no-sql` redaction), unified `EXPLAIN ANALYZE` operator trees, and distributed critical-path / driver-spread / stage-wait analysis.
 - **Security & auth**: Isolated worker RPC auth via `--cluster-token-file` (supporting multi-key rotation and `POST /api/v1/cluster/reload` / `SIGHUP`), added static/SHA-256 `[[auth.tokens]]`, `HS256` JWT, `RS256`/`ES256` OIDC + JWKS, per-mount `allow_roles`/`write_roles` and `TableAuthorizer`, JWT delegation to Iceberg REST / scoped S3 role sessions, `PrincipalQuota` enforcement (`429`), and `ETag`/`If-Match` concurrency control for notebooks.

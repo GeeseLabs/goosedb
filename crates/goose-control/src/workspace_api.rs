@@ -23,6 +23,8 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use goose_io::OpenDalObjectStore;
+use goose_io::credentials::StorageCredentials;
 use goose_io::workspace::ChangeKind;
 use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceFormat;
@@ -86,6 +88,15 @@ pub trait WorkspaceSource: Send + Sync {
     /// Loads the document if its current `etag` differs from `last_etag`.
     /// Passing `None` always reads the current document.
     fn load_if_changed(&self, last_etag: Option<&str>) -> exn::Result<WorkspaceLoad, ControlError>;
+
+    fn load(&self) -> exn::Result<WorkspaceSourceDocument, ControlError> {
+        match self.load_if_changed(None)? {
+            WorkspaceLoad::Loaded(doc) => Ok(doc),
+            WorkspaceLoad::Unchanged => exn::bail!(ControlError::internal(
+                "Unconditional workspace load returned Unchanged"
+            )),
+        }
+    }
 
     /// Atomically writes `content` only when the current `etag` matches `expected_etag`.
     /// Returns the new `etag`, or [`ControlError::conflict`] (HTTP 409) on mismatch.
@@ -261,6 +272,126 @@ impl WorkspaceSource for LocalWorkspaceSource {
         }
         write_local_atomic_preserving_permissions(&self.path, content.as_bytes())?;
         Ok(workspace_sha256_hex(content))
+    }
+}
+
+/// Object-backed workspace. Call synchronous operations on a blocking worker.
+#[derive(Clone)]
+pub struct RemoteWorkspaceSource {
+    store: OpenDalObjectStore,
+    uri: String,
+    writable: bool,
+}
+
+impl RemoteWorkspaceSource {
+    pub fn new(
+        uri: &str,
+        credentials: StorageCredentials,
+        read_only: bool,
+    ) -> exn::Result<Self, ControlError> {
+        let authority = uri
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split('/').next())
+            .unwrap_or_default();
+        if !goose_io::is_remote_uri(uri)
+            || uri.contains(['?', '#'])
+            || (authority.contains(':') && authority.contains('@'))
+        {
+            exn::bail!(ControlError::invalid_request(
+                "Expected a remote workspace URI without credentials, query or fragment"
+            ));
+        }
+        let store =
+            OpenDalObjectStore::from_uri(uri, credentials).map_err(ControlError::from_io)?;
+        let writable = !read_only
+            && store
+                .supports_if_match(uri)
+                .map_err(ControlError::from_io)?;
+        Ok(Self {
+            store,
+            uri: uri.into(),
+            writable,
+        })
+    }
+
+    pub async fn load_if_changed_async(
+        &self,
+        last_etag: Option<&str>,
+    ) -> exn::Result<WorkspaceLoad, ControlError> {
+        let previous = last_etag
+            .map(strong_etag)
+            .transpose()?
+            .map(|tag| format!(r#""{tag}""#));
+        let result = self
+            .store
+            .read_if_changed(&self.uri, previous.as_deref(), MAX_WORKSPACE_BYTES)
+            .await
+            .map_err(ControlError::from_io)?;
+        let Some((tag, bytes)) = result else {
+            return Ok(WorkspaceLoad::Unchanged);
+        };
+        Ok(WorkspaceLoad::Loaded(WorkspaceSourceDocument {
+            etag: strong_etag(&tag)?.to_owned(),
+            content: String::from_utf8(bytes)
+                .map_err(|_| ControlError::invalid_request("Workspace must be valid UTF-8"))?,
+        }))
+    }
+}
+
+// Expose one opaque value to the editor. Only send a single strong, quoted
+// validator on the wire, never a wildcard or a list of alternative versions.
+fn strong_etag(raw: &str) -> exn::Result<&str, ControlError> {
+    let raw = raw.trim();
+    let tag = raw
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(raw);
+    if tag.is_empty() || tag == "*" || !tag.bytes().all(|b| b.is_ascii_graphic() && b != b'"') {
+        exn::bail!(ControlError::invalid_request(
+            "Expected a strong workspace ETag"
+        ));
+    }
+    Ok(tag)
+}
+
+impl WorkspaceSource for RemoteWorkspaceSource {
+    fn basename(&self) -> String {
+        self.uri.rsplit('/').next().unwrap_or_default().to_owned()
+    }
+
+    fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    fn load_if_changed(&self, last_etag: Option<&str>) -> exn::Result<WorkspaceLoad, ControlError> {
+        let source = self.clone();
+        let previous = last_etag.map(str::to_owned);
+        goose_io::run_io(async move { source.load_if_changed_async(previous.as_deref()).await })
+    }
+
+    fn save_if_match(
+        &self,
+        content: &str,
+        expected_etag: &str,
+    ) -> exn::Result<String, ControlError> {
+        if !self.writable {
+            exn::bail!(ControlError::access_denied("Remote workspace is read-only"));
+        }
+        if content.len() > MAX_WORKSPACE_BYTES {
+            exn::bail!(ControlError::invalid_request("Workspace exceeds 8 MiB"));
+        }
+        let source = self.clone();
+        let expected = format!(r#""{}""#, strong_etag(expected_etag)?);
+        let bytes = content.as_bytes().to_vec();
+        let tag = goose_io::run_io(async move {
+            source
+                .store
+                .write_if_match_returning_etag(&source.uri, &expected, bytes)
+                .await
+        })
+        .map_err(ControlError::from_io)?
+        .ok_or_else(|| ControlError::conflict("Remote workspace changed, reload before saving"))?;
+        Ok(strong_etag(&tag)?.to_owned())
     }
 }
 
@@ -873,7 +1004,7 @@ fn parse_workspace_for_validation(
         .map_err(|err| ControlError::invalid_request(goose_io::redact_uri_in_text(&err.message)))?
         .resolve_profile(profile)
         .map_err(|err| ControlError::invalid_request(goose_io::redact_uri_in_text(&err.message)))?;
-    spec.validate_resources(TrustPosture::TrustedHost)
+    spec.validate_resources(TrustPosture::RemoteUntrusted)
         .map_err(|err| ControlError::invalid_request(goose_io::redact_uri_in_text(&err.message)))?;
     Ok(spec)
 }
@@ -908,14 +1039,7 @@ pub(crate) fn get_workspace(
             has_redacted_secrets: false,
         });
     };
-    let loaded = match source.load_if_changed(None)? {
-        WorkspaceLoad::Loaded(doc) => doc,
-        WorkspaceLoad::Unchanged => {
-            exn::bail!(ControlError::internal(
-                "Unconditional workspace load returned Unchanged"
-            ));
-        }
-    };
+    let loaded = source.load()?;
     let (content, has_auth_section, has_redacted_secrets) =
         redact_workspace_content(&loaded.content, source.local_path());
     Ok(WorkspaceDocumentResponse {
@@ -953,21 +1077,18 @@ pub(crate) fn put_workspace(
         exn::bail!(ControlError::invalid_request("Workspace exceeds 8 MiB"));
     }
 
-    let _reload_guard = control.reload_lock.lock();
+    let mut active_etag = control.reload_lock.lock();
 
     // 1. Read current document and verify optimistic concurrency token (`expected_etag`).
-    let current_doc = match source.load_if_changed(None)? {
-        WorkspaceLoad::Loaded(doc) => doc,
-        WorkspaceLoad::Unchanged => {
-            exn::bail!(ControlError::internal(
-                "Unconditional workspace load returned Unchanged"
-            ));
-        }
+    let current_doc = source.load()?;
+    let expected = if source.local_path().is_none() {
+        strong_etag(&req.expected_etag).unwrap_or_default()
+    } else {
+        req.expected_etag.trim()
     };
-    let expected = req.expected_etag.trim();
     if expected.is_empty() || current_doc.etag != expected {
         exn::bail!(ControlError::conflict(
-            "Workspace file changed on disk; reload the latest version before saving"
+            "Workspace changed, reload the latest version before saving"
         ));
     }
 
@@ -993,6 +1114,11 @@ pub(crate) fn put_workspace(
         ));
     }
 
+    if local_path.is_none() && goose_io::redact_uri_in_text(&req.content) != req.content {
+        exn::bail!(ControlError::invalid_request(
+            "Cannot save embedded URI credentials"
+        ));
+    }
     if goose_io::redact_uri_in_text(&current_doc.content) != current_doc.content {
         exn::bail!(ControlError::invalid_request(
             "Current workspace file contains redacted URI credentials; edit the file directly on disk or switch to env/file references"
@@ -1141,7 +1267,7 @@ pub(crate) fn put_workspace(
     // 7. Atomically save via WorkspaceSource::save_if_match, then trigger live reload.
     let new_etag = source.save_if_match(&req.content, &current_doc.etag)?;
     let reload_result = if control.has_reloader() {
-        control.reload_unlocked()
+        control.reload_unlocked(local_path.is_none().then_some(req.content.as_str()))
     } else {
         loader
             .reload_workspace_with_summary(
@@ -1167,6 +1293,7 @@ pub(crate) fn put_workspace(
             return Err(err);
         }
     };
+    *active_etag = Some(new_etag.clone());
     for field in restart_required_fields {
         if !summary.restart_required_fields.contains(&field) {
             summary.restart_required_fields.push(field);

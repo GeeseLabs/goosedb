@@ -28,11 +28,13 @@ use goose_control::JobOptions;
 use goose_control::LocalWorkspaceSource;
 use goose_control::MemoryJobStore;
 use goose_control::REDACTED_SECRET_PLACEHOLDER;
+use goose_control::RemoteWorkspaceSource;
 use goose_control::WorkspaceCandidateCheck;
 use goose_control::WorkspaceLoad;
 use goose_control::WorkspaceSource;
 use goose_io::auth::Principal;
 use goose_io::auth::StaticTokens;
+use goose_io::credentials::StorageCredentials;
 use serde_json::Value;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
@@ -1019,4 +1021,112 @@ async fn put_workspace_unconditionally_blocks_overwriting_uri_credentials() {
 
     shutdown.request_shutdown();
     let _ = task.await;
+}
+
+#[tokio::test]
+async fn s3_workspace_conditional_load_and_http_cas() {
+    const URI: &str = "s3://fixture/Goosefile.toml";
+    const API: &str = "/api/v1/workspace";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Goosefile.toml");
+    std::fs::write(&path, "# initial").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let service = tokio::spawn(s1::serve(
+        s1::Config {
+            root: dir.path().into(),
+            bucket: "fixture".into(),
+            faults: s1::ReadFaults::default(),
+            min_part_size: 0,
+        },
+        listener,
+        Arc::new(s1::Stats::new()),
+    ));
+    let credentials = StorageCredentials::from_properties(
+        "s3://fixture",
+        [
+            ("s3.endpoint".into(), format!("http://{endpoint}")),
+            ("s3.region".into(), "us-east-1".into()),
+            ("s3.path-style-access".into(), "true".into()),
+            ("s3.access-key-id".into(), "fixture".into()),
+            ("s3.secret-access-key".into(), "fixture".into()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let source = Arc::new(RemoteWorkspaceSource::new(URI, credentials.clone(), false).unwrap());
+    let other = RemoteWorkspaceSource::new(URI, credentials.clone(), false).unwrap();
+    let reader = source.clone();
+    let etag = tokio::task::spawn_blocking(move || {
+        let readonly = RemoteWorkspaceSource::new(URI, credentials, true).unwrap();
+        assert!(!readonly.is_writable());
+        assert!(readonly.save_if_match("blocked", "*").is_err());
+        let first = reader.load().unwrap();
+        assert_eq!(first.content, "# initial");
+        assert!(!first.etag.contains('"'));
+        assert_eq!(
+            reader.load_if_changed(Some(&first.etag)).unwrap(),
+            WorkspaceLoad::Unchanged
+        );
+        let next = other.save_if_match("# external", &first.etag).unwrap();
+        let WorkspaceLoad::Loaded(updated) = reader.load_if_changed(Some(&first.etag)).unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(first.etag, next);
+        assert_eq!(updated.etag, next);
+        assert_eq!(updated.content, "# external");
+        next
+    })
+    .await
+    .unwrap();
+
+    let control = ControlPlane::new(ControlPlaneConfig::default())
+        .with_job_store(Arc::new(MemoryJobStore::new(16)), JobOptions::default())
+        .unwrap()
+        .with_workspace_source(source.clone(), None)
+        .with_workspace_validator(Arc::new(move |text, _| {
+            // A second operator wins after the HTTP token check but before publication.
+            if text == "# race" {
+                let current = source.load()?;
+                source.save_if_match("# winner", &current.etag)?;
+            }
+            Ok(WorkspaceCandidateCheck::default())
+        }));
+    let (addr, shutdown, task) = start_server(control).await;
+    let (status, _, body) = send_http(addr, "GET", API, &[], None).await;
+    assert_eq!(status, 200, "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["etag"], etag);
+    assert_eq!(doc["path_basename"], "Goosefile.toml");
+    assert_eq!(doc["editable"], true);
+    let put = async |content: &str, tag: &str| {
+        let body = json!({"content": content, "expected_etag": tag}).to_string();
+        send_http(addr, "PUT", API, &[], Some(body.as_bytes())).await
+    };
+    for invalid in [
+        r#"include = ["/etc/hosts"]"#,
+        r#"include = ["relative.toml"]"#,
+        "[catalogs.host]\nuri = '/etc'",
+        "[catalogs.host]\nuri = './data'",
+        "[catalogs.host]\nuri = 'https://example.org/data?token=fixture'",
+        "[auth.extra]\ntype = 'bearer'\ntoken.literal = 'fixture'",
+        "[tables.host]\nuri = 'file:///etc/hosts'\nformat = 'csv'",
+        "[views.host]\nsql = \"SELECT * FROM read_csv('/etc/hosts')\"",
+    ] {
+        let (status, _, body) = put(invalid, &etag).await;
+        assert!(matches!(status, 400 | 403), "{status} {body}");
+    }
+    let (status, _, body) = put("# edited", &format!("\"{etag}\"")).await;
+    assert_eq!(status, 200, "{body}");
+    let saved: Value = serde_json::from_str(&body).unwrap();
+    let next = saved["etag"].as_str().unwrap();
+    assert_ne!(next, etag);
+    assert_eq!(put("# stale", &etag).await.0, 409);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# edited");
+    assert_eq!(put("# race", next).await.0, 409);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# winner");
+    shutdown.request_shutdown();
+    task.await.unwrap();
+    service.abort();
 }

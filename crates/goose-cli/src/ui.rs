@@ -245,12 +245,15 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
         .profile
         .clone()
         .or_else(|| config::non_empty_env("GOOSE_PROFILE"));
+    let binding =
+        crate::workspace::ServerWorkspace::open(workspace_arg.as_deref(), resolved.read_only)
+            .await?;
     let has_workspace = workspace_arg.is_some();
     let workspace_spec = if has_workspace {
-        crate::workspace::load_with_profile(
+        crate::workspace::load_server(
             workspace_arg.as_deref(),
             profile_arg.as_deref(),
-            goose_io::workspace::TrustPosture::TrustedHost,
+            binding.text(),
         )
         .await?
     } else {
@@ -264,11 +267,6 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
         .limits
         .max_cell_input_bytes
         .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES);
-    let local_workspace_path = workspace_arg
-        .as_deref()
-        .filter(|raw| !goose_io::is_remote_uri(raw))
-        .map(|raw| goose_io::local_path_from_location(raw).map_err(CliError::from_io))
-        .transpose()?;
     #[cfg(unix)]
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|error| CliError::internal(format!("Cannot register reload signal: {error}")))?;
@@ -298,7 +296,7 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
         spill_dir,
         ..Default::default()
     };
-    let control = ControlPlane::new(config);
+    let control = binding.attach(ControlPlane::new(config), profile_arg.as_deref());
     if mount.warehouse_location.is_some() || has_workspace {
         serve::reload_workspace_blocking(
             control.clone(),
@@ -328,9 +326,6 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
         watch_extra_paths.push(PathBuf::from("goose.toml"));
     }
 
-    if let Some(ref path) = local_workspace_path {
-        control = control.with_workspace_file(path.clone(), profile_arg.clone());
-    }
     let startup_ui_read_only = resolved.read_only;
     let startup_ui_threads = resolved.threads;
     let startup_ui_memory = resolved.memory_limit_bytes;
@@ -362,15 +357,13 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
                 ))
             })?
         } else {
-            crate::workspace::parse_text(
-                candidate_text,
-                goose_io::workspace::TrustPosture::TrustedHost,
-            )
-            .map_err(|e| {
-                goose_control::ControlError::invalid_request(goose_io::redact_uri_in_text(
-                    &e.message,
-                ))
-            })?
+            crate::workspace::parse_remote(candidate_text, validator_profile.as_deref()).map_err(
+                |e| {
+                    goose_control::ControlError::invalid_request(goose_io::redact_uri_in_text(
+                        &e.message,
+                    ))
+                },
+            )?
         };
         let mut restart_required_fields = Vec::new();
         if next_cfg.read_only != startup_ui_read_only {
@@ -417,7 +410,7 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     let reload_warehouse = mount.warehouse_location.clone();
     let reload_profile = profile_arg.clone();
     let reload_rt = tokio::runtime::Handle::current();
-    let control = control.with_reloader(Arc::new(move || {
+    let control = control.with_workspace_reloader(Arc::new(move |remote| {
         let load = || -> exn::Result<(WorkspaceSpec, Vec<String>), CliError> {
             let file = config::layers::Settings::load(&reload_args.files, false)?.file;
             let next_cfg = resolve_ui_config(&reload_args, &file)?;
@@ -427,10 +420,10 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
                 .or_else(|| config::non_empty_env("GOOSE_WORKSPACE"))
                 .or_else(|| file.server.workspace.clone());
             let spec = if ws_arg.is_some() {
-                reload_rt.block_on(crate::workspace::load_with_profile(
+                reload_rt.block_on(crate::workspace::load_server(
                     ws_arg.as_deref(),
                     reload_profile.as_deref(),
-                    goose_io::workspace::TrustPosture::TrustedHost,
+                    remote,
                 ))?
             } else {
                 WorkspaceSpec::default()
@@ -547,10 +540,6 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
         hup,
         serve::ReloadWatchSpec {
             enabled: watch_enabled,
-            source: local_workspace_path.map(|p| {
-                Arc::new(goose_control::LocalWorkspaceSource::new(p))
-                    as Arc<dyn goose_control::WorkspaceSource>
-            }),
             extra_paths: watch_extra_paths,
         },
         guard.watch(),

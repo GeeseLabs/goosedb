@@ -189,6 +189,7 @@ pub use workspace_api::LocalWorkspaceSource;
 pub use workspace_api::PutWorkspaceRequest;
 pub use workspace_api::PutWorkspaceResponse;
 pub use workspace_api::REDACTED_SECRET_PLACEHOLDER;
+pub use workspace_api::RemoteWorkspaceSource;
 pub use workspace_api::WorkspaceCandidateCheck;
 pub use workspace_api::WorkspaceChangeDto;
 pub use workspace_api::WorkspaceDocumentResponse;
@@ -392,6 +393,9 @@ pub struct ReloadSummary {
     pub warnings: Vec<String>,
 }
 
+/// Receives the exact remote snapshot under the reload lock. Local loaders resolve their own paths.
+pub type WorkspaceReloader =
+    dyn Fn(Option<&str>) -> exn::Result<ReloadSummary, ControlError> + Send + Sync;
 pub type Reloader = dyn Fn() -> exn::Result<ReloadSummary, ControlError> + Send + Sync;
 
 /// Unified Control Plane facade coordinating live catalog, RBO/physical planner,
@@ -406,11 +410,11 @@ pub struct ControlPlane {
     pub jobs: Arc<JobManager>,
     pub catalog: ControlCatalog,
     request_generation: Option<ServerGeneration>,
-    reloader: Option<Arc<Reloader>>,
+    reloader: Option<Arc<WorkspaceReloader>>,
     workspace_source: Option<Arc<dyn WorkspaceSource>>,
     workspace_profile: Option<String>,
     workspace_validator: Option<Arc<WorkspaceValidator>>,
-    reload_lock: Arc<parking_lot::Mutex<()>>,
+    reload_lock: Arc<parking_lot::Mutex<Option<String>>>,
     operator_runtime: Option<Arc<goose_dataframe::internal::RuntimeContext>>,
     table_authorizer: Option<Arc<dyn TableAuthorizer>>,
     overlay: bool,
@@ -635,7 +639,11 @@ impl ControlPlane {
         control
     }
 
-    pub fn with_reloader(mut self, reload: Arc<Reloader>) -> Self {
+    pub fn with_reloader(self, reload: Arc<Reloader>) -> Self {
+        self.with_workspace_reloader(Arc::new(move |_| reload()))
+    }
+
+    pub fn with_workspace_reloader(mut self, reload: Arc<WorkspaceReloader>) -> Self {
         self.reloader = Some(reload);
         self
     }
@@ -659,8 +667,13 @@ impl ControlPlane {
         self
     }
 
-    pub(crate) fn workspace_source(&self) -> Option<&Arc<dyn WorkspaceSource>> {
+    pub fn workspace_source(&self) -> Option<&Arc<dyn WorkspaceSource>> {
         self.workspace_source.as_ref()
+    }
+
+    pub fn has_remote_workspace(&self) -> bool {
+        self.workspace_source()
+            .is_some_and(|source| source.local_path().is_none())
     }
 
     pub(crate) fn workspace_profile(&self) -> Option<&str> {
@@ -675,18 +688,56 @@ impl ControlPlane {
         self.reloader.is_some()
     }
 
-    pub fn reload(&self) -> exn::Result<ReloadSummary, ControlError> {
-        let _lock = self.reload_lock.lock();
-        self.reload_unlocked()
+    /// Seed polling with the version actually used to build the initial catalog.
+    pub fn set_workspace_etag(&self, etag: String) {
+        *self.reload_lock.lock() = Some(etag);
     }
 
-    pub(crate) fn reload_unlocked(&self) -> exn::Result<ReloadSummary, ControlError> {
+    pub fn reload(&self) -> exn::Result<ReloadSummary, ControlError> {
+        let mut active = self.reload_lock.lock();
+        if self.has_remote_workspace() {
+            return self
+                .reload_source(&mut active, None)?
+                .ok_or_else(|| ControlError::internal("Missing workspace snapshot").into());
+        }
+        self.reload_unlocked(None)
+    }
+
+    /// Serialize the conditional GET and publication with HTTP edits. Failed
+    /// reloads leave the active validator intact so the next poll can retry.
+    pub fn poll_workspace(&self) -> exn::Result<Option<ReloadSummary>, ControlError> {
+        let mut active = self.reload_lock.lock();
+        let previous = active.clone();
+        self.reload_source(&mut active, previous.as_deref())
+    }
+
+    fn reload_source(
+        &self,
+        active: &mut Option<String>,
+        previous: Option<&str>,
+    ) -> exn::Result<Option<ReloadSummary>, ControlError> {
+        let Some(source) = self.workspace_source() else {
+            return Ok(None);
+        };
+        let WorkspaceLoad::Loaded(doc) = source.load_if_changed(previous)? else {
+            return Ok(None);
+        };
+        let remote = self.has_remote_workspace().then_some(doc.content.as_str());
+        let summary = self.reload_unlocked(remote)?;
+        *active = Some(doc.etag);
+        Ok(Some(summary))
+    }
+
+    pub(crate) fn reload_unlocked(
+        &self,
+        remote: Option<&str>,
+    ) -> exn::Result<ReloadSummary, ControlError> {
         let _context = self.global.enter();
         let reload = self
             .reloader
             .as_ref()
             .ok_or_else(|| ControlError::conflict("Server reload is not configured"))?;
-        reload()
+        reload(remote)
     }
 
     /// Detects `Goosefile.toml` table or view declarations shadowed by existing shared catalog
@@ -901,8 +952,13 @@ impl ControlPlane {
             );
             full.defaults.catalog.get_or_insert_with(|| "main".into());
         }
+        let posture = if self.has_remote_workspace() {
+            TrustPosture::RemoteUntrusted
+        } else {
+            TrustPosture::TrustedHost
+        };
         session
-            .apply_workspace(&full, TrustPosture::TrustedHost)
+            .apply_workspace(&full, posture)
             .map_err(ControlError::from_dataframe)?;
         let runtime = session.runtime_context();
         let mut local_roots = Vec::new();
