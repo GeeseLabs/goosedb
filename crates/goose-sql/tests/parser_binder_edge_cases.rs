@@ -1401,10 +1401,6 @@ fn statements_with_invalid_targets_or_options_return_structured_errors() {
             "Table 'nonexistent' not found",
         ),
         (
-            "ALTER TABLE t ADD COLUMN z INT",
-            "ALTER DDL is not supported",
-        ),
-        (
             "INSERT INTO nonexistent VALUES (1)",
             "Table 'nonexistent' not found",
         ),

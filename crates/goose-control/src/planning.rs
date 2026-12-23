@@ -255,12 +255,15 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
     fn new_table_location(
         &self,
         name: &str,
+        has_query: bool,
         create_namespace: bool,
     ) -> exn::Result<Option<String>, goose_sql::SqlError> {
         if self.session.runtime_mount_for_table(name).is_some() {
-            return self
-                .session
-                .new_table_location(name, create_namespace && self.create_namespaces);
+            return self.session.new_table_location(
+                name,
+                has_query,
+                create_namespace && self.create_namespaces,
+            );
         }
         Ok(self.default_table_location(name))
     }
@@ -283,6 +286,67 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         }
         self.warehouse_dir
             .map(|dir| dir.join(name).to_string_lossy().into_owned())
+    }
+}
+
+impl CatalogState {
+    /// Applies a table change to this private catalog, so that later statements of a script
+    /// bind against the changed columns or name.
+    fn preview_table_change(&mut self, statement: &SqlStatement) -> exn::Result<(), ControlError> {
+        let (SqlStatement::AlterTable { name, .. } | SqlStatement::RenameTable { name, .. }) =
+            statement
+        else {
+            return Ok(());
+        };
+        let session = &self.session;
+        let schema = session
+            .table_schema_checked(name)
+            .map_err(ControlError::from_sql)?;
+        let Some(mut schema) = schema else {
+            return Ok(());
+        };
+        let mut target = session
+            .sink_target_checked(name)
+            .map_err(ControlError::from_sql)?;
+        let next_name = match statement {
+            SqlStatement::AlterTable { change, .. } => {
+                change.apply_to_schema(&mut schema);
+                if let Some(target) = &mut target {
+                    let columns = &mut target.options.iceberg_temporal_columns;
+                    match change.as_ref() {
+                        goose_ir::TableChange::AddColumn { name, ty, .. } => {
+                            if let Some(temporal) = ty.temporal {
+                                columns.insert(name.name.clone(), temporal);
+                            }
+                        }
+                        goose_ir::TableChange::DropColumn { name, .. } => {
+                            columns.retain(|col, _| !name.matches(col));
+                        }
+                        goose_ir::TableChange::RenameColumn { name, new_name } => {
+                            if let Some(key) = columns.keys().find(|col| name.matches(col)).cloned()
+                                && let Some(temporal) = columns.remove(&key)
+                            {
+                                columns.insert(new_name.name.clone(), temporal);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                name.clone()
+            }
+            SqlStatement::RenameTable { new_name, .. } => {
+                let renamed = session.renamed_table(name, new_name);
+                self.session.unregister_table(name);
+                self.registrations.remove(name);
+                renamed
+            }
+            _ => unreachable!("matched above"),
+        };
+        let source = goose_io::MemoryTableSource::new(next_name.clone(), schema, Vec::new());
+        self.registrations.remove(&next_name);
+        self.session
+            .register_table_with_sink_target(next_name, Arc::new(source), target);
+        Ok(())
     }
 }
 
@@ -438,6 +502,10 @@ impl QueryPreview {
                 control.validate_purge(state, statement)?;
                 "DropTable"
             }
+            SqlStatement::CreateSchema { .. } => "CreateSchema",
+            SqlStatement::DropSchema { .. } => "DropSchema",
+            SqlStatement::AlterTable { .. } => "AlterTable",
+            SqlStatement::RenameTable { .. } => "RenameTable",
             SqlStatement::NoOp { .. } => "NoOp",
             SqlStatement::DynamicPivot(_) => exn::bail!(ControlError::invalid_sql(
                 "Dynamic PIVOT requires execution"
@@ -610,13 +678,19 @@ impl ControlPlane {
         name: Option<&str>,
         location: &str,
     ) -> exn::Result<(), ControlError> {
-        let alias = name
+        let mount = name
             .and_then(|n| session.runtime_mount_for_table(n))
-            .map(|(m, _, _)| m.alias.as_str());
+            .map(|(mount, _, _)| mount);
+        // A catalog that has yet to assign the location stands for it. The assigned one is
+        // checked before the first write.
+        let location = match mount {
+            Some(mount) if location.is_empty() => &mount.source,
+            _ => location,
+        };
         self.check_resource(
             session,
             name.unwrap_or(location),
-            alias,
+            mount.map(|mount| mount.alias.as_str()),
             location,
             TableAccess::Write,
         )
@@ -732,6 +806,31 @@ impl ControlPlane {
         self.check_location(session, name, access)
     }
 
+    /// Schema DDL needs write access to the schema by its qualified name.
+    fn authorize_schema(
+        &self,
+        state: &CatalogState,
+        name: &[String],
+    ) -> exn::Result<(), ControlError> {
+        let runtime = state.session.runtime_context();
+        let (alias, schema) = match name {
+            [alias, schema] => (Some(alias.as_str()), schema),
+            [schema] => (runtime.database(), schema),
+            // Execution rejects any other form.
+            _ => return Ok(()),
+        };
+        let Some(mount) = alias.and_then(|alias| runtime.mounts().resolve(alias)) else {
+            return Ok(());
+        };
+        self.check_resource(
+            &state.session,
+            &format!("{}.{schema}", mount.alias),
+            Some(&mount.alias),
+            &mount.source,
+            TableAccess::Write,
+        )
+    }
+
     pub(super) fn authorize_statement(
         &self,
         state: &CatalogState,
@@ -780,8 +879,26 @@ impl ControlPlane {
             }
             SqlStatement::DropView { name, .. }
             | SqlStatement::DropTable { name, .. }
-            | SqlStatement::CreateTable { name, .. } => {
+            | SqlStatement::CreateTable { name, .. }
+            | SqlStatement::AlterTable { name, .. } => {
                 self.check_table_location(state, name, TableAccess::Write)?
+            }
+            SqlStatement::RenameTable { name, new_name } => {
+                self.check_table_location(state, name, TableAccess::Write)?;
+                let renamed = state.session.renamed_table(name, new_name);
+                self.check_table_location(state, &renamed, TableAccess::Write)?;
+            }
+            SqlStatement::CreateSchema { name, .. } | SqlStatement::DropSchema { name, .. } => {
+                self.authorize_schema(state, name)?;
+                if let SqlStatement::DropSchema { cascade: true, .. } = stmt {
+                    let objects = state
+                        .session
+                        .schema_objects(name)
+                        .map_err(ControlError::from_dataframe)?;
+                    for object in objects {
+                        self.check_table_location(state, &object, TableAccess::Write)?;
+                    }
+                }
             }
             SqlStatement::ShowViews | SqlStatement::ShowTables => {
                 let runtime = state.session.runtime_context();
@@ -916,6 +1033,10 @@ impl ControlPlane {
                     .session
                     .execute_direct_ddl_or_metadata(statement, |_| None)
                     .map_err(ControlError::from_dataframe)?;
+                continue;
+            }
+            if let SqlStatement::AlterTable { .. } | SqlStatement::RenameTable { .. } = &statement {
+                preview.preview_table_change(&statement)?;
                 continue;
             }
             let created = match statement {
@@ -1115,6 +1236,10 @@ impl ControlPlane {
             | SqlStatement::DescribeTable { .. }
             | SqlStatement::CreateTable { .. }
             | SqlStatement::DropTable { .. }
+            | SqlStatement::CreateSchema { .. }
+            | SqlStatement::DropSchema { .. }
+            | SqlStatement::AlterTable { .. }
+            | SqlStatement::RenameTable { .. }
             | SqlStatement::NoOp { .. }) => return Ok(Some(PreparedStatement::Direct(direct))),
         };
         self.prepare_logical_plan(logical, sink, explain, capture, session)

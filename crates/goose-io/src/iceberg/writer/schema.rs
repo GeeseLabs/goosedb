@@ -185,6 +185,7 @@ pub(super) fn evolve_overwrite_schema(
         if let Some(prior) = matched {
             field.id = prior.id;
             field.field_type = prior.field_type.clone();
+            field.doc = prior.doc.clone();
             // Iceberg schema evolution forbids tightening an optional field to required.
             field.required &= prior.required;
         } else {
@@ -317,6 +318,7 @@ pub(super) fn ir_schema_to_iceberg(
                         ir_type_to_iceberg(&f.data_type)?
                     },
                 ),
+                doc: None,
                 initial_default: None,
                 write_default: None,
             })
@@ -326,6 +328,7 @@ pub(super) fn ir_schema_to_iceberg(
         schema_type: "struct".to_string(),
         schema_id,
         fields: ice_fields,
+        identifier_field_ids: Vec::new(),
     })
 }
 

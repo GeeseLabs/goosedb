@@ -3699,6 +3699,7 @@ mod iceberg_tables {
 
     fn ice_field(id: i32, name: &str, required: bool, ty: &str) -> IcebergField {
         IcebergField {
+            doc: None,
             id,
             name: name.into(),
             required,
@@ -3710,6 +3711,7 @@ mod iceberg_tables {
 
     fn ice_schema(schema_id: i32, fields: Vec<IcebergField>) -> IcebergSchema {
         IcebergSchema {
+            identifier_field_ids: Vec::new(),
             schema_type: "struct".into(),
             schema_id,
             fields,
@@ -4989,6 +4991,7 @@ mod iceberg_tables {
         let mut fx = Fixture::new("nested-compaction");
         let clock = ice_field(3, "clock", true, "time");
         let payload = IcebergField {
+            doc: None,
             id: 1,
             name: "payload".into(),
             required: true,

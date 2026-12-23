@@ -171,7 +171,7 @@ INSERT INTO prod_lake.mart.revenue SELECT * FROM './new_revenue.parquet';
 OPTIMIZE TABLE prod_lake.mart.revenue (ALL);
 ```
 
-设置 `read_only = false` 后，REST Catalog 中的表支持 `CREATE [OR REPLACE] TABLE`、`INSERT INTO`、`INSERT OVERWRITE`、`DROP TABLE` 与 `OPTIMIZE`。写入优先使用 Catalog 下发的临时凭证，未下发时使用工作区凭证。`INSERT INTO` 与 `OPTIMIZE` 遇到并发提交时会基于最新快照自动重试，总计最多提交五次；覆盖写入遇到冲突会直接失败。
+设置 `read_only = false` 后，REST Catalog 中的表支持 `CREATE [OR REPLACE] TABLE`、`INSERT INTO`、`INSERT OVERWRITE`、`ALTER TABLE`、`DROP TABLE`、`CREATE SCHEMA`、`DROP SCHEMA` 与 `OPTIMIZE`。写入优先使用 Catalog 下发的临时凭证，未下发时使用工作区凭证。`INSERT INTO` 与 `OPTIMIZE` 遇到并发提交时会基于最新快照自动重试，总计最多提交五次；覆盖写入遇到冲突会直接失败。
 
 #### AWS Glue 与 Amazon S3 Tables
 
@@ -204,7 +204,7 @@ read_only = false
 - **表数据**：优先使用目录下发的存储凭证。未下发时，先使用 `scope` 覆盖该表的 `[auth.<name>]`，再使用签名凭据。请将 `auth` 的 `region` 设为表所在区域，并授予该身份读写表数据的权限。
 - **凭据续期**：临时凭据在过期前自动续期。如果 AWS 因凭据或签名时间过期而拒绝请求，GooseDB 会重新签名并重试一次。
 
-S3 Tables 不支持分阶段建表，因此无法执行 `CREATE TABLE`。请先用 AWS 工具建表，再使用 `INSERT INTO` 写入。删除 S3 Tables 中的表需使用 `DROP TABLE ... PURGE`。
+S3 Tables 自行决定每张表的存储位置，因此 `CREATE TABLE` 不能指定 `LOCATION`。S3 Tables 也不支持分阶段建表：`CREATE TABLE AS` 会先创建空表再执行查询，查询失败时删除该空表。删除 S3 Tables 中的表需使用 `DROP TABLE ... PURGE`。
 
 ### 4. 表压缩与元数据维护（`OPTIMIZE TABLE`）
 

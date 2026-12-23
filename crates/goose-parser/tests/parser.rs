@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use goose_parser::ast::*;
+use goose_parser::ddl::AlterAction;
+use goose_parser::ddl::ColumnAction;
 use goose_parser::ddl::CopySource;
 use goose_parser::*;
 
@@ -303,7 +305,17 @@ fn malformed_statements_stop_at_the_original_token() {
         ("CALL load_sample('tpch', tables = ['a', '雪'§))", ")"),
         ("CREATE TABLE t (a INT NOT NULL §NULL)", "NULL"),
         ("CREATE TABLE t (a INT NULL §NOT NULL)", "NOT NULL"),
-        ("CREATE §SCHEMA app", "SCHEMA"),
+        ("CREATE SCHEMA §", ""),
+        ("CREATE SCHEMA IF §EXISTS app", "EXISTS"),
+        ("DROP SCHEMA app CASCADE §RESTRICT", "RESTRICT"),
+        ("ALTER §VIEW v RENAME TO w", "VIEW"),
+        ("ALTER TABLE t §TRUNCATE", "TRUNCATE"),
+        ("ALTER TABLE t ADD COLUMN §", ""),
+        ("ALTER TABLE t ADD COLUMN IF NOT §x INT", "x"),
+        ("ALTER TABLE t RENAME §a b", "a"),
+        ("ALTER TABLE t ALTER COLUMN a §RESET", "RESET"),
+        ("ALTER TABLE t UNSET TBLPROPERTIES (§a)", "a"),
+        ("ALTER TABLE t DROP COLUMN a§, b", ","),
         ("CREATE §EXTERNAL TABLE t", "EXTERNAL"),
         (
             "SELECT * FROM UNNEST(ARRAY[1]) §TABLESAMPLE(100 PERCENT)",
@@ -873,4 +885,120 @@ fn flatten_table_factor_and_non_reserved_name() {
             ..
         }
     ));
+}
+
+#[test]
+fn alter_and_schema_statements_parse_into_one_action() {
+    let action = |sql: &str| match parse(&format!("ALTER TABLE c.s.t {sql}")).unwrap() {
+        Statement::AlterTable(alter) => {
+            assert_eq!(alter.table.0.len(), 3);
+            alter.action
+        }
+        other => panic!("{other:?}"),
+    };
+    // Words of the grammar remain usable as column names.
+    for (sql, expected, optional) in [
+        ("ADD COLUMN a INT", "a", false),
+        ("ADD a INT NULL", "a", false),
+        (
+            "ADD COLUMN IF NOT EXISTS \"A b\" INT COMMENT 'note'",
+            "A b",
+            true,
+        ),
+        ("ADD comment VARCHAR", "comment", false),
+        ("ADD COLUMN type DECIMAL(9, 2)", "type", false),
+    ] {
+        let AlterAction::AddColumn {
+            column,
+            comment,
+            if_not_exists,
+        } = action(sql)
+        else {
+            panic!("{sql}");
+        };
+        assert_eq!(
+            (column.name.value.as_str(), if_not_exists),
+            (expected, optional)
+        );
+        assert!(column.nullable);
+        assert_eq!(comment.as_deref(), optional.then_some("note"));
+    }
+    assert!(matches!(
+        action("ADD COLUMN a INT NOT NULL"),
+        AlterAction::AddColumn { column, .. } if !column.nullable
+    ));
+    for (sql, optional) in [("DROP COLUMN a", false), ("DROP COLUMN IF EXISTS a", true)] {
+        assert!(matches!(
+            action(sql),
+            AlterAction::DropColumn { name, if_exists } if name.value == "a" && if_exists == optional
+        ));
+    }
+    assert!(matches!(
+        action("RENAME COLUMN a TO b"),
+        AlterAction::RenameColumn { name, new_name } if name.value == "a" && new_name.value == "b"
+    ));
+    assert!(matches!(
+        action("RENAME TO s.u"),
+        AlterAction::RenameTable(name) if name.0.len() == 2
+    ));
+    let change = |sql: &str| match action(&format!("ALTER COLUMN a {sql}")) {
+        AlterAction::AlterColumn { change, .. } => change,
+        other => panic!("{other:?}"),
+    };
+    for sql in ["TYPE BIGINT", "SET DATA TYPE BIGINT"] {
+        assert!(matches!(change(sql), ColumnAction::Type(_)), "{sql}");
+    }
+    for sql in ["COMMENT ''", "SET COMMENT ''"] {
+        assert!(matches!(change(sql), ColumnAction::Comment(text) if text.is_empty()));
+    }
+    assert!(matches!(change("DROP NOT NULL"), ColumnAction::DropNotNull));
+    assert!(matches!(
+        change("SET NOT NULL"),
+        ColumnAction::SetNotNull(_)
+    ));
+    assert!(matches!(
+        action("SET TBLPROPERTIES ('a.b'='1', c=2)"),
+        AlterAction::SetProperties(options) if options.len() == 2
+    ));
+    assert!(matches!(
+        action("UNSET TBLPROPERTIES IF EXISTS ('a', 'b')"),
+        AlterAction::UnsetProperties { keys, if_exists: true } if keys.len() == 2
+    ));
+    for (sql, column, alias) in [
+        ("ADD PARTITION FIELD day(ts) AS d", "ts", true),
+        ("ADD PARTITION FIELD bucket(16, id)", "id", false),
+        ("ADD PARTITION FIELD region", "region", false),
+    ] {
+        assert!(matches!(
+            action(sql),
+            AlterAction::AddPartitionField { field, name }
+                if field.column.value == column && name.is_some() == alias
+        ));
+    }
+    assert!(matches!(
+        action("DROP PARTITION FIELD ts_day"),
+        AlterAction::DropPartitionField(name) if name.value == "ts_day"
+    ));
+
+    for (sql, absent) in [
+        ("CREATE SCHEMA c.s", false),
+        ("CREATE SCHEMA IF NOT EXISTS c.s", true),
+    ] {
+        assert!(matches!(
+            parse(sql).unwrap(),
+            Statement::CreateSchema { name, if_not_exists }
+                if name.0.len() == 2 && if_not_exists == absent
+        ));
+    }
+    for (sql, exists, all) in [
+        ("DROP SCHEMA s", false, false),
+        ("DROP SCHEMA IF EXISTS s RESTRICT", true, false),
+        ("DROP SCHEMA s CASCADE", false, true),
+    ] {
+        assert!(matches!(
+            parse(sql).unwrap(),
+            Statement::DropSchema { name, if_exists, cascade }
+                if name.0.len() == 1 && if_exists == exists && cascade == all
+        ));
+    }
 }

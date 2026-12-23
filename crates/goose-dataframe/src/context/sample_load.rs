@@ -362,7 +362,7 @@ impl SessionContext {
                 (sample_child(location, leaf, &format)?, format)
             }
         } else if let Some(location) = provider
-            .new_table_location(name, true)
+            .new_table_location(name, true, true)
             .map_err(DataFrameError::from_sql)?
         {
             if let Some(default) = provider.default_table_format_for(name) {

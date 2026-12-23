@@ -128,12 +128,17 @@ struct CatalogState {
     faults: VecDeque<CommitFault>,
     commits: usize,
     sequence: usize,
+    /// `METHOD path?query` and body of every request that may change the catalog.
+    changes: Vec<(String, Value)>,
 }
 
 /// An in-memory REST catalog that checks commit requirements and applies metadata updates.
 pub struct MockRestCatalog {
     storage: TableStorage,
     signer: Option<SigV4Verifier>,
+    /// Behaves like a catalog that owns table storage: it refuses staged creations and
+    /// locations chosen by clients, and drops tables only with their data.
+    owns_storage: bool,
     state: Mutex<CatalogState>,
 }
 
@@ -142,6 +147,7 @@ impl MockRestCatalog {
         Arc::new(Self {
             storage,
             signer: None,
+            owns_storage: false,
             state: Default::default(),
         })
     }
@@ -151,8 +157,23 @@ impl MockRestCatalog {
         Arc::new(Self {
             storage,
             signer: Some(signer),
+            owns_storage: false,
             state: Default::default(),
         })
+    }
+
+    pub fn owning_storage(storage: TableStorage, signer: Option<SigV4Verifier>) -> Arc<Self> {
+        Arc::new(Self {
+            storage,
+            signer,
+            owns_storage: true,
+            state: Default::default(),
+        })
+    }
+
+    /// Changing requests received since the last call, without the route prefix.
+    pub fn take_changes(&self) -> Vec<(String, Value)> {
+        std::mem::take(&mut self.state.lock().changes)
     }
 
     /// Route prefix of the catalog, and the part of its configuration that advertises it.
@@ -232,6 +253,14 @@ impl MockRestCatalog {
             };
             route = rest;
         }
+        if method != "GET" {
+            let target = if query.is_empty() {
+                format!("{method} {route}")
+            } else {
+                format!("{method} {route}?{query}")
+            };
+            self.state.lock().changes.push((target, body.clone()));
+        }
         let parts: Vec<&str> = route.split('/').collect();
         let delegated = head
             .to_ascii_lowercase()
@@ -251,8 +280,43 @@ impl MockRestCatalog {
                     false => refuse(409, "Namespace already exists"),
                 }
             }
+            ("DELETE", ["namespaces", ns]) => {
+                let mut state = self.state.lock();
+                if state.tables.keys().any(|key| key.0 == *ns) {
+                    return refuse(409, "Namespace is not empty");
+                }
+                match state.namespaces.remove(*ns) {
+                    true => (204, Value::Null),
+                    false => refuse(404, "Namespace does not exist"),
+                }
+            }
+            ("POST", ["tables", "rename"]) => {
+                let key = |id: &Value| {
+                    let levels: Vec<String> =
+                        serde_json::from_value(id["namespace"].clone()).unwrap();
+                    (levels.join("%1F"), id["name"].as_str().unwrap().to_owned())
+                };
+                let (from, to) = (key(&body["source"]), key(&body["destination"]));
+                let mut state = self.state.lock();
+                if !state.namespaces.contains(&to.0) {
+                    return refuse(404, "Namespace does not exist");
+                }
+                if state.tables.contains_key(&to) {
+                    return refuse(409, "Table already exists");
+                }
+                match state.tables.remove(&from) {
+                    Some(table) => {
+                        state.tables.insert(to, table);
+                        (204, Value::Null)
+                    }
+                    None => refuse(404, "Table does not exist"),
+                }
+            }
             ("GET", ["namespaces", ns, "tables"]) => {
                 let state = self.state.lock();
+                if !state.namespaces.contains(*ns) {
+                    return refuse(404, "Namespace does not exist");
+                }
                 let levels: Vec<&str> = ns.split("%1F").collect();
                 let names = state.tables.keys().filter(|key| key.0 == *ns);
                 let ids: Vec<_> = names
@@ -292,6 +356,9 @@ impl MockRestCatalog {
             }
             ("DELETE", ["namespaces", ns, "tables", name]) => {
                 let key = ((*ns).to_owned(), (*name).to_owned());
+                if self.owns_storage && query != "purgeRequested=true" {
+                    return refuse(400, "The table must be purged");
+                }
                 match self.state.lock().tables.remove(&key) {
                     Some((_, metadata)) => {
                         if query == "purgeRequested=true" {
@@ -322,6 +389,14 @@ impl MockRestCatalog {
 
     fn create(&self, ns: &str, request: &Value) -> Reply {
         let name = request["name"].as_str().unwrap();
+        if self.owns_storage {
+            if request["stage-create"] == true {
+                return refuse(400, "Staged creation is not supported");
+            }
+            if !request["location"].is_null() {
+                return refuse(400, "The location cannot be specified");
+            }
+        }
         let mut state = self.state.lock();
         if !state.namespaces.contains(ns) {
             return refuse(404, "Namespace does not exist");
@@ -485,6 +560,21 @@ fn updated(current: Option<&Value>, updates: &Value) -> Result<Value, Reply> {
     let push = |md: &mut Value, collection: &str, item: &Value| {
         md[collection].as_array_mut().unwrap().push(item.clone());
     };
+    // A definition equal to an earlier one keeps the earlier ID, whatever ID the update names.
+    let mut added = BTreeMap::new();
+    let define = |md: &mut Value,
+                  added: &mut BTreeMap<&str, Value>,
+                  collection: &'static str,
+                  id: &str,
+                  item: &Value| {
+        let known = md[collection].as_array().unwrap();
+        let same = known.iter().find(|known| known["fields"] == item["fields"]);
+        let assigned = same.unwrap_or(item)[id].clone();
+        if same.is_none() {
+            push(md, collection, item);
+        }
+        added.insert(collection, assigned);
+    };
     for update in updates.as_array().unwrap() {
         match update["action"].as_str().unwrap() {
             "assign-uuid" => md["table-uuid"] = update["uuid"].clone(),
@@ -496,17 +586,37 @@ fn updated(current: Option<&Value>, updates: &Value) -> Result<Value, Reply> {
             }
             "set-location" => md["location"] = update["location"].clone(),
             "add-schema" => {
-                push(&mut md, "schemas", &update["schema"]);
+                define(
+                    &mut md,
+                    &mut added,
+                    "schemas",
+                    "schema-id",
+                    &update["schema"],
+                );
                 let ids = ["id", "element-id", "key-id", "value-id"];
                 let last = md["last-column-id"].as_i64().unwrap();
                 md["last-column-id"] = json!(last.max(max_id(&update["schema"]["fields"], &ids)));
             }
             "add-spec" => {
-                push(&mut md, "partition-specs", &update["spec"]);
+                define(
+                    &mut md,
+                    &mut added,
+                    "partition-specs",
+                    "spec-id",
+                    &update["spec"],
+                );
                 let last = md["last-partition-id"].as_i64().unwrap();
                 md["last-partition-id"] = json!(last.max(max_id(&update["spec"], &["field-id"])));
             }
-            "add-sort-order" => push(&mut md, "sort-orders", &update["sort-order"]),
+            "add-sort-order" => {
+                define(
+                    &mut md,
+                    &mut added,
+                    "sort-orders",
+                    "order-id",
+                    &update["sort-order"],
+                );
+            }
             action @ ("set-current-schema" | "set-default-spec" | "set-default-sort-order") => {
                 let (collection, id, field) = match action {
                     "set-current-schema" => ("schemas", "schema-id", "current-schema-id"),
@@ -516,11 +626,12 @@ fn updated(current: Option<&Value>, updates: &Value) -> Result<Value, Reply> {
                 let requested = &update[field
                     .trim_start_matches("current-")
                     .trim_start_matches("default-")];
-                let items = md[collection].as_array().unwrap();
-                let chosen = match requested.as_i64().unwrap() {
-                    -1 => items.last(),
-                    _ => items.iter().find(|item| item[id] == *requested),
+                let requested = match requested.as_i64().unwrap() {
+                    -1 => added.get(collection).unwrap_or(requested),
+                    _ => requested,
                 };
+                let items = md[collection].as_array().unwrap();
+                let chosen = items.iter().find(|item| item[id] == *requested);
                 let Some(chosen) = chosen else {
                     return Err(refuse(400, &format!("Unknown {id} {requested}")));
                 };

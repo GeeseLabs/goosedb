@@ -32,7 +32,7 @@ use goose_sql::StatementSources;
 use super::*;
 
 const PINNED_COLUMNS: &str = "goose.view.columns";
-const MANAGED_BY: &str = "goose.managed_by";
+pub(super) const MANAGED_BY: &str = "goose.managed_by";
 
 #[derive(Clone)]
 pub(super) struct TempView {
@@ -43,7 +43,8 @@ pub(super) struct TempView {
     namespace: Option<String>,
 }
 
-fn optional_endpoint(error: &IoError) -> bool {
+/// Whether the catalog has no such endpoint, or no such object.
+pub(super) fn optional_endpoint(error: &IoError) -> bool {
     error.code == ErrorCode::TableNotFound
         || ["405", "501"].iter().any(|status| {
             error
@@ -52,18 +53,21 @@ fn optional_endpoint(error: &IoError) -> bool {
         })
 }
 
-enum Store {
+#[derive(Clone)]
+pub(super) enum Store {
     Cas(Box<S3CasCatalogAdapter>),
     Rest(Box<IcebergRestClient>),
 }
 
 impl Store {
-    fn load(
+    pub(super) fn load(
         &self,
         id: &TableIdentifier,
     ) -> exn::Result<Option<(ViewMetadata, Option<String>)>, IoError> {
         let loaded = match self {
             Self::Cas(c) => c.load_view(&id.namespace, &id.name)?,
+            // This catalog has no views and no endpoint to look them up.
+            Self::Rest(c) if c.is_s3_tables() => return Ok(None),
             Self::Rest(c) => {
                 let c = c.clone();
                 let id = id.clone();
@@ -122,7 +126,7 @@ impl Store {
         }
         Ok(())
     }
-    fn remove(
+    pub(super) fn remove(
         self,
         id: TableIdentifier,
         etag: Option<String>,
@@ -196,7 +200,7 @@ impl SessionContext {
         }
         Ok(None)
     }
-    fn view_store(&self, m: &MountSpec) -> exn::Result<Option<Store>, IoError> {
+    pub(super) fn view_store(&self, m: &MountSpec) -> exn::Result<Option<Store>, IoError> {
         m.check_caller(self.caller.as_ref())?;
         Ok(Some(match m.kind {
             MountKind::Iceberg => Store::Cas(Box::new(S3CasCatalogAdapter::open(

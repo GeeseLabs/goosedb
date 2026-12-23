@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod alter;
 mod catalog;
 mod etl;
 mod etl_options;
@@ -290,11 +291,13 @@ pub trait SchemaProvider {
     }
 
     /// Location of a table that `CREATE TABLE` is about to add. A catalog that assigns
-    /// locations itself is asked for one, and may first add the namespace of the table if
-    /// `create_namespace` is set.
+    /// locations itself is asked for one when the table is written from a query, and may first
+    /// add the namespace of the table if `create_namespace` is set. An empty location means
+    /// that the catalog assigns one only while it creates the table.
     fn new_table_location(
         &self,
         name: &str,
+        _has_query: bool,
         _create_namespace: bool,
     ) -> exn::Result<Option<String>, SqlError> {
         Ok(self.default_table_location(name))
@@ -355,6 +358,23 @@ pub enum SqlStatement {
         temporary: bool,
         if_exists: bool,
         purge: bool,
+    },
+    CreateSchema {
+        name: Vec<String>,
+        if_not_exists: bool,
+    },
+    DropSchema {
+        name: Vec<String>,
+        if_exists: bool,
+        cascade: bool,
+    },
+    AlterTable {
+        name: String,
+        change: Box<goose_ir::TableChange>,
+    },
+    RenameTable {
+        name: String,
+        new_name: Vec<String>,
     },
     NoOp {
         message: String,
@@ -571,6 +591,23 @@ impl<'a> SqlBinder<'a> {
                     query_sql,
                 })
             }
+            Statement::CreateSchema {
+                name,
+                if_not_exists,
+            } => Ok(SqlStatement::CreateSchema {
+                name: alter::declared_parts(&name)?,
+                if_not_exists,
+            }),
+            Statement::DropSchema {
+                name,
+                if_exists,
+                cascade,
+            } => Ok(SqlStatement::DropSchema {
+                name: alter::declared_parts(&name)?,
+                if_exists,
+                cascade,
+            }),
+            Statement::AlterTable(alter) => self.bind_alter_table(*alter),
             Statement::ShowTables => Ok(SqlStatement::ShowTables),
             Statement::Describe(table_name) => {
                 let name = self.resolve_table_reference(&table_name)?;

@@ -23,6 +23,7 @@
 //! property `write.format.default` selects the format of newly written data files; each
 //! manifest entry records the format of its own file, so one snapshot may mix both.
 
+mod alter;
 mod batch;
 mod commit;
 mod create;
@@ -41,6 +42,7 @@ pub use goose_ir::PartitionConfig;
 pub use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
 
+pub use self::alter::alter_table;
 pub(crate) use self::prepare::preflight_existing_overwrite;
 pub(crate) use self::prepare::preflight_expected_snapshot_id;
 pub(crate) use self::publish::CommitArtifacts;

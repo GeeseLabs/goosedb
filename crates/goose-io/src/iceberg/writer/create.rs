@@ -41,6 +41,7 @@ use crate::error::IoError;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::rest_table::UNASSIGNED_LOCATION;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
@@ -72,6 +73,8 @@ impl IcebergTableWriter {
         )
     }
 
+    /// Like [`Self::create_empty_table_location`], with every write option. An empty `location`
+    /// leaves the choice to the REST catalog that `options` binds.
     pub fn create_empty_table_with_options(
         location: &str,
         schema: &Schema,
@@ -83,7 +86,7 @@ impl IcebergTableWriter {
         let format_version = options.effective_iceberg_format_version();
         validate_format_version(format_version)?;
         crate::iceberg::metadata::validate_iceberg_write_options(options, schema, None)?;
-        if replace {
+        if replace && !location.is_empty() {
             crate::validate_dataset_ancestors(location, credentials)?;
         }
         let now_ms = current_timestamp_ms();
@@ -96,7 +99,9 @@ impl IcebergTableWriter {
             // A REST catalog owns the recorded location, whatever its spelling.
             let force_file_uri_location =
                 !remote && target.kind != goose_ir::plan::IcebergCatalogKind::Rest;
-            let table_uri = if remote {
+            let table_uri = if location.is_empty() {
+                UNASSIGNED_LOCATION.to_owned()
+            } else if remote {
                 location.trim_end_matches('/').to_owned()
             } else {
                 path_to_file_uri(&local_path_from_location(location)?)?

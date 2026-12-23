@@ -391,16 +391,27 @@ impl PlannedQuery<'_> {
             .sink
             .as_ref()
             .map(|spec| (spec.clone(), self.plan.schema()));
-        self.ctx.with_statement_config(state, sink_meta, |config| {
-            let (logical, mut memo) = self.ctx.optimize_owned_plan_with_memo(self.plan)?;
-            let (phys, catalog) = self.ctx.plan_optimized_with_sink_and_memo(
-                &logical,
-                self.sink.as_ref(),
-                &mut memo,
-                false,
-            )?;
-            self.ctx
-                .execute_physical_with_catalog(config, &phys, catalog)
+        let Self {
+            ctx,
+            plan,
+            mut sink,
+        } = self;
+        ctx.with_statement_config(state, sink_meta, |config| {
+            let created = match &mut sink {
+                Some(spec) => ctx.create_assigned_table(spec, &plan.schema())?,
+                None => None,
+            };
+            let run = || {
+                let (logical, mut memo) = ctx.optimize_owned_plan_with_memo(plan)?;
+                let (phys, catalog) = ctx.plan_optimized_with_sink_and_memo(
+                    &logical,
+                    sink.as_ref(),
+                    &mut memo,
+                    false,
+                )?;
+                ctx.execute_physical_with_catalog(config, &phys, catalog)
+            };
+            crate::context::finish_created_table(created, run())
         })
     }
 

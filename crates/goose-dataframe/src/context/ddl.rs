@@ -63,6 +63,10 @@ impl SessionContext {
                     | SqlStatement::DropView { .. }
                     | SqlStatement::CreateTable { .. }
                     | SqlStatement::DropTable { .. }
+                    | SqlStatement::CreateSchema { .. }
+                    | SqlStatement::DropSchema { .. }
+                    | SqlStatement::AlterTable { .. }
+                    | SqlStatement::RenameTable { .. }
             )
         {
             exn::bail!(DataFrameError::access_denied(
@@ -200,6 +204,21 @@ impl SessionContext {
             view @ (SqlStatement::CreateView { .. } | SqlStatement::DropView { .. }) => {
                 ddl_status_output(&self.execute_view(view)?)
             }
+            SqlStatement::CreateSchema {
+                name,
+                if_not_exists,
+            } => ddl_status_output(&self.create_schema(&name, if_not_exists)?),
+            SqlStatement::DropSchema {
+                name,
+                if_exists,
+                cascade,
+            } => ddl_status_output(&self.drop_schema(&name, if_exists, cascade)?),
+            SqlStatement::AlterTable { name, change } => {
+                ddl_status_output(&self.alter_table(&name, &change)?)
+            }
+            SqlStatement::RenameTable { name, new_name } => {
+                ddl_status_output(&self.rename_table(&name, &new_name)?)
+            }
             SqlStatement::NoOp { message } => ddl_status_output(&message),
             _ => exn::bail!(DataFrameError::invalid_sql(
                 "Expected a metadata or DDL statement"
@@ -316,7 +335,15 @@ impl SessionContext {
         Ok(())
     }
 
-    fn validate_sink_path(&self, location: &str, named: bool) -> exn::Result<(), DataFrameError> {
+    pub(super) fn validate_sink_path(
+        &self,
+        location: &str,
+        named: bool,
+    ) -> exn::Result<(), DataFrameError> {
+        // The catalog of a new table has yet to assign its location.
+        if location.is_empty() {
+            return Ok(());
+        }
         self.validate_write_location(location)?;
         if named {
             self.validate_table_boundary(location)
@@ -413,9 +440,10 @@ impl SessionContext {
         statement: &SqlStatement,
     ) -> exn::Result<(), DataFrameError> {
         let target = match statement {
-            SqlStatement::DropTable { name, .. } | SqlStatement::CreateTable { name, .. } => {
-                Some(name.as_str())
-            }
+            SqlStatement::DropTable { name, .. }
+            | SqlStatement::CreateTable { name, .. }
+            | SqlStatement::AlterTable { name, .. }
+            | SqlStatement::RenameTable { name, .. } => Some(name.as_str()),
             SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
                 sink: Some(spec), ..
@@ -430,7 +458,9 @@ impl SessionContext {
                 name,
                 temporary: false,
                 ..
-            } => Some(name.as_str()),
+            }
+            | SqlStatement::AlterTable { name, .. }
+            | SqlStatement::RenameTable { name, .. } => Some(name.as_str()),
             SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
                 sink: Some(spec), ..
@@ -562,6 +592,15 @@ impl SessionContext {
             or_replace,
             &creds,
         ) {
+            Ok(metadata) if location.is_empty() => {
+                let assigned = metadata.rsplit_once("/metadata/").map(|(root, _)| root);
+                let Some(assigned) = assigned else {
+                    self.clear_adhoc_sources();
+                    return Ok(format!("Created table '{name}'"));
+                };
+                self.storage_committed(assigned);
+                return Ok(format!("Created table '{name}' at {assigned}"));
+            }
             Ok(_) => {}
             Err(err)
                 if if_not_exists

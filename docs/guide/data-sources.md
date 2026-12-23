@@ -189,7 +189,7 @@ read_only = false
 - **Table data**: GooseDB uses the storage credentials the catalog vends. Without them it uses an `[auth.<name>]` entry whose `scope` covers the table, and then the credentials that sign the catalog requests. Set `region` in `auth` to the region of the tables, and grant that identity access to their data.
 - **Credential renewal**: GooseDB renews temporary credentials before they expire. If AWS rejects a request because its credentials or signing time are stale, GooseDB signs and sends it once more.
 
-S3 Tables does not support staged table creation, so `CREATE TABLE` fails there. Create the table with an AWS tool first, then use `INSERT INTO`. S3 Tables also requires `DROP TABLE ... PURGE`.
+S3 Tables chooses the location of each table, so `CREATE TABLE` cannot name a `LOCATION`. It does not support staged creation. `CREATE TABLE AS` therefore creates an empty table before it runs the query, and removes that table if the query fails. S3 Tables also requires `DROP TABLE ... PURGE`.
 
 ### Way 3: Register Existing Iceberg Tables (`REGISTER TABLE`)
 

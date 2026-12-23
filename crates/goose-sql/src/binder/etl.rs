@@ -44,6 +44,7 @@ use super::scan::custom_format_spec;
 use super::scope::IdentRef;
 use super::scope::ident_parts;
 use crate::error::SqlError;
+use crate::syntax::ast;
 use crate::syntax::ast::ColumnDef;
 use crate::syntax::ast::ObjectName;
 use crate::syntax::ddl as syntax;
@@ -159,7 +160,8 @@ impl SqlBinder<'_> {
     ) -> exn::Result<SinkSpec, SqlError> {
         opts.resolve_columns(schema)?;
         let partition_by = opts.bind_partitions(schema, has_query)?;
-        let target_path = self.resolve_ctas_path(&table_name, &mut opts, or_replace, explaining)?;
+        let target_path =
+            self.resolve_ctas_path(&table_name, &mut opts, or_replace, has_query, explaining)?;
         opts.options.iceberg_catalog = self
             .provider
             .iceberg_catalog_for_create(&table_name, &target_path, &opts.format, or_replace)?
@@ -222,6 +224,7 @@ impl SqlBinder<'_> {
         table_name: &str,
         opts: &mut EtlOptionBuilder,
         replace: bool,
+        has_query: bool,
         explaining: bool,
     ) -> exn::Result<String, SqlError> {
         if opts.write_mode == SinkWriteMode::ErrorIfExists
@@ -259,7 +262,7 @@ impl SqlBinder<'_> {
                 "Cannot create table '{table_name}' in read-only catalog '{alias}'"
             )));
         }
-        let path = self.provider.new_table_location(table_name, !explaining)?.ok_or_else(|| {
+        let path = self.provider.new_table_location(table_name, has_query, !explaining)?.ok_or_else(|| {
                 exn::Exn::new(SqlError::invalid_sql(format!(
                     "CREATE TABLE '{table_name}' needs a storage target. Configure --catalog <dir>, specify LOCATION '<path>', or use CREATE TEMP TABLE"
                 )))
@@ -1075,13 +1078,11 @@ fn align_insert_source(
     })
 }
 
-fn temporal_type(column: &ColumnDef) -> Option<IcebergTemporalType> {
-    match column.data_type.name.as_str() {
+fn temporal_type(ty: &ast::DataType) -> Option<IcebergTemporalType> {
+    match ty.name.as_str() {
         "TIME" => Some(IcebergTemporalType::Time),
         "TIMESTAMPTZ" => Some(IcebergTemporalType::Timestamptz),
-        "TIMESTAMP" if column.data_type.time_zone == Some(true) => {
-            Some(IcebergTemporalType::Timestamptz)
-        }
+        "TIMESTAMP" if ty.time_zone == Some(true) => Some(IcebergTemporalType::Timestamptz),
         "TIMESTAMP" => Some(IcebergTemporalType::Timestamp),
         _ => None,
     }
@@ -1101,7 +1102,7 @@ fn bind_declared_schema(
     for (definitions, partition) in [(columns, false), (partition_columns, true)] {
         let bound = bind_column_defs(definitions, &options.format, !partition)?;
         for (column, field) in definitions.iter().zip(bound) {
-            let ty = temporal_type(column);
+            let ty = temporal_type(&column.data_type);
             let temporal = &mut options.options.iceberg_temporal_columns;
             let span = column.name.span.unwrap_or(column.data_type.span);
             if partition
@@ -1179,7 +1180,7 @@ fn bind_inferred_partitions(
             );
         }
         if options.format == SinkFormat::Iceberg
-            && let Some(ty) = temporal_type(column)
+            && let Some(ty) = temporal_type(&column.data_type)
         {
             options
                 .options
@@ -1228,9 +1229,11 @@ fn bind_column_defs(
     Ok(fields)
 }
 
-fn bind_single_column_def(col: &ColumnDef) -> exn::Result<Field, SqlError> {
-    let ty = &col.data_type;
-    let dt = if ty.name == "TIME"
+/// The execution type of a declared column and the Iceberg type it stands for, if ambiguous.
+pub(super) fn bind_column_type(
+    ty: &ast::DataType,
+) -> exn::Result<(DataType, Option<IcebergTemporalType>), SqlError> {
+    let data_type = if ty.name == "TIME"
         && matches!(ty.precision, None | Some(6))
         && ty.time_zone != Some(true)
     {
@@ -1238,7 +1241,16 @@ fn bind_single_column_def(col: &ColumnDef) -> exn::Result<Field, SqlError> {
     } else {
         bind_data_type(ty)?
     };
-    Ok(Field::new(declared_name(&col.name), dt, col.nullable))
+    Ok((data_type, temporal_type(ty)))
+}
+
+fn bind_single_column_def(col: &ColumnDef) -> exn::Result<Field, SqlError> {
+    let (data_type, _) = bind_column_type(&col.data_type)?;
+    Ok(Field::new(
+        declared_name(&col.name),
+        data_type,
+        col.nullable,
+    ))
 }
 
 fn align_expr_to_field(expr: Expr, src_type: &DataType, target: &Field) -> Expr {

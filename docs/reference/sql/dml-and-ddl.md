@@ -119,6 +119,46 @@ REGISTER TABLE analytics.sales.events_v3 USING ICEBERG LOCATION 's3://warehouse/
 - **Idempotency & conflicts**: Re-running `REGISTER TABLE` with the same table identifier, root location, and Iceberg `table_uuid` succeeds idempotently and preserves the currently published catalog revision. Registering an already-bound table name, duplicate `table_uuid`, or overlapping table location fails with a `cas_conflict` error.
 - **Read/write lifecycle**: Registered tables appear in `SHOW TABLES`, `DESCRIBE`, and `information_schema`, and support SQL reads (`SELECT`, `VERSION AS OF <snapshot_id>`) as well as atomic CAS commits (`INSERT INTO`, `INSERT OVERWRITE`, `DROP TABLE`). Coordinate handover from any external writer before registering: subsequent commits made outside GooseDB do not advance the directory catalog's head pointer.
 
+## `CREATE SCHEMA` & `DROP SCHEMA`
+
+```sql
+CREATE SCHEMA [IF NOT EXISTS] [<catalog>.]<schema>;
+DROP SCHEMA [IF EXISTS] [<catalog>.]<schema> [RESTRICT | CASCADE];
+```
+
+These statements manage the namespaces of writable `iceberg` and `iceberg_rest` catalogs. Without a catalog name, they use the current catalog.
+
+- `DROP SCHEMA` fails if the schema still contains tables or views. `RESTRICT` names this default.
+- `CASCADE` first drops every table and view in the schema, then the schema. If one of them cannot be dropped, the statement stops and keeps the rest. Table files stay in place, as they do after `DROP TABLE` without `PURGE`. Amazon S3 Tables deletes them.
+- `CREATE TABLE` also creates a missing schema.
+
+## `ALTER TABLE` (Iceberg)
+
+`ALTER TABLE` changes the metadata of an Iceberg table without rewriting its data files. It applies to tables in writable `iceberg` and `iceberg_rest` catalogs and to tables registered with an explicit `LOCATION`. Each statement makes one change:
+
+```sql
+ALTER TABLE <name> ADD [COLUMN] [IF NOT EXISTS] <column> <type> [COMMENT '<text>'];
+ALTER TABLE <name> DROP COLUMN [IF EXISTS] <column>;
+ALTER TABLE <name> RENAME COLUMN <column> TO <new_column>;
+ALTER TABLE <name> ALTER COLUMN <column> [SET DATA] TYPE <type>;
+ALTER TABLE <name> ALTER COLUMN <column> DROP NOT NULL;
+ALTER TABLE <name> ALTER COLUMN <column> [SET] COMMENT '<text>';
+ALTER TABLE <name> SET TBLPROPERTIES ('<key>' = '<value>', ...);
+ALTER TABLE <name> UNSET TBLPROPERTIES [IF EXISTS] ('<key>', ...);
+ALTER TABLE <name> ADD PARTITION FIELD <column_or_transform> [AS <field>];
+ALTER TABLE <name> DROP PARTITION FIELD <field>;
+ALTER TABLE <name> RENAME TO [[<catalog>.]<schema>.]<new_name>;
+```
+
+- **Added columns**: Existing rows read `NULL`, so an added column cannot be `NOT NULL`. A column added under the name of a dropped one does not bring back the old values.
+- **Dropped columns**: A column cannot be dropped while a partition field uses it. Drop the partition field first.
+- **Type changes**: `INT` to `BIGINT`, `REAL` to `DOUBLE`, and `DECIMAL(P, S)` to a larger `P` with the same `S`. Other changes are rejected.
+- **Nullability**: `SET NOT NULL` is rejected because Iceberg does not allow an optional column to become required.
+- **Properties**: Properties that GooseDB or Iceberg maintains, such as `format-version`, are reserved. `UNSET` fails for a missing property unless `IF EXISTS` is present.
+- **Partition fields**: A new partition layout applies to later writes. Existing files keep the layout they were written with and stay readable. Without `AS`, the field is named after the column and transform, such as `ts_day` or `id_bucket_16`.
+- **Renaming**: A table can move to another schema of the same catalog, but not to another catalog. Its files stay where they are.
+- **Conflicts**: A change is applied again to the latest metadata after a concurrent commit, up to five commits in total.
+
 ## `DROP TABLE` & `OPTIMIZE`
 
 ```sql
@@ -152,15 +192,14 @@ Compaction uses the table's write settings. For Parquet, the default `balanced` 
 
 ## Iceberg REST Catalog Tables
 
-A writable `iceberg_rest` mount (`read_only = false`) supports `CREATE [OR REPLACE] TABLE`, `INSERT INTO`, `INSERT OVERWRITE`, `DROP TABLE [PURGE]` and `OPTIMIZE`.
+A writable `iceberg_rest` mount (`read_only = false`) supports `CREATE [OR REPLACE] TABLE`, `INSERT INTO`, `INSERT OVERWRITE`, `ALTER TABLE`, `DROP TABLE [PURGE]`, `CREATE SCHEMA`, `DROP SCHEMA` and `OPTIMIZE`.
 
 - **Location**: The catalog assigns the location of a new table, unless the statement names one with `LOCATION`. `CREATE TABLE` creates missing namespaces.
 - **Credentials**: GooseDB writes with the storage credentials the catalog vends for the table, and otherwise with those of the workspace. See [AWS Glue and Amazon S3 Tables](../../guide/data-sources.md#aws-glue-and-amazon-s3-tables) for catalogs that require AWS request signatures.
 - **Conflicts**: `INSERT INTO` and `OPTIMIZE` rebase on a concurrent commit and retry, up to five commits in total. `INSERT OVERWRITE`, `CREATE OR REPLACE TABLE` and an `INSERT` with `expected_snapshot_id` fail on the first conflict. Data compaction also fails if the concurrent commit removed a file it rewrote or added deletes that apply to one.
 - **Unknown outcomes**: If the response to a commit is lost, GooseDB looks for its snapshot in the catalog. When that does not settle the outcome, the statement fails with an unknown commit outcome and leaves its files in place. Check the table before repeating the statement.
 - **Dropping**: `DROP TABLE` removes the table from the catalog. `PURGE` asks the catalog to delete its files too.
-
-`CREATE TABLE` without a `LOCATION` requires a catalog that supports staged table creation. `ALTER TABLE` is not supported.
+- **Creation**: `CREATE TABLE AS` stages the table and publishes it with its rows in one commit. If the catalog rejects staged creation, GooseDB creates an empty table and then commits the rows. Other readers can see the empty table while the query runs. If the query fails, GooseDB removes the empty table. If removal also fails, the error names the table that remains.
 
 ## Catalog Introspection
 

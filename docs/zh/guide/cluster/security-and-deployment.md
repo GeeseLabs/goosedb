@@ -89,7 +89,7 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 写入语句读取源表时还需 `query:read`。校验空工作区可使用查询权限或工作区覆盖权限。`--read-only` 禁止 SQL 写入、创建和删除上传文件、编辑工作区、非空工作区覆盖和笔记本修改。此时仅有 `query:write` 无法校验工作区。
 
 > [!NOTE]
-> 引擎当前未实现的其余 SQL 写关键字（如 `ALTER`、`UPDATE`、`DELETE`、`MERGE`）在 HTTP 鉴权层同样归入 `query:write` 作用域拦截，拥有 `query:write` 的请求通过鉴权后会由 SQL Binder 明确拒绝。
+> 引擎当前未实现的其余 SQL 写关键字（如 `UPDATE`、`DELETE`、`MERGE`）在 HTTP 鉴权层同样归入 `query:write` 作用域拦截，拥有 `query:write` 的请求通过鉴权后会由 SQL Binder 明确拒绝。
 
 - **多租户标签与作业归属**：非管理员仅能访问自己的作业（访问他人作业返回 `404`），`idempotency_key` 按调用方与工作区摘要严格隔离。每个租户标签（`tenant_id`）用于公平调度分组与指标归因；启用认证时，仅拥有 `cluster:admin` 的网关可传入 `X-Goose-Tenant` 请求头覆写租户标识（否则返回 `403`）。
 - **租户资源配额**：单次作业的 `limits`（`memory_limit`、`timeout_ms`、`max_scan_bytes`）取 `min(服务端上限, 调用方配额, 请求参数)`；超出 `max_concurrency` 时返回 HTTP `429`（附 `Retry-After: 1`）。

@@ -330,6 +330,45 @@ impl S3CasCatalogAdapter {
         cat.default_table_location(&ident).map_err(map_cas_error)
     }
 
+    /// The default location of a new table, or a sibling of it when another table still stores
+    /// its files there. A rename leaves files in place, so the default location of the old name
+    /// can stay in use.
+    pub fn new_table_location(
+        &self,
+        namespace: &[String],
+        name: &str,
+    ) -> exn::Result<String, IoError> {
+        let location = Self::default_location(&self.warehouse, namespace, name)?;
+        let metadata = format!("{location}/metadata/");
+        let occupied = if crate::is_remote_uri(&location) {
+            let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
+            match run_io(async move { store.list_entries(&metadata, false).await }) {
+                Ok(entries) => !entries.is_empty(),
+                Err(error) if error.code == ErrorCode::TableNotFound => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            crate::local_path_from_location(&metadata)?.is_dir()
+        };
+        if !occupied {
+            return Ok(location);
+        }
+        // Files alone may be left over from DROP TABLE. Only a live table keeps its location.
+        for ns in self.registered_namespaces()? {
+            for table in self.list_tables(&ns)? {
+                let Some(loaded) = self.load_table(&ns, &table)? else {
+                    continue;
+                };
+                let used = loaded.metadata.json()["location"].as_str();
+                if used.is_some_and(|used| crate::same_storage_location(used, &location)) {
+                    let suffix = super::writer::prepare::new_table_uuid();
+                    return Ok(format!("{location}-{suffix}"));
+                }
+            }
+        }
+        Ok(location)
+    }
+
     pub fn create_namespace(
         &self,
         namespace: &[String],
@@ -462,6 +501,17 @@ impl S3CasCatalogAdapter {
         }
         Ok(out)
     }
+
+    /// Local tables found in the directory of `namespace` that the catalog does not track.
+    pub fn unregistered_tables(&self, namespace: &[String]) -> exn::Result<Vec<String>, IoError> {
+        Ok(self
+            .local_tables()?
+            .into_iter()
+            .filter(|(ns, _)| ns == namespace)
+            .map(|(_, name)| name)
+            .collect())
+    }
+
     pub fn drop_namespace(&self, namespace: &[String]) -> exn::Result<(), IoError> {
         let ns = build_namespace(namespace)?;
         self.inner.drop_namespace(&ns).map_err(map_cas_error)
@@ -650,6 +700,23 @@ impl S3CasCatalogAdapter {
         let from = build_ident(from_namespace, from_name)?;
         let to = build_ident(to_namespace, to_name)?;
         self.inner.rename_table(&from, &to).map_err(map_cas_error)
+    }
+
+    /// Renames a table after checking the caller against the current catalog metadata. The
+    /// table keeps its storage location.
+    pub fn rename_table_with_origin(
+        &self,
+        from_namespace: &[String],
+        from_name: &str,
+        to_namespace: &[String],
+        to_name: &str,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<LoadedTable, IoError> {
+        let from = build_ident(from_namespace, from_name)?;
+        let to = build_ident(to_namespace, to_name)?;
+        self.inner
+            .rename_table_with_origin(&from, &to, &super::ownership::write_origin(origin))
+            .map_err(map_cas_error)
     }
 
     /// Creates a view. A table or view with the same name makes this fail as already existing.
@@ -941,6 +1008,26 @@ impl S3CasCommit {
         credentials: &StorageCredentials,
         rebase: bool,
     ) -> exn::Result<Self, IoError> {
+        Self::open_inner(target, location, credentials, rebase, true)
+    }
+
+    /// Loads the table a metadata change is bound to. Concurrent schema or partition edits on
+    /// the same table may be rebased; a dropped or replaced table is final.
+    pub(crate) fn open_altered(
+        target: &IcebergCatalogWrite,
+        location: &str,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        Self::open_inner(target, location, credentials, true, false)
+    }
+
+    fn open_inner(
+        target: &IcebergCatalogWrite,
+        location: &str,
+        credentials: &StorageCredentials,
+        rebase: bool,
+        same_layout: bool,
+    ) -> exn::Result<Self, IoError> {
         let catalog = S3CasCatalogAdapter::open(&target.warehouse, credentials.clone())?;
         let canonical = canonical_s3_warehouse(location)?;
         catalog.check_warehouse_child(&canonical)?;
@@ -968,7 +1055,17 @@ impl S3CasCommit {
                              is unavailable",
                         ))
                         })?;
-                    check_rebase(&bound, &goose_metadata(loaded)?)?;
+                    let latest = goose_metadata(loaded)?;
+                    if same_layout {
+                        check_rebase(&bound, &latest)?;
+                    } else if bound.table_uuid != latest.table_uuid
+                        || bound.location.trim_end_matches('/')
+                            != latest.location.trim_end_matches('/')
+                    {
+                        exn::bail!(IoError::cas_conflict(
+                            "Iceberg catalog table was replaced during the write"
+                        ));
+                    }
                     stale = true;
                 }
                 table_loc == canonical && (current || stale)
@@ -999,6 +1096,26 @@ impl S3CasCommit {
         self.write_origin = origin.clone();
         self
     }
+
+    /// Replaces the base revision after a conflict, even if its columns changed. A dropped or
+    /// recreated table is final.
+    pub(crate) fn reload_altered(&mut self) -> exn::Result<(), IoError> {
+        let latest = self.catalog.load_table(&self.namespace, &self.name)?;
+        let uuid = |table: &Option<LoadedTable>| {
+            let table = table.as_ref()?;
+            Some(table.metadata.json()["table-uuid"].clone())
+        };
+        if latest.is_none() || uuid(&latest) != uuid(&self.previous) {
+            exn::bail!(IoError::cas_conflict(format!(
+                "Iceberg table '{}.{}' was dropped or replaced during the write",
+                self.namespace.join("."),
+                self.name
+            )));
+        }
+        self.previous = latest;
+        Ok(())
+    }
+
     pub(crate) fn existing(
         &self,
     ) -> exn::Result<Option<(u64, String, IcebergTableMetadata)>, IoError> {

@@ -631,10 +631,12 @@ fn cross_snapshot_schema_evolution_by_field_id_and_incompatible_fail_closed() {
         Field::new("legacy", DataType::Utf8, true),
     ]);
     let schema0_ice = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_id: 0,
         schema_type: "struct".into(),
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -643,6 +645,7 @@ fn cross_snapshot_schema_evolution_by_field_id_and_incompatible_fail_closed() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 2,
                 name: "score".into(),
                 required: true,
@@ -651,6 +654,7 @@ fn cross_snapshot_schema_evolution_by_field_id_and_incompatible_fail_closed() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 3,
                 name: "legacy".into(),
                 required: false,
@@ -680,10 +684,12 @@ fn cross_snapshot_schema_evolution_by_field_id_and_incompatible_fail_closed() {
         Field::new("tag", DataType::Utf8, true),
     ]);
     let schema1_ice = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_id: 1,
         schema_type: "struct".into(),
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -692,6 +698,7 @@ fn cross_snapshot_schema_evolution_by_field_id_and_incompatible_fail_closed() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 2,
                 name: "points".into(),
                 required: true,
@@ -700,6 +707,7 @@ fn cross_snapshot_schema_evolution_by_field_id_and_incompatible_fail_closed() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 4,
                 name: "tag".into(),
                 required: false,
@@ -723,10 +731,12 @@ fn cross_snapshot_schema_evolution_by_field_id_and_incompatible_fail_closed() {
 
     // Schema 2 (S3): incompatible change on field_id=2 (Int64 -> Utf8).
     let schema2_ice = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_id: 2,
         schema_type: "struct".into(),
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -735,6 +745,7 @@ fn cross_snapshot_schema_evolution_by_field_id_and_incompatible_fail_closed() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 2,
                 name: "points".into(),
                 required: true,

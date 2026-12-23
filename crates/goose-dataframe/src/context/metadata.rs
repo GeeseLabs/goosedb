@@ -55,6 +55,10 @@ impl SessionContext {
             | SqlStatement::DropView { .. }
             | SqlStatement::CreateTable { .. }
             | SqlStatement::DropTable { .. }
+            | SqlStatement::CreateSchema { .. }
+            | SqlStatement::DropSchema { .. }
+            | SqlStatement::AlterTable { .. }
+            | SqlStatement::RenameTable { .. }
             | SqlStatement::NoOp { .. } => ddl_status_schema(),
         })
     }

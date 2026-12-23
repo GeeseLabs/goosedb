@@ -117,7 +117,13 @@ fn check_iceberg_directory(
         occupied = true;
         Ok(())
     })?;
-    if !occupied || existing(&location)? {
+    // DROP TABLE without PURGE keeps the files of a table. Once the catalog confirms that the
+    // name is free, they belong to no table and the new one writes beside them, as CREATE does.
+    let creates = config
+        .iceberg_catalog
+        .as_ref()
+        .is_some_and(|bound| bound.0.base.is_none());
+    if !occupied || creates || existing(&location)? {
         return Ok(());
     }
     // Remote workers upload under data/ before the coordinator publishes new metadata.
