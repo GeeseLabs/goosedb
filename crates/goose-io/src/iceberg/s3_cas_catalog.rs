@@ -46,6 +46,7 @@ use super::metadata::IcebergTableMetadata;
 use crate::IoError;
 use crate::OpenDalObjectStore;
 use crate::credentials::StorageCredentials;
+use crate::object_store::run_cleanup_io;
 use crate::run_io;
 
 /// Identifies a table inside an `iceberg` catalog for maintenance commits.
@@ -154,6 +155,80 @@ impl OpenDalCasStore {
         let store = OpenDalObjectStore::with_credentials(credentials.clone());
         Self { store, credentials }
     }
+
+    /// Decides a conditional write that did not report success. The client repeats a request
+    /// whose response was lost, so the repetition can fail its condition because the first copy
+    /// took effect. The catalog deletes the staged metadata file after a conflict, which would
+    /// leave the published pointer without its table.
+    ///
+    /// Only content that no other writer produces identifies a write: a metadata file, or a
+    /// pointer to one. Namespace markers are all alike and keep the reported outcome.
+    fn settle(
+        &self,
+        path: &str,
+        payload: &[u8],
+        outcome: exn::Result<Option<String>, IoError>,
+    ) -> anyhow::Result<ConditionalWrite> {
+        let failure = match outcome {
+            Ok(Some(etag)) => return Ok(ConditionalWrite::Written { etag }),
+            Ok(None) => None,
+            Err(error) => Some(io_to_anyhow(error)),
+        };
+        let target = json_str(payload, "metadata_location");
+        if target.is_none() && !path.ends_with(".metadata.json") {
+            return failure.map_or(Ok(ConditionalWrite::PreconditionFailed), Err);
+        }
+        match (self.landed(path, payload, target.as_deref()), failure) {
+            (Ok(Some(etag)), _) => Ok(ConditionalWrite::Written { etag }),
+            (Ok(None), None) => Ok(ConditionalWrite::PreconditionFailed),
+            // The outcome stays unknown, so the caller keeps every file it may refer to.
+            (_, Some(failure)) | (Err(failure), None) => Err(failure),
+        }
+    }
+
+    /// The ETag of `path` if it holds `payload`. A pointer that already moved on from `target`
+    /// also proves the write, but has no ETag another commit could build on.
+    fn landed(
+        &self,
+        path: &str,
+        payload: &[u8],
+        target: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let store = self.store.clone();
+        let key = path.to_owned();
+        let current = run_cleanup_io(async move { store.read_with_etag(&key).await });
+        let Some((etag, current)) = current.map_err(io_to_anyhow)? else {
+            return Ok(None);
+        };
+        if current == payload {
+            return Ok(Some(etag));
+        }
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let superseded = || Ok(Some("superseded".to_owned()));
+        if json_str(&current, "previous_metadata_location").as_deref() == Some(target) {
+            return superseded();
+        }
+        let Some(head) = json_str(&current, "metadata_location") else {
+            return Ok(None);
+        };
+        self.validate_object_path(&head)?;
+        let store = self.store.clone();
+        let metadata = run_cleanup_io(async move { store.read_all(&head).await });
+        let metadata: serde_json::Value = serde_json::from_slice(&metadata.map_err(io_to_anyhow)?)?;
+        let mut log = metadata["metadata-log"].as_array().into_iter().flatten();
+        if log.any(|entry| entry["metadata-file"] == target) {
+            return superseded();
+        }
+        Ok(None)
+    }
+}
+
+/// A string field of a JSON object.
+fn json_str(bytes: &[u8], field: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    value.get(field)?.as_str().map(str::to_owned)
 }
 
 impl ObjectIO for OpenDalCasStore {
@@ -218,16 +293,12 @@ impl CasObjectStore for OpenDalCasStore {
         let store = self.store.clone();
         let key = path.to_owned();
         let payload = bytes.to_vec();
-        match run_io(async move {
+        let outcome = run_io(async move {
             store
                 .write_if_not_exists_returning_etag(&key, payload)
                 .await
-        })
-        .map_err(io_to_anyhow)?
-        {
-            Some(etag) => Ok(ConditionalWrite::Written { etag }),
-            None => Ok(ConditionalWrite::PreconditionFailed),
-        }
+        });
+        self.settle(path, bytes, outcome)
     }
 
     fn put_if_match(
@@ -241,16 +312,12 @@ impl CasObjectStore for OpenDalCasStore {
         let key = path.to_owned();
         let etag = expected_etag.to_owned();
         let payload = bytes.to_vec();
-        match run_io(async move {
+        let outcome = run_io(async move {
             store
                 .write_if_match_returning_etag(&key, &etag, payload)
                 .await
-        })
-        .map_err(io_to_anyhow)?
-        {
-            Some(etag) => Ok(ConditionalWrite::Written { etag }),
-            None => Ok(ConditionalWrite::PreconditionFailed),
-        }
+        });
+        self.settle(path, bytes, outcome)
     }
 
     fn delete(&self, path: &str) -> anyhow::Result<()> {

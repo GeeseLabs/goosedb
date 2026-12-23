@@ -325,15 +325,15 @@ fn parquet_options(task: &CompactionGroupTask, field_ids: &[i32]) -> AdaptiveEnc
     encoder
 }
 
-impl PartOutputSink<'_> {
-    fn task(&self) -> &CompactionGroupTask {
+impl<'a> PartOutputSink<'a> {
+    fn task(&self) -> &'a CompactionGroupTask {
         match self {
             Self::Local { task } | Self::Remote { task, .. } => task,
         }
     }
 
     fn open_writer(
-        &self,
+        &mut self,
         src: &IcebergTableSource,
         field_ids: &[i32],
         format: IcebergDataFormat,
@@ -385,6 +385,7 @@ impl PartOutputSink<'_> {
                 Self::Remote {
                     opendal,
                     table_location,
+                    uploaded_guard,
                     ..
                 },
                 format,
@@ -393,9 +394,12 @@ impl PartOutputSink<'_> {
                     "data/compact-{}-{}/{rel}",
                     task.base_snapshot_id, task.run_id
                 );
+                let data_uri = child_uri(table_location, &data_rel);
+                // A failed upload may still have stored the object.
+                uploaded_guard.push(data_uri.clone());
                 let upload = crate::parquet_writer::ObjectWriter::open(
                     Arc::clone(opendal),
-                    child_uri(table_location, &data_rel),
+                    data_uri,
                     false,
                     None,
                     None,
@@ -466,13 +470,11 @@ impl PartOutputSink<'_> {
                 task,
                 schema,
                 active_schema,
-                uploaded_guard,
                 ..
             } => {
                 let (data_uri, file_len, rows_written, encode_report, footer_stats) = match writer {
                     CompactionPartWriter::Parquet(writer) => {
                         let (uri, summary, metadata) = writer.finish_remote()?;
-                        uploaded_guard.push(uri.clone());
                         let stats = compute_parquet_footer_stats_from_metadata(
                             &metadata,
                             schema,
@@ -491,7 +493,6 @@ impl PartOutputSink<'_> {
                         let stats =
                             goose_file_stats(rows, schema, &columns, schema, active_schema)?;
                         let uri = crate::parquet_writer::ObjectWriter::complete(&mut upload)?;
-                        uploaded_guard.push(uri.clone());
                         (uri, len, rows, plain_encode_report(rows, len), stats)
                     }
                     CompactionPartWriter::GooseFile(..) => {

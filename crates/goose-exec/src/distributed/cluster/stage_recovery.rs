@@ -204,12 +204,22 @@ impl Fragment {
     }
 }
 
+/// A stage request whose reply is outstanding.
+struct InFlight {
+    addr: String,
+    instance: Option<u64>,
+    lost: Arc<AtomicBool>,
+}
+
 pub struct StageRoster<'a> {
     pub(super) restart_required: AtomicBool,
     membership: Option<StageMembership<'a>>,
     pub members: Mutex<Members>,
     pub health_check: Mutex<Weak<OnceLock<()>>>,
     fragments: Mutex<HashMap<u64, Arc<Mutex<Fragment>>>>,
+    in_flight: Mutex<Vec<InFlight>>,
+    /// Set once nobody needs the outstanding replies.
+    abandoned: Arc<AtomicBool>,
 }
 
 impl<'a> StageRoster<'a> {
@@ -226,6 +236,91 @@ impl<'a> StageRoster<'a> {
             }),
             health_check: Mutex::default(),
             fragments: Mutex::default(),
+            in_flight: Mutex::default(),
+            abandoned: Arc::default(),
+        }
+    }
+
+    /// Sends a stage and waits for its reply, but no longer than its worker holds a lease.
+    pub(super) fn send_stage(
+        &self,
+        env: &TcpExecEnv<'_>,
+        addr: &str,
+        message: &WireMessage,
+        attempt: Option<u64>,
+        replay: bool,
+    ) -> Result<WireMessage, DistributedError> {
+        let lost = Arc::new(AtomicBool::new(false));
+        let instance = self.members.lock().instances.get(addr).copied();
+        self.in_flight.lock().push(InFlight {
+            addr: addr.to_owned(),
+            instance,
+            lost: lost.clone(),
+        });
+        let response = {
+            let _interrupt = InterruptScope::enter(&[&lost, &self.abandoned]);
+            send_tracked_stage(env, addr, message, attempt, replay)
+        };
+        self.in_flight
+            .lock()
+            .retain(|request| !Arc::ptr_eq(&request.lost, &lost));
+        response.map_err(|error| {
+            if error.code == ErrorCode::Cancelled
+                && lost.load(Ordering::Acquire)
+                && !self.abandoned.load(Ordering::Acquire)
+            {
+                DistributedError::transport(format!("Worker {addr} lost its lease during a stage"))
+            } else {
+                error
+            }
+        })
+    }
+
+    /// Stops waiting for the workers that still owe a reply.
+    pub(super) fn abandon_stages(&self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
+
+    /// Gives up on workers that owe a reply after their lease has expired. A worker can hang or
+    /// lose its network without closing the connection, which then stays silent until the stage
+    /// timeout. A worker that left the membership but still answers a probe may finish.
+    pub(super) fn expire_stages(&self, membership: StageMembership<'_>) {
+        let waiting: HashSet<_> = self
+            .in_flight
+            .lock()
+            .iter()
+            .map(|request| (request.addr.clone(), request.instance))
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let current = (membership.discover)();
+        for (addr, instance) in waiting {
+            let registered = |(member, id, _): &(String, u64, String)| {
+                *member == addr && instance.is_none_or(|instance| instance == *id)
+            };
+            if current.iter().any(registered) {
+                continue;
+            }
+            // Only a new process at the same address proves that the old one is gone.
+            let replaced = current.iter().any(|(member, ..)| *member == addr);
+            let _interrupt = InterruptScope::enter(&[&self.abandoned]);
+            if !replaced && probe_worker(&addr).is_ok() {
+                continue;
+            }
+            if self.abandoned.load(Ordering::Acquire) {
+                return;
+            }
+            let mut members = self.members.lock();
+            if members.instances.get(&addr).copied() == instance {
+                members.lost.insert(addr.clone());
+            }
+            drop(members);
+            for request in self.in_flight.lock().iter() {
+                if request.addr == addr && request.instance == instance {
+                    request.lost.store(true, Ordering::Release);
+                }
+            }
         }
     }
 
@@ -656,7 +751,7 @@ impl<'a> StageRoster<'a> {
             if let Some(entrant) = entrant {
                 entrant.dispatched(addr);
             }
-            send_tracked_stage(&gated_env, addr, message, Some(attempt), repeat)
+            self.send_stage(&gated_env, addr, message, Some(attempt), repeat)
         };
         if let Some(entrant) = entrant {
             if response.is_ok() && !entrant.complete() {

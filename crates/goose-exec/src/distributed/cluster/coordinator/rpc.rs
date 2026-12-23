@@ -161,6 +161,7 @@ pub(super) fn send_stage_rpc(
                     &env.roster.opened(),
                     &WireMessage::CancelJob { job_id: env.job_id },
                 );
+                env.roster.abandon_stages();
             }
             response
         }
@@ -603,6 +604,7 @@ impl TcpExecEnv<'_> {
                         job_id: self.job_id,
                     },
                 );
+                self.roster.abandon_stages();
             },
             tasks,
             run,
