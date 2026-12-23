@@ -1,6 +1,6 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { bracketMatching, HighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
-import { EditorState } from "@codemirror/state";
+import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView, highlightActiveLine, keymap, lineNumbers, placeholder } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { useEffect, useRef } from "react";
@@ -171,15 +171,20 @@ export function WorkspaceEditor({
   onChange,
   onCheck,
   placeholderText = '[catalogs.lake]\ntype = "iceberg"\nuri = "s3://bucket/warehouse"',
+  height,
+  readOnly = false,
 }: {
   id?: string;
   value: string;
   onChange: (next: string) => void;
   onCheck?: () => void;
   placeholderText?: string;
+  height?: string;
+  readOnly?: boolean;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const readOnlyCompRef = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
   const onCheckRef = useRef(onCheck);
 
@@ -189,6 +194,10 @@ export function WorkspaceEditor({
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+
+    const sizeTheme = height
+      ? EditorView.theme({ "&": { height } })
+      : [];
 
     const state = EditorState.create({
       doc: value,
@@ -201,6 +210,11 @@ export function WorkspaceEditor({
         syntaxHighlighting(workspaceHighlightStyle),
         placeholder(placeholderText),
         workspaceTheme,
+        sizeTheme,
+        readOnlyCompRef.current.of([
+          EditorState.readOnly.of(readOnly),
+          EditorView.editable.of(!readOnly),
+        ]),
         EditorView.contentAttributes.of({ "aria-label": "Goosefile Workspace" }),
         keymap.of([
           {
@@ -230,6 +244,17 @@ export function WorkspaceEditor({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: readOnlyCompRef.current.reconfigure([
+        EditorState.readOnly.of(readOnly),
+        EditorView.editable.of(!readOnly),
+      ]),
+    });
+  }, [readOnly]);
 
   useEffect(() => {
     const view = viewRef.current;

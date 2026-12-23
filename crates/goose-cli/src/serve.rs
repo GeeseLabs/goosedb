@@ -365,6 +365,10 @@ pub(crate) async fn reload_workspace_blocking(
         .map_err(CliError::from_control)
 }
 
+fn serve_sleep(duration: Duration) -> tokio::time::Sleep {
+    tokio::time::sleep(duration)
+}
+
 fn spawn_auto_compact(
     control: ControlPlane,
     interval_secs: u64,
@@ -376,7 +380,7 @@ fn spawn_auto_compact(
             tokio::select! {
                 biased;
                 _ = watch.shutdown_requested() => break,
-                _ = tokio::time::sleep(interval) => {
+                _ = serve_sleep(interval) => {
                     if control.cluster.active_queries() > 0 {
                         continue;
                     }
@@ -416,27 +420,340 @@ fn spawn_auto_compact(
     })
 }
 
-#[cfg(unix)]
-fn spawn_sighup_reloader(
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+pub(crate) struct ReloadWatchSpec {
+    pub enabled: bool,
+    pub source: Option<Arc<dyn goose_control::WorkspaceSource>>,
+    pub extra_paths: Vec<PathBuf>,
+}
+
+fn extra_files_fingerprint(paths: &[PathBuf]) -> Vec<(PathBuf, Option<String>)> {
+    paths
+        .iter()
+        .map(|path| {
+            let hash = std::fs::read_to_string(path)
+                .ok()
+                .map(|text| goose_control::workspace_sha256_hex(&text));
+            (path.clone(), hash)
+        })
+        .collect()
+}
+
+/// Runs SIGHUP reload handling and optional 500ms `--watch` polling in a single supervisor task
+/// without external OS-watcher crates (compatible with atomic symlink swaps).
+pub(crate) fn spawn_reloader_task(
     control: ControlPlane,
-    mut hup: tokio::signal::unix::Signal,
-    watch: async_shutdown::ShutdownWatch,
+    #[cfg(unix)] mut hup: tokio::signal::unix::Signal,
+    watch_spec: ReloadWatchSpec,
+    shutdown: async_shutdown::ShutdownWatch,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                _ = watch.shutdown_requested() => break,
-                signal = hup.recv() => if signal.is_none() { break; },
+        let watch_active = if watch_spec.enabled {
+            if watch_spec.source.is_none() && watch_spec.extra_paths.is_empty() {
+                log::warn!(
+                    "--watch enabled, but no local workspace or configuration file is attached"
+                );
+                false
+            } else {
+                true
             }
+        } else {
+            false
+        };
+        let mut last_etag = if watch_active {
+            watch_spec
+                .source
+                .as_ref()
+                .and_then(|src| match src.load_if_changed(None) {
+                    Ok(goose_control::WorkspaceLoad::Loaded(doc)) => Some(doc.etag),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let mut last_extra = if watch_active {
+            extra_files_fingerprint(&watch_spec.extra_paths)
+        } else {
+            Vec::new()
+        };
+
+        loop {
+            let reason: &'static str;
+            #[cfg(unix)]
+            {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.shutdown_requested() => break,
+                    signal = hup.recv() => {
+                        if signal.is_none() {
+                            if !watch_active {
+                                break;
+                            }
+                            continue;
+                        }
+                        reason = "sighup";
+                    }
+                    _ = serve_sleep(WATCH_POLL_INTERVAL), if watch_active => {
+                        let mut changed = false;
+                        if let Some(src) = &watch_spec.source {
+                            match src.load_if_changed(last_etag.as_deref()) {
+                                Ok(goose_control::WorkspaceLoad::Loaded(doc)) => {
+                                    last_etag = Some(doc.etag);
+                                    changed = true;
+                                }
+                                Ok(goose_control::WorkspaceLoad::Unchanged) => {}
+                                Err(error) => {
+                                    log::warn!(
+                                        "Workspace watch poll skipped ({}): {}",
+                                        error.code,
+                                        error.message
+                                    );
+                                }
+                            }
+                        }
+                        if !watch_spec.extra_paths.is_empty() {
+                            let next_extra = extra_files_fingerprint(&watch_spec.extra_paths);
+                            if next_extra != last_extra {
+                                last_extra = next_extra;
+                                changed = true;
+                            }
+                        }
+                        if !changed {
+                            continue;
+                        }
+                        reason = "watch";
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if !watch_active {
+                    shutdown.shutdown_requested().await;
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown.shutdown_requested() => break,
+                    _ = serve_sleep(WATCH_POLL_INTERVAL) => {
+                        let mut changed = false;
+                        if let Some(src) = &watch_spec.source {
+                            match src.load_if_changed(last_etag.as_deref()) {
+                                Ok(goose_control::WorkspaceLoad::Loaded(doc)) => {
+                                    last_etag = Some(doc.etag);
+                                    changed = true;
+                                }
+                                Ok(goose_control::WorkspaceLoad::Unchanged) => {}
+                                Err(error) => {
+                                    log::warn!(
+                                        "Workspace watch poll skipped ({}): {}",
+                                        error.code,
+                                        error.message
+                                    );
+                                }
+                            }
+                        }
+                        if !watch_spec.extra_paths.is_empty() {
+                            let next_extra = extra_files_fingerprint(&watch_spec.extra_paths);
+                            if next_extra != last_extra {
+                                last_extra = next_extra;
+                                changed = true;
+                            }
+                        }
+                        if !changed {
+                            continue;
+                        }
+                        reason = "watch";
+                    }
+                }
+            }
+
             let ctrl = control.clone();
             match tokio::task::spawn_blocking(move || ctrl.reload()).await {
-                Ok(Ok(summary)) => log::info!("Reloaded server configuration: {summary:?}"),
-                Ok(Err(error)) => log::warn!("Server reload failed: {error}"),
-                Err(error) => log::warn!("Server reload task failed: {error}"),
+                Ok(Ok(summary)) => {
+                    log::info!("Reloaded server configuration ({reason}): {summary:?}");
+                    if !summary.restart_required_fields.is_empty() {
+                        log::warn!(
+                            "Reload ({reason}) detected startup-only setting changes requiring restart: {}",
+                            summary.restart_required_fields.join(", ")
+                        );
+                    }
+                }
+                Ok(Err(error)) => {
+                    log::warn!(
+                        "Configuration reload ({reason}) rejected (keeping previous configuration): {error}"
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Configuration reload task ({reason}) failed (keeping previous configuration): {error}"
+                    );
+                }
             }
         }
     })
+}
+
+pub(crate) fn format_restart_warning(fields: &[String]) -> Option<String> {
+    if fields.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Restart required for changed startup-only settings: {}",
+        fields.join(", ")
+    ))
+}
+
+#[derive(Clone, PartialEq)]
+struct StartupServeSnapshot {
+    http_addr: String,
+    read_only: bool,
+    allow_local_paths: bool,
+    cors_allow_origins: Vec<String>,
+    warehouse: Option<String>,
+    scratch_dir: Option<PathBuf>,
+    auto_compact: bool,
+    shuffle_mode: ShuffleModeArg,
+    shuffle_compression: ShuffleCompressionArg,
+    shuffle_uri: Option<String>,
+    state_uri: Option<String>,
+    job_store_tier: goose_control::JobStoreTier,
+    default_timeout_ms: Option<u64>,
+    default_max_scan_bytes: Option<u64>,
+    effective_max_cell_input_rows: usize,
+    effective_max_cell_input_bytes: usize,
+    notebooks_dir: Option<PathBuf>,
+    drain_timeout: Duration,
+    idle_exit: Option<Duration>,
+    threads: Option<usize>,
+    memory_limit_bytes: Option<usize>,
+    cache_dir: Option<PathBuf>,
+    cache_disk_bytes: u64,
+    cache_memory_bytes: usize,
+    scale_out_threshold_bytes: u64,
+    max_local_scan_bytes: Option<u64>,
+}
+
+impl StartupServeSnapshot {
+    fn from_resolved(resolved: &ResolvedServeConfig, spec: &WorkspaceSpec) -> Self {
+        Self {
+            http_addr: resolved.http_addr.clone(),
+            read_only: resolved.read_only,
+            allow_local_paths: resolved.allow_local_paths,
+            cors_allow_origins: resolved.cors_allow_origins.clone(),
+            warehouse: resolved.warehouse.clone(),
+            scratch_dir: resolved.scratch_dir.clone(),
+            auto_compact: resolved.auto_compact,
+            shuffle_mode: resolved.shuffle_mode,
+            shuffle_compression: resolved.shuffle_compression,
+            shuffle_uri: resolved.shuffle_uri.clone(),
+            state_uri: resolved.state_uri.clone(),
+            job_store_tier: resolved.job_store_tier,
+            default_timeout_ms: resolved.default_timeout_ms,
+            default_max_scan_bytes: resolved.default_max_scan_bytes,
+            effective_max_cell_input_rows: resolved
+                .max_cell_input_rows
+                .or(spec.limits.max_cell_input_rows)
+                .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS),
+            effective_max_cell_input_bytes: resolved
+                .max_cell_input_bytes
+                .or(spec.limits.max_cell_input_bytes)
+                .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES),
+            notebooks_dir: resolved.notebooks_dir.clone(),
+            drain_timeout: resolved.drain_timeout,
+            idle_exit: resolved.idle_exit,
+            threads: resolved.common_threads,
+            memory_limit_bytes: resolved.memory_limit_bytes,
+            cache_dir: resolved.cache.cache_dir.clone(),
+            cache_disk_bytes: resolved.cache.cache_disk_bytes,
+            cache_memory_bytes: resolved.cache.cache_memory_bytes,
+            scale_out_threshold_bytes: resolved.pool.scale_out_threshold_bytes,
+            max_local_scan_bytes: resolved.pool.max_local_scan_bytes,
+        }
+    }
+
+    fn diff(&self, next: &Self) -> Vec<String> {
+        let mut changed = Vec::new();
+        if self.http_addr != next.http_addr {
+            changed.push("server.http".into());
+        }
+        if self.read_only != next.read_only {
+            changed.push("server.read_only".into());
+        }
+        if self.allow_local_paths != next.allow_local_paths {
+            changed.push("server.allow_local_paths".into());
+        }
+        if self.cors_allow_origins != next.cors_allow_origins {
+            changed.push("server.cors_allow_origins".into());
+        }
+        if self.warehouse != next.warehouse {
+            changed.push("server.catalog".into());
+        }
+        if self.scratch_dir != next.scratch_dir {
+            changed.push("server.scratch_dir".into());
+        }
+        if self.auto_compact != next.auto_compact {
+            changed.push("server.auto_compact".into());
+        }
+        if self.shuffle_mode != next.shuffle_mode {
+            changed.push("server.shuffle_mode".into());
+        }
+        if self.shuffle_compression != next.shuffle_compression {
+            changed.push("server.shuffle_compression".into());
+        }
+        if self.shuffle_uri != next.shuffle_uri {
+            changed.push("server.shuffle_uri".into());
+        }
+        if self.state_uri != next.state_uri {
+            changed.push("server.state_uri".into());
+        }
+        if self.job_store_tier != next.job_store_tier {
+            changed.push("server.job_store_tier".into());
+        }
+        if self.default_timeout_ms != next.default_timeout_ms {
+            changed.push("server.default_timeout".into());
+        }
+        if self.default_max_scan_bytes != next.default_max_scan_bytes {
+            changed.push("server.default_max_scan".into());
+        }
+        if self.effective_max_cell_input_rows != next.effective_max_cell_input_rows {
+            changed.push("limits.max_cell_input_rows".into());
+        }
+        if self.effective_max_cell_input_bytes != next.effective_max_cell_input_bytes {
+            changed.push("limits.max_cell_input".into());
+        }
+        if self.notebooks_dir != next.notebooks_dir {
+            changed.push("server.notebooks_dir".into());
+        }
+        if self.drain_timeout != next.drain_timeout {
+            changed.push("server.drain_timeout".into());
+        }
+        if self.idle_exit != next.idle_exit {
+            changed.push("server.idle_exit".into());
+        }
+        if self.threads != next.threads {
+            changed.push("execution.threads".into());
+        }
+        if self.memory_limit_bytes != next.memory_limit_bytes {
+            changed.push("execution.memory_limit".into());
+        }
+        if self.cache_dir != next.cache_dir {
+            changed.push("cache.cache_dir".into());
+        }
+        if self.cache_disk_bytes != next.cache_disk_bytes {
+            changed.push("cache.cache_disk".into());
+        }
+        if self.cache_memory_bytes != next.cache_memory_bytes {
+            changed.push("cache.cache_memory".into());
+        }
+        if self.scale_out_threshold_bytes != next.scale_out_threshold_bytes {
+            changed.push("pool.scale_out_threshold".into());
+        }
+        if self.max_local_scan_bytes != next.max_local_scan_bytes {
+            changed.push("pool.max_local_scan".into());
+        }
+        changed
+    }
 }
 
 fn cluster_tokens(
@@ -675,18 +992,141 @@ async fn serve_workspace(
     Ok((spec, (!server_memory_configured).then_some(memory)))
 }
 
+fn parse_serve_workspace_text(
+    source: &str,
+    path: &std::path::Path,
+    args: &ServeArgs,
+    file_memory_limit: Option<ByteSize>,
+) -> exn::Result<(WorkspaceSpec, Option<usize>), CliError> {
+    let selected = workspace::profile(args.profile.as_deref());
+    let posture = WorkspacePosture::TrustedHost;
+    let first_attempt = {
+        let _context = goose_ir::GlobalContext::builder_from_host()
+            .host_file(path, source)
+            .build()
+            .enter();
+        goose_io::workspace::load_from_path(path, selected.as_deref(), posture.clone())
+    };
+    let error = match first_attempt {
+        Ok(loaded) => return Ok((loaded.spec, None)),
+        Err(error) => CliError::from_io(error),
+    };
+    let Ok(mut doc) = toml::from_str::<toml::Table>(source) else {
+        return Err(error);
+    };
+    let Some(value) = doc
+        .get_mut("limits")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|table| table.remove("memory"))
+    else {
+        return Err(error);
+    };
+    let bytes: ByteSize = value
+        .try_into()
+        .map_err(|_| CliError::invalid_arg("Expected a byte size for limits.memory"))?;
+    let memory = bytes.as_usize()?;
+    if memory == 0 {
+        exn::bail!(CliError::invalid_arg("limits.memory must be positive"));
+    }
+    let document = toml::to_string(&doc)
+        .map_err(|_| CliError::invalid_arg("Cannot encode server workspace"))?;
+    let _context = goose_ir::GlobalContext::builder_from_host()
+        .host_file(path, document)
+        .build()
+        .enter();
+    let spec = goose_io::workspace::load_from_path(path, selected.as_deref(), posture)
+        .map_err(CliError::from_io)?
+        .spec;
+    let server_memory_configured = resolve_size(
+        args.common.memory_limit,
+        "GOOSE_MEMORY_LIMIT",
+        file_memory_limit,
+    )?
+    .is_some();
+    Ok((spec, (!server_memory_configured).then_some(memory)))
+}
+
 fn attach_reloader(
     control: ControlPlane,
-    args: ServeArgs,
+    args: Arc<ServeArgs>,
     warehouse: Option<String>,
     dev_secret: Option<String>,
+    startup_snapshot: StartupServeSnapshot,
+    local_workspace_path: Option<PathBuf>,
 ) -> ControlPlane {
-    // Capture the facade before installing the callback to avoid a reference cycle.
+    // Capture the facade before installing callbacks to avoid reference cycles.
     let target = control.clone();
+    let validator_target = control.clone();
+    let validator_args = args.clone();
+    let validator_dev_secret = dev_secret.clone();
+    let validator_startup = startup_snapshot.clone();
     let runtime = tokio::runtime::Handle::current();
+
+    let mut control = control;
+    if let Some(path) = local_workspace_path {
+        let profile = workspace::profile(args.profile.as_deref());
+        control = control.with_workspace_file(path, profile);
+    }
+
+    control = control.with_workspace_validator(Arc::new(move |candidate_text, path_opt| {
+        let load = || -> exn::Result<goose_control::WorkspaceCandidateCheck, CliError> {
+            let file = config::layers::Settings::load(&validator_args.files, true)?.file;
+            let resolved_next = resolve_serve_config(&validator_args, &file)?;
+            let bearer = config::resolve_bearer_credential(
+                validator_args.token.as_deref(),
+                validator_args.token_file.as_deref(),
+                || file.auth_credential(),
+            )?;
+            let server = server_auth(
+                &validator_args,
+                &file.auth,
+                bearer.is_some(),
+                validator_dev_secret.as_deref(),
+            )?;
+            let auth = AuthState {
+                auth: bearer
+                    .map(BearerToken::new)
+                    .transpose()
+                    .map_err(CliError::from_control)?,
+                authenticator: server.authenticator,
+                cluster_auth: cluster_tokens(&validator_args, &file.auth)?,
+            };
+            let access = config::load_access_policy(&file.access)?;
+            validator_target
+                .check_auth_transition(&auth, Some(&access))
+                .map_err(CliError::from_control)?;
+
+            let path = path_opt
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("Goosefile.toml"));
+            let (spec, memory) = parse_serve_workspace_text(
+                candidate_text,
+                &path,
+                &validator_args,
+                file.execution.memory_limit,
+            )?;
+            let next_snapshot = StartupServeSnapshot::from_resolved(&resolved_next, &spec);
+            let restart_required_fields = validator_startup.diff(&next_snapshot);
+            let warnings = format_restart_warning(&restart_required_fields)
+                .into_iter()
+                .collect();
+            Ok(goose_control::WorkspaceCandidateCheck {
+                spec: Some(spec),
+                memory_limit: memory,
+                restart_required_fields,
+                warnings,
+            })
+        };
+        load().map_err(|error| {
+            let detail = goose_io::redact_uri_in_text(&error.message);
+            ControlError::invalid_request(detail).into()
+        })
+    }));
+
     control.with_reloader(Arc::new(move || {
         let load = || -> exn::Result<_, CliError> {
             let file = config::layers::Settings::load(&args.files, true)?.file;
+            let resolved_next = resolve_serve_config(&args, &file)?;
             let bearer = config::resolve_bearer_credential(
                 args.token.as_deref(),
                 args.token_file.as_deref(),
@@ -708,9 +1148,11 @@ fn attach_reloader(
                 &args,
                 file.execution.memory_limit,
             ))?;
-            Ok((spec, memory, auth, access))
+            let next_snapshot = StartupServeSnapshot::from_resolved(&resolved_next, &spec);
+            let restart_required_fields = startup_snapshot.diff(&next_snapshot);
+            Ok((spec, memory, auth, access, restart_required_fields))
         };
-        let (spec, memory, auth, access) = load().map_err(|error| {
+        let (spec, memory, auth, access, restart_required_fields) = load().map_err(|error| {
             let detail = goose_io::redact_uri_in_text(&error.message);
             log::warn!(
                 "Server configuration reload rejected ({}): {detail}",
@@ -721,12 +1163,26 @@ fn attach_reloader(
         target
             .workspace_loader(memory)
             .reload_server(warehouse.as_deref(), &spec, auth, access)
+            .map(|mut summary| {
+                summary.restart_required_fields = restart_required_fields;
+                if let Some(warning) = format_restart_warning(&summary.restart_required_fields) {
+                    summary.warnings.push(warning);
+                }
+                summary
+            })
             .inspect(|summary| {
+                if !summary.restart_required_fields.is_empty() {
+                    log::warn!(
+                        "Server reload completed, but startup-only settings require restart: {}",
+                        summary.restart_required_fields.join(", ")
+                    );
+                }
                 goose_io::execution_log::event("configuration_reloaded", || {
                     serde_json::json!({
                         "mounts": summary.mounts,
                         "static_tokens": summary.static_tokens,
                         "cluster_tokens": summary.cluster_tokens,
+                        "restart_required_fields": summary.restart_required_fields,
                     })
                 });
             })
@@ -825,6 +1281,20 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     }
     let control = ControlPlane::new(config);
 
+    let startup_snapshot = StartupServeSnapshot::from_resolved(&resolved, &spec);
+    let local_workspace_path = workspace_path
+        .as_deref()
+        .filter(|raw| !goose_io::is_remote_uri(raw))
+        .map(|raw| goose_io::local_path_from_location(raw).map_err(CliError::from_io))
+        .transpose()?;
+    let watch_enabled = args.watch;
+    let mut watch_extra_paths = Vec::new();
+    if let Some(cfg) = &args.files.config {
+        watch_extra_paths.push(cfg.clone());
+    } else if !args.files.no_config && std::path::Path::new("goose.toml").is_file() {
+        watch_extra_paths.push(PathBuf::from("goose.toml"));
+    }
+
     let ws_max_rows = spec.limits.max_cell_input_rows;
     let ws_max_bytes = spec.limits.max_cell_input_bytes;
     let notebooks_dir = resolved.notebooks_dir.clone().or_else(|| {
@@ -880,9 +1350,11 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
 
     let control = attach_reloader(
         control,
-        args,
+        Arc::new(args),
         warehouse_location.clone(),
         dev_secret.clone(),
+        startup_snapshot,
+        local_workspace_path.clone(),
     );
 
     let http_server = HttpControlServer::bind(&resolved.http_addr, control.clone())
@@ -980,8 +1452,20 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         .then(|| spawn_auto_compact(control.clone(), AUTO_COMPACT_INTERVAL_SECS, guard.watch()));
 
     let mut h_http = tokio::spawn(async move { http_server.serve(watch_http).await });
-    #[cfg(unix)]
-    let reload = spawn_sighup_reloader(control.clone(), hup, guard.watch());
+    let reload = spawn_reloader_task(
+        control.clone(),
+        #[cfg(unix)]
+        hup,
+        ReloadWatchSpec {
+            enabled: watch_enabled,
+            source: local_workspace_path.map(|p| {
+                Arc::new(goose_control::LocalWorkspaceSource::new(p))
+                    as Arc<dyn goose_control::WorkspaceSource>
+            }),
+            extra_paths: watch_extra_paths,
+        },
+        guard.watch(),
+    );
 
     let jobs = control.jobs.clone();
     let http_result = tokio::select! {
@@ -1017,7 +1501,6 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
             h_http.await
         }
     };
-    #[cfg(unix)]
     let _ = reload.await;
     if let Some(handle) = h_compact {
         let _ = handle.await;

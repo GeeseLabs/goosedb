@@ -8,15 +8,16 @@ export function getConsoleCapabilities(sandbox?: SandboxPosture | null) {
     canDrainWorkers: canMutate,
     canEditNotebooks: canMutate && sandbox?.notebooks_enabled !== false,
     canOverrideWorkspace: canMutate,
+    canEditServerWorkspace: canMutate,
     jobStoreTierLabel: sandbox?.job_store_tier ?? "unknown",
   };
 }
 
 export function canReloadCluster(
-  sandbox?: SandboxPosture | null,
+  _sandbox?: SandboxPosture | null,
   adminForbidden = false,
 ): boolean {
-  return !adminForbidden && sandbox?.read_only !== true;
+  return !adminForbidden;
 }
 
 export function formatErrorGuidance(

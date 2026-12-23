@@ -103,6 +103,7 @@ pub mod worker_bootstrap;
 #[cfg(not(feature = "test-utils"))]
 mod worker_bootstrap;
 pub mod worker_channel;
+pub mod workspace_api;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -184,6 +185,18 @@ pub use worker_bootstrap::discover_worker_bootstrap;
 pub use worker_bootstrap::format_host_port;
 pub use worker_bootstrap::is_usable_advertise_ip;
 pub use worker_bootstrap::parse_coordinator_urls;
+pub use workspace_api::LocalWorkspaceSource;
+pub use workspace_api::PutWorkspaceRequest;
+pub use workspace_api::PutWorkspaceResponse;
+pub use workspace_api::REDACTED_SECRET_PLACEHOLDER;
+pub use workspace_api::WorkspaceCandidateCheck;
+pub use workspace_api::WorkspaceChangeDto;
+pub use workspace_api::WorkspaceDocumentResponse;
+pub use workspace_api::WorkspaceLoad;
+pub use workspace_api::WorkspaceSource;
+pub use workspace_api::WorkspaceSourceDocument;
+pub use workspace_api::WorkspaceValidator;
+pub use workspace_api::workspace_sha256_hex;
 
 #[derive(Clone)]
 pub struct ControlPlaneConfig {
@@ -367,12 +380,16 @@ struct ServerGeneration {
     rpc_auth: Option<goose_exec::distributed::transport::RpcAuthToken>,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ReloadSummary {
     pub reloaded: bool,
     pub mounts: usize,
     pub static_tokens: usize,
     pub cluster_tokens: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restart_required_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 pub type Reloader = dyn Fn() -> exn::Result<ReloadSummary, ControlError> + Send + Sync;
@@ -390,6 +407,9 @@ pub struct ControlPlane {
     pub catalog: ControlCatalog,
     request_generation: Option<ServerGeneration>,
     reloader: Option<Arc<Reloader>>,
+    workspace_source: Option<Arc<dyn WorkspaceSource>>,
+    workspace_profile: Option<String>,
+    workspace_validator: Option<Arc<WorkspaceValidator>>,
     reload_lock: Arc<parking_lot::Mutex<()>>,
     operator_runtime: Option<Arc<goose_dataframe::internal::RuntimeContext>>,
     table_authorizer: Option<Arc<dyn TableAuthorizer>>,
@@ -518,6 +538,9 @@ impl ControlPlane {
             catalog,
             request_generation: None,
             reloader: None,
+            workspace_source: None,
+            workspace_profile: None,
+            workspace_validator: None,
             reload_lock: Arc::default(),
             operator_runtime: None,
             table_authorizer: None,
@@ -617,14 +640,120 @@ impl ControlPlane {
         self
     }
 
+    pub fn with_workspace_source(
+        mut self,
+        source: Arc<dyn WorkspaceSource>,
+        profile: Option<String>,
+    ) -> Self {
+        self.workspace_source = Some(source);
+        self.workspace_profile = profile;
+        self
+    }
+
+    pub fn with_workspace_file(self, path: PathBuf, profile: Option<String>) -> Self {
+        self.with_workspace_source(Arc::new(LocalWorkspaceSource::new(path)), profile)
+    }
+
+    pub fn with_workspace_validator(mut self, validator: Arc<WorkspaceValidator>) -> Self {
+        self.workspace_validator = Some(validator);
+        self
+    }
+
+    pub(crate) fn workspace_source(&self) -> Option<&Arc<dyn WorkspaceSource>> {
+        self.workspace_source.as_ref()
+    }
+
+    pub(crate) fn workspace_profile(&self) -> Option<&str> {
+        self.workspace_profile.as_deref()
+    }
+
+    pub(crate) fn workspace_validator(&self) -> Option<&Arc<WorkspaceValidator>> {
+        self.workspace_validator.as_ref()
+    }
+
+    pub(crate) fn has_reloader(&self) -> bool {
+        self.reloader.is_some()
+    }
+
     pub fn reload(&self) -> exn::Result<ReloadSummary, ControlError> {
+        let _lock = self.reload_lock.lock();
+        self.reload_unlocked()
+    }
+
+    pub(crate) fn reload_unlocked(&self) -> exn::Result<ReloadSummary, ControlError> {
         let _context = self.global.enter();
         let reload = self
             .reloader
             .as_ref()
             .ok_or_else(|| ControlError::conflict("Server reload is not configured"))?;
-        let _lock = self.reload_lock.lock();
         reload()
+    }
+
+    /// Detects `Goosefile.toml` table or view declarations shadowed by existing shared catalog
+    /// tables (which take precedence in session overlays).
+    pub fn shadowed_workspace_warnings(
+        &self,
+        spec: &goose_io::workspace::WorkspaceSpec,
+    ) -> Vec<String> {
+        let shared = self.catalog.read_session();
+        let shared_catalog = shared.catalog();
+        if shared_catalog.is_empty() {
+            return Vec::new();
+        }
+        let mut lower_map: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for existing in shared_catalog.keys() {
+            lower_map
+                .entry(existing.to_ascii_lowercase())
+                .or_insert_with(|| existing.clone());
+        }
+        let mut warnings = Vec::new();
+        for (kind, name) in spec
+            .tables
+            .keys()
+            .map(|n| ("table", n))
+            .chain(spec.views.keys().map(|n| ("view", n)))
+        {
+            let existing = if shared_catalog.contains_key(name) {
+                Some(name.as_str())
+            } else {
+                lower_map
+                    .get(&name.to_ascii_lowercase())
+                    .map(String::as_str)
+            };
+            if let Some(existing) = existing {
+                warnings.push(format!(
+                    "Workspace {kind} '{name}' is shadowed by existing shared catalog table '{existing}'; shared catalog takes precedence over Goosefile declaration"
+                ));
+            }
+        }
+        warnings
+    }
+
+    /// Validates that a proposed auth/access transition does not weaken active authentication
+    /// or catalog access control.
+    pub fn check_auth_transition(
+        &self,
+        auth: &AuthState,
+        access: Option<&Option<CatalogAccessPolicy>>,
+    ) -> exn::Result<(), ControlError> {
+        let generation = self.cluster.generation.read();
+        if (generation.auth.requires_auth() && !auth.requires_auth())
+            || (generation.auth.cluster_auth.count() > 0 && auth.cluster_auth.count() == 0)
+        {
+            exn::bail!(ControlError::invalid_sql(
+                "Reload cannot disable client or cluster authentication"
+            ));
+        }
+        if let Some(next_access) = access
+            && generation.access.is_some()
+            && next_access.is_none()
+        {
+            exn::bail!(ControlError::invalid_sql(
+                "Reload cannot disable catalog access control"
+            ));
+        }
+        Ok(())
     }
 
     /// Stage all fallible work before publishing the new server generation.
@@ -636,15 +765,49 @@ impl ControlPlane {
         access: Option<CatalogAccessPolicy>,
     ) -> exn::Result<ReloadSummary, ControlError> {
         let baseline = self.prepare_baseline(warehouse, Some(spec))?;
+        let warnings = self.shadowed_workspace_warnings(spec);
         let summary = ReloadSummary {
             reloaded: true,
             mounts: baseline.runtime.mounts().iter().count(),
             static_tokens: auth.static_count(),
             cluster_tokens: auth.cluster_auth.count(),
+            restart_required_fields: Vec::new(),
+            warnings,
         };
         self.publish_auth(auth, Some(baseline), Some(access))?;
         self.invalidate_adhoc_epoch();
         Ok(summary)
+    }
+
+    /// Applies a complete operator workspace bootstrap and returns a [`ReloadSummary`]
+    /// using the active generation's authentication token counts.
+    pub fn reload_workspace_with_summary(
+        &self,
+        warehouse: Option<&str>,
+        spec: Option<&goose_io::workspace::WorkspaceSpec>,
+    ) -> exn::Result<ReloadSummary, ControlError> {
+        let baseline = self.prepare_baseline(warehouse, spec)?;
+        let warnings = spec
+            .map(|s| self.shadowed_workspace_warnings(s))
+            .unwrap_or_default();
+        let mounts = baseline.runtime.mounts().iter().count();
+        let (static_tokens, cluster_tokens) = {
+            let mut generation = self.cluster.generation.write();
+            generation.baseline = Arc::new(baseline);
+            (
+                generation.auth.static_count(),
+                generation.auth.cluster_auth.count(),
+            )
+        };
+        self.invalidate_adhoc_epoch();
+        Ok(ReloadSummary {
+            reloaded: true,
+            mounts,
+            static_tokens,
+            cluster_tokens,
+            restart_required_fields: Vec::new(),
+            warnings,
+        })
     }
 
     fn publish_auth(

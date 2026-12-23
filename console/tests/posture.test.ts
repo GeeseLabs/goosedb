@@ -22,6 +22,7 @@ const writable = {
   canDrainWorkers: true,
   canEditNotebooks: true,
   canOverrideWorkspace: true,
+  canEditServerWorkspace: true,
   jobStoreTierLabel: "memory",
 };
 
@@ -44,6 +45,7 @@ test("read-only mode blocks writes even with notebook persistence enabled", () =
     canDrainWorkers: false,
     canEditNotebooks: false,
     canOverrideWorkspace: false,
+    canEditServerWorkspace: false,
     jobStoreTierLabel: "memory",
   });
 });
@@ -83,10 +85,10 @@ test("quota guidance suggests waiting for a slot", () => {
     "Concurrent query quota reached. Wait for an active query to finish and retry.");
 });
 
-test("cluster reload requires writable posture and cluster:admin access", () => {
+test("cluster reload remains available in read-only mode for cluster:admin", () => {
   assert.equal(canReloadCluster(sandbox, false), true);
   assert.equal(canReloadCluster(null, false), true);
-  assert.equal(canReloadCluster({ ...sandbox, read_only: true }, false), false);
+  assert.equal(canReloadCluster({ ...sandbox, read_only: true }, false), true);
   assert.equal(canReloadCluster(sandbox, true), false);
   assert.equal(canReloadCluster({ ...sandbox, read_only: true }, true), false);
 });

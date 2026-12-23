@@ -235,13 +235,15 @@ fn format_memory_label(bytes: Option<usize>) -> String {
 pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     let file = config::layers::Settings::load(&args.files, false)?.file;
     let resolved = resolve_ui_config(&args, &file)?;
-    let mount = resolve_ui_mount(args.path, args.catalog)?;
+    let mount = resolve_ui_mount(args.path.clone(), args.catalog.clone())?;
     let workspace_arg = args
         .workspace
+        .clone()
         .or_else(|| config::non_empty_env("GOOSE_WORKSPACE"))
         .or_else(|| file.server.workspace.clone());
     let profile_arg = args
         .profile
+        .clone()
         .or_else(|| config::non_empty_env("GOOSE_PROFILE"));
     let has_workspace = workspace_arg.is_some();
     let workspace_spec = if has_workspace {
@@ -254,6 +256,22 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
     } else {
         WorkspaceSpec::default()
     };
+    let startup_cell_rows = workspace_spec
+        .limits
+        .max_cell_input_rows
+        .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS);
+    let startup_cell_bytes = workspace_spec
+        .limits
+        .max_cell_input_bytes
+        .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES);
+    let local_workspace_path = workspace_arg
+        .as_deref()
+        .filter(|raw| !goose_io::is_remote_uri(raw))
+        .map(|raw| goose_io::local_path_from_location(raw).map_err(CliError::from_io))
+        .transpose()?;
+    #[cfg(unix)]
+    let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|error| CliError::internal(format!("Cannot register reload signal: {error}")))?;
     let notebooks_dir = workspace_arg
         .as_deref()
         .filter(|w| !goose_io::is_remote_uri(w))
@@ -292,15 +310,194 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
 
     let jobs = JobOptions {
         read_only: resolved.read_only,
+        max_input_rows: startup_cell_rows,
+        max_input_bytes: startup_cell_bytes,
         scratch_dir: resolved.scratch_dir.clone(),
         notebooks_dir,
         ..Default::default()
     };
-    let control = control
+    let mut control = control
         .with_job_store(Arc::new(MemoryJobStore::new(200)), jobs)
         .map_err(CliError::from_control)?;
 
-    let http_server = bind_loopback_http(args.port, control.clone()).await?;
+    let watch_enabled = args.watch;
+    let mut watch_extra_paths = Vec::new();
+    if let Some(cfg) = &args.files.config {
+        watch_extra_paths.push(cfg.clone());
+    } else if !args.files.no_config && Path::new("goose.toml").is_file() {
+        watch_extra_paths.push(PathBuf::from("goose.toml"));
+    }
+
+    if let Some(ref path) = local_workspace_path {
+        control = control.with_workspace_file(path.clone(), profile_arg.clone());
+    }
+    let startup_ui_read_only = resolved.read_only;
+    let startup_ui_threads = resolved.threads;
+    let startup_ui_memory = resolved.memory_limit_bytes;
+    let startup_ui_scratch = resolved.scratch_dir.clone();
+    let ui_args_shared = Arc::new(args);
+    let validator_args = ui_args_shared.clone();
+    let validator_profile = profile_arg.clone();
+    let validator_scratch = startup_ui_scratch.clone();
+    control = control.with_workspace_validator(Arc::new(move |candidate_text, path_opt| {
+        let file = config::layers::Settings::load(&validator_args.files, false)
+            .map_err(|e| goose_control::ControlError::invalid_request(e.message.clone()))?
+            .file;
+        let next_cfg = resolve_ui_config(&validator_args, &file)
+            .map_err(|e| goose_control::ControlError::invalid_request(e.message.clone()))?;
+        let spec = if let Some(path) = path_opt {
+            let _ctx = goose_ir::GlobalContext::builder_from_host()
+                .host_file(path, candidate_text)
+                .build()
+                .enter();
+            goose_io::workspace::load_from_path(
+                path,
+                validator_profile.as_deref(),
+                goose_io::workspace::TrustPosture::TrustedHost,
+            )
+            .map(|loaded| loaded.spec)
+            .map_err(|e| {
+                goose_control::ControlError::invalid_request(goose_io::redact_uri_in_text(
+                    &e.message,
+                ))
+            })?
+        } else {
+            crate::workspace::parse_text(
+                candidate_text,
+                goose_io::workspace::TrustPosture::TrustedHost,
+            )
+            .map_err(|e| {
+                goose_control::ControlError::invalid_request(goose_io::redact_uri_in_text(
+                    &e.message,
+                ))
+            })?
+        };
+        let mut restart_required_fields = Vec::new();
+        if next_cfg.read_only != startup_ui_read_only {
+            restart_required_fields.push("server.read_only".into());
+        }
+        if next_cfg.threads != startup_ui_threads {
+            restart_required_fields.push("execution.threads".into());
+        }
+        if next_cfg.memory_limit_bytes != startup_ui_memory {
+            restart_required_fields.push("execution.memory_limit".into());
+        }
+        if next_cfg.scratch_dir != validator_scratch {
+            restart_required_fields.push("server.scratch_dir".into());
+        }
+        if spec
+            .limits
+            .max_cell_input_rows
+            .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS)
+            != startup_cell_rows
+        {
+            restart_required_fields.push("limits.max_cell_input_rows".into());
+        }
+        if spec
+            .limits
+            .max_cell_input_bytes
+            .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES)
+            != startup_cell_bytes
+        {
+            restart_required_fields.push("limits.max_cell_input".into());
+        }
+        let warnings = serve::format_restart_warning(&restart_required_fields)
+            .into_iter()
+            .collect();
+        Ok(goose_control::WorkspaceCandidateCheck {
+            spec: Some(spec),
+            memory_limit: None,
+            restart_required_fields,
+            warnings,
+        })
+    }));
+
+    let reload_target = control.clone();
+    let reload_args = ui_args_shared.clone();
+    let reload_warehouse = mount.warehouse_location.clone();
+    let reload_profile = profile_arg.clone();
+    let reload_rt = tokio::runtime::Handle::current();
+    let control = control.with_reloader(Arc::new(move || {
+        let load = || -> exn::Result<(WorkspaceSpec, Vec<String>), CliError> {
+            let file = config::layers::Settings::load(&reload_args.files, false)?.file;
+            let next_cfg = resolve_ui_config(&reload_args, &file)?;
+            let ws_arg = reload_args
+                .workspace
+                .clone()
+                .or_else(|| config::non_empty_env("GOOSE_WORKSPACE"))
+                .or_else(|| file.server.workspace.clone());
+            let spec = if ws_arg.is_some() {
+                reload_rt.block_on(crate::workspace::load_with_profile(
+                    ws_arg.as_deref(),
+                    reload_profile.as_deref(),
+                    goose_io::workspace::TrustPosture::TrustedHost,
+                ))?
+            } else {
+                WorkspaceSpec::default()
+            };
+            let mut restart_required_fields = Vec::new();
+            if next_cfg.read_only != startup_ui_read_only {
+                restart_required_fields.push("server.read_only".into());
+            }
+            if next_cfg.threads != startup_ui_threads {
+                restart_required_fields.push("execution.threads".into());
+            }
+            if next_cfg.memory_limit_bytes != startup_ui_memory {
+                restart_required_fields.push("execution.memory_limit".into());
+            }
+            if next_cfg.scratch_dir != startup_ui_scratch {
+                restart_required_fields.push("server.scratch_dir".into());
+            }
+            if spec
+                .limits
+                .max_cell_input_rows
+                .unwrap_or(goose_control::DEFAULT_MAX_INPUT_ROWS)
+                != startup_cell_rows
+            {
+                restart_required_fields.push("limits.max_cell_input_rows".into());
+            }
+            if spec
+                .limits
+                .max_cell_input_bytes
+                .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES)
+                != startup_cell_bytes
+            {
+                restart_required_fields.push("limits.max_cell_input".into());
+            }
+            Ok((spec, restart_required_fields))
+        };
+        let (spec, restart_required_fields) = load().map_err(|error| {
+            let detail = goose_io::redact_uri_in_text(&error.message);
+            log::warn!(
+                "UI configuration reload rejected ({}): {detail}",
+                error.code
+            );
+            goose_control::ControlError::invalid_request(format!(
+                "Cannot reload workbench configuration: {detail}"
+            ))
+        })?;
+        reload_target
+            .reload_workspace_with_summary(reload_warehouse.as_deref(), Some(&spec))
+            .map(|mut summary| {
+                summary.restart_required_fields = restart_required_fields;
+                if let Some(warning) =
+                    serve::format_restart_warning(&summary.restart_required_fields)
+                {
+                    summary.warnings.push(warning);
+                }
+                summary
+            })
+            .map_err(|error| {
+                let detail = goose_io::redact_uri_in_text(&error.message);
+                log::warn!("UI reload rejected ({}): {detail}", error.code);
+                goose_control::ControlError::invalid_request(format!(
+                    "Workbench reload rejected: {detail}"
+                ))
+                .into()
+            })
+    }));
+
+    let http_server = bind_loopback_http(ui_args_shared.port, control.clone()).await?;
     let bound: SocketAddr = http_server.local_addr();
     debug_assert!(
         bound.ip().is_loopback(),
@@ -338,12 +535,26 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
         format_memory_label(memory_limit_bytes),
     );
 
-    if !args.no_open {
+    if !ui_args_shared.no_open {
         let _ = try_open_browser(&url);
     }
 
     let (shutdown, guard) = async_shutdown::new();
     let watch = guard.watch();
+    let h_reload = serve::spawn_reloader_task(
+        control.clone(),
+        #[cfg(unix)]
+        hup,
+        serve::ReloadWatchSpec {
+            enabled: watch_enabled,
+            source: local_workspace_path.map(|p| {
+                Arc::new(goose_control::LocalWorkspaceSource::new(p))
+                    as Arc<dyn goose_control::WorkspaceSource>
+            }),
+            extra_paths: watch_extra_paths,
+        },
+        guard.watch(),
+    );
     let server_fut = http_server.serve(watch);
     tokio::pin!(server_fut);
 
@@ -359,6 +570,7 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
             server_fut.await
         }
     };
+    let _ = h_reload.await;
 
     result.map_err(CliError::from_control)?;
     Ok(())

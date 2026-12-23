@@ -564,7 +564,7 @@ export function App() {
             {cluster?.sandbox?.read_only && (
               <span
                 className="pill warn shrink-0"
-                title="The server disables writes, worker drain, notebook saves, cluster reload, and workspace overrides."
+                title="The server disables writes, worker drain, notebook saves, and online workspace edits. Reload from disk remains available to cluster:admin."
               >
                 Read-Only
               </span>

@@ -194,3 +194,40 @@ test("submitJob sends per-job resource limits under nested limits object", async
   assert.equal("memory_limit" in sent, false);
   assert.equal("max_scan_bytes" in sent, false);
 });
+
+test("server workspace GET and PUT (dry-run and formal save) use /api/v1/workspace with expected_etag", async (t) => {
+  const calls = respond(
+    t,
+    200,
+    JSON.stringify({
+      editable: true,
+      path_basename: "Goosefile.toml",
+      content: "[defaults]\n",
+      etag: "abc123",
+      has_auth_section: false,
+      read_only: false,
+      valid: true,
+      saved: false,
+      dry_run: true,
+      changes: [],
+      diff: "",
+      reloaded: false,
+      mounts: 0,
+      static_tokens: 0,
+      cluster_tokens: 0,
+    }),
+  );
+  const doc = await api.getWorkspace();
+  assert.equal(doc.etag, "abc123");
+  await api.putWorkspace("[defaults]\n", "abc123", { dryRun: true });
+  await api.putWorkspace("[defaults]\n", "abc123");
+  assert.equal(calls[0].url, "/api/v1/workspace");
+  assert.equal(calls[1].url, "/api/v1/workspace?dry_run=true");
+  assert.equal(calls[1].init?.method, "PUT");
+  assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {
+    content: "[defaults]\n",
+    expected_etag: "abc123",
+  });
+  assert.equal(calls[2].url, "/api/v1/workspace");
+  assert.equal(calls[2].init?.method, "PUT");
+});

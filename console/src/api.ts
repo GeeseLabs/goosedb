@@ -9,6 +9,7 @@ import type {
   LocalFilesResponse,
   NotebookFileResponse,
   NotebookListResponse,
+  PutWorkspaceResponse,
   ResultChunkResponse,
   ResultFilterSpec,
   ResultViewQuery,
@@ -19,6 +20,7 @@ import type {
   TableMaintenanceReport,
   WorkerEntry,
   WorkerSlotsResponse,
+  WorkspaceDocumentResponse,
   WorkspaceValidationResponse,
 } from "./types";
 
@@ -160,6 +162,22 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: "{}",
       signal,
+    });
+  },
+  getWorkspace(signal?: AbortSignal): Promise<WorkspaceDocumentResponse> {
+    return requestJson("/api/v1/workspace", { signal });
+  },
+  putWorkspace(
+    content: string,
+    expectedEtag: string,
+    options?: { dryRun?: boolean; signal?: AbortSignal },
+  ): Promise<PutWorkspaceResponse> {
+    const query = options?.dryRun ? "?dry_run=true" : "";
+    return requestJson(`/api/v1/workspace${query}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content, expected_etag: expectedEtag }),
+      signal: options?.signal,
     });
   },
   tables(signal?: AbortSignal): Promise<CatalogView> {

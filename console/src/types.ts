@@ -148,6 +148,33 @@ export interface ClusterReloadResponse {
   mounts: number;
   static_tokens: number;
   cluster_tokens: number;
+  restart_required_fields?: string[];
+  warnings?: string[];
+}
+
+export interface WorkspaceDocumentResponse {
+  editable: boolean;
+  path_basename: string | null;
+  content: string;
+  etag: string;
+  has_auth_section: boolean;
+  read_only: boolean;
+  has_redacted_secrets?: boolean;
+}
+
+export interface WorkspaceChangeDto {
+  kind: "added" | "modified" | "removed" | string;
+  section: string;
+  name: string;
+}
+
+export interface PutWorkspaceResponse extends ClusterReloadResponse {
+  valid: boolean;
+  saved: boolean;
+  dry_run: boolean;
+  etag: string;
+  changes: WorkspaceChangeDto[];
+  diff: string;
 }
 
 export interface FieldDto {

@@ -726,9 +726,17 @@ impl ControlCatalog {
             memory_epoch: state.memory_epoch,
         };
         if let Some(bootstrap) = bootstrap {
+            let runtime = bootstrap.runtime_context();
+            let declared = runtime.workspace();
             for name in bootstrap.catalog().keys() {
                 if !overlay.session.catalog().contains_key(name) {
                     overlay.session.import_session_table(name, bootstrap);
+                } else if declared.is_some_and(|spec| {
+                    spec.tables.contains_key(name) || spec.views.contains_key(name)
+                }) {
+                    log::warn!(
+                        "Workspace relation '{name}' is shadowed by existing shared catalog table; shared catalog takes precedence"
+                    );
                 }
             }
         }
