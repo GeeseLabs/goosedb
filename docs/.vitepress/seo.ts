@@ -24,6 +24,8 @@ import { normalizeDate, normalizeList } from './blog'
 export const SITE = 'https://goosedb.org'
 const REPO = 'https://github.com/GeeseLabs/GooseDB'
 const OG_IMAGE = `${SITE}/og-image-1200x630.png?v=2`
+const DEFAULT_OG_ALT = 'GooseDB — Fast SQL for open data'
+const TWITTER_SITE = '@GeeseLabs'
 
 /** `zh/blog/2026/x.md` -> `/zh/blog/2026/x`, `zh/index.md` -> `/zh/` (cleanUrls). */
 export function pagePath(relativePath: string): string {
@@ -43,8 +45,32 @@ function counterpart(relativePath: string, pages: Set<string>): string | undefin
   return pages.has(other) ? other : undefined
 }
 
-function isBlogPost(relativePath: string): boolean {
+export function isBlogPost(relativePath: string): boolean {
   return /^(zh\/)?blog\/2\d{3}\//.test(relativePath)
+}
+
+/** Root-relative path to the build-generated 1200x630 PNG card for a blog post. */
+export function blogPostOgPath(relativePath: string): string {
+  const slug = path.basename(relativePath, '.md')
+  return isZhPath(relativePath) ? `/og/blog/zh/${slug}.png` : `/og/blog/${slug}.png`
+}
+
+function resolveOgImage(pageData: PageData, title: string, post: boolean): { url: string; alt: string } {
+  const fm = pageData.frontmatter ?? {}
+  const explicitRaw = fm.ogImage ?? fm.image
+  const explicit = typeof explicitRaw === 'string' ? explicitRaw.trim() : ''
+  const explicitAlt = typeof fm.ogImageAlt === 'string' ? fm.ogImageAlt.trim() : ''
+
+  if (explicit) {
+    const url = /^https?:\/\//i.test(explicit)
+      ? explicit
+      : `${SITE}${explicit.startsWith('/') ? explicit : `/${explicit}`}`
+    return { url, alt: explicitAlt || (post ? title : DEFAULT_OG_ALT) }
+  }
+  if (post) {
+    return { url: `${SITE}${blogPostOgPath(pageData.relativePath)}`, alt: explicitAlt || title }
+  }
+  return { url: OG_IMAGE, alt: explicitAlt || DEFAULT_OG_ALT }
 }
 
 export function isDraft(pageData: Pick<PageData, 'frontmatter'>): boolean {
@@ -92,14 +118,24 @@ export function seoHead(ctx: TransformContext): HeadConfig[] {
     )
   }
 
+  const ogImage = resolveOgImage(pageData, title, post)
+
   head.push(
     ['meta', { property: 'og:type', content: post ? 'article' : 'website' }],
     ['meta', { property: 'og:url', content: url }],
     ['meta', { property: 'og:title', content: title }],
     ['meta', { property: 'og:description', content: description }],
     ['meta', { property: 'og:locale', content: zh ? 'zh_CN' : 'en_US' }],
+    ['meta', { property: 'og:image', content: ogImage.url }],
+    ['meta', { property: 'og:image:width', content: '1200' }],
+    ['meta', { property: 'og:image:height', content: '630' }],
+    ['meta', { property: 'og:image:alt', content: ogImage.alt }],
+    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+    ['meta', { name: 'twitter:site', content: TWITTER_SITE }],
     ['meta', { name: 'twitter:title', content: title }],
     ['meta', { name: 'twitter:description', content: description }],
+    ['meta', { name: 'twitter:image', content: ogImage.url }],
+    ['meta', { name: 'twitter:image:alt', content: ogImage.alt }],
   )
   if (other) {
     head.push(['meta', { property: 'og:locale:alternate', content: zh ? 'en_US' : 'zh_CN' }])
@@ -138,7 +174,7 @@ export function seoHead(ctx: TransformContext): HeadConfig[] {
         url,
         mainEntityOfPage: url,
         inLanguage: zh ? 'zh-CN' : 'en',
-        image: OG_IMAGE,
+        image: ogImage.url,
         datePublished: date || undefined,
         dateModified: updated || undefined,
         keywords: normalizeList(fm.tags).join(', ') || undefined,

@@ -21,6 +21,9 @@
 /og-image-1200x630.png
   Cache-Control: public, max-age=86400
 
+/og/blog/*
+  Cache-Control: public, max-age=86400
+
 /favicon.svg
   Cache-Control: public, max-age=3600
 
