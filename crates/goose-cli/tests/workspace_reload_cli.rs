@@ -14,12 +14,17 @@
 
 use std::io::BufRead;
 use std::io::BufReader;
+use std::io::Write;
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
 
 use fastant::Instant;
+use goose_control::RemoteWorkspaceSource;
+use goose_control::WorkspaceLoad;
+use goose_control::WorkspaceSource;
 use serde_json::Value;
 use serde_json::json;
 
@@ -617,4 +622,97 @@ fn flock_up_supports_reload_workspace_cli_sighup_and_watch() {
             );
         }
     });
+}
+
+#[test]
+fn s3_workspace_watch_uses_conditional_get_and_reloads_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let auth = dir.path().join("bootstrap.toml");
+    std::fs::write(
+        &auth,
+        format!(
+            r#"[auth.config]
+type = "s3"
+scope = "s3://fixture/"
+endpoint = "http://{addr}"
+region = "us-east-1"
+url_style = "path"
+access_key_id.literal = "fixture"
+secret_access_key.literal = "fixture"
+"#
+        ),
+    )
+    .unwrap();
+
+    // s1 enforces conditional PUT but ignores If-None-Match on GET.
+    let server = std::thread::spawn(move || {
+        for (status, tag, body) in [
+            ("304 Not Modified", "v1", ""),
+            (
+                "200 OK",
+                "v1",
+                "[catalogs.first]\ntype='sample'\ndataset='market'",
+            ),
+            ("304 Not Modified", "v1", ""),
+            (
+                "200 OK",
+                "v2",
+                "[catalogs.second]\ntype='sample'\ndataset='market'",
+            ),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .starts_with("GET /fixture/Goosefile.toml ")
+            );
+            let mut conditional = false;
+            for header in lines.take_while(|line| !line.is_empty()) {
+                conditional |= header.eq_ignore_ascii_case("if-none-match: \"v1\"");
+            }
+            assert_eq!(conditional, !body.contains("first"));
+            write!(stream, "HTTP/1.1 {status}\r\nETag: \"{tag}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let http = RemoteWorkspaceSource::new(
+        &format!("http://{addr}/fixture/Goosefile.toml"),
+        Default::default(),
+        false,
+    )
+    .unwrap();
+    assert!(!http.is_writable());
+    assert_eq!(
+        http.load_if_changed(Some("v1")).unwrap(),
+        WorkspaceLoad::Unchanged
+    );
+    let (_child, base, _reader) = spawn_and_wait_url(
+        &[
+            "serve",
+            "--no-config",
+            "--http",
+            "127.0.0.1:0",
+            "--workspace",
+            "s3://fixture/Goosefile.toml",
+            "--watch",
+        ],
+        dir.path(),
+        &[("GOOSE_WORKSPACE_AUTH_FILE", auth.to_str().unwrap())],
+        "Console & HTTP API :",
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let client = reqwest::Client::new();
+            assert!(wait_for_catalog(&client, &base, None, "first", Duration::from_secs(4)).await);
+            assert!(
+                wait_for_catalog(&client, &base, None, "second", Duration::from_secs(16)).await
+            );
+        });
+    server.join().unwrap();
 }

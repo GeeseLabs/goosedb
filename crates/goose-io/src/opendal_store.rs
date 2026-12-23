@@ -1555,6 +1555,73 @@ impl OpenDalObjectStore {
         .await
     }
 
+    /// Whether the configured operator can replace an object atomically by ETag.
+    pub fn supports_if_match(&self, key: &str) -> exn::Result<bool, IoError> {
+        Ok(
+            matches!(self.resolve_target(key)?, ResolvedTarget::OpenDal(op, _, _, _)
+            if op.info().capability().write_with_if_match),
+        )
+    }
+
+    /// Read a bounded document and its ETag from the same GET. A matching
+    /// validator returns None, including on stores that ignore If-None-Match.
+    pub async fn read_if_changed(
+        &self,
+        key: &str,
+        previous: Option<&str>,
+        limit: usize,
+    ) -> exn::Result<Option<(String, Vec<u8>)>, IoError> {
+        use futures_core::Stream as _;
+        let (op, parsed, anonymous) = self
+            .open_dal_target_async(key, false, || {
+                "Conditional reads require an object store URL without embedded credentials".into()
+            })
+            .await?;
+        before_deadline(io_deadline(), async {
+            let mut permit = self.admit_file(key, 0).await?;
+            let map = |e| map_opendal_error_with_context(e, "read_if_changed", key, anonymous);
+            let mut request = op.reader_with(&parsed.rel_key);
+            if let Some(tag) = previous {
+                request = request.if_none_match(tag);
+            }
+            let reader = request.await.map_err(map)?;
+            let mut stream = reader.into_stream(..).await.map_err(map)?;
+            let meta = match stream.metadata().await {
+                Err(e)
+                    if previous.is_some() && e.kind() == opendal::ErrorKind::ConditionNotMatch =>
+                {
+                    return Ok(None);
+                }
+                result => result.map_err(map)?,
+            };
+            let tag = meta
+                .etag()
+                .ok_or_else(|| IoError::invalid_sql("Missing object ETag"))?;
+            if previous.is_some_and(|prev| normalize_etag(prev) == normalize_etag(tag)) {
+                return Ok(None);
+            }
+            let too_large = || IoError::invalid_sql(format!("Object exceeds {limit} bytes"));
+            if meta.content_length() > limit as u64 {
+                exn::bail!(too_large());
+            }
+            let mut data = Vec::new();
+            while let Some(chunk) =
+                std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await
+            {
+                let chunk = chunk.map_err(map)?;
+                if chunk.len() > limit - data.len() {
+                    exn::bail!(too_large());
+                }
+                data.extend_from_slice(&chunk.to_bytes());
+            }
+            if let Some(p) = &mut permit {
+                p.transferred(data.len() as u64);
+            }
+            Ok(Some((tag.to_owned(), data)))
+        })
+        .await
+    }
+
     /// Returns the ETag required to publish a new generation without losing another write,
     /// or `Ok(None)` when the object is absent.
     pub async fn write_etag(&self, key: &str) -> exn::Result<Option<String>, IoError> {

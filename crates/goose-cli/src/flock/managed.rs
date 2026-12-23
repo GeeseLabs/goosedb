@@ -673,8 +673,9 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         threads,
         memory_bytes,
     };
+    let binding = crate::workspace::ServerWorkspace::open(workspace_path.as_deref(), false).await?;
     let workspace =
-        crate::workspace::load(workspace_path.as_deref(), WorkspacePosture::TrustedHost).await?;
+        crate::workspace::load_server(workspace_path.as_deref(), None, binding.text()).await?;
     let startup_cell_rows = workspace
         .limits
         .max_cell_input_rows
@@ -683,11 +684,6 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         .limits
         .max_cell_input_bytes
         .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES);
-    let local_workspace_path = workspace_path
-        .as_deref()
-        .filter(|raw| !goose_io::is_remote_uri(raw))
-        .map(|raw| goose_io::local_path_from_location(raw).map_err(CliError::from_io))
-        .transpose()?;
     #[cfg(unix)]
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|error| CliError::internal(format!("Cannot register reload signal: {error}")))?;
@@ -741,12 +737,9 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         },
     )
     .map_err(CliError::from_control)?;
+    let mut control = binding.attach(control, None);
     crate::serve::reload_workspace_blocking(control.clone(), None, workspace).await?;
 
-    let mut control = control;
-    if let Some(ref path) = local_workspace_path {
-        control = control.with_workspace_file(path.clone(), None);
-    }
     let flock_validator_rows = startup_cell_rows;
     let flock_validator_bytes = startup_cell_bytes;
     control = control.with_workspace_validator(Arc::new(move |candidate_text, path_opt| {
@@ -763,13 +756,11 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
                     ))
                 })?
         } else {
-            crate::workspace::parse_text(candidate_text, WorkspacePosture::TrustedHost).map_err(
-                |e| {
-                    goose_control::ControlError::invalid_request(goose_io::redact_uri_in_text(
-                        &e.message,
-                    ))
-                },
-            )?
+            crate::workspace::parse_remote(candidate_text, None).map_err(|e| {
+                goose_control::ControlError::invalid_request(goose_io::redact_uri_in_text(
+                    &e.message,
+                ))
+            })?
         };
         let mut restart_required_fields = Vec::new();
         if spec
@@ -801,11 +792,12 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     let reload_target = control.clone();
     let reload_ws_path = workspace_path.clone();
     let reload_rt = tokio::runtime::Handle::current();
-    let control = control.with_reloader(Arc::new(move || {
+    let control = control.with_workspace_reloader(Arc::new(move |remote| {
         let spec = reload_rt
-            .block_on(crate::workspace::load(
+            .block_on(crate::workspace::load_server(
                 reload_ws_path.as_deref(),
-                WorkspacePosture::TrustedHost,
+                None,
+                remote,
             ))
             .map_err(|error| {
                 let detail = goose_io::redact_uri_in_text(&error.message);
@@ -892,10 +884,6 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         hup,
         crate::serve::ReloadWatchSpec {
             enabled: watch_enabled,
-            source: local_workspace_path.map(|p| {
-                Arc::new(goose_control::LocalWorkspaceSource::new(p))
-                    as Arc<dyn goose_control::WorkspaceSource>
-            }),
             extra_paths: Vec::new(),
         },
         guard.watch(),

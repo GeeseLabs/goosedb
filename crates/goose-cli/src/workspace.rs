@@ -14,7 +14,14 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
+use goose_control::ControlPlane;
+use goose_control::LocalWorkspaceSource;
+use goose_control::RemoteWorkspaceSource;
+use goose_control::WorkspaceLoad;
+use goose_control::WorkspaceSource;
+use goose_control::WorkspaceSourceDocument;
 use goose_io::IoError;
 use goose_io::ObjectStore;
 use goose_io::OpenDalObjectStore;
@@ -89,6 +96,83 @@ pub fn profile(flag: Option<&str>) -> Option<String> {
         .or_else(|| crate::config::non_empty_env("GOOSE_PROFILE"))
 }
 
+/// Keep the startup snapshot paired with the source used for editing and polling.
+#[derive(Default)]
+pub(crate) struct ServerWorkspace {
+    source: Option<Arc<dyn WorkspaceSource>>,
+    remote: Option<WorkspaceSourceDocument>,
+}
+
+impl ServerWorkspace {
+    pub async fn open(location: Option<&str>, read_only: bool) -> exn::Result<Self, CliError> {
+        let Some(uri) = location else {
+            return Ok(Self::default());
+        };
+        if !goose_io::is_remote_uri(uri) {
+            let path = goose_io::local_path_from_location(uri).map_err(CliError::from_io)?;
+            return Ok(Self {
+                source: Some(Arc::new(LocalWorkspaceSource::new(path))),
+                remote: None,
+            });
+        }
+        let credentials = remote_script_credentials(uri, WorkspacePosture::TrustedHost)?;
+        let source = Arc::new(
+            RemoteWorkspaceSource::new(uri, credentials, read_only)
+                .map_err(CliError::from_control)?,
+        );
+        let WorkspaceLoad::Loaded(doc) = source
+            .load_if_changed_async(None)
+            .await
+            .map_err(CliError::from_control)?
+        else {
+            exn::bail!(CliError::internal("Missing remote workspace snapshot"));
+        };
+        Ok(Self {
+            source: Some(source),
+            remote: Some(doc),
+        })
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        self.remote.as_ref().map(|doc| doc.content.as_str())
+    }
+
+    pub fn attach(self, control: ControlPlane, selected: Option<&str>) -> ControlPlane {
+        let Some(source) = self.source else {
+            return control;
+        };
+        if let Some(doc) = self.remote {
+            control.set_workspace_etag(doc.etag);
+        }
+        control.with_workspace_source(source, profile(selected))
+    }
+}
+
+pub(crate) fn parse_remote(
+    text: &str,
+    selected: Option<&str>,
+) -> exn::Result<WorkspaceSpec, CliError> {
+    parse_text_with_profile(
+        text,
+        profile(selected).as_deref(),
+        WorkspacePosture::RemoteUntrusted,
+    )
+}
+
+pub(crate) async fn load_server(
+    location: Option<&str>,
+    selected: Option<&str>,
+    remote: Option<&str>,
+) -> exn::Result<WorkspaceSpec, CliError> {
+    match remote {
+        Some(text) => parse_remote(text, selected),
+        None if location.is_some_and(goose_io::is_remote_uri) => exn::bail!(CliError::invalid_arg(
+            "Changing the workspace source requires a restart"
+        )),
+        None => load_with_profile(location, selected, WorkspacePosture::TrustedHost).await,
+    }
+}
+
 pub async fn load(
     location: Option<&str>,
     posture: WorkspacePosture,
@@ -116,7 +200,11 @@ pub async fn load_with_profile(
         let source = read_remote_script(location, credentials)
             .await
             .map_err(CliError::from_io)?;
-        parse_text_with_profile(&source, selected.as_deref(), posture)
+        parse_text_with_profile(
+            &source,
+            selected.as_deref(),
+            WorkspacePosture::RemoteUntrusted,
+        )
     } else {
         let path = goose_io::local_path_from_location(location).map_err(CliError::from_io)?;
         parse_local_file(&path, selected.as_deref(), posture)

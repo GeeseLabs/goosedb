@@ -152,6 +152,12 @@ An offline `goose workspace check` validates a trusted file by default. Local SQ
 
 `goose serve` never auto-loads `./Goosefile`; pass `-w Goosefile` or configure `[server].workspace`. Non-loopback bind addresses require client authentication unless `--insecure-no-auth` is set explicitly.
 
+Use `goose serve --workspace s3://bucket/config/Goosefile.toml --watch` to load a shared workspace. The same options work with `goose ui` and `goose flock up`. For private objects, set `GOOSE_WORKSPACE_AUTH_FILE` to a local Goosefile with a scoped credential for the object.
+
+GooseDB polls remote objects every five seconds and local files every 500 ms. A matching ETag skips parsing and reload. Remote documents require a strong ETag and cannot include files, read host credentials or register local paths.
+
+Administrators can edit a writable workspace through `/api/v1/workspace`. Send the ETag returned by GET as `expected_etag`. If another writer wins, PUT returns HTTP 409. Fetch the latest version and reapply your edits. Backends without conditional writes are read-only.
+
 | Flag | Alias / Env Var | TOML Key | Default | Description |
 | --- | --- | --- | --- | --- |
 | `--http <HOST:PORT>` | `--listen`, `--bind` / `GOOSE_HTTP_ADDR` | `[server].http` | `127.0.0.1:8080` | HTTP listener address for `/api/v1/*`, `/metrics`, and the Web Console. |
