@@ -164,6 +164,7 @@ fn corpus(dt: &DataType) -> Vec<ScalarValue> {
         ]
         .map(json)
         .to_vec(),
+        _ => unreachable!("unsupported DataType: {dt:?}"),
     };
     values.push(V::Null(dt.clone()));
     values

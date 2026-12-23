@@ -377,6 +377,7 @@ fn physical_scalar_hash<H: Hasher>(v: &ScalarValue, state: &mut H) {
         TimestampMicros(x) => x.hash(state),
         Variant(x) => x.as_bytes().hash(state),
         Null(dt) => dt.hash(state),
+        _ => v.hash(state),
     }
 }
 

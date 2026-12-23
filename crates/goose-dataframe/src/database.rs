@@ -1115,6 +1115,12 @@ fn bind_params<'a>(
                     .map_err(|e| goose_sql::SqlError::invalid_sql(e.to_string()))?;
                 &format!("DECIMAL({p},{s})")
             }
+            other => {
+                return Err(goose_sql::SqlError::invalid_sql(format!(
+                    "Unsupported parameter type {other}"
+                ))
+                .into());
+            }
         };
         if matches!(value, ScalarValue::Null(_)) {
             return Ok(format!("CAST(NULL AS {ty})"));

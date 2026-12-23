@@ -105,6 +105,7 @@ impl ColKind {
             DataType::Utf8 => Self::Utf8,
             DataType::Binary => Self::Binary,
             DataType::Variant => Self::Variant,
+            _ => unreachable!("unsupported DataType: {dt:?}"),
         }
     }
 

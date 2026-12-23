@@ -314,6 +314,7 @@ pub(crate) mod test_internal {
                 DataType::UInt32 => Self::UInt32,
                 DataType::UInt64 => Self::UInt64,
                 DataType::Binary => Self::Binary,
+                _ => unreachable!("unsupported DataType: {dt:?}"),
             }
         }
     }
@@ -442,6 +443,7 @@ pub(crate) mod test_internal {
                 ScalarValue::TimestampMicros(v) => Self::TimestampMicros(*v),
                 ScalarValue::Decimal128(v, p, s) => Self::Decimal128(*v, *p, *s),
                 ScalarValue::Variant(v) => Self::Variant(v.as_bytes().to_vec()),
+                _ => unreachable!("unsupported ScalarValue: {sv:?}"),
             }
         }
     }

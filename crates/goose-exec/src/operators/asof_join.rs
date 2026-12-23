@@ -443,6 +443,7 @@ fn estimate_builder_init_bytes(dt: &DataType, cap: usize) -> usize {
         DataType::Variant => cap
             .saturating_mul(size_of::<VariantSlice>().saturating_add(16))
             .saturating_add(bitmap),
+        _ => cap.saturating_mul(dt.nominal_byte_width()),
     }
 }
 

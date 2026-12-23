@@ -21,11 +21,15 @@ use goosedb::Result;
 use goosedb::Session;
 use goosedb::SessionOptions;
 use goosedb::types::ArrowArrayStream;
+use goosedb::types::DataType;
 use goosedb::types::ErrorCode;
 use goosedb::types::Exn;
+use goosedb::types::Field;
+use goosedb::types::LocationPolicy;
 use goosedb::types::RowVector;
 use goosedb::types::ScalarValue;
 use goosedb::types::Schema;
+use goosedb::types::Vector;
 
 fn run_select_sum(
     session: &Session,
@@ -127,5 +131,65 @@ fn batch_registration_is_atomic_budgeted_and_session_local() -> Result<()> {
             .code,
         ErrorCode::MemoryLimitExceeded
     );
+    Ok(())
+}
+
+#[test]
+fn non_exhaustive_public_types_and_schema_constructors_work_externally() -> Result<()> {
+    let schema = Schema::from_fields([Field::non_null("id", DataType::Int64)])
+        .with_field(Field::nullable("label", DataType::Utf8));
+    assert_eq!(schema.len(), 2);
+    assert_eq!(schema.field(0).name(), "id");
+    assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+    assert!(!schema.field(0).is_nullable());
+    assert!(schema.field(1).is_nullable());
+
+    let ids = Vector::from_scalars(
+        &DataType::Int64,
+        &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
+    )
+    .unwrap();
+    let labels = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Null(DataType::Utf8),
+        ],
+    )
+    .unwrap();
+    let batch = RowVector::new(std::sync::Arc::new(schema), vec![ids, labels]).unwrap();
+
+    let policy = LocationPolicy::confined(Vec::new());
+    let db = Database::open(
+        ":memory:",
+        DatabaseOptions::new().with_location_policy(policy),
+    )?;
+    let session = db.session(SessionOptions::default())?;
+    session.register("items", [batch])?;
+    let row = session
+        .query("SELECT id, label FROM items ORDER BY id", &[])?
+        .next_batch()?
+        .unwrap()
+        .get_row(0);
+
+    // Exhaustive external matches require a wildcard arm for #[non_exhaustive] enums.
+    let id_val = match &row[0] {
+        ScalarValue::Int64(n) => *n,
+        _ => panic!("unexpected scalar: {:?}", row[0]),
+    };
+    assert_eq!(id_val, 1);
+
+    let type_tag = match row[1].data_type() {
+        DataType::Utf8 => "utf8",
+        _ => "other",
+    };
+    assert_eq!(type_tag, "utf8");
+
+    let code_label = match ErrorCode::CommitUnknown {
+        ErrorCode::CommitUnknown => "commit_unknown",
+        _ => "other",
+    };
+    assert_eq!(code_label, "commit_unknown");
+    assert!(!ErrorCode::CommitUnknown.is_retryable());
     Ok(())
 }

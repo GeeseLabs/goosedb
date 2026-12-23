@@ -123,6 +123,10 @@ impl IoError {
         Self::new(ErrorCode::Transport, message)
     }
 
+    pub fn commit_unknown(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::CommitUnknown, message)
+    }
+
     pub fn invalid_sql(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidSql, message)
     }

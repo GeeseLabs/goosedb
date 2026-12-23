@@ -47,7 +47,7 @@ fn packed_and_mixed_probes_preserve_nulls_collisions_and_float_equivalence() {
         Int8 | Int16 | UInt8 | UInt16 | UInt32 | UInt64 => {
             ScalarValue::from_integer((r % 3) as i128, ty).unwrap()
         }
-        Null => unreachable!(),
+        _ => unreachable!(),
     };
     for (types, width) in [
         (vec![Int32, Date32], 64),

@@ -116,7 +116,7 @@ impl Grammar<'_> {
                 let Some((binding, op, len)) = operator(*p).filter(|(b, _, _)| *b > floor) else {
                     if p.at("->>") {
                         return Err(p.error(
-                            "Unsupported ->> operator. Use json_extract_string(col, '$.key')",
+                            "Unsupported ->> operator. Use CAST(JSON_EXTRACT(col, '$.key') AS VARCHAR)",
                         ));
                     }
                     if p.at("->") {

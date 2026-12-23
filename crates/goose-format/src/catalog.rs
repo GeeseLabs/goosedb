@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Metadata, stripe/column views, and table summaries for `.goose` v3 files.
+//! Metadata, stripe/column views, and table summaries for `.goose` files (`FILE_VERSION = 1`).
 use std::collections::BTreeMap;
 
 use exn::Result;

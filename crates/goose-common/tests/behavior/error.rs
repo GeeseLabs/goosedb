@@ -30,6 +30,7 @@ fn error_code_roundtrip_http() {
         (ErrorCode::Timeout, 17, 504),
         (ErrorCode::InvalidRequest, 18, 400),
         (ErrorCode::Conflict, 19, 409),
+        (ErrorCode::CommitUnknown, 20, 500),
         (ErrorCode::CasConflict, 8, 409),
         (ErrorCode::Cancelled, 9, 409),
         (ErrorCode::MemoryLimitExceeded, 10, 507),
@@ -44,8 +45,9 @@ fn error_code_roundtrip_http() {
         assert_eq!(code.http_status(), status);
         assert_eq!(ErrorCode::from_str_name(code.as_str()), Some(code));
     }
+    assert_eq!(cases.len(), ErrorCode::ALL.len());
     assert_eq!(ErrorCode::from_u8(0), None);
-    assert_eq!(ErrorCode::from_u8(20), None);
+    assert_eq!(ErrorCode::from_u8(21), None);
     assert_eq!(
         IrError::ambiguous_column("x").code(),
         ErrorCode::AmbiguousColumn
@@ -97,6 +99,11 @@ fn error_category_and_retryability_cover_all_codes() {
     assert_eq!(ErrorCode::Expired.category(), ErrorCategory::User);
     assert_eq!(ErrorCode::DataCorruption.category(), ErrorCategory::Storage);
     assert!(!ErrorCode::DataCorruption.is_retryable());
+    assert_eq!(ErrorCode::CommitUnknown.category(), ErrorCategory::Storage);
+    assert_eq!(ErrorCode::CommitUnknown.as_str(), "commit_unknown");
+    assert_eq!(ErrorCode::CommitUnknown.http_status(), 500);
+    assert!(!ErrorCode::CommitUnknown.is_retryable());
+    assert!(!ErrorCode::CommitUnknown.is_try_recoverable());
     assert_eq!(ErrorCode::Internal.category(), ErrorCategory::Internal);
     assert!(!ErrorCode::Internal.is_retryable());
 
@@ -172,4 +179,34 @@ fn error_category_and_retryability_cover_all_codes() {
         huge_ctx.causes[0].location.as_deref().unwrap().len()
             <= goose_common::error::MAX_ERROR_CONTEXT_FIELD_BYTES
     );
+}
+
+#[test]
+fn stability_docs_match_error_code_count_and_commit_unknown() {
+    let en = include_str!("../../../../docs/reference/stability.md");
+    let zh = include_str!("../../../../docs/zh/reference/stability.md");
+    let expected_en = format!("{} `ErrorCode` names", ErrorCode::ALL.len());
+    let expected_zh = format!("{} 个 `ErrorCode`", ErrorCode::ALL.len());
+    assert!(
+        en.contains(&expected_en),
+        "docs/reference/stability.md must declare '{expected_en}'"
+    );
+    assert!(
+        zh.contains(&expected_zh),
+        "docs/zh/reference/stability.md must declare '{expected_zh}'"
+    );
+    assert!(
+        en.contains("`commit_unknown`"),
+        "docs/reference/stability.md must mention `commit_unknown`"
+    );
+    assert!(
+        zh.contains("`commit_unknown`"),
+        "docs/zh/reference/stability.md must mention `commit_unknown`"
+    );
+    // Verify ErrorCode::ALL has unique sequential discriminants 1..=len and unique names.
+    let mut names = std::collections::BTreeSet::new();
+    for (idx, &code) in ErrorCode::ALL.iter().enumerate() {
+        assert_eq!(code.as_u8() as usize, idx + 1);
+        assert!(names.insert(code.as_str()), "duplicate code {}", code);
+    }
 }

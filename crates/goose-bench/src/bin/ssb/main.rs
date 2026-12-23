@@ -150,6 +150,7 @@ fn scalar_to_json(v: &ScalarValue) -> serde_json::Value {
         }
         ScalarValue::TimestampMicros(u) => serde_json::Value::Number((*u).into()),
         ScalarValue::Null(_) => serde_json::Value::Null,
+        _ => serde_json::Value::String(v.to_string()),
     }
 }
 

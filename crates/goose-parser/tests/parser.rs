@@ -22,7 +22,10 @@ fn assert_parser_snapshot(name: &str, value: impl AsRef<str>) {
 
 #[test]
 fn json_arrows_suggest_the_matching_extraction_function() {
-    for (op, function) in [("->>", "json_extract_string("), ("->", "json_extract(")] {
+    for (op, function) in [
+        ("->>", "CAST(JSON_EXTRACT(col, '$.key') AS VARCHAR)"),
+        ("->", "json_extract("),
+    ] {
         let sql = format!("SELECT (col{op}'key')");
         let error = parse(&sql).unwrap_err();
         assert!(error.to_string().contains(function), "{error}");

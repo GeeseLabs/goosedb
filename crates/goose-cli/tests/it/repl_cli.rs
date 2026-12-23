@@ -538,7 +538,10 @@ fn local_and_remote_sql_errors_point_to_the_submitted_source() {
             assert_eq!(output.status.code(), Some(1));
             let diagnostic = String::from_utf8(output.stderr).unwrap();
             if remote.is_none() && script.contains("->>") {
-                assert!(diagnostic.contains("json_extract_string"), "{diagnostic}");
+                assert!(
+                    diagnostic.contains("CAST(JSON_EXTRACT(col, '$.key') AS VARCHAR)"),
+                    "{diagnostic}"
+                );
             }
             let title = diagnostic.lines().next().unwrap();
             assert!(

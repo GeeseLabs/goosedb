@@ -65,6 +65,7 @@ fn key_entry_bytes(dt: &DataType) -> usize {
         DataType::Decimal(..) => 16,
         DataType::Utf8 | DataType::Binary => 32,
         DataType::Variant => 48,
+        _ => dt.nominal_byte_width(),
     }
 }
 

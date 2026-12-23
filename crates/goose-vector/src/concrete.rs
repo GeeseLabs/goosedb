@@ -151,6 +151,7 @@ impl DataRange {
                 precision: *p, scale: *s, range: NullRange::AllNull,
             },
             DataType::Null => Self::Null,
+            _ => unreachable!("unsupported DataType: {dt:?}"),
         })
     }
 

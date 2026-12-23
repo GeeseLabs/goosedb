@@ -1293,6 +1293,9 @@ pub fn ir_type_to_iceberg(dt: &DataType) -> exn::Result<String, IoError> {
         DataType::Null => Err(exn::Exn::new(IoError::data_corruption(
             "Cannot represent Null type in Iceberg schema",
         ))),
+        _ => exn::bail!(IoError::invalid_sql(format!(
+            "Iceberg schemas do not support {dt}"
+        ))),
     }
 }
 
@@ -1414,6 +1417,9 @@ pub fn parse_iceberg_default_value(
             }
         }
         DataType::Null => Ok(ScalarValue::Null(DataType::Null)),
+        _ => exn::bail!(IoError::data_corruption(format!(
+            "Invalid Iceberg type {dt}"
+        ))),
     }
 }
 

@@ -1044,6 +1044,9 @@ fn arrow_array_to_vector(
             Ok(Vector::Flat(b.finish()))
         }
         DataType::Null => Ok(Vector::new_null(DataType::Null, len)),
+        _ => exn::bail!(IoError::data_corruption(format!(
+            "Unsupported Parquet target DataType: {dt:?}"
+        ))),
     }
 }
 

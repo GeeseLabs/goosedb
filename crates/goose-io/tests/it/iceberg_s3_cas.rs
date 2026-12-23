@@ -599,3 +599,26 @@ async fn s3_cas_managed_tables_reject_foreign_writers_over_mock_s3() {
     shutdown.request_shutdown();
     let _ = handle.await;
 }
+
+#[test]
+fn s3_cas_durability_uncertain_maps_to_non_retryable_commit_unknown() {
+    use goose_io::iceberg::s3_cas_catalog::map_cas_error_for_test;
+
+    let direct = map_cas_error_for_test(
+        anyhow::anyhow!("connection reset after conditional put")
+            .context(goose_iceberg_catalog::DurabilityUncertain),
+    );
+    assert_eq!(direct.code, ErrorCode::CommitUnknown);
+    assert!(!direct.code.is_retryable());
+    assert_eq!(direct.code.as_str(), "commit_unknown");
+    assert_eq!(direct.code.http_status(), 500);
+
+    let wrapped = map_cas_error_for_test(
+        anyhow::anyhow!("response lost")
+            .context(goose_iceberg_catalog::DurabilityUncertain)
+            .context("commit_table failed for snapshot_id=42"),
+    );
+    assert_eq!(wrapped.code, ErrorCode::CommitUnknown);
+    assert!(!wrapped.code.is_retryable());
+    assert!(wrapped.message.contains("snapshot_id=42"), "{wrapped:?}");
+}

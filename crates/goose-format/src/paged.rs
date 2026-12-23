@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Paged column layout for `.goose` v1 files: 4,096-row pages, extensible `PGI1` binary per-page
-//! zone-map directory, adaptive Pareto-3page encoding selection, pure-Rust FSST string pushdown,
-//! dictionary-level predicate pruning, and direct vectorized decode into `goose_vector::Vector`.
+//! Paged column layout for `.goose` files (`FILE_VERSION = 1`): 4,096-row pages, extensible `PGI1`
+//! binary per-page zone-map directory, adaptive Pareto-3page encoding selection, pure-Rust FSST
+//! string pushdown, dictionary-level predicate pruning, and direct vectorized decode into
+//! `goose_vector::Vector`.
 
 pub mod alp;
 mod bitpack;

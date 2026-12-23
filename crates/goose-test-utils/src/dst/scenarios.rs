@@ -300,6 +300,7 @@ fn digest_data_type(digest: u64, data_type: &DataType) -> u64 {
         DataType::UInt32 => 16,
         DataType::UInt64 => 17,
         DataType::Binary => 18,
+        _ => unreachable!("unsupported DataType: {data_type:?}"),
     };
     fold(digest, tag)
 }
@@ -348,6 +349,7 @@ fn digest_scalar(digest: u64, value: &ScalarValue) -> u64 {
         ScalarValue::UInt32(v) => fold(fold(digest, 16), u64::from(*v)),
         ScalarValue::UInt64(v) => fold(fold(digest, 17), *v),
         ScalarValue::Binary(v) => digest_bytes(fold(digest, 18), v),
+        _ => unreachable!("unsupported ScalarValue: {value:?}"),
     }
 }
 

@@ -273,26 +273,24 @@ fn lookup_for(
 }
 
 pub(crate) fn is_fixed_width_scalar_type(dt: &goose_ir::DataType) -> bool {
-    match dt {
+    matches!(
+        dt,
         goose_ir::DataType::Null
-        | goose_ir::DataType::Boolean
-        | goose_ir::DataType::Int8
-        | goose_ir::DataType::Int16
-        | goose_ir::DataType::Int32
-        | goose_ir::DataType::Int64
-        | goose_ir::DataType::UInt8
-        | goose_ir::DataType::UInt16
-        | goose_ir::DataType::UInt32
-        | goose_ir::DataType::UInt64
-        | goose_ir::DataType::Float32
-        | goose_ir::DataType::Float64
-        | goose_ir::DataType::Decimal(..)
-        | goose_ir::DataType::Date32
-        | goose_ir::DataType::TimestampMicros => true,
-        goose_ir::DataType::Utf8 | goose_ir::DataType::Binary | goose_ir::DataType::Variant => {
-            false
-        }
-    }
+            | goose_ir::DataType::Boolean
+            | goose_ir::DataType::Int8
+            | goose_ir::DataType::Int16
+            | goose_ir::DataType::Int32
+            | goose_ir::DataType::Int64
+            | goose_ir::DataType::UInt8
+            | goose_ir::DataType::UInt16
+            | goose_ir::DataType::UInt32
+            | goose_ir::DataType::UInt64
+            | goose_ir::DataType::Float32
+            | goose_ir::DataType::Float64
+            | goose_ir::DataType::Decimal(..)
+            | goose_ir::DataType::Date32
+            | goose_ir::DataType::TimestampMicros
+    )
 }
 
 pub(crate) fn single_scalar_value(

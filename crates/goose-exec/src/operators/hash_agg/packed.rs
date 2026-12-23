@@ -381,7 +381,7 @@ impl Layout {
                     }
                     (26, IntEnc::Full)
                 }
-                DataType::Variant | DataType::Null => return None,
+                _ => return None,
             };
             let mut nullable = match reader {
                 KeyColReader::Const(v) => v.is_null(),
@@ -642,6 +642,7 @@ pub fn encode<T: Word>(out: &mut [T], field: FieldBits, reader: &KeyColReader<'_
                     u128::from(inline_word(goose_vector::StringView::new_inline(b)))
                 }
                 ScalarValue::Variant(_) => unreachable!(),
+                _ => unreachable!("unsupported ScalarValue in packed key: {v:?}"),
             };
             let lane = if v.is_null() {
                 T::shifted(1, field.null_bit.unwrap())

@@ -291,6 +291,7 @@ fn datatype_to_arrow_format(dt: &DataType, large_utf8: bool) -> (String, Option<
                 VARIANT_EXTENSION_NAME,
             )])),
         ),
+        _ => unreachable!("unsupported DataType: {dt:?}"),
     }
 }
 

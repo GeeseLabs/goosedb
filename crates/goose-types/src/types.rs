@@ -21,6 +21,7 @@ use std::hash::Hasher;
 use goose_common::IrError;
 
 /// Logical data types supported by the Goose IR and execution engine.
+#[non_exhaustive]
 #[derive(
     Debug,
     Clone,
@@ -329,6 +330,31 @@ impl Field {
         }
     }
 
+    /// Creates a nullable column field with no bound `ColumnId` or table qualifier.
+    pub fn nullable(name: impl Into<String>, data_type: DataType) -> Self {
+        Self::new(name, data_type, true)
+    }
+
+    /// Creates a non-nullable column field with no bound `ColumnId` or table qualifier.
+    pub fn non_null(name: impl Into<String>, data_type: DataType) -> Self {
+        Self::new(name, data_type, false)
+    }
+
+    #[inline]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[inline]
+    pub fn data_type(&self) -> &DataType {
+        &self.data_type
+    }
+
+    #[inline]
+    pub fn is_nullable(&self) -> bool {
+        self.nullable
+    }
+
     pub fn with_id(mut self, id: ColumnId) -> Self {
         self.id = if id.is_bound() { Some(id) } else { None };
         self
@@ -413,6 +439,19 @@ impl Schema {
 
     pub fn new(fields: Vec<Field>) -> Self {
         Self { fields }
+    }
+
+    /// Creates a schema from any iterator of [`Field`] definitions.
+    pub fn from_fields(fields: impl IntoIterator<Item = Field>) -> Self {
+        Self {
+            fields: fields.into_iter().collect(),
+        }
+    }
+
+    /// Appends one [`Field`] to this schema and returns the updated schema.
+    pub fn with_field(mut self, field: Field) -> Self {
+        self.fields.push(field);
+        self
     }
 
     pub fn len(&self) -> usize {

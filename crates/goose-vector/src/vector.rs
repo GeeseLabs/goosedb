@@ -1303,6 +1303,9 @@ impl Vector {
                                 arena: AlignedBuffer::empty(),
                                 nulls,
                             },
+                            _ => exn::bail!(VectorError::type_mismatch(format!(
+                                "Unsupported DataType: {dt:?}"
+                            ))),
                         }
                     }
                 ))
@@ -1360,6 +1363,9 @@ impl Vector {
                             }
                         }
                         ScalarValue::Null(_) => unreachable!(),
+                        _ => exn::bail!(VectorError::type_mismatch(format!(
+                            "Unsupported ScalarValue: {value:?}"
+                        ))),
                     }
                 }
             )),
@@ -1973,6 +1979,9 @@ impl Vector {
                 builder.finish()
             }
             DataType::Null => return Ok(Vector::new_null(DataType::Null, total_len)),
+            _ => exn::bail!(VectorError::type_mismatch(format!(
+                "Unsupported DataType during concat: {data_type:?}"
+            ))),
         };
         Ok(Vector::Flat(flat))
     }
