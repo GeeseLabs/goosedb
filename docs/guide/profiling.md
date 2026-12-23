@@ -32,17 +32,18 @@ EXPLAIN ANALYZE FORMAT JSON SELECT 1;
 
 The `Explain` root groups the optimized logical and physical plans. With `ANALYZE`, the `Execution Profile` root reports query totals and contains the observed operators. Each node has an `operator` name, an ordered `attributes` object and a `children` array. Measured nodes also have a `metrics` object. Attribute and metric values are strings.
 
-## 2. Offline HTML Operator Profiles (`goose sql --perf`)
+## 2. Offline HTML Operator Profiles (`goose perf` & REPL `.perf`)
 
-Export a self-contained offline HTML operator tree from any local or remote `goose sql` execution:
+Capture a self-contained offline HTML operator tree from any local or remote query with `goose perf` (or inspect JSON profiles from `goose sql --perf --format json` / `job.profile` in `pygoose`):
 
 ```sh
-goose sql --perf --export operators.html "CALL sample_query('tpch', 9)"
+goose perf --out ./capture "CALL sample_query('tpch', 9)"
+goose perf export ./capture --out operators.html
 ```
 
-In the interactive REPL, enable continuous profile export with `.perf --export operators.html` (or `.perf --export --no-sql operators.html` to omit SQL text and literals) and disable it with `.perf off`.
+In the interactive REPL, enable continuous profile export with `.perf export operators.html` (or `.perf export --no-sql operators.html` to omit SQL text and literals) and disable it with `.perf off`.
 
-For distributed queries executed on workers, open the **Critical path** panel in `operators.html`:
+For distributed queries executed on workers (`goose perf --connect http://127.0.0.1:8080 --out ./capture ...`), open the **Critical path** panel in `operators.html`:
 - **Saved at 2×** estimates how much earlier the final result would arrive if a given stage group ran twice as fast.
 - **Show all groups** highlights parallel stage branches that bound the overall speedup.
 
@@ -50,7 +51,7 @@ Machine-readable operator trees are also embedded under the `profile` key when r
 
 ## 3. Thread Timelines & CPU Flame Graphs (`goose perf`)
 
-When operator counters point to a CPU-bound or stalled stage, run `goose perf` to execute one local SQL statement in a dedicated process and capture exclusive thread intervals alongside `199 Hz` CPU stack samples:
+When operator counters point to a CPU-bound or stalled stage, `goose perf` executes one SQL statement in a dedicated process and captures exclusive thread intervals alongside `199 Hz` CPU stack samples (on Linux, CPU stack sampling uses `perf` when available and gracefully falls back to an operator-only timeline report with a notice if `perf` is missing or restricted):
 
 ```sh
 # Build goose with debug symbols preserved so stack frames resolve cleanly

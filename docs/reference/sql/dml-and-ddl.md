@@ -104,14 +104,14 @@ Quote mixed-case columns as `'encoding."MixedCol"'`. Duplicate inline column and
 REGISTER TABLE <catalog>.<schema>.<table> USING ICEBERG LOCATION '<uri_or_metadata_json>';
 ```
 
-When the active [Goosefile](../workspace-dsl.md) sets `use <catalog>.<schema>`, `<table_name>` may omit the prefix:
+When the active [Goosefile](../workspace-dsl.md) sets `[defaults] catalog = "<catalog>.<schema>"`, `<table_name>` may omit the prefix:
 
 ```sql
 REGISTER TABLE analytics.sales.events USING ICEBERG LOCATION 's3://warehouse/sales/events';
 REGISTER TABLE analytics.sales.events_v3 USING ICEBERG LOCATION 's3://warehouse/sales/events_v3/metadata/00003-8f12c9a4.metadata.json';
 ```
 
-- **Catalog mount requirement**: The target identifier must resolve to a writable directory `iceberg` mount (`mount <alias> iceberg "<warehouse_uri>"`). Registration fails on `read_only` sessions or mounts, and is rejected on `iceberg_rest` or non-Iceberg mounts. Both the table root and metadata path must reside under the mounted warehouse root.
+- **Catalog mount requirement**: The target identifier must resolve to a writable directory `iceberg` catalog (`[catalogs.<alias>]` with `type = "iceberg"`, `uri = "<warehouse_uri>"`, and `read_only = false`). Registration fails on `read_only` sessions or catalogs, and is rejected on `iceberg_rest` or non-Iceberg catalogs. Both the table root and metadata path must reside under the mounted warehouse root.
 - **Directory root vs. `*.metadata.json` pinning**:
   - **Table directory URI** (for example `'s3://warehouse/sales/events'`): discovers the latest `*.metadata.json` revision under that directory and verifies that the metadata's recorded `location` matches the directory root.
   - **Explicit metadata file URI** (ending in `.metadata.json`): pins the registered catalog pointer directly to that specific Iceberg snapshot metadata file.

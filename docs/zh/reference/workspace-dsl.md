@@ -5,6 +5,11 @@
 版本号可省略。显式指定时只接受整数 1。以 .goose 结尾的 URI 推断为列存工作集文件（单个本地文件，默认只读，不提供多进程并发写事务），本地目录推断为 directory。其他类型请写明 type。目录和数据库默认只读。
 
 ```toml
+[auth.s3_lake]
+type = "aws_chain"
+scope = "s3://my-bucket/"
+region = "us-east-1"
+
 [defaults]
 catalog = "lake"
 
@@ -47,7 +52,7 @@ goose workspace diff base.toml candidate.toml
 goose workspace schema
 ```
 
-生成模板不会覆盖现有文件。默认检查和预览不会读取凭据。远端作业只接受已解析的工作区，不能引用主机文件、环境变量或本地目录。
+生成模板不会覆盖现有文件。默认检查和预览不会读取凭据。在受信任的工作区中通过 `[auth.*]` 引用 IAM Role（`aws_chain`）、环境变量或凭据文件；在服务端 `Goosefile` 中可在 `[auth.*]`（含 `aws_chain`）上设置 `internal = true`，将运维级凭据限定为仅对服务端声明的目录与托管 Shuffle 可见。远端作业只接受已解析的工作区，不能引用主机文件、环境变量或本地目录。
 
 ## 在同一会话使用本地与远程目录
 
@@ -90,8 +95,8 @@ uri = "job:@nightly"
 ```text
 ATTACH './events' AS raw;
 CREATE VIEW recent AS SELECT * FROM raw.events LIMIT 10;
-SET timezone = 'UTC';
+SET stage_execution_mode = 'batch';
 .workspace save snapshot.toml
 ```
 
-省略路径时保存到 `Goosefile.toml`。命令行可用 `goose workspace save snapshot.toml -w base.toml --profile batch -c "SET timezone = 'UTC'"` 导出选定配置，可重复使用 `-c` 添加会话声明。导出不会执行查询、复制数据或保存临时表。已存在的目标文件或明文凭据会导致导出失败。请使用环境变量或文件引用。
+省略路径时保存到 `Goosefile.toml`。命令行可用 `goose workspace save snapshot.toml -w base.toml --profile batch -c "SET stage_execution_mode = 'batch'"` 导出选定配置，可重复使用 `-c` 添加会话声明。导出不会执行查询、复制数据或保存临时表。已存在的目标文件或明文凭据会导致导出失败。请使用环境变量或文件引用。

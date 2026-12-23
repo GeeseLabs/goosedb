@@ -36,8 +36,9 @@ export const navZh: DefaultTheme.NavItem[] = [
   { text: '基准测试', link: '/zh/benchmarks/', activeMatch: '^/zh/benchmarks/' },
   { text: '博客', link: '/zh/blog/', activeMatch: '^/zh/blog/' },
   {
-    text: 'v0.1-dev',
+    text: 'v1.0-rc',
     items: [
+      { text: 'v1.0 稳定接口与约定', link: '/zh/reference/stability' },
       { text: '安装与源码构建', link: '/zh/guide/installation' },
       { text: '参与贡献', link: '/zh/contributing/' },
       { text: '变更日志 (GitHub)', link: 'https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md' },
@@ -48,38 +49,51 @@ export const navZh: DefaultTheme.NavItem[] = [
 export const sidebarZh: DefaultTheme.Sidebar = {
   '/zh/guide/': [
     {
-      text: '快速入门',
+      text: '起步（Start）',
       items: [
-        { text: '什么是 GooseDB', link: '/zh/guide/' },
-        { text: '快速上手', link: '/zh/guide/quickstart' },
-        { text: '从本地到集群', link: '/zh/guide/local-to-cluster' },
+        { text: '指南总览（6 大入口）', link: '/zh/guide/' },
+        { text: '60 秒快速上手', link: '/zh/guide/quickstart' },
         { text: '安装与平台支持', link: '/zh/guide/installation' },
-      ],
-    },
-    {
-      text: '查询与存储',
-      items: [
-        { text: 'Parquet、Iceberg 与对象存储', link: '/zh/guide/data-sources' },
         { text: 'CLI 与交互式 REPL', link: '/zh/guide/cli-and-repl' },
-        { text: '内存预算、缓存与落盘', link: '/zh/guide/caching-and-spill' },
-        { text: '性能剖析与可观测性', link: '/zh/guide/profiling' },
         { text: '内置示例数据集', link: '/zh/guide/sample-datasets' },
       ],
     },
     {
-      text: '嵌入与客户端',
+      text: '嵌入（Embed）',
       items: [
         { text: 'Python (pygoose)', link: '/zh/guide/embed/python' },
         { text: 'Rust 与 C11 ABI', link: '/zh/guide/embed/c-abi-and-rust' },
-        { text: 'TypeScript 与 Go 客户端', link: '/zh/guide/embed/sdks' },
+        { text: 'TS、Go 与 curl 客户端', link: '/zh/guide/embed/sdks' },
       ],
     },
     {
-      text: '集群运维',
+      text: '运行（Run）',
       items: [
+        { text: 'Parquet、Iceberg 与 S3', link: '/zh/guide/data-sources' },
+        { text: '从本地到集群', link: '/zh/guide/local-to-cluster' },
         { text: 'Coordinator 与无状态 Worker', link: '/zh/guide/cluster/coordinator-and-workers' },
-        { text: '安全与多租户部署', link: '/zh/guide/cluster/security-and-deployment' },
+        { text: '跨 Flock 共享数据', link: '/zh/guide/share-across-flocks' },
+      ],
+    },
+    {
+      text: '部署（Deploy）',
+      items: [
+        { text: 'Compose、Kubernetes 与 ECS', link: '/zh/guide/cluster/security-and-deployment' },
+      ],
+    },
+    {
+      text: '运维（Operate）',
+      items: [
         { text: '集群运维手册', link: '/zh/guide/cluster/operations-runbook' },
+        { text: '内存预算、缓存与落盘', link: '/zh/guide/caching-and-spill' },
+        { text: '性能剖析与可观测性', link: '/zh/guide/profiling' },
+      ],
+    },
+    {
+      text: '参考（Reference）',
+      items: [
+        { text: 'v1.0 稳定接口与约定', link: '/zh/reference/stability' },
+        { text: '参考手册总览', link: '/zh/reference/' },
       ],
     },
   ],

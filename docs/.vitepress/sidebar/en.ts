@@ -36,8 +36,9 @@ export const navEn: DefaultTheme.NavItem[] = [
   { text: 'Benchmarks', link: '/benchmarks/', activeMatch: '^/benchmarks/' },
   { text: 'Blog', link: '/blog/', activeMatch: '^/blog/' },
   {
-    text: 'v0.1-dev',
+    text: 'v1.0-rc',
     items: [
+      { text: 'v1.0 Stability & Contracts', link: '/reference/stability' },
       { text: 'Installation & Source Build', link: '/guide/installation' },
       { text: 'Contributing', link: '/contributing/' },
       { text: 'Changelog (GitHub)', link: 'https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md' },
@@ -48,38 +49,51 @@ export const navEn: DefaultTheme.NavItem[] = [
 export const sidebarEn: DefaultTheme.Sidebar = {
   '/guide/': [
     {
-      text: 'Get started',
+      text: 'Start',
       items: [
-        { text: 'What is GooseDB?', link: '/guide/' },
-        { text: 'Quickstart', link: '/guide/quickstart' },
-        { text: 'From local to cluster', link: '/guide/local-to-cluster' },
+        { text: 'Overview (6 workflows)', link: '/guide/' },
+        { text: 'Query in 60 seconds', link: '/guide/quickstart' },
         { text: 'Installation & platforms', link: '/guide/installation' },
-      ],
-    },
-    {
-      text: 'Query & storage',
-      items: [
-        { text: 'Parquet, Iceberg & cloud storage', link: '/guide/data-sources' },
         { text: 'CLI & interactive REPL', link: '/guide/cli-and-repl' },
-        { text: 'Memory budgets, cache & spill', link: '/guide/caching-and-spill' },
-        { text: 'Profiling & observability', link: '/guide/profiling' },
         { text: 'Sample datasets', link: '/guide/sample-datasets' },
       ],
     },
     {
-      text: 'Embed & clients',
+      text: 'Embed',
       items: [
         { text: 'Python (pygoose)', link: '/guide/embed/python' },
         { text: 'Rust & C11 ABI', link: '/guide/embed/c-abi-and-rust' },
-        { text: 'TypeScript & Go clients', link: '/guide/embed/sdks' },
+        { text: 'TypeScript, Go & curl', link: '/guide/embed/sdks' },
       ],
     },
     {
-      text: 'Cluster operations',
+      text: 'Run',
       items: [
+        { text: 'Parquet, Iceberg & S3', link: '/guide/data-sources' },
+        { text: 'From local to cluster', link: '/guide/local-to-cluster' },
         { text: 'Coordinator & workers', link: '/guide/cluster/coordinator-and-workers' },
-        { text: 'Security & deployment', link: '/guide/cluster/security-and-deployment' },
+        { text: 'Share data across Flocks', link: '/guide/share-across-flocks' },
+      ],
+    },
+    {
+      text: 'Deploy',
+      items: [
+        { text: 'Compose, Kubernetes & ECS', link: '/guide/cluster/security-and-deployment' },
+      ],
+    },
+    {
+      text: 'Operate',
+      items: [
         { text: 'Operations runbook', link: '/guide/cluster/operations-runbook' },
+        { text: 'Memory budgets, cache & spill', link: '/guide/caching-and-spill' },
+        { text: 'Profiling & observability', link: '/guide/profiling' },
+      ],
+    },
+    {
+      text: 'Reference',
+      items: [
+        { text: 'v1.0 Stability & contracts', link: '/reference/stability' },
+        { text: 'CLI, SQL & API Reference', link: '/reference/' },
       ],
     },
   ],
@@ -156,7 +170,7 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       text: 'Storage & cross-cutting',
       items: [
         { text: 'Storage and formats', link: '/architecture/storage' },
-        { text: '.goose v1 wire specification', link: '/architecture/goose-format-spec' },
+        { text: '.goose wire specification', link: '/architecture/goose-format-spec' },
         { text: 'Embedding API', link: '/architecture/embedding' },
         { text: 'Security', link: '/architecture/security' },
         { text: 'Observability', link: '/architecture/observability' },

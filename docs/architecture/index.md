@@ -18,7 +18,7 @@ GooseDB is an analytical SQL engine written in Rust. The same engine runs embedd
 5. **Physical plan.** The physical planner selects algorithms (hash join, sort, aggregation strategy) and places data exchanges where rows must move between workers. → [Physical planning](./physical-plan.md)
 6. **Execute.** Work is cut into small units called [*morsels*](../reference/glossary.md) (slices of rows, typically part of a Parquet row group or `.goose` stripe) and scheduled on a shared thread pool so one slow query cannot block others. Operators that exceed their memory budget spill compressed blocks to disk. → [Execution engine](./execution.md), [Memory and spilling](./memory.md)
 7. **Distribute (optional).** For a distributed query, the coordinator splits the physical plan into *stages* connected by exchanges and dispatches them to workers. Workers hold no catalog or session state between queries. → [Distributed execution](./distributed.md)
-8. **Read and write data.** Engine file, catalog, and object-store access goes through `goose-io`, which also owns caching, credentials, and I/O admission. For a registered Iceberg table, planning resolves the SQL name to one metadata snapshot before scanning. → [Storage and formats](./storage.md), [`.goose` v2 Wire Specification](./goose-format-spec.md)
+8. **Read and write data.** Engine file, catalog, and object-store access goes through `goose-io`, which also owns caching, credentials, and I/O admission. For a registered Iceberg table, planning resolves the SQL name to one metadata snapshot before scanning. → [Storage and formats](./storage.md), [`.goose` Wire Specification](./goose-format-spec.md)
 
 ## Crates and why the boundaries are where they are
 
@@ -35,10 +35,10 @@ The rule behind the split is strict: **the engine core never touches the outside
 **Edge (interfaces, I/O, and services):**
 
 - **`goose-sql`**: SQL lexer, parser, and binder. Pure and synchronous, kept separate from the core so grammar dependencies stay isolated. → [SQL front end](./sql.md)
-- **`goose-format`**: portable native `.goose` v2 metadata (`rkyv`), column encodings, and pruning indexes.
+- **`goose-format`**: portable experimental native `.goose` single-table columnar format (`FILE_VERSION = 1`, `GOOSEDB1`), column encodings, and pruning indexes.
 - **`goose-parquet`** reads one file at a time. It maps schemas, prunes row groups and pages, and decodes projected columns.
-- **`goose-io`**: Parquet scans and writes, Iceberg, CSV/TSV/JSONL, and native `.goose` storage integration; object stores via OpenDAL; the two-tier cache; credentials and auth delegation; and `Goosefile` parsing and validation. It is the only crate allowed to use OpenDAL and `cache2`, and it never depends on the planner or executor. → [Storage and formats](./storage.md), [`.goose` v2 Wire Specification](./goose-format-spec.md)
-- **`goose-dataframe`**: the embeddable Rust API (`Database`, `Session`) and the 12-symbol C11 ABI (`goose.h`). It wires the engine core to `goose-io`. → [Embedding API](./embedding.md)
+- **`goose-io`**: Parquet scans and writes, Iceberg, CSV/TSV/JSONL, and native `.goose` storage integration; object stores via OpenDAL; the two-tier cache; credentials and auth delegation; and `Goosefile` parsing and validation. It is the only crate allowed to use OpenDAL and `cache2`, and it never depends on the planner or executor. → [Storage and formats](./storage.md), [`.goose` Wire Specification](./goose-format-spec.md)
+- **`goose-dataframe`**: the embeddable Rust API (`Database`, `Session`) and the 16-symbol C11 ABI (`goose.h`). It wires the engine core to `goose-io`. → [Embedding API](./embedding.md)
 - **`goose-control`**: the stateless HTTP coordinator service — job API, cluster membership, Prometheus metrics, and the embedded Web Console. → [Coordinator service and CLI](./coordinator.md)
 - **`goose-cli`**: the single `goose` binary and its ten subcommands. → [Coordinator service and CLI](./coordinator.md)
 
@@ -59,7 +59,7 @@ Full dependency matrix and host-access rules: [Crate boundaries](./crates.md).
 | Scheduling | One shared thread pool schedules morsels fairly across concurrent queries in short quanta. | [Execution engine](./execution.md) |
 | Data exchange and retry | Workers exchange shuffle data over direct TCP or object storage; stages retry cleanly before result publication. | [Distributed execution](./distributed.md) |
 | I/O admission | Object-store, disk, and shuffle transfers share byte-weighted fair queues per device. | [Storage and formats](./storage.md#io-scheduling) |
-| Native `.goose` wire format | Atomic dual-root header/footer layout, `rkyv` v2 catalog, paged encodings, and skip indexes. | [`.goose` v2 Wire Specification](./goose-format-spec.md) |
+| Native `.goose` wire format | Experimental single-table columnar layout (`FILE_VERSION = 1`, `GOOSEDB1`), paged encodings, and skip indexes. | [`.goose` Wire Specification](./goose-format-spec.md) |
 | Embedding and C11 ABI | In-process sessions, Arrow C Stream interchange, `pygoose`, and remote SDKs. | [Embedding API](./embedding.md) |
 | Coordinator and CLI | Stateless HTTP `/api/v1/jobs` service, streaming Arrow IPC results, and `goose` CLI subcommands. | [Coordinator service and CLI](./coordinator.md) |
 | Security | Bearer authentication, tenant isolation, and SSRF confinement for untrusted remote workspaces. | [Security](./security.md) |

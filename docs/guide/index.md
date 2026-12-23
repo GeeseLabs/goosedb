@@ -1,43 +1,25 @@
 ---
-title: What is GooseDB?
-description: Query Parquet and Iceberg in Python or the CLI, or send the same SQL to a cluster near your data.
+title: Guides
+description: Six infrastructure-first entrypoints to query, embed, scale, deploy, share, and operate GooseDB.
 ---
 
-# What is GooseDB?
+# GooseDB Guides
 
-GooseDB is an open-source analytical SQL engine written in Rust under the Apache-2.0 license. Query files directly in your application process. When tables live in another region, you can send the query to a cluster there and fetch just the results you need.
+GooseDB is an open-source analytical SQL engine written in Rust under the Apache-2.0 license. Run queries in-process on local or object-store Parquet and Iceberg, or deploy stateless Flocks near your cloud storage — using the same SQL front end, cost-based optimizer, and vectorized execution engine.
 
-## Where to start
+## Six ways to put GooseDB to work
 
-| What you want to do | Try this |
-| --- | --- |
-| Explore data on your laptop | [Run your first query in Python or the CLI](./quickstart.md), then read and write Parquet and Iceberg. |
-| Keep your local session and send reads of one catalog to a cluster | [Run the same SQL in two terminals](./local-to-cluster.md), quit the client and reconnect to fetch two rows. |
-| Operate a shared SQL service | [Start a coordinator and workers](./cluster/coordinator-and-workers.md), check where a query ran and verify worker startup and drain. |
+| # | Workflow | Start here | What you get |
+| --- | --- | --- | --- |
+| **1** | **Query in 60 seconds** | [Quickstart](./quickstart.md) · [Installation](./installation.md) · [Sample datasets](./sample-datasets.md) | Install `goose` or `pygoose`, query built-in TPC-H / TPC-DS / market datasets, and write Parquet or Iceberg locally. |
+| **2** | **Embed the engine** | [Python (`pygoose`)](./embed/python.md) · [Rust & C11 ABI](./embed/c-abi-and-rust.md) · [TypeScript, Go & `curl`](./embed/sdks.md) | Embed zero-copy Arrow execution inside Python, Rust (`goosedb`), or C11 (`goose.h`), or call the HTTP API from Go, TypeScript, or `curl`. |
+| **3** | **Run a Flock on S3 and Iceberg** | [Parquet, Iceberg & S3](./data-sources.md) · [Local to cluster](./local-to-cluster.md) · [Coordinator & workers](./cluster/coordinator-and-workers.md) | Move from a single node to a stateless multi-worker Flock with `Goosefile.toml` and AWS IAM Role (`aws_chain`) credentials. |
+| **4** | **Deploy** | [Security & deployment](./cluster/security-and-deployment.md) | Production templates for Docker Compose (`deploy/compose.yaml`), Kubernetes (`deploy/k8s/`), and AWS ECS (`deploy/ecs/`), plus Bearer / OIDC auth. |
+| **5** | **Share data across Flocks** | [Share data across Flocks](./share-across-flocks.md) | Connect separate ETL and BI Flocks to one Iceberg warehouse with zero copy, isolated memory/caches, and safe `OPTIMIZE TABLE` retention windows. |
+| **6** | **Operate and trust it** | [Operations runbook](./cluster/operations-runbook.md) · [Memory, cache & spill](./caching-and-spill.md) · [Profiling](./profiling.md) · [v1.0 stability](../reference/stability.md) | 80% host/cgroup RAM envelope with external spill, `goose worker list/drain/undrain`, `/metrics` (`metrics:read`), key rotation, and v1.0 contract guarantees. |
 
-## Where a query runs
+## Reference, Architecture & Benchmarks
 
-The `goose` CLI and the Python, Rust and C11 interfaces can run SQL inside the calling process. Python results support the Arrow C Stream interface for use with PyArrow, Polars and pandas.
-
-A client [Goosefile](../reference/workspace-dsl.md) can bind a catalog to a remote connection. The coordinator there decides whether to run the query itself or dispatch work to workers. You can also use the Web Console, HTTP jobs API, TypeScript or Go clients directly.
-
-## Storage and resources
-
-Read Parquet, Iceberg v1–v3, CSV, TSV, JSON Lines and `.goose` files on disk or in object storage without importing them. Configure credentials explicitly per mount. GooseDB only uses host cloud variables or instance metadata when configured to do so.
-
-Local and distributed execution share the SQL front end, cost-based optimizer and vectorized operators. Set a memory limit, scan budget and deadline per query. Under memory pressure, operators can [spill intermediate data to scratch storage](./caching-and-spill.md).
-
-## Documentation Map
-
-- **[Guide](./quickstart.md)** — Task-oriented walkthroughs for [installation](./installation.md), [Parquet, Iceberg & cloud storage](./data-sources.md), [CLI & REPL](./cli-and-repl.md), [memory, cache & spill](./caching-and-spill.md), [profiling](./profiling.md), embedding, and cluster operations.
-- **[Reference](../reference/index.md)** — Complete specifications for SQL syntax, data types, functions, `goose` CLI flags and TOML config, Goosefile (`Goosefile`), client APIs, HTTP endpoints, and file formats.
-- **[Architecture](../architecture/index.md)** — Crate boundaries, query lifecycle, cost-based optimizer, morsel-driven execution, memory governance, distributed shuffle, and security internals.
-- **[Benchmarks](../benchmarks/index.md)** — SF100 analytical benchmark results, live execution dataflow traces, and reproducible harness instructions.
-- **[Blog](../blog/index.md)** — Engineering deep dives and release write-ups.
-
-## Next Steps
-
-- [Quickstart](./quickstart.md) · [Installation & Platforms](./installation.md) · [Parquet, Iceberg & Cloud Storage](./data-sources.md)
-- [CLI & Interactive REPL](./cli-and-repl.md) · [Memory Budgets, Cache & Spill](./caching-and-spill.md) · [Profiling & Observability](./profiling.md)
-- [Python (`pygoose`)](./embed/python.md) · [Rust & C11 ABI](./embed/c-abi-and-rust.md) · [TypeScript & Go Clients](./embed/sdks.md)
-- [Coordinator & Workers](./cluster/coordinator-and-workers.md) · [Security & Deployment](./cluster/security-and-deployment.md) · [Operations Runbook](./cluster/operations-runbook.md)
+- **[Reference](../reference/index.md)** — Authoritative specifications for [v1.0 stability & contracts](../reference/stability.md), [SQL types & functions](../reference/sql/functions.md), [CLI flags & TOML](../reference/cli.md), [Goosefile DSL](../reference/workspace-dsl.md), [Python](../reference/clients/python.md), [C11 ABI](../reference/clients/c-abi.md), [HTTP Jobs API](../reference/api/protocols-and-console.md), and [file formats](../reference/formats/open-formats.md).
+- **[Architecture](../architecture/index.md)** — Crate boundaries, optimizer, morsel-driven vectorized execution, memory governance, distributed shuffle, and security isolation.
+- **[Benchmarks](../benchmarks/index.md)** — Public AWS Graviton4 (`m8gd`) SF1000 & SF100 benchmark matrix, operator microbenchmarks, and reproducible harness instructions.

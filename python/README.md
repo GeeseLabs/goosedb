@@ -62,7 +62,7 @@ with pygoose.Flock("analytics", threads=2, memory_limit="2GiB") as pool:
 import pygoose
 print(pygoose.version())
 q6 = pygoose.sql("CALL sample_query('tpch', 6)").to_pylist()
-with pygoose.connect(":memory:", workspace='[defaults]\ntimezone = "UTC"', memory_limit_bytes=256 * 1024 * 1024,
+with pygoose.connect(":memory:", workspace='[defaults]\ncatalog = "sample.tpch"', memory_limit_bytes=256 * 1024 * 1024,
                    num_threads=4, scratch_dir="/tmp/goose-cache", read_only=False,
                    tenant_id="analytics") as db:
     res = db.sql(

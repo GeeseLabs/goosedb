@@ -8,7 +8,7 @@ description: Query and write Apache Parquet, Apache Iceberg v1-v3, CSV/TSV, and 
 GooseDB reads and writes Apache Parquet, Apache Iceberg (v1–v3 read, v2–v3 write), CSV/TSV, and JSON Lines directly on local filesystems and cloud object storage. Storage credentials and catalog mounts live outside SQL in a declarative [`Goosefile`](../reference/workspace-dsl.md) or session overlay, so queries remain identical from laptop scripts to stateless clusters.
 
 > [!IMPORTANT]
-> **Zero ambient cloud credentials by default**: GooseDB never implicitly reads host `AWS_*` environment variables, `~/.aws/credentials`, or cloud instance metadata endpoints (IMDS). Remote object-store requests run anonymously unless you explicitly declare a `secret` block in a trusted `Goosefile` or call `db.apply_workspace(...)`.
+> **Zero ambient cloud credentials by default**: GooseDB never implicitly reads host `AWS_*` environment variables, `~/.aws/credentials`, or cloud instance metadata endpoints (IMDS). Remote object-store requests run anonymously unless you explicitly declare an `[auth.<name>]` block (such as `type = "aws_chain"` for EC2/ECS/EKS IAM roles) in a trusted `Goosefile` or call `db.apply_workspace(...)`.
 
 ## 1. Local Files, Globs & `COPY ... TO`
 
@@ -46,15 +46,30 @@ TO './exports/instruments.jsonl' (FORMAT JSONL);
 
 ## 2. Cloud object storage
 
-Use named authentication entries in a trusted Goosefile. Point the catalog at the entry by name. For S3-compatible stores, configure the service endpoint, region and URL addressing mode in the S3 entry.
+Use named `[auth.<name>]` entries in a trusted `Goosefile` and reference them from your catalogs. On AWS (EC2, ECS Fargate, EKS IRSA, or local SSO profiles), prefer `type = "aws_chain"` so GooseDB resolves short-lived IAM role credentials via IMDSv2 / WebIdentity / ECS task metadata with zero static keys. For operator-only coordinator state or shuffle buckets, mark `[auth.<name>]` with `internal = true`.
 
 ```toml
+# Recommended on AWS (EC2 / ECS / EKS IAM Role or named AWS CLI profile)
 [auth.prod_s3]
-type = "s3"
+type = "aws_chain"
 scope = "s3://company-lake/"
 region = "us-east-1"
-access_key_id.env = "AWS_ACCESS_KEY_ID"
-secret_access_key.env = "AWS_SECRET_ACCESS_KEY"
+
+# Operator-only IAM role credential for coordinator --state-uri / --shuffle-uri
+[auth.cluster_state]
+type = "aws_chain"
+internal = true
+scope = "s3://company-lake/_goose/"
+region = "us-east-1"
+
+# Static S3-compatible stores (R2, MinIO, custom endpoints)
+[auth.r2_store]
+type = "s3"
+scope = "s3://analytics-r2/"
+endpoint = "https://account-id.r2.cloudflarestorage.com"
+region = "auto"
+access_key_id.env = "R2_ACCESS_KEY_ID"
+secret_access_key.env = "R2_SECRET_ACCESS_KEY"
 
 [auth.analytics_gcs]
 type = "gcs"
@@ -65,11 +80,6 @@ scope = "gs://analytics-gcs/"
 type = "azure"
 account_name = "warehouse"
 sas_token.env = "AZURE_SAS_TOKEN"
-
-[auth.team]
-type = "aws_chain"
-profile = "analytics"
-scope = "s3://team/"
 
 [catalogs.raw]
 type = "directory"
@@ -158,6 +168,6 @@ SELECT COUNT(*) FROM storage_lake.sales.events;
 ## Working Sets & Table Maintenance
 
 - **Compact Iceberg tables**: Run `OPTIMIZE TABLE './orders_iceberg' (ALL, TARGET_FILE_SIZE '128MiB')` to rewrite small data files, compact manifests, expire old snapshots, and clean up orphan files.
-- **Single-file `.goose` working sets**: Mount or open `.goose` containers (`catalogs.work.uri = "./working.goose"`) when you want a self-contained local multi-table file with snapshot isolation.
+- **Single-table `.goose` snapshots (experimental)**: Use `.goose` files (`FILE_VERSION = 1`, immutable single-table columnar format, excluded from `v1.0` stability guarantees) for portable local snapshots via `COPY ... TO './table.goose' (FORMAT GOOSE)` and `read_goose('./table.goose')`. For durable multi-engine tables, use Parquet or Apache Iceberg.
 
 See [Open Formats](../reference/formats/open-formats.md), [Goosefile (`Goosefile`)](../reference/workspace-dsl.md), [DML, DDL & Maintenance](../reference/sql/dml-and-ddl.md), and [Native `.goose` Format](../reference/formats/goose-format.md) for full syntax specifications.

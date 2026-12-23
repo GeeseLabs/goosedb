@@ -68,20 +68,20 @@ goose worker \
   --cache-disk 20GiB
 ```
 
-当运行在设有内存上限 `L` 的 Linux `cgroup` 容器中且未显式覆盖参数时，GooseDB 会自动按容器规格推导安全默认值：
+当未显式覆盖参数时，GooseDB 会自动按检测到的可用内存容量 `M`（在 Linux `cgroup` 容器中取容器内存上限 `L`，裸机/宿主机取物理内存）推导安全默认值：
 
-| 参数（环境变量） | 裸机默认值 | Linux `cgroup`（上限 `L`）自动默认值 |
-| --- | --- | --- |
-| `--memory-limit`（`GOOSE_MEMORY_LIMIT`） | 无上限 | `goose sql` 为 `L / 2`；`serve` 与 `worker` 按 4 并发槽位每槽 `L / 8` |
-| `--cache-memory`（`GOOSE_CACHE_MEMORY`） | 主机内存 `M` 的 `M / 16`，限定在 `256MiB`–`2GiB`（`M` ≤ `1GiB` 时为 `M / 4`；无法探测时为 `256MiB`） | `L / 16`，限定在 `256MiB`–`2GiB`（`L` ≤ `1GiB` 时为 `L / 4`；其中 `L1` 元数据内存占 `cache_memory / 8`） |
-| `--cache-disk`（`GOOSE_CACHE_DISK`） | `M / 8`，最多 `8GiB`（无法探测时为 `1GiB`） | `L / 8`，最多 `8GiB` |
+| 参数（环境变量） | 默认值（按可用内存 `M` 推导） |
+| --- | --- |
+| `--memory-limit`（`GOOSE_MEMORY_LIMIT`） | 算子内存池默认为 **`M` 的 80%**（`goose sql` 为单查询 `80%`；`serve` 与 `worker` 共享 `80%`，默认 4 并发槽位下每槽 `20%`） |
+| `--cache-memory`（`GOOSE_CACHE_MEMORY`） | `M / 16`，限定在 `256MiB`–`2GiB`（`M` ≤ `1GiB` 时为 `M / 4`；无法探测时为 `256MiB`；其中 `L1` 元数据内存占 `cache_memory / 8`） |
+| `--cache-disk`（`GOOSE_CACHE_DISK`） | `M / 8`，最多 `8GiB`（无法探测时为 `1GiB`） |
 
 ## 查询级内存预留与容器包络
 
-GooseDB 中每一个有状态算子（哈希连接、哈希聚合、排序、窗口、`DISTINCT`/集合运算）、Shuffle 交换缓冲区与落盘写缓冲区都必须在查询的 `MemoryPool` 中预先申请额度，共享的底层切片仅计费一次，并在查询结束、报错或取消时立即释放。
+GooseDB 中每一个有状态算子（哈希连接、哈希聚合、排序、窗口、`DISTINCT`/集合运算）、Shuffle 交换缓冲区（上限为 `M` 的 `15%`，最高 `2 GiB`）与落盘写缓冲区都必须在查询的 `MemoryPool` 中预先申请额度，共享的底层切片仅计费一次，并在查询结束、报错或取消时立即释放。
 
-- **未配置 `--scratch-dir` 时**：引擎不触碰本地磁盘；一旦查询申请超过 `--memory-limit`，立即返回类型化错误 `MemoryLimitExceeded`（HTTP `507`）并提示配置 `--scratch-dir`（`goose serve` 在有弹性空间时会自动将只读查询扩容至 `2×` Worker 重试一次）。
-- **容器 `tmpfs` 与物理磁盘区分**：在有限 `cgroup`（上限 `L`）内，活跃查询内存预留、对象缓存内存层、列块预取缓冲区（不超过 `L / 32`）以及挂载在内存盘（`tmpfs`/`ramfs`）上的落盘或缓存文件共同共享 `L / 2` 容器内存包络，从而在内存盘写满前返回受控的 `MemoryLimitExceeded` 而非触发内核 OOM Kill；挂载在真实磁盘上的 `--scratch-dir` 则独立于该 RAM 包络之外。
+- **未配置 `--scratch-dir` 时**：引擎不触碰本地磁盘；一旦查询申请超过 `--memory-limit`，立即返回类型化错误 `MemoryLimitExceeded`（HTTP `507`）并提示配置 `--scratch-dir`（`goose serve` 在健康 Worker 池余量允许时会自动将只读查询扩容至 `2×` Worker 重试一次）。
+- **容器 `tmpfs` 与物理磁盘区分**：在有限 `cgroup`（上限 `L`）内，活跃查询内存预留、对象缓存内存层、列块预取缓冲区以及挂载在内存盘（`tmpfs`/`ramfs`）上的落盘或缓存文件共同受容器 80% 内存包络约束，从而在内存盘写满前返回受控的 `MemoryLimitExceeded` 而非触发内核 OOM Kill；挂载在真实磁盘上的 `--scratch-dir` 则独立于该 RAM 包络之外。
 
 ## 外部归并与 Grace 分区落盘
 

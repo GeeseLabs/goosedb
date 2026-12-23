@@ -16,7 +16,7 @@ Worker 通过 TCP 直接交换数据，查询之间不保留目录状态。Coord
 
 Coordinator 与 Worker 拥有各自独立的内存池，使轻量网关节点也能调度大内存计算节点。以 `--memory-limit 128MiB` 启动的 Coordinator 可将执行阶段派发到预算为 1,280 MiB 的 Worker，阶段默认可使用该 Worker 的完整配额。
 
-Worker 的共享内存池默认使用可见内存的一半。显式设置更大的 `--memory-limit` 可以把池上限提高至指定值，最多为可见内存。例如，128 GiB 的独占节点可以将上限设为 104 GiB。所有并发阶段共用该池。容器内同一进程的多个 Worker 共用一份总账，以最大的活动预算为限。请给运行时、分配器和未计入池的缓冲区预留空间。
+Worker 的共享内存池默认使用可见内存（Linux cgroup 上限或宿主机 RAM）的 **80%**（默认 4 并发槽位下每槽 `20%`）。显式设置 `--memory-limit` 可按需调整上限，例如 128 GiB 的独占节点可以显式设为 `104GiB`。所有并发阶段共用该池。请给运行时、分配器与 Shuffle 收件箱（默认 `15%` 上限，最高 `2 GiB`）预留空间。
 
 提交作业时可通过 `limits.memory_limit`（字节数）限制单个阶段的内存上限，实际生效值受调用方配额与 Worker 自身上限共同约束。例如传入 `536870912` 会将该阶段在每个 Worker 上的预算限制为 512 MiB。
 
@@ -107,7 +107,7 @@ Worker 通过专用集群令牌与 Coordinator 建立控制通道与点对点数
 
 两类临时存储职责完全解耦：**`--scratch-dir` 仅用于节点本地 spill 与 L2 对象缓存**（无盘或只读容器环境省略即可）；**`--shuffle-uri`（`GOOSE_SHUFFLE_URI`）必须为跨节点共享的远程对象存储 URI**（如 `s3://bucket/_goose_shuffle`），入口会直接拒绝本地目录路径。
 
-在共享或公开只读 Flock 中，可在服务端 `Goosefile` 中为运维级存储凭证加上 `internal = true`（仅对 Coordinator 托管 Shuffle 及服务端显式绑定的 `mount ... { auth = secret.<name> }` 生效，对用户即席 SQL 与客户端 `Goosefile` 叠加层完全不可见），并配合 `goose serve --read-only`（`GOOSE_READ_ONLY=true`）强制只读沙箱边界。
+在共享或公开只读 Flock 中，可在服务端 `Goosefile` 中为运维级存储凭证（如 `[auth.<name>]` 配合 `type = "aws_chain"` 等）加上 `internal = true`（仅对 Coordinator 托管 Shuffle 及服务端显式绑定的 `[catalogs.<name>]` 生效，对用户即席 SQL 与客户端 `Goosefile` 叠加层完全不可见），并配合 `goose serve --read-only`（`GOOSE_READ_ONLY=true`）强制只读沙箱边界。
 
 ## 多租户公平调度
 
@@ -144,8 +144,9 @@ curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 | --- | --- | --- |
 | `--max-local-scan` | 无 | 预计扫描量超过此值时必须使用远端 Worker，可通过 `[pool].max_local_scan` 或 `GOOSE_MAX_LOCAL_SCAN` 配置 |
 | `--scale-out-threshold` | `64MiB` | 开始考虑分发到健康 Worker 的扫描估算阈值 |
-| `--drain-timeout-secs` | `25` | 收到 `SIGTERM` / `SIGINT` 时的优雅排空超时秒数 |
-| `--idle-exit` | 无 | `serve` 或 `worker` 空闲达到指定秒数后以状态码 `0` 自动退出 |
+| `--drain-timeout` | `25s` | 收到 `SIGTERM` / `SIGINT` 时的优雅排空超时（`GOOSE_DRAIN_TIMEOUT` / `GOOSE_DRAIN_TIMEOUT_SECS`，兼容旧别名 `--drain-timeout-secs`） |
+| `--default-timeout` | 无 | 默认单作业超时时间，如 `5m`（`GOOSE_DEFAULT_TIMEOUT`，兼容旧别名 `--default-timeout-secs`） |
+| `--idle-exit` | 无 | `serve` 或 `worker` 空闲达到指定时长后以状态码 `0` 自动退出（`GOOSE_IDLE_EXIT` / `GOOSE_IDLE_EXIT_SECS`） |
 
 ## TOML 配置文件与 `SIGHUP` 热重载
 

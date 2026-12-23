@@ -29,14 +29,14 @@
 </p>
 
 <p align="center">
-  <img src="docs/public/brand/flock-muscle-crew.png" alt="GooseDB Flock Construction Crew — Under Ultra-Fast Construction, Not Production-Ready Yet" width="760">
+  <img src="docs/public/brand/flock-muscle-crew.png" alt="GooseDB Flock Crew — Fast Analytical SQL Engine for Open Data" width="760">
 </p>
 
-> [!WARNING]
-> **Under Ultra-Fast Construction — Not Production-Ready Yet**
-> GooseDB is evolving at an extremely fast pace. APIs, configuration schemas, storage formats, and cluster protocols may change without notice, and edge-case bugs are still being actively ironed out. Please use GooseDB for evaluation, benchmarking, and experimentation only — **do not deploy it to production workloads yet**.
+> [!NOTE]
+> **v1.0 Release Candidate — Interface Stability Contract Active**
+> GooseDB follows the [v1.0 Stability & Interface Contracts](docs/reference/stability.md) across the CLI, HTTP `/api/v1/*`, `Goosefile`, C11 ABI, and `pygoose`. Core Tier 1 interfaces are stabilizing for `1.0`, while the native `.goose` file format remains experimental. Review the [Operations Runbook](docs/guide/cluster/operations-runbook.md) before production rollout.
 
-GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV from a single binary or embedded inside Python, C11, or Rust — or scale the exact same SQL across an elastic cluster.
+GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV from a single binary or embedded inside Python, C11, or Rust — or run the exact same SQL across a stateless static worker pool (a Flock).
 
 ## 30-Second Local Experience
 
@@ -77,7 +77,7 @@ pygoose.sql("""
     ORDER BY side
 """).show()
 
-result = pygoose.sql("SELECT * FROM read_parquet('events/*.parquet') LIMIT 10")
+result = pygoose.sql("SELECT o_orderstatus, COUNT(*) AS orders FROM sample.tpch.orders GROUP BY 1 ORDER BY 1")
 # reader = pyarrow.RecordBatchReader.from_stream(result)
 # frame  = polars.from_arrow(result)
 ```
@@ -86,8 +86,8 @@ Or try the live read-only serverless endpoint with zero installation:
 
 ```sh
 curl -sS -X POST -H "Content-Type: application/json" \
-  -d '{"sql":"SELECT l_returnflag, COUNT(*) FROM sample.tpch.lineitem GROUP BY 1 ORDER BY 1","wait_ms":15000}' \
-  https://play.goosedb.org/api/v1/jobs
+  -d '{"sql":"SELECT l_returnflag, COUNT(*) AS n FROM sample.tpch.lineitem GROUP BY 1 ORDER BY 1","wait_ms":15000}' \
+  https://play.goosedb.org/api/v1/query
 ```
 
 ## Benchmarks
@@ -106,7 +106,7 @@ Explore per-query charts and reproduction harnesses at [goosedb.org/benchmarks](
 
 - **One engine, zero client sizing.** Write SQL once. Clients connect to an embedded session or a logical Flock (`--connect`, `pygoose.connect(...)`) without passing cluster shapes or node counts.
 - **Open formats & zero-catalog Iceberg.** Read and write Parquet, Apache Iceberg (v2/v3), JSONL, and CSV on local NVMe or object storage (`s3://`, `gs://`, `az://`), including catalog-free `iceberg-s3` tables backed by S3 conditional writes.
-- **Elastic, topology-aware execution.** One lightweight zero-external-database coordinator manages an elastic worker pool with credit-based backpressure and automatic Direct TCP or object-storage shuffle.
+- **Stateless, topology-aware execution.** One lightweight zero-external-database coordinator schedules queries across a static worker pool with credit-based backpressure and automatic Direct TCP or object-storage shuffle.
 - **Hard resource & security boundaries.** Enforce per-query memory limits, scan budgets, deadlines, deterministic disk spill to `--scratch-dir`, `Goosefile` scoped credentials (`internal = true` operator secrets), and RBAC/OIDC auth.
 - **Built-in Console & offline profiling.** `goose serve` embeds an air-gapped 3-workspace Web Console (`SQL`, `Jobs`, `Cluster`), and `goose perf` exports self-contained HTML operator timelines and sampled CPU stacks.
 
@@ -117,12 +117,12 @@ See the [v1.0 Stability & Interface Contracts](docs/reference/stability.md) for 
 Start a coordinator and attach workers on one host or across machines — clients use the exact same CLI and Python APIs:
 
 ```sh
-# Coordinator + elastic workers
+# Coordinator + stateless worker pool
 goose serve --http 127.0.0.1:8080
 goose worker --join http://127.0.0.1:8080
 
 # Or bring up a 1-coordinator + 2-worker Docker Compose cluster with Web Console
-docker compose -f deploy/compose.yaml up --build
+docker compose -f deploy/compose.yaml up -d --wait
 ```
 
 Submit interactive or detached jobs from the CLI or Python:
@@ -136,11 +136,11 @@ goose job result "$job_id" --format jsonl
 ```python
 import pygoose
 
-# Connect to a remote coordinator or a locally managed Flock
-with pygoose.connect("http://127.0.0.1:8080", token=token) as db:
+# Connect to an unauthenticated local loopback coordinator (pass token=... for remote auth)
+with pygoose.connect("http://127.0.0.1:8080") as db:
     db.sql("SHOW CATALOGS").show()
 
-# Or manage a local shared Flock that multiple sessions can join and leave
+# Or manage a local shared Flock (requires the `goose` CLI binary on PATH or GOOSE_BIN)
 with pygoose.Flock("analytics", threads=4, memory_limit="4GiB"):
     with pygoose.connect(flock="analytics") as db:
         db.sql("SELECT COUNT(*) FROM sample.tpch.orders").show()
@@ -150,7 +150,7 @@ with pygoose.Flock("analytics", threads=4, memory_limit="4GiB"):
 
 ## Workspaces (`Goosefile`) & Open Tables
 
-Save the following workspace as `Goosefile.toml`. Local SQL auto-discovery treats project files as untrusted and read-only. Review writable mounts and credentials before selecting the file explicitly.
+Save the following workspace as `Goosefile.toml`. Auto-discovered project workspaces downgrade writable mounts (`read_only = false`) to read-only with a warning so read-only queries (`goose "SELECT 1"`) still run cleanly in the same directory; pass `-w Goosefile.toml` explicitly when you want writes enabled.
 
 ```toml
 [defaults]
@@ -165,7 +165,7 @@ uri = "./warehouse"
 read_only = false
 ```
 
-Run `goose workspace check`, then start SQL with `goose sql -w Goosefile.toml`. To serve the same mounts, use `goose serve -w Goosefile.toml`.
+Run `goose workspace check`, then start SQL with `-w Goosefile.toml` to enable writes (`goose sql -w Goosefile.toml`). To serve the same mounts, use `goose serve -w Goosefile.toml`.
 
 ```sql
 CREATE TABLE lake.sales.clicks (id BIGINT, kind VARCHAR);
@@ -177,7 +177,7 @@ Create a starter with `goose workspace init`. Check it with `goose workspace che
 
 ## Profiling & Diagnostics
 
-Inspect query plans with `EXPLAIN` / `EXPLAIN ANALYZE`, or capture an offline self-contained HTML profile with operator timelines, wait attribution, and sampled CPU stacks:
+Inspect query plans with `EXPLAIN` / `EXPLAIN ANALYZE`, or capture an offline self-contained HTML profile with operator timelines, wait attribution, and sampled CPU stacks (`goose perf` uses Linux `perf` when available and gracefully degrades to an operator-only report when `perf` is unavailable):
 
 ```sh
 goose perf --out ./prof "CALL sample_query('tpch', 9)"

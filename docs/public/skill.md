@@ -76,14 +76,14 @@ git clone https://github.com/GeeseLabs/GooseDB.git && cd GooseDB
 cargo build --locked --release -p goose-cli
 ```
 
-### C. Zero-Install Live Read-Only Check (TPC-H SF1)
+### C. Zero-Install Live Read-Only Check (Built-in TPC-H Sample)
 
-To test GooseDB SQL over HTTP against the live read-only TPC-H SF1 (6M-row `lineitem`) sandbox without installing anything locally:
+To test GooseDB SQL over HTTP against the live read-only sandbox (including the built-in 60,000-row `sample.tpch.lineitem` dataset) without installing anything locally:
 
 ```sh
-curl -sS https://play.goosedb.org/api/v1/jobs \
+curl -sS https://play.goosedb.org/api/v1/query \
   -H 'Content-Type: application/json' \
-  -d '{"sql":"CALL sample_query('tpch', 6)","wait_ms":15000}'
+  -d '{"sql":"SELECT l_returnflag, COUNT(*) AS n FROM sample.tpch.lineitem GROUP BY 1 ORDER BY 1","wait_ms":15000}'
 ```
 
 ## 3. Agent-Native Workflows
@@ -145,15 +145,13 @@ with pygoose.connect(memory_limit_bytes=512 * 1024 * 1024, read_only=True) as db
 
 ### Workspaces (`Goosefile.toml`) & Open Tables
 
-Declare catalogs, tables, views, and scoped credentials in `./Goosefile.toml` (autoloaded by `goose sql`), then validate before running:
+Declare catalogs, tables, views, and scoped credentials in `./Goosefile.toml`. Auto-discovered project files downgrade writable mounts (`read_only = false`) to read-only with a warning so read queries stay safe; pass `-w Goosefile.toml` explicitly to enable writes after reviewing the file:
 
 ```toml
 [auth.prod_s3]
-type = "s3"
+type = "aws_chain"
 scope = "s3://company-lake/"
 region = "us-east-1"
-access_key_id.env = "AWS_ACCESS_KEY_ID"
-secret_access_key.env = "AWS_SECRET_ACCESS_KEY"
 
 [defaults]
 catalog = "lake"
@@ -199,7 +197,7 @@ goose perf export ./prof --out report.html --no-sql
 - **Stable storage formats**: Use Parquet or Apache Iceberg for durable cross-version storage. Treat the native `.goose` file format as experimental.
 - **Credentials**: Never inline cloud keys in SQL. Declare scoped `[auth.*]` blocks using `env` or `file` references in `Goosefile.toml`.
 - **Resource bounds**: When running exploratory queries on unknown datasets, add `LIMIT`, `--memory-limit` / `memory_limit_bytes`, or `--read-only` / `read_only=True`.
-- **Coordinator + workers**: Start a local cluster with `goose serve --http 127.0.0.1:8080` and `goose worker --join http://127.0.0.1:8080`, or via `docker compose -f deploy/compose.yaml up --build`.
+- **Coordinator + workers**: Start a local cluster with `goose serve --http 127.0.0.1:8080` and `goose worker --join http://127.0.0.1:8080`, or via `docker compose -f deploy/compose.yaml up -d` (add `-f deploy/compose.local.yaml --build` when building from local source).
 
 ## 5. Authoritative References
 
