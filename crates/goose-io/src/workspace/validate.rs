@@ -25,6 +25,7 @@ use super::WorkspaceSpec;
 use crate::IoError;
 use crate::LocalPathPolicy;
 use crate::LocationPolicy;
+use crate::aws_credentials::sigv4::SigV4Scope;
 use crate::mounts::MountRegistry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +106,13 @@ impl AuthSpec {
             .into_iter()
             .flatten()
             .any(|s| matches!(s, SecretValue::Literal(_)))
+    }
+
+    fn is_aws(&self) -> bool {
+        matches!(
+            self,
+            Self::S3 { .. } | Self::AwsChain { .. } | Self::OidcSts { .. }
+        )
     }
 
     fn secrets(&self) -> [Option<&SecretValue>; 3] {
@@ -428,6 +436,24 @@ impl WorkspaceSpec {
                         }
                     }
                     reference(auth)?;
+                    if let CatalogSpec::IcebergRest {
+                        sigv4_region,
+                        sigv4_service,
+                        ..
+                    } = catalog
+                    {
+                        let scope = SigV4Scope {
+                            region: sigv4_region.clone(),
+                            service: sigv4_service.clone(),
+                        };
+                        scope.validate()?;
+                        let identity = auth.as_ref().and_then(|name| self.auth.get(name));
+                        if !scope.is_empty() && !identity.is_some_and(AuthSpec::is_aws) {
+                            exn::bail!(IoError::invalid_sql(format!(
+                                "SigV4 signing of catalog '{name}' requires auth of type 's3', 'aws_chain' or 'oidc_sts'"
+                            )));
+                        }
+                    }
                     if let Some(limits) = limits {
                         limits.validate()?;
                     }

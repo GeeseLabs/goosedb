@@ -983,6 +983,46 @@ async fn get_workspace_redacts_malformed_yaml_json_and_multiline_toml_inline_tab
 }
 
 #[tokio::test]
+async fn get_workspace_shows_catalog_signing_scope_without_its_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("Goosefile.toml");
+    let raw = r#"
+[auth.signer]
+type = "s3"
+access_key_id.literal = "SIGNER_KEY_ID"
+secret_access_key.literal = "SIGNER_SECRET"
+session_token.literal = "SIGNER_SESSION"
+
+[catalogs.lake]
+type = "iceberg_rest"
+uri = "https://s3tables.us-east-1.amazonaws.com/iceberg"
+auth = "signer"
+sigv4_region = "us-east-1"
+sigv4_service = "s3tables"
+"#;
+    std::fs::write(&ws_path, raw).unwrap();
+    let control = ControlPlane::new(ControlPlaneConfig::default())
+        .with_job_store(Arc::new(MemoryJobStore::new(16)), JobOptions::default())
+        .unwrap()
+        .with_workspace_file(ws_path, None);
+    let (addr, shutdown, task) = start_server(control).await;
+
+    let (status, _, body) = send_http(addr, "GET", "/api/v1/workspace", &[], None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("SIGNER_"), "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["has_redacted_secrets"], true);
+    let content = doc["content"].as_str().unwrap();
+    assert!(
+        content.contains("sigv4_service = \"s3tables\""),
+        "{content}"
+    );
+
+    shutdown.request_shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test]
 async fn put_workspace_unconditionally_blocks_overwriting_uri_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let ws_path = dir.path().join("Goosefile.toml");

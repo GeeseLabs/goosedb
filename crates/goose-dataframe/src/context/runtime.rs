@@ -320,13 +320,32 @@ impl SessionContext {
     }
 
     /// Storage credentials of a REST table: the grants its catalog vended, or those of the
-    /// session when the catalog vends none.
+    /// mount or session when the catalog vends none.
     pub(super) fn rest_credentials(
         &self,
         mount: &MountSpec,
         location: &str,
         grants: StorageCredentials,
     ) -> exn::Result<StorageCredentials, IoError> {
+        // An AWS catalog may leave data access to the identity that signs its requests. Storage
+        // credentials that the session scopes to the location are more specific.
+        if grants.is_empty() {
+            let secrets = &self.runtime.secrets;
+            let signer = mount
+                .secret_name
+                .as_ref()
+                .and_then(|name| secrets.get(name));
+            let scoped = secrets
+                .for_object_location(location, mount.is_confined())
+                .is_some_and(|secret| secret.metadata().scope.is_some());
+            if mount.assumes_caller_role()
+                || (!scoped
+                    && signer
+                        .is_some_and(|secret| !secret.is_internal() && secret.covers(location)))
+            {
+                return self.mount_credentials(mount, location);
+            }
+        }
         if mount.is_delegated() {
             if grants.is_empty() || !goose_io::is_remote_uri(location) {
                 exn::bail!(IoError::auth_required(

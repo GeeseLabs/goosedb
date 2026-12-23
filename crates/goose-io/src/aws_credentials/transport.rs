@@ -97,7 +97,7 @@ fn refreshable_code(status: StatusCode, code: &str) -> bool {
 
 /// Reads the `Code` element of an XML error body or the `code`/`__type`
 /// member of a JSON error body.
-fn error_code(body: &[u8]) -> Option<String> {
+pub(super) fn error_code(body: &[u8]) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct XmlError {
         #[serde(rename = "Code")]

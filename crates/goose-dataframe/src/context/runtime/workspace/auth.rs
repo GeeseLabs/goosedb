@@ -46,8 +46,8 @@ pub(super) fn attach(
             session_policy,
             scope,
         } => {
-            if kind == "iceberg_rest"
-                || scope
+            if kind != "iceberg_rest"
+                && scope
                     .as_ref()
                     .is_some_and(|root| !super::super::location_within_directory(root, uri))
             {
@@ -58,6 +58,9 @@ pub(super) fn attach(
             put("sts_endpoint", sts_endpoint.as_ref());
             put("role_session_name", role_session_name.as_ref());
             put("session_policy", session_policy.as_ref());
+            if kind == "iceberg_rest" {
+                put("scope", scope.as_ref());
+            }
             AuthMode::OidcSts
         }
         AuthSpec::Passthrough {
@@ -71,9 +74,12 @@ pub(super) fn attach(
             AuthMode::Passthrough
         }
         _ => {
-            if (kind == "iceberg_rest")
-                != matches!(auth, AuthSpec::Bearer { .. } | AuthSpec::OAuth2 { .. })
-            {
+            let compatible = match auth {
+                AuthSpec::Bearer { .. } | AuthSpec::OAuth2 { .. } => kind == "iceberg_rest",
+                AuthSpec::S3 { .. } | AuthSpec::AwsChain { .. } => true,
+                _ => kind != "iceberg_rest",
+            };
+            if !compatible {
                 exn::bail!(IoError::invalid_sql(
                     "Incompatible workspace authentication"
                 ));

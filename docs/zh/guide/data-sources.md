@@ -173,6 +173,39 @@ OPTIMIZE TABLE prod_lake.mart.revenue (ALL);
 
 设置 `read_only = false` 后，REST Catalog 中的表支持 `CREATE [OR REPLACE] TABLE`、`INSERT INTO`、`INSERT OVERWRITE`、`DROP TABLE` 与 `OPTIMIZE`。写入优先使用 Catalog 下发的临时凭证，未下发时使用工作区凭证。`INSERT INTO` 与 `OPTIMIZE` 遇到并发提交时会基于最新快照自动重试，总计最多提交五次；覆盖写入遇到冲突会直接失败。
 
+#### AWS Glue 与 Amazon S3 Tables
+
+当 `iceberg_rest` 目录的 `auth` 指向 AWS 凭据时，GooseDB 使用 AWS Signature Version 4 为每个请求签名。`aws_chain` 使用宿主机的 IAM Role，`s3` 使用显式密钥，`oidc_sts` 使用每个 JWT 调用方所承担的角色。
+
+```toml
+[auth.aws]
+type = "aws_chain"
+region = "us-east-1"
+
+# warehouse 为 AWS 账号 ID，或 `<account>:s3tablescatalog/<table-bucket>`
+[catalogs.glue]
+type = "iceberg_rest"
+uri = "https://glue.us-east-1.amazonaws.com/iceberg"
+warehouse = "111122223333"
+auth = "aws"
+read_only = false
+
+# warehouse 为 Table Bucket 的 ARN
+[catalogs.s3_tables]
+type = "iceberg_rest"
+uri = "https://s3tables.us-east-1.amazonaws.com/iceberg"
+warehouse = "arn:aws:s3tables:us-east-1:111122223333:bucket/analytics"
+auth = "aws"
+read_only = false
+```
+
+- **签名范围**：区域和服务取自 AWS 端点的域名。使用代理或自定义域名时，请设置 `sigv4_region` 与 `sigv4_service`。未设置时，服务默认为 `execute-api`，区域取自 `auth`。
+- **路由前缀**：目录根据 `warehouse` 返回前缀。手动设置 `prefix` 时，请按请求路径中的写法填写，例如 `catalogs/111122223333`。
+- **表数据**：优先使用目录下发的存储凭证。未下发时，先使用 `scope` 覆盖该表的 `[auth.<name>]`，再使用签名凭据。请将 `auth` 的 `region` 设为表所在区域，并授予该身份读写表数据的权限。
+- **凭据续期**：临时凭据在过期前自动续期。如果 AWS 因凭据或签名时间过期而拒绝请求，GooseDB 会重新签名并重试一次。
+
+S3 Tables 不支持分阶段建表，因此无法执行 `CREATE TABLE`。请先用 AWS 工具建表，再使用 `INSERT INTO` 写入。删除 S3 Tables 中的表需使用 `DROP TABLE ... PURGE`。
+
 ### 4. 表压缩与元数据维护（`OPTIMIZE TABLE`）
 
 对于路径直管的 Iceberg 表，以及可写 `iceberg` 与 `iceberg_rest` 挂载中的命名表，可以使用 `OPTIMIZE TABLE` 合并碎片数据文件、重写 Manifest 清单、过期旧快照并清理孤儿文件：

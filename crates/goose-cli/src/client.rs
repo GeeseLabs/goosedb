@@ -216,6 +216,11 @@ impl Remote {
             goose_io::iceberg::rest_client::RestCatalogAuth::OAuth2(creds) => {
                 Some(fetch_oauth2_token(&creds).await?)
             }
+            goose_io::iceberg::rest_client::RestCatalogAuth::SigV4(_) => {
+                exn::bail!(CliError::invalid_arg(format!(
+                    "Remote catalog auth '{name}' must use type 'bearer' or 'oauth2'"
+                )))
+            }
         };
         Self::from_endpoint_and_token(endpoint, token)
     }

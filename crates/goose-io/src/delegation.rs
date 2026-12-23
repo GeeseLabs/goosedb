@@ -24,7 +24,10 @@ use crate::IoError;
 use crate::IoGlobalContext;
 use crate::auth::CallerIdentity;
 use crate::credentials::StorageCredentials;
+use crate::credentials::canonicalize_location_for_prefix;
+use crate::credentials::path_within_prefix;
 use crate::mounts::AuthMode;
+use crate::mounts::MountKind;
 use crate::mounts::MountSpec;
 
 fn epoch() -> u64 {
@@ -66,6 +69,13 @@ impl GrantCache {
             .get(key)
             .filter(|(expiry, _)| *expiry > epoch().saturating_add(30))
             .cloned()
+    }
+
+    /// Drops a rejected AWS grant unless another request has already replaced it.
+    fn evict(&self, key: &[u8; 32], access_key_id: &str) {
+        self.0.lock().retain(|cached, (_, grant)| {
+            cached != key || !matches!(grant, Grant::Aws(aws) if aws.access_key_id == access_key_id)
+        });
     }
 
     fn insert(&self, key: [u8; 32], expiry: u64, grant: Grant) {
@@ -230,9 +240,14 @@ impl MountSpec {
             IoError::auth_required("Delegated authentication requires a caller identity")
         })?;
         live_identity(caller)?;
-        if self.delegated_auth != Some(AuthMode::OidcSts) || !self.source.starts_with("s3://") {
+        if !self.assumes_caller_role() {
             exn::bail!(IoError::auth_required("OIDC STS requires an S3 mount"));
         }
+        let prefix = match self.kind {
+            MountKind::IcebergRest => self.catalog_table_scope(location)?,
+            _ if self.source.starts_with("s3://") => self.source.clone(),
+            _ => exn::bail!(IoError::auth_required("OIDC STS requires an S3 mount")),
+        };
         let mount = self.clone();
         let caller_owned = caller.clone();
         let (expiry, aws) = crate::run_io(async move { mount.sts_grant(&caller_owned).await })?;
@@ -251,13 +266,54 @@ impl MountSpec {
         if let Some(region) = aws.region {
             config.insert("s3.region".into(), region);
         }
-        let grant = StorageCredentials::from_properties(self.source.clone(), config)?
+        let grant = StorageCredentials::from_properties(prefix, config)?
             .with_endpoint_policy(self.http_policy);
         grant.lookup_location_now(location)?;
         Ok(grant)
     }
 
-    async fn sts_grant(
+    /// Root of the catalog table at `location`, which names the table or its metadata file.
+    fn catalog_table_scope(&self, location: &str) -> exn::Result<String, IoError> {
+        let root = match location.rsplit_once("/metadata/") {
+            Some((root, file)) if file.contains(".metadata.json") && !file.contains('/') => root,
+            _ => location,
+        };
+        let within = |scope: &String| {
+            let scope = canonicalize_location_for_prefix(scope);
+            let root = canonicalize_location_for_prefix(root);
+            scope
+                .zip(root)
+                .is_some_and(|(scope, root)| path_within_prefix(&root, &scope))
+        };
+        if !canonicalize_location_for_prefix(root).is_some_and(|root| root.starts_with("s3://"))
+            || !self.delegation.get("scope").is_none_or(within)
+        {
+            exn::bail!(IoError::auth_required(
+                "Table is outside the scope of the delegated AWS role"
+            ));
+        }
+        Ok(root.to_owned())
+    }
+
+    fn sts_endpoint(&self) -> String {
+        let opts = &self.delegation;
+        opts.get("sts_endpoint").cloned().unwrap_or_else(|| {
+            opts.get("region").map_or_else(
+                || "https://sts.amazonaws.com".into(),
+                |r| format!("https://sts.{r}.amazonaws.com"),
+            )
+        })
+    }
+
+    /// Makes the next request assume the role again after a service rejected its grant.
+    pub(crate) fn forget_sts_grant(&self, caller: &CallerIdentity, access_key_id: &str) {
+        let key = key(caller, self, &self.sts_endpoint());
+        IoGlobalContext::current()
+            .delegation_cache
+            .evict(&key, access_key_id);
+    }
+
+    pub(crate) async fn sts_grant(
         &self,
         caller: &CallerIdentity,
     ) -> exn::Result<(u64, crate::aws_credentials::AwsCredentials), IoError> {
@@ -274,12 +330,7 @@ impl MountSpec {
         }) {
             exn::bail!(IoError::invalid_sql("Invalid STS region"));
         }
-        let endpoint = opts.get("sts_endpoint").cloned().unwrap_or_else(|| {
-            region.map_or_else(
-                || "https://sts.amazonaws.com".into(),
-                |r| format!("https://sts.{r}.amazonaws.com"),
-            )
-        });
+        let endpoint = self.sts_endpoint();
         let host = IoGlobalContext::current();
         let key = key(caller, self, &endpoint);
         if let Some((expiry, Grant::Aws(grant))) = host.delegation_cache.get(&key) {

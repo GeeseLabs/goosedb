@@ -34,6 +34,9 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::IoError;
+use crate::aws_credentials::sigv4::Rejection;
+pub use crate::aws_credentials::sigv4::SigV4Auth;
+use crate::aws_credentials::sigv4::rejection;
 use crate::http_client::catalog_request;
 use crate::http_client::validate_http_url;
 use crate::iceberg::writer::publish::is_definite_publish_rejection;
@@ -181,6 +184,8 @@ pub enum RestCatalogAuth {
     Bearer(String),
     BearerFile(PathBuf),
     OAuth2(OAuthClientCredentials),
+    /// Signs every request with AWS credentials.
+    SigV4(SigV4Auth),
 }
 
 impl std::fmt::Debug for RestCatalogAuth {
@@ -218,7 +223,8 @@ impl CatalogSession {
 }
 
 /// Async Apache Iceberg REST Catalog HTTP client (`GET /v1/config`, namespaces, tables) with
-/// static bearer tokens or auto-refreshing OAuth2 `client_credentials` sessions.
+/// static bearer tokens, auto-refreshing OAuth2 `client_credentials` sessions or AWS request
+/// signatures.
 #[derive(Clone)]
 pub struct IcebergRestClient {
     base_url: String,
@@ -266,8 +272,9 @@ impl IcebergRestClient {
         self
     }
 
-    pub(crate) fn with_delegated_bearer(self, token: String, expires: u64) -> Self {
-        let mut client = self.with_bearer_token(token);
+    /// Authenticates as a verified caller whose identity `expires` at this Unix time.
+    pub(crate) fn with_delegated_auth(self, auth: RestCatalogAuth, expires: u64) -> Self {
+        let mut client = self.with_auth(auth);
         client.delegated_expiry =
             Some(i64::try_from(expires.saturating_mul(1000)).unwrap_or(i64::MAX));
         client
@@ -338,7 +345,7 @@ impl IcebergRestClient {
             RestCatalogAuth::Bearer(token) => return Ok((Some(token.clone()), false)),
             RestCatalogAuth::BearerFile(path) => return Ok((Some(read_bearer_file(path)?), false)),
             RestCatalogAuth::OAuth2(_) => {}
-            RestCatalogAuth::None => return Ok((None, false)),
+            RestCatalogAuth::None | RestCatalogAuth::SigV4(_) => return Ok((None, false)),
         }
         const MAX_OAUTH_TTL_SECS: u64 = 365 * 24 * 3600;
         let mut session = self.session.lock().await;
@@ -432,6 +439,10 @@ impl IcebergRestClient {
         self.validate_endpoint()?;
         let url = format!("{}{path}", self.base_url);
         let (mut token, has_oauth) = self.resolve_bearer_token(None).await?;
+        let mut signer = match self.auth.as_ref() {
+            RestCatalogAuth::SigV4(auth) => Some((auth, auth.lease().await?)),
+            _ => None,
+        };
         for attempt in 0..2 {
             let mut headers = vec![("Accept", "application/json")];
             if body.is_some() {
@@ -444,6 +455,18 @@ impl IcebergRestClient {
             if let Some(ref auth) = auth_val {
                 headers.push(("Authorization", auth.as_str()));
             }
+            let signature = match &signer {
+                Some((auth, lease)) => {
+                    auth.sign(method, &url, &headers, body.unwrap_or_default(), lease)
+                        .await?
+                }
+                None => Vec::new(),
+            };
+            headers.extend(
+                signature
+                    .iter()
+                    .map(|(name, value)| (*name, value.as_str())),
+            );
             let resp = catalog_request(
                 method,
                 &url,
@@ -459,8 +482,20 @@ impl IcebergRestClient {
                 token = fresh;
                 continue;
             }
+            let rejected = signer.is_some().then(|| rejection(&resp)).flatten();
+            if let Some((auth, lease)) = &mut signer
+                && let Some((_, rejection)) = rejected
+                && attempt == 0
+                && let Some(renewed) = auth.renew(lease, rejection).await?
+            {
+                *lease = renewed;
+                continue;
+            }
             if !(200..300).contains(&resp.status) {
                 let code = match resp.status {
+                    _ if rejected.is_some_and(|(_, r)| r != Rejection::Final) => {
+                        ErrorCode::AuthRequired
+                    }
                     400 | 406 | 422 => ErrorCode::InvalidSql,
                     401 => ErrorCode::AuthRequired,
                     403 => ErrorCode::AccessDenied,
@@ -470,8 +505,10 @@ impl IcebergRestClient {
                     _ => ErrorCode::Transport,
                 };
                 let mut message = format!("Iceberg REST returned HTTP {}", resp.status);
-                if let Some(detail) = token
-                    .is_none()
+                if let Some((reason, _)) = rejected {
+                    message.push_str(&format!(" ({reason})"));
+                }
+                if let Some(detail) = (token.is_none() && signer.is_none())
                     .then(|| iceberg_error_detail(&resp.body))
                     .flatten()
                 {
@@ -503,8 +540,7 @@ impl IcebergRestClient {
     pub async fn get_config(&self) -> exn::Result<RestCatalogConfig, IoError> {
         let config = self.fetch_config().await?;
         if self.prefix.is_none() {
-            *self.discovered_prefix.lock().await =
-                Some(config.overrides.get("prefix").cloned().unwrap_or_default());
+            *self.discovered_prefix.lock().await = Some(advertised_prefix(&config));
         }
         Ok(config)
     }
@@ -518,7 +554,7 @@ impl IcebergRestClient {
                 prefix.clone()
             } else {
                 let prefix = match self.fetch_config().await {
-                    Ok(config) => config.overrides.get("prefix").cloned().unwrap_or_default(),
+                    Ok(config) => advertised_prefix(&config),
                     Err(err) if err.code == goose_ir::ErrorCode::TableNotFound => String::new(),
                     Err(err) => return Err(err),
                 };
@@ -529,10 +565,13 @@ impl IcebergRestClient {
         if prefix.is_empty() {
             Ok("/v1/namespaces".into())
         } else {
-            Ok(format!(
-                "/v1/{}/namespaces",
-                encode_uri_segment(prefix.as_bytes())
-            ))
+            let prefix = match self.auth.as_ref() {
+                // S3 Tables advertises a percent-encoded ARN, and Glue a path of two segments.
+                // Both route on the prefix as it is.
+                RestCatalogAuth::SigV4(_) => encode_uri(prefix.as_bytes(), b"-_.~/:%"),
+                _ => encode_uri_segment(prefix.as_bytes()),
+            };
+            Ok(format!("/v1/{prefix}/namespaces"))
         }
     }
 
@@ -659,8 +698,11 @@ impl IcebergRestClient {
         body: &[u8],
         delegate: bool,
     ) -> exn::Result<T, IoError> {
-        // Obtain the token first: a failed token request sends no change.
+        // Obtain the credential first: a failure to do so sends no change.
         self.resolve_bearer_token(None).await?;
+        if let RestCatalogAuth::SigV4(auth) = self.auth.as_ref() {
+            auth.lease().await?;
+        }
         let response = self
             .send("POST", path, Some(body), delegate)
             .await
@@ -910,6 +952,10 @@ impl IcebergRestClient {
             loaded.config,
         )?;
         let grants = match self.delegated_expiry {
+            // The session falls back to the AWS role of the caller.
+            Some(_) if grants.is_empty() && matches!(*self.auth, RestCatalogAuth::SigV4(_)) => {
+                grants
+            }
             Some(expiry) => grants.for_delegated_table(&prefix, expiry)?,
             None => grants,
         };
@@ -1012,11 +1058,23 @@ fn invalid_view(error: anyhow::Error) -> IoError {
     IoError::invalid_sql(format!("Invalid Iceberg view: {error:#}"))
 }
 
+/// The route prefix of a catalog. A default applies unless the catalog overrides it.
+fn advertised_prefix(config: &RestCatalogConfig) -> String {
+    let prefix = config.overrides.get("prefix");
+    let prefix = prefix.or_else(|| config.defaults.get("prefix"));
+    prefix.cloned().unwrap_or_default()
+}
+
 fn encode_uri_segment(bytes: &[u8]) -> String {
+    encode_uri(bytes, b"-_.~")
+}
+
+/// Percent-encodes everything but ASCII letters, digits and the `literal` bytes.
+fn encode_uri(bytes: &[u8], literal: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut result = String::with_capacity(bytes.len());
     for &byte in bytes {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+        if byte.is_ascii_alphanumeric() || literal.contains(&byte) {
             result.push(byte as char);
         } else {
             result.push('%');

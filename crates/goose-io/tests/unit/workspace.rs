@@ -1177,3 +1177,46 @@ fn toml_parse_error_reports_file_line_column_and_redacted_snippet() {
         err.message
     );
 }
+
+#[test]
+fn iceberg_rest_catalogs_accept_sigv4_with_aws_auth_only() {
+    let document = |auth: &str| {
+        format!(
+            r#"
+[auth.catalog]
+{auth}
+
+[catalogs.lake]
+type = "iceberg_rest"
+uri = "https://catalog.example/iceberg"
+auth = "catalog"
+sigv4_region = "us-east-1"
+sigv4_service = "glue"
+
+[profiles.west.catalogs.lake]
+sigv4_region = "us-west-2"
+"#
+        )
+    };
+    let role = "type = 'oidc_sts'\nrole_arn = 'arn'\nregion = 'us-east-1'";
+    let keys = "type = 's3'\naccess_key_id.literal = 'a'\nsecret_access_key.literal = 'b'";
+    for auth in ["type = 'aws_chain'", role, keys] {
+        let spec = parse_str(&document(auth), Toml).unwrap();
+        spec.validate(TrustedHost).unwrap();
+    }
+    let spec = parse_str(&document(role), Toml).unwrap();
+    spec.validate(RemoteUntrusted).unwrap();
+    assert_eq!(
+        parse_str(&to_string(&spec, Toml).unwrap(), Toml).unwrap(),
+        spec
+    );
+    let bearer = "type = 'bearer'\ntoken.literal = 'x'";
+    let error = parse_str(&document(bearer), Toml)
+        .unwrap()
+        .validate(TrustedHost)
+        .unwrap_err();
+    assert!(error.message.contains("SigV4 signing of catalog 'lake'"));
+    let invalid = document(role).replace("\"glue\"", "\"glue/x\"");
+    let error = parse_str(&invalid, Toml).unwrap().validate(TrustedHost);
+    assert!(error.unwrap_err().message.contains("sigv4_service"));
+}

@@ -19,6 +19,7 @@ mod host;
 #[cfg(feature = "credential-test-fixtures")]
 #[doc(hidden)]
 pub mod rotation_fixture;
+pub(crate) mod sigv4;
 pub(crate) mod transport;
 
 use reqsign_aws_v4::SharedConfig;

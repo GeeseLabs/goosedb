@@ -23,6 +23,7 @@ use goose_control::ControlError;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_io::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
+use goose_io::test_utils::aws_credentials::sigv4::SigV4Verifier;
 use goose_ir::ErrorCode;
 use serde_json::Value;
 use serde_json::json;
@@ -51,6 +52,11 @@ struct Lake {
 
 impl Lake {
     async fn start(vend: bool) -> Self {
+        Self::start_signed(vend, None).await
+    }
+
+    /// Starts a catalog that, with a `signer`, only serves requests signed by it.
+    async fn start_signed(vend: bool, signer: Option<SigV4Verifier>) -> Self {
         let objects = Arc::new(MockS3Server::new(HashMap::new()));
         let (addr, shutdown, _) = common::mock_s3::start(
             Arc::clone(&objects),
@@ -69,11 +75,15 @@ impl Lake {
                 "s3.path-style-access": "true",
             })
         });
-        let catalog = MockRestCatalog::new(TableStorage::S3 {
+        let storage = TableStorage::S3 {
             server: Arc::clone(&objects),
             bucket: BUCKET,
             credentials: credentials.into(),
-        });
+        };
+        let catalog = match signer {
+            Some(signer) => MockRestCatalog::signed(storage, signer),
+            None => MockRestCatalog::new(storage),
+        };
         let server = catalog.start().await;
         Self {
             catalog,
@@ -470,4 +480,70 @@ async fn rejected_and_unconfirmed_commits_are_sent_once() {
         assert_eq!(lake.data_files().len(), files + 1);
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tables_complete_their_lifecycle_in_catalogs_that_require_aws_signatures() {
+    let signer = |service: &str, key: &str, secret: &str, token: &str| SigV4Verifier {
+        access_key_id: key.into(),
+        secret_access_key: secret.into(),
+        session_token: Some(token.into()),
+        region: "eu-west-1".into(),
+        service: service.into(),
+    };
+    let catalog = |region: &str, service: &str, auth: &str| {
+        format!(
+            "warehouse=\"lake\"\nauth=\"{auth}\"\nsigv4_region=\"{region}\"\n\
+             sigv4_service=\"{service}\"\n"
+        )
+    };
+    let other = |name: &str| {
+        format!(
+            r#"
+[auth.{name}]
+type="s3"
+access_key_id.literal="signer-ak"
+secret_access_key.literal="signer-sk"
+session_token.literal="signer-token"
+region="us-east-1"
+"#
+        )
+    };
+
+    // The catalog vends storage credentials, which its signer has no access to.
+    let by = signer("glue", "signer-ak", "signer-sk", "signer-token");
+    let glue = Lake::start_signed(true, Some(by)).await;
+    let auth = other("signer");
+    let extra = catalog("eu-west-1", "glue", "signer") + &auth;
+    let client = Client::attach(&glue.server, &extra);
+    let state = Arc::clone(&glue.catalog);
+    let misdirected = catalog("us-east-1", "glue", "signer") + &auth;
+    let misdirected = Client::attach(&glue.server, &misdirected);
+    blocking(move || {
+        check_lifecycle(&client, &state);
+
+        let message = misdirected.fails("SHOW TABLES FROM lake.sales", ErrorCode::AccessDenied);
+        assert!(message.contains("SignatureDoesNotMatch"), "{message}");
+        let catalogs = format!("{:?}", client.ok("SHOW CATALOGS"));
+        for text in [message, catalogs] {
+            for secret in ["signer-", "AWS4-HMAC-SHA256", "Signature="] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+    })
+    .await;
+
+    // Without vended credentials the signer of the catalog also reads and writes its tables,
+    // whatever other credentials the workspace holds.
+    let by = signer("s3tables", ACCESS_KEY, SECRET_KEY, SESSION_TOKEN);
+    let tables = Lake::start_signed(false, Some(by)).await;
+    let extra = catalog("eu-west-1", "s3tables", "storage")
+        + &tables.storage_auth()
+        + &other("aaa")
+        + &other("zzz");
+    let client = Client::attach(&tables.server, &extra);
+    let state = Arc::clone(&tables.catalog);
+    blocking(move || check_lifecycle(&client, &state)).await;
+    let left = tables.objects.keys_with_prefix("warehouse/sales/orders");
+    assert!(left.is_empty(), "purged: {left:?}");
 }

@@ -60,7 +60,7 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 
 ## Outbound Catalog & S3 Delegation
 
-JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cluster, and anonymous callers cannot). Configure `auth.passthrough` on Iceberg REST mounts (direct JWT forward or RFC 8693 `token_exchange_uri`, delivering table-scoped vended credentials to workers) or `auth.oidc_sts` on S3 mounts. Exchanged credentials cache in memory bounded by caller token, mount config, and earliest expiration while enforcing SSRF checks ([Goosefile](../../reference/workspace-dsl.md)).
+JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cluster, and anonymous callers cannot). Configure `auth.passthrough` on Iceberg REST mounts (direct JWT forward or RFC 8693 `token_exchange_uri`, delivering table-scoped vended credentials to workers) or `auth.oidc_sts` on S3 mounts and AWS-signed Iceberg REST mounts. Exchanged credentials cache in memory bounded by caller token, mount config, and earliest expiration while enforcing SSRF checks ([Goosefile](../../reference/workspace-dsl.md)).
 
 ## Authorization, Quotas & Transport Guards
 

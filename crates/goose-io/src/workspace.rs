@@ -283,6 +283,14 @@ pub enum CatalogSpec {
         prefix: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         auth: Option<String>,
+        /// AWS region that signs requests. Defaults to the region in the endpoint's host name,
+        /// then to the region of `auth`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sigv4_region: Option<String>,
+        /// AWS service that signs requests, such as `s3tables` or `glue`. Defaults to the
+        /// service in the endpoint's host name, then to `execute-api`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sigv4_service: Option<String>,
         #[serde(default = "read_only_default")]
         read_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
