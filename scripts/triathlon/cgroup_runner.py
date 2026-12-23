@@ -246,137 +246,144 @@ def run_single_node_case(
     duckdb_wheel_dir: Path | None = None,
 ) -> tuple[RunMetrics, list[dict[str, Any]]]:
     """Execute one SQL case in a strict zero-swap Docker cgroup container."""
+    if engine not in ("goose", "duckdb"):
+        raise ValueError(f"Unsupported engine: {engine}")
+    if engine == "goose" and goose_bin is None:
+        raise ValueError("goose_bin is required for engine='goose'")
+
     run_id = uuid.uuid4().hex[:10]
     container_name = f"goose-tri-{engine}-{case[:12]}-{run_id}"
     case_scratch = scratch_root / f"{engine}_{case}_{run_id}"
     spill_dir = case_scratch / "spill"
-    case_scratch.mkdir(parents=True, exist_ok=True)
-    spill_dir.mkdir(parents=True, exist_ok=True)
-    wrapper_path = case_scratch / "wrap.sh"
-    wrapper_path.write_text(_CGROUP_WRAPPER_SH + "\n", encoding="utf-8")
-    wrapper_path.chmod(0o755)
-    sql_path = case_scratch / "query.sql"
-    sql_path.write_text(sql + "\n", encoding="utf-8")
-    metrics_host_path = case_scratch / "metrics.json"
     limit_bytes = mem_mib * 1024 * 1024
+    duck_mem_mib = max(32, int(mem_mib * 0.8))
 
-    mounts: list[tuple[str, str, str]] = [
-        (str(data_dir.resolve()), "/data", "ro"),
-        (str(case_scratch.resolve()), "/scratch", "rw"),
-    ]
-    if Path("/etc/ssl/certs").is_dir():
-        mounts.append(("/etc/ssl/certs", "/etc/ssl/certs", "ro"))
-    env: dict[str, str] = {"HOME": "/scratch"}
+    try:
+        case_scratch.mkdir(parents=True, exist_ok=True)
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        wrapper_path = case_scratch / "wrap.sh"
+        wrapper_path.write_text(_CGROUP_WRAPPER_SH + "\n", encoding="utf-8")
+        wrapper_path.chmod(0o755)
+        sql_path = case_scratch / "query.sql"
+        sql_path.write_text(sql + "\n", encoding="utf-8")
+        metrics_host_path = case_scratch / "metrics.json"
 
-    if engine == "goose":
-        if goose_bin is None:
-            raise ValueError("goose_bin is required for engine='goose'")
-        mounts.append((str(goose_bin.resolve()), "/usr/local/bin/goose", "ro"))
-        image = goose_image
-        args = [
-            "/scratch/wrap.sh",
-            "/scratch/metrics.json",
-            "/scratch/spill",
-            "/usr/local/bin/goose",
-            "--no-config",
-            "--no-workspace",
-            "--format",
-            "json",
-            "--threads",
-            str(cpus),
-            "--scratch-dir",
-            "/scratch/spill",
-            "-f",
-            "/scratch/query.sql",
+        mounts: list[tuple[str, str, str]] = [
+            (str(data_dir.resolve()), "/data", "ro"),
+            (str(case_scratch.resolve()), "/scratch", "rw"),
         ]
-    elif engine == "duckdb":
-        if duckdb_bin is not None:
-            mounts.append((str(duckdb_bin.resolve()), "/usr/local/bin/duckdb", "ro"))
+        if Path("/etc/ssl/certs").is_dir():
+            mounts.append(("/etc/ssl/certs", "/etc/ssl/certs", "ro"))
+        env: dict[str, str] = {"HOME": "/scratch"}
+
+        if engine == "goose":
+            assert goose_bin is not None
+            mounts.append((str(goose_bin.resolve()), "/usr/local/bin/goose", "ro"))
             image = goose_image
-            duck_sql = (
-                f"SET threads={cpus};\n"
-                f"SET temp_directory='/scratch/spill';\n"
-                f"SET memory_limit='{int(mem_mib * 0.8)}MB';\n"
-                f"{sql};\n"
-            )
-            sql_path.write_text(duck_sql, encoding="utf-8")
-            duck_sh = case_scratch / "run_duck.sh"
-            duck_sh.write_text(
-                "#!/bin/sh\nexec /usr/local/bin/duckdb -bail -json :memory: < /scratch/query.sql\n",
-                encoding="utf-8",
-            )
-            duck_sh.chmod(0o755)
             args = [
                 "/scratch/wrap.sh",
                 "/scratch/metrics.json",
                 "/scratch/spill",
-                "/scratch/run_duck.sh",
+                "/usr/local/bin/goose",
+                "--no-config",
+                "--no-workspace",
+                "--format",
+                "json",
+                "--threads",
+                str(cpus),
+                "--scratch-dir",
+                "/scratch/spill",
+                "-f",
+                "/scratch/query.sql",
             ]
         else:
-            # Run via Python duckdb module mounted from host site-packages or preinstalled image.
-            runner_py = case_scratch / "run_duckdb.py"
-            runner_py.write_text(
-                "import json, sys, duckdb\n"
-                f"con = duckdb.connect(':memory:', config={{'threads': {cpus}, 'temp_directory': '/scratch/spill', 'memory_limit': '{int(mem_mib * 0.8)}MB'}})\n"
-                "sql = open('/scratch/query.sql', encoding='utf-8').read()\n"
-                "cur = con.execute(sql)\n"
-                "cols = [d[0] for d in cur.description]\n"
-                "rows = [dict(zip(cols, r)) for r in cur.fetchall()]\n"
-                "print(json.dumps(rows))\n",
-                encoding="utf-8",
-            )
-            if duckdb_wheel_dir is not None:
-                mounts.append((str(duckdb_wheel_dir.resolve()), "/pydeps", "ro"))
-                env["PYTHONPATH"] = "/pydeps"
-            image = duckdb_image
-            args = [
-                "/scratch/wrap.sh",
-                "/scratch/metrics.json",
-                "/scratch/spill",
-                "python3",
-                "/scratch/run_duckdb.py",
-            ]
-    else:
-        raise ValueError(f"Unsupported engine: {engine}")
+            if duckdb_bin is not None:
+                mounts.append((str(duckdb_bin.resolve()), "/usr/local/bin/duckdb", "ro"))
+                image = goose_image
+                duck_sql = (
+                    f"SET threads={cpus};\n"
+                    f"SET temp_directory='/scratch/spill';\n"
+                    f"SET memory_limit='{duck_mem_mib}MiB';\n"
+                    f"{sql};\n"
+                )
+                sql_path.write_text(duck_sql, encoding="utf-8")
+                duck_sh = case_scratch / "run_duck.sh"
+                duck_sh.write_text(
+                    "#!/bin/sh\nexec /usr/local/bin/duckdb -bail -json :memory: < /scratch/query.sql\n",
+                    encoding="utf-8",
+                )
+                duck_sh.chmod(0o755)
+                args = [
+                    "/scratch/wrap.sh",
+                    "/scratch/metrics.json",
+                    "/scratch/spill",
+                    "/scratch/run_duck.sh",
+                ]
+            else:
+                # Run via Python duckdb module mounted from host site-packages or preinstalled image.
+                runner_py = case_scratch / "run_duckdb.py"
+                runner_py.write_text(
+                    "import json, sys, duckdb\n"
+                    f"con = duckdb.connect(':memory:', config={{'threads': {cpus}, 'temp_directory': '/scratch/spill', 'memory_limit': '{duck_mem_mib}MiB'}})\n"
+                    "sql = open('/scratch/query.sql', encoding='utf-8').read()\n"
+                    "cur = con.execute(sql)\n"
+                    "cols = [d[0] for d in cur.description]\n"
+                    "rows = [dict(zip(cols, r)) for r in cur.fetchall()]\n"
+                    "print(json.dumps(rows))\n",
+                    encoding="utf-8",
+                )
+                if duckdb_wheel_dir is not None:
+                    mounts.append((str(duckdb_wheel_dir.resolve()), "/pydeps", "ro"))
+                    env["PYTHONPATH"] = "/pydeps"
+                image = duckdb_image
+                args = [
+                    "/scratch/wrap.sh",
+                    "/scratch/metrics.json",
+                    "/scratch/spill",
+                    "python3",
+                    "/scratch/run_duckdb.py",
+                ]
 
-    cmd = build_zero_swap_docker_cmd(
-        name=container_name,
-        image=image,
-        mem_mib=mem_mib,
-        cpus=cpus,
-        mounts=mounts,
-        env=env,
-        args=args,
-    )
-
-    t0 = time.monotonic()
-    timed_out = False
-    stdout = ""
-    stderr = ""
-    rc = -1
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_secs,
-            check=False,
+        cmd = build_zero_swap_docker_cmd(
+            name=container_name,
+            image=image,
+            mem_mib=mem_mib,
+            cpus=cpus,
+            mounts=mounts,
+            env=env,
+            args=args,
         )
-        rc = proc.returncode
-        stdout = proc.stdout
-        stderr = proc.stderr
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        stdout = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        stderr = (exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        subprocess.run(["docker", "kill", container_name], capture_output=True, check=False)
-    finally:
-        wall_secs = time.monotonic() - t0
-        oom_killed = _inspect_oom_killed(container_name)
-        _rm_container(container_name)
 
-    peak_bytes, peak_anon_bytes, cgroup_oom_events, peak_spill = _read_cgroup_sidecar(metrics_host_path)
-    peak_spill = max(peak_spill, _dir_size_bytes(spill_dir))
+        t0 = time.monotonic()
+        timed_out = False
+        stdout = ""
+        stderr = ""
+        rc = -1
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_secs,
+                check=False,
+            )
+            rc = proc.returncode
+            stdout = proc.stdout
+            stderr = proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            stdout = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = (exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            subprocess.run(["docker", "kill", container_name], capture_output=True, check=False)
+        finally:
+            wall_secs = time.monotonic() - t0
+            oom_killed = _inspect_oom_killed(container_name)
+            _rm_container(container_name)
+
+        peak_bytes, peak_anon_bytes, cgroup_oom_events, peak_spill = _read_cgroup_sidecar(metrics_host_path)
+        peak_spill = max(peak_spill, _dir_size_bytes(spill_dir))
+    finally:
+        shutil.rmtree(case_scratch, ignore_errors=True)
 
     # If the kernel OOM-killed the container before wrap.sh could write metrics.json,
     # peak usage reached the cgroup ceiling.
@@ -404,7 +411,6 @@ def run_single_node_case(
             status = "failed"
             verification = f"failed to parse JSON output: {exc}"
 
-    shutil.rmtree(case_scratch, ignore_errors=True)
     stderr_lines = stderr.strip().splitlines()
     stderr_tail = "\n".join(stderr_lines[-20:])
 
@@ -514,13 +520,8 @@ def run_distributed_sigkill_case(
     network = f"goose-tri-net-{run_id}"
     case_scratch = scratch_root / f"dist_{run_id}"
     coord_scratch = case_scratch / "coord"
-    coord_scratch.mkdir(parents=True, exist_ok=True)
     cluster_token_path = case_scratch / "cluster.token"
-    cluster_token_path.write_text(uuid.uuid4().hex + uuid.uuid4().hex + "\n", encoding="ascii")
-    cluster_token_path.chmod(0o600)
     worker_scratches = [case_scratch / f"w{i}" for i in range(1, num_workers + 1)]
-    for ws in worker_scratches:
-        ws.mkdir(parents=True, exist_ok=True)
 
     coord_name = f"goose-tri-coord-{run_id}"
     worker_names = [f"goose-tri-w{i}-{run_id}" for i in range(1, num_workers + 1)]
@@ -528,7 +529,6 @@ def run_distributed_sigkill_case(
     limit_bytes = mem_mib * 1024 * 1024
     victim = worker_names[0]
 
-    subprocess.run(["docker", "network", "create", network], capture_output=True, check=True)
     t0 = time.monotonic()
     killed_mid_query = False
     kill_elapsed = 0.0
@@ -542,6 +542,12 @@ def run_distributed_sigkill_case(
     rc = 1
 
     try:
+        coord_scratch.mkdir(parents=True, exist_ok=True)
+        cluster_token_path.write_text(uuid.uuid4().hex + uuid.uuid4().hex + "\n", encoding="ascii")
+        cluster_token_path.chmod(0o600)
+        for ws in worker_scratches:
+            ws.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["docker", "network", "create", network], capture_output=True, check=True)
         ssl_mounts = [("/etc/ssl/certs", "/etc/ssl/certs", "ro")] if Path("/etc/ssl/certs").is_dir() else []
         # 1. Start coordinator container (strict zero-swap).
         coord_cmd = build_zero_swap_docker_cmd(
@@ -826,27 +832,30 @@ def run_concurrent_multi_query_case(
     timeout_secs: int,
     goose_bin: Path | None = None,
     goose_image: str = "ubuntu:24.04",
+    duckdb_image: str = "python:3.12-slim",
     duckdb_bin: Path | None = None,
+    duckdb_wheel_dir: Path | None = None,
 ) -> tuple[RunMetrics, dict[str, list[dict[str, Any]]]]:
     """Run 4 independent varlen HashAgg/HashJoin queries concurrently in one zero-swap cgroup.
 
     Verifies that concurrent multi-query memory contention spills cleanly without OOMKill,
     livelock, or wrong results.
     """
+    if engine not in ("goose", "duckdb"):
+        raise ValueError(f"Unsupported engine: {engine}")
+    if engine == "goose" and goose_bin is None:
+        raise ValueError("goose_bin is required for engine='goose'")
+
     run_id = uuid.uuid4().hex[:8]
     limit_bytes = mem_mib * 1024 * 1024
     case_scratch = scratch_root / f"conc_{engine}_{run_id}"
     spill_dir = case_scratch / "spill"
-    case_scratch.mkdir(parents=True, exist_ok=True)
-    spill_dir.mkdir(parents=True, exist_ok=True)
     combined_sql = "\n\n".join(f"-- [{qid}]\n{sql}" for qid, _, sql in queries)
 
     if engine == "goose":
-        if goose_bin is None:
-            raise ValueError("goose_bin is required for engine='goose'")
+        assert goose_bin is not None
         network = f"goose-tri-conc-{run_id}"
         cname = f"goose-tri-serve-{run_id}"
-        subprocess.run(["docker", "network", "create", network], capture_output=True, check=True)
         t0 = time.monotonic()
         per_query_rows: dict[str, list[dict[str, Any]]] = {}
         per_query_status: dict[str, dict[str, Any]] = {}
@@ -862,6 +871,9 @@ def run_concurrent_multi_query_case(
         stop_poll = False
 
         try:
+            case_scratch.mkdir(parents=True, exist_ok=True)
+            spill_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["docker", "network", "create", network], capture_output=True, check=True)
             serve_cmd = build_zero_swap_docker_cmd(
                 name=cname,
                 image=goose_image,
@@ -1052,62 +1064,129 @@ def run_concurrent_multi_query_case(
         )
         return metrics, per_query_rows
 
-    if engine == "duckdb":
-        if duckdb_bin is None:
-            raise ValueError("duckdb_bin is required for concurrent DuckDB pressure test")
-        cname = f"goose-tri-duck-conc-{run_id}"
+    # engine == "duckdb"
+    cname = f"goose-tri-duck-conc-{run_id}"
+    shared_mem_mib = max(32, int(mem_mib * 0.8))
+    use_shared_python = duckdb_wheel_dir is not None or duckdb_bin is None
+    duck_mode = "shared_pool_python" if use_shared_python else "split_cli_processes"
+
+    per_query_rows = {}
+    per_query_status = {}
+    stderr_parts: list[str] = []
+    peak_bytes = 0
+    peak_anon_bytes = 0
+    oom_events = 0
+    peak_spill = 0
+    wall_secs = 0.0
+    timed_out = False
+    oom_killed = False
+    rc = -1
+    stderr = ""
+
+    try:
+        case_scratch.mkdir(parents=True, exist_ok=True)
+        spill_dir.mkdir(parents=True, exist_ok=True)
         wrapper_path = case_scratch / "wrap.sh"
         wrapper_path.write_text(_CGROUP_WRAPPER_SH + "\n", encoding="utf-8")
         wrapper_path.chmod(0o755)
         metrics_host_path = case_scratch / "metrics.json"
-        # Share the single zero-swap cgroup fairly across concurrent DuckDB CLI processes
-        # (80% of container memory divided evenly across the N concurrent queries).
-        per_q_mem_mb = max(32, int(mem_mib * 0.8 / max(1, len(queries))))
-        launch_lines = ["#!/bin/sh", "set -u", "PIDS=''"]
-        for idx, (qid, _, qsql) in enumerate(queries):
-            q_spill = spill_dir / f"q{idx}"
-            q_spill.mkdir(parents=True, exist_ok=True)
-            q_file = case_scratch / f"q{idx}.sql"
-            q_file.write_text(
-                f"SET threads={max(1, cpus // 2)};\n"
-                f"SET temp_directory='/scratch/spill/q{idx}';\n"
-                f"SET memory_limit='{per_q_mem_mb}MB';\n"
-                f"{qsql};\n",
+
+        mounts = [
+            (str(data_dir.resolve()), "/data", "ro"),
+            (str(case_scratch.resolve()), "/scratch", "rw"),
+        ]
+        env = {"HOME": "/scratch"}
+
+        if use_shared_python:
+            # Single-process DuckDB with N concurrent cursor connections sharing one
+            # 80%-of-container MiB memory pool (apples-to-apples with single-process goose serve).
+            queries_spec = [{"qid": qid, "sql": qsql} for qid, _, qsql in queries]
+            (case_scratch / "queries.json").write_text(
+                json.dumps(queries_spec), encoding="utf-8"
+            )
+            runner_py = case_scratch / "run_conc_duckdb.py"
+            runner_py.write_text(
+                "import concurrent.futures, json, pathlib, time, duckdb\n"
+                "specs = json.loads(pathlib.Path('/scratch/queries.json').read_text(encoding='utf-8'))\n"
+                f"con = duckdb.connect(':memory:', config={{'threads': {cpus}, 'temp_directory': '/scratch/spill', 'memory_limit': '{shared_mem_mib}MiB'}})\n"
+                "def run_one(spec):\n"
+                "    qid = spec['qid']\n"
+                "    t0 = time.monotonic()\n"
+                "    cur = con.cursor()\n"
+                "    try:\n"
+                "        res = cur.execute(spec['sql'])\n"
+                "        cols = [d[0] for d in res.description]\n"
+                "        rows = [dict(zip(cols, r)) for r in res.fetchall()]\n"
+                "        pathlib.Path(f'/scratch/out_{qid}.json').write_text(json.dumps(rows), encoding='utf-8')\n"
+                "        pathlib.Path(f'/scratch/rc_{qid}.txt').write_text('0', encoding='utf-8')\n"
+                "        pathlib.Path(f'/scratch/wall_{qid}.txt').write_text(f'{time.monotonic() - t0:.3f}', encoding='utf-8')\n"
+                "    except Exception as exc:\n"
+                "        pathlib.Path(f'/scratch/err_{qid}.log').write_text(str(exc), encoding='utf-8')\n"
+                "        pathlib.Path(f'/scratch/rc_{qid}.txt').write_text('1', encoding='utf-8')\n"
+                "        pathlib.Path(f'/scratch/wall_{qid}.txt').write_text(f'{time.monotonic() - t0:.3f}', encoding='utf-8')\n"
+                "    finally:\n"
+                "        cur.close()\n"
+                "with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as pool:\n"
+                "    list(pool.map(run_one, specs))\n"
+                "con.close()\n",
                 encoding="utf-8",
             )
-            launch_lines.append(
-                f"(/usr/local/bin/duckdb -bail -json :memory: < /scratch/q{idx}.sql "
-                f"> /scratch/out_{qid}.json 2> /scratch/err_{qid}.log; echo $? > /scratch/rc_{qid}.txt) &"
-            )
-            launch_lines.append("PIDS=\"$PIDS $!\"")
-        launch_lines.append("for p in $PIDS; do wait \"$p\"; done")
-        launch_lines.append("exit 0")
-        runner_sh = case_scratch / "run_conc_duck.sh"
-        runner_sh.write_text("\n".join(launch_lines) + "\n", encoding="utf-8")
-        runner_sh.chmod(0o755)
-
-        cmd = build_zero_swap_docker_cmd(
-            name=cname,
-            image=goose_image,
-            mem_mib=mem_mib,
-            cpus=cpus,
-            mounts=[
-                (str(data_dir.resolve()), "/data", "ro"),
-                (str(case_scratch.resolve()), "/scratch", "rw"),
-                (str(duckdb_bin.resolve()), "/usr/local/bin/duckdb", "ro"),
-            ],
-            env={"HOME": "/scratch"},
-            args=[
+            if duckdb_wheel_dir is not None:
+                mounts.append((str(duckdb_wheel_dir.resolve()), "/pydeps", "ro"))
+                env["PYTHONPATH"] = "/pydeps"
+            image = duckdb_image
+            args = [
+                "/scratch/wrap.sh",
+                "/scratch/metrics.json",
+                "/scratch/spill",
+                "python3",
+                "/scratch/run_conc_duckdb.py",
+            ]
+        else:
+            assert duckdb_bin is not None
+            mounts.append((str(duckdb_bin.resolve()), "/usr/local/bin/duckdb", "ro"))
+            image = goose_image
+            # Fallback when only standalone CLI binary is provided: divide 80% MiB evenly.
+            per_q_mem_mib = max(32, int(mem_mib * 0.8 / max(1, len(queries))))
+            launch_lines = ["#!/bin/sh", "set -u", "PIDS=''"]
+            for idx, (qid, _, qsql) in enumerate(queries):
+                q_spill = spill_dir / f"q{idx}"
+                q_spill.mkdir(parents=True, exist_ok=True)
+                q_file = case_scratch / f"q{idx}.sql"
+                q_file.write_text(
+                    f"SET threads={max(1, cpus // 2)};\n"
+                    f"SET temp_directory='/scratch/spill/q{idx}';\n"
+                    f"SET memory_limit='{per_q_mem_mib}MiB';\n"
+                    f"{qsql};\n",
+                    encoding="utf-8",
+                )
+                launch_lines.append(
+                    f"(/usr/local/bin/duckdb -bail -json :memory: < /scratch/q{idx}.sql "
+                    f"> /scratch/out_{qid}.json 2> /scratch/err_{qid}.log; echo $? > /scratch/rc_{qid}.txt) &"
+                )
+                launch_lines.append("PIDS=\"$PIDS $!\"")
+            launch_lines.append("for p in $PIDS; do wait \"$p\"; done")
+            launch_lines.append("exit 0")
+            runner_sh = case_scratch / "run_conc_duck.sh"
+            runner_sh.write_text("\n".join(launch_lines) + "\n", encoding="utf-8")
+            runner_sh.chmod(0o755)
+            args = [
                 "/scratch/wrap.sh",
                 "/scratch/metrics.json",
                 "/scratch/spill",
                 "/scratch/run_conc_duck.sh",
-            ],
+            ]
+
+        cmd = build_zero_swap_docker_cmd(
+            name=cname,
+            image=image,
+            mem_mib=mem_mib,
+            cpus=cpus,
+            mounts=mounts,
+            env=env,
+            args=args,
         )
         t0 = time.monotonic()
-        timed_out = False
-        rc = -1
-        stderr = ""
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_secs, check=False)
             rc = proc.returncode
@@ -1122,66 +1201,70 @@ def run_concurrent_multi_query_case(
             _rm_container(cname)
 
         peak_bytes, peak_anon_bytes, oom_events, peak_spill = _read_cgroup_sidecar(metrics_host_path)
-        per_query_rows = {}
-        per_query_status = {}
-        stderr_parts: list[str] = []
         for qid, _, _ in queries:
             rc_file = case_scratch / f"rc_{qid}.txt"
             err_file = case_scratch / f"err_{qid}.log"
             out_file = case_scratch / f"out_{qid}.json"
+            wall_file = case_scratch / f"wall_{qid}.txt"
             qrc = int(rc_file.read_text().strip()) if rc_file.is_file() and rc_file.read_text().strip().isdigit() else -1
             qerr = err_file.read_text(encoding="utf-8", errors="replace").strip() if err_file.is_file() else ""
+            qwall = float(wall_file.read_text().strip()) if wall_file.is_file() else None
             if qerr:
                 stderr_parts.append(f"[{qid}] {qerr[-300:]}")
             if qrc == 0 and out_file.is_file():
                 try:
                     per_query_rows[qid] = [_normalize_row(r) for r in _parse_json_rows(out_file.read_text(encoding="utf-8"))]
-                    per_query_status[qid] = {"status": "passed", "rc": qrc, "error": None}
+                    entry: dict[str, Any] = {"status": "passed", "rc": qrc, "error": None}
+                    if qwall is not None:
+                        entry["wall_secs"] = qwall
+                    per_query_status[qid] = entry
                 except Exception as exc:
                     per_query_rows[qid] = []
                     per_query_status[qid] = {"status": "failed", "rc": qrc, "error": str(exc)}
             else:
                 per_query_rows[qid] = []
                 first_err = next((ln.strip() for ln in qerr.splitlines() if ln.strip()), f"rc={qrc}")
-                per_query_status[qid] = {"status": "oom_killed" if qrc == 137 else "failed", "rc": qrc, "error": first_err[:200]}
-
-        if oom_killed or rc == 137 or oom_events > 0 or any(v["rc"] == 137 for v in per_query_status.values()):
-            oom_killed = True
-            if peak_bytes == 0:
-                peak_bytes = limit_bytes
-        failed_qs = [f"{k}({v['status']}: {v['error']})" for k, v in per_query_status.items() if v["status"] != "passed"]
-        if timed_out:
-            status = "timeout"
-            verification = f"timed out after {timeout_secs}s"
-        elif oom_killed:
-            status = "oom_killed"
-            verification = f"OOMKilled under {len(queries)} concurrent queries (oom_events={oom_events}): {', '.join(failed_qs)}"
-        elif failed_qs:
-            status = "failed"
-            verification = f"concurrent query failures: {', '.join(failed_qs)}"
-        else:
-            status = "passed"
-            verification = f"{len(queries)}/{len(queries)} concurrent queries succeeded"
-
+                entry = {"status": "oom_killed" if qrc == 137 else "failed", "rc": qrc, "error": first_err[:200]}
+                if qwall is not None:
+                    entry["wall_secs"] = qwall
+                per_query_status[qid] = entry
+    finally:
         shutil.rmtree(case_scratch, ignore_errors=True)
-        metrics = RunMetrics(
-            engine="duckdb",
-            case=case,
-            status=status,
-            exit_code=rc if not failed_qs else (137 if oom_killed else 1),
-            oom_killed=oom_killed,
-            cgroup_oom_events=oom_events,
-            cgroup_limit_bytes=limit_bytes,
-            peak_rss_bytes=peak_bytes,
-            peak_rss_ratio=round(peak_bytes / limit_bytes, 4) if limit_bytes else 0.0,
-            peak_anon_bytes=peak_anon_bytes,
-            spill_bytes=peak_spill,
-            wall_secs=round(wall_secs, 3),
-            verification=verification,
-            sql=combined_sql,
-            stderr_tail="\n".join(stderr_parts[-10:]) or stderr.strip()[-500:],
-            extra={"per_query": per_query_status},
-        )
-        return metrics, per_query_rows
 
-    raise ValueError(f"Unsupported engine: {engine}")
+    if oom_killed or rc == 137 or oom_events > 0 or any(v["rc"] == 137 for v in per_query_status.values()):
+        oom_killed = True
+        if peak_bytes == 0:
+            peak_bytes = limit_bytes
+    failed_qs = [f"{k}({v['status']}: {v['error']})" for k, v in per_query_status.items() if v["status"] != "passed"]
+    if timed_out:
+        status = "timeout"
+        verification = f"timed out after {timeout_secs}s"
+    elif oom_killed:
+        status = "oom_killed"
+        verification = f"OOMKilled under {len(queries)} concurrent queries (oom_events={oom_events}): {', '.join(failed_qs)}"
+    elif failed_qs:
+        status = "failed"
+        verification = f"concurrent query failures: {', '.join(failed_qs)}"
+    else:
+        status = "passed"
+        verification = f"{len(queries)}/{len(queries)} concurrent queries succeeded"
+
+    metrics = RunMetrics(
+        engine="duckdb",
+        case=case,
+        status=status,
+        exit_code=rc if not failed_qs else (137 if oom_killed else 1),
+        oom_killed=oom_killed,
+        cgroup_oom_events=oom_events,
+        cgroup_limit_bytes=limit_bytes,
+        peak_rss_bytes=peak_bytes,
+        peak_rss_ratio=round(peak_bytes / limit_bytes, 4) if limit_bytes else 0.0,
+        peak_anon_bytes=peak_anon_bytes,
+        spill_bytes=peak_spill,
+        wall_secs=round(wall_secs, 3),
+        verification=verification,
+        sql=combined_sql,
+        stderr_tail="\n".join(stderr_parts[-10:]) or stderr.strip()[-500:],
+        extra={"mode": duck_mode, "per_query": per_query_status},
+    )
+    return metrics, per_query_rows

@@ -81,7 +81,6 @@ def _resolve_goose_bin(explicit: str | None) -> Path:
     candidates.extend(
         [
             repo_root / "target" / "release" / "goose",
-            Path("/home/leiysky/tmp/e0/goosedb/target/release/goose"),
             repo_root / "target" / "debug" / "goose",
         ]
     )
@@ -377,7 +376,9 @@ def main(argv: list[str] | None = None) -> int:
                         timeout_secs=args.timeout_secs,
                         goose_bin=goose_bin,
                         goose_image=args.goose_image,
+                        duckdb_image=args.duckdb_image,
                         duckdb_bin=Path(args.duckdb_bin) if args.duckdb_bin else None,
+                        duckdb_wheel_dir=Path(args.duckdb_wheel_dir) if args.duckdb_wheel_dir else None,
                     )
                     if metrics.status == "passed":
                         bad_reasons: list[str] = []
