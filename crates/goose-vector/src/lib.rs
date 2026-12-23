@@ -64,6 +64,10 @@ pub use spill_workspace::WaiterEntry;
 pub use spill_workspace::check_trace;
 #[cfg(feature = "test-utils")]
 pub use spill_workspace::check_trace_quiescent;
+#[cfg(feature = "test-utils")]
+pub use spill_workspace::export_trace_jsonl;
+#[cfg(feature = "test-utils")]
+pub use spill_workspace::export_trace_jsonl_with_data_pool_brackets;
 pub mod batch;
 pub mod bitmap;
 pub mod buffer;
