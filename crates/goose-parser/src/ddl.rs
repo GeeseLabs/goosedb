@@ -245,3 +245,50 @@ pub struct ParsedCreate {
     pub or_replace: bool,
     pub if_not_exists: bool,
 }
+
+/// One `ALTER TABLE` statement. Each statement carries a single change.
+#[derive(Debug)]
+pub struct ParsedAlterTable {
+    pub table: super::ast::ObjectName,
+    pub action: AlterAction,
+}
+
+#[derive(Debug)]
+pub enum AlterAction {
+    AddColumn {
+        column: ColumnDef,
+        comment: Option<String>,
+        if_not_exists: bool,
+    },
+    DropColumn {
+        name: Ident,
+        if_exists: bool,
+    },
+    RenameColumn {
+        name: Ident,
+        new_name: Ident,
+    },
+    AlterColumn {
+        name: Ident,
+        change: ColumnAction,
+    },
+    SetProperties(Vec<SqlOption>),
+    UnsetProperties {
+        keys: Vec<(String, SourceSpan)>,
+        if_exists: bool,
+    },
+    AddPartitionField {
+        field: PartitionExpr,
+        name: Option<Ident>,
+    },
+    DropPartitionField(Ident),
+    RenameTable(super::ast::ObjectName),
+}
+
+#[derive(Debug)]
+pub enum ColumnAction {
+    Type(super::ast::DataType),
+    DropNotNull,
+    SetNotNull(SourceSpan),
+    Comment(String),
+}

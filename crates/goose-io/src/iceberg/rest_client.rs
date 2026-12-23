@@ -337,6 +337,12 @@ impl IcebergRestClient {
         &self.base_url
     }
 
+    /// Whether this client signs requests for Amazon S3 Tables. That catalog assigns every
+    /// table location itself, does not stage creations, and drops a table only with its data.
+    pub fn is_s3_tables(&self) -> bool {
+        matches!(self.auth.as_ref(), RestCatalogAuth::SigV4(auth) if auth.service == "s3tables")
+    }
+
     pub(crate) async fn resolve_bearer_token(
         &self,
         failed_token: Option<&str>,
@@ -590,7 +596,11 @@ impl IcebergRestClient {
                 return Ok(result);
             };
             // A page may be empty. Only the token controls continuation.
-            request = format!("{path}?pageToken={}", encode_uri_segment(token.as_bytes()));
+            let separator = if path.contains('?') { '&' } else { '?' };
+            request = format!(
+                "{path}{separator}pageToken={}",
+                encode_uri_segment(token.as_bytes())
+            );
             if !seen.insert(token) {
                 exn::bail!(IoError::data_corruption(
                     "Iceberg REST repeated a page token"
@@ -602,6 +612,20 @@ impl IcebergRestClient {
     pub async fn list_namespaces(&self) -> exn::Result<Vec<Vec<String>>, IoError> {
         self.list_pages(
             &self.namespaces_path().await?,
+            |page: ListNamespacesResponse| page.namespaces,
+        )
+        .await
+    }
+
+    /// Lists the namespaces directly below `parent`.
+    pub async fn list_child_namespaces(
+        &self,
+        parent: &str,
+    ) -> exn::Result<Vec<Vec<String>>, IoError> {
+        let path = self.namespaces_path().await?;
+        let parent = encode_uri_segment(parent.as_bytes());
+        self.list_pages(
+            &format!("{path}?parent={parent}"),
             |page: ListNamespacesResponse| page.namespaces,
         )
         .await

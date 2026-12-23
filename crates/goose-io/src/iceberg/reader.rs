@@ -939,6 +939,7 @@ impl IcebergTableSource {
                     .fields
                     .push(goose_ir::Field::new(name, DataType::Int64, true));
                 ice_fields.push(IcebergField {
+                    doc: None,
                     id,
                     name: name.into(),
                     required: false,

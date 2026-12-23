@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod catalog_ddl;
 mod sql_views;
 mod workspace;
 use std::collections::BTreeMap;
@@ -21,6 +22,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
+pub(crate) use catalog_ddl::finish_created_table;
+pub use catalog_ddl::settle_created_table;
 use goose_io::IcebergTableSource;
 use goose_io::IoError;
 use goose_io::child_uri;

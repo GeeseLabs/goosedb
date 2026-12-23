@@ -230,12 +230,7 @@ impl EtlOptionBuilder {
                         .with_span(part.span)
                 );
             }
-            let partition_field_name = match transform {
-                PartitionTransform::Identity => name.clone(),
-                PartitionTransform::Bucket(n) => format!("{name}_bucket_{n}"),
-                PartitionTransform::Truncate(n) => format!("{name}_trunc_{n}"),
-                _ => format!("{name}_{transform}"),
-            };
+            let partition_field_name = transform.default_field_name(name);
             if transform != PartitionTransform::Identity
                 && schema
                     .fields
@@ -273,7 +268,7 @@ impl EtlOptionBuilder {
     }
 }
 
-fn is_null(value: &OptionValue) -> bool {
+pub(super) fn is_null(value: &OptionValue) -> bool {
     matches!(value, OptionValue::Scalar(OptionAtom::Identifier(id))
         if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("null"))
 }

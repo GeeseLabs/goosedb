@@ -321,10 +321,12 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
     // Current evolved Iceberg v3 schema (with an unrelated nested field in an older unused schema
     // to verify complex JSON types in historical schemas never break metadata parsing!).
     let old_unused_schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_type: "struct".into(),
         schema_id: 0,
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -333,6 +335,7 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 99,
                 name: "nested_meta".into(),
                 required: false,
@@ -346,10 +349,12 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
         ],
     };
     let cur_schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_type: "struct".into(),
         schema_id: 1,
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -358,6 +363,7 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 2,
                 name: "label".into(),
                 required: false,
@@ -366,6 +372,7 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 4,
                 name: "score".into(),
                 required: false,
@@ -374,6 +381,7 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 5,
                 name: "tier".into(),
                 required: true,
@@ -382,6 +390,7 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 6,
                 name: "region".into(),
                 required: false,
@@ -726,10 +735,12 @@ fn reader_handles_equality_deletes_and_pos_deletes_with_extra_columns() {
     let pos_uri = child_uri(&table_uri, pos_rel);
 
     let ice_schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_type: "struct".into(),
         schema_id: 0,
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -738,6 +749,7 @@ fn reader_handles_equality_deletes_and_pos_deletes_with_extra_columns() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 2,
                 name: "tag".into(),
                 required: false,
@@ -1641,10 +1653,12 @@ fn equality_delete_decoding_respects_container_memory_limit() {
     let eq_uri = child_uri(&table_uri, eq_rel);
 
     let ice_schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_type: "struct".into(),
         schema_id: 0,
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -1653,6 +1667,7 @@ fn equality_delete_decoding_respects_container_memory_limit() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 2,
                 name: "payload".into(),
                 required: true,
@@ -1872,6 +1887,7 @@ fn id_less_partially_idd_and_explicit_empty_name_mapping_follow_iceberg_spec() {
         let ice_fields: Vec<IcebergField> =
             serde_json::from_value(iceberg_fields_json.clone()).unwrap();
         let ice_schema = IcebergSchema {
+            identifier_field_ids: Vec::new(),
             schema_type: "struct".into(),
             schema_id: 0,
             fields: ice_fields,
@@ -2133,10 +2149,12 @@ fn adapted_iceberg_morsel_streams_incrementally_via_cursor() {
 
     // Evolved table schema adds a nullable `tag` column -> forces `IcebergAdaptedMorsel`.
     let ice_schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_type: "struct".into(),
         schema_id: 0,
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -2145,6 +2163,7 @@ fn adapted_iceberg_morsel_streams_incrementally_via_cursor() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 2,
                 name: "tag".into(),
                 required: false,
@@ -2454,9 +2473,11 @@ fn manifest_entry_count_overflow_does_not_bypass_truncation_check() {
     std::fs::create_dir_all(&meta_dir).unwrap();
     let base = dir.to_string_lossy().to_string();
     let ice_schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_type: "struct".into(),
         schema_id: 0,
         fields: vec![IcebergField {
+            doc: None,
             id: 1,
             name: "id".into(),
             required: false,
@@ -2571,10 +2592,12 @@ fn rewrite_manifests_preserves_existing_null_origin_and_dropped_decimal_partitio
     let file_size = std::fs::metadata(&data_file_path).unwrap().len() as i64;
 
     let schema0 = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_type: "struct".into(),
         schema_id: 0,
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -2583,6 +2606,7 @@ fn rewrite_manifests_preserves_existing_null_origin_and_dropped_decimal_partitio
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 2,
                 name: "price".into(),
                 required: false,
@@ -2866,10 +2890,12 @@ fn equality_delete_filters_unprojected_key_with_extra_delete_file_columns() {
     let eq_uri = child_uri(&table_uri, eq_rel);
 
     let ice_schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_type: "struct".into(),
         schema_id: 0,
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -2878,6 +2904,7 @@ fn equality_delete_filters_unprojected_key_with_extra_delete_file_columns() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 2,
                 name: "secret_key".into(),
                 required: true,
@@ -2886,6 +2913,7 @@ fn equality_delete_filters_unprojected_key_with_extra_delete_file_columns() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 3,
                 name: "payload".into(),
                 required: true,
@@ -3105,10 +3133,12 @@ fn decode_iceberg_bound_widens_schema_evolution_bounds_and_prunes_manifests() {
     // returned None, the scan would try to open the file and fail.
     let missing_uri = child_uri(&table_uri, "data/pruned-legacy-file.parquet");
     let evolved_schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_type: "struct".into(),
         schema_id: 1,
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -3117,6 +3147,7 @@ fn decode_iceberg_bound_widens_schema_evolution_bounds_and_prunes_manifests() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 2,
                 name: "score".into(),
                 required: true,
@@ -3287,6 +3318,7 @@ fn stored_fields(version: i32) -> Vec<IcebergField> {
         name: name.into(),
         required: id == 1,
         field_type: serde_json::json!(ty),
+        doc: None,
         initial_default: default.map(|value| serde_json::json!(value)),
         write_default: None,
     };
@@ -3442,6 +3474,7 @@ fn publish_stored_table(dir: &Path, version: i32, entries: &[ManifestEntry]) {
     let schema = IcebergSchema {
         schema_type: "struct".into(),
         schema_id: 0,
+        identifier_field_ids: Vec::new(),
         fields: stored_fields(version),
     };
     let spec = PartitionSpec {

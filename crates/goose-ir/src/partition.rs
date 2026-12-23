@@ -64,6 +64,16 @@ impl PartitionTransform {
         })
     }
 
+    /// The partition field name used when a statement gives none.
+    pub fn default_field_name(self, column: &str) -> String {
+        match self {
+            Self::Identity => column.to_owned(),
+            Self::Bucket(n) => format!("{column}_bucket_{n}"),
+            Self::Truncate(n) => format!("{column}_trunc_{n}"),
+            _ => format!("{column}_{self}"),
+        }
+    }
+
     pub fn result_type(self, source: &DataType) -> Result<DataType, IrError> {
         use DataType::*;
         if let Self::Bucket(n) | Self::Truncate(n) = self

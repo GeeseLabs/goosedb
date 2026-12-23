@@ -456,7 +456,6 @@ fn unsupported_statements_report_the_operation_without_echoing_values() {
             "MERGE INTO t USING s ON t.id=s.id WHEN MATCHED THEN UPDATE SET secret='private'",
             "Row-level",
         ),
-        ("ALTER TABLE t ADD COLUMN private INT", "ALTER DDL"),
         ("TRUNCATE TABLE private", "TRUNCATE"),
         ("BEGIN", "Multi-statement transactions"),
         ("COMMIT", "Multi-statement transactions"),
@@ -1830,5 +1829,112 @@ fn binder_rejects_non_numeric_binary_arithmetic_with_type_mismatch_and_span() {
             err.span.is_some(),
             "expected source span for `{sql}`, got {err:?}"
         );
+    }
+}
+
+#[test]
+fn alter_and_schema_statements_bind_names_and_reject_invalid_changes() {
+    use goose_ir::PartitionTransform;
+    use goose_ir::TableChange;
+    let catalog = test_catalog();
+    let change = |action: &str| {
+        let sql = format!("ALTER TABLE t {action}");
+        assert!(goose_sql::validate_read_only_sql(&sql).is_err(), "{sql}");
+        match sql_to_plan(&sql, &catalog).unwrap() {
+            SqlStatement::AlterTable { name, change } => {
+                assert_eq!(name, "t");
+                *change
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let TableChange::AddColumn { name, comment, .. } = change("ADD COLUMN Region INT COMMENT ''")
+    else {
+        panic!();
+    };
+    assert_eq!((name.name.as_str(), name.quoted), ("region", false));
+    assert_eq!(comment, None);
+    let TableChange::RenameColumn { name, new_name } = change("RENAME COLUMN \"Aa\" TO Bb") else {
+        panic!();
+    };
+    assert!(name.matches("Aa") && !name.matches("aa"));
+    assert_eq!(new_name.name, "bb");
+    assert!(matches!(
+        change("ADD PARTITION FIELD bucket(16, Id) AS shard"),
+        TableChange::AddPartitionField { column, transform: PartitionTransform::Bucket(16), name: Some(name) }
+            if column.name == "id" && name.name == "shard"
+    ));
+    let TableChange::SetProperties(entries) = change("SET TBLPROPERTIES ('A.b'=1, c='x')") else {
+        panic!();
+    };
+    assert_eq!(entries["A.b"], "1");
+    assert_eq!(entries["c"], "x");
+    for (action, expected) in [
+        ("ADD COLUMN x INT NOT NULL", "cannot be NOT NULL"),
+        ("ADD COLUMN \"\" INT", "cannot be empty"),
+        ("ADD COLUMN x NOSUCHTYPE", ""),
+        (
+            "ALTER COLUMN a SET NOT NULL",
+            "SET NOT NULL is not supported",
+        ),
+        (
+            "SET TBLPROPERTIES ('a'='1', 'a'='2')",
+            "Duplicate table property 'a'",
+        ),
+        ("SET TBLPROPERTIES ('a'=NULL)", "UNSET TBLPROPERTIES"),
+        ("SET TBLPROPERTIES ('a'=(1, 2))", "scalar value"),
+        (
+            "UNSET TBLPROPERTIES ('a', 'a')",
+            "Duplicate table property 'a'",
+        ),
+        ("UNSET TBLPROPERTIES ()", "at least one property"),
+        ("RENAME TO \"\"", "cannot be empty"),
+    ] {
+        let sql = format!("ALTER TABLE t {action}");
+        let error = sql_to_plan(&sql, &catalog).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{sql}");
+        assert!(error.message.contains(expected), "{sql}: {error}");
+    }
+    assert!(matches!(
+        sql_to_plan("DROP SCHEMA IF EXISTS Lake.\"Raw\" CASCADE", &catalog).unwrap(),
+        SqlStatement::DropSchema { name, if_exists: true, cascade: true } if name == ["lake", "Raw"]
+    ));
+}
+
+#[test]
+fn remote_ddl_targets_the_default_catalog() {
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
+    let known = BTreeSet::from(["other".to_owned()]);
+    let context = goose_sql::RemoteRewriteContext {
+        default_db: Some("lake.sales"),
+        known_catalogs: &known,
+        session_tables: &BTreeSet::new(),
+        remote_views: &BTreeMap::new(),
+    };
+    for (sql, expected) in [
+        ("CREATE SCHEMA raw", "CREATE SCHEMA \"lake\".raw"),
+        (
+            "DROP SCHEMA IF EXISTS raw CASCADE",
+            "DROP SCHEMA IF EXISTS \"lake\".raw CASCADE",
+        ),
+        ("CREATE SCHEMA other.raw", "CREATE SCHEMA other.raw"),
+        (
+            "ALTER TABLE t ADD COLUMN x INT",
+            "ALTER TABLE \"lake\".\"sales\".t ADD COLUMN x INT",
+        ),
+        (
+            "ALTER TABLE raw.t RENAME TO u",
+            "ALTER TABLE \"lake\".raw.t RENAME TO u",
+        ),
+        (
+            "ALTER TABLE other.raw.t DROP COLUMN x",
+            "ALTER TABLE other.raw.t DROP COLUMN x",
+        ),
+    ] {
+        let prepared = goose_sql::prepare_remote_sql(sql, &context).unwrap();
+        assert_eq!(prepared.sql, expected);
+        assert!(prepared.default_db_applied);
+        assert!(!goose_sql::statement_sources(sql).unwrap().read_only);
     }
 }

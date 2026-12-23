@@ -80,7 +80,9 @@ fn statement_body(i: Grammar<'_>) -> Parsed<'_, Statement> {
         rule! {&(#query_start | "(") ~ ^#query}.map(|(_, q)| Statement::Query(Box::new(q)));
     let catalog = catalog::command.map(|cmd| Statement::Catalog(Box::new(cmd)));
     let (create, copy, call) = (storage::create, storage::copy, storage::call);
-    rule! { #exploratory | #select | #catalog | #create_view | #drop_view | #create | #copy | #call | #insert | #drop_table | #describe | #show | #unsupported }.parse(i)
+    let (create_schema, drop_schema, alter) =
+        (alter::create_schema, alter::drop_schema, alter::alter_table);
+    rule! { #exploratory | #select | #catalog | #create_view | #drop_view | #create_schema | #drop_schema | #alter | #create | #copy | #call | #insert | #drop_table | #describe | #show | #unsupported }.parse(i)
 }
 
 fn create_view(i: Grammar<'_>) -> Parsed<'_, Statement> {
@@ -234,16 +236,6 @@ fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
         Ok((rest, ROW_WRITE))
     }
     let merge = unsupported_merge;
-    fn unsupported_schema(i: Grammar<'_>) -> Parsed<'_, &'static str> {
-        let (_, (_, schema)) = rule! {"CREATE" ~ "SCHEMA"}.parse(i)?;
-        Err(nom::Err::Failure(SyntaxError::at_span(
-            schema.span,
-            "Unsupported SQL statement: CREATE SCHEMA",
-        )))
-    }
-    let ty = expression::ty;
-    let alter = rule! { "ALTER" ~ ^"TABLE" ~ ^#name ~ ^"ADD" ~ "COLUMN"? ~ ^#ident ~ ^#ty }
-        .map(|_| "ALTER DDL is not supported; recreate the table with CREATE OR REPLACE TABLE");
     let truncate = rule! { "TRUNCATE" ~ "TABLE"? ~ ^#name }.map(|_| {
         "TRUNCATE is not supported; replace the table with INSERT OVERWRITE or CREATE OR REPLACE TABLE"
     });
@@ -251,6 +243,7 @@ fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
     let start = rule! { "START" ~ ^"TRANSACTION" }.map(|_| TRANSACTION);
     let savepoint = rule! { "SAVEPOINT" ~ ^#ident }.map(|_| TRANSACTION);
     let release = rule! { "RELEASE" ~ "SAVEPOINT"? ~ ^#ident }.map(|_| TRANSACTION);
-    rule! { #delete | #update | #merge | #unsupported_schema | #alter | #truncate | #simple | #start | #savepoint | #release }
-        .map(Statement::Unsupported).parse(i)
+    rule! { #delete | #update | #merge | #truncate | #simple | #start | #savepoint | #release }
+        .map(Statement::Unsupported)
+        .parse(i)
 }

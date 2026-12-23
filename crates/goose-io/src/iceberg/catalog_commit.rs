@@ -49,10 +49,27 @@ impl CatalogCommit {
     ) -> exn::Result<Self, IoError> {
         match target.kind {
             IcebergCatalogKind::Rest => {
-                RestCommit::open(target, credentials, rebase).map(Self::Rest)
+                RestCommit::open(target, location, credentials, rebase).map(Self::Rest)
             }
             IcebergCatalogKind::Directory | IcebergCatalogKind::S3Cas => {
                 S3CasCommit::open(target, location, credentials, rebase).map(Self::S3Cas)
+            }
+        }
+    }
+
+    /// Like [`Self::open`], but lets a metadata change start from a newer revision of the same
+    /// table even when concurrent commits changed its schema or partition spec.
+    pub(crate) fn open_altered(
+        target: &IcebergCatalogWrite,
+        location: &str,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        match target.kind {
+            IcebergCatalogKind::Rest => {
+                RestCommit::open(target, location, credentials, true).map(Self::Rest)
+            }
+            IcebergCatalogKind::Directory | IcebergCatalogKind::S3Cas => {
+                S3CasCommit::open_altered(target, location, credentials).map(Self::S3Cas)
             }
         }
     }
@@ -72,6 +89,15 @@ impl CatalogCommit {
         match self {
             Self::S3Cas(commit) => commit.existing(),
             Self::Rest(commit) => Ok(commit.existing()),
+        }
+    }
+
+    /// Replaces the base revision of a metadata change after a conflict, even if the columns
+    /// changed. A dropped or recreated table is final.
+    pub(crate) fn reload_altered(&mut self) -> exn::Result<(), IoError> {
+        match self {
+            Self::S3Cas(commit) => commit.reload_altered(),
+            Self::Rest(commit) => commit.reload(),
         }
     }
 

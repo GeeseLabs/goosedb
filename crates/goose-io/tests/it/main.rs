@@ -18,6 +18,7 @@ mod etl_hardening;
 mod format_edge_cases;
 mod format_spi;
 mod goose_format_edge_cases;
+mod iceberg_alter;
 mod iceberg_cas_summary;
 mod iceberg_compaction;
 mod iceberg_diff;

@@ -66,6 +66,16 @@ pub enum Statement {
         if_exists: bool,
         temporary: bool,
     },
+    CreateSchema {
+        name: ObjectName,
+        if_not_exists: bool,
+    },
+    DropSchema {
+        name: ObjectName,
+        if_exists: bool,
+        cascade: bool,
+    },
+    AlterTable(Box<super::ddl::ParsedAlterTable>),
     ShowTables,
     Describe(ObjectName),
     Unsupported(&'static str),

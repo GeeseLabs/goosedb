@@ -115,6 +115,8 @@ impl PreparedStatement {
         spec.table_name.is_some()
             && spec.write_mode == goose_ir::SinkWriteMode::ErrorIfExists
             && !matches!(spec.format, SinkFormat::Memory | SinkFormat::Custom(_))
+            // The catalog publishes a table without a location before the query runs.
+            && !spec.target_path.is_empty()
             // Local writers stage in a separate directory. Remote directory sinks can
             // write final object keys while the pipeline is still running.
             && !goose_io::is_remote_uri(&spec.target_path)
@@ -948,9 +950,67 @@ impl ControlPlane {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Executes a prepared physical plan with optional job cancellation and routing overrides"
+        reason = "Forwards the controls of a prepared plan to its execution"
     )]
     fn execute_planned_sql_inner(
+        &self,
+        query_id: &str,
+        sql: &str,
+        mut prepared: PreparedSql,
+        max_rows: Option<usize>,
+        t0: Instant,
+        chosen_route: &mut RoutingMode,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        track_job: bool,
+        dispatch: ExecutionDispatch<'_>,
+        stage_create: bool,
+        max_scan_bytes: Option<u64>,
+        evicted_workers: &std::cell::Cell<usize>,
+        cache_hint: Option<Option<crate::result_cache::ResultCacheKey>>,
+    ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
+        let runs = prepared.explain.is_none_or(|options| options.analyze);
+        let created = match &mut prepared.sink {
+            Some(spec) if runs => self
+                .catalog
+                .read_session()
+                .create_assigned_table(spec, &prepared.optimized.plan.schema())
+                .map_err(ControlError::from_dataframe)?,
+            _ => None,
+        };
+        let result = self.execute_located_plan(
+            query_id,
+            sql,
+            prepared,
+            max_rows,
+            t0,
+            chosen_route,
+            cancel,
+            track_job,
+            dispatch,
+            stage_create,
+            max_scan_bytes,
+            evicted_workers,
+            cache_hint,
+        );
+        let note = goose_dataframe::context::settle_created_table(created, result.is_ok());
+        match (result, note) {
+            (Err(error), Some(note)) => {
+                let mut noted = (*error).clone();
+                noted.message = format!("{}. {note}", noted.message);
+                if let Some(report) = &mut noted.report {
+                    report.message = noted.message.clone();
+                }
+                Err(error.raise(noted))
+            }
+            (result, _) => result,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Executes a prepared physical plan with optional job cancellation and routing overrides"
+    )]
+    fn execute_located_plan(
         &self,
         query_id: &str,
         sql: &str,

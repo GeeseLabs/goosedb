@@ -362,11 +362,40 @@ impl SourceCollector<'_> {
                             self.table(t);
                         }
                     }
+                    // A new table name is relative to the table it replaces.
+                    Statement::AlterTable(alter) => self.table(&alter.table),
+                    Statement::CreateSchema { name, .. } | Statement::DropSchema { name, .. } => {
+                        self.schema(name);
+                    }
                     _ => (),
                 }
             }
         }
         read_only
+    }
+
+    /// Without a catalog, the schema belongs to the default one.
+    fn schema(&mut self, name: &ObjectName) {
+        let catalog = match name.0.as_slice() {
+            [catalog, _, ..] => Some(declared_name(catalog)),
+            _ => None,
+        };
+        if catalog.is_none()
+            && let [schema] = name.0.as_slice()
+            && let Some(rw) = &mut self.rewrite
+            && let Some(default_db) = rw.ctx.default_db
+        {
+            let default_cat = default_db.split('.').next().unwrap_or(default_db);
+            match schema.span {
+                Some(span) => rw.edits.push((
+                    span.start,
+                    span.start,
+                    format!("{}.", quote_sql_ident(default_cat)),
+                )),
+                None => rw.default_db_applied = false,
+            }
+        }
+        self.sources.push(StatementSource::Catalog(catalog));
     }
 
     fn table(&mut self, name: &ObjectName) {

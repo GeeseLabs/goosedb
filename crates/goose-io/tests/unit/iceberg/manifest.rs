@@ -117,12 +117,14 @@ fn partition_avro_names_are_valid_and_distinct_even_when_escapes_collide() {
         .collect();
     let spec = PartitionSpec { spec_id: 0, fields };
     let schema = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_id: 0,
         schema_type: "struct".into(),
         fields: spec
             .fields
             .iter()
             .map(|f| IcebergField {
+                doc: None,
                 id: f.source_id.unwrap(),
                 name: format!("date_{}", f.source_id.unwrap()),
                 required: true,

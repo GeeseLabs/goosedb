@@ -68,7 +68,9 @@ pub use registration::StorageRevisions;
 pub use runtime::MountedTable;
 pub use runtime::RemoteView;
 pub use runtime::RuntimeContext;
+pub(crate) use runtime::finish_created_table;
 pub use runtime::location_within_directory;
+pub use runtime::settle_created_table;
 pub use runtime::workspace_limits;
 pub use sample_load::SampleLoadTable;
 pub use sample_load::sample_load_output;
@@ -369,49 +371,17 @@ impl SessionContext {
         };
         match mount.kind {
             MountKind::Iceberg | MountKind::IcebergRest if !mount.read_only => {
-                let (metadata_location, credentials, binding) = if mount.kind == MountKind::Iceberg
-                {
-                    let credentials = self.mount_credentials(mount, &mount.source)?;
-                    let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                        &mount.source,
-                        credentials.clone(),
-                    )?;
-                    let id = runtime::directory_table_id(namespace, table);
-                    let Some(loaded) = catalog.load_table(&id.namespace, &id.name)? else {
-                        return Ok(SinkResolution::Absent);
-                    };
-                    let metadata_location = loaded.pointer.metadata_location;
-                    let binding = goose_ir::plan::IcebergCatalogWrite {
-                        kind: goose_ir::plan::IcebergCatalogKind::S3Cas,
-                        warehouse: catalog.warehouse().to_owned(),
-                        namespace: id.namespace,
-                        name: id.name,
-                        base: Some((loaded.etag, metadata_location.clone())),
-                    };
-                    (metadata_location, credentials, binding)
-                } else {
-                    let rest = self.rest_table(mount, namespace, table)?;
-                    let Some(loaded) = rest.load()? else {
-                        return Ok(SinkResolution::Absent);
-                    };
-                    let binding = rest.bind(Some(&loaded));
-                    self.location_policy()
-                        .check_read_path(&loaded.metadata_location)?;
-                    let credentials = self.rest_credentials(
-                        mount,
-                        &loaded.metadata_location,
-                        loaded.credentials,
-                    )?;
-                    (loaded.metadata_location, credentials, binding)
+                let Some(table) = self.catalog_table(mount, namespace, table)? else {
+                    return Ok(SinkResolution::Absent);
                 };
                 let source = goose_io::IcebergTableSource::open_location(
                     name,
-                    &metadata_location,
+                    &table.metadata_location,
                     None,
-                    credentials,
+                    table.credentials,
                 )?;
                 let mut options = source.write_options()?;
-                options.iceberg_catalog = Some(Box::new(binding));
+                options.iceberg_catalog = Some(Box::new(table.binding));
                 Ok(SinkResolution::ExistingWritable(Box::new(
                     SinkTableTarget {
                         path: source.table_location().to_owned(),
@@ -800,14 +770,34 @@ impl SchemaProvider for SessionContext {
     fn new_table_location(
         &self,
         name: &str,
+        has_query: bool,
         create_namespace: bool,
     ) -> exn::Result<Option<String>, goose_sql::SqlError> {
-        match self.runtime_mount_for_table(name) {
-            Some((mount, namespace, table))
-                if mount.kind == goose_io::mounts::MountKind::IcebergRest && !mount.read_only =>
-            {
-                self.rest_table(mount, namespace, table)
-                    .and_then(|rest| rest.assigned_location(create_namespace))
+        use goose_io::mounts::MountKind;
+        let Some((mount, namespace, table)) = self
+            .runtime_mount_for_table(name)
+            .filter(|(mount, _, _)| !mount.read_only)
+        else {
+            return Ok(self.default_table_location(name));
+        };
+        match mount.kind {
+            // One request creates an empty table. Only a query writes files first.
+            MountKind::IcebergRest if !has_query => Ok(Some(String::new())),
+            MountKind::IcebergRest => self
+                .rest_table(mount, namespace, table)
+                .and_then(|rest| rest.assigned_location(create_namespace))
+                .map(Some)
+                .map_err(io_to_sql),
+            MountKind::Iceberg => {
+                let id = runtime::directory_table_id(namespace, table);
+                self.mount_credentials(mount, &mount.source)
+                    .and_then(|credentials| {
+                        goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                            &mount.source,
+                            credentials,
+                        )
+                    })
+                    .and_then(|catalog| catalog.new_table_location(&id.namespace, &id.name))
                     .map(Some)
                     .map_err(io_to_sql)
             }
@@ -1602,7 +1592,7 @@ impl SessionContext {
 
     fn canonical_sink_location(spec: &SinkSpec) -> exn::Result<String, DataFrameError> {
         let path = &spec.target_path;
-        Ok(if spec.format == SinkFormat::Memory {
+        Ok(if spec.format == SinkFormat::Memory || path.is_empty() {
             path.clone()
         } else if goose_io::is_remote_uri(path) {
             goose_io::canonicalize_remote_uri(path).map_err(DataFrameError::from_io)?
@@ -1764,6 +1754,10 @@ impl SessionContext {
             | SqlStatement::DropView { .. }
             | SqlStatement::CreateTable { .. }
             | SqlStatement::DropTable { .. }
+            | SqlStatement::CreateSchema { .. }
+            | SqlStatement::DropSchema { .. }
+            | SqlStatement::AlterTable { .. }
+            | SqlStatement::RenameTable { .. }
             | SqlStatement::NoOp { .. } => exn::bail!(DataFrameError::invalid_sql(
                 "DDL requires statement execution"
             )),
@@ -1917,6 +1911,21 @@ impl SessionContext {
     }
 
     fn explain_analyze_with_trace(
+        &mut self,
+        plan: LogicalPlan,
+        mut sink: Option<SinkSpec>,
+        verbose: bool,
+        format: ExplainFormat,
+    ) -> exn::Result<String, DataFrameError> {
+        let created = match &mut sink {
+            Some(spec) => self.create_assigned_table(spec, &plan.schema())?,
+            None => None,
+        };
+        let result = self.explain_analyze_located(plan, sink, verbose, format);
+        finish_created_table(created, result)
+    }
+
+    fn explain_analyze_located(
         &mut self,
         plan: LogicalPlan,
         sink: Option<SinkSpec>,
@@ -2081,6 +2090,11 @@ impl SessionContext {
         catalog: HashMap<String, Arc<dyn TableSource>>,
     ) -> exn::Result<PhysicalResources, DataFrameError> {
         if let goose_exec::PhysicalPlan::Sink { spec, input } = plan {
+            if spec.target_path.is_empty() {
+                exn::bail!(DataFrameError::invalid_sql(
+                    "The catalog of this table assigns its location during CREATE TABLE AS; run the statement instead of a prepared physical plan"
+                ));
+            }
             self.validate_sink_write(spec, &input.schema())?;
         }
         let credentials = if let goose_exec::PhysicalPlan::Sink { spec, .. } = plan {

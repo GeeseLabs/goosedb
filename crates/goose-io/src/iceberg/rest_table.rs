@@ -38,6 +38,7 @@ use super::rest_client::CommitTableRequest;
 use super::rest_client::CreateTableRequest;
 use super::rest_client::IcebergRestClient;
 use super::rest_client::LoadTableResponse;
+use super::rest_client::TableIdentifier;
 use super::writer::publish::RemoteMetadataPublish;
 use super::writer::serialize_iceberg_metadata_json;
 use crate::credentials::StorageCredentials;
@@ -45,6 +46,12 @@ use crate::error::IoError;
 use crate::object_store::before_deadline;
 use crate::opendal_store::retry_backoff;
 use crate::run_io;
+
+/// Location in the metadata of a new table until its catalog assigns one. It is never sent.
+pub(crate) const UNASSIGNED_LOCATION: &str = "unassigned";
+
+/// Time allowed for removing the table of a failed creation.
+const CLEANUP_TIMEOUT_MS: u64 = 15_000;
 
 /// Commits one write sends before it reports a persistent conflict.
 pub const MAX_COMMIT_ATTEMPTS: usize = 5;
@@ -201,10 +208,22 @@ impl RestTable {
         }
     }
 
-    /// The location the catalog assigns to this new table.
+    /// The location the catalog assigns to this new table, or an empty string when it assigns
+    /// one only while it creates the table.
     pub fn assigned_location(&self, create_namespace: bool) -> exn::Result<String, IoError> {
-        self.stage_in_namespace(None, create_namespace)
-            .map(|staged| staged.location)
+        if self.client.is_s3_tables() {
+            if !create_namespace {
+                let (client, namespace) = (self.client.clone(), self.namespace_key());
+                run_io(async move { client.list_tables(&namespace).await })?;
+            }
+            return Ok(String::new());
+        }
+        match self.stage_in_namespace(None, create_namespace) {
+            Ok(staged) => Ok(staged.location),
+            // Catalogs without staged creation reject the request itself.
+            Err(error) if error.code == ErrorCode::InvalidSql => Ok(String::new()),
+            Err(error) => Err(error),
+        }
     }
 
     fn ensure_namespace(&self) -> exn::Result<(), IoError> {
@@ -221,12 +240,15 @@ impl RestTable {
 
     /// Credentials for writing this table at `location`, with the authority to publish its
     /// commits. `resolve` turns the grants the catalog vended, possibly none, into the storage
-    /// credentials of the session.
+    /// credentials of the session. Without a location the credentials only create the table.
     pub fn write_credentials(
         mut self,
         location: &str,
         resolve: impl FnOnce(StorageCredentials) -> exn::Result<StorageCredentials, IoError>,
     ) -> exn::Result<StorageCredentials, IoError> {
+        if location.is_empty() {
+            return Ok(StorageCredentials::default().with_table_publisher(self));
+        }
         let credentials = match self.load()? {
             Some(loaded) => {
                 if !crate::same_storage_location(location, &loaded.metadata.location) {
@@ -279,8 +301,14 @@ impl RestTable {
         replace: bool,
     ) -> exn::Result<IcebergCatalogWrite, IoError> {
         let loaded = self.load()?;
+        if loaded.is_none() && !location.is_empty() && self.client.is_s3_tables() {
+            exn::bail!(IoError::invalid_sql(
+                "Amazon S3 Tables assigns table locations; remove LOCATION"
+            ));
+        }
         if let Some(loaded) = &loaded {
-            if !replace {
+            // A location is missing only because the table did not exist when it was resolved.
+            if !replace || location.is_empty() {
                 exn::bail!(IoError::cas_conflict(format!(
                     "Table '{}' already exists in Iceberg catalog",
                     self.label()
@@ -295,6 +323,43 @@ impl RestTable {
         Ok(self.bind(loaded.as_ref()))
     }
 
+    /// Renames the table within its catalog. Its storage location does not change.
+    pub fn rename(&self, namespace: Vec<String>, name: String) -> exn::Result<(), IoError> {
+        let client = self.client.clone();
+        let source = TableIdentifier {
+            namespace: self.namespace.clone(),
+            name: self.name.clone(),
+        };
+        let destination = TableIdentifier { namespace, name };
+        run_io(async move { client.rename_table(&source, &destination).await })
+    }
+
+    /// Takes responsibility for a table this session just created empty, until a write to it
+    /// commits.
+    pub fn created(&self, uuid: String) -> CreatedRestTable {
+        CreatedRestTable {
+            table: self.clone(),
+            uuid: Some(uuid),
+        }
+    }
+
+    /// Drops the table `uuid` if no snapshot was ever committed to it.
+    fn discard_empty(&self, uuid: &str) -> exn::Result<(), IoError> {
+        // The deadline of a failed query has often passed already.
+        let _deadline = QueryDeadline::after_ms(Some(CLEANUP_TIMEOUT_MS)).replace();
+        let Some(loaded) = self.load()? else {
+            return Ok(());
+        };
+        if loaded.metadata.table_uuid != uuid || !loaded.metadata.snapshots.is_empty() {
+            return Ok(());
+        }
+        match self.drop_table(true) {
+            Err(error) if error.code == ErrorCode::InvalidSql => self.drop_table(false),
+            dropped => dropped,
+        }
+        .map(drop)
+    }
+
     /// Drops the table. Returns false when the catalog has no such table.
     pub fn drop_table(&self, purge: bool) -> exn::Result<bool, IoError> {
         let client = self.client.clone();
@@ -302,7 +367,58 @@ impl RestTable {
         match run_io(async move { client.drop_table(&namespace, &name, purge).await }) {
             Ok(()) => Ok(true),
             Err(error) if error.code == ErrorCode::TableNotFound => Ok(false),
+            Err(error)
+                if error.code == ErrorCode::InvalidSql && !purge && self.client.is_s3_tables() =>
+            {
+                Err(error.raise(IoError::invalid_sql(
+                    "Amazon S3 Tables cannot keep the data of a dropped table; use DROP TABLE ... PURGE",
+                )))
+            }
             Err(error) => Err(error),
+        }
+    }
+}
+
+/// An empty table created ahead of the query that fills it, for a catalog that does not stage
+/// creations. The table is removed again unless the write commits and calls [`Self::keep`].
+#[derive(Debug)]
+pub struct CreatedRestTable {
+    table: RestTable,
+    uuid: Option<String>,
+}
+
+impl CreatedRestTable {
+    /// Dotted identifier for messages.
+    pub fn label(&self) -> String {
+        self.table.label()
+    }
+
+    /// Leaves the table in the catalog after its first write committed.
+    pub fn keep(mut self) {
+        self.uuid = None;
+    }
+
+    /// Removes the table after its first write failed. A table that received a snapshot after
+    /// all stays.
+    pub fn discard(mut self) -> exn::Result<(), IoError> {
+        match self.uuid.take() {
+            Some(uuid) => self.table.discard_empty(&uuid),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for CreatedRestTable {
+    fn drop(&mut self) {
+        let Some(uuid) = self.uuid.take() else {
+            return;
+        };
+        if let Err(error) = self.table.discard_empty(&uuid) {
+            log::warn!(
+                "The empty table '{}' of a failed CREATE TABLE AS could not be removed ({})",
+                self.table.label(),
+                error.code,
+            );
         }
     }
 }
@@ -328,6 +444,8 @@ pub(crate) fn commit_backoff(attempt: usize) -> exn::Result<(), IoError> {
 pub(crate) struct RestCommit {
     table: RestTable,
     previous: Option<LoadedRestTable>,
+    /// The caller chose the location of a new table instead of leaving it to the catalog.
+    located: bool,
 }
 
 impl RestCommit {
@@ -335,6 +453,7 @@ impl RestCommit {
     /// unless `rebase` lets the write build on the newer revision of the same table.
     pub(crate) fn open(
         target: &IcebergCatalogWrite,
+        location: &str,
         credentials: &StorageCredentials,
         rebase: bool,
     ) -> exn::Result<Self, IoError> {
@@ -363,7 +482,11 @@ impl RestCommit {
                 "Iceberg catalog table changed since binding"
             ));
         }
-        Ok(Self { table, previous })
+        Ok(Self {
+            table,
+            previous,
+            located: !location.is_empty(),
+        })
     }
 
     /// Loads an existing table for maintenance.
@@ -371,6 +494,7 @@ impl RestCommit {
         Ok(table.load()?.map(|loaded| Self {
             table: table.clone(),
             previous: Some(loaded),
+            located: true,
         }))
     }
 
@@ -440,9 +564,22 @@ impl RestCommit {
         let base = match &self.previous {
             // An empty table needs no data files, so the catalog can create it directly.
             None if items(next, "snapshots").next().is_none() => {
-                let request = create_request(&name, next);
-                let created =
-                    run_io(async move { client.create_table(&namespace, &request).await })?;
+                let mut request = create_request(&name, next);
+                if !self.located {
+                    request.location = None;
+                }
+                let create = || {
+                    let (client, namespace) = (client.clone(), namespace.clone());
+                    let request = request.clone();
+                    run_io(async move { client.create_table(&namespace, &request).await })
+                };
+                let created = match create() {
+                    Err(error) if error.code == ErrorCode::TableNotFound => {
+                        self.table.ensure_namespace()?;
+                        create()?
+                    }
+                    created => created?,
+                };
                 return self
                     .table
                     .registration(created)
@@ -595,14 +732,25 @@ fn updates(base: &Value, next: &Value) -> exn::Result<Vec<Value>, IoError> {
     if base["location"] != next["location"] {
         updates.push(json!({"action": "set-location", "location": next["location"]}));
     }
-    for (collection, id, action, field) in [
-        ("schemas", "schema-id", "add-schema", "schema"),
-        ("partition-specs", "spec-id", "add-spec", "spec"),
-        ("sort-orders", "order-id", "add-sort-order", "sort-order"),
+    // The ID of the last definition added of each kind, by the field that selects it.
+    let mut added = BTreeMap::new();
+    for (collection, id, action, field, selector) in [
+        ("schemas", "schema-id", "add-schema", "schema", "schema-id"),
+        ("partition-specs", "spec-id", "add-spec", "spec", "spec-id"),
+        (
+            "sort-orders",
+            "order-id",
+            "add-sort-order",
+            "sort-order",
+            "sort-order-id",
+        ),
     ] {
         for item in items(next, collection) {
             match items(base, collection).find(|prior| prior[id] == item[id]) {
-                None => updates.push(json!({"action": action, (field): item})),
+                None => {
+                    updates.push(json!({"action": action, (field): item}));
+                    added.insert(selector, &item[id]);
+                }
                 Some(prior) if prior == item => {}
                 Some(_) => exn::bail!(IoError::internal(format!(
                     "Iceberg commit changes the definition of an existing {id}"
@@ -620,7 +768,14 @@ fn updates(base: &Value, next: &Value) -> exn::Result<Vec<Value>, IoError> {
         ),
     ] {
         if base[key] != next[key] {
-            updates.push(json!({"action": action, (field): next[key]}));
+            // A catalog may file an added definition under the ID of an equal earlier one.
+            // It resolves -1 to whatever ID it gave the last definition of this kind.
+            let id = if added.get(field) == Some(&&next[key]) {
+                json!(-1)
+            } else {
+                next[key].clone()
+            };
+            updates.push(json!({"action": action, (field): id}));
         }
     }
     let empty = Map::new();

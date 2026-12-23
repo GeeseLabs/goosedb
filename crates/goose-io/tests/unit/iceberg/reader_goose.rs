@@ -476,6 +476,7 @@ fn evolve_with_renamed_and_added_columns(dir: &Path) {
     evolved.fields[0].name = "full_name".into();
     evolved.fields.push(id_field);
     evolved.fields.push(IcebergField {
+        doc: None,
         id: meta.last_column_id + 1,
         name: "extra".into(),
         required: false,
@@ -679,10 +680,12 @@ fn existing_goose_table_append_options_and_bound_normalization() {
 
     // Verify in-memory GooseFragment summary bounds match catalog 64B truncation and -0.0 rules.
     let ice_schema = goose_io::iceberg::metadata::IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_id: 0,
         schema_type: "struct".into(),
         fields: vec![
             IcebergField {
+                doc: None,
                 id: 1,
                 name: "id".into(),
                 required: true,
@@ -691,6 +694,7 @@ fn existing_goose_table_append_options_and_bound_normalization() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 2,
                 name: "f".into(),
                 required: true,
@@ -699,6 +703,7 @@ fn existing_goose_table_append_options_and_bound_normalization() {
                 write_default: None,
             },
             IcebergField {
+                doc: None,
                 id: 3,
                 name: "s".into(),
                 required: true,

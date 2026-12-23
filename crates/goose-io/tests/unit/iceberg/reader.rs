@@ -107,6 +107,45 @@ fn manifest_nan_counts_preserve_matching_files() {
     }
 }
 
+/// Gives the partition field `d_day` of a manifest the logical type `date`. Dropping defaults,
+/// which only matter to other schemas, makes room for it: the manifest list records the length.
+fn annotate_day_field(manifest: &mut [u8]) {
+    fn edit(schema: &mut serde_json::Value) {
+        match schema {
+            serde_json::Value::Object(fields) => {
+                fields.remove("default");
+                if fields.get("name").is_some_and(|name| name == "d_day") {
+                    assert!(!fields["type"].to_string().contains("date"));
+                    let day = serde_json::json!({"type": "int", "logicalType": "date"});
+                    fields.insert("type".into(), serde_json::json!(["null", day]));
+                }
+                fields.values_mut().for_each(edit);
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(edit),
+            _ => {}
+        }
+    }
+    let key = b"avro.schema";
+    let mut start = manifest.windows(key.len()).position(|w| w == key).unwrap() + key.len();
+    let (mut len, mut shift) = (0_usize, 0);
+    loop {
+        let byte = manifest[start];
+        start += 1;
+        len |= usize::from(byte & 0x7f) << shift;
+        shift += 7;
+        if byte < 0x80 {
+            break;
+        }
+    }
+    // Lengths are zigzag encoded.
+    let text = &mut manifest[start..start + len / 2];
+    let mut schema = serde_json::from_slice(text).unwrap();
+    edit(&mut schema);
+    let schema = schema.to_string();
+    text[..schema.len()].copy_from_slice(schema.as_bytes());
+    text[schema.len()..].fill(b' ');
+}
+
 #[test]
 fn day_int_and_date_manifests_share_bounds_and_delete_keys() {
     let dir = tempfile::tempdir().unwrap();
@@ -131,27 +170,14 @@ fn day_int_and_date_manifests_share_bounds_and_delete_keys() {
     )
     .unwrap();
     let open = || IcebergTableSource::open("days", dir.path(), None).unwrap();
-    // Only the old data manifest uses plain Avro int. The delete keeps its date annotation.
-    // Both have the same binary encoding, so padding the schema preserves the OCF length.
+    // Earlier releases annotated the Avro int with a date type. Only the data manifest does here.
     let original = open();
     let path = goose_io::local_path_from_location(
         &original.manifest_list_ref()[original.data_manifest_indices_ref()[0]].manifest_path,
     )
     .unwrap();
     let mut bytes = std::fs::read(&path).unwrap();
-    let (start, len) = [
-        br#", "logicalType": "date""#.as_slice(),
-        br#""logicalType":"date","#.as_slice(),
-    ]
-    .into_iter()
-    .find_map(|pat| {
-        bytes
-            .windows(pat.len())
-            .position(|w| w == pat)
-            .map(|s| (s, pat.len()))
-    })
-    .unwrap();
-    bytes[start..start + len].fill(b' ');
+    annotate_day_field(&mut bytes);
     std::fs::write(path, bytes).unwrap();
 
     let legacy = open();

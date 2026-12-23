@@ -23,6 +23,7 @@ use crate::ast::*;
 use crate::lexer::Kind;
 use crate::lexer::Token;
 
+mod alter;
 mod catalog;
 mod exploratory;
 mod input;

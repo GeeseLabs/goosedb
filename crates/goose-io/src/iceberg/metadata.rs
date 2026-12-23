@@ -45,6 +45,8 @@ pub struct IcebergField {
     #[serde(rename = "type")]
     pub field_type: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_default: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_default: Option<serde_json::Value>,
@@ -153,6 +155,8 @@ pub struct IcebergSchema {
     pub schema_type: String,
     pub schema_id: i32,
     pub fields: Vec<IcebergField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identifier_field_ids: Vec<i32>,
 }
 
 fn default_struct_type() -> String {

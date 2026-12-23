@@ -217,11 +217,10 @@ fn decimal_fixed_size(precision: u8) -> usize {
 
 fn partition_field_avro_type(pf: &PartitionField, ice_schema: &IcebergSchema) -> serde_json::Value {
     let tr = pf.transform.to_ascii_lowercase();
-    if tr == "year" || tr == "month" || tr == "hour" || tr.starts_with("bucket[") {
+    // The format defines the result of every temporal transform, `day` included, as an int.
+    // A catalog commit checks manifests against that type and rejects a date.
+    if matches!(tr.as_str(), "year" | "month" | "day" | "hour") || tr.starts_with("bucket[") {
         return serde_json::json!("int");
-    }
-    if tr == "day" {
-        return serde_json::json!({"type": "int", "logicalType": "date"});
     }
     if let Some(f) = pf.source(&ice_schema.fields)
         && let Some(pt) = f.primitive_type()

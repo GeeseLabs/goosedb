@@ -1194,6 +1194,7 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
     let table_dir = root.path().join("table");
     std::fs::create_dir_all(table_dir.join("metadata")).unwrap();
     let field = |id, name: &str, field_type| IcebergField {
+        doc: None,
         id,
         name: name.to_owned(),
         required: false,
@@ -1202,6 +1203,7 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
         write_default: None,
     };
     let prior = IcebergSchema {
+        identifier_field_ids: Vec::new(),
         schema_type: "struct".into(),
         schema_id: 0,
         fields: vec![

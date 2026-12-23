@@ -251,12 +251,19 @@ impl ControlPlane {
                 let mut state = self.catalog.write_state();
                 let changed = match &direct {
                     SqlStatement::DropTable { name, .. }
-                    | SqlStatement::CreateTable { name, .. } => Some(name.clone()),
+                    | SqlStatement::CreateTable { name, .. }
+                    | SqlStatement::AlterTable { name, .. }
+                    | SqlStatement::RenameTable { name, .. } => Some(name.clone()),
+                    SqlStatement::DropSchema { name, .. } => Some(name.join(".")),
                     _ => None,
                 };
                 let (label, mutates_catalog) = match &direct {
                     SqlStatement::CreateTable { .. } => ("CreateTable", true),
                     SqlStatement::DropTable { .. } => ("DropTable", true),
+                    SqlStatement::CreateSchema { .. } => ("CreateSchema", true),
+                    SqlStatement::DropSchema { .. } => ("DropSchema", true),
+                    SqlStatement::AlterTable { .. } => ("AlterTable", true),
+                    SqlStatement::RenameTable { .. } => ("RenameTable", true),
                     SqlStatement::CreateView { .. } => ("CreateView", true),
                     SqlStatement::DropView { .. } => ("DropView", true),
                     SqlStatement::ShowViews => ("ShowViews", false),

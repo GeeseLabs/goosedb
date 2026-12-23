@@ -191,7 +191,7 @@ enum StorageClause {
     Partition(Vec<PartitionExpr>, Vec<Column>, SourceSpan),
 }
 
-fn partition_transform(i: Grammar<'_>) -> Parsed<'_, PartitionExpr> {
+pub(super) fn partition_transform(i: Grammar<'_>) -> Parsed<'_, PartitionExpr> {
     let args = enclosed_list("(", ")", spanned(expr), false);
     let (rest, ((name, args), span)) = spanned(rule! {#word ~ #args}).parse(i)?;
     let error = |at, message| nom::Err::Failure(SyntaxError::at_span(at, message));
