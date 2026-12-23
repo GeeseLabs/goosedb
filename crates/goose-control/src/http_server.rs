@@ -404,7 +404,7 @@ async fn handle_http_connection(
                     };
                     connection = Some((worker, permit));
                 }
-                if req.method == "GET" && req.path == "/api/v1/internal/worker/channel" {
+                if req.method == "GET" && req.path == WORKER_CHANNEL {
                     let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
                     let auth = control.auth_state();
                     if !auth.requires_cluster_auth()
@@ -721,6 +721,122 @@ async fn route_with_cors(
     }
 }
 
+// Every dispatched method must be listed here. The integration matrix checks this
+// inventory independently, including the streaming upload and worker upgrade.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Public,
+    Manifest,
+    Metrics,
+    Query,
+    Submit,
+    Jobs,
+    Upload,
+    Validate,
+    Discovery,
+    NotebookRead,
+    NotebookWrite,
+    Admin,
+    EditWorkspace,
+    Worker,
+}
+
+const WORKER_CHANNEL: &str = "/api/v1/internal/worker/channel";
+const ROUTES: &[(&str, &str, Route)] = &[
+    ("GET", "/", Route::Public),
+    ("GET", "/index.html", Route::Public),
+    ("GET", "/favicon.ico", Route::Public),
+    ("GET", "/healthz", Route::Public),
+    ("GET", "/readyz", Route::Public),
+    ("GET", "/metrics", Route::Metrics),
+    ("GET", "/api/v1", Route::Manifest),
+    ("POST", query::PATH, Route::Query),
+    ("POST", "/api/v1/jobs", Route::Submit),
+    ("GET", "/api/v1/jobs", Route::Jobs),
+    ("GET", "/api/v1/jobs/{}", Route::Jobs),
+    ("DELETE", "/api/v1/jobs/{}", Route::Jobs),
+    ("GET", "/api/v1/jobs/{}/results", Route::Jobs),
+    ("POST", "/api/v1/jobs/{}/results", Route::Jobs),
+    ("POST", "/api/v1/jobs/{}/column-stats", Route::Jobs),
+    ("POST", uploads::PATH, Route::Upload),
+    ("DELETE", "/api/v1/uploads/{}", Route::Upload),
+    ("POST", "/api/v1/workspaces/validate", Route::Validate),
+    ("GET", "/api/v1/workspace", Route::Admin),
+    ("PUT", "/api/v1/workspace", Route::EditWorkspace),
+    ("GET", "/api/v1/tables", Route::Discovery),
+    ("GET", "/api/v1/tables/{}", Route::Discovery),
+    ("GET", "/api/v1/tables/{}/sample", Route::Discovery),
+    ("GET", "/api/v1/functions", Route::Discovery),
+    ("GET", "/api/v1/local-files", Route::Discovery),
+    ("GET", "/api/v1/notebooks", Route::NotebookRead),
+    ("GET", "/api/v1/notebooks/", Route::NotebookRead),
+    ("GET", "/api/v1/notebooks/{}", Route::NotebookRead),
+    (
+        "POST",
+        "/api/v1/notebooks/check-versions",
+        Route::NotebookRead,
+    ),
+    ("PUT", "/api/v1/notebooks/{}", Route::NotebookWrite),
+    ("DELETE", "/api/v1/notebooks/{}", Route::NotebookWrite),
+    ("GET", "/api/v1/cluster", Route::Admin),
+    ("POST", "/api/v1/cluster/reload", Route::Admin),
+    ("GET", "/api/v1/workers/{}", Route::Admin),
+    ("PATCH", "/api/v1/workers/{}", Route::Admin),
+    ("GET", WORKER_CHANNEL, Route::Worker),
+    ("GET", "/api/v1/internal/worker/bootstrap", Route::Worker),
+    ("POST", "/api/v1/internal/worker/register", Route::Worker),
+    ("POST", "/api/v1/internal/worker/heartbeat", Route::Worker),
+    ("POST", "/api/v1/internal/worker/{}/drain", Route::Worker),
+    ("POST", "/api/v1/internal/worker/{}/undrain", Route::Worker),
+];
+
+impl Route {
+    fn lookup(req: &ParsedHttpRequest) -> Option<Self> {
+        ROUTES.iter().find_map(|&(method, pattern, route)| {
+            if method != req.method {
+                return None;
+            }
+            if let Some((prefix, suffix)) = pattern.split_once("{}") {
+                let id = req.path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                if id.is_empty() || id.contains('/') {
+                    return None;
+                }
+            } else if pattern != req.path {
+                return None;
+            }
+            Some(if pattern == "/" && query::prefers_json(req) {
+                Self::Manifest
+            } else {
+                route
+            })
+        })
+    }
+
+    // None is reserved for non-client routes. An empty allowlist denies every scope.
+    fn scopes(self, read_only: bool) -> Option<&'static [&'static str]> {
+        match self {
+            Self::Public | Self::Worker => None,
+            Self::Manifest | Self::Jobs => Some(&["query:read", "query:write", "cluster:admin"]),
+            Self::Metrics => Some(&["metrics:read", "cluster:admin"]),
+            Self::Query | Self::Submit => Some(&["query:read", "query:write"]),
+            Self::Validate if read_only => Some(&["query:read", "workspace:override"]),
+            Self::Validate => Some(&["query:read", "query:write", "workspace:override"]),
+            Self::Discovery => Some(&["query:read"]),
+            Self::NotebookRead => Some(&["notebook:read"]),
+            Self::Upload | Self::NotebookWrite | Self::EditWorkspace if read_only => Some(&[]),
+            Self::Upload => Some(&["query:write"]),
+            Self::NotebookWrite => Some(&["notebook:write"]),
+            Self::Admin | Self::EditWorkspace => Some(&["cluster:admin"]),
+        }
+    }
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn routes_for_test() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ROUTES.iter().map(|&(method, path, _)| (method, path))
+}
+
 async fn route_authorized_request(
     req: ParsedHttpRequest,
     local: SocketAddr,
@@ -733,14 +849,22 @@ async fn route_authorized_request(
     let header = req.headers.get("authorization").map(String::as_str);
     let internal = req.path.starts_with(WORKER_PREFIX);
     let auth = control.auth_state();
+    let route = Route::lookup(&req);
+    if route.is_some_and(|r| (r == Route::Worker) != internal) {
+        return unknown_route(&req);
+    }
     let principal = if internal {
         auth.may_authenticate(true, header)
             .then(|| (goose_io::auth::Principal::operator(), None))
-    } else if req.path == "/api/v1"
-        || req.path.starts_with("/api/v1/")
-        || req.path == "/metrics"
-        || (req.path == "/" && query::prefers_json(&req))
-    {
+    } else if route.map_or_else(
+        || {
+            req.path == "/api/v1"
+                || req.path.starts_with("/api/v1/")
+                || req.path == "/metrics"
+                || (req.path == "/" && query::prefers_json(&req))
+        },
+        |r| r != Route::Public,
+    ) {
         auth.caller(header).await
     } else {
         Some((goose_io::auth::Principal::operator(), None))
@@ -827,134 +951,46 @@ async fn route_authorized_request(
             };
         }
     }
-    let query_route = req.method == "POST" && req.path == query::PATH;
-    let upload_route = req.path == uploads::PATH || req.path.starts_with("/api/v1/uploads/");
-    let job_route = req.path == "/api/v1/jobs" || req.path.starts_with("/api/v1/jobs/");
-    let validate_workspace = req.method == "POST" && req.path == "/api/v1/workspaces/validate";
     let admin = principal.scopes.contains("cluster:admin");
-    let notebook_route =
-        req.path == "/api/v1/notebooks" || req.path.starts_with("/api/v1/notebooks/");
-    let discovery = discovery::Route::parse(&req);
-    if validate_workspace {
-        if !principal.scopes.contains("query:read")
-            && !principal.scopes.contains("workspace:override")
-            && (options.read_only || !principal.scopes.contains("query:write"))
-        {
-            audit_auth_failure(
-                403,
-                &req.method,
-                &req.path,
-                peer,
-                "insufficient_scope",
-                header,
-            );
-            return HttpOut::error(&ControlError::access_denied(
-                "Workspace validation requires a query or workspace scope",
-            ));
+    let Some(route) = route else {
+        // Preserve errors for unsupported methods and malformed names without dispatching.
+        if req.path == "/api/v1/workspace" {
+            return req
+                .api_error_with_status(405, &ControlError::invalid_request("Unsupported method"))
+                .with_header("Allow", "GET, PUT");
         }
-    } else if upload_route {
-        if !principal.scopes.contains("query:read") && !principal.scopes.contains("query:write") {
-            audit_auth_failure(
-                403,
-                &req.method,
-                &req.path,
-                peer,
-                "insufficient_scope",
-                header,
-            );
-            return req.api_error(&ControlError::access_denied(
-                "Uploads require a query scope",
-            ));
-        }
-    } else if job_route || query_route {
-        let submit = query_route || (req.method == "POST" && req.path == "/api/v1/jobs");
-        let allowed = principal.scopes.contains("query:read")
-            || principal.scopes.contains("query:write")
-            || (!submit && admin);
-        if !allowed {
-            audit_auth_failure(
-                403,
-                &req.method,
-                &req.path,
-                peer,
-                "insufficient_scope",
-                header,
-            );
-            return req.api_error(&ControlError::access_denied(if submit {
-                "Job submission requires a query scope"
-            } else {
-                "Job access requires a query scope or cluster:admin"
-            }));
-        }
-    } else if req.path == "/api/v1" || (req.path == "/" && query::prefers_json(&req)) {
-        if !principal.scopes.contains("query:read")
-            && !principal.scopes.contains("query:write")
-            && !admin
-        {
-            audit_auth_failure(
-                403,
-                &req.method,
-                &req.path,
-                peer,
-                "insufficient_scope",
-                header,
-            );
-            return req.api_error(&ControlError::access_denied(
-                "API manifest requires a query scope or cluster:admin",
-            ));
-        }
-    } else if !internal && (req.path.starts_with("/api/v1/") || req.path == "/metrics") {
-        if req.path == "/metrics" {
-            if !principal.scopes.contains("metrics:read") && !admin {
-                audit_auth_failure(
-                    403,
-                    &req.method,
-                    &req.path,
-                    peer,
-                    "insufficient_scope",
-                    header,
-                );
-                return HttpOut::error(&ControlError::access_denied(
-                    "Requires metrics:read or cluster:admin",
-                ));
-            }
-        } else {
-            let scope = if notebook_route {
-                match req.method.as_str() {
-                    "PUT" | "DELETE" => "notebook:write",
-                    _ => "notebook:read",
-                }
-            } else if discovery.is_some() {
-                "query:read"
-            } else if matches!(
-                req.path.as_str(),
-                "/api/v1/cluster" | "/api/v1/cluster/reload" | "/api/v1/workspace"
-            ) || worker_id.is_some()
-                || req.path == "/api/v1/tables"
-                || req.path.starts_with("/api/v1/tables/")
+        if req.path == "/api/v1/jobs" || req.path.starts_with("/api/v1/notebooks/") {
+            if req
+                .path
+                .strip_prefix("/api/v1/notebooks/")
+                .is_some_and(|name| name.contains('/'))
             {
-                "cluster:admin"
-            } else {
-                return unknown_route(&req);
-            };
-            if options.read_only && scope == "notebook:write" {
-                audit_auth_failure(403, &req.method, &req.path, peer, "read_only_mode", header);
-                return HttpOut::error(&ControlError::access_denied(
-                    "Server is running in read-only mode",
-                ));
+                return req.api_error(&ControlError::invalid_request("Invalid notebook name"));
             }
-            if !principal.scopes.contains(scope) {
-                audit_auth_failure(
-                    403,
-                    &req.method,
-                    &req.path,
-                    peer,
-                    "insufficient_scope",
-                    header,
-                );
-                return HttpOut::error(&ControlError::access_denied(format!("Requires {scope}")));
-            }
+            return req
+                .api_error_with_status(405, &ControlError::invalid_request("Unsupported method"));
         }
+        if !admin && (req.path == "/api/v1/tables" || req.path.starts_with("/api/v1/tables/")) {
+            return req.api_error(&ControlError::access_denied("Requires cluster:admin"));
+        }
+        return unknown_route(&req);
+    };
+    if let Some(scopes) = route.scopes(options.read_only)
+        && !scopes.iter().any(|&scope| principal.scopes.contains(scope))
+    {
+        let (reason, message) = if scopes.is_empty() {
+            (
+                "read_only_mode",
+                "Server is running in read-only mode".to_owned(),
+            )
+        } else {
+            (
+                "insufficient_scope",
+                format!("Requires {}", scopes.join(" or ")),
+            )
+        };
+        audit_auth_failure(403, &req.method, &req.path, peer, reason, header);
+        return req.api_error(&ControlError::access_denied(message));
     }
     // Use the same pinned generation as authentication, including across reloads.
     // Explicit server limits replace workspace defaults. A request or quota can
@@ -987,7 +1023,7 @@ async fn route_authorized_request(
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/v1") => return query::manifest(control),
         ("GET", "/") => {
-            let response = if query::prefers_json(&req) {
+            let response = if route == Route::Manifest {
                 query::manifest(control)
             } else {
                 HttpOut::html(200, CONSOLE_HTML)
@@ -1048,7 +1084,7 @@ async fn route_authorized_request(
         )
     {
         let draining = ControlError::transport("Coordinator is draining");
-        if query_route {
+        if route == Route::Query {
             return query::error(&draining);
         }
         return HttpOut::error(&draining);
@@ -1067,18 +1103,23 @@ async fn route_authorized_request(
         scoped.principal = std::sync::Arc::new(principal);
         scoped
     };
-    let response = if let Some(route) = discovery {
-        route.respond(&req, request_control()).await
+    let response = if route == Route::Discovery {
+        let Some(discovery) = discovery::Route::parse(&req) else {
+            return unknown_route(&req);
+        };
+        discovery.respond(&req, request_control()).await
     } else {
         match (req.method.as_str(), req.path.as_str()) {
-            _ if upload_route => uploads::route(&req, request_control(), upload).await,
-            _ if notebook_route => {
+            _ if route == Route::Upload => uploads::route(&req, request_control(), upload).await,
+            _ if matches!(route, Route::NotebookRead | Route::NotebookWrite) => {
                 let scoped = request_control();
                 crate::notebooks::route(&req, local, &scoped).await
             }
-            _ if validate_workspace => jobs::validate_workspace(&req, &request_control()),
-            _ if query_route => query::run(&req, &request_control(), tenant.clone(), started).await,
-            _ if job_route => {
+            _ if route == Route::Validate => jobs::validate_workspace(&req, &request_control()),
+            _ if route == Route::Query => {
+                query::run(&req, &request_control(), tenant.clone(), started).await
+            }
+            _ if matches!(route, Route::Submit | Route::Jobs) => {
                 let scoped = request_control();
                 let mut response = jobs::route(
                     &req,
@@ -1158,9 +1199,6 @@ async fn route_authorized_request(
                     Err(error) => HttpOut::error(&error),
                 }
             }
-            (_, "/api/v1/workspace") => req
-                .api_error_with_status(405, &ControlError::invalid_request("Unsupported method"))
-                .with_header("Allow", "GET, PUT"),
             ("POST", "/api/v1/cluster/reload") => {
                 if !req.body.is_empty()
                     && serde_json::from_slice::<serde_json::Value>(&req.body).ok()

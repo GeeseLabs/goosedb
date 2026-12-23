@@ -43,6 +43,7 @@ pub mod config {
     pub use crate::config::ExpandedMode;
     pub use crate::config::ServerConfigFile;
     pub use crate::config::cluster_credentials;
+    pub use crate::config::load_access_policy;
     pub use crate::config::resolve_bool_env;
     pub mod client {
         pub use crate::config::client::ClientSettings;

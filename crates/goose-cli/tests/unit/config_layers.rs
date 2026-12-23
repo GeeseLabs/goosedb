@@ -18,6 +18,8 @@ use api::cli::parse_cli_from;
 use api::config::client::ClientSettings;
 use api::config::layers::*;
 use goose_cli::test_utils as api;
+use goose_control::TableAccess;
+use goose_io::auth::Principal;
 use goose_ir::GlobalContext;
 
 #[test]
@@ -180,6 +182,31 @@ fn configuration_reports_each_winning_layer() {
             String::from_utf8(output)
                 .unwrap()
                 .contains(&format!("threads = \"{expected}"))
+        );
+    }
+}
+
+#[test]
+fn catalog_writers_inherit_readers_only_when_omitted() {
+    let mut reader = Principal::operator();
+    reader.scopes.remove("cluster:admin");
+    reader.roles = vec!["reader".into()];
+    for (setting, can_write) in [
+        ("", true),
+        ("write_roles = []", false),
+        ("write_roles = ['writer']", false),
+        ("write_roles = ['reader']", true),
+    ] {
+        let text = format!("[access.catalogs.data]\nallow_roles = ['reader']\n{setting}");
+        let file: api::config::ServerConfigFile = toml::from_str(&text).unwrap();
+        let policy = api::config::load_access_policy(&file.access)
+            .unwrap()
+            .unwrap();
+        assert!(policy.allows("data", &reader, TableAccess::Select));
+        assert_eq!(
+            policy.allows("data", &reader, TableAccess::Write),
+            can_write,
+            "{setting}"
         );
     }
 }

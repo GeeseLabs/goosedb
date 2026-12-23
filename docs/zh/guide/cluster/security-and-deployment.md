@@ -79,14 +79,14 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 | 权限作用域 | 允许执行的操作 |
 | --- | --- |
 | `query:read` | 只读 SQL（`SELECT`、`WITH`、`VALUES`、`SHOW`、`DESCRIBE`、`EXPLAIN`、`CALL sample_query`）、`GET /api/v1/tables`、表详情以及查询/取消调用方自己的作业 |
-| `query:write` | 引擎支持的写与维护 SQL（`CREATE`、`DROP`、`INSERT`、`COPY`、`REGISTER`、`OPTIMIZE`、`CALL`，如 `CALL load_sample`） |
+| `query:write` | 创建和删除上传文件，以及引擎支持的写与维护 SQL（`CREATE`、`DROP`、`INSERT`、`COPY`、`REGISTER`、`OPTIMIZE`、`CALL`，如 `CALL load_sample`） |
 | `workspace:override` | 提交作业或校验工作区时提供非空的 `workspace` |
 | `notebook:read` | 列出、读取笔记本并检查数据源版本 |
 | `notebook:write` | 保存和删除笔记本 |
 | `metrics:read` | 仅抓取 Prometheus `GET /metrics`（面向监控采集的最小权限作用域） |
 | `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/workers/{id}`（查看槽位或排空/恢复）、`POST /api/v1/cluster/reload`、跨调用方查看和取消作业以及 `X-Goose-Tenant` 请求头 |
 
-写入语句读取源表时还需 `query:read`。校验空工作区可使用查询权限或工作区覆盖权限。`--read-only` 禁止 SQL 写入、非空工作区覆盖和笔记本修改。
+写入语句读取源表时还需 `query:read`。校验空工作区可使用查询权限或工作区覆盖权限。`--read-only` 禁止 SQL 写入、创建和删除上传文件、编辑工作区、非空工作区覆盖和笔记本修改。此时仅有 `query:write` 无法校验工作区。
 
 > [!NOTE]
 > 引擎当前未实现的其余 SQL 写关键字（如 `ALTER`、`UPDATE`、`DELETE`、`MERGE`）在 HTTP 鉴权层同样归入 `query:write` 作用域拦截，拥有 `query:write` 的请求通过鉴权后会由 SQL Binder 明确拒绝。
@@ -122,7 +122,7 @@ allow_roles = ["marketer", "analyst"]
 write_roles = ["marketing-etl"]
 ```
 
-未配置 `[access]` 时，本地/开发服务端默认开放。启用 `[access]` 后，目录在 `SHOW CATALOGS`、`SHOW TABLES`、`GET /api/v1/tables`、`SELECT` 与写入上默认**全量拒绝（deny-by-default）**：仅当规则显式授权时才可见/可读/可写（`public = true` 允许已认证调用方查看与读取但不授予写入；`allow_roles` 授予查看与读取；`write_roles` 授予写入与读取，未设置 `write_roles` 时沿用 `allow_roles`）。角色名称区分大小写。`cluster:admin` 可跳过角色检查，但只读挂载仍禁止写入。
+未配置 `[access]` 时，本地/开发服务端默认开放。启用 `[access]` 后，目录在 `SHOW CATALOGS`、`SHOW TABLES`、`GET /api/v1/tables`、`SELECT` 与写入上默认**全量拒绝（deny-by-default）**：仅当规则显式授权时才可见/可读/可写（`public = true` 允许已认证调用方查看与读取但不授予写入；`allow_roles` 授予查看与读取；`write_roles` 授予写入与读取，省略 `write_roles` 时沿用 `allow_roles`，显式设置 `write_roles = []` 时不向任何角色授予写入权限）。角色名称区分大小写。`cluster:admin` 可跳过角色检查，但只读挂载仍禁止写入。
 
 服务端按挂载别名及所有匹配的存储路径前缀检查权限，直接使用路径或覆盖别名同样受限。嵌入方可通过 `ControlPlane::with_table_authorizer` 注册自定义 `TableAuthorizer`。委派目录（如 Iceberg REST `passthrough`）会收到已验证的调用方身份，以支持更细粒度的表级/行级治理。
 

@@ -117,7 +117,7 @@ Omit `--connect` and select a local workspace with `-w Goosefile.toml` for a loc
 
 Send the raw body to `POST /api/v1/uploads?format=parquet` with a content length or chunked encoding. Formats include `parquet`, `csv`, `tsv`, `json`, `jsonl`, `ndjson`, `goose` and `arrow` (uncompressed IPC stream, up to 128 MiB per decoded batch). HTTP 201 returns `upload_id`, `coordinator_id`, `format`, `bytes` and `expires_at_ms`. Keep the returned `X-Goose-Coordinator-Id` for submissions with `"inputs":{"raw":"upload:upl_..."}` and for `DELETE /api/v1/uploads/{upload_id}`. Python sessions manage these handles with `register` and `unregister`. TypeScript and Go clients expose `upload` and `Upload` respectively.
 
-Uploads require `query:read` or `query:write` and belong to the submitting tenant and subject. SQL writes still require `query:write`. The per-upload limit (`--max-upload-bytes`) defaults to 4 GiB with scratch or shared state storage and to the inline result limit in memory. Notebook result limits apply only to job references. Shared storage enables distributed Parquet scans.
+Creating and deleting uploads require `query:write`. Both operations return HTTP 403 on read-only servers. Uploads belong to the submitting tenant and subject. The per-upload limit (`--max-upload-bytes`) defaults to 4 GiB with scratch or shared state storage and to the inline result limit in memory. Notebook result limits apply only to job references. Shared storage enables distributed Parquet scans.
 
 Handles expire after one hour or on coordinator restart. Running jobs retain their inputs through completion. The CLI releases uploads after use and leaves detached submissions to expire. Configure object lifecycle cleanup under the state root's `uploads/` prefix for objects left by a crash, allowing enough time for the longest running job after handle expiry.
 
@@ -180,7 +180,9 @@ Notebook `GET` and `PUT` responses include the same quoted content hash in the `
 
 ### Authorization and reload
 
-The six scopes are independent. Writes that read tables require both query scopes. Read-only servers block SQL writes, notebook mutations and non-empty workspace overlays. Job visibility and cancellation follow `owner_subject` unless the caller has administrator access. Tenant labels control fair scheduling and metrics. Data access depends on server `[access]` / `policies.d/*.toml` catalog policies (`allow_roles` and `write_roles`), the configured `TableAuthorizer` and downstream catalog delegation.
+The seven scopes are independent. Writes that read tables require both query scopes. Read-only servers block SQL writes, upload creation and deletion, notebook mutations, workspace edits and non-empty workspace overlays. Job visibility and cancellation follow `owner_subject` unless the caller has administrator access. Tenant labels control fair scheduling and metrics. Data access depends on server `[access]` / `policies.d/*.toml` catalog policies (`allow_roles` and `write_roles`), the configured `TableAuthorizer` and downstream catalog delegation.
+
+Table samples require `TableAccess::Select` in addition to metadata access. With only `TableAccess::Show`, table descriptions omit variant paths inferred from rows.
 
 The reload endpoint applies the usual Origin and Host checks. Success returns HTTP 200 with counts such as `{"reloaded":true,"mounts":2,"static_tokens":3,"cluster_tokens":2}`. Invalid configuration returns 400 and retains the active generation. An embedded coordinator without a reload callback returns 409.
 

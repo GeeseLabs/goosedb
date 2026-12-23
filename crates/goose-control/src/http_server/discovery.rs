@@ -241,11 +241,24 @@ fn read_rows(
         .map_err(ControlError::from_dataframe)
 }
 
+fn authorize_select(
+    ctrl: &ControlPlane,
+    table: &ResolvedCatalogTable,
+) -> exn::Result<(), ControlError> {
+    ctrl.authorize_table(
+        crate::TableAccess::Select,
+        &table.record.name,
+        table.mount_alias.as_deref(),
+        Some(&table.record.location),
+    )
+}
+
 fn sample(
     ctrl: &ControlPlane,
     table: &ResolvedCatalogTable,
     limit: usize,
 ) -> exn::Result<HttpOut, ControlError> {
+    authorize_select(ctrl, table)?;
     let (schema, batches) = if let Some(source) = &table.source {
         (
             source.schema().clone(),
@@ -340,9 +353,7 @@ fn describe(
             observed_paths: None,
         })
         .collect();
-    if let Some(source) = &table.source {
-        infer_paths(ctrl, source, &mut columns);
-    }
+    infer_paths(ctrl, &table, &mut columns);
     let maintenance = table.maintenance()?;
     Ok(HttpOut::json(
         200,
@@ -357,7 +368,8 @@ fn describe(
     ))
 }
 
-fn infer_paths(ctrl: &ControlPlane, source: &Arc<dyn TableSource>, columns: &mut [Column<'_>]) {
+fn infer_paths(ctrl: &ControlPlane, table: &ResolvedCatalogTable, columns: &mut [Column<'_>]) {
+    let Some(source) = &table.source else { return };
     let indices: Vec<_> = source
         .schema()
         .fields()
@@ -365,7 +377,8 @@ fn infer_paths(ctrl: &ControlPlane, source: &Arc<dyn TableSource>, columns: &mut
         .enumerate()
         .filter_map(|(i, f)| (f.data_type == DataType::Variant).then_some(i))
         .collect();
-    if indices.is_empty() {
+    // Observing variant paths scans rows. Keep metadata visible with Show alone.
+    if indices.is_empty() || authorize_select(ctrl, table).is_err() {
         return;
     }
     let budget_ms = QueryDeadline::current()
