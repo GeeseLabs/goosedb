@@ -21,7 +21,7 @@ mod discovery;
 #[doc(hidden)]
 pub mod jobs;
 #[cfg(not(feature = "test-utils"))]
-mod jobs;
+pub(crate) mod jobs;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod query;
@@ -62,7 +62,7 @@ pub(super) const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_EXTERNAL_CONNECTIONS: usize = 256;
 const DEFAULT_MAX_INTERNAL_CONNECTIONS: usize = 256;
 
-fn default_http_connection_limits() -> (usize, usize) {
+pub(crate) fn default_http_connection_limits() -> (usize, usize) {
     match goose_ir::GlobalContext::current().open_file_limit() {
         Some(limit) => {
             let per_lane = (limit / 8).clamp(8, 512);
@@ -77,7 +77,7 @@ fn default_http_connection_limits() -> (usize, usize) {
 const WORKER_PREFIX: &str = "/api/v1/internal/worker/";
 /// Pause after a failed accept. A pending connection that cannot be accepted (for example at
 /// the descriptor limit) keeps the listener readable, so retrying at once would spin.
-const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+pub(crate) const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Serialize)]
 struct LocalEngineStatus {
@@ -121,6 +121,38 @@ impl ControlPlane {
             loader.catalog = crate::ControlCatalog::from_session(session);
         }
         loader
+    }
+
+    /// Applies the limits of the generation pinned for authentication, including across
+    /// reloads. Explicit server limits replace workspace defaults. A request or quota can
+    /// only tighten the effective ceiling.
+    pub(crate) fn apply_workspace_quota(&self, principal: &mut goose_io::auth::Principal) {
+        let options = &self.jobs.options;
+        let baseline = self.baseline();
+        let limits = baseline.runtime.workspace_limits();
+        let quota = &mut principal.quota;
+        if let Some(bytes) = baseline
+            .tables
+            .as_ref()
+            .and_then(|tables| tables.config().remote_stage_memory_limit_bytes)
+        {
+            quota.max_memory_bytes =
+                Some(quota.max_memory_bytes.unwrap_or(u64::MAX).min(bytes as u64));
+        }
+        if options.default_timeout_ms.is_none() {
+            quota.max_timeout_ms = quota
+                .max_timeout_ms
+                .into_iter()
+                .chain(limits.timeout_ms)
+                .min();
+        }
+        if options.default_max_scan_bytes.is_none() {
+            quota.max_scan_bytes = quota
+                .max_scan_bytes
+                .into_iter()
+                .chain(limits.max_scan_bytes)
+                .min();
+        }
     }
 }
 
@@ -258,10 +290,10 @@ struct JobRequestState {
     last_finished_ns: Option<u64>,
 }
 
-struct JobRequestGuard(Arc<JobRequests>);
+pub(crate) struct JobRequestGuard(Arc<JobRequests>);
 
 impl JobRequests {
-    fn begin(self: &Arc<Self>) -> JobRequestGuard {
+    pub(crate) fn begin(self: &Arc<Self>) -> JobRequestGuard {
         self.0.lock().active += 1;
         JobRequestGuard(self.clone())
     }
@@ -285,14 +317,21 @@ impl Drop for JobRequestGuard {
     }
 }
 
-fn http_delay(duration: Duration) -> tokio::time::Sleep {
+pub(crate) fn http_delay(duration: Duration) -> tokio::time::Sleep {
     tokio::time::sleep(duration)
 }
 
-async fn http_timeout<T>(
+pub(crate) async fn http_timeout<T>(
     future: impl Future<Output = T>,
 ) -> Result<T, tokio::time::error::Elapsed> {
-    tokio::time::timeout(HTTP_IO_TIMEOUT, future).await
+    timeout_after(HTTP_IO_TIMEOUT, future).await
+}
+
+pub(crate) async fn timeout_after<T>(
+    limit: Duration,
+    future: impl Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    tokio::time::timeout(limit, future).await
 }
 
 fn redacted_auth_scheme(header: Option<&str>) -> &'static str {
@@ -992,33 +1031,7 @@ async fn route_authorized_request(
         audit_auth_failure(403, &req.method, &req.path, peer, reason, header);
         return req.api_error(&ControlError::access_denied(message));
     }
-    // Use the same pinned generation as authentication, including across reloads.
-    // Explicit server limits replace workspace defaults. A request or quota can
-    // only tighten the effective ceiling.
-    let baseline = control.baseline();
-    let limits = baseline.runtime.workspace_limits();
-    let quota = &mut principal.quota;
-    if let Some(bytes) = baseline
-        .tables
-        .as_ref()
-        .and_then(|tables| tables.config().remote_stage_memory_limit_bytes)
-    {
-        quota.max_memory_bytes = Some(quota.max_memory_bytes.unwrap_or(u64::MAX).min(bytes as u64));
-    }
-    if options.default_timeout_ms.is_none() {
-        quota.max_timeout_ms = quota
-            .max_timeout_ms
-            .into_iter()
-            .chain(limits.timeout_ms)
-            .min();
-    }
-    if options.default_max_scan_bytes.is_none() {
-        quota.max_scan_bytes = quota
-            .max_scan_bytes
-            .into_iter()
-            .chain(limits.max_scan_bytes)
-            .min();
-    }
+    control.apply_workspace_quota(&mut principal);
     principal.tenant = tenant.id().into();
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/v1") => return query::manifest(control),

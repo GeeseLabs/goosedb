@@ -1,0 +1,465 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Session statements answered by the listener instead of the SQL engine.
+//!
+//! Drivers wrap queries in transactions and probe or change session settings. Engine SQL has
+//! neither, so these statements end here.
+
+use goose_sql::strip_leading_sql_comments;
+
+use super::protocol::PgError;
+
+/// Drivers choose features by this number.
+pub(super) const SERVER_VERSION: &str = concat!("15.0 (GooseDB ", env!("CARGO_PKG_VERSION"), ")");
+pub(super) const TRANSACTION_READ_ONLY: &str = "transaction_read_only";
+const MAX_SETTING_BYTES: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Command {
+    Begin {
+        read_only: bool,
+    },
+    Commit,
+    Rollback,
+    Savepoint(String),
+    Release(String),
+    RollbackTo(String),
+    SetTransaction {
+        read_only: Option<bool>,
+    },
+    Set {
+        name: String,
+        value: Option<String>,
+    },
+    ResetAll,
+    Show(&'static str),
+    /// One text value selected by a connection probe.
+    Constant(Probe),
+    /// A driver's search for an extension type, of which the engine has none.
+    TypeLookup,
+    /// Releases every prepared statement, or the named one.
+    Deallocate(Option<String>),
+    DiscardAll,
+    /// Has nothing to act on; the payload is the completion tag.
+    Nothing(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Probe {
+    Version,
+    Database,
+    Schema,
+    User,
+    /// Connection pools release advisory locks, of which there are none.
+    Unlock,
+}
+
+impl Probe {
+    pub fn column(self) -> &'static str {
+        match self {
+            Self::Version => "version",
+            Self::Database => "current_database",
+            Self::Schema => "current_schema",
+            Self::User => "current_user",
+            Self::Unlock => "pg_advisory_unlock_all",
+        }
+    }
+}
+
+impl Command {
+    /// Recognizes a session statement. Anything else, including `SHOW TABLES`, is engine SQL.
+    pub fn parse(sql: &str) -> Option<Self> {
+        let sql = strip_leading_sql_comments(sql)
+            .trim()
+            .trim_end_matches(';')
+            .trim_end();
+        // Session statements are short. This keeps large queries from being copied.
+        let first = sql.split(|c: char| !c.is_ascii_alphabetic()).next()?;
+        const VERBS: [&str; 16] = [
+            "ABORT",
+            "BEGIN",
+            "CLOSE",
+            "COMMIT",
+            "DEALLOCATE",
+            "DISCARD",
+            "END",
+            "RELEASE",
+            "RESET",
+            "ROLLBACK",
+            "SAVEPOINT",
+            "SELECT",
+            "SET",
+            "SHOW",
+            "START",
+            "UNLISTEN",
+        ];
+        if sql.len() > 2 * MAX_SETTING_BYTES
+            || !VERBS.iter().any(|verb| verb.eq_ignore_ascii_case(first))
+        {
+            return None;
+        }
+        let upper = sql.to_ascii_uppercase();
+        let words: Vec<&str> = upper.split_whitespace().collect();
+        let last = || sql.split_whitespace().next_back().map(identifier);
+        Some(match words.as_slice() {
+            ["BEGIN", modes @ ..] | ["START", "TRANSACTION", modes @ ..] => {
+                let modes = match modes {
+                    ["WORK" | "TRANSACTION", rest @ ..] => rest,
+                    all => all,
+                };
+                Self::Begin {
+                    read_only: transaction_modes(modes)? == Some(true),
+                }
+            }
+            ["COMMIT" | "END"] | ["COMMIT" | "END", "WORK" | "TRANSACTION"] => Self::Commit,
+            ["ROLLBACK" | "ABORT"] | ["ROLLBACK" | "ABORT", "WORK" | "TRANSACTION"] => {
+                Self::Rollback
+            }
+            ["SET", "TRANSACTION", modes @ ..] => Self::SetTransaction {
+                read_only: transaction_modes(modes)?,
+            },
+            [
+                "SET",
+                "SESSION",
+                "CHARACTERISTICS",
+                "AS",
+                "TRANSACTION",
+                modes @ ..,
+            ] => match transaction_modes(modes)? {
+                Some(read_only) => Self::Set {
+                    name: "default_transaction_read_only".into(),
+                    value: Some(if read_only { "on" } else { "off" }.into()),
+                },
+                None => Self::Nothing("SET"),
+            },
+            ["SET", ..] => assignment(sql[first.len()..].trim_start())?,
+            ["RESET", "ALL"] => Self::ResetAll,
+            ["RESET", name] => Self::Set {
+                name: name.to_ascii_lowercase(),
+                value: None,
+            },
+            ["SHOW", "TRANSACTION", "ISOLATION", "LEVEL"] => Self::Show("transaction_isolation"),
+            ["SHOW", "TIME", "ZONE"] => Self::Show("TimeZone"),
+            ["SHOW", name] => Self::Show(definition(name)?.name),
+            ["DISCARD", "ALL"] => Self::DiscardAll,
+            ["DISCARD", "PLANS" | "SEQUENCES" | "TEMP" | "TEMPORARY"] => Self::Nothing("DISCARD"),
+            ["DEALLOCATE", "ALL"] | ["DEALLOCATE", "PREPARE", "ALL"] => Self::Deallocate(None),
+            ["DEALLOCATE", _] | ["DEALLOCATE", "PREPARE", _] => Self::Deallocate(Some(last()?)),
+            ["SAVEPOINT", _] => Self::Savepoint(last()?),
+            ["RELEASE", _] | ["RELEASE", "SAVEPOINT", _] => Self::Release(last()?),
+            ["ROLLBACK", "TO", _] | ["ROLLBACK", "TO", "SAVEPOINT", _] => Self::RollbackTo(last()?),
+            ["CLOSE", "ALL"] => Self::Nothing("CLOSE CURSOR ALL"),
+            ["UNLISTEN", "*"] => Self::Nothing("UNLISTEN"),
+            ["SELECT", call] => Self::Constant(match call.trim_start_matches("PG_CATALOG.") {
+                "VERSION()" => Probe::Version,
+                "CURRENT_DATABASE()" | "CURRENT_CATALOG" => Probe::Database,
+                "CURRENT_SCHEMA()" | "CURRENT_SCHEMA" => Probe::Schema,
+                "CURRENT_USER" | "SESSION_USER" | "USER" => Probe::User,
+                "PG_ADVISORY_UNLOCK_ALL()" => Probe::Unlock,
+                _ => return None,
+            }),
+            ["SELECT", ..]
+                if upper.contains("PG_TYPE")
+                    && ["TYPNAME = 'HSTORE'", "TO_REGTYPE("]
+                        .iter()
+                        .any(|filter| upper.contains(filter)) =>
+            {
+                Self::TypeLookup
+            }
+            _ => return None,
+        })
+    }
+
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Begin { .. } => "BEGIN",
+            Self::Commit => "COMMIT",
+            Self::Rollback | Self::RollbackTo(_) => "ROLLBACK",
+            Self::Savepoint(_) => "SAVEPOINT",
+            Self::Release(_) => "RELEASE",
+            Self::TypeLookup => "SELECT 0",
+            Self::Set { value: None, .. } | Self::ResetAll => "RESET",
+            Self::Set { .. } | Self::SetTransaction { .. } => "SET",
+            Self::Show(_) => "SHOW",
+            Self::Constant(_) => "SELECT 1",
+            Self::Deallocate(_) => "DEALLOCATE",
+            Self::DiscardAll => "DISCARD ALL",
+            Self::Nothing(tag) => tag,
+        }
+    }
+
+    /// The name of the single text column in the result, for statements that return one.
+    pub fn column(&self) -> Option<&'static str> {
+        match self {
+            Self::Show(name) => Some(name),
+            Self::Constant(probe) => Some(probe.column()),
+            Self::TypeLookup => Some("oid"),
+            _ => None,
+        }
+    }
+}
+
+/// Unquoted names compare without regard to case.
+fn identifier(name: &str) -> String {
+    match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        Some(quoted) => quoted.to_owned(),
+        None => name.to_ascii_lowercase(),
+    }
+}
+
+/// Returns the last access mode, or `None` for text that is not a list of transaction modes.
+fn transaction_modes(words: &[&str]) -> Option<Option<bool>> {
+    let mut read_only = None;
+    let mut rest = words;
+    while !rest.is_empty() {
+        let trim = |word: &&str| word.trim_end_matches(',').to_owned();
+        let head: Vec<String> = rest.iter().take(4).map(trim).collect();
+        let head: Vec<&str> = head.iter().map(String::as_str).collect();
+        let used = match head.as_slice() {
+            ["READ", "ONLY", ..] => {
+                read_only = Some(true);
+                2
+            }
+            ["READ", "WRITE", ..] => {
+                read_only = Some(false);
+                2
+            }
+            ["ISOLATION", "LEVEL", "SERIALIZABLE", ..] => 3,
+            ["ISOLATION", "LEVEL", "REPEATABLE" | "READ", ..] if head.len() == 4 => 4,
+            ["NOT", "DEFERRABLE", ..] => 2,
+            ["DEFERRABLE", ..] => 1,
+            _ => return None,
+        };
+        rest = &rest[used..];
+    }
+    Some(read_only)
+}
+
+/// Parses `[SESSION | LOCAL] name { TO | = } value`, `TIME ZONE value` or `NAMES value`.
+fn assignment(text: &str) -> Option<Command> {
+    let keyword = |text: &str, word: &str| {
+        let rest = text.get(word.len()..)?;
+        (text[..word.len()].eq_ignore_ascii_case(word) && rest.starts_with(char::is_whitespace))
+            .then(|| rest.trim_start().to_owned())
+    };
+    let text = keyword(text, "SESSION")
+        .or_else(|| keyword(text, "LOCAL"))
+        .unwrap_or_else(|| text.to_owned());
+    let (name, value) = if let Some(zone) = keyword(&text, "TIME").and_then(|t| keyword(&t, "ZONE"))
+    {
+        ("TimeZone".to_owned(), zone)
+    } else if let Some(encoding) = keyword(&text, "NAMES") {
+        ("client_encoding".to_owned(), encoding)
+    } else {
+        let end = text.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.')))?;
+        let (name, rest) = text.split_at(end);
+        let rest = rest.trim_start();
+        let value = rest
+            .strip_prefix('=')
+            .map(|v| v.trim_start().to_owned())
+            .or_else(|| keyword(rest, "TO"))?;
+        (name.to_owned(), value)
+    };
+    if name.is_empty() || value.is_empty() {
+        return None;
+    }
+    if name.eq_ignore_ascii_case(TRANSACTION_READ_ONLY) {
+        return Some(Command::SetTransaction {
+            read_only: Some(switch(value.trim_matches('\''))?),
+        });
+    }
+    let value = match value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        // A list such as `'a', 'b'` keeps its quotes.
+        Some(inner) if !inner.replace("''", "").contains('\'') => inner.replace("''", "'"),
+        _ => value,
+    };
+    Some(Command::Set {
+        name,
+        value: (!value.eq_ignore_ascii_case("DEFAULT")).then_some(value),
+    })
+}
+
+struct Definition {
+    name: &'static str,
+    default: &'static str,
+    /// The client is told about changes to this setting.
+    reported: bool,
+}
+
+const fn setting(name: &'static str, default: &'static str, reported: bool) -> Definition {
+    Definition {
+        name,
+        default,
+        reported,
+    }
+}
+
+const DEFINITIONS: &[Definition] = &[
+    setting("server_version", SERVER_VERSION, true),
+    setting("server_encoding", "UTF8", true),
+    setting("client_encoding", "UTF8", true),
+    setting("standard_conforming_strings", "on", true),
+    setting("integer_datetimes", "on", true),
+    setting("DateStyle", "ISO, MDY", true),
+    setting("TimeZone", "UTC", true),
+    setting("application_name", "", true),
+    setting("server_version_num", "150000", false),
+    setting("transaction_isolation", "read committed", false),
+    setting("default_transaction_isolation", "read committed", false),
+    setting(TRANSACTION_READ_ONLY, "off", false),
+    setting("default_transaction_read_only", "off", false),
+    setting("statement_timeout", "0", false),
+    setting("bytea_output", "hex", false),
+    setting("extra_float_digits", "1", false),
+    setting("search_path", "main", false),
+    setting("max_identifier_length", "63", false),
+];
+
+fn definition(name: &str) -> Option<&'static Definition> {
+    DEFINITIONS
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(name))
+}
+
+/// Session settings. Only `default_transaction_read_only` and `statement_timeout` affect
+/// execution. Values that would change how results are encoded are refused.
+#[derive(Debug, Default)]
+pub(super) struct Settings {
+    changed: Vec<(&'static str, String)>,
+    pub read_only: bool,
+    pub timeout_ms: Option<u64>,
+}
+
+impl Settings {
+    pub fn get(&self, name: &str) -> &str {
+        self.changed
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, value)| value.as_str())
+            .or_else(|| definition(name).map(|d| d.default))
+            .unwrap_or_default()
+    }
+
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        DEFINITIONS.iter().map(|d| d.name)
+    }
+
+    pub fn reported(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        DEFINITIONS
+            .iter()
+            .filter(|d| d.reported)
+            .map(|d| (d.name, self.get(d.name)))
+    }
+
+    /// Changes a setting, or restores its default when `value` is `None`. Returns the name of
+    /// a setting whose new value the client must be told. Unknown settings are ignored.
+    pub fn set(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+    ) -> Result<Option<&'static str>, PgError> {
+        let Some(definition) = definition(name) else {
+            return Ok(None);
+        };
+        let name = definition.name;
+        let value = value.unwrap_or(definition.default);
+        let invalid = || {
+            Err(PgError::new(
+                "22023",
+                format!("Unsupported value for parameter \"{name}\""),
+            ))
+        };
+        if value.len() > MAX_SETTING_BYTES {
+            return invalid();
+        }
+        let mut stored = value.to_owned();
+        match name {
+            "client_encoding" => {
+                // Drivers write this as `UTF8`, `utf-8` or a quoted `'utf-8'`.
+                let plain: String = value.chars().filter(char::is_ascii_alphanumeric).collect();
+                if !["UTF8", "UNICODE"]
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(&plain))
+                {
+                    return invalid();
+                }
+                stored = definition.default.to_owned();
+            }
+            "DateStyle" => {
+                let output = value.split(',').next().unwrap_or_default().trim();
+                if !output.eq_ignore_ascii_case("ISO") {
+                    return invalid();
+                }
+                stored = definition.default.to_owned();
+            }
+            "standard_conforming_strings" if switch(value) != Some(true) => return invalid(),
+            "bytea_output" if !value.eq_ignore_ascii_case("hex") => return invalid(),
+            "default_transaction_read_only" => match switch(value) {
+                Some(on) => {
+                    self.read_only = on;
+                    stored = if on { "on" } else { "off" }.to_owned();
+                }
+                None => return invalid(),
+            },
+            "statement_timeout" => match milliseconds(value) {
+                Some(ms) => self.timeout_ms = (ms > 0).then_some(ms),
+                None => return invalid(),
+            },
+            TRANSACTION_READ_ONLY
+            | "server_version"
+            | "server_version_num"
+            | "server_encoding"
+            | "integer_datetimes"
+            | "max_identifier_length"
+                if value != definition.default =>
+            {
+                return Err(PgError::new(
+                    "55P02",
+                    format!("Parameter \"{name}\" cannot be changed"),
+                ));
+            }
+            _ => {}
+        }
+        let changed = self.get(name) != stored;
+        self.changed.retain(|(n, _)| *n != name);
+        if stored != definition.default {
+            self.changed.push((name, stored));
+        }
+        Ok((definition.reported && changed).then_some(name))
+    }
+}
+
+fn switch(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn milliseconds(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let digits = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let scale = match value[digits..].trim() {
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "min" => 60_000,
+        "h" => 3_600_000,
+        _ => return None,
+    };
+    value[..digits].parse::<u64>().ok()?.checked_mul(scale)
+}

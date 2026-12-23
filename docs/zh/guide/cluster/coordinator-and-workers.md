@@ -138,6 +138,23 @@ curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 
 作业的 `needed_workers` 描述本次需求，`progress.pool_wait_ms` 记录在资源池中排队等待槽位的耗时。集群响应中的 `metrics` 汇总健康/排空 Worker 数量、活跃/排队查询数与总核数。详见[作业字段](../../../reference/api/protocols-and-console.md)。
 
+## 连接 PostgreSQL 客户端
+
+`--pg-port` 在 HTTP 绑定地址上接受使用 PostgreSQL 3.0 协议的客户端：
+
+```sh
+goose serve ./lake --pg-port 5432 --token-file /etc/goose-auth/client-token
+PGPASSWORD="$(cat /etc/goose-auth/client-token)" psql -h 127.0.0.1 -U analyst lake
+```
+
+密码即客户端 token，仅由它决定身份，用户名和数据库名只作展示。查询以作业方式运行，与 HTTP 共用 scope、catalog 规则、配额、超时和只读模式，每次请求前都会重新校验 token。未启用客户端认证时，除非设置 `--insecure-no-auth`，否则只能绑定回环地址。
+
+- 该端口不提供 TLS，token 以明文传输。远程客户端请使用私有网络或 TLS 隧道。
+- 查询可以放在 `BEGIN`、`COMMIT`、`ROLLBACK` 之间，但每条查询读取各自的快照。事务块内的写语句无法回滚，因此会报错；写入时请在驱动中启用 autocommit。
+- `SET statement_timeout` 和 `SET default_transaction_read_only` 会生效，其他会话设置仅为兼容而接受，不影响查询结果。
+- 不提供 `pg_catalog` 和 `information_schema` 表。SQL 编辑器可以执行查询，但结构浏览器会为空或报错，请使用 `SHOW TABLES` 和 `DESCRIBE`。
+- `UINT64` 列以 `NUMERIC` 发送，`VARIANT` 列以 `JSON` 发送。`TIMESTAMP` 不带时区，值为 UTC。
+
 ## 静态池路由与生命周期参数
 
 | 启动参数 | 默认值 | 说明 |

@@ -526,6 +526,10 @@ pub enum FlockCommand {
         /// Watch the workspace file for changes and automatically reload
         #[arg(long)]
         watch: bool,
+        /// Accept PostgreSQL clients on this loopback port; the password is the Flock's reader
+        /// token and 0 picks a free port
+        #[arg(long, value_name = "PORT")]
+        pg_port: Option<u16>,
         /// Output format (table or json)
         #[arg(long, value_enum)]
         format: Option<FlockOutputFormat>,
@@ -570,6 +574,8 @@ pub enum FlockCommand {
         workspace: Option<String>,
         #[arg(long)]
         watch: bool,
+        #[arg(long)]
+        pg_port: Option<u16>,
     },
 }
 
@@ -1203,6 +1209,10 @@ pub struct ServeArgs {
         value_name = "HOST:PORT"
     )]
     pub http: Option<String>,
+    /// Accept PostgreSQL clients on this port of the HTTP bind address; the password is a client
+    /// token and 0 picks a free port (default: off; env: GOOSE_PG_PORT)
+    #[arg(help_heading = "Network & Auth", long, value_name = "PORT")]
+    pub pg_port: Option<u16>,
     /// Adaptive scale-out scan threshold when warm workers exist (e.g. 64MiB; env:
     /// GOOSE_SCALE_OUT_THRESHOLD)
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]

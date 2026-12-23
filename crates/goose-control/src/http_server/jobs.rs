@@ -140,7 +140,7 @@ fn stream_results(
     encoder.finish()
 }
 
-pub(super) fn failed_job_error(job: &JobRecord, default_message: &str) -> ControlError {
+pub(crate) fn failed_job_error(job: &JobRecord, default_message: &str) -> ControlError {
     let code = job
         .error_code
         .as_deref()

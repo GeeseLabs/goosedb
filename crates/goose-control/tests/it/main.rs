@@ -32,6 +32,7 @@ mod iceberg_rest_writes_e2e;
 mod iceberg_s3_e2e;
 mod jobs_http;
 mod open_data_lakehouse_e2e;
+mod pgwire_e2e;
 mod pool_routing_e2e;
 mod remote_s3_iceberg_e2e;
 mod result_cache_e2e;
