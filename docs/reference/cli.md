@@ -10,7 +10,7 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 | `goose sql` (default) | Interactive SQL REPL (invoked directly by bare `goose`) and non-interactive local or remote query runner. |
 | `goose ui` | Opens the local Web Console on `127.0.0.1`. |
 | `goose serve` | Starts the HTTP/1.1 Jobs API coordinator, Prometheus `/metrics`, and embedded Web Console. |
-| `goose worker` | Starts a stateless distributed execution worker and registers it with a coordinator. |
+| `goose worker` | Starts a stateless distributed execution worker (`--join`) or manages registered workers (`list`, `drain`, `undrain`). |
 | `goose perf` | Captures an offline HTML/SVG execution, CPU, and memory timeline for one query, or re-exports a saved capture. |
 | `goose config` | Displays effective client settings and their configuration sources (`goose config show`). |
 | `goose job` | Lists, inspects, waits on, previews, cancels, or downloads results for remote coordinator jobs. |
@@ -28,6 +28,9 @@ Configuration and authentication flags apply across `goose sql`, `goose config s
 | `--connect <TARGET>` | `GOOSE_CONNECT` | `[client].connect` | Remote coordinator target: `http(s)://URL`, `flock://<NAME>`, or a named `[connection.<NAME>]` (conflicts with `--catalog`). |
 | `--token <TOKEN>` | `GOOSE_TOKEN` | none | Bearer token for coordinator authentication (conflicts with `--token-file`). |
 | `--token-file <PATH>` | `GOOSE_TOKEN_FILE` | none | File containing the Bearer token (conflicts with `--token`; keep mode `0600` on Unix). |
+| `--log-level <LEVEL>` | `GOOSE_LOG_LEVEL` | `warn` (`warn,goose_execution=info` on `serve`/`worker`) | Minimum stderr diagnostic log level: `error`, `warn`, `info`, `debug`, or `trace` (overrides `RUST_LOG`). |
+| `--log-format <FMT>` | `GOOSE_LOG_FORMAT` | `text` | Stderr diagnostic log format: `text` (human-readable lines + structured execution events) or `json` (single-line JSON objects). |
+| `--version` (`-V`) | — | — | Prints the build version and short Git commit SHA (`0.1.0 (<git_sha>)`). |
 
 ## Subcommand Flags
 
@@ -154,6 +157,10 @@ An offline `goose workspace check` validates a trusted file by default. Local SQ
 
 ### `goose worker`
 
+Run `goose worker --join <URL>` to start a worker process, or use the operational subcommands (`list`, `drain`, `undrain`) to inspect and manage workers on a running coordinator.
+
+#### Starting a worker
+
 | Flag | Env Var | Default | Description |
 | --- | --- | --- | --- |
 | `--join <URL>` | `GOOSE_COORDINATOR_URL` | Required | Coordinator HTTP(S) URL for worker registration and heartbeats. |
@@ -168,6 +175,21 @@ An offline `goose workspace check` validates a trusted file by default. Local SQ
 | `--scratch-dir <DIR>` / `--cache-*` | `GOOSE_SCRATCH_DIR` / `GOOSE_CACHE_*` | none | Local spill directory and two-tier object cache limits. |
 | `--drain-timeout-secs <N>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `25` | Maximum seconds to drain active stages on `SIGTERM`. |
 | `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT_SECS` | none | Self-exit after being idle with zero active stages for this duration. |
+
+#### Managing workers (`list`, `drain`, `undrain`)
+
+```sh
+goose worker list --connect http://127.0.0.1:8080
+goose worker list --connect http://127.0.0.1:8080 --format json
+goose worker drain worker-1 --connect http://127.0.0.1:8080 --wait --timeout 60s
+goose worker undrain worker-1 --connect http://127.0.0.1:8080
+```
+
+| Subcommand | Flags | Behavior |
+| --- | --- | --- |
+| `goose worker list` (`ls`) | `--connect`, `--token*`, `--config`, `--no-config`, `--format <table\|json>` | Lists registered workers with ID, lifecycle state, active task count, memory budget, version/`git_sha`, and heartbeat age. |
+| `goose worker drain <ID>` | `--connect`, `--token*`, `--wait`, `--timeout <DURATION>` (default `60s`), `--format <table\|json>` | Marks `<ID>` as `Draining` so no new fragments are scheduled on it. With `--wait`, polls until active stages drain to zero or `--timeout` expires. |
+| `goose worker undrain <ID>` | `--connect`, `--token*`, `--format <table\|json>` | Idempotently restores a draining worker back to `Healthy` schedulable state. |
 
 ### `goose perf`
 

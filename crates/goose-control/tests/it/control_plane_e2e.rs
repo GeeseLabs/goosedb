@@ -261,7 +261,7 @@ async fn test_coordinator_workers_adaptive_routing_and_metrics_e2e() {
     assert_eq!(bad_cursor.status, 400);
 
     for body in [
-        json!({"state":"healthy"}),
+        json!({"state":"offline"}),
         json!({"state":"draining","generation":-1}),
         json!({}),
     ] {

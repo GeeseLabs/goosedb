@@ -71,6 +71,8 @@ pub enum WorkerChannelClientMsg {
         protocol_version: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine_version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_sha: Option<String>,
     },
     Heartbeat {
         #[serde(with = "crate::cluster::generation_json")]
@@ -231,6 +233,7 @@ pub(crate) async fn accept_worker_channel(
         http_addr,
         protocol_version,
         engine_version,
+        git_sha,
     } = serde_json::from_slice(payload).map_err(|e| {
         ControlError::invalid_sql(format!("Invalid worker channel Hello JSON: {e}"))
     })?
@@ -240,9 +243,12 @@ pub(crate) async fn accept_worker_channel(
         ));
     };
 
-    if let Err(err) =
-        crate::cluster::validate_worker_version(protocol_version, engine_version.as_deref())
-    {
+    if let Err(err) = crate::cluster::validate_worker_version_with_git_sha(
+        &worker_id,
+        protocol_version,
+        engine_version.as_deref(),
+        git_sha.as_deref(),
+    ) {
         let err_frame = encode_control_frame(&WorkerChannelServerMsg::Error {
             message: err.message.clone(),
         })?;
@@ -280,6 +286,11 @@ pub(crate) async fn accept_worker_channel(
             slot_capacity: slots,
             instance_id,
             generation,
+            build: crate::cluster::WorkerBuildInfo::from_registration(
+                protocol_version,
+                engine_version,
+                git_sha,
+            ),
         });
     if let Err(err) = reg_result {
         {
@@ -477,6 +488,7 @@ impl WorkerChannelClient {
             http_addr: cfg.http_addr.clone(),
             protocol_version: Some(crate::cluster::WORKER_PROTOCOL_VERSION),
             engine_version: Some(crate::cluster::ENGINE_VERSION.to_owned()),
+            git_sha: Some(crate::cluster::GIT_SHA.to_owned()),
         })?;
         writer
             .write_binary(&hello)

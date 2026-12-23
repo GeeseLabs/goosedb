@@ -885,6 +885,12 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         dev_secret.clone(),
     );
 
+    let http_server = HttpControlServer::bind(&resolved.http_addr, control.clone())
+        .await
+        .map_err(CliError::from_control)?;
+
+    let bound_http = http_server.local_addr();
+    let listen_addr = bound_http.to_string();
     crate::execution_log::startup(
         "serve",
         None,
@@ -900,12 +906,22 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
             }
         },
         resolved.scratch_dir.as_deref(),
+        crate::execution_log::StartupNetwork {
+            listen_addr: Some(&listen_addr),
+            coordinator_url: None,
+            rpc_addr: None,
+        },
     );
-    let http_server = HttpControlServer::bind(&resolved.http_addr, control.clone())
-        .await
-        .map_err(CliError::from_control)?;
-
-    let bound_http = http_server.local_addr();
+    log::info!(
+        "Goose coordinator started: mode={} engine_version={} git_sha={} protocol_version={} listen_addr={} threads={} memory_limit_bytes={:?}",
+        control.mode,
+        goose_control::ENGINE_VERSION,
+        goose_control::GIT_SHA,
+        goose_control::WORKER_PROTOCOL_VERSION,
+        listen_addr,
+        threads,
+        resolved.memory_limit_bytes,
+    );
     if insecure {
         const WARNING: &str = "WARN: --insecure-no-auth allows unauthenticated access to Goose";
         eprintln!("{WARNING}");
@@ -952,7 +968,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     crate::output::stderr_line(format_args!(
         "Goose {} ({}) listening:\n\
          \x20 Console & HTTP API : http://{bound_http}/\n  Worker join        : goose worker --join {local_http_url}\n  Execution          : {threads} threads, {} memory\n  Catalog access     : {access_summary}{workspace_hint}",
-        env!("CARGO_PKG_VERSION"),
+        goose_control::BUILD_VERSION,
         control.mode,
         crate::output::memory_limit(resolved.memory_limit_bytes),
     ))?;

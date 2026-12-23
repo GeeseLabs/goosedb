@@ -773,6 +773,11 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
             worker_pool: None,
         },
         Some(&state_dir.join("scratch")),
+        crate::execution_log::StartupNetwork {
+            listen_addr: Some(&record.endpoint),
+            coordinator_url: None,
+            rpc_addr: None,
+        },
     );
 
     let stop_file = state_dir.join("stop");

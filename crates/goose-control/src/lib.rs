@@ -116,11 +116,13 @@ pub use catalog::SMALL_FILE_THRESHOLD_BYTES;
 pub use catalog::TableKind;
 pub use catalog::TableMaintenanceReport;
 pub use catalog::TableRecord;
+pub use cluster::BUILD_VERSION;
 pub use cluster::ClusterMetrics;
 pub use cluster::ClusterSnapshot;
 pub use cluster::ClusterState;
 pub use cluster::DEFAULT_SCALE_OUT_THRESHOLD_BYTES;
 pub use cluster::ENGINE_VERSION;
+pub use cluster::GIT_SHA;
 pub use cluster::WORKER_PROTOCOL_VERSION;
 pub use cluster::WorkerEntry;
 pub use cluster::WorkerLifecycleState;
@@ -1078,7 +1080,14 @@ impl ControlPlane {
         http_addr: Option<String>,
         cpu_cores: usize,
     ) -> exn::Result<WorkerEntry, ControlError> {
-        self.register_worker_instance(worker_id, rpc_addr, http_addr, cpu_cores, None)
+        self.register_worker_instance(
+            worker_id,
+            rpc_addr,
+            http_addr,
+            cpu_cores,
+            None,
+            cluster::WorkerBuildInfo::current(),
+        )
     }
 
     fn register_worker_instance(
@@ -1088,6 +1097,7 @@ impl ControlPlane {
         http_addr: Option<String>,
         cpu_cores: usize,
         expected_instance: Option<u64>,
+        build: cluster::WorkerBuildInfo,
     ) -> exn::Result<WorkerEntry, ControlError> {
         use goose_exec::distributed::protocol::WireMessage;
         let _context = self.global.enter();
@@ -1122,14 +1132,18 @@ impl ControlPlane {
                 "Worker instance changed during join"
             ));
         }
-        let entry = self.cluster.start_worker_registration(
-            worker_id,
-            rpc_addr,
-            http_addr,
-            (cpu_cores, capacity as usize),
-            instance_id,
-            observed.map(|entry| entry.generation),
-        )?;
+        let entry = self
+            .cluster
+            .start_worker_registration(cluster::DirectWorkerRegistration {
+                worker_id,
+                rpc_addr,
+                http_addr,
+                cpu_cores,
+                slot_capacity: capacity as usize,
+                instance_id,
+                observed_generation: observed.map(|entry| entry.generation),
+                build,
+            })?;
         self.cluster.finish_worker_registration(&entry)
     }
 }

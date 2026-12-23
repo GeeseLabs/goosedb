@@ -747,6 +747,7 @@ impl JobRecord {
             }
             self.error_envelope = Some(Box::new(envelope));
         }
+        let error_variant = error.as_ref().map(|(code, _)| *code);
         self.error = error.map(|(code, message)| {
             goose_io::opendal_store::redact_storage_error(
                 &crate::http_protocol::sanitize_http_error_message(code, &message),
@@ -757,6 +758,52 @@ impl JobRecord {
         if state != JobState::Succeeded {
             self.wall_ms =
                 now.saturating_sub(self.started_at_ms.unwrap_or(self.submitted_at_ms)) as f64;
+        }
+        let bytes_scanned = self.bytes_scanned.max(self.progress.bytes_scanned);
+        let spilled_bytes = self.progress.spilled_bytes;
+        let err_code = self.error_code.as_deref();
+        let (event_name, is_warn) = match (state, error_variant) {
+            (JobState::Succeeded, _) => ("job_finished", false),
+            (JobState::Cancelled, _) => ("job_cancelled", false),
+            (JobState::Failed, Some(goose_ir::ErrorCode::Timeout)) => ("job_timeout", true),
+            (JobState::Failed, _) => ("job_failed", true),
+            _ => ("job_finished", false),
+        };
+        let state_str = format!("{state:?}").to_ascii_lowercase();
+        let fields = || {
+            serde_json::json!({
+                "job_id": self.job_id,
+                "tenant": self.tenant_id,
+                "state": state_str,
+                "wall_ms": self.wall_ms,
+                "bytes_scanned": bytes_scanned,
+                "spilled_bytes": spilled_bytes,
+                "error_code": err_code,
+            })
+        };
+        if is_warn {
+            goose_io::execution_log::warning(event_name, fields);
+            log::warn!(
+                "{event_name} job_id={} tenant={} state={} wall_ms={:.1} bytes_scanned={} spilled_bytes={} error_code={}",
+                self.job_id,
+                self.tenant_id,
+                state_str,
+                self.wall_ms,
+                bytes_scanned,
+                spilled_bytes,
+                err_code.unwrap_or("NONE"),
+            );
+        } else {
+            goose_io::execution_log::event(event_name, fields);
+            log::info!(
+                "{event_name} job_id={} tenant={} state={} wall_ms={:.1} bytes_scanned={} spilled_bytes={}",
+                self.job_id,
+                self.tenant_id,
+                state_str,
+                self.wall_ms,
+                bytes_scanned,
+                spilled_bytes,
+            );
         }
     }
 }
@@ -1447,6 +1494,18 @@ impl JobManager {
         let _publishing = publication.lock();
         self.store.create(&job)?;
         self.submitted_jobs.fetch_add(1, Ordering::Relaxed);
+        goose_io::execution_log::event("job_submitted", || {
+            serde_json::json!({
+                "job_id": job.job_id,
+                "tenant": job.tenant_id,
+                "state": "queued",
+            })
+        });
+        log::info!(
+            "job_submitted job_id={} tenant={} state=queued",
+            job.job_id,
+            job.tenant_id,
+        );
         reservation.published = true;
         self.results.prune_expired_files(&*self.store);
         self.uploads.prune();

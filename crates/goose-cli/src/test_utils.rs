@@ -18,10 +18,18 @@ pub mod cli {
     pub use crate::cli::ConfigFiles;
     pub use crate::cli::FlockCommand;
     pub use crate::cli::JobCommand;
+    pub use crate::cli::LogFormatArg;
+    pub use crate::cli::LogLevelArg;
     pub use crate::cli::OutputFormat;
     pub use crate::cli::ShuffleCompressionArg;
     pub use crate::cli::ShuffleModeArg;
+    pub use crate::cli::WorkerCommand;
+    pub use crate::cli::WorkerOutputFormat;
     pub use crate::cli::parse_cli_from;
+}
+pub mod execution_log {
+    pub use crate::execution_log::format_log_record_json;
+    pub use crate::execution_log::resolve_log_config;
 }
 pub mod client {
     pub use crate::client::JobRef;

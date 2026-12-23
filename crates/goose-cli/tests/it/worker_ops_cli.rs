@@ -1,0 +1,549 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::io::BufRead;
+use std::io::BufReader;
+use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+
+use fastant::Instant;
+use serde_json::Value;
+
+use crate::common::CliFixture;
+
+fn wait_for_line(reader: &mut BufReader<impl std::io::Read>, needle: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut line = String::new();
+    while Instant::now() < deadline {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line.contains(needle) {
+                    return;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    panic!("timed out waiting for '{needle}' in process output");
+}
+
+#[test]
+fn cli_version_includes_git_sha() {
+    let bin = env!("CARGO_BIN_EXE_goose");
+    let out = Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("run goose --version");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(goose_control::BUILD_VERSION),
+        "expected '{}' in stdout: {stdout}",
+        goose_control::BUILD_VERSION
+    );
+}
+
+#[test]
+fn cli_worker_ops_end_to_end_and_structured_json_logs() {
+    let bin = env!("CARGO_BIN_EXE_goose");
+    let fixture = CliFixture::new();
+    let token = "ops-secret-token-xyz987";
+    let cluster_token = "ops-cluster-secret-abc321";
+
+    // Write cluster token file shared between coordinator and worker (separate from client token).
+    let cluster_token_path = fixture.0.join("cluster.tok");
+    std::fs::write(&cluster_token_path, format!("{cluster_token}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cluster_token_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+
+    // Start coordinator with JSON logs at info level, client bearer auth, and separate cluster
+    // auth.
+    let mut server_cmd = Command::new(bin);
+    server_cmd
+        .env("HOME", &fixture.0)
+        .env_remove("RUST_LOG")
+        .env_remove("GOOSE_LOG_LEVEL")
+        .env_remove("GOOSE_LOG_FORMAT")
+        .args([
+            "serve",
+            "--http",
+            "127.0.0.1:0",
+            "--token",
+            token,
+            "--cluster-token-file",
+            cluster_token_path.to_str().unwrap(),
+            "--log-level",
+            "info",
+            "--log-format",
+            "json",
+            "--drain-timeout-secs",
+            "5",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut server = server_cmd.spawn().expect("spawn goose serve");
+    let mut server_stderr = BufReader::new(server.stderr.take().expect("server stderr"));
+
+    let mut coord_url = String::new();
+    let mut server_log_lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        let n = server_stderr
+            .read_line(&mut line)
+            .expect("read server stderr");
+        assert!(n > 0, "server exited early: {server_log_lines:?}");
+        if let Some(url) = line.trim_start().strip_prefix("Console & HTTP API : ") {
+            coord_url = url.trim().trim_end_matches('/').to_owned();
+        }
+        server_log_lines.push(line);
+        if !coord_url.is_empty() {
+            break;
+        }
+    }
+    assert!(!coord_url.is_empty(), "failed to find coordinator URL");
+
+    // Drain remaining server stderr asynchronously so the pipe never blocks.
+    let server_stderr_handle = std::thread::spawn(move || {
+        let mut lines = server_log_lines;
+        let mut line = String::new();
+        while let Ok(n) = server_stderr.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
+            lines.push(std::mem::take(&mut line));
+        }
+        lines
+    });
+
+    // Start worker with JSON logs via env vars.
+    let mut worker_cmd = Command::new(bin);
+    worker_cmd
+        .env("HOME", &fixture.0)
+        .env_remove("RUST_LOG")
+        .env("GOOSE_LOG_LEVEL", "info")
+        .env("GOOSE_LOG_FORMAT", "json")
+        .args([
+            "worker",
+            "--join",
+            &coord_url,
+            "--cluster-token-file",
+            cluster_token_path.to_str().unwrap(),
+            "--id",
+            "ops-worker-1",
+            "--threads",
+            "1",
+            "--drain-timeout-secs",
+            "5",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut worker = worker_cmd.spawn().expect("spawn goose worker");
+    let mut worker_stdout = BufReader::new(worker.stdout.take().expect("worker stdout"));
+    let worker_stderr = BufReader::new(worker.stderr.take().expect("worker stderr"));
+    let worker_stderr_handle = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        let mut reader = worker_stderr;
+        let mut line = String::new();
+        while let Ok(n) = reader.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
+            lines.push(std::mem::take(&mut line));
+        }
+        lines
+    });
+
+    wait_for_line(
+        &mut worker_stdout,
+        "Goose worker 'ops-worker-1' started",
+        Duration::from_secs(15),
+    );
+
+    // 1. `goose worker list --format json`
+    let list_json = Command::new(bin)
+        .env("HOME", &fixture.0)
+        .args([
+            "worker",
+            "list",
+            "--no-config",
+            "--connect",
+            &coord_url,
+            "--token",
+            token,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run goose worker list --format json");
+    assert!(
+        list_json.status.success(),
+        "list json failed: {}",
+        String::from_utf8_lossy(&list_json.stderr)
+    );
+    let parsed_list: Value =
+        serde_json::from_slice(&list_json.stdout).expect("valid worker list JSON");
+    assert_eq!(parsed_list["engine_version"], goose_control::ENGINE_VERSION);
+    assert_eq!(parsed_list["git_sha"], goose_control::GIT_SHA);
+    assert_eq!(
+        parsed_list["protocol_version"],
+        goose_control::WORKER_PROTOCOL_VERSION
+    );
+    let workers = parsed_list["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0]["worker_id"], "ops-worker-1");
+    assert_eq!(workers[0]["state"], "Healthy");
+    assert_eq!(workers[0]["active_tasks"], 0);
+    assert_eq!(workers[0]["engine_version"], goose_control::ENGINE_VERSION);
+    assert_eq!(workers[0]["git_sha"], goose_control::GIT_SHA);
+    assert!(workers[0]["heartbeat_age_ms"].is_u64());
+
+    // 2. `goose worker list --format table`
+    let list_table = Command::new(bin)
+        .env("HOME", &fixture.0)
+        .args([
+            "worker",
+            "list",
+            "--no-config",
+            "--connect",
+            &coord_url,
+            "--token",
+            token,
+            "--format",
+            "table",
+        ])
+        .output()
+        .expect("run goose worker list --format table");
+    assert!(list_table.status.success());
+    let table_out = String::from_utf8_lossy(&list_table.stdout);
+    assert!(table_out.contains("WORKER_ID"), "{table_out}");
+    assert!(table_out.contains("HEARTBEAT_AGE"), "{table_out}");
+    assert!(table_out.contains("ops-worker-1"), "{table_out}");
+    assert!(table_out.contains(goose_control::GIT_SHA), "{table_out}");
+
+    // 3. `goose worker drain ops-worker-1 --wait --timeout 10s --format json`
+    let drain = Command::new(bin)
+        .env("HOME", &fixture.0)
+        .args([
+            "worker",
+            "drain",
+            "ops-worker-1",
+            "--no-config",
+            "--connect",
+            &coord_url,
+            "--token",
+            token,
+            "--wait",
+            "--timeout",
+            "10s",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run goose worker drain");
+    assert!(
+        drain.status.success(),
+        "drain failed: {}",
+        String::from_utf8_lossy(&drain.stderr)
+    );
+    let drain_val: Value = serde_json::from_slice(&drain.stdout).unwrap();
+    assert_eq!(drain_val["state"], "Draining");
+    assert_eq!(drain_val["releasable"], true);
+
+    // 4. `goose worker undrain ops-worker-1 --format json` + idempotent repeat
+    for _ in 0..2 {
+        let undrain = Command::new(bin)
+            .env("HOME", &fixture.0)
+            .args([
+                "worker",
+                "undrain",
+                "ops-worker-1",
+                "--no-config",
+                "--connect",
+                &coord_url,
+                "--token",
+                token,
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run goose worker undrain");
+        assert!(
+            undrain.status.success(),
+            "undrain failed: {}",
+            String::from_utf8_lossy(&undrain.stderr)
+        );
+        let undrain_val: Value = serde_json::from_slice(&undrain.stdout).unwrap();
+        assert_eq!(undrain_val["state"], "Healthy");
+    }
+
+    // 5. Negative error paths: unknown worker (404), invalid ID, missing --connect, wrong token
+    //    (401).
+    let missing_drain = Command::new(bin)
+        .env("HOME", &fixture.0)
+        .args([
+            "worker",
+            "drain",
+            "no-such-worker",
+            "--no-config",
+            "--connect",
+            &coord_url,
+            "--token",
+            token,
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_drain.status.success());
+
+    let missing_undrain = Command::new(bin)
+        .env("HOME", &fixture.0)
+        .args([
+            "worker",
+            "undrain",
+            "no-such-worker",
+            "--no-config",
+            "--connect",
+            &coord_url,
+            "--token",
+            token,
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_undrain.status.success());
+
+    for bad_id in ["bad/worker", ".", ".."] {
+        let invalid_id = Command::new(bin)
+            .env("HOME", &fixture.0)
+            .args([
+                "worker",
+                "drain",
+                bad_id,
+                "--no-config",
+                "--connect",
+                &coord_url,
+                "--token",
+                token,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !invalid_id.status.success(),
+            "expected rejection for {bad_id}"
+        );
+    }
+
+    let missing_connect = Command::new(bin)
+        .env("HOME", &fixture.0)
+        .env_remove("GOOSE_CONNECT")
+        .args(["worker", "list", "--no-config"])
+        .output()
+        .unwrap();
+    assert!(!missing_connect.status.success());
+
+    // Wrong token triggers HTTP 401 audit log (must redact secret token).
+    let bad_secret = "LEAK_TEST_BAD_BEARER_SECRET_999";
+    let unauth = Command::new(bin)
+        .env("HOME", &fixture.0)
+        .args([
+            "worker",
+            "list",
+            "--no-config",
+            "--connect",
+            &coord_url,
+            "--token",
+            bad_secret,
+        ])
+        .output()
+        .unwrap();
+    assert!(!unauth.status.success());
+
+    // 6. Execute SQL job containing a sensitive literal and verify lifecycle logs omit SQL secrets.
+    let sql_secret = "SQL_SECRET_MARKER_DO_NOT_LOG_888";
+    let sql_ok = Command::new(bin)
+        .env("HOME", &fixture.0)
+        .args([
+            "sql",
+            "--no-config",
+            "--connect",
+            &coord_url,
+            "--token",
+            token,
+            "-c",
+            &format!("SELECT '{sql_secret}' AS secret_val"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sql_ok.status.success(),
+        "remote sql failed: {}",
+        String::from_utf8_lossy(&sql_ok.stderr)
+    );
+
+    // 7. Send SIGTERM to worker and coordinator, verify graceful exit + structured JSON logs.
+    #[cfg(unix)]
+    {
+        // SAFETY: sending SIGTERM to our own child process PID.
+        unsafe {
+            libc::kill(worker.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let status = worker.wait().expect("wait worker");
+        assert!(status.success(), "worker did not exit cleanly: {status:?}");
+
+        // SAFETY: sending SIGTERM to our own child process PID.
+        unsafe {
+            libc::kill(server.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let s_status = server.wait().expect("wait server");
+        assert!(
+            s_status.success(),
+            "server did not exit cleanly: {s_status:?}"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = worker.kill();
+        let _ = worker.wait();
+        let _ = server.kill();
+        let _ = server.wait();
+    }
+
+    let worker_logs = worker_stderr_handle.join().unwrap();
+    let server_logs = server_stderr_handle.join().unwrap();
+
+    // Verify zero credential/secret leakage across all worker and coordinator logs.
+    let all_worker_text = worker_logs.join("");
+    let all_server_text = server_logs.join("");
+    assert!(
+        !all_worker_text.contains(token),
+        "token leaked in worker logs"
+    );
+    assert!(
+        !all_server_text.contains(token),
+        "token leaked in server logs"
+    );
+    assert!(
+        !all_worker_text.contains(cluster_token),
+        "cluster token leaked in worker logs"
+    );
+    assert!(
+        !all_server_text.contains(cluster_token),
+        "cluster token leaked in server logs"
+    );
+    assert!(
+        !all_server_text.contains(bad_secret),
+        "bad bearer token leaked in server audit logs"
+    );
+    assert!(
+        !all_server_text.contains(sql_secret),
+        "SQL literal leaked in server job lifecycle logs"
+    );
+
+    // Verify structured JSON log records from worker & coordinator.
+    let worker_json_events: Vec<Value> = worker_logs
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .collect();
+    assert!(
+        worker_json_events
+            .iter()
+            .any(|v| v["event"] == "startup" && v["git_sha"] == goose_control::GIT_SHA),
+        "missing worker startup JSON event: {worker_logs:?}"
+    );
+    #[cfg(unix)]
+    {
+        assert!(
+            worker_json_events
+                .iter()
+                .any(|v| v["event"] == "worker_shutdown_signal"),
+            "missing worker_shutdown_signal JSON event: {worker_logs:?}"
+        );
+        assert!(
+            worker_json_events
+                .iter()
+                .any(|v| v["event"] == "worker_drain_completed"),
+            "missing worker_drain_completed JSON event: {worker_logs:?}"
+        );
+        assert!(
+            worker_json_events
+                .iter()
+                .any(|v| v["event"] == "worker_stopped"),
+            "missing worker_stopped JSON event: {worker_logs:?}"
+        );
+    }
+
+    let server_json_events: Vec<Value> = server_logs
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .collect();
+    assert!(
+        server_json_events
+            .iter()
+            .any(|v| v["event"] == "startup" && v["git_sha"] == goose_control::GIT_SHA),
+        "missing coordinator startup JSON event: {server_logs:?}"
+    );
+    assert!(
+        server_json_events
+            .iter()
+            .any(|v| v["event"] == "http_auth_denied" && v["http_status"] == 401),
+        "missing http_auth_denied 401 audit log: {server_logs:?}"
+    );
+    assert!(
+        server_json_events
+            .iter()
+            .any(|v| v["event"] == "job_submitted"),
+        "missing job_submitted event: {server_logs:?}"
+    );
+    assert!(
+        server_json_events
+            .iter()
+            .any(|v| v["event"] == "job_finished"),
+        "missing job_finished event: {server_logs:?}"
+    );
+    assert!(
+        server_json_events
+            .iter()
+            .any(|v| v["event"] == "worker_drained"),
+        "missing worker_drained event: {server_logs:?}"
+    );
+    assert!(
+        server_json_events
+            .iter()
+            .any(|v| v["event"] == "worker_undrained"),
+        "missing worker_undrained event: {server_logs:?}"
+    );
+    // Also verify standard `log::info!` / `log::warn!` records were formatted as JSON objects
+    // and that `--log-level info` filtered out DEBUG/TRACE noise (e.g. mio::poll).
+    assert!(
+        !server_json_events
+            .iter()
+            .any(|v| matches!(v["level"].as_str(), Some("DEBUG" | "TRACE"))),
+        "DEBUG/TRACE leaked under --log-level info: {server_logs:?}"
+    );
+    assert!(
+        server_json_events.iter().any(|v| {
+            v.get("target").is_some()
+                && v["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Goose coordinator started"))
+        }),
+        "missing JSON-formatted log::info! coordinator startup record: {server_logs:?}"
+    );
+}

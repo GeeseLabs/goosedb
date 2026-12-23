@@ -38,7 +38,11 @@ pub enum HttpFrameError {
     HeadersTooLarge,
     BodyTooLarge(usize),
     /// A large body arrived without the bearer credential its route requires.
-    Unauthorized,
+    Unauthorized {
+        method: String,
+        path: String,
+        auth_scheme: &'static str,
+    },
     BadRequest(String),
     Io(String),
 }
@@ -48,14 +52,14 @@ impl HttpFrameError {
         match self {
             Self::HeadersTooLarge => 431,
             Self::BodyTooLarge(_) => 413,
-            Self::Unauthorized => 401,
+            Self::Unauthorized { .. } => 401,
             Self::BadRequest(_) | Self::Io(_) => 400,
         }
     }
 
     pub const fn error_code(&self) -> goose_ir::ErrorCode {
         match self {
-            Self::Unauthorized => goose_ir::ErrorCode::AuthRequired,
+            Self::Unauthorized { .. } => goose_ir::ErrorCode::AuthRequired,
             Self::HeadersTooLarge | Self::BodyTooLarge(_) | Self::BadRequest(_) => {
                 goose_ir::ErrorCode::InvalidRequest
             }
@@ -71,7 +75,7 @@ impl fmt::Display for HttpFrameError {
             Self::BodyTooLarge(len) => {
                 write!(f, "HTTP body too large ({len} > {MAX_HTTP_BODY_BYTES})")
             }
-            Self::Unauthorized => f.write_str("Bearer authorization required"),
+            Self::Unauthorized { .. } => f.write_str("Bearer authorization required"),
             Self::BadRequest(msg) | Self::Io(msg) => f.write_str(msg),
         }
     }
@@ -347,13 +351,26 @@ pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
     if content_len > MAX_HTTP_BODY_BYTES {
         return Err(HttpFrameError::BodyTooLarge(content_len));
     }
-    if content_len > INITIAL_HTTP_BODY_CAPACITY
-        && refuses_credential(
-            path.as_str(),
-            headers.get("authorization").map(String::as_str),
-        )
-    {
-        return Err(HttpFrameError::Unauthorized);
+    if content_len > INITIAL_HTTP_BODY_CAPACITY {
+        let auth_header = headers.get("authorization").map(String::as_str);
+        if refuses_credential(path.as_str(), auth_header) {
+            let auth_scheme = match auth_header.map(str::trim).filter(|s| !s.is_empty()) {
+                None => "none",
+                Some(raw)
+                    if raw
+                        .split_once(' ')
+                        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer")) =>
+                {
+                    "bearer_redacted"
+                }
+                Some(_) => "other_redacted",
+            };
+            return Err(HttpFrameError::Unauthorized {
+                method,
+                path,
+                auth_scheme,
+            });
+        }
     }
     if headers
         .get("expect")
