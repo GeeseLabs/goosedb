@@ -1657,24 +1657,83 @@ fn check_unmanaged_allowlist(
     Ok(())
 }
 
-/// Reviewed legacy call sites in `crates/*/src/**/*.rs` that silently discard a
-/// `MemoryReservation::try_grow` or `try_resize` result (`(path, count)`).
-///
-/// Each count is exact for its file (strictly ratcheted): adding a new discarded
-/// reservation anywhere fails `cargo x policy`, and removing an existing one requires
-/// lowering or deleting its entry.
-///
-/// Existing entries fall into two groups left untouched so this policy guard stays
-/// decoupled from active execution branches:
-/// - Infallible shrinks/resets (`hash_join/build.rs`, `sort/merge.rs`): migrate to `clear()` or
-///   `shrink(...)`.
-/// - Unchecked grows/resizes (`primitives/pipeline.rs`): propagate admission errors with `?` or
-///   fall back cleanly on failure.
-const DISCARDED_RESERVATION_ALLOWLIST: &[(&str, usize)] = &[
-    ("crates/goose-exec/src/operators/hash_join/build.rs", 5),
-    ("crates/goose-exec/src/operators/sort/merge.rs", 5),
-    ("crates/goose-exec/src/primitives/pipeline.rs", 4),
-];
+/// Reviewed call sites per file, `(path, count)`, that may only decrease. Each count is
+/// exact: a new site fails where it appears, and a removed site fails until its entry is
+/// lowered or deleted.
+struct Ratchet<'a> {
+    name: &'a str,
+    allowlist: &'a [(&'a str, usize)],
+    /// The counted calls, as in "3 {calls} call sites remain".
+    calls: &'a str,
+    /// What to do instead of adding a call.
+    rule: &'a str,
+}
+
+impl Ratchet<'_> {
+    /// Compares the `sites` found in `path`, in source order, with its allowance.
+    fn check_sites(&self, path: &str, source: &str, sites: &[usize]) -> Result<(), String> {
+        let Self {
+            name, calls, rule, ..
+        } = self;
+        let allowed = self
+            .allowlist
+            .iter()
+            .find(|(entry, _)| *entry == path)
+            .map_or(0, |&(_, count)| count);
+        if let Some(&offset) = sites.get(allowed) {
+            return Err(source_violation(
+                path,
+                source,
+                offset,
+                &format!(
+                    "{rule} ({allowed} reviewed in this file; see {name} in xtask/src/policy.rs)"
+                ),
+            ));
+        }
+        let found = sites.len();
+        if found == allowed {
+            return Ok(());
+        }
+        let fix = if found == 0 {
+            "remove the entry".to_owned()
+        } else {
+            format!("lower the entry to (\"{path}\", {found})")
+        };
+        Err(format!(
+            "{path}: {found} {calls} call sites remain, fewer than the {allowed} reviewed in {name} in xtask/src/policy.rs; {fix}"
+        ))
+    }
+
+    /// Rejects entries that name a file outside `checked` or review no call site.
+    fn check_entries(&self, checked: &BTreeSet<&str>) -> Result<(), String> {
+        let name = self.name;
+        for &(path, count) in self.allowlist {
+            if !checked.contains(path) {
+                return Err(format!(
+                    "{path}: {name} in xtask/src/policy.rs names a file that is missing or that the policy does not check; remove the entry"
+                ));
+            }
+            if count == 0 {
+                return Err(format!(
+                    "{path}: {name} in xtask/src/policy.rs reviews no call site; remove the entry"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Call sites in `crates/*/src/**/*.rs` that may silently discard a
+/// `MemoryReservation::try_grow` or `try_resize` result. This stays empty: release bytes
+/// with `clear()` or `shrink(...)`, and handle or propagate a refused growth.
+const DISCARDED_RESERVATION_ALLOWLIST: &[(&str, usize)] = &[];
+
+const DISCARDED_RESERVATIONS: Ratchet<'_> = Ratchet {
+    name: "DISCARDED_RESERVATION_ALLOWLIST",
+    allowlist: DISCARDED_RESERVATION_ALLOWLIST,
+    calls: "discarded MemoryReservation try_grow/try_resize",
+    rule: "do not silently discard MemoryReservation::try_grow/try_resize results (via `let _ =`, bare `.ok();`, `.unwrap_or(())`/`.unwrap_or_default()`, or `drop(...)`); propagate with `?`, branch explicitly on admission failure (e.g. spill, `.unwrap_or_else(|e| ...)`, or `.ok()?` in an `Option`-returning helper), or use `shrink(...)`/`clear()` when releasing bytes",
+};
 
 fn is_reservation_method(name: &str) -> bool {
     matches!(name, "try_grow" | "try_resize")
@@ -2076,58 +2135,206 @@ fn discarded_reservation_sites(tokens: &[Token<'_>]) -> Vec<usize> {
     sites
 }
 
-fn check_discarded_reservations(
-    path: &str,
-    source: &str,
-    tokens: &[Token<'_>],
-) -> Result<(), String> {
-    let allowed = DISCARDED_RESERVATION_ALLOWLIST
-        .iter()
-        .find(|(entry, _)| *entry == path)
-        .map_or(0, |&(_, count)| count);
-    let sites = discarded_reservation_sites(tokens);
-    if sites.len() > allowed {
-        let offset = sites[allowed];
-        return Err(source_violation(
-            path,
-            source,
-            offset,
-            &format!(
-                "do not silently discard MemoryReservation::try_grow/try_resize results (via `let _ =`, bare `.ok();`, `.unwrap_or(())`/`.unwrap_or_default()`, or `drop(...)`); propagate with `?`, branch explicitly on admission failure (e.g. spill, `.unwrap_or_else(|e| ...)`, or `.ok()?` in an `Option`-returning helper), or use `shrink(...)`/`clear()` when releasing bytes ({allowed} reviewed in this file; see DISCARDED_RESERVATION_ALLOWLIST in xtask/src/policy.rs)"
-            ),
-        ));
-    }
-    if sites.len() == allowed {
-        return Ok(());
-    }
-    let found = sites.len();
-    let fix = if found == 0 {
-        "remove the entry".to_owned()
-    } else {
-        format!("lower the entry to (\"{path}\", {found})")
-    };
-    Err(format!(
-        "{path}: {found} discarded MemoryReservation try_grow/try_resize call sites remain, fewer than the {allowed} reviewed in DISCARDED_RESERVATION_ALLOWLIST in xtask/src/policy.rs; {fix}"
-    ))
+/// Reviewed `std::thread::sleep` and `tokio::time::sleep` call sites in
+/// `crates/*/tests/**/*.rs`. New tests synchronize on events or a virtual clock instead.
+/// Raise a count only for a test of a real timeout or process lifecycle.
+const TEST_WALL_CLOCK_SLEEP_ALLOWLIST: &[(&str, usize)] = &[
+    ("crates/goose-cli/tests/batch2_lifecycle.rs", 3),
+    ("crates/goose-cli/tests/batch3_cli.rs", 1),
+    ("crates/goose-cli/tests/it/flock_ops_cli.rs", 2),
+    ("crates/goose-cli/tests/it/idle_exit_cli.rs", 1),
+    ("crates/goose-cli/tests/it/job_workflow.rs", 6),
+    ("crates/goose-cli/tests/unit/job_ref.rs", 3),
+    ("crates/goose-cli/tests/workspace_reload_cli.rs", 2),
+    ("crates/goose-control/tests/it/authn_authz_e2e.rs", 1),
+    ("crates/goose-control/tests/it/common/mock_s3.rs", 1),
+    ("crates/goose-control/tests/it/control_plane_e2e.rs", 1),
+    ("crates/goose-control/tests/it/distributed_faults.rs", 5),
+    (
+        "crates/goose-control/tests/it/http_control_plane_contract.rs",
+        1,
+    ),
+    ("crates/goose-control/tests/it/iceberg_s3_e2e.rs", 1),
+    ("crates/goose-control/tests/it/jobs_http.rs", 6),
+    ("crates/goose-control/tests/it/pgwire_e2e.rs", 1),
+    ("crates/goose-control/tests/it/pool_routing_e2e.rs", 1),
+    ("crates/goose-control/tests/it/unit/pool.rs", 1),
+    (
+        "crates/goose-control/tests/it/worker_and_provisioners_e2e.rs",
+        1,
+    ),
+    (
+        "crates/goose-control/tests/result_cache_and_affinity_admission.rs",
+        4,
+    ),
+    ("crates/goose-dataframe/tests/audit_fix_c.rs", 1),
+    ("crates/goose-dataframe/tests/it/cooperative_scan.rs", 1),
+    ("crates/goose-dataframe/tests/it/database.rs", 1),
+    ("crates/goose-dataframe/tests/it/ffi.rs", 2),
+    ("crates/goose-dataframe/tests/it/session_metadata.rs", 1),
+    ("crates/goose-exec/tests/goose_scan_ceiling.rs", 1),
+    ("crates/goose-exec/tests/it/distributed_fix_g.rs", 1),
+    ("crates/goose-exec/tests/it/memory_pool.rs", 1),
+    ("crates/goose-exec/tests/it/pull_shuffle.rs", 1),
+    ("crates/goose-exec/tests/it/work_lease_and_dag.rs", 3),
+    ("crates/goose-exec/tests/speculative_execution.rs", 3),
+    (
+        "crates/goose-exec/tests/unit/distributed/cluster_cancellation_tests.rs",
+        1,
+    ),
+    (
+        "crates/goose-exec/tests/unit/distributed/cluster_exchange_stream_tests.rs",
+        2,
+    ),
+    (
+        "crates/goose-exec/tests/unit/distributed/cluster_stage_dag_tests.rs",
+        2,
+    ),
+    (
+        "crates/goose-exec/tests/unit/distributed/cluster_tests.rs",
+        3,
+    ),
+    (
+        "crates/goose-exec/tests/unit/distributed/transport_reactor_tests.rs",
+        2,
+    ),
+    (
+        "crates/goose-exec/tests/unit/distributed/transport_tests.rs",
+        3,
+    ),
+    (
+        "crates/goose-exec/tests/unit/engine/pipeline_scan_timer_tests.rs",
+        3,
+    ),
+    (
+        "crates/goose-exec/tests/unit/engine/pipeline_union_tests.rs",
+        3,
+    ),
+    ("crates/goose-exec/tests/unit/operators/hash_join.rs", 1),
+    ("crates/goose-exec/tests/unit/pool.rs", 4),
+    ("crates/goose-exec/tests/unit/pool_sim.rs", 1),
+    ("crates/goose-io/tests/it/remote_storage.rs", 1),
+    ("crates/goose-io/tests/text_storage.rs", 1),
+    ("crates/goose-io/tests/unit/aws_credentials.rs", 1),
+    ("crates/goose-io/tests/unit/goose_db/remote.rs", 1),
+    ("crates/goose-io/tests/unit/io_channel.rs", 1),
+    ("crates/goose-io/tests/unit/object_store.rs", 1),
+    ("crates/goose-io/tests/unit/opendal_store.rs", 3),
+    ("crates/goose-io/tests/unit/opendal_store/backoff.rs", 2),
+    ("crates/goose-io/tests/unit/opendal_store/multipart.rs", 3),
+    ("crates/goose-io/tests/unit/prefetch.rs", 3),
+    ("crates/goose-io/tests/unit/shuffle_store.rs", 1),
+    ("crates/goose-vector/tests/execution/spill_workspace.rs", 1),
+    ("crates/goose-vector/tests/lean_trace_export.rs", 1),
+];
+
+const TEST_WALL_CLOCK_SLEEPS: Ratchet<'_> = Ratchet {
+    name: "TEST_WALL_CLOCK_SLEEP_ALLOWLIST",
+    allowlist: TEST_WALL_CLOCK_SLEEP_ALLOWLIST,
+    calls: "wall-clock sleep",
+    rule: "do not wait on the wall clock with thread::sleep/tokio::time::sleep in tests; synchronize with a barrier, channel, notification or condition variable, or drive time with SimRuntime or #[tokio::test(start_paused = true)]. If the test covers a real timeout or process lifecycle, say so in a comment at the call and raise the file's entry",
+};
+
+fn is_crate_test_path(path: &str) -> bool {
+    path.strip_prefix("crates/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(_, relative)| relative.starts_with("tests/") && relative.ends_with(".rs"))
 }
 
-fn check_discarded_reservation_allowlist(
-    allowlist: &[(&str, usize)],
-    checked_src: &BTreeSet<&str>,
-) -> Result<(), String> {
-    for &(path, count) in allowlist {
-        if !checked_src.contains(path) {
-            return Err(format!(
-                "{path}: DISCARDED_RESERVATION_ALLOWLIST in xtask/src/policy.rs names a file that is missing or not a production crate source; remove the entry"
-            ));
+/// Returns the index after the body of the function that the `#[tokio::test(..)]`
+/// attribute at `start` runs on a paused clock, where `tokio::time::sleep` is virtual.
+fn paused_test_end(tokens: &[Token<'_>], start: usize) -> Option<usize> {
+    let mut end = after_pair(tokens, start + 1, "[", "]");
+    let attribute = &tokens[start..end];
+    if !is_async_test_attribute(attribute)
+        || !(0..attribute.len())
+            .any(|index| starts_with(&attribute[index..], &["start_paused", "=", "true"]))
+    {
+        return None;
+    }
+    while starts_with(&tokens[end..], &["#", "["]) {
+        end = after_pair(tokens, end + 1, "[", "]");
+    }
+    let body = tokens[end..].iter().position(|token| token.text == "{")?;
+    Some(after_pair(tokens, end + body, "{", "}"))
+}
+
+/// Finds the wall-clock sleeps in the tokens of a test source as offsets in source order.
+///
+/// Paths resolve through the imports of the file as in [`unmanaged_sites`], so renamed,
+/// grouped and glob imports count where they are used. A bare name counts only where it
+/// is called, so a local variable named `sleep` does not.
+fn wall_clock_sleep_sites(tokens: &[Token<'_>]) -> Vec<usize> {
+    let imports = Imports::collect(tokens);
+    let mut sites = Vec::new();
+    let mut paused_end = 0;
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        if token.text == "#" {
+            let open = index + 1 + usize::from(text_at(tokens, index + 1) == "!");
+            if text_at(tokens, open) == "[" {
+                paused_end = paused_test_end(tokens, index).unwrap_or(paused_end);
+                index = after_pair(tokens, open, "[", "]");
+                continue;
+            }
         }
-        if count == 0 {
-            return Err(format!(
-                "{path}: DISCARDED_RESERVATION_ALLOWLIST in xtask/src/policy.rs reviews no call site; remove the entry"
-            ));
+        if let Some(end) = inert_macro_end(tokens, index) {
+            index = end;
+            continue;
+        }
+        if token.text == "use"
+            && let Some(end) = use_item_end(tokens, index)
+        {
+            index = end + 1;
+            continue;
+        }
+        if token.text == "." && tokens.get(index + 1).is_some_and(is_word) {
+            index += 2;
+            continue;
+        }
+        // The imports of the file do not apply to a path rooted at `::`.
+        let rooted = starts_with(&tokens[index..], &[":", ":"]);
+        let start = index + if rooted { 2 } else { 0 };
+        if !tokens.get(start).is_some_and(is_word) {
+            index += 1;
+            continue;
+        }
+        let mut path = vec![tokens[start].text];
+        let mut end = start + 1;
+        while starts_with(&tokens[end..], &[":", ":"]) && tokens.get(end + 2).is_some_and(is_word) {
+            path.push(tokens[end + 2].text);
+            end += 3;
+        }
+        index = end;
+        if path.len() == 1
+            && (text_at(tokens, end) != "("
+                || start
+                    .checked_sub(1)
+                    .is_some_and(|prev| tokens[prev].text == "fn"))
+        {
+            continue;
+        }
+        let paths = if rooted {
+            vec![path]
+        } else {
+            imports.expand(&path)
+        };
+        let counts = paths.iter().any(|path| {
+            let local = path
+                .iter()
+                .take_while(|segment| matches!(**segment, "crate" | "self" | "super"))
+                .count();
+            match &path[local..] {
+                ["thread", "sleep"] | ["std", "thread", "sleep"] => true,
+                ["tokio", "time", "sleep"] => start >= paused_end,
+                _ => false,
+            }
+        });
+        if counts {
+            sites.push(tokens[start].offset);
         }
     }
-    Ok(())
+    sites
 }
 
 /// Exact allowlist of `IoMemoryCharge::new` calls inside spill production sources.
@@ -2261,11 +2468,15 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
     let Some(package) = parts.next() else {
         return Ok(());
     };
+    if is_crate_test_path(path) {
+        let sites = wall_clock_sleep_sites(&rust_tokens(source, false));
+        return TEST_WALL_CLOCK_SLEEPS.check_sites(path, source, &sites);
+    }
     if test_only || parts.next() != Some("src") {
         return Ok(());
     }
     let tokens = production_tokens(source);
-    check_discarded_reservations(path, source, &tokens)?;
+    DISCARDED_RESERVATIONS.check_sites(path, source, &discarded_reservation_sites(&tokens))?;
     check_spill_isolation(path, source, &tokens)?;
     if counts_unmanaged(path, test_only) {
         check_unmanaged(path, source, &tokens)?;
@@ -2563,7 +2774,13 @@ fn check_repository() -> Result<(), String> {
         }
     }
     check_unmanaged_allowlist(UNMANAGED_ALLOWLIST, &counted)?;
-    check_discarded_reservation_allowlist(DISCARDED_RESERVATION_ALLOWLIST, &checked_src)?;
+    DISCARDED_RESERVATIONS.check_entries(&checked_src)?;
+    let checked_tests = sources
+        .iter()
+        .map(|(path, _)| path.as_str())
+        .filter(|path| is_crate_test_path(path))
+        .collect();
+    TEST_WALL_CLOCK_SLEEPS.check_entries(&checked_tests)?;
     check_spill_isolation_allowlist(SPILL_DATA_POOL_CHARGE_ALLOWLIST, &checked_src)?;
     for path in git_files(&[
         "--cached",
@@ -3007,12 +3224,14 @@ mod tests {
             for path in [
                 "crates/goose-common/src/global.rs",
                 "crates/goose-common/src/runtime/sim.rs",
-                "crates/goose-exec/tests/a.rs",
                 "crates/goose-bench/src/lib.rs",
                 "crates/goose-test-utils/src/fixtures.rs",
             ] {
                 assert!(check_source(path, source).is_ok(), "{path}: {source}");
             }
+            // Tests may use host services, but TEST_WALL_CLOCK_SLEEPS limits their sleeps.
+            let in_tests = check_source("crates/goose-exec/tests/a.rs", source);
+            assert_eq!(in_tests.is_err(), source.contains("sleep"), "{source}");
             let in_test = format!("#[cfg(test)] mod tests {{ {source} }} #[test] {source}");
             assert!(check_source(LIB, &in_test).is_ok(), "{source}");
         }
@@ -3586,48 +3805,117 @@ mod tests {
     }
 
     #[test]
-    fn discarded_reservation_allowlist_is_sorted_and_exact() {
+    fn discarded_reservations_have_no_exceptions() {
+        assert_eq!(DISCARDED_RESERVATION_ALLOWLIST, []);
+        for path in [
+            "crates/goose-exec/src/operators/hash_join/build.rs",
+            "crates/goose-exec/src/operators/sort/merge.rs",
+            "crates/goose-exec/src/primitives/pipeline.rs",
+        ] {
+            for call in ["let _ = r.try_resize(0);", "r.try_grow(1).ok();"] {
+                let source = format!("\nfn f(r: &mut R) {{ {call} }}");
+                let error = check_source(path, &source).unwrap_err();
+                assert!(error.starts_with(&format!("{path}:2: ")), "{error}");
+                assert!(error.contains("(0 reviewed in this file"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn ratchets_reject_added_removed_and_stale_sites() {
+        fn ratchet<'a>(allowlist: &'a [(&'a str, usize)]) -> Ratchet<'a> {
+            Ratchet {
+                name: "LIST",
+                allowlist,
+                calls: "sleep",
+                rule: "do not sleep",
+            }
+        }
+        let path = "crates/goose-exec/tests/a.rs";
+        let source = "a\nb\nc";
+        let two = [(path, 2)];
+        let check = |sites: &[usize]| ratchet(&two).check_sites(path, source, sites);
+        assert_eq!(check(&[0, 2]), Ok(()));
+        let error = check(&[0, 2, 4]).unwrap_err();
         assert!(
-            DISCARDED_RESERVATION_ALLOWLIST
-                .windows(2)
-                .all(|pair| pair[0].0 < pair[1].0),
+            error.starts_with(&format!("{path}:3: do not sleep (2 reviewed")),
+            "{error}"
+        );
+        let error = check(&[0]).unwrap_err();
+        assert!(
+            error.ends_with(&format!("lower the entry to (\"{path}\", 1)")),
+            "{error}"
+        );
+        let error = check(&[]).unwrap_err();
+        assert!(error.ends_with("remove the entry"), "{error}");
+        assert!(ratchet(&[]).check_sites(path, source, &[0]).is_err());
+
+        let checked = BTreeSet::from([path]);
+        assert_eq!(ratchet(&two).check_entries(&checked), Ok(()));
+        for stale in [("crates/goose-exec/tests/gone.rs", 1), (path, 0)] {
+            let error = ratchet(&[stale]).check_entries(&checked).unwrap_err();
+            assert!(error.starts_with(&format!("{}: LIST", stale.0)), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_new_wall_clock_sleeps_in_crate_tests() {
+        const TEST: &str = "crates/goose-exec/tests/it/new.rs";
+        for bad in [
+            "fn f() { std::thread::sleep(D); }",
+            "fn f() { ::std::thread::sleep(D); }",
+            "use std::thread; #[test] fn f() { thread::sleep(D); }",
+            "use std::thread::sleep; #[test] fn f() { sleep(D); }",
+            "use std::thread::{self as t, spawn}; fn f() { t::sleep(D); }",
+            "use std::thread::sleep as nap; fn f() { nap(D); }",
+            "use std::thread::*; fn f() { sleep(D); }",
+            "fn f() { retry(std::thread::sleep); }",
+            "async fn f() { tokio::time::sleep(D).await; }",
+            "use tokio::time; async fn f() { time::sleep(D).await; }",
+            "async fn f() { tokio::select! { _ = tokio::time::sleep(D) => {} } }",
+            "#[cfg(test)] mod tests { #[test] fn f() { std::thread::sleep(D); } }",
+            // A paused clock covers only its own test, and only Tokio's sleep.
+            "#[tokio::test(start_paused = true)] async fn f() {} async fn g() { tokio::time::sleep(D).await; }",
+            "#[tokio::test(start_paused = true)] async fn f() { std::thread::sleep(D); }",
+            "#[tokio::test(start_paused = false)] async fn f() { tokio::time::sleep(D).await; }",
+        ] {
+            let error = check_source(TEST, bad).unwrap_err();
+            assert!(error.contains("do not wait on the wall clock"), "{error}");
+            assert_eq!(
+                wall_clock_sleep_sites(&rust_tokens(bad, false)).len(),
+                1,
+                "{bad}"
+            );
+        }
+        for good in [
+            "// std::thread::sleep(D)\n/* tokio::time::sleep(D) */ const S: &str = \"thread::sleep(D)\";",
+            "const S: &str = stringify!(std::thread::sleep(D));",
+            "use std::thread::sleep;",
+            "fn sleep(d: D) {} fn f() { sleep(D); clock.sleep(D); SimClock::sleep(D); }",
+            "use sim::sleep; fn f() { sleep(D); }",
+            "use std::thread::*; fn f(sleep: bool) -> bool { sleep }",
+            "async fn f() { tokio::time::timeout(D, work()).await; }",
+            "#[tokio::test(flavor = \"current_thread\", start_paused = true)] #[ignore] async fn f() { tokio::time::sleep(D).await; }",
+        ] {
+            assert_eq!(check_source(TEST, good), Ok(()), "{good}");
+        }
+        let sleep = "fn f() { std::thread::sleep(D); }";
+        for path in [
+            "crates/goose-exec/benches/operators/main.rs",
+            "crates/goose-bench/src/lib.rs",
+            "xtask/tests/a.rs",
+        ] {
+            assert_eq!(check_source(path, sleep), Ok(()), "{path}");
+        }
+
+        assert!(
+            TEST_WALL_CLOCK_SLEEP_ALLOWLIST.is_sorted_by(|a, b| a.0 < b.0),
             "sorted without duplicates"
         );
-        let &(path, count) = DISCARDED_RESERVATION_ALLOWLIST.first().unwrap();
-        let exact = "fn f(r: &mut R) { let _ = r.try_resize(0); }".repeat(count);
-        // Only check the reservation rule directly so unrelated allowlists on `path`
-        // do not interfere.
-        assert!(check_discarded_reservations(path, &exact, &production_tokens(&exact)).is_ok());
-
-        let too_many = format!("{exact} fn g(r: &mut R) {{ r.try_grow(1).ok(); }}");
-        assert!(
-            check_discarded_reservations(path, &too_many, &production_tokens(&too_many)).is_err()
-        );
-
-        let too_few = "fn f(r: &mut R) { let _ = r.try_resize(0); }".repeat(count - 1);
-        let err =
-            check_discarded_reservations(path, &too_few, &production_tokens(&too_few)).unwrap_err();
-        assert!(
-            err.contains("lower the entry") || err.contains("remove the entry"),
-            "{err}"
-        );
-
-        let checked: BTreeSet<_> = DISCARDED_RESERVATION_ALLOWLIST
-            .iter()
-            .map(|(p, _)| *p)
-            .collect();
-        assert!(
-            check_discarded_reservation_allowlist(DISCARDED_RESERVATION_ALLOWLIST, &checked)
-                .is_ok()
-        );
-        assert!(
-            check_discarded_reservation_allowlist(
-                &[("crates/goose-exec/src/gone.rs", 1)],
-                &checked
-            )
-            .is_err()
-        );
-        assert!(check_discarded_reservation_allowlist(&[(path, 0)], &checked).is_err());
+        let &(path, count) = TEST_WALL_CLOCK_SLEEP_ALLOWLIST.first().unwrap();
+        assert_eq!(check_source(path, &sleep.repeat(count)), Ok(()));
+        assert!(check_source(path, &sleep.repeat(count + 1)).is_err());
+        assert!(check_source(path, &sleep.repeat(count - 1)).is_err());
     }
 
     #[test]

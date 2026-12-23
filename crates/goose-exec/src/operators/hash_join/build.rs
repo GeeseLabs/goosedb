@@ -909,7 +909,7 @@ fn try_build_typed_exact_rf(
         budget,
     )
     .filter(RuntimeFilter::is_exact) else {
-        let _ = charge.try_resize(0);
+        charge.clear();
         return Ok(None);
     };
     if join_type == JoinType::Inner {
@@ -924,12 +924,12 @@ fn try_build_typed_exact_rf(
                 ..
             } => set.cardinality(),
             _ => {
-                let _ = charge.try_resize(0);
+                charge.clear();
                 return Ok(None);
             }
         };
         if valid != distinct {
-            let _ = charge.try_resize(0);
+            charge.clear();
             return Ok(None);
         }
     }
@@ -2407,7 +2407,7 @@ impl HashJoinTable {
             use_parallel,
             None,
         ) else {
-            let _ = charge.try_resize(0);
+            charge.clear();
             return Ok(None);
         };
         let Some(rf) = RuntimeFilter::from_int_domain(
@@ -2418,7 +2418,7 @@ impl HashJoinTable {
             Some(bitset.into()),
             estimated_selectivity,
         ) else {
-            let _ = charge.try_resize(0);
+            charge.clear();
             return Ok(None);
         };
         metrics.add_rows_in(total_active as u64);

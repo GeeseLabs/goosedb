@@ -930,6 +930,40 @@ impl HashAggExec {
         let plan = FusedAggPlan::try_compile(self, input, &[], 1)?;
         Some(FusedAggSink::new(plan, None, Some(pool)))
     }
+
+    /// Aggregates each element of `inputs` in a driver of its own and merges the drivers.
+    pub fn fused_merge(
+        self: &Arc<Self>,
+        inputs: Vec<RowVector>,
+        ctx: &ExecutionContext<'_>,
+    ) -> exn::Result<Vec<RowVector>, ExecError> {
+        let drivers = inputs.len();
+        let plan = FusedAggPlan::try_compile(self, &inputs[0].schema, &[], drivers)
+            .expect("fusible aggregate");
+        let spill = ctx.spill_runtime.as_ref().map(|runtime| {
+            Arc::new(AggSpillCoordinator::new(
+                Arc::clone(self),
+                Arc::clone(runtime),
+                ctx.config.batch_size,
+                ctx.memory_pool.as_deref(),
+                drivers,
+            ))
+        });
+        let mut sinks = Vec::with_capacity(drivers);
+        for input in inputs {
+            let mut sink =
+                FusedAggSink::new(Arc::clone(&plan), spill.clone(), ctx.memory_pool.clone());
+            sink.ingest(input, None)?;
+            sinks.push(sink);
+        }
+        let outcomes = sinks
+            .into_iter()
+            .map(FusedAggSink::finish)
+            .collect::<Result<_, _>>()?;
+        let merged =
+            finalize_fused_primitives(&plan, spill.as_ref(), outcomes, None, None, false, ctx)?;
+        std::iter::from_fn(|| merged.next_batch().transpose()).collect()
+    }
 }
 
 impl FusedAggSink {
@@ -1374,11 +1408,13 @@ pub(crate) fn finalize_fused_primitives(
                                     &per_src_buckets[src_idx][p],
                                 )?;
                             }
-                            let _ = merge_res.try_resize(
+                            // The tables can outgrow the estimate. A refusal falls back to
+                            // spilling below, or fails the query when it cannot spill.
+                            merge_res.try_resize(
                                 merged_t
                                     .approx_memory_bytes()
                                     .saturating_add(merged_a.approx_memory_bytes()),
-                            );
+                            )?;
                             emit_grouped_64_batches(
                                 &merged_t,
                                 &merged_a,
@@ -1494,11 +1530,28 @@ pub(crate) fn finalize_fused_primitives(
                         drop(src_t);
                         drop(src_a);
                         drop(src_res);
-                        let _ = dst_res.try_resize(
-                            dst_t
-                                .approx_memory_bytes()
-                                .saturating_add(dst_a.approx_memory_bytes()),
-                        );
+                        // Accumulator capacity can outgrow the estimate reserved above.
+                        let merged_bytes = dst_t
+                            .approx_memory_bytes()
+                            .saturating_add(dst_a.approx_memory_bytes());
+                        if let Err(err) = dst_res.try_resize(merged_bytes) {
+                            if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() {
+                                drop(dst_res);
+                                let mut all = Vec::with_capacity(1 + remaining.len());
+                                all.push((dst_t, dst_a));
+                                all.extend(remaining.map(|(t, a, _)| (t, a)));
+                                return finalize_tables_64_via_fallback(
+                                    plan,
+                                    spill_coord,
+                                    all,
+                                    final_filter,
+                                    ownership,
+                                    nonowner_global,
+                                    ctx,
+                                );
+                            }
+                            return Err(err);
+                        }
                     }
                     out_batches = emit_grouped_64_batches(
                         &dst_t,
@@ -1607,11 +1660,13 @@ pub(crate) fn finalize_fused_primitives(
                                     merged_a.merge_group_from(dst_gid, src_a, gid);
                                 }
                             }
-                            let _ = merge_res.try_resize(
+                            // The tables can outgrow the estimate. A refusal falls back to
+                            // spilling below, or fails the query when it cannot spill.
+                            merge_res.try_resize(
                                 merged_t
                                     .approx_memory_bytes()
                                     .saturating_add(merged_a.approx_memory_bytes()),
-                            );
+                            )?;
                             emit_grouped_128_batches(
                                 &merged_t,
                                 &merged_a,
@@ -1727,11 +1782,28 @@ pub(crate) fn finalize_fused_primitives(
                         drop(src_t);
                         drop(src_a);
                         drop(src_res);
-                        let _ = dst_res.try_resize(
-                            dst_t
-                                .approx_memory_bytes()
-                                .saturating_add(dst_a.approx_memory_bytes()),
-                        );
+                        // Accumulator capacity can outgrow the estimate reserved above.
+                        let merged_bytes = dst_t
+                            .approx_memory_bytes()
+                            .saturating_add(dst_a.approx_memory_bytes());
+                        if let Err(err) = dst_res.try_resize(merged_bytes) {
+                            if err.code == ErrorCode::MemoryLimitExceeded && spill_coord.is_some() {
+                                drop(dst_res);
+                                let mut all = Vec::with_capacity(1 + remaining.len());
+                                all.push((dst_t, dst_a));
+                                all.extend(remaining.map(|(t, a, _)| (t, a)));
+                                return finalize_tables_128_via_fallback(
+                                    plan,
+                                    spill_coord,
+                                    all,
+                                    final_filter,
+                                    ownership,
+                                    nonowner_global,
+                                    ctx,
+                                );
+                            }
+                            return Err(err);
+                        }
                     }
                     out_batches = emit_grouped_128_batches(
                         &dst_t,

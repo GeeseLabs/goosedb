@@ -35,4 +35,5 @@ goose-parser = { workspace = true }
 stacksafe = { workspace = true }
 
 [dev-dependencies]
+goose-test-utils = { workspace = true }
 insta = { workspace = true }

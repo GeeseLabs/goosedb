@@ -24,6 +24,10 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_test_utils::fault::FailAfterNBytes;
+use goose_test_utils::fault::TruncatingReader;
+use goose_test_utils::fault::tight_memory_pool;
+use goose_test_utils::fault::truncation_cutoffs;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
@@ -99,4 +103,37 @@ fn ipc_preserves_schema_rows_and_empty_streams() {
     assert_eq!(decoded, schema);
     assert!(batches.is_empty());
     assert!(decode_batches_from_arrow_ipc(&encoded[..6]).is_err());
+}
+
+#[test]
+fn ipc_reports_cut_streams_and_never_returns_partial_batches() {
+    let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
+    let values = [
+        ScalarValue::Utf8("goose".into()),
+        ScalarValue::Null(DataType::Utf8),
+    ];
+    let column = Vector::from_scalars(&DataType::Utf8, &values).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
+    let encoded = encode_batches_to_arrow_ipc(&schema, &[batch.clone(), batch.clone()]).unwrap();
+    for cutoff in truncation_cutoffs(encoded.len()) {
+        // A stream may end after any whole frame, so a cut on a frame boundary is valid.
+        let cut = TruncatingReader::truncate_at(encoded.as_slice(), cutoff).with_max_chunk(7);
+        if let Ok((_, batches)) = decode_batches_from_arrow_ipc(cut) {
+            assert!(batches.iter().all(|b| *b == batch), "cutoff {cutoff}");
+        }
+        let kind = std::io::ErrorKind::ConnectionReset;
+        let mut failing = TruncatingReader::fail_at(encoded.as_slice(), cutoff, kind, "peer reset");
+        let err = decode_batches_from_arrow_ipc(&mut failing).unwrap_err();
+        assert!(failing.fault_triggered());
+        assert!(err.to_string().contains("peer reset"), "{cutoff}: {err:?}");
+    }
+
+    // The budget primitives link against the same `goose-io` build as this crate's tests.
+    let budget = FailAfterNBytes::new(encoded.len());
+    let mut charge = budget.reservation("Arrow IPC");
+    charge.try_grow(encoded.len()).unwrap();
+    assert!(charge.try_grow(1).is_err());
+    drop(charge);
+    budget.assert_clean();
+    assert_eq!(tight_memory_pool(1).limit_bytes(), 1);
 }
