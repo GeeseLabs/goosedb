@@ -248,10 +248,10 @@ impl MemoryPool {
         })
     }
 
-    /// Creates an unbounded tracking-only pool (`limit_bytes = usize::MAX`) that measures
-    /// lock-free peak memory consumption without enforcing a hard cap.
+    /// Creates a pool with no explicit query cap (`usize::MAX`), automatically bounded by
+    /// the host/cgroup [`ContainerMemory`](goose_vector::ContainerMemory) budget when present.
     pub fn unbounded() -> Arc<Self> {
-        Self::with_container(usize::MAX, None)
+        Self::new(usize::MAX)
     }
 
     pub fn limit_bytes(&self) -> usize {

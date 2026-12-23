@@ -97,19 +97,28 @@ fn rss_safety_valve_rejects_with_memory_limit_exceeded_when_rss_stays_above_redl
 }
 
 #[test]
-fn unbounded_memory_pool_remains_unbounded_with_active_container_budget() {
-    let host = GlobalContext::isolated()
-        .cgroup_memory_limit_bytes(Some(100 << 20))
-        .process_rss_probe(Arc::new(|| Some(95 << 20)))
-        .build();
-    let _guard = host.enter();
+fn unbounded_memory_pool_adopts_host_budget_and_stays_unbounded_when_isolated() {
+    let isolated = GlobalContext::isolated().build();
+    {
+        let _guard = isolated.enter();
+        let pool = MemoryPool::unbounded();
+        assert!(!pool.is_bounded());
+        assert_eq!(pool.limit_bytes(), usize::MAX);
+    }
 
-    let pool = MemoryPool::unbounded();
-    assert!(!pool.is_bounded());
-    assert_eq!(pool.limit_bytes(), usize::MAX);
-    let mut res = MemoryReservation::new(Some(pool), "UnboundedTest");
-    res.try_grow(16 << 20)
-        .expect("unbounded pool must remain unaffected by container/RSS caps");
+    let budgeted = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(100 << 20))
+        .process_rss_probe(Arc::new(|| Some(10 << 20)))
+        .build();
+    {
+        let _guard = budgeted.enter();
+        let pool = MemoryPool::unbounded();
+        assert!(pool.is_bounded());
+        assert_eq!(pool.limit_bytes(), 80 << 20);
+        let mut res = MemoryReservation::new(Some(pool), "HostBudgetTest");
+        res.try_grow(16 << 20)
+            .expect("reservation within host 80% budget should succeed");
+    }
 }
 
 #[test]
