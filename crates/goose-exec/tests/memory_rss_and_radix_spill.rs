@@ -303,8 +303,8 @@ fn rss_safety_valve_breaks_cooldown_after_large_release_and_debounces_burst() {
     let pool = MemoryPool::new(80 << 20);
     let mut held_a = MemoryReservation::new(Some(pool.clone()), "HeldStateA");
     let mut held_b = MemoryReservation::new(Some(pool.clone()), "HeldStateB");
-    held_a.try_grow(4 << 20).expect("initial healthy reserve A");
-    held_b.try_grow(4 << 20).expect("initial healthy reserve B");
+    held_a.try_grow(8 << 20).expect("initial healthy reserve A");
+    held_b.try_grow(8 << 20).expect("initial healthy reserve B");
     assert_eq!(
         probe_calls.load(Ordering::Acquire),
         1,
@@ -313,12 +313,12 @@ fn rss_safety_valve_breaks_cooldown_after_large_release_and_debounces_burst() {
 
     // Dropping large reservations while healthy (< 75% redline) must not bypass the 100 ms cache.
     let mut healthy_tmp = MemoryReservation::new(Some(pool.clone()), "HealthyTmp");
-    healthy_tmp.try_grow(4 << 20).expect("healthy tmp reserve");
+    healthy_tmp.try_grow(8 << 20).expect("healthy tmp reserve");
     drop(healthy_tmp);
     clock.advance_by(10_000_000);
     let mut healthy_tmp2 = MemoryReservation::new(Some(pool.clone()), "HealthyTmp2");
     healthy_tmp2
-        .try_grow(4 << 20)
+        .try_grow(8 << 20)
         .expect("healthy retry should stay on cached RSS");
     drop(healthy_tmp2);
     assert_eq!(
@@ -346,8 +346,8 @@ fn rss_safety_valve_breaks_cooldown_after_large_release_and_debounces_burst() {
     assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
     assert_eq!(purges.load(Ordering::Acquire), 1);
 
-    // Dropping a large reservation under pressure advances release_epoch; the next retry breaks
-    // the 500 ms cooldown immediately (even 1 ms later) and triggers purge #2.
+    // Dropping a large reservation (>= 8 MiB) under pressure advances release_epoch; the next
+    // retry breaks the 500 ms cooldown immediately (even 1 ms later) and triggers purge #2.
     drop(held_a);
     clock.advance_by(1_000_000);
     let err = probe
@@ -356,22 +356,22 @@ fn rss_safety_valve_breaks_cooldown_after_large_release_and_debounces_burst() {
     assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
     assert_eq!(purges.load(Ordering::Acquire), 2);
 
-    // Subsequent release-triggered purges are debounced (25 ms) to prevent multi-core storms.
+    // Subsequent release-triggered purges are debounced (150 ms) to prevent arena-lock churn.
     drop(held_b);
     drop_on_next_purge.store(true, Ordering::Release);
-    clock.advance_by(5_000_000);
+    clock.advance_by(50_000_000);
     let err = probe
         .try_grow(4 << 20)
-        .expect_err("second release purge inside 25 ms debounce must be deferred");
+        .expect_err("second release purge inside 150 ms debounce must be deferred");
     assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
     assert_eq!(purges.load(Ordering::Acquire), 2);
 
-    // Once the 25 ms release debounce expires, the pending release epoch triggers purge #3,
+    // Once the 150 ms release debounce expires, the pending release epoch triggers purge #3,
     // drops RSS below 75% redline, admits the reservation, and clears pressure mode.
-    clock.advance_by(20_000_000);
+    clock.advance_by(100_000_000);
     probe
         .try_grow(4 << 20)
-        .expect("release purge after 25 ms debounce should reclaim RSS and admit");
+        .expect("release purge after 150 ms debounce should reclaim RSS and admit");
     assert_eq!(purges.load(Ordering::Acquire), 3);
 
     // After recovering below 75% redline, releases again stay on the 100 ms sample cache.

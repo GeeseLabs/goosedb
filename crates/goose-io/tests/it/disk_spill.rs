@@ -135,6 +135,81 @@ fn disk_spill_runtime_lz4_compression_crc32_and_raii_cleanup() {
         assert_eq!(err.code, ErrorCode::DataCorruption);
     }
 
+    // Verify adaptive local-disk spill stores incompressible/small batches raw (skipping LZ4
+    // decompression on read) while keeping CRC32 integrity and exact roundtrip parity.
+    {
+        let host = goose_ir::GlobalContext::isolated().build();
+        let _guard = host.enter();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let rand_vals: Vec<ScalarValue> = (0..1024)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ScalarValue::Int64(x as i64)
+            })
+            .collect();
+        let raw_schema = Arc::new(Schema::new(vec![Field::new("r", DataType::Int64, false)]));
+        let raw_batch = RowVector::new_with_rows(
+            Arc::clone(&raw_schema),
+            vec![Vector::from_scalars(&DataType::Int64, &rand_vals).unwrap()],
+            1024,
+        )
+        .unwrap();
+        let expected_raw_len = GooseFrame::encode_batch_aligned(&raw_batch).len() as u64;
+        let raw_root = dir.path().join("spill_raw");
+        let rt = DiskSpillRuntime::new(raw_root);
+        let mut writer = rt.create_disk_spill_file("raw_check").unwrap();
+        let written = writer.write_batch(&raw_batch).unwrap();
+        assert_eq!(written, expected_raw_len);
+        assert_eq!(writer.compressed_bytes(), writer.uncompressed_bytes());
+        let reader = writer.finish_disk().unwrap();
+        assert_eq!(reader.num_batches(), 1);
+        let restored = reader.read_batch(0).unwrap();
+        assert_eq!(restored, raw_batch);
+
+        let mut bytes = std::fs::read(reader.file_path()).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x5A;
+        std::fs::write(reader.file_path(), &bytes).unwrap();
+        let err = reader.read_batch(0).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DataCorruption);
+    }
+
+    // Verify a 512 MiB cgroup container (spill_limit ~25.6 MiB >= 16 MiB) gets the bounded
+    // 64 KiB + 64 KiB = 128 KiB async writer tier in SpillWorkspace (zero data-pool charge),
+    // and gracefully steps down to 16 KiB sync once writer buffers reach spill_limit / 2.
+    {
+        let host = goose_ir::GlobalContext::builder_from_host()
+            .cgroup_memory_limit_bytes(Some(512 << 20))
+            .build();
+        let _guard = host.enter();
+        let container = goose_vector::ContainerMemory::current().expect("512 MiB container budget");
+        let ws = container.spill_workspace();
+        let spill_limit = ws.total_bytes();
+        assert!(spill_limit >= 16 << 20);
+        let data_before = container.data_active();
+        let tier_root = dir.path().join("spill_tier");
+        let rt = DiskSpillRuntime::new(tier_root);
+        let mut writers = Vec::new();
+        let first = rt.create_disk_spill_file("tier_0").unwrap();
+        assert_eq!(ws.writer_bytes(), 128 << 10);
+        assert_eq!(container.data_active(), data_before);
+        writers.push(first);
+        // Open enough writers to cross spill_limit / 2 and confirm step-down to 16 KiB sync.
+        let async_slots = (spill_limit / 2) / (128 << 10);
+        for i in 1..async_slots {
+            writers.push(rt.create_disk_spill_file(&format!("tier_{i}")).unwrap());
+        }
+        let before_stepdown = ws.writer_bytes();
+        let stepped_down = rt.create_disk_spill_file("tier_stepdown").unwrap();
+        assert_eq!(ws.writer_bytes() - before_stepdown, 16 << 10);
+        assert_eq!(container.data_active(), data_before);
+        writers.push(stepped_down);
+        drop(writers);
+        assert_eq!(ws.writer_bytes(), 0);
+    }
+
     // RAII Drop cleanup must remove the query spill directory completely.
     assert_dir_empty_or_missing(&spill_root);
 }

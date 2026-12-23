@@ -426,14 +426,13 @@ impl StagedSpillPartition {
         self.flush(write)
     }
 
-    /// Staging is opportunistic: it only borrows memory while the query pool
-    /// stays at most a quarter full, so coalescing never crowds out the operators'
-    /// own state or the pipeline's output batches.
+    /// Staging is opportunistic: it borrows up to `limit / 8` across all partitions
+    /// while leaving at least a quarter of the query pool free, so radix slices coalesce
+    /// into full frames during spills without crowding out operator state.
     fn has_staging_headroom(&self, bytes: usize) -> bool {
         self.reservation.pool().is_none_or(|pool| {
             !pool.is_bounded()
-                || pool.available_bytes().saturating_sub(bytes)
-                    >= pool.limit_bytes() - pool.limit_bytes() / 4
+                || pool.available_bytes().saturating_sub(bytes) >= pool.limit_bytes() / 4
         })
     }
 
@@ -1568,7 +1567,14 @@ pub fn execute_single_partition_with_facts(
                     Err(err) => return Err(err),
                 }
             }
-            let table = if overflow_next_idx.is_none() {
+            // Avoid consuming and discarding already-decoded `part_build` batches in a
+            // doomed build attempt when the loaded payload plus hash index overhead clearly
+            // exceeds a bounded query pool on serial replay.
+            let likely_overflow = !parallel
+                && params.memory_pool.as_deref().is_some_and(|pool| {
+                    pool.is_bounded() && load_res.bytes().saturating_mul(2) > pool.limit_bytes()
+                });
+            let table = if overflow_next_idx.is_none() && !likely_overflow {
                 match HashJoinTable::build_with_input_charge(
                     std::mem::take(&mut part_build),
                     Arc::clone(&params.build_schema),
@@ -1705,9 +1711,12 @@ fn repartition_partition_with_facts(
     let sub_probe = writers("grace_probe", probe_part_keys);
 
     let check = || check_cancelled(params.cancelled, params.parent_cancelled);
+    let mut input_charge = input_charge;
     for batch in buffered_build {
         check()?;
+        let released = batch.approx_memory_bytes().min(input_charge.bytes());
         sub_build.write_batch_checking(batch, &check)?;
+        input_charge.shrink(released);
     }
     drop(input_charge);
     if let Some((reader, start_idx)) = remaining_build {
@@ -1928,31 +1937,58 @@ pub fn chunked_join(
             None
         };
         let mut scratch = JoinProbeScratch::default();
+        let mut cached_row_ids: Option<goose_vector::AlignedBuffer<i64>> = None;
+        let mut matches_buf: Vec<bool> = Vec::new();
         for pi in 0..probe.num_batches() {
             check_cancelled(params.cancelled, params.parent_cancelled)?;
             let p = probe.read_batch(pi).map_err(ExecError::from_io)?;
             let n = p.num_rows;
             // The decoded frame, its row tags and match flags live for this pass only.
-            let needed = p
-                .approx_memory_bytes()
-                .saturating_add(n.saturating_mul(size_of::<i64>() + size_of::<bool>()));
+            let needed = p.approx_memory_bytes().saturating_add(if track {
+                n.saturating_mul(size_of::<i64>() + size_of::<bool>())
+            } else {
+                0
+            });
             let mut extra_probe_charge =
                 MemoryReservation::new(params.memory_pool.clone(), "GraceChunkProbe");
             if needed > probe_charge.bytes() {
                 extra_probe_charge.try_grow(needed - probe_charge.bytes())?;
             }
-            let mut matches = if let Some(previous) = &flags {
+            if !track {
+                let spec = ProbeSpec {
+                    probe_keys: &params.probe_keys,
+                    residual_filter: params.residual_filter.as_ref(),
+                    output_schema: &params.output_schema,
+                    output_projection: params.output_projection.as_ref(),
+                    batch_size: params.batch_size,
+                };
+                table.probe_with_scratch(&p, &spec, &mut scratch, &mut *out)?;
+                continue;
+            }
+            if let Some(previous) = &flags {
                 let stored = previous.read_batch(pi).map_err(ExecError::from_io)?;
                 let FlatVector::Boolean { values, .. } = stored.column(0).to_flat() else {
                     unreachable!()
                 };
-                (0..n).map(|i| values.is_set(i)).collect::<Vec<_>>()
+                matches_buf.clear();
+                matches_buf.extend((0..n).map(|i| values.is_set(i)));
             } else {
-                vec![false; if track { n } else { 0 }]
+                matches_buf.clear();
+                matches_buf.resize(n, false);
+            }
+            let row_ids = match cached_row_ids.as_ref() {
+                Some(buf) if buf.len() >= n => buf.slice(0, n),
+                _ => {
+                    let built_ids =
+                        goose_vector::AlignedBuffer::from((0..n as i64).collect::<Vec<_>>());
+                    let sliced = built_ids.slice(0, n);
+                    cached_row_ids = Some(built_ids);
+                    sliced
+                }
             };
             let mut cols = p.columns.clone();
             cols.push(Vector::Flat(FlatVector::Int64 {
-                values: goose_vector::AlignedBuffer::from((0..n as i64).collect::<Vec<_>>()),
+                values: row_ids,
                 nulls: None,
             }));
             let tagged_batch = RowVector::new_with_rows(tagged.clone(), cols, n)
@@ -1965,16 +2001,13 @@ pub fn chunked_join(
                 batch_size: params.batch_size,
             };
             table.probe_with_scratch(&tagged_batch, &spec, &mut scratch, |result| {
-                if track {
-                    // A semi chunk returns its whole probe batch with only the
-                    // matched rows selected, so only active rows record a match.
-                    for r in result.active_indices() {
-                        let ScalarValue::Int64(index) = result.column(probe_width).get_scalar(r)
-                        else {
-                            unreachable!()
-                        };
-                        matches[index as usize] = true;
-                    }
+                // A semi chunk returns its whole probe batch with only the
+                // matched rows selected, so only active rows record a match.
+                for r in result.active_indices() {
+                    let ScalarValue::Int64(index) = result.column(probe_width).get_scalar(r) else {
+                        unreachable!()
+                    };
+                    matches_buf[index as usize] = true;
                 }
                 if !left_only {
                     out(projected_batch(
@@ -1991,7 +2024,7 @@ pub fn chunked_join(
             })?;
             if let Some(writer) = next.as_mut() {
                 let bits = Vector::Flat(FlatVector::Boolean {
-                    values: Bitmap::from_bools(&matches),
+                    values: Bitmap::from_bools(&matches_buf),
                     len: n,
                     nulls: None,
                 });
@@ -2001,7 +2034,7 @@ pub fn chunked_join(
                     .metrics
                     .add_spilled_bytes(writer.write_batch(&b).map_err(ExecError::from_io)?);
             } else if track {
-                emit_probe_outcome(&p, &matches, params, out)?;
+                emit_probe_outcome(&p, &matches_buf, params, out)?;
             }
         }
         flags = next

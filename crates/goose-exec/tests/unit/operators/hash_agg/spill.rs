@@ -37,7 +37,8 @@ use goose_vector::Vector;
 fn pressured_partition_writes_each_frame_immediately() {
     let pool = MemoryPool::new(1 << 20);
     let mut peer = MemoryReservation::new(Some(pool.clone()), "Peer");
-    peer.try_grow(pool.limit_bytes() / 4 + 1).unwrap();
+    // Occupy > 75% of the pool (leaving < 25% headroom) so staging writes immediately.
+    peer.try_grow(pool.limit_bytes() * 3 / 4 + 1).unwrap();
     let mut partition = StagedSpillPartition::new(Some(pool.clone()), 1, "Staging");
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
     let mut frames = 0;

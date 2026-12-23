@@ -50,9 +50,14 @@ use governor::QuerySpillAccount;
 use governor::SpillGovernor;
 
 /// Double-buffered staging + in-flight async cap per operator spill writer (`128 KiB + 128 KiB =
-/// 256 KiB`).
+/// 256 KiB`) on large non-cgroup hosts.
 const SPILL_BUF_WRITER_BYTES: usize = 128 * 1024;
 const SPILL_ASYNC_QUEUE_BYTES: usize = 128 * 1024;
+/// Bounded async staging + in-flight queue per writer (`64 KiB + 64 KiB = 128 KiB`) inside
+/// containers whose dedicated `SpillWorkspace` has at least `16 MiB` and >= 50% headroom.
+const CONTAINER_ASYNC_MIN_SPILL_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+const CONTAINER_SPILL_BUF_WRITER_BYTES: usize = 64 * 1024;
+const CONTAINER_SPILL_ASYNC_QUEUE_BYTES: usize = 64 * 1024;
 /// Double-buffered staging + in-flight async cap per exchange/inbox spill shard (`32 KiB + 32 KiB =
 /// 64 KiB`).
 const EXCHANGE_SPILL_BUF_WRITER_BYTES: usize = 32 * 1024;
@@ -316,7 +321,21 @@ impl DiskSpillRuntime {
                 || b.limit() <= COMPACT_SPILL_BUDGET_LIMIT_BYTES
         });
         let (mut buffer_capacity, mut max_queued_bytes) = if compact_container_spill {
-            (16 << 10, 0)
+            let can_async = spill_workspace.as_ref().is_some_and(|ws| {
+                let total = ws.total_bytes();
+                let tier_bytes = CONTAINER_SPILL_BUF_WRITER_BYTES
+                    .saturating_add(CONTAINER_SPILL_ASYNC_QUEUE_BYTES);
+                total >= CONTAINER_ASYNC_MIN_SPILL_LIMIT_BYTES
+                    && ws.writer_bytes().saturating_add(tier_bytes) <= total / 2
+            });
+            if can_async {
+                (
+                    CONTAINER_SPILL_BUF_WRITER_BYTES,
+                    CONTAINER_SPILL_ASYNC_QUEUE_BYTES,
+                )
+            } else {
+                (16 << 10, 0)
+            }
         } else if tag == "exchange" || tag.starts_with("inbox_") {
             (
                 EXCHANGE_SPILL_BUF_WRITER_BYTES,
@@ -342,18 +361,35 @@ impl DiskSpillRuntime {
                 SpillWriterBuffers::Compact { _charge: compact }
             }
         } else {
+            let charge_bytes = buffer_capacity.saturating_add(max_queued_bytes);
             let mut compact = SpillWriterCharge::new(spill_workspace.clone());
-            compact
-                .grow_to(buffer_capacity, "Spill writer buffers")
-                .map_err(IoError::from_vector)?;
+            if max_queued_bytes > 0
+                && compact
+                    .grow_to(charge_bytes, "Spill writer buffers")
+                    .is_err()
+            {
+                buffer_capacity = 16 << 10;
+                max_queued_bytes = 0;
+                compact
+                    .grow_to(buffer_capacity, "Spill writer buffers")
+                    .map_err(IoError::from_vector)?;
+            } else if max_queued_bytes == 0 {
+                compact
+                    .grow_to(buffer_capacity, "Spill writer buffers")
+                    .map_err(IoError::from_vector)?;
+            }
             SpillWriterBuffers::Compact { _charge: compact }
         };
-        if budget.is_some()
-            && !crate::memory::memory_backed(&file)
+        let is_memory_backed = if budget.is_some() {
+            crate::memory::memory_backed(&file)
                 .map_err(|error| crate::local_access_error(&path, error))?
-        {
+        } else {
+            false
+        };
+        if !is_memory_backed {
             budget = None;
         }
+        let force_lz4 = is_memory_backed;
         let file = crate::local_io::AdmittedFile::new_spill(file)
             .map_err(|e| crate::local_access_error(&path, e))?;
         let committed_bytes = Arc::new(AtomicU64::new(0));
@@ -385,6 +421,7 @@ impl DiskSpillRuntime {
             frame_scratch: Vec::new(),
             uncompressed_bytes: 0,
             compressed_bytes: 0,
+            force_lz4,
         })
     }
 }
@@ -503,6 +540,7 @@ pub struct DiskSpillFileWriter {
     frame_scratch: Vec<u8>,
     uncompressed_bytes: u64,
     compressed_bytes: u64,
+    force_lz4: bool,
 }
 
 impl DiskSpillFileWriter {
@@ -603,8 +641,10 @@ impl DiskSpillFileWriter {
             frame_scratch,
             uncompressed_bytes,
             compressed_bytes,
+            force_lz4,
             ..
         } = self;
+        let force_lz4 = *force_lz4;
         let query_dir = Arc::clone(&file.query_dir);
         let mut emitted_blocks = 0usize;
         let mut emit_block = |compressed: &[u8], uncompressed_len: u32, crc32: u32| {
@@ -629,7 +669,8 @@ impl DiskSpillFileWriter {
         let mut finish_batch = |rows: usize,
                                 total_uncompressed: usize,
                                 chunks: Vec<ChunkIndex>,
-                                batch_compressed_bytes: u64| {
+                                batch_compressed_bytes: u64,
+                                compressed: bool| {
             *uncompressed_bytes = uncompressed_bytes.saturating_add(total_uncompressed as u64);
             *compressed_bytes = compressed_bytes.saturating_add(batch_compressed_bytes);
             goose_vector::ScanByteBudget::current().observe_spill(batch_compressed_bytes);
@@ -638,20 +679,42 @@ impl DiskSpillFileWriter {
                 .fetch_add(batch_compressed_bytes, Ordering::Relaxed);
             *index_chunks_bytes =
                 index_chunks_bytes.saturating_add(chunks.capacity() * size_of::<ChunkIndex>());
-            index.push(BatchIndex::Rows {
-                rows,
-                total_uncompressed_len: total_uncompressed,
-                chunks,
-            });
+            if compressed {
+                index.push(BatchIndex::Rows {
+                    rows,
+                    total_uncompressed_len: total_uncompressed,
+                    chunks,
+                });
+            } else {
+                index.push(BatchIndex::RawRows {
+                    rows,
+                    total_uncompressed_len: total_uncompressed,
+                    chunks,
+                });
+            }
         };
-        codec::encode_row_batch_with_workspace(
-            batch,
-            streaming,
-            frame_scratch,
-            spill_workspace.as_ref(),
-            &mut emit_block,
-            &mut finish_batch,
-        )
+        if force_lz4 {
+            let mut finish_lz4 = |rows, total_uncompressed, chunks, bytes| {
+                finish_batch(rows, total_uncompressed, chunks, bytes, true);
+            };
+            codec::encode_row_batch_with_workspace(
+                batch,
+                streaming,
+                frame_scratch,
+                spill_workspace.as_ref(),
+                &mut emit_block,
+                &mut finish_lz4,
+            )
+        } else {
+            codec::encode_row_batch_with_workspace_adaptive(
+                batch,
+                streaming,
+                frame_scratch,
+                spill_workspace.as_ref(),
+                &mut emit_block,
+                &mut finish_batch,
+            )
+        }
     }
 }
 impl SpillFileWriter for DiskSpillFileWriter {
@@ -811,23 +874,35 @@ impl SpillFileReader for DiskSpillFileReader {
                 self.index.len()
             )));
         };
-        let BatchIndex::Rows {
-            total_uncompressed_len,
-            chunks,
-            ..
-        } = entry
-        else {
-            exn::bail!(IoError::data_corruption("Expected a spilled batch"));
-        };
         let pread = self.file.reader()?;
-        codec::decode_row_batch(
-            self.file.path.display(),
-            *total_uncompressed_len,
-            chunks,
-            |offset, dst| {
-                let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
-                pread.read_exact_at(offset, dst)
-            },
-        )
+        match entry {
+            BatchIndex::Rows {
+                total_uncompressed_len,
+                chunks,
+                ..
+            } => codec::decode_row_batch(
+                self.file.path.display(),
+                *total_uncompressed_len,
+                chunks,
+                |offset, dst| {
+                    let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+                    pread.read_exact_at(offset, dst)
+                },
+            ),
+            BatchIndex::RawRows {
+                total_uncompressed_len,
+                chunks,
+                ..
+            } => codec::decode_row_batch_raw(
+                self.file.path.display(),
+                *total_uncompressed_len,
+                chunks,
+                |offset, dst| {
+                    let _io = goose_ir::task_path::wait(goose_ir::task_path::Wait::Spill);
+                    pread.read_exact_at(offset, dst)
+                },
+            ),
+            BatchIndex::Wire(_) => exn::bail!(IoError::data_corruption("Expected a spilled batch")),
+        }
     }
 }

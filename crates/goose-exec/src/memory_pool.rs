@@ -141,10 +141,10 @@ const RSS_PRESSURE_SAMPLE_INTERVAL_NS: u64 = 5_000_000;
 const RSS_PURGE_COOLDOWN_NS: u64 = 500_000_000;
 /// Cumulative root-pool release stride that advances `release_epoch` so the safety valve can
 /// break the steady-state purge cooldown after a spill or state drop frees memory.
-const RSS_RELEASE_EPOCH_BYTES: usize = 1 << 20;
-/// Short debounce between consecutive release-triggered purges to prevent multi-core storms
-/// while allowing the first post-release purge immediately after a steady-state rejection.
-const RSS_RELEASE_PURGE_DEBOUNCE_NS: u64 = 25_000_000;
+const RSS_RELEASE_EPOCH_BYTES: usize = 8 << 20;
+/// Debounce between consecutive release-triggered purges to prevent high-frequency
+/// `MADV_DONTNEED` arena-lock churn while allowing the first post-release purge immediately.
+const RSS_RELEASE_PURGE_DEBOUNCE_NS: u64 = 150_000_000;
 const UNSET_NS: u64 = u64::MAX;
 
 /// Thread-safe per-query memory budget shared across all operators and driver threads.
