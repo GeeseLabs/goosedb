@@ -450,10 +450,22 @@ fn native_page_size() -> usize {
     })
 }
 
+/// Parses Linux `/proc/self/statm` (`size resident shared ...`) into anonymous RSS bytes
+/// (`resident.saturating_sub(shared) * page_size`), excluding kernel-reclaimable file-backed
+/// executable and shared-library pages so read-only mappings do not crowd out heap headroom.
+/// Falls back to `resident * page_size` if the third (`shared`) column is missing or malformed.
 #[cfg(target_os = "linux")]
 fn parse_proc_statm_rss_bytes(statm: &str, page_size: usize) -> Option<usize> {
-    let resident_pages = statm.split_whitespace().nth(1)?.parse::<usize>().ok()?;
-    resident_pages.checked_mul(page_size)
+    let mut fields = statm.split_whitespace();
+    let _size = fields.next()?;
+    let resident_pages = fields.next()?.parse::<usize>().ok()?;
+    let shared_pages = fields
+        .next()
+        .and_then(|field| field.parse::<usize>().ok())
+        .unwrap_or(0);
+    resident_pages
+        .saturating_sub(shared_pages)
+        .checked_mul(page_size)
 }
 
 pub struct GlobalContext {
@@ -942,7 +954,8 @@ impl GlobalContext {
             .map(|bytes| bytes / 100 * 80 + bytes % 100 * 80 / 100)
     }
 
-    /// Current resident set size (RSS) of this process in bytes, when available.
+    /// Current anonymous resident set size (`RssAnon`, excluding file-backed shared pages)
+    /// of this process in bytes, when available.
     pub fn process_rss_bytes(&self) -> Option<usize> {
         if let Some(probe) = &self.process_rss_probe {
             return probe();
