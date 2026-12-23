@@ -209,6 +209,7 @@ Polling cluster details, workers, tables or jobs resets the timer. Worker heartb
 
 `goose serve` exposes Prometheus text metrics on `GET /metrics`, accepting either the dedicated least-privilege `metrics:read` scope or `cluster:admin` (configure Prometheus with a scoped bearer token secret rather than unauthenticated pod scrape annotations).
 
+- **Kubernetes ServiceMonitor**: Apply [`deploy/k8s/servicemonitor.yaml`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/k8s/servicemonitor.yaml) with a `metrics:read` bearer token secret for authenticated scraping.
 - **Alerting rules**: Apply [`deploy/observability/prometheus-alerts.yaml`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/prometheus-alerts.yaml) for coordinator liveness, stuck drains, queue backlogs, I/O contention, and L2 disk cache overloads.
 - **Grafana dashboard**: Import [`deploy/observability/grafana-dashboard.json`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/grafana-dashboard.json) to monitor worker health, active/queued concurrency, L1/L2 object cache hit rates, query & disk spill rates, I/O queue pressure, and per-tenant WFQ utilization.
 

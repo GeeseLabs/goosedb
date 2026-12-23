@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/public/brand/flock-muscle-crew.png" alt="GooseDB Flock Construction Crew — Under Ultra-Fast Construction, Not Production-Ready Yet" width="760">
+  <img src="docs/public/brand/flock-muscle-crew.png" alt="GooseDB Flock Crew — Fast Analytical SQL Engine for Open Data" width="760">
 </p>
 
 > [!NOTE]

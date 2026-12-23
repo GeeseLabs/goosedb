@@ -144,4 +144,4 @@ For local or single-host multi-container testing, use the official Compose files
 - `deploy/compose.yaml` — pulls the published container image (`ghcr.io/geeselabs/goosedb:<tag>`) and starts a coordinator plus two static workers.
 - `deploy/compose.local.yaml` — builds the image locally from source when iterating on unpublished changes.
 
-For AWS ECS (Fargate or EC2), see the starter task definitions and IAM role templates in `deploy/ecs/`. Prefer attaching an ECS Task Role and configuring `[auth.<name>]` with `type = "aws_chain"` and `internal = true` in the server `Goosefile.toml` rather than injecting static AWS access keys.
+For AWS ECS (Fargate or EC2), see the starter task definitions, `Goosefile.toml`, and IAM permission guide in `deploy/ecs/`. Prefer attaching an ECS Task Role and configuring `[auth.<name>]` with `type = "aws_chain"` and `internal = true` in the server `Goosefile.toml` rather than injecting static AWS access keys.

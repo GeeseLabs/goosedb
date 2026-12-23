@@ -100,9 +100,9 @@ Configure static pool routing via CLI flags, environment variables, or `[pool]` 
 | --- | --- | --- | --- |
 | `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | unset | Require remote workers above this estimated scan size |
 | `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `64MiB` | Scan estimate at which to consider healthy workers |
-| `--default-timeout <DURATION>` | — | none | Default per-job execution deadline (e.g. `30s`, `5m`; legacy alias `--default-timeout-secs`) |
-| `--drain-timeout <DURATION>` | `GOOSE_DRAIN_TIMEOUT_SECS` | `25s` | Graceful drain window on `SIGTERM` / `SIGINT` (legacy alias `--drain-timeout-secs`) |
-| `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT_SECS` | none | Optional self-exit timeout when a coordinator or worker is completely idle |
+| `--default-timeout <DURATION>` | `GOOSE_DEFAULT_TIMEOUT` | none | Default per-job execution deadline (e.g. `30s`, `5m`; legacy alias `--default-timeout-secs`) |
+| `--drain-timeout <DURATION>` | `GOOSE_DRAIN_TIMEOUT` (`GOOSE_DRAIN_TIMEOUT_SECS` alias) | `25s` | Graceful drain window on `SIGTERM` / `SIGINT` (legacy alias `--drain-timeout-secs`) |
+| `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT` (`GOOSE_IDLE_EXIT_SECS` alias) | none | Optional self-exit timeout when a coordinator or worker is completely idle |
 | `--log-level <LEVEL>` / `--log-format <FMT>` | `GOOSE_LOG_LEVEL` / `GOOSE_LOG_FORMAT` | `warn,goose_execution=info` / `text` | Structured stderr log level and `text` or `json` format |
 
 ## Server TOML & `SIGHUP` Reload

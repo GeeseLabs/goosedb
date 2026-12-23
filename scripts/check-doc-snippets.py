@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 GooseDB Developers
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
 """Lightweight anti-drift validator for GooseDB documentation and code snippets.
 
 Zero third-party dependencies (Python 3.11+ standard library only).
@@ -56,7 +56,7 @@ FORBIDDEN_LIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"play\.goosedb\.org/query\b"), "deprecated playground URL `/query`; use `https://play.goosedb.org/api/v1/query`"),
     (re.compile(r"\bSET\s+timezone\s*=", re.IGNORECASE), "unsupported `SET timezone =` session setting"),
     (re.compile(r"\bauth\s*=\s*secret\."), "legacy `auth = secret.<name>` syntax; use `[auth.<name>]` + `auth = \"<name>\"`"),
-    (re.compile(r"\bmount\s+\S+\s+iceberg(?:_rest)?\b"), "legacy `mount ... iceberg` syntax; use `[catalogs.<name>]` TOML"),
+    (re.compile(r"\bmount\s+\S+\s+(?:iceberg(?:_rest)?|directory)\b"), "legacy `mount ...` syntax; use `[catalogs.<name>]` TOML"),
 ]
 
 

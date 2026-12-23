@@ -10,10 +10,10 @@ Coordinator 和 Worker 使用同一个 `goose` 可执行文件，都支持只读
 
 ## 1. 用 Docker Compose 启动本机集群
 
-从仓库根目录启动一个带 Web Console 的 Coordinator 和两个常驻 Worker。默认只在本机回环地址发布服务。
+从仓库根目录使用官方镜像启动一个带 Web Console 的 Coordinator 和两个常驻 Worker（若需从本地源码构建镜像，附加 `-f deploy/compose.local.yaml --build`）。默认只在本机回环地址发布服务。
 
 ```sh
-docker compose -f deploy/compose.yaml up --build -d --wait
+docker compose -f deploy/compose.yaml up -d --wait
 ```
 
 在 `http://127.0.0.1:8080` 用默认开发令牌 `goose-dev-token` 打开 Web Console。可以在启动前设置 `GOOSE_CLIENT_TOKEN` 和 `GOOSE_CLUSTER_TOKEN` 来覆盖开发令牌。只有 Coordinator 接收客户端令牌。两个角色都从各自的内存文件系统读取集群令牌。
@@ -129,11 +129,12 @@ read_epoch
 goose job --no-config --connect "$url" result "$job_id" --format jsonl
 ```
 
-## 3. 零停机升级与协议兼容性
+## 3. 升级与协议兼容性
 
 当前 Worker 内部通信协议版本为 **v1**，握手与作业准入阶段都会校验交换哈希与 CTE 剖析标识的布局标记：
 
-- **协议版本与布局标记未变**：先按 `RollingUpdate` 滚动升级 `goose-coordinator`，再滚动升级 `goose-worker`。
+- **启用 `--state-uri` 时**：Coordinator 必须使用 `strategy: type: Recreate`，先完全停止旧 Coordinator 再启动新实例，避免 `RollingUpdate` + `maxSurge: 1` 抢占 lease 导致在飞作业被取消；随后滚动升级 `goose-worker`。
+- **未启用 `--state-uri` 且协议版本与布局标记未变**：可先滚动升级 `goose-coordinator`，再滚动升级 `goose-worker`。
 - **跨越协议版本或布局变更**：
   1. 确保入口网关按 `X-Goose-Coordinator-Id` 开启粘性路由，或部署一套短暂并行的蓝绿集群。
   2. 将 Coordinator 与 Worker 同步切换至同一镜像版本，随后在 Web Console 的 **Cluster** 页面或通过指标 `goose_healthy_workers` 确认所有节点处于 `HEALTHY` 状态。
@@ -150,7 +151,16 @@ Coordinator 会在后台重新解析并校验新 `Goosefile`，通过后原子�
 
 ## 5. 优雅排空（Drain）与节点维护
 
-在对宿主机进行维护或缩容前，可通过 Web Console（**Cluster → Drain**）或管理员 HTTP 接口（需 `cluster:admin` 权限）优雅排空指定 Worker：
+在对宿主机进行维护或缩容前，推荐使用 CLI（`goose worker list` / `drain` / `undrain`）、Web Console（**Cluster → Drain**）或管理员 HTTP 接口（需 `cluster:admin` 权限）优雅排空指定 Worker：
+
+```sh
+goose worker list --connect http://goose-coordinator:8080 --token "$GOOSE_ADMIN_TOKEN"
+goose worker drain goose-worker-abcde --connect http://goose-coordinator:8080 --token "$GOOSE_ADMIN_TOKEN" --wait --timeout 60s
+# 如需撤销排空并恢复调度：
+goose worker undrain goose-worker-abcde --connect http://goose-coordinator:8080 --token "$GOOSE_ADMIN_TOKEN"
+```
+
+也可直接调用管理员 HTTP 接口：
 
 ```sh
 curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
@@ -163,13 +173,14 @@ curl -X PATCH http://goose-coordinator:8080/api/v1/workers/goose-worker-abcde \
 
 ## 6. 无停机凭据轮换
 
-- **客户端 JWT / OIDC 或静态令牌**：使用 OIDC 时直接在身份提供商（IdP）轮换密钥（JWKS 自动刷新）；使用静态作用域令牌时，先在 `server.toml` 的 `[[auth.tokens]]` 中追加新令牌摘要并滚动重启 Coordinator，待客户端切换完毕后再移除旧条目。
-- **内部集群令牌（`--cluster-token-file`）**：更新 `Secret/goose-auth` 后同步滚动 Worker 与 Coordinator；若有长耗时批处理任务不能中断，建议使用蓝绿集群平滑切流。
+- **客户端 JWT / OIDC 或静态令牌**：使用 OIDC 时直接在身份提供商（IdP）轮换密钥（JWKS 自动刷新）；使用静态作用域令牌时，先在 `server.toml` 的 `[[auth.tokens]]` 中追加新令牌摘要，通过 `POST /api/v1/cluster/reload` 或 `SIGHUP` 热重载 Coordinator，待客户端切换完毕后再移除旧条目。
+- **内部集群令牌（`--cluster-token-file`，重叠密钥无停机轮换）**：按 [集群密钥轮换与热重载](./security-and-deployment.md#集群密钥轮换与热重载) 的三步重叠密钥流程操作（追加新密钥并热重载 Coordinator → 滚动重启 Worker 切至新密钥 → 将新密钥置顶并移除旧密钥）。
 
 ## 7. 监控告警（Prometheus 与 Grafana）
 
-`goose serve` 在 `GET /metrics` 暴露 Prometheus 文本格式指标（需 `cluster:admin` 权限，`deploy/k8s/coordinator.yaml` 已预置抓取注解）：
+`goose serve` 在 `GET /metrics` 暴露 Prometheus 文本格式指标，接受最小权限的 `metrics:read` 作用域或 `cluster:admin`（请使用带 `metrics:read` Bearer Secret 的 Prometheus 抓取配置，勿在 Pod 上使用无鉴权注解）：
 
+- **Kubernetes ServiceMonitor**：参考 [`deploy/k8s/servicemonitor.yaml`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/k8s/servicemonitor.yaml) 配置带 `metrics:read` 令牌 Secret 的受保护指标抓取。
 - **Prometheus 告警规则**：应用 [`deploy/observability/prometheus-alerts.yaml`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/prometheus-alerts.yaml)，覆盖 Coordinator 存活、排空卡死、队列积压、I/O 争用与 L2 磁盘缓存过载告警。
 - **Grafana 监控看板**：导入 [`deploy/observability/grafana-dashboard.json`](https://github.com/GeeseLabs/GooseDB/blob/main/deploy/observability/grafana-dashboard.json)，实时观测 Worker 健康数、活跃/排队并发、L1/L2 对象缓存命中率、查询延迟与磁盘溢写速率、I/O 队列压力及多租户 WFQ 资源占比。
 

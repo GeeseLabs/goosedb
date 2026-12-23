@@ -7,7 +7,7 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 | Subcommand | Purpose |
 | --- | --- |
 | `goose inspect` | Inspect a local path, remote URI, or workspace table/view/catalog relation. |
-| `goose copy` | Copy or convert between Parquet, CSV, JSON, Iceberg, and `.goose` files directly without writing a `COPY` SQL wrapper. |
+| `goose copy` | Copy a local file or `stdin` (`-`) into a local or remote table. |
 | `goose sql` (default) | Interactive SQL REPL (invoked directly by bare `goose`) and non-interactive local or remote query runner. |
 | `goose ui` | Opens the local Web Console on `127.0.0.1`. |
 | `goose serve` | Starts the HTTP/1.1 Jobs API coordinator, Prometheus `/metrics`, and embedded Web Console. |
@@ -29,7 +29,7 @@ Configuration and authentication flags apply across `goose sql`, `goose config s
 | `--connect <TARGET>` | `GOOSE_CONNECT` | `[client].connect` | Remote coordinator target: `http(s)://URL`, `flock://<NAME>`, or a named `[connection.<NAME>]` (conflicts with `--catalog`). |
 | `--token <TOKEN>` | `GOOSE_TOKEN` | none | Bearer token for coordinator authentication (conflicts with `--token-file`). |
 | `--token-file <PATH>` | `GOOSE_TOKEN_FILE` | none | File containing the Bearer token (conflicts with `--token`; keep mode `0600` on Unix). |
-| `--log-level <LEVEL>` | `GOOSE_LOG_LEVEL` | `off` (`warn,goose_execution=info` on `serve`/`worker`) | Minimum stderr diagnostic log level: `off`, `error`, `warn`, `info`, `debug`, or `trace` (overrides `RUST_LOG`). |
+| `--log-level <LEVEL>` | `GOOSE_LOG_LEVEL` | Silent by default (`warn,goose_execution=info` on `serve`/`worker`) | Minimum stderr diagnostic log level when set: `error`, `warn`, `info`, `debug`, or `trace` (overrides `RUST_LOG`). |
 | `--log-format <FMT>` | `GOOSE_LOG_FORMAT` | `text` | Stderr diagnostic log format: `text` (human-readable lines + structured execution events) or `json` (single-line JSON objects). |
 | `--version` (`-V`) | — | — | Prints the build version and short Git commit SHA (`0.1.0 (<git_sha>)`). |
 
@@ -51,11 +51,22 @@ Inspect a local Parquet, CSV, JSON, JSONL, NDJSON or `.goose` file, a directory,
 ### `goose copy`
 
 ```sh
-goose copy ./sales.csv ./sales.parquet
-goose copy s3://bucket/raw/ ./warehouse/orders --format iceberg -w Goosefile.toml
+goose copy ./sales.csv sales
+goose copy ./events.parquet lake.analytics.events -w Goosefile.toml --overwrite
+cat ./batch.csv | goose copy - lake.analytics.events --format csv --append --connect http://127.0.0.1:8080
 ```
 
-Copies or converts a source file, directory, URI, or workspace relation into a target format (Parquet, CSV, JSON/JSONL, Iceberg, or `.goose`) using the same vectorized reader/writer pipeline as SQL `COPY ... TO`. Accepts global workspace and resource flags (`-w`, `--profile`, `--threads`, `--memory-limit`, `--scratch-dir`).
+Imports a local file (`parquet`, `csv`, `tsv`, `json`, `jsonl`, `ndjson`, or `goose`) or `stdin` (`-`, defaulting to `csv`) into a local or remote table (`<TARGET>`, up to three dot-separated identifier parts such as `catalog.schema.table`). Internally creates the table (`CREATE [OR REPLACE] TABLE ... AS`) or appends rows (`INSERT INTO ...`).
+
+| Flag | Short / Env Var | Default | Description |
+| --- | --- | --- | --- |
+| `<SOURCE>` | — | Required | Local input file path or `-` for `stdin`. |
+| `<TARGET>` | — | Required | Target table name (1–3 identifier parts). |
+| `--workspace <FILE>` | `-w` / `GOOSE_WORKSPACE` | Auto-discovered locally | `Goosefile` path or URI. |
+| `--format <FMT>` | — | Extension (`csv` for `-`) | Explicit input format: `parquet`, `csv`, `tsv`, `json`, `jsonl`, `ndjson`, or `goose`. |
+| `--overwrite` | — | `false` | Replace the target table (`CREATE OR REPLACE TABLE`; conflicts with `--append`). |
+| `--append` | — | `false` | Append rows into an existing target table (`INSERT INTO`). |
+| `--connect`, `--token`, `--token-file`, `--config`, `--no-config` | Global connection flags | — | Connect to a remote coordinator or Flock to load into a remote table. |
 
 ### Query previews
 
@@ -155,13 +166,13 @@ An offline `goose workspace check` validates a trusted file by default. Local SQ
 | `--cors-allow-origin <ORIGIN>` | `GOOSE_CORS_ALLOW_ORIGIN` | `[server].cors_allow_origins` | `[]` | Allowed cross-origin browser origins (repeatable). |
 | `--shuffle-mode <MODE>` | `GOOSE_SHUFFLE_MODE` | `[server].shuffle_mode` | `auto` | Distributed shuffle transport: `auto` (`direct-tcp` when all workers expose direct TCP, `object-store` automatically for multi-worker tunnel pools), `direct-tcp`/`direct_tcp`, or `object-store`/`object_store`. |
 | `--shuffle-uri <URI>` | `GOOSE_SHUFFLE_URI` | `[server].shuffle_uri` | `<warehouse>/_goose_shuffle` (remote warehouse) | Remote object-store URI for `object-store` shuffle mode (local paths are rejected; use `--scratch-dir` for local spill and cache). |
-| `--state-uri <URI>` | `GOOSE_STATE_URI` | `[server].state_uri` | none | Optional object-store or shared URI for coordinator state leases and durable job metadata (`strategy: type: Recreate` required in Kubernetes). |
-| `--job-store-tier <TIER>` | `GOOSE_JOB_STORE_TIER` | `[server].job_store_tier` | `memory` | Job history and retained result storage tier (`memory` or `object_store` when `--state-uri` is set). |
+| `--state-uri <REMOTE_URI>` | `GOOSE_STATE_URI` | `[server].state_uri` | none | Remote object-store URI for coordinator state leases and durable job metadata (`strategy: type: Recreate` required in Kubernetes). |
+| `--job-store-tier <TIER>` | `GOOSE_JOB_STORE_TIER` | `[server].job_store_tier` | `auto` | Job history and retained result storage tier: `auto`, `memory`, `scratch`, or `object-store`. |
 | `--default-timeout <DURATION>` | `--default-timeout-secs` / `GOOSE_DEFAULT_TIMEOUT` | `[server].default_timeout` | none | Default per-job execution deadline (e.g. `30s`, `5m`, or integer seconds). |
 | `--default-max-scan <SIZE>` | `GOOSE_DEFAULT_MAX_SCAN` | `[server].default_max_scan` | none | Default per-job scan byte budget. |
 | `--auto-compact` | — | `[server].auto_compact` | `false` | Enable background maintenance checks on writable mounts. |
 | `--drain-timeout <DURATION>` | `--drain-timeout-secs` / `GOOSE_DRAIN_TIMEOUT` | `[server].drain_timeout` | `25s` | Grace window for in-flight jobs on `SIGTERM`. |
-| `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT_SECS` | `[server].idle_exit` | none | Exit cleanly after being idle with zero active jobs for this duration. |
+| `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT` (`GOOSE_IDLE_EXIT_SECS` alias) | `[server].idle_exit` | none | Exit cleanly after being idle with zero active jobs for this duration. |
 | `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | `[pool].max_local_scan` | Unset | Require a remote worker lease when the estimated scan exceeds this size. |
 | `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` | Estimated scan bytes above which queries fan out across healthy workers. |
 
@@ -186,7 +197,7 @@ Run `goose worker --join <URL>` to start a worker process, or use the operationa
 | `--memory-limit <SIZE>` | `GOOSE_MEMORY_LIMIT` | `80%` of host/cgroup RAM `M` shared (`20%` per slot at 4 slots) | Execution memory pool cap. |
 | `--scratch-dir <DIR>` / `--cache-*` | `GOOSE_SCRATCH_DIR` / `GOOSE_CACHE_*` | none | Local spill directory and two-tier object cache limits. |
 | `--drain-timeout <DURATION>` | `GOOSE_DRAIN_TIMEOUT` (`--drain-timeout-secs` alias) | `25s` | Maximum grace period to drain active stages on `SIGTERM`. |
-| `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT_SECS` | none | Self-exit after being idle with zero active stages for this duration. |
+| `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT` (`GOOSE_IDLE_EXIT_SECS` alias) | none | Self-exit after being idle with zero active stages for this duration. |
 
 #### Managing workers (`list`, `drain`, `undrain`)
 
@@ -292,7 +303,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `completion` (`"list"` \| `"circular"`), `history_file`, `history_size`, `color`, `expanded` (`"off"` \| `"on"` \| `"auto"`), `show_types`, `max_col_width`, `float_digits` |
 | `[server]` | `http`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
 | `[auth]` | `token_file`, `cluster_token_file`, `tokens` (`scopes` incl. `metrics:read`, `quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
-| `[access]` | Fine-grained catalog, namespace, and table access control rules per principal or tenant |
+| `[access]` | Catalog-level role access rules: `default_deny`, `policies_dir`, and `[access.catalogs.<name>]` (`allow_roles`, `write_roles`) |
 | `[pool]` | `scale_out_threshold`, `max_local_scan` |
 
 ## Output Formats & Exit Codes

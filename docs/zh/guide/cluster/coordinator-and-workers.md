@@ -144,9 +144,9 @@ curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 | --- | --- | --- |
 | `--max-local-scan` | 无 | 预计扫描量超过此值时必须使用远端 Worker，可通过 `[pool].max_local_scan` 或 `GOOSE_MAX_LOCAL_SCAN` 配置 |
 | `--scale-out-threshold` | `64MiB` | 开始考虑分发到健康 Worker 的扫描估算阈值 |
-| `--drain-timeout` | `25s` | 收到 `SIGTERM` / `SIGINT` 时的优雅排空超时（兼容旧别名 `--drain-timeout-secs`） |
-| `--default-timeout` | 无 | 默认单作业超时时间，如 `5m`（兼容旧别名 `--default-timeout-secs`） |
-| `--idle-exit` | 无 | `serve` 或 `worker` 空闲达到指定时长后以状态码 `0` 自动退出 |
+| `--drain-timeout` | `25s` | 收到 `SIGTERM` / `SIGINT` 时的优雅排空超时（`GOOSE_DRAIN_TIMEOUT` / `GOOSE_DRAIN_TIMEOUT_SECS`，兼容旧别名 `--drain-timeout-secs`） |
+| `--default-timeout` | 无 | 默认单作业超时时间，如 `5m`（`GOOSE_DEFAULT_TIMEOUT`，兼容旧别名 `--default-timeout-secs`） |
+| `--idle-exit` | 无 | `serve` 或 `worker` 空闲达到指定时长后以状态码 `0` 自动退出（`GOOSE_IDLE_EXIT` / `GOOSE_IDLE_EXIT_SECS`） |
 
 ## TOML 配置文件与 `SIGHUP` 热重载
 

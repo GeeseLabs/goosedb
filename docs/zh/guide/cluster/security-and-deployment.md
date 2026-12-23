@@ -74,7 +74,7 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 
 ## 精细权限作用域、多租户 WFQ 与传输层防护
 
-六个权限作用域彼此独立（拥有 `cluster:admin` 不会自动获得 `query:read` 或 `query:write`），缺少所需作用域的请求均返回 HTTP `403`：
+七个权限作用域彼此独立（拥有 `cluster:admin` 不会自动获得 `query:read` 或 `query:write`），缺少所需作用域的请求均返回 HTTP `403`：
 
 | 权限作用域 | 允许执行的操作 |
 | --- | --- |
@@ -83,7 +83,8 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 | `workspace:override` | 提交作业或校验工作区时提供非空的 `workspace` |
 | `notebook:read` | 列出、读取笔记本并检查数据源版本 |
 | `notebook:write` | 保存和删除笔记本 |
-| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/workers/{id}`（查看槽位或排空）、`POST /api/v1/cluster/reload`、跨调用方查看和取消作业以及 `X-Goose-Tenant` 请求头 |
+| `metrics:read` | 仅抓取 Prometheus `GET /metrics`（面向监控采集的最小权限作用域） |
+| `cluster:admin` | `/metrics`、`/api/v1/cluster`、`/api/v1/workers/{id}`（查看槽位或排空/恢复）、`POST /api/v1/cluster/reload`、跨调用方查看和取消作业以及 `X-Goose-Tenant` 请求头 |
 
 写入语句读取源表时还需 `query:read`。校验空工作区可使用查询权限或工作区覆盖权限。`--read-only` 禁止 SQL 写入、非空工作区覆盖和笔记本修改。
 
@@ -157,4 +158,4 @@ kubectl apply -f deploy/k8s/worker.yaml
 - `deploy/compose.yaml`：直接拉取已发布镜像（`ghcr.io/geeselabs/goosedb:<tag>`），启动 1 个 Coordinator 与 2 个静态 Worker。
 - `deploy/compose.local.yaml`：面向本地源码开发的构建覆盖文件。
 
-在 AWS ECS（Fargate 或 EC2）上部署时，可参考 `deploy/ecs/` 下的任务定义与 IAM Role 模板，并在服务端 `Goosefile.toml` 中通过 `[auth.<name>]`（`type = "aws_chain"`、`internal = true`）使用 ECS Task Role 访问 S3，避免注入静态 AWS 密钥。
+在 AWS ECS（Fargate 或 EC2）上部署时，可参考 `deploy/ecs/` 下的起始任务定义、`Goosefile.toml` 与 IAM 权限指引，并在服务端 `Goosefile.toml` 中通过 `[auth.<name>]`（`type = "aws_chain"`、`internal = true`）使用 ECS Task Role 访问 S3，避免注入静态 AWS 密钥。

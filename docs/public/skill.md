@@ -197,7 +197,7 @@ goose perf export ./prof --out report.html --no-sql
 - **Stable storage formats**: Use Parquet or Apache Iceberg for durable cross-version storage. Treat the native `.goose` file format as experimental.
 - **Credentials**: Never inline cloud keys in SQL. Declare scoped `[auth.*]` blocks using `env` or `file` references in `Goosefile.toml`.
 - **Resource bounds**: When running exploratory queries on unknown datasets, add `LIMIT`, `--memory-limit` / `memory_limit_bytes`, or `--read-only` / `read_only=True`.
-- **Coordinator + workers**: Start a local cluster with `goose serve --http 127.0.0.1:8080` and `goose worker --join http://127.0.0.1:8080`, or via `docker compose -f deploy/compose.yaml up --build`.
+- **Coordinator + workers**: Start a local cluster with `goose serve --http 127.0.0.1:8080` and `goose worker --join http://127.0.0.1:8080`, or via `docker compose -f deploy/compose.yaml up -d` (add `-f deploy/compose.local.yaml --build` when building from local source).
 
 ## 5. Authoritative References
 

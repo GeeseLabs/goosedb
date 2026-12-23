@@ -5,13 +5,21 @@ description: 使用 GooseDB 显式配置云对象存储凭证，并直接查询�
 
 # 数据源、Iceberg 与云对象存储
 
-GooseDB 直接在本地文件系统与云对象存储上读写 Apache Parquet、Apache Iceberg（支持读取 v1–v3、写入 v2–v3）、CSV/TSV、JSON Lines 与 `.goose` 文件。为杜绝隐式环境凭证泄漏与越权访问，GooseDB 将纯声明式 SQL 与存储认证彻底分离，所有外部对象存储与数据目录（`Catalog`）凭证均通过 `Goosefile` 或 SDK 的工作区配置显式声明。
+GooseDB 直接在本地文件系统与云对象存储上读写 Apache Parquet、Apache Iceberg（支持读取 v1–v3、写入 v2–v3）、CSV/TSV、JSON Lines，以及实验性的原生单表列存格式 `.goose`（`FILE_VERSION = 1`，不纳入 `v1.0` 稳定性契约；跨版本持久化请使用 Parquet 或 Iceberg）。为杜绝隐式环境凭证泄漏与越权访问，GooseDB 将纯声明式 SQL 与存储认证彻底分离，所有外部对象存储与数据目录（`Catalog`）凭证均通过 `Goosefile` 或 SDK 的工作区配置显式声明。
 
 ## 显式凭证安全边界（`Goosefile`）
 
-在受信任的工作区中用 auth 引用环境变量或凭据文件。远程作业无法读取宿主机凭据。
+在受信任的工作区中用 `[auth.<name>]` 引用 IAM Role、环境变量或凭据文件。远程作业无法读取宿主机凭据。在 AWS 上优先使用 `type = "aws_chain"`（EC2 Instance Profile / EKS IRSA / ECS Task Role）；在服务端 `Goosefile.toml` 中可加 `internal = true` 将运维级凭据与客户端隔离：
 
 ```toml
+# 推荐（AWS EC2 / EKS / ECS）：自动使用 IAM Role 凭据链
+[auth.ec2_warehouse]
+type = "aws_chain"
+region = "us-east-1"
+scope = "s3://company-analytics/warehouse/"
+internal = true
+
+# 显式静态密钥（本地或非 AWS S3 兼容存储）
 [auth.s3_lake]
 type = "s3"
 scope = "s3://company-analytics/"
@@ -28,11 +36,6 @@ scope = "gs://analytics-gcs/"
 type = "azure"
 account_name = "warehouse"
 sas_token.env = "AZURE_SAS_TOKEN"
-
-[auth.ec2_warehouse]
-type = "aws_chain"
-profile = "analytics"
-scope = "s3://company-analytics/warehouse/"
 ```
 
 ## 查询与写入 Parquet、CSV 及 JSONL
@@ -68,7 +71,7 @@ TO './exports/orders/' (FORMAT PARQUET, PARTITION_BY (o_orderstatus), PROFILE 'b
 
 ### 将文件目录挂载为 `Catalog`
 
-在 `Goosefile` 中使用 `mount <alias> directory "<uri>"` 可将本地或对象存储路径挂载为 `Catalog`，其下的 `.parquet`、`.csv`、`.tsv`、`.jsonl` 与 `.goose` 文件可作为 `Catalog` 表按名称查询：
+在 `Goosefile` 中通过 `[catalogs.<alias>]`（`type = "directory"`）可将本地或对象存储路径挂载为 `Catalog`，其下的 `.parquet`、`.csv`、`.tsv`、`.jsonl` 与 `.goose` 文件可作为 `Catalog` 表按名称查询：
 
 
 ```toml

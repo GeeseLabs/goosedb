@@ -91,10 +91,10 @@ docker build --target cabi --output dist .
 | 7 | `int goose_session_apply_workspace(GooseSession* session, const char* dsl_text)` | 应用 Goosefile（可写会话使用 `TrustedHost` 策略，`read_only != 0` 强制使用 `RemoteUntrusted` 策略）；成功返回 `0`，失败返回 `-1` |
 | 8 | `int goose_session_import_arrow_stream(GooseSession* session, const char* table_name, struct ArrowArrayStream* stream)` | 接管 `stream` 所有权并注册为内存表，计入 `memory_limit_bytes`；成功返回 `0`，失败返回 `-1` |
 | 9 | `int goose_session_query_arrow_stream(GooseSession* session, const char* sql, const struct ArrowSchema* params_schema, const struct ArrowArray* params_row, struct ArrowArrayStream* out_stream)` | 执行单条纯 SQL 语句（可选传入单行 `"+s"` Struct 命名参数），将结果流写入调用方持有的 `*out_stream`；成功返回 `0`，失败返回 `-1` |
-| 10 | `int goose_session_query_arrow_stream_with_options(GooseSession* session, const char* sql, const struct ArrowSchema* params_schema, const struct ArrowArray* params_row, const GooseQueryOptions* options, struct ArrowArrayStream* out_stream)` | 执行带单次 `GooseQueryOptions`（超时、临时表绑定与作业句柄控制）的参数化查询 |
+| 10 | `int goose_session_query_arrow_stream_with_options(GooseSession* session, const char* sql, const struct ArrowSchema* params_schema, const struct ArrowArray* params_row, const GooseQueryOptions* options, struct ArrowArrayStream* out_stream)` | 执行带单次 `GooseQueryOptions`（`timeout_ms`、`cancel_epoch` 与借用语句级 `table_bindings`）的参数化查询 |
 | 11 | `int goose_session_cancel(GooseSession* session)` | 线程安全、无锁取消当前会话正在规划或执行的查询；成功返回 `0`，失败返回 `-1` |
 | 12 | `int goose_session_progress(const GooseSession* session, GooseProgress* out_progress)` | 线程安全快照当前阶段、分片、扫描行列字节数、落盘字节与剩余表配额 `remaining_table_bytes` |
-| 13 | `int goose_session_job_progress(const GooseSession* session, const char* job_id, GooseJobProgress* out_progress)` | 查询指定异步作业的状态与扫描进度 |
+| 13 | `int goose_session_job_progress(const GooseSession* session, GooseJobProgress* out_progress)` | 线程安全快照扩展作业进度（含 `GooseProgress`、`abi_version` 与可配合 `GooseQueryOptions.cancel_epoch` 使用的 `cancel_epoch`） |
 | 14 | `const char* goose_session_last_error(const GooseSession* session)` | 返回最近一次会话错误的线程局部 UTF-8 文本（无错误时返回 `NULL`） |
 | 15 | `const char* goose_session_last_error_json(const GooseSession* session)` | 返回最近一次会话错误的线程局部**结构化 JSON** 字符串（无错误时返回 `NULL`） |
 | 16 | `const char* goose_last_error_json(void)` | 返回不依赖具体 `session` 的线程局部结构化 JSON 错误（例如 `goose_db_open` 失败后调用） |

@@ -15,17 +15,19 @@ GooseDB 在源码仓库中提供零第三方运行时依赖的 TypeScript（`sdk
 任何支持 HTTP/1.1 的语言或脚本都可以直接调用同步 `/api/v1/query` 或异步 `/api/v1/jobs`：
 
 ```sh
-# 1. 同步查询，返回 JSON 结果集
-curl -sS -X POST http://127.0.0.1:8080/api/v1/query \
+# 1. 同步查询，返回内联 JSON 结果集
+curl -fsS http://127.0.0.1:8080/api/v1/query \
   -H "Authorization: Bearer $GOOSE_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"sql": "SELECT 42 AS answer"}'
+  -d '{"sql": "SELECT r_name FROM sample.tpch.region WHERE r_regionkey = $key", "params": {"key": 1}}'
 
-# 2. 流式 NDJSON 查询（结果逐行返回，Schema 置于 X-Goose-Schema 响应头）
-curl -sS -N -X POST http://127.0.0.1:8080/api/v1/jobs \
+# 2. 异步作业 + 实时 NDJSON 流式拉取（Schema 置于 X-Goose-Schema 响应头）
+job_id=$(curl -fsS http://127.0.0.1:8080/api/v1/jobs \
   -H "Authorization: Bearer $GOOSE_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"sql": "SELECT r_regionkey, r_name FROM sample.tpch.region", "result_mode": "stream"}'
+  -d '{"sql": "SELECT r_regionkey, r_name FROM sample.tpch.region ORDER BY 1", "result_mode": "stream"}' | jq -r '.job_id')
+curl -fsS -H "Authorization: Bearer $GOOSE_TOKEN" -H 'Accept: application/x-ndjson' \
+  "http://127.0.0.1:8080/api/v1/jobs/$job_id/results?wait_ms=15000"
 ```
 
 ## TypeScript 客户端（`sdks/typescript`，Node.js 24+）

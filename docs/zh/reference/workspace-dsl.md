@@ -52,7 +52,7 @@ goose workspace diff base.toml candidate.toml
 goose workspace schema
 ```
 
-生成模板不会覆盖现有文件。默认检查和预览不会读取凭据。远端作业只接受已解析的工作区，不能引用主机文件、环境变量或本地目录。
+生成模板不会覆盖现有文件。默认检查和预览不会读取凭据。在受信任的工作区中通过 `[auth.*]` 引用 IAM Role（`aws_chain`）、环境变量或凭据文件；在服务端 `Goosefile` 中可在 `[auth.*]`（含 `aws_chain`）上设置 `internal = true`，将运维级凭据限定为仅对服务端声明的目录与托管 Shuffle 可见。远端作业只接受已解析的工作区，不能引用主机文件、环境变量或本地目录。
 
 ## 在同一会话使用本地与远程目录
 

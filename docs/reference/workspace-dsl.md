@@ -52,7 +52,7 @@ goose workspace diff base.toml candidate.toml
 goose workspace schema
 ```
 
-Initialization preserves existing files. The default check and plan operate offline. Reference credentials under `auth` using an environment variable or file in a trusted configuration. See [Data sources](../guide/data-sources.md). An HTTP job accepts a resolved workspace object or text. Remote submissions cannot include host files, environment references, local paths or unresolved profiles.
+Initialization preserves existing files. The default check and plan operate offline. Reference credentials under `[auth.*]` using IAM roles (`aws_chain`), an environment variable, or a file in a trusted configuration; in server `Goosefile` files, set `internal = true` on `[auth.*]` (including `aws_chain`) to restrict operator credentials to server-declared catalogs and managed shuffle. See [Data sources](../guide/data-sources.md). An HTTP job accepts a resolved workspace object or text. Remote submissions cannot include host files, environment references, local paths or unresolved profiles.
 
 ## Read local and remote catalogs in one session
 
