@@ -321,21 +321,7 @@ impl DiskSpillRuntime {
                 || b.limit() <= COMPACT_SPILL_BUDGET_LIMIT_BYTES
         });
         let (mut buffer_capacity, mut max_queued_bytes) = if compact_container_spill {
-            let can_async = spill_workspace.as_ref().is_some_and(|ws| {
-                let total = ws.total_bytes();
-                let tier_bytes = CONTAINER_SPILL_BUF_WRITER_BYTES
-                    .saturating_add(CONTAINER_SPILL_ASYNC_QUEUE_BYTES);
-                total >= CONTAINER_ASYNC_MIN_SPILL_LIMIT_BYTES
-                    && ws.writer_bytes().saturating_add(tier_bytes) <= total / 2
-            });
-            if can_async {
-                (
-                    CONTAINER_SPILL_BUF_WRITER_BYTES,
-                    CONTAINER_SPILL_ASYNC_QUEUE_BYTES,
-                )
-            } else {
-                (16 << 10, 0)
-            }
+            (16 << 10, 0)
         } else if tag == "exchange" || tag.starts_with("inbox_") {
             (
                 EXCHANGE_SPILL_BUF_WRITER_BYTES,
@@ -361,19 +347,17 @@ impl DiskSpillRuntime {
                 SpillWriterBuffers::Compact { _charge: compact }
             }
         } else {
-            let charge_bytes = buffer_capacity.saturating_add(max_queued_bytes);
             let mut compact = SpillWriterCharge::new(spill_workspace.clone());
-            if max_queued_bytes > 0
-                && compact
-                    .grow_to(charge_bytes, "Spill writer buffers")
-                    .is_err()
+            let tier_bytes =
+                CONTAINER_SPILL_BUF_WRITER_BYTES.saturating_add(CONTAINER_SPILL_ASYNC_QUEUE_BYTES);
+            let spill_limit = spill_workspace.as_ref().map_or(0, |ws| ws.total_bytes());
+            if compact_container_spill
+                && spill_limit >= CONTAINER_ASYNC_MIN_SPILL_LIMIT_BYTES
+                && compact.try_grow_to_within(tier_bytes, spill_limit / 2)
             {
-                buffer_capacity = 16 << 10;
-                max_queued_bytes = 0;
-                compact
-                    .grow_to(buffer_capacity, "Spill writer buffers")
-                    .map_err(IoError::from_vector)?;
-            } else if max_queued_bytes == 0 {
+                buffer_capacity = CONTAINER_SPILL_BUF_WRITER_BYTES;
+                max_queued_bytes = CONTAINER_SPILL_ASYNC_QUEUE_BYTES;
+            } else {
                 compact
                     .grow_to(buffer_capacity, "Spill writer buffers")
                     .map_err(IoError::from_vector)?;

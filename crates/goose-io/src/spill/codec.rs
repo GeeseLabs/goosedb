@@ -338,6 +338,8 @@ fn with_lz4_compress_scratch<R>(
         ENCODE_LZ4_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             if scratch.len() < max_out_len {
+                let missing = max_out_len - scratch.len();
+                scratch.reserve_exact(missing);
                 scratch.resize(max_out_len, 0);
             }
             f(&mut scratch[..max_out_len])
@@ -486,6 +488,8 @@ fn with_decode_scratch<R>(
         DECODE_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             if scratch.len() < len {
+                let missing = len - scratch.len();
+                scratch.reserve_exact(missing);
                 scratch.resize(len, 0);
             }
             f(&mut scratch[..len])
@@ -496,47 +500,33 @@ fn with_decode_scratch<R>(
     }
 }
 
-fn decompress_into_buffer(
+fn decompress_small_chunk_into_buffer(
     location: &impl Display,
     compressed: &[u8],
     ulen: usize,
     buf: &mut MutableBuffer<u8>,
 ) -> exn::Result<(), IoError> {
-    if ulen <= DECODE_SCRATCH_BYTES {
-        DECODE_OUT_SCRATCH.with(|cell| {
-            let mut out = cell.borrow_mut();
-            if out.len() < ulen {
-                out.resize(ulen, 0);
-            }
-            let written =
-                lz4_flex::block::decompress_into(compressed, &mut out[..ulen]).map_err(|e| {
-                    exn::Exn::new(IoError::data_corruption(format!(
-                        "LZ4 decompression failed for spill block in {location}: {e}"
-                    )))
-                })?;
-            if written != ulen {
-                exn::bail!(IoError::data_corruption(format!(
-                    "LZ4 decompressed length {written} != expected {ulen}"
-                )));
-            }
-            buf.extend_from_slice(&out[..ulen]);
-            Ok(())
-        })
-    } else {
-        let decompressed = lz4_flex::block::decompress(compressed, ulen).map_err(|e| {
-            exn::Exn::new(IoError::data_corruption(format!(
-                "LZ4 decompression failed for spill block in {location}: {e}"
-            )))
-        })?;
-        if decompressed.len() != ulen {
+    DECODE_OUT_SCRATCH.with(|cell| {
+        let mut out = cell.borrow_mut();
+        if out.len() < ulen {
+            let missing = ulen - out.len();
+            out.reserve_exact(missing);
+            out.resize(ulen, 0);
+        }
+        let written =
+            lz4_flex::block::decompress_into(compressed, &mut out[..ulen]).map_err(|e| {
+                exn::Exn::new(IoError::data_corruption(format!(
+                    "LZ4 decompression failed for spill block in {location}: {e}"
+                )))
+            })?;
+        if written != ulen {
             exn::bail!(IoError::data_corruption(format!(
-                "LZ4 decompressed length {} != expected {ulen}",
-                decompressed.len()
+                "LZ4 decompressed length {written} != expected {ulen}"
             )));
         }
-        buf.extend_from_slice(&decompressed);
+        buf.extend_from_slice(&out[..ulen]);
         Ok(())
-    }
+    })
 }
 
 /// Decodes an indexed uncompressed row batch using `read_at(offset, dst)` into a
@@ -590,13 +580,66 @@ pub(crate) fn decode_row_batch_raw(
 
 /// Decodes an indexed LZ4-compressed row batch using `read_at(offset, dst)` to fill each
 /// compressed block, verifying per-block CRC32 checksums and mounting the 64-byte-aligned
-/// [`GooseFrame`] without whole-slab zero-fill.
+/// [`GooseFrame`]. Small/medium chunks (`<= 256 KiB`) decompress via bounded TLS scratch into
+/// [`MutableBuffer<u8>`] without whole-slab zero-fill; oversized chunks (`> 256 KiB`)
+/// decompress directly into the target slab to avoid allocating a second `ulen`-sized buffer.
 pub(crate) fn decode_row_batch(
     location: impl Display,
     total_uncompressed_len: usize,
     chunks: &[ChunkIndex],
     mut read_at: impl FnMut(u64, &mut [u8]) -> exn::Result<(), IoError>,
 ) -> exn::Result<RowVector, IoError> {
+    let has_large_chunk = chunks
+        .iter()
+        .any(|c| (c.uncompressed_len as usize) > DECODE_SCRATCH_BYTES);
+    if has_large_chunk {
+        let mut slab = MutableAlignedSlab::zeroed(total_uncompressed_len);
+        let dst_all = slab.as_mut_slice();
+        let mut dst_pos = 0usize;
+        for chunk in chunks {
+            let comp_len = chunk.compressed_len as usize;
+            let ulen = chunk.uncompressed_len as usize;
+            if dst_pos.saturating_add(ulen) > total_uncompressed_len {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Spill frame chunk overflow in {location}: {} + {ulen} > {total_uncompressed_len}",
+                    dst_pos
+                )));
+            }
+            with_decode_scratch(comp_len, |compressed| {
+                read_at(chunk.file_offset, compressed)?;
+                let actual_crc = crc32fast::hash(compressed);
+                if actual_crc != chunk.crc32 {
+                    exn::bail!(IoError::data_corruption(format!(
+                        "Spill block CRC32 mismatch in {location} at offset {} (expected {:#010x}, got {:#010x})",
+                        chunk.file_offset, chunk.crc32, actual_crc
+                    )));
+                }
+                let written = lz4_flex::block::decompress_into(
+                    compressed,
+                    &mut dst_all[dst_pos..dst_pos + ulen],
+                )
+                .map_err(|e| {
+                    exn::Exn::new(IoError::data_corruption(format!(
+                        "LZ4 decompression failed for spill block in {location}: {e}"
+                    )))
+                })?;
+                if written != ulen {
+                    exn::bail!(IoError::data_corruption(format!(
+                        "LZ4 decompressed length {written} != expected {ulen}"
+                    )));
+                }
+                Ok(())
+            })?;
+            dst_pos += ulen;
+        }
+        if dst_pos != total_uncompressed_len {
+            exn::bail!(IoError::data_corruption(format!(
+                "Spill frame length {dst_pos} != expected {total_uncompressed_len} in {location}"
+            )));
+        }
+        return GooseFrame::mount_slab_trusted(slab.freeze()).map_err(IoError::from_vector);
+    }
+
     let mut buf = MutableBuffer::<u8>::with_capacity(total_uncompressed_len);
     for chunk in chunks {
         let comp_len = chunk.compressed_len as usize;
@@ -610,7 +653,7 @@ pub(crate) fn decode_row_batch(
                     chunk.file_offset, chunk.crc32, actual_crc
                 )));
             }
-            decompress_into_buffer(&location, compressed, ulen, &mut buf)
+            decompress_small_chunk_into_buffer(&location, compressed, ulen, &mut buf)
         })?;
     }
     if buf.len() != total_uncompressed_len {

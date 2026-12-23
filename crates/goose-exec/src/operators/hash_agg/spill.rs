@@ -131,6 +131,16 @@ fn read_partial(
 
 type EmitPartition<'a> = dyn FnMut(RowVector) -> exn::Result<(), ExecError> + 'a;
 
+/// Upper bound on concurrent radix spill partitions so compact writer buffers (`16 KiB` each)
+/// stay within a quarter of the container's dedicated `SpillWorkspace`.
+fn container_spill_partition_cap() -> Option<usize> {
+    goose_vector::ContainerMemory::current().map(|budget| {
+        let max_writer_share = budget.spill_limit() / 4;
+        let raw = (max_writer_share / (16 << 10)).max(2);
+        (1usize << raw.ilog2()).clamp(2, 64)
+    })
+}
+
 /// Shared coordinator managing radix-partitioned spill files for a single `HashAggExec`.
 pub struct AggSpillCoordinator {
     pub(super) exec: Arc<HashAggExec>,
@@ -154,20 +164,31 @@ impl AggSpillCoordinator {
         drivers: usize,
     ) -> Self {
         // Size initial radix fanout large enough that high-cardinality spills fit in memory
-        // on the first replay pass and can execute across all driver threads in parallel,
-        // avoiding full-table discards and depth-1 repartitioning.
-        let min_parts = if pool.is_some_and(|p| p.is_bounded() && p.limit_bytes() >= 64 << 20) {
-            drivers.saturating_mul(8).clamp(32, 64).next_power_of_two()
-        } else {
-            drivers.saturating_mul(2).clamp(4, 16).next_power_of_two()
+        // on the first replay pass and execute across all driver threads in parallel, while
+        // capping partition count by `spill_limit / 4` (at 16 KiB/writer) so tiny containers
+        // never exhaust the dedicated `SpillWorkspace`.
+        let spill_limit_cap = container_spill_partition_cap();
+        let desired_min_parts = match pool.filter(|p| p.is_bounded()) {
+            Some(p) if p.limit_bytes() >= 64 << 20 => {
+                drivers.saturating_mul(8).clamp(32, 64).next_power_of_two()
+            }
+            Some(p) if p.limit_bytes() >= 16 << 20 => {
+                drivers.saturating_mul(2).clamp(8, 16).next_power_of_two()
+            }
+            Some(_) => drivers.clamp(2, 4).next_power_of_two(),
+            None => drivers.clamp(4, 64).next_power_of_two(),
         };
-        let parts = spill_partitions(
+        let min_parts = spill_limit_cap.map_or(desired_min_parts, |cap| desired_min_parts.min(cap));
+        let mut parts = spill_partitions(
             batch_size
                 .saturating_mul(exec.est_entry_bytes)
                 .saturating_mul(exec.num_partitions),
             pool,
         )
         .max(min_parts);
+        if let Some(cap) = spill_limit_cap {
+            parts = parts.min(cap);
+        }
         let partial_schema = exec.partial_state_schema();
         let writers = (0..parts)
             .map(|_| {
@@ -652,10 +673,13 @@ impl AggSpillCoordinator {
     ) -> exn::Result<(), ExecError> {
         let num_keys = self.exec.group_exprs.len();
         let seed = next_depth as u64;
-        let parts = spill_partitions(
+        let mut parts = spill_partitions(
             spill_working_bytes(reader.as_ref(), 2).unwrap_or(0),
             memory_pool.as_deref(),
         );
+        if let Some(cap) = container_spill_partition_cap() {
+            parts = parts.min(cap);
+        }
         let mut sub_writers: Vec<_> = (0..parts)
             .map(|_| StagedSpillPartition::new(memory_pool.clone(), parts, "HashAggSpillStaging"))
             .collect();

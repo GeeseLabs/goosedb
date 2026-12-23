@@ -196,11 +196,24 @@ fn disk_spill_runtime_lz4_compression_crc32_and_raii_cleanup() {
         assert_eq!(ws.writer_bytes(), 128 << 10);
         assert_eq!(container.data_active(), data_before);
         writers.push(first);
-        // Open enough writers to cross spill_limit / 2 and confirm step-down to 16 KiB sync.
+        // When active scratch permits occupy almost all of SpillWorkspace, opening another
+        // writer must step down immediately (non-blocking) to 16 KiB sync instead of waiting
+        // on the condvar for the 128 KiB async tier.
+        {
+            let hold_bytes = spill_limit - ws.writer_bytes() - (32 << 10);
+            let _permit = ws.acquire_permit(hold_bytes, "TestScratchPermit").unwrap();
+            let before_under_permit = ws.writer_bytes();
+            let under_permit = rt.create_disk_spill_file("tier_under_permit").unwrap();
+            assert_eq!(ws.writer_bytes() - before_under_permit, 16 << 10);
+            assert_eq!(container.data_active(), data_before);
+            drop(under_permit);
+        }
+        // Open enough writers to cross spill_limit / 2 and confirm atomic step-down to 16 KiB sync.
         let async_slots = (spill_limit / 2) / (128 << 10);
         for i in 1..async_slots {
             writers.push(rt.create_disk_spill_file(&format!("tier_{i}")).unwrap());
         }
+        assert!(ws.writer_bytes() <= spill_limit / 2);
         let before_stepdown = ws.writer_bytes();
         let stepped_down = rt.create_disk_spill_file("tier_stepdown").unwrap();
         assert_eq!(ws.writer_bytes() - before_stepdown, 16 << 10);
