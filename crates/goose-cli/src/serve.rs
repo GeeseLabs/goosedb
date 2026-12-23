@@ -79,6 +79,7 @@ pub struct ResolvedServeConfig {
     access_policy: Option<goose_control::CatalogAccessPolicy>,
     pub common_threads: Option<usize>,
     pub memory_limit_bytes: Option<usize>,
+    pub result_cache: goose_control::ResultCacheConfig,
     cache: goose_io::caching::CacheSettings,
     pub pool: goose_control::PoolConfig,
 }
@@ -280,6 +281,16 @@ pub fn resolve_serve_config(
     // remote workers' slot concurrency.
     let memory_limit_bytes =
         resolve_memory_limit_bytes(args.common.memory_limit, file.execution.memory_limit, 1)?;
+    let result_cache = goose_control::ResultCacheConfig::for_server(
+        resolve_size(
+            args.result_cache_bytes,
+            "GOOSE_RESULT_CACHE_BYTES",
+            file.server.result_cache_bytes,
+        )?
+        .map(ByteSize::as_usize)
+        .transpose()?,
+        memory_limit_bytes,
+    );
     let cache = resolve_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
 
     Ok(ResolvedServeConfig {
@@ -307,6 +318,7 @@ pub fn resolve_serve_config(
         bearer,
         common_threads,
         memory_limit_bytes,
+        result_cache,
         cache,
         pool,
     })
@@ -561,6 +573,7 @@ struct StartupServeSnapshot {
     idle_exit: Option<Duration>,
     threads: Option<usize>,
     memory_limit_bytes: Option<usize>,
+    result_cache: goose_control::ResultCacheConfig,
     cache_dir: Option<PathBuf>,
     cache_disk_bytes: u64,
     cache_memory_bytes: usize,
@@ -598,6 +611,7 @@ impl StartupServeSnapshot {
             idle_exit: resolved.idle_exit,
             threads: resolved.common_threads,
             memory_limit_bytes: resolved.memory_limit_bytes,
+            result_cache: resolved.result_cache.clone(),
             cache_dir: resolved.cache.cache_dir.clone(),
             cache_disk_bytes: resolved.cache.cache_disk_bytes,
             cache_memory_bytes: resolved.cache.cache_memory_bytes,
@@ -670,6 +684,9 @@ impl StartupServeSnapshot {
         }
         if self.memory_limit_bytes != next.memory_limit_bytes {
             changed.push("execution.memory_limit".into());
+        }
+        if self.result_cache != next.result_cache {
+            changed.push("server.result_cache_bytes".into());
         }
         if self.cache_dir != next.cache_dir {
             changed.push("cache.cache_dir".into());
@@ -1205,6 +1222,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         scale_out_threshold_bytes: threshold_bytes,
         num_threads: threads,
         memory_limit_bytes: resolved.memory_limit_bytes,
+        result_cache: resolved.result_cache.clone(),
         warehouse_dir,
         warehouse_location: warehouse_location.clone(),
         shuffle_mode: resolved.shuffle_mode.into(),

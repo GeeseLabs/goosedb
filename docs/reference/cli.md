@@ -192,6 +192,7 @@ Administrators can edit a writable workspace through `/api/v1/workspace`. Send t
 | `--job-store-tier <TIER>` | `GOOSE_JOB_STORE_TIER` | `[server].job_store_tier` | `auto` | Job history and retained result storage tier: `auto`, `memory`, `scratch`, or `object-store`. |
 | `--default-timeout <DURATION>` | `--default-timeout-secs` / `GOOSE_DEFAULT_TIMEOUT` | `[server].default_timeout` | none | Default per-job execution deadline (e.g. `30s`, `5m`, or integer seconds). |
 | `--default-max-scan <SIZE>` | `GOOSE_DEFAULT_MAX_SCAN` | `[server].default_max_scan` | none | Default per-job scan byte budget. |
+| `--result-cache-bytes <SIZE>` | `GOOSE_RESULT_CACHE_BYTES` | `[server].result_cache_bytes` | `64MiB`, at most `1/16` of the memory limit | Coordinator memory for repeated query results. `0` disables the cache. |
 | `--auto-compact` | — | `[server].auto_compact` | `false` | Enable background maintenance checks on writable mounts. |
 | `--drain-timeout <DURATION>` | `--drain-timeout-secs` / `GOOSE_DRAIN_TIMEOUT` | `[server].drain_timeout` | `25s` | Grace window for in-flight jobs on `SIGTERM`. |
 | `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT` (`GOOSE_IDLE_EXIT_SECS` alias) | `[server].idle_exit` | none | Exit cleanly after being idle with zero active jobs for this duration. |
@@ -323,7 +324,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `[cache]` | `cache_dir`, `cache_disk`, `cache_memory` |
 | `[output]` | `timing` |
 | `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `completion` (`"list"` \| `"circular"`), `history_file`, `history_size`, `color`, `expanded` (`"off"` \| `"on"` \| `"auto"`), `show_types`, `max_col_width`, `float_digits` |
-| `[server]` | `http`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
+| `[server]` | `http`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input`, `result_cache_bytes`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
 | `[auth]` | `token_file`, `cluster_token_file`, `tokens` (`scopes` incl. `metrics:read`, `quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
 | `[access]` | Catalog-level role access rules: `default_deny`, `policies_dir`, and `[access.catalogs.<name>]` (`allow_roles`, `write_roles`) |
 | `[pool]` | `scale_out_threshold`, `max_local_scan` |

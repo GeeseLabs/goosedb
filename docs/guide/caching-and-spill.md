@@ -81,6 +81,15 @@ GooseDB splits cached remote objects into two sparse files so large table scans 
 - **Consistency & singleflight**: Cache keys include the remote object version (`ETag` / generation), coalescing concurrent misses into one fetch and bypassing unversioned objects. Remote metadata leases cache up to `4,096` entries for `2 seconds` and invalidate immediately on writes.
 - **Pressure fallback**: Under heavy disk I/O contention, lookups that exceed bounded admission waits fall back directly to the object store (`goose_object_cache_*_read_admission_fallbacks` on `/metrics`).
 
+## Coordinator Result Cache
+
+`goose serve` keeps small query results in memory and returns them without a scan when the same query runs again over unchanged data. Set the budget with `--result-cache-bytes`; `0` disables the cache.
+
+- **Eligibility**: Only deterministic `SELECT` statements over inputs with a known version are cached. Iceberg tables use their snapshot and metadata file, objects their `ETag`, and local files their modification time and length. Volatile functions such as `NOW()`, live streams (`result_mode: "stream"`), and custom table authorizers bypass the cache.
+- **Isolation**: An entry belongs to one tenant, principal, role set, access policy, and workspace. Every request is planned and authorized before the lookup.
+- **Invalidation**: A changed input version misses. Any write or reload on this coordinator also clears all entries.
+- **Bounds**: The least recently used entries are evicted at the budget. Results above `4MiB` are never stored.
+
 ## Memory Budgets, Cgroups & External Spill
 
 - **80% default memory envelope (`--memory-limit` / `memory_limit_bytes`)**: When `--memory-limit` is omitted, GooseDB automatically detects usable memory capacity `M` (the Linux cgroup limit in containers, otherwise host physical RAM) and budgets **80% of `M`** for the operator memory pool (leaving 15% for the shuffle inbox envelope and headroom for the runtime and allocator). `goose sql` gets the full `80% of M` (`1` execution slot), while `goose serve` and `goose worker` share `80% of M` across concurrent slots (`20% of M` per slot at the default 4 slots).

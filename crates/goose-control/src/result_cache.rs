@@ -14,6 +14,7 @@
 
 //! Snapshot-keyed bounded memory result cache for deterministic read-only queries.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
@@ -27,6 +28,7 @@ use goose_io::ParquetTableSource;
 use goose_io::TableSource;
 use goose_io::TextTableSource;
 use goose_io::credentials::StorageCredentials;
+use goose_io::workspace::ViewSpec;
 use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::LogicalPlan;
@@ -45,7 +47,9 @@ use crate::catalog_refresh::location_stamps;
 use crate::catalog_refresh::parquet_location_stamps;
 
 pub const DEFAULT_RESULT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-pub const DEFAULT_RESULT_CACHE_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_RESULT_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+/// The default budget takes at most this fraction of the coordinator memory limit.
+const DEFAULT_MEMORY_LIMIT_DIVISOR: usize = 16;
 
 fn deserialize_byte_size<'de, D>(de: D) -> Result<usize, D::Error>
 where
@@ -127,6 +131,20 @@ impl ResultCacheConfig {
         }
     }
 
+    /// Resolves an explicit byte budget, where zero disables the cache. Without one, uses
+    /// [`DEFAULT_RESULT_CACHE_MAX_BYTES`] or a sixteenth of `memory_limit`, whichever is smaller.
+    pub fn for_server(max_bytes: Option<usize>, memory_limit: Option<usize>) -> Self {
+        let max_bytes = max_bytes.unwrap_or_else(|| {
+            memory_limit.map_or(DEFAULT_RESULT_CACHE_MAX_BYTES, |limit| {
+                DEFAULT_RESULT_CACHE_MAX_BYTES.min(limit / DEFAULT_MEMORY_LIMIT_DIVISOR)
+            })
+        });
+        Self::bounded(
+            max_bytes,
+            DEFAULT_RESULT_CACHE_MAX_ENTRY_BYTES.min(max_bytes),
+        )
+    }
+
     pub fn disabled() -> Self {
         Self {
             enabled: false,
@@ -157,8 +175,14 @@ pub struct ResultCacheStats {
 
 /// Collision-resistant 256-bit key binding tenant, permission domain, session
 /// context, normalized query plan, and deterministic table version fingerprints.
+///
+/// The epoch ties the key to one cache generation. A query that was already running when
+/// [`ResultCache::clear`] was called can neither read nor publish an entry afterwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ResultCacheKey([u8; 32]);
+pub struct ResultCacheKey {
+    digest: [u8; 32],
+    epoch: u64,
+}
 
 /// Immutable cached result payload shared across concurrent readers.
 #[derive(Clone, Debug)]
@@ -221,6 +245,7 @@ struct CacheEntry {
 struct CacheInner {
     entries: HashMap<ResultCacheKey, CacheEntry>,
     lru: BTreeSet<(u64, ResultCacheKey)>,
+    epoch: u64,
     tick: u64,
     bytes: usize,
     hits: u64,
@@ -288,6 +313,9 @@ impl ResultCache {
             return;
         }
         let mut inner = self.inner.lock();
+        if key.epoch != inner.epoch {
+            return;
+        }
         if let Some(existing) = inner.entries.remove(&key) {
             inner.lru.remove(&(existing.access_tick, key));
             inner.bytes = inner.bytes.saturating_sub(existing.value.approx_bytes);
@@ -327,11 +355,21 @@ impl ResultCache {
         inner.bypasses = inner.bypasses.saturating_add(1);
     }
 
+    /// Drops every entry and invalidates keys computed before this call.
     pub fn clear(&self) {
-        let mut inner = self.inner.lock();
-        inner.entries.clear();
-        inner.lru.clear();
-        inner.bytes = 0;
+        let retired = {
+            let mut inner = self.inner.lock();
+            inner.epoch = inner.epoch.wrapping_add(1);
+            inner.lru.clear();
+            inner.bytes = 0;
+            std::mem::take(&mut inner.entries)
+        };
+        // Release cached batches without blocking concurrent lookups.
+        drop(retired);
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.inner.lock().epoch
     }
 
     pub fn stats(&self) -> ResultCacheStats {
@@ -560,6 +598,25 @@ fn is_nondeterministic_sql_keyword(ident: &str) -> bool {
     ]
     .iter()
     .any(|kw| ident.eq_ignore_ascii_case(kw))
+}
+
+/// Whether `sql`, or any workspace view it reaches through other views, names a volatile
+/// function. Binding folds such calls into literals, so the plan alone cannot show them.
+fn reaches_volatile_sql(sql: &str, views: &BTreeMap<String, ViewSpec>) -> bool {
+    let mut pending = vec![sql];
+    let mut seen = BTreeSet::new();
+    while let Some(text) = pending.pop() {
+        if sql_contains_nondeterministic_token(text) {
+            return true;
+        }
+        let text = text.to_ascii_lowercase();
+        for (name, view) in views {
+            if text.contains(&name.to_ascii_lowercase()) && seen.insert(name) {
+                pending.push(&view.sql);
+            }
+        }
+    }
+    false
 }
 
 fn expr_is_deterministic(expr: &Expr) -> bool {
@@ -1049,6 +1106,7 @@ fn resolve_source_probe(probe: SourceProbe) -> Option<SourceFingerprint> {
 }
 
 pub(crate) struct CacheProbeContext<'a> {
+    pub epoch: u64,
     pub sql: &'a str,
     pub plan: &'a LogicalPlan,
     pub out_schema: &'a Schema,
@@ -1066,6 +1124,7 @@ pub(crate) struct CacheProbeContext<'a> {
 /// after releasing the catalog lock.
 #[derive(Clone)]
 pub(crate) struct CacheProbe {
+    epoch: u64,
     tenant_id: String,
     principal_subject: String,
     principal_scopes: Vec<String>,
@@ -1417,18 +1476,8 @@ pub(crate) fn extract_cache_probe(ctx: &CacheProbeContext<'_>) -> Option<CachePr
     if ctx.has_custom_authorizer {
         return None;
     }
-    if sql_contains_nondeterministic_token(ctx.sql) {
+    if reaches_volatile_sql(ctx.sql, &ctx.state.session.workspace().views) {
         return None;
-    }
-    for (view_name, view_spec) in &ctx.state.session.workspace().views {
-        if ctx
-            .sql
-            .to_ascii_lowercase()
-            .contains(&view_name.to_ascii_lowercase())
-            && sql_contains_nondeterministic_token(&view_spec.sql)
-        {
-            return None;
-        }
     }
     if !plan_is_deterministic(ctx.plan) {
         return None;
@@ -1450,6 +1499,7 @@ pub(crate) fn extract_cache_probe(ctx: &CacheProbeContext<'_>) -> Option<CachePr
 
     let runtime = ctx.state.session.runtime_context();
     Some(CacheProbe {
+        epoch: ctx.epoch,
         tenant_id: ctx.tenant_id.to_owned(),
         principal_subject: ctx.principal.subject.clone(),
         principal_scopes,
@@ -1508,6 +1558,9 @@ impl CacheProbe {
         for (name, fp) in &source_fps {
             hash_source_fingerprint(&mut hasher, name, fp);
         }
-        Some(ResultCacheKey(*hasher.finalize().as_bytes()))
+        Some(ResultCacheKey {
+            digest: *hasher.finalize().as_bytes(),
+            epoch: self.epoch,
+        })
     }
 }
