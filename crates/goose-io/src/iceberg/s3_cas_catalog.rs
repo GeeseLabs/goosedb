@@ -919,18 +919,33 @@ pub(crate) struct S3CasCommit {
     name: String,
     previous: Option<LoadedTable>,
     write_origin: WriteOriginWire,
+    /// Whether the table changed between binding and opening.
+    stale: bool,
+}
+
+/// Whether the catalog holds a snapshot whose publication reported a conflict.
+pub(crate) enum ConflictOutcome {
+    /// A repeated conditional write lost to its own first attempt.
+    Landed,
+    NotCommitted,
+    /// The pointer is gone, names another table, or could not be read.
+    Unknown,
 }
 
 impl S3CasCommit {
+    /// Loads the table a write is bound to. A table that changed since binding conflicts
+    /// unless `rebase` lets the write build on the newer revision of the same table.
     pub(crate) fn open(
         target: &IcebergCatalogWrite,
         location: &str,
         credentials: &StorageCredentials,
+        rebase: bool,
     ) -> exn::Result<Self, IoError> {
         let catalog = S3CasCatalogAdapter::open(&target.warehouse, credentials.clone())?;
         let canonical = canonical_s3_warehouse(location)?;
         catalog.check_warehouse_child(&canonical)?;
         let previous = catalog.load_table(&target.namespace, &target.name)?;
+        let mut stale = false;
         let matches = match (&previous, &target.base) {
             (None, None) => true,
             (Some(loaded), Some((expected_etag, expected_meta))) => {
@@ -941,9 +956,22 @@ impl S3CasCommit {
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim_end_matches('/'))
                     .unwrap_or_default();
-                table_loc == canonical
-                    && loaded.etag == *expected_etag
-                    && loaded.pointer.metadata_location == *expected_meta
+                let current = loaded.etag == *expected_etag
+                    && loaded.pointer.metadata_location == *expected_meta;
+                if table_loc == canonical && !current && rebase {
+                    // The binding names a revision. Its metadata file identifies the table.
+                    let bound = catalog
+                        .load_goose_metadata(expected_meta)
+                        .map_err(|error| {
+                            error.raise(IoError::cas_conflict(
+                            "Iceberg catalog table changed since binding and its bound revision \
+                             is unavailable",
+                        ))
+                        })?;
+                    check_rebase(&bound, &goose_metadata(loaded)?)?;
+                    stale = true;
+                }
+                table_loc == canonical && (current || stale)
             }
             _ => false,
         };
@@ -958,7 +986,13 @@ impl S3CasCommit {
             name: target.name.clone(),
             previous,
             write_origin: WriteOriginWire::Adhoc,
+            stale,
         })
+    }
+
+    /// Whether a replayed statement could already have published its files.
+    pub(crate) fn is_stale(&self) -> bool {
+        self.stale
     }
 
     pub(crate) fn with_write_origin(mut self, origin: &WriteOriginWire) -> Self {
@@ -983,6 +1017,39 @@ impl S3CasCommit {
             .transpose()
     }
 
+    /// Replaces the base revision after a conflict. A dropped, recreated or altered table is
+    /// final.
+    pub(crate) fn reload(&mut self) -> exn::Result<(), IoError> {
+        let latest = self.catalog.load_table(&self.namespace, &self.name)?;
+        let (Some(previous), Some(current)) = (&self.previous, &latest) else {
+            exn::bail!(IoError::cas_conflict(format!(
+                "Iceberg table '{}.{}' was created or dropped during the write",
+                self.namespace.join("."),
+                self.name
+            )));
+        };
+        check_rebase(&goose_metadata(previous)?, &goose_metadata(current)?)?;
+        self.previous = latest;
+        Ok(())
+    }
+
+    /// Looks for `snapshot_id` in the current revision after its publication conflicted.
+    pub(crate) fn conflict_outcome(&self, snapshot_id: i64) -> ConflictOutcome {
+        let uuid = |table: &LoadedTable| table.metadata.json()["table-uuid"].clone();
+        let Ok(latest) = self.catalog.load_table(&self.namespace, &self.name) else {
+            return ConflictOutcome::Unknown;
+        };
+        match (&self.previous, latest) {
+            (_, Some(latest)) if latest.metadata.snapshots().contains_key(&snapshot_id) => {
+                ConflictOutcome::Landed
+            }
+            (Some(previous), Some(latest)) if uuid(previous) == uuid(&latest) => {
+                ConflictOutcome::NotCommitted
+            }
+            _ => ConflictOutcome::Unknown,
+        }
+    }
+
     pub(crate) fn publish(&self, bytes: Vec<u8>) -> exn::Result<String, IoError> {
         let next = TableMetadata::parse(&bytes).map_err(map_cas_error)?;
         let committed = match &self.previous {
@@ -1001,6 +1068,70 @@ impl S3CasCommit {
         };
         Ok(committed.pointer.metadata_location)
     }
+}
+
+fn goose_metadata(loaded: &LoadedTable) -> exn::Result<IcebergTableMetadata, IoError> {
+    IcebergTableMetadata::parse_and_validate(
+        &loaded.metadata.json().to_string(),
+        &loaded.pointer.metadata_location,
+    )
+}
+
+/// Data files staged for the revision `bound` can join `latest` only in the same table with the
+/// same columns. Their field IDs and statistics refer to the bound schema.
+fn check_rebase(
+    bound: &IcebergTableMetadata,
+    latest: &IcebergTableMetadata,
+) -> exn::Result<(), IoError> {
+    if bound.table_uuid != latest.table_uuid
+        || bound.location.trim_end_matches('/') != latest.location.trim_end_matches('/')
+    {
+        exn::bail!(IoError::cas_conflict(
+            "Iceberg catalog table was replaced during the write"
+        ));
+    }
+    let (before, after) = (bound.current_schema()?, latest.current_schema()?);
+    let unchanged = before.fields.len() == after.fields.len()
+        && before.fields.iter().zip(&after.fields).all(|(a, b)| {
+            a.id == b.id
+                && a.name == b.name
+                && a.field_type == b.field_type
+                && a.required == b.required
+        });
+    if !unchanged {
+        exn::bail!(IoError::cas_conflict(
+            "Iceberg catalog table schema changed during the write"
+        ));
+    }
+    let same_spec = bound.default_spec_id == latest.default_spec_id
+        && match (
+            bound.active_partition_spec()?,
+            latest.active_partition_spec()?,
+        ) {
+            (None, None) => true,
+            (Some(before), Some(after)) => {
+                before.fields.len() == after.fields.len()
+                    && before.fields.iter().zip(&after.fields).all(|(a, b)| {
+                        a.source_id == b.source_id
+                            && a.source_ids == b.source_ids
+                            && a.field_id == b.field_id
+                            && a.name == b.name
+                            && a.transform == b.transform
+                    })
+            }
+            _ => false,
+        };
+    if !same_spec {
+        exn::bail!(IoError::cas_conflict(
+            "Iceberg catalog table partition spec changed during the write"
+        ));
+    }
+    if latest.last_sequence_number < bound.last_sequence_number {
+        exn::bail!(IoError::data_corruption(
+            "Iceberg catalog table sequence number moved backwards"
+        ));
+    }
+    Ok(())
 }
 
 fn build_namespace(levels: &[String]) -> exn::Result<Namespace, IoError> {

@@ -49,6 +49,7 @@ use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
+use crate::iceberg::metadata::reject_nanosecond_fields;
 use crate::iceberg::metadata::reject_nested_fields;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::reader::IcebergTableSource;
@@ -605,6 +606,7 @@ fn execute_compaction_pipeline(
 ) -> exn::Result<CompactionGroupOutcome, IoError> {
     // Opening the source reloads metadata after the worker validates the output spec.
     reject_nested_fields(src.iceberg_fields())?;
+    reject_nanosecond_fields(src.iceberg_fields())?;
     let schema = src.schema();
     let field_ids = src.field_ids();
     // Compacted files take the table's current `write.format.default`, whatever mix of

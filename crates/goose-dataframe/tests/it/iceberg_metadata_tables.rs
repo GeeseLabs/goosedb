@@ -431,3 +431,76 @@ fn iceberg_metadata_resolution_precedence_columns_and_nested_namespaces() {
         ErrorCode::TableNotFound
     );
 }
+
+#[test]
+fn iceberg_uuid_fixed_and_nanosecond_columns_work_in_sql() {
+    let dir = TestDir::new("iceberg_stored_types_sql");
+    let table = dir.path().join("events");
+    let location = table.to_string_lossy().replace('\'', "''");
+    let mut ctx = fixed_ctx(BASE_TS_MS);
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE template (id BIGINT, u VARCHAR, f VARBINARY, n TIMESTAMP, z TIMESTAMP) \
+         USING ICEBERG LOCATION '{location}'"
+    ))
+    .unwrap();
+    // SQL cannot declare these types, so give the empty table an external schema.
+    let path = table.join("metadata/v1.metadata.json");
+    let mut metadata = std::fs::read_to_string(&path).unwrap();
+    for (name, ty) in [
+        ("u", "uuid"),
+        ("f", "fixed[4]"),
+        ("n", "timestamp_ns"),
+        ("z", "timestamptz_ns"),
+    ] {
+        let field = metadata.find(&format!("\"{name}\"")).unwrap();
+        let key = field + metadata[field..].find("\"type\"").unwrap() + "\"type\"".len();
+        let start = key + metadata[key..].find('"').unwrap() + 1;
+        let end = start + metadata[start..].find('"').unwrap();
+        metadata.replace_range(start..end, ty);
+    }
+    std::fs::write(&path, metadata).unwrap();
+
+    let mut ctx = fixed_ctx(BASE_TS_MS + 1_000);
+    ctx.register_iceberg("events", &table, None).unwrap();
+    for (id, digit, micros) in [(1, 'A', "000001"), (2, 'B', "000002")] {
+        let u = format!("{digit}79C3E09-677C-4BBD-A479-3F349CB785E7");
+        ctx.execute_etl_sql(&format!(
+            "INSERT INTO events SELECT {id}::BIGINT, '{u}', X'0{id}0203FF', \
+             TIMESTAMP '1969-12-31 23:59:59.{micros}', TIMESTAMP '2026-01-01 00:00:00.{micros}'"
+        ))
+        .unwrap();
+    }
+    for filter in [
+        "u = 'b79c3e09-677c-4bbd-a479-3f349cb785e7'",
+        "f > X'010203FF'",
+        "n >= TIMESTAMP '1969-12-31 23:59:59.000002'",
+        "z = TIMESTAMP '2026-01-01 00:00:00.000002'",
+    ] {
+        let rows = query_rows(&mut ctx, &format!("SELECT * FROM events WHERE {filter}"));
+        assert_eq!(
+            rows,
+            [[
+                ScalarValue::Int64(2),
+                ScalarValue::Utf8("b79c3e09-677c-4bbd-a479-3f349cb785e7".into()),
+                ScalarValue::Binary(vec![2, 2, 3, 0xff]),
+                ScalarValue::TimestampMicros(-999_998),
+                ScalarValue::TimestampMicros(BASE_TS_MS as i64 * 1_000 + 2),
+            ]],
+            "{filter}"
+        );
+    }
+    let bounds = query_rows(&mut ctx, "SELECT lower_bounds FROM events.files");
+    assert_eq!(bounds.len(), 2);
+    for row in bounds {
+        let bounds = row[0].to_string();
+        assert!(
+            bounds.contains("79c3e09-677c-4bbd-a479-3f349cb785e7"),
+            "{bounds}"
+        );
+    }
+    let error = ctx
+        .execute_etl_sql("INSERT INTO events (id, f) SELECT 3::BIGINT, X'01'")
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidSql);
+    assert_eq!(single_i64(&mut ctx, "SELECT COUNT(*) FROM events"), 2);
+}

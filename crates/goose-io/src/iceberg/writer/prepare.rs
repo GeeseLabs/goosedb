@@ -30,6 +30,7 @@ use super::schema::evolve_overwrite_partition_spec;
 use super::schema::evolve_overwrite_schema;
 use super::schema::ir_schema_to_iceberg;
 use super::schema::validate_inherited_schema;
+use super::schema::validate_type_versions;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::manifest::ManifestListEntry;
@@ -497,6 +498,7 @@ pub(super) fn prepare_commit_state(
     let next_snapshot_id = allocate_snapshot_id(existing.as_ref().map(|(_, _, m)| m), retry_id)?;
     let Some((version_floor, prev_meta_uri, prev_meta)) = existing else {
         let ice_schema = ir_schema_to_iceberg(schema, 0, options)?;
+        validate_type_versions(&ice_schema, requested_format_version)?;
         let part_spec = Some(build_partition_spec(
             &ice_schema,
             partition_by,
@@ -612,6 +614,7 @@ pub(super) fn prepare_commit_state(
     } else {
         (prev_ice_schema, updated.active_partition_spec()?.cloned())
     };
+    validate_type_versions(&active_schema, eff_ver)?;
 
     Ok(PreparedCommitState {
         metadata: updated,

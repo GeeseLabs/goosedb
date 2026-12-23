@@ -25,9 +25,11 @@ use goose_vector::DataRange;
 
 use crate::iceberg::manifest::PartitionFieldSummary;
 use crate::iceberg::manifest::decode_iceberg_bound;
+use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::partition::MICROS_PER_DAY;
 use crate::iceberg::partition::MICROS_PER_HOUR;
-use crate::iceberg::partition::transform_value;
+use crate::iceberg::stored_type::StoredType;
+use crate::iceberg::stored_type::transform_stored_value;
 
 pub fn source_bounds(
     transform: Transform,
@@ -154,6 +156,7 @@ pub fn truncate_upper(value: &ScalarValue, width: u32) -> Option<ScalarValue> {
 
 struct ProjectedBounds {
     column: usize,
+    stored: Option<StoredType>,
     transform: Transform,
     min: ScalarValue,
     max: ScalarValue,
@@ -162,6 +165,8 @@ struct ProjectedBounds {
 
 pub struct PartitionPruner<'a> {
     schema: &'a Schema,
+    /// Iceberg fields of the schema's columns. Empty when they equal the execution types.
+    fields: &'a [IcebergField],
     ranges: Vec<Option<DataRange>>,
     projected: Vec<ProjectedBounds>,
 }
@@ -170,9 +175,23 @@ impl<'a> PartitionPruner<'a> {
     pub fn new(schema: &'a Schema) -> Self {
         Self {
             schema,
+            fields: &[],
             ranges: vec![None; schema.len()],
             projected: Vec::new(),
         }
+    }
+
+    /// Decodes and transforms values with the stored types of the Iceberg `fields` behind the
+    /// columns of the schema.
+    pub(crate) fn with_fields(mut self, fields: &'a [IcebergField]) -> Self {
+        self.fields = fields;
+        self
+    }
+
+    fn is_defined(&self, column: usize, transform: Transform) -> bool {
+        self.fields
+            .get(column)
+            .is_none_or(|field| field.supports_transform(transform))
     }
 
     pub fn add_summary(
@@ -185,22 +204,36 @@ impl<'a> PartitionPruner<'a> {
         let Ok(dt) = transform.result_type(source) else {
             return;
         };
+        if !self.is_defined(column, transform) {
+            return;
+        }
         if matches!(source, DataType::Float32 | DataType::Float64)
             && summary.contains_nan != Some(false)
         {
             return;
         }
         if let (Some(min), Some(max)) = (&summary.lower_bound, &summary.upper_bound)
-            && let (Some(min), Some(max)) = (
-                decode_iceberg_bound(min, &dt),
-                decode_iceberg_bound(max, &dt),
-            )
+            && let (Some(min), Some(max)) = {
+                // Only identity values keep the stored type of the source.
+                let field = self
+                    .fields
+                    .get(column)
+                    .filter(|_| transform == Transform::Identity);
+                let decode = |bytes: &[u8]| match field {
+                    Some(field) => field.decode_bound(bytes, &dt),
+                    None => decode_iceberg_bound(bytes, &dt),
+                };
+                (decode(min), decode(max))
+            }
         {
             self.add_bounds(column, transform, min, max, summary.contains_null);
         }
     }
 
     pub fn add_file(&mut self, column: usize, transform: Transform, value: Option<&ScalarValue>) {
+        if !self.is_defined(column, transform) {
+            return;
+        }
         match value {
             Some(value) if !value.is_null() => {
                 self.add_bounds(column, transform, value.clone(), value.clone(), false)
@@ -259,6 +292,7 @@ impl<'a> PartitionPruner<'a> {
         if needs_projection {
             self.projected.push(ProjectedBounds {
                 column,
+                stored: self.fields.get(column).and_then(IcebergField::stored_type),
                 transform,
                 min,
                 max,
@@ -374,7 +408,8 @@ impl ProjectedBounds {
         if matches!(self.transform, Transform::Bucket(_)) && op != BinaryOp::Eq {
             return false;
         }
-        let Ok(projected) = transform_value(self.transform, value.clone()) else {
+        let Ok(projected) = transform_stored_value(self.stored, self.transform, value.clone())
+        else {
             return false;
         };
         let below = projected.sql_partial_cmp(&self.min);

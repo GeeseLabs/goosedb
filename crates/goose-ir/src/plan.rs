@@ -280,6 +280,9 @@ pub enum IcebergTemporalType {
     Time,
     Timestamp,
     Timestamptz,
+    /// Nanosecond timestamps execute in microseconds.
+    TimestampNs,
+    TimestamptzNs,
 }
 
 impl IcebergTemporalType {
@@ -288,6 +291,8 @@ impl IcebergTemporalType {
             Self::Time => "time",
             Self::Timestamp => "timestamp",
             Self::Timestamptz => "timestamptz",
+            Self::TimestampNs => "timestamp_ns",
+            Self::TimestamptzNs => "timestamptz_ns",
         }
     }
 
@@ -296,6 +301,8 @@ impl IcebergTemporalType {
             "time" => Some(Self::Time),
             "timestamp" => Some(Self::Timestamp),
             "timestamptz" => Some(Self::Timestamptz),
+            "timestamp_ns" => Some(Self::TimestampNs),
+            "timestamptz_ns" => Some(Self::TimestamptzNs),
             _ => None,
         }
     }

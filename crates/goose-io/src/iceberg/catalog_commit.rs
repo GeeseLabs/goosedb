@@ -40,7 +40,7 @@ impl CatalogCommit {
     }
 
     /// Like [`Self::open`], but lets a write that `rebase`s start from a newer revision of the
-    /// same table where the catalog supports it.
+    /// same table.
     pub(crate) fn open_with(
         target: &IcebergCatalogWrite,
         location: &str,
@@ -52,7 +52,7 @@ impl CatalogCommit {
                 RestCommit::open(target, credentials, rebase).map(Self::Rest)
             }
             IcebergCatalogKind::Directory | IcebergCatalogKind::S3Cas => {
-                S3CasCommit::open(target, location, credentials).map(Self::S3Cas)
+                S3CasCommit::open(target, location, credentials, rebase).map(Self::S3Cas)
             }
         }
     }

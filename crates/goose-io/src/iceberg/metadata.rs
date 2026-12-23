@@ -29,6 +29,9 @@ use goose_ir::plan::IcebergTemporalType;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::stored_type::StoredType;
+use super::stored_type::nanos_to_micros;
+use super::stored_type::parse_uuid;
 pub use crate::child_uri;
 use crate::error::IoError;
 use crate::opendal_store::percent_encode_uri_path;
@@ -59,6 +62,21 @@ pub(super) fn reject_nested_fields(fields: &[IcebergField]) -> exn::Result<(), I
     if let Some(field) = fields.iter().find(|f| f.primitive_type().is_none()) {
         exn::bail!(IoError::invalid_sql(format!(
             "Cannot write nested Iceberg column '{}' as Variant",
+            field.name
+        )));
+    }
+    Ok(())
+}
+
+/// Values execute in microseconds, so rewriting data files would drop stored nanoseconds.
+pub(super) fn reject_nanosecond_fields(fields: &[IcebergField]) -> exn::Result<(), IoError> {
+    if let Some(field) = fields
+        .iter()
+        .find(|f| matches!(f.stored_type(), Some(StoredType::TimestampNanos { .. })))
+    {
+        exn::bail!(IoError::invalid_sql(format!(
+            "Cannot rewrite data files of a table with nanosecond timestamp column '{}': \
+             values are read in microseconds",
             field.name
         )));
     }
@@ -121,6 +139,9 @@ impl IcebergField {
             };
             return Ok(ScalarValue::Int64(micros));
         }
+        if let Some(stored) = self.stored_type().filter(|_| !value.is_null()) {
+            return parse_stored_default(stored, value);
+        }
         parse_iceberg_default_value(value, &iceberg_type_to_ir(&self.field_type)?)
     }
 }
@@ -167,9 +188,14 @@ impl PartitionField {
     ) -> Option<(&'a IcebergField, PartitionTransform, DataType)> {
         let source = self.source(sources)?;
         let transform = PartitionTransform::parse(&self.transform)?;
-        if source.primitive_type() == Some("time")
-            && matches!(transform, PartitionTransform::Truncate(_))
-        {
+        // Partition values execute in microseconds, so an identity value of a nanosecond source
+        // could not be written back exactly.
+        let lossy = transform == PartitionTransform::Identity
+            && matches!(
+                source.stored_type(),
+                Some(StoredType::TimestampNanos { .. })
+            );
+        if lossy || !source.supports_transform(transform) {
             return None;
         }
         let result = transform
@@ -1263,9 +1289,11 @@ pub fn iceberg_type_to_ir(t: &serde_json::Value) -> exn::Result<DataType, IoErro
             )
             .map_err(|e| exn::Exn::new(IoError::from(e)))
         }
-        other => Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Unsupported Iceberg type '{other}'"
-        )))),
+        other => StoredType::parse(other)
+            .map(StoredType::execution_type)
+            .ok_or_else(|| {
+                IoError::data_corruption(format!("Unsupported Iceberg type '{other}'")).into()
+            }),
     }
 }
 
@@ -1423,15 +1451,41 @@ pub fn parse_iceberg_default_value(
     }
 }
 
+/// Parses the default of a type whose stored form differs from its execution type.
+fn parse_stored_default(
+    stored: StoredType,
+    value: &serde_json::Value,
+) -> exn::Result<ScalarValue, IoError> {
+    let parsed = match (stored, value.as_str()) {
+        (StoredType::Uuid, Some(text)) => parse_uuid(text).and_then(|id| stored.decode(&id)),
+        (StoredType::Fixed(_), Some(text)) => goose_ir::types::decode_hex(text)
+            .ok()
+            .and_then(|bytes| stored.decode(&bytes)),
+        (StoredType::TimestampNanos { .. }, Some(text)) => Some(ScalarValue::TimestampMicros(
+            parse_iso_timestamp_micros(text)?,
+        )),
+        (StoredType::TimestampNanos { .. }, None) => value
+            .as_i64()
+            .map(|nanos| ScalarValue::TimestampMicros(nanos_to_micros(nanos))),
+        _ => None,
+    };
+    parsed.ok_or_else(|| {
+        IoError::data_corruption(format!("Invalid Iceberg {} default {value}", stored.name()))
+            .into()
+    })
+}
+
 fn parse_iso_timestamp_micros(raw: &str) -> exn::Result<i64, IoError> {
     let raw = raw.trim();
+    // Round down, as stored nanosecond values do, rather than toward the epoch.
+    let micros = |ts: jiff::Timestamp| ts.as_nanosecond().div_euclid(1_000) as i64;
     if let Ok(ts) = raw.parse::<jiff::Timestamp>() {
-        return Ok(ts.as_microsecond());
+        return Ok(micros(ts));
     }
     if let Ok(naive) = raw.parse::<jiff::civil::DateTime>()
         && let Ok(ts) = jiff::tz::Offset::UTC.to_timestamp(naive)
     {
-        return Ok(ts.as_microsecond());
+        return Ok(micros(ts));
     }
     Err(exn::Exn::new(IoError::data_corruption(format!(
         "Invalid ISO-8601 timestamp '{raw}'"

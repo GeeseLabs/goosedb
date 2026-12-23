@@ -29,15 +29,24 @@ use goose_iceberg_spec::Snapshot;
 use goose_iceberg_spec::TableMetadata;
 use goose_iceberg_spec::ViewRepresentation;
 use goose_iceberg_spec::manifest;
+use goose_io::IcebergTableSource;
 use goose_io::IcebergTableWriter;
 use goose_io::OpenDalObjectStore;
+use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use goose_io::iceberg::writer::IcebergCommitResult;
+use goose_io::iceberg::writer::IcebergStagedFile;
 use goose_io::run_io;
 use goose_io::sink::SinkWriteMode;
+use goose_io::test_utils::iceberg::writer::schema::iceberg_schema_for_write;
+use goose_io::test_utils::iceberg::writer::stats::compute_data_file_stats;
 use goose_ir::ErrorCode;
+use goose_ir::ScalarValue;
 use goose_ir::SinkOptions;
 use goose_ir::WriteOriginWire;
+use goose_vector::RowVector;
+use goose_vector::Vector;
 
 use crate::remote_storage::mock_s3;
 use crate::remote_storage::mock_s3::MockS3Server;
@@ -621,4 +630,534 @@ fn s3_cas_durability_uncertain_maps_to_non_retryable_commit_unknown() {
     assert_eq!(wrapped.code, ErrorCode::CommitUnknown);
     assert!(!wrapped.code.is_retryable());
     assert!(wrapped.message.contains("snapshot_id=42"), "{wrapped:?}");
+}
+
+const REBASE_POINTER: &str = "rebase/_catalog/tables/ns/events.json";
+const REBASE_TABLE: &str = "rebase/ns/events/";
+
+/// One catalog table of 64-bit `id` values and the writers that append to it.
+struct RebaseTable {
+    state: Arc<MockS3Server>,
+    creds: StorageCredentials,
+    catalog: S3CasCatalogAdapter,
+    ns: Vec<String>,
+    location: String,
+    staging: tempfile::TempDir,
+}
+
+impl RebaseTable {
+    fn create(state: &Arc<MockS3Server>, addr: std::net::SocketAddr) -> Self {
+        let creds = s3_credentials(addr);
+        let warehouse = format!("s3://{BUCKET}/rebase");
+        let catalog = S3CasCatalogAdapter::open(&warehouse, creds.clone()).unwrap();
+        let ns = vec!["ns".to_owned()];
+        let location = S3CasCatalogAdapter::default_location(&warehouse, &ns, "events").unwrap();
+        let table = Self {
+            state: Arc::clone(state),
+            creds,
+            catalog,
+            ns,
+            location,
+            staging: tempfile::tempdir().unwrap(),
+        };
+        table.create_empty();
+        table
+    }
+
+    fn create_empty(&self) {
+        IcebergTableWriter::create_empty_table_with_options(
+            &self.location,
+            &Self::schema("id"),
+            &[],
+            &self.bound(false),
+            false,
+            &self.creds,
+        )
+        .unwrap();
+    }
+
+    fn schema(column: &str) -> goose_ir::Schema {
+        goose_ir::Schema::new(vec![goose_ir::Field::new(
+            column,
+            goose_ir::DataType::Int64,
+            false,
+        )])
+    }
+
+    /// Options of a statement bound to the current revision.
+    fn bound(&self, replace: bool) -> SinkOptions {
+        SinkOptions {
+            iceberg_catalog: Some(Box::new(
+                self.catalog
+                    .bind_write(&self.ns, "events", &self.location, replace)
+                    .unwrap(),
+            )),
+            ..SinkOptions::default()
+        }
+    }
+
+    fn stage(&self, schema: &goose_ir::Schema, id: i64) -> IcebergStagedFile {
+        let staged_path = self.staging.path().join(format!("{id}.parquet"));
+        let column =
+            Vector::from_scalars(&goose_ir::DataType::Int64, &[ScalarValue::Int64(id)]).unwrap();
+        let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
+        // A replacement gives a new column the next field ID.
+        let field_id = if schema.fields[0].name == "id" { 1 } else { 2 };
+        goose_io::write_parquet_file_with_field_ids(&staged_path, schema, &[field_id], &[batch], 8)
+            .unwrap();
+        IcebergStagedFile {
+            bytes_written: std::fs::metadata(&staged_path).unwrap().len(),
+            staged_path,
+            relative_name: format!("{id}.parquet"),
+            partition_values: HashMap::new(),
+            rows_written: 1,
+            remote_uri: None,
+            precomputed_stats: None,
+        }
+    }
+
+    fn write(
+        &self,
+        column: &str,
+        id: i64,
+        mode: SinkWriteMode,
+        options: &SinkOptions,
+    ) -> exn::Result<IcebergCommitResult, goose_io::IoError> {
+        let schema = Self::schema(column);
+        let staged = self.stage(&schema, id);
+        self.commit(&schema, &staged, mode, options)
+    }
+
+    fn commit(
+        &self,
+        schema: &goose_ir::Schema,
+        staged: &IcebergStagedFile,
+        mode: SinkWriteMode,
+        options: &SinkOptions,
+    ) -> exn::Result<IcebergCommitResult, goose_io::IoError> {
+        IcebergTableWriter::commit_parquet_files_location_with_options(
+            &self.location,
+            schema,
+            &[],
+            std::slice::from_ref(staged),
+            mode,
+            options,
+            &self.creds,
+        )
+    }
+
+    fn append(&self, id: i64) -> exn::Result<IcebergCommitResult, goose_io::IoError> {
+        self.write("id", id, SinkWriteMode::Append, &self.bound(true))
+    }
+
+    /// Stops an append of `id` before its pointer update, runs `competitor`, then resumes it.
+    fn append_against(
+        &self,
+        id: i64,
+        competitor: impl FnOnce(),
+    ) -> exn::Result<IcebergCommitResult, goose_io::IoError> {
+        let runtime = tokio::runtime::Handle::current();
+        let gate = self.state.pause_next("PUT", REBASE_POINTER);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| self.append(id));
+            runtime.block_on(gate.wait());
+            competitor();
+            gate.release.set();
+            writer.join().unwrap()
+        })
+    }
+
+    fn reject_pointer_updates(&self, count: usize) {
+        let rejection = (REBASE_POINTER, Some("412 Precondition Failed"));
+        *self.state.put_errors.lock() = vec![rejection; count];
+    }
+
+    fn metadata(&self) -> TableMetadata {
+        let table = self.catalog.load_table(&self.ns, "events").unwrap();
+        table.unwrap().metadata
+    }
+
+    fn ids(&self) -> Vec<i64> {
+        let table = self.catalog.load_table(&self.ns, "events").unwrap();
+        let metadata_location = table.unwrap().pointer.metadata_location;
+        let source = IcebergTableSource::open_location(
+            "events",
+            &metadata_location,
+            None,
+            self.creds.clone(),
+        )
+        .unwrap();
+        let mut ids = Vec::new();
+        for morsel in source.plan_morsels(None, &[], 64).unwrap().0 {
+            for batch in source.read_morsel(&morsel, 64).unwrap() {
+                let batch = batch.compact();
+                for row in 0..batch.num_rows {
+                    let ScalarValue::Int64(id) = batch.column(0).get_scalar(row) else {
+                        panic!("expected an id");
+                    };
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Checks one linear history of `commits` appends and that no other object remains.
+    fn assert_linear_history(&self, commits: usize) {
+        let metadata = self.metadata();
+        let mut snapshots: Vec<_> = metadata.snapshots().values().collect();
+        snapshots.sort_by_key(|snapshot| snapshot.sequence_number);
+        assert_eq!(snapshots.len(), commits);
+        let mut parent = None;
+        for (index, snapshot) in snapshots.into_iter().enumerate() {
+            assert_eq!(snapshot.sequence_number, index as u64 + 1);
+            assert_eq!(snapshot.parent_snapshot_id, parent);
+            parent = Some(snapshot.snapshot_id);
+        }
+        assert_eq!(metadata.current().map(|s| s.snapshot_id), parent);
+
+        let keys = self.state.keys_with_prefix(REBASE_TABLE);
+        let count = |suffix: &str| keys.iter().filter(|key| key.ends_with(suffix)).count();
+        assert_eq!(count(".metadata.json"), commits + 1, "{keys:?}");
+        assert_eq!(count(".parquet"), commits, "{keys:?}");
+        // One manifest and one manifest list per append.
+        assert_eq!(count(".avro"), 2 * commits, "{keys:?}");
+    }
+}
+
+async fn with_rebase_table(test: impl FnOnce(&RebaseTable) + Send + 'static) {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+    tokio::task::spawn_blocking(move || test(&RebaseTable::create(&state, addr)))
+        .await
+        .unwrap();
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s3_cas_concurrent_appends_rebase_and_keep_every_row() {
+    with_rebase_table(|table| {
+        // A competitor commits between the first attempt's manifests and its pointer update.
+        let first = table
+            .append_against(1, || {
+                table.append(2).unwrap();
+            })
+            .unwrap();
+        assert_eq!(first.sequence_number, 2);
+        assert_eq!(table.state.if_match_conflicts.load(Ordering::Relaxed), 1);
+        assert_eq!(table.ids(), [1, 2]);
+        table.assert_linear_history(2);
+
+        // A statement bound before another commit starts from the newer revision.
+        let stale = table.bound(true);
+        table.append(3).unwrap();
+        let rebased = table.write("id", 4, SinkWriteMode::Append, &stale).unwrap();
+        assert_eq!(rebased.sequence_number, 4);
+
+        // Each append can lose to at most the four commits of the other two writers.
+        const WRITERS: i64 = 3;
+        const COMMITS: i64 = 2;
+        let barrier = Barrier::new(WRITERS as usize);
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for commit in 0..COMMITS {
+                        table.append(10 + writer * COMMITS + commit).unwrap();
+                    }
+                });
+            }
+        });
+        let raced = 10..10 + WRITERS * COMMITS;
+        assert_eq!(table.ids(), (1..=4).chain(raced).collect::<Vec<_>>());
+        table.assert_linear_history(4 + (WRITERS * COMMITS) as usize);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_cas_conflicts_exhaust_attempts_without_changing_the_table() {
+    with_rebase_table(|table| {
+        let committed = table.append(1).unwrap();
+        let before = table.state.keys_with_prefix("rebase/");
+        let pointer = || table.state.objects.read().unwrap()[REBASE_POINTER].clone();
+        let pointer_before = pointer();
+        let pinned = table
+            .bound(true)
+            .with_iceberg_expected_snapshot_id(Some(committed.snapshot_id));
+        // Only an unpinned append may repeat its pointer update.
+        for (mode, options, attempts) in [
+            (SinkWriteMode::Append, table.bound(true), 5),
+            (SinkWriteMode::Append, pinned, 1),
+            (SinkWriteMode::Overwrite, table.bound(true), 1),
+        ] {
+            table.reject_pointer_updates(attempts + 1);
+            let error = table.write("id", 2, mode, &options).unwrap_err();
+            assert_eq!(error.code, ErrorCode::CasConflict, "{mode:?}");
+            assert_eq!(table.state.put_errors.lock().len(), 1, "{mode:?}");
+            table.reject_pointer_updates(0);
+            assert_eq!(pointer(), pointer_before, "{mode:?}");
+            assert_eq!(table.state.keys_with_prefix("rebase/"), before, "{mode:?}");
+        }
+        assert_eq!(table.ids(), [1]);
+        table.append(2).unwrap();
+        assert_eq!(table.ids(), [1, 2]);
+        table.assert_linear_history(2);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_cas_append_does_not_rebase_onto_a_different_table() {
+    with_rebase_table(|table| {
+        // A replacement keeps the table UUID but changes the columns.
+        let error = table
+            .append_against(1, || {
+                table
+                    .write("other", 2, SinkWriteMode::Overwrite, &table.bound(true))
+                    .unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::CasConflict);
+        assert!(
+            error.message.contains("schema changed"),
+            "{}",
+            error.message
+        );
+        assert_eq!(table.ids(), [2]);
+
+        // A new table under the same name has another UUID.
+        let drop_table = || {
+            table
+                .catalog
+                .drop_table_with_origin(&table.ns, "events", true, &WriteOriginWire::Adhoc)
+                .unwrap();
+        };
+        drop_table();
+        table.create_empty();
+        let stale = table.bound(true);
+        let error = table
+            .append_against(3, || {
+                drop_table();
+                table.create_empty();
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::CasConflict);
+        let error = table
+            .write("id", 4, SinkWriteMode::Append, &stale)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::CasConflict);
+        assert!(table.metadata().snapshots().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_cas_append_recognizes_its_own_commit_and_keeps_published_files() {
+    with_rebase_table(|table| {
+        // The first pointer update takes effect, but the client repeats it and gets a conflict.
+        let landed = table
+            .append_against(1, || {
+                let current = table.catalog.load_table(&table.ns, "events").unwrap();
+                let current = current.unwrap();
+                let staged = table
+                    .state
+                    .keys_with_prefix(&format!("{REBASE_TABLE}metadata/v"));
+                let next = staged
+                    .iter()
+                    .map(|key| table.state.objects.read().unwrap()[key].clone())
+                    .map(|bytes| TableMetadata::parse(&bytes).unwrap())
+                    .find(|metadata| !metadata.snapshots().is_empty())
+                    .unwrap();
+                table
+                    .catalog
+                    .commit_table(&table.ns, "events", &current.etag, &next)
+                    .unwrap();
+            })
+            .unwrap();
+        assert_eq!(landed.sequence_number, 1);
+        assert_eq!(table.metadata().snapshots().len(), 1);
+        assert_eq!(table.ids(), [1]);
+
+        // A repeated statement refers to a worker file that the table already holds. It must
+        // neither publish the rows twice nor delete the file.
+        let schema = RebaseTable::schema("id");
+        let mut staged = table.stage(&schema, 2);
+        let key = format!("{REBASE_TABLE}data/worker/2.parquet");
+        table
+            .state
+            .insert(key.clone(), std::fs::read(&staged.staged_path).unwrap());
+        let fields = iceberg_schema_for_write(&schema, &[1]).unwrap();
+        staged.precomputed_stats =
+            Some(compute_data_file_stats(&staged.staged_path, &schema, &fields).unwrap());
+        staged.remote_uri = Some(format!("s3://{BUCKET}/{key}"));
+        let statement = table.bound(true);
+        let commit = || table.commit(&schema, &staged, SinkWriteMode::Append, &statement);
+        commit().unwrap();
+        let error = commit().unwrap_err();
+        assert!(error.message.contains("live file"), "{error}");
+        assert_eq!(table.metadata().snapshots().len(), 2);
+        assert_eq!(table.ids(), [1, 2]);
+    })
+    .await;
+}
+
+#[test]
+fn directory_catalog_append_rebases_on_stale_binding_and_rejects_spec_change() {
+    let warehouse_dir = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let warehouse = warehouse_dir.path().to_str().unwrap();
+    let creds = StorageCredentials::default();
+    let catalog = S3CasCatalogAdapter::open(warehouse, creds.clone()).unwrap();
+    let ns = vec!["ns".to_owned()];
+    let location = S3CasCatalogAdapter::default_location(warehouse, &ns, "events").unwrap();
+    let schema = RebaseTable::schema("id");
+
+    let bind = |replace| SinkOptions {
+        iceberg_catalog: Some(Box::new(
+            catalog
+                .bind_write(&ns, "events", &location, replace)
+                .unwrap(),
+        )),
+        ..SinkOptions::default()
+    };
+    let stage = |value: i64| {
+        let path = staging.path().join(format!("{value}.parquet"));
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![
+                Vector::from_scalars(&goose_ir::DataType::Int64, &[ScalarValue::Int64(value)])
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        goose_io::write_parquet_file_with_field_ids(&path, &schema, &[1], &[batch], 8).unwrap();
+        IcebergStagedFile {
+            bytes_written: std::fs::metadata(&path).unwrap().len(),
+            staged_path: path,
+            relative_name: format!("part-{value}.parquet"),
+            partition_values: HashMap::new(),
+            rows_written: 1,
+            remote_uri: None,
+            precomputed_stats: None,
+        }
+    };
+
+    // Create empty table in local directory warehouse.
+    IcebergTableWriter::create_empty_table_with_options(
+        &location,
+        &schema,
+        &[],
+        &bind(false),
+        false,
+        &creds,
+    )
+    .unwrap();
+
+    // Two appends bind to the same initial revision; the second commits after the first advances
+    // the local directory pointer and must rebase instead of failing with CasConflict.
+    let stale_append = bind(true);
+    let fresh_append = bind(true);
+    let first = IcebergTableWriter::commit_parquet_files_location_with_options(
+        &location,
+        &schema,
+        &[],
+        &[stage(1)],
+        SinkWriteMode::Append,
+        &fresh_append,
+        &creds,
+    )
+    .unwrap();
+    assert_eq!(first.sequence_number, 1);
+
+    let rebased = IcebergTableWriter::commit_parquet_files_location_with_options(
+        &location,
+        &schema,
+        &[],
+        &[stage(2)],
+        SinkWriteMode::Append,
+        &stale_append,
+        &creds,
+    )
+    .unwrap();
+    assert_eq!(rebased.sequence_number, 2);
+
+    // Overwrite and expected_snapshot_id against a stale binding must still fail fast.
+    let overwrite_err = IcebergTableWriter::commit_parquet_files_location_with_options(
+        &location,
+        &schema,
+        &[],
+        &[stage(3)],
+        SinkWriteMode::Overwrite,
+        &stale_append,
+        &creds,
+    )
+    .unwrap_err();
+    assert_eq!(overwrite_err.code, ErrorCode::CasConflict);
+
+    let pinned_err = IcebergTableWriter::commit_parquet_files_location_with_options(
+        &location,
+        &schema,
+        &[],
+        &[stage(4)],
+        SinkWriteMode::Append,
+        &stale_append
+            .clone()
+            .with_iceberg_expected_snapshot_id(Some(first.snapshot_id)),
+        &creds,
+    )
+    .unwrap_err();
+    assert_eq!(pinned_err.code, ErrorCode::CasConflict);
+
+    // Changing the partition spec must prevent a stale append from rebasing.
+    let before_spec_change = bind(true);
+    let mut part_stage = stage(5);
+    part_stage.partition_values = HashMap::from([("id".to_owned(), Some(ScalarValue::Int64(5)))]);
+    IcebergTableWriter::commit_parquet_files_location_with_options(
+        &location,
+        &schema,
+        &["id".to_owned()],
+        &[part_stage],
+        SinkWriteMode::Overwrite,
+        &bind(true),
+        &creds,
+    )
+    .unwrap();
+    let spec_err = IcebergTableWriter::commit_parquet_files_location_with_options(
+        &location,
+        &schema,
+        &[],
+        &[stage(6)],
+        SinkWriteMode::Append,
+        &before_spec_change,
+        &creds,
+    )
+    .unwrap_err();
+    assert_eq!(spec_err.code, ErrorCode::CasConflict);
+    assert!(
+        spec_err.message.contains("partition spec changed"),
+        "{}",
+        spec_err.message
+    );
+
+    // Verify table state has only row 5 from the overwrite (no orphan rows).
+    let loaded = catalog.load_table(&ns, "events").unwrap().unwrap();
+    let source =
+        IcebergTableSource::open_location("events", &loaded.pointer.metadata_location, None, creds)
+            .unwrap();
+    let mut ids = Vec::new();
+    for morsel in source.plan_morsels(None, &[], 64).unwrap().0 {
+        for batch in source.read_morsel(&morsel, 64).unwrap() {
+            let batch = batch.compact();
+            for row in 0..batch.num_rows {
+                if let ScalarValue::Int64(v) = batch.column(0).get_scalar(row) {
+                    ids.push(v);
+                }
+            }
+        }
+    }
+    assert_eq!(ids, [5]);
 }

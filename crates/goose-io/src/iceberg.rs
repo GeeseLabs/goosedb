@@ -25,6 +25,7 @@ pub mod reader;
 pub mod rest_client;
 pub mod rest_table;
 pub mod s3_cas_catalog;
+pub(crate) mod stored_type;
 pub mod writer;
 
 pub use compact::CatalogTableTarget;

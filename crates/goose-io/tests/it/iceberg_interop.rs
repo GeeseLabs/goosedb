@@ -3237,3 +3237,692 @@ fn decode_iceberg_bound_widens_schema_evolution_bounds_and_prunes_manifests() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Values of `id`, `u uuid`, `f fixed[8]`, `n timestamp_ns` and `z timestamptz_ns` as an
+/// external writer stores them.
+type StoredRow = (
+    i64,
+    Option<[u8; 16]>,
+    Option<[u8; 8]>,
+    Option<i64>,
+    Option<i64>,
+);
+
+const STORED_LOW: [StoredRow; 3] = [
+    (
+        1,
+        Some([0; 16]),
+        Some([0; 8]),
+        Some(i64::MIN),
+        Some(-1_000_000_001),
+    ),
+    (2, None, None, None, None),
+    (3, Some([0x7f; 16]), Some([0x7f; 8]), Some(-1), Some(1_999)),
+];
+const STORED_HIGH: [StoredRow; 2] = [
+    (
+        4,
+        Some([0x80; 16]),
+        Some([0x80; 8]),
+        Some(1_700_000_000_123_456_789),
+        Some(1_700_000_000_123_456_789),
+    ),
+    (
+        5,
+        Some([0xff; 16]),
+        Some([0xff; 8]),
+        Some(i64::MAX),
+        Some(i64::MAX),
+    ),
+];
+const DEFAULT_UUID: &str = "f79c3e09-677c-4bbd-a479-3f349cb785e7";
+
+fn text(value: &str) -> ScalarValue {
+    ScalarValue::Utf8(value.into())
+}
+
+fn stored_fields(version: i32) -> Vec<IcebergField> {
+    let field = |id, name: &str, ty: &str, default: Option<&str>| IcebergField {
+        id,
+        name: name.into(),
+        required: id == 1,
+        field_type: serde_json::json!(ty),
+        initial_default: default.map(|value| serde_json::json!(value)),
+        write_default: None,
+    };
+    let mut fields = vec![
+        field(1, "id", "long", None),
+        field(2, "u", "uuid", None),
+        field(3, "f", "fixed[8]", None),
+    ];
+    if version >= 3 {
+        fields.extend([
+            field(4, "n", "timestamp_ns", None),
+            field(5, "z", "timestamptz_ns", None),
+            // Data files predate these columns.
+            field(6, "du", "uuid", Some(&DEFAULT_UUID.to_uppercase())),
+            field(7, "df", "fixed[2]", Some("00fF")),
+            field(
+                8,
+                "dn",
+                "timestamp_ns",
+                Some("1969-12-31T23:59:59.999999999"),
+            ),
+        ]);
+    }
+    fields
+}
+
+/// Writes one row group for each two rows. Format 2 files leave the UUID column without an
+/// annotation, as older writers do.
+fn write_stored_parquet(path: &Path, version: i32, rows: &[StoredRow]) {
+    use parquet::data_type::DataType as ParquetType;
+    use parquet::data_type::FixedLenByteArray;
+    use parquet::data_type::FixedLenByteArrayType;
+    use parquet::data_type::Int64Type;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::file::writer::SerializedRowGroupWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    fn column<T: ParquetType>(
+        group: &mut SerializedRowGroupWriter<'_, std::fs::File>,
+        values: Vec<Option<T::T>>,
+    ) {
+        let levels: Vec<i16> = values.iter().map(|v| i16::from(v.is_some())).collect();
+        let values: Vec<_> = values.into_iter().flatten().collect();
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<T>()
+            .write_batch(&values, Some(&levels), None)
+            .unwrap();
+        column.close().unwrap();
+    }
+    let (annotation, nanos) = if version >= 3 {
+        (
+            "(UUID)",
+            "OPTIONAL INT64 n (TIMESTAMP(NANOS,false)) = 4; \
+             OPTIONAL INT64 z (TIMESTAMP(NANOS,true)) = 5;",
+        )
+    } else {
+        ("", "")
+    };
+    let message = format!(
+        "message r {{ OPTIONAL INT64 id = 1; \
+         OPTIONAL FIXED_LEN_BYTE_ARRAY(16) u {annotation} = 2; \
+         OPTIONAL FIXED_LEN_BYTE_ARRAY(8) f = 3; {nanos} }}"
+    );
+    let mut writer = SerializedFileWriter::new(
+        std::fs::File::create(path).unwrap(),
+        Arc::new(parse_message_type(&message).unwrap()),
+        Default::default(),
+    )
+    .unwrap();
+    let fixed = |bytes: &[u8]| FixedLenByteArray::from(bytes.to_vec());
+    for rows in rows.chunks(2) {
+        let mut group = writer.next_row_group().unwrap();
+        column::<Int64Type>(&mut group, rows.iter().map(|r| Some(r.0)).collect());
+        column::<FixedLenByteArrayType>(
+            &mut group,
+            rows.iter().map(|r| r.1.map(|v| fixed(&v))).collect(),
+        );
+        column::<FixedLenByteArrayType>(
+            &mut group,
+            rows.iter().map(|r| r.2.map(|v| fixed(&v))).collect(),
+        );
+        if version >= 3 {
+            column::<Int64Type>(&mut group, rows.iter().map(|r| r.3).collect());
+            column::<Int64Type>(&mut group, rows.iter().map(|r| r.4).collect());
+        }
+        group.close().unwrap();
+    }
+    writer.close().unwrap();
+}
+
+/// A manifest entry with the bounds and null counts the specification asks for.
+fn stored_entry(
+    dir: &Path,
+    version: i32,
+    name: &str,
+    rows: &[StoredRow],
+    equality_ids: &[i32],
+) -> ManifestEntry {
+    let path = dir.join("data").join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    write_stored_parquet(&path, version, rows);
+    let mut lower_bounds = HashMap::new();
+    let mut upper_bounds = HashMap::new();
+    let mut null_value_counts = HashMap::from([(1, 0)]);
+    let mut bound = |id, values: Vec<Option<Vec<u8>>>| {
+        null_value_counts.insert(id, values.iter().filter(|v| v.is_none()).count() as i64);
+        // The rows of a file are ordered by each column.
+        let mut present = values.into_iter().flatten();
+        if let Some(first) = present.next() {
+            upper_bounds.insert(id, present.last().unwrap_or_else(|| first.clone()));
+            lower_bounds.insert(id, first);
+        }
+    };
+    bound(2, rows.iter().map(|r| r.1.map(|v| v.to_vec())).collect());
+    bound(3, rows.iter().map(|r| r.2.map(|v| v.to_vec())).collect());
+    if version >= 3 {
+        let nanos = |v: i64| v.to_le_bytes().to_vec();
+        bound(4, rows.iter().map(|r| r.3.map(nanos)).collect());
+        bound(5, rows.iter().map(|r| r.4.map(nanos)).collect());
+    }
+    ManifestEntry {
+        status: 1,
+        snapshot_id: Some(1),
+        sequence_number: Some(if equality_ids.is_empty() { 1 } else { 2 }),
+        file_sequence_number: Some(if equality_ids.is_empty() { 1 } else { 2 }),
+        first_row_id: None,
+        data_file: DataFileEntry {
+            content: if equality_ids.is_empty() { 0 } else { 2 },
+            file_path: path_to_file_uri(&path).unwrap(),
+            file_format: "PARQUET".into(),
+            partition: HashMap::new(),
+            record_count: rows.len() as i64,
+            file_size_in_bytes: std::fs::metadata(&path).unwrap().len() as i64,
+            column_sizes: HashMap::new(),
+            value_counts: (1..=5).map(|id| (id, rows.len() as i64)).collect(),
+            null_value_counts,
+            nan_value_counts: HashMap::new(),
+            lower_bounds,
+            upper_bounds,
+            split_offsets: Vec::new(),
+            equality_ids: equality_ids.to_vec(),
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        },
+    }
+}
+
+/// Publishes `entries` as the single snapshot of an unpartitioned table.
+fn publish_stored_table(dir: &Path, version: i32, entries: &[ManifestEntry]) {
+    let location = path_to_file_uri(dir).unwrap();
+    let schema = IcebergSchema {
+        schema_type: "struct".into(),
+        schema_id: 0,
+        fields: stored_fields(version),
+    };
+    let spec = PartitionSpec {
+        spec_id: 0,
+        fields: vec![],
+    };
+    std::fs::create_dir_all(dir.join("metadata")).unwrap();
+    let mut lists = Vec::new();
+    for content in [0, 1] {
+        let entries: Vec<_> = entries
+            .iter()
+            .filter(|e| i32::from(e.data_file.content != 0) == content)
+            .cloned()
+            .collect();
+        let Some(first) = entries.first() else {
+            continue;
+        };
+        let name = format!("metadata/m{content}.avro");
+        write_manifest_file(&dir.join(&name), &schema, Some(&spec), &entries).unwrap();
+        let rows = entries.iter().map(|e| e.data_file.record_count).sum();
+        lists.push(ManifestListEntry {
+            manifest_path: child_uri(&location, &name),
+            manifest_length: std::fs::metadata(dir.join(&name)).unwrap().len() as i64,
+            partition_spec_id: 0,
+            content,
+            sequence_number: 2,
+            min_sequence_number: first.sequence_number.unwrap(),
+            added_snapshot_id: 1,
+            added_files_count: entries.len() as i32,
+            existing_files_count: 0,
+            deleted_files_count: 0,
+            added_rows_count: Some(rows),
+            existing_rows_count: Some(0),
+            deleted_rows_count: 0,
+            partitions: None,
+            first_row_id: (version >= 3 && content == 0).then_some(0),
+        });
+    }
+    let list = "metadata/list.avro";
+    write_manifest_list_with_meta(&dir.join(list), &lists, version as u8, 1, None, 2).unwrap();
+    let rows = entries.iter().map(|e| e.data_file.record_count).sum();
+    let metadata = IcebergTableMetadata {
+        format_version: version,
+        table_uuid: "00000000-0000-4000-8000-000000000102".into(),
+        location: location.clone(),
+        last_sequence_number: 2,
+        last_updated_ms: 1_700_000_000_000,
+        last_column_id: 8,
+        current_schema_id: 0,
+        schemas: vec![schema],
+        default_spec_id: 0,
+        partition_specs: vec![spec],
+        properties: HashMap::new(),
+        current_snapshot_id: (!entries.is_empty()).then_some(1),
+        snapshots: if entries.is_empty() {
+            vec![]
+        } else {
+            vec![IcebergSnapshot {
+                snapshot_id: 1,
+                parent_snapshot_id: None,
+                sequence_number: 2,
+                timestamp_ms: 1_700_000_000_000,
+                manifest_list: child_uri(&location, list),
+                summary: HashMap::from([("operation".into(), "append".into())]),
+                schema_id: Some(0),
+                first_row_id: (version >= 3).then_some(0),
+                added_rows: (version >= 3).then_some(rows),
+            }]
+        },
+        next_row_id: (version >= 3).then_some(rows),
+        extra: HashMap::new(),
+    };
+    std::fs::write(
+        dir.join("metadata/v1.metadata.json"),
+        serde_json::to_vec_pretty(&metadata).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Sorted `id` values that pass `filter`, with the counts of pruned files and row groups.
+fn filtered_ids(source: &IcebergTableSource, filter: Expr) -> (Vec<i64>, usize, usize) {
+    let filters = [filter];
+    let (_, stats) = source.plan_morsels(Some(&[0]), &filters, 4096).unwrap();
+    let mut ids: Vec<_> = scan_all_rows(source, Some(&[0]), &filters)
+        .into_iter()
+        .map(|row| match row[0] {
+            ScalarValue::Int64(id) => id,
+            ref other => panic!("unexpected id {other:?}"),
+        })
+        .collect();
+    ids.sort_unstable();
+    (ids, stats.pruned_files, stats.pruned_row_groups)
+}
+
+#[test]
+fn external_uuid_fixed_and_nanosecond_columns_read_filter_and_prune() {
+    let column = goose_ir::col;
+    let uuid = |byte: &str| {
+        let part = |len: usize| byte.repeat(len);
+        let parts = [part(4), part(2), part(2), part(2), part(6)];
+        goose_ir::lit(text(&parts.join("-")))
+    };
+    let fixed = |byte: u8| goose_ir::lit(ScalarValue::Binary(vec![byte; 8]));
+    let micros = |value| goose_ir::lit(ScalarValue::TimestampMicros(value));
+
+    for version in [2, 3] {
+        let dir = unique_dir(&format!("stored-types-v{version}"));
+        let low = stored_entry(&dir, version, "low.parquet", &STORED_LOW, &[]);
+        let high = stored_entry(&dir, version, "high.parquet", &STORED_HIGH, &[]);
+        publish_stored_table(&dir, version, &[low, high]);
+        let source = IcebergTableSource::open("stored", &dir, None).unwrap();
+
+        // Nanoseconds round down, also before 1970.
+        let mut rows = scan_all_rows(&source, None, &[]);
+        rows.sort_by_key(|row| row[0].clone());
+        let null = |ty| ScalarValue::Null(ty);
+        let expected = [
+            (
+                text("00000000-0000-0000-0000-000000000000"),
+                ScalarValue::Binary(vec![0; 8]),
+                ScalarValue::TimestampMicros(-9_223_372_036_854_776),
+                ScalarValue::TimestampMicros(-1_000_001),
+            ),
+            (
+                null(DataType::Utf8),
+                null(DataType::Binary),
+                null(DataType::TimestampMicros),
+                null(DataType::TimestampMicros),
+            ),
+            (
+                text("7f7f7f7f-7f7f-7f7f-7f7f-7f7f7f7f7f7f"),
+                ScalarValue::Binary(vec![0x7f; 8]),
+                ScalarValue::TimestampMicros(-1),
+                ScalarValue::TimestampMicros(1),
+            ),
+            (
+                text("80808080-8080-8080-8080-808080808080"),
+                ScalarValue::Binary(vec![0x80; 8]),
+                ScalarValue::TimestampMicros(1_700_000_000_123_456),
+                ScalarValue::TimestampMicros(1_700_000_000_123_456),
+            ),
+            (
+                text("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+                ScalarValue::Binary(vec![0xff; 8]),
+                ScalarValue::TimestampMicros(9_223_372_036_854_775),
+                ScalarValue::TimestampMicros(9_223_372_036_854_775),
+            ),
+        ];
+        assert_eq!(rows.len(), expected.len());
+        for ((row, (u, f, n, z)), id) in rows.iter().zip(expected).zip(1..) {
+            let mut want = vec![ScalarValue::Int64(id), u, f];
+            if version >= 3 {
+                want.extend([
+                    n,
+                    z,
+                    text(DEFAULT_UUID),
+                    ScalarValue::Binary(vec![0x00, 0xff]),
+                    ScalarValue::TimestampMicros(-1),
+                ]);
+            }
+            assert_eq!(row, &want);
+        }
+
+        // Each case names the surviving ids, the files its manifest bounds skip, and the row
+        // groups its Parquet statistics skip in the other file.
+        let mut cases = vec![
+            (column("u").eq(uuid("80")), vec![4], 1, 0),
+            (column("u").gt(uuid("7f")), vec![4, 5], 1, 0),
+            (column("u").lt(uuid("7f")), vec![1], 1, 1),
+            (column("u").eq(uuid("7f")), vec![3], 1, 1),
+            (column("u").eq(uuid("90")), vec![], 1, 0),
+            (column("f").eq(fixed(0x80)), vec![4], 1, 0),
+            (column("f").gt(fixed(0x80)), vec![5], 1, 0),
+            (column("f").lte(fixed(0)), vec![1], 1, 1),
+            (column("f").gt(fixed(0xff)), vec![], 2, 0),
+            (goose_ir::is_null(column("u")), vec![2], 1, 1),
+        ];
+        if version >= 3 {
+            cases.extend([
+                (column("n").eq(micros(-1)), vec![3], 1, 1),
+                (column("n").lt(micros(-1)), vec![1], 1, 1),
+                (
+                    column("n").gte(micros(1_700_000_000_123_456)),
+                    vec![4, 5],
+                    1,
+                    0,
+                ),
+                (column("n").eq(micros(9_223_372_036_854_775)), vec![5], 1, 0),
+                (column("z").eq(micros(1)), vec![3], 1, 1),
+                (column("z").lte(micros(-1_000_001)), vec![1], 1, 1),
+                (column("z").gt(micros(9_223_372_036_854_775)), vec![], 2, 0),
+            ]);
+        }
+        for (filter, ids, files, groups) in cases {
+            let label = format!("v{version} {filter:?}");
+            assert_eq!(
+                filtered_ids(&source, filter),
+                (ids, files, groups),
+                "{label}"
+            );
+        }
+
+        // A skipped file is never opened.
+        std::fs::remove_file(dir.join("data/low.parquet")).unwrap();
+        let source = IcebergTableSource::open("stored", &dir, None).unwrap();
+        assert_eq!(filtered_ids(&source, column("u").gt(uuid("7f"))).0, [4, 5]);
+        assert_eq!(filtered_ids(&source, column("f").gt(fixed(0x7f))).0, [4, 5]);
+        if version >= 3 {
+            assert_eq!(filtered_ids(&source, column("n").gt(micros(-1))).0, [4, 5]);
+            assert_eq!(filtered_ids(&source, column("z").gt(micros(1))).0, [4, 5]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn stored_type_bounds_require_exact_lengths_and_never_hide_rows() {
+    let fields = stored_fields(3);
+    let types = [
+        DataType::Int64,
+        DataType::Utf8,
+        DataType::Binary,
+        DataType::TimestampMicros,
+        DataType::TimestampMicros,
+    ];
+    for (index, width) in [(1, 16), (2, 8), (3, 8), (4, 8)] {
+        for len in [0, 1, 4, 7, 8, 9, 15, 16, 17] {
+            let decoded = fields[index].decode_bound(&vec![0x11; len], &types[index]);
+            assert_eq!(decoded.is_some(), len == width, "{index} {len}");
+        }
+    }
+
+    // Written bounds contain every nanosecond of their microsecond.
+    let nanos = |micros, upper| {
+        let bytes = fields[3].encode_bound(&ScalarValue::TimestampMicros(micros), upper);
+        i64::from_le_bytes(bytes.unwrap().try_into().unwrap())
+    };
+    assert_eq!((nanos(-1, false), nanos(-1, true)), (-1_000, -1));
+    assert_eq!((nanos(2, false), nanos(2, true)), (2_000, 2_999));
+    assert_eq!(nanos(i64::MIN.div_euclid(1_000), false), i64::MIN);
+    assert_eq!(nanos(i64::MAX / 1_000, true), i64::MAX);
+    let short = ScalarValue::Binary(vec![0; 7]);
+    assert_eq!(fields[2].encode_bound(&short, false), None);
+    assert_eq!(fields[1].encode_bound(&text("not-a-uuid"), true), None);
+
+    // Bounds of another length are ignored, although they would exclude every row.
+    let dir = unique_dir("stored-types-bad-bounds");
+    let mut entry = stored_entry(&dir, 3, "low.parquet", &STORED_LOW, &[]);
+    for id in 2..=5 {
+        let file = &mut entry.data_file;
+        file.lower_bounds.insert(id, vec![0xff; 5]);
+        file.upper_bounds.insert(id, vec![0xff; 5]);
+    }
+    publish_stored_table(&dir, 3, &[entry]);
+    let source = IcebergTableSource::open("stored", &dir, None).unwrap();
+    let lit = goose_ir::lit;
+    for filter in [
+        goose_ir::col("u").lt(lit(text("00000000-0000-0000-0000-000000000001"))),
+        goose_ir::col("f").lt(lit(ScalarValue::Binary(vec![1; 8]))),
+        goose_ir::col("n").lt(lit(ScalarValue::TimestampMicros(-1))),
+        goose_ir::col("z").lt(lit(ScalarValue::TimestampMicros(0))),
+    ] {
+        assert_eq!(filtered_ids(&source, filter).0, [1]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn equality_deletes_match_stored_types_and_reject_nanoseconds() {
+    let keys = [STORED_LOW[2], STORED_HIGH[1]];
+    for (key, expected) in [(2, Some(3)), (3, Some(3)), (4, None), (5, None)] {
+        let dir = unique_dir("stored-types-deletes");
+        let entries = [
+            stored_entry(&dir, 3, "low.parquet", &STORED_LOW, &[]),
+            stored_entry(&dir, 3, "high.parquet", &STORED_HIGH, &[]),
+            stored_entry(&dir, 3, "delete.parquet", &keys, &[key]),
+        ];
+        publish_stored_table(&dir, 3, &entries);
+        let source = IcebergTableSource::open("stored", &dir, None).unwrap();
+        let rows = source
+            .plan_morsels(Some(&[0]), &[], 4096)
+            .and_then(|(morsels, _)| {
+                let mut rows = 0;
+                for morsel in &morsels {
+                    for batch in source.read_morsel(morsel, 64)? {
+                        rows += batch.compact().num_rows;
+                    }
+                }
+                Ok(rows)
+            });
+        match (rows, expected) {
+            (Ok(rows), Some(expected)) => assert_eq!(rows, expected, "key {key}"),
+            (Err(error), None) => {
+                assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+                assert!(error.message.contains("nanosecond"), "{}", error.message);
+            }
+            (rows, _) => panic!("unexpected result for key {key}: {rows:?}"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn appends_store_uuid_fixed_and_nanosecond_values_in_their_iceberg_types() {
+    use parquet::basic::LogicalType;
+    use parquet::basic::TimeUnit;
+
+    let dir = unique_dir("stored-types-append");
+    publish_stored_table(&dir, 3, &[]);
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("u", DataType::Utf8, true),
+        Field::new("f", DataType::Binary, true),
+        Field::new("n", DataType::TimestampMicros, true),
+        Field::new("z", DataType::TimestampMicros, true),
+        Field::new("du", DataType::Utf8, true),
+        Field::new("df", DataType::Binary, true),
+        Field::new("dn", DataType::TimestampMicros, true),
+    ]);
+    let partition = |column: &str, name: &str, transform| PartitionConfig {
+        source_col: column.into(),
+        partition_field_name: name.into(),
+        transform,
+    };
+    // Partition values use the stored form: 16 bytes for a UUID, microseconds for a bucket of
+    // nanoseconds.
+    let metadata_path = dir.join("metadata/v1.metadata.json");
+    let mut metadata = IcebergTableMetadata::load_from_table_dir(&dir).unwrap();
+    metadata.partition_specs[0].fields = [
+        (2, "u_id", "identity"),
+        (2, "u_bucket", "bucket[16]"),
+        (3, "f_id", "identity"),
+        (4, "n_bucket", "bucket[16]"),
+    ]
+    .into_iter()
+    .zip(1000..)
+    .map(|((source_id, name, transform), field_id)| PartitionField {
+        source_id: Some(source_id),
+        source_ids: None,
+        field_id,
+        name: name.into(),
+        transform: transform.into(),
+    })
+    .collect();
+    std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    let options = IcebergTableSource::open("stored", &dir, None)
+        .unwrap()
+        .write_options()
+        .unwrap();
+    assert_eq!(
+        options.iceberg_partitions,
+        [
+            partition("u", "u_id", PartitionTransform::Identity),
+            partition("u", "u_bucket", PartitionTransform::Bucket(16)),
+            partition("f", "f_id", PartitionTransform::Identity),
+            partition("n", "n_bucket", PartitionTransform::Bucket(16)),
+        ]
+    );
+    let mut config = SinkConfig::new(&dir);
+    config.format = SinkFormat::Iceberg;
+    config.write_mode = SinkWriteMode::Append;
+    config.iceberg_partitions = options.iceberg_partitions;
+    config.iceberg_temporal_columns = options.iceberg_temporal_columns;
+    config.iceberg_base_spec_id = options.iceberg_base_spec_id;
+    config.iceberg_base_table_uuid = options.iceberg_base_table_uuid;
+    let append = |rows: &[Vec<ScalarValue>]| {
+        let columns = schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                let values: Vec<_> = rows.iter().map(|row| row[index].clone()).collect();
+                Vector::from_scalars(&field.data_type, &values).unwrap()
+            })
+            .collect();
+        let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
+        let staging = staging_dir_for(&dir, &goose_io::new_run_id());
+        let mut writer = DriverSinkWriter::new(config.clone(), schema.clone(), &staging, 0, 0)?;
+        writer.write_batch(&batch)?;
+        let outcome = writer.finish()?;
+        commit_sink(&config, &schema, vec![outcome])
+    };
+    let row = |id, u: &str, f: Vec<u8>, n: i64| {
+        vec![
+            ScalarValue::Int64(id),
+            text(u),
+            ScalarValue::Binary(f),
+            ScalarValue::TimestampMicros(n),
+            ScalarValue::TimestampMicros(-1),
+            text(u),
+            ScalarValue::Binary(vec![1, 2]),
+            ScalarValue::TimestampMicros(0),
+        ]
+    };
+    let nulls = std::iter::once(ScalarValue::Int64(2))
+        .chain(
+            schema.fields[1..]
+                .iter()
+                .map(|field| ScalarValue::Null(field.data_type.clone())),
+        )
+        .collect::<Vec<_>>();
+    let time = 1_510_871_468_000_001;
+    let valid = row(1, DEFAULT_UUID, vec![7; 8], time);
+    // UUID text is stored in one form, whatever its case.
+    append(&[
+        row(1, &DEFAULT_UUID.to_uppercase(), vec![7; 8], time),
+        nulls.clone(),
+    ])
+    .unwrap();
+
+    // Values outside the stored type fail before anything is published.
+    for (index, invalid) in [
+        (1, text("f79c3e09677c4bbda4793f349cb785e7")),
+        (2, ScalarValue::Binary(vec![7; 9])),
+        (3, ScalarValue::TimestampMicros(i64::MAX / 1_000 + 1)),
+        (4, ScalarValue::TimestampMicros(i64::MIN)),
+    ] {
+        let mut row = valid.clone();
+        row[index] = invalid;
+        let error = append(&[row]).unwrap_err();
+        assert_eq!(
+            error.code,
+            goose_ir::ErrorCode::InvalidSql,
+            "column {index}"
+        );
+    }
+
+    let source = IcebergTableSource::open("stored", &dir, None).unwrap();
+    assert_eq!(source.snapshots().len(), 1);
+    let mut rows = scan_all_rows(&source, None, &[]);
+    rows.sort_by_key(|row| row[0].clone());
+    assert_eq!(rows, [valid, nulls]);
+    let filter = goose_ir::col("u").eq(goose_ir::lit(text(DEFAULT_UUID)));
+    assert_eq!(filtered_ids(&source, filter), (vec![1], 1, 0));
+
+    let files = source.data_files();
+    let file = files
+        .iter()
+        .find(|file| file.partition["u_id"].is_some())
+        .unwrap();
+    assert_eq!(file.partition["u_id"], Some(text(DEFAULT_UUID)));
+    assert_eq!(
+        file.partition["f_id"],
+        Some(ScalarValue::Binary(vec![7; 8]))
+    );
+    // The specification publishes the hashes 1488055340 and -1207196810 of these values.
+    assert_eq!(file.partition["u_bucket"], Some(ScalarValue::Int32(12)));
+    assert_eq!(file.partition["n_bucket"], Some(ScalarValue::Int32(6)));
+    let uuid = goose_ir::types::decode_hex(&DEFAULT_UUID.replace('-', "")).unwrap();
+    let bounds = |id| (&file.lower_bounds[&id][..], &file.upper_bounds[&id][..]);
+    assert_eq!(bounds(2), (&uuid[..], &uuid[..]));
+    assert_eq!(bounds(3), (&[7; 8][..], &[7; 8][..]));
+    let nanos = time * 1_000;
+    assert_eq!(
+        bounds(4),
+        (&nanos.to_le_bytes()[..], &(nanos + 999).to_le_bytes()[..])
+    );
+
+    let path = resolve_iceberg_path_with_location(&dir, None, &file.file_path);
+    let reader = SerializedFileReader::new(PreadFile::open(&path).unwrap()).unwrap();
+    let columns = reader.metadata().file_metadata().schema_descr();
+    let logical = |index| columns.column(index).logical_type_ref().cloned();
+    assert_eq!(logical(1), Some(LogicalType::Uuid));
+    assert_eq!(columns.column(1).type_length(), 16);
+    assert_eq!(logical(2), None);
+    assert_eq!(columns.column(2).type_length(), 8);
+    let timestamp = |utc| Some(LogicalType::timestamp(utc, TimeUnit::NANOS));
+    assert_eq!(logical(3), timestamp(false));
+    assert_eq!(logical(4), timestamp(true));
+
+    // Rewriting the files would drop nanoseconds that this engine does not read.
+    let error = goose_io::iceberg::plan_data_compaction(
+        &dir,
+        &goose_io::iceberg::DataCompactionConfig {
+            force_rewrite_all: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+    assert!(error.message.contains("nanosecond"), "{}", error.message);
+    std::fs::remove_dir_all(dir).unwrap();
+}

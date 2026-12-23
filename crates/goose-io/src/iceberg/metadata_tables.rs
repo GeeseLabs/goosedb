@@ -31,9 +31,9 @@ use goose_vector::Vector;
 
 use crate::error::IoError;
 use crate::iceberg::manifest::ManifestListEntry;
-use crate::iceberg::manifest::decode_iceberg_bound;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at;
+use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::iceberg::metadata::resolve_iceberg_location;
@@ -207,14 +207,14 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn bounds_map_to_json(
     bounds: &HashMap<i32, Vec<u8>>,
-    field_types: &HashMap<i32, DataType>,
+    field_types: &HashMap<i32, (IcebergField, DataType)>,
 ) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     let ordered: BTreeMap<i32, &Vec<u8>> = bounds.iter().map(|(&k, v)| (k, v)).collect();
     for (fid, bytes) in ordered {
         let rendered = field_types
             .get(&fid)
-            .and_then(|dt| decode_iceberg_bound(bytes, dt))
+            .and_then(|(field, dt)| field.decode_bound(bytes, dt))
             .map_or_else(|| hex_encode(bytes), |v| v.to_string());
         map.insert(fid.to_string(), serde_json::Value::String(rendered));
     }
@@ -231,14 +231,17 @@ fn build_batch(schema: &Schema, rows: Vec<Vec<ScalarValue>>) -> exn::Result<RowV
     RowVector::new(Arc::new(schema.clone()), columns).map_err(IoError::from_vector)
 }
 
-fn field_types_for_metadata(metadata: &IcebergTableMetadata) -> HashMap<i32, DataType> {
+fn field_types_for_metadata(
+    metadata: &IcebergTableMetadata,
+) -> HashMap<i32, (IcebergField, DataType)> {
     let mut out = HashMap::new();
     if let Ok(ice_schema) = metadata.current_schema()
         && let Ok((ir_schema, id_to_col)) = iceberg_schema_to_ir(ice_schema)
     {
         for (fid, idx) in id_to_col {
             if let Some(field) = ir_schema.fields().get(idx) {
-                out.insert(fid, field.data_type.clone());
+                let source = ice_schema.fields[idx].clone();
+                out.insert(fid, (source, field.data_type.clone()));
             }
         }
     }

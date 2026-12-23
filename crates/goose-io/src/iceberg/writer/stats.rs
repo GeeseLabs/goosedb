@@ -208,11 +208,11 @@ pub(crate) fn compute_parquet_footer_stats_from_metadata(
                 null_map.insert(fid, nulls[col_idx]);
             }
             let min = mins[col_idx].as_ref().filter(|_| !min_incomplete[col_idx]);
-            if let Some(mn) = min.and_then(encode_iceberg_bound) {
+            if let Some(mn) = min.and_then(|v| ice_field.encode_bound(v, false)) {
                 lower.insert(fid, mn);
             }
             let max = maxs[col_idx].as_ref().filter(|_| !max_incomplete[col_idx]);
-            if let Some(mx) = max.and_then(encode_iceberg_bound) {
+            if let Some(mx) = max.and_then(|v| ice_field.encode_bound(v, true)) {
                 upper.insert(fid, mx);
             }
         }
@@ -351,7 +351,7 @@ pub fn goose_file_stats(
                     (ScalarValue::Float64(f), true) if *f == 0.0 => {
                         encode_iceberg_bound(&ScalarValue::Float64(0.0))
                     }
-                    _ => encode_iceberg_bound(v),
+                    _ => ice_schema.fields[index].encode_bound(v, is_upper),
                 })
         };
         if let Some(bound) = encode(&column.min, false) {
@@ -405,6 +405,8 @@ fn validate_temporal_annotation(
             IcebergTemporalType::Time => LogicalType::time(false, TimeUnit::MICROS),
             IcebergTemporalType::Timestamp => LogicalType::timestamp(false, TimeUnit::MICROS),
             IcebergTemporalType::Timestamptz => LogicalType::timestamp(true, TimeUnit::MICROS),
+            IcebergTemporalType::TimestampNs => LogicalType::timestamp(false, TimeUnit::NANOS),
+            IcebergTemporalType::TimestamptzNs => LogicalType::timestamp(true, TimeUnit::NANOS),
         };
         logical == Some(&expected)
             && (converted == ConvertedType::NONE
@@ -478,7 +480,18 @@ fn staged_column_indices(
         .ok_or_else(|| {
             IoError::internal(format!("Unexpected staged Iceberg column '{}'", col.name()))
         })?;
-        validate_temporal_annotation(col, ice_schema.fields[index].temporal_type())?;
+        let field = &ice_schema.fields[index];
+        validate_temporal_annotation(col, field.temporal_type())?;
+        let matches_storage = match field.stored_type() {
+            Some(stored) => stored.is_staged_as(col),
+            None => col.logical_type_ref() != Some(&LogicalType::Uuid),
+        };
+        if !matches_storage {
+            exn::bail!(IoError::data_corruption(format!(
+                "Incorrect Parquet storage for staged Iceberg column '{}' of type {}",
+                field.name, field.field_type
+            )));
+        }
         let actual_dt = map_parquet_type(col)?;
         let expected_dt = &schema.fields[index].data_type;
         let compatible = actual_dt == *expected_dt

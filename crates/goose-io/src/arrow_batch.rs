@@ -14,6 +14,7 @@
 
 //! Shared typed Arrow output for IPC and Parquet.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_array::ArrayRef;
@@ -21,6 +22,7 @@ use arrow_array::BinaryArray;
 use arrow_array::BooleanArray;
 use arrow_array::Date32Array;
 use arrow_array::Decimal128Array;
+use arrow_array::FixedSizeBinaryArray;
 use arrow_array::Float32Array;
 use arrow_array::Float64Array;
 use arrow_array::Int8Array;
@@ -31,6 +33,7 @@ use arrow_array::RecordBatch;
 use arrow_array::StringArray;
 use arrow_array::Time64MicrosecondArray;
 use arrow_array::TimestampMicrosecondArray;
+use arrow_array::TimestampNanosecondArray;
 use arrow_array::UInt8Array;
 use arrow_array::UInt16Array;
 use arrow_array::UInt32Array;
@@ -53,6 +56,8 @@ use goose_vector::FlatVector;
 use goose_vector::RowVector;
 
 use crate::IoError;
+use crate::iceberg::stored_type::micros_to_nanos;
+use crate::iceberg::stored_type::parse_uuid;
 
 fn arrow_type(data_type: &DataType) -> ArrowDataType {
     match *data_type {
@@ -162,6 +167,34 @@ macro_rules! primitive_array {
     };
 }
 
+/// Fixed-width values of `width` bytes. `bytes` returns `None` for a value it cannot store.
+fn fixed_binary<'a>(
+    width: i32,
+    rows: usize,
+    valid: Option<&Bitmap>,
+    bytes: impl Fn(usize) -> Option<Cow<'a, [u8]>>,
+    column: &str,
+) -> exn::Result<ArrayRef, IoError> {
+    let size = usize::try_from(width)
+        .map_err(|_| IoError::internal("Negative fixed-width binary column width"))?;
+    let mut data = Vec::with_capacity(rows.saturating_mul(size));
+    for row in 0..rows {
+        if valid.is_none_or(|bm| bm.is_set(row)) {
+            let value = bytes(row).filter(|b| b.len() == size).ok_or_else(|| {
+                IoError::invalid_sql(format!(
+                    "Value of column '{column}' does not fit its {size}-byte storage"
+                ))
+            })?;
+            data.extend_from_slice(&value);
+        } else {
+            data.resize(data.len() + size, 0);
+        }
+    }
+    FixedSizeBinaryArray::try_new(width, Buffer::from_vec(data), nulls_to_arrow(valid))
+        .map(|array| Arc::new(array) as ArrayRef)
+        .map_err(|e| IoError::internal(e.to_string()).into())
+}
+
 pub fn to_record_batch(
     arrow_schema: &Arc<ArrowSchema>,
     batch: &RowVector,
@@ -216,6 +249,37 @@ pub fn to_record_batch(
             FlatVector::Float32 { values, nulls } => primitive_array!(Float32Array, values, nulls),
             FlatVector::Float64 { values, nulls } => primitive_array!(Float64Array, values, nulls),
             FlatVector::Date32 { values, nulls } => primitive_array!(Date32Array, values, nulls),
+            FlatVector::TimestampMicros { values, nulls }
+                if matches!(
+                    field.data_type(),
+                    ArrowDataType::Timestamp(TimeUnit::Nanosecond, _)
+                ) =>
+            {
+                let ArrowDataType::Timestamp(_, timezone) = field.data_type() else {
+                    unreachable!("matched a timestamp field")
+                };
+                let nanos = values
+                    .as_slice()
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &micros)| {
+                        if nulls.as_ref().is_some_and(|bm| !bm.is_set(row)) {
+                            return Ok(0);
+                        }
+                        micros_to_nanos(micros).ok_or_else(|| {
+                            IoError::overflow(format!(
+                                "Timestamp {micros} us exceeds the nanosecond range of column '{}'",
+                                field.name()
+                            ))
+                            .into()
+                        })
+                    })
+                    .collect::<exn::Result<Vec<i64>, IoError>>()?;
+                Arc::new(
+                    TimestampNanosecondArray::new(nanos.into(), nulls_to_arrow(nulls.as_ref()))
+                        .with_timezone_opt(timezone.clone()),
+                )
+            }
             FlatVector::TimestampMicros { values, nulls } => {
                 let array = TimestampMicrosecondArray::new(
                     shared_values(values),
@@ -232,6 +296,17 @@ pub fn to_record_batch(
                 views,
                 buffers,
                 nulls,
+            } if *field.data_type() == ArrowDataType::FixedSizeBinary(16) => fixed_binary(
+                16,
+                views.len(),
+                nulls.as_ref(),
+                |row| parse_uuid(views[row].as_str(&buffers)).map(|id| Cow::Owned(id.to_vec())),
+                field.name(),
+            )?,
+            FlatVector::Utf8 {
+                views,
+                buffers,
+                nulls,
             } => {
                 let (offsets, data) = byte_buffers(
                     views.len(),
@@ -244,6 +319,17 @@ pub fn to_record_batch(
                         .map_err(|e| IoError::internal(format!("StringArray build error: {e}")))?,
                 )
             }
+            FlatVector::Binary {
+                views,
+                buffers,
+                nulls,
+            } if let ArrowDataType::FixedSizeBinary(width) = field.data_type() => fixed_binary(
+                *width,
+                views.len(),
+                nulls.as_ref(),
+                |row| Some(Cow::Borrowed(views[row].0.as_bytes(&buffers))),
+                field.name(),
+            )?,
             FlatVector::Binary {
                 views,
                 buffers,
