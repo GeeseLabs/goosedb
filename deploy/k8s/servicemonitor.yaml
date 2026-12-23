@@ -14,7 +14,8 @@
 
 # Authenticated Prometheus Operator ServiceMonitor for GooseDB /metrics.
 #
-# GET /metrics requires a bearer token with the `cluster:admin` scope.
+# GET /metrics requires a bearer token with the `metrics:read` scope
+# (`cluster:admin` also remains accepted for backward compatibility).
 #
 # Note: `goose serve` rejects combining `--token-file` with `[[auth.tokens]]`
 # in `--config`. Choose one of the two authentication modes:
@@ -30,7 +31,7 @@
 #      subject = "prometheus"
 #      tenant = "default"
 #      token = "<random-metrics-token>"
-#      scopes = ["cluster:admin"]
+#      scopes = ["metrics:read"]
 #
 #    Store that token in a Secret and apply this manifest:
 #

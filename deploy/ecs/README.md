@@ -4,9 +4,9 @@ Reference JSON and TOML manifests for running a GooseDB coordinator and stateles
 
 ## Included Files
 
-- `coordinator-task-definition.json`: 2 vCPU / 4 GiB Fargate task running `goose serve` with JSON logs (`--log-format json`), 30 GiB ephemeral `/scratch`, `/readyz` health check, and graceful shutdown (`--drain-timeout-secs 30s` / `stopTimeout: 45`).
-- `worker-task-definition.json`: 4 vCPU / 16 GiB Fargate task running `goose worker` with JSON logs, 50 GiB ephemeral `/scratch`, direct-TCP RPC on port `9001`, and aligned drain timeout (`--drain-timeout-secs 30s` / `stopTimeout: 45`).
-- `Goosefile.toml`: Reference workspace using the ECS Task Role (`type = "aws_chain"`) without static AWS access keys.
+- `coordinator-task-definition.json`: 2 vCPU / 4 GiB Fargate task running `goose serve` with JSON logs (`--log-format json`), 30 GiB ephemeral `/scratch`, `/readyz` health check, and graceful shutdown (`--drain-timeout 30s` / `stopTimeout: 45`).
+- `worker-task-definition.json`: 4 vCPU / 16 GiB Fargate task running `goose worker` with JSON logs, 50 GiB ephemeral `/scratch`, direct-TCP RPC on port `9001`, and aligned drain timeout (`--drain-timeout 30s` / `stopTimeout: 45`).
+- `Goosefile.toml`: Reference workspace using the ECS Task Role (`type = "aws_chain"`) without static AWS access keys, marking `[auth.aws_state]` with `internal = true` so coordinator state credentials stay inaccessible to client queries.
 
 ## Prerequisites
 
@@ -39,7 +39,7 @@ Reference JSON and TOML manifests for running a GooseDB coordinator and stateles
 ## Ephemeral Scratch & Graceful Drain
 
 - **Scratch storage**: Fargate mounts an encrypted ephemeral volume (`ephemeralStorage.sizeInGiB`: 30 GiB on coordinator, 50 GiB on workers; Fargate supports 21–200 GiB) at `/scratch` while keeping `readonlyRootFilesystem: true`. Because Fargate 1.4 mounts empty task volumes owned by `root:root`, both task definitions include an `init-scratch` init container (`essential: false`) that sets `/scratch` ownership to `10001:10001` (`0700`) before the non-root `goose` container starts. Increase `sizeInGiB` for spill-heavy or large L2 cache workloads.
-- **Drain alignment**: Both task definitions set `--drain-timeout-secs 30s` and ECS `stopTimeout: 45` (15 seconds of headroom before `SIGKILL`; Fargate allows up to `120` seconds). If you raise `--drain-timeout-secs` (for example to `90s`), raise `stopTimeout` to at least `--drain-timeout-secs + 15s` (for example `105`).
+- **Drain alignment**: Both task definitions set `--drain-timeout 30s` and ECS `stopTimeout: 45` (15 seconds of headroom before `SIGKILL`; Fargate allows up to `120` seconds). If you raise `--drain-timeout` (for example to `90s`), raise `stopTimeout` to at least `--drain-timeout + 15s` (for example `105`).
 - **State lease (`--state-uri`)**: If you enable `"--job-store-tier", "object-store"` and `"--state-uri", "s3://your-lakehouse-bucket/goose-state"` on the coordinator, configure the coordinator ECS service with `deploymentConfiguration.maximumPercent = 100` and `minimumHealthyPercent = 0` so a replacement task never starts and preempts the state lease while the old coordinator is still draining.
 
 ## Register & Deploy

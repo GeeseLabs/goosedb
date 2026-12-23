@@ -84,7 +84,7 @@
         "/scratch",
         "--http",
         "0.0.0.0:8080",
-        "--drain-timeout-secs",
+        "--drain-timeout",
         "30s"
       ],
       "environment": [

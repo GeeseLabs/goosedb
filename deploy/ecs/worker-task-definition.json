@@ -80,7 +80,7 @@
         "/scratch/.run/cluster-token",
         "--scratch-dir",
         "/scratch",
-        "--drain-timeout-secs",
+        "--drain-timeout",
         "30s"
       ],
       "environment": [
