@@ -51,7 +51,6 @@ import shutil
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.error
@@ -369,8 +368,8 @@ class ClusterHandle:
             "job_id": job_id,
             "coordinator_id": coordinator_id or job.get("coordinator_id"),
             "state": state,
-            "routing_mode": job.get("routing_mode") or job.get("progress", {}).get("routing_mode"),
-            "routing_reason": job.get("routing_reason") or job.get("progress", {}).get("routing_reason"),
+            "routing_mode": job.get("routing_mode") or (job.get("progress") or {}).get("routing_mode"),
+            "routing_reason": job.get("routing_reason") or (job.get("progress") or {}).get("routing_reason"),
             "needed_workers": job.get("needed_workers"),
             "elapsed_ms": round(elapsed_ms, 2),
             "rows": rows,
@@ -563,56 +562,60 @@ def run_phase1_footprint_and_ttfq(
     }
 
     cluster = make_cluster(goose_bin, base_dir, "phase1-and-drill-a")
-    t_spawn = time.monotonic()
-    cluster.start_coordinator(threads=2, drain_timeout="25s")
-    coord_ready_ms = cluster.wait_coordinator_ready(timeout=30.0)
-    for idx in range(1, num_workers + 1):
-        cluster.start_worker(f"worker-{idx}", threads=2, drain_timeout="25s")
-    cluster.wait_healthy_workers(num_workers, timeout=30.0)
-    cluster_ready_ms = (time.monotonic() - t_spawn) * 1000.0
+    try:
+        t_spawn = time.monotonic()
+        cluster.start_coordinator(threads=2, drain_timeout="25s")
+        coord_ready_ms = cluster.wait_coordinator_ready(timeout=30.0)
+        for idx in range(1, num_workers + 1):
+            cluster.start_worker(f"worker-{idx}", threads=2, drain_timeout="25s")
+        cluster.wait_healthy_workers(num_workers, timeout=30.0)
+        cluster_ready_ms = (time.monotonic() - t_spawn) * 1000.0
 
-    # Measure idle RSS before the first query.
-    coord_rss = read_rss_mib(cluster.coordinator.proc.pid) if cluster.coordinator else None
-    worker_rss_list = [
-        r for r in (read_rss_mib(mp.proc.pid) for mp in cluster.workers.values()) if r is not None
-    ]
+        # Measure idle RSS before the first query.
+        coord_rss = read_rss_mib(cluster.coordinator.proc.pid) if cluster.coordinator else None
+        worker_rss_list = [
+            r for r in (read_rss_mib(mp.proc.pid) for mp in cluster.workers.values()) if r is not None
+        ]
 
-    first_sql = build_distributed_query(glob_uri, tag="cold_start_ttfq", salt=1)
-    first_job = cluster.submit_and_wait_job(first_sql, stage_execution_mode="batch")
-    ttfq_ms = (time.monotonic() - t_spawn) * 1000.0
+        first_sql = build_distributed_query(glob_uri, tag="cold_start_ttfq", salt=1)
+        first_job = cluster.submit_and_wait_job(first_sql, stage_execution_mode="batch")
+        ttfq_ms = (time.monotonic() - t_spawn) * 1000.0
 
-    if not rows_match_expected(first_job["rows"], expected):
-        raise RuntimeError(f"Cold-start TTFQ result mismatch: got={first_job['rows']} expected={expected}")
-    if first_job["routing_mode"] != "DistributedCluster":
-        raise RuntimeError(f"Cold-start TTFQ did not run distributed: {first_job}")
+        if not rows_match_expected(first_job["rows"], expected):
+            raise RuntimeError(f"Cold-start TTFQ result mismatch: got={first_job['rows']} expected={expected}")
+        if first_job["routing_mode"] != "DistributedCluster":
+            raise RuntimeError(f"Cold-start TTFQ did not run distributed: {first_job}")
 
-    dispatched = workers_dispatched_for_job(cluster.coordinator.log_path, first_job["job_id"])
+        dispatched = workers_dispatched_for_job(cluster.coordinator.log_path, first_job["job_id"])
 
-    footprint = {
-        "goose_version": ver,
-        "binary_size_bytes": binary_bytes,
-        "binary_size_mb": round(binary_bytes / (1024 * 1024), 2),
-        "components_required": 1,
-        "external_dependencies": 0,
-        "minimal_config_lines": 0,
-        "deploy_manifest_lines": manifest_lines,
-        "cold_start_cluster": {
-            "coordinators": 1,
-            "workers": num_workers,
-            "coordinator_ready_ms": round(coord_ready_ms, 2),
-            "cluster_ready_ms": round(cluster_ready_ms, 2),
-            "first_query_ms": first_job["elapsed_ms"],
-            "ttfq_ms": round(ttfq_ms, 2),
-            "routing_mode": first_job["routing_mode"],
-            "needed_workers": first_job["needed_workers"],
-            "workers_dispatched": len(dispatched),
-            "coordinator_idle_rss_mb": coord_rss,
-            "worker_idle_rss_mb_avg": round(sum(worker_rss_list) / len(worker_rss_list), 2) if worker_rss_list else None,
-            "worker_idle_rss_mb_max": max(worker_rss_list) if worker_rss_list else None,
-            "total_cluster_idle_rss_mb": round((coord_rss or 0.0) + sum(worker_rss_list), 2),
-        },
-    }
-    return footprint, cluster
+        footprint = {
+            "goose_version": ver,
+            "binary_size_bytes": binary_bytes,
+            "binary_size_mb": round(binary_bytes / (1024 * 1024), 2),
+            "components_required": 1,
+            "external_dependencies": 0,
+            "minimal_config_lines": 0,
+            "deploy_manifest_lines": manifest_lines,
+            "cold_start_cluster": {
+                "coordinators": 1,
+                "workers": num_workers,
+                "coordinator_ready_ms": round(coord_ready_ms, 2),
+                "cluster_ready_ms": round(cluster_ready_ms, 2),
+                "first_query_ms": first_job["elapsed_ms"],
+                "ttfq_ms": round(ttfq_ms, 2),
+                "routing_mode": first_job["routing_mode"],
+                "needed_workers": first_job["needed_workers"],
+                "workers_dispatched": len(dispatched),
+                "coordinator_idle_rss_mb": coord_rss,
+                "worker_idle_rss_mb_avg": round(sum(worker_rss_list) / len(worker_rss_list), 2) if worker_rss_list else None,
+                "worker_idle_rss_mb_max": max(worker_rss_list) if worker_rss_list else None,
+                "total_cluster_idle_rss_mb": round((coord_rss or 0.0) + sum(worker_rss_list), 2),
+            },
+        }
+        return footprint, cluster
+    except BaseException:
+        cluster.shutdown()
+        raise
 
 
 def run_drill_a_graceful_sigterm(
@@ -628,6 +631,8 @@ def run_drill_a_graceful_sigterm(
         (w.get("rpc_addr") for w in info.get("workers", []) if w.get("worker_id") == target_id),
         None,
     )
+    if not target_rpc:
+        raise RuntimeError(f"Could not resolve rpc_addr for {target_id} in /api/v1/cluster: {info}")
     before_events = len(parse_json_events(cluster.coordinator.log_path))
 
     def worker_query(idx: int) -> dict[str, Any]:
@@ -644,8 +649,7 @@ def run_drill_a_graceful_sigterm(
         while time.monotonic() < wait_deadline:
             events = parse_json_events(cluster.coordinator.log_path)[before_events:]
             if any(
-                e.get("event") == "fragment_dispatch"
-                and (target_rpc is None or e.get("rpc_addr") == target_rpc)
+                e.get("event") == "fragment_dispatch" and e.get("rpc_addr") == target_rpc
                 for e in events
             ):
                 saw_inflight = True
@@ -726,6 +730,8 @@ def run_drill_b_mid_query_sigkill(
             (w.get("rpc_addr") for w in info.get("workers", []) if w.get("worker_id") == target_id),
             None,
         )
+        if not target_rpc:
+            raise RuntimeError(f"Could not resolve rpc_addr for {target_id} in /api/v1/cluster: {info}")
 
         # Launch a multi-wave concurrent workload in batch mode (enabling stage fragment replay)
         # so the kill strikes guaranteed in-flight fragments on target_worker.
@@ -743,8 +749,7 @@ def run_drill_b_mid_query_sigkill(
             while time.monotonic() < wait_deadline:
                 events = parse_json_events(cluster.coordinator.log_path)[before_events:]
                 if any(
-                    e.get("event") == "fragment_dispatch"
-                    and (target_rpc is None or e.get("rpc_addr") == target_rpc)
+                    e.get("event") == "fragment_dispatch" and e.get("rpc_addr") == target_rpc
                     for e in events
                 ):
                     killed_mid_flight = True
@@ -898,21 +903,22 @@ def run_drill_c_live_scale_out_and_undrain(
         if drain_res.returncode != 0:
             raise RuntimeError(f"`goose worker drain` failed: {drain_res.stderr}")
 
-        list_draining = json.loads(
-            cluster.run_cli(
-                [
-                    "worker",
-                    "list",
-                    "--no-config",
-                    "--connect",
-                    cluster.http_url,
-                    "--token",
-                    CLIENT_TOKEN,
-                    "--format",
-                    "json",
-                ]
-            ).stdout
+        list_draining_res = cluster.run_cli(
+            [
+                "worker",
+                "list",
+                "--no-config",
+                "--connect",
+                cluster.http_url,
+                "--token",
+                CLIENT_TOKEN,
+                "--format",
+                "json",
+            ]
         )
+        if list_draining_res.returncode != 0:
+            raise RuntimeError(f"`goose worker list` after drain failed: {list_draining_res.stderr}")
+        list_draining = json.loads(list_draining_res.stdout)
         draining_arr = list_draining if isinstance(list_draining, list) else list_draining.get("workers", [])
         w4_state_draining = next(
             (str(w.get("state", "")).lower() for w in draining_arr if w.get("worker_id") == "worker-4"),
@@ -936,21 +942,22 @@ def run_drill_c_live_scale_out_and_undrain(
         if undrain_res.returncode != 0:
             raise RuntimeError(f"`goose worker undrain` failed: {undrain_res.stderr}")
 
-        list_restored = json.loads(
-            cluster.run_cli(
-                [
-                    "worker",
-                    "list",
-                    "--no-config",
-                    "--connect",
-                    cluster.http_url,
-                    "--token",
-                    CLIENT_TOKEN,
-                    "--format",
-                    "json",
-                ]
-            ).stdout
+        list_restored_res = cluster.run_cli(
+            [
+                "worker",
+                "list",
+                "--no-config",
+                "--connect",
+                cluster.http_url,
+                "--token",
+                CLIENT_TOKEN,
+                "--format",
+                "json",
+            ]
         )
+        if list_restored_res.returncode != 0:
+            raise RuntimeError(f"`goose worker list` after undrain failed: {list_restored_res.stderr}")
+        list_restored = json.loads(list_restored_res.stdout)
         restored_arr = list_restored if isinstance(list_restored, list) else list_restored.get("workers", [])
         w4_state_restored = next(
             (str(w.get("state", "")).lower() for w in restored_arr if w.get("worker_id") == "worker-4"),
@@ -965,7 +972,11 @@ def run_drill_c_live_scale_out_and_undrain(
             raise RuntimeError("Drill C post-undrain query result mismatch")
         dispatched_final = workers_dispatched_for_job(cluster.coordinator.log_path, q_final["job_id"])
 
-        zero_restarts = coord_pid_before == coord_pid_after and coord_id_before == coord_id_after
+        zero_restarts = (
+            coord_pid_before == coord_pid_after
+            and bool(coord_id_before)
+            and coord_id_before == coord_id_after
+        )
         passed = (
             zero_restarts
             and cli_healthy_count == 4
@@ -1003,6 +1014,8 @@ def main() -> int:
     parser.add_argument("--out", default=None, help="Optional path to write JSON scorecard")
     parser.add_argument("--keep-artifacts", action="store_true", help="Keep temporary workdir after run")
     args = parser.parse_args()
+    if args.workers < 2:
+        parser.error("--workers must be >= 2")
 
     goose_bin = resolve_goose_binary(args.goose_bin)
     tmp_root = pathlib.Path(tempfile.mkdtemp(prefix="goose-leg3-"))
