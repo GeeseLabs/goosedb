@@ -397,8 +397,62 @@ impl Rewrite {
             *ctes = super::super::cte::topo_sort_ctes(out_ctes);
             return Ok(node);
         }
+        if let LogicalPlan::Join {
+            left,
+            right,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross | JoinType::Inner | JoinType::Left),
+            ..
+        } = &node
+            && right.any_expr(&mut |e| matches!(e, Expr::OuterColumn { .. }) || is_subquery(e))
+            && super::dependent::has_deep_binding(right, &left.schema_ref())
+        {
+            node = self.bind_deep_lateral(node)?;
+        }
         node = map_plan_children(node, |child| Ok(Transformed::yes(self.plan(child)?)))?.data;
         self.plan_node(node)
+    }
+
+    // A query nested in a lateral input reads the left row from more than one scope away.
+    // Bind those references before lowering the nested query, which sees only its own parent.
+    #[stacksafe::stacksafe]
+    fn bind_deep_lateral(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
+        let LogicalPlan::Join {
+            left,
+            right,
+            kind,
+            condition,
+            schema,
+        } = &mut node
+        else {
+            return Err(IrError::invalid_plan("Expected lateral join"));
+        };
+        let original = schema.clone();
+        **left = self.plan(left.take())?;
+        self.share_outer(left);
+        let left_schema = left.schema();
+        let Pulled {
+            plan, predicates, ..
+        } = super::dependent::DependentJoin::new((**left).clone(), right, self)?
+            .eliminate(right.take(), self)?;
+        **right = plan;
+        let mut conditions = predicates
+            .into_iter()
+            .map(|p| bind_outer_in(p, Some(&left_schema)))
+            .collect::<Result<Vec<_>, _>>()?;
+        conditions.extend(condition.take());
+        *condition = combine_conjunction(conditions);
+        let mut join_type = kind.schema_join_type();
+        if join_type == JoinType::Cross {
+            join_type = JoinType::Inner;
+        }
+        *kind = goose_ir::JoinKind::Regular(join_type);
+        *schema = Schema::new(join_type.output_columns(
+            left_schema.fields,
+            right.schema().fields,
+            |f| f.nullable = true,
+        ));
+        self.changed = true;
+        Ok(restore(node, original))
     }
 
     fn plan_node(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
@@ -408,7 +462,12 @@ impl Rewrite {
             LogicalPlan::Join {
                 kind:
                     goose_ir::JoinKind::Regular(
-                        JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full,
+                        JoinType::Inner
+                        | JoinType::Left
+                        | JoinType::Right
+                        | JoinType::Full
+                        | JoinType::LeftSemi
+                        | JoinType::LeftAnti,
                     ),
                 condition,
                 ..

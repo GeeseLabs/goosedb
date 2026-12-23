@@ -46,47 +46,139 @@ pub struct DependentJoin {
     bindings: Vec<(Expr, Field)>,
 }
 
-// Normalize each reference to the boundary being eliminated. Other query levels
-// retain their own bindings, even when two levels use the same column name.
+// Position of an expression relative to the boundary being eliminated: the scopes crossed on
+// the way to it, and how many of those are the right input of a lateral join. A reference in a
+// lateral input can count its own edge or, once an enclosing scope is lowered, omit it.
+#[derive(Clone, Copy, Default)]
+struct Scope {
+    crossed: usize,
+    lateral: usize,
+}
+
+impl Scope {
+    fn subquery(self) -> Self {
+        Self {
+            crossed: self.crossed + 1,
+            ..self
+        }
+    }
+
+    fn lateral(self) -> Self {
+        Self {
+            crossed: self.crossed + 1,
+            lateral: self.lateral + 1,
+        }
+    }
+
+    fn reaches_boundary(self, depth: usize) -> bool {
+        (self.crossed + 1 - self.lateral..=self.crossed + 1).contains(&depth)
+    }
+}
+
+// Visit every reference that can reach the boundary being eliminated, with its recorded depth.
+// Other query levels retain their own bindings, even when two levels use the same column name.
 #[stacksafe::stacksafe]
-fn collect_bindings(plan: &LogicalPlan, level: usize, out: &mut Vec<Expr>) {
-    plan.any_expr(&mut |expr| {
+fn visit_references(plan: &LogicalPlan, scope: Scope, visit: &mut dyn FnMut(&Expr, usize)) {
+    plan.any_direct_expr(&mut |expr| {
         match expr {
-            Expr::OuterColumn { depth, .. } if *depth == level => {
-                let mut key = expr.clone();
-                if let Expr::OuterColumn { depth, .. } = &mut key {
-                    *depth = 1;
-                }
-                if !out.iter().any(|e| same_physical_expr(e, &key)) {
-                    out.push(key);
-                }
+            Expr::OuterColumn { depth, .. } if scope.reaches_boundary(*depth) => {
+                visit(expr, *depth);
             }
             Expr::ScalarSubquery(q)
             | Expr::Exists { subquery: q, .. }
-            | Expr::InSubquery { subquery: q, .. } => collect_bindings(q, level + 1, out),
+            | Expr::InSubquery { subquery: q, .. } => {
+                visit_references(q, scope.subquery(), visit);
+            }
             _ => {}
         }
         false
     });
+    if let LogicalPlan::Join { left, right, .. } = plan
+        && super::refers_to_left(right, left)
+    {
+        visit_references(left, scope, visit);
+        visit_references(right, scope.lateral(), visit);
+        return;
+    }
+    for child in plan.children() {
+        visit_references(child, scope, visit);
+    }
 }
 
+// Normalize each reference to a direct child of the boundary.
+fn collect_bindings(plan: &LogicalPlan) -> Vec<Expr> {
+    let mut out: Vec<Expr> = Vec::new();
+    visit_references(plan, Scope::default(), &mut |expr, _| {
+        let mut key = expr.clone();
+        if let Expr::OuterColumn { depth, .. } = &mut key {
+            *depth = 1;
+        }
+        if !out.iter().any(|e| same_physical_expr(e, &key)) {
+            out.push(key);
+        }
+    });
+    out
+}
+
+/// Whether `plan` reads `source` from a nested query or lateral input, which predicate lifting
+/// cannot reach, or from the probe of an `IN` predicate.
 pub(super) fn has_deep_binding(plan: &LogicalPlan, source: &Schema) -> bool {
-    plan.any_expr(&mut |expr| match expr {
-        Expr::InSubquery { expr: probe, .. } if super::has_outer(probe) => {
-            probe.any_expr(&mut |e| {
-                matches!(e, Expr::OuterColumn { id, qualifier, name, depth: 1, .. }
-                if source.resolve_column(*id, qualifier.as_deref(), name).is_some())
-            })
-        }
-        Expr::ScalarSubquery(q)
-        | Expr::Exists { subquery: q, .. }
-        | Expr::InSubquery { subquery: q, .. } => {
-            let mut refs = std::collections::HashSet::new();
-            q.outer_reference_ids_in(2, source, &mut refs);
-            refs.iter().any(|&id| source.index_of_id(id).is_some())
-        }
-        _ => false,
+    let binds = |e: &Expr| {
+        matches!(e, Expr::OuterColumn { id, qualifier, name, .. }
+            if source.resolve_column(*id, qualifier.as_deref(), name).is_some())
+    };
+    let mut deep = false;
+    visit_references(plan, Scope::default(), &mut |expr, depth| {
+        deep |= depth > 1 && binds(expr);
+    });
+    deep || plan.any_expr(&mut |expr| {
+        matches!(expr, Expr::InSubquery { expr: probe, .. } if probe.any_expr(&mut |e| {
+            matches!(e, Expr::OuterColumn { depth: 1, .. }) && binds(e)
+        }))
     })
+}
+
+// A correlated global aggregate has a row for every binding, including those without input.
+// Predicate lifting supplies that row only above the join to the outer query, so an operator
+// that reads it any earlier needs the binding domain.
+fn yields_row_per_binding(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Aggregate {
+            group_exprs,
+            grouping_sets,
+            ..
+        } => group_exprs.is_empty() && grouping_sets.is_empty() && has_parent_reference(plan),
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::WithCtes { body: input, .. } => yields_row_per_binding(input),
+        _ => false,
+    }
+}
+
+// Lifting a predicate out of a join is sound only where every joined row survives, or where
+// it reads just the preserved input of a semi, anti, mark or single join.
+fn join_requires_domain(plan: &LogicalPlan) -> bool {
+    let LogicalPlan::Join {
+        left, right, kind, ..
+    } = plan
+    else {
+        return false;
+    };
+    match kind.non_asof_join_type() {
+        Some(JoinType::Inner | JoinType::Cross) => {
+            yields_row_per_binding(left) || yields_row_per_binding(right)
+        }
+        Some(JoinType::Left | JoinType::Right | JoinType::Full | JoinType::RightSemi) | None => {
+            has_parent_reference(plan)
+        }
+        Some(_) => {
+            yields_row_per_binding(left)
+                || has_parent_reference(right)
+                || plan.any_direct_expr(&mut super::has_outer)
+        }
+    }
 }
 
 impl DependentJoin {
@@ -96,11 +188,11 @@ impl DependentJoin {
         if let LogicalPlan::Aggregate {
             group_exprs,
             aggr_exprs,
-            default_groups,
+            grouping_sets,
             ..
         } = plan
             && (group_exprs.iter().chain(aggr_exprs).any(super::has_outer)
-                || (!default_groups.is_empty() && has_parent_reference(plan)))
+                || (!grouping_sets.is_empty() && has_parent_reference(plan)))
         {
             return true;
         }
@@ -111,17 +203,14 @@ impl DependentJoin {
         if matches!(plan, LogicalPlan::Project {exprs,..} if exprs.iter().any(super::has_outer)) {
             return true;
         }
+        if matches!(plan, LogicalPlan::Filter { input, predicate } if super::has_outer(predicate) && yields_row_per_binding(input))
+            || join_requires_domain(plan)
+        {
+            return true;
+        }
         if (matches!(
             plan,
-            LogicalPlan::Union { .. }
-                | LogicalPlan::Window { .. }
-                | LogicalPlan::Unnest { .. }
-                | LogicalPlan::Join {
-                    kind: goose_ir::JoinKind::Regular(
-                        JoinType::Left | JoinType::Full | JoinType::Right
-                    ),
-                    ..
-                }
+            LogicalPlan::Union { .. } | LogicalPlan::Window { .. } | LogicalPlan::Unnest { .. }
         ) || (aggregate && above_aggregate))
             && has_parent_reference(plan)
         {
@@ -138,11 +227,9 @@ impl DependentJoin {
         rewrite: &mut Rewrite,
     ) -> Result<Self, IrError> {
         let outer_schema = source.schema();
-        let mut refs = Vec::new();
-        collect_bindings(inner, 1, &mut refs);
         let mut exprs = Vec::new();
         let mut bindings = Vec::new();
-        for reference in refs {
+        for reference in collect_bindings(inner) {
             let Expr::OuterColumn {
                 id,
                 qualifier,
@@ -202,9 +289,9 @@ impl DependentJoin {
     }
 
     #[stacksafe::stacksafe]
-    fn rebind(&self, expr: Expr, level: usize) -> Result<Transformed<Expr>, IrError> {
+    fn rebind(&self, expr: Expr, scope: Scope) -> Result<Transformed<Expr>, IrError> {
         transform_expr_up(expr, &mut |mut node| match &mut node {
-            Expr::OuterColumn { depth, .. } if *depth == level => {
+            Expr::OuterColumn { depth, .. } if scope.reaches_boundary(*depth) => {
                 let original_depth = *depth;
                 *depth = 1;
                 let Some(field) = self
@@ -217,7 +304,7 @@ impl DependentJoin {
                     }
                     return Ok(Transformed::no(node));
                 };
-                if level == 1 {
+                if scope.crossed == 0 {
                     return Ok(Transformed::yes(col_ref(field)));
                 }
                 Ok(Transformed::yes(Expr::OuterColumn {
@@ -226,33 +313,58 @@ impl DependentJoin {
                     name: field.name.clone(),
                     data_type: field.data_type.clone(),
                     nullable: field.nullable,
-                    depth: level - 1,
+                    depth: scope.crossed,
                 }))
             }
             Expr::ScalarSubquery(q)
             | Expr::Exists { subquery: q, .. }
             | Expr::InSubquery { subquery: q, .. } => {
-                **q = goose_ir::transform_plan_up(q.take(), &mut |plan| {
-                    transform_plan_exprs(plan, &mut |e| self.rebind(e, level + 1))
-                })?
-                .data;
+                **q = self.rebind_plan(q.take(), scope.subquery())?;
                 Ok(Transformed::yes(node))
             }
             _ => Ok(Transformed::no(node)),
         })
     }
 
+    #[stacksafe::stacksafe]
+    fn rebind_plan(&self, mut plan: LogicalPlan, scope: Scope) -> Result<LogicalPlan, IrError> {
+        if let LogicalPlan::Join { left, right, .. } = &mut plan
+            && super::refers_to_left(right, left)
+        {
+            **left = self.rebind_plan(left.take(), scope)?;
+            **right = self.rebind_plan(right.take(), scope.lateral())?;
+        } else {
+            plan = goose_ir::map_plan_children(plan, |child| {
+                self.rebind_plan(child, scope).map(Transformed::yes)
+            })?
+            .data;
+        }
+        Ok(transform_plan_exprs(plan, &mut |e| self.rebind(e, scope))?.data)
+    }
+
+    fn correlates(&self, plan: &LogicalPlan) -> bool {
+        collect_bindings(plan).iter().any(|r| {
+            self.bindings
+                .iter()
+                .any(|(binding, _)| same_physical_expr(binding, r))
+        })
+    }
+
+    // Number the bindings when an operator accepts only plain equality keys. The number
+    // identifies a binding with NULL components, which `=` on the components would drop.
+    fn numbered(&self, rewrite: &mut Rewrite) -> Result<(Self, Field), IrError> {
+        let mut domain = self.domain.clone();
+        let number = rewrite.identify_join_rows(&mut domain)?;
+        let mut bindings = self.bindings.clone();
+        bindings.push((col_ref(&number), number.clone()));
+        Ok((Self { domain, bindings }, number))
+    }
+
     // Each operator returns its original visible columns, followed by the binding tuple.
     #[stacksafe::stacksafe]
     fn push(&self, plan: LogicalPlan, rewrite: &mut Rewrite) -> Result<LogicalPlan, IrError> {
         let original = plan.schema();
-        let mut references = Vec::new();
-        collect_bindings(&plan, 1, &mut references);
-        if !references.iter().any(|r| {
-            self.bindings
-                .iter()
-                .any(|(binding, _)| same_physical_expr(binding, r))
-        }) {
+        if !self.correlates(&plan) {
             return Ok(LogicalPlan::Join {
                 left: Box::new(plan),
                 right: Box::new(self.domain.clone()),
@@ -261,7 +373,9 @@ impl DependentJoin {
                 schema: self.extended(original),
             });
         }
-        let mut plan = transform_plan_exprs(plan, &mut |expr| self.rebind(expr, 1))?.data;
+        let reads_binding = plan.any_direct_expr(&mut super::has_outer);
+        let mut plan =
+            transform_plan_exprs(plan, &mut |expr| self.rebind(expr, Scope::default()))?.data;
         match &mut plan {
             LogicalPlan::Filter { input, .. } | LogicalPlan::Sort { input, .. } => {
                 **input = self.push(input.take(), rewrite)?;
@@ -294,7 +408,7 @@ impl DependentJoin {
                 }
                 let (source, order) = if let LogicalPlan::Sort { input, exprs } = input.as_mut() {
                     for key in exprs.iter_mut() {
-                        key.expr = self.rebind(key.expr.take(), 1)?.data;
+                        key.expr = self.rebind(key.expr.take(), Scope::default())?.data;
                     }
                     (input.take(), std::mem::take(exprs))
                 } else {
@@ -330,11 +444,51 @@ impl DependentJoin {
                 kind,
                 condition,
                 schema,
-            } if !kind.is_asof() => {
+            } => {
                 let join_type = kind.schema_join_type();
+                // An uncorrelated input is the same for every binding. Carry the bindings on
+                // the other input alone unless this input has unmatched rows to pad per binding.
+                let bound_input = if super::refers_to_left(right, left) {
+                    // A lateral input reads the bindings from the left row it is evaluated for.
+                    **right = self.rebind_plan(right.take(), Scope::default().lateral())?;
+                    Some(&mut *left)
+                } else if reads_binding {
+                    None
+                } else if !self.correlates(right)
+                    && !matches!(
+                        join_type,
+                        JoinType::Right | JoinType::Full | JoinType::RightSemi
+                    )
+                {
+                    Some(&mut *left)
+                } else if !self.correlates(left)
+                    && matches!(kind.as_regular(), Some(JoinType::Inner | JoinType::Cross))
+                {
+                    Some(&mut *right)
+                } else {
+                    None
+                };
+                if let Some(input) = bound_input {
+                    **input = self.push(input.take(), rewrite)?;
+                    let mut fields = join_type.output_columns(
+                        left.schema().fields,
+                        right.schema().fields,
+                        |f| f.nullable = true,
+                    );
+                    if join_type.appends_subquery_value() {
+                        fields.extend(original.fields.last().cloned());
+                    }
+                    *schema = Schema::new(fields);
+                    return Ok(super::restore(plan, self.extended(original)));
+                }
                 let right_visible = right.schema();
-                let expanded_left = self.push(left.take(), rewrite)?;
-                let expanded_right = self.push(right.take(), rewrite)?;
+                let numbered = kind.is_asof().then(|| self.numbered(rewrite)).transpose()?;
+                let (domain, number) = match &numbered {
+                    Some((domain, number)) => (domain, Some(number)),
+                    None => (self, None),
+                };
+                let expanded_left = domain.push(left.take(), rewrite)?;
+                let expanded_right = domain.push(right.take(), rewrite)?;
                 // Each side owns a separate copy of the binding fields. In a FULL join,
                 // an independent right row may be matched for one binding and padded for another.
                 let mut right_fields = right_visible.fields;
@@ -344,24 +498,37 @@ impl DependentJoin {
                 // evaluates on pairs that belong to the same binding.
                 let mut conditions = Vec::new();
                 let mut output: Vec<_> = original.fields.iter().map(col_ref).collect();
-                for left_key in self.fields() {
+                for left_key in domain.fields() {
                     let mut right_key = left_key.clone().with_id(next_column_id());
                     right_key.name = rewrite.fresh();
                     let l = col_ref(&left_key);
                     let r = col_ref(&right_key);
                     right_exprs.push(l.clone());
                     aliases.insert(left_key.column_id(), r.clone());
-                    conditions.push(binary(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()));
+                    right_fields.push(right_key);
+                    if let Some(number) = number {
+                        if left_key.id == number.id {
+                            conditions.push(l.eq(r));
+                            continue;
+                        }
+                    } else {
+                        conditions.push(binary(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()));
+                    }
                     output.push(match join_type {
                         JoinType::Full => conditional(is_null(l.clone()), r, l),
-                        JoinType::Right => r,
+                        JoinType::Right | JoinType::RightSemi => r,
                         _ => l,
                     });
-                    right_fields.push(right_key);
                 }
                 conditions.extend(condition.take());
-                if let goose_ir::JoinKind::MarkIn(spec) = kind {
-                    spec.right_expr = substitute_by_id(spec.right_expr.take(), &aliases);
+                match kind {
+                    goose_ir::JoinKind::MarkIn(spec) => {
+                        spec.right_expr = substitute_by_id(spec.right_expr.take(), &aliases);
+                    }
+                    goose_ir::JoinKind::Asof(spec) => {
+                        spec.right_time = substitute_by_id(spec.right_time.take(), &aliases);
+                    }
+                    goose_ir::JoinKind::Regular(_) => {}
                 }
                 let right_schema = Schema::new(right_fields);
                 **right = LogicalPlan::Project {

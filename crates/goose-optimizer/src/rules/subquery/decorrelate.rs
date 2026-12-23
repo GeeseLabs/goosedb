@@ -45,6 +45,14 @@ use super::split_correlation_predicates_in;
 use crate::rules::bindings::wrap_filter;
 use crate::rules::predicate_pushdown::factor_common_conjuncts;
 
+// `DependentJoin::required` routes these shapes to the binding domain before any predicate is
+// lifted, so meeting one here means the two passes disagree about the plan.
+fn unrouted(shape: &str) -> IrError {
+    IrError::invalid_plan(format!(
+        "Predicate lifting reached {shape} without a binding domain"
+    ))
+}
+
 fn take_lateral_projection(plan: &mut LogicalPlan) -> Option<(LogicalPlan, Vec<Expr>)> {
     match plan {
         LogicalPlan::Project { input, exprs, .. } if exprs.iter().any(has_outer) => {
@@ -311,9 +319,7 @@ impl Rewrite {
                 schema,
             } => {
                 if !grouping_sets.is_empty() {
-                    return Err(IrError::invalid_sql(
-                        "Unsupported correlated aggregation with grouping sets",
-                    ));
+                    return Err(unrouted("correlated grouping sets"));
                 }
                 if aggr_exprs.is_empty() && default_groups.is_empty() && !group_exprs.is_empty() {
                     let visible = input.schema();
@@ -423,9 +429,7 @@ impl Rewrite {
                 Ok(pulled)
             }
             LogicalPlan::CteRef { .. } => Ok(Pulled::plain(node)),
-            _ => Err(IrError::invalid_sql(
-                "Unsupported correlation across this relational operator",
-            )),
+            _ => Err(unrouted("a correlated operator that is not liftable")),
         }
     }
 
@@ -495,9 +499,7 @@ impl Rewrite {
             })
             .collect::<Result<Vec<_>, _>>()?;
         if order_by.iter().any(|ord| has_outer(&ord.expr)) {
-            return Err(IrError::invalid_sql(
-                "Outer references in a correlated LIMIT sort key are unsupported",
-            ));
+            return Err(unrouted("an outer reference in a LIMIT sort key"));
         }
         pulled.plan = self.rank_limit(pulled.plan, partition_by, order_by, skip, fetch)?;
         Ok(pulled)
@@ -566,9 +568,7 @@ impl Rewrite {
         let (lift, mut keep): (Vec<_>, Vec<_>) =
             split_conjunction(factored).into_iter().partition(has_outer);
         if child.empty.is_some() && !lift.is_empty() {
-            return Err(IrError::invalid_sql(
-                "Unsupported correlated predicate above scalar aggregate",
-            ));
+            return Err(unrouted("a correlated predicate above a scalar aggregate"));
         }
         child.predicates.extend(lift);
         // A scalar aggregate has already restricted its input. Joining again
@@ -598,9 +598,7 @@ impl Rewrite {
         schema: &mut Schema,
     ) -> Result<Pulled, IrError> {
         if exprs.iter().any(has_outer) {
-            return Err(IrError::invalid_sql(
-                "Unsupported outer reference in a subquery projection",
-            ));
+            return Err(unrouted("an outer reference in a projection"));
         }
         let mut exprs = std::mem::take(exprs);
         let mut child = self.pull(input.take(), Some(exprs.iter().collect()))?;
@@ -673,9 +671,7 @@ impl Rewrite {
             || child.empty.is_some()
             || group_exprs.iter().chain(aggr_exprs.iter()).any(has_outer)
         {
-            return Err(IrError::invalid_sql(
-                "Unsupported nested correlated aggregation",
-            ));
+            return Err(unrouted("a nested correlated aggregate"));
         }
         let mut group_exprs = std::mem::take(group_exprs);
         let aggr_exprs = std::mem::take(aggr_exprs);
@@ -815,9 +811,7 @@ impl Rewrite {
         let mut l = self.pull(left.take(), left_outputs.clone())?;
         let mut r = self.pull(right.take(), right_outputs.clone())?;
         if l.empty.is_some() || r.empty.is_some() {
-            return Err(IrError::invalid_sql(
-                "Unsupported correlation through joined global aggregates",
-            ));
+            return Err(unrouted("a joined correlated scalar aggregate"));
         }
         let left_schema = l.plan.schema();
         let right_schema = r.plan.schema();
@@ -909,15 +903,13 @@ impl Rewrite {
                 .as_mark_in()
                 .is_some_and(|spec| has_outer(&spec.left_expr) || has_outer(&spec.right_expr))
         {
-            return Err(IrError::invalid_sql(
-                "Unsupported correlation on the build side of a preserving join",
-            ));
+            return Err(unrouted("a correlated build side of a preserving join"));
         }
         let old_left = left.schema().len();
         let mut child = self.pull(left.take(), None)?;
         if child.empty.is_some() {
-            return Err(IrError::invalid_sql(
-                "Unsupported joined correlated global aggregate",
+            return Err(unrouted(
+                "a scalar aggregate on the probe side of a preserving join",
             ));
         }
         let mut fields = child.plan.schema().fields;

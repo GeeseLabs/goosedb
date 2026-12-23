@@ -38,6 +38,7 @@ use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::TraceOptions;
 use goose_optimizer::VerifyStatus;
+use goose_optimizer::rules::SubqueryDecorrelation;
 use goose_optimizer::trace::display_tree_with_facts;
 
 fn bound_scan(table: &str, cols: &[(u32, &str, DataType, bool)]) -> LogicalPlan {
@@ -2202,5 +2203,87 @@ fn negative_guard_disjoint_integer_intervals_stay_unmerged() {
     insta::assert_snapshot!(
         "negative_guard_disjoint_integer_intervals_stay_unmerged",
         rendered
+    );
+}
+
+/// `SELECT (SELECT COUNT(*) FROM b WHERE b.k = o.k HAVING COUNT(*) > <limit>) FROM o`
+fn scalar_count_with_having(limit: Expr) -> LogicalPlan {
+    let outer = bound_scan(
+        "o",
+        &[
+            (1, "k", DataType::Int64, true),
+            (2, "v", DataType::Int64, true),
+        ],
+    );
+    let inner = bound_scan("b", &[(3, "k", DataType::Int64, true)]);
+    let count = Field::new("n", DataType::Int64, false).with_id(ColumnId(4));
+    let matching = col_ref(inner.schema().field(0)).eq(outer_ref(1, "k"));
+    let subquery = LogicalPlan::Filter {
+        predicate: col_ref(&count).gt(limit),
+        input: Box::new(LogicalPlan::Aggregate {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(inner),
+                predicate: matching,
+            }),
+            group_exprs: vec![],
+            grouping_sets: vec![],
+            aggr_exprs: vec![goose_ir::count_star()],
+            default_groups: vec![],
+            schema: Schema::new(vec![count]),
+        }),
+    };
+    LogicalPlan::Project {
+        input: Box::new(outer),
+        exprs: vec![Expr::ScalarSubquery(Box::new(subquery))],
+        schema: Schema::new(vec![
+            Field::new("n", DataType::Int64, true).with_id(ColumnId(5)),
+        ]),
+    }
+}
+
+fn outer_ref(id: u32, name: &str) -> Expr {
+    Expr::OuterColumn {
+        id: ColumnId(id),
+        qualifier: None,
+        name: name.into(),
+        data_type: DataType::Int64,
+        nullable: true,
+        depth: 1,
+    }
+}
+
+#[test]
+fn positive_outer_having_restores_empty_groups_over_binding_domain() {
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::with_rules(vec![Box::new(SubqueryDecorrelation)], 1)
+        .optimize_with_trace_options(scalar_count_with_having(outer_ref(2, "v")), None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    insta::assert_snapshot!(
+        "positive_outer_having_restores_empty_groups_over_binding_domain",
+        result.render_trace(&options)
+    );
+}
+
+// A HAVING clause that reads only the group keeps the direct equijoin and its empty-group
+// defaults. It must not pay for a shared outer input or a binding domain.
+#[test]
+fn negative_guard_local_having_skips_binding_domain() {
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_why_not("SubqueryDecorrelation");
+    let result = Optimizer::with_rules(vec![Box::new(SubqueryDecorrelation)], 1)
+        .optimize_with_trace_options(scalar_count_with_having(lit(1i64)), None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let tree = result.plan.display_tree();
+    assert!(
+        !tree.contains("CteRef"),
+        "unexpected binding domain:\n{tree}"
+    );
+    insta::assert_snapshot!(
+        "negative_guard_local_having_skips_binding_domain",
+        result.render_trace(&options)
     );
 }

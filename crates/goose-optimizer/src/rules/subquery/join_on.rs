@@ -34,7 +34,7 @@ use super::restore;
 use crate::rules::bindings::wrap_filter;
 
 impl Rewrite {
-    fn identify_join_rows(&mut self, plan: &mut LogicalPlan) -> Result<Field, IrError> {
+    pub(super) fn identify_join_rows(&mut self, plan: &mut LogicalPlan) -> Result<Field, IrError> {
         let field = Field::new(self.fresh(), DataType::Int64, false).with_id(next_column_id());
         let mut schema = plan.schema();
         schema.fields.push(field.clone());
@@ -57,6 +57,29 @@ impl Rewrite {
         Ok(field)
     }
 
+    // Keep (LeftSemi) or reject (LeftAnti) the numbered rows that appear in the joined pairs.
+    fn match_joined_rows(
+        &mut self,
+        side: LogicalPlan,
+        pairs: LogicalPlan,
+        id: &Field,
+        join_type: JoinType,
+    ) -> LogicalPlan {
+        let alias = Field::new(self.fresh(), DataType::Int64, false).with_id(next_column_id());
+        let seen = LogicalPlan::Project {
+            input: Box::new(pairs),
+            exprs: vec![col_ref(id)],
+            schema: Schema::new(vec![alias.clone()]),
+        };
+        LogicalPlan::Join {
+            schema: side.schema(),
+            left: Box::new(side),
+            right: Box::new(seen),
+            condition: Some(col_ref(id).eq(col_ref(&alias))),
+            kind: goose_ir::JoinKind::Regular(join_type),
+        }
+    }
+
     pub(super) fn lift_join_on(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
         let LogicalPlan::Join {
             left,
@@ -68,7 +91,8 @@ impl Rewrite {
         else {
             unreachable!()
         };
-        let left_id = matches!(join_type, JoinType::Left | JoinType::Full)
+        let filters_left = matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti);
+        let left_id = (filters_left || matches!(join_type, JoinType::Left | JoinType::Full))
             .then(|| self.identify_join_rows(left))
             .transpose()?;
         let right_id = matches!(join_type, JoinType::Right | JoinType::Full)
@@ -98,24 +122,17 @@ impl Rewrite {
         if left_id.is_none() && right_id.is_none() {
             return Ok(restore(pairs, schema.clone()));
         }
+        if filters_left && let Some(id) = left_id {
+            let kept = self.match_joined_rows(left.take(), pairs, &id, *join_type);
+            return Ok(restore(kept, schema.clone()));
+        }
         self.share_outer(&mut pairs);
         let mut branches = vec![restore(pairs.clone(), schema.clone())];
         for (side, id) in [(left, left_id), (right, right_id)] {
             let Some(id) = id else { continue };
-            let alias = Field::new(self.fresh(), DataType::Int64, false).with_id(next_column_id());
-            let seen = LogicalPlan::Project {
-                input: Box::new(pairs.clone()),
-                exprs: vec![col_ref(&id)],
-                schema: Schema::new(vec![alias.clone()]),
-            };
             let retained = side.schema();
-            let unmatched = LogicalPlan::Join {
-                left: Box::new(side.take()),
-                right: Box::new(seen),
-                condition: Some(col_ref(&id).eq(col_ref(&alias))),
-                kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
-                schema: retained.clone(),
-            };
+            let unmatched =
+                self.match_joined_rows(side.take(), pairs.clone(), &id, JoinType::LeftAnti);
             let exprs = schema
                 .fields
                 .iter()

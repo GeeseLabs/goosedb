@@ -1,0 +1,40 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Project: [scalar(Filter: (n > 1)
+└─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS n]]
+   └─ Filter: (k = outer[1].k)
+      └─ TableScan: b projection=[*]) AS n]
+│ facts: fallible
+└─ TableScan: o projection=[*]
+
+== Optimization Passes ==
+[main iter 0] SubqueryDecorrelation (APPLIED) [verify: ok]
+Project: [CASE WHEN CASE WHEN (__subquery_3 IS NULL) THEN (0 > 1) ELSE (__subquery_1 > 1) END THEN CASE WHEN (__subquery_3 IS NULL) THEN 0 ELSE __subquery_1 END ELSE NULL END AS n]
+│ facts: fallible
+└─ Join (Left): on=[k = __subquery_2]
+   │ facts: fallible, bounds={__subquery_3: [true, true] | NULL}
+   ├─ TableScan: o projection=[*]
+   └─ Project: [__subquery_1, __subquery_2, true AS __subquery_3]
+      │ facts: unique=[(__subquery_2)], const={__subquery_3=true}, not_null=[__subquery_1, __subquery_3]
+      └─ Project: [n AS __subquery_1, __subquery_0 AS __subquery_2]
+         │ facts: unique=[(__subquery_2)], not_null=[__subquery_1]
+         └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[COUNT(*) AS n]]
+            │ facts: unique=[(__subquery_0)], not_null=[n]
+            └─ TableScan: b projection=[*]
+
+== Final Logical Plan == [verify: ok]
+Project: [CASE WHEN CASE WHEN (__subquery_3 IS NULL) THEN (0 > 1) ELSE (__subquery_1 > 1) END THEN CASE WHEN (__subquery_3 IS NULL) THEN 0 ELSE __subquery_1 END ELSE NULL END AS n]
+│ facts: fallible
+└─ Join (Left): on=[k = __subquery_2]
+   │ facts: fallible, bounds={__subquery_3: [true, true] | NULL}
+   ├─ TableScan: o projection=[*]
+   └─ Project: [__subquery_1, __subquery_2, true AS __subquery_3]
+      │ facts: unique=[(__subquery_2)], const={__subquery_3=true}, not_null=[__subquery_1, __subquery_3]
+      └─ Project: [n AS __subquery_1, __subquery_0 AS __subquery_2]
+         │ facts: unique=[(__subquery_2)], not_null=[__subquery_1]
+         └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[COUNT(*) AS n]]
+            │ facts: unique=[(__subquery_0)], not_null=[n]
+            └─ TableScan: b projection=[*]
