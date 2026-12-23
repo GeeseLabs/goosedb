@@ -198,7 +198,7 @@ Administrators can edit a writable workspace through `/api/v1/workspace`. Send t
 | `--drain-timeout <DURATION>` | `--drain-timeout-secs` / `GOOSE_DRAIN_TIMEOUT` | `[server].drain_timeout` | `25s` | Grace window for in-flight jobs on `SIGTERM`. |
 | `--idle-exit <DURATION>` | `GOOSE_IDLE_EXIT` (`GOOSE_IDLE_EXIT_SECS` alias) | `[server].idle_exit` | none | Exit cleanly after being idle with zero active jobs for this duration. |
 | `--max-local-scan <SIZE>` | `GOOSE_MAX_LOCAL_SCAN` | `[pool].max_local_scan` | Unset | Require a remote worker lease when the estimated scan exceeds this size. |
-| `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` | Estimated scan bytes above which queries fan out across healthy workers. |
+| `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` | Estimated scan bytes above which queries fan out across healthy workers. The estimate discounts row groups that joins with small build sides prune, and semi joins that stop early. |
 
 `goose serve` also accepts `--config` (`GOOSE_SERVER_CONFIG`), `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-*`.
 

@@ -57,7 +57,7 @@ fn capacity_bounds_and_retry_guardrails() {
         None
     );
 }
-fn register(c: &ClusterState, id: &str, addr: &str) {
+pub(super) fn register(c: &ClusterState, id: &str, addr: &str) {
     let w = c
         .start_worker_registration_for_test(
             id.into(),

@@ -429,7 +429,8 @@ impl ControlPlane {
             goose_io::execution_log::event("pool_demand", || {
                 serde_json::json!({
                     "job_id":job_id,"needed_workers":need,"needed_workers_source":"static_pool_estimate",
-                    "estimated_scan_bytes":bytes,"estimated_memory_bytes":demand.estimated_memory_bytes
+                    "estimated_scan_bytes":bytes,"routed_scan_bytes":demand.scan_bytes(),
+                    "estimated_memory_bytes":demand.estimated_memory_bytes
                 })
             });
             if need == 0 {
@@ -437,7 +438,7 @@ impl ControlPlane {
                     ExecutionDispatch::FixedWorkers {
                         addrs: &[],
                         oom_retry: false,
-                        reason: if bytes < pool.cfg.scale_out_threshold_bytes {
+                        reason: if demand.scan_bytes() < pool.cfg.scale_out_threshold_bytes {
                             "below_threshold"
                         } else {
                             "local_only"

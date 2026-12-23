@@ -822,6 +822,10 @@ impl TableSource for BloomFilteredTableSource {
         self.inner.estimated_scan_input_bytes(projection, filters)
     }
 
+    fn estimated_key_spread(&self, column: &str, filters: &[Expr]) -> Option<f64> {
+        self.inner.estimated_key_spread(column, filters)
+    }
+
     fn replayable_integer_bounds(&self, morsel: &IoMorsel, output: usize) -> Option<(i64, i64)> {
         self.inner.replayable_integer_bounds(morsel, output)
     }
