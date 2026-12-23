@@ -257,6 +257,7 @@ pub enum IcebergCatalogKind {
     #[default]
     Directory,
     S3Cas,
+    Rest,
 }
 
 /// Publication authority and immutable base selected by the SQL catalog at bind time.
@@ -266,8 +267,8 @@ pub struct IcebergCatalogWrite {
     pub warehouse: String,
     pub namespace: Vec<String>,
     pub name: String,
-    /// Current commit ID (or object ETag for S3-CAS) and metadata file. An absent base creates a
-    /// new table.
+    /// Current commit ID (object ETag for S3-CAS, table UUID for REST) and metadata file. An
+    /// absent base creates a new table.
     pub base: Option<(String, String)>,
 }
 

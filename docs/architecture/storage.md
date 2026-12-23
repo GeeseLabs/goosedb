@@ -45,6 +45,12 @@ Named CREATE and CREATE TABLE AS write a unique metadata file before publishing 
 
 On local disk a writer locks a companion file for the object, compares its SHA-256 tag and publishes the new file by atomic rename. On S3 it uses a conditional request with the object's ETag. Reads follow the pointer, independent of any standalone version hint. A legacy local table with only `<namespace>/<table>/metadata/v*.metadata.json` is available for reads. Run `REGISTER TABLE` before writing to it.
 
+### Iceberg REST catalogs
+
+A writer of a REST table stores data files, manifests and the manifest list under the table location, then sends one table commit. The catalog writes the metadata file. `RestCommit` derives the metadata updates of a commit from the difference between the metadata it loaded and the metadata it publishes. The commit requires the table UUID, the current schema, partition spec and sort order, and every snapshot reference to be those of the loaded revision, or requires that the table does not exist.
+
+When the catalog reports a conflict, an append reloads the table and rebuilds its manifest list and snapshot on the new parent. Its data files are reused. Data compaction does the same if all its inputs are still live and no newer deletes apply to them. A changed UUID ends the statement. The client session that may commit stays with the coordinator, and workers only receive storage credentials.
+
 ## The native `.goose` format
 
 `.goose` is GooseDB's immutable single-table columnar file format (`FILE_VERSION = 1`); files start and end with the magic `GOOSEDB1`. For SQL options and usage, see [Native `.goose` Format](../reference/formats/goose-format.md); for the binary wire layout, see [`.goose` Wire Specification](./goose-format-spec.md).

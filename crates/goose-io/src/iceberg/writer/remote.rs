@@ -43,8 +43,11 @@ use super::stats::validate_precomputed_footer_stats;
 use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
+use crate::iceberg::catalog_commit::CatalogCommit;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
+use crate::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
+use crate::iceberg::rest_table::commit_backoff;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
@@ -99,13 +102,8 @@ impl IcebergTableWriter {
         options: &SinkOptions,
         credentials: &StorageCredentials,
     ) -> exn::Result<IcebergCommitResult, IoError> {
-        let requested_format_version = options.effective_iceberg_format_version();
-        let mode = match write_mode {
-            SinkWriteMode::Append => IcebergCommitMode::Append,
-            SinkWriteMode::Overwrite | SinkWriteMode::ErrorIfExists => IcebergCommitMode::Overwrite,
-        };
-        let error_if_exists = write_mode == SinkWriteMode::ErrorIfExists;
         if !is_remote_uri(location) {
+            let (mode, error_if_exists) = commit_mode(write_mode);
             let table_dir = local_path_from_location(location)?;
             let _lock = lock_sink_target(&table_dir)?;
             return Self::commit_parquet_files_locked(
@@ -120,7 +118,30 @@ impl IcebergTableWriter {
             );
         }
 
-        validate_format_version(requested_format_version)?;
+        Self::commit_uploaded_files(
+            location,
+            schema,
+            partition_by,
+            staged_files,
+            write_mode,
+            options,
+            credentials,
+        )
+    }
+
+    /// Commits staged files through the object store at `location`: a remote table, or a
+    /// table of a REST catalog on any storage.
+    pub(super) fn commit_uploaded_files(
+        location: &str,
+        schema: &Schema,
+        partition_by: &[String],
+        staged_files: &[IcebergStagedFile],
+        write_mode: SinkWriteMode,
+        options: &SinkOptions,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<IcebergCommitResult, IoError> {
+        let (mode, error_if_exists) = commit_mode(write_mode);
+        validate_format_version(options.effective_iceberg_format_version())?;
         let staged_fallback_fmt = staged_files
             .first()
             .map(|f| crate::iceberg::metadata::IcebergDataFormat::of_path(&f.relative_name));
@@ -181,11 +202,15 @@ impl IcebergTableWriter {
                 .iter()
                 .filter_map(|file| file.remote_uri.as_deref())
         };
-        let catalog = options
+        // An append adds rows to whatever the table holds. Other writes replace the state
+        // their statement was bound to.
+        let rebase =
+            mode == IcebergCommitMode::Append && options.iceberg_expected_snapshot_id.is_none();
+        let mut catalog = options
             .iceberg_catalog
             .as_deref()
             .map(|target| {
-                crate::iceberg::s3_cas_catalog::CatalogCommit::open(target, &base_uri, credentials)
+                CatalogCommit::open_with(target, &base_uri, credentials, rebase)
                     .map(|catalog| catalog.with_write_origin(&options.write_origin))
             })
             .transpose()?;
@@ -217,13 +242,10 @@ impl IcebergTableWriter {
 
         let mut uploaded_data_artifacts = RemoteCommitArtifacts::new(Arc::clone(&store));
         let mut uploaded = None;
-        let max_attempts = if catalog.is_none()
-            && mode == IcebergCommitMode::Append
-            && options.iceberg_expected_snapshot_id.is_none()
-        {
-            MAX_REMOTE_CAS_ATTEMPTS
-        } else {
-            1
+        let max_attempts = match &catalog {
+            None if rebase => MAX_REMOTE_CAS_ATTEMPTS,
+            Some(CatalogCommit::Rest(_)) if rebase => MAX_COMMIT_ATTEMPTS,
+            _ => 1,
         };
 
         let mut retry_id = None;
@@ -295,7 +317,7 @@ impl IcebergTableWriter {
             )?;
 
             let meta_bytes = serialize_iceberg_metadata_json(&metadata, prior_log)?;
-            if let Some(catalog) = &catalog {
+            if let Some(catalog @ CatalogCommit::S3Cas(_)) = &catalog {
                 attempt_artifacts.keys.clear();
                 uploaded_data_artifacts.keys.clear();
                 if let Err(err) = catalog.publish(meta_bytes) {
@@ -319,9 +341,15 @@ impl IcebergTableWriter {
             // disarmed until the observed metadata proves this attempt did not commit.
             let attempts = std::mem::take(&mut attempt_artifacts.keys);
             let mut uploads = std::mem::take(&mut uploaded_data_artifacts.keys);
-            match publish_remote_metadata_cas(&store, &meta_uri, meta_bytes) {
+            let outcome = match &catalog {
+                Some(CatalogCommit::Rest(catalog)) => catalog.publish_attempt(&meta_bytes),
+                _ => publish_remote_metadata_cas(&store, &meta_uri, meta_bytes),
+            };
+            match outcome {
                 RemoteMetadataPublish::Committed => {
-                    write_remote_version_hint(&store, &metadata.location, next_ver);
+                    if catalog.is_none() {
+                        write_remote_version_hint(&store, &metadata.location, next_ver);
+                    }
                     return Ok(result);
                 }
                 RemoteMetadataPublish::DefiniteConflict(error) => {
@@ -335,6 +363,10 @@ impl IcebergTableWriter {
                     uploaded_data_artifacts.keys = uploads;
                     if mode == IcebergCommitMode::Append && attempt + 1 < max_attempts {
                         retry_id = Some(result.snapshot_id);
+                        if let Some(CatalogCommit::Rest(catalog)) = &mut catalog {
+                            commit_backoff(attempt)?;
+                            catalog.reload()?;
+                        }
                         continue;
                     }
                     return Err(error);
@@ -361,6 +393,15 @@ impl IcebergTableWriter {
             "Remote Iceberg append to '{}' exceeded {max_attempts} CAS retry attempts",
             redact_uri(&base_uri)
         ))))
+    }
+}
+
+/// The snapshot operation of a write mode, and whether the table must not exist yet.
+fn commit_mode(write_mode: SinkWriteMode) -> (IcebergCommitMode, bool) {
+    match write_mode {
+        SinkWriteMode::Append => (IcebergCommitMode::Append, false),
+        SinkWriteMode::Overwrite => (IcebergCommitMode::Overwrite, false),
+        SinkWriteMode::ErrorIfExists => (IcebergCommitMode::Overwrite, true),
     }
 }
 

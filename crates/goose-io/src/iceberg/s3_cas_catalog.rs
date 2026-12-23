@@ -913,7 +913,7 @@ impl S3CasCatalogAdapter {
     }
 }
 
-pub(crate) struct CatalogCommit {
+pub(crate) struct S3CasCommit {
     catalog: S3CasCatalogAdapter,
     namespace: Vec<String>,
     name: String,
@@ -921,7 +921,7 @@ pub(crate) struct CatalogCommit {
     write_origin: WriteOriginWire,
 }
 
-impl CatalogCommit {
+impl S3CasCommit {
     pub(crate) fn open(
         target: &IcebergCatalogWrite,
         location: &str,
@@ -1015,11 +1015,17 @@ fn build_ident(namespace: &[String], name: &str) -> exn::Result<TableIdent, IoEr
 pub(super) fn pinned_write_metadata(
     root: &str,
     metadata: &str,
+    kind: IcebergCatalogKind,
     credentials: &StorageCredentials,
 ) -> exn::Result<super::metadata::IcebergTableMetadata, IoError> {
-    let root = canonical_s3_warehouse(root)?;
-    let path = canonical_s3_warehouse(metadata)?;
-    check_metadata_location(&root, &path)?;
+    let path = if kind == IcebergCatalogKind::Rest {
+        // The catalog names its metadata files and may keep them on any storage service.
+        metadata.to_owned()
+    } else {
+        let path = canonical_s3_warehouse(metadata)?;
+        check_metadata_location(&canonical_s3_warehouse(root)?, &path)?;
+        path
+    };
     credentials.location_policy().check_read_path(&path)?;
     if crate::is_remote_uri(&path) {
         let store: std::sync::Arc<dyn crate::ObjectStore> = std::sync::Arc::new(

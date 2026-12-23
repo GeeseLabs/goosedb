@@ -12,12 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+
 use goose_io::LocationPolicy;
+use goose_io::iceberg::rest_client::CommitTableRequest;
+use goose_io::iceberg::rest_client::CreateTableRequest;
 use goose_io::iceberg::rest_client::IcebergRestClient;
 use goose_io::iceberg::rest_client::RestCatalogAuth;
+use goose_io::iceberg::rest_client::TableIdentifier;
 use goose_io::mounts::MountSpec;
 use goose_io::secrets::SecretRegistry;
 use goose_ir::ErrorCode;
+use serde_json::json;
 
 use super::common::TestDir;
 
@@ -232,11 +238,26 @@ async fn respond(sock: &mut tokio::net::TcpStream, status: u16, body: &str) {
 async fn view_server(
     exchanges: Vec<(String, u16, String)>,
 ) -> (IcebergRestClient, tokio::task::JoinHandle<Vec<String>>) {
+    let (client, server) = exchange_server(exchanges).await;
+    let bodies = tokio::spawn(async move {
+        let requests = server.await.unwrap();
+        requests.into_iter().map(|(_, body)| body).collect()
+    });
+    (client, bodies)
+}
+
+/// Serves `exchanges` as [`view_server`] does and returns the request heads and bodies.
+async fn exchange_server(
+    exchanges: Vec<(String, u16, String)>,
+) -> (
+    IcebergRestClient,
+    tokio::task::JoinHandle<Vec<(String, String)>>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = IcebergRestClient::new(format!("http://{}", listener.local_addr().unwrap()))
         .with_prefix("catalog");
     let server = tokio::spawn(async move {
-        let mut bodies = Vec::new();
+        let mut requests = Vec::new();
         for (request_line, status, body) in exchanges {
             let (mut socket, _) = listener.accept().await.unwrap();
             let (head, payload) = read_request(&mut socket).await;
@@ -245,9 +266,9 @@ async fn view_server(
                 format!("{request_line} HTTP/1.1")
             );
             respond(&mut socket, status, &body).await;
-            bodies.push(payload);
+            requests.push((head, payload));
         }
-        bodies
+        requests
     });
     (client, server)
 }
@@ -437,4 +458,200 @@ async fn view_endpoint_failures_map_to_error_codes() {
         ErrorCode::CasConflict
     );
     assert_eq!(server.await.unwrap().len(), 4);
+}
+
+const TABLES: &str = "/v1/catalog/namespaces/sales%1Feu/tables";
+const SALES_EU: &str = "sales\u{1f}eu";
+
+fn table_request(stage_create: bool) -> CreateTableRequest {
+    CreateTableRequest {
+        name: "orders".into(),
+        location: Some("s3://lake/orders".into()),
+        schema: json!({"type": "struct", "schema-id": 0, "fields": []}),
+        partition_spec: Some(json!({"spec-id": 0, "fields": []})),
+        write_order: None,
+        stage_create,
+        properties: BTreeMap::from([("owner".into(), "etl".into())]),
+    }
+}
+
+fn commit_request() -> CommitTableRequest {
+    CommitTableRequest {
+        requirements: vec![json!({"type": "assert-table-uuid", "uuid": "u1"})],
+        updates: vec![json!({"action": "set-location", "location": "s3://lake/orders"})],
+    }
+}
+
+#[tokio::test]
+async fn table_endpoints_send_the_documented_requests() {
+    let loaded = json!({
+        "metadata-location": "s3://lake/orders/metadata/v1.metadata.json",
+        "metadata": {"table-uuid": "u1"},
+        "config": {"s3.region": "us-east-1"},
+    })
+    .to_string();
+    let namespaces = "/v1/catalog/namespaces";
+    let (client, server) = exchange_server(vec![
+        (format!("POST {namespaces}"), 200, "{}".into()),
+        (format!("POST {TABLES}"), 200, loaded.clone()),
+        (format!("POST {TABLES}"), 200, loaded.clone()),
+        (format!("POST {TABLES}/orders"), 200, loaded),
+        ("POST /v1/catalog/tables/rename".into(), 204, String::new()),
+        (
+            format!("DELETE {TABLES}/orders?purgeRequested=true"),
+            204,
+            String::new(),
+        ),
+        (
+            format!("DELETE {TABLES}/orders?purgeRequested=false"),
+            204,
+            String::new(),
+        ),
+        (
+            format!("DELETE {namespaces}/sales%1Feu"),
+            204,
+            String::new(),
+        ),
+    ])
+    .await;
+    let levels = ["sales".to_owned(), "eu".to_owned()];
+    client
+        .create_namespace(&levels, &BTreeMap::from([("owner".into(), "etl".into())]))
+        .await
+        .unwrap();
+    for stage in [true, false] {
+        let created = client.create_table(SALES_EU, &table_request(stage)).await;
+        let created = created.unwrap();
+        assert_eq!(created.metadata.unwrap()["table-uuid"], "u1");
+        assert_eq!(created.config["s3.region"], "us-east-1");
+    }
+    let committed = client
+        .commit_table(SALES_EU, "orders", &commit_request())
+        .await
+        .unwrap();
+    assert!(committed.metadata_location.ends_with("v1.metadata.json"));
+    assert_eq!(committed.metadata["table-uuid"], "u1");
+    let id = |name: &str| TableIdentifier {
+        namespace: levels.to_vec(),
+        name: name.into(),
+    };
+    client
+        .rename_table(&id("orders"), &id("bills"))
+        .await
+        .unwrap();
+    client.drop_table(SALES_EU, "orders", true).await.unwrap();
+    client.drop_table(SALES_EU, "orders", false).await.unwrap();
+    client.drop_namespace(SALES_EU).await.unwrap();
+
+    let requests = server.await.unwrap();
+    let delegated: Vec<bool> = requests
+        .iter()
+        .map(|(head, _)| {
+            head.to_ascii_lowercase()
+                .contains("x-iceberg-access-delegation: vended-credentials")
+        })
+        .collect();
+    assert_eq!(
+        delegated,
+        [false, true, true, false, false, false, false, false]
+    );
+    let bodies: Vec<serde_json::Value> = requests[..5]
+        .iter()
+        .map(|(_, body)| serde_json::from_str(body).unwrap())
+        .collect();
+    let create = |stage| {
+        json!({
+            "name": "orders",
+            "location": "s3://lake/orders",
+            "schema": {"type": "struct", "schema-id": 0, "fields": []},
+            "partition-spec": {"spec-id": 0, "fields": []},
+            "stage-create": stage,
+            "properties": {"owner": "etl"},
+        })
+    };
+    let commit = commit_request();
+    assert_eq!(
+        bodies,
+        [
+            json!({"namespace": levels, "properties": {"owner": "etl"}}),
+            create(true),
+            create(false),
+            json!({
+                "identifier": {"namespace": levels, "name": "orders"},
+                "requirements": commit.requirements,
+                "updates": commit.updates,
+            }),
+            json!({
+                "source": {"namespace": levels, "name": "orders"},
+                "destination": {"namespace": levels, "name": "bills"},
+            }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn commit_failures_tell_conflicts_rejections_and_unknown_outcomes_apart() {
+    let error = r#"{"error":{"message":"rejected","type":"Exception","code":400}}"#;
+    let cases = [
+        (400, ErrorCode::InvalidSql),
+        (403, ErrorCode::AccessDenied),
+        (404, ErrorCode::TableNotFound),
+        (409, ErrorCode::CasConflict),
+        (422, ErrorCode::InvalidSql),
+        (500, ErrorCode::CommitUnknown),
+        (503, ErrorCode::CommitUnknown),
+        (504, ErrorCode::CommitUnknown),
+    ];
+    // One exchange per case: no failure is retried by the client.
+    let commit = |&(status, _): &(u16, _)| (format!("POST {TABLES}/orders"), status, error.into());
+    let mut exchanges: Vec<_> = cases.iter().map(commit).collect();
+    exchanges.push((format!("POST {TABLES}"), 500, error.into()));
+    exchanges.push((format!("POST {TABLES}"), 500, error.into()));
+    let (client, server) = exchange_server(exchanges).await;
+    for (status, code) in cases {
+        let error = client
+            .commit_table(SALES_EU, "orders", &commit_request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code, "{status}: {error}");
+    }
+    // Staging changes nothing, so only a real creation has an unknown outcome.
+    for (stage, code) in [
+        (true, ErrorCode::Transport),
+        (false, ErrorCode::CommitUnknown),
+    ] {
+        let created = client.create_table(SALES_EU, &table_request(stage)).await;
+        assert_eq!(created.unwrap_err().code, code);
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn expired_token_is_refreshed_once_before_a_commit_is_refused() {
+    let token = |name: &str| json!({"access_token": name, "expires_in": 3600}).to_string();
+    let committed = json!({"metadata-location": "s3://lake/v2.json", "metadata": {}}).to_string();
+    let commit = format!("POST {TABLES}/orders");
+    let oauth = "POST /v1/oauth/tokens".to_owned();
+    let (client, server) = exchange_server(vec![
+        (oauth.clone(), 200, token("first")),
+        (commit.clone(), 401, "{}".into()),
+        (oauth.clone(), 200, token("second")),
+        (commit.clone(), 200, committed),
+        (commit.clone(), 401, "{}".into()),
+        (oauth, 200, token("third")),
+        (commit, 401, "{}".into()),
+    ])
+    .await;
+    let client = client.with_oauth_client_credentials("id", "test-value", None);
+    let commit = commit_request();
+    client
+        .commit_table(SALES_EU, "orders", &commit)
+        .await
+        .unwrap();
+    let refused = client.commit_table(SALES_EU, "orders", &commit).await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::AuthRequired);
+    let requests = server.await.unwrap();
+    for (index, token) in [(1, "first"), (3, "second"), (4, "second"), (6, "third")] {
+        assert!(requests[index].0.contains(&format!("Bearer {token}")));
+    }
 }

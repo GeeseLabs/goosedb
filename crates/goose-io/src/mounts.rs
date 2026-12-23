@@ -284,6 +284,11 @@ impl MountSpec {
         self.check_caller(None)
     }
 
+    /// Whether tables of this mount are published by an Iceberg catalog commit.
+    pub fn is_iceberg_catalog(&self) -> bool {
+        matches!(self.kind, MountKind::Iceberg | MountKind::IcebergRest)
+    }
+
     pub fn is_delegated(&self) -> bool {
         self.delegated_auth.is_some()
     }

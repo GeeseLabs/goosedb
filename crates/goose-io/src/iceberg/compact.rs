@@ -27,27 +27,27 @@ use std::sync::Arc;
 
 pub use commit::cleanup_aborted_remote_compaction;
 pub use commit::commit_data_compaction;
+pub use commit::commit_data_compaction_catalog;
 pub use commit::commit_data_compaction_location;
-pub use commit::commit_data_compaction_s3_cas;
 pub use commit::rewrite_manifests;
+pub use commit::rewrite_manifests_catalog;
 pub use commit::rewrite_manifests_location;
-pub use commit::rewrite_manifests_s3_cas;
 pub use execute::execute_compaction_group;
 pub use execute::execute_compaction_group_location;
 pub use execute::execute_managed_compaction_group;
 use goose_ir::ScalarValue;
 use goose_ir::WriteOriginWire;
 pub use maintenance::expire_snapshots;
+pub use maintenance::expire_snapshots_catalog;
 pub use maintenance::expire_snapshots_location;
-pub use maintenance::expire_snapshots_s3_cas;
 pub use maintenance::orphan_cutoff_ms;
 pub(crate) use maintenance::purge_files;
 pub use maintenance::remove_orphan_files;
+pub use maintenance::remove_orphan_files_catalog;
 pub use maintenance::remove_orphan_files_location;
-pub use maintenance::remove_orphan_files_s3_cas;
 pub use plan::plan_data_compaction;
+pub use plan::plan_data_compaction_catalog;
 pub use plan::plan_data_compaction_location;
-pub use plan::plan_data_compaction_s3_cas;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -78,6 +78,10 @@ use crate::iceberg::reader::TrackedFile;
 use crate::iceberg::reader::data_file_key;
 use crate::iceberg::reader::eq_delete_applies;
 use crate::iceberg::reader::pos_delete_applies;
+use crate::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
+use crate::iceberg::rest_table::RestCommit;
+use crate::iceberg::rest_table::RestTable;
+use crate::iceberg::rest_table::commit_backoff;
 use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
 use crate::iceberg::s3_cas_catalog::S3CasTableTarget;
 use crate::iceberg::writer::CommitArtifacts;
@@ -85,6 +89,7 @@ use crate::iceberg::writer::allocate_snapshot_id;
 use crate::iceberg::writer::compute_partition_summaries;
 use crate::iceberg::writer::current_timestamp_ms;
 use crate::iceberg::writer::load_existing_metadata_version;
+use crate::iceberg::writer::publish::is_definite_publish_rejection;
 use crate::iceberg::writer::serialize_iceberg_metadata_json;
 use crate::iceberg::writer::write_metadata_and_hint;
 use crate::iceberg::writer::write_remote_metadata_and_hint;
@@ -158,6 +163,10 @@ pub struct DataCompactionPlan {
     /// Unified location URI (remote `s3://`/`gs://`/`az://` or local path).
     pub table_location: Option<String>,
     pub base_metadata_location: Option<String>,
+    /// Identity and active schema of the planned table. A commit rebased on a newer snapshot
+    /// must find both unchanged.
+    pub base_table_uuid: String,
+    pub base_schema_id: i32,
     pub base_snapshot_id: i64,
     pub base_metadata_version: u64,
     pub format_version: u8,
@@ -508,13 +517,66 @@ pub(super) enum FileRefKey {
     Remote(String),
 }
 
+/// Identifies the catalog table whose commits publish a maintenance action.
+#[derive(Clone, Debug)]
+pub enum CatalogTableTarget {
+    S3Cas(S3CasTableTarget),
+    Rest(Box<RestTable>),
+}
+
+impl From<&Self> for CatalogTableTarget {
+    fn from(target: &Self) -> Self {
+        target.clone()
+    }
+}
+
+impl From<&S3CasTableTarget> for CatalogTableTarget {
+    fn from(target: &S3CasTableTarget) -> Self {
+        Self::S3Cas(target.clone())
+    }
+}
+
+/// The catalog revision a maintenance action loaded and its commit replaces.
+pub(super) enum CatalogBase {
+    S3Cas {
+        target: S3CasTableTarget,
+        credentials: StorageCredentials,
+        etag: String,
+    },
+    Rest(Box<RestCommit>),
+}
+
+/// Result of a maintenance commit against the revision it was built on.
+pub(super) enum Attempt<T> {
+    Done(T),
+    /// Another writer committed to the REST table first and nothing was published. The action
+    /// can run again on the current table.
+    Overtaken(exn::Exn<IoError>),
+}
+
+/// Runs a maintenance action again on the current table each time another writer overtakes its
+/// commit, up to a bounded number of attempts.
+pub(super) fn retry_overtaken<T>(
+    mut action: impl FnMut() -> exn::Result<Attempt<T>, IoError>,
+) -> exn::Result<T, IoError> {
+    let mut attempt = 0;
+    loop {
+        match action()? {
+            Attempt::Done(value) => return Ok(value),
+            Attempt::Overtaken(error) if attempt + 1 == MAX_COMMIT_ATTEMPTS => return Err(error),
+            Attempt::Overtaken(_) => commit_backoff(attempt)?,
+        }
+        attempt += 1;
+    }
+}
+
 pub(super) enum CompactBackend {
     Local(PathBuf),
     Remote {
         base_uri: String,
         store: Arc<OpenDalObjectStore>,
         obj_store: Arc<dyn ObjectStore>,
-        s3_cas: Option<(S3CasTableTarget, StorageCredentials)>,
+        catalog: Option<(CatalogTableTarget, StorageCredentials)>,
     },
 }
 
@@ -523,7 +585,7 @@ pub(super) struct LoadedTable {
     pub(super) prev_meta_uri: String,
     pub(super) prev_meta_ts: i64,
     pub(super) metadata: IcebergTableMetadata,
-    pub(super) s3_cas_etag: Option<String>,
+    pub(super) catalog_base: Option<CatalogBase>,
 }
 
 fn validate_maintenance_version(metadata: &IcebergTableMetadata) -> exn::Result<(), IoError> {
@@ -581,13 +643,13 @@ impl CompactBackend {
             base_uri,
             store,
             obj_store,
-            s3_cas: None,
+            catalog: None,
         })
     }
 
-    pub(super) fn from_s3_cas(
+    pub(super) fn from_catalog(
         location: &str,
-        target: &S3CasTableTarget,
+        target: CatalogTableTarget,
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         let base_uri = location.trim_end_matches('/').to_owned();
@@ -600,7 +662,7 @@ impl CompactBackend {
             base_uri,
             store,
             obj_store,
-            s3_cas: Some((target.clone(), credentials.clone())),
+            catalog: Some((target, credentials.clone())),
         })
     }
 
@@ -612,7 +674,7 @@ impl CompactBackend {
     }
 
     pub(super) fn load_metadata(&self, missing_prefix: &str) -> exn::Result<LoadedTable, IoError> {
-        let (prev_ver, prev_meta_uri, metadata, s3_cas_etag) = match self {
+        let (prev_ver, prev_meta_uri, metadata, catalog_base) = match self {
             Self::Local(table_dir) => {
                 validate_maintenance_layout(table_dir)?;
                 let Some((prev_ver, prev_meta_path, metadata)) =
@@ -627,7 +689,26 @@ impl CompactBackend {
             }
             Self::Remote {
                 base_uri,
-                s3_cas: Some((target, creds)),
+                catalog: Some((CatalogTableTarget::Rest(table), _)),
+                ..
+            } => {
+                let commit = RestCommit::for_maintenance(table)?;
+                let Some((ver, uri, meta)) = commit.as_ref().and_then(RestCommit::existing) else {
+                    exn::bail!(IoError::table_not_found(format!(
+                        "{missing_prefix} at '{}'",
+                        redact_uri(base_uri)
+                    )));
+                };
+                (
+                    ver,
+                    uri,
+                    meta,
+                    commit.map(|commit| CatalogBase::Rest(Box::new(commit))),
+                )
+            }
+            Self::Remote {
+                base_uri,
+                catalog: Some((CatalogTableTarget::S3Cas(target), creds)),
                 ..
             } => {
                 let catalog = S3CasCatalogAdapter::open(&target.warehouse, creds.clone())?;
@@ -644,7 +725,11 @@ impl CompactBackend {
                     loaded.pointer.metadata_version,
                     loaded.pointer.metadata_location,
                     meta,
-                    Some(loaded.etag),
+                    Some(CatalogBase::S3Cas {
+                        target: target.clone(),
+                        credentials: creds.clone(),
+                        etag: loaded.etag,
+                    }),
                 )
             }
             Self::Remote {
@@ -666,7 +751,7 @@ impl CompactBackend {
             prev_meta_uri,
             prev_meta_ts: metadata.last_updated_ms,
             metadata,
-            s3_cas_etag,
+            catalog_base,
         })
     }
 
@@ -690,7 +775,11 @@ impl CompactBackend {
         match self {
             Self::Local(table_dir) => table_dir.display().to_string(),
             Self::Remote {
-                s3_cas: Some((target, _)),
+                catalog: Some((CatalogTableTarget::Rest(table), _)),
+                ..
+            } => table.label(),
+            Self::Remote {
+                catalog: Some((CatalogTableTarget::S3Cas(target), _)),
                 ..
             } => target
                 .namespace
@@ -726,6 +815,17 @@ impl CompactBackend {
             origin,
         )?;
         Ok(())
+    }
+
+    /// Whether commits go through a REST catalog, which lets a conflicting commit rebase.
+    pub(super) fn is_rest(&self) -> bool {
+        matches!(
+            self,
+            Self::Remote {
+                catalog: Some((CatalogTableTarget::Rest(_), _)),
+                ..
+            }
+        )
     }
 
     pub(super) fn normalize_local_location(
@@ -1014,7 +1114,7 @@ pub(super) enum ManifestWriteGuard<'a> {
     Remote {
         store: Arc<OpenDalObjectStore>,
         artifacts: RemoteCommitArtifacts,
-        s3_cas: Option<(S3CasTableTarget, StorageCredentials, String)>,
+        catalog: Option<CatalogBase>,
     },
 }
 
@@ -1029,12 +1129,12 @@ impl<'a> ManifestWriteGuard<'a> {
     pub(super) fn remote(
         store: Arc<OpenDalObjectStore>,
         artifacts: RemoteCommitArtifacts,
-        s3_cas: Option<(S3CasTableTarget, StorageCredentials, String)>,
+        catalog: Option<CatalogBase>,
     ) -> Self {
         Self::Remote {
             store,
             artifacts,
-            s3_cas,
+            catalog,
         }
     }
 
@@ -1154,7 +1254,7 @@ impl<'a> ManifestWriteGuard<'a> {
         next_ver: u64,
         prior_log: Option<(i64, String)>,
         origin: &WriteOriginWire,
-    ) -> exn::Result<(), IoError> {
+    ) -> exn::Result<Attempt<()>, IoError> {
         match &mut self {
             Self::Local {
                 table_dir,
@@ -1170,42 +1270,78 @@ impl<'a> ManifestWriteGuard<'a> {
                     prior_log,
                 )?;
                 artifacts.paths.clear();
-                Ok(())
+                Ok(Attempt::Done(()))
             }
             Self::Remote {
                 store,
                 artifacts,
-                s3_cas,
+                catalog: None,
             } => {
-                if let Some((target, creds, etag)) = s3_cas {
-                    let result = CompactBackend::publish_s3_cas_metadata(
-                        target, creds, etag, metadata, prior_log, origin,
-                    );
-                    match result {
-                        Ok(()) => {
-                            artifacts.keys.clear();
-                            Ok(())
-                        }
-                        Err(err) if err.code == goose_ir::ErrorCode::CasConflict => Err(err),
-                        Err(err) => {
-                            crate::IoGlobalContext::current().retain_uncertain_uploads(
-                                artifacts.keys.iter().map(String::as_str),
-                            );
-                            artifacts.keys.clear();
+                write_remote_metadata_and_hint(
+                    store,
+                    &metadata.location,
+                    metadata,
+                    next_ver,
+                    prior_log,
+                    Some(artifacts),
+                )?;
+                Ok(Attempt::Done(()))
+            }
+            Self::Remote {
+                artifacts,
+                catalog: Some(base),
+                ..
+            } => {
+                let rebase = matches!(base, CatalogBase::Rest(_));
+                match base.publish(metadata, prior_log, origin) {
+                    Ok(()) => {
+                        artifacts.keys.clear();
+                        Ok(Attempt::Done(()))
+                    }
+                    Err(err) if err.code == goose_ir::ErrorCode::CasConflict => {
+                        if rebase {
+                            Ok(Attempt::Overtaken(err))
+                        } else {
                             Err(err)
                         }
                     }
-                } else {
-                    write_remote_metadata_and_hint(
-                        store,
-                        &metadata.location,
-                        metadata,
-                        next_ver,
-                        prior_log,
-                        Some(artifacts),
-                    )?;
-                    Ok(())
+                    // The catalog answered that it applied nothing, so the guard may clean up.
+                    Err(err) if rebase && is_definite_publish_rejection(err.code) => Err(err),
+                    Err(err) => {
+                        crate::IoGlobalContext::current()
+                            .retain_uncertain_uploads(artifacts.keys.iter().map(String::as_str));
+                        artifacts.keys.clear();
+                        Err(err)
+                    }
                 }
+            }
+        }
+    }
+}
+
+impl CatalogBase {
+    pub(super) fn publish(
+        &self,
+        metadata: &IcebergTableMetadata,
+        prior_log: Option<(i64, String)>,
+        origin: &WriteOriginWire,
+    ) -> exn::Result<(), IoError> {
+        match self {
+            Self::S3Cas {
+                target,
+                credentials,
+                etag,
+            } => CompactBackend::publish_s3_cas_metadata(
+                target,
+                credentials,
+                etag,
+                metadata,
+                prior_log,
+                origin,
+            ),
+            Self::Rest(commit) => {
+                let bytes = serialize_iceberg_metadata_json(metadata, prior_log)?;
+                commit.publish(&bytes).map(|_| ())
             }
         }
     }

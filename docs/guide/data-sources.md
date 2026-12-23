@@ -151,7 +151,12 @@ CREATE TABLE storage_lake.sales.daily_revenue AS
 SELECT o_orderdate, SUM(o_totalprice) AS revenue
 FROM sample.tpch.orders
 GROUP BY 1;
+
+INSERT INTO rest_lake.sales.orders SELECT * FROM './new_orders.parquet';
+OPTIMIZE TABLE rest_lake.sales.orders (ALL);
 ```
+
+Both kinds of mount accept writes and maintenance when `read_only = false`. See [Iceberg REST catalog tables](../reference/sql/dml-and-ddl.md#iceberg-rest-catalog-tables) for how REST commits handle credentials and conflicts.
 
 ### Way 3: Register Existing Iceberg Tables (`REGISTER TABLE`)
 

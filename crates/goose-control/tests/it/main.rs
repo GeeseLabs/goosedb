@@ -27,6 +27,7 @@ mod format_spi_e2e;
 mod gateway_drain_and_s2z_e2e;
 mod http_control_plane_contract;
 mod iceberg_compaction_e2e;
+mod iceberg_rest_writes_e2e;
 mod iceberg_s3_e2e;
 mod jobs_http;
 mod open_data_lakehouse_e2e;

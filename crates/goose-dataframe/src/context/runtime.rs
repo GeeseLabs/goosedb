@@ -26,6 +26,7 @@ use goose_io::IoError;
 use goose_io::child_uri;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::rest_client::TableIdentifier;
+use goose_io::iceberg::rest_table::RestTable;
 use goose_io::mounts::MountKind;
 use goose_io::mounts::MountRegistry;
 use goose_io::mounts::MountSpec;
@@ -249,7 +250,16 @@ impl SessionContext {
         table: Option<&str>,
     ) -> exn::Result<StorageCredentials, IoError> {
         let _context = self.enter_context();
-        if let Some((mount, _, _)) = table.and_then(|name| self.runtime.name_parts(name)) {
+        if let Some((mount, namespace, table)) =
+            table.and_then(|name| self.runtime.name_parts(name))
+        {
+            if mount.kind == MountKind::IcebergRest {
+                return self
+                    .rest_table(mount, namespace, table)?
+                    .write_credentials(location, |grants| {
+                        self.rest_credentials(mount, location, grants)
+                    });
+            }
             if matches!(mount.kind, MountKind::Iceberg) {
                 if !location_within_directory(&mount.source, location) {
                     exn::bail!(IoError::access_denied(
@@ -295,6 +305,40 @@ impl SessionContext {
         Ok(secret
             .storage_credentials(location)?
             .with_location_policy(self.location_policy().clone()))
+    }
+
+    /// A table of an attached REST catalog, with the client session that may change it.
+    pub(super) fn rest_table(
+        &self,
+        mount: &MountSpec,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> exn::Result<RestTable, IoError> {
+        let id = directory_table_id(namespace, table);
+        let client = mount.rest_client_for(&self.runtime.secrets, self.caller.as_ref())?;
+        Ok(RestTable::new(client, id.namespace, id.name))
+    }
+
+    /// Storage credentials of a REST table: the grants its catalog vended, or those of the
+    /// session when the catalog vends none.
+    pub(super) fn rest_credentials(
+        &self,
+        mount: &MountSpec,
+        location: &str,
+        grants: StorageCredentials,
+    ) -> exn::Result<StorageCredentials, IoError> {
+        if mount.is_delegated() {
+            if grants.is_empty() || !goose_io::is_remote_uri(location) {
+                exn::bail!(IoError::auth_required(
+                    "Delegated catalog requires table-scoped storage credentials"
+                ));
+            }
+            grants.lookup_location_now(location)?;
+        }
+        if grants.is_empty() {
+            return self.storage_credentials(location, mount.is_confined());
+        }
+        Ok(grants.with_location_policy(self.location_policy().clone()))
     }
 
     pub(crate) fn mounted_table(
@@ -408,19 +452,7 @@ impl SessionContext {
                 };
                 check(&location)?;
                 self.location_policy().check_read_path(&location)?;
-                if mount.is_delegated() {
-                    if grants.is_empty() || !goose_io::is_remote_uri(&location) {
-                        exn::bail!(IoError::auth_required(
-                            "Delegated catalog requires table-scoped storage credentials"
-                        ));
-                    }
-                    grants.lookup_location_now(&location)?;
-                }
-                let grants = if grants.is_empty() {
-                    self.storage_credentials(&location, mount.is_confined())?
-                } else {
-                    grants.with_location_policy(self.location_policy().clone())
-                };
+                let grants = self.rest_credentials(mount, &location, grants)?;
                 let source =
                     IcebergTableSource::open_location(name, &location, None, grants.clone())?;
                 (Arc::new(source), location, grants)

@@ -22,12 +22,15 @@ use std::sync::Arc;
 use fastant::Instant;
 use goose_ir::WriteOriginWire;
 
+use super::Attempt;
+use super::CatalogTableTarget;
 use super::CompactBackend;
 use super::CompactionGroupOutcome;
 use super::CompactionStagedOutput;
 use super::DataCompactionPlan;
 use super::DataCompactionReport;
 use super::FileRefKey;
+use super::LoadedSnapshotEntries;
 use super::ManifestFileNaming;
 use super::ManifestWriteGuard;
 use super::RewriteManifestsReport;
@@ -36,6 +39,7 @@ use super::SnapshotVersionIds;
 use super::TrackedManifestEntry;
 use super::assign_compaction_manifest_row_ids;
 use super::partition_specs_map;
+use super::retry_overtaken;
 use super::validate_compaction_staging;
 use super::validate_maintenance_layout;
 use super::validate_output_specs;
@@ -49,6 +53,7 @@ use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
+use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
@@ -183,33 +188,34 @@ pub fn commit_data_compaction_location(
     commit_data_compaction_remote(plan, None, outcomes, credentials)
 }
 
-/// Atomically commits data compaction outputs through an `iceberg-s3` catalog CAS pointer.
-pub fn commit_data_compaction_s3_cas(
+/// Atomically commits data compaction outputs through the table's Iceberg catalog. A REST
+/// catalog conflict rebases the outputs while the rewritten files are still live.
+pub fn commit_data_compaction_catalog(
     plan: &DataCompactionPlan,
-    target: &crate::iceberg::s3_cas_catalog::S3CasTableTarget,
+    target: impl Into<CatalogTableTarget>,
     outcomes: Vec<CompactionGroupOutcome>,
     credentials: &StorageCredentials,
 ) -> exn::Result<DataCompactionReport, IoError> {
-    commit_data_compaction_remote(plan, Some(target), outcomes, credentials)
+    commit_data_compaction_remote(plan, Some(target.into()), outcomes, credentials)
 }
 
 fn commit_data_compaction_remote(
     plan: &DataCompactionPlan,
-    s3_cas: Option<&crate::iceberg::s3_cas_catalog::S3CasTableTarget>,
+    catalog: Option<CatalogTableTarget>,
     outcomes: Vec<CompactionGroupOutcome>,
     credentials: &StorageCredentials,
 ) -> exn::Result<DataCompactionReport, IoError> {
     let location = plan.location();
     let t0 = Instant::now();
     let staging_dirs: BTreeSet<PathBuf> = outcomes.iter().map(|o| o.staging_dir.clone()).collect();
-    let canonical = if s3_cas.is_some() && !crate::is_remote_uri(&location) {
+    let canonical = if catalog.is_some() && !crate::is_remote_uri(&location) {
         Ok(location.to_string())
     } else {
         crate::canonicalize_remote_uri(&location)
     };
     let res = canonical.and_then(|canonical| {
-        let backend = match s3_cas {
-            Some(target) => CompactBackend::from_s3_cas(&canonical, target, credentials)?,
+        let backend = match catalog {
+            Some(target) => CompactBackend::from_catalog(&canonical, target, credentials)?,
             None => CompactBackend::from_location(&canonical, credentials)?,
         };
         commit_data_compaction_with_backend(plan, &backend, Some(&canonical), outcomes, t0)
@@ -227,8 +233,20 @@ fn commit_data_compaction_with_backend(
     outcomes: Vec<CompactionGroupOutcome>,
     t0: Instant,
 ) -> exn::Result<DataCompactionReport, IoError> {
+    retry_overtaken(|| {
+        commit_data_compaction_once(plan, backend, remote_base_uri, outcomes.clone(), t0)
+    })
+}
+
+fn commit_data_compaction_once(
+    plan: &DataCompactionPlan,
+    backend: &CompactBackend,
+    remote_base_uri: Option<&str>,
+    outcomes: Vec<CompactionGroupOutcome>,
+    t0: Instant,
+) -> exn::Result<Attempt<DataCompactionReport>, IoError> {
     if plan.groups.is_empty() {
-        return Ok(DataCompactionReport {
+        return Ok(Attempt::Done(DataCompactionReport {
             committed: false,
             base_snapshot_id: (plan.base_snapshot_id >= 0).then_some(plan.base_snapshot_id),
             new_snapshot_id: None,
@@ -246,20 +264,24 @@ fn commit_data_compaction_with_backend(
             rows_rewritten: 0,
             encode_reports: Vec::new(),
             wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        });
+        }));
     }
 
     let origin = &plan.write_options.write_origin;
     let mut loaded_table = backend.load_for_write("Iceberg table disappeared", origin)?;
-    if loaded_table.metadata.current_snapshot_id != Some(plan.base_snapshot_id)
-        || loaded_table.prev_ver != plan.base_metadata_version
-    {
-        crate::IoGlobalContext::current().retain_uncertain_uploads(
-            outcomes
-                .iter()
-                .flat_map(|outcome| &outcome.outputs)
-                .filter_map(|file| file.remote_uri.as_deref()),
-        );
+    let worker_uris: Vec<String> = outcomes
+        .iter()
+        .flat_map(|outcome| &outcome.outputs)
+        .filter_map(|file| file.remote_uri.clone())
+        .collect();
+    let retain_worker_files = || {
+        crate::IoGlobalContext::current()
+            .retain_uncertain_uploads(worker_uris.iter().map(String::as_str));
+    };
+    let base_moved = loaded_table.metadata.current_snapshot_id != Some(plan.base_snapshot_id)
+        || loaded_table.prev_ver != plan.base_metadata_version;
+    if base_moved && !backend.is_rest() {
+        retain_worker_files();
         return Err(exn::Exn::new(IoError::cas_conflict(format!(
             "Iceberg compaction conflict: expected snapshot {} at metadata v{}, found {:?} at v{} (retry compaction)",
             plan.base_snapshot_id,
@@ -273,30 +295,23 @@ fn commit_data_compaction_with_backend(
     // can refer to objects that a previous attempt already published.
     let mut guard = match backend {
         CompactBackend::Local(dir) => ManifestWriteGuard::local(dir),
-        CompactBackend::Remote { store, s3_cas, .. } => {
+        CompactBackend::Remote { store, .. } => {
             let mut remote_artifacts = RemoteCommitArtifacts::new(Arc::clone(store));
-            for outcome in &outcomes {
-                for out_file in &outcome.outputs {
-                    if let Some(uri) = &out_file.remote_uri {
-                        remote_artifacts.push(uri.clone());
-                    }
-                }
+            // A rebased attempt publishes the same worker files again. The cleanup of the
+            // compaction run removes them if every attempt fails.
+            if !backend.is_rest() {
+                remote_artifacts.keys.clone_from(&worker_uris);
             }
-            let cas = s3_cas.as_ref().and_then(|(target, creds)| {
-                loaded_table
-                    .s3_cas_etag
-                    .as_ref()
-                    .map(|etag| (target.clone(), creds.clone(), etag.clone()))
-            });
-            ManifestWriteGuard::remote(Arc::clone(store), remote_artifacts, cas)
+            let base = loaded_table.catalog_base.take();
+            ManifestWriteGuard::remote(Arc::clone(store), remote_artifacts, base)
         }
     };
 
     let metadata = &mut loaded_table.metadata;
     validate_output_specs(metadata, plan.groups.iter().map(|g| g.partition_spec_id))?;
     let prev_snap = metadata
-        .resolve_snapshot(Some(plan.base_snapshot_id))?
-        .ok_or_else(|| IoError::internal("Base snapshot missing during compaction commit"))?
+        .resolve_snapshot(None)?
+        .ok_or_else(|| IoError::cas_conflict("Iceberg table has no snapshot to compact"))?
         .clone();
     let active_schema = metadata.current_schema()?.clone();
     let (ir_schema, _) = iceberg_schema_to_ir(&active_schema)?;
@@ -314,6 +329,12 @@ fn commit_data_compaction_with_backend(
         .flat_map(|g| g.input_file_paths.iter())
         .map(|fp| backend.file_key(&metadata.location, fp))
         .collect();
+    if base_moved {
+        check_compaction_rebase(plan, backend, metadata, &loaded, &compacted_keys).inspect_err(
+            // A replay can refer to files that an earlier attempt already published.
+            |_| retain_worker_files(),
+        )?;
+    }
 
     let ids = SnapshotVersionIds::allocate(metadata, loaded_table.prev_ver)?;
     backend.normalize_local_location(metadata)?;
@@ -488,7 +509,7 @@ fn commit_data_compaction_with_backend(
         &ml_rel,
         &manifest_list_entries,
         &ids,
-        Some(plan.base_snapshot_id),
+        Some(prev_snap.snapshot_id),
     )?;
 
     let mut summary = HashMap::new();
@@ -521,7 +542,7 @@ fn commit_data_compaction_with_backend(
     metadata.current_snapshot_id = Some(ids.next_snap);
     metadata.snapshots.push(IcebergSnapshot {
         snapshot_id: ids.next_snap,
-        parent_snapshot_id: Some(plan.base_snapshot_id),
+        parent_snapshot_id: Some(prev_snap.snapshot_id),
         sequence_number: ids.next_seq,
         timestamp_ms: ids.now_ms,
         manifest_list: ml_uri,
@@ -531,14 +552,23 @@ fn commit_data_compaction_with_backend(
         added_rows: allocated_rows,
     });
 
-    guard.commit_metadata(
-        metadata,
-        ids.next_ver,
-        Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
-        origin,
-    )?;
+    let published = guard
+        .commit_metadata(
+            metadata,
+            ids.next_ver,
+            Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
+            origin,
+        )
+        .inspect_err(|error| {
+            if error.code == goose_ir::ErrorCode::CommitUnknown {
+                retain_worker_files();
+            }
+        })?;
+    if let Attempt::Overtaken(error) = published {
+        return Ok(Attempt::Overtaken(error));
+    }
 
-    Ok(DataCompactionReport {
+    Ok(Attempt::Done(DataCompactionReport {
         committed: true,
         base_snapshot_id: Some(plan.base_snapshot_id),
         new_snapshot_id: Some(ids.next_snap),
@@ -556,7 +586,61 @@ fn commit_data_compaction_with_backend(
         rows_rewritten,
         encode_reports,
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
+    }))
+}
+
+/// Checks that planned outputs can replace their inputs in a table that moved past the planned
+/// snapshot. The inputs must still be live, and no newer delete may apply to them: the outputs
+/// contain the rows it removed.
+fn check_compaction_rebase(
+    plan: &DataCompactionPlan,
+    backend: &CompactBackend,
+    metadata: &IcebergTableMetadata,
+    loaded: &LoadedSnapshotEntries,
+    compacted_keys: &HashSet<FileRefKey>,
+) -> exn::Result<(), IoError> {
+    let conflict = |reason: &str| {
+        IoError::cas_conflict(format!(
+            "Iceberg compaction conflict: {reason} since snapshot {} (retry compaction)",
+            plan.base_snapshot_id
+        ))
+    };
+    if metadata.table_uuid != plan.base_table_uuid {
+        exn::bail!(conflict("the table was replaced"));
+    }
+    if metadata.current_schema_id != plan.base_schema_id {
+        exn::bail!(conflict("the table schema changed"));
+    }
+    let Some(base) = metadata
+        .snapshots
+        .iter()
+        .find(|snapshot| snapshot.snapshot_id == plan.base_snapshot_id)
+    else {
+        exn::bail!(conflict("the planned snapshot expired"));
+    };
+    let new_deletes: Vec<TrackedManifestEntry> = loaded
+        .deletes
+        .iter()
+        .filter(|delete| delete.effective_seq > base.sequence_number)
+        .cloned()
+        .collect();
+    let specs = partition_specs_map(metadata);
+    let mut live = 0;
+    for file in &loaded.data {
+        let key = backend.file_key(&metadata.location, &file.entry.data_file.file_path);
+        if !compacted_keys.contains(&key) {
+            continue;
+        }
+        live += 1;
+        if backend.data_file_has_applicable_deletes(&metadata.location, file, &new_deletes, &specs)
+        {
+            exn::bail!(conflict("another writer deleted rows of a rewritten file"));
+        }
+    }
+    if live != compacted_keys.len() {
+        exn::bail!(conflict("another writer removed a rewritten file"));
+    }
+    Ok(())
 }
 
 fn validate_group_outcomes(
@@ -748,15 +832,15 @@ pub fn rewrite_manifests_location(
     rewrite_manifests_with_backend(&backend, target_manifest_size_bytes, origin)
 }
 
-/// Rewrites fragmented manifests for a table managed by an `iceberg-s3` catalog as `origin`.
-pub fn rewrite_manifests_s3_cas(
+/// Rewrites fragmented manifests for a table managed by an Iceberg catalog as `origin`.
+pub fn rewrite_manifests_catalog(
     location: &str,
-    target: &crate::iceberg::s3_cas_catalog::S3CasTableTarget,
+    target: impl Into<CatalogTableTarget>,
     target_manifest_size_bytes: u64,
     credentials: &StorageCredentials,
     origin: &WriteOriginWire,
 ) -> exn::Result<RewriteManifestsReport, IoError> {
-    let backend = CompactBackend::from_s3_cas(location, target, credentials)?;
+    let backend = CompactBackend::from_catalog(location, target.into(), credentials)?;
     rewrite_manifests_with_backend(&backend, target_manifest_size_bytes, origin)
 }
 
@@ -766,10 +850,19 @@ fn rewrite_manifests_with_backend(
     origin: &WriteOriginWire,
 ) -> exn::Result<RewriteManifestsReport, IoError> {
     let t0 = Instant::now();
+    retry_overtaken(|| rewrite_manifests_once(backend, target_manifest_size_bytes, origin, t0))
+}
+
+fn rewrite_manifests_once(
+    backend: &CompactBackend,
+    target_manifest_size_bytes: u64,
+    origin: &WriteOriginWire,
+    t0: Instant,
+) -> exn::Result<Attempt<RewriteManifestsReport>, IoError> {
     let mut loaded_table = backend.load_for_write("No Iceberg table found", origin)?;
     let metadata = &mut loaded_table.metadata;
     let Some(prev_snap) = metadata.resolve_snapshot(None)?.cloned() else {
-        return Ok(RewriteManifestsReport {
+        return Ok(Attempt::Done(RewriteManifestsReport {
             committed: false,
             new_snapshot_id: None,
             manifests_before: 0,
@@ -777,7 +870,7 @@ fn rewrite_manifests_with_backend(
             data_files_tracked: 0,
             delete_files_tracked: 0,
             wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        });
+        }));
     };
 
     let loaded = backend.load_snapshot_entries(metadata, &prev_snap)?;
@@ -791,7 +884,7 @@ fn rewrite_manifests_with_backend(
     let del_spec_groups: BTreeSet<i32> = loaded.deletes.iter().map(|d| d.spec_id).collect();
     let target_manifest_count = data_spec_groups.len() + del_spec_groups.len();
     if manifests_before <= target_manifest_count && loaded.data.len() <= max_entries_per_manifest {
-        return Ok(RewriteManifestsReport {
+        return Ok(Attempt::Done(RewriteManifestsReport {
             committed: false,
             new_snapshot_id: Some(prev_snap.snapshot_id),
             manifests_before,
@@ -799,7 +892,7 @@ fn rewrite_manifests_with_backend(
             data_files_tracked: loaded.data.len(),
             delete_files_tracked: loaded.deletes.len(),
             wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        });
+        }));
     }
 
     let ids = SnapshotVersionIds::allocate(metadata, loaded_table.prev_ver)?;
@@ -807,19 +900,11 @@ fn rewrite_manifests_with_backend(
     let base_uri = metadata.location.clone();
     let mut guard = match backend {
         CompactBackend::Local(dir) => ManifestWriteGuard::local(dir),
-        CompactBackend::Remote { store, s3_cas, .. } => {
-            let cas = s3_cas.as_ref().and_then(|(target, creds)| {
-                loaded_table
-                    .s3_cas_etag
-                    .as_ref()
-                    .map(|etag| (target.clone(), creds.clone(), etag.clone()))
-            });
-            ManifestWriteGuard::remote(
-                Arc::clone(store),
-                RemoteCommitArtifacts::new(Arc::clone(store)),
-                cas,
-            )
-        }
+        CompactBackend::Remote { store, .. } => ManifestWriteGuard::remote(
+            Arc::clone(store),
+            RemoteCommitArtifacts::new(Arc::clone(store)),
+            loaded_table.catalog_base.take(),
+        ),
     };
     let commit_id = new_run_id();
 
@@ -906,14 +991,17 @@ fn rewrite_manifests_with_backend(
         added_rows: allocated_rows,
     });
 
-    guard.commit_metadata(
+    let published = guard.commit_metadata(
         metadata,
         ids.next_ver,
         Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
         origin,
     )?;
+    if let Attempt::Overtaken(error) = published {
+        return Ok(Attempt::Overtaken(error));
+    }
 
-    Ok(RewriteManifestsReport {
+    Ok(Attempt::Done(RewriteManifestsReport {
         committed: true,
         new_snapshot_id: Some(ids.next_snap),
         manifests_before,
@@ -921,5 +1009,5 @@ fn rewrite_manifests_with_backend(
         data_files_tracked: existing_data.len(),
         delete_files_tracked: existing_deletes.len(),
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
+    }))
 }

@@ -330,18 +330,24 @@ pub(crate) async fn send_admitted<
                 }
             };
             drop(permit);
-            let jitter = u64::from(
-                goose_ir::GlobalContext::current()
-                    .now_system_time()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .subsec_nanos(),
-            ) % 101;
-            tokio::time::sleep(delay.max(Duration::from_millis((100 + jitter) << attempt))).await;
+            retry_backoff(delay, attempt).await;
         }
         unreachable!("final attempt returns its response or error")
     })
     .await
+}
+
+/// Waits after failed attempt `attempt`, at least for `floor`. The jitter spreads clients that
+/// failed together.
+pub(crate) async fn retry_backoff(floor: Duration, attempt: usize) {
+    let jitter = u64::from(
+        goose_ir::GlobalContext::current()
+            .now_system_time()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos(),
+    ) % 101;
+    tokio::time::sleep(floor.max(Duration::from_millis((100 + jitter) << attempt))).await;
 }
 
 // Fields drop in declaration order on retry, cancellation and normal completion.

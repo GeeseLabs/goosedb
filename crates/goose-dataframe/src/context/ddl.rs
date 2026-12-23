@@ -325,18 +325,6 @@ impl SessionContext {
         Ok(())
     }
 
-    pub(super) fn validate_rest_write(&self, name: &str) -> exn::Result<(), DataFrameError> {
-        if self
-            .runtime_mount_for_table(name)
-            .is_some_and(|(mount, _, _)| mount.kind == goose_io::mounts::MountKind::IcebergRest)
-        {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Table writes are unsupported for Iceberg REST catalogs"
-            ));
-        }
-        Ok(())
-    }
-
     pub(super) fn validate_write_mount(
         &self,
         name: Option<&str>,
@@ -563,7 +551,6 @@ impl SessionContext {
             or_replace,
             if_not_exists,
         } = spec;
-        self.validate_rest_write(name)?;
         let creds = self
             .credentials_for_sink(location, Some(name))
             .map_err(DataFrameError::from_io)?;
@@ -648,14 +635,18 @@ impl SessionContext {
                 "Cannot modify a read-only mounted table"
             ));
         }
+        let dropped = format!(
+            "Dropped {}table '{name}'",
+            if purge { "and purged " } else { "" }
+        );
         if let Some(location) = self
-            .catalog_mutation(name, mount, namespace, table, true)
+            .catalog_mutation(name, mount, namespace, table, Some(purge))
             .map_err(DataFrameError::from_io)?
         {
             self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &location));
             self.clear_adhoc_sources();
             self.storage_committed(&location);
-            return Ok(Some(format!("Dropped table '{name}'")));
+            return Ok(Some(dropped));
         }
         if mount.kind == goose_io::mounts::MountKind::Iceberg {
             let credentials = self
@@ -695,11 +686,7 @@ impl SessionContext {
             self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &table_loc));
             self.clear_adhoc_sources();
             self.storage_committed(&table_loc);
-            return Ok(Some(if purge {
-                format!("Dropped and purged table '{name}'")
-            } else {
-                format!("Dropped table '{name}'")
-            }));
+            return Ok(Some(dropped));
         }
         if mount.kind != goose_io::mounts::MountKind::Directory {
             return Ok(None);

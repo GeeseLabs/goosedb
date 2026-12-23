@@ -26,6 +26,7 @@ use goose_exec::distributed::transport::spawn_rpc;
 use goose_exec::pool::MorselThreadPool;
 use goose_io::IcebergTableSource;
 use goose_io::credentials::StorageCredentials;
+use goose_io::iceberg::CatalogTableTarget;
 use goose_io::iceberg::CompactionGroupOutcome;
 use goose_io::iceberg::CompactionGroupTask;
 use goose_io::iceberg::DataCompactionConfig;
@@ -34,6 +35,7 @@ use goose_io::iceberg::DataCompactionReport;
 use goose_io::iceberg::compact::CompactionRun;
 use goose_io::iceberg::decode_compaction_outcome_json;
 use goose_io::iceberg::encode_compaction_task_json;
+use goose_io::iceberg::s3_cas_catalog::S3CasTableTarget;
 use goose_io::mounts::MountKind;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -234,7 +236,8 @@ pub struct OptimizeLocation {
     pub location: String,
     pub format: SinkFormat,
     pub credentials: StorageCredentials,
-    pub s3_cas_catalog: Option<goose_io::iceberg::s3_cas_catalog::S3CasTableTarget>,
+    /// The catalog table whose commits publish the maintenance, if a catalog owns it.
+    pub catalog: Option<CatalogTableTarget>,
 }
 
 impl SessionContext {
@@ -269,7 +272,7 @@ impl SessionContext {
             credentials,
             location,
             format: SinkFormat::Iceberg,
-            s3_cas_catalog: None,
+            catalog: None,
         })
     }
 
@@ -318,19 +321,32 @@ impl SessionContext {
                     location,
                     format: SinkFormat::Iceberg,
                     credentials,
-                    s3_cas_catalog: Some(goose_io::iceberg::s3_cas_catalog::S3CasTableTarget {
+                    catalog: Some(CatalogTableTarget::S3Cas(S3CasTableTarget {
                         warehouse: catalog.warehouse().to_owned(),
                         namespace: id.namespace,
                         name: id.name,
-                    }),
+                    })),
                 }));
             }
             if matches!(mount.kind, MountKind::IcebergRest) {
-                self.catalog_mutation(name, mount, namespace, table, false)
+                self.catalog_mutation(name, mount, namespace, table, None)
                     .map_err(io)?;
-                exn::bail!(DataFrameError::invalid_sql(
-                    "Maintenance for named Iceberg catalog tables requires a catalog commit"
-                ));
+                let rest = self.rest_table(mount, namespace, table).map_err(io)?;
+                let Some(loaded) = rest.load().map_err(io)? else {
+                    return Ok(None);
+                };
+                let location = loaded.metadata.location.trim_end_matches('/').to_owned();
+                self.validate_write_location(&location)?;
+                let credentials = self
+                    .rest_credentials(mount, &location, loaded.credentials)
+                    .map_err(io)?
+                    .with_table_publisher(rest.clone());
+                return Ok(Some(OptimizeLocation {
+                    location,
+                    format: SinkFormat::Iceberg,
+                    credentials,
+                    catalog: Some(CatalogTableTarget::Rest(Box::new(rest))),
+                }));
             }
         }
         if self
@@ -380,7 +396,7 @@ impl SessionContext {
             location,
             format: SinkFormat::Iceberg,
             credentials: grants,
-            s3_cas_catalog: None,
+            catalog: None,
         }))
     }
 
@@ -520,7 +536,7 @@ pub fn execute_optimize_target_with_cancel(
         ));
     }
     let mut counts = MaintenanceCounts::default();
-    let s3_cas = target.s3_cas_catalog.as_ref();
+    let catalog = target.catalog.as_ref();
     // Every maintenance action runs as the writer that plans data compaction.
     let origin = &options.data_config.write_origin;
     let age = options
@@ -530,8 +546,9 @@ pub fn execute_optimize_target_with_cancel(
         orphan_cutoff_ms(age, origin).map_err(io)?;
     }
     if options.data {
-        let plan = if let Some(cas) = s3_cas {
-            plan_data_compaction_s3_cas(location, cas, &options.data_config, creds).map_err(io)?
+        let plan = if let Some(table) = catalog {
+            plan_data_compaction_catalog(location, table, &options.data_config, creds)
+                .map_err(io)?
         } else {
             plan_data_compaction_location(location, &options.data_config, creds).map_err(io)?
         };
@@ -549,7 +566,7 @@ pub fn execute_optimize_target_with_cancel(
             }
             let (report, _, workers_used) = execute_data_compaction_with_cancel(
                 &plan,
-                s3_cas,
+                catalog,
                 &config,
                 worker_addrs,
                 local_threads,
@@ -568,9 +585,15 @@ pub fn execute_optimize_target_with_cancel(
         return cancelled_maintenance(counts);
     }
     if options.manifests && !options.dry_run {
-        let report = if let Some(cas) = s3_cas {
-            rewrite_manifests_s3_cas(location, cas, DEFAULT_COMPACT_MANIFEST_BYTES, creds, origin)
-                .map_err(io)?
+        let report = if let Some(table) = catalog {
+            rewrite_manifests_catalog(
+                location,
+                table,
+                DEFAULT_COMPACT_MANIFEST_BYTES,
+                creds,
+                origin,
+            )
+            .map_err(io)?
         } else {
             rewrite_manifests_location(location, DEFAULT_COMPACT_MANIFEST_BYTES, creds, origin)
                 .map_err(io)?
@@ -592,8 +615,8 @@ pub fn execute_optimize_target_with_cancel(
         return cancelled_maintenance(counts);
     }
     if options.expire_snapshots && !options.dry_run {
-        let report = if let Some(cas) = s3_cas {
-            expire_snapshots_s3_cas(location, cas, options.retain_last, cutoff, creds, origin)
+        let report = if let Some(table) = catalog {
+            expire_snapshots_catalog(location, table, options.retain_last, cutoff, creds, origin)
                 .map_err(io)?
         } else {
             expire_snapshots_location(location, options.retain_last, cutoff, creds, origin)
@@ -608,8 +631,8 @@ pub fn execute_optimize_target_with_cancel(
         return cancelled_maintenance(counts);
     }
     if options.remove_orphans {
-        let report = if let Some(cas) = s3_cas {
-            remove_orphan_files_s3_cas(location, cas, age, options.dry_run, creds, origin)
+        let report = if let Some(table) = catalog {
+            remove_orphan_files_catalog(location, table, age, options.dry_run, creds, origin)
                 .map_err(io)?
         } else {
             remove_orphan_files_location(location, age, options.dry_run, creds, origin)
@@ -666,7 +689,7 @@ impl Drop for RemoteCompactionCleanup<'_> {
 
 fn execute_data_compaction_with_cancel(
     plan: &DataCompactionPlan,
-    s3_cas: Option<&goose_io::iceberg::s3_cas_catalog::S3CasTableTarget>,
+    catalog: Option<&CatalogTableTarget>,
     config: &DataCompactionConfig,
     worker_addrs: &[String],
     local_threads: usize,
@@ -676,8 +699,8 @@ fn execute_data_compaction_with_cancel(
     use goose_io::iceberg::*;
     let io = DistributedError::from_io;
     if plan.groups.is_empty() {
-        let report = if let Some(cas) = s3_cas {
-            commit_data_compaction_s3_cas(plan, cas, Vec::new(), credentials).map_err(io)?
+        let report = if let Some(table) = catalog {
+            commit_data_compaction_catalog(plan, table, Vec::new(), credentials).map_err(io)?
         } else {
             commit_data_compaction_location(plan, Vec::new(), credentials).map_err(io)?
         };
@@ -783,8 +806,8 @@ fn execute_data_compaction_with_cancel(
         } else {
             0
         };
-        let commit_result = if let Some(cas) = s3_cas {
-            commit_data_compaction_s3_cas(plan, cas, outcomes, credentials)
+        let commit_result = if let Some(table) = catalog {
+            commit_data_compaction_catalog(plan, table, outcomes, credentials)
         } else {
             commit_data_compaction_location(plan, outcomes, credentials)
         };

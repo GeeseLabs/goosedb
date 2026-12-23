@@ -40,6 +40,7 @@ use crate::child_uri;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::metadata::path_to_file_uri;
+use crate::sink::SinkWriteMode;
 use crate::sink::ensure_directories;
 use crate::sink::lock_sink_target;
 use crate::sink::new_run_id;
@@ -112,11 +113,32 @@ impl IcebergTableWriter {
         credentials: &StorageCredentials,
     ) -> exn::Result<IcebergCommitResult, IoError> {
         let table_uri = path_to_file_uri(table_dir)?;
+        if options
+            .iceberg_catalog
+            .as_deref()
+            .is_some_and(|target| target.kind == goose_ir::plan::IcebergCatalogKind::Rest)
+        {
+            // The object store writer retries conflicting appends without moving staged files.
+            let write_mode = match mode {
+                IcebergCommitMode::Append => SinkWriteMode::Append,
+                IcebergCommitMode::Overwrite if error_if_exists => SinkWriteMode::ErrorIfExists,
+                IcebergCommitMode::Overwrite => SinkWriteMode::Overwrite,
+            };
+            return Self::commit_uploaded_files(
+                &table_uri,
+                schema,
+                partition_by,
+                staged_files,
+                write_mode,
+                options,
+                credentials,
+            );
+        }
         let catalog = options
             .iceberg_catalog
             .as_deref()
             .map(|target| {
-                crate::iceberg::s3_cas_catalog::CatalogCommit::open(target, &table_uri, credentials)
+                crate::iceberg::catalog_commit::CatalogCommit::open(target, &table_uri, credentials)
                     .map(|catalog| catalog.with_write_origin(&options.write_origin))
             })
             .transpose()?;

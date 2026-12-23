@@ -22,6 +22,7 @@ use serde::Deserialize;
 use crate::aws_credentials::chain::Resolver;
 use crate::aws_credentials::chain::expiry;
 use crate::error::IoError;
+use crate::iceberg::rest_table::RestTable;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WorkspacePosture {
@@ -36,7 +37,19 @@ pub struct StorageCredentials(
     Vec<(ScopedGrant, Option<i64>)>,
     crate::LocationPolicy,
     Option<Workload>,
+    Option<TablePublisher>,
 );
+
+/// Catalog session that publishes commits of the table these credentials write. It never
+/// leaves the coordinator: wire grants omit it.
+#[derive(Clone)]
+struct TablePublisher(Arc<RestTable>);
+impl PartialEq for TablePublisher {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_table(&other.0)
+    }
+}
+impl Eq for TablePublisher {}
 
 #[derive(Clone)]
 struct Workload(Arc<Resolver>);
@@ -352,7 +365,7 @@ impl StorageCredentials {
             parsed.push((grant, exp));
         }
         parsed.sort_by_key(|(g, _)| std::cmp::Reverse(g.prefix.trim_end_matches('/').len()));
-        Ok(Self(parsed, Default::default(), None))
+        Ok(Self(parsed, Default::default(), None, None))
     }
 
     pub fn from_properties(
@@ -473,7 +486,7 @@ impl StorageCredentials {
             ));
         }
         parsed.sort_by_key(|(g, _)| std::cmp::Reverse(g.prefix.trim_end_matches('/').len()));
-        Ok(Self(parsed, Default::default(), None))
+        Ok(Self(parsed, Default::default(), None, None))
     }
 
     pub fn with_location_policy(mut self, policy: crate::LocationPolicy) -> Self {
@@ -493,6 +506,16 @@ impl StorageCredentials {
             }
         }
         self
+    }
+
+    /// Authorizes commits of `table` through its REST catalog.
+    pub fn with_table_publisher(mut self, table: RestTable) -> Self {
+        self.3 = Some(TablePublisher(Arc::new(table)));
+        self
+    }
+
+    pub(crate) fn table_publisher(&self) -> Option<&RestTable> {
+        self.3.as_ref().map(|publisher| publisher.0.as_ref())
     }
 
     pub fn location_policy(&self) -> &crate::LocationPolicy {

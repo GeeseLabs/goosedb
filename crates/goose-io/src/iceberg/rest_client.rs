@@ -36,6 +36,7 @@ use serde_json::json;
 use crate::IoError;
 use crate::http_client::catalog_request;
 use crate::http_client::validate_http_url;
+use crate::iceberg::writer::publish::is_definite_publish_rejection;
 
 const OAUTH_EXPIRY_SKEW: Duration = Duration::from_secs(30);
 
@@ -94,6 +95,39 @@ impl std::fmt::Debug for LoadTableResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LoadTableResponse([redacted])")
     }
+}
+
+/// Body of a table creation. With `stage_create` the catalog assigns an identity, a location
+/// and storage credentials without creating the table; a commit that asserts creation
+/// publishes it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CreateTableRequest {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    pub schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition_spec: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_order: Option<Value>,
+    pub stage_create: bool,
+    pub properties: BTreeMap<String, String>,
+}
+
+/// Preconditions and metadata changes of one table commit, in the catalog's JSON form.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CommitTableRequest {
+    pub requirements: Vec<Value>,
+    pub updates: Vec<Value>,
+}
+
+/// The table state a commit published.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct CommitTableResponse {
+    pub metadata_location: String,
+    pub metadata: Value,
 }
 
 /// A view returned by the REST view endpoints. The metadata location identifies the
@@ -427,6 +461,7 @@ impl IcebergRestClient {
             }
             if !(200..300).contains(&resp.status) {
                 let code = match resp.status {
+                    400 | 406 | 422 => ErrorCode::InvalidSql,
                     401 => ErrorCode::AuthRequired,
                     403 => ErrorCode::AccessDenied,
                     404 => ErrorCode::TableNotFound,
@@ -548,11 +583,128 @@ impl IcebergRestClient {
         namespace: &str,
         table: &str,
     ) -> exn::Result<LoadTableResponse, IoError> {
+        self.get_json(&self.table_path(namespace, table).await?, true)
+            .await
+    }
+
+    async fn table_path(&self, namespace: &str, table: &str) -> exn::Result<String, IoError> {
         let path = self.namespaces_path().await?;
         let enc_ns = encode_uri_segment(namespace.as_bytes());
         let enc_tbl = encode_uri_segment(table.as_bytes());
-        self.get_json(&format!("{path}/{enc_ns}/tables/{enc_tbl}"), true)
+        Ok(format!("{path}/{enc_ns}/tables/{enc_tbl}"))
+    }
+
+    /// Creates a namespace from its levels. An existing namespace is a conflict.
+    pub async fn create_namespace(
+        &self,
+        levels: &[String],
+        properties: &BTreeMap<String, String>,
+    ) -> exn::Result<(), IoError> {
+        let path = self.namespaces_path().await?;
+        let body = encode_payload(&json!({"namespace": levels, "properties": properties}))?;
+        self.send("POST", &path, Some(&body), false).await?;
+        Ok(())
+    }
+
+    /// Drops an empty namespace.
+    pub async fn drop_namespace(&self, namespace: &str) -> exn::Result<(), IoError> {
+        let path = self.namespaces_path().await?;
+        let enc_ns = encode_uri_segment(namespace.as_bytes());
+        self.send("DELETE", &format!("{path}/{enc_ns}"), None, false)
+            .await?;
+        Ok(())
+    }
+
+    /// Creates or stages a table and requests storage credentials for its location. When the
+    /// response to a creation is lost, the error is [`ErrorCode::CommitUnknown`].
+    pub async fn create_table(
+        &self,
+        namespace: &str,
+        request: &CreateTableRequest,
+    ) -> exn::Result<LoadTableResponse, IoError> {
+        let path = self.namespaces_path().await?;
+        let enc_ns = encode_uri_segment(namespace.as_bytes());
+        let body = encode_payload(request)?;
+        let path = format!("{path}/{enc_ns}/tables");
+        if request.stage_create {
+            return parse_response(&self.send("POST", &path, Some(&body), true).await?);
+        }
+        self.publish(&path, &body, true).await
+    }
+
+    /// Sends one table commit. A failed requirement is an [`ErrorCode::CasConflict`]: the
+    /// catalog applied nothing, and the caller may rebase on the current table. Client,
+    /// authorization and missing-table errors are final. Any failure that leaves the outcome
+    /// open is an [`ErrorCode::CommitUnknown`].
+    pub async fn commit_table(
+        &self,
+        namespace: &str,
+        table: &str,
+        request: &CommitTableRequest,
+    ) -> exn::Result<CommitTableResponse, IoError> {
+        let path = self.table_path(namespace, table).await?;
+        let levels: Vec<&str> = namespace.split('\u{1f}').collect();
+        let body = encode_payload(&json!({
+            "identifier": {"namespace": levels, "name": table},
+            "requirements": request.requirements,
+            "updates": request.updates,
+        }))?;
+        self.publish(&path, &body, false).await
+    }
+
+    /// Posts a change that takes effect at most once and classifies its failures.
+    async fn publish<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &[u8],
+        delegate: bool,
+    ) -> exn::Result<T, IoError> {
+        // Obtain the token first: a failed token request sends no change.
+        self.resolve_bearer_token(None).await?;
+        let response = self
+            .send("POST", path, Some(body), delegate)
             .await
+            .and_then(|body| parse_response(&body));
+        response.map_err(|error| {
+            if is_definite_publish_rejection(error.code) {
+                return error;
+            }
+            let detail = error.message.clone();
+            error.raise(IoError::commit_unknown(format!(
+                "Iceberg REST commit outcome unknown: {detail}"
+            )))
+        })
+    }
+
+    /// Drops a table. `purge` asks the catalog to delete its files as well.
+    pub async fn drop_table(
+        &self,
+        namespace: &str,
+        table: &str,
+        purge: bool,
+    ) -> exn::Result<(), IoError> {
+        let path = self.table_path(namespace, table).await?;
+        self.send(
+            "DELETE",
+            &format!("{path}?purgeRequested={purge}"),
+            None,
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn rename_table(
+        &self,
+        source: &TableIdentifier,
+        destination: &TableIdentifier,
+    ) -> exn::Result<(), IoError> {
+        let namespaces = self.namespaces_path().await?;
+        let root = namespaces.trim_end_matches("/namespaces");
+        let body = encode_payload(&json!({"source": source, "destination": destination}))?;
+        self.send("POST", &format!("{root}/tables/rename"), Some(&body), false)
+            .await?;
+        Ok(())
     }
 
     pub async fn list_views(&self, namespace: &str) -> exn::Result<Vec<TableIdentifier>, IoError> {
@@ -716,6 +868,17 @@ impl IcebergRestClient {
         table: &str,
     ) -> exn::Result<(String, crate::credentials::StorageCredentials), IoError> {
         let loaded = self.load_table(namespace, table).await?;
+        self.registration(loaded, namespace, table)
+    }
+
+    /// Reads the metadata location and storage grants of a loaded table. A staged table has
+    /// no metadata file yet and reports its table location instead.
+    pub(crate) fn registration(
+        &self,
+        loaded: LoadTableResponse,
+        namespace: &str,
+        table: &str,
+    ) -> exn::Result<(String, crate::credentials::StorageCredentials), IoError> {
         let meta_loc = loaded
             .metadata_location
             .or_else(|| {

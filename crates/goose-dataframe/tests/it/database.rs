@@ -1189,11 +1189,11 @@ fn session_and_workspace_deadlines_apply_to_each_query() {
 }
 
 #[test]
-fn rest_creates_fail_before_storage_publication() {
+fn unreachable_rest_catalog_fails_creates_before_storage_publication() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let s = db.session(Default::default()).unwrap();
     s.apply_workspace_text(
-        "[catalogs.lake]\ntype='iceberg_rest'\nuri='https://catalog.invalid'\nread_only=false",
+        "[catalogs.lake]\ntype='iceberg_rest'\nuri='http://127.0.0.1:1'\nread_only=false",
     )
     .unwrap();
     let path = std::env::temp_dir().join(goose_io::new_run_id());
@@ -1203,10 +1203,7 @@ fn rest_creates_fail_before_storage_publication() {
         format!("CREATE TABLE lake.t USING ICEBERG LOCATION '{location}' AS SELECT 1 AS n"),
     ] {
         let err = s.query(&sql, &[]).err().unwrap();
-        assert!(
-            err.message.contains("unsupported for Iceberg REST"),
-            "{err}"
-        );
+        assert_eq!(err.code, ErrorCode::Transport, "{err}");
         assert!(!path.exists());
     }
 }

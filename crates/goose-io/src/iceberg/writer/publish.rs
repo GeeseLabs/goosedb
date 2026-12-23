@@ -263,8 +263,9 @@ pub(crate) fn current_timestamp_ms() -> i64 {
         .unwrap_or(1_700_000_000_000)
 }
 
-/// Outcome of a conditional metadata write, as confirmed by reading the object back.
-pub(super) enum RemoteMetadataPublish {
+/// Outcome of publishing table metadata, as confirmed by reading it back when the response
+/// alone does not settle it.
+pub(crate) enum RemoteMetadataPublish {
     Committed,
     DefiniteConflict(exn::Exn<IoError>),
     DefiniteNotCommitted(exn::Exn<IoError>),
@@ -322,7 +323,7 @@ pub(super) fn publish_remote_metadata_cas(
     }
 }
 
-fn is_definite_publish_rejection(code: goose_ir::ErrorCode) -> bool {
+pub(crate) fn is_definite_publish_rejection(code: goose_ir::ErrorCode) -> bool {
     // A missing read-back proves absence after a definitive rejection. After a timeout
     // or transport fault, the request can still reach the origin after that read.
     matches!(

@@ -90,9 +90,12 @@ impl IcebergTableWriter {
 
         if let Some(target) = &options.iceberg_catalog {
             let catalog =
-                crate::iceberg::s3_cas_catalog::CatalogCommit::open(target, location, credentials)?
+                crate::iceberg::catalog_commit::CatalogCommit::open(target, location, credentials)?
                     .with_write_origin(&options.write_origin);
             let remote = is_remote_uri(location);
+            // A REST catalog owns the recorded location, whatever its spelling.
+            let force_file_uri_location =
+                !remote && target.kind != goose_ir::plan::IcebergCatalogKind::Rest;
             let table_uri = if remote {
                 location.trim_end_matches('/').to_owned()
             } else {
@@ -103,7 +106,7 @@ impl IcebergTableWriter {
                 EmptyTableBuildSpec {
                     table_uri,
                     options,
-                    force_file_uri_location: !remote,
+                    force_file_uri_location,
                     schema,
                     partition_by,
                     format_version,
