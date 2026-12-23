@@ -305,7 +305,7 @@ impl DiskSpillRuntime {
         let spill_workspace = budget.as_ref().map(|b| b.spill_workspace());
         // Use compact 16 KiB synchronous per-partition buffers when constrained by a
         // container cgroup or a small (<= 8 GiB) memory envelope so dozens of open radix
-        // writers do not exhaust the 8 MiB spill workspace reserve. Large non-cgroup hosts
+        // writers do not exhaust the dedicated spill workspace reserve. Large non-cgroup hosts
         // keep the full 128 KiB asynchronous spill pipeline charged to the normal data pool,
         // stepping down to a compact 16 KiB synchronous writer in SpillWorkspace if saturated.
         const COMPACT_SPILL_BUDGET_LIMIT_BYTES: usize = 8 << 30;

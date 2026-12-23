@@ -26,7 +26,7 @@ use crate::spill_workspace::SpillWorkspace;
 
 #[inline]
 fn compute_spill_limit(shared_limit: usize) -> usize {
-    (shared_limit / 16).min(8 << 20) & !4095
+    (shared_limit / 16).min(64 << 20) & !4095
 }
 
 #[derive(Debug)]
@@ -89,7 +89,7 @@ struct ContextBudget(Option<ContainerMemory>);
 /// Shared budget split physically into two isolated ledgers:
 /// 1. Data pool (`data_limit = shared_limit - spill_limit`): lock-free atomic accounting for
 ///    operator reservations, managed cache tiers, and memory-backed (`tmpfs`/`ramfs`) spill pages.
-/// 2. Dedicated [`SpillWorkspace`] (`spill_limit = (shared_limit / 16).min(8 MiB) & !4095`):
+/// 2. Dedicated [`SpillWorkspace`] (`spill_limit = (shared_limit / 16).min(64 MiB) & !4095`):
 ///    FIFO-scheduled workspace for compact spill writer buffers and transient codec permits.
 ///
 /// Automatic sizing uses 80% of usable host or cgroup capacity, leaving 20% headroom for
@@ -181,7 +181,7 @@ impl ContainerMemory {
             .max(self.charged.largest_worker.load(Ordering::Acquire))
     }
 
-    /// Dedicated spill workspace ceiling (`(shared_limit / 16).min(8 MiB) & !4095`).
+    /// Dedicated spill workspace ceiling (`(shared_limit / 16).min(64 MiB) & !4095`).
     pub fn spill_limit(&self) -> usize {
         compute_spill_limit(self.shared_limit())
     }

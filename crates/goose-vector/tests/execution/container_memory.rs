@@ -161,11 +161,25 @@ fn non_cgroup_host_memory_enables_container_budget() {
     let budget = ContainerMemory::current().expect("non-cgroup host must expose ContainerMemory");
     // 102400 KiB = 100 MiB -> 80% = 80 MiB.
     assert_eq!(budget.limit(), 80 * 1024 * 1024);
-    let headroom = (budget.limit() / 16).min(8 << 20) / 4096 * 4096;
+    let headroom = (budget.limit() / 16).min(64 << 20) & !4095;
+    assert_eq!(budget.spill_limit(), headroom);
     let usable = budget.limit() - headroom;
     budget.try_reserve(usable, "scan").unwrap();
     assert!(budget.try_reserve(1, "overflow").is_err());
     budget.release(usable);
+
+    // Large host (>= 2 GiB) caps dedicated SpillWorkspace at 64 MiB so wide single-row
+    // and multi-MiB atomic spill frames fit without borrowing from the data pool.
+    let large_host = GlobalContext::isolated()
+        .host_file("/proc/meminfo", b"MemTotal:        16777216 kB\n")
+        .build();
+    let _large_guard = large_host.enter();
+    let large_budget = ContainerMemory::current().unwrap();
+    assert_eq!(large_budget.spill_limit(), 64 << 20);
+    assert_eq!(
+        large_budget.data_limit() + large_budget.spill_limit(),
+        large_budget.limit()
+    );
 }
 
 #[test]
