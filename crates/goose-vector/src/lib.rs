@@ -22,6 +22,7 @@ mod dispatch;
 pub mod eval_memory;
 pub mod io_scheduler;
 mod scan_budget;
+pub mod spill_workspace;
 pub use container_memory::ContainerMemory;
 pub use container_memory::RetainedBuffer;
 pub use deadline::QueryDeadline;
@@ -44,6 +45,25 @@ pub use scan_budget::current_thread_flow_op;
 pub use scan_budget::enter_thread_flow_op;
 pub use scan_budget::flush_active_query_cpu;
 pub use scan_budget::maybe_flush_active_query_cpu;
+pub use spill_workspace::DEFAULT_SPILL_SLOTS;
+pub use spill_workspace::SpillAction;
+pub use spill_workspace::SpillEvent;
+pub use spill_workspace::SpillPermit;
+pub use spill_workspace::SpillWorkspace;
+pub use spill_workspace::SpillWorkspaceCore;
+#[cfg(feature = "test-utils")]
+pub use spill_workspace::SpillWorkspaceSnapshot;
+pub use spill_workspace::SpillWriterCharge;
+pub use spill_workspace::TicketId;
+#[cfg(feature = "test-utils")]
+pub use spill_workspace::TraceFrame;
+#[cfg(feature = "test-utils")]
+pub use spill_workspace::TraceViolation;
+pub use spill_workspace::WaiterEntry;
+#[cfg(feature = "test-utils")]
+pub use spill_workspace::check_trace;
+#[cfg(feature = "test-utils")]
+pub use spill_workspace::check_trace_quiescent;
 pub mod batch;
 pub mod bitmap;
 pub mod buffer;

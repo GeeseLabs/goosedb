@@ -21,17 +21,48 @@ use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
 
 use crate::VectorError;
+use crate::spill_workspace::DEFAULT_SPILL_SLOTS;
+use crate::spill_workspace::SpillWorkspace;
 
-#[derive(Default, Debug)]
+#[inline]
+fn compute_spill_limit(shared_limit: usize) -> usize {
+    (shared_limit / 16).min(8 << 20) & !4095
+}
+
+#[derive(Debug)]
 struct ProcessCharges {
-    active: AtomicUsize,
+    /// Lock-free atomic counter for operator reservations, cache tiers, and memory-backed
+    /// spill pages. Physically isolated from `spill_workspace`.
+    data_active: Arc<AtomicUsize>,
+    /// Dedicated FIFO spill workspace holding compact writer buffers and transient codec
+    /// scratch permits. Never shares accounting with `data_active`.
+    spill_workspace: Arc<SpillWorkspace>,
     idle_buffers: AtomicUsize,
     worker_limits: Mutex<Vec<usize>>,
     largest_worker: AtomicUsize,
 }
 
+impl ProcessCharges {
+    fn new(initial_limit: usize) -> Self {
+        let data_active = Arc::new(AtomicUsize::new(0));
+        let spill_limit = compute_spill_limit(initial_limit);
+        let spill_workspace = SpillWorkspace::with_data_pool_counter(
+            spill_limit,
+            DEFAULT_SPILL_SLOTS,
+            Some(Arc::clone(&data_active)),
+        );
+        Self {
+            data_active,
+            spill_workspace,
+            idle_buffers: AtomicUsize::new(0),
+            worker_limits: Mutex::new(Vec::new()),
+            largest_worker: AtomicUsize::new(0),
+        }
+    }
+}
+
 // Updates happen only at worker startup and shutdown. Reservation hot paths
-// read the largest active envelope and charge the same process counter.
+// read the largest active envelope and charge the lock-free data_active counter.
 #[derive(Debug)]
 struct WorkerLimit {
     limit: usize,
@@ -40,7 +71,11 @@ struct WorkerLimit {
 
 impl Drop for WorkerLimit {
     fn drop(&mut self) {
-        let mut limits = self.charged.worker_limits.lock().unwrap();
+        let mut limits = self
+            .charged
+            .worker_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let idx = limits.iter().position(|&n| n == self.limit).unwrap();
         limits.swap_remove(idx);
         self.charged
@@ -51,7 +86,12 @@ impl Drop for WorkerLimit {
 
 struct ContextBudget(Option<ContainerMemory>);
 
-/// Shared budget for query reservations, managed cache tiers and memory-backed spill.
+/// Shared budget split physically into two isolated ledgers:
+/// 1. Data pool (`data_limit = shared_limit - spill_limit`): lock-free atomic accounting for
+///    operator reservations, managed cache tiers, and memory-backed (`tmpfs`/`ramfs`) spill pages.
+/// 2. Dedicated [`SpillWorkspace`] (`spill_limit = (shared_limit / 16).min(8 MiB) & !4095`):
+///    FIFO-scheduled workspace for compact spill writer buffers and transient codec permits.
+///
 /// Automatic sizing uses 80% of usable host or cgroup capacity, leaving 20% headroom for
 /// untracked allocations. A larger explicit worker budget opts into a smaller margin while
 /// keeping shared accounting.
@@ -68,7 +108,7 @@ impl ContainerMemory {
             let budget = ctx.default_memory_limit_bytes().map(|limit| Self {
                 worker: None,
                 limit,
-                charged: Arc::default(),
+                charged: Arc::new(ProcessCharges::new(limit)),
             });
             ContextBudget(budget)
         })
@@ -87,9 +127,16 @@ impl ContainerMemory {
         let limit = requested.min(host.memory_capacity_bytes()?);
         if limit > budget.limit {
             let charged = &budget.charged;
-            let mut limits = charged.worker_limits.lock().unwrap();
+            let mut limits = charged
+                .worker_limits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             limits.push(limit);
             charged.largest_worker.fetch_max(limit, Ordering::Release);
+            drop(limits);
+            charged
+                .spill_workspace
+                .sync_total_bytes(compute_spill_limit(budget.shared_limit()));
             budget.worker = Some(Arc::new(WorkerLimit {
                 limit,
                 charged: charged.clone(),
@@ -134,52 +181,53 @@ impl ContainerMemory {
             .max(self.charged.largest_worker.load(Ordering::Acquire))
     }
 
+    /// Dedicated spill workspace ceiling (`(shared_limit / 16).min(8 MiB) & !4095`).
+    pub fn spill_limit(&self) -> usize {
+        compute_spill_limit(self.shared_limit())
+    }
+
+    /// Data pool ceiling (`shared_limit - spill_limit`), physically isolated from spill workspace.
+    pub fn data_limit(&self) -> usize {
+        self.shared_limit() - self.spill_limit()
+    }
+
+    /// Current active bytes charged to the lock-free operator data pool.
+    pub fn data_active(&self) -> usize {
+        self.charged.data_active.load(Ordering::Acquire)
+    }
+
+    /// Returns the dedicated FIFO [`SpillWorkspace`] paired with this container envelope.
+    pub fn spill_workspace(&self) -> Arc<SpillWorkspace> {
+        Arc::clone(&self.charged.spill_workspace)
+    }
+
+    /// Lock-free atomic reservation against the operator data pool (`data_active <= data_limit`).
+    /// Physically isolated from [`SpillWorkspace`] so saturated operators can never starve spill
+    /// encoders and spill codecs can never draw from the data pool.
     pub fn try_reserve(&self, bytes: usize, owner: &str) -> exn::Result<(), VectorError> {
-        // Keep enough space for a writer to encode the batch that frees an
-        // operator reservation. The physical total still cannot exceed limit.
-        let limit = self.shared_limit();
-        let reserve = (limit / 16).min(8 << 20) / 4096 * 4096;
-        self.try_reserve_to(bytes, limit - reserve, owner)
-    }
-
-    /// Spill codec allocations may consume the reserved workspace. They still
-    /// use the same atomic byte counter as operators and memory-backed files.
-    pub fn try_reserve_spill_workspace(
-        &self,
-        bytes: usize,
-        owner: &str,
-    ) -> exn::Result<(), VectorError> {
-        self.try_reserve_to(bytes, self.shared_limit(), owner)
-    }
-
-    fn try_reserve_to(
-        &self,
-        bytes: usize,
-        limit: usize,
-        owner: &str,
-    ) -> exn::Result<(), VectorError> {
         if bytes == 0 {
             return Ok(());
         }
+        let limit = self.data_limit();
         let reserve = |used: usize| used.checked_add(bytes).filter(|&next| next <= limit);
         if let Err(used) =
             self.charged
-                .active
+                .data_active
                 .try_update(Ordering::AcqRel, Ordering::Acquire, reserve)
         {
             exn::bail!(VectorError::new(
                 ErrorCode::MemoryLimitExceeded,
                 format!(
-                    "{owner} requested {bytes} bytes with {used} bytes charged to the shared container memory budget of {} bytes",
-                    limit
+                    "{owner} requested {bytes} bytes with {used} bytes charged to the shared container data memory budget of {limit} bytes"
                 )
             ));
         }
         Ok(())
     }
 
+    /// Lock-free atomic release from the operator data pool.
     pub fn release(&self, bytes: usize) {
-        let previous = self.charged.active.fetch_sub(bytes, Ordering::AcqRel);
+        let previous = self.charged.data_active.fetch_sub(bytes, Ordering::AcqRel);
         debug_assert!(previous >= bytes);
     }
 }

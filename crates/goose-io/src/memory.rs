@@ -13,41 +13,23 @@
 // limitations under the License.
 
 pub use goose_vector::MemoryTableSource;
+pub(crate) use goose_vector::SpillWriterCharge;
 
 pub(crate) mod test_internal {
-    /// A lease on the process-wide cgroup budget for memory retained by an I/O resource.
+    /// A strongly typed lease on the process-wide operator data pool (never the dedicated
+    /// spill workspace) for memory retained by an I/O resource such as caches, prefetch
+    /// buffers, or memory-backed (`tmpfs`/`ramfs`) spill pages.
     #[derive(Default)]
     pub struct IoMemoryCharge {
         pub(super) budget: Option<goose_vector::ContainerMemory>,
         pub(super) bytes: usize,
-        pub(super) spill_workspace: bool,
     }
 }
 pub(crate) use test_internal::IoMemoryCharge;
 
 impl IoMemoryCharge {
     pub(crate) fn new(budget: Option<goose_vector::ContainerMemory>) -> Self {
-        Self {
-            budget,
-            bytes: 0,
-            spill_workspace: false,
-        }
-    }
-
-    pub(crate) fn spill_workspace(budget: Option<goose_vector::ContainerMemory>) -> Self {
-        Self {
-            budget,
-            bytes: 0,
-            spill_workspace: true,
-        }
-    }
-
-    pub(crate) fn temporary_workspace(&self) -> Self {
-        Self::spill_workspace(self.budget.clone())
-    }
-
-    pub(crate) fn is_metered(&self) -> bool {
-        self.budget.is_some()
+        Self { budget, bytes: 0 }
     }
 
     pub(crate) fn shrink_to(&mut self, bytes: usize) {
@@ -61,12 +43,9 @@ impl IoMemoryCharge {
     pub(crate) fn grow_to(&mut self, bytes: usize, owner: &str) -> exn::Result<(), crate::IoError> {
         if let Some(budget) = &self.budget {
             let delta = bytes.saturating_sub(self.bytes);
-            if self.spill_workspace {
-                budget.try_reserve_spill_workspace(delta, owner)
-            } else {
-                budget.try_reserve(delta, owner)
-            }
-            .map_err(crate::IoError::from_vector)?;
+            budget
+                .try_reserve(delta, owner)
+                .map_err(crate::IoError::from_vector)?;
             self.bytes = self.bytes.max(bytes);
         }
         Ok(())

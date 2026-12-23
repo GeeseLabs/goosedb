@@ -28,11 +28,13 @@ use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
+use goose_vector::SpillWorkspace;
 use goose_vector::WireChunkSpan;
 use parking_lot::Mutex;
 
 use crate::error::IoError;
 use crate::memory::IoMemoryCharge;
+use crate::memory::SpillWriterCharge;
 use crate::pread::PreadFile;
 
 pub(crate) mod async_writer;
@@ -300,11 +302,12 @@ impl DiskSpillRuntime {
             }
         })?;
         let mut budget = goose_vector::ContainerMemory::current();
+        let spill_workspace = budget.as_ref().map(|b| b.spill_workspace());
         // Use compact 16 KiB synchronous per-partition buffers when constrained by a
         // container cgroup or a small (<= 8 GiB) memory envelope so dozens of open radix
         // writers do not exhaust the 8 MiB spill workspace reserve. Large non-cgroup hosts
-        // keep the full 128 KiB asynchronous spill pipeline charged to the normal budget,
-        // stepping down to a compact 16 KiB synchronous writer only if saturated.
+        // keep the full 128 KiB asynchronous spill pipeline charged to the normal data pool,
+        // stepping down to a compact 16 KiB synchronous writer in SpillWorkspace if saturated.
         const COMPACT_SPILL_BUDGET_LIMIT_BYTES: usize = 8 << 30;
         let compact_container_spill = budget.as_ref().is_some_and(|b| {
             goose_ir::GlobalContext::current()
@@ -328,18 +331,22 @@ impl DiskSpillRuntime {
                 .grow_to(buffer_capacity, "Spill writer buffers")
                 .is_ok()
             {
-                normal
+                SpillWriterBuffers::Normal { _charge: normal }
             } else {
                 buffer_capacity = 16 << 10;
                 max_queued_bytes = 0;
-                let mut compact = IoMemoryCharge::spill_workspace(budget.clone());
-                compact.grow_to(buffer_capacity, "Spill writer buffers")?;
+                let mut compact = SpillWriterCharge::new(spill_workspace.clone());
                 compact
+                    .grow_to(buffer_capacity, "Spill writer buffers")
+                    .map_err(IoError::from_vector)?;
+                SpillWriterBuffers::Compact { _charge: compact }
             }
         } else {
-            let mut compact = IoMemoryCharge::spill_workspace(budget.clone());
-            compact.grow_to(buffer_capacity, "Spill writer buffers")?;
+            let mut compact = SpillWriterCharge::new(spill_workspace.clone());
             compact
+                .grow_to(buffer_capacity, "Spill writer buffers")
+                .map_err(IoError::from_vector)?;
+            SpillWriterBuffers::Compact { _charge: compact }
         };
         if budget.is_some()
             && !crate::memory::memory_backed(&file)
@@ -363,7 +370,8 @@ impl DiskSpillRuntime {
         Ok(DiskSpillFileWriter {
             index_chunks_bytes: 0,
             sink,
-            buffers,
+            _buffers: buffers,
+            spill_workspace,
             file: SpillFile {
                 query_dir: Arc::clone(&self.inner),
                 path,
@@ -475,6 +483,11 @@ impl Drop for SpillFile {
     }
 }
 
+enum SpillWriterBuffers {
+    Normal { _charge: IoMemoryCharge },
+    Compact { _charge: SpillWriterCharge },
+}
+
 /// Sequential buffered writer compressing 64-byte-aligned [`goose_vector::GooseFrame`] batches with
 /// `lz4_flex`.
 pub struct DiskSpillFileWriter {
@@ -482,7 +495,8 @@ pub struct DiskSpillFileWriter {
     // Declared BEFORE `file` so `AsyncSpillFile::drop` drains active async writes and closes
     // the OS file descriptor before `SpillFile::drop` unlinks `&self.file.path`.
     sink: async_writer::AsyncSpillFile,
-    buffers: IoMemoryCharge,
+    _buffers: SpillWriterBuffers,
+    spill_workspace: Option<Arc<SpillWorkspace>>,
     file: SpillFile,
     file_pos: u64,
     index: Vec<BatchIndex>,
@@ -581,7 +595,7 @@ impl DiskSpillFileWriter {
     fn append(&mut self, batch: &RowVector, streaming: bool) -> exn::Result<u64, IoError> {
         let Self {
             sink,
-            buffers,
+            spill_workspace,
             file,
             file_pos,
             index,
@@ -589,6 +603,7 @@ impl DiskSpillFileWriter {
             frame_scratch,
             uncompressed_bytes,
             compressed_bytes,
+            ..
         } = self;
         let query_dir = Arc::clone(&file.query_dir);
         let mut emitted_blocks = 0usize;
@@ -629,11 +644,11 @@ impl DiskSpillFileWriter {
                 chunks,
             });
         };
-        codec::encode_row_batch(
+        codec::encode_row_batch_with_workspace(
             batch,
             streaming,
             frame_scratch,
-            buffers,
+            spill_workspace.as_ref(),
             &mut emit_block,
             &mut finish_batch,
         )

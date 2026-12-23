@@ -18,3 +18,4 @@ mod deadline;
 mod io_scheduler;
 mod query_cpu_flush;
 mod scan_budget;
+mod spill_workspace;

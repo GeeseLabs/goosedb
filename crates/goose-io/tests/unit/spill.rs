@@ -77,8 +77,11 @@ fn recovery_reclaims_abandoned_queries_and_preserves_live_owners() {
 
 #[test]
 fn bounded_writer_splits_selected_dictionary_without_losing_order() {
+    // 5 MiB cgroup -> 4 MiB container budget -> 256 KiB dedicated SpillWorkspace
+    // (240 KiB scratch after 16 KiB compact writer buffer): forces the selected
+    // dictionary batch to subdivide while fitting the atomic constant batch.
     let context = goose_ir::GlobalContext::isolated()
-        .cgroup_memory_limit_bytes(Some(1280 << 10))
+        .cgroup_memory_limit_bytes(Some(5 << 20))
         .build();
     let _guard = context.enter();
     let root = std::env::temp_dir().join(format!("goose_split_writer_{}", std::process::id()));
