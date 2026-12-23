@@ -225,6 +225,7 @@ pub use uri::is_remote_uri;
 pub use uri::local_path_from_location;
 use uri::map_http_status_error;
 pub use uri::map_opendal_error;
+use uri::map_opendal_error_with_context;
 use uri::parse_location;
 pub(crate) use uri::percent_encode_uri_path;
 pub use uri::redact_uri;
@@ -271,6 +272,7 @@ enum ResolvedTarget {
         Operator,
         ParsedLocation,
         Option<Arc<std::sync::atomic::AtomicBool>>,
+        bool,
     ),
     HttpDirect(String),
 }
@@ -817,6 +819,9 @@ impl OpenDalObjectStore {
             ),
             None => (None, 0, None),
         };
+        let anonymous_s3 = matches!(parsed.scheme, ParsedScheme::S3 { .. })
+            && self.credentials.aws_workload().is_none()
+            && grant_prop(grant, &["s3.access-key-id"]).is_none();
         let cache_key = OperatorCacheKey {
             scheme: parsed.scheme.clone(),
             cred_fingerprint,
@@ -827,7 +832,7 @@ impl OpenDalObjectStore {
         };
         if let Some((read_op, write_op)) = cached {
             let op = if for_write { write_op } else { read_op };
-            return Ok(self.scoped_target(op, parsed, expiry));
+            return Ok(self.scoped_target(op, parsed, expiry, anonymous_s3));
         }
         let pair = self.build_operators(&parsed.scheme, grant, key)?;
         let mut guard = self.operators.lock();
@@ -837,7 +842,7 @@ impl OpenDalObjectStore {
         let (read_op, write_op) = guard.entry(cache_key).or_insert(pair).clone();
         drop(guard);
         let op = if for_write { write_op } else { read_op };
-        Ok(self.scoped_target(op, parsed, expiry))
+        Ok(self.scoped_target(op, parsed, expiry, anonymous_s3))
     }
 
     fn scoped_target(
@@ -845,9 +850,10 @@ impl OpenDalObjectStore {
         op: Operator,
         parsed: ParsedLocation,
         expiry: Option<i64>,
+        anonymous_s3: bool,
     ) -> ResolvedTarget {
         if matches!(parsed.scheme, ParsedScheme::Fs { .. }) {
-            return ResolvedTarget::OpenDal(op, parsed, None);
+            return ResolvedTarget::OpenDal(op, parsed, None, false);
         }
         let probe_allowed = matches!(parsed.scheme, ParsedScheme::Http { .. })
             .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
@@ -862,7 +868,7 @@ impl OpenDalObjectStore {
             expiry,
             workload,
         );
-        ResolvedTarget::OpenDal(op, parsed, probe_allowed)
+        ResolvedTarget::OpenDal(op, parsed, probe_allowed, anonymous_s3)
     }
 
     pub(crate) fn scheduled_operator(
@@ -962,9 +968,9 @@ impl OpenDalObjectStore {
         key: &str,
         for_write: bool,
         http_direct_err: impl FnOnce() -> String,
-    ) -> exn::Result<(Operator, ParsedLocation), IoError> {
+    ) -> exn::Result<(Operator, ParsedLocation, bool), IoError> {
         match self.resolve_target_async(key, for_write).await? {
-            ResolvedTarget::OpenDal(op, parsed, _) => Ok((op, parsed)),
+            ResolvedTarget::OpenDal(op, parsed, _, anonymous_s3) => Ok((op, parsed, anonymous_s3)),
             ResolvedTarget::HttpDirect(_) => exn::bail!(IoError::invalid_sql(http_direct_err())),
         }
     }
@@ -1156,7 +1162,7 @@ impl OpenDalObjectStore {
     ) -> exn::Result<Vec<ListedEntry>, IoError> {
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(prefix_uri, 0).await?;
-            let (op, parsed) = self
+            let (op, parsed, anonymous_s3) = self
                 .open_dal_target_async(prefix_uri, false, || {
                     format!(
                         "Cannot list directory prefix on query-bearing HTTP URL '{}'",
@@ -1172,7 +1178,7 @@ impl OpenDalObjectStore {
                 .list_with(&prefix)
                 .recursive(recursive)
                 .await
-                .map_err(|e| map_opendal_error(e, "list", prefix_uri))?;
+                .map_err(|e| map_opendal_error_with_context(e, "list", prefix_uri, anonymous_s3))?;
             let trimmed_prefix = prefix.trim_end_matches('/');
             let mut out = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -1226,13 +1232,20 @@ impl OpenDalObjectStore {
                     target,
                     0,
                     || "Invalid copy target".into(),
-                    |op, parsed| async move {
+                    |op, parsed, anonymous_s3| async move {
                         op.copy_with(&src.rel_key, &parsed.rel_key)
                             .source_content_length_hint(len)
                             .if_not_exists(exclusive)
                             .concurrent(1)
                             .await
-                            .map_err(|e| map_opendal_error(e, "publish staged object", target))?;
+                            .map_err(|e| {
+                                map_opendal_error_with_context(
+                                    e,
+                                    "publish staged object",
+                                    target,
+                                    anonymous_s3,
+                                )
+                            })?;
                         Ok(())
                     },
                 )
@@ -1303,7 +1316,7 @@ impl OpenDalObjectStore {
         exclusive: bool,
     ) -> exn::Result<opendal::Writer, IoError> {
         self.credentials.location_policy().check_write_path(key)?;
-        let (op, parsed) = self
+        let (op, parsed, anonymous_s3) = self
             .open_dal_target_async(key, true, || "Cannot stream to a query-bearing URL".into())
             .await?;
         before_deadline(io_deadline(), async {
@@ -1312,7 +1325,9 @@ impl OpenDalObjectStore {
                 .chunk(part_bytes)
                 .concurrent(concurrent.max(1))
                 .await
-                .map_err(|e| map_opendal_error(e, "open shuffle writer", key))
+                .map_err(|e| {
+                    map_opendal_error_with_context(e, "open shuffle writer", key, anonymous_s3)
+                })
         })
         .await
     }
@@ -1336,7 +1351,7 @@ impl OpenDalObjectStore {
                     let want = usize::try_from(file_len).unwrap_or(usize::MAX).min(max_len);
                     self.get_range(key, 0, want).await
                 }
-                ResolvedTarget::OpenDal(op, parsed, _) => {
+                ResolvedTarget::OpenDal(op, parsed, _, anonymous_s3) => {
                     use futures_core::Stream as _;
                     let _transfer = self.admit_file(key, end).await?;
                     let t0 = fastant::Instant::now();
@@ -1344,17 +1359,15 @@ impl OpenDalObjectStore {
                         .bytes_requested
                         .fetch_add(end, Ordering::Relaxed);
                     let _inflight = is_local_location(key).then(|| self.metrics.enter_inflight());
-                    let reader = op
-                        .reader(&parsed.rel_key)
-                        .await
-                        .map_err(|e| map_opendal_error(e, "open_prefix", key))?;
+                    let reader = op.reader(&parsed.rel_key).await.map_err(|e| {
+                        map_opendal_error_with_context(e, "open_prefix", key, anonymous_s3)
+                    })?;
                     // Use an unbounded `0..` stream rather than `0..end`: OpenDAL's S3 backend
                     // rejects `Content-Range` when an object is shorter than a bounded upper
                     // range, whereas `0..` succeeds in one RTT for small indexes without `HEAD`.
-                    let mut stream = reader
-                        .into_stream(0..)
-                        .await
-                        .map_err(|e| map_opendal_error(e, "read_prefix", key))?;
+                    let mut stream = reader.into_stream(0..).await.map_err(|e| {
+                        map_opendal_error_with_context(e, "read_prefix", key, anonymous_s3)
+                    })?;
                     let mut out = Vec::new();
                     while out.len() < max_len {
                         let next = std::future::poll_fn(|cx| {
@@ -1376,7 +1389,12 @@ impl OpenDalObjectStore {
                                 break;
                             }
                             Some(Err(e)) => {
-                                return Err(map_opendal_error(e, "read_prefix", key));
+                                return Err(map_opendal_error_with_context(
+                                    e,
+                                    "read_prefix",
+                                    key,
+                                    anonymous_s3,
+                                ));
                             }
                         }
                     }
@@ -1435,17 +1453,17 @@ impl OpenDalObjectStore {
         action: F,
     ) -> exn::Result<T, IoError>
     where
-        F: FnOnce(Operator, ParsedLocation) -> Fut,
+        F: FnOnce(Operator, ParsedLocation, bool) -> Fut,
         Fut: std::future::Future<Output = exn::Result<T, IoError>>,
     {
         self.credentials.location_policy().check_write_path(key)?;
         let _invalidate = InvalidateCacheLease::Object(key);
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(key, bytes).await?;
-            let (op, parsed) = self
+            let (op, parsed, anonymous_s3) = self
                 .open_dal_target_async(key, true, http_direct_err)
                 .await?;
-            action(op, parsed).await
+            action(op, parsed, anonymous_s3).await
         })
         .await
     }
@@ -1465,10 +1483,10 @@ impl OpenDalObjectStore {
                     redact_uri(key)
                 )
             },
-            |op, parsed| async move {
+            |op, parsed, anonymous_s3| async move {
                 op.write(&parsed.rel_key, bytes)
                     .await
-                    .map_err(|e| map_opendal_error(e, "write", key))?;
+                    .map_err(|e| map_opendal_error_with_context(e, "write", key, anonymous_s3))?;
                 Ok(())
             },
         )
@@ -1496,7 +1514,7 @@ impl OpenDalObjectStore {
                     redact_uri(key)
                 )
             },
-            |op, parsed| async move {
+            |op, parsed, anonymous_s3| async move {
                 if let ParsedScheme::Fs { ref root } = parsed.scheme {
                     let path = PathBuf::from(root).join(&parsed.rel_key);
                     if let Some(parent) = path.parent() {
@@ -1528,7 +1546,9 @@ impl OpenDalObjectStore {
                 op.write_with(&parsed.rel_key, bytes)
                     .if_not_exists(true)
                     .await
-                    .map_err(|e| map_opendal_error(e, "write_if_not_exists", key))?;
+                    .map_err(|e| {
+                        map_opendal_error_with_context(e, "write_if_not_exists", key, anonymous_s3)
+                    })?;
                 Ok(())
             },
         )
@@ -1538,7 +1558,7 @@ impl OpenDalObjectStore {
     /// Returns the ETag required to publish a new generation without losing another write,
     /// or `Ok(None)` when the object is absent.
     pub async fn write_etag(&self, key: &str) -> exn::Result<Option<String>, IoError> {
-        let (op, parsed) = self
+        let (op, parsed, anonymous_s3) = self
             .open_dal_target_async(key, false, || {
                 "Goose object writes require a writable object store URL".to_owned()
             })
@@ -1550,14 +1570,19 @@ impl OpenDalObjectStore {
                     exn::Exn::new(IoError::invalid_sql("Goose object updates require an ETag"))
                 }),
                 Err(error) if error.kind() == opendal::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(map_opendal_error(error, "stat", key)),
+                Err(error) => Err(map_opendal_error_with_context(
+                    error,
+                    "stat",
+                    key,
+                    anonymous_s3,
+                )),
             }
         })
         .await
     }
 
     pub(crate) async fn read_if_match(&self, key: &str, etag: &str) -> exn::Result<Bytes, IoError> {
-        let (op, parsed) = self
+        let (op, parsed, anonymous_s3) = self
             .open_dal_target_async(key, false, || {
                 "Goose object writes require a writable object store URL".to_owned()
             })
@@ -1568,7 +1593,9 @@ impl OpenDalObjectStore {
                 .read_with(&parsed.rel_key)
                 .if_match(etag)
                 .await
-                .map_err(|error| map_opendal_error(error, "read_if_match", key))?;
+                .map_err(|error| {
+                    map_opendal_error_with_context(error, "read_if_match", key, anonymous_s3)
+                })?;
             if let Some(p) = &mut transfer {
                 p.transferred(data.len() as u64);
             }
@@ -1598,11 +1625,13 @@ impl OpenDalObjectStore {
             key,
             len,
             || "Goose object writes require a writable object store URL".to_owned(),
-            |op, parsed| async move {
+            |op, parsed, anonymous_s3| async move {
                 op.write_with(&parsed.rel_key, data)
                     .if_match(etag)
                     .await
-                    .map_err(|error| map_opendal_error(error, "write_if_match", key))?;
+                    .map_err(|error| {
+                        map_opendal_error_with_context(error, "write_if_match", key, anonymous_s3)
+                    })?;
                 Ok(())
             },
         )
@@ -1640,7 +1669,7 @@ impl OpenDalObjectStore {
             key,
             len,
             || "Conditional object writes require a writable object store URL".to_owned(),
-            |op, parsed| async move {
+            |op, parsed, anonymous_s3| async move {
                 if matches!(parsed.scheme, ParsedScheme::Fs { .. })
                     || !op.info().capability().write_with_if_not_exists
                 {
@@ -1676,7 +1705,12 @@ impl OpenDalObjectStore {
                     {
                         Ok(None)
                     }
-                    Err(error) => Err(map_opendal_error(error, "write_if_not_exists", key)),
+                    Err(error) => Err(map_opendal_error_with_context(
+                        error,
+                        "write_if_not_exists",
+                        key,
+                        anonymous_s3,
+                    )),
                 }
             },
         )
@@ -1696,7 +1730,7 @@ impl OpenDalObjectStore {
             key,
             len,
             || "Conditional object writes require a writable object store URL".to_owned(),
-            |op, parsed| async move {
+            |op, parsed, anonymous_s3| async move {
                 if matches!(parsed.scheme, ParsedScheme::Fs { .. })
                     || !op.info().capability().write_with_if_match
                 {
@@ -1732,7 +1766,12 @@ impl OpenDalObjectStore {
                     {
                         Ok(None)
                     }
-                    Err(error) => Err(map_opendal_error(error, "write_if_match", key)),
+                    Err(error) => Err(map_opendal_error_with_context(
+                        error,
+                        "write_if_match",
+                        key,
+                        anonymous_s3,
+                    )),
                 }
             },
         )
@@ -1748,10 +1787,10 @@ impl OpenDalObjectStore {
             key,
             0,
             || format!("Cannot delete query-bearing HTTP URL '{}'", redact_uri(key)),
-            |op, parsed| async move {
+            |op, parsed, anonymous_s3| async move {
                 op.delete(&parsed.rel_key)
                     .await
-                    .map_err(|e| map_opendal_error(e, "delete", key))?;
+                    .map_err(|e| map_opendal_error_with_context(e, "delete", key, anonymous_s3))?;
                 Ok(())
             },
         )
@@ -1766,7 +1805,7 @@ impl OpenDalObjectStore {
         if keys.is_empty() {
             return Ok(());
         }
-        let (op, parent) = self
+        let (op, parent, anonymous_s3) = self
             .open_dal_target_async(prefix, true, || "Invalid shuffle prefix".into())
             .await?;
         let fingerprint = self
@@ -1797,9 +1836,14 @@ impl OpenDalObjectStore {
             }
             if !names.is_empty() {
                 before_deadline(io_deadline(), async {
-                    op.delete_iter(names)
-                        .await
-                        .map_err(|e| map_opendal_error(e, "delete shuffle objects", prefix))
+                    op.delete_iter(names).await.map_err(|e| {
+                        map_opendal_error_with_context(
+                            e,
+                            "delete shuffle objects",
+                            prefix,
+                            anonymous_s3,
+                        )
+                    })
                 })
                 .await?;
             }
@@ -1854,13 +1898,13 @@ impl OpenDalObjectStore {
             };
             let bytes = match self.resolve_target_async(key, false).await? {
                 ResolvedTarget::HttpDirect(url) => self.http_direct_get(&url, None).await?,
-                ResolvedTarget::OpenDal(op, parsed, _) => {
+                ResolvedTarget::OpenDal(op, parsed, _, anonymous_s3) => {
                     let t0 = fastant::Instant::now();
                     let _inflight = is_local_location(key).then(|| self.metrics.enter_inflight());
                     let bytes = op
                         .read(&parsed.rel_key)
                         .await
-                        .map_err(|e| map_opendal_error(e, "read", key))?
+                        .map_err(|e| map_opendal_error_with_context(e, "read", key, anonymous_s3))?
                         .to_bytes();
                     self.metrics
                         .bytes_requested
@@ -2027,14 +2071,21 @@ impl ObjectStore for OpenDalObjectStore {
                     let (length, version) = self.http_direct_head(&url).await?;
                     Ok(ObjectReadMetadata { length, version })
                 }
-                ResolvedTarget::OpenDal(op, parsed, probe_allowed) => {
+                ResolvedTarget::OpenDal(op, parsed, probe_allowed, anonymous_s3) => {
                     let meta = match op.stat(&parsed.rel_key).await {
                         Ok(meta) => meta,
                         Err(_) if probe_allowed.is_some_and(|p| p.load(Ordering::Relaxed)) => {
                             let (length, version) = self.http_size_probe(key).await?;
                             return Ok(ObjectReadMetadata { length, version });
                         }
-                        Err(e) => return Err(map_opendal_error(e, "stat", key)),
+                        Err(e) => {
+                            return Err(map_opendal_error_with_context(
+                                e,
+                                "stat",
+                                key,
+                                anonymous_s3,
+                            ));
+                        }
                     };
                     Ok(ObjectReadMetadata {
                         length: meta.content_length(),
@@ -2061,14 +2112,16 @@ impl ObjectStore for OpenDalObjectStore {
                 ResolvedTarget::HttpDirect(url) => {
                     self.http_direct_get(&url, Some((start, end))).await
                 }
-                ResolvedTarget::OpenDal(op, parsed, _) => {
+                ResolvedTarget::OpenDal(op, parsed, _, anonymous_s3) => {
                     let t0 = fastant::Instant::now();
                     self.metrics
                         .bytes_requested
                         .fetch_add(len as u64, Ordering::Relaxed);
                     let _inflight = is_local_location(key).then(|| self.metrics.enter_inflight());
                     let res = op.read_with(&parsed.rel_key).range(start..end).await;
-                    let buf = res.map_err(|e| map_opendal_error(e, "read_range", key))?;
+                    let buf = res.map_err(|e| {
+                        map_opendal_error_with_context(e, "read_range", key, anonymous_s3)
+                    })?;
                     let bytes = buf.to_bytes();
                     validate_range_len(ByteRange::new(start, len), bytes.len())?;
                     self.metrics.record_timed_get(bytes.len(), t0);

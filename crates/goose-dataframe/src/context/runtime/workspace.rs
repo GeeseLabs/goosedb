@@ -173,9 +173,11 @@ impl Binding<'_> {
         read_only: bool,
     ) -> exn::Result<MountSpec, IoError> {
         let resolved_uri = location(uri, self.posture)?;
+        let effective_read_only =
+            read_only || matches!(self.posture, TrustPosture::UntrustedProject { .. });
         let mut props = BTreeMap::from([
             ("type".into(), kind.into()),
-            ("read_only".into(), read_only.to_string()),
+            ("read_only".into(), effective_read_only.to_string()),
         ]);
         let catalog = self.spec.catalogs.get(name);
         if kind == "iceberg_rest"

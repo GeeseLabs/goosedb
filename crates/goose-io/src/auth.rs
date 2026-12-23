@@ -123,6 +123,7 @@ impl Principal {
                 "workspace:override",
                 "notebook:read",
                 "notebook:write",
+                "metrics:read",
                 "cluster:admin",
             ]
             .map(String::from)

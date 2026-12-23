@@ -27,6 +27,7 @@ fn successful_capture_keeps_raw_paths_and_attempts_svg_when_html_fails() {
     )
     .unwrap();
     fs::write(out.join("trace.json"), r#"{"traceEvents":[],"dropped":0}"#).unwrap();
+    fs::write(out.join("cpu.json"), r#"{"libs":[],"threads":[]}"#).unwrap();
     fs::create_dir(out.join("profile.html")).unwrap();
     let mut log = Vec::new();
     finish_reports(out, true, true, &mut log).unwrap();
@@ -81,4 +82,6 @@ fn finish_reports_distinguishes_html_and_svg_report_labels() {
     assert!(log.contains("HTML report:"), "{log}");
     assert!(log.contains("SVG report:"), "{log}");
     assert!(!log.contains("Offline report:"), "{log}");
+    assert!(log.contains("CPU flame graph: skipped"), "{log}");
+    assert!(!log.contains("samply load"), "{log}");
 }

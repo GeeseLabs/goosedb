@@ -323,7 +323,6 @@ fn project_confines_read_only_files_and_checks_includes_before_reading() {
         "include: [../missing.json]",
         "tables: {t: {uri: [data, ../secret]}}",
         "tables: {t: {uri: sub/../data}}",
-        "tables: {t: {uri: data, read_only: false}}",
         "tables: {t: {uri: 'file:///outside'}}",
         "catalogs: {c: {type: directory, uri: ../outside}}",
         "catalogs: {c: {type: iceberg_rest, uri: https://lake.example, auth: x}}",
@@ -1040,4 +1039,141 @@ fn limits_use_bsize64_si_vs_iec_and_duration_spec() {
     ] {
         assert!(parse_str(bad, Toml).is_err(), "expected error for: {bad}");
     }
+}
+
+#[test]
+fn untrusted_project_downgrades_writable_mounts_with_warnings() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("Goosefile.toml");
+    fs::write(
+        &file,
+        r#"
+[defaults]
+catalog = "lake"
+read_only = false
+
+[catalogs.lake]
+type = "directory"
+uri = "./data"
+read_only = false
+
+[tables.events]
+uri = "./events.parquet"
+read_only = false
+"#,
+    )
+    .unwrap();
+
+    let loaded = load_from_path(&file, None, UntrustedProject { root: root.clone() }).unwrap();
+    assert_eq!(loaded.spec.defaults.read_only, Some(true));
+    assert!(loaded.spec.catalogs["lake"].is_read_only());
+    assert!(loaded.spec.tables["events"].read_only);
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.path == "catalogs.lake" && w.message.contains("-w")),
+        "{:?}",
+        loaded.warnings
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.path == "tables.events" && w.message.contains("read-only")),
+        "{:?}",
+        loaded.warnings
+    );
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.path == "defaults.read_only"),
+        "{:?}",
+        loaded.warnings
+    );
+
+    // Explicit trust preserves writable declarations without downgrade warnings.
+    let trusted = load_from_path(&file, None, TrustedHost).unwrap();
+    assert_eq!(trusted.spec.defaults.read_only, Some(false));
+    assert!(!trusted.spec.catalogs["lake"].is_read_only());
+    assert!(!trusted.spec.tables["events"].read_only);
+    assert!(trusted.warnings.is_empty(), "{:?}", trusted.warnings);
+}
+
+#[test]
+fn aws_chain_supports_internal_operator_only_flag() {
+    use goose_io::test_utils::secrets::SecretSpecTestExt;
+
+    let spec = parse_str(
+        r#"
+[auth.state_role]
+type = "aws_chain"
+internal = true
+region = "us-west-2"
+scope = "s3://internal-state/prefix"
+
+[profiles.prod.auth.shuffle_role]
+type = "aws_chain"
+internal = true
+region = "us-east-1"
+"#,
+        Toml,
+    )
+    .unwrap()
+    .resolve_profile(Some("prod"))
+    .unwrap();
+    spec.validate(TrustedHost).unwrap();
+    assert!(spec.validate(RemoteUntrusted).is_err());
+    assert!(
+        spec.validate(UntrustedProject { root: ".".into() })
+            .is_err()
+    );
+
+    for name in ["state_role", "shuffle_role"] {
+        let secret = goose_io::workspace::compile_auth(name, &spec.auth[name], &TrustedHost)
+            .unwrap()
+            .expect("aws_chain compiles to SecretSpec");
+        assert!(secret.is_internal(), "{name} should be internal");
+        assert!(secret.aws_workload_chain().is_some());
+        assert!(secret.confined().is_err());
+    }
+
+    let rendered = to_string(&spec, Toml).unwrap();
+    assert!(rendered.contains("internal = true"), "{rendered}");
+    let reparsed = parse_str(&rendered, Toml).unwrap();
+    assert_eq!(reparsed, spec);
+}
+
+#[test]
+fn toml_parse_error_reports_file_line_column_and_redacted_snippet() {
+    let dir = tempdir().unwrap();
+    let bad_file = dir.path().join("Goosefile.toml");
+    fs::write(
+        &bad_file,
+        "[defaults]\ncatalog = \"lake\"\n[catalogs.lake]\nuri: \"./data\"\n",
+    )
+    .unwrap();
+    let err = load_from_path(&bad_file, None, TrustedHost).unwrap_err();
+    assert!(
+        err.message.contains("Goosefile.toml")
+            && err.message.contains("line 4, column 6")
+            && err.message.contains("uri: \"./data\"")
+            && !err.message.contains("at byte "),
+        "{}",
+        err.message
+    );
+
+    let secret_bad =
+        "[auth.s3]\ntype = \"s3\"\nsecret_access_key = \"super-secret-value\" broken\n";
+    let err = parse_str(secret_bad, Toml).unwrap_err();
+    assert!(
+        err.message.contains("line 3")
+            && err.message.contains("[redacted]")
+            && !err.message.contains("super-secret-value"),
+        "{}",
+        err.message
+    );
 }

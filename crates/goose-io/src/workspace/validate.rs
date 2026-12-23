@@ -191,18 +191,13 @@ fn public_https(uri: &str) -> exn::Result<(), IoError> {
     crate::delegation::secure_url(uri, LocationPolicy::confined(Vec::new()).http)
 }
 
-fn check_uri(uri: &str, read_only: bool, posture: &TrustPosture) -> exn::Result<(), IoError> {
+fn check_uri(uri: &str, posture: &TrustPosture) -> exn::Result<(), IoError> {
     if uri.trim().is_empty() {
         exn::bail!(IoError::invalid_sql("Empty resource URI"));
     }
     match posture {
         TrustPosture::TrustedHost => Ok(()),
         TrustPosture::UntrustedProject { root } => {
-            if !read_only {
-                exn::bail!(trust_required(
-                    "An automatically discovered Goosefile cannot enable writes (read_only = false)"
-                ));
-            }
             if uri
                 .split_once("://")
                 .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("file"))
@@ -302,6 +297,14 @@ impl WorkspaceSpec {
         }
         self.limits.validate()?;
         let mut warnings = Vec::new();
+        if matches!(posture, TrustPosture::UntrustedProject { .. })
+            && self.defaults.read_only == Some(false)
+        {
+            warnings.push(LintWarning {
+                path: "defaults.read_only".into(),
+                message: "Automatically discovered Goosefile downgraded defaults.read_only = false to read-only; pass -w <path> to enable writes.".into(),
+            });
+        }
         for (name, auth) in &self.auth {
             if auth.validate(&posture)? && posture == TrustPosture::TrustedHost {
                 warnings.push(LintWarning {
@@ -333,7 +336,7 @@ impl WorkspaceSpec {
             }
             Ok(())
         };
-        for catalog in self.catalogs.values() {
+        for (name, catalog) in &self.catalogs {
             match catalog {
                 CatalogSpec::Sample { sf, .. } => {
                     if let Some(sf) = sf {
@@ -414,7 +417,15 @@ impl WorkspaceSpec {
                                 "Iceberg S3 catalog requires an s3:// warehouse URI"
                             ));
                         }
-                        check_uri(uri, *read_only, &posture)?;
+                        check_uri(uri, &posture)?;
+                        if matches!(posture, TrustPosture::UntrustedProject { .. }) && !*read_only {
+                            warnings.push(LintWarning {
+                                path: format!("catalogs.{name}"),
+                                message: format!(
+                                    "Automatically discovered Goosefile downgraded catalog '{name}' from read_only = false to read-only; pass -w <path> to enable writes."
+                                ),
+                            });
+                        }
                     }
                     reference(auth)?;
                     if let Some(limits) = limits {
@@ -423,7 +434,7 @@ impl WorkspaceSpec {
                 }
             }
         }
-        for table in self.tables.values() {
+        for (name, table) in &self.tables {
             if let TableFormatSpec::Plugin { driver, .. } = &table.format {
                 plugin(driver)?;
             }
@@ -435,7 +446,15 @@ impl WorkspaceSpec {
                 exn::bail!(IoError::invalid_sql("Empty table URI list"));
             }
             for uri in table.uri.as_ref() {
-                check_uri(uri, table.read_only, &posture)?;
+                check_uri(uri, &posture)?;
+            }
+            if matches!(posture, TrustPosture::UntrustedProject { .. }) && !table.read_only {
+                warnings.push(LintWarning {
+                    path: format!("tables.{name}"),
+                    message: format!(
+                        "Automatically discovered Goosefile downgraded table '{name}' from read_only = false to read-only; pass -w <path> to enable writes."
+                    ),
+                });
             }
         }
         Ok(warnings)

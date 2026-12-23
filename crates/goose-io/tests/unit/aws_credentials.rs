@@ -554,6 +554,7 @@ async fn aws_chain_compiles_dynamic_workload_with_imds_and_respects_isolation() 
     use goose_ir::ErrorCode;
 
     let auth = AuthSpec::AwsChain {
+        internal: false,
         profile: None,
         region: Some("us-west-2".into()),
         endpoint: None,
@@ -628,6 +629,7 @@ async fn aws_chain_compiles_dynamic_workload_with_imds_and_respects_isolation() 
         .build();
     let _env_guard = env_host.enter();
     let env_auth = AuthSpec::AwsChain {
+        internal: false,
         profile: None,
         region: None,
         endpoint: None,
@@ -653,6 +655,7 @@ async fn aws_chain_compiles_dynamic_workload_with_imds_and_respects_isolation() 
         .build();
     let _profile_guard = profile_host.enter();
     let profile_auth = AuthSpec::AwsChain {
+        internal: false,
         profile: Some("ops".into()),
         region: None,
         endpoint: None,

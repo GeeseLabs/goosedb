@@ -83,6 +83,11 @@ pub(crate) fn is_http_uri(location: &str) -> bool {
     strip_any_scheme(location, &["http://", "https://"]).is_some()
 }
 
+/// Returns true when `location` uses an S3 URI scheme (`s3://`, `s3a://`, `s3n://`).
+pub(crate) fn is_s3_uri(location: &str) -> bool {
+    strip_any_scheme(location, &["s3://", "s3a://", "s3n://"]).is_some()
+}
+
 /// Returns true when `location` is a `file://` URI or local filesystem path.
 pub fn is_local_location(location: &str) -> bool {
     !is_remote_uri(location)
@@ -527,10 +532,56 @@ fn redact_request_queries(text: &str) -> String {
     safe
 }
 
+/// Removes verbose `response: Parts { ... }` HTTP header dumps from OpenDAL errors so
+/// user-facing diagnostics stay concise and never expose raw response headers.
+fn strip_opendal_response_headers(detail: &str) -> String {
+    let mut out = detail.to_owned();
+    while let Some(start) = out.find("response: Parts {") {
+        let mut depth = 0usize;
+        let mut end_rel = None;
+        for (idx, ch) in out[start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end_rel = Some(idx + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end_rel) = end_rel else {
+            break;
+        };
+        let before = out[..start].trim_end_matches([',', ' ']);
+        let after = out[start + end_rel..].trim_start_matches([',', ' ']);
+        out = if before.is_empty() {
+            after.to_owned()
+        } else if after.is_empty() {
+            before.to_owned()
+        } else {
+            format!("{before}, {after}")
+        };
+    }
+    out
+}
+
 /// Maps an [`opendal::Error`] to a typed [`IoError`].
 pub fn map_opendal_error(err: opendal::Error, op: &str, key: &str) -> exn::Exn<IoError> {
+    map_opendal_error_with_context(err, op, key, false)
+}
+
+pub(crate) fn map_opendal_error_with_context(
+    err: opendal::Error,
+    op: &str,
+    key: &str,
+    anonymous_s3: bool,
+) -> exn::Exn<IoError> {
     let safe_key = redact_uri(key);
-    let detail = redact_request_queries(&redact_uri_in_text(&err.to_string()));
+    let raw_detail = redact_request_queries(&redact_uri_in_text(&err.to_string()));
+    let detail = strip_opendal_response_headers(&raw_detail);
     let msg = format!("OpenDAL {op} failed for '{safe_key}': {detail}");
     let mut source = std::error::Error::source(&err);
     while let Some(cause) = source {
@@ -543,6 +594,10 @@ pub fn map_opendal_error(err: opendal::Error, op: &str, key: &str) -> exn::Exn<I
         IoError::access_denied(msg)
     } else if detail.contains("ExpiredToken") || detail.contains("TokenRefreshRequired") {
         IoError::new(ErrorCode::Expired, msg)
+    } else if err.kind() == ErrorKind::PermissionDenied && anonymous_s3 && is_s3_uri(key) {
+        IoError::auth_required(format!(
+            "S3 {op} failed for '{safe_key}': HTTP 403 Forbidden on an anonymous request. GooseDB does not read ambient AWS environment credentials by default; configure an [auth.<name>] block in Goosefile.toml (for example `type = \"aws_chain\"`) and pass -w <path>."
+        ))
     } else {
         match err.kind() {
             ErrorKind::NotFound => IoError::table_not_found(msg),

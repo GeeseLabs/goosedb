@@ -131,9 +131,14 @@ fn parse_local_file(
     if posture == WorkspacePosture::RemoteUntrusted {
         return parse_text_with_profile(&read_local_script(path)?, profile, posture);
     }
-    let spec = workspace::load_from_path(path, profile, posture)
-        .map_err(CliError::from_io)?
-        .spec;
+    let untrusted = matches!(posture, WorkspacePosture::UntrustedProject { .. });
+    let loaded = workspace::load_from_path(path, profile, posture).map_err(CliError::from_io)?;
+    if untrusted {
+        for warning in &loaded.warnings {
+            crate::output::stderr_line(format_args!("warning: {}", warning.message))?;
+        }
+    }
+    let spec = loaded.spec;
     if path.parent() == Some(Path::new("."))
         && path
             .file_name()

@@ -522,3 +522,153 @@ fn repl_schema_describe_and_summarize_accept_local_file_paths() {
     assert!(stdout.contains("amount"), "{stdout}");
     assert!(stdout.contains("null_percentage"), "{stdout}");
 }
+
+#[test]
+fn auto_discovered_writable_goosefile_downgrades_and_trust_hint_suggests_w() {
+    let home = CliFixture::new();
+    fs::create_dir(home.0.join("data")).unwrap();
+    fs::write(
+        home.0.join("Goosefile.toml"),
+        r#"
+[defaults]
+catalog = "lake"
+
+[catalogs.lake]
+type = "directory"
+uri = "./data"
+read_only = false
+"#,
+    )
+    .unwrap();
+
+    // Auto-discovered Goosefile with read_only = false must succeed with a downgrade warning.
+    let auto_read = goose(&home.0).args(["SELECT 1 AS ok"]).output().unwrap();
+    assert!(
+        auto_read.status.success(),
+        "auto-discovered writable Goosefile should downgrade instead of exiting 1:\n{}",
+        String::from_utf8_lossy(&auto_read.stderr)
+    );
+    let stderr = String::from_utf8(auto_read.stderr).unwrap();
+    assert!(
+        stderr.contains("warning:") && stderr.contains("read-only") && stderr.contains("-w"),
+        "expected downgrade warning in stderr:\n{stderr}"
+    );
+
+    // Writes remain blocked under auto-discovery.
+    let auto_write = goose(&home.0)
+        .args(["-c", "CREATE TABLE lake.t(id BIGINT)"])
+        .output()
+        .unwrap();
+    assert!(!auto_write.status.success());
+
+    // Explicit -w trusts the Goosefile and allows writes without downgrade warnings.
+    let explicit_write = goose(&home.0)
+        .args([
+            "-w",
+            "Goosefile.toml",
+            "-c",
+            "CREATE TABLE lake.t(id BIGINT)",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        explicit_write.status.success(),
+        "explicit -w should allow writes:\n{}",
+        String::from_utf8_lossy(&explicit_write.stderr)
+    );
+    let explicit_stderr = String::from_utf8(explicit_write.stderr).unwrap();
+    assert!(!explicit_stderr.contains("downgraded"), "{explicit_stderr}");
+
+    // Untrusted auth/remote catalog error in --agent mode must suggest `-w <path>`, not `--token`.
+    fs::write(
+        home.0.join("Goosefile.toml"),
+        r#"
+[auth.s3]
+type = "aws_chain"
+"#,
+    )
+    .unwrap();
+    let trust_err = goose(&home.0)
+        .args(["--agent", "-c", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(!trust_err.status.success());
+    let json: Value = serde_json::from_str(String::from_utf8(trust_err.stderr).unwrap().trim())
+        .expect("valid JSON agent error");
+    let hint = json["error"]["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("-w <path>") && !hint.contains("--token"),
+        "expected workspace trust hint suggesting -w, got: {json}"
+    );
+}
+
+#[test]
+fn perf_falls_back_to_operator_only_profile_when_sampler_missing() {
+    let home = CliFixture::new();
+    let out_dir = home.0.join("capture");
+    let empty_path = home.0.join("empty_bin");
+    fs::create_dir(&empty_path).unwrap();
+
+    let out = goose(&home.0)
+        .env("PATH", &empty_path)
+        .args([
+            "perf",
+            "--out",
+            out_dir.to_str().unwrap(),
+            "SELECT sum(i) FROM generate_series(1, 100) t(i)",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "goose perf should gracefully fall back when perf/samply is absent:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("warning:") && stderr.contains("operator-only profile"),
+        "expected graceful fallback warning:\n{stderr}"
+    );
+    assert!(out_dir.join("trace.json").is_file());
+    assert!(out_dir.join("profile.json").is_file());
+    assert!(out_dir.join("profile.html").is_file());
+    assert!(!stderr.contains("samply load"), "{stderr}");
+
+    // When `perf` exists in PATH but fails (e.g. restricted container perf_event_paranoid),
+    // `goose perf` must also fall back cleanly to an operator-only profile.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let denied_dir = home.0.join("denied_capture");
+        let fake_bin = home.0.join("fake_perf_bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let fake_perf = fake_bin.join("perf");
+        fs::write(&fake_perf, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&fake_perf, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fallback = goose(&home.0)
+            .env("PATH", &fake_bin)
+            .args([
+                "perf",
+                "--out",
+                denied_dir.to_str().unwrap(),
+                "SELECT sum(i) FROM generate_series(1, 100) t(i)",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            fallback.status.success(),
+            "goose perf should fall back when perf exits non-zero:\n{}",
+            String::from_utf8_lossy(&fallback.stderr)
+        );
+        let fb_stderr = String::from_utf8(fallback.stderr).unwrap();
+        assert!(
+            fb_stderr.contains("warning:") && fb_stderr.contains("operator-only profile"),
+            "{fb_stderr}"
+        );
+        assert!(denied_dir.join("trace.json").is_file());
+        assert!(denied_dir.join("profile.html").is_file());
+        assert!(!denied_dir.join("cpu.data").is_file());
+    }
+}

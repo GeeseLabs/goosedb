@@ -142,8 +142,8 @@ class _HttpError(GooseError):
 
 
 class _ResultBody:
-    def __init__(self, response, connection):
-        self.response, self.connection = response, connection
+    def __init__(self, response, connection, endpoint=None):
+        self.response, self.connection, self.endpoint = response, connection, endpoint
         self.job_error = None
 
     def read(self, size):
@@ -151,9 +151,17 @@ class _ResultBody:
             data = self.response.read(size)
             if len(data) == size or self.job_error is None:
                 return data
-        except (http.client.IncompleteRead, OSError):
+        except TimeoutError:
+            raise
+        except (http.client.HTTPException, OSError) as exc:
             if self.job_error is None:
-                raise
+                target = f" at {self.endpoint}" if self.endpoint else ""
+                raise GooseError(
+                    f"Connection lost while reading from Goose coordinator{target}: {exc}",
+                    code="transport",
+                    category="transport",
+                    retryable=True,
+                ) from exc
         raise self.job_error()
 
     def close(self):
@@ -380,7 +388,7 @@ class RemoteSession(Session):
                 if response.getheader("Content-Type", "").split(";")[0] != _ARROW:
                     response.close()
                     raise GooseError("Expected an Arrow IPC result")
-                source = _ResultBody(response, conn)
+                source = _ResultBody(response, conn, f"{ep.scheme}://{ep.netloc}")
                 conn = None
                 return source
             with response:
@@ -388,6 +396,17 @@ class RemoteSession(Session):
                 if len(data) > _MAX_RESPONSE_BYTES:
                     raise GooseError("Coordinator response exceeds the size limit")
                 return decode(data)
+        except TimeoutError:
+            raise
+        except (OSError, http.client.HTTPException) as exc:
+            endpoint = f"{ep.scheme}://{ep.netloc}"
+            retryable = not isinstance(exc, ssl.SSLCertVerificationError)
+            raise GooseError(
+                f"Failed to connect to Goose coordinator at {endpoint}: {exc}",
+                code="transport",
+                category="transport",
+                retryable=retryable,
+            ) from exc
         finally:
             if conn is not None:
                 conn.close()

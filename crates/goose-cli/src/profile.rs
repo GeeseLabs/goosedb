@@ -202,89 +202,128 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         return Ok(());
     }
     let cpu = out.join("cpu.json");
-    let mut cmd;
-    if cfg!(target_os = "linux") {
-        // A VM may advertise cycles while counting none. cpu-clock samples
-        // on-CPU stacks without relying on the virtual PMU.
-        cmd = Command::new("perf");
-        cmd.args([
-            "record",
-            "-q",
-            "--timestamp-boundary",
-            "-k",
-            "mono",
-            "-F",
-            "199",
-            "-e",
-            "cpu-clock:u",
-            "--call-graph",
-            "dwarf,8192",
-            "-o",
-        ])
-        .arg(out.join("cpu.data"))
-        .arg("--");
-    } else if cfg!(target_os = "macos") {
-        cmd = Command::new("samply");
-        cmd.args([
-            "record",
-            "--save-only",
-            "--unstable-presymbolicate",
-            "--rate",
-            "199",
-            "-o",
-        ])
-        .arg(&cpu)
-        .arg("--");
-    } else {
-        return Err(io::Error::other("CPU sampling requires Linux or macOS"));
-    }
-    cmd.arg(exe)
-        .args(&sql_args)
-        .env(CAPTURE_DIR, &out)
-        .env(
-            "GOOSE_PROFILE_SAVE_SQL",
-            if args.no_sql { "0" } else { "1" },
-        )
-        .env_remove("GOOSE_CONNECT")
-        .env_remove("GOOSE_CONFIG")
-        .env_remove(memory::ENABLE_ENV)
-        .env_remove(memory::INTERVAL_MS_ENV);
-    if args.memory {
-        cmd.env(memory::ENABLE_ENV, "1");
-        if let Some(ms) = args.memory_interval_ms {
-            cmd.env(memory::INTERVAL_MS_ENV, ms.to_string());
+    let configure_capture_env = |command: &mut Command| {
+        command
+            .env(CAPTURE_DIR, &out)
+            .env(
+                "GOOSE_PROFILE_SAVE_SQL",
+                if args.no_sql { "0" } else { "1" },
+            )
+            .env_remove("GOOSE_CONNECT")
+            .env_remove("GOOSE_CONFIG")
+            .env_remove(memory::ENABLE_ENV)
+            .env_remove(memory::INTERVAL_MS_ENV);
+        if args.memory {
+            command.env(memory::ENABLE_ENV, "1");
+            if let Some(ms) = args.memory_interval_ms {
+                command.env(memory::INTERVAL_MS_ENV, ms.to_string());
+            }
         }
-    }
-    let sampler_name = if cfg!(target_os = "linux") {
-        "perf"
-    } else {
-        "samply"
     };
-    let status = cmd
-        .stdout(Stdio::from(fs::File::create(out.join("result.json"))?))
-        .status()
-        .map_err(|err| {
-            if err.kind() == io::ErrorKind::NotFound {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "CPU sampler '{sampler_name}' was not found in PATH; install '{sampler_name}' or use 'goose sql --perf' for operator-only profiles"
-                    ),
-                )
-            } else {
-                io::Error::new(
+    let run_operator_only = || -> io::Result<std::process::ExitStatus> {
+        let _ = fs::remove_file(out.join("cpu.data"));
+        let _ = fs::remove_file(&cpu);
+        let mut fallback = Command::new(&exe);
+        fallback.args(&sql_args);
+        configure_capture_env(&mut fallback);
+        fallback
+            .stdout(Stdio::from(fs::File::create(out.join("result.json"))?))
+            .status()
+    };
+    let mut sampled_cpu = true;
+    let status = if cfg!(target_os = "linux") || cfg!(target_os = "macos") {
+        let mut cmd;
+        let sampler_name;
+        if cfg!(target_os = "linux") {
+            // A VM may advertise cycles while counting none. cpu-clock samples
+            // on-CPU stacks without relying on the virtual PMU.
+            sampler_name = "perf";
+            cmd = Command::new("perf");
+            cmd.args([
+                "record",
+                "-q",
+                "--timestamp-boundary",
+                "-k",
+                "mono",
+                "-F",
+                "199",
+                "-e",
+                "cpu-clock:u",
+                "--call-graph",
+                "dwarf,8192",
+                "-o",
+            ])
+            .arg(out.join("cpu.data"))
+            .arg("--");
+        } else {
+            sampler_name = "samply";
+            cmd = Command::new("samply");
+            cmd.args([
+                "record",
+                "--save-only",
+                "--unstable-presymbolicate",
+                "--rate",
+                "199",
+                "-o",
+            ])
+            .arg(&cpu)
+            .arg("--");
+        }
+        cmd.arg(&exe).args(&sql_args);
+        configure_capture_env(&mut cmd);
+        match cmd
+            .stdout(Stdio::from(fs::File::create(out.join("result.json"))?))
+            .status()
+        {
+            Ok(status) if status.success() && out.join("trace.json").is_file() => status,
+            Ok(status) => {
+                sampled_cpu = false;
+                writeln!(
+                    io::stderr(),
+                    "warning: CPU sampler '{sampler_name}' could not capture samples ({status}); continuing with operator-only profile"
+                )?;
+                run_operator_only()?
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                sampled_cpu = false;
+                let reason = if err.kind() == io::ErrorKind::NotFound {
+                    format!("was not found in PATH (install '{sampler_name}' for CPU flame graphs)")
+                } else {
+                    format!("could not be executed ({err})")
+                };
+                writeln!(
+                    io::stderr(),
+                    "warning: CPU sampler '{sampler_name}' {reason}; continuing with operator-only profile"
+                )?;
+                run_operator_only()?
+            }
+            Err(err) => {
+                return Err(io::Error::new(
                     err.kind(),
                     format!("could not run CPU sampler '{sampler_name}': {err}"),
-                )
+                ));
             }
-        })?;
+        }
+    } else {
+        sampled_cpu = false;
+        writeln!(
+            io::stderr(),
+            "warning: CPU sampling is unavailable on this platform; continuing with operator-only profile"
+        )?;
+        run_operator_only()?
+    };
     if !status.success() || !out.join("trace.json").is_file() {
         return Err(io::Error::other(format!(
-            "query capture did not complete (sampler {status})"
+            "query capture did not complete ({status})"
         )));
     }
     let mut has_cpu_json = cpu.is_file();
-    if cfg!(target_os = "linux") {
+    if sampled_cpu && cfg!(target_os = "linux") {
         match Command::new("samply")
             .args(["import", "--save-only", "--unstable-presymbolicate", "-o"])
             .arg(&cpu)
@@ -323,14 +362,19 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
 pub fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) -> io::Result<()> {
     writeln!(log, "Timeline: {}", out.join("trace.json").display())?;
     let cpu_path = out.join("cpu.json");
-    if out.join("cpu.data").is_file() && !cpu_path.is_file() {
+    if cpu_path.is_file() {
+        writeln!(log, "CPU flame graph: samply load {}", cpu_path.display())?;
+    } else if out.join("cpu.data").is_file() {
         writeln!(
             log,
             "Raw perf data: {} (install samply to convert to cpu.json)",
             out.join("cpu.data").display()
         )?;
     } else {
-        writeln!(log, "CPU flame graph: samply load {}", cpu_path.display())?;
+        writeln!(
+            log,
+            "CPU flame graph: skipped (operator-only profile; CPU sampler unavailable)"
+        )?;
     }
     let mem_path = out.join("memory.json");
     if mem_path.is_file() {

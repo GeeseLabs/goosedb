@@ -136,7 +136,7 @@ class LocalFlockBackend:
             raise ValueError("max_local_scan requires workers > 0")
         args = []
         if profile is not None:
-            args.extend(["--profile", profile])
+            args.extend(["--node-size", profile])
         if threads is not None:
             args.extend(["--threads", str(threads)])
         if memory_limit is not None:

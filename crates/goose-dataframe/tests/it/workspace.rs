@@ -246,6 +246,27 @@ fn native_catalog_type_rejected_and_directory_goose_works() {
         ctx.execute_etl_sql("insert into report.events values (9)")
             .is_err()
     );
+
+    // Auto-discovered UntrustedProject workspaces with read_only = false downgrade mounts to
+    // read-only rather than rejecting the whole workspace.
+    let writable_project = spec(
+        "catalogs: {report: {type: directory, uri: '.', read_only: false}}\ndefaults: {catalog: report, read_only: false}",
+    );
+    ctx.apply_workspace(
+        &writable_project,
+        UntrustedProject {
+            root: dir.path().into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        first(&mut ctx, "select sum(id) as n from report.events"),
+        ScalarValue::Int64(12)
+    );
+    assert!(
+        ctx.execute_etl_sql("insert into report.events values (10)")
+            .is_err()
+    );
 }
 
 #[test]

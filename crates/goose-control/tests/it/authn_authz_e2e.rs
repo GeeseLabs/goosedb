@@ -165,6 +165,15 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
             403
         );
     }
+    let denied_metrics = request(&base, "GET", "/metrics", "first", None, None).await;
+    assert_eq!(denied_metrics.0, 403);
+    assert!(
+        denied_metrics.1["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("metrics:read") && m.contains("cluster:admin")),
+        "{:?}",
+        denied_metrics.1
+    );
     assert_eq!(
         request(
             &base,
@@ -1233,4 +1242,72 @@ uri="s3://bucket/private""#,
         auth.authorize(&p, TableAccess::Select, &resource).unwrap();
         p.roles.clear();
     }
+}
+
+#[tokio::test]
+async fn metrics_read_scope_allows_metrics_without_granting_admin_or_query_access() {
+    let mut tokens = StaticTokens::default();
+    tokens
+        .add(
+            "prom-scraper",
+            Principal {
+                subject: "prometheus".into(),
+                tenant: "ops".into(),
+                roles: Vec::new(),
+                scopes: ["metrics:read".into()].into(),
+                quota: Default::default(),
+            },
+        )
+        .unwrap();
+    tokens.add("admin-tok", Principal::operator()).unwrap();
+    tokens
+        .add(
+            "reader-tok",
+            Principal {
+                subject: "reader".into(),
+                tenant: "ops".into(),
+                roles: Vec::new(),
+                scopes: ["query:read".into()].into(),
+                quota: Default::default(),
+            },
+        )
+        .unwrap();
+
+    let plane = control(Authenticator::Static(tokens));
+    let server = crate::common::TestHttpServer::start(plane).await;
+    let base = server.url();
+
+    // metrics:read and cluster:admin both read /metrics; query:read is denied; unauth is 401.
+    for (tok, expected) in [
+        ("prom-scraper", 200),
+        ("admin-tok", 200),
+        ("reader-tok", 403),
+        ("", 401),
+    ] {
+        let headers = if tok.is_empty() {
+            Vec::new()
+        } else {
+            vec![("Authorization", format!("Bearer {tok}"))]
+        };
+        let hdr_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let resp = http_request("GET", &format!("{base}/metrics"), None, &hdr_refs)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, expected, "token={tok}");
+    }
+
+    // metrics:read alone must NOT grant access to admin or query routes.
+    for (method, path, body) in [
+        ("GET", "/api/v1/cluster", None),
+        ("GET", "/api/v1/tables", None),
+        ("POST", "/api/v1/jobs", Some(json!({"sql": "SELECT 1"}))),
+    ] {
+        let (status, _) = request(&base, method, path, "prom-scraper", None, body).await;
+        assert_eq!(
+            status, 403,
+            "{method} {path} must reject metrics:read-only token"
+        );
+    }
+
+    server.stop().await;
 }

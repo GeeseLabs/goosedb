@@ -126,7 +126,7 @@ class BindingTest(unittest.TestCase):
             db.sql("SELECT 1")
         with self.assertRaises(ValueError):
             pygoose.connect("flock://analytics", flock="analytics")
-        with self.assertRaisesRegex(pygoose.GooseError, "--profile"):
+        with self.assertRaisesRegex(pygoose.GooseError, "--node-size"):
             compute._ManagedCliFlock("nonexistent-flock").acquire()
 
 

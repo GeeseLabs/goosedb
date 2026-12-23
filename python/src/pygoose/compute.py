@@ -196,7 +196,7 @@ class _ManagedCliFlock:
         record = _read_cli_flock_record(self.name)
         if record is None:
             raise GooseError(
-                f"Local Flock {self.name!r} is not running. Start it with 'goose flock up {self.name} --profile ...'."
+                f"Local Flock {self.name!r} is not running. Start it with 'goose flock up {self.name} --node-size ...'."
             )
         return self._open(record)
 
