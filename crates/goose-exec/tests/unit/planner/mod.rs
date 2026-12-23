@@ -104,6 +104,8 @@ pub(crate) mod size {
 mod cost_profile_tests;
 #[path = "prop_model_tests.rs"]
 mod prop_model_tests;
+#[path = "scan_work_tests.rs"]
+mod scan_work_tests;
 #[path = "search_tests.rs"]
 mod search_tests;
 #[path = "tests.rs"]
