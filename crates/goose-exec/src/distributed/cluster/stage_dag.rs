@@ -762,6 +762,22 @@ impl StageDag {
         }
     }
 
+    /// Splits `plan` into the stages that worker processes run, before any stage starts.
+    pub fn compile_tcp(
+        plan: &mut PhysicalPlan,
+        env: &TcpExecEnv<'_>,
+    ) -> Result<(Self, Inputs), DistributedError> {
+        Self::compile(
+            plan,
+            Build {
+                state: env.stages,
+                workers: env.worker_addrs.len(),
+                tcp: Some(env),
+                local_ctes: env.roster.single_worker(env.worker_addrs.len()),
+            },
+        )
+    }
+
     fn compile(
         plan: &mut PhysicalPlan,
         mut build: Build<'_>,
@@ -1066,24 +1082,7 @@ impl StageDag {
                 }
             }
             node => {
-                let keep = match node {
-                    // A final aggregate can rely on its partial input already owning
-                    // each group. Keep that layout through the partial to the join.
-                    PhysicalPlan::HashAgg {
-                        mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
-                        ..
-                    } => keep,
-                    PhysicalPlan::TopN { .. }
-                    | PhysicalPlan::Sort { .. }
-                    | PhysicalPlan::Limit { .. }
-                    | PhysicalPlan::Sink { .. } => false,
-                    PhysicalPlan::AsofJoin { .. }
-                    | PhysicalPlan::SetOperation { .. }
-                    | PhysicalPlan::HashAgg { .. }
-                    | PhysicalPlan::Distinct { .. }
-                    | PhysicalPlan::Window { .. } => true,
-                    _ => keep,
-                };
+                let keep = super::stage_join::child_keep(node, keep);
                 let mut result = Ok(());
                 node.for_each_child_mut(|child| {
                     if result.is_ok() {
@@ -1408,15 +1407,7 @@ impl StageDag {
     ) -> Result<ResolvedRoot, DistributedError> {
         env.stages.check_aborted()?;
         let mut root = plan.clone();
-        let (mut graph, inputs) = Self::compile(
-            &mut root,
-            Build {
-                state: env.stages,
-                workers: env.worker_addrs.len(),
-                tcp: Some(env),
-                local_ctes: env.roster.single_worker(env.worker_addrs.len()),
-            },
-        )?;
+        let (mut graph, inputs) = Self::compile_tcp(&mut root, env)?;
         // Identify root `Exchange(Single) -> Sort` (without an enclosing `Limit` or `Sink`)
         // eligible for sampled range-partitioned parallel global sorting. Rewrite the upstream
         // stage to keep worker-local shards while reservoir-sampling sort keys.
@@ -2036,23 +2027,11 @@ impl StageScheduleMeta {
                 stage.partitioning,
                 Partitioning::Broadcast | Partitioning::Single
             );
-        let mut est_bytes = 0u64;
-        stage.plan.visit(&mut |node| {
-            if let PhysicalPlan::Scan { spec } = node
-                && let Some(source) = catalog.get(&spec.table_name)
-            {
-                let bytes = source
-                    .estimated_scan_input_bytes(spec.projection.as_deref(), &spec.filters)
-                    .or_else(|| source.estimated_size_bytes())
-                    .unwrap_or(0);
-                est_bytes = est_bytes.saturating_add(bytes);
-            }
-        });
         Self {
             is_lightweight,
             has_filter_or_observe,
             downstream_depth,
-            est_bytes,
+            est_bytes: known_scan_bytes(&stage.plan, catalog).0,
         }
     }
 
@@ -2065,6 +2044,58 @@ impl StageScheduleMeta {
             Reverse(stage_idx),
         )
     }
+}
+
+/// Estimated input bytes of the scans in `plan` with a known size, and whether that is all of
+/// them.
+fn known_scan_bytes(
+    plan: &PhysicalPlan,
+    catalog: &HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
+) -> (u64, bool) {
+    let (mut total, mut complete) = (0u64, true);
+    plan.visit(&mut |node| {
+        if let PhysicalPlan::Scan { spec } = node {
+            let bytes = catalog.get(&spec.table_name).and_then(|source| {
+                source
+                    .estimated_scan_input_bytes(spec.projection.as_deref(), &spec.filters)
+                    .or_else(|| source.estimated_size_bytes())
+            });
+            complete &= bytes.is_some();
+            total = total.saturating_add(bytes.unwrap_or(0));
+        }
+    });
+    (total, complete)
+}
+
+/// Whether the build side of a declined filter reads more than the declining stage does. Each
+/// side counts the stages that feed it, once each. Unknown sizes keep the wait.
+fn declined_scan_outweighed(
+    stages: &[StageSpec],
+    declined: usize,
+    build: usize,
+    catalog: &HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>>,
+) -> bool {
+    let input_bytes = |root: usize| {
+        let mut seen = vec![false; stages.len()];
+        let mut stack = vec![root];
+        let mut total = 0u64;
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            let (bytes, complete) = known_scan_bytes(&stages[i].plan, catalog);
+            if !complete {
+                return None;
+            }
+            total = total.saturating_add(bytes);
+            stack.extend(&stages[i].inputs.data);
+        }
+        Some(total)
+    };
+    matches!(
+        (input_bytes(declined), input_bytes(build)),
+        (Some(own), Some(other)) if other > own
+    )
 }
 
 pub fn select_next_ready(
@@ -2174,6 +2205,18 @@ impl StageDag {
                 StageScheduleMeta::for_stage(stage, downstream_depth[i], state.catalog)
             })
             .collect();
+        // A declined left filter can wait for the right build and take its filter or broadcast
+        // instead. That only pays off when the right side is the cheaper one to finish first.
+        let start_declined: Vec<bool> = self
+            .stages
+            .iter()
+            .enumerate()
+            .map(|(i, stage)| {
+                stage.on_decline.as_ref().is_some_and(|fallback| {
+                    declined_scan_outweighed(&self.stages, i, fallback.build, state.catalog)
+                })
+            })
+            .collect();
         // One dispatcher owns all pending fragments and completed outputs.
         // Workers take their fragments by value and publish one terminal result.
         let mut trace =
@@ -2246,8 +2289,27 @@ impl StageDag {
                     let enabled = observe(&stage, &outputs);
                     if !enabled {
                         let fallback = stage.on_decline.take();
-                        release(i, None, fallback.as_ref().map(|f| f.build), &mut ready);
+                        let wait_for = fallback
+                            .as_ref()
+                            .filter(|_| !start_declined[i])
+                            .map(|f| f.build);
+                        release(i, None, wait_for, &mut ready);
                         if let Some(fallback) = fallback {
+                            stage.observed_limit = None;
+                            stage.key_slots.clear();
+                            stage.composite_key_slots.clear();
+                            meta[i].has_filter_or_observe = false;
+                            meta[i].is_lightweight = matches!(
+                                stage.partitioning,
+                                Partitioning::Broadcast | Partitioning::Single
+                            );
+                            if start_declined[i] {
+                                // Both sides now run independently. The stage no longer
+                                // publishes keys, so it competes for a slot as a plain scan.
+                                stages[i] = Some(stage);
+                                ready.push_back(i);
+                                continue;
+                            }
                             let build = stages[fallback.build]
                                 .as_mut()
                                 .expect("right build awaits left decision");
@@ -2263,20 +2325,12 @@ impl StageDag {
                                     build.partitioning,
                                     Partitioning::Broadcast | Partitioning::Single
                                 );
-                            stage.observed_limit = None;
-                            stage.key_slots.clear();
-                            stage.composite_key_slots.clear();
                             stage.promote_from = fallback.promote.then_some(fallback.build);
                             stage.inputs.filter_edges.extend(fallback.filters);
                             stage
                                 .inputs
                                 .composite_filter_edges
                                 .extend(fallback.composite_filters);
-                            meta[i].has_filter_or_observe = false;
-                            meta[i].is_lightweight = matches!(
-                                stage.partitioning,
-                                Partitioning::Broadcast | Partitioning::Single
-                            );
                             stages[i] = Some(stage);
                             continue;
                         }

@@ -14,6 +14,7 @@
 
 //! Propagates committed exchange keys through passthrough scan columns.
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use goose_ir::BinaryOp;
@@ -362,10 +363,22 @@ fn semi_key_build(plan: &PhysicalPlan, slot: usize) -> Option<&PhysicalPlan> {
     Some(right)
 }
 
-/// Only earlier probe-side exchanges need a broadcast producer's committed key
+fn earlier_columns<'a>(
+    plan: &'a mut PhysicalPlan,
+    slot: usize,
+    earlier: &HashSet<usize>,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+) -> Vec<(&'a mut TableScanSpec, usize)> {
+    let mut found = probe_columns(plan, slot, true, false, catalog);
+    found.retain(|(spec, _)| earlier.contains(&super::stage_join::scan_id(spec)));
+    found
+}
+
+/// Only scans in an `earlier` probe-side stage need a broadcast producer's committed key
 /// summary. A scan in the same stage already gets the worker's local filter.
 pub(super) fn broadcast_targets(
     left: &mut PhysicalPlan,
+    earlier: &HashSet<usize>,
     right: &PhysicalPlan,
     on: &[(Expr, Expr)],
     null_safe: &[bool],
@@ -392,7 +405,7 @@ pub(super) fn broadcast_targets(
         };
         let build_rows = crate::planner::cardinality::published_probe_keys(right, r, catalog)
             .map_or(rows, |k| k.min(rows));
-        let mut found = probe_columns(left, l, true, true, catalog);
+        let mut found = earlier_columns(left, l, earlier, catalog);
         retain_selective_targets(&mut found, build_rows, catalog);
         if !found.is_empty() && super::stage_join::register_filter_key(&mut keys, prod, true) {
             for (spec, column) in found {
@@ -409,7 +422,7 @@ pub(super) fn broadcast_targets(
         let Ok(prod) = u32::try_from(r) else {
             continue;
         };
-        let found = probe_columns(left, l, true, true, catalog);
+        let found = earlier_columns(left, l, earlier, catalog);
         if !found.is_empty() && super::stage_join::register_filter_key(&mut keys, prod, false) {
             for (spec, column) in found {
                 targets.push(super::stage_join::ScanTarget {
@@ -513,24 +526,44 @@ pub(super) fn reversed_broadcast_targets(
     Some((primary_slot, keys, targets))
 }
 
-/// When the producer is unfiltered, its row count compared with the scan key
-/// domain estimates whether collecting membership can discard many probe rows.
-pub(super) fn retain_selective_targets(
+/// Largest expected share of a clustered scan's storage units that may still hold a build key
+/// for the key summary to be worth publishing.
+const MAX_SURVIVING_UNIT_FRACTION: f64 = 0.5;
+
+/// Keep the scans whose key domain, compared with the producer's row count, lets the
+/// published keys discard many probe rows. Fewer distinct values than that still prune a
+/// scan clustered on the key: each build key reaches only the storage units whose bounds
+/// contain it, so `build_rows` times the mean unit spread bounds the share of units read.
+pub fn retain_selective_targets(
     targets: &mut Vec<(&mut TableScanSpec, usize)>,
     build_rows: f64,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) {
+    if !build_rows.is_finite() || build_rows < 0.0 {
+        targets.clear();
+        return;
+    }
     targets.retain(|(spec, slot)| {
-        catalog
-            .get(&spec.table_name)
-            .and_then(|s| {
-                s.estimated_distinct_count(&spec.schema.field(*slot).name)
-                    .or_else(|| {
-                        s.estimated_row_count()
-                            .map(goose_ir::stats::Estimate::costing_value)
-                    })
+        let Some(source) = catalog.get(&spec.table_name) else {
+            return false;
+        };
+        let column = &spec.schema.field(*slot).name;
+        source
+            .estimated_distinct_count(column)
+            .or_else(|| {
+                source
+                    .estimated_row_count()
+                    .map(goose_ir::stats::Estimate::costing_value)
             })
             .is_some_and(|domain| crate::planner::build_side::selective(build_rows, domain as f64))
+            || source
+                .estimated_key_spread(column, &spec.filters)
+                .is_some_and(|spread| {
+                    spread.is_finite()
+                        && spread > 0.0
+                        && spread < 1.0
+                        && build_rows * spread < MAX_SURVIVING_UNIT_FRACTION
+                })
     });
 }
 

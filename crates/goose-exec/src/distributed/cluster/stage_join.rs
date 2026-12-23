@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
+
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
 use goose_ir::JoinType;
@@ -21,6 +23,7 @@ use goose_ir::TableScanSpec;
 use super::TcpExecEnv;
 use super::join_filter;
 use crate::distributed::protocol::KeyRange;
+use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan as P;
 use crate::planner::properties::probe_columns;
 
@@ -785,12 +788,209 @@ fn selective(
     Some(edge)
 }
 
+fn broadcast_limit(env: &TcpExecEnv<'_>) -> u64 {
+    goose_ir::stats::effective_broadcast_threshold(
+        env.config.aqe_broadcast_join_threshold_bytes,
+        env.effective_worker_memory_limit_bytes(),
+        env.worker_addrs.len(),
+    )
+    .min(env.replication_budget())
+}
+
+fn runtime_broadcast_allowed(keep: bool, env: &TcpExecEnv<'_>) -> bool {
+    env.config.aqe_enabled && env.worker_addrs.len() > 1 && !keep
+}
+
+fn left_build_can_broadcast(join_type: JoinType) -> bool {
+    matches!(
+        join_type,
+        JoinType::Inner | JoinType::Right | JoinType::RightSemi
+    )
+}
+
+/// A low-confidence broadcast join that runs as a hash shuffle on these keys.
+struct HashedBroadcast {
+    probe_left: bool,
+    left_keys: Vec<Expr>,
+    right_keys: Vec<Expr>,
+}
+
+/// Why a broadcast join's probe runs in a stage of its own without a planned exchange.
+enum ProbeStage {
+    /// The probe publishes its keys to scans nested in the broadcast build.
+    Reversed(Box<JoinEdge>),
+    Hashed(HashedBroadcast),
+}
+
+/// Decides whether cutting `plan` moves the probe of its broadcast join to an earlier stage.
+/// An outer join asks this about its probe side before it assigns runtime filters, and
+/// [`join_edge`] acts on the same answer once it reaches the join.
+fn relocated_probe(plan: &mut P, keep: bool, env: &TcpExecEnv<'_>) -> Option<ProbeStage> {
+    if let Some(edge) = reversed_probe(plan, keep, env) {
+        return Some(ProbeStage::Reversed(Box::new(edge)));
+    }
+    hashed_broadcast(plan, keep, env).map(ProbeStage::Hashed)
+}
+
+/// Let a tiny selective probe prune a nested broadcast build before considering
+/// low-confidence broadcast-to-hash fallback.
+fn reversed_probe(plan: &mut P, keep: bool, env: &TcpExecEnv<'_>) -> Option<JoinEdge> {
+    let P::HashJoin {
+        left,
+        right,
+        join_type: JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti,
+        on,
+        null_equals_null,
+        filter,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    if !is_broadcast(right) || keep || env.worker_addrs.len() <= 1 {
+        return None;
+    }
+    let threshold = env
+        .config
+        .aqe_target_stage_bytes_per_worker
+        .saturating_mul(env.worker_addrs.len() as u64);
+    let (slot, keys, targets) = join_filter::reversed_broadcast_targets(
+        left,
+        right,
+        on,
+        null_equals_null,
+        filter.as_ref(),
+        env.stages.catalog,
+        threshold,
+    )?;
+    let key = goose_ir::col_ref(left.schema().field(slot as usize));
+    let mut edge = JoinEdge::new(true, keys, targets, false, false);
+    edge.partition = Some(Partitioning::Hash(vec![key], env.worker_addrs.len()));
+    Some(edge)
+}
+
+fn hashed_broadcast(plan: &P, keep: bool, env: &TcpExecEnv<'_>) -> Option<HashedBroadcast> {
+    let P::HashJoin {
+        left,
+        right,
+        join_type,
+        on,
+        null_equals_null,
+        filter,
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    let limit = broadcast_limit(env);
+    if !runtime_broadcast_allowed(keep, env) || limit == 0 {
+        return None;
+    }
+    let (probe_left, probe, build) = match (is_broadcast(left), is_broadcast(right)) {
+        (false, true) if !crate::operators::hash_join::emits_build_after_probe(*join_type) => {
+            (true, left, right)
+        }
+        (true, false) if left_build_can_broadcast(*join_type) => (false, right, left),
+        _ => return None,
+    };
+    let P::Exchange { input, .. } = build.as_ref() else {
+        return None;
+    };
+    if plan_has_single_or_ordered(probe) {
+        return None;
+    }
+    let (left_keys, right_keys) = compatible_hash_fallback_keys(
+        *join_type,
+        left,
+        right,
+        on,
+        filter.as_ref(),
+        null_equals_null,
+    )?;
+    is_low_confidence_broadcast_build(input, limit, env.worker_addrs.len(), env.stages.catalog)
+        .then_some(HashedBroadcast {
+            probe_left,
+            left_keys,
+            right_keys,
+        })
+}
+
+/// Whether the children of a non-join operator must keep their hash layout.
+pub(super) fn child_keep(node: &P, keep: bool) -> bool {
+    match node {
+        // A final aggregate can rely on its partial input already owning
+        // each group. Keep that layout through the partial to the join.
+        P::HashAgg {
+            mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
+            ..
+        } => keep,
+        P::TopN { .. } | P::Sort { .. } | P::Limit { .. } | P::Sink { .. } => false,
+        P::AsofJoin { .. }
+        | P::SetOperation { .. }
+        | P::HashAgg { .. }
+        | P::Distinct { .. }
+        | P::Window { .. } => true,
+        _ => keep,
+    }
+}
+
+/// Identities of the scans in `plan` that finish in an earlier stage than its root. Besides
+/// planned exchanges, this counts the shuffles that [`relocated_probe`] adds to the probes of
+/// nested broadcast joins when they are cut.
+fn earlier_stage_scans(plan: &mut P, keep: bool, env: &TcpExecEnv<'_>) -> HashSet<usize> {
+    #[stacksafe::stacksafe]
+    fn walk(
+        plan: &mut P,
+        keep: bool,
+        earlier: bool,
+        env: &TcpExecEnv<'_>,
+        scans: &mut HashSet<usize>,
+    ) {
+        match plan {
+            // Cutting leaves self-contained operators whole.
+            P::OrderedProducer { .. } | P::RecursiveUnion { .. } => {}
+            P::Scan { spec } if earlier => {
+                scans.insert(scan_id(spec));
+            }
+            P::HashJoin { .. } if !earlier => {
+                let relocated = relocated_probe(plan, keep, env);
+                let P::HashJoin { left, right, .. } = plan else {
+                    unreachable!()
+                };
+                let relocated_left = match &relocated {
+                    Some(ProbeStage::Reversed(_)) => Some(true),
+                    Some(ProbeStage::Hashed(hashed)) => Some(hashed.probe_left),
+                    None => None,
+                };
+                let broadcast = is_broadcast(right);
+                walk(
+                    left,
+                    !broadcast || keep,
+                    relocated_left == Some(true),
+                    env,
+                    scans,
+                );
+                walk(right, !broadcast, relocated_left == Some(false), env, scans);
+            }
+            node => {
+                let earlier = earlier || matches!(node, P::Exchange { .. });
+                let keep = child_keep(node, keep);
+                node.for_each_child_mut(|child| walk(child, keep, earlier, env, scans));
+            }
+        }
+    }
+    let mut scans = HashSet::new();
+    walk(plan, keep, false, env, &mut scans);
+    scans
+}
+
 pub(super) fn join_edge(
     plan: &mut P,
     keep: bool,
     incoming: &impl Fn(&TableScanSpec) -> bool,
     env: &TcpExecEnv<'_>,
 ) -> Option<JoinEdge> {
+    let relocated = relocated_probe(plan, keep, env);
     let P::HashJoin {
         left,
         right,
@@ -808,19 +1008,10 @@ pub(super) fn join_edge(
         join_type,
         JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
     );
-    let broadcast_limit = goose_ir::stats::effective_broadcast_threshold(
-        env.config.aqe_broadcast_join_threshold_bytes,
-        env.effective_worker_memory_limit_bytes(),
-        env.worker_addrs.len(),
-    )
-    .min(env.replication_budget());
-    let can_broadcast = env.config.aqe_enabled && env.worker_addrs.len() > 1 && !keep;
-    let left_can_broadcast = can_broadcast
-        && broadcast_limit > 0
-        && matches!(
-            join_type,
-            JoinType::Inner | JoinType::Right | JoinType::RightSemi
-        );
+    let broadcast_limit = broadcast_limit(env);
+    let can_broadcast = runtime_broadcast_allowed(keep, env);
+    let left_can_broadcast =
+        can_broadcast && broadcast_limit > 0 && left_build_can_broadcast(*join_type);
     let left_can_filter = matches!(join_type, JoinType::Inner | JoinType::RightSemi);
     if lh
         && !rh
@@ -962,61 +1153,22 @@ pub(super) fn join_edge(
             .then_some(edge);
     }
 
-    // Let a tiny selective probe prune a nested broadcast build before considering
-    // low-confidence broadcast-to-hash fallback.
-    if is_broadcast(right)
-        && !keep
-        && env.worker_addrs.len() > 1
-        && (preserved || *join_type == JoinType::Inner)
-    {
-        let threshold = env
-            .config
-            .aqe_target_stage_bytes_per_worker
-            .saturating_mul(env.worker_addrs.len() as u64);
-        if let Some((slot, keys, targets)) = join_filter::reversed_broadcast_targets(
-            left,
-            right,
-            on,
-            null_equals_null,
-            filter.as_ref(),
-            env.stages.catalog,
-            threshold,
-        ) {
-            let key = goose_ir::col_ref(left.schema().field(slot as usize));
-            let mut edge = JoinEdge::new(true, keys, targets, false, false);
-            edge.partition = Some(Partitioning::Hash(vec![key], env.worker_addrs.len()));
-            return Some(edge);
-        }
-    }
+    let hashed = match relocated {
+        Some(ProbeStage::Reversed(edge)) => return Some(*edge),
+        Some(ProbeStage::Hashed(hashed)) => Some(hashed),
+        None => None,
+    };
 
     // Low-confidence static broadcast on the right side: run the build as a hash exchange on the
     // join keys and either promote back to broadcast (inlining the probe) when small, or keep
     // partitioned hash shuffle in-place when runtime output exceeds the broadcast threshold.
-    if is_broadcast(right)
-        && can_broadcast
-        && broadcast_limit > 0
-        && !is_broadcast(left)
-        && !plan_has_single_or_ordered(left)
-        && !crate::operators::hash_join::emits_build_after_probe(*join_type)
-        && let Some((left_keys, right_keys)) = compatible_hash_fallback_keys(
-            *join_type,
-            left,
-            right,
-            on,
-            filter.as_ref(),
-            null_equals_null,
-        )
+    if let Some(HashedBroadcast {
+        probe_left,
+        left_keys,
+        right_keys,
+    }) = hashed
     {
-        let low_conf = match right.as_ref() {
-            P::Exchange { input, .. } => is_low_confidence_broadcast_build(
-                input,
-                broadcast_limit,
-                env.worker_addrs.len(),
-                env.stages.catalog,
-            ),
-            _ => false,
-        };
-        if low_conf {
+        if probe_left {
             let workers = env.worker_addrs.len();
             if let P::Exchange { partitioning, .. } = right.as_mut() {
                 *partitioning = Partitioning::Hash(right_keys, workers);
@@ -1048,33 +1200,8 @@ pub(super) fn join_edge(
                 edge.peer_partition = Some(Partitioning::Hash(left_keys, workers));
             }
             return Some(edge);
-        }
-    }
-
-    // Symmetric low-confidence static broadcast on the left side (`Inner`, `Right`, `RightSemi`).
-    if is_broadcast(left)
-        && left_can_broadcast
-        && !is_broadcast(right)
-        && !plan_has_single_or_ordered(right)
-        && let Some((left_keys, right_keys)) = compatible_hash_fallback_keys(
-            *join_type,
-            left,
-            right,
-            on,
-            filter.as_ref(),
-            null_equals_null,
-        )
-    {
-        let low_conf = match left.as_ref() {
-            P::Exchange { input, .. } => is_low_confidence_broadcast_build(
-                input,
-                broadcast_limit,
-                env.worker_addrs.len(),
-                env.stages.catalog,
-            ),
-            _ => false,
-        };
-        if low_conf {
+        } else {
+            // Symmetric static broadcast on the left side (`Inner`, `Right`, `RightSemi`).
             let workers = env.worker_addrs.len();
             if let P::Exchange { partitioning, .. } = left.as_mut() {
                 *partitioning = Partitioning::Hash(left_keys, workers);
@@ -1117,22 +1244,23 @@ pub(super) fn join_edge(
     if !is_broadcast(right) {
         return None;
     }
-    if right_can_filter
-        && let Some((keys, targets)) = join_filter::broadcast_targets(
-            left,
-            right,
-            on,
-            null_equals_null,
-            filter.as_ref(),
-            env.stages.catalog,
-        )
-    {
-        let (composite_keys, composite_targets) =
-            collect_composite_targets(left, &eq_slots, env.stages.catalog);
-        let mut edge = JoinEdge::new(false, keys, targets, false, keep);
-        edge.composite_keys = composite_keys;
-        edge.composite_targets = composite_targets;
-        return Some(edge);
+    if !right_can_filter {
+        return None;
     }
-    None
+    let earlier = earlier_stage_scans(left, keep, env);
+    let (keys, targets) = join_filter::broadcast_targets(
+        left,
+        &earlier,
+        right,
+        on,
+        null_equals_null,
+        filter.as_ref(),
+        env.stages.catalog,
+    )?;
+    let (composite_keys, composite_targets) =
+        collect_composite_targets(left, &eq_slots, env.stages.catalog);
+    let mut edge = JoinEdge::new(false, keys, targets, false, keep);
+    edge.composite_keys = composite_keys;
+    edge.composite_targets = composite_targets;
+    Some(edge)
 }
