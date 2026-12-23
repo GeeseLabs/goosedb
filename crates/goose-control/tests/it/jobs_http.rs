@@ -104,7 +104,7 @@ async fn terminal(base: &str, id: &str) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jobs_http_restart_auth_guards_and_cancellation() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
-    let mut previous = None;
+    let mut previous: Option<(String, Value)> = None;
     for restart in [false, true] {
         let results = dir.join("results");
         std::fs::create_dir_all(results.join("old")).unwrap();
@@ -127,6 +127,7 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
             assert_eq!(r.status, if path.starts_with("/api") { 401 } else { 200 });
         }
         if let Some((id, _)) = &previous {
+            assert!(control.history.get(id.as_str()).is_some());
             assert_eq!(
                 call(&base, "GET", &format!("/api/v1/jobs/{id}"), None)
                     .await
@@ -766,11 +767,10 @@ async fn result_formats_and_workspace_bound_retries() {
         serde_json::from_slice::<Value>(&response.body).unwrap(),
         json!({"a": 1, "a_3": 2, "a_2": 3, "a_4": 4, "a_2_2": 5})
     );
-    assert!(
-        std::fs::read_dir(&dir)
-            .unwrap()
-            .all(|p| matches!(p.unwrap().file_name().to_str(), Some("results" | "uploads")))
-    );
+    assert!(std::fs::read_dir(&dir).unwrap().all(|p| matches!(
+        p.unwrap().file_name().to_str(),
+        Some("results" | "uploads" | "history")
+    )));
     let (_, history) = call(&base, "GET", "/api/v1/jobs", None).await;
     assert!(!history.to_string().contains("fixture-only"));
     std::fs::remove_file(job["result_uri"].as_str().unwrap()).unwrap();
@@ -782,6 +782,8 @@ async fn result_formats_and_workspace_bound_retries() {
         410
     );
     http_server.stop().await;
+    let log = std::fs::read_to_string(dir.join("history/queries.jsonl")).unwrap();
+    assert!(log.contains(id) && !log.contains("fixture-only"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2239,6 +2241,7 @@ async fn sql_cannot_access_internal_storage_or_write_to_read_only_prefixes() {
     let dir = tempfile::tempdir().unwrap();
     let scratch = dir.path().join("scratch");
     let notes = dir.path().join("notes");
+    let history = dir.path().join("history");
     let c = ControlPlane::new(ControlPlaneConfig {
         mode: "serve".into(),
         allow_local_paths: true,
@@ -2249,6 +2252,7 @@ async fn sql_cannot_access_internal_storage_or_write_to_read_only_prefixes() {
         Arc::new(MemoryJobStore::new(8)),
         JobOptions {
             scratch_dir: Some(scratch.clone()),
+            history_dir: Some(history.clone()),
             notebooks_dir: Some(notes.clone()),
             state_uri: Some("s3://bucket/state".into()),
             ..Default::default()
@@ -2271,6 +2275,7 @@ read_only=true"#,
         "s3://bucket/shuffle".into(),
         "s3://bucket/state".into(),
         format!("file://{}", scratch.display()),
+        history.display().to_string(),
         notes.display().to_string(),
     ] {
         let mut statements = vec![

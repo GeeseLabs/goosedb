@@ -623,6 +623,7 @@ impl ControlPlane {
             shuffle.as_deref(),
             opts.state_uri.as_deref(),
             opts.scratch_dir.as_deref().and_then(Path::to_str),
+            opts.history_dir.as_deref().and_then(Path::to_str),
             opts.notebooks_dir.as_deref().and_then(Path::to_str),
         ]
         .into_iter()
@@ -984,6 +985,7 @@ impl ControlPlane {
             && !self.has_table_policy()
             && options.state_uri.is_none()
             && options.scratch_dir.is_none()
+            && options.history_dir.is_none()
             && options.notebooks_dir.is_none()
             && self.cluster.shuffle_uri().is_none()
         {

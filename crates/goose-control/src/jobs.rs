@@ -71,8 +71,18 @@ pub(crate) const IDEMPOTENCY_MISMATCH: &str = "Idempotency key already binds a d
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Share one monotonic sequence across all coordinators in this process.
+static LAST_ID: Mutex<(u64, u16, u64)> = Mutex::new((0, 0, 0));
+
+/// A restart can occur in the same millisecond or after a clock rollback.
+/// Object-store jobs keep their independent lease epoch and sequence.
+pub(crate) fn resume_after(id: &str) {
+    if let Some(bits) = decode_job_id(id) {
+        let mut last = LAST_ID.lock();
+        *last = (*last).max(((bits >> 80) as u64, (bits >> 64) as u16, bits as u64));
+    }
+}
+
 pub fn new_job_id() -> String {
-    static STATE: Mutex<(u64, u16, u64)> = Mutex::new((0, 0, 0));
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     let context = goose_ir::GlobalContext::current();
@@ -88,7 +98,7 @@ pub fn new_job_id() -> String {
         );
     }
     let now = now_epoch_ms();
-    let mut state = STATE.lock();
+    let mut state = LAST_ID.lock();
     let (last_ms, hi, lo) = &mut *state;
     if now > *last_ms || (*last_ms, *hi, *lo) == (0, 0, 0) {
         let mut hash = blake3::Hasher::new();
@@ -901,6 +911,8 @@ pub struct JobOptions {
     pub insecure_no_auth: bool,
     pub read_only: bool,
     pub scratch_dir: Option<PathBuf>,
+    /// Private local query log directory. Defaults to history/ under scratch when configured.
+    pub history_dir: Option<PathBuf>,
     pub default_timeout_ms: Option<u64>,
     pub default_max_scan_bytes: Option<u64>,
     pub max_inline_result_bytes: usize,
@@ -1014,6 +1026,7 @@ impl Default for JobOptions {
             state_credentials: None,
             stream_attach_timeout: Duration::from_secs(30),
             scratch_dir: None,
+            history_dir: None,
             default_timeout_ms: None,
             default_max_scan_bytes: None,
             max_inline_result_bytes: 16 << 20,

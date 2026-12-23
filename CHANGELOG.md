@@ -58,6 +58,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Shuffle backpressure & worker budgets**: Added shuffle frame offloading to scratch storage to keep build tables in memory, live shuffle backpressure with 15-second unfunded-input diagnostics, deterministic worker stage draining on `CancelJob`/`ClearJob`, explicit worker stage budgets above 50% host RAM up to container/host limits, and parallel output writing for unordered partial aggregates.
 - **Managed Flocks & remote catalog routing**: Separated physical pool sizing (`--threads`, `--memory-limit`, `--profile`) and elasticity (`--min-workers`, `--max-workers`, `--idle-secs`) from client sessions via `goose serve` / `goose flock` and `pygoose.Flock`; added `mount ... remote "<name>"`, `EXPLAIN PLACEMENT`, `--max-local-scan`, and `GET /api/v1/cluster/autoscaler`.
 - **Job lifecycle & resilience**: Added `FAILED` (`timeout`, HTTP `504`), `CANCELLED` (`cancelled`, HTTP `409`), idempotent restart-failure reporting (`transport`), 30-second live-stream attach window, worker connection isolation when all 256 HTTP client slots are busy (`503`), and structured JSON operational logging on stderr.
+- `goose serve` retains query history across restarts with `--scratch-dir` or `--history-dir`. Managed local Flocks keep a separate history for each name.
 
 ### Storage & Open Table Formats
 
