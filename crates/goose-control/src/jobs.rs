@@ -557,6 +557,9 @@ pub struct JobRecord {
     pub pruned_files: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_counts_incomplete: bool,
+    /// Whether the final statement was answered from the coordinator result cache.
+    #[serde(default)]
+    pub result_cache_hit: bool,
     #[serde(rename = "schema")]
     pub columns: Vec<FieldDto>,
     #[serde(default)]
@@ -653,6 +656,7 @@ impl JobRecord {
             pruned_row_groups: self.pruned_row_groups,
             pruned_files: self.pruned_files,
             file_counts_incomplete: self.file_counts_incomplete,
+            result_cache_hit: self.result_cache_hit,
             logical_plan: self.logical_plan.unwrap_or_default(),
             optimized_plan: self.optimized_plan.unwrap_or_default(),
             physical_plan: self.physical_plan.unwrap_or_default(),
@@ -696,6 +700,7 @@ impl JobRecord {
             pruned_row_groups: 0,
             pruned_files: 0,
             file_counts_incomplete: false,
+            result_cache_hit: false,
             columns: Vec::new(),
             logical_plan: None,
             optimized_plan: None,
@@ -2515,6 +2520,7 @@ impl JobManager {
                 r.bytes_scanned = q.bytes_scanned;
                 r.pruned_files = q.pruned_files;
                 r.file_counts_incomplete = q.file_counts_incomplete;
+                r.result_cache_hit = q.result_cache_hit;
                 r.pruned_row_groups = q.pruned_row_groups;
                 r.columns = q.columns.clone();
                 r.logical_plan = Some(q.logical_plan.clone());

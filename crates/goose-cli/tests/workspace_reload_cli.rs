@@ -151,6 +151,7 @@ http = "127.0.0.1:19999"
 read_only = true
 drain_timeout = "30s"
 idle_exit = "120s"
+result_cache_bytes = 0
 auto_compact = true
 
 [auth]
@@ -201,6 +202,7 @@ threads = 4
         "server.read_only",
         "server.drain_timeout",
         "server.idle_exit",
+        "server.result_cache_bytes",
         "server.auto_compact",
         "execution.threads",
     ] {

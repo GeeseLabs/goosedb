@@ -308,7 +308,8 @@ async fn execute(
             "types": job.columns.iter().map(|f| sql_type(&f.data_type)).collect::<Vec<_>>(),
             "stats": {
                 "elapsed_ms": job.wall_ms, "rows_scanned": job.progress.rows_scanned,
-                "bytes_scanned": job.bytes_scanned, "total_rows": job.total_rows
+                "bytes_scanned": job.bytes_scanned, "total_rows": job.total_rows,
+                "result_cache_hit": job.result_cache_hit
             },
             "rows": [], "truncated": false,
             "next": results_link(&ctrl, &job.job_id, job.total_rows, limit)

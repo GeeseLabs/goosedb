@@ -401,6 +401,7 @@ impl ControlPlane {
             // workers.
             let mut prechecked_cache: Option<Option<crate::result_cache::ResultCacheKey>> = None;
             if read_only
+                && live.is_none()
                 && self.result_cache.is_active()
                 && let PreparedStatement::Plan(plan) = &prepared.prepared
                 && plan.sink.is_none()
@@ -653,6 +654,7 @@ impl ControlPlane {
     ) -> Option<crate::result_cache::CacheProbe> {
         let tenant = self.tenant();
         crate::result_cache::extract_cache_probe(&crate::result_cache::CacheProbeContext {
+            epoch: self.result_cache.epoch(),
             sql,
             plan,
             out_schema,
@@ -707,6 +709,7 @@ impl ControlPlane {
             pruned_row_groups: 0,
             pruned_files: 0,
             file_counts_incomplete: false,
+            result_cache_hit: true,
             logical_plan: cached.logical_plan.clone(),
             optimized_plan: cached.optimized_plan.clone(),
             physical_plan: cached.physical_plan.clone(),
@@ -996,6 +999,10 @@ impl ControlPlane {
             && !ambient_exceeded
         {
             match cache_hint {
+                // A live stream is consumed once and never materialized.
+                _ if track_job && self.jobs.live_output(query_id).is_some() => {
+                    self.result_cache.record_bypass();
+                }
                 Some(key) => {
                     pre_resolved_cache_key = key;
                 }

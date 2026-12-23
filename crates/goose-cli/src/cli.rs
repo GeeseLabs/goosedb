@@ -1183,6 +1183,10 @@ pub struct ServeArgs {
     /// env: GOOSE_MAX_CELL_INPUT_BYTES)
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub max_cell_input_bytes: Option<ByteSize>,
+    /// Coordinator query result cache budget; 0 disables it (default: 64MiB, at most 1/16 of the
+    /// memory limit; env: GOOSE_RESULT_CACHE_BYTES)
+    #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
+    pub result_cache_bytes: Option<ByteSize>,
     /// Maximum staged upload size (default 4 GiB with storage, otherwise the inline limit)
     #[arg(long, value_name = "SIZE")]
     pub max_upload_bytes: Option<ByteSize>,

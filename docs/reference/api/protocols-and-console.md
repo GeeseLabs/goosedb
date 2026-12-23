@@ -48,7 +48,7 @@ Send JSON to `POST /api/v1/query`. Only `sql` is required. The coordinator check
 | `dry_run` | Defaults to false. Set true to plan every statement without executing SQL, publishing writes or creating a job. |
 
 - **200 preview** returns `dry_run: true` and a `read_only` flag for the whole script. Each `schema` entry gives a column name and SQL type, for example `{"name":"n","type":"BIGINT"}`. The schema, `plan_summary` and `estimated_rows` describe the last statement. `estimated_scan_bytes` covers the script. Unknown estimates are null. Planning may read metadata. For `PIVOT`, list the output values explicitly if discovering them would require execution.
-- **200 inline** returns `job_id`, `state`, parallel `columns` and `types` arrays, row arrays in `rows` and execution `stats`. The first page has a 1 MiB JSON budget. An oversized first row or metadata can exceed it. If `truncated` is true, follow `next` for the first omitted row.
+- **200 inline** returns `job_id`, `state`, parallel `columns` and `types` arrays, row arrays in `rows` and execution `stats`. `stats.result_cache_hit` is true when the rows came from the [coordinator result cache](../../guide/caching-and-spill.md#coordinator-result-cache); job records carry the same field. The first page has a 1 MiB JSON budget. An oversized first row or metadata can exceed it. If `truncated` is true, follow `next` for the first omitted row.
 - **202 accepted** returns `job_id`, `state` and a `next` poll link. Wait for the indicated `wait_ms` before polling. On success the link points to results. On failure or cancellation inspect the job error. Keep authorization and replay the supplied method, relative URL, headers and any body on the same coordinator.
 - **Errors** use one unified structured `error` envelope across `/api/v1/query`, `/api/v1/jobs`, and failed job records (`error_envelope`), containing `code`, `message`, `retryable`, `hint` (and `next_action`), with optional `span`, `suggestions`, and redacted `detail` (internal Rust source file locations are never returned to clients). Invalid SQL or request bodies return 400 and denied access returns 403. Wrong methods on `/`, `/api/v1` and `/api/v1/query` return 405 with an `Allow` header.
 
@@ -202,7 +202,7 @@ Automation scripts or `curl` callers without a browser `Origin` header should st
 - **Query & job throughput**: `goose_queries_total`, `goose_active_queries`, `goose_queued_queries`, and `goose_queued_jobs`.
 - **Worker pool**: `goose_healthy_workers` and `goose_draining_workers`.
 - **Memory, spill & WFQ**: `goose_spill_bytes_total` and `goose_tenant_*` fairness counters.
-- **Storage & cache**: `goose_io_queue_*`, `goose_object_read_*`, and `goose_object_cache_*` L1/L2 counters.
+- **Storage & cache**: `goose_io_queue_*`, `goose_object_read_*`, `goose_object_cache_*` L1/L2 counters, `goose_result_cache_hits_total`, `goose_result_cache_misses_total`, and `goose_result_cache_bytes`.
 
 ## Embedded Web Console
 

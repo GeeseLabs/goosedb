@@ -199,7 +199,18 @@ impl ControlPlane {
         let shuffle = goose_io::IoGlobalContext::current()
             .shuffle_metrics
             .snapshot();
+        let result_cache = self.result_cache.stats();
         for (name, help, value) in [
+            (
+                "goose_result_cache_hits_total",
+                "Queries answered from the coordinator result cache.",
+                result_cache.hits,
+            ),
+            (
+                "goose_result_cache_misses_total",
+                "Cacheable queries without a matching result cache entry.",
+                result_cache.misses,
+            ),
             (
                 "goose_object_shuffle_coalesced_frames_total",
                 "Additional committed frames served by an existing segment range read.",
@@ -272,6 +283,13 @@ impl ControlPlane {
             metric_header(&mut out, name, "counter", help);
             let _ = writeln!(out, "{name} {value}");
         }
+        metric(
+            &mut out,
+            "goose_result_cache_bytes",
+            "gauge",
+            "Bytes retained by the coordinator result cache.",
+            result_cache.bytes,
+        );
         let reads = goose_io::IoGlobalContext::current().wire_reads.snapshot();
         for (name, help, value) in [
             (

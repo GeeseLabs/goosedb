@@ -432,7 +432,6 @@ fn rejects_removed_subcommands_and_legacy_flags() {
         &["goose", "serve", "--server-config", "srv.toml"],
         &["goose", "serve", "--memory-limit-mb", "256"],
         &["goose", "serve", "--cache-disk-bytes", "1024"],
-        &["goose", "serve", "--result-cache-bytes", "1024"],
         &["goose", "serve", "--max-inline-result-bytes", "8192"],
         &["goose", "serve", "--default-max-scan-bytes", "8192"],
         &[
@@ -790,6 +789,40 @@ quota = { max_memory = "512MiB", max_timeout = "30s", max_scan = "2GiB", max_con
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn result_cache_budget_follows_flag_environment_file_and_memory_limit() {
+    let resolve = |flag: &[&str], env: Option<&str>, toml: &str, memory: &str| {
+        let mut host = goose_ir::GlobalContext::isolated().env("GOOSE_MEMORY_LIMIT", memory);
+        if let Some(value) = env {
+            host = host.env("GOOSE_RESULT_CACHE_BYTES", value);
+        }
+        let host = host.build();
+        let _context = host.enter();
+        let argv = [&["goose", "serve", "--no-config"], flag].concat();
+        let Command::Serve(args) = Cli::try_parse_from(argv).unwrap().command else {
+            panic!("expected serve");
+        };
+        let file = toml::from_str::<ServerConfigFile>(toml).unwrap();
+        let cache = api::serve::resolve_serve_config(&args, &file)
+            .unwrap()
+            .result_cache;
+        (cache.is_active(), cache.max_bytes, cache.max_entry_bytes)
+    };
+    let file = "[server]\nresult_cache_bytes = \"32MiB\"";
+    let flag = ["--result-cache-bytes", "1MiB"];
+    let (kib, mib) = (1 << 10, 1 << 20);
+    for (actual, expected) in [
+        (resolve(&[], None, "", "8GiB"), (true, 64 * mib, 4 * mib)),
+        (resolve(&[], None, "", "512MiB"), (true, 32 * mib, 4 * mib)),
+        (resolve(&[], None, "", "1MiB"), (true, 64 * kib, 64 * kib)),
+        (resolve(&[], None, file, "8GiB"), (true, 32 * mib, 4 * mib)),
+        (resolve(&[], Some("0"), file, "8GiB"), (false, 0, 0)),
+        (resolve(&flag, Some("0"), file, "8GiB"), (true, mib, mib)),
+    ] {
+        assert_eq!(actual, expected);
+    }
 }
 
 #[test]

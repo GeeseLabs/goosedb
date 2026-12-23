@@ -807,6 +807,9 @@ quota = { max_memory = "640MiB" }
             key.to_str().unwrap(),
             "--memory-limit",
             "128MiB",
+            // The repeated query must reach the worker each time.
+            "--result-cache-bytes",
+            "0",
             "--scale-out-threshold",
             "1B",
             "--allow-local-paths",

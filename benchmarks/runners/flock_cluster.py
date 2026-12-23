@@ -85,6 +85,9 @@ def build_serve_command(
         str(workspace),
         "--scratch-dir",
         str(scratch_dir),
+        # Repeated iterations must measure execution, not cached results.
+        "--result-cache-bytes",
+        "0",
     ]
     if allow_local_paths:
         cmd.append("--allow-local-paths")

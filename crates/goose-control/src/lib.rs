@@ -320,6 +320,8 @@ pub struct QueryExecutionResponse {
     pub pruned_row_groups: u64,
     pub pruned_files: u64,
     pub file_counts_incomplete: bool,
+    /// Whether the rows came from the coordinator result cache without a scan.
+    pub result_cache_hit: bool,
     pub logical_plan: String,
     pub optimized_plan: String,
     pub physical_plan: String,
@@ -348,6 +350,7 @@ impl QueryExecutionResponse {
             pruned_row_groups: 0,
             pruned_files: 0,
             file_counts_incomplete: false,
+            result_cache_hit: false,
             logical_plan: String::new(),
             optimized_plan: String::new(),
             physical_plan: String::new(),
@@ -1005,6 +1008,7 @@ impl ControlPlane {
         for path in paths {
             history.record(path, epoch);
         }
+        self.result_cache.clear();
     }
 
     /// Creates an isolated SQL session using the current operator baseline.

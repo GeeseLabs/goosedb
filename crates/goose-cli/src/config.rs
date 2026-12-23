@@ -433,6 +433,7 @@ pub struct ServerSection {
     pub default_max_scan: Option<ByteSize>,
     pub max_cell_input_rows: Option<usize>,
     pub max_cell_input: Option<ByteSize>,
+    pub result_cache_bytes: Option<ByteSize>,
     pub notebooks_dir: Option<PathBuf>,
     pub drain_timeout: Option<DurationSecs>,
     pub idle_exit: Option<DurationSecs>,
