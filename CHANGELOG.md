@@ -6,6 +6,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Packaging
 
+- [`dbt-goosedb`](python/dbt-goosedb/) runs dbt projects against embedded databases and HTTP coordinators, with table, view, incremental, ephemeral, seed and snapshot support.
 - `pygoose[sqlalchemy]` supports SQLAlchemy 2 connections and schema inspection for embedded databases and HTTP coordinators.
 - The [Helm chart](deploy/helm/goosedb/) deploys a coordinator and workers with optional autoscaling and monitoring.
 
