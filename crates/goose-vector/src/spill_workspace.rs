@@ -69,6 +69,7 @@ pub enum SpillEvent {
     CancelWaiter { ticket: TicketId },
     ReserveWriterBuffer { delta_bytes: usize },
     ReleaseWriterBuffer { delta_bytes: usize },
+    SetTotalBytes { total_bytes: usize },
 }
 
 /// Pure state-machine outputs for [`SpillWorkspaceCore`].
@@ -100,6 +101,10 @@ pub enum SpillAction {
         available_capacity: usize,
     },
     StillWaiting,
+    TotalUpdated {
+        old_bytes: usize,
+        new_bytes: usize,
+    },
 }
 
 /// Immutable snapshot of [`SpillWorkspaceCore`] state for trace recording and refinement checks.
@@ -193,7 +198,9 @@ impl SpillWorkspaceCore {
     /// Never shrinks below currently charged bytes.
     pub fn set_total_bytes(&mut self, total_bytes: usize) {
         let floor = self.writer_bytes.saturating_add(self.active_scratch_bytes);
-        self.total_bytes = total_bytes.max(floor);
+        let _ = self.step(SpillEvent::SetTotalBytes {
+            total_bytes: total_bytes.max(floor),
+        });
     }
 
     #[cfg(feature = "test-utils")]
@@ -424,6 +431,22 @@ impl SpillWorkspaceCore {
                     bytes: released,
                 }
             }
+            SpillEvent::SetTotalBytes { total_bytes } => {
+                let used = self.writer_bytes.saturating_add(self.active_scratch_bytes);
+                if total_bytes >= used {
+                    let old_bytes = self.total_bytes;
+                    self.total_bytes = total_bytes;
+                    SpillAction::TotalUpdated {
+                        old_bytes,
+                        new_bytes: total_bytes,
+                    }
+                } else {
+                    SpillAction::TooLarge {
+                        requested_bytes: total_bytes,
+                        available_capacity: used,
+                    }
+                }
+            }
         }
     }
 }
@@ -514,7 +537,9 @@ pub fn check_trace(frames: &[TraceFrame]) -> Result<(), TraceViolation> {
 
         if idx > 0 {
             let prev = &frames[idx - 1].after;
-            if prev.writer_bytes != b.writer_bytes
+            if prev.total_bytes != b.total_bytes
+                || prev.max_slots != b.max_slots
+                || prev.writer_bytes != b.writer_bytes
                 || prev.active_scratch_bytes != b.active_scratch_bytes
                 || prev.active_permits != b.active_permits
                 || prev.waiters != b.waiters
@@ -785,9 +810,232 @@ pub fn check_trace(frames: &[TraceFrame]) -> Result<(), TraceViolation> {
                     )));
                 }
             }
+            (SpillEvent::SetTotalBytes { total_bytes }, action) => {
+                let used = b.writer_bytes.saturating_add(b.active_scratch_bytes);
+                if total_bytes >= used {
+                    if action
+                        != (SpillAction::TotalUpdated {
+                            old_bytes: b.total_bytes,
+                            new_bytes: total_bytes,
+                        })
+                        || a.total_bytes != total_bytes
+                        || a.max_slots != b.max_slots
+                        || a.writer_bytes != b.writer_bytes
+                        || a.active_scratch_bytes != b.active_scratch_bytes
+                        || a.active_permits != b.active_permits
+                        || a.waiters != b.waiters
+                    {
+                        return Err(TraceViolation::new(format!(
+                            "frame {idx}: SetTotalBytes({total_bytes}) did not update total_bytes cleanly"
+                        )));
+                    }
+                } else if !matches!(action, SpillAction::TooLarge { .. }) || a != b {
+                    return Err(TraceViolation::new(format!(
+                        "frame {idx}: SetTotalBytes({total_bytes}) below used({used}) must return TooLarge unchanged"
+                    )));
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Exports recorded [`TraceFrame`] transitions as canonical JSONL matching
+/// `formal/memory-protocol/LeanMemoryProtocol/TraceVerifier.lean`.
+#[cfg(feature = "test-utils")]
+pub fn export_trace_jsonl(
+    frames: &[TraceFrame],
+    data_limit: usize,
+) -> Result<String, TraceViolation> {
+    export_trace_jsonl_inner(frames, data_limit, false)
+}
+
+/// Exports recorded [`TraceFrame`] transitions as canonical JSONL, bracketing non-zero
+/// `data_pool_active_bytes` with `dataPoolDelta` open/close steps so traces captured under a
+/// saturated data pool satisfy the verifier's quiescent zero-leak check.
+#[cfg(feature = "test-utils")]
+pub fn export_trace_jsonl_with_data_pool_brackets(
+    frames: &[TraceFrame],
+    data_limit: usize,
+) -> Result<String, TraceViolation> {
+    export_trace_jsonl_inner(frames, data_limit, true)
+}
+
+#[cfg(feature = "test-utils")]
+fn export_trace_jsonl_inner(
+    frames: &[TraceFrame],
+    data_limit: usize,
+    bracket_data_pool: bool,
+) -> Result<String, TraceViolation> {
+    use std::fmt::Write as _;
+
+    fn write_pairs(out: &mut String, pairs: impl Iterator<Item = (u64, usize)>) {
+        out.push('[');
+        for (i, (ticket, bytes)) in pairs.enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "[{ticket},{bytes}]");
+        }
+        out.push(']');
+    }
+
+    fn write_snapshot(
+        out: &mut String,
+        s: &SpillWorkspaceSnapshot,
+        data_limit: usize,
+        data_active_override: Option<usize>,
+    ) {
+        let data_active = data_active_override.unwrap_or(s.data_pool_active_bytes);
+        let _ = write!(
+            out,
+            "{{\"cfg\":{{\"totalBytes\":{},\"maxSlots\":{}}},\"dataLimit\":{data_limit},\"dataActive\":{data_active},\"writerBytes\":{},\"active\":",
+            s.total_bytes, s.max_slots, s.writer_bytes
+        );
+        write_pairs(
+            out,
+            s.active_permits
+                .iter()
+                .map(|(&ticket, &bytes)| (ticket.0, bytes)),
+        );
+        out.push_str(",\"waiters\":");
+        write_pairs(
+            out,
+            s.waiters
+                .iter()
+                .map(|entry| (entry.ticket.0, entry.requested_bytes)),
+        );
+        out.push('}');
+    }
+
+    fn fresh_ticket_id(s: &SpillWorkspaceSnapshot) -> u64 {
+        let max_active = s.active_permits.keys().map(|t| t.0).max().unwrap_or(0);
+        let max_waiter = s.waiters.iter().map(|w| w.ticket.0).max().unwrap_or(0);
+        max_active.max(max_waiter).saturating_add(1)
+    }
+
+    let Some(first) = frames.first() else {
+        return Err(TraceViolation::new("cannot export empty spill trace"));
+    };
+    let max_data = frames
+        .iter()
+        .flat_map(|f| {
+            [
+                f.before.data_pool_active_bytes,
+                f.after.data_pool_active_bytes,
+            ]
+        })
+        .max()
+        .unwrap_or(0);
+    if data_limit < max_data {
+        return Err(TraceViolation::new(format!(
+            "data_limit ({data_limit}) is smaller than observed data_pool_active_bytes ({max_data})"
+        )));
+    }
+
+    let mut out = String::new();
+    let initial_data = first.before.data_pool_active_bytes;
+    let open_bracket = bracket_data_pool && initial_data > 0;
+
+    out.push_str("{\"protocol\":\"spill\",\"initial\":");
+    write_snapshot(
+        &mut out,
+        &first.before,
+        data_limit,
+        open_bracket.then_some(0),
+    );
+    out.push_str("}\n");
+
+    if open_bracket {
+        let _ = write!(
+            out,
+            "{{\"event\":{{\"dataPoolDelta\":{{\"delta\":{initial_data}}}}},\"action\":\"dataUpdated\",\"post\":"
+        );
+        write_snapshot(&mut out, &first.before, data_limit, Some(initial_data));
+        out.push_str("}\n");
+    }
+
+    for frame in frames {
+        out.push_str("{\"event\":");
+        match frame.event {
+            SpillEvent::RequestPermit { bytes } => {
+                let ticket = match frame.action {
+                    SpillAction::Granted { ticket, .. } | SpillAction::Enqueued { ticket, .. } => {
+                        ticket.0
+                    }
+                    _ => fresh_ticket_id(&frame.before),
+                };
+                let _ = write!(
+                    out,
+                    "{{\"requestPermit\":{{\"ticket\":{ticket},\"bytes\":{bytes}}}}}"
+                );
+            }
+            SpillEvent::GrantHead => out.push_str("\"grantHead\""),
+            SpillEvent::ResizePermit { ticket, new_bytes } => {
+                let _ = write!(
+                    out,
+                    "{{\"resizePermit\":{{\"ticket\":{},\"newBytes\":{new_bytes}}}}}",
+                    ticket.0
+                );
+            }
+            SpillEvent::ReleasePermit { ticket } => {
+                let _ = write!(out, "{{\"releasePermit\":{{\"ticket\":{}}}}}", ticket.0);
+            }
+            SpillEvent::CancelWaiter { ticket } => {
+                let _ = write!(out, "{{\"cancelWaiter\":{{\"ticket\":{}}}}}", ticket.0);
+            }
+            SpillEvent::ReserveWriterBuffer { delta_bytes } => {
+                let _ = write!(
+                    out,
+                    "{{\"reserveWriterBuffer\":{{\"bytes\":{delta_bytes}}}}}"
+                );
+            }
+            SpillEvent::ReleaseWriterBuffer { delta_bytes } => {
+                let _ = write!(
+                    out,
+                    "{{\"releaseWriterBuffer\":{{\"bytes\":{delta_bytes}}}}}"
+                );
+            }
+            SpillEvent::SetTotalBytes { total_bytes } => {
+                let _ = write!(out, "{{\"setTotalBytes\":{{\"newTotal\":{total_bytes}}}}}");
+            }
+        }
+
+        let action_name = match frame.action {
+            SpillAction::Granted { .. } => "granted",
+            SpillAction::Enqueued { .. } => "enqueued",
+            SpillAction::Resized { .. } => match frame.event {
+                SpillEvent::ReserveWriterBuffer { .. } => "writerReserved",
+                _ => "resized",
+            },
+            SpillAction::Released { .. } => match frame.event {
+                SpillEvent::ReleaseWriterBuffer { .. } => "writerReleased",
+                _ => "released",
+            },
+            SpillAction::Cancelled { .. } => "cancelled",
+            SpillAction::TooLarge { .. } => "tooLarge",
+            SpillAction::StillWaiting => "stillWaiting",
+            SpillAction::TotalUpdated { .. } => "totalUpdated",
+        };
+        let _ = write!(out, ",\"action\":\"{action_name}\",\"post\":");
+        write_snapshot(&mut out, &frame.after, data_limit, None);
+        out.push_str("}\n");
+    }
+
+    if let Some(last) = frames.last()
+        && bracket_data_pool
+        && last.after.data_pool_active_bytes > 0
+    {
+        let end_data = last.after.data_pool_active_bytes;
+        let _ = write!(
+            out,
+            "{{\"event\":{{\"dataPoolDelta\":{{\"delta\":-{end_data}}}}},\"action\":\"dataUpdated\",\"post\":"
+        );
+        write_snapshot(&mut out, &last.after, data_limit, Some(0));
+        out.push_str("}\n");
+    }
+
+    Ok(out)
 }
 
 /// Validates `frames` with [`check_trace`] and asserts the final state has zero leaked
@@ -883,7 +1131,10 @@ impl SpillWorkspace {
     pub fn sync_total_bytes(&self, total_bytes: usize) {
         let mut guard = self.lock();
         if total_bytes > guard.core.total_bytes() {
-            guard.core.set_total_bytes(total_bytes);
+            let read_data = || self.data_pool_active_bytes();
+            let _ = guard
+                .core
+                .step_with_data_pool(SpillEvent::SetTotalBytes { total_bytes }, read_data);
             self.drain_ready_waiters(&mut guard);
             self.cv.notify_all();
         }

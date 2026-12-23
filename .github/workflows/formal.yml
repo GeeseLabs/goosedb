@@ -1,0 +1,122 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Formal Memory Protocol
+
+on:
+  pull_request:
+    paths:
+      - "formal/memory-protocol/**"
+      - "crates/goose-vector/src/spill_workspace.rs"
+      - "crates/goose-vector/src/container_memory.rs"
+      - "crates/goose-vector/tests/lean_trace_export.rs"
+      - "crates/goose-vector/tests/execution/spill_workspace.rs"
+      - "crates/goose-io/src/spill.rs"
+      - "crates/goose-io/src/spill/**"
+      - "crates/goose-io/src/memory.rs"
+      - "crates/goose-exec/src/memory_pool.rs"
+      - ".github/workflows/formal.yml"
+  push:
+    branches: [main]
+    paths:
+      - "formal/memory-protocol/**"
+      - "crates/goose-vector/src/spill_workspace.rs"
+      - "crates/goose-vector/src/container_memory.rs"
+      - "crates/goose-vector/tests/lean_trace_export.rs"
+      - "crates/goose-vector/tests/execution/spill_workspace.rs"
+      - "crates/goose-io/src/spill.rs"
+      - "crates/goose-io/src/spill/**"
+      - "crates/goose-io/src/memory.rs"
+      - "crates/goose-exec/src/memory_pool.rs"
+      - ".github/workflows/formal.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lean-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache elan and Lean toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ hashFiles('formal/memory-protocol/lean-toolchain') }}
+
+      - name: Cache Lean lake build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: formal/memory-protocol/.lake
+          key: lake-${{ runner.os }}-${{ hashFiles('formal/memory-protocol/lean-toolchain') }}-${{ hashFiles('formal/memory-protocol/lakefile.toml', 'formal/memory-protocol/lake-manifest.json', 'formal/memory-protocol/**/*.lean') }}
+          restore-keys: |
+            lake-${{ runner.os }}-${{ hashFiles('formal/memory-protocol/lean-toolchain') }}-
+
+      - name: Install elan and verify Lean toolchain
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ripgrep
+          fi
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          (cd formal/memory-protocol && lean --version)
+
+      - name: Build Lean 4 proofs, audit axioms, and check built-in traces
+        run: |
+          cd formal/memory-protocol
+          ./verify.sh
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Export real Rust SpillWorkspace traces and verify against Lean 4 trace-verifier
+        run: |
+          set -euo pipefail
+          TRACE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TRACE_DIR"' EXIT
+          GOOSE_LEAN_TRACE_DIR="$TRACE_DIR" \
+            cargo test --locked -p goose-vector --test lean_trace_export \
+              dump_rust_spill_traces_for_lean_verifier -- --ignored --nocapture
+
+          VERIFIER="formal/memory-protocol/.lake/build/bin/trace-verifier"
+          valid_count=0
+          for trace in "$TRACE_DIR"/valid/*.jsonl; do
+            output="$("$VERIFIER" "$trace")"
+            printf '%s -> %s\n' "$(basename "$trace")" "$output"
+            [[ "$output" == OK:*zero\ leak ]]
+            valid_count=$((valid_count + 1))
+          done
+          test "$valid_count" -ge 69
+
+          # Negative control: deliberate FIFO bypass must be rejected non-zero.
+          neg="$TRACE_DIR/invalid/01_fifo_bypass.jsonl"
+          status=0
+          neg_output="$("$VERIFIER" "$neg" 2>&1)" || status=$?
+          printf '%s (exit %d) -> %s\n' "$(basename "$neg")" "$status" "$neg_output"
+          test "$status" -ne 0
+          [[ "$neg_output" == *"fifo_no_bypass"* ]]

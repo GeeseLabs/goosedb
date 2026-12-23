@@ -1,0 +1,11 @@
+{"protocol":"spill","initial":{"cfg":{"totalBytes":100,"maxSlots":2},"dataLimit":1024,"dataActive":0,"writerBytes":0,"active":[],"waiters":[]}}
+{"event":{"dataPoolDelta":{"delta":1024}},"action":"dataUpdated","post":{"cfg":{"totalBytes":100,"maxSlots":2},"dataLimit":1024,"dataActive":1024,"writerBytes":0,"active":[],"waiters":[]}}
+{"event":{"reserveWriterBuffer":{"bytes":8}},"action":"writerReserved","post":{"cfg":{"totalBytes":100,"maxSlots":2},"dataLimit":1024,"dataActive":1024,"writerBytes":8,"active":[],"waiters":[]}}
+{"event":{"reserveWriterBuffer":{"bytes":12}},"action":"writerReserved","post":{"cfg":{"totalBytes":100,"maxSlots":2},"dataLimit":1024,"dataActive":1024,"writerBytes":20,"active":[],"waiters":[]}}
+{"event":{"requestPermit":{"ticket":1,"bytes":48}},"action":"granted","post":{"cfg":{"totalBytes":100,"maxSlots":2},"dataLimit":1024,"dataActive":1024,"writerBytes":20,"active":[[1,48]],"waiters":[]}}
+{"event":{"requestPermit":{"ticket":2,"bytes":70}},"action":"enqueued","post":{"cfg":{"totalBytes":100,"maxSlots":2},"dataLimit":1024,"dataActive":1024,"writerBytes":20,"active":[[1,48]],"waiters":[[2,70]]}}
+{"event":{"requestPermit":{"ticket":3,"bytes":12}},"action":"enqueued","post":{"cfg":{"totalBytes":100,"maxSlots":2},"dataLimit":1024,"dataActive":1024,"writerBytes":20,"active":[[1,48]],"waiters":[[2,70],[3,12]]}}
+{"event":"grantHead","action":"stillWaiting","post":{"cfg":{"totalBytes":100,"maxSlots":2},"dataLimit":1024,"dataActive":1024,"writerBytes":20,"active":[[1,48]],"waiters":[[2,70],[3,12]]}}
+{"event":{"reserveWriterBuffer":{"bytes":11}},"action":"writerReserved","post":{"cfg":{"totalBytes":100,"maxSlots":2},"dataLimit":1024,"dataActive":1024,"writerBytes":31,"active":[[1,48]],"waiters":[[2,70],[3,12]]}}
+{"event":"grantHead","action":"tooLarge","post":{"cfg":{"totalBytes":100,"maxSlots":2},"dataLimit":1024,"dataActive":1024,"writerBytes":31,"active":[[1,48]],"waiters":[[3,12]]}}
+{"event":{"resizePermit":{"ticket":1,"newBytes":70}},"action":"resized","post":{"cfg":{"totalBytes":100,"maxSlots":2},"dataLimit":1024,"dataActive":1024,"writerBytes":31,"active":[[1,70]],"waiters":[[3,12]]}}
