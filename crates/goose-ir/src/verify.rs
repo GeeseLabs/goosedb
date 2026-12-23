@@ -398,7 +398,12 @@ impl<'a> Verifier<'a> {
                 self.pending.extend(ctes.iter().map(|def| def.id));
                 let mut result = Ok(());
                 for def in ctes {
+                    let outer = self.ctes.len();
+                    if def.is_recursive() {
+                        self.ctes.push((def.id, def.plan.schema()));
+                    }
                     result = self.plan(&def.plan, format!("cte[{}]:", def.id));
+                    self.ctes.truncate(outer);
                     if result.is_err() {
                         break;
                     }

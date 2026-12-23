@@ -340,6 +340,15 @@ impl PlanDagBuilder {
                 self.build(body)
             }
             PhysicalPlan::OrderedProducer { input } => self.build(input),
+            PhysicalPlan::RecursiveUnion { id, base, step, .. } => {
+                let (base_id, _, _) = self.build(base);
+                self.cte_roots.insert(*id, base_id.clone());
+                let (step_id, _, _) = self.build(step);
+                let pipe = self.alloc_pipeline();
+                let kind = "RecursiveUnion".to_string();
+                let idx = self.push_node(plan, kind, None, pipe, vec![base_id, step_id], false);
+                (self.nodes[idx].id.clone(), pipe, true)
+            }
             PhysicalPlan::Scan { spec } => {
                 let (id, pipe, idx) = self.push_leaf(
                     plan,

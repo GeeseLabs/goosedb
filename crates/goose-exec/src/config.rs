@@ -512,6 +512,9 @@ pub struct ExecutionConfig {
     pub distributed_worker_memory_limit_bytes: Option<Option<u64>>,
     /// Optional git commit identifier emitted in execution flow sampling headers.
     pub build_commit: Option<String>,
+    /// Iterations a recursive CTE may run before the query fails. The planner stores the limit
+    /// in the plan, so it also applies on remote workers.
+    pub max_recursion_iterations: u64,
     /// Diagnostic physical planning overrides.
     pub plan_overrides: PlanOverrides,
     /// Empirically calibrated fixed-point operator cost weights used by physical planning.
@@ -521,6 +524,9 @@ pub struct ExecutionConfig {
     /// TCP workers use their own configuration. Leave at the default otherwise.
     pub fast_paths: FastPathSwitches,
 }
+
+/// Default for [`ExecutionConfig::max_recursion_iterations`].
+pub const DEFAULT_MAX_RECURSION_ITERATIONS: u64 = 10_000;
 
 // Overpartition each driver so skewed hash buckets can be scheduled independently.
 const HASH_PARTITIONS_PER_DRIVER: usize = 4;
@@ -622,6 +628,7 @@ impl Default for ExecutionConfig {
             distributed_worker_cores: None,
             distributed_worker_memory_limit_bytes: None,
             build_commit: None,
+            max_recursion_iterations: DEFAULT_MAX_RECURSION_ITERATIONS,
             plan_overrides: PlanOverrides::default(),
             cost_profile: crate::planner::CostProfile::default(),
             fast_paths: FastPathSwitches::default(),
@@ -727,6 +734,11 @@ impl ExecutionConfig {
 
     pub fn with_num_drivers(mut self, num_drivers: usize) -> Self {
         self.num_drivers = num_drivers.max(1);
+        self
+    }
+
+    pub fn with_max_recursion_iterations(mut self, iterations: u64) -> Self {
+        self.max_recursion_iterations = iterations;
         self
     }
 

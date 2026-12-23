@@ -1,0 +1,232 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Semi-naive evaluation of recursive CTEs. Each iteration runs the recursive term over the rows
+//! added by the previous one and stops when an iteration adds none.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use goose_ir::GlobalContext;
+use goose_ir::Schema;
+use goose_ir::SetOp;
+
+use super::CteResults;
+use super::ExecutionContext;
+use super::execute_node_stream;
+use crate::ProfileOperatorKind as Kind;
+use crate::distributed::cluster::merge_profile_trees;
+use crate::error::ExecError;
+use crate::memory_pool::MemoryReservation;
+use crate::metrics::ExecutionProfileNode;
+use crate::metrics::OperatorMetrics;
+use crate::operators::distinct::SetOperation;
+use crate::operators::distinct::SetResources;
+use crate::operators::hash_agg::GenericAggTable;
+use crate::planner::PhysicalPlan;
+use crate::spill_buffer::BatchStream;
+use crate::spill_buffer::ReplayableBatches;
+use crate::spill_buffer::SpillableBatchBuffer;
+
+pub(super) fn execute(
+    plan: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+    sink_summary: &mut Option<goose_vector::SinkCommitInfo>,
+) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
+    let PhysicalPlan::RecursiveUnion {
+        id,
+        base,
+        step,
+        distinct,
+        max_iterations,
+        schema,
+    } = plan
+    else {
+        return Err(ExecError::internal("Expected a recursive union").into());
+    };
+    let global = GlobalContext::current();
+    let started_ns = global.monotonic_ns();
+    let metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_plan(plan, &metrics);
+    let mut fixpoint = Fixpoint::new(*distinct, schema, ctx, Arc::clone(&metrics));
+
+    let cache = CteResults::default();
+    let (rows, base_profile) = execute_node_stream(base, &scoped(ctx, &cache), sink_summary)?;
+    let mut added = fixpoint.absorb(rows)?;
+    drop(cache);
+
+    let cache = CteResults::default();
+    let step_ctx = scoped(ctx, &cache);
+    let stale = dependent_ctes(step, *id);
+    let mut step_profile: Option<ExecutionProfileNode> = None;
+    let mut iterations = 0;
+    while added.num_rows() > 0 {
+        ctx.check_cancelled()?;
+        if iterations == *max_iterations {
+            exn::bail!(ExecError::new(
+                goose_ir::ErrorCode::InvalidRequest,
+                format!(
+                    "Recursive CTE exceeded the limit of {max_iterations} iterations. Add a \
+                     terminating condition, use UNION to drop repeated rows, or raise \
+                     max_recursion_iterations"
+                ),
+            ));
+        }
+        iterations += 1;
+        cache.begin_iteration(*id, added, &stale);
+        let (rows, profile) = execute_node_stream(step, &step_ctx, sink_summary)?;
+        match &mut step_profile {
+            Some(total) => merge_profile_trees(total, &profile),
+            None => step_profile = Some(profile),
+        }
+        added = fixpoint.absorb(rows)?;
+    }
+
+    let rows = fixpoint.output.finish()?;
+    metrics.add_rows_out(rows.num_rows() as u64);
+    metrics.add_batches_out(rows.num_batches() as u64);
+    metrics.add_wall_ns(global.monotonic_ns().saturating_sub(started_ns));
+    Ok((
+        rows,
+        ExecutionProfileNode {
+            kind: Kind::Union,
+            rf_meta: Default::default(),
+            operator: format!("RecursiveUnionExec (iterations={iterations})"),
+            metrics: metrics.snapshot(),
+            children: std::iter::once(base_profile).chain(step_profile).collect(),
+        },
+    ))
+}
+
+fn scoped<'a>(ctx: &ExecutionContext<'a>, cache: &'a CteResults) -> ExecutionContext<'a> {
+    ExecutionContext {
+        cte_results: Some(cache),
+        ..ctx.clone()
+    }
+}
+
+/// CTEs defined in the recursive term that read the working table and change every iteration.
+fn dependent_ctes(step: &PhysicalPlan, id: u64) -> HashSet<u64> {
+    let mut dependent = HashSet::from([id]);
+    loop {
+        let known = dependent.len();
+        step.visit(&mut |node| {
+            let PhysicalPlan::WithCtes { ctes, .. } = node else {
+                return;
+            };
+            for def in ctes {
+                let mut reads = false;
+                def.plan.visit(&mut |node| {
+                    reads |= matches!(node, PhysicalPlan::CteRef { id, .. } if dependent.contains(id));
+                });
+                if reads {
+                    dependent.insert(def.id);
+                }
+            }
+        });
+        if dependent.len() == known {
+            return dependent;
+        }
+    }
+}
+
+/// Rows accepted so far. The output can spill. The index of distinct rows stays in memory.
+struct Fixpoint<'a> {
+    ctx: &'a ExecutionContext<'a>,
+    schema: Arc<Schema>,
+    resources: SetResources,
+    seen: Option<(GenericAggTable, MemoryReservation)>,
+    output: SpillableBatchBuffer,
+}
+
+impl<'a> Fixpoint<'a> {
+    fn new(
+        distinct: bool,
+        schema: &Schema,
+        ctx: &'a ExecutionContext<'a>,
+        metrics: Arc<OperatorMetrics>,
+    ) -> Self {
+        let resources = SetResources {
+            pool: ctx.memory_pool.clone(),
+            spill: ctx.spill_runtime.clone(),
+            metrics,
+        };
+        Self {
+            ctx,
+            schema: Arc::new(schema.clone()),
+            seen: distinct.then(|| (GenericAggTable::for_set(schema), resources.charge())),
+            output: Self::buffer(&resources, "RecursiveUnionOutput"),
+            resources,
+        }
+    }
+
+    fn buffer(resources: &SetResources, label: &'static str) -> SpillableBatchBuffer {
+        SpillableBatchBuffer::new(
+            resources.pool.clone(),
+            resources.spill.clone(),
+            Arc::clone(&resources.metrics),
+            label,
+        )
+    }
+
+    fn materialize(&self, rows: BatchStream) -> exn::Result<ReplayableBatches, ExecError> {
+        rows.into_replayable(
+            Self::buffer(&self.resources, "RecursiveWorkingTable"),
+            &|| self.ctx.check_cancelled(),
+        )
+    }
+
+    /// Appends `rows` to the output, without rows already present for UNION, and returns what was
+    /// added as the next working table.
+    fn absorb(&mut self, rows: BatchStream) -> exn::Result<ReplayableBatches, ExecError> {
+        let mut added = self.materialize(rows)?;
+        if let Some((seen, charge)) = &mut self.seen {
+            let operation = SetOperation {
+                resources: self.resources.clone(),
+                schema: Arc::clone(&self.schema),
+                op: SetOp::Except,
+                all: false,
+                cancelled: self.ctx.effective_cancelled(),
+                parent_cancelled: self.ctx.parent_cancelled,
+                batch_size: self.ctx.config.batch_size,
+            };
+            let mut fresh = Self::buffer(&self.resources, "RecursiveWorkingTable");
+            operation.visit(&added.reader(Arc::clone(&self.schema)), |batch, hashes| {
+                let rows: Vec<_> = (0..batch.num_rows as u32).collect();
+                let mut selected = Vec::new();
+                let mut known = seen.num_groups;
+                seen.visit_set_keys::<true>(batch, &rows, hashes, |row, group| {
+                    if group == Some(known) {
+                        known += 1;
+                        selected.push(row);
+                    }
+                });
+                charge.try_resize(seen.approx_memory_bytes())?;
+                if selected.is_empty() {
+                    return Ok(());
+                }
+                fresh.push(batch.take(&selected))
+            })?;
+            added = self.materialize(fresh.finish()?)?;
+        }
+        added.reader(Arc::clone(&self.schema)).visit_batches(
+            self.resources.pool.as_ref(),
+            |batch| {
+                self.ctx.check_cancelled()?;
+                self.output.push(batch)
+            },
+        )?;
+        Ok(added)
+    }
+}

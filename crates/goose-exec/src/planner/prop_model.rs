@@ -1245,6 +1245,7 @@ fn derive_delivered_core(
         P::Scan { .. } | P::ExchangeSource { .. } | P::Values { .. } | P::EmptyRelation { .. } => {
             DeliveredProps::any(workers)
         }
+        P::RecursiveUnion { .. } => DeliveredProps::single(workers),
         P::OrderedProducer { .. } => {
             let child = children
                 .first()

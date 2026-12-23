@@ -20,6 +20,7 @@ pub(crate) mod pull;
 pub(crate) mod result_worker;
 pub use pull::RootOutput;
 pub(crate) use pull::execute_to_output;
+mod recursive_union;
 mod semi;
 mod set_op_dedup;
 pub(crate) mod steps;
@@ -189,6 +190,13 @@ pub(crate) struct CteResults {
 }
 
 impl CteResults {
+    /// Starts an iteration of recursive CTE `id` over `rows`, forgetting the results in `stale`.
+    fn begin_iteration(&self, id: u64, rows: ReplayableBatches, stale: &HashSet<u64>) {
+        let mut results = self.results.lock();
+        results.retain(|cte, _| !stale.contains(cte));
+        results.insert(id, Arc::new(std::sync::OnceLock::from(Ok(rows))));
+    }
+
     pub(super) fn materialized_rows(&self, id: u64) -> Option<u64> {
         let cell = self.results.lock().get(&id).cloned()?;
         cell.get()
@@ -1724,18 +1732,15 @@ fn execute_cte_ref(
     let cache = ctx
         .cte_results
         .ok_or_else(|| ExecError::internal("Missing query-scoped CTE cache"))?;
-    let def = cache
-        .defs
-        .lock()
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| ExecError::internal(format!("Missing CTE definition {id}")))?;
     let cell = cache.results.lock().entry(id).or_default().clone();
     let mut children = Vec::new();
     let metrics = OperatorMetrics::new_arc();
     ctx.register_flow_plan(plan, &metrics);
     let batches = cell
         .get_or_init(|| {
+            let def = cache.defs.lock().get(&id).cloned();
+            let def =
+                def.ok_or_else(|| ExecError::internal(format!("Missing CTE definition {id}")))?;
             let (stream, profile) =
                 execute_node_stream(&def, ctx, sink_summary).map_err(|error| (*error).clone())?;
             let start = Instant::now();
@@ -2605,6 +2610,7 @@ fn execute_node_stream(
         PhysicalPlan::CteRef { id, schema, .. } => {
             execute_cte_ref(plan, *id, schema, ctx, sink_summary)
         }
+        PhysicalPlan::RecursiveUnion { .. } => recursive_union::execute(plan, ctx, sink_summary),
         PhysicalPlan::Limit { input, skip, fetch } if ordered_range(plan) => {
             let end = fetch.map(|n| skip.saturating_add(n));
             let (out, child) = match &**input {

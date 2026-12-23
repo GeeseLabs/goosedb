@@ -103,6 +103,17 @@ UNPIVOT quarterly_sales ON q1, q2, q3, q4 INTO NAME quarter VALUE revenue;
 
 ## CTEs, Set Operations & Subqueries
 
-- **CTEs & inline tables**: Non-recursive `WITH name [(cols)] AS (...)` common table expressions and typed `VALUES (...), ...` relations.
+- **CTEs & inline tables**: `WITH name [(cols)] AS (...)` common table expressions and typed `VALUES (...), ...` relations.
+- **Recursive CTEs**: `WITH RECURSIVE name [(cols)] AS (base UNION [ALL] step)` repeats `step` over the rows added by the previous iteration until it adds none. `UNION` drops rows already produced, so traversals of cyclic graphs terminate. `step` may read `name` once, outside aggregates, `DISTINCT`, window functions, subquery expressions and the nullable side of an outer join. Column types widen to fit both terms. A query fails after 10,000 iterations by default (`ExecutionConfig::max_recursion_iterations`). Distributed queries run the whole recursion on one worker.
+
+```sql
+WITH RECURSIVE reports(id, depth) AS (
+  SELECT id, 0 FROM employees WHERE manager_id IS NULL
+  UNION ALL
+  SELECT e.id, r.depth + 1 FROM reports r JOIN employees e ON e.manager_id = r.id
+)
+SELECT depth, COUNT(*) FROM reports GROUP BY depth;
+```
+
 - **Set operations**: `UNION`, `INTERSECT`, and `EXCEPT` with `DISTINCT` (default) or `ALL`, plus `[ALL | DISTINCT] BY NAME` column matching (`UNION BY NAME` pads missing columns with `NULL`; `INTERSECT` and `EXCEPT BY NAME` align matching column sets), bound under variadic [SQL Type Rules](./type-rules.md).
 - **Subqueries**: Scalar subqueries, correlated predicates, `[NOT] EXISTS (...)`, and `expr [NOT] IN (SELECT ...)` with full three-valued `NULL` semantics.

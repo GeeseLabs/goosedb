@@ -129,19 +129,106 @@ fn materialization_hints_are_recorded() {
 }
 
 #[test]
-fn recursive_definitions_are_rejected() {
-    for sql in [
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) \
-         SELECT i FROM n",
-        "WITH RECURSIVE n AS (SELECT 1 AS i) SELECT i FROM n",
-        "SELECT * FROM (WITH RECURSIVE n AS (SELECT 1 AS i) SELECT i FROM n) q",
-        "SELECT (WITH RECURSIVE n AS (SELECT 1 AS i) SELECT i FROM n)",
-    ] {
-        let error = bind_error(sql);
-        assert_eq!(
-            (error.code, error.message.as_str()),
-            (ErrorCode::InvalidSql, "Recursive CTEs are not supported"),
-            "{sql}"
-        );
+fn recursive_definitions_union_a_base_with_a_self_reading_step() {
+    for (operator, distinct) in [("UNION ALL", false), ("UNION", true)] {
+        let plan = bind(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 {operator} SELECT i + 1 FROM n WHERE i < 5) \
+             SELECT i FROM n"
+        ));
+        let defs = definitions(&plan);
+        assert_eq!(defs.len(), 1);
+        assert!(defs[0].is_recursive());
+        assert_eq!(defs[0].plan.is_distinct_aggregate(), distinct);
+        assert_eq!(defs[0].plan.schema().field(0).name, "i");
+        plan.verify(goose_ir::verify::Phase::Bound).unwrap();
     }
+    // RECURSIVE only permits self-references. Other definitions stay ordinary.
+    for sql in [
+        "WITH RECURSIVE n AS (SELECT 1 AS i) SELECT i FROM n",
+        "WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT 2) SELECT i FROM n",
+    ] {
+        assert!(!definitions(&bind(sql))[0].is_recursive(), "{sql}");
+    }
+}
+
+#[test]
+fn invalid_recursive_definitions_are_rejected() {
+    let form = "may only reference itself in the recursive term";
+    let nullable = "on the nullable side of an outer join";
+    let grouped = "under an aggregate function, GROUP BY or DISTINCT";
+    for (body, message) in [
+        ("SELECT n FROM r", form),
+        ("SELECT n FROM r UNION ALL SELECT 1", form),
+        ("SELECT 1 EXCEPT SELECT n FROM r", form),
+        (
+            "SELECT 1 UNION ALL SELECT n FROM r UNION ALL SELECT n FROM r",
+            form,
+        ),
+        ("SELECT 1 UNION ALL SELECT COUNT(*) FROM r", grouped),
+        ("SELECT 1 UNION ALL SELECT n FROM r GROUP BY n", grouped),
+        ("SELECT 1 UNION ALL SELECT DISTINCT n FROM r", grouped),
+        (
+            "SELECT 1 UNION ALL SELECT ROW_NUMBER() OVER () FROM r",
+            "under a window function",
+        ),
+        (
+            "SELECT 1 UNION ALL (SELECT n FROM r LIMIT 1)",
+            "under ORDER BY or LIMIT",
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3",
+            "ORDER BY, LIMIT, OFFSET and FETCH",
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT r.n FROM t LEFT JOIN r ON r.n = t.a",
+            nullable,
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT r.n FROM r RIGHT JOIN t ON r.n = t.a",
+            nullable,
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT r.n FROM r FULL JOIN t ON r.n = t.a",
+            nullable,
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT r.n FROM t ASOF JOIN r ON t.a >= r.n",
+            "on the right side of an ASOF join",
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT a.n FROM r a JOIN r b ON a.n = b.n",
+            "more than once",
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT 2 WHERE EXISTS (SELECT 1 FROM r)",
+            "in a subquery expression",
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT n, 2 FROM r",
+            "column count mismatch",
+        ),
+    ] {
+        let error = bind_error(&format!("WITH RECURSIVE r(n) AS ({body}) SELECT * FROM r"));
+        assert_eq!(error.code, ErrorCode::InvalidSql, "{body}: {error:?}");
+        assert!(error.message.contains(message), "{body}: {error:?}");
+    }
+    let error = bind_error(
+        "WITH RECURSIVE r(n) AS (SELECT 1.5 UNION ALL SELECT n * 1.5 FROM r) SELECT * FROM r",
+    );
+    assert_eq!(error.code, ErrorCode::TypeMismatch, "{error:?}");
+    let error = bind_error(
+        "WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n FROM b), \
+         b(n) AS (SELECT n FROM a) SELECT * FROM a",
+    );
+    assert!(error.message.contains("mutual recursion"), "{error:?}");
+    let error = bind_error(
+        "SELECT t.a, (SELECT (WITH RECURSIVE r(n) AS (SELECT t.a UNION ALL SELECT n + 1 FROM r \
+         WHERE n < 3) SELECT SUM(n) FROM r)) FROM t",
+    );
+    assert!(
+        error
+            .message
+            .contains("cannot reference columns of an outer query"),
+        "{error:?}"
+    );
 }

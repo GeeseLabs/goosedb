@@ -594,6 +594,13 @@ fn shape(plan: &P) -> Check {
         | P::OrderedProducer { .. }
         | P::ExchangeSource { .. }
         | P::Sink { .. } => {}
+        P::RecursiveUnion {
+            base, step, schema, ..
+        } => {
+            for branch in [base, step] {
+                same_layout("RecursiveUnion", &branch.schema_ref(), schema)?;
+            }
+        }
     }
     Ok(())
 }
@@ -605,6 +612,7 @@ fn operator_name(plan: &P) -> &'static str {
         P::Window { .. } => "Window",
         P::WithCtes { .. } => "WithCtes",
         P::CteRef { .. } => "CteRef",
+        P::RecursiveUnion { .. } => "RecursiveUnion",
         P::Scan { .. } => "Scan",
         P::Values { .. } => "Values",
         P::EmptyRelation { .. } => "EmptyRelation",
@@ -794,6 +802,32 @@ impl Verifier {
                     local_only: true,
                 };
                 return Ok((Distribution::Single, delivered));
+            }
+            P::RecursiveUnion {
+                id,
+                base,
+                step,
+                schema,
+                ..
+            } => {
+                let outer = self.scope.clone();
+                self.local += 1;
+                children.push(self.child(base, path, 0)?.0);
+                self.scope.insert(*id, self.definitions.len());
+                self.definitions.push(Definition {
+                    id: *id,
+                    path: path.to_owned(),
+                    schema: schema.clone(),
+                    uses: Vec::new(),
+                    delivered: None,
+                });
+                children.push(self.child(step, path, 1)?.0);
+                self.local -= 1;
+                self.scope = outer;
+                return Ok((
+                    Distribution::Single,
+                    DeliveredProps::single(self.workers.max(1)),
+                ));
             }
             P::CteRef {
                 id,

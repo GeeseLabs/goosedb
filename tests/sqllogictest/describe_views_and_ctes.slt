@@ -162,19 +162,36 @@ SELECT COUNT(*) FROM describe_types
 ----
 0
 
-# Recursive CTEs are not supported. Each recursive form fails cleanly during binding.
+# A recursive definition repeats its second branch over the rows added last.
 
-statement error InvalidSql Recursive CTEs are not supported
+query I rowsort
 WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM counter WHERE n < 5) SELECT n FROM counter
+----
+1
+2
+3
+4
+5
 
-statement error InvalidSql Recursive CTEs are not supported
+query II
 WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM counter WHERE n < 5) SELECT COUNT(*), SUM(n) FROM counter
+----
+5 15
 
-statement error InvalidSql Recursive CTEs are not supported
-WITH RECURSIVE reach(node) AS (SELECT 1 UNION SELECT e.dst FROM reach r JOIN (VALUES (1, 2), (2, 3)) e(src, dst) ON e.src = r.node) SELECT node FROM reach
+query I rowsort
+WITH RECURSIVE reach(node) AS (SELECT 1 UNION SELECT e.dst FROM reach r JOIN (VALUES (1, 2), (2, 3), (3, 1)) e(src, dst) ON e.src = r.node) SELECT node FROM reach
+----
+1
+2
+3
 
-statement error InvalidSql Recursive CTEs are not supported
+query I
 SELECT * FROM (WITH RECURSIVE one AS (SELECT 1 AS n) SELECT n FROM one) q
+----
+1
+
+statement error InvalidSql under an aggregate function
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT MAX(n) FROM r) SELECT n FROM r
 
 # Without RECURSIVE, a definition does not see itself.
 

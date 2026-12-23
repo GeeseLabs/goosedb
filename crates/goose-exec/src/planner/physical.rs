@@ -210,6 +210,19 @@ pub enum PhysicalPlan {
         input: Box<PhysicalPlan>,
         spec: SinkSpec,
     },
+    /// Fixpoint of `base UNION [ALL] step`. In `step`, `CteRef { id }` reads the rows added by the
+    /// previous iteration. Both branches are planned for one worker and reference no other CTE
+    /// defined outside this node.
+    RecursiveUnion {
+        id: u64,
+        #[rkyv(omit_bounds)]
+        base: Box<PhysicalPlan>,
+        #[rkyv(omit_bounds)]
+        step: Box<PhysicalPlan>,
+        distinct: bool,
+        max_iterations: u64,
+        schema: Schema,
+    },
 }
 
 // Read and write traversal share the exhaustive classification and the same child order.
@@ -233,7 +246,7 @@ macro_rules! physical_inputs {
                 Self::WithCtes { .. } | Self::HashJoin { .. } | Self::AsofJoin { .. }
                 | Self::SetOperation { .. } | Self::Union { .. } | Self::CteRef { .. }
                 | Self::Scan { .. } | Self::ExchangeSource { .. } | Self::Values { .. }
-                | Self::EmptyRelation { .. } => None,
+                | Self::EmptyRelation { .. } | Self::RecursiveUnion { .. } => None,
             }
         }
         /// Direct inputs in execution order, including CTE definitions before their consumer.
@@ -245,6 +258,7 @@ macro_rules! physical_inputs {
                 }
                 Self::HashJoin{left,right,..} | Self::AsofJoin{left,right,..}=>{visit(left);visit(right);}
                 Self::SetOperation{inputs,..} | Self::Union{inputs,..}=>{for p in inputs {visit(p);}}
+                Self::RecursiveUnion{base,step,..}=>{visit(base);visit(step);}
                 p=>{if let Some(c)=p.$unary(){visit(c);}}
             }
         }
@@ -814,6 +828,7 @@ impl PhysicalPlan {
                 | PhysicalPlan::Window { schema, .. }
                 | PhysicalPlan::SetOperation { schema, .. }
                 | PhysicalPlan::Union { schema, .. }
+                | PhysicalPlan::RecursiveUnion { schema, .. }
                 | PhysicalPlan::ExchangeSource { schema, .. } => return Cow::Borrowed(schema),
                 PhysicalPlan::Filter { input, .. }
                 | PhysicalPlan::Sort { input, .. }

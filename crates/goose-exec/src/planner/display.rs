@@ -269,6 +269,15 @@ impl PhysicalPlan {
                 }
                 return node.child(ExplainNode::new("Body").child(body.fmt_node(labels, pruning)));
             }
+            Self::RecursiveUnion {
+                id,
+                distinct,
+                max_iterations,
+                ..
+            } => ExplainNode::new("RecursiveUnionExec")
+                .attr("id", labels.label(*id))
+                .attr("distinct", distinct)
+                .attr("max_iterations", max_iterations),
             Self::CteRef { id, .. } => ExplainNode::new("CteRefExec").attr("id", labels.label(*id)),
             Self::ExchangeSource { exchange_id, .. } => {
                 ExplainNode::new("ExchangeSourceExec").attr("id", exchange_id)

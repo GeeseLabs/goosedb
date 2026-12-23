@@ -1,0 +1,160 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+
+use goose_ir::Partitioning;
+use goose_ir::TableScanSpec;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::recursion::RecursiveCte;
+use goose_ir::recursion::working_table_id;
+
+use super::PhysicalCteDef;
+use super::PhysicalPlan;
+use super::PhysicalPlanner;
+use crate::config::ExecutionConfig;
+use crate::config::ExecutionMode;
+use crate::error::ExecError;
+
+impl PhysicalPlanner<'_> {
+    /// Defines `recursive` around `plan`, whose opaque scans become references to them.
+    ///
+    /// An iteration needs every row of the previous one, so a distributed query runs the whole
+    /// fixpoint as one single-worker stage and exchanges only the finished relation.
+    pub(super) fn attach_recursive_unions(
+        &self,
+        mut plan: PhysicalPlan,
+        recursive: Vec<RecursiveCte>,
+        target_workers: usize,
+    ) -> exn::Result<PhysicalPlan, ExecError> {
+        let workers = self.config.planning_workers(target_workers);
+        let config = ExecutionConfig {
+            execution_mode: ExecutionMode::Local,
+            ..self.config.clone()
+        };
+        let local = PhysicalPlanner::new_with_stats(&config, self.catalog, self.stats);
+        let mut fixpoints: HashMap<u64, PhysicalPlan> = HashMap::new();
+        let mut ctes = Vec::with_capacity(recursive.len());
+        for cte in recursive {
+            let branch = |logical| -> exn::Result<Box<PhysicalPlan>, ExecError> {
+                let mut plan = local.plan(logical)?;
+                resolve_working_tables(&mut plan);
+                Ok(Box::new(define_dependencies(plan, &fixpoints)))
+            };
+            let mut fixpoint = PhysicalPlan::RecursiveUnion {
+                id: cte.id,
+                base: branch(&cte.base)?,
+                step: branch(&cte.step)?,
+                distinct: cte.distinct,
+                max_iterations: self.config.max_recursion_iterations,
+                schema: cte.schema,
+            };
+            fixpoints.insert(cte.id, fixpoint.clone());
+            if workers > 1 {
+                fixpoint = PhysicalPlan::OrderedProducer {
+                    input: Box::new(fixpoint),
+                };
+            }
+            ctes.push(PhysicalCteDef {
+                id: cte.id,
+                plan: fixpoint,
+            });
+        }
+        resolve_working_tables(&mut plan);
+        // A sink stays at the root, where it owns the commit.
+        let body = match &mut plan {
+            PhysicalPlan::Sink { input, .. } => input.as_mut(),
+            plan => plan,
+        };
+        *body = PhysicalPlan::WithCtes {
+            ctes,
+            body: Box::new(body.take()),
+        };
+        #[cfg(debug_assertions)]
+        plan.verify_for_workers(workers).map_err(|err| {
+            ExecError::internal(format!(
+                "Physical plan verification failed: {err}\n{}",
+                plan.display_tree()
+            ))
+        })?;
+        Ok(plan)
+    }
+}
+
+/// Defines the recursive CTEs `plan` reads next to it, so the branch can run on any worker.
+fn define_dependencies(plan: PhysicalPlan, fixpoints: &HashMap<u64, PhysicalPlan>) -> PhysicalPlan {
+    let mut ctes: Vec<PhysicalCteDef> = Vec::new();
+    plan.visit(&mut |node| {
+        if let PhysicalPlan::CteRef { id, .. } = node
+            && let Some(fixpoint) = fixpoints.get(id)
+            && ctes.iter().all(|def| def.id != *id)
+        {
+            ctes.push(PhysicalCteDef {
+                id: *id,
+                plan: fixpoint.clone(),
+            });
+        }
+    });
+    if ctes.is_empty() {
+        return plan;
+    }
+    PhysicalPlan::WithCtes {
+        ctes,
+        body: Box::new(plan),
+    }
+}
+
+#[stacksafe::stacksafe]
+fn resolve_working_tables(plan: &mut PhysicalPlan) {
+    if let PhysicalPlan::Scan { spec } = plan
+        && let Some(id) = working_table_id(&spec.table_name)
+    {
+        *plan = working_table_scan(id, spec);
+        return;
+    }
+    plan.for_each_child_mut(resolve_working_tables);
+}
+
+/// Replays what planning pushed into an opaque scan on top of the reference it stands for.
+fn working_table_scan(id: u64, spec: &TableScanSpec) -> PhysicalPlan {
+    let full = TableScanSpec::new(spec.table_name.as_str(), spec.schema.clone());
+    let mut plan = PhysicalPlan::CteRef {
+        id,
+        schema: full.projected_schema(),
+        partitioning: None::<Partitioning>,
+    };
+    if let Some(predicate) = combine_conjunction(spec.filters.clone()) {
+        plan = PhysicalPlan::Filter {
+            input: Box::new(plan),
+            predicate,
+        };
+    }
+    if spec.projection.is_some() {
+        let schema = spec.projected_schema();
+        plan = PhysicalPlan::Project {
+            input: Box::new(plan),
+            exprs: schema.fields.iter().map(col_ref).collect(),
+            schema,
+        };
+    }
+    if spec.limit.is_some() {
+        plan = PhysicalPlan::Limit {
+            input: Box::new(plan),
+            skip: 0,
+            fetch: spec.limit,
+        };
+    }
+    plan
+}
