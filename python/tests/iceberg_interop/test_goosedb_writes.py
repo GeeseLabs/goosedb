@@ -15,7 +15,6 @@
 """Tables written by GooseDB and read by PyIceberg."""
 
 import interop
-import pygoose
 import pytest
 from interop import DECLARABLE, EVENT_COLUMNS, EVENTS, PARTITIONS, as_goose, goose_rows, pyiceberg_rows
 from pyiceberg.expressions import EqualTo, IsNull
@@ -127,13 +126,7 @@ def test_insert_overwrite(warehouse, version):
     assert pyiceberg_rows(table, snapshot_id=old) == interop.ordered(EVENTS)
 
 
-@pytest.mark.parametrize("partition", [
-    pytest.param(name, marks=pytest.mark.xfail(
-        strict=True, raises=pygoose.GooseError,
-        reason="The `iceberg` warehouse catalog rejects day(...) values, which path and REST tables accept"))
-    if name == "day" else name
-    for name in PARTITIONS
-])
+@pytest.mark.parametrize("partition", PARTITIONS)
 def test_partitioned_writes(warehouse, version, partition):
     create_events(warehouse, version, partition=partition)
     insert_events(warehouse, EVENTS[:7])
