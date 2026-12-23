@@ -224,7 +224,11 @@ impl WorkspaceSource for LocalWorkspaceSource {
     }
 
     fn is_writable(&self) -> bool {
-        true
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) => !meta.file_type().is_symlink() && meta.file_type().is_file(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
     }
 
     fn load_if_changed(&self, last_etag: Option<&str>) -> exn::Result<WorkspaceLoad, ControlError> {
@@ -402,8 +406,183 @@ fn spec_with_placeholder_redaction(spec: &WorkspaceSpec) -> WorkspaceSpec {
     serde_json::from_value(value).expect("redaction preserves the workspace shape")
 }
 
-fn is_sensitive_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
+fn strip_toml_limits_memory(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_limits_section = false;
+    let mut in_root = true;
+    let mut removed = false;
+
+    for chunk in raw.split_inclusive('\n') {
+        let (line, ending) = match chunk.strip_suffix('\n') {
+            Some(stripped) => (stripped, "\n"),
+            None => (chunk, ""),
+        };
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            let header = trimmed
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim();
+            in_root = false;
+            in_limits_section =
+                header == "limits" || header == "\"limits\"" || header == "'limits'";
+            out.push_str(chunk);
+            continue;
+        }
+        if trimmed.starts_with("[[") {
+            in_root = false;
+            in_limits_section = false;
+            out.push_str(chunk);
+            continue;
+        }
+        if !trimmed.starts_with('#')
+            && let Some((lhs, rhs)) = line.split_once('=')
+        {
+            let key = lhs.trim();
+            let unquoted = key.trim_matches(|c| c == '"' || c == '\'');
+            if in_limits_section && unquoted == "memory" {
+                removed = true;
+                continue;
+            }
+            if in_root
+                && matches!(
+                    key,
+                    "limits.memory"
+                        | "limits.\"memory\""
+                        | "limits.'memory'"
+                        | "\"limits\".memory"
+                        | "\"limits\".\"memory\""
+                )
+            {
+                removed = true;
+                continue;
+            }
+            if in_root && unquoted == "limits" {
+                let rhs_no_comment = rhs.split('#').next().unwrap_or("").trim();
+                if let Some(inner) = rhs_no_comment
+                    .strip_prefix('{')
+                    .and_then(|s| s.strip_suffix('}'))
+                {
+                    let mut kept = Vec::new();
+                    let mut stripped_here = false;
+                    for entry in inner.split(',') {
+                        let e_trim = entry.trim();
+                        if e_trim.is_empty() {
+                            continue;
+                        }
+                        let is_mem = e_trim.split_once('=').is_some_and(|(k, _)| {
+                            k.trim().trim_matches(|c| c == '"' || c == '\'') == "memory"
+                        });
+                        if is_mem {
+                            stripped_here = true;
+                        } else {
+                            kept.push(e_trim);
+                        }
+                    }
+                    if stripped_here {
+                        removed = true;
+                        if !kept.is_empty() {
+                            out.push_str(&format!("{lhs}= {{ {} }}{ending}", kept.join(", ")));
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(chunk);
+    }
+
+    removed.then_some(out)
+}
+
+fn strip_json_limits_memory(raw: &str) -> Option<String> {
+    let mut val: Value = serde_json::from_str(raw).ok()?;
+    let removed = val
+        .get_mut("limits")
+        .and_then(Value::as_object_mut)
+        .and_then(|limits| limits.remove("memory"))
+        .is_some();
+    if !removed {
+        return None;
+    }
+    serde_json::to_string(&val).ok()
+}
+
+/// Parses a workspace document purely in memory WITHOUT resolving profiles or reading any
+/// `include` files, while tolerating the coordinator-level `limits.memory` field.
+fn parse_pre_profile_spec(
+    raw: &str,
+    format: WorkspaceFormat,
+) -> exn::Result<WorkspaceSpec, ControlError> {
+    match goose_io::workspace::parse_str(raw, format) {
+        Ok(spec) => Ok(spec),
+        Err(first_err) => {
+            let stripped = match format {
+                WorkspaceFormat::Toml => strip_toml_limits_memory(raw),
+                WorkspaceFormat::Json => strip_json_limits_memory(raw),
+                WorkspaceFormat::Yaml => None,
+            };
+            if let Some(cleaned) = stripped
+                && let Ok(spec) = goose_io::workspace::parse_str(&cleaned, format)
+            {
+                return Ok(spec);
+            }
+            Err(
+                ControlError::invalid_request(goose_io::redact_uri_in_text(&first_err.message))
+                    .into(),
+            )
+        }
+    }
+}
+
+fn normalized_key(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('-')
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase()
+}
+
+fn is_safe_auth_metadata_key(key: &str) -> bool {
+    matches!(
+        key,
+        "type"
+            | "region"
+            | "endpoint"
+            | "url_style"
+            | "scope"
+            | "internal"
+            | "profile"
+            | "role_arn"
+            | "sts_endpoint"
+            | "role_session_name"
+            | "session_policy"
+            | "credential_file"
+            | "account_name"
+            | "token_url"
+            | "audience"
+            | "token_exchange_uri"
+            | "oidc_jwks_uri"
+            | "oidc_issuer"
+            | "oidc_audience"
+            | "hmac_issuer"
+            | "hmac_audience"
+            | "tenant_claim"
+            | "env"
+            | "file"
+    )
+}
+
+fn is_sensitive_key(raw_key: &str) -> bool {
+    let key = normalized_key(raw_key);
+    let leaf = key.rsplit('.').next().unwrap_or(&key);
+    if is_safe_auth_metadata_key(leaf) {
+        return false;
+    }
     [
         "literal",
         "secret",
@@ -416,14 +595,40 @@ fn is_sensitive_key(key: &str) -> bool {
         "private_key",
     ]
     .iter()
-    .any(|kw| lower.contains(kw))
+    .any(|kw| leaf.contains(kw))
+}
+
+/// Splits a line into `(lhs, separator, rhs)` for TOML (`=`) or YAML/JSON (`:`), without
+/// confusing scheme colons (`https://...`) for key separators.
+fn split_kv_line(line: &str) -> Option<(&str, char, &str)> {
+    let eq_pos = line.find('=');
+    let colon_pos = line
+        .find(':')
+        .filter(|&idx| !line[idx..].starts_with("://") && !line[..idx].contains("://"));
+    match (eq_pos, colon_pos) {
+        (Some(e), Some(c)) if e < c => Some((&line[..e], '=', &line[e + 1..])),
+        (Some(e), None) => Some((&line[..e], '=', &line[e + 1..])),
+        (_, Some(c)) => {
+            let lhs = &line[..c];
+            let key = lhs.trim();
+            if key.is_empty() || key.starts_with('[') || key.starts_with('{') {
+                None
+            } else {
+                Some((lhs, ':', &line[c + 1..]))
+            }
+        }
+        (None, None) => None,
+    }
 }
 
 fn redact_raw_lines(raw: &str) -> (String, bool, bool) {
     let mut out = String::with_capacity(raw.len());
     let mut has_auth = false;
+    let mut in_auth_section = false;
+    let mut auth_yaml_indent: Option<usize> = None;
     let mut redacted_any = false;
     let mut in_multiline_delim: Option<&'static str> = None;
+    let mut redact_until_brace_zero: usize = 0;
 
     for chunk in raw.split_inclusive('\n') {
         let (line, ending) = match chunk.strip_suffix('\n') {
@@ -438,29 +643,144 @@ fn redact_raw_lines(raw: &str) -> (String, bool, bool) {
         }
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("[auth") || lower.starts_with("auth.") || lower.contains(".auth.") {
-            has_auth = true;
+        let indent = line.len() - line.trim_start().len();
+
+        if redact_until_brace_zero > 0 {
+            let opens = line.bytes().filter(|&b| b == b'{').count();
+            let closes = line.bytes().filter(|&b| b == b'}').count();
+            redact_until_brace_zero = redact_until_brace_zero
+                .saturating_add(opens)
+                .saturating_sub(closes);
+            if let Some((lhs, sep, rhs)) = split_kv_line(line) {
+                let leaf = normalized_key(lhs);
+                let leaf_name = leaf.rsplit('.').next().unwrap_or(&leaf);
+                if matches!(leaf_name, "env" | "file") {
+                    out.push_str(chunk);
+                    continue;
+                }
+                let suffix = if rhs.trim_end().ends_with(',') {
+                    ","
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "{lhs}{sep} \"{REDACTED_SECRET_PLACEHOLDER}\"{suffix}{ending}"
+                ));
+                redacted_any = true;
+            } else if trimmed == "}" || trimmed == "}," {
+                out.push_str(chunk);
+            } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                out.push_str(&format!("\"{REDACTED_SECRET_PLACEHOLDER}\"{ending}"));
+                redacted_any = true;
+            } else {
+                out.push_str(chunk);
+            }
+            continue;
         }
+
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            in_auth_section = lower.starts_with("[auth")
+                || lower.starts_with("[\"auth\"")
+                || lower.contains(".auth.")
+                || lower.contains(".auth]");
+            auth_yaml_indent = None;
+            if in_auth_section {
+                has_auth = true;
+            }
+        } else if let Some(base_indent) = auth_yaml_indent
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && indent <= base_indent
+            && !trimmed.starts_with('}')
+        {
+            in_auth_section = false;
+            auth_yaml_indent = None;
+        }
+        if lower.starts_with("auth.")
+            || lower.contains(".auth.")
+            || lower.starts_with("auth:")
+            || lower.starts_with("\"auth\"")
+        {
+            has_auth = true;
+            if lower.starts_with("auth:") || lower.starts_with("\"auth\"") {
+                in_auth_section = true;
+                auth_yaml_indent = Some(indent);
+            }
+        }
+
         let mut processed = goose_io::redact_uri_in_text(line);
         if processed != line {
             redacted_any = true;
         }
+
         if !trimmed.starts_with('#')
-            && let Some((lhs, rhs)) = processed.split_once('=')
+            && let Some((lhs, sep, rhs)) = split_kv_line(&processed)
         {
             let rhs_trim = rhs.trim();
-            if rhs_trim.contains("literal") && rhs_trim.starts_with('{') {
-                processed = format!("{lhs}= {{ literal = \"{REDACTED_SECRET_PLACEHOLDER}\" }}");
+            let rhs_no_comma = rhs_trim.trim_end_matches(',').trim();
+            let trailing_comma = if rhs_trim.ends_with(',') { "," } else { "" };
+            let key_norm = normalized_key(lhs);
+            let leaf = key_norm.rsplit('.').next().unwrap_or(&key_norm);
+            let inline_contains_literal = rhs_no_comma.to_ascii_lowercase().contains("literal");
+            let opens = rhs_no_comma.bytes().filter(|&b| b == b'{').count();
+            let closes = rhs_no_comma.bytes().filter(|&b| b == b'}').count();
+            let unclosed_brace = opens > closes;
+
+            if inline_contains_literal && rhs_no_comma.starts_with('{') {
+                if unclosed_brace {
+                    redact_until_brace_zero = opens - closes;
+                }
+                processed = if sep == '=' {
+                    format!("{lhs}= {{ literal = \"{REDACTED_SECRET_PLACEHOLDER}\" }}")
+                } else {
+                    format!(
+                        "{lhs}: {{ \"literal\": \"{REDACTED_SECRET_PLACEHOLDER}\" }}{trailing_comma}"
+                    )
+                };
                 redacted_any = true;
-            } else if is_sensitive_key(lhs) && !rhs_trim.starts_with('{') && !rhs_trim.is_empty() {
-                if rhs_trim.starts_with("\"\"\"") && !rhs_trim[3..].contains("\"\"\"") {
+            } else if is_sensitive_key(lhs) {
+                if unclosed_brace {
+                    redact_until_brace_zero = opens - closes;
+                    // Keep the opening brace line so structure stays readable while inner
+                    // lines are redacted fail-closed.
+                    if inline_contains_literal {
+                        processed =
+                            format!("{lhs}{sep} \"{REDACTED_SECRET_PLACEHOLDER}\"{trailing_comma}");
+                        redacted_any = true;
+                    }
+                } else if !rhs_no_comma.starts_with('{') && !rhs_no_comma.is_empty() {
+                    if rhs_no_comma.starts_with("\"\"\"") && !rhs_no_comma[3..].contains("\"\"\"") {
+                        in_multiline_delim = Some("\"\"\"");
+                    } else if rhs_no_comma.starts_with("'''") && !rhs_no_comma[3..].contains("'''")
+                    {
+                        in_multiline_delim = Some("'''");
+                    }
+                    processed =
+                        format!("{lhs}{sep} \"{REDACTED_SECRET_PLACEHOLDER}\"{trailing_comma}");
+                    redacted_any = true;
+                }
+            } else if in_auth_section
+                && !is_safe_auth_metadata_key(leaf)
+                && !rhs_no_comma.is_empty()
+                && !rhs_no_comma.starts_with('{')
+            {
+                if rhs_no_comma.starts_with("\"\"\"") && !rhs_no_comma[3..].contains("\"\"\"") {
                     in_multiline_delim = Some("\"\"\"");
-                } else if rhs_trim.starts_with("'''") && !rhs_trim[3..].contains("'''") {
+                } else if rhs_no_comma.starts_with("'''") && !rhs_no_comma[3..].contains("'''") {
                     in_multiline_delim = Some("'''");
                 }
-                processed = format!("{lhs}= \"{REDACTED_SECRET_PLACEHOLDER}\"");
+                processed = format!("{lhs}{sep} \"{REDACTED_SECRET_PLACEHOLDER}\"{trailing_comma}");
                 redacted_any = true;
             }
+        } else if in_auth_section
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with('[')
+            && !matches!(trimmed, "{" | "}" | "},")
+        {
+            // Fail-closed: unknown bare/continuation value inside a malformed auth section.
+            processed = format!("\"{REDACTED_SECRET_PLACEHOLDER}\"");
+            redacted_any = true;
         }
         out.push_str(&processed);
         out.push_str(ending);
@@ -479,7 +799,7 @@ pub(crate) fn redact_workspace_content(
     bool, /* has_redacted_secrets */
 ) {
     let format = detect_format(path, raw);
-    match goose_io::workspace::parse_str(raw, format) {
+    match parse_pre_profile_spec(raw, format) {
         Ok(spec) => {
             let has_auth_section =
                 !spec.auth.is_empty() || spec.profiles.values().any(|p| !p.auth.is_empty());
@@ -661,67 +981,41 @@ pub(crate) fn put_workspace(
     let local_path = source.local_path();
     let profile = control.workspace_profile();
     let format = detect_format(local_path, &req.content);
+    let current_format = detect_format(local_path, &current_doc.content);
 
-    // 3. Parse candidate document & run host validation hook (auth/access downgrade + startup
-    //    fields).
-    let hook_check = if let Some(validator) = control.workspace_validator() {
-        validator(&req.content, local_path)?
-    } else {
-        WorkspaceCandidateCheck::default()
-    };
-
-    let candidate_spec = match hook_check.spec {
-        Some(spec) => spec,
-        None => parse_workspace_for_validation(&req.content, local_path, profile)?,
-    };
-
-    // Double-check parsed candidate for placeholder literals (`***`, `<redacted>`, `[redacted]`).
-    let raw_candidate_parsed = goose_io::workspace::parse_str(&req.content, format).ok();
-    if contains_redacted_placeholder(&req.content, &candidate_spec)
-        || raw_candidate_parsed
-            .as_ref()
-            .is_some_and(|raw_spec| contains_redacted_placeholder(&req.content, raw_spec))
-    {
+    // 3. Parse candidate purely in memory (pre-profile, zero `include` expansion) and enforce
+    //    immutability of `include`, redacted secrets, `[auth]`, `[profiles.*.auth]`, and URI
+    //    credentials BEFORE invoking `validator` or `load_from_path`. Fail closed if parsing fails.
+    let cand_raw_spec = parse_pre_profile_spec(&req.content, format)?;
+    if contains_redacted_placeholder(&req.content, &cand_raw_spec) {
         exn::bail!(ControlError::invalid_request(
             "Submitted workspace contains redacted secret placeholders; edit inline credentials directly on disk or switch to env/file references"
         ));
     }
 
-    // 4. Reject overwriting or removing any redacted secret section present on disk, and
-    // disallow adding, modifying, or removing any `[auth]` (or `[profiles.*.auth]`) section
-    // over HTTP (including via `include`). Auth mutations must happen on disk/object-store
-    // followed by reload.
-    let current_format = detect_format(local_path, &current_doc.content);
-    let current_raw_spec =
-        goose_io::workspace::parse_str(&current_doc.content, current_format).ok();
-    let current_resolved = if let Some(validator) = control.workspace_validator() {
-        validator(&current_doc.content, local_path)
-            .ok()
-            .and_then(|check| check.spec)
-            .or_else(|| {
-                parse_workspace_for_validation(&current_doc.content, local_path, profile).ok()
-            })
-            .unwrap_or_default()
-    } else {
-        parse_workspace_for_validation(&current_doc.content, local_path, profile)
-            .unwrap_or_default()
-    };
+    if goose_io::redact_uri_in_text(&current_doc.content) != current_doc.content {
+        exn::bail!(ControlError::invalid_request(
+            "Current workspace file contains redacted URI credentials; edit the file directly on disk or switch to env/file references"
+        ));
+    }
+
+    let current_raw_spec = parse_pre_profile_spec(&current_doc.content, current_format).ok();
     if let Some(ref disk_spec) = current_raw_spec {
+        if disk_spec.include != cand_raw_spec.include {
+            exn::bail!(ControlError::access_denied(
+                "Online workspace editing cannot add, modify, or remove include entries; update include directives on disk and trigger reload"
+            ));
+        }
         let disk_redacted = collect_literal_auth_entries(disk_spec);
         for (section_key, disk_entry) in &disk_redacted {
-            let cand_entry = raw_candidate_parsed
-                .as_ref()
-                .and_then(|s| auth_entry_lookup(s, section_key))
-                .or_else(|| auth_entry_lookup(&candidate_spec, section_key));
+            let cand_entry = auth_entry_lookup(&cand_raw_spec, section_key);
             if cand_entry.as_ref() != Some(disk_entry) {
                 exn::bail!(ControlError::invalid_request(format!(
                     "Cannot overwrite or modify redacted secret section '{section_key}' over HTTP; edit the file directly on disk or switch to env/file references"
                 )));
             }
         }
-        let cand_for_auth_cmp = raw_candidate_parsed.as_ref().unwrap_or(&candidate_spec);
-        if disk_spec.auth != cand_for_auth_cmp.auth || current_resolved.auth != candidate_spec.auth
-        {
+        if disk_spec.auth != cand_raw_spec.auth {
             exn::bail!(ControlError::access_denied(
                 "Online workspace editing cannot add, modify, or remove [auth] sections; update [auth] on disk and trigger reload"
             ));
@@ -732,7 +1026,7 @@ pub(crate) fn put_workspace(
             .filter(|(_, p)| !p.auth.is_empty())
             .map(|(k, p)| (k.as_str(), &p.auth))
             .collect();
-        let cand_profile_auths: BTreeMap<&str, _> = cand_for_auth_cmp
+        let cand_profile_auths: BTreeMap<&str, _> = cand_raw_spec
             .profiles
             .iter()
             .filter(|(_, p)| !p.auth.is_empty())
@@ -751,25 +1045,53 @@ pub(crate) fn put_workspace(
                 "Current workspace file contains redacted inline credentials; edit the file directly on disk or switch to env/file references"
             ));
         }
-        let cand_for_auth_cmp = raw_candidate_parsed.as_ref().unwrap_or(&candidate_spec);
-        if current_resolved.auth != candidate_spec.auth
-            || (disk_has_auth && current_resolved.auth.is_empty())
-            || cand_for_auth_cmp
-                .profiles
-                .values()
-                .any(|p| !p.auth.is_empty())
-        {
+        if !cand_raw_spec.include.is_empty() {
+            exn::bail!(ControlError::access_denied(
+                "Online workspace editing cannot add, modify, or remove include entries; update include directives on disk and trigger reload"
+            ));
+        }
+        let cand_has_auth = !cand_raw_spec.auth.is_empty()
+            || cand_raw_spec.profiles.values().any(|p| !p.auth.is_empty());
+        if disk_has_auth || cand_has_auth {
             exn::bail!(ControlError::access_denied(
                 "Online workspace editing cannot add, modify, or remove [auth] sections; update [auth] on disk and trigger reload"
             ));
         }
     }
-    if goose_io::redact_uri_in_text(&current_doc.content) != current_doc.content
-        && goose_io::redact_uri_in_text(&req.content) == req.content
-        && current_doc.content != req.content
-    {
+
+    // 4. Now that `include` and `[auth]` immutability are verified, run host validation hook
+    //    (auth/access downgrade + startup-only fields) and compose the resolved candidate spec.
+    let hook_check = if let Some(validator) = control.workspace_validator() {
+        validator(&req.content, local_path)?
+    } else {
+        WorkspaceCandidateCheck::default()
+    };
+
+    let candidate_spec = match hook_check.spec {
+        Some(spec) => spec,
+        None => parse_workspace_for_validation(&req.content, local_path, profile)?,
+    };
+    if contains_redacted_placeholder(&req.content, &candidate_spec) {
         exn::bail!(ControlError::invalid_request(
-            "Cannot overwrite workspace containing redacted URI credentials over HTTP; edit the file directly on disk"
+            "Submitted workspace contains redacted secret placeholders; edit inline credentials directly on disk or switch to env/file references"
+        ));
+    }
+
+    let current_resolved = if let Some(validator) = control.workspace_validator() {
+        validator(&current_doc.content, local_path)
+            .ok()
+            .and_then(|check| check.spec)
+            .or_else(|| {
+                parse_workspace_for_validation(&current_doc.content, local_path, profile).ok()
+            })
+            .unwrap_or_default()
+    } else {
+        parse_workspace_for_validation(&current_doc.content, local_path, profile)
+            .unwrap_or_default()
+    };
+    if current_resolved.auth != candidate_spec.auth {
+        exn::bail!(ControlError::access_denied(
+            "Online workspace editing cannot add, modify, or remove [auth] sections; update [auth] on disk and trigger reload"
         ));
     }
 

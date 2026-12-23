@@ -743,12 +743,17 @@ fn local_workspace_source_etag_conditional_load_and_symlink_handling() {
     assert_ne!(new_etag, doc1.etag);
     assert!(src.save_if_match("[defaults]\n", &doc1.etag).is_err());
 
-    // Symlink target: load_if_changed follows atomic symlink swap, save_if_match refuses symlink.
+    // Symlink target: load_if_changed follows atomic symlink swap, is_writable is false, and
+    // save_if_match refuses symlink.
     #[cfg(unix)]
     {
         let link = dir.path().join("Goosefile.toml");
         std::os::unix::fs::symlink(&target_v1, &link).unwrap();
         let sym_src = LocalWorkspaceSource::new(link.clone());
+        assert!(
+            !sym_src.is_writable(),
+            "symlink source must report non-writable"
+        );
         let loaded1 = match sym_src.load_if_changed(None).unwrap() {
             WorkspaceLoad::Loaded(d) => d,
             WorkspaceLoad::Unchanged => panic!("expected Loaded"),
@@ -769,4 +774,249 @@ fn local_workspace_source_etag_conditional_load_and_symlink_handling() {
                 .is_err()
         );
     }
+}
+
+#[tokio::test]
+async fn put_workspace_blocks_include_changes_before_reading_host_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let host_secret = dir.path().join("host_secret.txt");
+    std::fs::write(&host_secret, "SUPER_PRIVATE_HOST_LINE_999 = !invalid\n").unwrap();
+
+    let extra_auth = dir.path().join("extra_auth.toml");
+    std::fs::write(
+        &extra_auth,
+        "[profiles.inactive.auth.injected]\ntype = \"bearer\"\ntoken = { env = \"PWN\" }\n",
+    )
+    .unwrap();
+
+    let ws_path = dir.path().join("Goosefile.toml");
+    let v1 = "[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = 0.01\n";
+    std::fs::write(&ws_path, v1).unwrap();
+
+    let control = ControlPlane::new(ControlPlaneConfig::default())
+        .with_job_store(Arc::new(MemoryJobStore::new(16)), JobOptions::default())
+        .unwrap()
+        .with_workspace_file(ws_path.clone(), None);
+    let (addr, shutdown, task) = start_server(control).await;
+
+    let (status, _, body) = send_http(addr, "GET", "/api/v1/workspace", &[], None).await;
+    assert_eq!(status, 200);
+    let etag = serde_json::from_str::<Value>(&body).unwrap()["etag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Dry-run with include pointing at an arbitrary host file returns 403 and leaks nothing.
+    let probe_doc = format!("include = [\"{}\"]\n{v1}", host_secret.display());
+    let payload = serde_json::to_vec(&json!({
+        "content": probe_doc,
+        "expected_etag": etag,
+    }))
+    .unwrap();
+    let (status, _, body) = send_http(
+        addr,
+        "PUT",
+        "/api/v1/workspace?dry_run=true",
+        &[],
+        Some(&payload),
+    )
+    .await;
+    assert_eq!(status, 403, "adding include must return 403: {body}");
+    assert!(
+        !body.contains("SUPER_PRIVATE_HOST_LINE_999"),
+        "host file contents must never leak: {body}"
+    );
+
+    // 2. Adding include that would pull in inactive profile auth returns 403.
+    let auth_inc_doc = format!("include = [\"{}\"]\n{v1}", extra_auth.display());
+    let payload = serde_json::to_vec(&json!({
+        "content": auth_inc_doc,
+        "expected_etag": etag,
+    }))
+    .unwrap();
+    let (status, _, body) = send_http(addr, "PUT", "/api/v1/workspace", &[], Some(&payload)).await;
+    assert_eq!(
+        status, 403,
+        "injecting auth via include must return 403: {body}"
+    );
+    assert_eq!(std::fs::read_to_string(&ws_path).unwrap(), v1);
+
+    shutdown.request_shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn put_workspace_limits_memory_cannot_bypass_profile_auth_and_preserves_token_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("Goosefile.toml");
+    let v1 = r#"[limits]
+memory = "2 GiB"
+
+[auth.oidc_app]
+type = "oauth2"
+token_url = "https://idp.example.com/oauth/token"
+client_id = { env = "GOOSE_TEST_CID" }
+client_secret = { env = "GOOSE_TEST_CSEC" }
+
+[catalogs.demo]
+type = "sample"
+dataset = "tpch"
+sf = 0.01
+
+[profiles.prod.defaults]
+read_only = true
+"#;
+    std::fs::write(&ws_path, v1).unwrap();
+
+    let global = goose_ir::GlobalContext::builder_from_host()
+        .env("GOOSE_TEST_CID", "cid-val")
+        .env("GOOSE_TEST_CSEC", "csec-val")
+        .build();
+    let control = ControlPlane::new(ControlPlaneConfig::default())
+        .with_global_context(global)
+        .with_job_store(Arc::new(MemoryJobStore::new(16)), JobOptions::default())
+        .unwrap()
+        .with_workspace_file(ws_path.clone(), Some("prod".into()));
+    let (addr, shutdown, task) = start_server(control).await;
+
+    // GET must NOT falsely classify `token_url` as a redacted secret even with `limits.memory`.
+    let (status, _, body) = send_http(addr, "GET", "/api/v1/workspace", &[], None).await;
+    assert_eq!(status, 200, "body: {body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["has_auth_section"], true);
+    assert_eq!(doc["has_redacted_secrets"], false);
+    assert!(
+        doc["content"]
+            .as_str()
+            .unwrap()
+            .contains("https://idp.example.com/oauth/token")
+    );
+    let etag = doc["etag"].as_str().unwrap().to_owned();
+
+    // Trying to inject `[profiles.backdoor.auth.evil]` alongside `limits.memory` must return 403!
+    let backdoor = format!(
+        "{v1}\n[profiles.backdoor.auth.evil]\ntype = \"bearer\"\ntoken = {{ env = \"LEAKED_ENV\" }}\n"
+    );
+    let payload = serde_json::to_vec(&json!({
+        "content": backdoor,
+        "expected_etag": etag,
+    }))
+    .unwrap();
+    let (status, _, body) = send_http(addr, "PUT", "/api/v1/workspace", &[], Some(&payload)).await;
+    assert_eq!(
+        status, 403,
+        "limits.memory must not bypass [profiles.*.auth] immutability: {body}"
+    );
+
+    // Trying to alter `[auth.oidc_app]` alongside `limits.memory` and active profile must return
+    // 403!
+    let modified_auth = v1.replace("GOOSE_TEST_CID", "OTHER_CID");
+    let payload = serde_json::to_vec(&json!({
+        "content": modified_auth,
+        "expected_etag": etag,
+    }))
+    .unwrap();
+    let (status, _, body) = send_http(addr, "PUT", "/api/v1/workspace", &[], Some(&payload)).await;
+    assert_eq!(
+        status, 403,
+        "limits.memory must not bypass [auth] immutability: {body}"
+    );
+    assert_eq!(std::fs::read_to_string(&ws_path).unwrap(), v1);
+
+    shutdown.request_shutdown();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn get_workspace_redacts_malformed_yaml_json_and_multiline_toml_inline_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "Goosefile.yaml",
+            "auth:\n  s3:\n    type: s3\n    secret_access_key:\n      literal: YAML_PLAIN_SECRET_111\n    access_key_id: YAML_PLAIN_SECRET_222\nbroken: [unclosed\n",
+            vec!["YAML_PLAIN_SECRET_111", "YAML_PLAIN_SECRET_222"],
+        ),
+        (
+            "Goosefile.json",
+            "{\n  \"auth\": {\n    \"api\": {\n      \"type\": \"bearer\",\n      \"token\": { \"literal\": \"JSON_PLAIN_SECRET_333\" },\n      \"secret\": \"JSON_PLAIN_SECRET_444\"\n    }\n  },\n  \"broken\":\n",
+            vec!["JSON_PLAIN_SECRET_333", "JSON_PLAIN_SECRET_444"],
+        ),
+        (
+            "Goosefile.toml",
+            "[auth.s3]\ntype = \"s3\"\nsecret_access_key = {\n  literal = \"TOML_MULTI_SECRET_555\"\n}\nbroken = [\n",
+            vec!["TOML_MULTI_SECRET_555"],
+        ),
+    ];
+
+    for (fname, raw, secrets) in cases {
+        let ws_path = dir.path().join(fname);
+        std::fs::write(&ws_path, raw).unwrap();
+        let control = ControlPlane::new(ControlPlaneConfig::default())
+            .with_job_store(Arc::new(MemoryJobStore::new(16)), JobOptions::default())
+            .unwrap()
+            .with_workspace_file(ws_path, None);
+        let (addr, shutdown, task) = start_server(control).await;
+
+        let (status, _, body) = send_http(addr, "GET", "/api/v1/workspace", &[], None).await;
+        assert_eq!(status, 200, "{fname}: {body}");
+        for secret in secrets {
+            assert!(
+                !body.contains(secret),
+                "{fname} leaked plaintext secret '{secret}': {body}"
+            );
+        }
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(doc["has_redacted_secrets"], true, "{fname}: {doc}");
+        assert!(
+            doc["content"]
+                .as_str()
+                .unwrap()
+                .contains(REDACTED_SECRET_PLACEHOLDER),
+            "{fname}: {doc}"
+        );
+
+        shutdown.request_shutdown();
+        let _ = task.await;
+    }
+}
+
+#[tokio::test]
+async fn put_workspace_unconditionally_blocks_overwriting_uri_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_path = dir.path().join("Goosefile.toml");
+    let raw = "[catalogs.remote_ice]\ntype = \"iceberg_rest\"\nuri = \"https://alice:hunter2@catalog.example.com/v1\"\n";
+    std::fs::write(&ws_path, raw).unwrap();
+
+    let control = ControlPlane::new(ControlPlaneConfig::default())
+        .with_job_store(Arc::new(MemoryJobStore::new(16)), JobOptions::default())
+        .unwrap()
+        .with_workspace_file(ws_path.clone(), None);
+    let (addr, shutdown, task) = start_server(control).await;
+
+    let (status, _, body) = send_http(addr, "GET", "/api/v1/workspace", &[], None).await;
+    assert_eq!(status, 200);
+    assert!(
+        !body.contains("hunter2"),
+        "URI password must not leak: {body}"
+    );
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["has_redacted_secrets"], true);
+    let etag = doc["etag"].as_str().unwrap().to_owned();
+
+    // Even supplying another URI with fake credentials must NOT bypass the guard.
+    let bypass_attempt = "[catalogs.remote_ice]\ntype = \"iceberg_rest\"\nuri = \"https://bob:fake@evil.example.com/v1\"\n";
+    let payload = serde_json::to_vec(&json!({
+        "content": bypass_attempt,
+        "expected_etag": etag,
+    }))
+    .unwrap();
+    let (status, _, body) = send_http(addr, "PUT", "/api/v1/workspace", &[], Some(&payload)).await;
+    assert_eq!(
+        status, 400,
+        "overwriting workspace with URI credentials must return 400: {body}"
+    );
+    assert_eq!(std::fs::read_to_string(&ws_path).unwrap(), raw);
+
+    shutdown.request_shutdown();
+    let _ = task.await;
 }

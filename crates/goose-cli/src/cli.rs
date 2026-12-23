@@ -858,9 +858,6 @@ pub struct SqlOptions {
     /// Select a named workspace profile overlay (env: GOOSE_PROFILE).
     #[arg(help_heading = "Workspace & Data", long, value_name = "NAME")]
     pub profile: Option<String>,
-    /// Watch the workspace and configuration files for changes and automatically reload.
-    #[arg(help_heading = "Workspace & Data", long)]
-    pub watch: bool,
 
     /// Use a local .goose file, local directory, or remote catalog URI (env: GOOSE_CATALOG)
     #[arg(
