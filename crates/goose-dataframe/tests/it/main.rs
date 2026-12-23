@@ -18,6 +18,7 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod allocator;
+mod approx_quantile;
 mod arrow_c_ffi;
 mod context;
 mod cooperative_scan;

@@ -30,6 +30,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### SQL, Types & Correctness
 
+- `APPROX_QUANTILE(x, q)` estimates a quantile, within 1% for groups spanning up to about 17 orders of magnitude, and returns bit-identical results for every thread count, partitioning and merge order.
+- `SELECT COLUMNS('regex')` selects the columns whose names match a regular expression and accepts the same modifiers as `*`.
+- `JSON_ARRAYAGG` is accepted as another name for `ARRAY_AGG`.
 - `EXPLAIN FORMAT JSON` returns the logical and physical plans in one document. `EXPLAIN ANALYZE FORMAT JSON` reports execution metrics for each observed operator.
 
 - Goosefile workspaces support external tables and read-only views in embedded sessions and HTTP jobs. Nested views share the statement timestamp, and notebook jobs record the underlying source versions.

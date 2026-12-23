@@ -64,6 +64,19 @@ impl SqlBinder<'_> {
         if candidates.is_empty() && qualifier.is_some() {
             exn::bail!(SqlError::invalid_sql("Unknown wildcard qualifier").with_span(opts.span));
         }
+        if let Some(pattern) = &opts.columns_pattern {
+            let names = candidates.iter().map(|col| col.orig_name.as_str());
+            let mut hits = goose_function::regex_matches_each(pattern, "i", names)
+                .map_err(|err| SqlError::at_span(SqlError::from_function(err), opts.span))?
+                .into_iter();
+            candidates.retain(|_| hits.next() == Some(true));
+            if candidates.is_empty() {
+                exn::bail!(
+                    SqlError::invalid_sql(format!("No columns matched COLUMNS('{pattern}')"))
+                        .with_span(opts.span)
+                );
+            }
+        }
         if let Some(ilike) = &opts.opt_ilike {
             let pattern = goose_ir::ScalarValue::Utf8(ilike.pattern.to_lowercase());
             let mut matched = Vec::new();

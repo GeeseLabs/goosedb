@@ -1,0 +1,153 @@
+# Deterministic quantile sketch, COLUMNS('pattern'), and JSON construction.
+
+# --- 1. APPROX_QUANTILE ---
+
+statement ok
+CREATE TEMP TABLE q (grp VARCHAR, x DOUBLE);
+
+statement ok
+INSERT INTO q SELECT 'u', CAST(i AS DOUBLE) FROM generate_series(1, 1000) AS t(i);
+
+statement ok
+INSERT INTO q VALUES ('u', NULL), ('one', 42.5), ('null', NULL);
+
+# The extremes are exact. NULL inputs are ignored.
+query TTTTT rowsort
+SELECT grp,
+  APPROX_QUANTILE(x, 0) = MIN(x),
+  APPROX_QUANTILE(x, 1) = MAX(x),
+  ABS(APPROX_QUANTILE(x, 0.95) - PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY x)) <= 0.01 * MAX(x),
+  APPROX_QUANTILE(x, 0.5) IS NULL
+FROM q GROUP BY grp
+----
+null NULL NULL NULL true
+one true true true false
+u true true true false
+
+query RR
+SELECT APPROX_QUANTILE(x, 0.5), APPROX_QUANTILE(x, CAST(NULL AS DOUBLE)) FROM q WHERE x = 42.5
+----
+42.5 NULL
+
+query R
+SELECT APPROX_QUANTILE(x, 0.5) FROM q WHERE FALSE
+----
+NULL
+
+# NaN and infinities are ignored, as they are by APPROX_PERCENTILE.
+query RRR
+SELECT APPROX_QUANTILE(v, 1), APPROX_QUANTILE(v, 0), APPROX_QUANTILE(v, 0.5) FILTER (WHERE v > 1)
+FROM (VALUES (CAST('NaN' AS DOUBLE)), (CAST('-Infinity' AS DOUBLE)), (-0.0), (1.0)) t(v)
+----
+1 0 NULL
+
+# Integer and decimal inputs, FILTER, and constant expressions for the quantile.
+query RRR
+SELECT APPROX_QUANTILE(i, 1), APPROX_QUANTILE(CAST(i AS DECIMAL(10,2)), 1.0 - 1.0), APPROX_QUANTILE(i, 1) FILTER (WHERE i < 5)
+FROM generate_series(1, 9) t(i)
+----
+9 1 4
+
+statement error between zero and one
+SELECT APPROX_QUANTILE(x, 1.01) FROM q
+
+statement error numeric constant
+SELECT APPROX_QUANTILE(x, x) FROM q
+
+statement error
+SELECT APPROX_QUANTILE(x) FROM q
+
+statement error
+SELECT APPROX_QUANTILE(grp, 0.5) FROM q
+
+statement error DISTINCT is not supported
+SELECT APPROX_QUANTILE(DISTINCT x, 0.5) FROM q
+
+# --- 2. COLUMNS('pattern') and wildcard REPLACE ---
+
+statement ok
+CREATE TEMP TABLE c (id INT, m_cpu INT, name VARCHAR, m_mem INT);
+
+statement ok
+INSERT INTO c VALUES (1, 10, 'a', 20);
+
+query II
+SELECT COLUMNS('^m_') FROM c
+----
+10 20
+
+# Matches ignore case unless the pattern says otherwise, and keep the table's column order.
+query IIII
+SELECT COLUMNS('MEM|ID'), COLUMNS('^m_') FROM c
+----
+1 20 10 20
+
+query II
+FROM c SELECT columns('^(id|m_)') EXCLUDE (m_cpu) REPLACE (m_mem + 1 AS m_mem) ORDER BY m_mem
+----
+1 21
+
+query III
+SELECT COLUMNS('^m_'), COUNT(*) FROM c GROUP BY ALL
+----
+10 20 1
+
+query IITT
+SELECT * EXCLUDE (m_mem) REPLACE (UPPER(name) AS name, m_cpu * 2 AS m_cpu), 'end' FROM c
+----
+1 20 A end
+
+# A column may still be called columns.
+query I
+SELECT columns FROM (VALUES (3)) t(columns)
+----
+3
+
+statement error Invalid regular expression
+SELECT COLUMNS('(') FROM c
+
+statement error No columns matched
+SELECT COLUMNS('zzz') FROM c
+
+statement error No columns matched
+SELECT COLUMNS('(?-i)^M_') FROM c
+
+statement error requires a FROM clause
+SELECT COLUMNS('a')
+
+statement error whole SELECT item
+SELECT SUM(COLUMNS('^m_')) FROM c
+
+statement error whole SELECT item
+SELECT COLUMNS(id) FROM c
+
+# --- 3. JSON_OBJECT and JSON_ARRAYAGG ---
+
+query T
+SELECT TO_JSON(JSON_OBJECT('id', id, 'tags', PARSE_JSON('[1,null]'), 'none', NULL)) FROM c
+----
+{"id":1,"none":null,"tags":[1,null]}
+
+statement ok
+CREATE TEMP TABLE j (grp VARCHAR, ord INT, v INT);
+
+statement ok
+INSERT INTO j VALUES ('a', 3, 30), ('a', 1, NULL), ('a', 2, 20), ('b', 1, NULL);
+
+query TTTT rowsort
+SELECT grp,
+  TO_JSON(JSON_ARRAYAGG(v ORDER BY ord)),
+  TO_JSON(JSON_ARRAYAGG(v IGNORE NULLS ORDER BY ord DESC)),
+  TO_JSON(JSON_ARRAYAGG(JSON_OBJECT('ord', ord, 'v', v) ORDER BY ord LIMIT 1))
+FROM j GROUP BY grp
+----
+a [null,20,30] [30,20] [{"ord":1,"v":null}]
+b [null] NULL [{"ord":1,"v":null}]
+
+query T
+SELECT JSON_ARRAYAGG(v) FROM j WHERE FALSE
+----
+NULL
+
+statement error
+SELECT JSON_ARRAYAGG(v, ord) FROM j

@@ -69,6 +69,7 @@ pub use kernels::try_cast_vector;
 pub use range::eval_expr_range;
 pub use range::eval_expr_range_with;
 pub use regex::CompiledRegexMatcher;
+pub use regex::regex_matches_each;
 pub use registry::BinaryOpEntry;
 pub use registry::FuncRegistry;
 pub use registry::FunctionSig;

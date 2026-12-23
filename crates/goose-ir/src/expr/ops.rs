@@ -144,6 +144,8 @@ pub enum AggFunc {
     PercentileCont,
     PercentileDisc,
     Mode,
+    /// Quantile estimate whose partial states merge to the same bits in any order.
+    ApproxQuantile,
 }
 
 impl AggFunc {

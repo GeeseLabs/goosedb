@@ -189,6 +189,11 @@ impl SqlBinder<'_> {
         };
 
         let unquoted = matches!(func.name.0.as_slice(), [part] if part.quote_style.is_none());
+        if fname == "COLUMNS" && unquoted {
+            exn::bail!(SqlError::invalid_sql(
+                "COLUMNS expects one string literal and must be a whole SELECT item"
+            ));
+        }
         if fname == "TRY" && unquoted {
             exn::bail!(SqlError::invalid_sql(
                 "Unsupported SQL function: TRY. Use TRY_CAST, TRY_PARSE_JSON, TRY_STRPTIME, TRY_BASE64_DECODE, or DIV0 instead"
@@ -750,10 +755,11 @@ fn aggregate_func_kind(name: &str) -> Option<AggFunc> {
         "ARG_MAX" | "MAX_BY" => AggFunc::ArgMax,
         "ARG_MIN" | "MIN_BY" => AggFunc::ArgMin,
         "STRING_AGG" | "LISTAGG" => AggFunc::StringAgg,
-        "ARRAY_AGG" => AggFunc::ArrayAgg,
+        "ARRAY_AGG" | "JSON_ARRAYAGG" => AggFunc::ArrayAgg,
         "JSON_OBJECT_AGG" => AggFunc::JsonObjectAgg,
         "APPROX_COUNT_DISTINCT" => AggFunc::ApproxCountDistinct,
         "APPROX_PERCENTILE" => AggFunc::ApproxPercentile,
+        "APPROX_QUANTILE" => AggFunc::ApproxQuantile,
         "APPROX_QUANTILES" => AggFunc::ApproxQuantiles,
         "BIT_AND_AGG" => AggFunc::BitAndAgg,
         "BIT_OR_AGG" => AggFunc::BitOrAgg,
@@ -846,9 +852,11 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
         "ARG_MIN",
         "STRING_AGG",
         "ARRAY_AGG",
+        "JSON_ARRAYAGG",
         "JSON_OBJECT_AGG",
         "APPROX_COUNT_DISTINCT",
         "APPROX_PERCENTILE",
+        "APPROX_QUANTILE",
         "APPROX_QUANTILES",
         "BIT_AND_AGG",
         "BIT_OR_AGG",

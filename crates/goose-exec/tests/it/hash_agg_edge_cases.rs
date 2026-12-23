@@ -1994,6 +1994,19 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
             filter: None,
             data_type: DataType::Int64,
         },
+        Expr::Aggregate {
+            func: AggFunc::ApproxQuantile,
+            args: vec![
+                col_typed(None, "x", DataType::Int64),
+                Expr::Literal(ScalarValue::Float64(0.9)),
+            ],
+            order_by: vec![],
+            distinct: false,
+            ignore_nulls: false,
+            limit: None,
+            filter: None,
+            data_type: DataType::Float64,
+        },
     ];
     let group_exprs = vec![col_typed(None, "grp", DataType::Utf8)];
     let out_schema = Schema::new(vec![
@@ -2005,6 +2018,7 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
         Field::new("band", DataType::Int64, true),
         Field::new("bor", DataType::UInt32, true),
         Field::new("bxor", DataType::Int64, true),
+        Field::new("aq90", DataType::Float64, true),
     ]);
     let logical = LogicalPlan::Aggregate {
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
@@ -2031,6 +2045,7 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
             assert_eq!(row[5], base[5], "bit_and_agg mismatch in {mode:?}");
             assert_eq!(row[6], base[6], "bit_or_agg mismatch in {mode:?}");
             assert_eq!(row[7], base[7], "bit_xor_agg mismatch in {mode:?}");
+            assert_eq!(row[8], base[8], "approx_quantile mismatch in {mode:?}");
             // Check g_null produces NULL across every aggregate.
             if row[0] == ScalarValue::Utf8("g_null".into()) {
                 for (c, val) in row.iter().enumerate().skip(1) {
@@ -2087,6 +2102,7 @@ fn batch2_distributed_aggregates_partial_final_and_spill_parity() {
             Field::new("band", DataType::Int64, true),
             Field::new("bor", DataType::UInt32, true),
             Field::new("bxor", DataType::Int64, true),
+            Field::new("aq90", DataType::Float64, true),
         ]),
     };
     for mode in [Mode::Serial, Mode::InProcess] {

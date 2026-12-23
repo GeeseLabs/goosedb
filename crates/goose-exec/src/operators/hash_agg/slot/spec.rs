@@ -80,6 +80,7 @@ impl AggSpec {
                     | AggFunc::JsonObjectAgg
                     | AggFunc::ApproxCountDistinct
                     | AggFunc::ApproxPercentile
+                    | AggFunc::ApproxQuantile
                     | AggFunc::ApproxQuantiles
                     | AggFunc::Mode
                     | AggFunc::PercentileDisc
@@ -95,6 +96,7 @@ impl AggSpec {
                     | AggFunc::BoolOr
                     | AggFunc::ApproxCountDistinct
                     | AggFunc::ApproxPercentile
+                    | AggFunc::ApproxQuantile
                     | AggFunc::ApproxQuantiles
                     | AggFunc::BitAndAgg
                     | AggFunc::BitOrAgg
@@ -107,6 +109,7 @@ impl AggSpec {
                     self.func,
                     AggFunc::ApproxCountDistinct
                         | AggFunc::ApproxPercentile
+                        | AggFunc::ApproxQuantile
                         | AggFunc::ApproxQuantiles
                 ),
         }
@@ -193,7 +196,10 @@ impl AggSpec {
         }
         if matches!(
             func,
-            AggFunc::PercentileCont | AggFunc::PercentileDisc | AggFunc::ApproxPercentile
+            AggFunc::PercentileCont
+                | AggFunc::PercentileDisc
+                | AggFunc::ApproxPercentile
+                | AggFunc::ApproxQuantile
         ) {
             Self::validate_quantile(extra_arg.as_ref(), *func)?;
         }
@@ -282,7 +288,7 @@ impl AggSpec {
                 Self::validate_approx_error(args.get(1))?;
                 args.get(1).cloned()
             }
-            AggFunc::ApproxPercentile => {
+            AggFunc::ApproxPercentile | AggFunc::ApproxQuantile => {
                 Self::validate_quantile(args.get(1), *func)?;
                 args.get(1).cloned()
             }

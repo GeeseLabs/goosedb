@@ -18,6 +18,7 @@ use datasketches::hll::HllSketch;
 use datasketches::hll::HllType;
 use datasketches::hll::HllUnion;
 use datasketches::tdigest::TDigestMut;
+use datasketches::uddsketch::UddSketch;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -38,6 +39,10 @@ use crate::error::ExecError;
 // The vector format uses 32-bit offsets for variable-width values.
 const MAX_VALUE_BYTES: usize = i32::MAX as usize;
 const TDIGEST_K: u16 = 200;
+// Relative error of APPROX_QUANTILE while a group fits its bucket budget. At this width the
+// budget spans 17 orders of magnitude. Wider groups double their bucket width until they fit.
+const UDDSKETCH_ALPHA: f64 = 0.01;
+const UDDSKETCH_MAX_BUCKETS: u32 = 2048;
 
 #[derive(Clone)]
 struct Sketch(HllUnion, u8);
@@ -85,6 +90,10 @@ enum State {
     TDigest {
         digest: Digest,
         quantiles: Option<Vec<f64>>,
+    },
+    UddSketch {
+        sketch: UddSketch,
+        quantile: Option<f64>,
     },
     Samples {
         samples: Vec<f64>,
@@ -152,6 +161,11 @@ impl ExtendedAgg {
                 digest: Digest(TDigestMut::new(TDIGEST_K).expect("valid TDigest k")),
                 quantiles: spec.quantiles(),
             },
+            AggFunc::ApproxQuantile => State::UddSketch {
+                sketch: UddSketch::new(UDDSKETCH_MAX_BUCKETS, UDDSKETCH_ALPHA)
+                    .expect("valid UDDSketch parameters"),
+                quantile: spec.quantile(),
+            },
             AggFunc::Median | AggFunc::PercentileCont => State::Samples {
                 samples: Vec::new(),
                 quantile: spec.quantile(),
@@ -199,6 +213,7 @@ impl ExtendedAgg {
                         q.capacity().saturating_mul(std::mem::size_of::<f64>())
                     }))
             }
+            State::UddSketch { sketch, .. } => sketch.estimated_size(),
             State::Samples { samples, .. } => samples
                 .capacity()
                 .saturating_mul(std::mem::size_of::<f64>()),
@@ -414,6 +429,16 @@ impl ExtendedAgg {
                     None => self.add(&value.scalar_at(row), None),
                 }
             }
+            State::UddSketch { sketch, quantile } => {
+                if quantile.is_none() {
+                    return;
+                }
+                match value.numeric_f64_at(row) {
+                    Some(None) => {}
+                    Some(Some(x)) => sketch.update(x),
+                    None => self.add(&value.scalar_at(row), None),
+                }
+            }
             State::JsonObject {
                 entries,
                 heap_bytes,
@@ -581,6 +606,13 @@ impl ExtendedAgg {
                     digest.0.update(x);
                 }
             }
+            State::UddSketch { sketch, quantile } => {
+                if quantile.is_some()
+                    && let Some(x) = scalar_as_f64(value)
+                {
+                    sketch.update(x);
+                }
+            }
             State::Samples { samples, quantile } => {
                 if quantile.is_none() {
                     return;
@@ -682,6 +714,12 @@ impl ExtendedAgg {
                 };
                 digest.0.merge(&src.0);
             }
+            State::UddSketch { sketch: src, .. } => {
+                let State::UddSketch { sketch, .. } = &mut self.state else {
+                    unreachable!()
+                };
+                self.overflow |= sketch.merge(src).is_err();
+            }
             State::Samples { samples: src, .. } => {
                 let State::Samples { samples, .. } = &mut self.state else {
                     unreachable!()
@@ -765,7 +803,7 @@ impl ExtendedAgg {
         builder.finish().map(Some)
     }
 
-    pub(super) fn merge_partial(
+    pub fn merge_partial(
         &mut self,
         first: ScalarValue,
         second: Option<ScalarValue>,
@@ -853,6 +891,19 @@ impl ExtendedAgg {
                 };
                 digest.0.merge(&incoming);
             }
+            AggFunc::ApproxQuantile => {
+                let ScalarValue::Binary(bytes) = first else {
+                    exn::bail!(ExecError::invalid_sql(
+                        "Invalid APPROX_QUANTILE partial state"
+                    ));
+                };
+                let invalid = |_| ExecError::invalid_sql("Invalid APPROX_QUANTILE partial state");
+                let incoming = UddSketch::deserialize(&bytes).map_err(invalid)?;
+                let State::UddSketch { sketch, .. } = &mut self.state else {
+                    unreachable!()
+                };
+                sketch.merge(&incoming).map_err(invalid)?;
+            }
             AggFunc::ApproxCountDistinct => {
                 let ScalarValue::Variant(v) = first else {
                     exn::bail!(ExecError::invalid_sql("Invalid HLL partial state"));
@@ -905,6 +956,7 @@ impl ExtendedAgg {
                 let mut clone = digest.0.clone();
                 vec![ScalarValue::Binary(clone.serialize())]
             }
+            State::UddSketch { sketch, .. } => vec![ScalarValue::Binary(sketch.serialize())],
             State::Samples { .. } => {
                 exn::bail!(ExecError::internal("Quantile has no decomposable state"))
             }
@@ -984,6 +1036,15 @@ impl ExtendedAgg {
                 }
             }
             State::TDigest { .. } => null(),
+            State::UddSketch {
+                sketch,
+                quantile: Some(q),
+            } => sketch
+                .quantile(*q)
+                .map_err(|_| ExecError::invalid_sql("Invalid quantile"))?
+                .map(ScalarValue::Float64)
+                .unwrap_or_else(null),
+            State::UddSketch { .. } => null(),
             State::Samples {
                 samples,
                 quantile: Some(quantile),

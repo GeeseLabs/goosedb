@@ -457,6 +457,19 @@ enum RegexPattern {
     Regex(Arc<Regex>, bool),
 }
 
+/// Matches one pattern against each text, compiling it once even when there are no texts.
+pub fn regex_matches_each<'a>(
+    pattern: &str,
+    flags: &str,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> exn::Result<Vec<bool>, FunctionError> {
+    let program = Program::compile(pattern, flags, false)?;
+    Ok(texts
+        .into_iter()
+        .map(|text| program.regex.is_match(text))
+        .collect())
+}
+
 impl CompiledRegexMatcher {
     // The regex crate exposes limits on the compiled automaton and lazy DFA
     // cache, but no retained-size accessor.

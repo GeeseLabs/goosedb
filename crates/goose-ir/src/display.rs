@@ -145,6 +145,7 @@ impl fmt::Display for AggFunc {
             AggFunc::JsonObjectAgg => "JSON_OBJECT_AGG",
             AggFunc::ApproxCountDistinct => "APPROX_COUNT_DISTINCT",
             AggFunc::ApproxPercentile => "APPROX_PERCENTILE",
+            AggFunc::ApproxQuantile => "APPROX_QUANTILE",
             AggFunc::ApproxQuantiles => "APPROX_QUANTILES",
             AggFunc::BitAndAgg => "BIT_AND_AGG",
             AggFunc::BitOrAgg => "BIT_OR_AGG",

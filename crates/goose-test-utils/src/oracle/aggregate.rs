@@ -288,7 +288,10 @@ pub(super) fn eval_oracle_agg(
             }
             Ok(winner)
         }
-        AggFunc::Median | AggFunc::PercentileCont | AggFunc::ApproxPercentile => {
+        AggFunc::Median
+        | AggFunc::PercentileCont
+        | AggFunc::ApproxPercentile
+        | AggFunc::ApproxQuantile => {
             if extras.first().is_some_and(ScalarValue::is_null) {
                 return Ok(ScalarValue::Null(out_dt));
             }

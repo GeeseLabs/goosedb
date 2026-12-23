@@ -172,9 +172,11 @@ Every aggregate function accepts a `FILTER (WHERE predicate)` suffix. Standard s
 | `ARG_MIN(val, ord)` / `MIN_BY(val, ord)` | Type of `val` | Value of `val` at the row with the minimum non-`NULL` `ord`. |
 | `STRING_AGG(x[, sep])` / `LISTAGG(x[, sep])` | `Utf8` | Concatenates non-`NULL` strings (supports `ORDER BY` inside the call). |
 | `ARRAY_AGG(x [IGNORE NULLS \| RESPECT NULLS] [ORDER BY ...] [LIMIT k])` | `Variant` | Collects group values into a `Variant` array (empty group returns `NULL`; `LIMIT k` requires `k > 0`). |
+| `JSON_ARRAYAGG(x [...])` | `Variant` | Same function as `ARRAY_AGG`, with the same modifiers. SQL `NULL` inputs become JSON `null` unless `IGNORE NULLS` is given. |
 | `JSON_OBJECT_AGG(k, v [IGNORE NULLS \| RESPECT NULLS])` | `Variant` | Collects `(k, v)` pairs into a `Variant` object (`k IS NULL` rows are skipped; `IGNORE NULLS` skips `v IS NULL`; empty group returns `NULL`). |
 | `APPROX_COUNT_DISTINCT(x[, rse])` | `Int64` | HyperLogLog cardinality estimate (default `lg_k = 12`, or `rse` in `[0.0040625, 0.26]` selecting `lg_k` `4..=16`). |
 | `APPROX_PERCENTILE(x, q)` | `Float64` | Approximate quantile for `q` in `[0.0, 1.0]` using a mergeable t-digest sketch (`NULL` ignored; empty group returns `NULL`). |
+| `APPROX_QUANTILE(x, q)` | `Float64` | Approximate quantile whose result is bit-identical for every thread count, partitioning and merge order. See [Reproducible quantiles](#reproducible-quantiles). |
 | `APPROX_QUANTILES(x, quantiles)` | `Variant` | Evaluates an array of quantiles `[q1, q2, ...]` in `[0.0, 1.0]` in one pass over a shared t-digest sketch, returning a `Variant` array (`NULL` on empty group). |
 | `BIT_AND_AGG(x)` / `BIT_OR_AGG(x)` / `BIT_XOR_AGG(x)` | Same integer type as `x` | Bitwise AND, OR, or XOR across non-`NULL` signed or unsigned integer values (empty group returns `NULL`). |
 | `MEDIAN(x)` | `Float64` / temporal | 50th-percentile interpolated value. |
@@ -187,6 +189,14 @@ Every aggregate function accepts a `FILTER (WHERE predicate)` suffix. Standard s
 | `VAR_POP(x)` | `Float64` | Population variance. |
 | `CORR(y, x)` | `Float64` | Pearson correlation coefficient over rows where both `y` and `x` are non-`NULL`. |
 | `COVAR_POP(y, x)` / `COVAR_SAMP(y, x)` | `Float64` | Population or sample covariance over non-`NULL` pairs. |
+
+### Reproducible quantiles
+
+`APPROX_QUANTILE(x, q)` returns the same bits however the input is split across threads and workers. `APPROX_PERCENTILE` can vary slightly between runs because its sketch depends on the order in which partial results merge.
+
+- **Accuracy**: the result estimates the value at rank `floor(q * (n - 1))` of the `n` sorted inputs, without interpolating between neighbors. It is within 1% of that value while the group fits in 2,048 buckets, which cover about 17 orders of magnitude. For wider groups, bucket widths double until the group fits, and the error bound roughly doubles each time. The minimum (`q = 0`) and maximum (`q = 1`) are always exact.
+- **Arguments**: `x` is numeric and `q` is a constant in `[0.0, 1.0]`. The result is `NULL` when `q` is `NULL` or the group has no finite values.
+- **Special values**: `NULL`, `NaN` and infinite inputs are ignored, and `-0.0` counts as `0.0`.
 
 ## Window Functions
 

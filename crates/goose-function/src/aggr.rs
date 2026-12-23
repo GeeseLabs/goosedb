@@ -95,7 +95,7 @@ impl AggregateDescriptor {
             AggFunc::ApproxCountDistinct if matches!(arg_types, [_] | [_, DataType::Float64]) => {
                 Ok(DataType::Int64)
             }
-            AggFunc::ApproxPercentile if matches!(arg_types, [t, DataType::Float64] if t.is_numeric() || *t == DataType::Null) => {
+            AggFunc::ApproxPercentile | AggFunc::ApproxQuantile if matches!(arg_types, [t, DataType::Float64] if t.is_numeric() || *t == DataType::Null) => {
                 Ok(DataType::Float64)
             }
             AggFunc::ApproxQuantiles
@@ -196,6 +196,9 @@ impl AggregateDescriptor {
             }
             AggFunc::ApproxPercentile | AggFunc::ApproxQuantiles => {
                 Schema::new(vec![Field::new("tdigest", DataType::Binary, false)])
+            }
+            AggFunc::ApproxQuantile => {
+                Schema::new(vec![Field::new("sketch", DataType::Binary, false)])
             }
             AggFunc::JsonObjectAgg => {
                 Schema::new(vec![Field::new("object", DataType::Variant, true)])

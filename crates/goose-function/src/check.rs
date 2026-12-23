@@ -492,6 +492,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                 goose_ir::AggFunc::PercentileCont
                     | goose_ir::AggFunc::PercentileDisc
                     | goose_ir::AggFunc::ApproxPercentile
+                    | goose_ir::AggFunc::ApproxQuantile
             ) && typed.len() == 2
             {
                 let ty = typed[1].get_type();

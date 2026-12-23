@@ -231,6 +231,7 @@ async fn functions_filter_before_limiting() {
         ("percent_rank", "window"),
         ("cume_dist", "window"),
         ("approx_percentile", "aggregate"),
+        ("approx_quantile", "aggregate"),
         ("approx_quantiles", "aggregate"),
         ("json_object_agg", "aggregate"),
         ("bit_and_agg", "aggregate"),

@@ -542,7 +542,7 @@ fn functions(search: &str, offset: usize, limit: usize) -> HttpOut {
             AggFunc::ArrayAgg => "(value [IGNORE NULLS] [ORDER BY ...] [LIMIT n])",
             AggFunc::JsonObjectAgg => "(key, value [IGNORE NULLS])",
             AggFunc::ApproxCountDistinct => "(value[, error])",
-            AggFunc::ApproxPercentile => "(value, quantile)",
+            AggFunc::ApproxPercentile | AggFunc::ApproxQuantile => "(value, quantile)",
             AggFunc::ApproxQuantiles => "(value, quantiles)",
             AggFunc::Count => "(* | value)",
             _ => "(value)",

@@ -20,6 +20,16 @@ Wildcard projections (`*` and `alias.*`) accept composable column modifiers:
 | `RENAME` | `* RENAME (old_name AS new_name, ...)` | Renames projected wildcard columns without altering values or order. |
 | `ILIKE` | `* ILIKE 'event_%'` | Keeps only wildcard columns whose names match the case-insensitive SQL pattern. |
 
+`COLUMNS('regex')` selects the columns whose names match a regular expression, in table order. It accepts the same modifiers as `*`:
+
+```sql
+SELECT id, COLUMNS('^cpu_') REPLACE (cpu_user / 100.0 AS cpu_user) FROM metrics;
+```
+
+- The pattern matches anywhere in the name and ignores case. Anchor it with `^` and `$`, or start it with `(?-i)` to match case.
+- `COLUMNS` must be a whole `SELECT` item. It cannot be aliased or nested in an expression such as `SUM(COLUMNS('x'))`.
+- A pattern that is invalid or matches no column is an error.
+
 ## Pattern Matching, Subscripting & Slicing
 
 - **String & regex predicates**: `[NOT] LIKE` and case-insensitive `[NOT] ILIKE` accept `%` and `_` wildcards with optional `ESCAPE 'c'`. Regular expression operators `~` (match), `~*` (case-insensitive), `!~`, and `!~*` match patterns up to a `2 MiB` compiled size limit.
