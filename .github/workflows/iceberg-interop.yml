@@ -1,0 +1,135 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Iceberg interoperability
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "20 4 * * 1"
+  pull_request:
+    paths:
+      - "crates/goose-io/src/iceberg/**"
+      - "crates/goose-control/**"
+      - "python/tests/iceberg_interop/**"
+      - ".github/workflows/iceberg-interop.yml"
+
+env:
+  CARGO_INCREMENTAL: "0"
+  # The wheel is only installed here, so leave out several hundred megabytes of debug info.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUSTUP_TOOLCHAIN: stable
+  UV_VERSION: "0.13.13"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wheel:
+    name: Build the pygoose wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: cargo build --locked -p goose-dataframe
+      - name: Build and verify the wheel
+        env:
+          GOOSE_LIB_PATH: ${{ github.workspace }}/target/debug/libgoose_dataframe.so
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheels" python
+          python3 -I scripts/verify-python-package.py "$RUNNER_TEMP"/wheels/*.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pygoose-interop-wheel
+          path: ${{ runner.temp }}/wheels/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+  offline:
+    name: PyIceberg interoperability
+    needs: wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pygoose-interop-wheel
+          path: ${{ runner.temp }}/wheels
+      - name: Install the wheel beside PyIceberg
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" \
+            -r python/tests/iceberg_interop/requirements.txt "$RUNNER_TEMP"/wheels/*.whl
+      - run: '"$RUNNER_TEMP/venv/bin/python" -m pytest -ra python/tests/iceberg_interop'
+
+  rest-catalog:
+    name: Apache Iceberg REST catalog
+    needs: wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # The reference catalog server of the Apache Iceberg project, release 1.10.1.
+      ICEBERG_REST_IMAGE: apache/iceberg-rest-fixture:1.10.1@sha256:f7d679d30ac9c640bdeb2c015dff533cd3c8f1c7d491ebcb5d436f9a42db1d6f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pygoose-interop-wheel
+          path: ${{ runner.temp }}/wheels
+      - name: Install the wheel beside PyIceberg
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" \
+            -r python/tests/iceberg_interop/requirements.txt "$RUNNER_TEMP"/wheels/*.whl
+      # The catalog and both engines share the warehouse directory, so the server runs as the
+      # current user and mounts the directory at the same path. Java needs a name for that user.
+      # A plain path keeps locations in the form that every reader accepts.
+      - name: Start the catalog and wait for its health check
+        run: |
+          warehouse="$RUNNER_TEMP/warehouse"
+          mkdir "$warehouse"
+          docker run --detach --name iceberg-rest --publish 127.0.0.1:8181:8181 \
+            --user "$(id -u):$(id -g)" --volume /etc/passwd:/etc/passwd:ro \
+            --volume "$warehouse:$warehouse" \
+            --env CATALOG_WAREHOUSE="$warehouse" \
+            --env CATALOG_URI="jdbc:sqlite:/tmp/iceberg_catalog.db?journal_mode=WAL" \
+            "$ICEBERG_REST_IMAGE"
+          timeout 90 bash -c \
+            'until [ "$(docker inspect --format "{{.State.Health.Status}}" iceberg-rest)" = healthy ]; do sleep 1; done'
+      - name: Run the REST catalog tests
+        env:
+          ICEBERG_REST_URI: http://127.0.0.1:8181
+        run: '"$RUNNER_TEMP/venv/bin/python" -m pytest -ra python/tests/iceberg_interop/test_rest_catalog.py'
+      - name: Show the catalog log
+        if: failure()
+        run: docker logs iceberg-rest
+      - name: Stop the catalog container
+        if: always()
+        run: docker rm -f iceberg-rest || true
