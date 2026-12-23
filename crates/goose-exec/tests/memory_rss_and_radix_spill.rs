@@ -259,15 +259,134 @@ fn hermetic_context_skips_global_allocator_purge_fallback() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn proc_statm_rss_parsing_reads_resident_pages_via_host_file() {
+fn proc_statm_rss_parsing_reads_anonymous_pages_via_host_file() {
     let host = GlobalContext::isolated()
         .host_file("/proc/self/statm", b"2048 1024 128 16 0 512 0\n")
         .build();
     let rss = host
         .process_rss_bytes()
-        .expect("linux statm host_file should parse resident pages");
-    assert!(rss >= 1024 * 4096);
-    assert_eq!(rss % 1024, 0);
+        .expect("linux statm host_file should parse anonymous resident pages");
+    // 1024 resident - 128 shared = 896 anonymous pages.
+    assert!(rss >= 896 * 4096);
+    assert_eq!(rss % 896, 0);
+}
+
+#[test]
+fn rss_safety_valve_breaks_cooldown_after_large_release_and_debounces_burst() {
+    let clock = Arc::new(SimClock::new(1_000_000_000));
+    let rss = Arc::new(AtomicUsize::new(50 << 20));
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let purges = Arc::new(AtomicUsize::new(0));
+    let drop_on_next_purge = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rss_for_probe = Arc::clone(&rss);
+    let probe_calls_for_probe = Arc::clone(&probe_calls);
+    let rss_for_purge = Arc::clone(&rss);
+    let purges_for_hook = Arc::clone(&purges);
+    let drop_flag_for_hook = Arc::clone(&drop_on_next_purge);
+
+    let host = GlobalContext::isolated()
+        .monotonic_clock(clock.clone())
+        .cgroup_memory_limit_bytes(Some(100 << 20))
+        .process_rss_probe(Arc::new(move || {
+            probe_calls_for_probe.fetch_add(1, Ordering::AcqRel);
+            Some(rss_for_probe.load(Ordering::Acquire))
+        }))
+        .allocator_purge_hook(Arc::new(move || {
+            purges_for_hook.fetch_add(1, Ordering::AcqRel);
+            if drop_flag_for_hook.swap(false, Ordering::AcqRel) {
+                rss_for_purge.store(50 << 20, Ordering::Release);
+            }
+        }))
+        .build();
+    let _guard = host.enter();
+
+    let pool = MemoryPool::new(80 << 20);
+    let mut held_a = MemoryReservation::new(Some(pool.clone()), "HeldStateA");
+    let mut held_b = MemoryReservation::new(Some(pool.clone()), "HeldStateB");
+    held_a.try_grow(4 << 20).expect("initial healthy reserve A");
+    held_b.try_grow(4 << 20).expect("initial healthy reserve B");
+    assert_eq!(
+        probe_calls.load(Ordering::Acquire),
+        1,
+        "healthy reservations within 100 ms window must share cached RSS sample"
+    );
+
+    // Dropping large reservations while healthy (< 75% redline) must not bypass the 100 ms cache.
+    let mut healthy_tmp = MemoryReservation::new(Some(pool.clone()), "HealthyTmp");
+    healthy_tmp.try_grow(4 << 20).expect("healthy tmp reserve");
+    drop(healthy_tmp);
+    clock.advance_by(10_000_000);
+    let mut healthy_tmp2 = MemoryReservation::new(Some(pool.clone()), "HealthyTmp2");
+    healthy_tmp2
+        .try_grow(4 << 20)
+        .expect("healthy retry should stay on cached RSS");
+    drop(healthy_tmp2);
+    assert_eq!(
+        probe_calls.load(Ordering::Acquire),
+        1,
+        "healthy releases must not trigger extra /proc/self/statm probes"
+    );
+
+    // Simulate memory spike above the 86% redline after the healthy sample window;
+    // first breach activates pressure tracking and triggers steady-state purge #1.
+    rss.store(90 << 20, Ordering::Release);
+    clock.advance_by(90_000_000);
+    let mut probe = MemoryReservation::new(Some(pool.clone()), "SpillDecode");
+    let err = probe
+        .try_grow(4 << 20)
+        .expect_err("first breach with sustained RSS must reject");
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    assert_eq!(purges.load(Ordering::Acquire), 1);
+
+    // Without any release, retries inside the 500 ms cooldown must not re-purge.
+    clock.advance_by(10_000_000);
+    let err = probe
+        .try_grow(4 << 20)
+        .expect_err("breach without release inside cooldown must not re-purge");
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    assert_eq!(purges.load(Ordering::Acquire), 1);
+
+    // Dropping a large reservation under pressure advances release_epoch; the next retry breaks
+    // the 500 ms cooldown immediately (even 1 ms later) and triggers purge #2.
+    drop(held_a);
+    clock.advance_by(1_000_000);
+    let err = probe
+        .try_grow(4 << 20)
+        .expect_err("if RSS stays above redline after purge #2, retry still rejects");
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    assert_eq!(purges.load(Ordering::Acquire), 2);
+
+    // Subsequent release-triggered purges are debounced (25 ms) to prevent multi-core storms.
+    drop(held_b);
+    drop_on_next_purge.store(true, Ordering::Release);
+    clock.advance_by(5_000_000);
+    let err = probe
+        .try_grow(4 << 20)
+        .expect_err("second release purge inside 25 ms debounce must be deferred");
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    assert_eq!(purges.load(Ordering::Acquire), 2);
+
+    // Once the 25 ms release debounce expires, the pending release epoch triggers purge #3,
+    // drops RSS below 75% redline, admits the reservation, and clears pressure mode.
+    clock.advance_by(20_000_000);
+    probe
+        .try_grow(4 << 20)
+        .expect("release purge after 25 ms debounce should reclaim RSS and admit");
+    assert_eq!(purges.load(Ordering::Acquire), 3);
+
+    // After recovering below 75% redline, releases again stay on the 100 ms sample cache.
+    let probes_after_recovery = probe_calls.load(Ordering::Acquire);
+    drop(probe);
+    clock.advance_by(10_000_000);
+    let mut post_recovery = MemoryReservation::new(Some(pool), "PostRecovery");
+    post_recovery
+        .try_grow(4 << 20)
+        .expect("post-recovery healthy reserve should succeed from cache");
+    assert_eq!(
+        probe_calls.load(Ordering::Acquire),
+        probes_after_recovery,
+        "post-recovery healthy releases must not bypass the 100 ms RSS cache"
+    );
 }
 
 #[test]

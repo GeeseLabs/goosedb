@@ -190,3 +190,43 @@ fn open_file_limit_honors_explicit_and_proc_overrides() {
             .is_some_and(|n| n > 0)
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_statm_rss_subtracts_shared_pages_and_handles_edge_cases() {
+    // Normal Linux /proc/self/statm: resident (1024) - shared (128) = 896 anonymous pages.
+    let normal = GlobalContext::isolated()
+        .host_file("/proc/self/statm", b"2048 1024 128 16 0 512 0\n")
+        .build();
+    let normal_rss = normal
+        .process_rss_bytes()
+        .expect("normal statm should parse anonymous RSS");
+    assert!(normal_rss >= 896 * 4096);
+    assert_eq!(normal_rss % 896, 0);
+    let page_size = normal_rss / 896;
+
+    // Kernel counter drift where shared > resident must saturate cleanly to 0.
+    let saturated = GlobalContext::isolated()
+        .host_file("/proc/self/statm", b"2048 100 128 16 0 512 0\n")
+        .build();
+    assert_eq!(saturated.process_rss_bytes(), Some(0));
+
+    // Missing or malformed third (`shared`) column falls back conservatively to `resident`.
+    let missing_shared = GlobalContext::isolated()
+        .host_file("/proc/self/statm", b"2048 512\n")
+        .build();
+    assert_eq!(missing_shared.process_rss_bytes(), Some(512 * page_size));
+
+    let bad_shared = GlobalContext::isolated()
+        .host_file("/proc/self/statm", b"2048 512 invalid\n")
+        .build();
+    assert_eq!(bad_shared.process_rss_bytes(), Some(512 * page_size));
+
+    // Missing or malformed `resident` column returns None.
+    for raw in [b"".as_slice(), b"2048\n", b"2048 invalid 128\n"] {
+        let malformed = GlobalContext::isolated()
+            .host_file("/proc/self/statm", raw)
+            .build();
+        assert_eq!(malformed.process_rss_bytes(), None);
+    }
+}

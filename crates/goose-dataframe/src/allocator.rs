@@ -48,10 +48,23 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 }
 
-/// Immediately purges dirty pages across all jemalloc arenas (`MALLCTL_ARENAS_ALL = 4096`).
+/// Flushes the calling thread's jemalloc tcache and immediately purges dirty pages across
+/// all jemalloc arenas (`MALLCTL_ARENAS_ALL = 4096`).
 pub(crate) fn purge_all_arenas() {
-    // SAFETY: `arena.4096.purge` is a NUL-terminated jemalloc control command that takes
-    // no input or output buffers.
+    // Flush the calling thread's tcache first so recently dropped allocations return to their
+    // arena before the global purge releases dirty pages back to the OS. Ignore errors when
+    // tcache is disabled or unavailable on the calling thread.
+    // SAFETY: `thread.tcache.flush` and `arena.4096.purge` are NUL-terminated jemalloc control
+    // commands that take no input or output buffers.
+    let _ = unsafe {
+        jemalloc_mallctl(
+            c"thread.tcache.flush".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
     let _ = unsafe {
         jemalloc_mallctl(
             c"arena.4096.purge".as_ptr(),
