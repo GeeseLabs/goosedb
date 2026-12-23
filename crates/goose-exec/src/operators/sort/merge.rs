@@ -293,14 +293,14 @@ impl SortRunCursor {
             {
                 Ok(batch) => batch,
                 Err(err) => {
-                    let _ = charge.try_resize(before);
+                    charge.shrink(charge.bytes().saturating_sub(before));
                     return Err(err);
                 }
             };
             self.next_batch_idx += 1;
             let compact = batch.compact();
             if compact.num_rows == 0 {
-                let _ = charge.try_resize(before);
+                charge.shrink(charge.bytes().saturating_sub(before));
                 continue;
             }
             self.num_rows = compact.num_rows;
@@ -322,7 +322,7 @@ impl SortRunCursor {
                 self.flat_cols.clear();
                 self.num_rows = 0;
                 self.batch_bytes = 0;
-                let _ = charge.try_resize(before);
+                charge.shrink(charge.bytes().saturating_sub(before));
                 return Err(err);
             }
             let live = charge.bytes();
@@ -332,7 +332,7 @@ impl SortRunCursor {
                     self.flat_cols.clear();
                     self.num_rows = 0;
                     self.batch_bytes = 0;
-                    let _ = charge.try_resize(before);
+                    charge.shrink(charge.bytes().saturating_sub(before));
                     return Err(err);
                 }
             };
@@ -880,16 +880,22 @@ impl LocalSortState {
                         if remaining_ops <= 1 {
                             slice_safe = true;
                         } else {
-                            let _ = self.reservation.try_resize(retained_bytes);
-                            match super::validate_fallible_keys_in_order(
-                                &self.compiled,
-                                std::slice::from_ref(batch),
-                                &mut evaluated_keys,
-                                self.memory_pool.as_ref(),
-                                &referenced,
-                                cancelled.or(self.cancelled.as_deref()),
-                                parent_cancelled,
-                            ) {
+                            // The caller may not have charged the resident input yet, so
+                            // this can grow. Without room for the input there is none to
+                            // validate its keys either: defer the batch unvalidated.
+                            let validated =
+                                self.reservation.try_resize(retained_bytes).and_then(|()| {
+                                    super::validate_fallible_keys_in_order(
+                                        &self.compiled,
+                                        std::slice::from_ref(batch),
+                                        &mut evaluated_keys,
+                                        self.memory_pool.as_ref(),
+                                        &referenced,
+                                        cancelled.or(self.cancelled.as_deref()),
+                                        parent_cancelled,
+                                    )
+                                });
+                            match validated {
                                 Ok(()) => slice_safe = true,
                                 Err(val_err) if val_err.code != ErrorCode::MemoryLimitExceeded => {
                                     return Err(val_err);

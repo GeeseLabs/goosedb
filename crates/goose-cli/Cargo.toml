@@ -71,3 +71,4 @@ tikv-jemalloc-sys = { workspace = true }
 
 [dev-dependencies]
 goose-cli = { workspace = true, features = ["test-utils"] }
+goose-test-utils = { workspace = true }

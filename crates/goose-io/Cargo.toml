@@ -108,6 +108,7 @@ goose-io = { workspace = true, features = [
   "credential-test-fixtures",
   "test-utils",
 ] }
+goose-test-utils = { workspace = true }
 num-integer = { workspace = true }
 rand = { workspace = true }
 rand_pcg = { workspace = true }

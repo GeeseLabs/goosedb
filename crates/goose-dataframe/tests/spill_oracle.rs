@@ -40,6 +40,11 @@ use goose_ir::GlobalContext;
 use goose_ir::ScalarValue as V;
 use goose_ir::Schema;
 use goose_ir::sample_bits;
+use goose_test_utils::fault::FailAfterNBytes;
+use goose_test_utils::fault::TruncatingReader;
+use goose_test_utils::fault::budget_thresholds;
+use goose_test_utils::fault::tight_memory_pool;
+use goose_test_utils::fault::truncation_cutoffs;
 use goose_vector::ContainerMemory;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
@@ -334,5 +339,50 @@ fn scan_recovery() {
                 vec![vec![V::Int64(total)]]
             );
         }
+    }
+}
+
+#[test]
+fn tight_budgets_and_truncated_files_fail_cleanly() {
+    let host = GlobalContext::isolated()
+        .parallelism(1)
+        .cgroup_memory_limit_bytes(Some(256 << 20))
+        .build();
+    let _guard = host.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Arc::new(DiskSpillRuntime::new(dir.path()));
+    let mut ctx = session(1);
+
+    let sql = "SELECT k, SUM(v % 97) FROM a GROUP BY k ORDER BY k";
+    let plan = ctx
+        .physical_query_plan(&ctx.query_logical_plan(sql).unwrap())
+        .unwrap();
+    let roomy = tight_memory_pool(64 << 20);
+    let expected = execute(&ctx, &plan, &roomy, &disk).unwrap();
+    for bytes in budget_thresholds(roomy.peak_bytes()) {
+        let budget = FailAfterNBytes::new(bytes);
+        match execute(&ctx, &plan, &budget.pool(), &disk) {
+            Ok(rows) => assert_eq!(rows, expected, "{bytes}"),
+            Err(err) => {
+                assert_eq!(err.code, ErrorCode::MemoryLimitExceeded, "{bytes}: {err:?}");
+                assert!(bytes < roomy.peak_bytes());
+            }
+        }
+        budget.assert_clean();
+    }
+
+    let whole = dir.path().join("whole.parquet");
+    ctx.execute_etl_sql(&format!(
+        "COPY (SELECT id, v FROM a) TO '{}'",
+        whole.display()
+    ))
+    .unwrap();
+    let bytes = std::fs::read(&whole).unwrap();
+    for cutoff in truncation_cutoffs(bytes.len()) {
+        let path = dir.path().join(format!("cut-{cutoff}.parquet"));
+        let mut cut = TruncatingReader::truncate_at(bytes.as_slice(), cutoff);
+        io::copy(&mut cut, &mut std::fs::File::create(&path).unwrap()).unwrap();
+        let sql = format!("SELECT SUM(v % 97) FROM '{}'", path.display());
+        assert!(ctx.execute_etl_sql(&sql).is_err(), "cutoff {cutoff}");
     }
 }

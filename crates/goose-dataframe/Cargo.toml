@@ -63,5 +63,6 @@ goose-io = { workspace = true, features = [
   "credential-test-fixtures",
   "test-utils",
 ] }
+goose-test-utils = { workspace = true }
 insta.workspace = true
 tempfile = { workspace = true }

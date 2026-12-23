@@ -821,6 +821,96 @@ fn fused_agg_requires_initial_reservation() {
     assert_eq!(pool.reserved_bytes(), 0);
 }
 
+/// The last charge of a merge covers what the merged tables really hold, which exceeds
+/// the estimate reserved before it. A budget one byte short of the merged tables must fail
+/// the query when it cannot spill, and return the same groups when it can.
+#[test]
+fn fused_merge_charges_the_merged_tables() {
+    // Slots, keys, hashes and accumulators of a table with room for `groups` groups.
+    let table_bytes = |slots: usize, key_bytes: usize, groups: usize| {
+        slots * 4 + slots * 7 / 10 * (key_bytes + 8) + groups * (8 + 17)
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+    let input = |keys: std::ops::Range<i64>| {
+        let keys: Vec<_> = keys.map(ScalarValue::Int64).collect();
+        let column = Vector::from_scalars(&DataType::Int64, &keys).unwrap();
+        RowVector::new(schema.clone(), vec![column.clone(), column]).unwrap()
+    };
+    // One key packs into 64 bits and two into 128.
+    for (key_bytes, group_exprs) in [(8, vec![col("a")]), (16, vec![col("a"), col("b")])] {
+        let mut fields: Vec<_> = schema.fields[..group_exprs.len()].to_vec();
+        fields.push(Field::new("n", DataType::Int64, false));
+        fields.push(Field::new("s", DataType::Int64, true));
+        let agg = Arc::new(
+            HashAggExec::new(
+                group_exprs,
+                &[goose_ir::count_star(), goose_ir::sum(col("b"))],
+                &schema,
+                HashAggMode::Single,
+                Arc::new(Schema::new(fields)),
+                2,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap(),
+        );
+        let largest = table_bytes(8192, key_bytes, 8192);
+        for (inputs, merged_bytes) in [
+            // The 200 new groups double the 4096 accumulators of the larger table.
+            ([0..4000, 4000..4200], largest),
+            // Above 8192 groups in total, two hash partitions merge beside the inputs.
+            // One of them holds at least half of the groups.
+            (
+                [0..4200, 0..4200],
+                2 * largest + 8400 * 4 + table_bytes(16384, key_bytes, 4200),
+            ),
+        ] {
+            let label = format!("{key_bytes}-byte keys, {inputs:?}");
+            let run = |limit: usize, spill: bool| {
+                // The simulated pool merges one partition at a time.
+                let _guard = goose_ir::GlobalContext::isolated()
+                    .simulation(goose_ir::runtime::SimRuntime::from_seed(7))
+                    .build()
+                    .enter();
+                let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
+                let catalog = std::collections::HashMap::new();
+                let dir = tempfile::tempdir().unwrap();
+                let disk = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+                let budget = goose_test_utils::fault::FailAfterNBytes::new(limit);
+                let mut ctx = goose_exec::ExecutionContext::local(&config, &catalog)
+                    .with_memory_pool(budget.pool());
+                if spill {
+                    ctx = ctx.with_spill_runtime(disk.clone());
+                }
+                let result = agg.fused_merge(inputs.clone().map(input).to_vec(), &ctx);
+                let result = result.map(|batches| {
+                    let mut rows: Vec<_> = batches
+                        .iter()
+                        .flat_map(|b| b.active_indices().map(|row| b.get_row(row)))
+                        .collect();
+                    rows.sort_unstable();
+                    rows
+                });
+                drop(ctx);
+                budget.assert_clean();
+                (result, goose_vector::SpillRuntime::bytes_spilled(&*disk))
+            };
+            let expected = run(1 << 30, false).0.unwrap();
+            assert_eq!(expected.len(), 4200, "{label}");
+            let refused = run(merged_bytes - 1, false).0.err();
+            assert_eq!(
+                refused.map(|err| err.code),
+                Some(goose_ir::ErrorCode::MemoryLimitExceeded),
+                "{label}"
+            );
+            let (rows, spilled) = run(merged_bytes - 1, true);
+            assert!(rows.unwrap() == expected && spilled > 0, "{label}");
+        }
+    }
+}
+
 #[test]
 fn stddev_samp_adjacent_doubles_single_and_partial() {
     let schema = Schema::new(vec![Field::new("x", DataType::Float64, false)]);
