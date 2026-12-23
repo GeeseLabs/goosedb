@@ -1241,6 +1241,28 @@ impl ControlPlane {
                 },
             });
         }
+        if options.history_dir.is_none() {
+            options.history_dir = options
+                .scratch_dir
+                .as_ref()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(|dir| dir.join("history"));
+        }
+        if let Some(dir) = &options.history_dir {
+            if dir.as_os_str().is_empty() || dir.to_str().is_none() {
+                exn::bail!(ControlError::invalid_request(
+                    "Expected a non-empty UTF-8 query history path"
+                ));
+            }
+            self.history = Arc::new(
+                QueryHistory::open(dir, self.history.max_entries).map_err(|e| {
+                    ControlError::internal(format!("Cannot open query history: {e}"))
+                })?,
+            );
+        }
+        if let Some(job) = store.list(None, 1).first() {
+            jobs::resume_after(&job.job_id);
+        }
         let auth = options.take_auth();
         self.jobs = Arc::new(JobManager::new(store, options)?);
         self.publish_auth(auth, None, None)?;

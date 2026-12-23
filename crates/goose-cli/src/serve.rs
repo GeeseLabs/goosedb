@@ -1260,6 +1260,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
             .or(ws_max_bytes)
             .unwrap_or(goose_control::DEFAULT_MAX_INPUT_BYTES),
         notebooks_dir,
+        history_dir: args.history_dir.clone(),
         scratch_dir: resolved.scratch_dir.clone(),
         state_uri: resolved.state_uri.clone(),
         job_store_tier: resolved.job_store_tier,

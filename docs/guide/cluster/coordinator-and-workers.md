@@ -38,6 +38,14 @@ goose worker --join http://127.0.0.1:8080 \
 - **Shared write targets**: `goose serve` rejects relative local sink paths (`COPY ... TO './out.parquet'`). Write distributed outputs to object-store URIs, mounted catalogs, or absolute shared paths.
 - **Stage memory ceilings**: Concurrent stages share a worker memory pool sized to **80% of visible host/cgroup RAM** by default (with a 15% shuffle inbox envelope, leaving headroom for the runtime and allocator). For example, a dedicated 128 GiB worker budgets ~102.4 GiB for operator execution automatically without flags. Workers sharing a process in a cgroup share the largest active budget. A job's `limits.memory_limit` caps each participating worker stage (clamped to caller quota and worker capacity), and completed job profiles report effective limits under `stage_memory`.
 
+## Query history
+
+Use `goose serve --history-dir /var/lib/goose/history` to keep the latest 200 completed queries on local disk. With only `--scratch-dir`, the coordinator uses the `history` subdirectory. Without either directory, query history stays in memory. A managed local Flock keeps its log in `<name>.history` beside its per-run state directory.
+
+Reserve a private directory for each coordinator. The `queries.jsonl` file includes SQL, timings, plans, errors and tenant IDs. GooseDB removes URI credentials and masks credential fields. Keep secrets out of SQL literals. The log is separate from HTTP job listings and result storage.
+
+The coordinator writes in the background and drains pending records on close. A crash can lose pending writes. Startup repairs a partial final line. When an append would exceed twice the retention limit, the coordinator replaces the file atomically with the retained records.
+
 ## Worker Registration & Network Topology
 
 Workers receive scoped storage grants for their work and support two control-plane transports:

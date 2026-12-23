@@ -733,6 +733,8 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
             max_input_bytes: startup_cell_bytes,
             job_store_tier: goose_control::JobStoreTier::Scratch,
             scratch_dir: Some(scratch_dir),
+            // The per-run state directory is deleted on shutdown.
+            history_dir: Some(state_dir.with_extension("history")),
             ..Default::default()
         },
     )

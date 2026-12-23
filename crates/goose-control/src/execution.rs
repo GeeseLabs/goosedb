@@ -615,10 +615,10 @@ impl ControlPlane {
             tenant_weight: tenant.weight(),
             query_id: query_id.into(),
             sql: goose_io::redact_uri_in_text(sql),
-            status: if response.is_some() {
-                QueryStatus::Succeeded
-            } else {
-                QueryStatus::Failed
+            status: match &res {
+                Ok(_) => QueryStatus::Succeeded,
+                Err(e) if e.code == ErrorCode::Cancelled => QueryStatus::Cancelled,
+                Err(_) => QueryStatus::Failed,
             },
             routing_mode: response.map_or(chosen_route, |r| r.routing_mode),
             started_at_ms,

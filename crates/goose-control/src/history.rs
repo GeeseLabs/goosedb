@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use goose_exec::ExecutionProfile;
@@ -32,6 +33,9 @@ use serde_json::Value;
 use crate::catalog::FieldDto;
 use crate::catalog::schema_to_field_dtos;
 
+mod journal;
+mod redaction;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoutingMode {
     LocalScaleUp,
@@ -42,6 +46,7 @@ pub enum RoutingMode {
 pub enum QueryStatus {
     Succeeded,
     Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,16 +232,25 @@ pub(crate) fn default_tenant_weight() -> u32 {
     goose_ir::tenant::DEFAULT_TENANT_WEIGHT
 }
 
+struct Entry {
+    record: Arc<QueryRecord>,
+    pending: bool,
+}
+
+type Entries = Arc<Mutex<VecDeque<Entry>>>;
+
 pub struct QueryHistory {
-    max_entries: usize,
-    entries: Mutex<VecDeque<QueryRecord>>,
+    pub(crate) max_entries: usize,
+    entries: Entries,
+    writer: Option<Arc<journal::Writer>>,
 }
 
 impl QueryHistory {
     pub fn new(max_entries: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
-            entries: Mutex::new(VecDeque::with_capacity(max_entries.min(512))),
+            entries: Arc::new(Mutex::new(VecDeque::with_capacity(max_entries.min(512)))),
+            writer: None,
         }
     }
 
@@ -245,12 +259,24 @@ impl QueryHistory {
     }
 
     pub fn record(&self, rec: QueryRecord) {
+        let entry = Entry {
+            record: Arc::new(rec),
+            pending: self.writer.is_some(),
+        };
         let mut guard = self.entries.lock();
-        // Completion can race submission. Keep the ring ordered by ID for stable cursors.
-        let pos = guard.partition_point(|r| r.query_id < rec.query_id);
-        guard.insert(pos, rec);
-        if guard.len() > self.max_entries {
-            guard.pop_front();
+        // Completion can race submission. Replay and updates share the same cursor order.
+        match guard.binary_search_by(|e| e.record.query_id.cmp(&entry.record.query_id)) {
+            Ok(pos) => guard[pos] = entry,
+            Err(pos) => {
+                guard.insert(pos, entry);
+                if guard.len() > self.max_entries {
+                    guard.pop_front();
+                }
+            }
+        }
+        drop(guard);
+        if let Some(writer) = &self.writer {
+            writer.schedule(&self.entries);
         }
     }
 
@@ -272,6 +298,7 @@ impl QueryHistory {
             .lock()
             .iter()
             .rev()
+            .map(|e| e.record.as_ref())
             .filter(|r| cursor.is_none_or(|id| r.query_id.as_str() < id))
             .filter(|r| tenant.is_none_or(|id| id == r.tenant_id))
             .take(limit)
@@ -281,7 +308,11 @@ impl QueryHistory {
 
     pub fn get(&self, query_id: &str) -> Option<QueryRecord> {
         let guard = self.entries.lock();
-        guard.iter().rev().find(|r| r.query_id == query_id).cloned()
+        guard
+            .iter()
+            .rev()
+            .find(|e| e.record.query_id == query_id)
+            .map(|e| (*e.record).clone())
     }
 }
 

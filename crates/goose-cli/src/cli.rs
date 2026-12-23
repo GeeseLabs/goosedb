@@ -1086,6 +1086,9 @@ pub struct UiArgs {
 
 #[derive(Args)]
 pub struct ServeArgs {
+    /// Store query history in a private local directory (default: history/ under --scratch-dir).
+    #[arg(help_heading = "Workspace & Data", long, value_name = "DIR")]
+    pub history_dir: Option<PathBuf>,
     /// Generate a temporary client token and print it once to stderr.
     #[arg(help_heading = "Network & Auth", long, conflicts_with_all = ["insecure_no_auth", "token", "token_file"])]
     pub dev_token: bool,

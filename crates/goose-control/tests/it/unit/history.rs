@@ -12,6 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::fs;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use goose_control::ControlPlane;
+use goose_control::JobOptions;
+use goose_control::JobRecord;
+use goose_control::JobRequest;
+use goose_control::JobStore;
+use goose_control::MemoryJobStore;
 use goose_control::history::*;
 use goose_exec::ExecutionProfile;
 use goose_exec::ExecutionProfileNode;
@@ -300,4 +311,152 @@ mod task_tails {
         let sum: u64 = bd_json.values().map(|v| v.as_u64().unwrap()).sum();
         assert_eq!(sum, att["phase_ns"][4].as_u64().unwrap());
     }
+}
+
+#[test]
+fn restart_restores_queries_tenants_and_both_id_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryJobStore::new(4));
+    let start = || {
+        ControlPlane::new(Default::default())
+            .with_job_store(
+                store.clone(),
+                JobOptions {
+                    scratch_dir: Some(dir.path().into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let control = start();
+    control.jobs.execute(&control, "SELECT 42", None).unwrap();
+    let other = control
+        .clone()
+        .with_tenant(goose_ir::TenantTag::new("analytics", 17).unwrap());
+    other
+        .execute_sql("SELECT * FROM missing_table", None)
+        .unwrap_err();
+    assert_eq!(
+        other
+            .execute_sql_with_cancel("SELECT 1", None, Arc::new(AtomicBool::new(true)))
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::Cancelled
+    );
+    drop(other);
+    let before = control.history.list(10);
+    assert_eq!(
+        before.iter().map(|r| r.status).collect::<Vec<_>>(),
+        [
+            QueryStatus::Cancelled,
+            QueryStatus::Failed,
+            QueryStatus::Succeeded
+        ]
+    );
+    drop(control);
+    let control = start();
+    assert_eq!(
+        serde_json::to_value(control.history.list(10)).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+    let rows = control.history.page_for_test(10, Some("analytics"), None);
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r.tenant_id == "analytics" && r.tenant_weight == 17)
+    );
+    assert!(control.history.next_id() > before[0].query_id);
+    drop(control);
+
+    let job = JobRecord::new_for_test(
+        goose_control::jobs::new_job_id(),
+        &JobRequest::sql("SELECT 2"),
+    );
+    store.create(&job).unwrap();
+    assert!(start().history.next_id() > job.job_id);
+}
+
+#[test]
+fn recovery_repairs_torn_tail_before_next_append_and_bounds_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queries.jsonl");
+    let open = || QueryHistory::open(dir.path(), 3).unwrap();
+    let source = ControlPlane::new(Default::default());
+    source.execute_sql("SELECT 1", None).unwrap();
+    let mut row = source.history.list(1).pop().unwrap();
+    let mut ids = Vec::new();
+    for i in 0..10 {
+        let history = open();
+        assert!(QueryHistory::open(dir.path(), 3).is_err());
+        assert!(
+            history
+                .list(10)
+                .iter()
+                .map(|r| &r.query_id)
+                .eq(ids.iter().rev().take(3))
+        );
+        row.query_id = history.next_id();
+        ids.push(row.query_id.clone());
+        history.record(row.clone());
+        drop(history);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.lines().count() <= 6);
+        assert!(
+            raw.lines()
+                .all(|line| serde_json::from_str::<QueryRecord>(line).is_ok())
+        );
+        if i == 2 {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"{\"sql\":\"torn\xff")
+                .unwrap();
+        }
+    }
+    let history = open();
+    row.query_id = ids[8].clone();
+    row.rows_out = 17;
+    history.record(row.clone());
+    row.query_id = ids[0].clone();
+    history.record(row);
+    drop(history);
+    let history = open();
+    assert_eq!(history.get(&ids[8]).unwrap().rows_out, 17);
+    assert!(
+        history
+            .list(10)
+            .iter()
+            .map(|r| &r.query_id)
+            .eq(ids.iter().rev().take(3))
+    );
+}
+
+#[test]
+fn history_scrubs_sql_and_nested_metadata_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = ControlPlane::new(Default::default());
+    source.execute_sql("SELECT 1", None).unwrap();
+    let mut row = source.history.list(1).pop().unwrap();
+    let uri = "https://fixture:private-value@example.test/data?view=private-value";
+    row.sql = format!("SELECT '{uri}'");
+    row.error = Some("Authorization: Bearer private-value".into());
+    row.logical_plan = Some("password = 'private-value'".into());
+    row.rbo_trace.push(RboTraceDto {
+        iteration: 0,
+        rule_name: "scan".into(),
+        changed: false,
+        plan_tree: uri.into(),
+    });
+    let history = QueryHistory::open(dir.path(), 1).unwrap();
+    history.record(row);
+    drop(history);
+    let raw = fs::read_to_string(dir.path().join("queries.jsonl")).unwrap();
+    assert!(!raw.contains("private-value") && !raw.contains("fixture"));
+    let row: QueryRecord = serde_json::from_str(&raw).unwrap();
+    assert_eq!(row.sql, "SELECT 'https://example.test/data'");
+    assert_eq!(
+        row.rbo_trace.last().unwrap().plan_tree,
+        "https://example.test/data"
+    );
 }
