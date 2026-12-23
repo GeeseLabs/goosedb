@@ -1,7 +1,7 @@
 ---
 layout: page
-title: Benchmarks (SF1000 & SF100)
-description: Interactive cold-cache Parquet benchmark matrix comparing GooseDB vs DuckDB 2.0.1 across 121 TPC-H & TPC-DS queries on AWS m8gd.8xlarge (SF1000) and i8g.4xlarge (SF100).
+title: Benchmarks (AWS Graviton4 m8gd · 4-Tier Public Suite)
+description: Standardized 4-tier AWS Graviton4 m8gd public benchmarks (S-64, S-32, D-64, D-128) comparing GooseDB 948434d7 vs DuckDB 2.0.1 across ClickBench 43Q, TPC-H SF1000 22Q, TPC-DS SF1000 99Q, .goose v3, and Flock distributed scale-out.
 hasTranslation: true
 ---
 

@@ -1,7 +1,7 @@
 ---
 layout: page
-title: Cloud Benchmark Matrix (SF1000 & SF100)
-description: Interactive ClickBench-style multi-machine cold Parquet benchmark matrix for GooseDB vs DuckDB 2.0.1 on AWS m8gd.8xlarge (SF1000, 121 queries) and i8g.4xlarge (SF100, 121 queries).
+title: Cloud Benchmark Matrix (AWS m8gd S-64 / S-32 / D-64 / D-128)
+description: Interactive AWS Graviton4 m8gd benchmark matrix for GooseDB 948434d7 vs DuckDB 2.0.1 across S-64, S-32, D-64, and D-128 (ClickBench 43Q, TPC-H SF1000, TPC-DS SF1000, .goose v3, and Flock scale-out).
 ---
 
 <script setup>

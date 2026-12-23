@@ -191,6 +191,120 @@ const normalizedSf100Runs: MatrixRun[] = sf100Runs.map(({ meta, data }) => {
   }
 })
 
+export interface PublicTierSpec {
+  id: 'S-64' | 'S-32' | 'D-64' | 'D-128'
+  kind: 'single_node' | 'distributed'
+  topology: string
+  vcpus: number
+  ram_gib: number
+  storage: string
+  hourly_usd: number
+  matrix_run_id?: string
+}
+
+export interface SingleNodeBenchRow {
+  tier: 'S-64' | 'S-32'
+  suite: string
+  profile: string
+  profile_label: string
+  format: string
+  engine: string
+  engine_label: string
+  completed: number
+  total_queries: number
+  failed_queries: string[]
+  wins: number | null
+  geomean_s: number
+  total_wall_s: number
+  p50_s: number
+  p90_s: number
+  max_s: number
+  peak_rss_gib: number
+  total_spill_gib: number
+  total_read_gib: number
+  cost_usd: number
+  gm_speedup_vs_duck: number | null
+  wall_speedup_vs_duck: number | null
+}
+
+export interface DistributedBenchRow {
+  tier: 'D-64' | 'D-128'
+  suite: string
+  profile: string
+  profile_label: string
+  format: string
+  completed: number
+  total_queries: number
+  row_parity: string
+  geomean_s: number
+  total_wall_s: number
+  p50_s: number
+  p90_s: number
+  max_s: number
+  total_spill_gib: number
+  s3_read_gib: number
+  shuffle_wire_gib: number
+  cost_usd: number
+  note: string
+}
+
+export interface ConcurrencyP5Row {
+  tier: 'S-64' | 'D-128'
+  workload: string
+  concurrency: number
+  duration_s: number
+  completed: number
+  errors: number
+  http_5xx: number
+  qps: number
+  p50_s: number
+  p95_s: number
+  p99_s: number
+}
+
+export interface PublicBenchmarks {
+  id: string
+  date: string
+  commit_date: string
+  goose_revision: string
+  goose_commit: string
+  duckdb_version: string
+  region: string
+  arch: string
+  zero_tuning: boolean
+  s64_flock_overhead_pct: number
+  distributed_total_queries: number
+  health_gate: {
+    passed_runs: number
+    total_runs: number
+    worker_memory_budget_pct: number
+    http_5xx: number
+    worker_disconnects: number
+    orphan_spill_files: number
+    prometheus_core_metrics: string
+  }
+  tiers: PublicTierSpec[]
+  single_node: {
+    'S-64': SingleNodeBenchRow[]
+    'S-32': SingleNodeBenchRow[]
+  }
+  distributed: DistributedBenchRow[]
+  concurrency_p5: ConcurrencyP5Row[]
+  scaling_highlights: {
+    tpch_p3_parquet_gm_speedup: number
+    tpch_p3_parquet_wall_speedup: number
+    tpch_p3_parquet_spill_drop_pct: number
+    tpcds_p3_parquet_gm_speedup: number
+    tpcds_p3_parquet_wall_speedup: number
+    tpcds_p3_parquet_max_speedup: number
+    tpcds_p3_parquet_spill_drop_pct: number
+    d64_goose_vs_parquet_gm_speedup: number
+    d64_goose_vs_parquet_cost_drop_pct: number
+    d128_goose_vs_parquet_gm_speedup: number
+    d128_goose_vs_parquet_cost_drop_pct: number
+  }
+}
+
 /** All available benchmark runs, newest / SF1000 first. */
 export const allMatrixRuns: MatrixRun[] = [
   ...[...m8gdRuns].reverse(),
@@ -198,3 +312,4 @@ export const allMatrixRuns: MatrixRun[] = [
 ]
 
 export const triggerPolicy = m8gdIndex.trigger_policy
+export const publicBenchmarks = m8gdIndex.public_benchmarks as PublicBenchmarks

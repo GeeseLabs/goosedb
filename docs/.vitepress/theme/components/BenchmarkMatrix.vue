@@ -6,10 +6,19 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import '../geeselabs-tokens.css'
-import { allMatrixRuns, triggerPolicy, type MatrixQueryRow, type MatrixRun, type MatrixSuiteSummary } from '../matrixData'
+import {
+  allMatrixRuns,
+  publicBenchmarks,
+  triggerPolicy,
+  type MatrixQueryRow,
+  type MatrixRun,
+  type MatrixSuiteSummary,
+} from '../matrixData'
 
 const props = withDefaults(defineProps<{ lang?: 'en' | 'zh' }>(), { lang: 'en' })
 const isZh = computed(() => props.lang === 'zh')
+const pub = publicBenchmarks
+const publicTab = ref<'s64' | 's32' | 'dist' | 'p5'>('s64')
 
 const selectedRunId = ref(allMatrixRuns[0]?.run_id ?? '')
 const selectedSuite = ref<'all' | 'tpch' | 'tpcds'>('all')
@@ -444,19 +453,27 @@ const filteredQueries = computed(() => {
 
 const bayCommands = computed(() => {
   const r = currentRun.value
+  const tier = r.hardware.instance_type === 'm8gd.16xlarge' ? 'S-64' : 'S-32'
   return {
-    diff: `# Check if HEAD touched perf-relevant crates
-python3 scripts/bench/m8gd_matrix_archive.py \\
-  --check-diff --exit-code`,
-    import: `# Import a completed cloud cold A/B run
-python3 scripts/bench/m8gd_matrix_archive.py \\
-  --import-ab SF${r.scale_factor}-tpch.json SF${r.scale_factor}-tpcds.json \\
-  --run-id sf${r.scale_factor}-${r.hardware.instance_type.replace('.', '')}-<sha> \\
-  --date YYYY-MM-DD`,
-    cold: `# Run cold-cache paired parity (${r.threads}T / ${r.memory_gib} GiB)
-python3 scripts/bench/paired_cold.py \\
-  --scale ${r.scale_factor} --threads ${r.threads} \\
-  --memory-gib ${r.memory_gib} --verify-mincore`,
+    diff: `# Single-node P1 Cold-NVMe (zero-tuning 80% memory budget)
+python3 benchmarks/runners/single_node.py \\
+  --tier ${tier} --profile P1 --suite tpcds --scale 1000 \\
+  --data-dir /mnt/nvme/data/tpcds-sf1000 --scratch-dir /mnt/nvme/scratch \\
+  --goose-bin /usr/local/bin/goose --engines goose,duckdb \\
+  --out ./results/${tier.toLowerCase()}-tpcds-p1.json`,
+    import: `# Static Flock cluster (post-#908 CLI, zero autoscaler flags)
+goose serve -w /mnt/nvme/Goosefile.toml --http 0.0.0.0:8080 \\
+  --cluster-token-file /etc/goose-auth/cluster-token \\
+  --token-file /etc/goose-auth/client-token
+goose worker --join http://<coord-ip>:8080 \\
+  --cluster-token-file /etc/goose-auth/cluster-token \\
+  --scratch-dir /mnt/nvme/scratch`,
+    cold: `# Distributed Flock P3 Cold-S3-Direct on D-128 (8× m8gd.4xlarge)
+python3 benchmarks/runners/distributed_flock.py \\
+  --tier D-128 --profile P3 --suite tpch --scale 1000 \\
+  --origin http://<coord-ip>:8080 \\
+  --s3-uri s3://<bucket>/datasets/sf1000/tpch \\
+  --goose-bin /usr/local/bin/goose --out ./results/d128-tpch-p3.json`,
   }
 })
 
@@ -711,6 +728,217 @@ function fmtPct(v: number | null | undefined): string {
         </div>
       </section>
 
+      <!-- 2.5. STANDARDIZED 4-TIER AWS GRAVITON4 M8GD PUBLIC SUITE -->
+      <section class="gl-public" aria-labelledby="public-m8gd-heading">
+        <div class="gl-public-head">
+          <div>
+            <h2 id="public-m8gd-heading" class="gl-h2">
+              {{ isZh ? 'AWS Graviton4 m8gd 四档公开基准（S-64 / S-32 / D-64 / D-128）' : 'Standardized 4-Tier AWS Graviton4 m8gd Suite (S-64 / S-32 / D-64 / D-128)' }}
+            </h2>
+            <div class="gl-subline mono">
+              <span>
+                <a
+                  :href="`https://github.com/GeeseLabs/GooseDB/commit/${pub.goose_commit}`"
+                  target="_blank"
+                  rel="noopener"
+                  class="gl-sha"
+                >
+                  GooseDB {{ pub.goose_revision }} ↗
+                </a>
+                vs DuckDB {{ pub.duckdb_version }} · {{ pub.date }} · AWS {{ pub.region }} ({{ pub.arch }}) ·
+                {{ isZh ? '零手调 80% 内存预算' : 'zero-tuning 80% auto memory budget' }} ·
+                Flock Gate {{ pub.health_gate.passed_runs }}/{{ pub.health_gate.total_runs }} PASS
+              </span>
+            </div>
+          </div>
+
+          <div class="gl-seg" role="tablist" :aria-label="isZh ? '四档公开基准视图' : '4-tier public suite tabs'">
+            <button type="button" role="tab" :class="{ active: publicTab === 's64' }" @click="publicTab = 's64'">
+              S-64 (64c)
+            </button>
+            <button type="button" role="tab" :class="{ active: publicTab === 's32' }" @click="publicTab = 's32'">
+              S-32 (32c Spill)
+            </button>
+            <button type="button" role="tab" :class="{ active: publicTab === 'dist' }" @click="publicTab = 'dist'">
+              {{ isZh ? 'D-64 / D-128 分布式' : 'D-64 / D-128 Flock' }}
+            </button>
+            <button type="button" role="tab" :class="{ active: publicTab === 'p5' }" @click="publicTab = 'p5'">
+              {{ isZh ? 'P5 多租户并发' : 'P5 Multi-Tenant' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- S-64 & S-32 Single-Node Complete Profile Table -->
+        <div v-if="publicTab === 's64' || publicTab === 's32'" class="gl-public-panel">
+          <div class="gl-public-kpi mono">
+            <template v-if="publicTab === 's64'">
+              <span><strong>m8gd.16xlarge</strong> · 64 vCPU / 256 GiB / 2×1.9 TB NVMe ($3.6902/hr)</span>
+              <span>
+                ClickBench Hot <em>3.86×</em> GM · TPC-H P1 <em>1.74×</em> Wall · TPC-DS P1 <em>2.19×</em> Wall ·
+                S-64-Flock <em>+{{ pub.s64_flock_overhead_pct.toFixed(3) }}%</em>
+              </span>
+            </template>
+            <template v-else>
+              <span><strong>m8gd.8xlarge</strong> · 32 vCPU / 128 GiB / 1.9 TB NVMe ($1.8451/hr)</span>
+              <span>
+                TPC-DS SF1000: GooseDB <em>99/99 (0 OOM)</em> vs DuckDB <em class="err">98/99 (DS78 OOM)</em> ·
+                <em>-39%</em> Spill · <em>1.57×</em> GM
+              </span>
+            </template>
+          </div>
+
+          <div class="gl-table-scroll">
+            <table class="gl-table mono">
+              <thead>
+                <tr>
+                  <th>{{ isZh ? '套件与场景' : 'SUITE & PROFILE' }}</th>
+                  <th>{{ isZh ? '引擎' : 'ENGINE' }}</th>
+                  <th class="num">{{ isZh ? '完成' : 'DONE' }}</th>
+                  <th class="num">{{ isZh ? '几何平均' : 'GEOMEAN' }}</th>
+                  <th class="num">{{ isZh ? '总耗时' : 'WALL' }}</th>
+                  <th class="num">P50 / P90 / MAX</th>
+                  <th class="num">PEAK RSS</th>
+                  <th class="num">SPILL</th>
+                  <th class="num">{{ isZh ? '读 I/O' : 'I/O READ' }}</th>
+                  <th class="num">{{ isZh ? '费用' : 'COST' }}</th>
+                  <th class="num">{{ isZh ? '对比 DuckDB' : 'VS DUCKDB' }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="(row, i) in pub.single_node[publicTab === 's64' ? 'S-64' : 'S-32']"
+                  :key="`${row.suite}-${row.profile}-${row.engine}-${i}`"
+                  :class="{ 'row-oom': row.failed_queries.length > 0 }"
+                >
+                  <td class="col-strong">{{ row.suite }} · {{ row.profile }} ({{ row.profile_label }})</td>
+                  <td :class="row.engine !== 'duckdb' ? 'col-strong' : 'col-muted'">{{ row.engine_label }}</td>
+                  <td class="num">
+                    <span v-if="row.failed_queries.length > 0" class="gl-tag err">
+                      {{ row.completed }}/{{ row.total_queries }} ({{ row.failed_queries.join(',') }} OOM)
+                    </span>
+                    <span v-else>{{ row.completed }}/{{ row.total_queries }}</span>
+                  </td>
+                  <td class="num col-strong">{{ row.geomean_s.toFixed(3) }}s</td>
+                  <td class="num col-strong">{{ row.total_wall_s.toFixed(2) }}s</td>
+                  <td class="num col-muted">{{ row.p50_s.toFixed(2) }} / {{ row.p90_s.toFixed(2) }} / {{ row.max_s.toFixed(2) }}s</td>
+                  <td class="num col-muted">{{ row.peak_rss_gib > 0 ? `${row.peak_rss_gib.toFixed(1)} GiB` : '—' }}</td>
+                  <td class="num col-muted">{{ row.total_spill_gib.toFixed(1) }} GiB</td>
+                  <td class="num col-muted">{{ row.total_read_gib.toFixed(1) }} GiB</td>
+                  <td class="num col-muted">${{ row.cost_usd.toFixed(4) }}</td>
+                  <td class="num">
+                    <span v-if="row.gm_speedup_vs_duck != null" class="qspeed fast">
+                      {{ row.gm_speedup_vs_duck.toFixed(2) }}× GM / {{ row.wall_speedup_vs_duck?.toFixed(2) }}× Wall
+                    </span>
+                    <span v-else-if="row.profile === 'S64-Flock'" class="qspeed win">
+                      +{{ pub.s64_flock_overhead_pct.toFixed(3) }}% vs P2
+                    </span>
+                    <span v-else-if="row.profile === 'P4'" class="col-muted">.goose v3</span>
+                    <span v-else class="col-muted">1.00×</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- D-64 & D-128 Distributed Flock Scale-Out Table -->
+        <div v-else-if="publicTab === 'dist'" class="gl-public-panel">
+          <div class="gl-public-kpi mono">
+            <span>
+              <strong>D-64</strong> (4× m8gd.4xl + m8gd.xl, $3.8492/hr) → <strong>D-128</strong> (8× m8gd.4xl + m8gd.xl, $7.5396/hr)
+            </span>
+            <span>
+              <em>{{ pub.distributed_total_queries }}/{{ pub.distributed_total_queries }}</em> {{ isZh ? '行一致' : 'row parity' }} ·
+              TPC-H Spill <em>-{{ pub.scaling_highlights.tpch_p3_parquet_spill_drop_pct.toFixed(1) }}%</em> ·
+              TPC-DS Wall <em>{{ pub.scaling_highlights.tpcds_p3_parquet_wall_speedup.toFixed(2) }}×</em> / Max <em>{{ pub.scaling_highlights.tpcds_p3_parquet_max_speedup.toFixed(2) }}×</em>
+            </span>
+          </div>
+
+          <div class="gl-table-scroll">
+            <table class="gl-table mono">
+              <thead>
+                <tr>
+                  <th>{{ isZh ? '档位' : 'TIER' }}</th>
+                  <th>{{ isZh ? '套件与场景' : 'SUITE & PROFILE' }}</th>
+                  <th>{{ isZh ? '格式' : 'FORMAT' }}</th>
+                  <th class="num">{{ isZh ? '行一致' : 'PARITY' }}</th>
+                  <th class="num">{{ isZh ? '几何平均' : 'GEOMEAN' }}</th>
+                  <th class="num">{{ isZh ? '总耗时' : 'WALL' }}</th>
+                  <th class="num">P50 / P90 / MAX</th>
+                  <th class="num">SPILL</th>
+                  <th class="num">S3 READ</th>
+                  <th class="num">SHUFFLE</th>
+                  <th class="num">{{ isZh ? '费用' : 'COST' }}</th>
+                  <th class="num">{{ isZh ? '扩展 / 格式收益' : 'SCALING / FORMAT' }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(row, i) in pub.distributed" :key="`${row.tier}-${row.suite}-${row.profile}-${row.format}-${i}`">
+                  <td class="col-strong">{{ row.tier }}</td>
+                  <td class="col-strong">{{ row.suite }} · {{ row.profile }} ({{ row.profile_label }})</td>
+                  <td><span class="gl-tag" :class="row.format === '.goose v3' ? 'accent' : ''">{{ row.format }}</span></td>
+                  <td class="num">{{ row.row_parity }}</td>
+                  <td class="num col-strong">{{ row.geomean_s.toFixed(3) }}s</td>
+                  <td class="num col-strong">{{ row.total_wall_s.toFixed(2) }}s</td>
+                  <td class="num col-muted">{{ row.p50_s.toFixed(2) }} / {{ row.p90_s.toFixed(2) }} / {{ row.max_s.toFixed(2) }}s</td>
+                  <td class="num col-muted">{{ row.total_spill_gib.toFixed(2) }} GiB</td>
+                  <td class="num col-muted">{{ row.s3_read_gib.toFixed(1) }} GiB</td>
+                  <td class="num col-muted">{{ row.shuffle_wire_gib.toFixed(2) }} GiB</td>
+                  <td class="num col-muted">${{ row.cost_usd.toFixed(4) }}</td>
+                  <td class="num">
+                    <span class="qspeed" :class="row.note.includes('baseline') ? 'lose' : 'win'">{{ row.note }}</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- P5 Multi-Tenant Concurrency & 5-Layer Health Gate -->
+        <div v-else class="gl-public-panel">
+          <div class="gl-public-kpi mono">
+            <span>
+              <strong>{{ isZh ? '5 层 Flock 健康门禁' : '5-Layer Flock Health Gate' }}</strong>:
+              <em>{{ pub.health_gate.passed_runs }}/{{ pub.health_gate.total_runs }} PASS</em> ·
+              {{ pub.health_gate.http_5xx }} HTTP 5xx · {{ pub.health_gate.worker_disconnects }} {{ isZh ? '断连' : 'disconnects' }} ·
+              {{ pub.health_gate.orphan_spill_files }} {{ isZh ? '孤儿落盘' : 'orphan spills' }} ·
+              Prometheus {{ pub.health_gate.prometheus_core_metrics }}
+            </span>
+          </div>
+
+          <div class="gl-table-scroll">
+            <table class="gl-table mono">
+              <thead>
+                <tr>
+                  <th>{{ isZh ? '档位与负载' : 'TIER & WORKLOAD' }}</th>
+                  <th class="num">{{ isZh ? '并发租户' : 'TENANTS' }}</th>
+                  <th class="num">{{ isZh ? '时长' : 'DURATION' }}</th>
+                  <th class="num">{{ isZh ? '完成查询' : 'COMPLETED' }}</th>
+                  <th class="num">{{ isZh ? '错误 / 5xx' : 'ERR / 5XX' }}</th>
+                  <th class="num">QPS</th>
+                  <th class="num">P50</th>
+                  <th class="num">P95</th>
+                  <th class="num">P99</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(row, i) in pub.concurrency_p5" :key="`${row.tier}-${row.concurrency}-${i}`">
+                  <td class="col-strong">{{ row.tier }} · {{ row.workload }}</td>
+                  <td class="num">{{ row.concurrency }}</td>
+                  <td class="num col-muted">{{ row.duration_s.toFixed(2) }}s</td>
+                  <td class="num col-strong">{{ row.completed }}</td>
+                  <td class="num">{{ row.errors }} / {{ row.http_5xx }}</td>
+                  <td class="num col-strong">{{ row.qps.toFixed(3) }}</td>
+                  <td class="num col-muted">{{ row.p50_s.toFixed(3) }}s</td>
+                  <td class="num col-muted">{{ row.p95_s.toFixed(3) }}s</td>
+                  <td class="num col-muted">{{ row.p99_s.toFixed(3) }}s</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
       <!-- 3. PER-QUERY MATRIX TABLE -->
       <section class="gl-matrix">
         <div class="gl-matrix-bar">
@@ -860,11 +1088,11 @@ function fmtPct(v: number | null | undefined): string {
 
           <div class="hw-bay">
             <div class="hw-bay-head">
-              <span class="hw-bay-title"><span class="gl-led" />REPRODUCE &amp; ARCHIVE</span>
+              <span class="hw-bay-title"><span class="gl-led" />REPRODUCE (AWS M8GD)</span>
               <div class="hw-bay-tabs">
-                <button type="button" :class="{ active: activeBayTab === 'diff' }" @click="activeBayTab = 'diff'">DIFF</button>
-                <button type="button" :class="{ active: activeBayTab === 'import' }" @click="activeBayTab = 'import'">ARCHIVE</button>
-                <button type="button" :class="{ active: activeBayTab === 'cold' }" @click="activeBayTab = 'cold'">COLD RUN</button>
+                <button type="button" :class="{ active: activeBayTab === 'diff' }" @click="activeBayTab = 'diff'">SINGLE-NODE</button>
+                <button type="button" :class="{ active: activeBayTab === 'import' }" @click="activeBayTab = 'import'">STATIC FLOCK</button>
+                <button type="button" :class="{ active: activeBayTab === 'cold' }" @click="activeBayTab = 'cold'">D-128 S3</button>
                 <button type="button" class="hw-copy" @click="copyBayCommand">{{ copiedBay ? '✓' : 'COPY' }}</button>
               </div>
             </div>
@@ -1336,6 +1564,59 @@ function fmtPct(v: number | null | undefined): string {
 .bar-win { fill: var(--gl-teal-soft); stroke: var(--gl-viz-3); }
 .bar-duck { fill: var(--gl-viz-2-soft); stroke: var(--gl-viz-2); }
 .bar-oom { fill: var(--gl-err-soft); stroke: var(--gl-err); }
+
+/* 2.5. 4-Tier Public Suite Band */
+.gl-public {
+  padding: 20px 0;
+  border-bottom: 1px solid var(--gl-rule);
+}
+
+.gl-public-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin-bottom: 12px;
+}
+
+.gl-h2 {
+  margin: 0 0 4px;
+  font-size: clamp(16px, 2vw, 19px);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+  color: var(--gl-ink-1);
+}
+
+.gl-public-kpi {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 16px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--gl-rule);
+  border-radius: var(--gl-radius-sm);
+  background: var(--gl-surface-subtle);
+  font-size: 12px;
+  color: var(--gl-ink-2);
+}
+
+.gl-public-kpi strong {
+  color: var(--gl-ink-1);
+}
+
+.gl-public-kpi em {
+  font-style: normal;
+  font-weight: 700;
+  color: var(--gl-accent-text);
+}
+
+.gl-public-kpi em.err {
+  color: var(--gl-err);
+}
 
 /* 3. Per-Query Matrix Table */
 .gl-matrix {
