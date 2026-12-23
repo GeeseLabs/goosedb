@@ -37,6 +37,7 @@ use crate::config;
 use crate::config::ServerConfigFile;
 use crate::config::client::ClientSettings;
 use crate::error::CliError;
+use crate::platform::ShutdownSignal;
 use crate::platform::close_cache;
 use crate::platform::derive_memory_envelope;
 use crate::platform::open_cache;
@@ -46,7 +47,6 @@ use crate::platform::resolve_idle_exit;
 use crate::platform::resolve_scratch_dir;
 use crate::platform::resolve_size;
 use crate::platform::resolve_threads;
-use crate::platform::ShutdownSignal;
 
 pub struct ResolvedWorkerConfig {
     scratch_dir: Option<PathBuf>,

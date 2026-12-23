@@ -30,7 +30,8 @@ impl ShutdownSignal {
     /// Register the process shutdown signal handler before announcing readiness.
     pub(crate) fn install() -> Self {
         #[cfg(unix)]
-        let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         Self {
             #[cfg(unix)]
             sigterm,
