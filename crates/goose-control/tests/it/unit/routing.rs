@@ -283,7 +283,7 @@ fn terabyte_star_routes_by_the_bytes_joins_leave_to_read() {
             "SELECT s_customer, SUM(s_amount) FROM sales GROUP BY s_customer",
             1,
         ),
-        // One year of days exceeds an exact pruning list.
+        // One year of days still leaves two fifths of the fact table to read.
         (
             "SELECT i_maker, SUM(s_amount) FROM sales, day_dim, item \
              WHERE s_day = d_sk AND s_item = i_sk AND d_year = 2000 GROUP BY i_maker",

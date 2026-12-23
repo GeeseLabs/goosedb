@@ -5240,66 +5240,59 @@ LIMIT 100
 LimitExec: skip=0, fetch=100
 └─ ProjectExec
    └─ HashAggExec (Single): keys=[], aggs=[SUM(cs_ext_discount_amt)]
-      └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
-         ├─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], filter=(CAST(cs_ext_discount_amt AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
-         │  ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
-         │  └─ ProjectExec
-         │     └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
-         │        ├─ ProjectExec
-         │        │  └─ HashAggExec (Single): keys=[cs_item_sk], aggs=[AVG(cs_ext_discount_amt)]
-         │        │     └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
-         │        │        ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
-         │        │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
-         │        └─ MorselScanExec: item projection=[i_item_sk], filters=[(i_manufact_id = 977)]
-         └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
+      └─ ProjectExec
+         └─ FilterExec
+            └─ WindowExec: [AVG(cs_ext_discount_amt) FILTER (WHERE (cs_item_sk IS NOT NULL)) OVER (PARTITION BY cs_item_sk, __subquery_0) AS __subquery_1]
+               └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+                  ├─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], pruned_cols=(3+1), build=right
+                  │  ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
+                  │  └─ ProjectExec
+                  │     └─ FilterExec
+                  │        └─ WindowExec: [ROW_NUMBER() OVER () AS __subquery_0]
+                  │           └─ MorselScanExec: item projection=[i_item_sk, i_manufact_id], filters=[(i_manufact_id = 977)]
+                  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
 ---- physical plan, workers=4
 LimitExec: skip=0, fetch=100
 └─ ProjectExec
    └─ HashAggExec (Final): keys=[], aggs=[SUM(cs_ext_discount_amt)]
       └─ ShuffleExchangeExec: Single
          └─ HashAggExec (Partial): keys=[], aggs=[SUM(cs_ext_discount_amt)]
-            └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
-               ├─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], filter=(CAST(cs_ext_discount_amt AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
-               │  ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
-               │  └─ ShuffleExchangeExec: Broadcast
-               │     └─ ProjectExec
-               │        └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
-               │           ├─ ProjectExec
-               │           │  └─ HashAggExec (Final): keys=[cs_item_sk], aggs=[AVG(cs_ext_discount_amt)]
-               │           │     └─ ShuffleExchangeExec: Hash([cs_item_sk], 4)
-               │           │        └─ HashAggExec (Partial): keys=[cs_item_sk], aggs=[AVG(cs_ext_discount_amt)]
-               │           │           └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
-               │           │              ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
-               │           │              └─ ShuffleExchangeExec: Broadcast
-               │           │                 └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
-               │           └─ ShuffleExchangeExec: Broadcast
-               │              └─ MorselScanExec: item projection=[i_item_sk], filters=[(i_manufact_id = 977)]
-               └─ ShuffleExchangeExec: Broadcast
-                  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
+            └─ ProjectExec
+               └─ FilterExec
+                  └─ WindowExec: [AVG(cs_ext_discount_amt) FILTER (WHERE (cs_item_sk IS NOT NULL)) OVER (PARTITION BY cs_item_sk, __subquery_0) AS __subquery_1]
+                     └─ ShuffleExchangeExec: Hash([cs_item_sk, __subquery_0], 4)
+                        └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+                           ├─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], pruned_cols=(3+1), build=right
+                           │  ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
+                           │  └─ ShuffleExchangeExec: Broadcast
+                           │     └─ ProjectExec
+                           │        └─ FilterExec
+                           │           └─ WindowExec: [ROW_NUMBER() OVER () AS __subquery_0]
+                           │              └─ ShuffleExchangeExec: Single
+                           │                 └─ MorselScanExec: item projection=[i_item_sk, i_manufact_id], filters=[(i_manufact_id = 977)]
+                           └─ ShuffleExchangeExec: Broadcast
+                              └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
 ---- physical plan, workers=16
 LimitExec: skip=0, fetch=100
 └─ ProjectExec
    └─ HashAggExec (Final): keys=[], aggs=[SUM(cs_ext_discount_amt)]
       └─ ShuffleExchangeExec: Single
          └─ HashAggExec (Partial): keys=[], aggs=[SUM(cs_ext_discount_amt)]
-            └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
-               ├─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], filter=(CAST(cs_ext_discount_amt AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
-               │  ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
-               │  └─ ShuffleExchangeExec: Broadcast
-               │     └─ ProjectExec
-               │        └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
-               │           ├─ ProjectExec
-               │           │  └─ HashAggExec (Final): keys=[cs_item_sk], aggs=[AVG(cs_ext_discount_amt)]
-               │           │     └─ ShuffleExchangeExec: Hash([cs_item_sk], 16)
-               │           │        └─ HashAggExec (Partial): keys=[cs_item_sk], aggs=[AVG(cs_ext_discount_amt)]
-               │           │           └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
-               │           │              ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
-               │           │              └─ ShuffleExchangeExec: Broadcast
-               │           │                 └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
-               │           └─ ShuffleExchangeExec: Broadcast
-               │              └─ MorselScanExec: item projection=[i_item_sk], filters=[(i_manufact_id = 977)]
-               └─ ShuffleExchangeExec: Broadcast
-                  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
+            └─ ProjectExec
+               └─ FilterExec
+                  └─ WindowExec: [AVG(cs_ext_discount_amt) FILTER (WHERE (cs_item_sk IS NOT NULL)) OVER (PARTITION BY cs_item_sk, __subquery_0) AS __subquery_1]
+                     └─ ShuffleExchangeExec: Hash([cs_item_sk, __subquery_0], 16)
+                        └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+                           ├─ HashJoinExec (Inner): on=[cs_item_sk = i_item_sk], pruned_cols=(3+1), build=right
+                           │  ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
+                           │  └─ ShuffleExchangeExec: Broadcast
+                           │     └─ ProjectExec
+                           │        └─ FilterExec
+                           │           └─ WindowExec: [ROW_NUMBER() OVER () AS __subquery_0]
+                           │              └─ ShuffleExchangeExec: Single
+                           │                 └─ MorselScanExec: item projection=[i_item_sk, i_manufact_id], filters=[(i_manufact_id = 977)]
+                           └─ ShuffleExchangeExec: Broadcast
+                              └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
 
 == DS33
 WITH ss AS
@@ -14563,66 +14556,59 @@ LIMIT 100
 TopNExec: fetch=100, [Excess Discount Amount ASC NULLS LAST]
 └─ ProjectExec
    └─ HashAggExec (Single): keys=[], aggs=[SUM(ws_ext_discount_amt)]
-      └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
-         ├─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], filter=(CAST(ws_ext_discount_amt AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
-         │  ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
-         │  └─ ProjectExec
-         │     └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
-         │        ├─ ProjectExec
-         │        │  └─ HashAggExec (Single): keys=[ws_item_sk], aggs=[AVG(ws_ext_discount_amt)]
-         │        │     └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
-         │        │        ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
-         │        │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
-         │        └─ MorselScanExec: item projection=[i_item_sk], filters=[(i_manufact_id = 350)]
-         └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
+      └─ ProjectExec
+         └─ FilterExec
+            └─ WindowExec: [AVG(ws_ext_discount_amt) FILTER (WHERE (ws_item_sk IS NOT NULL)) OVER (PARTITION BY ws_item_sk, __subquery_0) AS __subquery_1]
+               └─ HashJoinExec (Inner): on=[d_date_sk = ws_sold_date_sk], pruned_cols=(0+3), build=right
+                  ├─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
+                  └─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], pruned_cols=(3+1), build=right
+                     ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
+                     └─ ProjectExec
+                        └─ FilterExec
+                           └─ WindowExec: [ROW_NUMBER() OVER () AS __subquery_0]
+                              └─ MorselScanExec: item projection=[i_item_sk, i_manufact_id], filters=[(i_manufact_id = 350)]
 ---- physical plan, workers=4
 TopNExec: fetch=100, [Excess Discount Amount ASC NULLS LAST]
 └─ ProjectExec
    └─ HashAggExec (Final): keys=[], aggs=[SUM(ws_ext_discount_amt)]
       └─ ShuffleExchangeExec: Single
          └─ HashAggExec (Partial): keys=[], aggs=[SUM(ws_ext_discount_amt)]
-            └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
-               ├─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], filter=(CAST(ws_ext_discount_amt AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
-               │  ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
-               │  └─ ShuffleExchangeExec: Broadcast
-               │     └─ ProjectExec
-               │        └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
-               │           ├─ ProjectExec
-               │           │  └─ HashAggExec (Final): keys=[ws_item_sk], aggs=[AVG(ws_ext_discount_amt)]
-               │           │     └─ ShuffleExchangeExec: Hash([ws_item_sk], 4)
-               │           │        └─ HashAggExec (Partial): keys=[ws_item_sk], aggs=[AVG(ws_ext_discount_amt)]
-               │           │           └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
-               │           │              ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
-               │           │              └─ ShuffleExchangeExec: Broadcast
-               │           │                 └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
-               │           └─ ShuffleExchangeExec: Broadcast
-               │              └─ MorselScanExec: item projection=[i_item_sk], filters=[(i_manufact_id = 350)]
-               └─ ShuffleExchangeExec: Broadcast
-                  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
+            └─ ProjectExec
+               └─ FilterExec
+                  └─ WindowExec: [AVG(ws_ext_discount_amt) FILTER (WHERE (ws_item_sk IS NOT NULL)) OVER (PARTITION BY ws_item_sk, __subquery_0) AS __subquery_1]
+                     └─ ShuffleExchangeExec: Hash([ws_item_sk, __subquery_0], 4)
+                        └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+                           ├─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], pruned_cols=(3+1), build=right
+                           │  ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
+                           │  └─ ShuffleExchangeExec: Broadcast
+                           │     └─ ProjectExec
+                           │        └─ FilterExec
+                           │           └─ WindowExec: [ROW_NUMBER() OVER () AS __subquery_0]
+                           │              └─ ShuffleExchangeExec: Single
+                           │                 └─ MorselScanExec: item projection=[i_item_sk, i_manufact_id], filters=[(i_manufact_id = 350)]
+                           └─ ShuffleExchangeExec: Broadcast
+                              └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
 ---- physical plan, workers=16
 TopNExec: fetch=100, [Excess Discount Amount ASC NULLS LAST]
 └─ ProjectExec
    └─ HashAggExec (Final): keys=[], aggs=[SUM(ws_ext_discount_amt)]
       └─ ShuffleExchangeExec: Single
          └─ HashAggExec (Partial): keys=[], aggs=[SUM(ws_ext_discount_amt)]
-            └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(1+0), build=right
-               ├─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], filter=(CAST(ws_ext_discount_amt AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
-               │  ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
-               │  └─ ShuffleExchangeExec: Broadcast
-               │     └─ ProjectExec
-               │        └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
-               │           ├─ ProjectExec
-               │           │  └─ HashAggExec (Final): keys=[ws_item_sk], aggs=[AVG(ws_ext_discount_amt)]
-               │           │     └─ ShuffleExchangeExec: Hash([ws_item_sk], 16)
-               │           │        └─ HashAggExec (Partial): keys=[ws_item_sk], aggs=[AVG(ws_ext_discount_amt)]
-               │           │           └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
-               │           │              ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
-               │           │              └─ ShuffleExchangeExec: Broadcast
-               │           │                 └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
-               │           └─ ShuffleExchangeExec: Broadcast
-               │              └─ MorselScanExec: item projection=[i_item_sk], filters=[(i_manufact_id = 350)]
-               └─ ShuffleExchangeExec: Broadcast
-                  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
+            └─ ProjectExec
+               └─ FilterExec
+                  └─ WindowExec: [AVG(ws_ext_discount_amt) FILTER (WHERE (ws_item_sk IS NOT NULL)) OVER (PARTITION BY ws_item_sk, __subquery_0) AS __subquery_1]
+                     └─ ShuffleExchangeExec: Hash([ws_item_sk, __subquery_0], 16)
+                        └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+                           ├─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], pruned_cols=(3+1), build=right
+                           │  ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
+                           │  └─ ShuffleExchangeExec: Broadcast
+                           │     └─ ProjectExec
+                           │        └─ FilterExec
+                           │           └─ WindowExec: [ROW_NUMBER() OVER () AS __subquery_0]
+                           │              └─ ShuffleExchangeExec: Single
+                           │                 └─ MorselScanExec: item projection=[i_item_sk, i_manufact_id], filters=[(i_manufact_id = 350)]
+                           └─ ShuffleExchangeExec: Broadcast
+                              └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
 
 == DS93
 SELECT ss_customer_sk,

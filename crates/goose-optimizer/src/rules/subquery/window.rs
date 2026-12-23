@@ -347,10 +347,17 @@ impl Rewrite {
         };
         let os = outer.schema();
         let normalize = |expr: &Expr| map_columns(expr, |c| Some(col_ref(bound_column(c, &os)?)));
+        // This rule runs before ConstantFolding. A literal cast is fallible until it folds; one
+        // that cannot be evaluated stays in place, fails `total` and keeps its error.
+        let fold = |expr: Expr| {
+            super::super::constant_folding::fold_expr(expr, &os)
+                .ok()
+                .map(|folded| folded.data)
+        };
         let outer_predicates = outer_bag
             .predicates
             .iter()
-            .map(normalize)
+            .map(|p| fold(normalize(p)?))
             .collect::<Option<Vec<_>>>()?;
         if !outer_predicates.iter().all(|e| total(e, &os)) {
             return None;
@@ -378,7 +385,7 @@ impl Rewrite {
                 }
                 partition.push(key);
             } else {
-                let p = remap(p)?;
+                let p = fold(remap(p)?)?;
                 if !total(&p, &os) {
                     return None;
                 }
@@ -407,7 +414,7 @@ impl Rewrite {
             return None;
         }
         if let Some(f) = filter {
-            let f = remap(f)?;
+            let f = fold(remap(f)?)?;
             if !total(&f, &os) {
                 return None;
             }

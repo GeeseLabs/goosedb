@@ -45,5 +45,6 @@ mod unit {
     mod subquery_dependent;
     mod subquery_domain;
     mod subquery_lift;
+    mod subquery_window;
     mod window_topn;
 }

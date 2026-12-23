@@ -41,6 +41,8 @@ const MIN_INDEPENDENT_KEY_SPREAD: f64 = 0.5;
 struct KeyFilter {
     slot: usize,
     keys: f64,
+    /// Build rows holding those keys, duplicates included.
+    rows: f64,
 }
 
 /// Bytes the plan's scans are expected to read. Never exceeds the sum of
@@ -168,7 +170,11 @@ impl ScanWork<'_> {
         for &(probe_key, build_key) in &on {
             if let Some(slot) = column_slot(probe_key, &probe_schema) {
                 let keys = self.distinct_keys(build, build_key, build_rows);
-                below.push(KeyFilter { slot, keys });
+                below.push(KeyFilter {
+                    slot,
+                    keys,
+                    rows: build_rows,
+                });
             }
         }
         let read_before_match = match on.as_slice() {
@@ -199,10 +205,17 @@ impl ScanWork<'_> {
 
     /// Upper bound on the expected share of storage units that hold at least one build key: the
     /// units one key hits, summed over the keys. It covers keys spread over the whole domain, so
-    /// a contiguous key range reads less. A longer key list degrades to its range at run time,
-    /// which may exclude nothing.
+    /// a contiguous key range reads less. A build whose key list exceeds the runtime filter's
+    /// metadata budget degrades to its range at run time, which may exclude nothing.
     fn surviving_fraction(&self, spec: &TableScanSpec, filter: KeyFilter) -> Option<f64> {
-        if BloomFilter::sparse_key_bytes(filter.keys.ceil() as usize) == 0 {
+        if !filter.rows.is_finite() || !filter.keys.is_finite() {
+            return None;
+        }
+        let (rows, keys) = (
+            filter.rows.max(filter.keys).ceil() as usize,
+            filter.keys.ceil() as usize,
+        );
+        if BloomFilter::metadata_key_bytes(rows, keys) == 0 {
             return None;
         }
         let index = match &spec.projection {
