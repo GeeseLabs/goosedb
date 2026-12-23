@@ -1,0 +1,82 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Project: [scalar(Filter: (n > outer[1].v)
+└─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS n]]
+   └─ Filter: (k = outer[1].k)
+      └─ TableScan: b projection=[*]) AS n]
+│ facts: fallible
+└─ TableScan: o projection=[*]
+
+== Optimization Passes ==
+[main iter 0] SubqueryDecorrelation (APPLIED) [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: o projection=[*]
+└─ Body:
+   └─ Project: [__subquery_4 AS n]
+      │ facts: fallible
+      └─ Join (Single): on=[], filter=((v IS NOT DISTINCT FROM __subquery_5) AND (k IS NOT DISTINCT FROM __subquery_6))
+         │ facts: fallible
+         ├─ CteRef 1
+         └─ Project: [n AS __subquery_4, __subquery_0 AS __subquery_5, __subquery_1 AS __subquery_6]
+            │ facts: fallible, not_null=[__subquery_4]
+            └─ Filter: (n > __subquery_0)
+               │ facts: fallible, not_null=[n]
+               └─ Project: [COALESCE(n, 0) AS n, __subquery_2 AS __subquery_0, __subquery_3 AS __subquery_1]
+                  │ facts: fallible, not_null=[n]
+                  └─ Join (Left): on=[], filter=((__subquery_0 IS NOT DISTINCT FROM __subquery_2) AND (__subquery_1 IS NOT DISTINCT FROM __subquery_3))
+                     │ facts: fallible
+                     ├─ Project: [__subquery_0 AS __subquery_2, __subquery_1 AS __subquery_3]
+                     │  │ facts: unique=[(__subquery_2, __subquery_3)]
+                     │  └─ Aggregate: groupBy=[[__subquery_0, __subquery_1]], aggr=[[]]
+                     │     │ facts: unique=[(__subquery_0, __subquery_1)]
+                     │     └─ Project: [v AS __subquery_0, k AS __subquery_1]
+                     │        └─ CteRef 1
+                     └─ Aggregate: groupBy=[[__subquery_0, __subquery_1]], aggr=[[COUNT(*) AS n]]
+                        │ facts: unique=[(__subquery_0, __subquery_1)], not_null=[__subquery_1, n]
+                        └─ Filter: (k = __subquery_1)
+                           │ facts: not_null=[k, __subquery_1], equiv=[[k, __subquery_1]]
+                           └─ Join (Cross): on=[]
+                              ├─ TableScan: b projection=[*]
+                              └─ Aggregate: groupBy=[[__subquery_0, __subquery_1]], aggr=[[]]
+                                 │ facts: unique=[(__subquery_0, __subquery_1)]
+                                 └─ Project: [v AS __subquery_0, k AS __subquery_1]
+                                    └─ CteRef 1
+
+== Final Logical Plan == [verify: ok]
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: o projection=[*]
+└─ Body:
+   └─ Project: [__subquery_4 AS n]
+      │ facts: fallible
+      └─ Join (Single): on=[], filter=((v IS NOT DISTINCT FROM __subquery_5) AND (k IS NOT DISTINCT FROM __subquery_6))
+         │ facts: fallible
+         ├─ CteRef 1
+         └─ Project: [n AS __subquery_4, __subquery_0 AS __subquery_5, __subquery_1 AS __subquery_6]
+            │ facts: fallible, not_null=[__subquery_4]
+            └─ Filter: (n > __subquery_0)
+               │ facts: fallible, not_null=[n]
+               └─ Project: [COALESCE(n, 0) AS n, __subquery_2 AS __subquery_0, __subquery_3 AS __subquery_1]
+                  │ facts: fallible, not_null=[n]
+                  └─ Join (Left): on=[], filter=((__subquery_0 IS NOT DISTINCT FROM __subquery_2) AND (__subquery_1 IS NOT DISTINCT FROM __subquery_3))
+                     │ facts: fallible
+                     ├─ Project: [__subquery_0 AS __subquery_2, __subquery_1 AS __subquery_3]
+                     │  │ facts: unique=[(__subquery_2, __subquery_3)]
+                     │  └─ Aggregate: groupBy=[[__subquery_0, __subquery_1]], aggr=[[]]
+                     │     │ facts: unique=[(__subquery_0, __subquery_1)]
+                     │     └─ Project: [v AS __subquery_0, k AS __subquery_1]
+                     │        └─ CteRef 1
+                     └─ Aggregate: groupBy=[[__subquery_0, __subquery_1]], aggr=[[COUNT(*) AS n]]
+                        │ facts: unique=[(__subquery_0, __subquery_1)], not_null=[__subquery_1, n]
+                        └─ Filter: (k = __subquery_1)
+                           │ facts: not_null=[k, __subquery_1], equiv=[[k, __subquery_1]]
+                           └─ Join (Cross): on=[]
+                              ├─ TableScan: b projection=[*]
+                              └─ Aggregate: groupBy=[[__subquery_0, __subquery_1]], aggr=[[]]
+                                 │ facts: unique=[(__subquery_0, __subquery_1)]
+                                 └─ Project: [v AS __subquery_0, k AS __subquery_1]
+                                    └─ CteRef 1
