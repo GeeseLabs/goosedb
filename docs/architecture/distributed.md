@@ -62,6 +62,8 @@ By default, `goose worker` picks a free port and detects its outbound IP address
 
 **Credit fencing.** Scan credit already debited for in-flight work (`CreditJob`) is fenced before a checkpoint retry. The same happens when a `LIMIT` is satisfied and the rest of the job is cancelled.
 
+**Unresponsive workers.** While stages run, the coordinator checks every 250 ms that each worker it waits for still holds its lease in the cluster membership. A worker that lost its lease and does not answer a probe counts as lost, and its fragments are retried as above. A late reply from that worker is ignored. If `ClearJob` cannot reach a worker, the coordinator sends it again when the worker accepts its next job.
+
 **Cancellation.** `CancelJob` and `ClearJob` drain the stage handlers on each worker. The handlers are RAII objects, so draining releases their resources.
 
 ## Scan placement

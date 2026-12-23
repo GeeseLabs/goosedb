@@ -20,6 +20,7 @@ mod distributed_and_exchange;
 mod distributed_c1;
 mod distributed_c3;
 mod distributed_fix_g;
+mod dst_distributed;
 mod eager;
 mod filter_sample;
 mod generate_series_sum;

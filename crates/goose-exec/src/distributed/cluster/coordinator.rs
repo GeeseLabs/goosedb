@@ -122,12 +122,48 @@ pub struct StageMembership<'a> {
     pub discover: &'a (dyn Fn() -> Vec<(String, u64, String)> + Sync),
 }
 
+/// Undelivered `ClearJob` messages to remember. Workers that never return use them up.
+const MAX_UNCLEARED_JOBS: usize = 4096;
+
+/// Jobs that ended while a worker was unreachable. The worker keeps their partitions, and the
+/// memory of those, until it hears `ClearJob`. The coordinator repeats the message once the
+/// worker accepts another job.
+#[derive(Default)]
+struct UnclearedJobs(Mutex<std::collections::VecDeque<(String, u64)>>);
+
+impl UnclearedJobs {
+    fn record(&self, addr: &str, job_id: u64) {
+        let mut jobs = self.0.lock();
+        if jobs.len() == MAX_UNCLEARED_JOBS {
+            jobs.pop_front();
+        }
+        jobs.push_back((addr.to_owned(), job_id));
+    }
+
+    fn clear(&self, addr: &str) {
+        let mut due = Vec::new();
+        self.0.lock().retain(|(worker, job_id)| {
+            let keep = worker != addr;
+            if !keep {
+                due.push(*job_id);
+            }
+            keep
+        });
+        for job_id in due {
+            if send_rpc_typed(addr, &WireMessage::ClearJob { job_id }).is_err() {
+                self.record(addr, job_id);
+            }
+        }
+    }
+}
+
 /// Distributed query coordinator supporting both `DistributedInProcess` and `DistributedTcp`.
 #[derive(Default)]
 pub struct Coordinator {
     #[cfg(feature = "test-utils")]
     observed_pools: Option<std::sync::mpsc::Sender<Arc<crate::MemoryPool>>>,
     worker_activity: Option<Arc<dyn super::WorkerActivityObserver>>,
+    uncleared: Arc<UnclearedJobs>,
     pub(super) advertise_host: Option<String>,
     pub(super) auth: Mutex<Option<RpcAuthToken>>,
     pub(super) credit_servers: Mutex<HashMap<String, Arc<super::scan_credit::CreditServer>>>,
@@ -150,6 +186,7 @@ struct PagedTcpJobGuard {
     workers: Vec<String>,
     auth: Option<RpcAuthToken>,
     worker_activity: Option<Arc<dyn super::WorkerActivityObserver>>,
+    uncleared: Arc<UnclearedJobs>,
     _credit_server: Option<super::scan_credit::CreditJob>,
     _shuffle_cleanup: ShuffleJobCleanupGuard,
 }
@@ -163,7 +200,11 @@ impl Drop for PagedTcpJobGuard {
                 job_id: self.job_id,
             },
             self.worker_activity.as_deref(),
-            |_, _| {},
+            |addr, cleared, _| {
+                if !cleared {
+                    self.uncleared.record(addr, self.job_id);
+                }
+            },
         );
     }
 }
@@ -299,6 +340,7 @@ fn overlap_producer_panicked() -> DistributedError {
 struct OverlapStageGuard<'a> {
     job_id: u64,
     workers: &'a [String],
+    roster: &'a super::stage_recovery::StageRoster<'a>,
     finished: bool,
 }
 
@@ -310,6 +352,7 @@ impl OverlapStageGuard<'_> {
         let mut guard = OverlapStageGuard {
             job_id: env.job_id,
             workers: env.worker_addrs,
+            roster: env.roster,
             finished: false,
         };
         let result = f().map_err(|error| env.stages.record_failure(error));
@@ -327,6 +370,7 @@ impl Drop for OverlapStageGuard<'_> {
                     job_id: self.job_id,
                 },
             );
+            self.roster.abandon_stages();
         }
     }
 }
@@ -627,38 +671,58 @@ pub fn filter_summary_budget(config: &ExecutionConfig) -> usize {
         / 4
 }
 
-/// Runs `run` while forwarding cooperative cancellation to `CancelJob` RPCs on opened workers.
-fn run_with_cancel_watcher<T>(
+/// How often a coordinator checks the leases of the workers it waits for.
+const LEASE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Runs `run` while forwarding cooperative cancellation to `CancelJob` RPCs on opened workers
+/// and giving up on workers whose lease in `membership` expires.
+fn run_with_watchers<T>(
     job_id: u64,
     cancel: Option<&AtomicBool>,
+    membership: Option<StageMembership<'_>>,
     stages: &StageExchanges<'_>,
     roster: &super::stage_recovery::StageRoster<'_>,
     run: impl FnOnce() -> Result<T, DistributedError>,
 ) -> Result<T, DistributedError> {
-    let Some(cancel_flag) = cancel else {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    if cancel.is_none() && membership.is_none() {
         return run();
-    };
-    let is_cancelled = || cancel_flag.load(Ordering::Acquire);
+    }
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
     std::thread::scope(|scope| {
         let (done, finished) = std::sync::mpsc::channel::<()>();
         // OpenJob has completed. A cancellation cannot arrive before
         // the workers have installed their per-job flags.
-        spawn_rpc(scope, move || {
-            loop {
-                if is_cancelled() {
-                    stages.record_failure(DistributedError::cancelled("Job cancelled"));
-                    broadcast_job_control(&roster.opened(), &WireMessage::CancelJob { job_id });
-                    break;
+        if cancel.is_some() {
+            spawn_rpc(scope, move || {
+                loop {
+                    if is_cancelled() {
+                        stages.record_failure(DistributedError::cancelled("Job cancelled"));
+                        broadcast_job_control(&roster.opened(), &WireMessage::CancelJob { job_id });
+                        // Every reachable worker has stopped. The others may never reply.
+                        roster.abandon_stages();
+                        break;
+                    }
+                    if finished.recv_timeout(std::time::Duration::from_millis(10))
+                        != Err(RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
                 }
-                if finished.recv_timeout(std::time::Duration::from_millis(10))
-                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                {
-                    break;
+            });
+        }
+        let (done_leases, finished) = std::sync::mpsc::channel::<()>();
+        if let Some(membership) = membership {
+            spawn_rpc(scope, move || {
+                while finished.recv_timeout(LEASE_POLL) == Err(RecvTimeoutError::Timeout) {
+                    roster.expire_stages(membership);
                 }
-            }
-        });
+            });
+        }
         let result = run();
-        drop(done);
+        roster.abandon_stages();
+        drop((done, done_leases));
         result.map_err(|e| {
             if is_cancelled() {
                 DistributedError::cancelled("Job cancelled")
@@ -827,7 +891,10 @@ impl Coordinator {
             )
             .map_err(|e| (*e).clone())?
             {
-                WireMessage::Ack => Ok(()),
+                WireMessage::Ack => {
+                    self.uncleared.clear(addr);
+                    Ok(())
+                }
                 _ => Err(DistributedError::transport("Unexpected OpenJob response")),
             },
         );
@@ -839,6 +906,7 @@ impl Coordinator {
             workers: Vec::new(),
             auth: auth_snapshot.clone(),
             worker_activity: self.worker_activity.clone(),
+            uncleared: self.uncleared.clone(),
             _credit_server: credit_server,
             _shuffle_cleanup: shuffle_cleanup,
         };
@@ -875,7 +943,7 @@ impl Coordinator {
                 shuffle_store: guard._shuffle_cleanup.store.as_ref(),
                 memory_limit_bytes: paged_cfg.memory_limit_bytes.map(|n| n as u64),
             };
-            run_with_cancel_watcher(job_id, cancel.as_deref(), &stages, &roster, || {
+            run_with_watchers(job_id, cancel.as_deref(), None, &stages, &roster, || {
                 start?;
                 let root = super::stage_dag::StageDag::resolve_tcp(
                     plan,
@@ -1234,7 +1302,10 @@ impl Coordinator {
                     )
                     .map_err(|e| (*e).clone())?
                     {
-                        WireMessage::Ack => Ok(()),
+                        WireMessage::Ack => {
+                            self.uncleared.clear(addr);
+                            Ok(())
+                        }
                         _ => Err(DistributedError::transport("Unexpected OpenJob response")),
                     },
                 );
@@ -1373,7 +1444,8 @@ impl Coordinator {
                         result
                     })
                 };
-                let res = run_with_cancel_watcher(job_id, cancel.as_deref(), &stages, &roster, run);
+                let res =
+                    run_with_watchers(job_id, cancel.as_deref(), membership, &stages, &roster, run);
                 if let Some(sampler) = &mut flow_sampler {
                     sampler.finish();
                 }
@@ -1390,7 +1462,10 @@ impl Coordinator {
                     &roster.opened(),
                     &WireMessage::ClearJob { job_id },
                     self.worker_activity.as_deref(),
-                    |addr, edges| {
+                    |addr, cleared, edges| {
+                        if !cleared {
+                            self.uncleared.record(addr, job_id);
+                        }
                         if collect_shuffle {
                             match edges {
                                 Some(edges) => {
@@ -2105,6 +2180,7 @@ impl Coordinator {
                     env.worker_addrs,
                     &WireMessage::CancelJob { job_id: env.job_id },
                 );
+                env.roster.abandon_stages();
             }
             let prod_res = h_prod
                 .join()
@@ -2814,7 +2890,7 @@ impl Coordinator {
             } else {
                 (
                     addr.to_owned(),
-                    send_tracked_stage(env, addr, &msg, attempt_id, false)?,
+                    env.roster.send_stage(env, addr, &msg, attempt_id, false)?,
                 )
             };
 

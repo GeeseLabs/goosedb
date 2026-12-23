@@ -90,7 +90,6 @@ use crate::iceberg::writer::allocate_snapshot_id;
 use crate::iceberg::writer::compute_partition_summaries;
 use crate::iceberg::writer::current_timestamp_ms;
 use crate::iceberg::writer::load_existing_metadata_version;
-use crate::iceberg::writer::publish::is_definite_publish_rejection;
 use crate::iceberg::writer::serialize_iceberg_metadata_json;
 use crate::iceberg::writer::write_metadata_and_hint;
 use crate::iceberg::writer::write_remote_metadata_and_hint;
@@ -1198,8 +1197,9 @@ impl<'a> ManifestWriteGuard<'a> {
                 let len = bytes.len() as i64;
                 let st = Arc::clone(store);
                 let uri = manifest_uri.clone();
-                crate::run_io(async move { st.write_all(&uri, bytes).await })?;
+                // A failed upload may still have stored the object.
                 artifacts.push(manifest_uri.clone());
+                crate::run_io(async move { st.write_all(&uri, bytes).await })?;
                 len
             }
         };
@@ -1243,8 +1243,8 @@ impl<'a> ManifestWriteGuard<'a> {
                 )?;
                 let st = Arc::clone(store);
                 let uri = ml_uri.clone();
-                crate::run_io(async move { st.write_all(&uri, ml_bytes).await })?;
                 artifacts.push(ml_uri.clone());
+                crate::run_io(async move { st.write_all(&uri, ml_bytes).await })?;
             }
         }
         Ok(ml_uri)
@@ -1300,15 +1300,12 @@ impl<'a> ManifestWriteGuard<'a> {
                         artifacts.keys.clear();
                         Ok(Attempt::Done(()))
                     }
-                    Err(err) if err.code == goose_ir::ErrorCode::CasConflict => {
-                        if rebase {
-                            Ok(Attempt::Overtaken(err))
-                        } else {
-                            Err(err)
-                        }
+                    Err(err) if rebase && err.code == goose_ir::ErrorCode::CasConflict => {
+                        Ok(Attempt::Overtaken(err))
                     }
-                    // The catalog answered that it applied nothing, so the guard may clean up.
-                    Err(err) if rebase && is_definite_publish_rejection(err.code) => Err(err),
+                    // Every other error means that the catalog applied nothing or was never
+                    // asked, so the guard may clean up.
+                    Err(err) if err.code != goose_ir::ErrorCode::CommitUnknown => Err(err),
                     Err(err) => {
                         crate::IoGlobalContext::current()
                             .retain_uncertain_uploads(artifacts.keys.iter().map(String::as_str));

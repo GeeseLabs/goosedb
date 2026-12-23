@@ -1891,6 +1891,7 @@ impl StageDag {
                     &env.roster.opened(),
                     &WireMessage::CancelJob { job_id: env.job_id },
                 );
+                env.roster.abandon_stages();
             },
         )?;
         let scan_blooms = inputs.prepare(&mut root, &outputs, &inline, env.stages.catalog);

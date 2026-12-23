@@ -738,8 +738,9 @@ fn ingest_compacted_output(
                 let data_uri = child_uri(ctx.base_uri, &data_rel);
                 let st = Arc::clone(store);
                 let uri = data_uri.clone();
-                crate::run_io(async move { st.write_all(&uri, bytes).await })?;
+                // A failed upload may still have stored the object.
                 guard.track_remote_uri(data_uri.clone());
+                crate::run_io(async move { st.write_all(&uri, bytes).await })?;
                 (data_uri, footer_stats, file_len)
             }
         }

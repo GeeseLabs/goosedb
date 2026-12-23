@@ -240,7 +240,8 @@ impl MockRestCatalog {
         }
     }
 
-    fn reply(&self, method: &str, path: &str, head: &str, body: &Value) -> Reply {
+    /// Status and body for one request. `head` holds the request line and headers.
+    pub fn reply(&self, method: &str, path: &str, head: &str, body: &Value) -> (u16, Value) {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let mut route = path.trim_start_matches("/v1/");
         if let Some((prefix, section)) = self.prefix() {

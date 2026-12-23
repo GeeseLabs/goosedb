@@ -156,14 +156,14 @@ pub trait WorkerActivityObserver: Send + Sync {
 }
 
 fn broadcast_job_control(addrs: &[String], msg: &WireMessage) -> bool {
-    broadcast_job_control_observed(addrs, msg, None, |_, _| {})
+    broadcast_job_control_observed(addrs, msg, None, |_, _, _| {})
 }
 
 fn broadcast_job_control_observed(
     addrs: &[String],
     msg: &WireMessage,
     observer: Option<&dyn WorkerActivityObserver>,
-    collect: impl Fn(&str, Option<&crate::metrics::shuffle::ShuffleProfile>) + Sync,
+    collect: impl Fn(&str, bool, Option<&crate::metrics::shuffle::ShuffleProfile>) + Sync,
 ) -> bool {
     let collect = &collect;
     let all_acked = AtomicBool::new(true);
@@ -199,7 +199,7 @@ fn broadcast_job_control_observed(
                 } else if !matches!(reply, Ok(WireMessage::Ack)) {
                     all_acked_ref.store(false, Ordering::Relaxed);
                 }
-                collect(addr, edges);
+                collect(addr, reply.is_ok(), edges);
             });
         }
     });

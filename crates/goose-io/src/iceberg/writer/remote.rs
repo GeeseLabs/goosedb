@@ -317,8 +317,9 @@ impl IcebergTableWriter {
                     let len = bytes.len() as i64;
                     let store = store.clone();
                     let uri_for_write = uri.clone();
-                    crate::run_io(async move { store.write_all(&uri_for_write, bytes).await })?;
+                    // A failed upload may still have stored the object.
                     attempt_artifacts.push(uri);
+                    crate::run_io(async move { store.write_all(&uri_for_write, bytes).await })?;
                     Ok(len)
                 },
             )?;
@@ -332,10 +333,16 @@ impl IcebergTableWriter {
                 let Err(err) = commit.publish(meta_bytes) else {
                     return Ok(result);
                 };
-                let outcome = if err.code == goose_ir::ErrorCode::CasConflict {
-                    commit.conflict_outcome(result.snapshot_id)
-                } else {
-                    ConflictOutcome::Unknown
+                let outcome = match err.code {
+                    goose_ir::ErrorCode::CasConflict => commit.conflict_outcome(result.snapshot_id),
+                    goose_ir::ErrorCode::CommitUnknown => ConflictOutcome::Unknown,
+                    // The pointer did not move, so nothing refers to the files of this attempt.
+                    _ => {
+                        attempt_artifacts.keys = attempts;
+                        retain_worker_files(worker_uris(), &mut uploads);
+                        uploaded_data_artifacts.keys = uploads;
+                        return Err(err);
+                    }
                 };
                 match outcome {
                     ConflictOutcome::Landed => return Ok(result),
@@ -500,12 +507,12 @@ fn upload_staged_files<'a>(
         let file_len = bytes.len() as i64;
         let data_rel = format!("data/commit-{upload_id}/{}", sf.relative_name);
         let data_uri = child_uri(base_uri, &data_rel);
+        artifacts.push(data_uri.clone());
         {
             let store = store.clone();
             let uri_for_write = data_uri.clone();
             crate::run_io(async move { store.write_all(&uri_for_write, bytes).await })?;
         }
-        artifacts.push(data_uri.clone());
         committed_files.push(PathBuf::from(&data_uri));
         uploaded_files.push(UploadedStagedFile {
             data_uri,

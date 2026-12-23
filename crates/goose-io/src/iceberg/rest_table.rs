@@ -536,12 +536,22 @@ impl RestCommit {
             next["table-uuid"] = json!(uuid);
         }
         self.send(&next).or_else(|error| {
-            if error.code == ErrorCode::CommitUnknown
-                && let Some(landed) = self.landed(&next)
-            {
-                return Ok(landed);
+            // A conflict does not prove that nothing was applied. When a proxy repeats a request
+            // whose response it lost, the repetition conflicts with its own first copy.
+            let conflict = error.code == ErrorCode::CasConflict;
+            if !conflict && error.code != ErrorCode::CommitUnknown {
+                return Err(error);
             }
-            Err(error)
+            match self.landed(&next) {
+                Ok(Some(landed)) => Ok(landed),
+                Err(unverified) if conflict => {
+                    Err(unverified.raise(IoError::commit_unknown(format!(
+                        "Iceberg REST commit outcome unknown after a conflict: {}",
+                        error.message
+                    ))))
+                }
+                _ => Err(error),
+            }
         })
     }
 
@@ -600,19 +610,21 @@ impl RestCommit {
             .map(|committed| committed.metadata_location)
     }
 
-    /// The current metadata file, if the catalog holds the snapshot of a commit whose response
-    /// was lost.
-    fn landed(&self, next: &Value) -> Option<String> {
-        let id = next["current-snapshot-id"].as_i64()?;
+    /// The current metadata file, if the catalog holds the snapshot of a commit that did not
+    /// report success.
+    fn landed(&self, next: &Value) -> exn::Result<Option<String>, IoError> {
+        let Some(id) = next["current-snapshot-id"].as_i64() else {
+            return Ok(None);
+        };
         let holds = |loaded: &LoadedRestTable| {
             let snapshots = &loaded.metadata.snapshots;
             snapshots.iter().any(|snapshot| snapshot.snapshot_id == id)
         };
         if self.previous.as_ref().is_some_and(holds) {
-            return None;
+            return Ok(None);
         }
-        let latest = self.table.load().ok()??;
-        holds(&latest).then_some(latest.metadata_location)
+        let latest = self.table.load()?.filter(holds);
+        Ok(latest.map(|latest| latest.metadata_location))
     }
 }
 
