@@ -17,8 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use goose_dataframe::SessionContext;
 use goose_exec::config::ExecutionConfig;
 use goose_exec::engine::ExecutionContext;
+use goose_exec::engine::execute_physical_plan;
 use goose_exec::engine::execute_physical_plan_stream;
 use goose_exec::memory_pool::MemoryPool;
 use goose_exec::memory_pool::MemoryReservation;
@@ -38,6 +40,10 @@ use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_ir::count_star;
 use goose_ir::runtime::SimClock;
+use goose_test_utils::ResultPolicy;
+use goose_test_utils::comparison::assert_batches_match;
+use goose_test_utils::fixtures::row_batch;
+use goose_vector::ContainerMemory;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 use goose_vector::StringViewBuilder;
@@ -563,4 +569,49 @@ fn tiny_container_high_core_hash_agg_caps_partitions_within_spill_workspace() {
     assert!(runtime.bytes_spilled() > 0);
     assert!(pool.peak_bytes() <= LIMIT);
     assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn cascading_rollup_reclaims_groups_during_spill_replay() {
+    let _host = GlobalContext::isolated().build().enter();
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(3584);
+    let mut ctx = SessionContext::with_config(cfg.clone());
+    let schema = Schema::new(vec![Field::new("i", DataType::Int64, false)]);
+    let batch = row_batch(&schema, &[(0..100_000).map(ScalarValue::Int64).collect()]);
+    ctx.register_memory("t", schema, vec![batch]);
+
+    // The first two keys stay distinct across the input, so dropping c still
+    // builds a large table while replaying the finest level from disk.
+    let sql = "SELECT a, b, c, SUM(x) AS sales
+               FROM (SELECT i % 32 AS a, i % 65521 AS b, i % 7 AS c, i % 97 AS x FROM t) s
+               GROUP BY ROLLUP(a, b, c) ORDER BY sales DESC, a, b, c LIMIT 100";
+    let logical = ctx.query_logical_plan(sql).unwrap();
+    let plan = ctx.physical_query_plan(&logical).unwrap();
+    let local = ExecutionContext::local(&cfg, ctx.catalog());
+    let (expected, _) = execute_physical_plan(&plan, &local).unwrap();
+
+    // With these batch and cgroup sizes a ~39 KiB frame has only ~5 KiB of
+    // headroom until the driver spills its groups. Keep spill files off tmpfs.
+    let _tight = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(6320 << 10))
+        .process_rss_probe(Arc::new(|| Some(1 << 20)))
+        .build()
+        .enter();
+    let budget = ContainerMemory::current().unwrap();
+    let pool = MemoryPool::new(budget.limit());
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let runtime = Arc::new(DiskSpillRuntime::new(dir.path()));
+    let bounded = ExecutionContext::local(&cfg, ctx.catalog())
+        .with_memory_pool(pool.clone())
+        .with_spill_runtime(runtime.clone());
+    let (actual, profile) = execute_physical_plan(&plan, &bounded).unwrap();
+    assert!(profile.format_tree().contains("CascadingRollupExec"));
+    assert!(runtime.bytes_spilled() > 0);
+    assert_batches_match(&expected, &actual, &ResultPolicy::ordered().bitwise());
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert_eq!(budget.data_active(), 0);
+    assert_eq!(budget.spill_workspace().writer_bytes(), 0);
+    assert_eq!(budget.spill_workspace().active_scratch_bytes(), 0);
 }

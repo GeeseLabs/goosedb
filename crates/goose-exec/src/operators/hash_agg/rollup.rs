@@ -18,12 +18,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use goose_ir::ErrorCode;
 use goose_ir::Field;
 use goose_ir::hash::TableSet;
 
 use super::*;
 use crate::config::ExecutionConfig;
+use crate::engine::grouping::sink::AggregateSink;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -106,77 +106,18 @@ impl RollupCancel<'_> {
     }
 }
 
-/// Flushes the driver's groups to the radix spill files and starts an empty table.
-fn spill_rollup_state(
-    agg: &HashAggExec,
-    state: &mut DriverAggState,
-    charge: &mut MemoryReservation,
-    spill: &spill::AggSpillCoordinator,
-) -> exn::Result<(), ExecError> {
-    let full = std::mem::replace(state, agg.new_driver_state());
-    spill.spill_driver_state(full, charge, None)?;
-    charge.clear();
-    Ok(())
-}
-
-/// A denied batch leaves the accumulators intact, so it is replayed after the
-/// driver spills its groups, or split when an empty table still cannot admit it.
-fn ingest_or_spill(
-    agg: &HashAggExec,
-    state: &mut DriverAggState,
-    batch: &RowVector,
-    charge: &mut MemoryReservation,
-    spill: Option<&spill::AggSpillCoordinator>,
-    record_input: bool,
-) -> exn::Result<(), ExecError> {
-    if let Ingest::Denied(error) =
-        agg.try_ingest_batch(state, batch, true, record_input, true, Some(&mut *charge))?
-    {
-        let Some(spill) = spill else {
-            return Err(error);
-        };
-        if state.has_groups() {
-            spill_rollup_state(agg, state, charge, spill)?;
-            return ingest_or_spill(agg, state, batch, charge, Some(spill), false);
-        }
-        if batch.num_rows <= 1 {
-            return Err(error);
-        }
-        let mid = batch.num_rows / 2;
-        ingest_or_spill(agg, state, &batch.slice(0, mid), charge, Some(spill), false)?;
-        let rest = batch.slice(mid, batch.num_rows - mid);
-        return ingest_or_spill(agg, state, &rest, charge, Some(spill), false);
-    }
-    match state.charge_to(charge) {
-        Err(error)
-            if error.code == ErrorCode::MemoryLimitExceeded
-                && spill.is_some()
-                && state.has_groups() =>
-        {
-            spill_rollup_state(agg, state, charge, spill.expect("checked above"))
-        }
-        result => result,
-    }
-}
-
 /// Each driver claims batches from the shared input, so at most one input batch per
 /// driver is resident next to its table and every claimed batch is released after use.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "A rollup driver shares its level layout, spill files, budget and cancellation"
-)]
 pub fn ingest_rollup_driver(
-    agg: &HashAggExec,
+    sink: &mut AggregateSink,
     partial_schema: &Arc<Schema>,
     indices: &[usize],
     input: &BatchStream,
-    spill: Option<&spill::AggSpillCoordinator>,
     pool: Option<&Arc<MemoryPool>>,
     cancel: RollupCancel<'_>,
     rows: &AtomicUsize,
-) -> exn::Result<(DriverAggState, MemoryReservation), ExecError> {
-    let mut state = agg.new_driver_state();
-    let mut charge = MemoryReservation::new(pool.cloned(), "CascadingRollupState");
+) -> exn::Result<(), ExecError> {
+    // Claim the frame outside the sink lock so replay can evict this driver's groups.
     let check = || cancel.check();
     while let Some((b, input_charge)) =
         input.next_charged_batch_checking(pool.cloned(), "CascadingRollupInput", &check)?
@@ -190,11 +131,10 @@ pub fn ingest_rollup_driver(
         .map_err(ExecError::from_vector)?;
         projected.selection = b.selection.clone();
         drop(b);
-        ingest_or_spill(agg, &mut state, &projected, &mut charge, spill, true)?;
+        sink.ingest(&projected, None)?;
         drop(input_charge);
     }
-    state.finish_ingest(&mut charge)?;
-    Ok((state, charge))
+    Ok(())
 }
 
 /// Input already grouped on the finest keys is that level's partial state. Project it
@@ -276,29 +216,36 @@ fn aggregate_level(
     let spill = spill_runtime
         .filter(|_| agg.memory_limit().is_some() && agg.can_spill())
         .map(|runtime| {
-            spill::AggSpillCoordinator::new(
+            Arc::new(spill::AggSpillCoordinator::new(
                 Arc::clone(&combine),
                 runtime.clone(),
                 batch_size,
                 pool.map(Arc::as_ref),
                 count,
-            )
+            ))
         });
     let rows = AtomicUsize::new(0);
-    let states = run_partition_merge_tasks((0..count).collect(), count, |_| {
-        Ok(vec![ingest_rollup_driver(
-            &agg,
+    let agg = Arc::new(agg);
+    let sinks = run_partition_merge_tasks((0..count).collect(), count, |_| {
+        let mut sink = AggregateSink::new(agg.clone(), spill.clone(), pool.cloned());
+        ingest_rollup_driver(
+            &mut sink,
             partial_schema,
             indices,
             &input,
-            spill.as_ref(),
             pool,
             cancel,
             &rows,
-        )?])
+        )?;
+        Ok(vec![sink])
     })?;
     drop(input);
     cancel.check()?;
+    // Keep every driver registered until the last claimed frame has been read.
+    let states = sinks
+        .into_iter()
+        .map(AggregateSink::finish)
+        .collect::<exn::Result<Vec<_>, _>>()?;
     let partials = if let Some(coord) = &spill {
         coord.finalize(
             states,
