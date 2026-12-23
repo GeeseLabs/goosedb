@@ -12,7 +12,7 @@ cargo build --locked --release -p goose-cli
 ./target/release/goose sql "SELECT COUNT(*) FROM read_parquet('./nums.parquet')"
 ./target/release/goose sql "CREATE TABLE nums_ice USING ICEBERG LOCATION './nums_ice' AS SELECT * FROM './nums.parquet'"
 
-# Declare secrets and lazy mounts via a Goosefile (-w / --workspace)
+# Declare credentials ([auth.*]) and catalogs ([catalogs.*]) via a Goosefile (-w / --workspace)
 ./target/release/goose sql -w Goosefile "SHOW DATABASES"
 ./target/release/goose sql --no-workspace ./data "SHOW TABLES"
 
@@ -25,7 +25,7 @@ cargo build --locked --release -p goose-cli
 
 `goose serve` exposes the HTTP API (`/api/v1/*`), embedded web console (`/`), health probes (`/healthz`, `/readyz`), and Prometheus `/metrics`.
 
-Coordinators hold no shared peer election state and can scale active-active behind an HTTP load balancer; for async `/api/v1/jobs/{id}` polling, `/results` fetching, and cancellation (including remote `goose --connect` job runs), enable sticky session affinity (or route on `X-Goose-Coordinator-Id`) so follow-up requests return to the coordinator that accepted the job. Declare shared operator secrets, lazy catalog mounts (`.goose`, directory, Iceberg REST, or `sample`), and defaults with an optional `[CATALOG]` plus `-w` / `--workspace <FILE>` (`GOOSE_WORKSPACE` or `[server].workspace` in TOML). Send `SIGHUP` to reload the `Goosefile` atomically without dropping active queries.
+Coordinators hold no shared peer election state and can scale active-active behind an HTTP load balancer; for async `/api/v1/jobs/{id}` polling, `/results` fetching, and cancellation (including remote `goose --connect` job runs), enable sticky session affinity (or route on `X-Goose-Coordinator-Id`) so follow-up requests return to the coordinator that accepted the job. Declare shared operator credentials (`[auth.*]`), lazy catalogs (`[catalogs.*]` for `.goose`, directory, Iceberg, Iceberg REST, or `sample`), and defaults with an optional `[CATALOG]` plus `-w` / `--workspace <FILE>` (`GOOSE_WORKSPACE` or `[server].workspace` in TOML). Send `SIGHUP` to reload the `Goosefile` atomically without dropping active queries.
 
 By default goose performs no local filesystem writes (`readOnlyRootFilesystem: true` compatible) and keeps all coordinator job state strictly in memory. Pass `--scratch-dir <DIR>` (`GOOSE_SCRATCH_DIR`) to enable disposable `<DIR>/cache`, `<DIR>/spill`, and `<DIR>/results` (stale result spills are purged automatically on startup). Capacity flags accept `64MiB`, `1GiB`, `256KB`, or raw byte counts. Server configuration resolves strictly in `CLI > GOOSE_* > --config TOML > defaults` order and rejects unknown TOML keys.
 
@@ -54,23 +54,25 @@ goose --connect http://127.0.0.1:8080 --token-file /etc/goose-auth/token -c "SHO
 
 ## Docker & Kubernetes
 
-For a 1-coordinator + 2-worker local cluster with the embedded Web Console (`http://127.0.0.1:8080`, default dev token `goose-dev-token`), run Docker Compose:
+For a 1-coordinator + 2-worker local cluster with the embedded Web Console (`http://127.0.0.1:8080`, default dev token `goose-dev-token`), run Docker Compose with the published GHCR image (pin `GOOSE_VERSION` to a release tag, or layer `deploy/compose.local.yaml` to build from your local checkout):
 
 ```sh
-docker compose -f deploy/compose.yaml up --build
+# Pull published GHCR images (use GOOSE_VERSION=v1.0.0-rc1 for a prerelease)
+docker compose -f deploy/compose.yaml up -d
+
+# Or build from local source
+docker compose -f deploy/compose.yaml -f deploy/compose.local.yaml up --build
 ```
 
-The Kubernetes manifests deploy a fixed static worker pool (`replicas: 2` in `deploy/k8s/worker.yaml`). Adjust `replicas` (or run `kubectl scale deployment/goose-worker --replicas=<N>`) to resize the static pool. Follow the [rollout commands](../../docs/guide/cluster/operations-runbook.md) when upgrading. Both deployments need access to the built image.
+The Kubernetes manifests reference `ghcr.io/geeselabs/goosedb:v1.0.0` (replace the tag with the exact release you are deploying, such as `v1.0.0-rc1` or `v1.0.0`, on both `coordinator.yaml` and `worker.yaml`) and deploy a fixed static worker pool (`replicas: 2` in `deploy/k8s/worker.yaml`). Adjust `replicas` (or run `kubectl scale deployment/goose-worker --replicas=<N>`) to resize the static pool. Follow the [rollout commands](../../docs/guide/cluster/operations-runbook.md) when upgrading.
 
 The worker checks the coordinator's `/readyz` endpoint from inside its Pod before registering. If the Service is still coming up, the startup command resolves its name again on each retry. It allows thirty retries one second apart, with a two-second timeout per request. Custom images need `/bin/sh` and `curl`, both included in the repository image.
 
-The Kubernetes manifests mount `ConfigMap/goose-workspace` (`Goosefile`) at `/etc/goose/Goosefile` passed via `--workspace /etc/goose/Goosefile`, mount `Secret/goose-auth` (`0400`) with isolated `token` and `cluster-token` keys, enforce Pod Security Standards (`restricted`: non-root UID `10001`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `RuntimeDefault` seccomp), configure `RollingUpdate` + `preStop` drains (`terminationGracePeriodSeconds: 40`), let workers inherit container cgroup CPU/memory limits automatically, and isolate worker RPC port `9001` via `networkpolicy.yaml`:
+The Kubernetes manifests mount `ConfigMap/goose-workspace` (`Goosefile`) at `/etc/goose/Goosefile` passed via `--workspace /etc/goose/Goosefile`, mount `Secret/goose-auth` (`0400`) with isolated `token` and `cluster-token` keys, enforce Pod Security Standards (`restricted`: non-root UID `10001`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `RuntimeDefault` seccomp), use `strategy: type: Recreate` on `goose-coordinator` so `--state-uri` object-store leases are never preempted by a surging pod during rollouts, configure `preStop` drains (`terminationGracePeriodSeconds: 40`), let workers inherit container cgroup CPU/memory limits automatically, and isolate worker RPC port `9001` via `networkpolicy.yaml`:
 
 ```sh
-docker build -t goose:local .
-
-# Quick local Docker run (default CMD fails closed without auth)
-docker run --rm -p 127.0.0.1:8080:8080 goose:local serve --http 0.0.0.0:8080 --dev-token
+# Quick local Docker run using the published image (default CMD fails closed without auth)
+docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/geeselabs/goosedb:v1.0.0 serve --http 0.0.0.0:8080 --dev-token
 
 # Kubernetes deployment with separated client and cluster credentials
 kubectl create secret generic goose-auth \
@@ -80,16 +82,31 @@ kubectl apply -f deploy/k8s/coordinator.yaml -f deploy/k8s/worker.yaml -f deploy
 kubectl port-forward svc/goose-coordinator 8080:8080
 ```
 
-Prometheus alerting rules (`deploy/observability/prometheus-alerts.yaml`), an importable Grafana dashboard (`deploy/observability/grafana-dashboard.json`), and Day-2 procedures live in [Operations Runbook](../../docs/guide/cluster/operations-runbook.md).
+Prometheus scraping uses authenticated bearer tokens (`metrics:read` or `cluster:admin` scope) via `deploy/k8s/servicemonitor.yaml` rather than unauthenticated pod annotations. Alerting rules (`deploy/observability/prometheus-alerts.yaml`), an importable Grafana dashboard (`deploy/observability/grafana-dashboard.json`), and Day-2 procedures live in [Operations Runbook](../../docs/guide/cluster/operations-runbook.md).
 
-- **Workspace ConfigMap**: Edit `ConfigMap/goose-workspace` (`Goosefile`) to declare shared `secret` and `mount` blocks (for example, Iceberg REST catalogs using `env(...)` or `file(...)`) and send `SIGHUP` or roll the coordinator Deployment to apply changes.
+- **Workspace ConfigMap**: Edit `ConfigMap/goose-workspace` (`Goosefile`) to declare shared `[auth.<name>]` credential entries (for example, `type = "aws_chain"`, `type = "s3"` with `.env` references, or `credential_file`) and `[catalogs.<name>]` catalog entries (for example, Iceberg, Iceberg REST, or S3/GCS directories), then send `SIGHUP` or roll the coordinator Deployment to apply changes:
+
+  ```toml
+  [auth.warehouse_s3]
+  type = "aws_chain"
+  region = "us-east-1"
+  scope = "s3://example-bucket/"
+
+  [catalogs.warehouse]
+  type = "iceberg"
+  uri = "s3://example-bucket/warehouse"
+  auth = "warehouse_s3"
+  ```
+
+- **State Lease Rollout Strategy**: `coordinator.yaml` sets `strategy.type: Recreate` so that when `--state-uri` is enabled (`--job-store-tier object-store --state-uri s3://...`), the old coordinator drains and exits before the replacement pod starts and acquires the lease (a `maxSurge: 1` `RollingUpdate` would preempt the lease and cancel in-flight jobs on the old pod). Purely in-memory stateless coordinators without `--state-uri` may switch back to `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`).
+- **Authenticated Prometheus Metrics**: `GET /metrics` requires a bearer token with `metrics:read` (or `cluster:admin`) scope, so `coordinator.yaml` omits `prometheus.io/*` pod annotations. Create `Secret/goose-metrics-auth` holding a `metrics:read`-scoped token and apply `deploy/k8s/servicemonitor.yaml` (or use the plain Prometheus `scrape_configs` snippet inside that file).
 - **Separated Auth Secrets**: `coordinator.yaml` projects both `token` and `cluster-token` from `Secret/goose-auth` into `/etc/goose-auth` (`--token-file /etc/goose-auth/token` and `--cluster-token-file /etc/goose-auth/cluster-token`). `worker.yaml` projects **only** `cluster-token` (`--cluster-token-file /etc/goose-auth/cluster-token`) so worker pods never receive client credentials. To switch client auth from a single static token to scoped `[[auth.tokens]]`, `HS256` HMAC JWT, or `RS256`/`ES256` OIDC+JWKS, pass `--config /etc/goose/server.toml` or set `GOOSE_OIDC_*` / `GOOSE_HMAC_*` environment variables on `coordinator.yaml` while keeping `--cluster-token-file` unchanged.
 - **Resource budgets**: Each pod mounts a disk-backed 8 GiB ephemeral `/scratch` volume (prefer disk-backed `emptyDir` over `Memory`-medium `tmpfs` so operator spills do not consume container RAM). On a 4 GiB memory limit, goose shares a 2,048 MiB (50%) container envelope across 4 query slots by default (512 MiB per slot, or up to 2,048 MiB when `--memory-limit` is set explicitly) alongside cgroup-derived worker shuffle inbox sizing (15% of container memory, ~614 MiB).
 - **Static Worker Pool**: Scale `Deployment/goose-worker` directly with `kubectl scale` or by editing `spec.replicas` in `deploy/k8s/worker.yaml`. The coordinator dispatches across all currently healthy registered workers without provisioning waits.
 
 ## Authentication, TLS & Session Confinement
 
-goose validates client credentials statelessly per request into a verified `Principal` (`subject`, `tenant`, `roles`, `scopes`, `quota`) using one configured mode: single-client `--token`/`--token-file`, scoped `[[auth.tokens]]` (literal `token` or 64-hex `sha256` digest, `scopes` validated against `query:read`/`query:write`/`cluster:admin`, role-derived when `scopes` is omitted and `roles` is non-empty), `HS256` HMAC JWT (`[auth].hmac_*` / `GOOSE_HMAC_*`), `RS256`/`ES256` OIDC+JWKS (`[auth].oidc_*` / `GOOSE_OIDC_*`, `tenant_claim` / `GOOSE_TENANT_CLAIM`), or ephemeral `--dev-token`:
+goose validates client credentials statelessly per request into a verified `Principal` (`subject`, `tenant`, `roles`, `scopes`, `quota`) using one configured mode: single-client `--token`/`--token-file`, scoped `[[auth.tokens]]` (literal `token` or 64-hex `sha256` digest, `scopes` validated against `query:read`/`query:write`/`metrics:read`/`cluster:admin`, role-derived when `scopes` is omitted and `roles` is non-empty), `HS256` HMAC JWT (`[auth].hmac_*` / `GOOSE_HMAC_*`), `RS256`/`ES256` OIDC+JWKS (`[auth].oidc_*` / `GOOSE_OIDC_*`, `tenant_claim` / `GOOSE_TENANT_CLAIM`), or ephemeral `--dev-token`:
 
 - **Plane separation**: Internal worker HTTP (`/api/v1/internal/worker/*`) and direct worker TCP RPCs accept only `--cluster-token-file`; client OIDC/HMAC/scoped-static/`--dev-token` credentials are rejected on worker RPCs, and cluster tokens are rejected on external routes.
 - **Compute-layer AuthZ & Quotas**: `JobRecord` binds `owner_subject` and `tenant_id`, `idempotency_key` namespaces by `(tenant_id, owner_subject, idempotency_key)`, `X-Goose-Tenant` overrides require `cluster:admin` (`403` otherwise), `PATCH /api/v1/workers/{id}` with `{"state":"draining"}` lets `cluster:admin` clients and the Web Console drain workers without touching cluster secrets, and `PrincipalQuota` clamps per-job `max_memory`, `max_timeout`, `max_scan`, and `max_concurrency` (`429 Too Many Requests`).
@@ -97,4 +114,4 @@ goose validates client credentials statelessly per request into a verified `Prin
 
 Keep `svc/goose-coordinator` private. Terminate HTTPS at an Ingress or gateway in front of port `8080`, and restrict network access to the proxy-to-coordinator path and worker-to-worker / coordinator-to-worker RPC port `9001`.
 
-For local warehouses or Parquet/Iceberg directories, mount a persistent volume at an explicit path (such as `/warehouse`) on the coordinator and any workers that scan it, and declare it via positional `<WAREHOUSE>` or `-w /etc/goose/Goosefile` (set `{ read_only = true }` on the mount and a read-only volume mount for read-only workloads). `goose serve` validates per-job `workspace` JSON under `WorkspacePosture::RemoteUntrusted`, confines runtime HTTP sessions to startup local roots (`--allow-local-paths` opens local paths only while preserving remote session SSRF and credential confinement), rejects `env(...)`/`file(...)`/`aws_chain(...)` (`400` `InvalidSql`), rejects `token_file`/`credential_path`, local mount paths, operator-secret binding, and loopback/private/CGNAT/ULA/link-local/metadata URLs (`403` `AccessDenied`), and rejects cross-request `TEMP TABLE` DDL (`400` `InvalidSql`); avoid `--allow-local-paths` in production.
+For local warehouses or Parquet/Iceberg directories, mount a persistent volume at an explicit path (such as `/warehouse`) on the coordinator and any workers that scan it, and declare it via positional `<WAREHOUSE>` or `-w /etc/goose/Goosefile` (set `read_only = true` under `[catalogs.<name>]` and a read-only volume mount for read-only workloads). `goose serve` validates per-job `workspace` JSON under `WorkspacePosture::RemoteUntrusted`, confines runtime HTTP sessions to startup local roots (`--allow-local-paths` opens local paths only while preserving remote session SSRF and credential confinement), rejects `env(...)`/`file(...)`/`aws_chain(...)` (`400` `InvalidSql`), rejects `token_file`/`credential_path`, local mount paths, operator-secret binding, and loopback/private/CGNAT/ULA/link-local/metadata URLs (`403` `AccessDenied`), and rejects cross-request `TEMP TABLE` DDL (`400` `InvalidSql`); avoid `--allow-local-paths` in production.

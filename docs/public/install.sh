@@ -16,7 +16,8 @@
 # Install the prebuilt GooseDB CLI (`goose`) from GitHub Releases.
 # Usage:
 #   curl -fsSL https://goosedb.org/install.sh | sh
-#   GOOSE_VERSION=v0.1.0 GOOSE_INSTALL_DIR=/usr/local/bin GOOSE_LIBC=musl sh install.sh
+#   GOOSE_VERSION=v1.0.0-rc1 sh install.sh
+#   GOOSE_VERSION=v1.0.0 GOOSE_INSTALL_DIR=/usr/local/bin GOOSE_LIBC=musl sh install.sh
 
 set -eu
 
@@ -100,10 +101,25 @@ detect_target() {
 resolve_version() {
     if [ -n "${GOOSE_VERSION:-}" ]; then
         case "$GOOSE_VERSION" in
-            v*) printf '%s\n' "$GOOSE_VERSION" ;;
-            *) printf 'v%s\n' "$GOOSE_VERSION" ;;
+            v*) requested="$GOOSE_VERSION" ;;
+            *) requested="v${GOOSE_VERSION}" ;;
         esac
-        return
+        case "$requested" in
+            v[0-9]*)
+                case "$requested" in
+                    *[!0-9A-Za-z._-]*)
+                        err "invalid GOOSE_VERSION='${GOOSE_VERSION}' (expected a tag such as v1.0.0 or v1.0.0-rc1)"
+                        ;;
+                    *)
+                        printf '%s\n' "$requested"
+                        return
+                        ;;
+                esac
+                ;;
+            *)
+                err "invalid GOOSE_VERSION='${GOOSE_VERSION}' (expected a tag such as v1.0.0 or v1.0.0-rc1)"
+                ;;
+        esac
     fi
 
     latest_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" \
@@ -111,7 +127,9 @@ resolve_version() {
     tag="${latest_url##*/}"
     case "$tag" in
         v[0-9]*) printf '%s\n' "$tag" ;;
-        *) err "unexpected release tag resolved from ${latest_url}" ;;
+        *)
+            err "no stable release found at ${latest_url}. To install a prerelease, set GOOSE_VERSION (for example: GOOSE_VERSION=v1.0.0-rc1)"
+            ;;
     esac
 }
 

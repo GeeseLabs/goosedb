@@ -37,6 +37,9 @@ jobs:
   # build jobs of a workflow_dispatch run too).
   version-guard:
     runs-on: ubuntu-24.04
+    outputs:
+      pep440_version: ${{ steps.check.outputs.pep440_version }}
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,15 +47,49 @@ jobs:
       # The archives are named after the tag, but the CLI, C header, wheel, and
       # console package report versions from their manifests. Refuse to build
       # when any of those disagree with the tag.
-      - name: Check the tag against the package versions
+      - id: check
+        name: Check the tag against the package versions
         if: github.ref_type == 'tag'
         shell: bash
         run: |
           python3 - "${GITHUB_REF_NAME#v}" <<'PY'
           import json
+          import os
           import re
           import sys
           import tomllib
+
+          def semver_to_pep440(version: str) -> tuple[str, bool]:
+              match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?", version)
+              if not match:
+                  raise ValueError(f"Tag {version} is not a valid semantic version (X.Y.Z[-pre]).")
+              major, minor, patch, pre = match.groups()
+              base = f"{major}.{minor}.{patch}"
+              if pre is None:
+                  return base, False
+              pre_match = re.fullmatch(
+                  r"(alpha|a|beta|b|rc|c|pre|preview|dev)\.?(\d+)",
+                  pre,
+                  re.IGNORECASE,
+              )
+              if not pre_match:
+                  raise ValueError(
+                      f"Prerelease tag {version} cannot be normalized to canonical PEP 440 "
+                      "(supported forms: -alpha.N, -beta.N, -rcN, -rc.N, -dev.N)."
+                  )
+              label, number = pre_match.groups()
+              label_map = {
+                  "alpha": "a",
+                  "a": "a",
+                  "beta": "b",
+                  "b": "b",
+                  "rc": "rc",
+                  "c": "rc",
+                  "pre": "rc",
+                  "preview": "rc",
+                  "dev": ".dev",
+              }
+              return f"{base}{label_map[label.lower()]}{int(number)}", True
 
           tag = sys.argv[1]
           base_match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?", tag)
@@ -60,19 +97,33 @@ jobs:
               print(f"Tag {tag} is not a valid semantic version (X.Y.Z[-pre]).", file=sys.stderr)
               sys.exit(1)
           major, minor, patch = base_match.groups()
+          try:
+              pep440_tag, is_prerelease = semver_to_pep440(tag)
+          except ValueError as exc:
+              print(str(exc), file=sys.stderr)
+              sys.exit(1)
 
           cargo = tomllib.load(open("Cargo.toml", "rb"))
-          sources = {
+          py_version = tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"]
+          semver_sources = {
               "Cargo.toml [workspace.package].version":
                   cargo["workspace"]["package"]["version"],
-              "python/pyproject.toml [project].version":
-                  tomllib.load(open("python/pyproject.toml", "rb"))["project"]["version"],
               "console/package.json version":
                   json.load(open("console/package.json", "r", encoding="utf-8"))["version"],
           }
           for dep_name, dep_spec in cargo["workspace"].get("dependencies", {}).items():
               if isinstance(dep_spec, dict) and dep_name.startswith("goose-") and "path" in dep_spec and "version" in dep_spec:
-                  sources[f"Cargo.toml [workspace.dependencies].{dep_name}.version"] = dep_spec["version"]
+                  semver_sources[f"Cargo.toml [workspace.dependencies].{dep_name}.version"] = dep_spec["version"]
+
+          mismatched = [
+              f"{name} is {value} (expected {tag})"
+              for name, value in semver_sources.items()
+              if value != tag
+          ]
+          if py_version != pep440_tag:
+              mismatched.append(
+                  f"python/pyproject.toml [project].version is {py_version} (expected PEP 440 {pep440_tag})"
+              )
 
           header = open("crates/goose-dataframe/include/goose.h", "r", encoding="utf-8").read()
           for macro, expected in [
@@ -84,20 +135,25 @@ jobs:
               match = re.search(rf"^#define\s+{macro}\s+(.+?)\s*$", header, re.MULTILINE)
               actual = match.group(1) if match else "<missing>"
               if actual != expected:
-                  sources[f"crates/goose-dataframe/include/goose.h {macro}"] = f"{actual} (expected {expected})"
+                  mismatched.append(
+                      f"crates/goose-dataframe/include/goose.h {macro} is {actual} (expected {expected})"
+                  )
 
-          mismatched = [
-              f"{name} is {value}"
-              for name, value in sources.items()
-              if value != tag
-          ]
           if mismatched:
               print(f"Tag {tag} does not match the package versions:", file=sys.stderr)
               for problem in mismatched:
                   print(f"  {problem}", file=sys.stderr)
-              print("Bump all package versions and goose.h macros to the tag, or retag, before publishing.", file=sys.stderr)
+              print("Bump all package versions and goose.h macros to match the tag, or retag, before publishing.", file=sys.stderr)
               sys.exit(1)
-          print(f"Cargo.toml, pyproject.toml, console/package.json, and goose.h all report {tag}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"pep440_version={pep440_tag}\n")
+              output.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+
+          print(
+              f"Cargo.toml, console/package.json, and goose.h report {tag}; "
+              f"python/pyproject.toml reports PEP 440 {pep440_tag}"
+          )
           PY
 
   package:
@@ -497,7 +553,7 @@ jobs:
           tags: |
             type=ref,event=tag
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
             type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
             type=sha,enable=${{ github.event_name == 'workflow_dispatch' }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -508,6 +564,36 @@ jobs:
           push: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
+      - name: Verify anonymous GHCR pull
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        run: |
+          repo_lower="${GITHUB_REPOSITORY,,}"
+          image_ref="ghcr.io/${repo_lower}:${GITHUB_REF_NAME}"
+          anon_cfg="$(mktemp -d)"
+          trap 'rm -rf "$anon_cfg"' EXIT
+          if ! DOCKER_CONFIG="$anon_cfg" docker pull "$image_ref"; then
+            {
+              echo "### Anonymous GHCR pull verification failed"
+              echo ""
+              echo "Could not pull \`${image_ref}\` without credentials."
+              echo "Ensure the GHCR package visibility is set to **Public** in GitHub Packages settings, then re-verify:"
+              echo ""
+              echo '```sh'
+              echo "DOCKER_CONFIG=\$(mktemp -d) docker pull ${image_ref}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Anonymous pull of ${image_ref} failed. Set the GHCR package visibility to Public in GitHub Packages settings."
+            exit 1
+          fi
+          version_out="$(docker run --rm "$image_ref" --version)"
+          printf 'Verified anonymous pull: %s (%s)\n' "$image_ref" "$version_out"
+          {
+            echo "### Anonymous GHCR pull verified"
+            echo ""
+            echo "- Image: \`${image_ref}\`"
+            echo "- Output: \`${version_out}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   publish:
     needs: [version-guard, package, package-musl, package-windows, python, install-gate, install-gate-musl]
@@ -526,6 +612,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PEP440_VERSION: ${{ needs.version-guard.outputs.pep440_version }}
+          IS_PRERELEASE: ${{ needs.version-guard.outputs.is_prerelease }}
         run: |
           cd dist
           shopt -s nullglob
@@ -546,17 +634,25 @@ jobs:
           done
           test -f "goose-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip"
           test -f "libgoose_dataframe-$GITHUB_REF_NAME-x86_64-pc-windows-msvc.zip"
+          if [[ -z "$PEP440_VERSION" ]]; then
+            echo "Missing PEP 440 version output from version-guard." >&2
+            exit 1
+          fi
           prefix=${sdists[0]%.tar.gz}
-          expected="pygoose-${GITHUB_REF_NAME#v}"
+          expected="pygoose-${PEP440_VERSION}"
           if [[ "$prefix" != "$expected" ]]; then
-            echo "sdist is named $prefix, expected $expected" >&2
+            echo "sdist is named $prefix, expected $expected (PEP 440 for tag $GITHUB_REF_NAME)" >&2
             exit 1
           fi
           for platform in manylinux_2_28_x86_64 manylinux_2_28_aarch64 macosx_14_0_arm64 win_amd64; do
             test -f "$prefix-py3-none-$platform.whl"
           done
           sha256sum "${packages[@]}" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" "${packages[@]}" SHA256SUMS --verify-tag --generate-notes
+          release_args=(--verify-tag --generate-notes)
+          if [[ "$IS_PRERELEASE" == "true" || "$GITHUB_REF_NAME" == *-* ]]; then
+            release_args+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${packages[@]}" SHA256SUMS "${release_args[@]}"
 
   pypi:
     needs: [publish]
