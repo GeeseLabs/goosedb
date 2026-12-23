@@ -215,10 +215,11 @@ fn int_schema(names: &[&str]) -> goose_ir::Schema {
     )
 }
 
-/// A table that reports per-column distinct counts and no rows.
+/// A table that reports per-column distinct counts and key spreads, and no rows.
 struct DistinctCounts {
     inner: goose_vector::MemoryTableSource,
     ndv: HashMap<&'static str, u64>,
+    spread: HashMap<&'static str, f64>,
 }
 
 impl TableSource for DistinctCounts {
@@ -236,6 +237,9 @@ impl TableSource for DistinctCounts {
     }
     fn estimated_distinct_count(&self, column: &str) -> Option<u64> {
         self.ndv.get(column).copied()
+    }
+    fn estimated_key_spread(&self, column: &str, _: &[Expr]) -> Option<f64> {
+        self.spread.get(column).copied()
     }
     fn plan_morsels(
         &self,
@@ -265,6 +269,7 @@ fn catalog_with(
     let source = DistinctCounts {
         inner: goose_vector::MemoryTableSource::new(table, schema.clone(), vec![]),
         ndv: ndv.iter().copied().collect(),
+        spread: HashMap::new(),
     };
     HashMap::from([(table.to_owned(), Arc::new(source) as Arc<dyn TableSource>)])
 }
@@ -837,4 +842,65 @@ fn decimal_equality_requires_matching_precision_and_scale_at_the_scan() {
         );
         assert_eq!(spec.filters.len(), usize::from(matches));
     }
+}
+
+#[test]
+fn a_target_needs_a_selective_key_count_or_a_clustered_key() {
+    // One year of a five-year fact: 363 build keys against 1,827 distinct dates.
+    const DATES: u64 = 1_827;
+    let schema = int_schema(&["date_sk"]);
+    let kept = |build_rows: f64, ndv: Option<u64>, spread: Option<f64>| {
+        let source = DistinctCounts {
+            inner: goose_vector::MemoryTableSource::new("fact", schema.clone(), vec![]),
+            ndv: ndv.map(|n| ("date_sk", n)).into_iter().collect(),
+            spread: spread.map(|s| ("date_sk", s)).into_iter().collect(),
+        };
+        let catalog: HashMap<String, Arc<dyn TableSource>> =
+            HashMap::from([("fact".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);
+        let mut spec = TableScanSpec::new("fact", schema.clone());
+        let mut targets = vec![(&mut spec, 0)];
+        retain_selective_targets(&mut targets, build_rows, &catalog);
+        targets.len() == 1
+    };
+    let one_day = 1.0 / DATES as f64;
+    for (build_rows, ndv, spread, expected) in [
+        // Clustered: at most a fifth of the units can hold a key.
+        (363.0, Some(DATES), Some(one_day), true),
+        (363.0, None, Some(one_day), true),
+        // Unknown clustering keeps the distinct-count rule.
+        (363.0, Some(DATES), None, false),
+        (228.0, Some(DATES), None, true),
+        (229.0, Some(DATES), None, false),
+        // Scattered keys, or a clustered domain that is mostly selected.
+        (363.0, Some(DATES), Some(1.0), false),
+        (363.0, Some(DATES), Some(0.01), false),
+        (1_000.0, Some(DATES), Some(one_day), false),
+        // The bound itself is excluded, and an unusable spread proves nothing.
+        (2.0, Some(8), Some(0.25), false),
+        (363.0, Some(DATES), Some(f64::NAN), false),
+        (363.0, Some(DATES), Some(0.0), false),
+        (363.0, Some(DATES), Some(-0.01), false),
+        (363.0, Some(DATES), Some(f64::NEG_INFINITY), false),
+        (363.0, Some(DATES), Some(f64::INFINITY), false),
+        (0.0, None, Some(1.0), false),
+        (0.0, None, Some(1.5), false),
+        (0.0, None, Some(one_day), true),
+        (0.0, Some(DATES), Some(1.0), true),
+        (-1.0, Some(DATES), Some(one_day), false),
+        (f64::NAN, Some(DATES), Some(one_day), false),
+        (f64::INFINITY, Some(DATES), Some(one_day), false),
+        // A selective key count needs no clustering.
+        (31.0, Some(DATES), Some(1.0), true),
+    ] {
+        assert_eq!(
+            kept(build_rows, ndv, spread),
+            expected,
+            "{build_rows} keys, ndv {ndv:?}, spread {spread:?}"
+        );
+    }
+    // A table missing from the catalog has no statistics at all.
+    let mut spec = TableScanSpec::new("absent", schema.clone());
+    let mut targets = vec![(&mut spec, 0)];
+    retain_selective_targets(&mut targets, 1.0, &HashMap::new());
+    assert!(targets.is_empty());
 }

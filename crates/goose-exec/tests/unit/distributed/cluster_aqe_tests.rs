@@ -931,7 +931,7 @@ fn hash_exchange_with_buckets(
     }
 }
 
-fn with_test_tcp_env<R>(
+pub(crate) fn with_test_tcp_env<R>(
     addrs: &[String],
     cfg: &ExecutionConfig,
     catalog: &HashMap<String, Arc<dyn TableSource>>,

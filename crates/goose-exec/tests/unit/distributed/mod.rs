@@ -39,7 +39,7 @@ pub(crate) mod cluster {
         pub(crate) use crate::operators::hash_agg::HashAggMode;
         pub(crate) use crate::planner::PhysicalPlan;
         #[path = "cluster_aqe_tests.rs"]
-        mod tests;
+        pub(crate) mod tests;
     }
     #[path = "."]
     pub(crate) mod coordinator {

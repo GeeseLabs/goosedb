@@ -16,6 +16,7 @@ mod arithmetic_equijoin;
 mod build_dict_and_broadcast_regressions;
 mod common;
 mod cross_join_fanout;
+mod cross_stage_filter_parity;
 mod distributed_and_exchange;
 mod distributed_c1;
 mod distributed_c3;

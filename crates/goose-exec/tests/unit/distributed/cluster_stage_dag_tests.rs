@@ -12,8 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
+use goose_exec::ExecutionConfig;
+use goose_ir::BinaryOp;
+use goose_ir::ColumnStatistics;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::JoinType;
+use goose_ir::Schema;
+use goose_ir::TableScanSpec;
+use goose_ir::binary;
+use goose_ir::col;
+use goose_ir::lit;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
+use goose_vector::IoError;
+use goose_vector::IoMorsel;
+use goose_vector::RowVector;
+use goose_vector::ScanPlanStats;
+use goose_vector::TableSource;
+
 use super::*;
 use crate::distributed::cluster::FilterKeySpec;
+use crate::distributed::cluster::aqe::tests::with_test_tcp_env;
 
 #[test]
 fn aqe_broadcast_worthwhile_guards_medium_build_fanout_and_unknown_probe() {
@@ -700,4 +723,433 @@ fn track_null_key_disables_stage_pipelining() {
         ..Default::default()
     };
     assert_eq!(dag.pipeline_candidates(), vec![true, false]);
+}
+
+/// Planning statistics without data: `columns` holds a name, distinct count and key spread.
+struct PlannedTable {
+    name: &'static str,
+    schema: Schema,
+    rows: u64,
+    bytes: Option<u64>,
+    columns: Vec<(&'static str, Option<u64>, Option<f64>)>,
+}
+
+impl PlannedTable {
+    fn new(
+        name: &'static str,
+        rows: u64,
+        columns: &[(&'static str, Option<u64>, Option<f64>)],
+    ) -> Self {
+        let fields = columns
+            .iter()
+            .map(|(name, ..)| Field::new(*name, DataType::Int64, false))
+            .collect();
+        Self {
+            name,
+            schema: Schema::new(fields),
+            rows,
+            bytes: Some(rows * 8 * columns.len() as u64),
+            columns: columns.to_vec(),
+        }
+    }
+
+    fn scan(&self) -> PhysicalPlan {
+        PhysicalPlan::Scan {
+            spec: TableScanSpec::new(self.name, self.schema.clone()),
+        }
+    }
+}
+
+impl TableSource for PlannedTable {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        self.bytes
+    }
+    fn estimated_row_count(&self) -> Option<Estimate<u64>> {
+        Some(Estimate::Exact {
+            value: self.rows,
+            source: Provenance::Catalog,
+        })
+    }
+    fn column_stats(&self, column: &str) -> Option<ColumnStatistics> {
+        let (_, ndv, _) = self.columns.iter().find(|(name, ..)| *name == column)?;
+        Some(ColumnStatistics {
+            null_count: Some(0),
+            distinct_count: Some(Estimate::Point {
+                value: (*ndv)?,
+                source: Provenance::Catalog,
+            }),
+            ..Default::default()
+        })
+    }
+    fn estimated_key_spread(&self, column: &str, _: &[Expr]) -> Option<f64> {
+        self.columns.iter().find(|(name, ..)| *name == column)?.2
+    }
+    fn plan_morsels(
+        &self,
+        _: Option<&[usize]>,
+        _: &[Expr],
+        _: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        unreachable!("planning statistics only")
+    }
+    fn read_morsel(&self, _: &IoMorsel, _: usize) -> exn::Result<Vec<RowVector>, IoError> {
+        unreachable!("planning statistics only")
+    }
+}
+
+fn broadcast_join(left: PhysicalPlan, right: PhysicalPlan, on: &[(&str, &str)]) -> PhysicalPlan {
+    PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        schema: left.schema().merge(&right.schema()),
+        left: Box::new(left),
+        right: Box::new(PhysicalPlan::Exchange {
+            input: Box::new(right),
+            partitioning: Partitioning::Broadcast,
+        }),
+        join_type: JoinType::Inner,
+        on: on.iter().map(|&(l, r)| (col(l), col(r))).collect(),
+        null_equals_null: vec![false; on.len()],
+        filter: None,
+        output_projection: None,
+    }
+}
+
+/// Selects `column = 1` for each column, both in the scan and above it as the planner does.
+fn filtered(mut input: PhysicalPlan, columns: &[&str]) -> PhysicalPlan {
+    let equals_one = |column: &&str| binary(col(*column), BinaryOp::Eq, lit(1i64));
+    if let PhysicalPlan::Scan { spec } = &mut input {
+        spec.filters = columns.iter().map(equals_one).collect();
+    }
+    columns
+        .iter()
+        .map(equals_one)
+        .fold(input, |input, predicate| PhysicalPlan::Filter {
+            input: Box::new(input),
+            predicate,
+        })
+}
+
+fn scans(plan: &PhysicalPlan, table: &str) -> bool {
+    let mut found = false;
+    plan.visit(&mut |node| {
+        found |= matches!(node, PhysicalPlan::Scan { spec } if spec.table_name == table);
+    });
+    found
+}
+
+/// Cuts `plan` for eight workers. Returns whether the `fact` scan left the root stage, and the
+/// fact columns filtered by a completed `date_dim` stage.
+fn date_filters_on_fact(
+    mut plan: PhysicalPlan,
+    tables: Vec<PlannedTable>,
+    aqe: bool,
+) -> (bool, Vec<usize>) {
+    let fact = tables[0].name;
+    let catalog: HashMap<String, Arc<dyn TableSource>> = tables
+        .into_iter()
+        .map(|t| (t.name.to_owned(), Arc::new(t) as Arc<dyn TableSource>))
+        .collect();
+    let addrs: Vec<String> = (0..8).map(|i| format!("127.0.0.1:{}", 9000 + i)).collect();
+    let config = ExecutionConfig {
+        aqe_enabled: aqe,
+        aqe_broadcast_join_threshold_bytes: 16 << 20,
+        ..ExecutionConfig::default()
+    };
+    let compile = |env: &super::super::TcpExecEnv<'_>| StageDag::compile_tcp(&mut plan, env);
+    let (graph, _) = with_test_tcp_env(
+        &addrs,
+        &config,
+        &catalog,
+        HashMap::new(),
+        false,
+        None,
+        compile,
+    )
+    .0
+    .unwrap();
+    let Some(stage) = graph.stages.iter().find(|s| scans(&s.plan, fact)) else {
+        return (false, Vec::new());
+    };
+    let columns = stage
+        .inputs
+        .filter_edges
+        .iter()
+        .filter(|edge| scans(&graph.stages[edge.producer].plan, "date_dim"))
+        .inspect(|edge| {
+            let keys = &graph.stages[edge.producer].key_slots;
+            assert!(keys.iter().any(|key| key.slot == edge.producer_slot));
+            assert!(edge.kind == FilterKind::Equality && edge.scan == 0);
+        })
+        .map(|edge| edge.column)
+        .collect();
+    (true, columns)
+}
+
+/// `(fact JOIN customer_demographics) JOIN date_dim`, with one of five fact years selected.
+fn demographics_shape(fact_date: (Option<u64>, Option<f64>)) -> (PhysicalPlan, Vec<PlannedTable>) {
+    let fact = PlannedTable::new(
+        "store_sales",
+        2_880_000_000,
+        &[
+            ("ss_sold_date_sk", fact_date.0, fact_date.1),
+            ("ss_cdemo_sk", None, None),
+        ],
+    );
+    let demographics = PlannedTable::new(
+        "customer_demographics",
+        1_920_800,
+        &[
+            ("cd_demo_sk", Some(1_920_800), None),
+            ("cd_marital_status", Some(5), None),
+            ("cd_education_status", Some(7), None),
+        ],
+    );
+    let dates = PlannedTable::new(
+        "date_dim",
+        73_049,
+        &[
+            ("d_date_sk", Some(73_049), None),
+            ("d_year", Some(201), None),
+        ],
+    );
+    let inner = broadcast_join(
+        fact.scan(),
+        filtered(
+            demographics.scan(),
+            &["cd_marital_status", "cd_education_status"],
+        ),
+        &[("ss_cdemo_sk", "cd_demo_sk")],
+    );
+    let plan = broadcast_join(
+        inner,
+        filtered(dates.scan(), &["d_year"]),
+        &[("ss_sold_date_sk", "d_date_sk")],
+    );
+    (plan, vec![fact, demographics, dates])
+}
+
+#[test]
+fn outer_date_filter_reaches_a_fact_moved_by_a_nested_broadcast_conversion() {
+    let one_day = 1.0 / 1_827.0;
+    for (stats, aqe, expected) in [
+        // With column statistics, 363 dates fail the distinct-count rule but the fact is
+        // clustered by date. Without them, only the row count is known.
+        ((Some(1_827), Some(one_day)), true, (true, vec![0])),
+        ((None, None), true, (true, vec![0])),
+        // The fact still moves, but its scattered dates would prune nothing.
+        ((Some(1_827), Some(0.9)), true, (true, vec![])),
+        ((Some(1_827), None), true, (true, vec![])),
+        // Without the conversion, the date join filters the fact inside its own stage.
+        ((Some(1_827), Some(one_day)), false, (false, vec![])),
+    ] {
+        let (plan, tables) = demographics_shape(stats);
+        assert_eq!(
+            date_filters_on_fact(plan, tables, aqe),
+            expected,
+            "stats {stats:?}, aqe {aqe}"
+        );
+    }
+    // Outer joins that preserve unmatched probe rows must never push a cross-stage filter.
+    for preserve_type in [JoinType::Left, JoinType::LeftAnti, JoinType::Full] {
+        let (mut plan, tables) = demographics_shape((Some(1_827), Some(one_day)));
+        if let PhysicalPlan::HashJoin { join_type, .. } = &mut plan {
+            *join_type = preserve_type;
+        }
+        assert_eq!(
+            date_filters_on_fact(plan, tables, true),
+            (true, vec![]),
+            "outer join {preserve_type:?}"
+        );
+    }
+}
+
+#[test]
+fn outer_date_filter_crosses_operators_between_the_converted_join_and_the_date_join() {
+    // A second dimension that stays broadcast sits between the date join and the conversion.
+    let (plan, mut tables) = demographics_shape((Some(1_827), Some(1.0 / 1_827.0)));
+    let PhysicalPlan::HashJoin { left, right, .. } = plan else {
+        unreachable!()
+    };
+    let PhysicalPlan::Exchange { input: dates, .. } = *right else {
+        unreachable!()
+    };
+    let store = PlannedTable::new("store", 1_002, &[("s_store_sk", Some(1_002), None)]);
+    let middle = broadcast_join(*left, store.scan(), &[("ss_cdemo_sk", "s_store_sk")]);
+    let projected = PhysicalPlan::Project {
+        exprs: middle
+            .schema()
+            .fields
+            .iter()
+            .map(goose_ir::col_ref)
+            .collect(),
+        schema: middle.schema(),
+        input: Box::new(middle),
+    };
+    tables.push(store);
+    let plan = broadcast_join(projected, *dates, &[("ss_sold_date_sk", "d_date_sk")]);
+    assert_eq!(date_filters_on_fact(plan, tables, true), (true, vec![0]));
+}
+
+#[test]
+fn outer_date_filter_reaches_a_fact_shuffled_for_selective_returns() {
+    for (ndv, spread) in [(Some(1_827), Some(1.0 / 1_827.0)), (None, None)] {
+        let sales = PlannedTable::new(
+            "web_sales",
+            720_000_000,
+            &[
+                ("ws_sold_date_sk", ndv, spread),
+                ("ws_order_number", None, None),
+                ("ws_item_sk", None, None),
+            ],
+        );
+        // The amount predicate keeps an estimated 0.1% of the returns: a small broadcast
+        // whose worst case is far over the limit.
+        let returns = PlannedTable::new(
+            "web_returns",
+            72_000_000,
+            &[
+                ("wr_order_number", None, None),
+                ("wr_item_sk", None, None),
+                ("wr_return_amt", Some(1_000), None),
+            ],
+        );
+        let dates = PlannedTable::new(
+            "date_dim",
+            73_049,
+            &[
+                ("d_date_sk", Some(73_049), None),
+                ("d_year", Some(201), None),
+                ("d_moy", Some(12), None),
+            ],
+        );
+        let inner = broadcast_join(
+            sales.scan(),
+            filtered(returns.scan(), &["wr_return_amt"]),
+            &[
+                ("ws_order_number", "wr_order_number"),
+                ("ws_item_sk", "wr_item_sk"),
+            ],
+        );
+        let plan = broadcast_join(
+            inner,
+            filtered(dates.scan(), &["d_year", "d_moy"]),
+            &[("ws_sold_date_sk", "d_date_sk")],
+        );
+        assert_eq!(
+            date_filters_on_fact(plan, vec![sales, returns, dates], true),
+            (true, vec![0]),
+            "ndv {ndv:?}, spread {spread:?}"
+        );
+    }
+}
+
+#[test]
+fn declined_filter_waits_only_for_a_smaller_opposite_scan() {
+    let slot = || FilterKeySpec {
+        slot: 0,
+        want_membership: true,
+    };
+    // Stage 0 filters the left scan, stage 1. The right stage 3 reads its own scan and the
+    // output of stage 2, and stage 4 joins both sides.
+    for (left, right, upstream, starts_now) in [
+        (Some(10), Some(1_000), Some(0), true),
+        (Some(1_000), Some(10), Some(0), false),
+        (Some(100), Some(100), Some(0), false),
+        // A shuffled fact below the right side counts toward what the wait would cost.
+        (Some(100), Some(10), Some(1_000), true),
+        // An unknown size on either side keeps the wait.
+        (None, Some(1_000), Some(0), false),
+        (Some(10), Some(1_000), None, false),
+    ] {
+        let mut stages: Vec<_> = (10..15).map(empty_stage).collect();
+        let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+        for (i, name, bytes) in [
+            (1, "left", left),
+            (2, "upstream", upstream),
+            (3, "right", right),
+        ] {
+            let mut table = PlannedTable::new(name, 1, &[("k", None, None)]);
+            table.bytes = bytes;
+            stages[i].plan = table.scan();
+            catalog.insert(name.to_owned(), Arc::new(table));
+        }
+        for stage in &mut stages[1..4] {
+            stage.partitioning = Partitioning::Hash(vec![col("k")], 2);
+        }
+        stages[1].inputs.data.push(0);
+        stages[1].key_slots = vec![slot()];
+        stages[1].observed_limit = Some(1.);
+        stages[1].on_decline = Some(Alternate {
+            build: 3,
+            promote: true,
+            keys: vec![slot()],
+            composite_keys: vec![],
+            filters: vec![FilterEdge {
+                producer: 3,
+                producer_slot: 0,
+                scan: 0,
+                column: 0,
+                kind: FilterKind::Equality,
+            }],
+            composite_filters: vec![],
+        });
+        stages[3].inputs.data.push(2);
+        stages[3].inputs.filter_edges.push(FilterEdge {
+            producer: 1,
+            producer_slot: 0,
+            scan: 0,
+            column: 0,
+            kind: FilterKind::Equality,
+        });
+        stages[4].inputs.data.extend([1, 3]);
+        let state = StageExchanges::new(&catalog, None);
+        let seen = parking_lot::Mutex::new(HashMap::new());
+        // One heavy slot also proves that restarting the declined stage as a plain scan
+        // neither exceeds the cap nor stalls the graph.
+        StageDag {
+            stages,
+            ..Default::default()
+        }
+        .run(
+            &state,
+            &HashMap::new(),
+            1,
+            &|stage, _| stage.observed_limit.is_none(),
+            &|stage, _, _| {
+                seen.lock().insert(
+                    stage.exchange,
+                    (
+                        stage.promote_from,
+                        stage.key_slots.len(),
+                        stage.inputs.filter_edges.len(),
+                    ),
+                );
+                Ok(Output::Materialized)
+            },
+            &|| {},
+        )
+        .unwrap();
+        let context = format!("left {left:?}, right {right:?}, upstream {upstream:?}");
+        let trace = state.task_tails.unwrap().into_inner();
+        let mut seen = seen.into_inner();
+        assert_eq!(seen.len(), 5, "{context}");
+        let (left, right) = (seen.remove(&11).unwrap(), seen.remove(&13).unwrap());
+        if starts_now {
+            assert_eq!(trace.dependencies[&11], [10], "{context}");
+            assert_eq!((left, right), ((None, 0, 0), (None, 0, 1)), "{context}");
+        } else {
+            assert_eq!(trace.dependencies[&11], [10, 13], "{context}");
+            assert_eq!((left, right), ((Some(3), 0, 1), (None, 1, 1)), "{context}");
+        }
+        assert_eq!(trace.dependencies[&14], [11, 13], "{context}");
+    }
 }
