@@ -386,6 +386,7 @@ impl SecretSpec {
     ) -> exn::Result<Self, IoError> {
         let resolved_region = region
             .or_else(|| crate::aws_credentials::resolve_aws_region_for_profile(profile.as_deref()))
+            .map(|r| r.trim().to_owned())
             .unwrap_or_else(|| "us-east-1".to_owned());
         if resolved_region.is_empty()
             || resolved_region.len() > 64

@@ -47,6 +47,25 @@ pub struct ResolvedWorkerConfig {
     drain_timeout: Duration,
 }
 
+fn sanitize_worker_host(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            if ch == '-' && prev_sep {
+                continue;
+            }
+            out.push(ch);
+            prev_sep = ch == '-';
+        } else if !prev_sep && !out.is_empty() {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '.']);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 pub fn resolve_worker_id(explicit_id: Option<&str>) -> String {
     resolve_worker_id_with(explicit_id, os_hostname().as_deref())
 }
@@ -56,13 +75,9 @@ pub fn resolve_worker_id_with(explicit_id: Option<&str>, os_host: Option<&str>) 
         return id.to_owned();
     }
     let host = config::non_empty_env("HOSTNAME")
-        .map(|h| h.trim().to_owned())
-        .or_else(|| {
-            os_host
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
+        .as_deref()
+        .and_then(sanitize_worker_host)
+        .or_else(|| os_host.and_then(sanitize_worker_host))
         .unwrap_or_else(|| "worker".to_owned());
     let suffix = goose_ir::GlobalContext::current()
         .entropy_u64(goose_ir::runtime::EntropyDomain::Ids) as u32;

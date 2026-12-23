@@ -1116,4 +1116,55 @@ fn resolve_worker_id_uses_os_hostname_when_env_missing_and_avoids_collisions() {
         from_env.starts_with(&format!("ec2-node-7-{pid}-")),
         "unexpected env worker id: {from_env}"
     );
+    drop(_env_guard);
+
+    // Hostnames with spaces, apostrophes, slashes, or Unicode are sanitized to the coordinator's
+    // [A-Za-z0-9._-] character set, falling back to os_host then "worker" when empty.
+    let is_valid_worker_id = |id: &str| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let isolated = goose_ir::GlobalContext::isolated().build();
+    let _iso_guard = isolated.enter();
+    let mac = api::worker::resolve_worker_id_with(None, Some("Alice's MacBook Pro.local"));
+    assert!(is_valid_worker_id(&mac), "invalid worker id: {mac}");
+    assert!(
+        mac.starts_with(&format!("Alice-s-MacBook-Pro.local-{pid}-")),
+        "{mac}"
+    );
+
+    let slashed = api::worker::resolve_worker_id_with(None, Some("..prod/node 01--"));
+    assert!(is_valid_worker_id(&slashed), "invalid worker id: {slashed}");
+    assert!(
+        slashed.starts_with(&format!("prod-node-01-{pid}-")),
+        "{slashed}"
+    );
+
+    let unicode_only = api::worker::resolve_worker_id_with(None, Some("主机名/!!!"));
+    assert!(
+        is_valid_worker_id(&unicode_only),
+        "invalid worker id: {unicode_only}"
+    );
+    assert!(
+        unicode_only.starts_with(&format!("worker-{pid}-")),
+        "{unicode_only}"
+    );
+    drop(_iso_guard);
+
+    // Invalid-only HOSTNAME env falls back to sanitized os_host instead of failing registration.
+    let bad_env = goose_ir::GlobalContext::isolated()
+        .env("HOSTNAME", "主机名///")
+        .build();
+    let _bad_env_guard = bad_env.enter();
+    let recovered = api::worker::resolve_worker_id_with(None, Some("ec2-fallback.internal"));
+    assert!(
+        is_valid_worker_id(&recovered),
+        "invalid worker id: {recovered}"
+    );
+    assert!(
+        recovered.starts_with(&format!("ec2-fallback.internal-{pid}-")),
+        "{recovered}"
+    );
 }
