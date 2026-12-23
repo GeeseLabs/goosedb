@@ -64,10 +64,6 @@ pub(crate) fn compatible_eq_filter_types(left_ty: &DataType, right_ty: &DataType
     }
     (left_ty.is_signed_integer() && right_ty.is_signed_integer())
         || (left_ty.is_unsigned_integer() && right_ty.is_unsigned_integer())
-        || matches!(
-            (left_ty, right_ty),
-            (DataType::Decimal(..), DataType::Decimal(..))
-        )
 }
 
 pub fn all_slots(
@@ -563,7 +559,8 @@ impl From<KeyRange> for ScanDomain {
         let has_typed = key.typed_bounds.is_some() || key.typed_bounds_dropped;
         if has_typed {
             let mask = key.mask;
-            let typed_bounds = key.typed_bounds.clone();
+            let mut key = key;
+            let typed_bounds = key.typed_bounds.take();
             let bloom_words = key.into_bloom_words();
             Self {
                 min: 0,
@@ -760,6 +757,11 @@ impl ScanDomain {
         }
         let target_ty = spec.schema.field(slot).data_type.clone();
         if let Some((lo, hi)) = &self.typed_bounds {
+            // The scan can be reached through a grouped or projected key.
+            // Check the final target before attaching either bounds or membership.
+            if !compatible_eq_filter_types(&lo.data_type(), &target_ty) {
+                return None;
+            }
             apply_typed_bounds(spec, slot, lo, hi);
             let words = self.bloom_words.as_ref()?;
             let ndv = catalog
@@ -812,7 +814,30 @@ impl ScanDomain {
                 words: Arc::clone(words),
             });
         }
-        apply(spec, slot, self.min, self.max, self.mask);
+        // A short temporal span fits entirely in the residue mask. Align its
+        // bits to the scan's word boundary, including spans crossing epoch zero.
+        let span = self.max.abs_diff(self.min);
+        let narrow = matches!(target_ty, DataType::Date32 | DataType::TimestampMicros)
+            && span < 64
+            && u64::from(self.mask.count_ones()) * 2 <= span + 1;
+        let temporal_set = narrow.then(|| {
+            let base = self.min & !63;
+            let first = u64::MAX << (self.min & 63);
+            let mut words = vec![self.mask & first];
+            if self.max - base >= 64 {
+                words.push(self.mask & !first);
+            }
+            goose_ir::ScanKeySet {
+                base,
+                max: self.max,
+                slot,
+                is_bloom: false,
+                words: Arc::new(words),
+            }
+        });
+        // Keep plain bounds for zone maps when the scan has exact membership.
+        let mask = if narrow { u64::MAX } else { self.mask };
+        apply(spec, slot, self.min, self.max, mask);
         if matches!(target_ty, DataType::Int8 | DataType::Int16) {
             let words = self.bloom_words.as_ref()?;
             let ndv = catalog
@@ -831,9 +856,7 @@ impl ScanDomain {
                 words: Arc::clone(words),
             });
         }
-        let Some(set) = &self.set else {
-            return None;
-        };
+        let set = self.set.as_ref().or(temporal_set.as_ref())?;
         if matches!(target_ty, DataType::Int32 | DataType::Date32)
             && (i32::try_from(set.base).is_err() || i32::try_from(set.max).is_err())
         {

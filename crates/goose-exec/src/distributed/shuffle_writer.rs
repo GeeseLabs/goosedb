@@ -14,6 +14,10 @@
 
 //! Per-driver shuffle batch scattering, compaction, checksums, and credit-paced flushing.
 
+use goose_ir::ScalarValue;
+use goose_vector::DecodedRow;
+use goose_vector::FlatVector;
+
 use super::*;
 
 // Hash, permutation and optional selection index per staged row.
@@ -767,30 +771,36 @@ fn summarize_typed_scalar_column(
         return;
     }
     let max_bound = crate::distributed::runtime_filter_codec::MAX_TYPED_BOUND_BYTES;
+    let membership = !shared.is_empty() || !key_range.words.is_empty();
+    let mut selected = selection.map(|s| s.iter_selected().peekable());
     for start in (0..num_rows).step_by(scratch.len()) {
         let len = (num_rows - start).min(scratch.len());
         let hashes = &mut scratch[..len];
-        if start == 0 && len == num_rows {
-            goose_function::hash_key_column(column, hashes, 0, 1);
-        } else {
-            goose_function::hash_key_column(&column.slice(start, len), hashes, 0, 1);
+        if membership {
+            if len == num_rows {
+                goose_function::hash_key_column(column, hashes, 0, 1);
+            } else {
+                goose_function::hash_key_column(&column.slice(start, len), hashes, 0, 1);
+            }
         }
         let mut observe_row = |row: usize| {
-            if column.is_null(row) {
+            let Some(value) = column.decoded_row(row) else {
                 return;
-            }
+            };
             let h = hashes[row - start];
             if !shared.is_empty() {
                 KeyRange::insert_shared_hash(shared, h);
             }
-            // Fast borrowed min/max check for flat Utf8/Binary avoids per-row String/Vec clones.
-            if let goose_vector::Vector::Flat(goose_vector::FlatVector::Utf8 {
-                views,
-                buffers,
-                ..
-            }) = column
-            {
-                let s = views[row].as_str(buffers);
+            // Borrow dictionary entries and constants too. A wide key must never
+            // be materialized just to discover that it exceeds the bound budget.
+            let text = match value {
+                DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i) => {
+                    Some(views[i].as_str(buffers))
+                }
+                DecodedRow::Constant(ScalarValue::Utf8(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            if let Some(s) = text {
                 key_range.insert_hash_only(h);
                 if !key_range.typed_bounds_dropped {
                     if s.len() > max_bound {
@@ -868,19 +878,12 @@ fn summarize_typed_scalar_column(
             }
         };
         let end = start + len;
-        match selection {
-            Some(sel) => {
-                for row in sel.iter_selected() {
-                    if row >= start && row < end {
-                        observe_row(row);
-                    }
-                }
+        if let Some(rows) = &mut selected {
+            while let Some(row) = rows.next_if(|&row| row < end) {
+                observe_row(row);
             }
-            None => {
-                for row in start..end {
-                    observe_row(row);
-                }
-            }
+        } else {
+            (start..end).for_each(observe_row);
         }
     }
 }

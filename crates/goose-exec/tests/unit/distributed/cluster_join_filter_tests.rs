@@ -815,3 +815,26 @@ fn cap_extended_scan_blooms_enforces_entry_and_word_wire_limits() {
     let t0 = blooms.iter().find(|b| b.table_name == "t0").unwrap();
     assert_eq!(t0.words.as_slice(), &[1, 0, 0, 0]);
 }
+
+#[test]
+fn decimal_equality_requires_matching_precision_and_scale_at_the_scan() {
+    use goose_ir::Field;
+    use goose_ir::Schema;
+
+    let mut range = KeyRange::with_words(vec![0; 4], true);
+    range.insert_typed_scalar(ScalarValue::Decimal128(-101, 18, 2), 42);
+    let domain = ScanDomain::from(range);
+    for ty in [
+        DataType::Decimal(18, 2),
+        DataType::Decimal(18, 3),
+        DataType::Decimal(19, 2),
+    ] {
+        let matches = ty == DataType::Decimal(18, 2);
+        let mut spec = TableScanSpec::new("t", Schema::new(vec![Field::nullable("k", ty)]));
+        assert_eq!(
+            domain.attach(&mut spec, 0, &HashMap::new()).is_some(),
+            matches
+        );
+        assert_eq!(spec.filters.len(), usize::from(matches));
+    }
+}

@@ -1047,3 +1047,126 @@ fn execute_plan_paged_cancels_and_clears_workers_on_error() {
     w1.stop();
     w2.stop();
 }
+
+#[test]
+fn typed_exchange_filters_prune_parquet_before_the_join() {
+    use ScalarValue::Date32;
+    use ScalarValue::Decimal128;
+    use ScalarValue::TimestampMicros;
+    use ScalarValue::Utf8;
+    let (mut w1, mut w2, worker_addrs) = start_two_workers();
+    let mut cfg = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_execution_mode(ExecutionMode::DistributedTcp { worker_addrs });
+    cfg.aqe_broadcast_join_threshold_bytes = 0;
+    let coord = Coordinator::default();
+    let limit = 10i128.pow(38) - 1;
+    for keys in [
+        ["", "租户-01", "租户-02", "租户-03", "🪿"].map(|s| Utf8(s.into())),
+        ["a", "b", "c", "d", "e"].map(|s| Utf8(s.repeat(2048))),
+        [-500, -99, 0, 80, 500].map(Date32),
+        [-100, -2, 0, 3, 100].map(Date32),
+        [i64::MIN, i64::MIN + 1, -1, i64::MAX - 1, i64::MAX].map(TimestampMicros),
+        [-limit, 1 - limit, 0, limit - 1, limit].map(|n| Decimal128(n, 38, 2)),
+    ] {
+        let ty = keys[0].data_type();
+        let probe = Schema::new(vec![Field::nullable("pk", ty.clone())]);
+        let build = Schema::new(vec![Field::nullable("bk", ty.clone())]);
+        let null = ScalarValue::Null(ty.clone());
+        // Two disjoint groups, one gap inside the build range, and one group with both hits.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.parquet");
+        let mut values = vec![keys[0].clone(); 128];
+        values.extend(vec![keys[2].clone(); 128]);
+        values.extend(vec![keys[4].clone(); 128]);
+        values.extend([keys[1].clone(), keys[3].clone(), null.clone()]);
+        let batch = make_batch(&probe, vec![values]);
+        goose_io::write_parquet_file(&path, &probe, &[batch], 128).unwrap();
+        let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+        catalog.insert(
+            "probe".into(),
+            Arc::new(goose_io::ParquetTableSource::open("probe", vec![path]).unwrap()),
+        );
+        let exchange = |table, schema, key| {
+            Box::new(PhysicalPlan::Exchange {
+                input: Box::new(PhysicalPlan::Scan {
+                    spec: TableScanSpec::new(table, schema),
+                }),
+                partitioning: Partitioning::Hash(vec![col(key)], 2),
+            })
+        };
+        let mut run = |join_type, null_safe, values: Vec<ScalarValue>| {
+            let batches = if values.is_empty() {
+                vec![]
+            } else {
+                vec![make_batch(&build, vec![values])]
+            };
+            catalog.insert(
+                "build".into(),
+                Arc::new(MemoryTableSource::new("build", build.clone(), batches)),
+            );
+            let plan = PhysicalPlan::HashJoin {
+                left: exchange("probe", probe.clone(), "pk"),
+                right: exchange("build", build.clone(), "bk"),
+                join_type,
+                on: vec![(col("pk"), col("bk"))],
+                null_equals_null: vec![null_safe],
+                filter: None,
+                schema: probe.merge(&build),
+                build_side: BuildSide::Right,
+                output_projection: None,
+            };
+            let (batches, profile) = coord.execute_plan(&plan, &cfg, &catalog).unwrap();
+            let metric = |get: fn(&ExecutionProfileNode) -> u64| {
+                profile
+                    .exchange_profiles
+                    .values()
+                    .map(|root| {
+                        root.sum_metric(|n| match &n.kind {
+                            ProfileOperatorKind::Scan { table_name } if table_name == "probe" => {
+                                get(n)
+                            }
+                            _ => 0,
+                        })
+                    })
+                    .sum::<u64>()
+            };
+            (
+                collect_sorted_rows(&plan.schema(), &batches),
+                metric(|n| n.metrics.rows_out),
+                metric(|n| n.metrics.pruned_row_groups),
+                metric(|n| u64::from(n.rf_meta.applied_producer_join_ids.contains(&0))),
+            )
+        };
+        let hits = vec![keys[1].clone(), keys[3].clone(), null.clone()];
+        let (rows, scanned, pruned, applied) = run(JoinType::Inner, false, hits.clone());
+        assert_eq!(rows.len(), 2, "{ty:?}");
+        for k in [&keys[1], &keys[3]] {
+            assert!(rows.contains(&vec![k.clone(), k.clone()]));
+        }
+        assert!(
+            (2..128).contains(&scanned),
+            "{ty:?} scanned {scanned}, pruned {pruned}, applied {applied}"
+        );
+        if !matches!(&keys[0], Utf8(s) if s.len() > 1024) {
+            assert!(pruned >= 2, "{ty:?} pruned {pruned}");
+        }
+        assert!(applied > 0, "{ty:?}");
+        if ty == DataType::Utf8 {
+            let (safe, _, _, applied) = run(JoinType::Inner, true, hits.clone());
+            assert_eq!((safe.len(), applied), (3, 0));
+            assert!(safe.contains(&vec![null.clone(), null.clone()]));
+            for (kind, count) in [(JoinType::Left, 387), (JoinType::Full, 388)] {
+                let (rows, _, _, applied) = run(kind, false, hits.clone());
+                assert_eq!((rows.len(), applied), (count, 0));
+            }
+            for empty in [vec![], vec![null]] {
+                let (rows, scanned, ..) = run(JoinType::Inner, false, empty);
+                assert!(rows.is_empty());
+                assert_eq!(scanned, 0);
+            }
+        }
+    }
+    w1.stop();
+    w2.stop();
+}

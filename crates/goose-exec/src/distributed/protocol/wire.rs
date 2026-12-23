@@ -37,6 +37,7 @@ use crate::distributed::partition_store::FetchChunkRequest;
 use crate::distributed::partition_store::FetchChunkResponse;
 use crate::distributed::partition_store::FetchStatus;
 use crate::distributed::partition_store::MAX_SHUFFLE_PARTITIONS;
+use crate::distributed::runtime_filter_codec::MAX_TYPED_BOUND_BYTES;
 use crate::distributed::runtime_filter_codec::decode_bounded_key_range;
 use crate::distributed::runtime_filter_codec::encode_bounded_key_range;
 use crate::memory_pool::MemoryReservation;
@@ -237,23 +238,14 @@ impl KeyRange {
 
     /// Inserts one non-null typed scalar value alongside its canonical 64-bit hash.
     pub fn insert_typed_scalar(&mut self, value: goose_ir::ScalarValue, hash: u64) {
-        if self.mask == 0 {
-            self.min = 0;
-            self.max = 0;
+        if value.is_null() {
+            return;
         }
-        self.mask |= 1;
-        self.is_bloom = true;
-        if !self.words.is_empty() {
-            goose_vector::BloomFilter::insert_block_hash(&mut self.words, hash);
-        }
+        self.insert_hash_only(hash);
         if !self.typed_bounds_dropped {
             let oversized = match &value {
-                goose_ir::ScalarValue::Utf8(s) => {
-                    s.len() > crate::distributed::runtime_filter_codec::MAX_TYPED_BOUND_BYTES
-                }
-                goose_ir::ScalarValue::Binary(b) => {
-                    b.len() > crate::distributed::runtime_filter_codec::MAX_TYPED_BOUND_BYTES
-                }
+                goose_ir::ScalarValue::Utf8(s) => s.len() > MAX_TYPED_BOUND_BYTES,
+                goose_ir::ScalarValue::Binary(b) => b.len() > MAX_TYPED_BOUND_BYTES,
                 _ => false,
             };
             if oversized {
@@ -1211,6 +1203,16 @@ fn validate_split_policy(policy: &StageSplitPolicy) -> exn::Result<(), Distribut
         if bloom.col_slots.is_empty() || bloom.col_slots.len() > KeyRange::MAX_COMPOSITE_KEY_COLS {
             exn::bail!(DistributedError::data_corruption(
                 "Invalid extended scan bloom column slots"
+            ));
+        }
+        if let Some((lo, hi)) = &bloom.utf8_bounds
+            && (bloom.col_slots.len() != 1
+                || lo.len() > MAX_TYPED_BOUND_BYTES
+                || hi.len() > MAX_TYPED_BOUND_BYTES
+                || lo > hi)
+        {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid extended scan UTF-8 bounds"
             ));
         }
         if !bloom.words.is_empty() && !bloom.words.len().is_power_of_two() {

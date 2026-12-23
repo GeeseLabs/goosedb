@@ -153,26 +153,22 @@ fn read_scalar_bound(r: &mut BufReader<'_>) -> exn::Result<ScalarValue, Distribu
                 .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
             Ok(ScalarValue::Decimal128(v, p, s))
         }
-        BOUND_TAG_UTF8 => {
-            let bytes = r.bytes()?;
-            if bytes.len() > MAX_TYPED_BOUND_BYTES * 4 {
+        tag @ (BOUND_TAG_UTF8 | BOUND_TAG_BINARY) => {
+            let len = r.u32()? as usize;
+            if len > MAX_TYPED_BOUND_BYTES {
                 exn::bail!(DistributedError::data_corruption(
-                    "Runtime filter UTF-8 bound exceeds length limit"
+                    "Runtime filter bound exceeds length limit"
                 ));
             }
-            let s = String::from_utf8(bytes).map_err(|_| {
-                DistributedError::data_corruption("Invalid UTF-8 runtime filter bound")
-            })?;
-            Ok(ScalarValue::Utf8(s))
-        }
-        BOUND_TAG_BINARY => {
-            let bytes = r.bytes()?;
-            if bytes.len() > MAX_TYPED_BOUND_BYTES * 4 {
-                exn::bail!(DistributedError::data_corruption(
-                    "Runtime filter binary bound exceeds length limit"
-                ));
+            let bytes = r.take(len)?.to_vec();
+            if tag == BOUND_TAG_BINARY {
+                return Ok(ScalarValue::Binary(bytes));
             }
-            Ok(ScalarValue::Binary(bytes))
+            String::from_utf8(bytes)
+                .map(ScalarValue::Utf8)
+                .map_err(|_| {
+                    DistributedError::data_corruption("Invalid UTF-8 runtime filter bound").into()
+                })
         }
         _ => exn::bail!(DistributedError::data_corruption(
             "Unknown runtime filter scalar bound tag"
@@ -313,17 +309,38 @@ pub fn encode_bounded_key_range(range: &KeyRange, max_bytes: usize, w: &mut BufW
         w.u32(0);
         return;
     }
-    // Borrow directly when already within `max_bytes` to avoid cloning multi-MiB Bloom buffers.
-    let compacted: Cow<'_, KeyRange> =
-        if range.words.is_empty() || range.words.len().saturating_mul(8) <= max_bytes {
-            Cow::Borrowed(range)
-        } else {
-            Cow::Owned(compact_key_range_for_wire(range, max_bytes))
-        };
+    // Reserve the fixed header (two endpoints, mask, flags, capacity) and
+    // length prefix before sizing a typed Bloom. Bounds are optional as a pair.
+    let mut bounds = BufWriter { buf: Vec::new() };
+    let typed = range.typed_bounds.is_some() || range.typed_bounds_dropped;
+    let mut budget = max_bytes.min(MAX_RF_WIRE_BYTES);
+    if typed {
+        const HEADER_BYTES: usize = 3 * 8 + 1 + 4;
+        budget = budget.saturating_sub(HEADER_BYTES);
+        if let Some((lo, hi)) = &range.typed_bounds
+            && (!write_scalar_bound(lo, &mut bounds)
+                || !write_scalar_bound(hi, &mut bounds)
+                || bounds.buf.len() > budget)
+        {
+            bounds.buf.clear();
+        }
+        budget = budget.saturating_sub(bounds.buf.len() + 4);
+    }
+    // Borrow directly when already within budget to avoid cloning multi-MiB Bloom buffers.
+    let compacted: Cow<'_, KeyRange> = if range.words.len().saturating_mul(8) <= budget {
+        Cow::Borrowed(range)
+    } else {
+        Cow::Owned(compact_key_range_for_wire(range, budget))
+    };
     w.i64(compacted.min);
     w.i64(compacted.max);
     w.u64(compacted.mask);
-    let capacity = compacted.words.len();
+    // Unequal capacities discard membership across all participating workers.
+    let capacity = if typed && is_bloom_saturated(&compacted.words) {
+        0
+    } else {
+        compacted.words.len()
+    };
     let (start, count) = wire_span(
         compacted.min,
         compacted.max,
@@ -331,24 +348,18 @@ pub fn encode_bounded_key_range(range: &KeyRange, max_bytes: usize, w: &mut BufW
         capacity,
         compacted.is_bloom,
     );
-    let typed_flag = (if compacted.typed_bounds.is_some() {
-        FLAG_TYPED_BOUNDS
-    } else {
-        0
-    }) | (if compacted.typed_bounds_dropped {
-        FLAG_TYPED_BOUNDS_DROPPED
-    } else {
-        0
-    });
+    let mut flags = if compacted.is_bloom { FLAG_IS_BLOOM } else { 0 };
+    if typed {
+        flags |= if bounds.buf.is_empty() {
+            FLAG_TYPED_BOUNDS_DROPPED
+        } else {
+            FLAG_TYPED_BOUNDS
+        };
+    }
     if count == 0 {
-        let mut flags = if compacted.is_bloom { FLAG_IS_BLOOM } else { 0 };
-        flags |= typed_flag;
         w.u8(flags);
         w.u32(0);
-        if let Some((lo, hi)) = &compacted.typed_bounds {
-            let ok = write_scalar_bound(lo, w) && write_scalar_bound(hi, w);
-            debug_assert!(ok, "unsupported scalar bound in KeyRange");
-        }
+        w.buf.extend_from_slice(&bounds.buf);
         return;
     }
 
@@ -363,7 +374,6 @@ pub fn encode_bounded_key_range(range: &KeyRange, max_bytes: usize, w: &mut BufW
         .and_then(|codec| codec.compress(&raw))
         .filter(|buf| buf.len() < raw.len());
 
-    let mut flags = (if compacted.is_bloom { FLAG_IS_BLOOM } else { 0 }) | typed_flag;
     if let Some(payload) = compressed {
         flags |= FLAG_COMPRESSED;
         w.u8(flags);
@@ -374,10 +384,7 @@ pub fn encode_bounded_key_range(range: &KeyRange, max_bytes: usize, w: &mut BufW
         w.u32(capacity as u32);
         w.bytes(&raw);
     }
-    if let Some((lo, hi)) = &compacted.typed_bounds {
-        let ok = write_scalar_bound(lo, w) && write_scalar_bound(hi, w);
-        debug_assert!(ok, "unsupported scalar bound in KeyRange");
-    }
+    w.buf.extend_from_slice(&bounds.buf);
 }
 
 /// Decodes a bounded [`KeyRange`], pre-charging word memory to `pool` before allocating.
@@ -424,7 +431,13 @@ pub fn decode_bounded_key_range(
         let expected_raw_len = count.checked_mul(8).ok_or_else(|| {
             DistributedError::data_corruption("Runtime filter byte length overflow")
         })?;
-        let payload = r.bytes()?;
+        let len = r.u32()? as usize;
+        if len > expected_raw_len {
+            exn::bail!(DistributedError::data_corruption(
+                "Oversized runtime filter payload"
+            ));
+        }
+        let payload = r.take(len)?;
 
         let raw_bytes = if is_compressed {
             let codec = goose_vector::wire_chunk_compression().ok_or_else(|| {
@@ -439,9 +452,9 @@ pub fn decode_bounded_key_range(
                 .map_err(|e| DistributedError::from_exec_value(&e))?;
             let mut decoded = vec![0u8; expected_raw_len];
             codec
-                .decompress_into(&payload, &mut decoded)
+                .decompress_into(payload, &mut decoded)
                 .map_err(|e| DistributedError::from_vector_value(&e))?;
-            decoded
+            Cow::Owned(decoded)
         } else {
             if payload.len() != expected_raw_len {
                 return Err(DistributedError::data_corruption(format!(
@@ -453,7 +466,7 @@ pub fn decode_bounded_key_range(
             reservation
                 .try_grow(capacity.saturating_mul(8))
                 .map_err(|e| DistributedError::from_exec_value(&e))?;
-            payload
+            Cow::Borrowed(payload)
         };
 
         let mut words = vec![0u64; capacity];

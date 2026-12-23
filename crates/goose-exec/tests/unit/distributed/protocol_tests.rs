@@ -2573,3 +2573,45 @@ fn typed_key_range_and_composite_bloom_wire_roundtrip_and_compaction() {
         "oversized Utf8 build must retain Bloom words across wire roundtrip"
     );
 }
+
+#[test]
+fn saturated_typed_bloom_falls_back_to_complete_bounds_on_wire() {
+    use goose_exec::distributed::runtime_filter_codec::decode_bounded_key_range;
+    use goose_exec::distributed::runtime_filter_codec::encode_bounded_key_range;
+    use goose_ir::ScalarValue;
+    use goose_ir::hash::hash_bytes;
+
+    let mut range = KeyRange::with_words(vec![0; 64], true);
+    range.insert_typed_scalar(ScalarValue::Null(goose_ir::DataType::Utf8), 0);
+    assert_eq!(range.mask, 0);
+    for i in 0..10_000 {
+        let key = format!("租户-{i:04}");
+        let hash = hash_bytes(key.as_bytes());
+        range.insert_typed_scalar(ScalarValue::Utf8(key), hash);
+    }
+    let mut w = BufWriter::new();
+    encode_bounded_key_range(&range, 1024, &mut w);
+    assert!(w.buf.len() < 100);
+    let (mut decoded, _) =
+        decode_bounded_key_range(&mut BufReader::new(&w.buf), 512, None).unwrap();
+    assert_eq!(decoded.typed_bounds(), range.typed_bounds());
+    assert!(decoded.words().is_empty());
+    // A second worker cannot supply the missing membership for the first.
+    let mut sparse = KeyRange::with_words(vec![0; 64], true);
+    sparse.insert_typed_scalar(ScalarValue::Utf8(String::new()), hash_bytes(b""));
+    // Include header and bounds when folding a non-saturated filter.
+    let mut small = BufWriter::new();
+    encode_bounded_key_range(&sparse, 64, &mut small);
+    assert!(small.buf.len() <= 64);
+    let (folded, _) = decode_bounded_key_range(&mut BufReader::new(&small.buf), 64, None).unwrap();
+    assert_eq!(folded.typed_bounds(), sparse.typed_bounds());
+    assert!(!folded.words().is_empty());
+    decoded.merge(sparse, None);
+    assert!(decoded.words().is_empty());
+    assert_eq!(
+        decoded.typed_bounds().unwrap().0,
+        ScalarValue::Utf8(String::new())
+    );
+    w.buf.pop();
+    assert!(decode_bounded_key_range(&mut BufReader::new(&w.buf), 512, None).is_err());
+}
