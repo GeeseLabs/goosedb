@@ -47,6 +47,13 @@ To upgrade s1, update the `s1` tag under `[workspace.dependencies]` in the root
 `Cargo.toml` and in `scripts/verify-wheel.sh` in the same PR, refresh the workspace lockfile, and
 run both checks.
 
+### Iceberg interoperability
+
+Run the [PyIceberg suite](python/tests/iceberg_interop/README.md) after changing how GooseDB reads or
+writes Iceberg tables. The `Iceberg interoperability` workflow runs it weekly and on pull requests that
+change the Iceberg or control plane sources. Its known gaps are strict `xfail` tests, so a change that
+closes one must also remove the marker.
+
 ## Regression Benchmarks
 
 ```sh

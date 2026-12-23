@@ -82,6 +82,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Storage & Open Table Formats
 
+- A test suite and a CI workflow check Iceberg v2 and v3 tables in both directions between GooseDB and PyIceberg, including commits to a shared REST catalog.
 - `iceberg_rest` catalogs accept `auth` of type `aws_chain`, `s3` or `oidc_sts` and sign requests with AWS Signature Version 4. This connects AWS Glue and Amazon S3 Tables. Set `sigv4_region` and `sigv4_service` for endpoints outside AWS domains.
 - `iceberg_rest` catalogs now apply a route prefix that the catalog advertises as a default. Previously only an override took effect.
 - Tables in writable Iceberg REST catalogs support `CREATE [OR REPLACE] TABLE`, `INSERT INTO`, `INSERT OVERWRITE`, `DROP TABLE` and `OPTIMIZE`. Writes use the storage credentials the catalog vends. Appends and maintenance rebase on concurrent commits, with a bounded number of retries.
