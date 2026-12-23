@@ -23,3 +23,4 @@ mod job_workflow;
 mod jsonl_streaming_cli;
 mod repl_cli;
 mod workbench;
+mod worker_ops_cli;

@@ -18,12 +18,24 @@ use std::time::Duration;
 use goose_control::http_post_json;
 use goose_exec::ExecutionConfig;
 use goose_exec::WorkerNode;
+use reqwest::Method;
 use serde_json::json;
 
+use crate::cli::ConfigFiles;
+use crate::cli::ConnectionArgs;
+use crate::cli::SqlOptions;
 use crate::cli::WorkerArgs;
+use crate::cli::WorkerCommand;
+use crate::cli::WorkerDrainArgs;
+use crate::cli::WorkerListArgs;
+use crate::cli::WorkerOutputFormat;
+use crate::cli::WorkerRemoteArgs;
 use crate::cli::WorkerTransportArg;
+use crate::cli::WorkerUndrainArgs;
+use crate::client::Remote;
 use crate::config;
 use crate::config::ServerConfigFile;
+use crate::config::client::ClientSettings;
 use crate::error::CliError;
 use crate::platform::close_cache;
 use crate::platform::derive_memory_envelope;
@@ -167,7 +179,16 @@ pub fn resolve_worker_config(
     })
 }
 
-pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
+pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
+    if let Some(command) = args.command.take() {
+        return match command {
+            WorkerCommand::List(list_args) => run_worker_list(&args.files, list_args).await,
+            WorkerCommand::Drain(drain_args) => run_worker_drain(&args.files, drain_args).await,
+            WorkerCommand::Undrain(undrain_args) => {
+                run_worker_undrain(&args.files, undrain_args).await
+            }
+        };
+    }
     crate::platform::ignore_hangup();
     let server_file = config::layers::Settings::load(&args.files, true)?.file;
     let resolved = resolve_worker_config(&args, &server_file)?;
@@ -271,22 +292,6 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         observer,
     )
     .map_err(CliError::from_distributed)?;
-    crate::execution_log::startup(
-        "worker",
-        Some(&wid),
-        worker.cpu_cores(),
-        || {
-            let (pool, shuffle, stage) = worker.memory_limits();
-            let finite = |n| (n != usize::MAX).then_some(n);
-            crate::execution_log::StartupMemory {
-                limit: resolved.memory_limit_bytes,
-                stage: finite(stage),
-                shuffle: finite(shuffle),
-                worker_pool: finite(pool),
-            }
-        },
-        resolved.scratch_dir.as_deref(),
-    );
     refresh_coord_http_url(&seed_urls, coord_token.as_deref(), &mut coord_url).await;
     let bound = worker
         .addr()
@@ -312,6 +317,28 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         let (pool, _, _) = worker.memory_limits();
         (pool != usize::MAX).then_some(pool as u64)
     };
+    let safe_coord_url = redact_url_for_log(&coord_url);
+    crate::execution_log::startup(
+        "worker",
+        Some(&wid),
+        cpu_cores,
+        || {
+            let (pool, shuffle, stage) = worker.memory_limits();
+            let finite = |n| (n != usize::MAX).then_some(n);
+            crate::execution_log::StartupMemory {
+                limit: resolved.memory_limit_bytes,
+                stage: finite(stage),
+                shuffle: finite(shuffle),
+                worker_pool: finite(pool),
+            }
+        },
+        resolved.scratch_dir.as_deref(),
+        crate::execution_log::StartupNetwork {
+            listen_addr: None,
+            coordinator_url: Some(&safe_coord_url),
+            rpc_addr: Some(&rpc_addr),
+        },
+    );
     let reg_payload = json!({
         "instance_id": worker.instance_id(),
         "worker_id": wid,
@@ -319,7 +346,8 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         "cpu_cores": cpu_cores,
         "memory_budget_bytes": worker_pool_budget,
         "protocol_version": goose_control::WORKER_PROTOCOL_VERSION,
-        "engine_version": goose_control::ENGINE_VERSION
+        "engine_version": goose_control::ENGINE_VERSION,
+        "git_sha": goose_control::GIT_SHA
     });
     let reg_url = format!(
         "{}/api/v1/internal/worker/register",
@@ -328,8 +356,21 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
     let mut generation =
         register_worker_session(&reg_url, &reg_payload, coord_token.as_deref()).await?;
 
+    log::info!(
+        "Goose worker started: worker_id={} transport=direct engine_version={} git_sha={} protocol_version={} coordinator_url={} rpc_addr={} threads={} memory_limit_bytes={:?} pool_memory_budget_bytes={:?}",
+        wid,
+        goose_control::ENGINE_VERSION,
+        goose_control::GIT_SHA,
+        goose_control::WORKER_PROTOCOL_VERSION,
+        safe_coord_url,
+        rpc_addr,
+        cpu_cores,
+        resolved.memory_limit_bytes,
+        worker_pool_budget,
+    );
     crate::output::stdout_line(format_args!(
-        "Goose worker '{wid}' started (rpc={rpc_addr}, cores={}, memory={}), joined {coord_url}",
+        "Goose worker '{wid}' started (version={}, rpc={rpc_addr}, cores={}, memory={}), joined {coord_url}",
+        goose_control::BUILD_VERSION,
         cpu_cores,
         crate::output::memory_limit(resolved.memory_limit_bytes)
     ))?;
@@ -337,8 +378,20 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_active = tokio::time::Instant::now();
+    let mut last_observed_state: Option<String> = None;
     tokio::select! {
-        _ = wait_for_shutdown_signal() => {}
+        _ = wait_for_shutdown_signal() => {
+            log::info!(
+                "Worker '{wid}' received shutdown signal; starting graceful drain (active_tasks={}, timeout={}s)",
+                worker.active_tasks(),
+                resolved.drain_timeout.as_secs()
+            );
+            goose_io::execution_log::event("worker_shutdown_signal", || json!({
+                "worker_id": wid,
+                "active_tasks": worker.active_tasks(),
+                "drain_timeout_secs": resolved.drain_timeout.as_secs(),
+            }));
+        }
         _ = async {
             loop {
                 interval.tick().await;
@@ -347,6 +400,7 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
                     last_active = tokio::time::Instant::now();
                 } else if let Some(ttl) = resolved.idle_exit
                     && last_active.elapsed() >= ttl {
+                        log::info!("Worker '{wid}' idle for {}s; draining and exiting cleanly.", ttl.as_secs());
                         eprintln!("Worker '{wid}' idle for {}s; exiting cleanly.", ttl.as_secs());
                         break;
                     }
@@ -360,7 +414,14 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
                 });
                 let hb_url = format!("{}/api/v1/internal/worker/heartbeat", coord_url.trim_end_matches('/'));
                 let needs_reattach = match worker_post(&hb_url, &heartbeat, coord_token.as_deref()).await {
-                    Ok(response) if response.status == 200 => false,
+                    Ok(response) if response.status == 200 => {
+                        if let Ok(entry) = serde_json::from_slice::<serde_json::Value>(&response.body)
+                            && let Some(state) = entry["state"].as_str()
+                        {
+                            observe_worker_state(&wid, state, active, &mut last_observed_state);
+                        }
+                        false
+                    }
                     Ok(response) if matches!(response.status, 404 | 409 | 503) => {
                         goose_io::execution_log::event("heartbeat_failed", || json!({
                             "worker_id":wid,"http_status":response.status,"recovery":"register_again"
@@ -388,6 +449,7 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
                     match register_worker_session(&new_reg_url, &reg_payload, coord_token.as_deref()).await {
                         Ok(new_generation) => {
                             generation = new_generation;
+                            last_observed_state = None;
                             goose_io::execution_log::event("worker_reattached", || json!({"worker_id":wid,"generation":generation}));
                         }
                         Err(_) => continue,
@@ -410,6 +472,8 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         .await
         .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
     close_cache().await?;
+    log::info!("Worker '{wid}' stopped cleanly.");
+    goose_io::execution_log::event("worker_stopped", || json!({"worker_id": wid}));
     eprintln!("Worker '{wid}' stopped.");
     Ok(())
 }
@@ -447,22 +511,6 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
         observer,
     )
     .map_err(CliError::from_distributed)?;
-    crate::execution_log::startup(
-        "worker",
-        Some(&wid),
-        worker.cpu_cores(),
-        || {
-            let (pool, shuffle, stage) = worker.memory_limits();
-            let finite = |n| (n != usize::MAX).then_some(n);
-            crate::execution_log::StartupMemory {
-                limit: resolved.memory_limit_bytes,
-                stage: finite(stage),
-                shuffle: finite(shuffle),
-                worker_pool: finite(pool),
-            }
-        },
-        resolved.scratch_dir.as_deref(),
-    );
     // Tunnel workers connect through the configured --join URL(s) directly so an L7 proxy or
     // serverless edge endpoint is never overwritten with a coordinator's container-private IP.
     let mut channel = connect_tunnel_seeds(
@@ -474,8 +522,48 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     )
     .await?;
     let cpu_cores = worker.cpu_cores();
+    let safe_coord_url = redact_url_for_log(&coord_url);
+    let tunnel_rpc = channel.rpc_addr().to_owned();
+    let worker_pool_budget = {
+        let (pool, _, _) = worker.memory_limits();
+        (pool != usize::MAX).then_some(pool as u64)
+    };
+    crate::execution_log::startup(
+        "worker",
+        Some(&wid),
+        cpu_cores,
+        || {
+            let (pool, shuffle, stage) = worker.memory_limits();
+            let finite = |n| (n != usize::MAX).then_some(n);
+            crate::execution_log::StartupMemory {
+                limit: resolved.memory_limit_bytes,
+                stage: finite(stage),
+                shuffle: finite(shuffle),
+                worker_pool: finite(pool),
+            }
+        },
+        resolved.scratch_dir.as_deref(),
+        crate::execution_log::StartupNetwork {
+            listen_addr: None,
+            coordinator_url: Some(&safe_coord_url),
+            rpc_addr: Some(&tunnel_rpc),
+        },
+    );
+    log::info!(
+        "Goose worker started: worker_id={} transport=tunnel engine_version={} git_sha={} protocol_version={} coordinator_url={} rpc_addr={} threads={} memory_limit_bytes={:?} pool_memory_budget_bytes={:?}",
+        wid,
+        goose_control::ENGINE_VERSION,
+        goose_control::GIT_SHA,
+        goose_control::WORKER_PROTOCOL_VERSION,
+        safe_coord_url,
+        tunnel_rpc,
+        cpu_cores,
+        resolved.memory_limit_bytes,
+        worker_pool_budget,
+    );
     crate::output::stdout_line(format_args!(
-        "Goose worker '{wid}' started (transport=tunnel, rpc={}, cores={}, memory={}), joined {coord_url}",
+        "Goose worker '{wid}' started (version={}, transport=tunnel, rpc={}, cores={}, memory={}), joined {coord_url}",
+        goose_control::BUILD_VERSION,
         channel.rpc_addr(),
         cpu_cores,
         crate::output::memory_limit(resolved.memory_limit_bytes)
@@ -485,7 +573,19 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_active = tokio::time::Instant::now();
     tokio::select! {
-        _ = wait_for_shutdown_signal() => {}
+        _ = wait_for_shutdown_signal() => {
+            log::info!(
+                "Worker '{wid}' received shutdown signal; starting graceful drain (active_tasks={}, timeout={}s)",
+                worker.active_tasks(),
+                resolved.drain_timeout.as_secs()
+            );
+            goose_io::execution_log::event("worker_shutdown_signal", || json!({
+                "worker_id": wid,
+                "active_tasks": worker.active_tasks(),
+                "drain_timeout_secs": resolved.drain_timeout.as_secs(),
+                "transport": "tunnel",
+            }));
+        }
         _ = async {
             loop {
                 interval.tick().await;
@@ -495,6 +595,7 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
                 } else if let Some(ttl) = resolved.idle_exit
                     && last_active.elapsed() >= ttl
                 {
+                    log::info!("Worker '{wid}' idle for {}s; draining and exiting cleanly.", ttl.as_secs());
                     eprintln!("Worker '{wid}' idle for {}s; exiting cleanly.", ttl.as_secs());
                     break;
                 }
@@ -542,6 +643,11 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
         .await
         .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
     close_cache().await?;
+    log::info!("Worker '{wid}' stopped cleanly.");
+    goose_io::execution_log::event(
+        "worker_stopped",
+        || json!({"worker_id": wid, "transport": "tunnel"}),
+    );
     eprintln!("Worker '{wid}' stopped.");
     Ok(())
 }
@@ -610,6 +716,54 @@ async fn refresh_coord_http_url(seed_urls: &[String], token: Option<&str>, coord
     }
 }
 
+async fn worker_sleep(duration: Duration) {
+    tokio::time::sleep(duration).await;
+}
+
+fn redact_url_for_log(raw: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(raw) else {
+        return "<invalid-url>".to_owned();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
+fn observe_worker_state(
+    wid: &str,
+    state: &str,
+    active_tasks: usize,
+    last_state: &mut Option<String>,
+) {
+    if last_state.as_deref() == Some(state) {
+        return;
+    }
+    let previous = last_state.replace(state.to_owned());
+    match (previous.as_deref(), state) {
+        (_, "Draining") => {
+            log::info!(
+                "Worker '{wid}' transitioned to Draining state on coordinator (active_tasks={active_tasks})"
+            );
+            goose_io::execution_log::event(
+                "worker_state_changed",
+                || json!({"worker_id": wid, "state": "Draining", "active_tasks": active_tasks}),
+            );
+        }
+        (Some("Draining"), "Healthy") => {
+            log::info!(
+                "Worker '{wid}' restored to Healthy state (undrained) on coordinator (active_tasks={active_tasks})"
+            );
+            goose_io::execution_log::event(
+                "worker_state_changed",
+                || json!({"worker_id": wid, "state": "Healthy", "active_tasks": active_tasks}),
+            );
+        }
+        _ => {}
+    }
+}
+
 async fn drain_worker(
     worker: &WorkerNode,
     id: &str,
@@ -618,6 +772,15 @@ async fn drain_worker(
     token: Option<&str>,
     timeout: Duration,
 ) {
+    let initial_active = worker.active_tasks();
+    log::info!(
+        "Draining worker '{id}' (active_tasks={initial_active}, timeout={}s)...",
+        timeout.as_secs()
+    );
+    goose_io::execution_log::event(
+        "worker_drain_started",
+        || json!({"worker_id": id, "active_tasks": initial_active, "timeout_secs": timeout.as_secs()}),
+    );
     eprintln!("Draining worker '{id}'...");
     let base = coordinator.trim_end_matches('/');
     let url = format!("{base}/api/v1/internal/worker/{id}/drain");
@@ -640,7 +803,7 @@ async fn drain_worker(
                     {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    worker_sleep(Duration::from_millis(200)).await;
                 }
                 _ => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
@@ -657,11 +820,304 @@ async fn drain_worker(
         }
     };
     if tokio::time::timeout(timeout, wait).await.is_err() {
-        eprintln!(
-            "Worker '{id}' drain timed out with {} active stages",
-            worker.active_tasks()
+        let remaining = worker.active_tasks();
+        log::warn!("Worker '{id}' drain timed out with {remaining} active stages");
+        goose_io::execution_log::warning(
+            "worker_drain_timeout",
+            || json!({"worker_id": id, "active_tasks": remaining}),
+        );
+        eprintln!("Worker '{id}' drain timed out with {remaining} active stages");
+    } else {
+        log::info!("Worker '{id}' drained cleanly (active_tasks=0)");
+        goose_io::execution_log::event(
+            "worker_drain_completed",
+            || json!({"worker_id": id, "active_tasks": 0}),
         );
     }
+}
+
+fn validate_worker_id_arg(id: &str) -> exn::Result<&str, CliError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        exn::bail!(CliError::invalid_arg(
+            "Worker ID must contain only letters, digits, hyphens, underscores, or dots"
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn resolve_worker_remote(
+    files: &ConfigFiles,
+    remote: &WorkerRemoteArgs,
+) -> exn::Result<Remote, CliError> {
+    let opts = SqlOptions {
+        remote: ConnectionArgs {
+            files: ConfigFiles {
+                config: files.config.clone(),
+                no_config: files.no_config,
+            },
+            connect: remote.connect.clone(),
+            token: remote.token.clone(),
+            token_file: remote.token_file.clone(),
+        },
+        ..Default::default()
+    };
+    let client = ClientSettings::resolve(&opts, false, false)?;
+    let target = client.target()?.ok_or_else(|| {
+        CliError::invalid_arg(
+            "Worker management commands require a coordinator. Pass --connect <URL> or configure [client].connect.",
+        )
+    })?;
+    Remote::from_target(&target)
+}
+
+fn format_memory_budget(bytes: Option<u64>) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let Some(bytes) = bytes else {
+        return "-".to_owned();
+    };
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_heartbeat_age(age_ms: Option<u64>) -> String {
+    let Some(ms) = age_ms else {
+        return "-".to_owned();
+    };
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let total_secs = ms / 1_000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs}s")
+    }
+}
+
+fn format_worker_version(engine_version: Option<&str>, git_sha: Option<&str>) -> String {
+    match (engine_version, git_sha) {
+        (Some(v), Some(sha)) if !v.is_empty() && !sha.is_empty() => format!("{v} ({sha})"),
+        (Some(v), _) if !v.is_empty() => v.to_owned(),
+        (_, Some(sha)) if !sha.is_empty() => sha.to_owned(),
+        _ => "-".to_owned(),
+    }
+}
+
+async fn run_worker_list(files: &ConfigFiles, args: WorkerListArgs) -> exn::Result<(), CliError> {
+    let remote = resolve_worker_remote(files, &args.remote)?;
+    let cluster = remote.call(Method::GET, "/api/v1/cluster", None).await?;
+    let now_ms = goose_ir::GlobalContext::current().now_unix_millis().max(0) as u64;
+    let raw_workers = cluster["workers"].as_array().cloned().unwrap_or_default();
+
+    let mut rows = Vec::with_capacity(raw_workers.len());
+    for w in &raw_workers {
+        let last_hb = w["last_heartbeat_ms"].as_u64();
+        let age_ms = last_hb
+            .filter(|&ts| ts > 0)
+            .map(|ts| now_ms.saturating_sub(ts));
+        let mut entry = w.clone();
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("heartbeat_age_ms".into(), json!(age_ms));
+        }
+        rows.push((entry, age_ms));
+    }
+
+    if args.format == WorkerOutputFormat::Json {
+        let workers_json: Vec<_> = rows.into_iter().map(|(entry, _)| entry).collect();
+        let payload = json!({
+            "coordinator_id": cluster["coordinator_id"],
+            "engine_version": cluster["engine_version"],
+            "git_sha": cluster["git_sha"],
+            "protocol_version": cluster["protocol_version"],
+            "workers": workers_json,
+        });
+        return crate::output::stdout_line(format_args!("{payload}"));
+    }
+
+    if rows.is_empty() {
+        return crate::output::stdout_line(format_args!("No workers registered."));
+    }
+
+    let mut table_rows: Vec<[String; 6]> = Vec::with_capacity(rows.len());
+    for (entry, age_ms) in &rows {
+        let id = entry["worker_id"].as_str().unwrap_or("-").to_owned();
+        let state = entry["state"].as_str().unwrap_or("-").to_owned();
+        let active = entry["active_tasks"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "0".to_owned());
+        let mem = format_memory_budget(entry["memory_budget_bytes"].as_u64());
+        let version =
+            format_worker_version(entry["engine_version"].as_str(), entry["git_sha"].as_str());
+        let hb_age = format_heartbeat_age(*age_ms);
+        table_rows.push([id, state, active, mem, version, hb_age]);
+    }
+    let headers = [
+        "WORKER_ID",
+        "STATE",
+        "ACTIVE",
+        "MEMORY",
+        "VERSION",
+        "HEARTBEAT_AGE",
+    ];
+    let mut widths = headers.map(str::len);
+    for row in &table_rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+    crate::output::stdout_line(format_args!(
+        "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:<w4$}  {:>w5$}",
+        headers[0],
+        headers[1],
+        headers[2],
+        headers[3],
+        headers[4],
+        headers[5],
+        w0 = widths[0],
+        w1 = widths[1],
+        w2 = widths[2],
+        w3 = widths[3],
+        w4 = widths[4],
+        w5 = widths[5],
+    ))?;
+    for row in &table_rows {
+        crate::output::stdout_line(format_args!(
+            "{:<w0$}  {:<w1$}  {:>w2$}  {:>w3$}  {:<w4$}  {:>w5$}",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            row[5],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+            w4 = widths[4],
+            w5 = widths[5],
+        ))?;
+    }
+    Ok(())
+}
+
+async fn run_worker_drain(files: &ConfigFiles, args: WorkerDrainArgs) -> exn::Result<(), CliError> {
+    let id = validate_worker_id_arg(&args.id)?;
+    let remote = resolve_worker_remote(files, &args.remote)?;
+    let path = format!("/api/v1/workers/{id}");
+    let draining_body = json!({"state": "draining"});
+    let mut result = remote
+        .call(Method::PATCH, &path, Some(&draining_body))
+        .await?;
+
+    if args.wait {
+        let timeout = args
+            .timeout
+            .map(crate::config::DurationSecs::as_duration)
+            .unwrap_or(Duration::from_secs(60));
+        let start_ns = goose_ir::GlobalContext::current().monotonic_ns();
+        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        let deadline_ns = start_ns.saturating_add(timeout_ns);
+
+        loop {
+            let active = result["active_tasks"].as_u64().unwrap_or(0);
+            let releasable = result["releasable"].as_bool().unwrap_or(false);
+            if active == 0 && releasable {
+                break;
+            }
+            if goose_ir::GlobalContext::current().monotonic_ns() >= deadline_ns {
+                exn::bail!(CliError::new(
+                    goose_ir::ErrorCode::Timeout,
+                    format!("Timed out waiting for worker '{id}' to drain (active_tasks={active})")
+                ));
+            }
+            worker_sleep(Duration::from_millis(200)).await;
+            let cluster = remote.call(Method::GET, "/api/v1/cluster", None).await?;
+            let worker = cluster["workers"]
+                .as_array()
+                .and_then(|workers| workers.iter().find(|w| w["worker_id"].as_str() == Some(id)));
+            let Some(worker) = worker else {
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("state".into(), json!("Offline"));
+                    obj.insert("active_tasks".into(), json!(0));
+                    obj.insert("releasable".into(), json!(true));
+                }
+                break;
+            };
+            let state = worker["state"].as_str().unwrap_or_default();
+            if state == "Offline" {
+                result = worker.clone();
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("releasable".into(), json!(true));
+                }
+                break;
+            }
+            if state == "Healthy" {
+                exn::bail!(CliError::transport(format!(
+                    "Worker '{id}' returned to Healthy state while waiting to drain"
+                )));
+            }
+            let current_active = worker["active_tasks"].as_u64().unwrap_or(0);
+            if current_active == 0 {
+                result = remote
+                    .call(Method::PATCH, &path, Some(&draining_body))
+                    .await?;
+            } else {
+                result = worker.clone();
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("releasable".into(), json!(false));
+                }
+            }
+        }
+    }
+
+    if args.format == WorkerOutputFormat::Json {
+        return crate::output::stdout_line(format_args!("{result}"));
+    }
+    let state = result["state"].as_str().unwrap_or("-");
+    let active = result["active_tasks"].as_u64().unwrap_or(0);
+    let releasable = result["releasable"].as_bool().unwrap_or(false);
+    crate::output::stdout_line(format_args!(
+        "Worker '{id}': state={state}, active_tasks={active}, releasable={releasable}"
+    ))
+}
+
+async fn run_worker_undrain(
+    files: &ConfigFiles,
+    args: WorkerUndrainArgs,
+) -> exn::Result<(), CliError> {
+    let id = validate_worker_id_arg(&args.id)?;
+    let remote = resolve_worker_remote(files, &args.remote)?;
+    let path = format!("/api/v1/workers/{id}");
+    let healthy_body = json!({"state": "healthy"});
+    let result = remote
+        .call(Method::PATCH, &path, Some(&healthy_body))
+        .await?;
+
+    if args.format == WorkerOutputFormat::Json {
+        return crate::output::stdout_line(format_args!("{result}"));
+    }
+    let state = result["state"].as_str().unwrap_or("-");
+    let active = result["active_tasks"].as_u64().unwrap_or(0);
+    crate::output::stdout_line(format_args!(
+        "Worker '{id}': state={state}, active_tasks={active}"
+    ))
 }
 
 async fn worker_post(

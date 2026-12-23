@@ -25,10 +25,71 @@ use crate::config::ByteSize;
 use crate::config::DurationSecs;
 use crate::error::CliError;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevelArg {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevelArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+
+    pub fn parse_env(raw: &str) -> exn::Result<Self, CliError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "error" => Ok(Self::Error),
+            "warn" | "warning" => Ok(Self::Warn),
+            "info" => Ok(Self::Info),
+            "debug" => Ok(Self::Debug),
+            "trace" => Ok(Self::Trace),
+            other => exn::bail!(CliError::invalid_arg(format!(
+                "Invalid GOOSE_LOG_LEVEL={other:?}; expected error, warn, info, debug, or trace"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormatArg {
+    Text,
+    Json,
+}
+
+impl LogFormatArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn parse_env(raw: &str) -> exn::Result<Self, CliError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "plain" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            other => exn::bail!(CliError::invalid_arg(format!(
+                "Invalid GOOSE_LOG_FORMAT={other:?}; expected text or json"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "goose",
-    version,
+    version = goose_control::BUILD_VERSION,
     about = "Analytical SQL engine: run queries in-process or on a coordinator/worker cluster",
     propagate_version = true,
     after_help = r#"Examples:
@@ -43,6 +104,12 @@ use crate::error::CliError;
   goose serve --http 127.0.0.1:8080"#
 )]
 pub struct Cli {
+    /// Minimum log level on stderr: error, warn, info, debug, or trace (env: GOOSE_LOG_LEVEL)
+    #[arg(long, global = true, value_enum, help_heading = "Diagnostics")]
+    pub log_level: Option<LogLevelArg>,
+    /// Log output format on stderr: text or json (env: GOOSE_LOG_FORMAT)
+    #[arg(long, global = true, value_enum, help_heading = "Diagnostics")]
+    pub log_format: Option<LogFormatArg>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -126,6 +193,8 @@ where
                 | "--cache-disk"
                 | "--cache-memory"
                 | "--tag"
+                | "--log-level"
+                | "--log-format"
         ) {
             index += 2;
         } else if (arg.starts_with("-w") && arg.len() > 2)
@@ -149,6 +218,8 @@ where
                 "--cache-disk=",
                 "--cache-memory=",
                 "--tag=",
+                "--log-level=",
+                "--log-format=",
             ]
             .iter()
             .any(|flag| arg.starts_with(flag))
@@ -164,7 +235,16 @@ where
         .and_then(|arg| arg.to_str())
     {
         let command_len = match subcommand {
-            "sql" | "serve" | "worker" | "ui" | "perf" | "inspect" | "copy" => 1,
+            "sql" | "serve" | "ui" | "perf" | "inspect" | "copy" => 1,
+            "worker"
+                if raw
+                    .get(index + 1)
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| matches!(v, "list" | "ls" | "drain" | "undrain")) =>
+            {
+                2
+            }
+            "worker" => 1,
             "job"
                 if raw
                     .get(index + 1)
@@ -244,6 +324,8 @@ fn promote_sql_catalog(args: &mut Vec<std::ffi::OsString>) {
         "--cache-dir",
         "--cache-disk",
         "--cache-memory",
+        "--log-level",
+        "--log-format",
         "-f",
         "--file",
         "-c",
@@ -1134,8 +1216,90 @@ pub enum WorkerTransportArg {
     Tunnel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WorkerOutputFormat {
+    Table,
+    Json,
+}
+
+#[derive(Debug, Default, Args)]
+pub struct WorkerRemoteArgs {
+    /// Remote coordinator target: http(s)://URL, flock://<name>, or [connection.<name>] (env:
+    /// GOOSE_CONNECT)
+    #[arg(long, value_name = "TARGET", help_heading = "Connection")]
+    pub connect: Option<String>,
+    /// Bearer token for remote coordinator authentication (env: GOOSE_TOKEN)
+    #[arg(
+        help_heading = "Network & Auth",
+        long,
+        value_name = "TOKEN",
+        conflicts_with = "token_file",
+        allow_hyphen_values = true
+    )]
+    pub token: Option<String>,
+    /// Path to file containing bearer token (env: GOOSE_TOKEN_FILE)
+    #[arg(
+        help_heading = "Network & Auth",
+        long,
+        value_name = "PATH",
+        conflicts_with = "token"
+    )]
+    pub token_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerListArgs {
+    #[command(flatten)]
+    pub remote: WorkerRemoteArgs,
+    /// Output format (table or json)
+    #[arg(long, value_enum, default_value_t = WorkerOutputFormat::Table)]
+    pub format: WorkerOutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerDrainArgs {
+    /// Worker identifier to drain
+    pub id: String,
+    #[command(flatten)]
+    pub remote: WorkerRemoteArgs,
+    /// Wait until active stages on the worker drain to zero
+    #[arg(long)]
+    pub wait: bool,
+    /// Maximum duration to wait when --wait is enabled (default: 60s; e.g. 30s, 5m, or seconds)
+    #[arg(long, value_name = "DURATION")]
+    pub timeout: Option<DurationSecs>,
+    /// Output format (table or json)
+    #[arg(long, value_enum, default_value_t = WorkerOutputFormat::Table)]
+    pub format: WorkerOutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerUndrainArgs {
+    /// Worker identifier to restore to healthy state
+    pub id: String,
+    #[command(flatten)]
+    pub remote: WorkerRemoteArgs,
+    /// Output format (table or json)
+    #[arg(long, value_enum, default_value_t = WorkerOutputFormat::Table)]
+    pub format: WorkerOutputFormat,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkerCommand {
+    /// List registered workers on a coordinator
+    #[command(alias = "ls")]
+    List(WorkerListArgs),
+    /// Drain a worker so it stops receiving new query fragments
+    Drain(WorkerDrainArgs),
+    /// Restore a draining worker back to healthy schedulable state
+    Undrain(WorkerUndrainArgs),
+}
+
 #[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct WorkerArgs {
+    #[command(subcommand)]
+    pub command: Option<WorkerCommand>,
     /// Worker keys, one per line, primary first (env: GOOSE_CLUSTER_TOKEN_FILE).
     #[arg(help_heading = "Network & Auth", long, value_name = "PATH")]
     pub cluster_token_file: Option<PathBuf>,

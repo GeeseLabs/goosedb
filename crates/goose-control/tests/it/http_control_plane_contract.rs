@@ -520,6 +520,7 @@ async fn worker_registration_enforces_protocol_and_engine_version_over_http_and_
             http_addr: None,
             protocol_version: proto,
             engine_version: engine,
+            git_sha: None,
         })
         .unwrap();
         let frame = encode_tunnel_frame(0, TUNNEL_FRAME_CONTROL, &hello);
@@ -658,5 +659,347 @@ async fn stream_result_mode_and_idempotency_key_header_canonicalization() {
     assert_eq!(s2, 200, "{r2}");
     assert_eq!(r1["job_id"], r2["job_id"]);
 
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn worker_undrain_and_git_sha_exposure_contract() {
+    let control = ControlPlane::new(Default::default());
+    let server = TestHttpServer::start(control.clone()).await;
+    let base = server.url();
+    let reg_url = format!("{base}/api/v1/internal/worker/register");
+
+    // 1. Register direct worker with mismatched git_sha -> allowed (200) alongside mixed-build
+    //    warn.
+    let mut worker_mixed = crate::common::start_local_worker(1);
+    let ok_mixed = http_post_json(
+        &reg_url,
+        &json!({
+            "worker_id": "w-mixed-sha",
+            "rpc_addr": worker_mixed.addr(),
+            "cpu_cores": 2,
+            "protocol_version": WORKER_PROTOCOL_VERSION,
+            "engine_version": ENGINE_VERSION,
+            "git_sha": "deadbeef1234"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ok_mixed.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&ok_mixed.body)
+    );
+
+    // 2. Register legacy worker omitting git_sha -> allowed (backward compatible).
+    let mut worker_legacy = crate::common::start_local_worker(1);
+    let ok_legacy = http_post_json(
+        &reg_url,
+        &json!({
+            "worker_id": "w-legacy-no-sha",
+            "rpc_addr": worker_legacy.addr(),
+            "cpu_cores": 1,
+            "protocol_version": WORKER_PROTOCOL_VERSION,
+            "engine_version": ENGINE_VERSION
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ok_legacy.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&ok_legacy.body)
+    );
+
+    // 3. Register tunnel worker with mismatched git_sha -> allowed (Registered).
+    let channel_url = format!("{base}/api/v1/internal/worker/channel");
+    let ws = connect_websocket(&channel_url, &[], Duration::from_secs(5))
+        .await
+        .unwrap();
+    let (mut reader, mut writer) = ws.into_split();
+    let hello = serde_json::to_vec(&WorkerChannelClientMsg::Hello {
+        worker_id: "w-tunnel-sha".into(),
+        instance_id: 42,
+        cpu_cores: 1,
+        slot_capacity: 2,
+        direct_tcp_addr: None,
+        http_addr: None,
+        protocol_version: Some(WORKER_PROTOCOL_VERSION),
+        engine_version: Some(ENGINE_VERSION.to_owned()),
+        git_sha: Some("cafebabe9999".to_owned()),
+    })
+    .unwrap();
+    writer
+        .write_binary(&encode_tunnel_frame(0, TUNNEL_FRAME_CONTROL, &hello))
+        .await
+        .unwrap();
+    let reply = reader.read_message(64 * 1024).await.unwrap();
+    let WsMessage::Binary(raw) = reply else {
+        panic!("expected Registered frame, got {reply:?}");
+    };
+    let (_, _, payload) = decode_tunnel_frame(&raw).unwrap();
+    let msg: WorkerChannelServerMsg = serde_json::from_slice(payload).unwrap();
+    assert!(
+        matches!(msg, WorkerChannelServerMsg::Registered { .. }),
+        "expected Registered, got {msg:?}"
+    );
+
+    // 4. Verify `/api/v1/cluster` exposes engine_version, git_sha, protocol_version at top-level
+    //    and per worker, while `/healthz` keeps its minimal probe contract.
+    let cluster_resp = http_request("GET", &format!("{base}/api/v1/cluster"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(cluster_resp.status, 200);
+    let cluster: Value = serde_json::from_slice(&cluster_resp.body).unwrap();
+    assert_eq!(cluster["engine_version"], ENGINE_VERSION);
+    assert_eq!(cluster["git_sha"], goose_control::GIT_SHA);
+    assert_eq!(cluster["protocol_version"], WORKER_PROTOCOL_VERSION);
+
+    let workers = cluster["workers"].as_array().unwrap();
+    let w_mixed = workers
+        .iter()
+        .find(|w| w["worker_id"] == "w-mixed-sha")
+        .unwrap();
+    assert_eq!(w_mixed["engine_version"], ENGINE_VERSION);
+    assert_eq!(w_mixed["git_sha"], "deadbeef1234");
+    assert_eq!(w_mixed["protocol_version"], WORKER_PROTOCOL_VERSION);
+
+    let w_legacy = workers
+        .iter()
+        .find(|w| w["worker_id"] == "w-legacy-no-sha")
+        .unwrap();
+    assert_eq!(w_legacy["engine_version"], ENGINE_VERSION);
+    assert!(w_legacy.get("git_sha").is_none());
+    assert_eq!(w_legacy["protocol_version"], WORKER_PROTOCOL_VERSION);
+
+    let w_tunnel = workers
+        .iter()
+        .find(|w| w["worker_id"] == "w-tunnel-sha")
+        .unwrap();
+    assert_eq!(w_tunnel["git_sha"], "cafebabe9999");
+
+    let health_resp = http_request("GET", &format!("{base}/healthz"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status, 200);
+    let health: Value = serde_json::from_slice(&health_resp.body).unwrap();
+    assert_eq!(health, json!({"status": "ok", "draining": false}));
+
+    // 5. Internal drain -> undrain -> idempotent undrain -> 404 unknown.
+    let drain = http_post_json(
+        &format!("{base}/api/v1/internal/worker/w-mixed-sha/drain"),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(drain.status, 200);
+    let drain_body: Value = serde_json::from_slice(&drain.body).unwrap();
+    assert_eq!(drain_body["state"], "Draining");
+
+    let undrain = http_request(
+        "POST",
+        &format!("{base}/api/v1/internal/worker/w-mixed-sha/undrain"),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        undrain.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&undrain.body)
+    );
+    let undrain_body: Value = serde_json::from_slice(&undrain.body).unwrap();
+    assert_eq!(undrain_body["state"], "Healthy");
+
+    // Idempotent repeat undrain on already-Healthy worker -> 200.
+    let undrain_again = http_post_json(
+        &format!("{base}/api/v1/internal/worker/w-mixed-sha/undrain"),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(undrain_again.status, 200);
+    let undrain_again_body: Value = serde_json::from_slice(&undrain_again.body).unwrap();
+    assert_eq!(undrain_again_body["state"], "Healthy");
+
+    // Unknown worker -> 404.
+    let missing = http_request(
+        "POST",
+        &format!("{base}/api/v1/internal/worker/does-not-exist/undrain"),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing.status, 404);
+
+    // 6. PATCH /api/v1/workers/{id} supports both draining and healthy (and rejects invalid
+    //    states).
+    let patch_drain = http_request(
+        "PATCH",
+        &format!("{base}/api/v1/workers/w-mixed-sha"),
+        Some(br#"{"state":"draining"}"#),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(patch_drain.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&patch_drain.body).unwrap()["state"],
+        "Draining"
+    );
+
+    let patch_undrain = http_request(
+        "PATCH",
+        &format!("{base}/api/v1/workers/w-mixed-sha"),
+        Some(br#"{"state":"healthy"}"#),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(patch_undrain.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&patch_undrain.body).unwrap()["state"],
+        "Healthy"
+    );
+
+    let patch_bad = http_request(
+        "PATCH",
+        &format!("{base}/api/v1/workers/w-mixed-sha"),
+        Some(br#"{"state":"offline"}"#),
+        &[("Content-Type", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(patch_bad.status, 400);
+
+    // 7. Disconnected/offline tunnel worker cannot be undrained -> 409 Conflict.
+    drop(writer);
+    drop(reader);
+    let mut went_offline = false;
+    for _ in 0..30 {
+        let snap = control.cluster.list_workers();
+        if snap.iter().any(|w| {
+            w.worker_id == "w-tunnel-sha" && w.state == goose_control::WorkerLifecycleState::Offline
+        }) {
+            went_offline = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(went_offline, "tunnel worker should become Offline on close");
+    let undrain_offline = http_request(
+        "POST",
+        &format!("{base}/api/v1/internal/worker/w-tunnel-sha/undrain"),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        undrain_offline.status,
+        409,
+        "{}",
+        String::from_utf8_lossy(&undrain_offline.body)
+    );
+
+    worker_mixed.stop();
+    worker_legacy.stop();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn worker_undrain_requires_cluster_auth_when_configured() {
+    let opts = goose_control::JobOptions {
+        auth: Some(goose_control::BearerToken::new("client-secret-token".to_string()).unwrap()),
+        cluster_auth: goose_control::ClusterTokens::from(
+            goose_control::BearerToken::new("cluster-secret-token".to_string()).unwrap(),
+        ),
+        ..Default::default()
+    };
+    let control = ControlPlane::new(Default::default())
+        .with_job_store(
+            std::sync::Arc::new(goose_control::MemoryJobStore::new(16)),
+            opts,
+        )
+        .unwrap();
+    let server = TestHttpServer::start(control).await;
+    let base = server.url();
+
+    let mut worker = goose_exec::distributed::WorkerNode::start_with_storage_and_token(
+        "127.0.0.1:0",
+        goose_exec::ExecutionConfig::default().with_num_drivers(1),
+        goose_io::io_storage_provider(),
+        Some(goose_exec::distributed::transport::RpcAuthToken::new(
+            "cluster-secret-token",
+        )),
+    )
+    .unwrap();
+    let reg = http_request(
+        "POST",
+        &format!("{base}/api/v1/internal/worker/register"),
+        Some(
+            &serde_json::to_vec(&json!({
+                "worker_id": "w-auth",
+                "rpc_addr": worker.addr(),
+                "cpu_cores": 1,
+                "protocol_version": WORKER_PROTOCOL_VERSION,
+                "engine_version": ENGINE_VERSION,
+                "git_sha": goose_control::GIT_SHA
+            }))
+            .unwrap(),
+        ),
+        &[
+            ("Authorization", "Bearer cluster-secret-token"),
+            ("Content-Type", "application/json"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(reg.status, 200);
+
+    // Unauthenticated & client-token undrain on internal endpoint -> 401.
+    for headers in [
+        &[][..],
+        &[("Authorization", "Bearer wrong-token")][..],
+        &[("Authorization", "Bearer client-secret-token")][..],
+    ] {
+        let resp = http_request(
+            "POST",
+            &format!("{base}/api/v1/internal/worker/w-auth/undrain"),
+            None,
+            headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 401);
+    }
+
+    // Valid cluster token succeeds on internal drain & undrain.
+    let drain = http_request(
+        "POST",
+        &format!("{base}/api/v1/internal/worker/w-auth/drain"),
+        None,
+        &[("Authorization", "Bearer cluster-secret-token")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(drain.status, 200);
+
+    let undrain = http_request(
+        "POST",
+        &format!("{base}/api/v1/internal/worker/w-auth/undrain"),
+        None,
+        &[("Authorization", "Bearer cluster-secret-token")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(undrain.status, 200);
+
+    worker.stop();
     server.stop().await;
 }

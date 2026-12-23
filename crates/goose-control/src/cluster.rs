@@ -38,13 +38,62 @@ pub const DEFAULT_STALE_TIMEOUT_MS: u64 = 30_000;
 /// Distributed wire protocol version required for worker registration.
 pub const WORKER_PROTOCOL_VERSION: u32 = goose_exec::distributed::protocol::PROTOCOL_VERSION;
 /// Engine version required for worker registration.
-pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const ENGINE_VERSION: &str = goose_ir::ENGINE_VERSION;
+/// Short Git commit SHA for this GooseDB build (or `"unknown"` outside Git).
+pub const GIT_SHA: &str = goose_ir::GIT_SHA;
+/// Full human-readable build version (`<engine_version> (<git_sha>)`).
+pub const BUILD_VERSION: &str = goose_ir::BUILD_VERSION;
+
+/// Build metadata reported by a worker at registration time.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WorkerBuildInfo {
+    pub(crate) engine_version: Option<String>,
+    pub(crate) git_sha: Option<String>,
+    pub(crate) protocol_version: Option<u32>,
+}
+
+impl WorkerBuildInfo {
+    pub(crate) fn current() -> Self {
+        Self {
+            engine_version: Some(ENGINE_VERSION.to_owned()),
+            git_sha: Some(GIT_SHA.to_owned()),
+            protocol_version: Some(WORKER_PROTOCOL_VERSION),
+        }
+    }
+
+    pub(crate) fn from_registration(
+        protocol_version: Option<u32>,
+        engine_version: Option<String>,
+        git_sha: Option<String>,
+    ) -> Self {
+        Self {
+            engine_version: engine_version
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
+            git_sha: git_sha
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
+            protocol_version,
+        }
+    }
+}
 
 /// Validates that a registering worker matches this coordinator's distributed wire protocol
 /// and engine version before it can receive query fragments.
 pub fn validate_worker_version(
     protocol_version: Option<u32>,
     engine_version: Option<&str>,
+) -> exn::Result<(), ControlError> {
+    validate_worker_version_with_git_sha("", protocol_version, engine_version, None)
+}
+
+/// Validates worker `protocol_version` and `engine_version` (rejecting mismatches with 409)
+/// and logs a warning when an otherwise compatible worker reports a different `git_sha`.
+pub fn validate_worker_version_with_git_sha(
+    worker_id: &str,
+    protocol_version: Option<u32>,
+    engine_version: Option<&str>,
+    git_sha: Option<&str>,
 ) -> exn::Result<(), ControlError> {
     match protocol_version {
         None => exn::bail!(
@@ -74,8 +123,30 @@ pub fn validate_worker_version(
             ))
             .with_hint("Upgrade or align worker and coordinator GooseDB versions.")
         ),
-        Some(_) => Ok(()),
+        Some(_) => {}
     }
+    if let Some(worker_sha) = git_sha.map(str::trim).filter(|v| !v.is_empty())
+        && worker_sha != GIT_SHA
+    {
+        let label = if ClusterState::valid_worker_id(worker_id) {
+            worker_id
+        } else {
+            "<unknown>"
+        };
+        log::warn!(
+            "Worker '{label}' registered with different git_sha '{worker_sha}' (coordinator git_sha '{GIT_SHA}', engine_version '{ENGINE_VERSION}', protocol_version {WORKER_PROTOCOL_VERSION}); running mixed builds"
+        );
+        goose_io::execution_log::warning("worker_git_sha_mismatch", || {
+            serde_json::json!({
+                "worker_id": label,
+                "worker_git_sha": worker_sha,
+                "coordinator_git_sha": GIT_SHA,
+                "engine_version": ENGINE_VERSION,
+                "protocol_version": WORKER_PROTOCOL_VERSION
+            })
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +155,17 @@ pub enum WorkerLifecycleState {
     Healthy,
     Draining,
     Offline,
+}
+
+pub(crate) struct DirectWorkerRegistration {
+    pub(crate) worker_id: String,
+    pub(crate) rpc_addr: String,
+    pub(crate) http_addr: Option<String>,
+    pub(crate) cpu_cores: usize,
+    pub(crate) slot_capacity: usize,
+    pub(crate) instance_id: u64,
+    pub(crate) observed_generation: Option<u64>,
+    pub(crate) build: WorkerBuildInfo,
 }
 
 pub(crate) struct TunnelWorkerRegistration {
@@ -95,6 +177,7 @@ pub(crate) struct TunnelWorkerRegistration {
     pub(crate) slot_capacity: usize,
     pub(crate) instance_id: u64,
     pub(crate) generation: u64,
+    pub(crate) build: WorkerBuildInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +193,12 @@ pub struct WorkerEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_tcp_addr: Option<String>,
     pub http_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
     pub cpu_cores: usize,
     pub active_tasks: usize,
     pub last_heartbeat_ms: u64,
@@ -209,6 +298,12 @@ pub struct ClusterMetrics {
 pub struct ClusterSnapshot {
     pub coordinator_id: String,
     pub mode: String,
+    #[serde(default)]
+    pub engine_version: String,
+    #[serde(default)]
+    pub git_sha: String,
+    #[serde(default)]
+    pub protocol_version: u32,
     pub scale_out_threshold_bytes: u64,
     pub workers: Vec<WorkerEntry>,
     pub metrics: ClusterMetrics,
@@ -466,6 +561,7 @@ impl ClusterState {
             slot_capacity,
             instance_id,
             generation,
+            build,
         } = reg;
         if !Self::valid_worker_id(&worker_id) {
             exn::bail!(ControlError::invalid_sql(
@@ -506,6 +602,9 @@ impl ClusterState {
             rpc_addr: tunnel_addr,
             direct_tcp_addr,
             http_addr,
+            engine_version: build.engine_version,
+            git_sha: build.git_sha,
+            protocol_version: build.protocol_version,
             cpu_cores: cpu_cores.max(1),
             active_tasks: 0,
             last_heartbeat_ms: now,
@@ -555,13 +654,18 @@ impl ClusterState {
 
     pub(crate) fn start_worker_registration(
         &self,
-        worker_id: String,
-        rpc_addr: String,
-        http_addr: Option<String>,
-        (cpu_cores, slot_capacity): (usize, usize),
-        instance_id: u64,
-        observed_generation: Option<u64>,
+        reg: DirectWorkerRegistration,
     ) -> exn::Result<WorkerEntry, ControlError> {
+        let DirectWorkerRegistration {
+            worker_id,
+            rpc_addr,
+            http_addr,
+            cpu_cores,
+            slot_capacity,
+            instance_id,
+            observed_generation,
+            build,
+        } = reg;
         Self::validate_worker_endpoint(&worker_id, &rpc_addr)?;
         if slot_capacity == 0 {
             exn::bail!(ControlError::invalid_sql(
@@ -604,6 +708,9 @@ impl ClusterState {
             direct_tcp_addr: Some(rpc_addr.clone()),
             rpc_addr,
             http_addr,
+            engine_version: build.engine_version,
+            git_sha: build.git_sha,
+            protocol_version: build.protocol_version,
             cpu_cores: cpu_cores.max(1),
             active_tasks: 0,
             last_heartbeat_ms: now,
@@ -868,10 +975,87 @@ impl ClusterState {
                 "Worker '{worker_id}' registration changed"
             ))));
         }
+        let changed = entry.state != WorkerLifecycleState::Draining;
         entry.state = WorkerLifecycleState::Draining;
         let snapshot = entry.clone();
         drop(guard);
+        if changed {
+            log::info!(
+                "Worker '{}' entered Draining state (generation={}, active_tasks={})",
+                snapshot.worker_id,
+                snapshot.generation,
+                snapshot.active_tasks
+            );
+            goose_io::execution_log::event("worker_drained", || {
+                serde_json::json!({
+                    "worker_id": snapshot.worker_id,
+                    "generation": snapshot.generation,
+                    "active_tasks": snapshot.active_tasks
+                })
+            });
+        }
         self.wake_pool();
+        Ok(snapshot)
+    }
+
+    pub fn undrain_worker(&self, worker_id: &str) -> exn::Result<WorkerEntry, ControlError> {
+        self.undrain_worker_generation(worker_id, None)
+    }
+
+    pub(crate) fn undrain_worker_generation(
+        &self,
+        worker_id: &str,
+        generation: Option<u64>,
+    ) -> exn::Result<WorkerEntry, ControlError> {
+        let timeout = self.stale_timeout();
+        let now_ns = monotonic_now_ns();
+        let mut guard = self.workers.write();
+        let entry = guard.get_mut(worker_id).ok_or_else(|| {
+            ControlError::not_found(format!("Worker '{worker_id}' is not registered"))
+        })?;
+        if generation.is_some_and(|generation| generation != entry.generation) {
+            return Err(exn::Exn::new(ControlError::not_found(format!(
+                "Worker '{worker_id}' registration changed"
+            ))));
+        }
+        if entry.stale_at(now_ns, timeout) {
+            entry.mark_offline("heartbeat_timeout");
+        }
+        let changed = match entry.state {
+            WorkerLifecycleState::Draining => {
+                entry.state = WorkerLifecycleState::Healthy;
+                true
+            }
+            WorkerLifecycleState::Healthy => false,
+            WorkerLifecycleState::Offline => {
+                return Err(exn::Exn::new(ControlError::conflict(format!(
+                    "Worker '{worker_id}' is offline and must re-register"
+                ))));
+            }
+            WorkerLifecycleState::Joining => {
+                return Err(exn::Exn::new(ControlError::conflict(format!(
+                    "Worker '{worker_id}' is still joining"
+                ))));
+            }
+        };
+        let snapshot = entry.clone();
+        drop(guard);
+        if changed {
+            log::info!(
+                "Worker '{}' restored to Healthy state (undrained, generation={}, active_tasks={})",
+                snapshot.worker_id,
+                snapshot.generation,
+                snapshot.active_tasks
+            );
+            goose_io::execution_log::event("worker_undrained", || {
+                serde_json::json!({
+                    "worker_id": snapshot.worker_id,
+                    "generation": snapshot.generation,
+                    "active_tasks": snapshot.active_tasks
+                })
+            });
+            self.wake_pool();
+        }
         Ok(snapshot)
     }
 
@@ -1008,6 +1192,9 @@ impl ClusterState {
         ClusterSnapshot {
             coordinator_id: self.coordinator_id(),
             mode: mode.to_string(),
+            engine_version: ENGINE_VERSION.to_string(),
+            git_sha: GIT_SHA.to_string(),
+            protocol_version: WORKER_PROTOCOL_VERSION,
             scale_out_threshold_bytes: self.scale_out_threshold_bytes(),
             workers,
             metrics,
@@ -1137,14 +1324,16 @@ impl ClusterState {
         instance_id: u64,
         observed_generation: Option<u64>,
     ) -> exn::Result<WorkerEntry, ControlError> {
-        self.start_worker_registration(
+        self.start_worker_registration(DirectWorkerRegistration {
             worker_id,
             rpc_addr,
             http_addr,
-            capacity,
+            cpu_cores: capacity.0,
+            slot_capacity: capacity.1,
             instance_id,
             observed_generation,
-        )
+            build: WorkerBuildInfo::current(),
+        })
     }
 
     pub fn finish_worker_registration_for_test(

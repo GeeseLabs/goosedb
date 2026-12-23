@@ -226,7 +226,7 @@ impl HttpControlServer {
                             let global = ctrl.global.clone();
                             handlers.spawn(global.scope(async move {
                                 let _permit = permit;
-                                if let Err(e) = handle_http_connection(stream, ctrl, external, internal).await {
+                                if let Err(e) = handle_http_connection(stream, peer, ctrl, external, internal).await {
                                     log::warn!("HTTP connection error from {peer}: {e}");
                                 }
                             }));
@@ -295,8 +295,54 @@ async fn http_timeout<T>(
     tokio::time::timeout(HTTP_IO_TIMEOUT, future).await
 }
 
+fn redacted_auth_scheme(header: Option<&str>) -> &'static str {
+    let Some(raw) = header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "none";
+    };
+    if raw
+        .split_once(' ')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+    {
+        "bearer_redacted"
+    } else {
+        "other_redacted"
+    }
+}
+
+fn audit_auth_failure(
+    status: u16,
+    method: &str,
+    path: &str,
+    peer: Option<SocketAddr>,
+    reason: &str,
+    auth_header: Option<&str>,
+) {
+    let source = peer.map(|addr| addr.ip().to_string());
+    let auth_scheme = redacted_auth_scheme(auth_header);
+    log::warn!(
+        "http_auth_denied status={} method={} path={} reason={} source={} auth={}",
+        status,
+        method,
+        path,
+        reason,
+        source.as_deref().unwrap_or("unknown"),
+        auth_scheme,
+    );
+    goose_io::execution_log::warning("http_auth_denied", || {
+        json!({
+            "http_status": status,
+            "method": method,
+            "path": path,
+            "reason": reason,
+            "source": source,
+            "auth": auth_scheme,
+        })
+    });
+}
+
 async fn handle_http_connection(
     mut stream: TcpStream,
+    peer: SocketAddr,
     control: ControlPlane,
     external: Arc<Semaphore>,
     internal: Arc<Semaphore>,
@@ -309,10 +355,21 @@ async fn handle_http_connection(
     let options = &control.jobs.options;
     let refuses_credential = |path: &str, authorization: Option<&str>| {
         let internal = path.starts_with(WORKER_PREFIX);
-        (path == "/api/v1" || path.starts_with("/api/v1/") || path == "/metrics")
+        let refused = (path == "/api/v1" || path.starts_with("/api/v1/") || path == "/metrics")
             && !control
                 .auth_state()
-                .may_authenticate(internal, authorization)
+                .may_authenticate(internal, authorization);
+        if refused {
+            let reason = if internal {
+                "invalid_cluster_credential"
+            } else if authorization.is_none() {
+                "missing_bearer_token"
+            } else {
+                "invalid_bearer_token"
+            };
+            audit_auth_failure(401, "POST", path, Some(peer), reason, authorization);
+        }
+        refused
     };
     loop {
         // Held until the response is written.
@@ -348,6 +405,14 @@ async fn handle_http_connection(
                         && !options.insecure_no_auth
                         && !authority.is_some_and(|host| host.matches_socket(local))
                     {
+                        audit_auth_failure(
+                            403,
+                            &req.method,
+                            &req.path,
+                            Some(peer),
+                            "host_mismatch",
+                            req.headers.get("authorization").map(String::as_str),
+                        );
                         let resp = HttpOut::error(&ControlError::access_denied(
                             "Host does not match the local HTTP endpoint",
                         ));
@@ -357,6 +422,14 @@ async fn handle_http_connection(
                     let header = req.headers.get("authorization").map(String::as_str);
                     let authorized = auth.may_authenticate(true, header);
                     if !authorized {
+                        audit_auth_failure(
+                            401,
+                            &req.method,
+                            &req.path,
+                            Some(peer),
+                            "invalid_cluster_credential",
+                            header,
+                        );
                         let resp = HttpOut::error(&ControlError::auth_required(
                             "Bearer authorization required",
                         ))
@@ -384,6 +457,7 @@ async fn handle_http_connection(
                     let response = route_with_cors(
                         req,
                         local,
+                        Some(peer),
                         &control.request_snapshot(),
                         Some((&mut stream, leftover)),
                     )
@@ -406,7 +480,7 @@ async fn handle_http_connection(
                 let ka = req.keep_alive;
                 let chunked = req.http_11;
                 let abandon = crate::notebooks::abandons_on_disconnect(&req);
-                let route = route_request(req, local, &control);
+                let route = route_request_with_peer(req, local, Some(peer), &control);
                 let response = if abandon {
                     match route_unless_disconnected(&stream, route).await {
                         Some(response) => response,
@@ -490,6 +564,8 @@ struct RegisterWorkerRequest {
     protocol_version: Option<u32>,
     #[serde(default)]
     engine_version: Option<String>,
+    #[serde(default)]
+    git_sha: Option<String>,
 }
 
 fn default_cores() -> usize {
@@ -510,16 +586,17 @@ struct HeartbeatRequest {
     memory_budget_bytes: Option<u64>,
 }
 
-pub(crate) async fn route_request(
+async fn route_request_with_peer(
     req: ParsedHttpRequest,
     local: SocketAddr,
+    peer: Option<SocketAddr>,
     control: &ControlPlane,
 ) -> HttpOut {
     let needs_affinity = req.path == query::PATH
         || req.path == "/api/v1/jobs"
         || req.path.starts_with("/api/v1/jobs/")
         || req.path.starts_with("/api/v1/uploads/");
-    let response = route_with_cors(req, local, &control.request_snapshot(), None).await;
+    let response = route_with_cors(req, local, peer, &control.request_snapshot(), None).await;
     if !needs_affinity {
         return response;
     }
@@ -533,10 +610,12 @@ pub(crate) async fn route_request(
 async fn route_with_cors(
     req: ParsedHttpRequest,
     local: SocketAddr,
+    peer: Option<SocketAddr>,
     control: &ControlPlane,
     upload: Option<(&mut TcpStream, Vec<u8>)>,
 ) -> HttpOut {
     let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
+    let auth_header = req.headers.get("authorization").map(String::as_str);
     let internal = req.path.starts_with(WORKER_PREFIX);
     let public_without_auth = if internal {
         !control.auth_state().requires_cluster_auth()
@@ -547,6 +626,14 @@ async fn route_with_cors(
         && !control.jobs.options.insecure_no_auth
         && !authority.is_some_and(|host| host.matches_socket(local))
     {
+        audit_auth_failure(
+            403,
+            &req.method,
+            &req.path,
+            peer,
+            "host_mismatch",
+            auth_header,
+        );
         return req.api_error(&ControlError::access_denied(
             "Host does not match the local HTTP endpoint",
         ));
@@ -567,14 +654,32 @@ async fn route_with_cors(
             .get("origin")
             .is_some_and(|value| !authority.is_some_and(|host| host.matches_origin(value)))
     {
+        audit_auth_failure(
+            403,
+            &req.method,
+            &req.path,
+            peer,
+            "origin_not_allowed",
+            auth_header,
+        );
         return req.api_error(&ControlError::access_denied(
             "Origin is not allowed for this request",
         ));
     }
     let response = if req.method == "OPTIONS" {
+        if origin.is_none() {
+            audit_auth_failure(
+                403,
+                &req.method,
+                &req.path,
+                peer,
+                "cors_preflight_denied",
+                auth_header,
+            );
+        }
         HttpOut::empty(if origin.is_some() { 204 } else { 403 })
     } else {
-        route_authorized_request(req, local, control, upload).await
+        route_authorized_request(req, local, peer, control, upload).await
     };
     if let Some(origin) = origin {
         response
@@ -597,6 +702,7 @@ async fn route_with_cors(
 async fn route_authorized_request(
     req: ParsedHttpRequest,
     local: SocketAddr,
+    peer: Option<SocketAddr>,
     control: &ControlPlane,
     upload: Option<(&mut TcpStream, Vec<u8>)>,
 ) -> HttpOut {
@@ -618,6 +724,14 @@ async fn route_authorized_request(
         Some((goose_io::auth::Principal::operator(), None))
     };
     let Some((mut principal, caller)) = principal else {
+        let reason = if internal {
+            "invalid_cluster_credential"
+        } else if header.is_none() {
+            "missing_bearer_token"
+        } else {
+            "invalid_bearer_token"
+        };
+        audit_auth_failure(401, &req.method, &req.path, peer, reason, header);
         return req
             .api_error(&ControlError::auth_required(
                 "Bearer authorization required",
@@ -653,7 +767,7 @@ async fn route_authorized_request(
             && (req.path.ends_with("/results") || req.path.ends_with("/column-stats")))
         || ((!req.body.is_empty() || req.headers.contains_key("content-type"))
             && internal
-            && req.path.ends_with("/drain"));
+            && (req.path.ends_with("/drain") || req.path.ends_with("/undrain")));
     if ((req.method == "POST" && json_post) || (req.method == "PATCH" && worker_id.is_some()))
         && !req.is_json_content_type()
     {
@@ -670,6 +784,14 @@ async fn route_authorized_request(
             && !principal.scopes.contains("cluster:admin")
             && id.is_some_and(|id| id != principal.tenant)
         {
+            audit_auth_failure(
+                403,
+                &req.method,
+                &req.path,
+                peer,
+                "tenant_override_denied",
+                header,
+            );
             return req.api_error(&ControlError::access_denied(
                 "Tenant override requires cluster:admin",
             ));
@@ -694,12 +816,28 @@ async fn route_authorized_request(
             && !principal.scopes.contains("workspace:override")
             && (options.read_only || !principal.scopes.contains("query:write"))
         {
+            audit_auth_failure(
+                403,
+                &req.method,
+                &req.path,
+                peer,
+                "insufficient_scope",
+                header,
+            );
             return HttpOut::error(&ControlError::access_denied(
                 "Workspace validation requires a query or workspace scope",
             ));
         }
     } else if upload_route {
         if !principal.scopes.contains("query:read") && !principal.scopes.contains("query:write") {
+            audit_auth_failure(
+                403,
+                &req.method,
+                &req.path,
+                peer,
+                "insufficient_scope",
+                header,
+            );
             return req.api_error(&ControlError::access_denied(
                 "Uploads require a query scope",
             ));
@@ -710,6 +848,14 @@ async fn route_authorized_request(
             || principal.scopes.contains("query:write")
             || (!submit && admin);
         if !allowed {
+            audit_auth_failure(
+                403,
+                &req.method,
+                &req.path,
+                peer,
+                "insufficient_scope",
+                header,
+            );
             return req.api_error(&ControlError::access_denied(if submit {
                 "Job submission requires a query scope"
             } else {
@@ -721,6 +867,14 @@ async fn route_authorized_request(
             && !principal.scopes.contains("query:write")
             && !admin
         {
+            audit_auth_failure(
+                403,
+                &req.method,
+                &req.path,
+                peer,
+                "insufficient_scope",
+                header,
+            );
             return req.api_error(&ControlError::access_denied(
                 "API manifest requires a query scope or cluster:admin",
             ));
@@ -745,11 +899,20 @@ async fn route_authorized_request(
             return unknown_route(&req);
         };
         if options.read_only && scope == "notebook:write" {
+            audit_auth_failure(403, &req.method, &req.path, peer, "read_only_mode", header);
             return HttpOut::error(&ControlError::access_denied(
                 "Server is running in read-only mode",
             ));
         }
         if !principal.scopes.contains(scope) {
+            audit_auth_failure(
+                403,
+                &req.method,
+                &req.path,
+                peer,
+                "insufficient_scope",
+                header,
+            );
             return HttpOut::error(&ControlError::access_denied(format!("Requires {scope}")));
         }
     }
@@ -864,184 +1027,235 @@ async fn route_authorized_request(
         scoped.principal = std::sync::Arc::new(principal);
         scoped
     };
-    if let Some(route) = discovery {
-        return route.respond(&req, request_control()).await;
-    }
-    match (req.method.as_str(), req.path.as_str()) {
-        _ if upload_route => uploads::route(&req, request_control(), upload).await,
-        _ if notebook_route => {
-            let scoped = request_control();
-            crate::notebooks::route(&req, local, &scoped).await
-        }
-        _ if validate_workspace => jobs::validate_workspace(&req, &request_control()),
-        _ if query_route => query::run(&req, &request_control(), tenant.clone(), started).await,
-        _ if job_route => {
-            let scoped = request_control();
-            let mut response = jobs::route(
-                &req,
-                &scoped,
-                tenant.clone(),
-                if admin {
-                    explicit_tenant
-                } else {
-                    Some(tenant.id())
-                },
-            )
-            .await;
-            if req.method == "GET"
-                && req.path == "/api/v1/jobs"
-                && response.status == 200
-                && response.body.last() == Some(&b'}')
-            {
-                // Extend the compact list object without decoding every job profile again.
-                let suffix: &[u8] = if scoped.jobs.state_id().is_some() {
-                    br#","listing_scope":"hot_cache"}"#
-                } else {
-                    br#","listing_scope":"memory"}"#
-                };
-                response.body.pop();
-                response.body.extend_from_slice(suffix);
+    let response = if let Some(route) = discovery {
+        route.respond(&req, request_control()).await
+    } else {
+        match (req.method.as_str(), req.path.as_str()) {
+            _ if upload_route => uploads::route(&req, request_control(), upload).await,
+            _ if notebook_route => {
+                let scoped = request_control();
+                crate::notebooks::route(&req, local, &scoped).await
             }
-            response
-        }
-        ("POST", "/api/v1/cluster/reload") => {
-            if !req.body.is_empty()
-                && serde_json::from_slice::<serde_json::Value>(&req.body).ok() != Some(json!({}))
-            {
-                return HttpOut::error(&ControlError::invalid_request(
-                    "Expected an empty body or empty JSON object",
-                ));
-            }
-            let ctrl = control.clone();
-            match spawn_checked("Server reload task failed", move || ctrl.reload()).await {
-                Ok(summary) => HttpOut::json(200, &summary),
-                Err(error) => HttpOut::error(&error),
-            }
-        }
-        ("GET", "/api/v1/cluster") => {
-            let threads = control.catalog.read_session().config().num_drivers;
-            HttpOut::json(
-                200,
-                &ClusterResponse {
-                    cluster: control.cluster.snapshot(&control.mode),
-                    cache: control.cache_stats(),
-                    sandbox: SandboxPosture::from_control(control),
-                    local_engine: LocalEngineStatus {
-                        threads,
-                        local_files_root: control
-                            .local_files_root
-                            .as_ref()
-                            .map(|p| p.display().to_string()),
+            _ if validate_workspace => jobs::validate_workspace(&req, &request_control()),
+            _ if query_route => query::run(&req, &request_control(), tenant.clone(), started).await,
+            _ if job_route => {
+                let scoped = request_control();
+                let mut response = jobs::route(
+                    &req,
+                    &scoped,
+                    tenant.clone(),
+                    if admin {
+                        explicit_tenant
+                    } else {
+                        Some(tenant.id())
                     },
-                },
-            )
-        }
-        ("POST", "/api/v1/internal/worker/register") => {
-            let parsed: RegisterWorkerRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            if let Err(err) = crate::cluster::validate_worker_version(
-                parsed.protocol_version,
-                parsed.engine_version.as_deref(),
-            ) {
-                let response = HttpOut::error(&err);
-                let log_id = parsed.worker_id;
-                goose_io::execution_log::warning("registration_failed", || {
-                    let id = crate::ClusterState::valid_worker_id(&log_id).then_some(&log_id);
-                    json!({"role":"serve","worker_id":id,"http_status":response.status,
-                        "error_code":err.code.as_str()})
-                });
-                return response;
-            }
-            let ctrl = control.clone();
-            let worker_id = parsed.worker_id;
-            let log_id = worker_id.clone();
-            let memory_budget_bytes = parsed.memory_budget_bytes;
-            let res = spawn_checked("Join error", move || {
-                let mut entry = ctrl.register_worker_instance(
-                    worker_id.clone(),
-                    parsed.rpc_addr,
-                    parsed.http_addr,
-                    parsed.cpu_cores,
-                    parsed.instance_id,
-                )?;
-                if memory_budget_bytes.is_some() {
-                    ctrl.cluster
-                        .set_worker_memory_budget(&worker_id, memory_budget_bytes);
-                    entry.memory_budget_bytes = memory_budget_bytes;
+                )
+                .await;
+                if req.method == "GET"
+                    && req.path == "/api/v1/jobs"
+                    && response.status == 200
+                    && response.body.last() == Some(&b'}')
+                {
+                    // Extend the compact list object without decoding every job profile again.
+                    let suffix: &[u8] = if scoped.jobs.state_id().is_some() {
+                        br#","listing_scope":"hot_cache"}"#
+                    } else {
+                        br#","listing_scope":"memory"}"#
+                    };
+                    response.body.pop();
+                    response.body.extend_from_slice(suffix);
                 }
-                Ok(entry)
-            })
-            .await;
-            match res {
-                Ok(entry) => HttpOut::json(200, &entry),
-                Err(e) => {
-                    let response = HttpOut::error(&e);
+                response
+            }
+            ("POST", "/api/v1/cluster/reload") => {
+                if !req.body.is_empty()
+                    && serde_json::from_slice::<serde_json::Value>(&req.body).ok()
+                        != Some(json!({}))
+                {
+                    return HttpOut::error(&ControlError::invalid_request(
+                        "Expected an empty body or empty JSON object",
+                    ));
+                }
+                let ctrl = control.clone();
+                match spawn_checked("Server reload task failed", move || ctrl.reload()).await {
+                    Ok(summary) => HttpOut::json(200, &summary),
+                    Err(error) => HttpOut::error(&error),
+                }
+            }
+            ("GET", "/api/v1/cluster") => {
+                let threads = control.catalog.read_session().config().num_drivers;
+                HttpOut::json(
+                    200,
+                    &ClusterResponse {
+                        cluster: control.cluster.snapshot(&control.mode),
+                        cache: control.cache_stats(),
+                        sandbox: SandboxPosture::from_control(control),
+                        local_engine: LocalEngineStatus {
+                            threads,
+                            local_files_root: control
+                                .local_files_root
+                                .as_ref()
+                                .map(|p| p.display().to_string()),
+                        },
+                    },
+                )
+            }
+            ("POST", "/api/v1/internal/worker/register") => {
+                let parsed: RegisterWorkerRequest = match parse_json(&req.body) {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                };
+                if let Err(err) = crate::cluster::validate_worker_version_with_git_sha(
+                    &parsed.worker_id,
+                    parsed.protocol_version,
+                    parsed.engine_version.as_deref(),
+                    parsed.git_sha.as_deref(),
+                ) {
+                    let response = HttpOut::error(&err);
+                    let log_id = parsed.worker_id;
                     goose_io::execution_log::warning("registration_failed", || {
-                        // Omit malformed identifiers and never log the request body.
                         let id = crate::ClusterState::valid_worker_id(&log_id).then_some(&log_id);
                         json!({"role":"serve","worker_id":id,"http_status":response.status,
-                            "error_code":e.code.as_str(),"errno":goose_io::execution_log::os_errno(&e.message)})
+                        "error_code":err.code.as_str()})
                     });
-                    response
+                    return response;
+                }
+                let ctrl = control.clone();
+                let worker_id = parsed.worker_id;
+                let log_id = worker_id.clone();
+                let memory_budget_bytes = parsed.memory_budget_bytes;
+                let build = crate::cluster::WorkerBuildInfo::from_registration(
+                    parsed.protocol_version,
+                    parsed.engine_version,
+                    parsed.git_sha,
+                );
+                let res = spawn_checked("Join error", move || {
+                    let mut entry = ctrl.register_worker_instance(
+                        worker_id.clone(),
+                        parsed.rpc_addr,
+                        parsed.http_addr,
+                        parsed.cpu_cores,
+                        parsed.instance_id,
+                        build,
+                    )?;
+                    if memory_budget_bytes.is_some() {
+                        ctrl.cluster
+                            .set_worker_memory_budget(&worker_id, memory_budget_bytes);
+                        entry.memory_budget_bytes = memory_budget_bytes;
+                    }
+                    Ok(entry)
+                })
+                .await;
+                match res {
+                    Ok(entry) => HttpOut::json(200, &entry),
+                    Err(e) => {
+                        let response = HttpOut::error(&e);
+                        goose_io::execution_log::warning("registration_failed", || {
+                            // Omit malformed identifiers and never log the request body.
+                            let id =
+                                crate::ClusterState::valid_worker_id(&log_id).then_some(&log_id);
+                            json!({"role":"serve","worker_id":id,"http_status":response.status,
+                            "error_code":e.code.as_str(),"errno":goose_io::execution_log::os_errno(&e.message)})
+                        });
+                        response
+                    }
                 }
             }
-        }
-        ("POST", "/api/v1/internal/worker/heartbeat") => {
-            let parsed: HeartbeatRequest = match parse_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
-            match control.cluster.heartbeat_with_cache_and_memory(
-                &parsed.worker_id,
-                Some(parsed.generation),
-                parsed.active_tasks,
-                parsed.cpu_cores,
-                parsed.cache,
-                parsed.memory_budget_bytes,
-            ) {
-                Ok(entry) => HttpOut::json(200, &entry),
-                Err(e) => HttpOut::error(&e),
-            }
-        }
-        ("POST", path) if internal => {
-            let Some(id) = path
-                .strip_prefix("/api/v1/internal/worker/")
-                .and_then(|rest| rest.strip_suffix("/drain"))
-                .filter(|id| !id.is_empty() && !id.contains('/'))
-            else {
-                return unknown_route(&req);
-            };
-            #[derive(Default, Deserialize)]
-            struct DrainRequest {
-                #[serde(
-                    default,
-                    deserialize_with = "crate::cluster::generation_json::optional"
-                )]
-                generation: Option<u64>,
-                active_tasks: Option<usize>,
-            }
-            let request = if req.body.is_empty() {
-                DrainRequest::default()
-            } else {
-                match parse_json(&req.body) {
-                    Ok(request) => request,
+            ("POST", "/api/v1/internal/worker/heartbeat") => {
+                let parsed: HeartbeatRequest = match parse_json(&req.body) {
+                    Ok(v) => v,
                     Err(resp) => return resp,
+                };
+                match control.cluster.heartbeat_with_cache_and_memory(
+                    &parsed.worker_id,
+                    Some(parsed.generation),
+                    parsed.active_tasks,
+                    parsed.cpu_cores,
+                    parsed.cache,
+                    parsed.memory_budget_bytes,
+                ) {
+                    Ok(entry) => HttpOut::json(200, &entry),
+                    Err(e) => HttpOut::error(&e),
                 }
-            };
-            if let (Some(generation), Some(active)) = (request.generation, request.active_tasks)
-                && let Err(e) =
-                    control
-                        .cluster
-                        .heartbeat_generation(id, Some(generation), active, None)
-            {
-                return HttpOut::error(&e);
             }
-            drain_worker(id, request.generation, control)
+            ("POST", path) if internal => {
+                if let Some(id) = path
+                    .strip_prefix("/api/v1/internal/worker/")
+                    .and_then(|rest| rest.strip_suffix("/drain"))
+                    .filter(|id| !id.is_empty() && !id.contains('/'))
+                {
+                    #[derive(Default, Deserialize)]
+                    struct DrainRequest {
+                        #[serde(
+                            default,
+                            deserialize_with = "crate::cluster::generation_json::optional"
+                        )]
+                        generation: Option<u64>,
+                        active_tasks: Option<usize>,
+                    }
+                    let request = if req.body.is_empty() {
+                        DrainRequest::default()
+                    } else {
+                        match parse_json(&req.body) {
+                            Ok(request) => request,
+                            Err(resp) => return resp,
+                        }
+                    };
+                    if let (Some(generation), Some(active)) =
+                        (request.generation, request.active_tasks)
+                        && let Err(e) =
+                            control
+                                .cluster
+                                .heartbeat_generation(id, Some(generation), active, None)
+                    {
+                        return HttpOut::error(&e);
+                    }
+                    return drain_worker(id, request.generation, control);
+                }
+                if let Some(id) = path
+                    .strip_prefix("/api/v1/internal/worker/")
+                    .and_then(|rest| rest.strip_suffix("/undrain"))
+                    .filter(|id| !id.is_empty() && !id.contains('/'))
+                {
+                    #[derive(Default, Deserialize)]
+                    struct UndrainRequest {
+                        #[serde(
+                            default,
+                            deserialize_with = "crate::cluster::generation_json::optional"
+                        )]
+                        generation: Option<u64>,
+                    }
+                    let request = if req.body.is_empty() {
+                        UndrainRequest::default()
+                    } else {
+                        match parse_json(&req.body) {
+                            Ok(request) => request,
+                            Err(resp) => return resp,
+                        }
+                    };
+                    return undrain_worker(id, request.generation, control);
+                }
+                unknown_route(&req)
+            }
+            _ => unknown_route(&req),
         }
-        _ => unknown_route(&req),
+    };
+    if matches!(response.status, 401 | 403) {
+        let reason = if response.status == 401 {
+            "auth_required"
+        } else {
+            "access_denied"
+        };
+        audit_auth_failure(
+            response.status,
+            &req.method,
+            &req.path,
+            peer,
+            reason,
+            header,
+        );
     }
+    response
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, HttpOut> {
@@ -1126,8 +1340,10 @@ fn patch_worker(id: &str, body: &[u8], control: &ControlPlane) -> HttpOut {
     let Ok(patch) = serde_json::from_slice::<WorkerPatch>(body) else {
         return HttpOut::error(&ControlError::invalid_request("Expected a worker state"));
     };
-    if patch.state != "draining" {
-        return HttpOut::error(&ControlError::invalid_request("Only draining is supported"));
+    if !matches!(patch.state.as_str(), "draining" | "healthy") {
+        return HttpOut::error(&ControlError::invalid_request(
+            "Only 'draining' and 'healthy' states are supported",
+        ));
     }
     // The cluster snapshot uses decimal strings so browsers can round-trip every u64.
     let generation = match patch.generation {
@@ -1139,7 +1355,11 @@ fn patch_worker(id: &str, body: &[u8], control: &ControlPlane) -> HttpOut {
             Some(generation)
         }
     };
-    drain_worker(id, generation, control)
+    match patch.state.as_str() {
+        "draining" => drain_worker(id, generation, control),
+        "healthy" => undrain_worker(id, generation, control),
+        _ => unreachable!(),
+    }
 }
 
 fn drain_worker(id: &str, generation: Option<u64>, control: &ControlPlane) -> HttpOut {
@@ -1154,6 +1374,14 @@ fn drain_worker(id: &str, generation: Option<u64>, control: &ControlPlane) -> Ht
             response["releasable"] = json!(releasable);
             HttpOut::json(200, &response)
         }
+        Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => HttpOut::not_found(&e.message),
+        Err(e) => HttpOut::error(&e),
+    }
+}
+
+fn undrain_worker(id: &str, generation: Option<u64>, control: &ControlPlane) -> HttpOut {
+    match control.cluster.undrain_worker_generation(id, generation) {
+        Ok(entry) => HttpOut::json(200, &entry),
         Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => HttpOut::not_found(&e.message),
         Err(e) => HttpOut::error(&e),
     }
@@ -1178,7 +1406,7 @@ pub async fn route_request_for_test(
     local: SocketAddr,
     control: &ControlPlane,
 ) -> HttpOut {
-    route_request(req, local, control).await
+    route_request_with_peer(req, local, None, control).await
 }
 
 #[cfg(feature = "test-utils")]

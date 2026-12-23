@@ -73,3 +73,164 @@ async fn connect_tunnel_seeds_uses_explicit_seed_and_ignores_private_bootstrap_u
     shutdown.request_shutdown();
     let _ = server_task.await;
 }
+
+#[test]
+fn worker_subcommands_and_global_logging_flags_parse() {
+    // Existing daemon syntax stays fully compatible.
+    let daemon = api::cli::parse_cli_from([
+        "goose",
+        "worker",
+        "--join",
+        "http://127.0.0.1:8080",
+        "--id",
+        "w1",
+        "--threads",
+        "4",
+    ])
+    .unwrap();
+    match daemon.command {
+        api::cli::Command::Worker(args) => {
+            assert!(args.command.is_none());
+            assert_eq!(args.join.as_deref(), Some("http://127.0.0.1:8080"));
+            assert_eq!(args.id.as_deref(), Some("w1"));
+            assert_eq!(args.threads, Some(4));
+        }
+        other => panic!("expected Worker daemon, got {other:?}"),
+    }
+
+    // `goose worker list` & alias `ls`, including global flags before subcommand.
+    let list = api::cli::parse_cli_from([
+        "goose",
+        "--log-level",
+        "info",
+        "--log-format",
+        "json",
+        "--connect",
+        "http://127.0.0.1:8080",
+        "worker",
+        "list",
+        "--format",
+        "json",
+    ])
+    .unwrap();
+    assert_eq!(list.log_level, Some(api::cli::LogLevelArg::Info));
+    assert_eq!(list.log_format, Some(api::cli::LogFormatArg::Json));
+    match list.command {
+        api::cli::Command::Worker(args) => match args.command {
+            Some(api::cli::WorkerCommand::List(list_args)) => {
+                assert_eq!(
+                    list_args.remote.connect.as_deref(),
+                    Some("http://127.0.0.1:8080")
+                );
+                assert_eq!(list_args.format, api::cli::WorkerOutputFormat::Json);
+            }
+            other => panic!("expected WorkerCommand::List, got {other:?}"),
+        },
+        other => panic!("expected Worker, got {other:?}"),
+    }
+
+    // `goose worker drain <id> --wait --timeout 15s`
+    let drain = api::cli::parse_cli_from([
+        "goose",
+        "worker",
+        "drain",
+        "node-1",
+        "--connect",
+        "http://127.0.0.1:8080",
+        "--wait",
+        "--timeout",
+        "15s",
+        "--format",
+        "json",
+    ])
+    .unwrap();
+    match drain.command {
+        api::cli::Command::Worker(args) => match args.command {
+            Some(api::cli::WorkerCommand::Drain(d)) => {
+                assert_eq!(d.id, "node-1");
+                assert!(d.wait);
+                assert_eq!(d.timeout.unwrap().as_secs(), 15);
+                assert_eq!(d.format, api::cli::WorkerOutputFormat::Json);
+            }
+            other => panic!("expected WorkerCommand::Drain, got {other:?}"),
+        },
+        other => panic!("expected Worker, got {other:?}"),
+    }
+
+    // `goose worker undrain <id>`
+    let undrain = api::cli::parse_cli_from([
+        "goose",
+        "worker",
+        "undrain",
+        "node-1",
+        "--connect",
+        "http://127.0.0.1:8080",
+    ])
+    .unwrap();
+    match undrain.command {
+        api::cli::Command::Worker(args) => match args.command {
+            Some(api::cli::WorkerCommand::Undrain(u)) => {
+                assert_eq!(u.id, "node-1");
+                assert_eq!(u.format, api::cli::WorkerOutputFormat::Table);
+            }
+            other => panic!("expected WorkerCommand::Undrain, got {other:?}"),
+        },
+        other => panic!("expected Worker, got {other:?}"),
+    }
+
+    // `--version` outputs `0.1.0 (<git_sha>)`.
+    let version = api::cli::parse_cli_from(["goose", "--version"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        version.contains(goose_control::BUILD_VERSION),
+        "version output missing BUILD_VERSION: {version}"
+    );
+    assert!(
+        version.contains(goose_control::GIT_SHA),
+        "version output missing GIT_SHA: {version}"
+    );
+}
+
+#[test]
+fn log_config_precedence_and_json_layout() {
+    let ctx = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_LOG_LEVEL", "debug")
+        .env("GOOSE_LOG_FORMAT", "json")
+        .build();
+    {
+        let _guard = ctx.enter();
+        let (lvl, fmt) = api::execution_log::resolve_log_config(None, None).unwrap();
+        assert_eq!(lvl, Some(api::cli::LogLevelArg::Debug));
+        assert_eq!(fmt, api::cli::LogFormatArg::Json);
+
+        // Explicit CLI flags override env vars.
+        let (lvl, fmt) = api::execution_log::resolve_log_config(
+            Some(api::cli::LogLevelArg::Error),
+            Some(api::cli::LogFormatArg::Text),
+        )
+        .unwrap();
+        assert_eq!(lvl, Some(api::cli::LogLevelArg::Error));
+        assert_eq!(fmt, api::cli::LogFormatArg::Text);
+    }
+
+    let bad_ctx = goose_ir::GlobalContext::isolated()
+        .env("GOOSE_LOG_LEVEL", "verbose")
+        .build();
+    {
+        let _guard = bad_ctx.enter();
+        assert!(api::execution_log::resolve_log_config(None, None).is_err());
+    }
+
+    let formatted = api::execution_log::format_log_record_json(
+        "WARN",
+        "goose_control::http",
+        "auth denied",
+        42,
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&formatted).unwrap();
+    assert_eq!(parsed["timestamp_ms"], 42);
+    assert_eq!(parsed["level"], "WARN");
+    assert_eq!(parsed["target"], "goose_control::http");
+    assert_eq!(parsed["message"], "auth denied");
+}

@@ -138,15 +138,14 @@ pub fn main() {
         Err(e) => e.exit(),
     };
 
-    if matches!(
+    let is_daemon = matches!(
         &cli.command,
-        Command::Serve(_)
-            | Command::Worker(_)
-            | Command::Flock(cli::FlockCommand::ServeInternal { .. })
-    ) {
-        execution_log::install();
-    } else {
-        let _ = logforth::starter_log::stderr().try_apply();
+        Command::Serve(_) | Command::Flock(cli::FlockCommand::ServeInternal { .. })
+    ) || matches!(&cli.command, Command::Worker(w) if w.command.is_none());
+
+    if let Err(err) = execution_log::install(cli.log_level, cli.log_format, is_daemon) {
+        eprintln!("error: {err}");
+        std::process::exit(1);
     }
 
     if let Command::Workspace(args) = &cli.command {
@@ -160,10 +159,7 @@ pub fn main() {
         return;
     }
     #[cfg(unix)]
-    if matches!(
-        cli.command,
-        Command::Serve(_) | Command::Ui(_) | Command::Worker(_)
-    ) {
+    if is_daemon || matches!(cli.command, Command::Ui(_)) {
         raise_file_limit();
     }
     let agent_mode = cli::effective_agent_mode(&cli.command);

@@ -17,6 +17,10 @@ use goose_io::execution_log::event;
 use logforth::filter::rustlog::RustLogFilterBuilder;
 use serde_json::json;
 
+use crate::cli::LogFormatArg;
+use crate::cli::LogLevelArg;
+use crate::error::CliError;
+
 #[derive(Debug)]
 struct DaemonLayout;
 
@@ -33,11 +37,142 @@ impl logforth::Layout for DaemonLayout {
     }
 }
 
-pub(super) fn install() {
-    let _ = logforth::starter_log::stderr()
-        .layout(DaemonLayout)
-        .filter(RustLogFilterBuilder::from_default_env_or("warn,goose_execution=info").build())
-        .try_apply();
+#[derive(Debug)]
+struct JsonLogLayout;
+
+pub fn format_log_record_json(
+    level: &str,
+    target: &str,
+    message: &str,
+    timestamp_ms: u64,
+) -> Vec<u8> {
+    if target == TARGET {
+        return message.as_bytes().to_vec();
+    }
+    serde_json::to_vec(&json!({
+        "timestamp_ms": timestamp_ms,
+        "level": level,
+        "target": target,
+        "message": message,
+    }))
+    .unwrap_or_else(|_| message.as_bytes().to_vec())
+}
+
+impl logforth::Layout for JsonLogLayout {
+    fn format(
+        &self,
+        record: &logforth::record::Record,
+        _diags: &[Box<dyn logforth::Diagnostic>],
+    ) -> Result<Vec<u8>, logforth::Error> {
+        let timestamp_ms = goose_ir::GlobalContext::current()
+            .now_system_time()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let level_str = record.level().to_string();
+        Ok(format_log_record_json(
+            &level_str,
+            record.target(),
+            &record.payload().to_string(),
+            timestamp_ms,
+        ))
+    }
+}
+
+#[derive(Debug)]
+struct ExplicitLevelFilter {
+    min_level: logforth::record::Level,
+}
+
+impl logforth::Filter for ExplicitLevelFilter {
+    fn enabled(
+        &self,
+        criteria: &logforth::record::FilterCriteria,
+        _diags: &[Box<dyn logforth::Diagnostic>],
+    ) -> logforth::filter::FilterResult {
+        // `logforth::record::Level` orders by severity (`Trace < Debug < Info < Warn < Error`).
+        if criteria.level() >= self.min_level {
+            logforth::filter::FilterResult::Neutral
+        } else {
+            logforth::filter::FilterResult::Reject
+        }
+    }
+}
+
+fn to_logforth_level(level: LogLevelArg) -> logforth::record::Level {
+    match level {
+        LogLevelArg::Error => logforth::record::Level::Error,
+        LogLevelArg::Warn => logforth::record::Level::Warn,
+        LogLevelArg::Info => logforth::record::Level::Info,
+        LogLevelArg::Debug => logforth::record::Level::Debug,
+        LogLevelArg::Trace => logforth::record::Level::Trace,
+    }
+}
+
+pub fn resolve_log_config(
+    level: Option<LogLevelArg>,
+    format: Option<LogFormatArg>,
+) -> exn::Result<(Option<LogLevelArg>, LogFormatArg), CliError> {
+    let host = goose_ir::GlobalContext::current();
+    let resolved_level = match level {
+        Some(lvl) => Some(lvl),
+        None => match host.env_var("GOOSE_LOG_LEVEL") {
+            Some(raw) if !raw.trim().is_empty() => Some(LogLevelArg::parse_env(&raw)?),
+            _ => None,
+        },
+    };
+    let resolved_format = match format {
+        Some(fmt) => fmt,
+        None => match host.env_var("GOOSE_LOG_FORMAT") {
+            Some(raw) if !raw.trim().is_empty() => LogFormatArg::parse_env(&raw)?,
+            _ => LogFormatArg::Text,
+        },
+    };
+    Ok((resolved_level, resolved_format))
+}
+
+pub(super) fn install(
+    level: Option<LogLevelArg>,
+    format: Option<LogFormatArg>,
+    daemon: bool,
+) -> exn::Result<(), CliError> {
+    let (level, format) = resolve_log_config(level, format)?;
+    let default_spec = if daemon {
+        "warn,goose_execution=info"
+    } else {
+        "warn"
+    };
+    match (format, level) {
+        (LogFormatArg::Json, Some(lvl)) => {
+            let _ = logforth::starter_log::stderr()
+                .layout(JsonLogLayout)
+                .filter(ExplicitLevelFilter {
+                    min_level: to_logforth_level(lvl),
+                })
+                .try_apply();
+        }
+        (LogFormatArg::Json, None) => {
+            let _ = logforth::starter_log::stderr()
+                .layout(JsonLogLayout)
+                .filter(RustLogFilterBuilder::from_default_env_or(default_spec).build())
+                .try_apply();
+        }
+        (LogFormatArg::Text, Some(lvl)) => {
+            let _ = logforth::starter_log::stderr()
+                .layout(DaemonLayout)
+                .filter(ExplicitLevelFilter {
+                    min_level: to_logforth_level(lvl),
+                })
+                .try_apply();
+        }
+        (LogFormatArg::Text, None) => {
+            let _ = logforth::starter_log::stderr()
+                .layout(DaemonLayout)
+                .filter(RustLogFilterBuilder::from_default_env_or(default_spec).build())
+                .try_apply();
+        }
+    }
+    Ok(())
 }
 
 pub(super) struct StartupMemory {
@@ -47,12 +182,19 @@ pub(super) struct StartupMemory {
     pub worker_pool: Option<usize>,
 }
 
+pub(super) struct StartupNetwork<'a> {
+    pub listen_addr: Option<&'a str>,
+    pub coordinator_url: Option<&'a str>,
+    pub rpc_addr: Option<&'a str>,
+}
+
 pub(super) fn startup(
     role: &str,
     worker: Option<&str>,
     threads: usize,
     memory: impl FnOnce() -> StartupMemory,
     scratch: Option<&std::path::Path>,
+    network: StartupNetwork<'_>,
 ) {
     event("startup", || {
         #[cfg(unix)]
@@ -69,10 +211,27 @@ pub(super) fn startup(
         #[cfg(not(unix))]
         let limits: Option<[u64; 2]> = None;
         let memory = memory();
-        json!({"role": role, "version":env!("CARGO_PKG_VERSION"), "scratch_dir":scratch,
-            "scratch_free_bytes":scratch.and_then(free_bytes), "worker_id":worker, "pid":std::process::id(), "threads":threads,
-            "memory_limit_bytes":memory.limit,"stage_memory_limit_bytes":memory.stage,
-            "shuffle_pool_limit_bytes":memory.shuffle,"worker_pool_limit_bytes":memory.worker_pool,"fd_soft_limit":limits.map(|v| v[0]),"fd_hard_limit":limits.map(|v| v[1])})
+        json!({
+            "role": role,
+            "version": goose_control::ENGINE_VERSION,
+            "engine_version": goose_control::ENGINE_VERSION,
+            "git_sha": goose_control::GIT_SHA,
+            "protocol_version": goose_control::WORKER_PROTOCOL_VERSION,
+            "listen_addr": network.listen_addr,
+            "coordinator_url": network.coordinator_url,
+            "rpc_addr": network.rpc_addr,
+            "scratch_dir": scratch,
+            "scratch_free_bytes": scratch.and_then(free_bytes),
+            "worker_id": worker,
+            "pid": std::process::id(),
+            "threads": threads,
+            "memory_limit_bytes": memory.limit,
+            "stage_memory_limit_bytes": memory.stage,
+            "shuffle_pool_limit_bytes": memory.shuffle,
+            "worker_pool_limit_bytes": memory.worker_pool,
+            "fd_soft_limit": limits.map(|v| v[0]),
+            "fd_hard_limit": limits.map(|v| v[1])
+        })
     });
 }
 

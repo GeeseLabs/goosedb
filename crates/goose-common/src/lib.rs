@@ -29,6 +29,15 @@ pub mod tenant;
 pub mod timeline;
 pub mod wfq;
 
+/// Package semantic version of this GooseDB build.
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Short Git commit SHA (with `-dirty` suffix when tracked files are modified), or `"unknown"`
+/// when built outside a Git repository.
+pub const GIT_SHA: &str = env!("GOOSE_GIT_SHA");
+/// Human-readable build version string (`<engine_version> (<git_sha>)`).
+pub const BUILD_VERSION: &str =
+    concat!(env!("CARGO_PKG_VERSION"), " (", env!("GOOSE_GIT_SHA"), ")");
+
 pub use byte_size::ByteSizeParseError;
 pub use byte_size::parse_byte_size;
 pub use duration::DurationParseError;
