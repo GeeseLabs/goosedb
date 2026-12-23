@@ -674,8 +674,40 @@ pub struct EncodedStageScan {
     pub table_name: String,
     pub schema: Schema,
     pub kind_tag: u8,
-    pub payload: Vec<u8>,
+    /// Source descriptor, held once for every worker of the stage. A stage frame carries it
+    /// after the control message (see `WireMessage::payload_parts`).
+    #[rkyv(with = AfterControlMessage)]
+    pub payload: Arc<[u8]>,
     pub credentials: Vec<goose_vector::WireGrantEntry>,
+}
+
+/// Leaves a payload out of the `rkyv` control message of a stage frame, whose sender appends
+/// it and whose decoder restores it.
+struct AfterControlMessage;
+
+impl rkyv::with::ArchiveWith<Arc<[u8]>> for AfterControlMessage {
+    type Archived = ();
+    type Resolver = ();
+
+    fn resolve_with(_: &Arc<[u8]>, _: Self::Resolver, out: rkyv::Place<Self::Archived>) {
+        out.write(());
+    }
+}
+
+impl<S: rkyv::rancor::Fallible + ?Sized> rkyv::with::SerializeWith<Arc<[u8]>, S>
+    for AfterControlMessage
+{
+    fn serialize_with(_: &Arc<[u8]>, _: &mut S) -> Result<Self::Resolver, S::Error> {
+        Ok(())
+    }
+}
+
+impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::with::DeserializeWith<(), Arc<[u8]>, D>
+    for AfterControlMessage
+{
+    fn deserialize_with(_: &(), _: &mut D) -> Result<Arc<[u8]>, D::Error> {
+        Ok(Arc::default())
+    }
 }
 
 /// Physical transport lane separating low-latency control messages from stage execution
@@ -778,8 +810,7 @@ pub enum WireMessage {
         stage_id: u64,
         worker_id: usize,
         num_workers: usize,
-        #[rkyv(with = rkyv::with::AsBox)]
-        plan: PhysicalPlan,
+        plan: Arc<PhysicalPlan>,
         stage_scans: Vec<EncodedStageScan>,
         outgoing: Option<Box<OutgoingExchange>>,
         #[rkyv(with = rkyv::with::AsBox)]
@@ -872,8 +903,7 @@ pub enum WireMessage {
         worker_id: usize,
         num_workers: usize,
         run_id: String,
-        #[rkyv(with = rkyv::with::AsBox)]
-        plan: PhysicalPlan,
+        plan: Arc<PhysicalPlan>,
         stage_scans: Vec<EncodedStageScan>,
         sink_credentials: Vec<goose_vector::WireGrantEntry>,
         #[rkyv(with = rkyv::with::AsBox)]
@@ -982,8 +1012,9 @@ pub enum WireMessage {
 /// Current worker RPC envelope version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Peers must agree on the derived `rkyv` control layout (`X8RK`).
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X8RK");
+/// Peers must agree on the derived `rkyv` control layout and the stage frame layout. Every
+/// control and stage frame ends with this tag.
+const WORKER_LAYOUT: [u8; 4] = *b"X9RK";
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1474,21 +1505,53 @@ impl WireMessage {
         }
     }
 
-    /// Send retained bytes directly while their owner holds its reservation.
-    pub(crate) fn payload_parts(&self) -> (Vec<u8>, &[u8]) {
+    fn stage_scans(&self) -> Option<&[EncodedStageScan]> {
+        match self {
+            Self::RunStage { stage_scans, .. } | Self::RunSinkStage { stage_scans, .. } => {
+                Some(stage_scans)
+            }
+            _ => None,
+        }
+    }
+
+    /// Splits this message's frame into bytes built for this send and slices it borrows, so
+    /// retained result bytes and the scan payloads shared by a stage's workers are written to
+    /// each socket without a copy.
+    pub(crate) fn payload_parts(&self) -> (Vec<u8>, Vec<&[u8]>) {
         if let Self::StageResultBatch { bytes } = self {
             let mut header = BufWriter::new();
             header.u8(Self::RESULT_BATCH_TAG);
             header.u32(bytes.len() as u32);
-            return (header.buf, bytes);
+            return (header.buf, vec![bytes]);
         }
-        (self.encode(), &[])
+        let Some(scans) = self.stage_scans() else {
+            return (self.encode(), Vec::new());
+        };
+        // The transport rejects a frame above its size limit, far below `u32::MAX`.
+        let control = encode_rkyv_bytes(self);
+        let mut header = BufWriter::new();
+        header.u8(Self::STAGE_FRAME_TAG);
+        header.u32(PROTOCOL_VERSION);
+        header.u32(scans.len() as u32);
+        header.u32(control.len() as u32);
+        for scan in scans {
+            header.u32(scan.payload.len() as u32);
+        }
+        header.buf.extend_from_slice(&control);
+        let shared = scans
+            .iter()
+            .map(|scan| &*scan.payload)
+            .chain([&WORKER_LAYOUT[..]])
+            .collect();
+        (header.buf, shared)
     }
 
     /// Single derived `rkyv` control-frame tag (`b'R'`). Bulk data-plane replies keep their
     /// dedicated zero-copy raw tags so `transport::framing` can schedule and scatter-gather
     /// `ChunkPayload` slices without copying.
     const RKYV_FRAME_TAG: u8 = b'R';
+    /// `RunStage` and `RunSinkStage`: the control message and, after it, each scan's payload.
+    const STAGE_FRAME_TAG: u8 = b'S';
     pub(crate) const RESULT_BATCH_TAG: u8 = 76;
     const RESULT_CREDIT_TAG: u8 = 77;
     const STOP_RESULT_STREAM_TAG: u8 = 78;
@@ -1569,6 +1632,11 @@ impl WireMessage {
                 w.bytes(bytes);
                 return w.buf;
             }
+            WireMessage::RunStage { .. } | WireMessage::RunSinkStage { .. } => {
+                let (mut frame, shared) = self.payload_parts();
+                shared.iter().for_each(|part| frame.extend_from_slice(part));
+                return frame;
+            }
             WireMessage::ResultCredit => return vec![Self::RESULT_CREDIT_TAG],
             WireMessage::StopResultStream => return vec![Self::STOP_RESULT_STREAM_TAG],
             WireMessage::FetchShuffleChunkReply { resp } => {
@@ -1616,7 +1684,7 @@ impl WireMessage {
         out.push(Self::RKYV_FRAME_TAG);
         out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&body);
-        out.extend_from_slice(&WORKER_LAYOUT.to_le_bytes());
+        out.extend_from_slice(&WORKER_LAYOUT);
         out
     }
 
@@ -1683,13 +1751,12 @@ impl WireMessage {
                     ));
                 }
                 let version = u32::from_le_bytes(data[1..5].try_into().unwrap());
-                let layout = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
-                if layout != WORKER_LAYOUT {
+                let mut msg: WireMessage = decode_rkyv_bytes(strip_layout(&data[5..])?)?;
+                if msg.stage_scans().is_some() {
                     exn::bail!(DistributedError::data_corruption(
-                        "Incompatible worker layout"
+                        "Stage request must use stage framing"
                     ));
                 }
-                let mut msg: WireMessage = decode_rkyv_bytes(&data[5..data.len() - 4])?;
                 match &msg {
                     WireMessage::Ping { version: ping_v } => {
                         if *ping_v != version {
@@ -1705,11 +1772,75 @@ impl WireMessage {
                 validate_wire_message(&mut msg)?;
                 Ok(msg)
             }
+            Self::STAGE_FRAME_TAG => {
+                let mut msg = decode_stage_frame(strip_layout(&data[1..])?)?;
+                validate_wire_message(&mut msg)?;
+                Ok(msg)
+            }
             t => Err(exn::Exn::new(DistributedError::data_corruption(format!(
                 "Incompatible worker layout (unknown wire tag {t}); use matching worker and coordinator versions"
             )))),
         }
     }
+}
+
+/// Removes the layout tag that ends a control or stage frame.
+fn strip_layout(frame: &[u8]) -> exn::Result<&[u8], DistributedError> {
+    match frame.split_last_chunk() {
+        Some((body, &WORKER_LAYOUT)) => Ok(body),
+        _ => exn::bail!(DistributedError::data_corruption(
+            "Incompatible worker layout"
+        )),
+    }
+}
+
+/// Decodes a stage frame after its tag: the protocol version, the scan count, the control
+/// message length, each scan payload's length, the control message and the payloads.
+fn decode_stage_frame(frame: &[u8]) -> exn::Result<WireMessage, DistributedError> {
+    let truncated = || DistributedError::data_corruption("Truncated stage frame");
+    let u32_at = |at: usize| {
+        let bytes = frame.get(at..)?.first_chunk()?;
+        Some(u32::from_le_bytes(*bytes))
+    };
+    let version = u32_at(0).ok_or_else(truncated)?;
+    if version != PROTOCOL_VERSION {
+        return Err(incompatible_version(version).into());
+    }
+    let count = u32_at(4).ok_or_else(truncated)? as usize;
+    let control_len = u32_at(8).ok_or_else(truncated)? as usize;
+    let lengths_end = count
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(12))
+        .filter(|&end| end <= frame.len())
+        .ok_or_else(truncated)?;
+    let (control, mut payloads) = frame[lengths_end..]
+        .split_at_checked(control_len)
+        .ok_or_else(truncated)?;
+    let mut msg: WireMessage = decode_rkyv_bytes(control)?;
+    let (WireMessage::RunStage { stage_scans, .. } | WireMessage::RunSinkStage { stage_scans, .. }) =
+        &mut msg
+    else {
+        exn::bail!(DistributedError::data_corruption(
+            "Stage frame holds another message"
+        ));
+    };
+    if stage_scans.len() != count {
+        exn::bail!(DistributedError::data_corruption(
+            "Stage frame payload count does not match its scans"
+        ));
+    }
+    for (idx, scan) in stage_scans.iter_mut().enumerate() {
+        let len = u32_at(12 + idx * 4).ok_or_else(truncated)? as usize;
+        let (payload, rest) = payloads.split_at_checked(len).ok_or_else(truncated)?;
+        scan.payload = payload.into();
+        payloads = rest;
+    }
+    if !payloads.is_empty() {
+        exn::bail!(DistributedError::data_corruption(
+            "Trailing bytes in stage frame"
+        ));
+    }
+    Ok(msg)
 }
 
 struct ParsedFetchResp {

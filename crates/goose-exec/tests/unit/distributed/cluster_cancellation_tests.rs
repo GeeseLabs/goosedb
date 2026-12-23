@@ -320,14 +320,14 @@ fn prepared_pipeline_reads_with_the_registered_job_limit() {
         stage_id,
         worker_id: 0,
         num_workers: 1,
-        plan: PhysicalPlan::Scan {
+        plan: Arc::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("input", schema.clone()),
-        },
+        }),
         stage_scans: vec![EncodedStageScan {
             table_name: "input".into(),
             schema,
             kind_tag: goose_vector::STAGE_SOURCE_KIND_IO,
-            payload: Vec::new(),
+            payload: Arc::default(),
             credentials: Vec::new(),
         }],
         outgoing: None,

@@ -92,7 +92,7 @@ pub trait WireMessageTestExt: Sized {
     const FETCH_SHUFFLE_BATCH_REPLY_TAG: u8;
     fn stage_deadline(&self) -> goose_vector::QueryDeadline;
     fn query_deadline(&self) -> goose_vector::QueryDeadline;
-    fn payload_parts(&self) -> (Vec<u8>, &[u8]);
+    fn payload_parts(&self) -> (Vec<u8>, Vec<&[u8]>);
     fn decode_owned(
         owner: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> exn::Result<Self, DistributedError>;
@@ -107,7 +107,7 @@ impl WireMessageTestExt for WireMessage {
     fn query_deadline(&self) -> goose_vector::QueryDeadline {
         WireMessage::query_deadline(self)
     }
-    fn payload_parts(&self) -> (Vec<u8>, &[u8]) {
+    fn payload_parts(&self) -> (Vec<u8>, Vec<&[u8]>) {
         WireMessage::payload_parts(self)
     }
     fn decode_owned(

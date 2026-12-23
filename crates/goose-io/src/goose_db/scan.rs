@@ -56,11 +56,47 @@ use crate::prefetch::ObjectStoreScanOptions;
 use crate::prefetch::PrefetchMorselTicket;
 use crate::stats::can_prune_with_filters;
 
+/// One file of a stage scan. A worker reads the footer itself, so the descriptor stays small
+/// however many stripes the file holds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct GooseStageFileEntry {
     pub(super) location: String,
+    pub(super) file_len: u64,
+    /// Where the file's data ends and its footer begins.
     pub(super) data_end: u64,
-    pub(super) footer_bytes: Vec<u8>,
+    /// Checksum of the footer the scan was planned from.
+    pub(super) footer_crc32: u32,
+    /// Half-open ranges of the stripes to scan, at most [`MAX_STAGE_STRIPE_RANGES`]. Absent
+    /// when the scan covers every stripe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stripes: Option<Vec<(u32, u32)>>,
+}
+
+/// Most stripe ranges a stage descriptor lists per file.
+const MAX_STAGE_STRIPE_RANGES: usize = 64;
+
+/// Joins ascending `ranges` across their narrowest gaps until at most
+/// [`MAX_STAGE_STRIPE_RANGES`] remain. The stripes this adds back are pruned again by the
+/// worker's own scan filters.
+fn limit_stripe_ranges(ranges: &mut Vec<(u32, u32)>) {
+    if ranges.len() <= MAX_STAGE_STRIPE_RANGES {
+        return;
+    }
+    // Position of the range after each gap, widest gaps first.
+    let mut splits: Vec<usize> = (1..ranges.len()).collect();
+    splits.sort_by_key(|&i| std::cmp::Reverse(ranges[i].0 - ranges[i - 1].1));
+    splits.truncate(MAX_STAGE_STRIPE_RANGES - 1);
+    splits.sort_unstable();
+    splits.push(ranges.len());
+    let mut first = 0;
+    *ranges = splits
+        .into_iter()
+        .map(|end| {
+            let joined = (ranges[first].0, ranges[end - 1].1);
+            first = end;
+            joined
+        })
+        .collect();
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -684,30 +720,18 @@ impl GooseTableSource {
         scan: GooseStageScan,
         credentials: StorageCredentials,
     ) -> Result<Self, IoError> {
-        if scan.files.is_empty() {
+        // Every file may have been pruned before the stage was sent.
+        if scan.files.is_empty() && scan.pre_pruned == 0 {
             exn::bail!(IoError::data_corruption("Empty Goose stage scan"));
         }
+        let opened = open_stage_files(&scan.files, schema, &credentials)?;
         let mut keys = Vec::with_capacity(scan.files.len());
         let mut files = Vec::with_capacity(scan.files.len());
         let mut total_rows = 0u64;
         let mut total_storage_bytes = 0u64;
         let mut column_summaries = vec![MergedColumnSummary::default(); schema.len()];
 
-        for entry in scan.files {
-            let (reader, len) = LocationReader::open(&entry.location, credentials.clone())?;
-            if len.is_some_and(|len| entry.data_end > len) {
-                exn::bail!(IoError::data_corruption("Goose stage exceeds file length"));
-            }
-            let view = GooseFileView::from_footer_bytes(&entry.footer_bytes, entry.data_end)?;
-            if !view.ir_schema.same_layout(schema) {
-                exn::bail!(IoError::data_corruption(
-                    "Goose stage footer schema does not match planned schema"
-                ));
-            }
-            for i in 0..view.num_stripes() {
-                let stripe = view.stripe(i)?;
-                stripe.validate_for_schema(schema)?;
-            }
+        for (entry, (reader, view)) in scan.files.into_iter().zip(opened) {
             total_rows = total_rows.saturating_add(view.total_rows);
             total_storage_bytes = total_storage_bytes.saturating_add(view.total_storage_bytes);
             if view.column_summaries.len() == schema.len() {
@@ -719,7 +743,7 @@ impl GooseTableSource {
             files.push(GooseOpenedFile {
                 location: entry.location,
                 data_end: entry.data_end,
-                file: Arc::new(view),
+                file: view,
                 reader,
             });
         }
@@ -759,4 +783,85 @@ impl GooseTableSource {
             .collect();
         Ok(can_prune_with_filters(filters, &self.schema, &stats))
     }
+
+    /// Describes this scan for a worker, naming the stripes `filters` keep in each file.
+    /// Files without one are left out.
+    fn stage_scan(&self, filters: &[Expr]) -> Result<GooseStageScan, IoError> {
+        let mut pre_pruned = self.pre_pruned;
+        let mut files = Vec::with_capacity(self.files.len());
+        for f in &self.files {
+            let num_stripes = f.file.num_stripes();
+            let mut stripes = None;
+            if !filters.is_empty() {
+                let mut kept: Vec<(u32, u32)> = Vec::new();
+                for idx in 0..num_stripes {
+                    if self.prune(f.file.stripe(idx)?, filters)? {
+                        continue;
+                    }
+                    let idx = idx as u32;
+                    match kept.last_mut() {
+                        Some((_, end)) if *end == idx => *end += 1,
+                        _ => kept.push((idx, idx + 1)),
+                    }
+                }
+                limit_stripe_ranges(&mut kept);
+                let covered: usize = kept
+                    .iter()
+                    .map(|&(start, end)| (end - start) as usize)
+                    .sum();
+                pre_pruned += num_stripes - covered;
+                if covered == 0 && num_stripes > 0 {
+                    continue;
+                }
+                stripes = (covered < num_stripes).then_some(kept);
+            }
+            files.push(GooseStageFileEntry {
+                location: f.location.clone(),
+                file_len: f.file.file_len,
+                data_end: f.data_end,
+                footer_crc32: f.file.trailer.footer_crc32,
+                stripes,
+            });
+        }
+        Ok(GooseStageScan { pre_pruned, files })
+    }
+}
+
+/// Files whose footers one stage opens at once.
+const STAGE_FOOTER_OPENS_IN_FLIGHT: usize = 16;
+
+/// Opens the files of a stage scan with the footers and stripes it names.
+fn open_stage_files(
+    entries: &[GooseStageFileEntry],
+    schema: &Schema,
+    credentials: &StorageCredentials,
+) -> Result<Vec<(LocationReader, Arc<GooseFileView>)>, IoError> {
+    crate::parquet_reader::metadata::try_map(
+        entries,
+        STAGE_FOOTER_OPENS_IN_FLIGHT,
+        || (),
+        |entry, ()| {
+            let (reader, len) = LocationReader::open(&entry.location, credentials.clone())?;
+            if len.is_some_and(|len| len != entry.file_len) {
+                exn::bail!(IoError::cas_conflict(
+                    "Goose file changed after its scan was planned"
+                ));
+            }
+            let mut view = reader.read_pinned_file_view(
+                &entry.location,
+                entry.file_len,
+                entry.data_end,
+                entry.footer_crc32,
+            )?;
+            if !view.ir_schema.same_layout(schema) {
+                exn::bail!(IoError::data_corruption(
+                    "Goose stage footer schema does not match planned schema"
+                ));
+            }
+            if let Some(stripes) = &entry.stripes {
+                view = Arc::new(view.select_stripes(stripes)?);
+            }
+            Ok((reader, view))
+        },
+    )
 }

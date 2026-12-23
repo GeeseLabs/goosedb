@@ -148,66 +148,46 @@ pub(super) fn load_local_files_parallel(
     load_local_files_parallel_with(keys, table_schema, &super::uninterrupted)
 }
 
-/// Opens local footers, polling `interrupt` before each file and while decoding it.
-pub(super) fn load_local_files_parallel_with(
-    keys: &[String],
-    table_schema: Option<&Schema>,
-    interrupt: super::Interrupt<'_>,
-) -> exn::Result<Vec<CachedParquetFile>, IoError> {
-    let workers = if keys.len() < LOCAL_PARALLEL_OPEN_MIN_FILES {
-        1
-    } else {
-        local_metadata_threads(keys.len())
-    };
+/// Maps `items` in order on at most `workers` threads, the caller's among them, giving each
+/// thread its own `scratch` and the caller's host context, tenant and deadline. The first
+/// error stops items that have not started.
+pub(crate) fn try_map<T: Sync, R: Send + Sync, S>(
+    items: &[T],
+    workers: usize,
+    scratch: impl Fn() -> S + Sync,
+    map: impl Fn(&T, &mut S) -> exn::Result<R, IoError> + Sync,
+) -> exn::Result<Vec<R>, IoError> {
+    let workers = workers.min(items.len());
     if workers <= 1 {
-        let mut scratch = Vec::new();
-        return keys
-            .iter()
-            .map(|key| {
-                interrupt()?;
-                load_local_parquet_file(key, table_schema, &mut scratch, interrupt)
-            })
-            .collect();
+        let mut scratch = scratch();
+        return items.iter().map(|item| map(item, &mut scratch)).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
-    let first_error: parking_lot::Mutex<Option<exn::Exn<IoError>>> = parking_lot::Mutex::new(None);
-    let slots: Vec<std::sync::OnceLock<CachedParquetFile>> = (0..keys.len())
-        .map(|_| std::sync::OnceLock::new())
-        .collect();
-    let host = goose_ir::GlobalContext::current();
-    let tenant = goose_ir::TenantTag::current();
-    let deadline = crate::object_store::io_deadline();
+    let first_error = parking_lot::Mutex::new(None);
+    let slots: Vec<std::sync::OnceLock<R>> =
+        items.iter().map(|_| std::sync::OnceLock::new()).collect();
     let work = || {
-        let mut scratch = Vec::new();
-        loop {
-            if failed.load(std::sync::atomic::Ordering::Acquire) {
-                break;
-            }
+        let mut scratch = scratch();
+        while !failed.load(std::sync::atomic::Ordering::Acquire) {
             let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if idx >= keys.len() {
+            let Some(item) = items.get(idx) else {
                 break;
-            }
-            let opened = interrupt().and_then(|()| {
-                load_local_parquet_file(&keys[idx], table_schema, &mut scratch, interrupt)
-            });
-            match opened {
-                Ok(cf) => {
-                    let _ = slots[idx].set(cf);
+            };
+            match map(item, &mut scratch) {
+                Ok(value) => {
+                    let _ = slots[idx].set(value);
                 }
                 Err(err) => {
-                    let mut guard = first_error.lock();
-                    if guard.is_none() {
-                        *guard = Some(err);
-                    }
-                    drop(guard);
+                    first_error.lock().get_or_insert(err);
                     failed.store(true, std::sync::atomic::Ordering::Release);
-                    break;
                 }
             }
         }
     };
-
+    let host = goose_ir::GlobalContext::current();
+    let tenant = goose_ir::TenantTag::current();
+    let deadline = crate::object_store::io_deadline();
     std::thread::scope(|scope| {
         for _ in 1..workers {
             let work = &work;
@@ -222,14 +202,30 @@ pub(super) fn load_local_files_parallel_with(
         }
         work();
     });
-
     if let Some(err) = first_error.into_inner() {
         return Err(err);
     }
     Ok(slots
         .into_iter()
-        .map(|slot| slot.into_inner().expect("parallel local parquet file"))
+        .map(|slot| slot.into_inner().expect("every item was mapped"))
         .collect())
+}
+
+/// Opens local footers, polling `interrupt` before each file and while decoding it.
+pub(super) fn load_local_files_parallel_with(
+    keys: &[String],
+    table_schema: Option<&Schema>,
+    interrupt: super::Interrupt<'_>,
+) -> exn::Result<Vec<CachedParquetFile>, IoError> {
+    let workers = if keys.len() < LOCAL_PARALLEL_OPEN_MIN_FILES {
+        1
+    } else {
+        local_metadata_threads(keys.len())
+    };
+    try_map(keys, workers, Vec::new, |key, scratch| {
+        interrupt()?;
+        load_local_parquet_file(key, table_schema, scratch, interrupt)
+    })
 }
 
 /// Resident BYTE_ARRAY size statistics count the decoded bytes, excluding length

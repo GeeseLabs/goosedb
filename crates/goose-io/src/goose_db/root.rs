@@ -23,13 +23,17 @@ use goose_format::file::DEFAULT_TAIL_READ_BYTES;
 use goose_format::file::FILE_HEADER_BYTES;
 use goose_format::file::FILE_TRAILER_BYTES;
 use goose_format::file::FileHeader;
+use goose_format::file::FileTrailer;
 use goose_format::file::GooseFileView;
+use goose_format::file::MAX_FOOTER_BYTES;
 use goose_format::file::MIN_FILE_BYTES;
 
 use super::io_error;
 use crate::IoError;
 use crate::PreadFile;
 use crate::credentials::StorageCredentials;
+use crate::decoded_cache::Cache;
+use crate::decoded_cache::Key;
 use crate::is_remote_uri;
 use crate::local_path_from_location;
 use crate::object_store::ByteRange;
@@ -121,10 +125,6 @@ pub(super) fn remote_file_view_from_tail(
     if tail.len() as u64 != len - start && tail.len() != FILE_TRAILER_BYTES {
         exn::bail!(IoError::data_corruption("Short Goose object tail"));
     }
-    use goose_format::file::FileTrailer;
-
-    use crate::decoded_cache::Cache;
-    use crate::decoded_cache::Key;
     // The complete footer, including its trailer and any fetched prefix,
     // identifies this decode even when the store supplies no version token.
     let trailer = FileTrailer::decode(&tail, len)?;
@@ -211,6 +211,56 @@ impl LocationReader {
                 None => read_remote_file_view(store, key),
             },
         }
+    }
+
+    /// Opens the footer that another process planned from, named by the file length, footer
+    /// offset and footer checksum it observed. The footer and trailer take one range read, and
+    /// none when this process already decoded that footer. A file that no longer ends in it
+    /// fails with a CAS conflict, so every reader of one plan sees the same stripes.
+    pub(super) fn read_pinned_file_view(
+        &self,
+        key: &str,
+        len: u64,
+        footer_offset: u64,
+        footer_crc32: u32,
+    ) -> Result<Arc<GooseFileView>, IoError> {
+        let size = len
+            .checked_sub(footer_offset)
+            .and_then(|size| usize::try_from(size).ok())
+            .filter(|&size| size > FILE_TRAILER_BYTES && size <= 2 * MAX_FOOTER_BYTES)
+            .ok_or_else(|| IoError::data_corruption("Invalid Goose stage footer bounds"))?;
+        let cache = Cache::<Arc<GooseFileView>>::current();
+        let version = Key::new(
+            key,
+            len,
+            &footer_crc32.to_le_bytes(),
+            ("pinned", footer_offset),
+        );
+        if let Some(view) = cache.get(version) {
+            return Ok(view);
+        }
+        let changed = || IoError::cas_conflict("Goose file changed after its scan was planned");
+        let tail = match self {
+            Self::Local(file) => {
+                let mut tail = vec![0u8; size];
+                file.read_exact_at(footer_offset, &mut tail)?;
+                Bytes::from(tail)
+            }
+            Self::Remote(store) => admitted_metadata_range(store, key, footer_offset, size)?,
+        };
+        let trailer = FileTrailer::decode(&tail, len)?;
+        if (trailer.footer_offset, trailer.footer_crc32) != (footer_offset, footer_crc32) {
+            exn::bail!(changed());
+        }
+        let view = GooseFileView::open_from_tail(len, &tail, |_, _| Err(changed().into()))?;
+        view.validate_all_stripes()?;
+        let view = Arc::new(view);
+        cache.insert(
+            version,
+            Arc::clone(&view),
+            view.raw_footer_bytes().len().saturating_mul(2),
+        );
+        Ok(view)
     }
 
     /// Reads multiple byte ranges, coalescing ranges separated by <= `max_gap_bytes` into single

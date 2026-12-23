@@ -284,7 +284,7 @@ fn encode_stage_scans_for_plan(
             table_name: table_name.to_owned(),
             schema: source.schema().clone(),
             kind_tag,
-            payload,
+            payload: payload.into(),
             credentials: source.storage_credentials_wire(),
         });
     }

@@ -477,7 +477,7 @@ impl ConnectionPool {
         addr: &str,
         scope: &ConnectionScope,
         prefix: &[u8],
-        body: &[u8],
+        body: &[&[u8]],
         deadline: Instant,
     ) -> exn::Result<(PooledStream, bool), DistributedError> {
         let length = payload_length(prefix, body)?;
@@ -565,14 +565,13 @@ pub(super) struct ResultReceiver<'a> {
     pub(super) on_failure: &'a mut dyn FnMut(&DistributedError),
 }
 
-/// Sends `payload` and reads its reply within `timeout`. Writing the request, including
+/// Sends `msg` and reads its reply within `timeout`. Writing the request, including
 /// connecting, gets at most `write_timeout` of it.
 fn exchange_payload_typed(
     addr: &str,
-    payload: &[u8],
+    msg: &WireMessage,
     (timeout, write_timeout): (Duration, Duration),
     credit_scope: Option<u64>,
-    lane: RpcLane,
     mut output: Option<ResultReceiver<'_>>,
     receive_pool: Option<&Arc<crate::MemoryPool>>,
 ) -> exn::Result<WireMessage, DistributedError> {
@@ -581,16 +580,19 @@ fn exchange_payload_typed(
         let session = pool.get_tunnel(addr).ok_or_else(|| {
             DistributedError::transport(format!("Worker {addr}: control tunnel is not connected"))
         })?;
-        return session.call_rpc(addr, payload, timeout, output, receive_pool);
+        return session.call_rpc(addr, &msg.encode(), timeout, output, receive_pool);
     }
     // Never replay a partially written request. A checkout error precedes every byte.
-    let scope = ConnectionScope::current_lane(credit_scope, lane);
+    let scope = ConnectionScope::current_lane(credit_scope, msg.lane());
     // One deadline bounds writing the request and reading its reply. Each frame of a
     // result stream gets its own timeout instead.
     let now = Instant::now();
     let deadline = now + timeout;
     let write_deadline = deadline.min(now + write_timeout);
-    let (mut pooled, _reused) = pool.send_request(addr, &scope, payload, &[], write_deadline)?;
+    let (prefix, body) = msg.payload_parts();
+    let (mut pooled, _reused) = pool.send_request(addr, &scope, &prefix, &body, write_deadline)?;
+    // The worker may run for minutes before it replies.
+    drop(prefix);
     let result = (|| loop {
         let wait = if output.is_some() {
             goose_vector::QueryDeadline::current().cap(timeout)
@@ -904,10 +906,9 @@ pub fn send_result_stage(
     let _deadline = msg.stage_deadline().enter();
     let reply = exchange_payload_typed(
         addr,
-        &msg.encode(),
+        msg,
         (STAGE_TIMEOUT, FRAME_TIMEOUT),
         None,
-        msg.lane(),
         Some(ResultReceiver {
             sink: output,
             pool,
@@ -944,10 +945,9 @@ fn send_scoped_rpc_typed_in_pool(
     }
     let resp = exchange_payload_typed(
         addr,
-        &msg.encode(),
+        msg,
         (timeout, write_timeout),
         credit_scope,
-        msg.lane(),
         None,
         receive_pool,
     )?;

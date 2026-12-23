@@ -156,7 +156,7 @@ fn fix_g_worker_shutdown_interrupts_stalled_result_stream_credit_wait() {
             stage_id: 1,
             worker_id: 0,
             num_workers: 1,
-            plan,
+            plan: plan.into(),
             stage_scans: Vec::new(),
             incoming_shuffle: None,
             incoming_object_store_exchanges: Vec::new(),

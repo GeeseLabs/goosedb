@@ -50,6 +50,8 @@ Over this protocol the coordinator sends:
 
 Workers report progress (`ExecutionProgress`) piggybacked on their normal replies.
 
+A `.goose` scan description names each file's length, footer position and footer checksum, and at most 64 stripe ranges that survived pruning. Each worker reads the footer itself, once per file while the decoded footer stays cached, so the description does not grow with the number of stripes. A worker that finds another footer fails the stage with `CasConflict`. Parquet descriptions carry at most 8 MiB of footers, and Iceberg descriptions list the surviving data files with their manifest metrics. The coordinator encodes a description once per stage and sends the same buffer to every worker.
+
 By default, `goose worker` picks a free port and detects its outbound IP address. It binds to all interfaces (`0.0.0.0:0`) when it has cluster credentials or runs with authentication disabled, and to loopback (`127.0.0.1:0`) otherwise.
 
 ## Failure, retry and cancellation
