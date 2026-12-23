@@ -27,12 +27,14 @@ use super::table::KeyColReader;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 
-// A batch can rehash several times. Reserve the largest simultaneous old/new pair,
-// then keep only actual slot growth. Optional early growth charges its own delta.
+// A batch can rehash several times or grow radix stage partitions. Reserve the
+// largest simultaneous old/new pair upfront, then transfer actual retained growth
+// and release excess transient headroom.
 pub struct SlotCredit {
     pub(super) charge: MemoryReservation,
     old_slots: usize,
     old_charge: usize,
+    radix: bool,
 }
 
 impl SlotCredit {
@@ -41,6 +43,17 @@ impl SlotCredit {
         state: &DriverAggState,
         retained: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
+        if self.radix {
+            let DriverAggState::Radix(stage) = state else {
+                return Ok(());
+            };
+            let growth = stage.approx_memory_bytes().saturating_sub(self.old_slots);
+            let transfer = growth.min(self.charge.bytes());
+            if transfer > 0 {
+                retained.take_charge(&mut self.charge, transfer)?;
+            }
+            return Ok(());
+        }
         fn bytes<K: GroupKeyStore>(state: &AdaptiveState<K>) -> usize {
             tables(state)
                 .iter()
@@ -81,8 +94,37 @@ pub fn admit(
         DriverAggState::Row(s) => admit_table(s, columns, batch, charge),
         DriverAggState::I64(s) => admit_table(s, columns, batch, charge),
         DriverAggState::Utf8(s) => admit_table(s, columns, batch, charge),
+        DriverAggState::Radix(stage) => admit_radix(stage, columns, batch, charge),
         _ => Ok(None),
     }
+}
+
+fn admit_radix(
+    stage: &super::shared::DriverRadixStage,
+    columns: &[Vector],
+    batch: &RowVector,
+    charge: &mut MemoryReservation,
+) -> exn::Result<Option<SlotCredit>, ExecError> {
+    let Some(pool) = charge.pool().filter(|p| p.is_bounded()) else {
+        return Ok(None);
+    };
+    let limit = pool.limit_bytes();
+    if pool.available_bytes() >= limit / 2 {
+        return Ok(None);
+    }
+    let growth = stage.estimate_scatter_growth_bytes(batch.active_rows(), columns);
+    if growth == 0 {
+        return Ok(None);
+    }
+    let old_bytes = stage.approx_memory_bytes();
+    let mut credit = MemoryReservation::new(Some(std::sync::Arc::clone(pool)), "HashAggRadixBatch");
+    credit.try_grow(growth)?;
+    Ok(Some(SlotCredit {
+        charge: credit,
+        old_slots: old_bytes,
+        old_charge: charge.bytes(),
+        radix: true,
+    }))
 }
 
 fn admit_table<K: GroupKeyStore>(
@@ -130,6 +172,7 @@ fn admit_table<K: GroupKeyStore>(
             charge: credit,
             old_slots,
             old_charge: charge.bytes(),
+            radix: false,
         }));
     }
 

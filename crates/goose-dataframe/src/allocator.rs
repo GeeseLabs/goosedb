@@ -20,28 +20,49 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 // SF10 Iceberg Q18, eight query threads, 1,536 MiB query budget.
 // macOS arm64 retains System: hot median 8.32 s vs 9.43 s at 5 s decay.
-// The Linux configurations use one arena per available CPU and purge on idle.
+// The Linux configurations use one arena per available CPU and purge dirty pages
+// within 1 s so wide scan/radix buffers do not accumulate past host RAM limits.
 #[cfg(not(feature = "jemalloc-profiling"))]
-const OPTIONS: &[u8] = if cfg!(target_arch = "aarch64") {
-    // With 64 KiB allocator pages, 1 s peaked at 2,231 MiB (3.65 s hot).
-    // At 5 s the hot phase reached 3,100 MiB on the same 4 KiB kernel.
-    b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas_ratio:1\0"
-} else {
-    // On x86-64, 5 s used 2,743 MiB hot and took 4.25 s, versus 5.52 s
-    // with glibc. At 10 s the hot peak reached 3,172 MiB.
-    b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0,narenas_ratio:1\0"
-};
+const OPTIONS: &[u8] =
+    b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas_ratio:1\0";
 
 // Opt-in heap profiling build: keep `prof_active:false` at startup so profiling stays dormant
 // until `goose profile --memory` enables it for a single query window.
 #[cfg(feature = "jemalloc-profiling")]
-const OPTIONS: &[u8] = if cfg!(target_arch = "aarch64") {
-    b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas_ratio:1,prof:true,prof_active:false,lg_prof_sample:19\0"
-} else {
-    b"background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0,narenas_ratio:1,prof:true,prof_active:false,lg_prof_sample:19\0"
-};
+const OPTIONS: &[u8] =
+    b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas_ratio:1,prof:true,prof_active:false,lg_prof_sample:19\0";
 
 // SAFETY: This is the sole definition of the prefixed jemalloc configuration symbol.
 // It points to a static NUL-terminated string at startup.
 #[unsafe(export_name = "_rjem_malloc_conf")]
 static MALLOC_CONF: &u8 = &OPTIONS[0];
+
+unsafe extern "C" {
+    #[link_name = "_rjem_mallctl"]
+    fn jemalloc_mallctl(
+        name: *const std::ffi::c_char,
+        oldp: *mut std::ffi::c_void,
+        oldlenp: *mut usize,
+        newp: *mut std::ffi::c_void,
+        newlen: usize,
+    ) -> std::ffi::c_int;
+}
+
+/// Immediately purges dirty pages across all jemalloc arenas (`MALLCTL_ARENAS_ALL = 4096`).
+pub(crate) fn purge_all_arenas() {
+    // SAFETY: `arena.4096.purge` is a NUL-terminated jemalloc control command that takes
+    // no input or output buffers.
+    let _ = unsafe {
+        jemalloc_mallctl(
+            c"arena.4096.purge".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+}
+
+pub(crate) fn register_purge_hook() {
+    goose_ir::register_allocator_purge_hook(purge_all_arenas);
+}

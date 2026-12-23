@@ -27,6 +27,16 @@ mod database;
 pub mod error;
 pub mod ffi;
 #[doc(hidden)]
+pub fn register_allocator_purge_hook() {
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    allocator::register_purge_hook();
+}
+
+#[doc(hidden)]
 pub mod internal {
     pub use goose_io::ArrowArray;
     pub use goose_io::ArrowArrayStream;

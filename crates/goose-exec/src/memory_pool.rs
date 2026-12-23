@@ -21,6 +21,7 @@
 //! releases all reserved bytes deterministically — even on error or panic unwind.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -119,6 +120,25 @@ pub(crate) fn spill_partitions(volume: usize, pool: Option<&MemoryPool>) -> usiz
         .next_power_of_two()
 }
 
+/// Sampling stride for the process RSS safety valve (one lightweight check per 4 MiB of
+/// cumulative root reservations, keeping the hot path to a single relaxed atomic add).
+const RSS_CHECK_STRIDE_BYTES: usize = 4 << 20;
+/// Process RSS redline relative to usable host/cgroup capacity (`86%` sits safely above the
+/// default `80%` `MemoryPool` cap and `14%` below OS OOM-kill).
+const RSS_REDLINE_PCT: usize = 86;
+/// Upper redline ceiling when a caller explicitly configures a pool limit above `86%`.
+const RSS_MAX_REDLINE_PCT: usize = 92;
+/// Minimum interval between `/proc/self/statm` refreshes when cached RSS is well below redline
+/// (`< 75%` of redline), avoiding procfs contention on high-core-count machines.
+const RSS_HEALTHY_SAMPLE_INTERVAL_NS: u64 = 100_000_000;
+/// Refresh interval when cached RSS is warm (`>= 75%` of redline) but still below redline.
+const RSS_WARM_SAMPLE_INTERVAL_NS: u64 = 25_000_000;
+/// Refresh interval when cached RSS is already above redline during spill/retry loops.
+const RSS_PRESSURE_SAMPLE_INTERVAL_NS: u64 = 5_000_000;
+/// Minimum cooldown between process-wide allocator dirty-page purges (`arena.4096.purge`).
+const RSS_PURGE_COOLDOWN_NS: u64 = 500_000_000;
+const UNSET_NS: u64 = u64::MAX;
+
 /// Thread-safe per-query memory budget shared across all operators and driver threads.
 #[derive(Debug)]
 pub struct MemoryPool {
@@ -131,6 +151,9 @@ pub struct MemoryPool {
     parent: Option<Arc<MemoryPool>>,
     reserved_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
+    rss_check_bytes: AtomicUsize,
+    last_rss_sample_ns: AtomicU64,
+    last_rss_bytes: AtomicUsize,
     slabs: Box<[SlabShard; SLAB_SHARDS]>,
 }
 
@@ -161,6 +184,9 @@ impl MemoryPool {
             parent: None,
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
+            rss_check_bytes: AtomicUsize::new(0),
+            last_rss_sample_ns: AtomicU64::new(UNSET_NS),
+            last_rss_bytes: AtomicUsize::new(0),
             slabs: new_slab_shards(),
         })
     }
@@ -215,12 +241,15 @@ impl MemoryPool {
             parent: Some(self.clone()),
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
+            rss_check_bytes: AtomicUsize::new(0),
+            last_rss_sample_ns: AtomicU64::new(UNSET_NS),
+            last_rss_bytes: AtomicUsize::new(0),
             slabs: new_slab_shards(),
         })
     }
 
-    /// Creates an unbounded tracking-only pool (`limit_bytes = usize::MAX`) that measures
-    /// lock-free peak memory consumption without enforcing a hard cap.
+    /// Creates a pool with no explicit query cap (`usize::MAX`), automatically bounded by
+    /// the host/cgroup [`ContainerMemory`](goose_vector::ContainerMemory) budget when present.
     pub fn unbounded() -> Arc<Self> {
         Self::new(usize::MAX)
     }
@@ -286,6 +315,7 @@ impl MemoryPool {
             return Ok(());
         }
         if let Some(container) = &self.container {
+            self.check_rss_safety_valve(bytes, operator)?;
             container
                 .try_reserve(bytes, operator)
                 .map_err(ExecError::from_vector)?;
@@ -295,9 +325,95 @@ impl MemoryPool {
             self.peak_bytes.fetch_max(next, Ordering::Relaxed);
             return Ok(());
         }
+        self.check_rss_safety_valve(bytes, operator)?;
         let next = self.reserve_query(bytes, operator)?;
         self.peak_bytes.fetch_max(next, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Periodic real-RSS safety valve on bounded root pools.
+    ///
+    /// Samples process RSS via lightweight `/proc/self/statm` at most once per stride and
+    /// watermark-scaled time interval so high-core-count runs do not contend on procfs. When
+    /// `rss + bytes` breaches the host/cgroup redline (default `86%`), invokes a cooldown-gated
+    /// allocator dirty-page purge (`arena.<all>.purge`, `500 ms` cooldown) and re-checks before
+    /// rejecting with `MemoryLimitExceeded` so operators spill instead of tripping OS OOM-kill.
+    fn check_rss_safety_valve(&self, bytes: usize, operator: &str) -> exn::Result<(), ExecError> {
+        if !self.is_bounded() {
+            return Ok(());
+        }
+        let prev = self.rss_check_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let next = prev.wrapping_add(bytes);
+        if bytes < RSS_CHECK_STRIDE_BYTES
+            && prev / RSS_CHECK_STRIDE_BYTES == next / RSS_CHECK_STRIDE_BYTES
+        {
+            return Ok(());
+        }
+        let ctx = goose_ir::GlobalContext::current();
+        let Some(capacity) = ctx.memory_capacity_bytes().filter(|&c| c > 0) else {
+            return Ok(());
+        };
+        let base_redline =
+            capacity / 100 * RSS_REDLINE_PCT + capacity % 100 * RSS_REDLINE_PCT / 100;
+        let max_redline =
+            capacity / 100 * RSS_MAX_REDLINE_PCT + capacity % 100 * RSS_MAX_REDLINE_PCT / 100;
+        let redline = base_redline.max(self.limit_bytes.min(max_redline));
+
+        let now_ns = ctx.monotonic_ns();
+        let last_ns = self.last_rss_sample_ns.load(Ordering::Acquire);
+        let cached_rss = self.last_rss_bytes.load(Ordering::Acquire);
+        let sample_interval_ns = if last_ns == UNSET_NS {
+            0
+        } else if cached_rss.saturating_add(bytes) <= redline {
+            if cached_rss < redline / 4 * 3 {
+                RSS_HEALTHY_SAMPLE_INTERVAL_NS
+            } else {
+                RSS_WARM_SAMPLE_INTERVAL_NS
+            }
+        } else {
+            RSS_PRESSURE_SAMPLE_INTERVAL_NS
+        };
+
+        let mut rss = if last_ns != UNSET_NS && now_ns.saturating_sub(last_ns) < sample_interval_ns
+        {
+            cached_rss
+        } else if self
+            .last_rss_sample_ns
+            .compare_exchange(last_ns, now_ns, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let Some(measured) = ctx.process_rss_bytes() else {
+                return Ok(());
+            };
+            self.last_rss_bytes.store(measured, Ordering::Release);
+            measured
+        } else if last_ns != UNSET_NS {
+            self.last_rss_bytes.load(Ordering::Acquire)
+        } else {
+            let Some(measured) = ctx.process_rss_bytes() else {
+                return Ok(());
+            };
+            self.last_rss_bytes.store(measured, Ordering::Release);
+            measured
+        };
+
+        if rss.saturating_add(bytes) <= redline {
+            return Ok(());
+        }
+        if ctx.purge_allocator_dirty_pages_with_cooldown(now_ns, RSS_PURGE_COOLDOWN_NS)
+            && let Some(after_purge) = ctx.process_rss_bytes()
+        {
+            self.last_rss_bytes.store(after_purge, Ordering::Release);
+            self.last_rss_sample_ns
+                .store(ctx.monotonic_ns(), Ordering::Release);
+            rss = after_purge;
+            if rss.saturating_add(bytes) <= redline {
+                return Ok(());
+            }
+        }
+        exn::bail!(ExecError::memory_limit_exceeded(format!(
+            "{operator} rejected by process RSS safety valve (rss {rss} + requested {bytes} > redline {redline} of {capacity} bytes)"
+        )));
     }
 
     /// Adds `bytes` to this pool's own counter and returns the new total. The caller

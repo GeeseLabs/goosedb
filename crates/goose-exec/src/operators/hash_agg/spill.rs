@@ -186,6 +186,31 @@ impl AggSpillCoordinator {
         self.spilled.load(Ordering::Acquire)
     }
 
+    /// Flushes already-sealed chunks from a `DriverRadixStage` directly to disk under memory
+    /// pressure without discarding the driver's active radix staging layout.
+    pub fn spill_radix_sealed(
+        &self,
+        stage: &mut super::shared::DriverRadixStage,
+    ) -> exn::Result<bool, ExecError> {
+        if stage.sealed_bytes() == 0 {
+            return Ok(false);
+        }
+        let ctx = goose_ir::GlobalContext::current();
+        let t0 = ctx.monotonic_ns();
+        let mut hash_buf = Vec::new();
+        stage.spill_sealed_partials(
+            &self.exec.agg_specs,
+            &self.partial_schema,
+            self.batch_size,
+            |batch| self.write_radix_partial(batch, &mut hash_buf, None),
+        )?;
+        self.flush_staged()?;
+        self.exec
+            .metrics
+            .add_wall_ns(ctx.monotonic_ns().saturating_sub(t0));
+        Ok(true)
+    }
+
     /// Flushes a driver's accumulated partial hash table into the radix spill files.
     pub fn spill_driver_state(
         &self,

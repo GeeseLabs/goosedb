@@ -87,10 +87,57 @@ impl AggregateDriver {
                     && self.spill.is_some()
                     && state.has_groups() =>
             {
-                self.spill_groups(None)
+                return self.spill_groups(None);
             }
-            result => result,
+            Err(err) => return Err(err),
+            Ok(()) => {}
         }
+        self.maybe_early_spill_radix()
+    }
+
+    /// Proactively spills buffered `DriverRadixStage` chunks when the shared memory pool
+    /// drops below 25% headroom, preventing raw unstaged radix buffers from saturating host
+    /// RAM before hitting the hard pool ceiling.
+    fn maybe_early_spill_radix(&mut self) -> exn::Result<(), ExecError> {
+        let Some(spill) = self.spill.as_ref() else {
+            return Ok(());
+        };
+        let Some(pool) = self.reservation.pool().filter(|p| p.is_bounded()) else {
+            return Ok(());
+        };
+        let limit = pool.limit_bytes();
+        if pool.available_bytes() >= limit / 4 {
+            return Ok(());
+        }
+        let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
+        let DriverAggState::Radix(stage) = state else {
+            return Ok(());
+        };
+        if stage.sealed_bytes() > 0 {
+            if let Err(error) = spill.spill_radix_sealed(stage) {
+                self.state = Err((*error).clone());
+                return Err(error);
+            }
+            match state.charge_to(&mut self.reservation) {
+                Err(err) if err.code == ErrorCode::MemoryLimitExceeded && state.has_groups() => {
+                    return self.spill_groups(None);
+                }
+                Err(err) => return Err(err),
+                Ok(()) => {}
+            }
+            if self
+                .reservation
+                .pool()
+                .is_some_and(|p| p.available_bytes() >= limit / 4)
+            {
+                return Ok(());
+            }
+        }
+        let spill_threshold = (limit / 16).max((4 << 20).min(limit / 4));
+        if state.has_groups() && self.reservation.releasable_charge() >= spill_threshold {
+            return self.spill_groups(None);
+        }
+        Ok(())
     }
 
     fn ingest_partial_batch(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
@@ -103,10 +150,12 @@ impl AggregateDriver {
                     && self.spill.is_some()
                     && state.has_groups() =>
             {
-                self.spill_groups(None)
+                return self.spill_groups(None);
             }
-            result => result,
+            Err(err) => return Err(err),
+            Ok(()) => {}
         }
+        self.maybe_early_spill_radix()
     }
 
     fn spill_groups(&mut self, work: Option<&mut SpillWork>) -> exn::Result<(), ExecError> {

@@ -86,6 +86,43 @@ pub(super) fn remap_view(mut v: StringView, remap: &[u32]) -> StringView {
     v
 }
 
+fn unadopted_flat_buffers(flat: &FlatVector, slabs: &DriverUtf8Slabs) -> usize {
+    let (FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. }) = flat else {
+        return 0;
+    };
+    if slabs
+        .last_arc
+        .as_ref()
+        .is_some_and(|(w, _, _)| w.upgrade().is_some_and(|p| Arc::ptr_eq(&p, buffers)))
+    {
+        return 0;
+    }
+    buffers.iter().fold(0usize, |acc, buf| {
+        if slabs.id_to_idx.contains_key(&buf.identity_key()) {
+            acc
+        } else {
+            acc.saturating_add(buf.as_slice().len())
+        }
+    })
+}
+
+/// Estimates newly adopted backing string/binary slab bytes in O(source_buffers) without
+/// scanning per-row `StringView` descriptors.
+fn unadopted_string_buffer_bytes(vec: &Vector, slabs: Option<&DriverUtf8Slabs>) -> usize {
+    let Some(slabs) = slabs else {
+        return 0;
+    };
+    match vec {
+        Vector::Flat(flat) => unadopted_flat_buffers(flat, slabs),
+        Vector::Dictionary(dict) => unadopted_flat_buffers(&dict.values, slabs),
+        Vector::Constant(_) => match vec.get_scalar(0) {
+            ScalarValue::Utf8(s) if s.len() > StringView::INLINE_MAX => s.len(),
+            ScalarValue::Binary(b) if b.len() > StringView::INLINE_MAX => b.len(),
+            _ => 0,
+        },
+    }
+}
+
 /// Columnar staging buffer for one radix partition of one driver.
 pub(in crate::operators) enum StageCol {
     Values(ColumnBuilder),
@@ -433,6 +470,105 @@ impl DriverRadixStage {
             })
     }
 
+    pub fn sealed_bytes(&self) -> usize {
+        self.sealed_bytes
+    }
+
+    /// Estimates the worst-case heap growth (including `Vec` doubling transients and newly
+    /// adopted string slabs) required to scatter `active_rows` into this driver's radix buffers
+    /// before mutating any partition, in O(columns + source_buffers) without per-row scanning.
+    pub fn estimate_scatter_growth_bytes(&self, active_rows: usize, key_vecs: &[Vector]) -> usize {
+        if active_rows == 0 {
+            return 0;
+        }
+        let hash_bytes = if self.store_hashes {
+            active_rows.saturating_mul(size_of::<u64>())
+        } else {
+            0
+        };
+        let mut key_vec_bytes = 0usize;
+        let mut unadopted_slab_bytes = 0usize;
+        for (idx, (vec, dt)) in key_vecs.iter().zip(&self.key_types).enumerate() {
+            match dt {
+                DataType::Utf8 | DataType::Binary => {
+                    key_vec_bytes = key_vec_bytes
+                        .saturating_add(active_rows.saturating_mul(size_of::<StringView>()));
+                    let slabs = self.key_slabs.get(idx).and_then(Option::as_ref);
+                    unadopted_slab_bytes = unadopted_slab_bytes
+                        .saturating_add(unadopted_string_buffer_bytes(vec, slabs));
+                }
+                DataType::Decimal(_, _) | DataType::Variant => {
+                    key_vec_bytes = key_vec_bytes.saturating_add(active_rows.saturating_mul(16));
+                }
+                _ => {
+                    key_vec_bytes = key_vec_bytes.saturating_add(active_rows.saturating_mul(8));
+                }
+            }
+        }
+        let arg_bytes: usize = self
+            .arg_types
+            .iter()
+            .flatten()
+            .map(|dt| match dt {
+                DataType::Utf8 | DataType::Binary => active_rows.saturating_mul(32),
+                DataType::Decimal(_, _) | DataType::Variant => active_rows.saturating_mul(16),
+                _ => active_rows.saturating_mul(8),
+            })
+            .sum();
+        let scratch_bytes = active_rows.saturating_mul(size_of::<usize>().saturating_add(8));
+        // Factor of 2 covers worst-case `Vec` capacity doubling across active `StagePart`s;
+        // adopted `StringBuffer` slabs are Arc-shared without doubling.
+        hash_bytes
+            .saturating_add(key_vec_bytes)
+            .saturating_add(arg_bytes)
+            .saturating_mul(2)
+            .saturating_add(scratch_bytes)
+            .saturating_add(unadopted_slab_bytes)
+    }
+
+    /// Drains all already-sealed radix chunks into `emit`, releasing their heap memory in place
+    /// while leaving active partial buffers intact for continued ingestion.
+    pub(in super::super) fn spill_sealed_partials(
+        &mut self,
+        specs: &Arc<Vec<AggSpec>>,
+        schema: &Arc<Schema>,
+        batch_size: usize,
+        mut emit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<usize, ExecError> {
+        if self.sealed.is_empty() {
+            return Ok(0);
+        }
+        let snapshot = |cols: &[Option<DriverUtf8Slabs>]| {
+            Arc::new(
+                cols.iter()
+                    .map(|s| s.as_ref().map(|sl| Arc::new(sl.buffers.clone())))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let key_utf8_bufs = snapshot(&self.key_slabs);
+        let arg_utf8_bufs = snapshot(&self.arg_slabs);
+        let final_stage = self.final_stage;
+        let drained = std::mem::take(&mut self.sealed);
+        let freed_bytes = self.sealed_bytes;
+        self.sealed_bytes = 0;
+        let mut spilled_rows = 0usize;
+        for (_, part) in drained {
+            if part.num_rows == 0 {
+                continue;
+            }
+            spilled_rows = spilled_rows.saturating_add(part.num_rows);
+            let piece = PartitionPiece {
+                part,
+                final_stage,
+                key_utf8_bufs: key_utf8_bufs.clone(),
+                arg_utf8_bufs: arg_utf8_bufs.clone(),
+            };
+            piece.for_each_partial(specs, schema, final_stage, batch_size, &mut emit)?;
+        }
+        self.staged_rows = self.staged_rows.saturating_sub(spilled_rows);
+        Ok(freed_bytes)
+    }
+
     pub(in super::super) fn spill_partials(
         mut self,
         specs: &Arc<Vec<AggSpec>>,
@@ -505,7 +641,7 @@ impl DriverRadixStage {
         bytes
     }
 
-    pub(in super::super) fn has_groups(&self) -> bool {
+    pub(crate) fn has_groups(&self) -> bool {
         self.staged_rows > 0
             || self
                 .saved_local

@@ -52,9 +52,9 @@ impl Drop for WorkerLimit {
 struct ContextBudget(Option<ContainerMemory>);
 
 /// Shared budget for query reservations, managed cache tiers and memory-backed spill.
-/// Automatic sizing uses 80% of usable cgroup capacity, leaving 20% headroom for untracked
-/// allocations. A larger explicit worker budget opts into a smaller margin while keeping
-/// shared accounting.
+/// Automatic sizing uses 80% of usable host or cgroup capacity, leaving 20% headroom for
+/// untracked allocations. A larger explicit worker budget opts into a smaller margin while
+/// keeping shared accounting.
 #[derive(Debug, Clone)]
 pub struct ContainerMemory {
     worker: Option<Arc<WorkerLimit>>,
@@ -65,14 +65,11 @@ pub struct ContainerMemory {
 impl ContainerMemory {
     fn for_host(host: &GlobalContext) -> Arc<ContextBudget> {
         host.extension_or_init(|ctx| {
-            let budget = ctx
-                .cgroup_memory_limit_bytes()
-                .and_then(|_| ctx.default_memory_limit_bytes())
-                .map(|limit| Self {
-                    worker: None,
-                    limit,
-                    charged: Arc::default(),
-                });
+            let budget = ctx.default_memory_limit_bytes().map(|limit| Self {
+                worker: None,
+                limit,
+                charged: Arc::default(),
+            });
             ContextBudget(budget)
         })
     }

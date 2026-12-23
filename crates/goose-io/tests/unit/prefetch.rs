@@ -140,7 +140,7 @@ fn demand_uses_the_io_cap_and_does_not_wait_for_the_window() {
     {
         let mut read = pin!(
             hub.inner_ref()
-                .fetch(2, &hub.inner_ref().plans[2].cols, None)
+                .fetch(2, &hub.inner_ref().plans[2].cols, None, false)
         );
         assert!(
             read.as_mut()
@@ -352,7 +352,7 @@ async fn shared_global_io_semaphore_bounds_concurrent_scans() {
     // Drive the second scan to its first suspension while the first holds the group permit.
     let mut read = pin!(
         hub2.inner_ref()
-            .fetch(0, &hub2.inner_ref().plans[0].cols, None)
+            .fetch(0, &hub2.inner_ref().plans[0].cols, None, false)
     );
     assert!(
         read.as_mut()
@@ -771,4 +771,80 @@ fn speculative_plan_is_sized_by_its_planned_slots() {
     // A later plan is ignored.
     tickets[0].plan_speculation(vec![1], HashMap::new());
     assert_eq!(inner.speculative_plan.get().unwrap().order, vec![999, 5]);
+}
+
+#[test]
+fn demand_reads_bound_concurrency_under_byte_pressure_without_deadlocking() {
+    struct ConcurrencyStore {
+        delay: Duration,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+    impl ObjectStore for ConcurrencyStore {
+        fn file_len<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
+            Box::pin(async { Ok(100_000) })
+        }
+        fn get_range<'a>(
+            &'a self,
+            _key: &'a str,
+            _start: u64,
+            len: usize,
+        ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+            Box::pin(async move {
+                let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                self.max_in_flight.fetch_max(cur, Ordering::AcqRel);
+                tokio::time::sleep(self.delay).await;
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                Ok(Bytes::from(vec![0u8; len]))
+            })
+        }
+    }
+
+    let store = Arc::new(ConcurrencyStore {
+        delay: Duration::from_millis(25),
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+    });
+    let plans: Vec<RgPrefetchPlan> = (0..5_u64)
+        .map(|slot| RgPrefetchPlan {
+            file_key: "wide.parquet".to_owned(),
+            file_len: 100_000,
+            cols: vec![(0, slot * 10_000, 10_000)],
+            morsel_count: 1,
+            ..Default::default()
+        })
+        .collect();
+    // Byte budget fits only 1 slot (10,000 bytes). Start slot 0 speculatively so `byte_sem`
+    // is completely saturated, then fire 4 concurrent demand reads for slots 1..5.
+    // The 1-slot `demand_bypass` permit must serialize those demand reads (max in-flight <= 2
+    // total, 1 demand at a time) and finish every slot with zero deadlock.
+    let opts = ObjectStoreScanOptions {
+        io_concurrency: 8,
+        prefetch_morsels: 1,
+        max_prefetch_bytes: 10_000,
+        ..Default::default()
+    };
+    let hub = MorselPrefetchHub::start(store.clone(), opts, plans);
+    let tickets: Vec<_> = (0..5).map(|slot| hub.new_ticket(slot)).collect();
+
+    // Wait until slot 0 is completed and holding the entire byte_sem budget.
+    let _slot0 = tickets[0].get_chunks().unwrap();
+    let max_before = store.max_in_flight.swap(0, Ordering::AcqRel);
+    assert!(max_before <= 1);
+
+    std::thread::scope(|scope| {
+        for ticket in &tickets[1..] {
+            scope.spawn(move || {
+                let chunks = ticket.get_chunks().expect("demand read must not deadlock");
+                assert_eq!(chunks[&0].data().len(), 10_000);
+                ticket.release();
+            });
+        }
+    });
+    assert_eq!(
+        store.max_in_flight.load(Ordering::Acquire),
+        1,
+        "demand reads behind saturated byte_sem must serialize to 1 in-flight instead of flooding io_concurrency"
+    );
+    tickets[0].release();
 }
