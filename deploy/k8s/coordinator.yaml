@@ -51,7 +51,7 @@ spec:
     metadata:
       labels:
         app: goose-coordinator
-      # /metrics requires bearer authentication (cluster:admin).
+      # /metrics requires bearer authentication (metrics:read; cluster:admin also accepted).
       # Do not use unauthenticated prometheus.io/* pod annotations; apply
       # deploy/k8s/servicemonitor.yaml instead.
     spec:
