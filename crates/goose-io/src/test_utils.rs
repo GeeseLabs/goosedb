@@ -1671,6 +1671,7 @@ pub mod secrets {
         fn optional_aws_identity(
             &self,
         ) -> exn::Result<Option<crate::aws_credentials::AwsCredentials>, IoError>;
+        fn aws_workload_chain(&self) -> Option<&crate::aws_credentials::chain::Chain>;
     }
 
     impl SecretSpecTestExt for crate::secrets::SecretSpec {
@@ -1684,6 +1685,9 @@ pub mod secrets {
             &self,
         ) -> exn::Result<Option<crate::aws_credentials::AwsCredentials>, IoError> {
             self.optional_aws_identity()
+        }
+        fn aws_workload_chain(&self) -> Option<&crate::aws_credentials::chain::Chain> {
+            self.aws_workload_chain()
         }
     }
 }

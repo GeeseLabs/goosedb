@@ -47,6 +47,58 @@ pub struct ResolvedWorkerConfig {
     drain_timeout: Duration,
 }
 
+pub fn resolve_worker_id(explicit_id: Option<&str>) -> String {
+    resolve_worker_id_with(explicit_id, os_hostname().as_deref())
+}
+
+pub fn resolve_worker_id_with(explicit_id: Option<&str>, os_host: Option<&str>) -> String {
+    if let Some(id) = explicit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return id.to_owned();
+    }
+    let host = config::non_empty_env("HOSTNAME")
+        .map(|h| h.trim().to_owned())
+        .or_else(|| {
+            os_host
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "worker".to_owned());
+    let suffix = goose_ir::GlobalContext::current()
+        .entropy_u64(goose_ir::runtime::EntropyDomain::Ids) as u32;
+    format!("{host}-{}-{suffix:08x}", std::process::id())
+}
+
+#[cfg(unix)]
+fn os_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a writable stack buffer of length `buf.len()`, and we explicitly
+    // bound the slice at the first NUL byte or `buf.len()`.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if rc == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(raw) = std::str::from_utf8(&buf[..end]) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn os_hostname() -> Option<String> {
+    config::non_empty_env("COMPUTERNAME").map(|s| s.trim().to_owned())
+}
+
 pub fn resolve_worker_config(
     args: &WorkerArgs,
     file: &ServerConfigFile,
@@ -123,11 +175,7 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
     }
     exec_cfg.shuffle_force_spill = resolved.shuffle_force_spill;
 
-    let wid = args
-        .id
-        .clone()
-        .or_else(|| config::non_empty_env("HOSTNAME"))
-        .unwrap_or_else(|| format!("worker-{}", std::process::id()));
+    let wid = resolve_worker_id(args.id.as_deref());
 
     let scope = goose_io::caching::worker_cache_scope(&wid);
     open_cache(&resolved.cache, &scope).await?;

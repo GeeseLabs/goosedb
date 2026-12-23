@@ -375,6 +375,59 @@ impl SecretSpec {
         Ok(spec)
     }
 
+    /// Builds a dynamic AWS credential chain secret backed by environment variables,
+    /// web identity tokens, shared profiles, ECS container credentials, and EC2 IMDSv2.
+    pub(crate) fn aws_chain(
+        name: &str,
+        profile: Option<String>,
+        region: Option<String>,
+        endpoint: Option<String>,
+        scope: Option<String>,
+    ) -> exn::Result<Self, IoError> {
+        let resolved_region = region
+            .or_else(|| crate::aws_credentials::resolve_aws_region_for_profile(profile.as_deref()))
+            .unwrap_or_else(|| "us-east-1".to_owned());
+        if resolved_region.is_empty()
+            || resolved_region.len() > 64
+            || !resolved_region
+                .bytes()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-')
+        {
+            exn::bail!(IoError::invalid_sql("Invalid AWS region"));
+        }
+        let chain = Chain {
+            sources: vec![
+                Source::Env,
+                Source::WebIdentity,
+                Source::Profile,
+                Source::Container,
+                Source::Imds,
+            ],
+            profile,
+            region: resolved_region.clone(),
+            regional_sts: true,
+            role: None,
+            refresh_before_ms: 300_000,
+        };
+        let mut opts = BTreeMap::new();
+        opts.insert("type".to_owned(), "s3".to_owned());
+        opts.insert("region".to_owned(), resolved_region);
+        if let Some(endpoint) = endpoint {
+            opts.insert("endpoint".to_owned(), endpoint);
+        }
+        if let Some(scope) = scope {
+            opts.insert("scope".to_owned(), scope);
+        }
+        let mut spec = Self::new(name, opts)?;
+        spec.workload = Some((chain, Arc::new(OnceLock::new())));
+        Ok(spec)
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn aws_workload_chain(&self) -> Option<&Chain> {
+        self.workload.as_ref().map(|(chain, _)| chain)
+    }
+
     /// Rejects local or ambient authentication when the definition comes from confined SQL.
     pub fn confined(mut self) -> exn::Result<Self, IoError> {
         if self.internal {

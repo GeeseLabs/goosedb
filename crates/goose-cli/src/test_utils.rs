@@ -232,6 +232,8 @@ pub mod ui {
 pub mod worker {
     pub use crate::worker::connect_tunnel_seeds;
     pub use crate::worker::resolve_worker_config;
+    pub use crate::worker::resolve_worker_id;
+    pub use crate::worker::resolve_worker_id_with;
 }
 pub mod workspace {
     pub use crate::workspace::SessionSettings;

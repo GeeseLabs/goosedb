@@ -669,12 +669,8 @@ impl OpenDalObjectStore {
                     (None, None) if prop(&["s3.session-token"]).is_none() => None,
                     _ => exn::bail!(IoError::auth_required("Incomplete scoped S3 credentials")),
                 };
-                builder = builder.region(
-                    scoped
-                        .as_ref()
-                        .and_then(|(_, _, _, region)| *region)
-                        .unwrap_or("us-east-1"),
-                );
+                builder =
+                    builder.region(prop(&["s3.region", "client.region"]).unwrap_or("us-east-1"));
                 let endpoint = prop(&["s3.endpoint"]);
                 if let Some(endpoint) = endpoint {
                     endpoint_policy.validate_http_url(endpoint)?;

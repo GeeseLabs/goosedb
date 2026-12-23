@@ -516,6 +516,12 @@ impl GlobalContext {
         GlobalContextBuilder::new(HostMode::Hermetic)
     }
 
+    /// Returns true when this context was constructed with [`GlobalContext::isolated`]
+    /// so ambient host files and link-local metadata probes remain disabled.
+    pub fn is_isolated(&self) -> bool {
+        matches!(self.host, HostMode::Hermetic)
+    }
+
     pub fn env_var_os(&self, key: impl AsRef<OsStr>) -> Option<OsString> {
         let key = key.as_ref();
         match self.env.get(key) {

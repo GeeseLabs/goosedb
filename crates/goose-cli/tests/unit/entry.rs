@@ -1063,3 +1063,57 @@ fn serve_job_storage_resolves_cli_env_and_toml() {
     assert_eq!(cli.job_store_tier, Memory);
     assert_eq!(cli.state_uri.as_deref(), Some("s3://bucket/cli"));
 }
+
+#[test]
+fn resolve_worker_id_uses_os_hostname_when_env_missing_and_avoids_collisions() {
+    let pid = std::process::id();
+
+    let host = goose_ir::GlobalContext::isolated().build();
+    let _guard = host.enter();
+
+    // Explicit --id is returned verbatim.
+    assert_eq!(
+        api::worker::resolve_worker_id(Some("custom-worker-1")),
+        "custom-worker-1"
+    );
+
+    // When HOSTNAME env is absent (e.g. under systemd), fall back to the OS hostname plus
+    // pid and random hex suffix so homogeneous nodes with matching PIDs cannot collide.
+    let from_os = api::worker::resolve_worker_id_with(None, Some("ip-10-0-1-42\n"));
+    let prefix = format!("ip-10-0-1-42-{pid}-");
+    assert!(
+        from_os.starts_with(&prefix),
+        "unexpected worker id: {from_os}"
+    );
+    assert_eq!(from_os.len(), prefix.len() + 8);
+
+    // Real OS hostname resolution (without HOSTNAME env) never falls back to bare `worker-<pid>`.
+    let live_os = api::worker::resolve_worker_id(None);
+    assert_ne!(live_os, format!("worker-{pid}"));
+    #[cfg(unix)]
+    assert!(
+        !live_os.starts_with(&format!("worker-{pid}-")),
+        "expected OS hostname prefix on Unix, got: {live_os}"
+    );
+
+    // Even if both HOSTNAME and OS hostname are unavailable, include a random suffix and
+    // produce distinct IDs across calls.
+    let fallback_a = api::worker::resolve_worker_id_with(None, Some("   "));
+    let fallback_b = api::worker::resolve_worker_id_with(None, None);
+    let fallback_prefix = format!("worker-{pid}-");
+    assert!(fallback_a.starts_with(&fallback_prefix), "{fallback_a}");
+    assert!(fallback_b.starts_with(&fallback_prefix), "{fallback_b}");
+    assert_ne!(fallback_a, fallback_b);
+
+    // Explicit HOSTNAME env takes precedence over OS hostname while keeping the unique suffix.
+    drop(_guard);
+    let with_env = goose_ir::GlobalContext::isolated()
+        .env("HOSTNAME", "ec2-node-7")
+        .build();
+    let _env_guard = with_env.enter();
+    let from_env = api::worker::resolve_worker_id_with(None, Some("ignored-os-host"));
+    assert!(
+        from_env.starts_with(&format!("ec2-node-7-{pid}-")),
+        "unexpected env worker id: {from_env}"
+    );
+}
