@@ -121,7 +121,9 @@ Each attempt writes one immutable data segment, with a hash prefix in its name. 
 
 A join in one stage can send a key filter to a scan in another stage, in either direction. The filter is a `KeyRange`: either an exact window over the occupied key span, or a Bloom filter. Its size is a power of two, chosen from the estimated key count (capped by the key's distinct count) and the memory headroom, up to 128 MiB. A filter larger than 128 KiB is one Bloom filter shared by all drivers of a producer; a producer that observes only a few keys still reports them as an exact window. A smaller filter is kept by each driver as an exact window until the observed key span outgrows it.
 
-The edge is conditional: it is used only when it is expected to pay off.
+Dates and timestamps use integer days and microseconds. A sparse span of up to 64 values gives the scan an exact bitset from the summary mask. Decimal equality requires matching precision and scale. Decimal and UTF-8 keys use typed bounds for storage pruning and a blocked Bloom filter for membership. If a string exceeds the bound budget, the scan can still test its full byte hash. A worker omits saturated typed Bloom filters and keeps any available bounds.
+
+Only ordinary equality keys on sides that can discard unmatched rows qualify for membership filtering. The planner also checks the expected benefit.
 
 - If observed filters turn out not to be selective, a right-side build falls back to running without them.
 - Selective keys are traced across stages through grouped probes and merge projections.

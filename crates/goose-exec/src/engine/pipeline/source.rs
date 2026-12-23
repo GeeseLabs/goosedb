@@ -1295,7 +1295,11 @@ pub fn build_scan_source(
             .join(", ");
         name.push_str(&format!(" [runtime filters: {routed}]"));
     }
-    let rf_meta = RfMeta::applied(&runtime_filters);
+    let mut rf_meta = RfMeta::applied(&runtime_filters);
+    // Morsel-level Blooms also originate from a committed exchange.
+    if !compiled_blooms.is_empty() && shared_count == 0 {
+        rf_meta.applied_producer_join_ids.insert(0, 0);
+    }
     let scan_output_schema = match projection {
         Some(indices) => Arc::new(spec.schema.project(indices).map_err(ExecError::from)?),
         None => Arc::new(spec.schema.clone()),
