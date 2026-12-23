@@ -154,9 +154,7 @@ def expect_failure_on_live_server(rest, request, reason):
         request.applymarker(pytest.mark.xfail(strict=True, raises=pygoose.GooseError, reason=reason))
 
 
-def test_goosedb_creates_the_table(rest, request):
-    expect_failure_on_live_server(
-        rest, request, "GooseDB rejects the `file:/path` metadata location that Java returns for a local table")
+def test_goosedb_creates_the_table(rest):
     name = rest.name("created")
     rest.sql(f"CREATE TABLE {name} ({EVENT_COLUMNS}) USING ICEBERG PARTITION BY (day(at), bucket(4, id)) "
              "WITH (FORMAT_VERSION = 2)")
