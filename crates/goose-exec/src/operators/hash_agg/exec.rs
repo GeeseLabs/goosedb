@@ -1526,12 +1526,14 @@ impl HashAggExec {
         if cur_parts >= self.num_partitions {
             return;
         }
-        let state_bytes = state.approx_memory_bytes();
-        if self
-            .memory_pool
-            .as_ref()
-            .is_some_and(|p| p.available_bytes() < state_bytes.max(TARGET_LOCAL_L2_BYTES * 4))
-        {
+        if self.memory_pool.as_ref().is_some_and(|p| {
+            if !p.is_bounded() {
+                return false;
+            }
+            let available = p.available_bytes();
+            available < TARGET_LOCAL_L2_BYTES * 4
+                || (available < p.limit_bytes() / 2 && available < state.approx_memory_bytes())
+        }) {
             return;
         }
         let target = if groups >= PARTITIONED_EXPAND_TO_FULL_GROUPS {
@@ -1919,11 +1921,17 @@ impl HashAggExec {
     }
 
     /// Pre-admits out-of-line variable-length key payload bytes before `ingest_admitted`
-    /// inserts into `StringArena` / `RowTupleStore`. Shares slab accounting when the input's
-    /// backing string buffers are eligible for zero-copy adoption so already-charged slabs
-    /// are not double-counted; under tight headroom (where `StringArena` copies instead of
-    /// adopting) reserves private bytes, falling back to exact unseen distinct bytes so
-    /// duplicate-heavy batches never suffer false rejections.
+    /// inserts into `StringArena` / `RowTupleStore`.
+    ///
+    /// - Fast-path skips per-row scanning and `SharedSlabs` locking whenever the pool has ample
+    ///   headroom (`available >= limit / 2`) and an O(1) column-slab upper bound fits comfortably
+    ///   inside `available / 4`.
+    /// - Shares slab accounting (`SharedSlabs`) ONLY for flat `Utf8` columns eligible for zero-copy
+    ///   `StringArena` adoption; non-adoptable columns (`Variant`, `Binary`, `Constant`,
+    ///   `Dictionary`) are always reserved as private copy bytes.
+    /// - On tight budgets, falls back to exact unseen distinct bytes so duplicate-heavy batches
+    ///   never suffer false rejections while wide unique batches spill or subdivide before
+    ///   allocating.
     fn admit_varlen_keys(
         &self,
         state: &DriverAggState,
@@ -1942,26 +1950,41 @@ impl HashAggExec {
         {
             return Ok(None);
         }
-        let upper_bound = batch_varlen_key_bytes(key_vecs, &self.key_types, batch);
+        let available = pool.available_bytes();
+        if available >= pool.limit_bytes() / 2
+            && o1_varlen_key_upper_bound(key_vecs, &self.key_types, batch.active_rows())
+                <= available / 4
+        {
+            return Ok(None);
+        }
+        let (adoptable_bound, private_copy_bound) =
+            batch_varlen_key_bytes(key_vecs, &self.key_types, batch);
+        let upper_bound = adoptable_bound.saturating_add(private_copy_bound);
         if upper_bound == 0 {
             return Ok(None);
         }
         let mut credit = MemoryReservation::new(Some(pool.clone()), "HashAggVarlenKeys");
-        // When the pool has enough headroom for `StringArena` zero-copy slab adoption
-        // (`available_bytes / 4 >= slab_bytes`), register the input key slabs via
-        // `SharedSlabs` so an already-charged batch stream slab is not double-counted.
-        let mut key_slabs = crate::memory_pool::SharedSlabs::default();
-        for (col, dt) in key_vecs.iter().zip(&self.key_types) {
-            if matches!(dt, DataType::Utf8 | DataType::Binary | DataType::Variant) {
-                col.visit_allocations(&mut |id, size| {
-                    key_slabs.insert((id, size), size);
-                });
+        // Only flat Utf8 columns can be adopted zero-copy by `StringArena` / `RowTupleStore`.
+        // Variant, Binary, Constant, and Dictionary columns copy into arena storage and must
+        // always be reserved as private bytes alongside any adoptable Utf8 slabs.
+        let mut adoptable_slabs = crate::memory_pool::SharedSlabs::default();
+        if adoptable_bound > 0 {
+            for (col, dt) in key_vecs.iter().zip(&self.key_types) {
+                if matches!(dt, DataType::Utf8)
+                    && matches!(col, Vector::Flat(FlatVector::Utf8 { .. }))
+                {
+                    col.visit_allocations(&mut |id, size| {
+                        adoptable_slabs.insert((id, size), size);
+                    });
+                }
             }
         }
-        let slabs_total: usize = key_slabs.values().copied().sum();
-        let adoptable = !key_slabs.is_empty() && slabs_total <= pool.available_bytes() / 4;
-        let fast_ok = if adoptable {
-            credit.resize_state(0, key_slabs).is_ok()
+        let slabs_total: usize = adoptable_slabs.values().copied().sum();
+        let can_adopt = !adoptable_slabs.is_empty() && slabs_total <= available / 4;
+        let fast_ok = if can_adopt {
+            credit
+                .resize_state(private_copy_bound, adoptable_slabs)
+                .is_ok()
         } else {
             credit.try_grow(upper_bound).is_ok()
         };
@@ -2584,41 +2607,108 @@ fn col_varlen_row_bytes(col: &Vector, row: usize) -> usize {
     }
 }
 
-fn batch_varlen_key_bytes(key_vecs: &[Vector], key_types: &[DataType], batch: &RowVector) -> usize {
-    let active_n = batch.active_rows();
+/// O(1)-per-buffer conservative upper bound on variable-length key bytes in a batch,
+/// used to skip per-row scanning and `SharedSlabs` locking when pool headroom is ample.
+fn o1_varlen_key_upper_bound(
+    key_vecs: &[Vector],
+    key_types: &[DataType],
+    active_n: usize,
+) -> usize {
     if active_n == 0 {
         return 0;
     }
-    let sparse = batch.selection.as_ref().filter(|s| !s.is_all_selected());
+    let single_key = key_vecs.len() == 1;
     let mut total = 0usize;
     for (col, dt) in key_vecs.iter().zip(key_types) {
         if !matches!(dt, DataType::Utf8 | DataType::Binary | DataType::Variant) {
             continue;
         }
-        match col {
+        let col_bound = match col {
             Vector::Constant(_) => {
-                total = total.saturating_add(col_varlen_row_bytes(col, 0));
-            }
-            Vector::Dictionary(dict) if dict.values.len() <= active_n => {
-                for i in 0..dict.values.len() {
-                    total = total.saturating_add(flat_out_of_line_row_bytes(&dict.values, i));
+                let single = col_varlen_row_bytes(col, 0);
+                if single_key {
+                    single
+                } else {
+                    single.saturating_mul(active_n)
                 }
             }
-            _ => match sparse {
-                Some(sel) => {
-                    for row in sel.iter_selected() {
-                        total = total.saturating_add(col_varlen_row_bytes(col, row));
-                    }
-                }
-                None => {
-                    for row in 0..batch.num_rows {
-                        total = total.saturating_add(col_varlen_row_bytes(col, row));
-                    }
-                }
-            },
-        }
+            Vector::Dictionary(_) if !single_key => {
+                // Multi-column dictionary keys may copy a wide dictionary entry per active row.
+                let mut dict_bytes = 0usize;
+                col.visit_allocations(&mut |_, size| dict_bytes = dict_bytes.saturating_add(size));
+                dict_bytes.saturating_mul(active_n)
+            }
+            _ => {
+                let mut slab_bytes = 0usize;
+                col.visit_allocations(&mut |_, size| slab_bytes = slab_bytes.saturating_add(size));
+                slab_bytes
+            }
+        };
+        total = total.saturating_add(col_bound);
     }
     total
+}
+
+/// Returns `(adoptable_utf8_bytes, private_copy_bytes)` across all variable-length key columns.
+fn batch_varlen_key_bytes(
+    key_vecs: &[Vector],
+    key_types: &[DataType],
+    batch: &RowVector,
+) -> (usize, usize) {
+    let active_n = batch.active_rows();
+    if active_n == 0 {
+        return (0, 0);
+    }
+    let single_key = key_vecs.len() == 1;
+    let sparse = batch.selection.as_ref().filter(|s| !s.is_all_selected());
+    let mut adoptable = 0usize;
+    let mut private_copy = 0usize;
+    for (col, dt) in key_vecs.iter().zip(key_types) {
+        if !matches!(dt, DataType::Utf8 | DataType::Binary | DataType::Variant) {
+            continue;
+        }
+        let is_adoptable_utf8 =
+            matches!(dt, DataType::Utf8) && matches!(col, Vector::Flat(FlatVector::Utf8 { .. }));
+        let col_bytes = match col {
+            Vector::Constant(_) => {
+                let single = col_varlen_row_bytes(col, 0);
+                if single_key {
+                    single
+                } else {
+                    single.saturating_mul(active_n)
+                }
+            }
+            Vector::Dictionary(dict) if single_key && dict.values.len() <= active_n => {
+                let mut sum = 0usize;
+                for i in 0..dict.values.len() {
+                    sum = sum.saturating_add(flat_out_of_line_row_bytes(&dict.values, i));
+                }
+                sum
+            }
+            _ => {
+                let mut sum = 0usize;
+                match sparse {
+                    Some(sel) => {
+                        for row in sel.iter_selected() {
+                            sum = sum.saturating_add(col_varlen_row_bytes(col, row));
+                        }
+                    }
+                    None => {
+                        for row in 0..batch.num_rows {
+                            sum = sum.saturating_add(col_varlen_row_bytes(col, row));
+                        }
+                    }
+                }
+                sum
+            }
+        };
+        if is_adoptable_utf8 {
+            adoptable = adoptable.saturating_add(col_bytes);
+        } else {
+            private_copy = private_copy.saturating_add(col_bytes);
+        }
+    }
+    (adoptable, private_copy)
 }
 
 fn exact_new_varlen_key_bytes(

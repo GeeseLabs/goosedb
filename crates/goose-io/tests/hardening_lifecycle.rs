@@ -280,30 +280,46 @@ fn concurrent_metered_spill_encoders_survive_tight_container_workspace() {
 }
 
 #[test]
-fn build_http_client_serves_plain_http_with_fallback_builder() {
+fn build_http_client_falls_back_to_empty_trust_store_and_keeps_https_fail_closed() {
     use std::io::Read;
     use std::io::Write;
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_server = std::thread::spawn(move || {
+        let (mut stream, _) = http_listener.accept().unwrap();
         let mut req = [0u8; 512];
         let _ = stream.read(&mut req);
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     });
 
-    // Verify the helper succeeds and handles plain HTTP traffic cleanly.
+    // Force attempt 0 (`configure().build()`) to fail so `build_http_client` exercises its
+    // `.tls_certs_only(empty)` fallback branch on attempt 1.
+    let attempts = AtomicUsize::new(0);
     let client = goose_io::build_http_client(|| {
-        reqwest::Client::builder()
+        let n = attempts.fetch_add(1, Ordering::Relaxed);
+        let builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(5))
+            .connect_timeout(std::time::Duration::from_secs(5));
+        if n == 0 {
+            builder
+                .tls_version_min(reqwest::tls::Version::TLS_1_3)
+                .tls_version_max(reqwest::tls::Version::TLS_1_2)
+        } else {
+            builder
+        }
     })
     .unwrap();
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+    // 1. Plain http:// must succeed through the fallback client.
+    let http_client = client.clone();
     let body = goose_io::run_io(async move {
-        client
-            .get(format!("http://{addr}/ping"))
+        http_client
+            .get(format!("http://{http_addr}/ping"))
             .send()
             .await
             .unwrap()
@@ -312,5 +328,25 @@ fn build_http_client_serves_plain_http_with_fallback_builder() {
             .unwrap()
     });
     assert_eq!(body, "ok");
-    server.join().unwrap();
+    http_server.join().unwrap();
+
+    // 2. https:// must remain strictly fail-closed (never accept unverified TLS).
+    let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let tls_server = std::thread::spawn(move || {
+        let (mut stream, _) = tls_listener.accept().unwrap();
+        let mut buf = [0u8; 512];
+        let _ = stream.read(&mut buf);
+        // Send an invalid/non-trusted reply and close; a fail-closed TLS client must reject it.
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    });
+    let https_res =
+        goose_io::run_io(
+            async move { client.get(format!("https://{tls_addr}/ping")).send().await },
+        );
+    assert!(
+        https_res.is_err(),
+        "fallback HTTP client with empty trust store must reject https:// requests"
+    );
+    tls_server.join().unwrap();
 }

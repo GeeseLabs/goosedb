@@ -454,4 +454,83 @@ fn wide_varlen_keys_pre_admit_without_false_rejection_on_duplicates() {
     drop(state);
     drop(reservation);
     assert_eq!(pool.reserved_bytes(), 0);
+
+    // 3. Multi-column Constant, Dictionary, and Variant wide keys must all be counted per active
+    //    row (not collapsed to 1 row / dict.values.len() or misclassified as adoptable).
+    let ids: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let id_vec = Vector::from_scalars(&DataType::Int64, &ids).unwrap();
+    let const_wide = Vector::new_constant(ScalarValue::Utf8("c".repeat(512)), n);
+    let dict_vals = Vector::from_scalars(
+        &DataType::Utf8,
+        &(0..4)
+            .map(|i| ScalarValue::Utf8(format!("d{i}_{}", "d".repeat(512))))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let dict_indices = goose_vector::AlignedBuffer::from_slice(
+        &(0..n).map(|i| (i % 4) as u32).collect::<Vec<_>>(),
+    );
+    let dict_wide = Vector::from_dictionary(dict_indices, dict_vals, None).unwrap();
+    let variant_scalars: Vec<ScalarValue> = (0..n)
+        .map(|i| {
+            ScalarValue::Variant(
+                goose_ir::variant::parse_json(&format!(r#"{{"i":{i},"p":"{}"}}"#, "v".repeat(480)))
+                    .unwrap(),
+            )
+        })
+        .collect();
+    let variant_wide = Vector::from_scalars(&DataType::Variant, &variant_scalars).unwrap();
+
+    for (label, dt, col_vec) in [
+        ("multi_col_constant", DataType::Utf8, const_wide),
+        ("multi_col_dictionary", DataType::Utf8, dict_wide),
+        ("multi_col_variant", DataType::Variant, variant_wide),
+    ] {
+        let s = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("k", dt.clone(), false),
+        ]));
+        let out_s = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("k", dt, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        let ex = HashAggExec::new(
+            vec![col("id"), col("k")],
+            &[Expr::Aggregate {
+                func: AggFunc::Count,
+                args: vec![],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                data_type: DataType::Int64,
+                ignore_nulls: false,
+                limit: None,
+            }],
+            &s,
+            HashAggMode::Single,
+            out_s,
+            4,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool));
+        let b = RowVector::new(s, vec![id_vec.clone(), col_vec]).unwrap();
+        let mut st = ex.new_driver_state();
+        let mut res = MemoryReservation::new(Some(pool.clone()), "VarlenMultiColTest");
+        let outcome = ex
+            .try_ingest_batch(&mut st, &b, false, false, false, Some(&mut res))
+            .unwrap();
+        assert!(
+            matches!(outcome, Ingest::Denied(ref e) if e.code == ErrorCode::MemoryLimitExceeded),
+            "{label}: oversized multi-column batch must be denied upfront"
+        );
+        assert!(
+            !st.has_groups(),
+            "{label}: denied batch must leave state untouched"
+        );
+        drop(st);
+        drop(res);
+    }
+    assert_eq!(pool.reserved_bytes(), 0);
 }
