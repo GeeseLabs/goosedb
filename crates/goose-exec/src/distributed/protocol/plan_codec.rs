@@ -838,6 +838,27 @@ pub(super) fn validate_physical_plan(
             }
             validate_physical_plan(body, next)
         }
+        PhysicalPlan::RecursiveUnion {
+            base, step, schema, ..
+        } => {
+            validate_schema(schema)?;
+            for branch in [base, step] {
+                validate_physical_plan(branch, next)?;
+                let produced = branch.schema();
+                if produced.len() != schema.len()
+                    || produced
+                        .fields
+                        .iter()
+                        .zip(&schema.fields)
+                        .any(|(from, to)| from.data_type != to.data_type)
+                {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Invalid recursive union schema"
+                    ));
+                }
+            }
+            Ok(())
+        }
         PhysicalPlan::CteRef {
             schema,
             partitioning,

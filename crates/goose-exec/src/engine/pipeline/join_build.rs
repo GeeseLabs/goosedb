@@ -116,6 +116,7 @@ fn probe_may_read_spill(plan: &PhysicalPlan) -> bool {
         // An exchange without a streaming override can replay buffered input.
         PhysicalPlan::ExchangeSource { .. }
         | PhysicalPlan::CteRef { .. }
+        | PhysicalPlan::RecursiveUnion { .. }
         | PhysicalPlan::Sort { .. }
         | PhysicalPlan::TopN { .. }
         | PhysicalPlan::Window { .. }

@@ -40,15 +40,39 @@ pub(in crate::binder) struct CteScope {
     definitions: Rc<Vec<Definition>>,
     visible: usize,
     outer_depth: usize,
+    /// Under RECURSIVE, `definitions[visible]` is in scope while it is being bound.
+    recursive: bool,
+    /// What a self-reference reads. Absent outside the recursive term.
+    pub(super) working_table: Option<(u64, Schema)>,
+}
+
+impl CteScope {
+    /// Resolves a reference to the definition being bound (`offset` 0) or to a later sibling.
+    fn resolve_unfinished(&self, offset: usize) -> exn::Result<(String, u64, Schema), SqlError> {
+        let name = &self.definitions[self.visible + offset].name;
+        if offset > 0 {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "CTE '{name}' is referenced before its definition; mutual recursion is not supported"
+            )));
+        }
+        match &self.working_table {
+            Some((id, schema)) => Ok((name.clone(), *id, schema.clone())),
+            None => exn::bail!(SqlError::invalid_sql(format!(
+                "Recursive CTE '{name}' must have the form 'non-recursive term UNION [ALL] \
+                 recursive term' and may only reference itself in the recursive term"
+            ))),
+        }
+    }
 }
 
 impl SqlBinder<'_> {
     pub(super) fn bind_with(
         &mut self,
         query: &ast::Query,
-        ctes: &[ast::Cte],
+        with: &ast::With,
         sites: super::OutputSites<'_>,
     ) -> exn::Result<LogicalPlan, SqlError> {
+        let ctes = &with.cte_tables;
         let mut names = HashSet::new();
         let mut defs = Vec::with_capacity(ctes.len());
         for cte in ctes {
@@ -68,6 +92,8 @@ impl SqlBinder<'_> {
             definitions: Rc::new(defs),
             visible: ctes.len(),
             outer_depth: self.outer_scopes.len(),
+            recursive: with.recursive,
+            working_table: None,
         });
         let body = self.bind_query_body(query, sites);
         let scope = self.ctes.pop().expect("active WITH scope");
@@ -118,6 +144,13 @@ impl SqlBinder<'_> {
                 .enumerate()
                 .filter(|(_, def)| name.matches(&def.name));
             let Some((index, def)) = matches.next() else {
+                if scope.recursive
+                    && let Some(offset) = scope.definitions[scope.visible..]
+                        .iter()
+                        .position(|def| name.matches(&def.name))
+                {
+                    return scope.resolve_unfinished(offset).map(Some);
+                }
                 continue;
             };
             if matches.next().is_some() {
@@ -131,18 +164,27 @@ impl SqlBinder<'_> {
                 child.ctes.truncate(depth + 1);
                 child.ctes[depth].visible = index;
                 child.outer_scopes.truncate(scope.outer_depth);
-                let mut plan = child.bind_query(&def.syntax.query)?;
                 let mut definitions = Vec::new();
-                if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
-                    definitions.append(ctes);
-                    plan = body.take();
+                let fixpoint = if scope.recursive {
+                    child.bind_recursive_cte(&def.name, &def.syntax)?
+                } else {
+                    None
+                };
+                if let Some(definition) = fixpoint {
+                    definitions.push(definition);
+                } else {
+                    let mut plan = child.bind_query(&def.syntax.query)?;
+                    if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
+                        definitions.append(ctes);
+                        plan = body.take();
+                    }
+                    let plan = rename_table_columns(plan, &def.syntax.alias.columns)?;
+                    definitions.push(CteDef {
+                        materialized: def.syntax.materialized == Some(true),
+                        id: allocate_cte_id(),
+                        plan,
+                    });
                 }
-                let plan = rename_table_columns(plan, &def.syntax.alias.columns)?;
-                definitions.push(CteDef {
-                    materialized: def.syntax.materialized == Some(true),
-                    id: allocate_cte_id(),
-                    plan,
-                });
                 def.bound
                     .set(definitions)
                     .expect("bound once per declaration");

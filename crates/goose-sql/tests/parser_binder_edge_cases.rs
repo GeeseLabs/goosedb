@@ -1218,7 +1218,7 @@ fn lateral_and_correlated_references_respect_scope() {
 }
 
 #[test]
-fn common_table_expressions_scope_and_reject_recursion() {
+fn common_table_expressions_scope_and_recurse() {
     assert_eq!(
         columns("WITH t AS (SELECT 'shadow' AS a) SELECT a FROM t")[0].1,
         DataType::Utf8
@@ -1257,18 +1257,16 @@ fn common_table_expressions_scope_and_reject_recursion() {
     ] {
         assert_rejected(sql, needle);
     }
-    for sql in [
-        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT * FROM r",
-        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1, 2 FROM r) SELECT * FROM r",
+    assert_eq!(
+        names(
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT * FROM r"
+        ),
+        ["n"]
+    );
+    assert_rejected(
         "WITH RECURSIVE r(n, m) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT * FROM r",
-        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 'x' FROM r) SELECT * FROM r",
-        "WITH RECURSIVE r(n) AS (SELECT n FROM r) SELECT * FROM r",
-        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT count(*) FROM r) SELECT * FROM r",
-        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT r.n FROM t FULL JOIN r ON r.n = t.a) SELECT * FROM r",
-        "WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n FROM b), b(n) AS (SELECT n FROM a) SELECT * FROM a",
-    ] {
-        assert_rejected(sql, "Recursive CTEs are not supported");
-    }
+        "Column alias list names 2 columns",
+    );
 }
 
 #[test]

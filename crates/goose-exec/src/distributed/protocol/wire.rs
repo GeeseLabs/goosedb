@@ -973,8 +973,8 @@ pub enum WireMessage {
 /// Current worker RPC envelope version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Peers must agree on the derived `rkyv` control layout (`X6RK`).
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X6RK");
+/// Peers must agree on the derived `rkyv` control layout (`X7RK`).
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X7RK");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

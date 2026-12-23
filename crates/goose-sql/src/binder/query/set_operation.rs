@@ -49,7 +49,7 @@ enum Step<'a> {
     Combine(SetOperator, bool),
 }
 
-fn quantifier_parts(q: SetQuantifier) -> (bool, bool) {
+pub(super) fn quantifier_parts(q: SetQuantifier) -> (bool, bool) {
     match q {
         SetQuantifier::All => (true, false),
         SetQuantifier::Distinct | SetQuantifier::None => (false, false),
@@ -158,21 +158,10 @@ impl SqlBinder<'_> {
                 literal: None,
             }));
         }
-        let types = (0..count)
-            .map(|i| {
-                let inputs = leaves
-                    .iter()
-                    .map(|(_, schema, sites)| {
-                        let site = &sites[i];
-                        match &site.literal {
-                            Some(value) => TypeInput::literal(value, site.span),
-                            None => TypeInput::typed(schema.fields[i].data_type.clone(), site.span),
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                common_type(&inputs, "set operation").map_err(SqlError::from_function)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let branches = leaves
+            .iter()
+            .map(|(_, schema, sites)| (schema, sites.as_slice()));
+        let types = common_types(count, branches)?;
 
         let mut leaves = leaves.into_iter();
         let mut stack = Vec::new();
@@ -422,7 +411,26 @@ fn align_by_name(
     }
 }
 
-fn align(
+/// Output types of a positional set operation over `branches` of `width` columns.
+pub(super) fn common_types<'a>(
+    width: usize,
+    branches: impl Iterator<Item = (&'a Schema, &'a [OutputSite])> + Clone,
+) -> exn::Result<Vec<DataType>, SqlError> {
+    (0..width)
+        .map(|i| {
+            let inputs = branches
+                .clone()
+                .map(|(schema, sites)| match &sites[i].literal {
+                    Some(value) => TypeInput::literal(value, sites[i].span),
+                    None => TypeInput::typed(schema.fields[i].data_type.clone(), sites[i].span),
+                })
+                .collect::<Vec<_>>();
+            common_type(&inputs, "set operation").map_err(SqlError::from_function)
+        })
+        .collect()
+}
+
+pub(super) fn align(
     plan: LogicalPlan,
     schema: Schema,
     types: &[DataType],

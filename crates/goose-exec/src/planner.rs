@@ -23,6 +23,7 @@ mod join;
 mod order;
 mod physical;
 pub(crate) mod prune;
+mod recursive;
 pub use display::ScanPruning;
 pub(crate) use join::can_partition_uncorrelated_mark_in;
 pub(crate) use join::distribution_keys;
@@ -304,6 +305,19 @@ impl<'a> PhysicalPlanner<'a> {
         trace_choices: bool,
         trace_tree: bool,
     ) -> exn::Result<(PhysicalPlan, Vec<String>, Option<PhysicalPlannerTrace>), ExecError> {
+        if goose_ir::recursion::has_recursive_cte(logical) {
+            let (body, recursive) = goose_ir::recursion::detach(logical.clone());
+            let (plan, choices, trace) = self.plan_optional_sink_with_memo_and_trace(
+                &body,
+                sink,
+                memo,
+                target_workers,
+                trace_choices,
+                trace_tree,
+            )?;
+            let plan = self.attach_recursive_unions(plan, recursive, target_workers)?;
+            return Ok((plan, choices, trace));
+        }
         let subquery = logical.any_expr(&mut |expr| {
             matches!(
                 expr,

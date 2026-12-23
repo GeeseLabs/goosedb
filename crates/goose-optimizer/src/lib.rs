@@ -34,6 +34,7 @@ pub use goose_ir::memo::MemoStats;
 use goose_ir::memo::PlanFeatures;
 use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
+use goose_ir::recursion;
 pub use rules::join_reorder::JoinTrace;
 pub use rules::join_reorder::PricedSubset;
 pub use trace::OptimizationResult;
@@ -845,6 +846,34 @@ impl Optimizer {
         Ok((plan, structural_changed, next_iter, false))
     }
 
+    /// Runs `rewrite` on the query and on each branch of its recursive CTEs as separate plans, so
+    /// no rule moves work across an iteration boundary.
+    fn rewrite_recursive_branches<T>(
+        &self,
+        plan: LogicalPlan,
+        memo: &mut PlanMemo,
+        mut rewrite: impl FnMut(
+            LogicalPlan,
+            &RuleChecks,
+            &mut PlanMemo,
+        ) -> Result<(LogicalPlan, T), IrError>,
+    ) -> Result<(LogicalPlan, PlanId, T), IrError> {
+        let (body, mut recursive) = recursion::detach(plan);
+        let mut run = |plan: LogicalPlan, memo: &mut PlanMemo| {
+            let checks = RuleChecks::for_input_with_mode(&plan, self.verify_each);
+            rewrite(plan, &checks, memo)
+        };
+        for cte in &mut recursive {
+            for branch in [&mut cte.base, &mut cte.step] {
+                *branch = run(branch.take(), memo)?.0;
+            }
+        }
+        let (body, outcome) = run(body, memo)?;
+        let plan = recursion::attach(body, recursive);
+        let id = memo.intern(&plan);
+        Ok((plan, id, outcome))
+    }
+
     fn normalize_with_checks(
         &self,
         mut plan: LogicalPlan,
@@ -853,6 +882,15 @@ impl Optimizer {
         memo: &mut PlanMemo,
         observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
     ) -> Result<(LogicalPlan, PlanId, usize, bool), IrError> {
+        if recursion::has_recursive_cte(&plan) {
+            let (plan, id, (iterations, halted)) =
+                self.rewrite_recursive_branches(plan, memo, |plan, checks, memo| {
+                    let (plan, _, iterations, halted) =
+                        self.normalize_with_checks(plan, checks, stats, memo, observe)?;
+                    Ok((plan, (iterations, halted)))
+                })?;
+            return Ok((plan, id, iterations, halted));
+        }
         let mut current_id = memo.intern(&plan);
         // Stage 1: budgeted fixpoint for decorrelation and CTE inlining.
         if !self.normalize_rules.is_empty() {
@@ -998,6 +1036,15 @@ impl Optimizer {
         memo: &mut PlanMemo,
         observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
     ) -> Result<(LogicalPlan, bool), IrError> {
+        if recursion::has_recursive_cte(&plan) {
+            let (plan, _, halted) =
+                self.rewrite_recursive_branches(plan, memo, |plan, checks, memo| {
+                    let id = memo.intern(&plan);
+                    let progress = (next_iter, checks);
+                    self.finish(plan, id, pool, stats, progress, join_trace, memo, observe)
+                })?;
+            return Ok((plan, halted));
+        }
         if let (Some(trace), Some(stats)) = (join_trace, stats) {
             for table in plan.referenced_tables() {
                 for reason in stats.ignored_statistics(&table) {

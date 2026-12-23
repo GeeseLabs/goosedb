@@ -350,7 +350,9 @@ impl FragmentSources {
         replicas: &HashSet<u64>,
     ) -> Readers {
         match plan {
-            PhysicalPlan::OrderedProducer { .. } => Readers::Single,
+            PhysicalPlan::OrderedProducer { .. } | PhysicalPlan::RecursiveUnion { .. } => {
+                Readers::Single
+            }
             PhysicalPlan::ExchangeSource { exchange_id, .. } => {
                 if !self.exchanges.contains(exchange_id) {
                     self.exchanges.push(*exchange_id);
@@ -393,7 +395,7 @@ fn align_single_join_inputs(
 ) -> Readers {
     use PhysicalPlan as P;
     match plan {
-        P::OrderedProducer { .. } => Readers::Single,
+        P::OrderedProducer { .. } | P::RecursiveUnion { .. } => Readers::Single,
         P::ExchangeSource { exchange_id, .. } => Readers::source(*exchange_id, singles, replicas),
         P::CteRef {
             partitioning: Some(part),
@@ -458,7 +460,7 @@ fn worker_stage_sample(
     }
 }
 
-fn merge_profile_trees(dst: &mut ExecutionProfileNode, src: &ExecutionProfileNode) {
+pub(crate) fn merge_profile_trees(dst: &mut ExecutionProfileNode, src: &ExecutionProfileNode) {
     fn merge(
         dst: &mut ExecutionProfileNode,
         src: &ExecutionProfileNode,

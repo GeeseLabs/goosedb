@@ -14,6 +14,7 @@
 
 mod cte;
 mod order;
+mod recursive_cte;
 mod set_operation;
 mod transform;
 
@@ -110,11 +111,7 @@ impl SqlBinder<'_> {
         let Some(with) = &query.with else {
             return self.bind_query_body(query, sites);
         };
-        if with.recursive {
-            exn::bail!(SqlError::invalid_sql("Recursive CTEs are not supported"));
-        }
-
-        self.bind_with(query, &with.cte_tables, sites)
+        self.bind_with(query, with, sites)
     }
 
     pub(super) fn validate_query_modifiers(

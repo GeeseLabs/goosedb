@@ -783,6 +783,10 @@ fn collect_summary(plan: &PhysicalPlan, out: &mut PlanSummary) {
                 collect_summary(input, out);
             }
         }
+        PhysicalPlan::RecursiveUnion { base, step, .. } => {
+            collect_summary(base, out);
+            collect_summary(step, out);
+        }
         PhysicalPlan::Scan { .. }
         | PhysicalPlan::Values { .. }
         | PhysicalPlan::EmptyRelation { .. }

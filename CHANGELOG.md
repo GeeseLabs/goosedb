@@ -30,6 +30,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### SQL, Types & Correctness
 
+- Added `WITH RECURSIVE` with `UNION ALL` and `UNION`. A query fails after 10,000 iterations by default. Upgrade coordinators and workers together because the worker plan layout changed.
 - `APPROX_QUANTILE(x, q)` estimates a quantile, within 1% for groups spanning up to about 17 orders of magnitude, and returns bit-identical results for every thread count, partitioning and merge order.
 - `SELECT COLUMNS('regex')` selects the columns whose names match a regular expression and accepts the same modifiers as `*`.
 - `JSON_ARRAYAGG` is accepted as another name for `ARRAY_AGG`.

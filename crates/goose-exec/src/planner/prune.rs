@@ -434,6 +434,8 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Prun
             }
         }
         PhysicalPlan::OrderedProducer { input } => prune(input, required, state),
+        // Both branches were pruned as separate plans. Every column feeds the next iteration.
+        PhysicalPlan::RecursiveUnion { .. } => {}
         PhysicalPlan::Filter { input, predicate } => {
             prune_with(input, required.clone(), [&*predicate], state);
         }

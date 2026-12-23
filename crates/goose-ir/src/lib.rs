@@ -58,6 +58,7 @@ pub use partition::PartitionConfig;
 pub use partition::PartitionTransform;
 pub mod plan;
 pub mod properties;
+pub mod recursion;
 pub mod rkyv_ext;
 mod span;
 pub use span::SourceSpan;

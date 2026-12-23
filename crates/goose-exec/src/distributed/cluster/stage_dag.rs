@@ -724,7 +724,8 @@ impl StageDag {
     #[stacksafe::stacksafe]
     fn bind(&mut self, node: &mut PhysicalPlan, scope: &HashMap<u64, u64>) -> bool {
         match node {
-            PhysicalPlan::OrderedProducer { .. } => false,
+            // Self-contained: branch references resolve inside the operator.
+            PhysicalPlan::OrderedProducer { .. } | PhysicalPlan::RecursiveUnion { .. } => false,
             PhysicalPlan::WithCtes { .. } => {
                 let PhysicalPlan::WithCtes { ctes, body } = node.take() else {
                     unreachable!()
@@ -804,7 +805,7 @@ impl StageDag {
         build: &Build<'_>,
     ) -> Result<(), DistributedError> {
         match node {
-            PhysicalPlan::OrderedProducer { .. } => {}
+            PhysicalPlan::OrderedProducer { .. } | PhysicalPlan::RecursiveUnion { .. } => {}
             PhysicalPlan::Exchange { .. } => {
                 self.emit(node, inputs, None, Vec::new(), None, None, false, build)?;
             }
