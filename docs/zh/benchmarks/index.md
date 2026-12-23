@@ -1,7 +1,7 @@
 ---
 layout: page
-title: 性能基准矩阵（SF1000 & SF100）
-description: GooseDB 与 DuckDB 2.0.1 在 AWS m8gd.8xlarge（SF1000）和 i8g.4xlarge（SF100）上 121 条 TPC-H & TPC-DS 冷读 Parquet 查询的交互式基准矩阵。
+title: 性能基准矩阵（AWS Graviton4 m8gd 四档公开实测）
+description: GooseDB 948434d7 对比 DuckDB 2.0.1 的 AWS Graviton4 m8gd 四档（S-64、S-32、D-64、D-128）标准化公开基准：覆盖 ClickBench 43Q、TPC-H SF1000 22Q、TPC-DS SF1000 99Q、.goose v3 与 Flock 分布式扩展。
 source: /benchmarks/index
 hasTranslation: true
 ---

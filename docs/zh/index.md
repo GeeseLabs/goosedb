@@ -2,7 +2,7 @@
 layout: page
 sidebar: false
 title: GooseDB — 面向开放数据的极速分析型 SQL 引擎
-description: 开源 Rust 分析型 SQL 引擎，单机进程内直查 Parquet 与 Iceberg，同一条 SQL 无缝扩至无状态鹅群。
+description: 开源 Rust 分析型 SQL 引擎，在 AWS Graviton4 m8gd SF1000 冷读基准中较 DuckDB 2.0.1 快 2.01×，同一条 SQL 无缝扩至无状态鹅群。
 ---
 
 <script setup>

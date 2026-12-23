@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { withBase } from 'vitepress'
 import { computed, ref } from 'vue'
-import { latestRun } from '../benchHistory'
+import { allMatrixRuns, publicBenchmarks } from '../matrixData'
 
 const props = withDefaults(
   defineProps<{
@@ -11,7 +11,8 @@ const props = withDefaults(
 )
 
 const isZh = computed(() => props.lang === 'zh')
-const allSummary = latestRun.data.summary.all
+const s64Run = allMatrixRuns.find((r) => r.run_id === 'sf1000-m8gd16xl-948434d7') ?? allMatrixRuns[0]
+const pub = publicBenchmarks
 
 /* Quick pip install copy pill in Hero */
 const pipCopied = ref(false)
@@ -226,8 +227,8 @@ async function copyArchCode() {
   }
 }
 
-/* Band 3: Unified Interactive Benchmark Observatory */
-type BenchScaleKey = 'sf100' | 'sf1000' | 's3_16'
+/* Band 3: Unified Interactive Benchmark Observatory (AWS Graviton4 m8gd 4-Tier Public Suite) */
+type BenchScaleKey = 's64' | 's32' | 'd64' | 'd128'
 interface BenchBarRow {
   name: string
   gooseText: string
@@ -249,145 +250,224 @@ interface BenchScale {
   rows: BenchBarRow[]
 }
 
-const sf100Total = allSummary.goose_total_s.toFixed(1)
-const sf100Peer = allSummary.duck_total_s.toFixed(1)
-const sf100Pct = Math.max(15, Math.min(95, Math.round((allSummary.goose_total_s / allSummary.duck_total_s) * 100)))
-const sf100Geomean = (1 / allSummary.geomean_ratio).toFixed(2)
-const sf100Rss = allSummary.rss_geomean_ratio.toFixed(2)
+const findSingle = (tier: 'S-64' | 'S-32', suite: string, profile: string, engine: string) =>
+  pub.single_node[tier].find((r) => r.suite === suite && r.profile === profile && r.engine === engine)!
+const findDist = (tier: 'D-64' | 'D-128', suite: string, profile: string, fmt: string) =>
+  pub.distributed.find((r) => r.tier === tier && r.suite === suite && r.profile === profile && r.format === fmt)!
+
+const s64TpchG = findSingle('S-64', 'TPC-H SF1000 22Q', 'P1', 'goose')
+const s64TpchD = findSingle('S-64', 'TPC-H SF1000 22Q', 'P1', 'duckdb')
+const s64TpcdsG = findSingle('S-64', 'TPC-DS SF1000 99Q', 'P1', 'goose')
+const s64TpcdsD = findSingle('S-64', 'TPC-DS SF1000 99Q', 'P1', 'duckdb')
+const s64CbHotG = findSingle('S-64', 'ClickBench 43Q', 'P2', 'goose')
+const s64CbHotD = findSingle('S-64', 'ClickBench 43Q', 'P2', 'duckdb')
+
+const s32TpcdsG = findSingle('S-32', 'TPC-DS SF1000 99Q', 'P1', 'goose')
+const s32TpcdsD = findSingle('S-32', 'TPC-DS SF1000 99Q', 'P1', 'duckdb')
+const s32TpchG = findSingle('S-32', 'TPC-H SF1000 22Q', 'P1', 'goose')
+const s32TpchD = findSingle('S-32', 'TPC-H SF1000 22Q', 'P1', 'duckdb')
+
+const d64TpchPq = findDist('D-64', 'TPC-H SF1000 22Q', 'P3', 'Parquet')
+const d64TpchGs = findDist('D-64', 'TPC-H SF1000 22Q', 'P3', '.goose v3')
+const d64TpcdsPq = findDist('D-64', 'TPC-DS SF1000 99Q', 'P3', 'Parquet')
+
+const d128TpchPq = findDist('D-128', 'TPC-H SF1000 22Q', 'P3', 'Parquet')
+const d128TpchGs = findDist('D-128', 'TPC-H SF1000 22Q', 'P3', '.goose v3')
+const d128TpcdsPq = findDist('D-128', 'TPC-DS SF1000 99Q', 'P3', 'Parquet')
+const d128TpcdsHot = findDist('D-128', 'TPC-DS SF1000 99Q', 'P2', 'Parquet')
+
+const pct = (a: number, b: number) => Math.max(12, Math.min(96, Math.round((a / Math.max(0.001, b)) * 100)))
 
 const benchScales = computed<BenchScale[]>(() => [
   {
-    key: 'sf100',
-    label: isZh.value ? '100 GB · 单机' : '100 GB · Single Node',
-    labelShort: isZh.value ? '100G 单机' : '100 GB · 1N',
-    num: `${sf100Total} s`,
-    badge: isZh.value ? `${allSummary.goose_wins}/${allSummary.count} 胜 · 0 落盘` : `${allSummary.goose_wins}/${allSummary.count} WINS · 0 SPILL`,
+    key: 's64',
+    label: isZh.value ? 'S-64 · 64核单机' : 'S-64 · 64c Single Node',
+    labelShort: 'S-64',
+    num: `${s64Run.summary.all.goose_total_all_s.toFixed(1)} s`,
+    badge: isZh.value
+      ? `${s64Run.summary.all.speedup_vs_duck.toFixed(2)}× 提速 · 0 OOM`
+      : `${s64Run.summary.all.speedup_vs_duck.toFixed(2)}× FASTER · 0 OOM`,
     copy: isZh.value
-      ? `16 核冷读 100 GB 全量 121 题，快 ${sf100Geomean}×，峰值内存仅 ${sf100Rss}×。`
-      : `121 cold Parquet queries on 16 cores — ${sf100Geomean}× faster at ${sf100Rss}× peak RSS.`,
+      ? `m8gd.16xlarge 零手调冷读 SF1000 121 题（GooseDB ${pub.goose_revision} vs DuckDB ${pub.duckdb_version}），ClickBench 热读几何平均 ${s64CbHotG.gm_speedup_vs_duck?.toFixed(2)}×，Flock 控制面仅 +${pub.s64_flock_overhead_pct.toFixed(3)}%。`
+      : `Zero-tuning SF1000 121Q cold NVMe on m8gd.16xlarge (GooseDB ${pub.goose_revision} vs DuckDB ${pub.duckdb_version}), ${s64CbHotG.gm_speedup_vs_duck?.toFixed(2)}× ClickBench hot geomean, +${pub.s64_flock_overhead_pct.toFixed(3)}% Flock overhead.`,
     facts: [
-      [isZh.value ? '机型' : 'HARDWARE', '1 × i8g.4xlarge (16 vCPU)'],
-      [isZh.value ? '内存' : 'MEMORY', isZh.value ? `${sf100Rss}× 峰值 · 0 落盘` : `${sf100Rss}× RSS · 0 spill`],
+      [isZh.value ? '机型 · 日期' : 'HARDWARE · DATE', `1× m8gd.16xlarge (64c/256G) · ${pub.date}`],
+      [isZh.value ? 'TPC-DS 成本 / I/O' : 'TPC-DS COST / I/O', `$${s64TpcdsG.cost_usd.toFixed(3)} vs $${s64TpcdsD.cost_usd.toFixed(3)} · ${s64TpcdsG.total_read_gib.toFixed(0)} vs ${s64TpcdsD.total_read_gib.toFixed(0)} GiB`],
     ],
-    visTitle: isZh.value ? '耗时与内存（越低越好）' : 'WALL TIME & RSS (LOWER IS BETTER)',
+    visTitle: isZh.value ? 'S-64 对比 DuckDB 2.0.1（越低越好）' : 'S-64 VS DUCKDB 2.0.1 (LOWER IS BETTER)',
     legend: [
-      ['var(--gl-accent)', 'GooseDB'],
-      ['#9DA4B4', isZh.value ? '基线' : 'Baseline'],
+      ['var(--gl-accent)', `GooseDB ${pub.goose_revision}`],
+      ['#9DA4B4', `DuckDB ${pub.duckdb_version}`],
     ],
     rows: [
       {
-        name: isZh.value ? '121 题冷读总耗时' : '121 Cold Queries',
-        gooseText: `${sf100Total} s`,
-        peerText: `${sf100Peer} s`,
-        goosePct: sf100Pct,
+        name: isZh.value ? 'TPC-DS SF1000（99 题冷读）' : 'TPC-DS SF1000 (99Q Cold)',
+        gooseText: `${s64TpcdsG.total_wall_s.toFixed(1)} s (${s64TpcdsG.wall_speedup_vs_duck?.toFixed(2)}×)`,
+        peerText: `${s64TpcdsD.total_wall_s.toFixed(1)} s`,
+        goosePct: pct(s64TpcdsG.total_wall_s, s64TpcdsD.total_wall_s),
         peerPct: 100,
         tone: 'goose',
       },
       {
-        name: isZh.value ? '峰值内存（几何平均）' : 'Peak RSS (Geomean)',
-        gooseText: `${sf100Rss}×`,
-        peerText: '1.00×',
-        goosePct: Math.round(allSummary.rss_geomean_ratio * 100),
+        name: isZh.value ? 'TPC-H SF1000（22 题冷读）' : 'TPC-H SF1000 (22Q Cold)',
+        gooseText: `${s64TpchG.total_wall_s.toFixed(1)} s (${s64TpchG.wall_speedup_vs_duck?.toFixed(2)}×)`,
+        peerText: `${s64TpchD.total_wall_s.toFixed(1)} s`,
+        goosePct: pct(s64TpchG.total_wall_s, s64TpchD.total_wall_s),
         peerPct: 100,
-        tone: 'teal',
+        tone: 'goose',
       },
       {
-        name: isZh.value ? '512 MiB 上限 · 1400 万行 Join' : '512 MiB Cap · 14M Join',
-        gooseText: isZh.value ? '~19 s · 0 OOM' : '~19 s · 0 OOM',
-        goosePct: 32,
+        name: isZh.value ? 'ClickBench 43Q（热读几何平均）' : 'ClickBench 43Q (Hot Geomean)',
+        gooseText: `${s64CbHotG.geomean_s.toFixed(3)} s (${s64CbHotG.gm_speedup_vs_duck?.toFixed(2)}×)`,
+        peerText: `${s64CbHotD.geomean_s.toFixed(3)} s`,
+        goosePct: pct(s64CbHotG.geomean_s, s64CbHotD.geomean_s),
+        peerPct: 100,
         tone: 'teal',
       },
     ],
   },
   {
-    key: 'sf1000',
-    label: isZh.value ? '1 TB · 单机' : '1 TB · Single Node',
-    labelShort: isZh.value ? '1TB 单机' : '1 TB · 1N',
-    num: '449.8 s',
-    badge: isZh.value ? '1.83× 提速' : '1.83× GEOMEAN',
+    key: 's32',
+    label: isZh.value ? 'S-32 · 128G 落盘档' : 'S-32 · 128G Spill Tier',
+    labelShort: 'S-32',
+    num: '99 / 99',
+    badge: isZh.value ? '0 OOM · 1.57× 几何平均' : '0 OOM · 1.57× GEOMEAN',
     copy: isZh.value
-      ? '单机冷读 1 TB 赢 117/121 题，峰值内存低 62–71%，全程零 OOM。'
-      : '117/121 wins on 1 TB cold NVMe, 62–71% lower peak RSS, zero OOM.',
+      ? `128 GiB 受限内存下，GooseDB 稳过全部 99 条 SF1000 TPC-DS（落盘少 39%），DuckDB ${pub.duckdb_version} 在 DS78 触发 OOM（98/99）。`
+      : `Under 128 GiB RAM, GooseDB completes 99/99 SF1000 TPC-DS with 39% less spill while DuckDB ${pub.duckdb_version} OOMs on DS78 (98/99).`,
     facts: [
-      [isZh.value ? '机型' : 'HARDWARE', '1 × i8g.8xlarge (32 vCPU)'],
-      [isZh.value ? '内存' : 'PEAK RSS', isZh.value ? '低 62–71%' : '62–71% lower'],
+      [isZh.value ? '机型 · 默认预算' : 'HARDWARE · BUDGET', '1× m8gd.8xlarge (32c/128G) · 80% auto'],
+      [isZh.value ? '峰值内存 / 落盘' : 'PEAK RSS / SPILL', `${s32TpcdsG.peak_rss_gib.toFixed(1)} / ${s32TpcdsG.total_spill_gib.toFixed(1)} GiB vs ${s32TpcdsD.peak_rss_gib.toFixed(1)} / ${s32TpcdsD.total_spill_gib.toFixed(1)} GiB`],
     ],
-    visTitle: isZh.value ? '1 TB 单机冷读（越低越好）' : '1 TB COLD NVME (LOWER IS BETTER)',
+    visTitle: isZh.value ? 'S-32 128 GiB 受限内存冷读（越低越好）' : 'S-32 CONSTRAINED 128 GIB COLD (LOWER IS BETTER)',
     legend: [
-      ['var(--gl-accent)', 'GooseDB'],
-      ['#9DA4B4', isZh.value ? '基线' : 'Baseline'],
+      ['var(--gl-accent)', `GooseDB ${pub.goose_revision}`],
+      ['#9DA4B4', `DuckDB ${pub.duckdb_version}`],
     ],
     rows: [
       {
-        name: isZh.value ? '121 题 · 1 TB 冷读' : '121 Queries · 1 TB',
-        gooseText: '449.8 s',
-        peerText: '823.1 s',
-        goosePct: 55,
+        name: isZh.value ? 'TPC-DS SF1000（99 题）' : 'TPC-DS SF1000 (99Q)',
+        gooseText: `${s32TpcdsG.total_wall_s.toFixed(1)} s (99/99)`,
+        peerText: `${s32TpcdsD.total_wall_s.toFixed(1)} s (98/99 · DS78 OOM)`,
+        goosePct: pct(s32TpcdsG.total_wall_s, s32TpcdsD.total_wall_s),
         peerPct: 100,
         tone: 'goose',
       },
       {
-        name: isZh.value ? '峰值内存' : 'Peak RSS',
-        gooseText: '0.35×',
-        peerText: '1.00×',
-        goosePct: 35,
+        name: isZh.value ? 'TPC-DS 累计磁盘落盘' : 'TPC-DS Total Disk Spill',
+        gooseText: `${s32TpcdsG.total_spill_gib.toFixed(1)} GiB`,
+        peerText: `${s32TpcdsD.total_spill_gib.toFixed(1)} GiB`,
+        goosePct: pct(s32TpcdsG.total_spill_gib, s32TpcdsD.total_spill_gib),
         peerPct: 100,
         tone: 'teal',
       },
-      {
-        name: isZh.value ? '逐行结果校验' : 'Exact Verification',
-        gooseText: '121 / 121',
-        goosePct: 100,
-        tone: 'teal',
-      },
-    ],
-  },
-  {
-    key: 's3_16',
-    label: isZh.value ? '1 TB · 16 节点冷 S3' : '1 TB · 16-Node Cold S3',
-    labelShort: isZh.value ? '1TB 16节点' : '1 TB · 16N S3',
-    num: '246.0 s',
-    badge: '1.03B ROWS/S',
-    copy: isZh.value
-      ? '16 台 Spot 节点直读冷 S3，0 落盘，总算力约 $0.21。'
-      : 'Same SQL on 16 Spot workers reading cold S3 — 0 spill, ~$0.21 compute.',
-    facts: [
-      [isZh.value ? '集群' : 'CLUSTER', '16 × i8g.2xlarge (128 vCPU)'],
-      [isZh.value ? '算力成本' : 'COMPUTE', isZh.value ? '约 $0.21 Spot · 冷 S3' : '~$0.21 Spot · Cold S3'],
-    ],
-    visTitle: isZh.value ? '1 TB 冷 S3 扩展实测' : '1 TB COLD S3 SCALE-OUT',
-    legend: [
-      ['var(--gl-series-2)', isZh.value ? '16 节点' : '16-Node Flock'],
-      ['var(--gl-accent)', isZh.value ? '单机参考' : '1-Node NVMe'],
-    ],
-    rows: [
       {
         name: isZh.value ? 'TPC-H SF1000（22 题）' : 'TPC-H SF1000 (22Q)',
-        gooseText: isZh.value ? '246.0 s（冷 S3）' : '246.0 s (S3)',
-        peerText: isZh.value ? '449.8 s（单机）' : '449.8 s (1N)',
-        goosePct: 55,
+        gooseText: `${s32TpchG.total_wall_s.toFixed(1)} s (${s32TpchG.wall_speedup_vs_duck?.toFixed(2)}×)`,
+        peerText: `${s32TpchD.total_wall_s.toFixed(1)} s`,
+        goosePct: pct(s32TpchG.total_wall_s, s32TpchD.total_wall_s),
+        peerPct: 100,
+        tone: 'goose',
+      },
+    ],
+  },
+  {
+    key: 'd64',
+    label: isZh.value ? 'D-64 · 4 节点冷 S3' : 'D-64 · 4-Worker S3',
+    labelShort: 'D-64',
+    num: `${d64TpchGs.total_wall_s.toFixed(1)} s`,
+    badge: isZh.value
+      ? `.goose v3 快 ${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}× · $${d64TpchGs.cost_usd.toFixed(3)}`
+      : `${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}× .GOOSE V3 · $${d64TpchGs.cost_usd.toFixed(3)}`,
+    copy: isZh.value
+      ? `4 台 m8gd.4xlarge 直读冷 S3，原生 .goose v3 较 Parquet 几何平均提速 ${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}×、算力成本降 ${pub.scaling_highlights.d64_goose_vs_parquet_cost_drop_pct.toFixed(1)}%，TPC-DS 99/99 行数全一致。`
+      : `4× m8gd.4xlarge reading cold S3 directly: native .goose v3 runs ${pub.scaling_highlights.d64_goose_vs_parquet_gm_speedup.toFixed(2)}× faster geomean and ${pub.scaling_highlights.d64_goose_vs_parquet_cost_drop_pct.toFixed(1)}% cheaper than Parquet, with 99/99 TPC-DS parity.`,
+    facts: [
+      [isZh.value ? '集群拓扑' : 'TOPOLOGY', '4× m8gd.4xlarge + 1× m8gd.xlarge ($3.85/hr)'],
+      [isZh.value ? '健康门禁' : 'HEALTH GATE', isZh.value ? '100% 行一致 · 0 5xx · 0 孤儿落盘' : '100% row parity · 0 5xx · 0 orphans'],
+    ],
+    visTitle: isZh.value ? 'D-64 冷 S3 直读（.goose v3 vs Parquet）' : 'D-64 COLD S3 DIRECT (.GOOSE V3 VS PARQUET)',
+    legend: [
+      ['var(--gl-accent)', '.goose v3'],
+      ['#9DA4B4', 'Parquet'],
+    ],
+    rows: [
+      {
+        name: isZh.value ? 'TPC-H SF1000 冷 S3 总耗时' : 'TPC-H SF1000 Cold-S3 Wall',
+        gooseText: `${d64TpchGs.total_wall_s.toFixed(1)} s ($${d64TpchGs.cost_usd.toFixed(3)})`,
+        peerText: `${d64TpchPq.total_wall_s.toFixed(1)} s ($${d64TpchPq.cost_usd.toFixed(3)})`,
+        goosePct: pct(d64TpchGs.total_wall_s, d64TpchPq.total_wall_s),
+        peerPct: 100,
+        tone: 'goose',
+      },
+      {
+        name: isZh.value ? 'TPC-H SF1000 几何平均' : 'TPC-H SF1000 Geomean',
+        gooseText: `${d64TpchGs.geomean_s.toFixed(2)} s`,
+        peerText: `${d64TpchPq.geomean_s.toFixed(2)} s`,
+        goosePct: pct(d64TpchGs.geomean_s, d64TpchPq.geomean_s),
         peerPct: 100,
         tone: 'teal',
       },
       {
-        name: isZh.value ? 'Q01 扫描（60 亿行）' : 'Q01 Scan (6B rows)',
-        gooseText: '5.85 s · 1.03B/s',
-        goosePct: 88,
+        name: isZh.value ? 'TPC-DS SF1000 冷 S3（99 题）' : 'TPC-DS SF1000 Cold-S3 (99Q)',
+        gooseText: `${d64TpcdsPq.total_wall_s.toFixed(1)} s · 99/99 ($${d64TpcdsPq.cost_usd.toFixed(2)})`,
+        goosePct: 82,
         tone: 'teal',
       },
+    ],
+  },
+  {
+    key: 'd128',
+    label: isZh.value ? 'D-128 · 8 节点扩展' : 'D-128 · 8-Worker Flock',
+    labelShort: 'D-128',
+    num: `${d128TpchGs.total_wall_s.toFixed(1)} s`,
+    badge: isZh.value
+      ? `TPC-DS 扩 ${pub.scaling_highlights.tpcds_p3_parquet_wall_speedup.toFixed(2)}× · 0 落盘`
+      : `${pub.scaling_highlights.tpcds_p3_parquet_wall_speedup.toFixed(2)}× TPC-DS SCALE-OUT`,
+    copy: isZh.value
+      ? `8 节点扩展较 D-64：TPC-H 落盘降 ${pub.scaling_highlights.tpch_p3_parquet_spill_drop_pct.toFixed(1)}%（.goose v3 零落盘），TPC-DS 热缓存 99 题仅 ${d128TpcdsHot.total_wall_s.toFixed(1)} s，全量 ${pub.distributed_total_queries}/${pub.distributed_total_queries} 分布式行一致。`
+      : `Scaling 4→8 workers cuts TPC-H spill by ${pub.scaling_highlights.tpch_p3_parquet_spill_drop_pct.toFixed(1)}% (0 spill on .goose v3), runs 99Q TPC-DS hot cache in ${d128TpcdsHot.total_wall_s.toFixed(1)} s, with ${pub.distributed_total_queries}/${pub.distributed_total_queries} row parity.`,
+    facts: [
+      [isZh.value ? '集群拓扑' : 'TOPOLOGY', '8× m8gd.4xlarge + 1× m8gd.xlarge ($7.54/hr)'],
+      [isZh.value ? '尾延迟与落盘' : 'TAIL & SPILL VS D-64', isZh.value ? `长尾 ${pub.scaling_highlights.tpcds_p3_parquet_max_speedup.toFixed(2)}× · TPC-DS 落盘 -${pub.scaling_highlights.tpcds_p3_parquet_spill_drop_pct.toFixed(1)}%` : `${pub.scaling_highlights.tpcds_p3_parquet_max_speedup.toFixed(2)}× max tail · TPC-DS spill -${pub.scaling_highlights.tpcds_p3_parquet_spill_drop_pct.toFixed(1)}%`],
+    ],
+    visTitle: isZh.value ? 'D-128 相对 D-64 扩展与热缓存（越低越好）' : 'D-128 SCALE-OUT VS D-64 (LOWER IS BETTER)',
+    legend: [
+      ['var(--gl-accent)', 'D-128 (8 Workers)'],
+      ['#9DA4B4', 'D-64 (4 Workers)'],
+    ],
+    rows: [
       {
-        name: 'Direct TCP Shuffle',
-        gooseText: isZh.value ? '0 落盘' : '0 spill',
-        goosePct: 72,
+        name: isZh.value ? 'TPC-H 冷 S3（.goose v3）' : 'TPC-H Cold-S3 (.goose v3)',
+        gooseText: `${d128TpchGs.total_wall_s.toFixed(1)} s (0 spill)`,
+        peerText: `${d64TpchGs.total_wall_s.toFixed(1)} s`,
+        goosePct: pct(d128TpchGs.total_wall_s, d64TpchGs.total_wall_s),
+        peerPct: 100,
         tone: 'goose',
+      },
+      {
+        name: isZh.value ? 'TPC-H 冷 S3（Parquet）' : 'TPC-H Cold-S3 (Parquet)',
+        gooseText: `${d128TpchPq.total_wall_s.toFixed(1)} s (${pub.scaling_highlights.tpch_p3_parquet_wall_speedup.toFixed(2)}×)`,
+        peerText: `${d64TpchPq.total_wall_s.toFixed(1)} s`,
+        goosePct: pct(d128TpchPq.total_wall_s, d64TpchPq.total_wall_s),
+        peerPct: 100,
+        tone: 'goose',
+      },
+      {
+        name: isZh.value ? 'TPC-DS 99Q（冷 S3 / 热缓存）' : 'TPC-DS 99Q (Cold-S3 / Hot)',
+        gooseText: `${d128TpcdsHot.total_wall_s.toFixed(1)} s Hot · ${d128TpcdsPq.total_wall_s.toFixed(1)} s S3`,
+        peerText: `${d64TpcdsPq.total_wall_s.toFixed(1)} s`,
+        goosePct: pct(d128TpcdsHot.total_wall_s, d64TpcdsPq.total_wall_s),
+        peerPct: 100,
+        tone: 'teal',
       },
     ],
   },
 ])
 
-const activeBenchKey = ref<BenchScaleKey>('sf1000')
+const activeBenchKey = ref<BenchScaleKey>('s64')
 const activeBench = computed(
-  () => benchScales.value.find((b) => b.key === activeBenchKey.value) ?? benchScales.value[1],
+  () => benchScales.value.find((b) => b.key === activeBenchKey.value) ?? benchScales.value[0],
 )
 </script>
 
@@ -564,7 +644,7 @@ const activeBench = computed(
           </div>
           <div class="v2-head-links">
             <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="v2-band-link">
-              {{ isZh ? '121 题矩阵 →' : '121-query matrix →' }}
+              {{ isZh ? 'm8gd 四档基准矩阵 →' : 'Full m8gd benchmark matrix →' }}
             </a>
             <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')" class="v2-band-link v2-band-link-muted">
               {{ isZh ? '复现 →' : 'Reproduce →' }}
@@ -589,7 +669,7 @@ const activeBench = computed(
                 <span class="v2-bench-tab-short">{{ scale.labelShort }}</span>
               </button>
             </div>
-            <span class="v2-bench-method">COLD CACHE · ROW-VERIFIED</span>
+            <span class="v2-bench-method">AWS M8GD · {{ pub.goose_revision }} · ZERO-TUNING</span>
           </div>
 
           <div class="v2-bench-body">
@@ -2110,7 +2190,7 @@ const activeBench = computed(
     gap: 6px;
   }
 
-  /* Band 3: 1-row 3-column benchmark scale tabs + readable facts */
+  /* Band 3: 1-row 4-column benchmark tier tabs + readable facts */
   .v2-bench-bar {
     padding: 10px 12px;
     gap: 8px;
@@ -2119,7 +2199,7 @@ const activeBench = computed(
   }
   .v2-bench-tabs {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 4px;
     width: 100%;
   }
