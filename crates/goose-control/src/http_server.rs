@@ -580,7 +580,10 @@ async fn route_with_cors(
         response
             .with_header("Access-Control-Allow-Origin", origin)
             .with_header("Vary", "Origin")
-            .with_header("Access-Control-Expose-Headers", "X-Goose-Coordinator-Id, X-Goose-State-Id, ETag")
+            .with_header(
+                "Access-Control-Expose-Headers",
+                "X-Goose-Coordinator-Id, X-Goose-State-Id, X-Goose-Schema, ETag",
+            )
             .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             .with_header(
                 "Access-Control-Allow-Headers",

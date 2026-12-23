@@ -32,25 +32,26 @@ import pygoose
 pygoose.sql("CALL sample_query('tpch', 6)").show()
 
 with pygoose.connect(
-    workspace='[defaults]\ntimezone = "UTC"',
+    workspace='[defaults]\ncatalog = "sample.tpch"',
     memory_limit_bytes=512 * 1024 * 1024,
     num_threads=4,
     scratch_dir="./goose-py",
     tenant_id="analytics",
 ) as db:
-    db.apply_workspace('[defaults]\ntimezone = "Asia/Shanghai"')
+    db.apply_workspace('[defaults]\nstage_execution_mode = "interactive"')
 
     res = db.sql(
         """
         SELECT o_orderpriority, COUNT(*) AS orders, SUM(o_totalprice) AS revenue
-        FROM sample.tpch.orders
+        FROM orders
         WHERE o_orderstatus = $status
         GROUP BY 1
         ORDER BY 1
         """,
         params={"status": "F"},
+        timeout=30,
     )
-    print(res.columns)
+    print(res.columns)  # tuple of column names
     print(res.to_pylist())
 
     # Spawn a read-only session sharing db's object cache and thread pool
@@ -96,7 +97,7 @@ Use `sql()` for streaming and `submit()` for retained results. A reference conta
 
 ## Arrow, Polars and pandas interoperability
 
-Install `pyarrow` and `polars` to run this example. `QueryResult` implements `__arrow_c_stream__` and built-in `.to_arrow()`, `.to_polars()`, and `.to_pandas()` exporters. Conversely, `db.register(name, obj)` (alias `import_arrow_stream`) imports Arrow tables, RecordBatch readers, Polars DataFrames/LazyFrames, and pandas DataFrames without intermediate serialization:
+Install `pyarrow` and `polars` to run this example. `QueryResult` implements `__arrow_c_stream__` and built-in `.to_arrow()`, `.to_polars()`, and `.to_pandas()` exporters. Conversely, `db.register(name, obj)` (deprecated alias `import_arrow_stream`) imports Arrow tables, RecordBatch readers, Polars DataFrames/LazyFrames, and pandas DataFrames without intermediate serialization:
 
 ```python
 import polars as pl
@@ -141,7 +142,7 @@ import pygoose
 with pygoose.connect(
     "https://goose.example.com",
     token=os.environ["GOOSE_TOKEN"],
-    workspace={"defaults": {"use": "sample.tpch"}},
+    workspace={"defaults": {"catalog": "sample.tpch"}},
     timeout=30,
 ) as cluster:
     job = cluster.submit(

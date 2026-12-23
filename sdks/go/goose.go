@@ -19,11 +19,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -42,10 +43,13 @@ const maxJobRecordBytes = 32 << 20
 // Error reports a non-2xx coordinator response. Code and Message are empty when the
 // body is not a JSON error document within maxErrorBodyBytes.
 type Error struct {
-	StatusCode int
-	Code       string
-	Message    string
-	Retryable  bool
+	StatusCode  int
+	Code        string
+	Message     string
+	Hint        string
+	Suggestions []string
+	NextAction  string
+	Retryable   bool
 }
 
 func (e *Error) Error() string {
@@ -61,11 +65,34 @@ func (e *Error) Error() string {
 
 // JobError reports a failed or cancelled job after a successful HTTP request.
 type JobError struct {
-	JobID, State, Code, Message string
+	JobID       string
+	State       string
+	Code        string
+	Message     string
+	Hint        string
+	Suggestions []string
+	NextAction  string
 }
 
 func (e *JobError) Error() string {
 	return fmt.Sprintf("job %s: %s", e.State, e.Message)
+}
+
+// ErrorEnvelope carries structured diagnostics returned by the coordinator.
+type ErrorEnvelope struct {
+	Code        string   `json:"code"`
+	Category    string   `json:"category"`
+	Message     string   `json:"message"`
+	Hint        string   `json:"hint"`
+	Suggestions []string `json:"suggestions"`
+	NextAction  string   `json:"next_action"`
+	Retryable   *bool    `json:"retryable"`
+}
+
+// TypedParam encodes an explicit SQL-typed query parameter for the coordinator.
+type TypedParam struct {
+	Type  string `json:"type"`
+	Value any    `json:"value"`
 }
 
 type Client struct {
@@ -123,11 +150,12 @@ func (l Limits) empty() bool {
 }
 
 type QueryOptions struct {
-	Inputs    map[string]string
-	params    map[string]any
-	key       string
-	stageMode string
-	limits    *Limits
+	Inputs     map[string]string
+	params     map[string]any
+	key        string
+	stageMode  string
+	resultMode string
+	limits     *Limits
 }
 type QueryOption func(*QueryOptions)
 
@@ -136,13 +164,21 @@ func WithInputs(inputs map[string]string) QueryOption {
 	return func(o *QueryOptions) { o.Inputs = inputs }
 }
 
-// WithParams sends fractional and out-of-range json.Number values as exact
-// text. Bind these with CAST($name AS DECIMAL(precision,scale)) in the SQL.
+// WithParams binds named SQL parameters. Binary slices ([]byte), floating-point
+// values (float32/float64, including NaN and Inf), and time.Time are encoded as
+// typed parameter objects so their SQL types are preserved. Fractional and
+// out-of-range json.Number values are sent as exact text for CAST($name AS DECIMAL).
+// Unsupported Go types return an error rather than being silently coerced.
 func WithParams(params map[string]any) QueryOption {
 	return func(o *QueryOptions) { o.params = params }
 }
 func WithStageExecutionMode(mode string) QueryOption {
 	return func(o *QueryOptions) { o.stageMode = mode }
+}
+
+// WithResultMode selects coordinator result delivery ("auto", "stream", or "spill_parquet").
+func WithResultMode(mode string) QueryOption {
+	return func(o *QueryOptions) { o.resultMode = mode }
 }
 func WithIdempotencyKey(key string) QueryOption { return func(o *QueryOptions) { o.key = key } }
 func WithLimits(limits Limits) QueryOption {
@@ -158,7 +194,10 @@ const (
 	Parquet UploadFormat = "parquet"
 	Arrow   UploadFormat = "arrow"
 	CSV     UploadFormat = "csv"
+	TSV     UploadFormat = "tsv"
+	JSON    UploadFormat = "json"
 	JSONL   UploadFormat = "jsonl"
+	NDJSON  UploadFormat = "ndjson"
 	Goose   UploadFormat = "goose"
 )
 
@@ -214,19 +253,21 @@ var jobIDText = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
 var jobReadPath = regexp.MustCompile(`^/[A-Za-z0-9_-]{1,64}(/results)?(\?.*)?$`)
 
 type Record struct {
-	TotalRows   *uint64        `json:"total_rows"`
-	JobID       string         `json:"job_id"`
-	State       string         `json:"state"`
-	Progress    map[string]any `json:"progress"`
-	Schema      []Field        `json:"schema"`
-	Coordinator string         `json:"coordinator_id"`
-	Error       string         `json:"error"`
-	ErrorCode   string         `json:"error_code"`
+	TotalRows     *uint64        `json:"total_rows"`
+	JobID         string         `json:"job_id"`
+	State         string         `json:"state"`
+	Progress      map[string]any `json:"progress"`
+	Schema        []Field        `json:"schema"`
+	Coordinator   string         `json:"coordinator_id"`
+	Error         string         `json:"error"`
+	ErrorCode     string         `json:"error_code"`
+	ErrorEnvelope *ErrorEnvelope `json:"error_envelope,omitempty"`
 }
 type Job struct {
 	client *Client
 	id     string
 	coord  string
+	stream bool
 	mu     sync.Mutex
 	record Record
 	stop   func() bool
@@ -277,7 +318,9 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 	id := res.Header.Get("X-Goose-Coordinator-Id")
 	// Paths here are relative to /api/v1/jobs. The server can serve durable
 	// status and results on a replacement coordinator.
-	jobRead := !upload && method == http.MethodGet && res.StatusCode == http.StatusOK && jobReadPath.MatchString(path)
+	jobRead := !upload && method == http.MethodGet &&
+		(res.StatusCode == http.StatusOK || res.StatusCode == http.StatusAccepted) &&
+		jobReadPath.MatchString(path)
 	if coord != "" && id != "" && id != coord && !jobRead {
 		res.Body.Close()
 		return nil, errors.New("job coordinator changed")
@@ -285,15 +328,14 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 	if res.StatusCode/100 != 2 {
 		defer res.Body.Close()
 		var nested struct {
-			Error struct {
-				Code      string `json:"code"`
-				Message   string `json:"message"`
-				Retryable *bool  `json:"retryable"`
-			} `json:"error"`
+			Error ErrorEnvelope `json:"error"`
 		}
 		var flat struct {
-			Error string `json:"error"`
-			Code  string `json:"error_code"`
+			Error       string   `json:"error"`
+			Code        string   `json:"error_code"`
+			Hint        string   `json:"hint"`
+			Suggestions []string `json:"suggestions"`
+			NextAction  string   `json:"next_action"`
 		}
 		defaultRetryable := res.StatusCode == http.StatusTooManyRequests ||
 			res.StatusCode == http.StatusBadGateway ||
@@ -303,12 +345,20 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 		data, err := io.ReadAll(io.LimitReader(res.Body, maxErrorBodyBytes+1))
 		if err == nil && len(data) <= maxErrorBodyBytes {
 			if json.Unmarshal(data, &nested) == nil && nested.Error.Message != "" {
-				e.Code, e.Message = nested.Error.Code, nested.Error.Message
+				e.Code = nested.Error.Code
+				e.Message = nested.Error.Message
+				e.Hint = nested.Error.Hint
+				e.Suggestions = nested.Error.Suggestions
+				e.NextAction = nested.Error.NextAction
 				if nested.Error.Retryable != nil {
 					e.Retryable = *nested.Error.Retryable
 				}
 			} else if json.Unmarshal(data, &flat) == nil && flat.Error != "" {
-				e.Code, e.Message = flat.Code, flat.Error
+				e.Code = flat.Code
+				e.Message = flat.Error
+				e.Hint = flat.Hint
+				e.Suggestions = flat.Suggestions
+				e.NextAction = flat.NextAction
 			}
 		}
 		return nil, e
@@ -321,16 +371,11 @@ func (c *Client) send(ctx context.Context, method, path string, body io.Reader, 
 	return res, nil
 }
 
-func (c *Client) record(ctx context.Context, method, path string, body []byte, coord string) (Record, error) {
-	res, err := c.request(ctx, method, path, body, coord, "application/json")
+func decodeRecord(body io.Reader, coordHeader string) (Record, error) {
 	var r Record
-	if err != nil {
-		return r, err
-	}
-	defer res.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(res.Body, maxJobRecordBytes))
+	dec := json.NewDecoder(io.LimitReader(body, maxJobRecordBytes))
 	dec.UseNumber()
-	err = dec.Decode(&r)
+	err := dec.Decode(&r)
 	if err == nil && !jobIDText.MatchString(r.JobID) {
 		err = errors.New("invalid job ID")
 	}
@@ -338,10 +383,215 @@ func (c *Client) record(ctx context.Context, method, path string, body []byte, c
 		err = errors.New("missing job state")
 	}
 	if r.Coordinator == "" {
-		r.Coordinator = res.Header.Get("X-Goose-Coordinator-Id")
+		r.Coordinator = coordHeader
 	}
 	return r, err
 }
+
+func (c *Client) record(ctx context.Context, method, path string, body []byte, coord string) (Record, error) {
+	res, err := c.request(ctx, method, path, body, coord, "application/json")
+	if err != nil {
+		return Record{}, err
+	}
+	defer res.Body.Close()
+	return decodeRecord(res.Body, res.Header.Get("X-Goose-Coordinator-Id"))
+}
+
+func encodeFloatParam(sqlType string, v float64, bitSize int) TypedParam {
+	switch {
+	case math.IsNaN(v):
+		return TypedParam{Type: sqlType, Value: "NaN"}
+	case math.IsInf(v, 1):
+		return TypedParam{Type: sqlType, Value: "Infinity"}
+	case math.IsInf(v, -1):
+		return TypedParam{Type: sqlType, Value: "-Infinity"}
+	default:
+		return TypedParam{Type: sqlType, Value: strconv.FormatFloat(v, 'g', -1, bitSize)}
+	}
+}
+
+func encodeParam(name string, value any) (any, error) {
+	switch v := value.(type) {
+	case nil:
+		return nil, nil
+	case TypedParam:
+		if strings.TrimSpace(v.Type) == "" {
+			return nil, fmt.Errorf("goose: parameter %q has empty TypedParam.Type", name)
+		}
+		return v, nil
+	case *TypedParam:
+		if v == nil {
+			return nil, nil
+		}
+		return encodeParam(name, *v)
+	case bool:
+		return v, nil
+	case *bool:
+		if v == nil {
+			return nil, nil
+		}
+		return *v, nil
+	case string:
+		return v, nil
+	case *string:
+		if v == nil {
+			return nil, nil
+		}
+		return *v, nil
+	case []byte:
+		if v == nil {
+			return TypedParam{Type: "BINARY", Value: nil}, nil
+		}
+		return TypedParam{Type: "BINARY", Value: hex.EncodeToString(v)}, nil
+	case int:
+		return int64(v), nil
+	case *int:
+		if v == nil {
+			return nil, nil
+		}
+		return int64(*v), nil
+	case int8:
+		return int64(v), nil
+	case *int8:
+		if v == nil {
+			return nil, nil
+		}
+		return int64(*v), nil
+	case int16:
+		return int64(v), nil
+	case *int16:
+		if v == nil {
+			return nil, nil
+		}
+		return int64(*v), nil
+	case int32:
+		return int64(v), nil
+	case *int32:
+		if v == nil {
+			return nil, nil
+		}
+		return int64(*v), nil
+	case int64:
+		return v, nil
+	case *int64:
+		if v == nil {
+			return nil, nil
+		}
+		return *v, nil
+	case uint:
+		return uint64(v), nil
+	case *uint:
+		if v == nil {
+			return nil, nil
+		}
+		return uint64(*v), nil
+	case uint8:
+		return uint64(v), nil
+	case *uint8:
+		if v == nil {
+			return nil, nil
+		}
+		return uint64(*v), nil
+	case uint16:
+		return uint64(v), nil
+	case *uint16:
+		if v == nil {
+			return nil, nil
+		}
+		return uint64(*v), nil
+	case uint32:
+		return uint64(v), nil
+	case *uint32:
+		if v == nil {
+			return nil, nil
+		}
+		return uint64(*v), nil
+	case uint64:
+		return v, nil
+	case *uint64:
+		if v == nil {
+			return nil, nil
+		}
+		return *v, nil
+	case float32:
+		return encodeFloatParam("FLOAT", float64(v), 32), nil
+	case *float32:
+		if v == nil {
+			return nil, nil
+		}
+		return encodeFloatParam("FLOAT", float64(*v), 32), nil
+	case float64:
+		return encodeFloatParam("DOUBLE", v, 64), nil
+	case *float64:
+		if v == nil {
+			return nil, nil
+		}
+		return encodeFloatParam("DOUBLE", *v, 64), nil
+	case time.Time:
+		return TypedParam{Type: "TIMESTAMPTZ", Value: v.UTC().Truncate(time.Microsecond).Format("2006-01-02T15:04:05.999999Z")}, nil
+	case *time.Time:
+		if v == nil {
+			return nil, nil
+		}
+		return TypedParam{Type: "TIMESTAMPTZ", Value: v.UTC().Truncate(time.Microsecond).Format("2006-01-02T15:04:05.999999Z")}, nil
+	case json.Number:
+		// JSON numbers outside the coordinator's integer range pass through float64.
+		_, signedErr := v.Int64()
+		_, unsignedErr := strconv.ParseUint(v.String(), 10, 64)
+		if signedErr != nil && unsignedErr != nil {
+			if v == "" {
+				return nil, fmt.Errorf("json: invalid number literal %q", v)
+			}
+			if _, err := json.Marshal(v); err != nil {
+				return nil, err
+			}
+			return v.String(), nil
+		}
+		return v, nil
+	case *json.Number:
+		if v == nil {
+			return nil, nil
+		}
+		return encodeParam(name, *v)
+	default:
+		return nil, fmt.Errorf("goose: unsupported parameter %q type %T", name, value)
+	}
+}
+
+func isStreamPreflightRejection(err error) bool {
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	if apiErr.Code != "invalid_sql" && apiErr.Code != "invalid_request" {
+		return false
+	}
+	return apiErr.Message == "Invalid result_mode" ||
+		apiErr.Message == "stream result_mode requires a single read-only statement" ||
+		apiErr.Message == "stream_arrow requires a single read-only statement"
+}
+
+func jobFailure(r Record) *JobError {
+	je := &JobError{
+		JobID:   r.JobID,
+		State:   r.State,
+		Code:    r.ErrorCode,
+		Message: r.Error,
+	}
+	if r.ErrorEnvelope != nil {
+		if je.Code == "" {
+			je.Code = r.ErrorEnvelope.Code
+		}
+		if je.Message == "" {
+			je.Message = r.ErrorEnvelope.Message
+		}
+		je.Hint = r.ErrorEnvelope.Hint
+		je.Suggestions = r.ErrorEnvelope.Suggestions
+		je.NextAction = r.ErrorEnvelope.NextAction
+	}
+	return je
+}
+
 func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*Job, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -366,71 +616,75 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 	if o.stageMode != "" {
 		payload["stage_execution_mode"] = o.stageMode
 	}
+	if o.resultMode != "" {
+		payload["result_mode"] = o.resultMode
+	}
 	if o.limits != nil && !o.limits.empty() {
 		payload["limits"] = o.limits
 	}
 	if o.params != nil {
-		params := maps.Clone(o.params)
-		for name, value := range params {
-			n, ok := value.(json.Number)
-			if !ok {
-				continue
+		params := make(map[string]any, len(o.params))
+		for name, value := range o.params {
+			encoded, err := encodeParam(name, value)
+			if err != nil {
+				return nil, err
 			}
-			// JSON numbers outside the coordinator's integer range pass through float64.
-			_, signedErr := n.Int64()
-			_, unsignedErr := strconv.ParseUint(n.String(), 10, 64)
-			if signedErr != nil && unsignedErr != nil {
-				if n == "" {
-					return nil, fmt.Errorf("json: invalid number literal %q", n)
-				}
-				if _, err := json.Marshal(n); err != nil {
-					return nil, err
-				}
-				params[name] = n.String()
-			}
+			params[name] = encoded
 		}
 		payload["params"] = params
 	}
 	if c.workspace != nil {
 		payload["workspace"] = c.workspace
 	}
+	submitOnce := func(body []byte, submitCoord string) (Record, error) {
+		// The acknowledgement outlives ctx so that a cancellation during submission can still
+		// learn the job ID and cancel the remote job. The caller does not wait for it.
+		type ack struct {
+			r   Record
+			err error
+		}
+		acked := make(chan ack, 1)
+		go func() {
+			actx, done := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer done()
+			r, err := c.record(actx, "POST", "", body, submitCoord)
+			acked <- ack{r, err}
+		}()
+		select {
+		case a := <-acked:
+			return a.r, a.err
+		case <-ctx.Done():
+			go func() {
+				if a := <-acked; a.err == nil && !terminal(a.r.State) {
+					(&Job{client: c, record: a.r, id: a.r.JobID, coord: a.r.Coordinator}).cleanup(ctx)
+				}
+			}()
+			return Record{}, ctx.Err()
+		}
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
-	}
-	// The acknowledgement outlives ctx so that a cancellation during submission can still
-	// learn the job ID and cancel the remote job. The caller does not wait for it.
-	type ack struct {
-		r   Record
-		err error
 	}
 	submitCoord := ""
 	if len(o.Inputs) != 0 {
 		submitCoord = c.coordinatorID()
 	}
-	acked := make(chan ack, 1)
-	go func() {
-		actx, done := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer done()
-		r, err := c.record(actx, "POST", "", body, submitCoord)
-		acked <- ack{r, err}
-	}()
-	var a ack
-	select {
-	case a = <-acked:
-	case <-ctx.Done():
-		go func() {
-			if a := <-acked; a.err == nil && !terminal(a.r.State) {
-				(&Job{client: c, record: a.r, id: a.r.JobID, coord: a.r.Coordinator}).cleanup(ctx)
-			}
-		}()
-		return nil, ctx.Err()
+	streaming := o.resultMode == "stream"
+	r, err := submitOnce(body, submitCoord)
+	if err != nil && streaming && isStreamPreflightRejection(err) {
+		delete(payload, "result_mode")
+		streaming = false
+		body, err = json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		r, err = submitOnce(body, submitCoord)
 	}
-	r, err := a.r, a.err
 	if err != nil {
 		return nil, err
 	}
-	j := &Job{client: c, record: r, id: r.JobID, coord: r.Coordinator}
+	j := &Job{client: c, record: r, id: r.JobID, coord: r.Coordinator, stream: streaming}
 	if err = ctx.Err(); err != nil {
 		j.cleanup(ctx)
 		return nil, err
@@ -441,6 +695,14 @@ func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*
 		j.mu.Unlock()
 	}
 	return j, nil
+}
+func (j *Job) detach() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.stop != nil {
+		j.stop()
+		j.stop = nil
+	}
 }
 func (j *Job) cleanup(ctx context.Context) {
 	cc, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -483,7 +745,7 @@ func (j *Job) Wait(ctx context.Context) error {
 			if r.State == "SUCCEEDED" {
 				return nil
 			}
-			return &JobError{JobID: r.JobID, State: r.State, Code: r.ErrorCode, Message: r.Error}
+			return jobFailure(r)
 		}
 		wait := 5 * time.Second
 		if timeout := j.client.http.Timeout; timeout > 0 && timeout/2 < wait {
@@ -508,17 +770,69 @@ type Rows struct {
 	err      error
 	job      *Job
 	ctx      context.Context
+	stream   bool
+}
+
+func (j *Job) openResultResponse(ctx context.Context) (*http.Response, error) {
+	if !j.stream {
+		if err := j.Wait(ctx); err != nil {
+			return nil, err
+		}
+		res, err := j.client.request(ctx, "GET", "/"+j.id+"/results", nil, j.coord, "application/x-ndjson")
+		if err != nil && ctx.Err() != nil {
+			j.cleanup(ctx)
+		}
+		return res, err
+	}
+	for {
+		j.mu.Lock()
+		r := j.record
+		j.mu.Unlock()
+		if r.State == "FAILED" || r.State == "CANCELLED" {
+			return nil, jobFailure(r)
+		}
+		wait := 5 * time.Second
+		if timeout := j.client.http.Timeout; timeout > 0 && timeout/2 < wait {
+			wait = timeout / 2
+		}
+		path := "/" + j.id + "/results?wait_ms=" + strconv.FormatInt(wait.Milliseconds(), 10)
+		res, err := j.client.request(ctx, "GET", path, nil, j.coord, "application/x-ndjson")
+		if err != nil {
+			if ctx.Err() != nil {
+				j.cleanup(ctx)
+			}
+			return nil, err
+		}
+		if res.StatusCode != http.StatusAccepted {
+			return res, nil
+		}
+		rec, decErr := decodeRecord(res.Body, res.Header.Get("X-Goose-Coordinator-Id"))
+		res.Body.Close()
+		if decErr != nil {
+			return nil, decErr
+		}
+		if rec.JobID != j.id {
+			return nil, errors.New("unexpected job ID")
+		}
+		j.mu.Lock()
+		if !terminal(j.record.State) {
+			j.record = rec
+		}
+		if terminal(j.record.State) && j.stop != nil {
+			j.stop()
+			j.stop = nil
+		}
+		j.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			j.cleanup(ctx)
+			return nil, err
+		}
+	}
 }
 
 func (j *Job) Rows(ctx context.Context) (*Rows, error) {
-	if err := j.Wait(ctx); err != nil {
-		return nil, err
-	}
-	res, err := j.client.request(ctx, "GET", "/"+j.id+"/results", nil, j.coord, "application/x-ndjson")
+	res, err := j.openResultResponse(ctx)
 	if err != nil {
-		if ctx.Err() != nil {
-			j.cleanup(ctx)
-		}
 		return nil, err
 	}
 	if strings.Split(res.Header.Get("Content-Type"), ";")[0] != "application/x-ndjson" {
@@ -527,6 +841,15 @@ func (j *Job) Rows(ctx context.Context) (*Rows, error) {
 	}
 	j.mu.Lock()
 	schema, expected := j.record.Schema, j.record.TotalRows
+	if len(schema) == 0 {
+		if raw := res.Header.Get("X-Goose-Schema"); raw != "" {
+			var headerSchema []Field
+			if json.Unmarshal([]byte(raw), &headerSchema) == nil && len(headerSchema) > 0 {
+				schema = headerSchema
+				j.record.Schema = headerSchema
+			}
+		}
+	}
 	j.mu.Unlock()
 	types := map[string]string{}
 	reserved := map[string]bool{}
@@ -554,10 +877,23 @@ func (j *Job) Rows(ctx context.Context) (*Rows, error) {
 	}
 	dec := json.NewDecoder(res.Body)
 	dec.UseNumber()
-	return &Rows{expected: expected, body: res.Body, dec: dec, types: types, job: j, ctx: ctx}, nil
+	return &Rows{expected: expected, body: res.Body, dec: dec, types: types, job: j, ctx: ctx, stream: j.stream}, nil
 }
 func (c *Client) Query(ctx context.Context, sql string, opts ...QueryOption) (*Rows, error) {
 	j, err := c.Submit(ctx, sql, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return j.Rows(ctx)
+}
+
+// QueryStream submits sql with result_mode="stream" and returns a live NDJSON
+// row stream without waiting for the full result to materialize first.
+func (c *Client) QueryStream(ctx context.Context, sql string, opts ...QueryOption) (*Rows, error) {
+	all := make([]QueryOption, 0, len(opts)+1)
+	all = append(all, opts...)
+	all = append(all, WithResultMode("stream"))
+	j, err := c.Submit(ctx, sql, all...)
 	if err != nil {
 		return nil, err
 	}
@@ -619,6 +955,15 @@ func (r *Rows) Next() bool {
 			r.err = nil
 			if r.expected != nil && r.received < *r.expected {
 				r.err = fmt.Errorf("truncated NDJSON result: received %d of %d rows: %w", r.received, *r.expected, io.ErrUnexpectedEOF)
+			} else if r.stream && r.job != nil {
+				r.job.detach()
+			}
+		} else if r.stream && r.ctx.Err() == nil && r.job != nil {
+			checkCtx, done := context.WithTimeout(context.WithoutCancel(r.ctx), 2*time.Second)
+			rec, pollErr := r.job.poll(checkCtx, "GET", "")
+			done()
+			if pollErr == nil && (rec.State == "FAILED" || rec.State == "CANCELLED") {
+				r.err = jobFailure(rec)
 			}
 		}
 		r.Close()

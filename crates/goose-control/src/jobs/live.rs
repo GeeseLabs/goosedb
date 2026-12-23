@@ -146,6 +146,7 @@ pub enum Attachment {
 pub struct LiveArrow {
     writer: Mutex<Option<Encoder<Writer>>>,
     sender: Mutex<Option<Arc<BoundedSender<Packet>>>>,
+    schema: Mutex<Option<Vec<crate::FieldDto>>>,
     cursor: Mutex<Cursor>,
     attached: Condvar,
     ready: ManualResetEvent,
@@ -163,6 +164,7 @@ impl LiveArrow {
         Self {
             writer: Default::default(),
             sender: Mutex::new(Some(Arc::new(send))),
+            schema: Mutex::new(None),
             cursor: Mutex::new(Cursor::Pending(recv)),
             attached: Default::default(),
             ready: Default::default(),
@@ -180,6 +182,9 @@ impl LiveArrow {
     }
     pub async fn wait(&self, timeout: Duration) {
         let _ = tokio::time::timeout(timeout, self.wait_ready()).await;
+    }
+    pub fn schema(&self) -> Option<Vec<crate::FieldDto>> {
+        self.schema.lock().clone()
     }
     pub fn may_retry(&self) -> bool {
         !self.published.load(Ordering::Acquire) && matches!(*self.cursor.lock(), Cursor::Pending(_))
@@ -216,6 +221,7 @@ impl LiveArrow {
     fn encode(&self, schema: &Schema, batch: Option<&RowVector>) -> exn::Result<(), ControlError> {
         let mut writer = self.writer.lock();
         if writer.is_none() {
+            *self.schema.lock() = Some(crate::catalog::schema_to_field_dtos(schema));
             let mut cursor = self.cursor.lock();
             if matches!(*cursor, Cursor::Pending(_)) {
                 let Cursor::Pending(body) = std::mem::replace(&mut *cursor, Cursor::Closed) else {

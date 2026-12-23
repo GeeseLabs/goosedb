@@ -26,9 +26,9 @@ for (const row of rows) {
 }
 ```
 
-Use `query()` to collect rows or `submit()` for a `JobHandle` (`jobId`, `state`, `progress(signal?)`, `wait(signal?)`, `result(signal?)`, `cancel()`). Pass `limits` to cap job resources. Aborting the signal in `submit(sql, {signal})` requests remote cancellation. A separate signal passed to `wait(signal)` stops only that wait.
+Use `query()` to collect rows, `queryStream()` (or `submit(sql, {resultMode: "stream"})`) to stream live NDJSON rows before full materialization, or `submit()` for a `JobHandle` (`jobId`, `state`, `progress(signal?)`, `wait(signal?)`, `result(signal?)`, `cancel()`). Pass `limits` to cap job resources. Aborting the signal in `submit(sql, {signal})` requests remote cancellation. A separate signal passed to `wait(signal)` stops only that wait.
 
-HTTP failures throw `GooseHttpError`. Failed jobs throw `GooseJobError` with the job ID and error code. `BIGINT`/`UINT64` decode to `bigint` and decimals keep exact text. Nested `Variant` integers outside the safe JavaScript integer range decode to `bigint`. Parameters must contain finite numbers.
+HTTP failures throw `GooseHttpError` and failed jobs throw `GooseJobError`; both expose `code`, `hint`, `suggestions`, and `nextAction` when returned by the coordinator (`GooseJobError` also includes `jobId`). `BIGINT`/`UINT64` decode to `bigint` and decimals keep exact text. Nested `Variant` integers outside the safe JavaScript integer range decode to `bigint`. `Uint8Array` and `Date` parameters encode as typed `BINARY` and `TIMESTAMPTZ` objects (explicit `{type, value}` `TypedParam` objects are also supported); raw JavaScript numeric parameters must be finite.
 
 ## Go (Go 1.22+, local `replace` module)
 
@@ -52,9 +52,9 @@ func regions(ctx context.Context) error {
 }
 ```
 
-`Submit` returns a `*Job` (`ID`, `State`, `Progress`, `Wait`, `Rows`, `Cancel`). Cancelling `ctx` cancels the remote job, `WithHTTPClient` customizes TLS and timeouts, 64-bit integers map to `int64`/`uint64`, and decimals return strings.
+`Submit` returns a `*Job` (`ID`, `State`, `Progress`, `Wait`, `Rows`, `Cancel`), and `QueryStream` (or `WithResultMode("stream")`) consumes live NDJSON streams without waiting for full materialization first. Cancelling `ctx` cancels the remote job, `WithHTTPClient` customizes TLS and timeouts, 64-bit integers map to `int64`/`uint64`, and decimals return strings.
 
-For exact decimal parameters, pass `json.Number("12345678901234567890.1234")` and use `CAST($amount AS DECIMAL(24,4))` in SQL. The client sends fractional numbers and integers outside the 64-bit range as text. Use `errors.As` with `*goose.JobError` to inspect a failed job's code and ID.
+`[]byte`, `float32`/`float64` (including `NaN`/`Inf`), and `time.Time` parameters encode as typed parameter objects (`BINARY`, `FLOAT`/`DOUBLE`, `TIMESTAMPTZ`) so their SQL types are preserved; unsupported Go parameter types return an explicit error. For exact decimal parameters, pass `json.Number("12345678901234567890.1234")` and use `CAST($amount AS DECIMAL(24,4))` in SQL. Use `errors.As` with `*goose.Error` or `*goose.JobError` to inspect `Code`, `Hint`, `Suggestions`, and `NextAction`.
 
 Both clients return timestamp strings with a `T` separator and preserve microseconds. GooseDB stores both `TIMESTAMP` and `TIMESTAMPTZ` in UTC. The clients append `Z` when the coordinator omits the offset.
 

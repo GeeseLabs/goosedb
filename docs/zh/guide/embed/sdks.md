@@ -45,7 +45,7 @@ try {
 }
 ```
 
-- **异步作业控制**：`db.submit(sql, options)` 返回 `JobHandle`，提供 `jobId`、`state`、`progress(signal?)`、`wait(signal?)`、`result(signal?)` 与 `cancel()`。
+- **异步作业与实时流式读取**：`db.submit(sql, options)` 返回 `JobHandle`，提供 `jobId`、`state`、`progress(signal?)`、`wait(signal?)`、`result(signal?)` 与 `cancel()`；`db.queryStream(...)` 或 `{ resultMode: "stream" }` 支持在作业执行过程中实时消费 NDJSON 流。`Uint8Array` 与 `Date` 参数自动编码为 `BINARY` / `TIMESTAMPTZ` 带类型参数对象，且 `GooseHttpError` / `GooseJobError` 均透传 `hint`、`suggestions` 与 `nextAction`。
 - **中断即取消**：传入 `AbortSignal` 后，一旦触发 `abort()`（包括在 `submit()` 尚未收到响应期间触发），客户端会立即拒绝 Promise 并在拿到作业 ID 后自动向 Coordinator 发送远端取消请求。
 
 ## Go 客户端（`github.com/GeeseLabs/GooseDB/sdks/go`，Go 1.22+）
@@ -111,7 +111,7 @@ func main() {
 }
 ```
 
-- **异步作业与自定义传输**：`db.Submit(ctx, sql, ...)` 返回 `*goose.Job`（支持 `ID()`、`State()`、`Progress(ctx)`、`Wait(ctx)`、`Rows(ctx)` 与 `Cancel(ctx)`）；可通过 `goose.WithHTTPClient(...)` 自定义 TLS 证书池与连接池参数，通过 `goose.WithHeaders(...)` 注入额外请求头。
+- **异步作业、实时流式读取与类型安全参数**：`db.Submit(ctx, sql, ...)` 返回 `*goose.Job`（支持 `ID()`、`State()`、`Progress(ctx)`、`Wait(ctx)`、`Rows(ctx)` 与 `Cancel(ctx)`）；`db.QueryStream(ctx, sql, ...)` 或 `goose.WithResultMode("stream")` 支持实时消费 NDJSON 流。`[]byte`、`float32`/`float64`、`time.Time` 自动编码为带类型参数对象（不支持的 Go 类型直接返回错误），且 `*goose.Error` / `*goose.JobError` 均透传 `Hint`、`Suggestions` 与 `NextAction`。可通过 `goose.WithHTTPClient(...)` 自定义 TLS 证书池与连接池参数，通过 `goose.WithHeaders(...)` 注入额外请求头。
 - **上下文联动取消**：当传入 `Submit`、`Wait` 或 `Rows` 的 `ctx` 超时或取消时，客户端会自动使用独立清理超时向 Coordinator 发送 `DELETE /api/v1/jobs/<id>` 取消远端计算。
 
 ## SQL 类型映射规则

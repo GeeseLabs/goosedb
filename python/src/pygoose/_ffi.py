@@ -66,15 +66,56 @@ class NotSupportedError(DatabaseError):
 class GooseError(DatabaseError, RuntimeError):
     """A Goose operation failed. Diagnostics are present when supplied by the engine."""
 
-    def __init__(self, *args, code=None, category=None, job_id=None):
+    def __init__(
+        self,
+        *args,
+        code=None,
+        category=None,
+        job_id=None,
+        hint=None,
+        suggestions=None,
+        retryable=None,
+        next_action=None,
+    ):
         super().__init__(*args)
         self.code = code
         self.category = category
         self.job_id = job_id
+        self.hint = hint
+        self.suggestions = tuple(suggestions) if suggestions else ()
+        self.retryable = retryable
+        self.next_action = next_action
 
     @property
     def error_code(self):
         return self.code
+
+
+def error_fields(report) -> dict:
+    """Extract normalized diagnostic fields from an engine or coordinator error report."""
+    if not isinstance(report, dict):
+        return {}
+    code = report.get("error_code")
+    if not isinstance(code, str):
+        code = report.get("code")
+    category = report.get("category")
+    hint = report.get("hint")
+    raw_suggestions = report.get("suggestions")
+    suggestions = (
+        tuple(s for s in raw_suggestions if isinstance(s, str))
+        if isinstance(raw_suggestions, (list, tuple))
+        else ()
+    )
+    retryable = report.get("retryable")
+    next_action = report.get("next_action")
+    return {
+        "code": code if isinstance(code, str) else None,
+        "category": category if isinstance(category, str) else None,
+        "hint": hint if isinstance(hint, str) else None,
+        "suggestions": suggestions,
+        "retryable": retryable if isinstance(retryable, bool) else None,
+        "next_action": next_action if isinstance(next_action, str) else None,
+    }
 
 
 class ArrowSchema(C.Structure):

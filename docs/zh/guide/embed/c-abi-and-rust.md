@@ -30,12 +30,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while init.next_batch()?.is_some() {}
 
     // 3. 派生受内存上限与只读策略约束的多租户查询会话
-    let reader = db.session(SessionOptions {
-        read_only: true,
-        memory_limit_bytes: Some(256 * 1024 * 1024),
-        tenant_id: Some("analytics".into()),
-        ..Default::default()
-    })?;
+    let reader = db.session(
+        SessionOptions::new()
+            .with_read_only(true)
+            .with_memory_limit_bytes(256 * 1024 * 1024)
+            .with_tenant_id("analytics"),
+    )?;
 
     let mut stream = reader.query(
         "SELECT o_orderpriority, SUM(o_totalprice) FROM orders WHERE o_orderstatus = $status GROUP BY 1",

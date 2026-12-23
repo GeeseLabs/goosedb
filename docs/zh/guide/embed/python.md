@@ -54,7 +54,7 @@ with pygoose.connect() as db:
 
 ### 与 Arrow、Polars 和 pandas 交换数据
 
-运行下面的示例前，请安装 PyArrow、Polars 和 pandas。`QueryResult` 通过 Arrow C Stream 导出列式批次。导入数据时，既可以用 `db.register(name, obj)`（别名 `import_arrow_stream`）持久化注册表名，也可以直接在本地 SQL 的 `FROM` 子句中引用当前 Python 作用域内的 `polars.DataFrame`、`polars.LazyFrame`、`pyarrow.Table` 或 `pandas.DataFrame` 变量：
+运行下面的示例前，请安装 PyArrow、Polars 和 pandas。`QueryResult` 通过 Arrow C Stream 导出列式批次。导入数据时，既可以用 `db.register(name, obj)`（已废弃别名 `import_arrow_stream`）持久化注册表名，也可以直接在本地 SQL 的 `FROM` 子句中引用当前 Python 作用域内的 `polars.DataFrame`、`polars.LazyFrame`、`pyarrow.Table` 或 `pandas.DataFrame` 变量：
 
 ```python
 import polars as pl
@@ -97,7 +97,7 @@ import pygoose
 
 with pygoose.connect(
     "./warehouse.goose",
-    workspace='[defaults]\ntimezone = "UTC"',
+    workspace='[defaults]\ncatalog = "sample.tpch"',
     memory_limit_bytes=1024 * 1024 * 1024,  # 实例默认单查询内存上限 1 GiB
     num_threads=4,
     scratch_dir="./goose-scratch",   # 不传则保持零本地磁盘写入
@@ -105,8 +105,8 @@ with pygoose.connect(
     read_only=False,
     tenant_id="etl",
 ) as db:
-    # 动态应用 Goosefile 字符串、Goosefile 路径或字典配置（如挂载、secret、set）
-    db.apply_workspace('[defaults]\ntimezone = "Asia/Shanghai"')
+    # 动态应用 Goosefile 字符串、Goosefile 路径或字典配置（如目录、auth、defaults）
+    db.apply_workspace('[defaults]\nstage_execution_mode = "interactive"')
 
     # 派生受限只读子会话：禁止 DDL/DML 写入并强制启用远端非受信工作区安全策略
     with db.session(
@@ -165,7 +165,7 @@ import pygoose
 with pygoose.connect(
     "http://127.0.0.1:8080",
     token=os.environ.get("GOOSE_TOKEN", "goose-dev-token"),
-    workspace={"defaults": {"use": "sample.tpch"}},
+    workspace={"defaults": {"catalog": "sample.tpch"}},
     timeout=30,
 ) as cluster:
     # 可按次指定 stage_execution_mode: "auto" | "interactive" | "batch"

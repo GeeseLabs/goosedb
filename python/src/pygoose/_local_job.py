@@ -22,7 +22,7 @@ from collections import deque
 
 from ._ffi import ArrowArray, GooseError, JobProgress
 from ._ipc import Reader, _copy_out
-from ._remote import Job
+from ._job import Job
 from ._stream import _stream_error
 
 
@@ -149,6 +149,9 @@ class LocalJob(Job):
         except KeyboardInterrupt:
             self.cancel()
             raise
+        with self._lock:
+            if self._state == "FAILED":
+                raise self._error or GooseError("Embedded job failed", job_id=self.job_id)
         return self
 
     def result(self):
@@ -157,8 +160,8 @@ class LocalJob(Job):
             if self._error:
                 raise self._error
             if self._state != "SUCCEEDED":
-                raise GooseError(self._state)
+                raise GooseError(self._state, job_id=self.job_id)
             if self._reader is None:
-                raise GooseError("Embedded job result was already consumed")
+                raise GooseError("Embedded job result was already consumed", job_id=self.job_id)
             reader, self._reader = self._reader, None
             return reader.result()

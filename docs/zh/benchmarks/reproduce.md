@@ -57,7 +57,7 @@ cargo x tpchgen --sf 100 --out ./data/tpch-sf100
 - **GooseDB（`pygoose`）**：
   ```python
   db = pygoose.connect(
-      workspace=f'[catalogs.data]\nuri="{parquet_dir}"\n[defaults]\nuse="data"',
+      workspace=f'[catalogs.data]\nuri="{parquet_dir}"\n[defaults]\ncatalog="data"',
       num_threads=16,
       memory_limit_bytes=96 << 30,
   )

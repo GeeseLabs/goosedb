@@ -122,6 +122,21 @@ test("streams typed results from an authenticated Goose coordinator", async t =>
   const rows = [];
   for await (const row of job.result()) rows.push(row);
   assert.deepEqual(rows, [{n:9007199254740993n,d:"12.340"}]);
+  // Live typed parameters (Uint8Array -> BINARY, Date -> TIMESTAMPTZ) and live NDJSON stream.
+  const [typed] = await client.query(
+    "SELECT CAST(OCTET_LENGTH($b) AS BIGINT) AS blen, $ts IS NOT NULL AS has_ts",
+    {params: {b: new Uint8Array([0xde, 0xad, 0xbe, 0xef]), ts: new Date("2026-03-15T12:00:00Z")}},
+  );
+  assert.deepEqual(typed, {blen: 4n, has_ts: true});
+  const streamed = [];
+  for await (const row of client.queryStream(
+    "SELECT CAST(9007199254740993 AS BIGINT) AS n, CAST('12345678901234567890.12345678' AS DECIMAL(28,8)) AS d, TIMESTAMP '2026-03-15 12:30:00.123456' AS ts",
+  )) streamed.push(row);
+  assert.deepEqual(streamed, [{
+    n: 9007199254740993n,
+    d: "12345678901234567890.12345678",
+    ts: "2026-03-15T12:30:00.123456Z",
+  }]);
   const ac = new AbortController();
   const longJob = await client.submit("SELECT SUM(a.l_orderkey + b.l_orderkey) FROM sample.tpch.lineitem a CROSS JOIN sample.tpch.lineitem b", {signal:ac.signal});
   ac.abort();

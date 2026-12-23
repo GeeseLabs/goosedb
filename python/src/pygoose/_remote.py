@@ -24,15 +24,18 @@ import ssl
 import stat
 import time
 import uuid
+import warnings
 from collections.abc import Mapping
 from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlsplit
 
+from . import Session, _timeout_ms
 from ._cursor import Cursor
-from ._ffi import GooseError
+from ._ffi import GooseError, error_fields
 from ._ipc import Reader
+from ._job import Job
 from ._params import prepare
 from ._workspace import workspace_source
 
@@ -67,10 +70,6 @@ def workspace_spec(value):
     except ImportError:
         return text
     return tomllib.loads(text)
-
-
-class Job:
-    """A submitted SQL statement. Poll, wait for results, or request cancellation."""
 
 
 class _BoundedSource:
@@ -124,20 +123,22 @@ class _HttpError(GooseError):
         self.status = status
         nested = detail.get("error") if isinstance(detail, dict) and isinstance(detail.get("error"), dict) else None
         if nested is not None:
-            self.code = nested.get("code")
+            fields = error_fields(nested)
+            self.code = fields["code"]
             self.reason = nested.get("message")
-            retryable = nested.get("retryable")
-            self.retryable = retryable if isinstance(retryable, bool) else status in (429, 502, 503, 504)
+            retryable = fields["retryable"] if fields["retryable"] is not None else status in (429, 502, 503, 504)
+            fields["retryable"] = retryable
         else:
-            self.code = detail.get("error_code") if isinstance(detail, dict) else None
+            fields = error_fields(detail) if isinstance(detail, dict) else {}
+            self.code = fields.get("code")
             self.reason = detail.get("error") if isinstance(detail, dict) else None
-            self.retryable = status in (429, 502, 503, 504)
+            fields["retryable"] = status in (429, 502, 503, 504)
         message = f"Goose returned HTTP {status}"
         if isinstance(self.reason, str):
             if isinstance(self.code, str):
                 message += f" [{self.code}]"
             message += ": " + self.reason
-        super().__init__(message, code=self.code)
+        super().__init__(message, **fields)
 
 
 class _ResultBody:
@@ -193,7 +194,7 @@ def _ipc_chunks(source):
     yield buf.getvalue()
 
 
-class RemoteSession:
+class RemoteSession(Session):
     def __init__(self, uri, *, token: str | Callable[[], str] | None = None, workspace=None, tenant_id=None, timeout=30,
                  tls_ca_file=None, ssl_context=None, read_only: bool = False):
         if not isinstance(read_only, bool):
@@ -205,7 +206,7 @@ class RemoteSession:
         if tls_ca_file and ssl_context:
             raise ValueError("Specify one TLS trust configuration")
         self._endpoint, self._token, self.timeout = endpoint, token, timeout
-        self.tenant_id = tenant_id
+        self._tenant_id = tenant_id
         self._read_only = read_only
         self._tls = ssl_context or (ssl.create_default_context(cafile=tls_ca_file) if endpoint.scheme == "https" else None)
         self._workspace = workspace_spec(workspace)
@@ -255,7 +256,14 @@ class RemoteSession:
         self.unregister(name)
         self._uploads[name] = "upload:" + key
 
-    import_arrow_stream = register
+    def import_arrow_stream(self, name, source):
+        """Deprecated alias for register()."""
+        warnings.warn(
+            "import_arrow_stream() is deprecated; use register() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.register(name, source)
 
     def unregister(self, name):
         ref = self._uploads.pop(name.lower(), None)
@@ -280,7 +288,7 @@ class RemoteSession:
         with_options._workspace = copy.deepcopy(self._workspace) if workspace is None else workspace_spec(workspace)
         with_options._read_only = self._read_only or read_only
         if tenant_id is not None:
-            with_options.tenant_id = tenant_id
+            with_options._tenant_id = tenant_id
         if self._closed:
             raise GooseError("Remote database is closed")
         return with_options
@@ -484,7 +492,12 @@ class RemoteSession:
         self._last_job = RemoteJob(self, record, stream="result_mode" in payload)
         return self._last_job
 
-    def sql(self, sql, params=None, *, inputs: Mapping[str, str] | None = None, stage_execution_mode=None, limits=None, write_origin=None):
+    def sql(self, sql, params=None, *, inputs: Mapping[str, str] | None = None, stage_execution_mode=None, limits=None, write_origin=None, timeout=None):
+        timeout_ms = _timeout_ms(timeout)
+        if timeout_ms is not None:
+            if limits is not None and not isinstance(limits, dict):
+                raise TypeError("Expected limits to be a dict")
+            limits = {**(limits or {}), "timeout_ms": timeout_ms}
         return self._submit(
             sql,
             params,
@@ -559,7 +572,7 @@ class RemoteJob(Job):
             raise ValueError("Expected a positive integer max_bytes")
         if max_rows is not None and (type(max_rows) is not int or max_rows < 0):
             raise ValueError("Expected a nonnegative integer max_rows")
-        if not hasattr(target, "import_arrow_stream"):
+        if getattr(target, "_lib", None) is None or not hasattr(target, "register"):
             raise TypeError("to_local requires an embedded Database or Session")
         self._materialized()
         manifest = self._record.get("result") or {}
@@ -583,7 +596,7 @@ class RemoteJob(Job):
         bounded = _BoundedSource(source, max_bytes)
         result = Reader(bounded, self._interrupt).result()
         try:
-            target.import_arrow_stream(alias, result)
+            target.register(alias, result)
         finally:
             bounded.close()
         return {"alias": alias, "rows": rows, "bytes": nbytes if nbytes is not None else bounded.read_bytes}
@@ -684,9 +697,18 @@ class RemoteJob(Job):
         return self
 
     def _failure(self, fallback=None):
-        code = self._record.get("error_code")
-        detail = self._record.get("error") or fallback or self.state
-        return GooseError(f"[{code}] {detail}" if code else detail, code=code, job_id=self.job_id)
+        envelope = self._record.get("error_envelope") if isinstance(self._record.get("error_envelope"), dict) else None
+        fields = error_fields(envelope) if envelope is not None else {}
+        error_detail = self._record.get("error_detail") if isinstance(self._record.get("error_detail"), dict) else None
+        if error_detail is not None:
+            detail_fields = error_fields(error_detail)
+            for key, value in detail_fields.items():
+                if fields.get(key) in (None, ()) and value not in (None, ()):
+                    fields[key] = value
+        code = self._record.get("error_code") or fields.get("code")
+        fields["code"] = code
+        detail = self._record.get("error") or (envelope.get("message") if envelope else None) or fallback or self.state
+        return GooseError(f"[{code}] {detail}" if code else detail, job_id=self.job_id, **fields)
 
     def _stream_failure(self):
         try:

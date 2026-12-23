@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import ctypes as _C
 import json as _json
+import math as _math
 import operator as _operator
 import os as _os
 import re as _re
 import sys as _sys
+import warnings as _warnings
 from contextlib import contextmanager as _contextmanager
 from threading import Condition as _Condition, RLock as _RLock
 
@@ -41,6 +43,7 @@ from ._ffi import (
     OperationalError,
     ProgrammingError,
     Warning,
+    error_fields as _error_fields,
 )
 from ._params import referenced_params as _referenced_params
 from ._params import Parameters as _Parameters, prepare as _prepare, statements as _statements, read_sources as _read_sources
@@ -220,11 +223,27 @@ class _Handle:
         self._close_native(handle)
 
 
+def _timeout_ms(timeout: float | int | None) -> int | None:
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError("timeout must be a number of seconds or None")
+    if not _math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite number of seconds")
+    scaled = timeout * 1000
+    if not _math.isfinite(scaled):
+        raise ValueError("timeout exceeds the 64-bit millisecond range")
+    ms = max(1, int(_math.ceil(scaled)))
+    if ms >= (1 << 64):
+        raise ValueError("timeout exceeds the 64-bit millisecond range")
+    return ms
+
+
 def _open_error(lib, error, fallback: str) -> GooseError:
     msg = error.value.decode("utf-8", errors="replace") if error.value else fallback
     raw = lib.goose_last_error_json()
     report = _json.loads(raw) if raw else {}
-    return GooseError(msg, code=report.get("error_code"), category=report.get("category"))
+    return GooseError(msg, **_error_fields(report))
 
 
 class Session(_Handle):
@@ -255,6 +274,10 @@ class Session(_Handle):
         self._init_handle(lib, handle, lib.goose_session_close, lib.goose_session_cancel)
 
     @property
+    def read_only(self) -> bool:
+        return self._read_only
+
+    @property
     def tenant_id(self):
         return self._tenant_id
 
@@ -263,21 +286,24 @@ class Session(_Handle):
             msg = self._lib.goose_session_last_error(handle)
             diagnostic = getattr(self._lib, "goose_session_last_error_json", None)
             report = _json.loads(diagnostic(handle) or "{}") if diagnostic else {}
-            raise GooseError(msg.decode("utf-8", errors="replace") if msg else "Goose session operation failed",
-                             code=report.get("error_code"), category=report.get("category"))
+            raise GooseError(
+                msg.decode("utf-8", errors="replace") if msg else "Goose session operation failed",
+                **_error_fields(report),
+            )
 
-    def sql(self, sql, params=None) -> QueryResult:
+    def sql(self, sql, params=None, *, timeout=None) -> QueryResult:
+        timeout_ms = _timeout_ms(timeout)
         with self._job_gate:
             if self._active_job is not None:
                 raise GooseError("Another job is active in this session")
-            return self._query(sql, params)
+            return self._query(sql, params, timeout_ms=timeout_ms)
 
     def _connection(self, name, *, coordinator_id=None):
         from .compute import _connection
         key = name.rstrip("/") if isinstance(name, str) else name
         return _connection(self._compute.get(key), name, coordinator_id=coordinator_id, read_only=self._read_only)
 
-    def _submit_remote(self, statement, params, *, stream):
+    def _submit_remote(self, statement, params, *, stream, timeout_ms=None):
         self._last_remote = None
         if not self._compute:
             return None
@@ -292,7 +318,8 @@ class Session(_Handle):
         remote = self._connection(placement["endpoint"])
         remote.apply_workspace(placement["workspace"])
         self._last_remote = remote
-        return remote._submit_prepared(sql, values, stream=stream)
+        limits = {"timeout_ms": timeout_ms} if timeout_ms is not None else None
+        return remote._submit_prepared(sql, values, stream=stream, limits=limits)
 
     def resume(self, compute, job_id, *, coordinator_id):
         """Reopen a materialized job on its original connection and coordinator."""
@@ -303,30 +330,30 @@ class Session(_Handle):
             remote = self._connection(compute, coordinator_id=coordinator_id)
             return remote.resume(job_id, coordinator_id=coordinator_id)
 
-    def _query(self, sql, params=None, *, scope=None) -> QueryResult:
+    def _query(self, sql, params=None, *, scope=None, timeout_ms=None) -> QueryResult:
         if self._compute and self._active_job is None:
             statements = _statements(sql)
             if len(statements) > 1:
                 if params is not None:
                     raise ValueError("Pass parameters to one statement at a time with remote catalogs")
                 for statement in statements[:-1]:
-                    for _ in self._query(statement, scope=scope):
+                    for _ in self._query(statement, scope=scope, timeout_ms=timeout_ms):
                         pass
             sql = statements[-1]
-            job = self._submit_remote(sql, params, stream=True)
+            job = self._submit_remote(sql, params, stream=True, timeout_ms=timeout_ms)
             if job is not None:
                 return job.result()
         sql, params = _prepare(sql, params)
         args = _Parameters(params) if params is not None else None
         if ";" not in sql:
-            return self._query_statement(sql, args, scope)
+            return self._query_statement(sql, args, scope, timeout_ms=timeout_ms)
         *prior, last = _statements(sql)
         for statement in prior:
-            for _ in self._query_statement(statement, args, scope):
+            for _ in self._query_statement(statement, args, scope, timeout_ms=timeout_ms):
                 pass
-        return self._query_statement(last, args, scope)
+        return self._query_statement(last, args, scope, timeout_ms=timeout_ms)
 
-    def _query_statement(self, statement, args, scope):
+    def _query_statement(self, statement, args, scope, *, timeout_ms=None):
         job = self._active_job
         cancel_epoch = job._epoch if job is not None else None
         query = _encode(statement, "SQL")
@@ -337,7 +364,13 @@ class Session(_Handle):
                 if job is not None and job._cancelled.is_set():
                     raise GooseError("Query cancelled")
                 try:
-                    return self._execute_query(query, args, bindings=bindings or None, cancel_epoch=cancel_epoch)
+                    return self._execute_query(
+                        query,
+                        args,
+                        bindings=bindings or None,
+                        cancel_epoch=cancel_epoch,
+                        timeout_ms=timeout_ms,
+                    )
                 except GooseError as exc:
                     missing = _MISSING_TABLE_RE.match(str(exc))
                     if not missing:
@@ -445,7 +478,7 @@ class Session(_Handle):
                 raise GooseError("Another job is active in this session")
             self._check(self._lib.goose_session_apply_workspace(handle, text), handle)
 
-    def import_arrow_stream(self, name, obj):
+    def register(self, name, obj):
         name = _encode(name, "Table name")
         obj = _frame_producer(obj)
         exporter = getattr(obj, "__arrow_c_stream__", None)
@@ -454,7 +487,14 @@ class Session(_Handle):
         with self._borrow() as handle:
             self._check(self._lib.goose_session_import_arrow_stream(handle, name, pointer), handle)
 
-    register = import_arrow_stream
+    def import_arrow_stream(self, name, obj):
+        """Deprecated alias for register()."""
+        _warnings.warn(
+            "import_arrow_stream() is deprecated; use register() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.register(name, obj)
 
     def cancel(self):
         # Cancellation can run while the native query call is still planning.
@@ -482,6 +522,8 @@ class Session(_Handle):
             self._check(self._lib.goose_session_progress(handle, _C.byref(data)), handle)
         result = {k: getattr(data, k) for k, _ in _ffi.Progress._fields_ if k != "struct_size"}
         result["phase"] = ("idle", "planning", "running", "succeeded", "failed", "cancelled")[data.phase]
+        if result.get("remaining_table_bytes") == (1 << 64) - 1:
+            result["remaining_table_bytes"] = None
         return result
 
 
@@ -527,6 +569,10 @@ class Database(_Handle):
                 f"tenant_id={self.tenant_id!r})")
 
     @property
+    def read_only(self) -> bool:
+        return self._default.read_only
+
+    @property
     def tenant_id(self):
         return self._default.tenant_id
 
@@ -538,8 +584,8 @@ class Database(_Handle):
     def apply_workspace(self, workspace):
         self._default.apply_workspace(workspace)
 
-    def sql(self, sql, params=None):
-        return self._default.sql(sql, params)
+    def sql(self, sql, params=None, *, timeout=None):
+        return self._default.sql(sql, params, timeout=timeout)
 
     def cursor(self):
         return Cursor(self)
@@ -550,10 +596,17 @@ class Database(_Handle):
     def resume(self, compute, job_id, *, coordinator_id):
         return self._default.resume(compute, job_id, coordinator_id=coordinator_id)
 
-    def import_arrow_stream(self, name, obj):
-        self._default.import_arrow_stream(name, obj)
+    def register(self, name, obj):
+        self._default.register(name, obj)
 
-    register = import_arrow_stream
+    def import_arrow_stream(self, name, obj):
+        """Deprecated alias for register()."""
+        _warnings.warn(
+            "import_arrow_stream() is deprecated; use register() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        self._default.register(name, obj)
 
     def cancel(self):
         self._default.cancel()
@@ -595,10 +648,10 @@ def connect(uri=":memory:", *, workspace=None, memory_limit_bytes=None, num_thre
                     tenant_id=tenant_id, compute=compute)
 
 
-def sql(sql, params=None) -> QueryResult:
+def sql(sql, params=None, *, timeout=None) -> QueryResult:
     """Run SQL in a fresh in-memory database and return the last result."""
     with connect() as db:
-        return db.sql(sql, params)
+        return db.sql(sql, params, timeout=timeout)
 
 
 # Load the bundled library at import time when there is one, so a wrong glibc or

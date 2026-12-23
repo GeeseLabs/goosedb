@@ -33,7 +33,7 @@ from threading import Lock
 from typing import Iterator, TextIO
 from unicodedata import combining, east_asian_width
 
-from ._ffi import ArrowArray, ArrowArrayStream, ArrowSchema, GooseError, StreamPointer
+from ._ffi import ArrowArray, ArrowArrayStream, ArrowSchema, GooseError, StreamPointer, error_fields
 
 _STREAM_CAPSULE_NAME = b"arrow_array_stream"
 _LIVE_STREAMS: dict[int, ArrowArrayStream] = {}
@@ -120,7 +120,8 @@ def _stream_error(stream: ArrowArrayStream, what: str) -> GooseError:
     if text.startswith("GooseError:"):
         try:
             report = json.loads(text.removeprefix("GooseError:"))
-            return GooseError(report["error"], code=report["error_code"], category=report["category"])
+            if isinstance(report, dict) and isinstance(report.get("error"), str):
+                return GooseError(report["error"], **error_fields(report))
         except (ValueError, KeyError, TypeError):
             pass
     return GooseError(text)

@@ -198,6 +198,27 @@ fn parse_optional_json<T: Default + serde::de::DeserializeOwned>(
     serde_json::from_slice(body).map_err(|e| error(400, format!("Invalid {label} request: {e}")))
 }
 
+fn encode_ascii_json_header<T: serde::Serialize>(value: &T) -> Option<String> {
+    const MAX_SCHEMA_HEADER_BYTES: usize = 64 * 1024;
+    let raw = serde_json::to_string(value).ok()?;
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+        if out.len() > MAX_SCHEMA_HEADER_BYTES {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 async fn results(
     req: &ParsedHttpRequest,
     control: &ControlPlane,
@@ -225,7 +246,14 @@ async fn results(
         use crate::jobs::live::Attachment;
         match output.attach(format) {
             Attachment::Attached(body, guard) => {
-                return HttpOut::streamed(format.media(), body, Some(guard));
+                let mut out = HttpOut::streamed(format.media(), body, Some(guard));
+                if format == Format::Ndjson
+                    && let Some(fields) = output.schema()
+                    && let Some(header) = encode_ascii_json_header(&fields)
+                {
+                    out = out.with_header("X-Goose-Schema", header);
+                }
+                return out;
             }
             Attachment::AlreadyAttached => return error(409, "Result stream already attached"),
             Attachment::Pending | Attachment::Closed => {}
