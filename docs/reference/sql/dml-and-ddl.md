@@ -148,7 +148,19 @@ For Iceberg `OPTIMIZE TABLE ... (DATA)`, the file counts include live data and d
 
 Compaction uses the table's write settings. For Parquet, the default `balanced` profile uses Zstd, while `fast_query` uses Snappy unless a compression override applies. File size can grow when the codec or row group layout changes. Iceberg v3 rewrites also store `_row_id` and `_last_updated_sequence_number` to preserve row lineage. These columns take space even when the user columns compress to the same size.
 
-Named Iceberg directory and REST catalog tables require catalog-aware maintenance. GooseDB rejects `OPTIMIZE` on those catalog names.
+`OPTIMIZE` also accepts the names of tables in writable `iceberg` and `iceberg_rest` catalogs and publishes through the catalog. All phases are available.
+
+## Iceberg REST Catalog Tables
+
+A writable `iceberg_rest` mount (`read_only = false`) supports `CREATE [OR REPLACE] TABLE`, `INSERT INTO`, `INSERT OVERWRITE`, `DROP TABLE [PURGE]` and `OPTIMIZE`.
+
+- **Location**: The catalog assigns the location of a new table, unless the statement names one with `LOCATION`. `CREATE TABLE` creates missing namespaces.
+- **Credentials**: GooseDB writes with the storage credentials the catalog vends for the table, and otherwise with those of the workspace.
+- **Conflicts**: `INSERT INTO` and `OPTIMIZE` rebase on a concurrent commit and retry, up to five commits in total. `INSERT OVERWRITE`, `CREATE OR REPLACE TABLE` and an `INSERT` with `expected_snapshot_id` fail on the first conflict. Data compaction also fails if the concurrent commit removed a file it rewrote or added deletes that apply to one.
+- **Unknown outcomes**: If the response to a commit is lost, GooseDB looks for its snapshot in the catalog. When that does not settle the outcome, the statement fails with an unknown commit outcome and leaves its files in place. Check the table before repeating the statement.
+- **Dropping**: `DROP TABLE` removes the table from the catalog. `PURGE` asks the catalog to delete its files too.
+
+`CREATE TABLE` without a `LOCATION` requires a catalog that supports staged table creation. `ALTER TABLE` is not supported.
 
 ## Catalog Introspection
 

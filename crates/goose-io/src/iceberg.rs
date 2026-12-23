@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod catalog_commit;
 pub mod compact;
 pub mod deletion_vector;
 pub mod local_fs_cas_store;
@@ -22,9 +23,11 @@ pub mod ownership;
 pub(crate) mod partition;
 pub mod reader;
 pub mod rest_client;
+pub mod rest_table;
 pub mod s3_cas_catalog;
 pub mod writer;
 
+pub use compact::CatalogTableTarget;
 pub use compact::CompactionGroupOutcome;
 pub use compact::CompactionGroupPlan;
 pub use compact::CompactionGroupTask;
@@ -40,8 +43,8 @@ pub use compact::OrphanFilesReport;
 pub use compact::RewriteManifestsReport;
 pub use compact::cleanup_aborted_remote_compaction;
 pub use compact::commit_data_compaction;
+pub use compact::commit_data_compaction_catalog;
 pub use compact::commit_data_compaction_location;
-pub use compact::commit_data_compaction_s3_cas;
 pub use compact::decode_compaction_outcome_json;
 pub use compact::decode_compaction_task_json;
 pub use compact::encode_compaction_outcome_json;
@@ -49,19 +52,19 @@ pub use compact::encode_compaction_task_json;
 pub use compact::execute_compaction_group;
 pub use compact::execute_compaction_group_location;
 pub use compact::expire_snapshots;
+pub use compact::expire_snapshots_catalog;
 pub use compact::expire_snapshots_location;
-pub use compact::expire_snapshots_s3_cas;
 pub use compact::orphan_cutoff_ms;
 pub use compact::plan_data_compaction;
+pub use compact::plan_data_compaction_catalog;
 pub use compact::plan_data_compaction_location;
-pub use compact::plan_data_compaction_s3_cas;
 pub use compact::remote_compaction_staging_dir;
 pub use compact::remove_orphan_files;
+pub use compact::remove_orphan_files_catalog;
 pub use compact::remove_orphan_files_location;
-pub use compact::remove_orphan_files_s3_cas;
 pub use compact::rewrite_manifests;
+pub use compact::rewrite_manifests_catalog;
 pub use compact::rewrite_manifests_location;
-pub use compact::rewrite_manifests_s3_cas;
 pub use deletion_vector::WrittenDeletionVector;
 pub use deletion_vector::decode_deletion_vector_v1;
 pub use deletion_vector::encode_deletion_vector_v1;

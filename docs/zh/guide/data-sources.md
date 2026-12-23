@@ -166,11 +166,16 @@ read_only = false
 ```sql
 SHOW SCHEMAS IN prod_lake;
 SELECT region, SUM(amount) FROM prod_lake.mart.revenue GROUP BY 1;
+
+INSERT INTO prod_lake.mart.revenue SELECT * FROM './new_revenue.parquet';
+OPTIMIZE TABLE prod_lake.mart.revenue (ALL);
 ```
+
+设置 `read_only = false` 后，REST Catalog 中的表支持 `CREATE [OR REPLACE] TABLE`、`INSERT INTO`、`INSERT OVERWRITE`、`DROP TABLE` 与 `OPTIMIZE`。写入优先使用 Catalog 下发的临时凭证，未下发时使用工作区凭证。`INSERT INTO` 与 `OPTIMIZE` 遇到并发提交时会基于最新快照自动重试，总计最多提交五次；覆盖写入遇到冲突会直接失败。
 
 ### 4. 表压缩与元数据维护（`OPTIMIZE TABLE`）
 
-对于路径直管的 Iceberg 表，可以使用 `OPTIMIZE TABLE` 合并碎片数据文件、重写 Manifest 清单、过期旧快照并清理孤儿文件：
+对于路径直管的 Iceberg 表，以及可写 `iceberg` 与 `iceberg_rest` 挂载中的命名表，可以使用 `OPTIMIZE TABLE` 合并碎片数据文件、重写 Manifest 清单、过期旧快照并清理孤儿文件：
 
 ```sql
 OPTIMIZE TABLE './warehouse/orders' (
@@ -181,4 +186,4 @@ OPTIMIZE TABLE './warehouse/orders' (
 );
 ```
 
-注意：由文件目录挂载或 REST Catalog 托管的命名 Iceberg 表需要通过对应 `Catalog` 协调元数据提交，GooseDB 会拒绝直接对这类表名执行 `OPTIMIZE`。完整的编码属性与 DDL 选项请参阅 [开放表与文件格式参考 (EN)](../../reference/formats/open-formats.md) 与 [DDL 与 DML 参考 (EN)](../../reference/sql/dml-and-ddl.md)。
+命名表的维护结果通过对应 Catalog 提交。完整的编码属性与 DDL 选项请参阅 [开放表与文件格式参考 (EN)](../../reference/formats/open-formats.md) 与 [DDL 与 DML 参考 (EN)](../../reference/sql/dml-and-ddl.md)。

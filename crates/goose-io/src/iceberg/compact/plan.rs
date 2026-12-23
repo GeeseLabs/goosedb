@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use goose_ir::ScalarValue;
 
+use super::CatalogTableTarget;
 use super::CompactBackend;
 use super::CompactionGroupPlan;
 use super::DataCompactionConfig;
@@ -64,16 +65,16 @@ pub fn plan_data_compaction_location(
     plan_with_backend(&backend, PathBuf::from(&base_uri), Some(base_uri), config)
 }
 
-/// Plans data compaction for a table managed by an Iceberg catalog with a CAS pointer, in
-/// object storage or in a local warehouse.
-pub fn plan_data_compaction_s3_cas(
+/// Plans data compaction for a table whose commits an Iceberg catalog publishes, in object
+/// storage or in a local warehouse.
+pub fn plan_data_compaction_catalog(
     location: &str,
-    target: &crate::iceberg::s3_cas_catalog::S3CasTableTarget,
+    target: impl Into<CatalogTableTarget>,
     config: &DataCompactionConfig,
     credentials: &StorageCredentials,
 ) -> exn::Result<DataCompactionPlan, IoError> {
     let base_uri = location.trim_end_matches('/').to_owned();
-    let backend = CompactBackend::from_s3_cas(&base_uri, target, credentials)?;
+    let backend = CompactBackend::from_catalog(&base_uri, target.into(), credentials)?;
     // Local runs stage and rewrite files in the table directory, so they need the decoded
     // filesystem path of a local `file://` location rather than the URI itself.
     let table_dir = if is_remote_uri(&base_uri) {
@@ -100,6 +101,8 @@ fn plan_with_backend(
             write_options,
             table_dir,
             table_location,
+            base_table_uuid: meta.table_uuid.clone(),
+            base_schema_id: meta.current_schema_id,
             base_metadata_location: Some(loaded_table.prev_meta_uri),
             base_snapshot_id: -1,
             base_metadata_version: loaded_table.prev_ver,
@@ -244,6 +247,8 @@ fn plan_with_backend(
         write_options,
         table_dir,
         table_location,
+        base_table_uuid: meta.table_uuid.clone(),
+        base_schema_id: meta.current_schema_id,
         base_metadata_location: Some(loaded_table.prev_meta_uri),
         base_snapshot_id: snapshot.snapshot_id,
         base_metadata_version: loaded_table.prev_ver,

@@ -368,30 +368,50 @@ impl SessionContext {
             return Ok(SinkResolution::Absent);
         };
         match mount.kind {
-            MountKind::Iceberg if !mount.read_only => {
-                let credentials = self.mount_credentials(mount, &mount.source)?;
-                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
-                    &mount.source,
-                    credentials.clone(),
-                )?;
-                let id = runtime::directory_table_id(namespace, table);
-                let Some(loaded) = catalog.load_table(&id.namespace, &id.name)? else {
-                    return Ok(SinkResolution::Absent);
+            MountKind::Iceberg | MountKind::IcebergRest if !mount.read_only => {
+                let (metadata_location, credentials, binding) = if mount.kind == MountKind::Iceberg
+                {
+                    let credentials = self.mount_credentials(mount, &mount.source)?;
+                    let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                        &mount.source,
+                        credentials.clone(),
+                    )?;
+                    let id = runtime::directory_table_id(namespace, table);
+                    let Some(loaded) = catalog.load_table(&id.namespace, &id.name)? else {
+                        return Ok(SinkResolution::Absent);
+                    };
+                    let metadata_location = loaded.pointer.metadata_location;
+                    let binding = goose_ir::plan::IcebergCatalogWrite {
+                        kind: goose_ir::plan::IcebergCatalogKind::S3Cas,
+                        warehouse: catalog.warehouse().to_owned(),
+                        namespace: id.namespace,
+                        name: id.name,
+                        base: Some((loaded.etag, metadata_location.clone())),
+                    };
+                    (metadata_location, credentials, binding)
+                } else {
+                    let rest = self.rest_table(mount, namespace, table)?;
+                    let Some(loaded) = rest.load()? else {
+                        return Ok(SinkResolution::Absent);
+                    };
+                    let binding = rest.bind(Some(&loaded));
+                    self.location_policy()
+                        .check_read_path(&loaded.metadata_location)?;
+                    let credentials = self.rest_credentials(
+                        mount,
+                        &loaded.metadata_location,
+                        loaded.credentials,
+                    )?;
+                    (loaded.metadata_location, credentials, binding)
                 };
                 let source = goose_io::IcebergTableSource::open_location(
                     name,
-                    &loaded.pointer.metadata_location,
+                    &metadata_location,
                     None,
                     credentials,
                 )?;
                 let mut options = source.write_options()?;
-                options.iceberg_catalog = Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
-                    kind: goose_ir::plan::IcebergCatalogKind::S3Cas,
-                    warehouse: catalog.warehouse().to_owned(),
-                    namespace: id.namespace,
-                    name: id.name,
-                    base: Some((loaded.etag, loaded.pointer.metadata_location)),
-                }));
+                options.iceberg_catalog = Some(Box::new(binding));
                 Ok(SinkResolution::ExistingWritable(Box::new(
                     SinkTableTarget {
                         path: source.table_location().to_owned(),
@@ -556,9 +576,6 @@ impl SchemaProvider for SessionContext {
                 "The information_schema is read-only"
             ));
         }
-        if !temporary {
-            self.validate_rest_write(name).map_err(df_to_sql)?;
-        }
         if (!temporary || name.contains('.'))
             && self
                 .runtime_mount_for_table(name)
@@ -697,8 +714,7 @@ impl SchemaProvider for SessionContext {
 
     fn default_table_format_for(&self, name: &str) -> Option<SinkFormat> {
         let (mount, _, _) = self.runtime_mount_for_table(name)?;
-        (!mount.read_only && matches!(mount.kind, goose_io::mounts::MountKind::Iceberg))
-            .then_some(SinkFormat::Iceberg)
+        (!mount.read_only && mount.is_iceberg_catalog()).then_some(SinkFormat::Iceberg)
     }
 
     fn goose_table_for_overwrite(
@@ -721,14 +737,20 @@ impl SchemaProvider for SessionContext {
         let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) else {
             return Ok(None);
         };
-        self.validate_rest_write(name).map_err(df_to_sql)?;
-        if !matches!(mount.kind, goose_io::mounts::MountKind::Iceberg) {
+        if !mount.is_iceberg_catalog() {
             return Ok(None);
         }
         if mount.read_only || *format != SinkFormat::Iceberg {
             exn::bail!(goose_sql::SqlError::invalid_sql(
                 "A writable Iceberg mount and the Iceberg format are required"
             ));
+        }
+        if mount.kind == goose_io::mounts::MountKind::IcebergRest {
+            return self
+                .rest_table(mount, namespace, table)
+                .and_then(|rest| rest.bind_create(location, replace))
+                .map(Some)
+                .map_err(io_to_sql);
         }
         let credentials = self
             .mount_credentials(mount, &mount.source)
@@ -772,6 +794,24 @@ impl SchemaProvider for SessionContext {
                 safe_child(&parent, table).ok()
             }
             _ => None,
+        }
+    }
+
+    fn new_table_location(
+        &self,
+        name: &str,
+        create_namespace: bool,
+    ) -> exn::Result<Option<String>, goose_sql::SqlError> {
+        match self.runtime_mount_for_table(name) {
+            Some((mount, namespace, table))
+                if mount.kind == goose_io::mounts::MountKind::IcebergRest && !mount.read_only =>
+            {
+                self.rest_table(mount, namespace, table)
+                    .and_then(|rest| rest.assigned_location(create_namespace))
+                    .map(Some)
+                    .map_err(io_to_sql)
+            }
+            _ => Ok(self.default_table_location(name)),
         }
     }
 

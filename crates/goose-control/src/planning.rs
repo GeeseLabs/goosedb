@@ -32,6 +32,8 @@ struct ControlSchemaProvider<'a> {
     warehouse_location: Option<&'a str>,
     pivot_discovery: PivotDiscovery<'a>,
     query_read: bool,
+    /// Set for statements about to run. Previews never change a catalog.
+    create_namespaces: bool,
 }
 
 impl ControlSchemaProvider<'_> {
@@ -195,7 +197,6 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
                 return self.session.resolve_write_target(name);
             }
             if self.session.external_locations(name).is_some()
-                || rec.kind == TableKind::IcebergRest
                 || matches!(rec.registration, crate::catalog::Registration::Other)
                 || rec.pinned_snapshot_id().is_some()
                 || (rec.kind == TableKind::Iceberg
@@ -249,6 +250,19 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
             .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
         self.session
             .iceberg_catalog_for_create(name, location, format, replace)
+    }
+
+    fn new_table_location(
+        &self,
+        name: &str,
+        create_namespace: bool,
+    ) -> exn::Result<Option<String>, goose_sql::SqlError> {
+        if self.session.runtime_mount_for_table(name).is_some() {
+            return self
+                .session
+                .new_table_location(name, create_namespace && self.create_namespaces);
+        }
+        Ok(self.default_table_location(name))
     }
 
     fn default_table_location(&self, name: &str) -> Option<String> {
@@ -383,7 +397,7 @@ impl QueryPreview {
                 return Ok(());
             }
             SqlStatement::LoadSample(spec) => {
-                control.prepare_sample_load(state, spec)?;
+                control.prepare_sample_load(state, spec, false)?;
                 self.bytes = None;
                 "LoadSample"
             }
@@ -507,6 +521,7 @@ impl ControlPlane {
             warehouse_location: self.warehouse_location.as_deref(),
             pivot_discovery,
             query_read: self.principal.scopes.contains("query:read"),
+            create_namespaces: false,
         }
     }
 
@@ -1047,7 +1062,7 @@ impl ControlPlane {
     ) -> exn::Result<Option<PreparedStatement>, ControlError> {
         let requested = std::cell::Cell::new(false);
         let session = &state.session;
-        let provider = self.schema_provider(
+        let mut provider = self.schema_provider(
             state,
             if discover {
                 PivotDiscovery::Execute
@@ -1055,6 +1070,7 @@ impl ControlPlane {
                 PivotDiscovery::Defer(&requested)
             },
         );
+        provider.create_namespaces = capture == PlanCapture::Trees;
         let statement = sql_to_plan(sql, &provider);
         if requested.get() {
             return Ok(None);
@@ -1109,8 +1125,10 @@ impl ControlPlane {
         &self,
         state: &CatalogState,
         spec: &goose_sql::SampleLoadSpec,
+        create_namespaces: bool,
     ) -> exn::Result<Vec<goose_dataframe::internal::SampleLoadTable>, ControlError> {
-        let provider = self.schema_provider(state, PivotDiscovery::Reject);
+        let mut provider = self.schema_provider(state, PivotDiscovery::Reject);
+        provider.create_namespaces = create_namespaces;
         let tables = state
             .session
             .plan_sample_load(spec, &provider)

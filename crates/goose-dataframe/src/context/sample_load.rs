@@ -313,11 +313,9 @@ impl SessionContext {
             ..Default::default()
         };
         let mut partition_by = Vec::new();
-        let catalog_destination =
-            self.runtime_mount_for_table(name)
-                .is_some_and(|(mount, _, _)| {
-                    matches!(mount.kind, goose_io::mounts::MountKind::Iceberg)
-                });
+        let catalog_destination = self
+            .runtime_mount_for_table(name)
+            .is_some_and(|(mount, _, _)| mount.is_iceberg_catalog());
         let (location, format) = if temporary {
             (format!("memory://{name}"), SinkFormat::Memory)
         } else if (spec.location.is_none() || catalog_destination)
@@ -363,7 +361,10 @@ impl SessionContext {
                 let format = spec.format.clone().unwrap_or(SinkFormat::Iceberg);
                 (sample_child(location, leaf, &format)?, format)
             }
-        } else if let Some(location) = provider.default_table_location(name) {
+        } else if let Some(location) = provider
+            .new_table_location(name, true)
+            .map_err(DataFrameError::from_sql)?
+        {
             if let Some(default) = provider.default_table_format_for(name) {
                 require_compatible_format(spec.format.as_ref(), &default)?;
                 (location, default)

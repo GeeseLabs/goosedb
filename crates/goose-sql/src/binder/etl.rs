@@ -98,6 +98,7 @@ impl SqlBinder<'_> {
         if_not_exists: bool,
         already_exists: bool,
         options: EtlOptionBuilder,
+        explaining: bool,
     ) -> exn::Result<SqlStatement, SqlError> {
         self.validate_registered_format(&options.format)?;
         if !matches!(
@@ -125,8 +126,14 @@ impl SqlBinder<'_> {
             )));
         }
         let format_version = options.options.format_version.unwrap_or(3);
-        let spec =
-            self.resolve_create_table_sink(name.clone(), &schema, or_replace, options, false)?;
+        let spec = self.resolve_create_table_sink(
+            name.clone(),
+            &schema,
+            or_replace,
+            options,
+            false,
+            explaining,
+        )?;
         Ok(SqlStatement::CreateTable {
             name,
             temporary: false,
@@ -148,10 +155,11 @@ impl SqlBinder<'_> {
         or_replace: bool,
         mut opts: EtlOptionBuilder,
         has_query: bool,
+        explaining: bool,
     ) -> exn::Result<SinkSpec, SqlError> {
         opts.resolve_columns(schema)?;
         let partition_by = opts.bind_partitions(schema, has_query)?;
-        let target_path = self.resolve_ctas_path(&table_name, &mut opts, or_replace)?;
+        let target_path = self.resolve_ctas_path(&table_name, &mut opts, or_replace, explaining)?;
         opts.options.iceberg_catalog = self
             .provider
             .iceberg_catalog_for_create(&table_name, &target_path, &opts.format, or_replace)?
@@ -214,6 +222,7 @@ impl SqlBinder<'_> {
         table_name: &str,
         opts: &mut EtlOptionBuilder,
         replace: bool,
+        explaining: bool,
     ) -> exn::Result<String, SqlError> {
         if opts.write_mode == SinkWriteMode::ErrorIfExists
             && self.provider.catalog_table_exists(table_name)?
@@ -250,7 +259,7 @@ impl SqlBinder<'_> {
                 "Cannot create table '{table_name}' in read-only catalog '{alias}'"
             )));
         }
-        let path = self.provider.default_table_location(table_name).ok_or_else(|| {
+        let path = self.provider.new_table_location(table_name, !explaining)?.ok_or_else(|| {
                 exn::Exn::new(SqlError::invalid_sql(format!(
                     "CREATE TABLE '{table_name}' needs a storage target. Configure --catalog <dir>, specify LOCATION '<path>', or use CREATE TEMP TABLE"
                 )))
@@ -833,6 +842,7 @@ impl SqlBinder<'_> {
                     if_not_exists,
                     already_exists,
                     options,
+                    explaining,
                 );
             }
             (CreateSource::Query(query, _), declared) => (query, declared),
@@ -866,7 +876,14 @@ impl SqlBinder<'_> {
             spec.table_name = Some(table_name);
             spec
         } else {
-            self.resolve_create_table_sink(table_name, &input.schema(), or_replace, options, true)?
+            self.resolve_create_table_sink(
+                table_name,
+                &input.schema(),
+                or_replace,
+                options,
+                true,
+                explaining,
+            )?
         };
         let mut input = input;
         if !order_by.is_empty() {

@@ -834,7 +834,7 @@ impl ControlPlane {
         max_scan_bytes: Option<u64>,
         evicted_workers: &std::cell::Cell<usize>,
     ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
-        let tables = self.prepare_sample_load(&self.catalog.read_state(), spec)?;
+        let tables = self.prepare_sample_load(&self.catalog.read_state(), spec, true)?;
         // Admission treats the procedure as direct SQL. Lease warm workers for its sink plans
         // when a pool is configured and no workers were assigned to the outer statement.
         let lease = (self.cluster.pool.get().is_some()
@@ -1300,7 +1300,15 @@ impl ControlPlane {
                 let table_creds = target_rec
                     .map(|record| record.storage_credentials())
                     .unwrap_or_default();
-                let effective_creds = if !table_creds.is_empty() {
+                // A REST table is published by its catalog session, which only the sink has.
+                let rest = spec
+                    .options
+                    .iceberg_catalog
+                    .as_ref()
+                    .is_some_and(|catalog| {
+                        catalog.kind == goose_ir::plan::IcebergCatalogKind::Rest
+                    });
+                let effective_creds = if !table_creds.is_empty() && !rest {
                     table_creds
                 } else {
                     guard

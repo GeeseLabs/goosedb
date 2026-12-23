@@ -51,8 +51,13 @@ fn load_write_metadata(
         let Some((_, path)) = &target.base else {
             return Ok(None);
         };
-        return crate::iceberg::s3_cas_catalog::pinned_write_metadata(location, path, credentials)
-            .map(Some);
+        return crate::iceberg::s3_cas_catalog::pinned_write_metadata(
+            location,
+            path,
+            target.kind,
+            credentials,
+        )
+        .map(Some);
     }
     if !is_remote_uri(location) {
         let path = local_path_from_location(location)?;

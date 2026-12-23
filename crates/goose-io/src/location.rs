@@ -250,6 +250,12 @@ pub(crate) mod dataset {
                 {
                     exn::bail!(nested());
                 }
+                // A REST catalog assigns table locations. Its grants cover one table only, so
+                // the ancestors are neither readable nor this writer's to check.
+                if credentials.table_publisher().is_some() {
+                    child = parent;
+                    continue;
+                }
                 let metadata = crate::child_uri(parent, "metadata");
                 if scoped && credentials.for_location_now(&metadata).is_none() {
                     exn::bail!(IoError::invalid_sql(

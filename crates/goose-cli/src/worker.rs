@@ -37,6 +37,7 @@ use crate::config;
 use crate::config::ServerConfigFile;
 use crate::config::client::ClientSettings;
 use crate::error::CliError;
+use crate::platform::ShutdownSignal;
 use crate::platform::close_cache;
 use crate::platform::derive_memory_envelope;
 use crate::platform::open_cache;
@@ -46,7 +47,6 @@ use crate::platform::resolve_idle_exit;
 use crate::platform::resolve_scratch_dir;
 use crate::platform::resolve_size;
 use crate::platform::resolve_threads;
-use crate::platform::wait_for_shutdown_signal;
 
 pub struct ResolvedWorkerConfig {
     scratch_dir: Option<PathBuf>,
@@ -369,6 +369,10 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
         resolved.memory_limit_bytes,
         worker_pool_budget,
     );
+    // Install SIGTERM handler before printing the readiness banner so callers that
+    // signal immediately after observing stdout trigger graceful drain instead of
+    // hitting the default termination action.
+    let shutdown_signal = ShutdownSignal::install();
     crate::output::stdout_line(format_args!(
         "Goose worker '{wid}' started (version={}, rpc={rpc_addr}, cores={}, memory={}), joined {coord_url}",
         goose_control::BUILD_VERSION,
@@ -381,7 +385,7 @@ pub(crate) async fn run(mut args: WorkerArgs) -> exn::Result<(), CliError> {
     let mut last_active = tokio::time::Instant::now();
     let mut last_observed_state: Option<String> = None;
     tokio::select! {
-        _ = wait_for_shutdown_signal() => {
+        _ = shutdown_signal.wait() => {
             log::info!(
                 "Worker '{wid}' received shutdown signal; starting graceful drain (active_tasks={}, timeout={}s)",
                 worker.active_tasks(),
@@ -563,6 +567,7 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
         resolved.memory_limit_bytes,
         worker_pool_budget,
     );
+    let shutdown_signal = ShutdownSignal::install();
     crate::output::stdout_line(format_args!(
         "Goose worker '{wid}' started (version={}, transport=tunnel, rpc={}, cores={}, memory={}), joined {coord_url}",
         goose_control::BUILD_VERSION,
@@ -575,7 +580,7 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_active = tokio::time::Instant::now();
     tokio::select! {
-        _ = wait_for_shutdown_signal() => {
+        _ = shutdown_signal.wait() => {
             log::info!(
                 "Worker '{wid}' received shutdown signal; starting graceful drain (active_tasks={}, timeout={}s)",
                 worker.active_tasks(),

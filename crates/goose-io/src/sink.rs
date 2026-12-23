@@ -133,6 +133,8 @@ enum IcebergCatalogKindDef {
     Directory,
     #[serde(rename = "iceberg-s3", alias = "s3-cas", alias = "iceberg_s3")]
     S3Cas,
+    #[serde(rename = "iceberg-rest")]
+    Rest,
 }
 
 #[derive(Serialize, Deserialize)]

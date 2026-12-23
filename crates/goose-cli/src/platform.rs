@@ -21,27 +21,46 @@ use crate::config::ByteSize;
 use crate::config::DurationSecs;
 use crate::error::CliError;
 
-pub(crate) async fn wait_for_shutdown_signal() {
+pub(crate) struct ShutdownSignal {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::SignalKind;
-        use tokio::signal::unix::signal;
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    let _ = s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignal {
+    /// Register the process shutdown signal handler before announcing readiness.
+    pub(crate) fn install() -> Self {
+        #[cfg(unix)]
+        let sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        Self {
+            #[cfg(unix)]
+            sigterm,
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    pub(crate) async fn wait(mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = self.sigterm {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
+}
+
+pub(crate) async fn wait_for_shutdown_signal() {
+    ShutdownSignal::install().wait().await;
 }
 
 /// Keep running when the shell exits or an operator signals every `goose` process to reload:

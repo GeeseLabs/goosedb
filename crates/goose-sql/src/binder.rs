@@ -289,6 +289,17 @@ pub trait SchemaProvider {
         None
     }
 
+    /// Location of a table that `CREATE TABLE` is about to add. A catalog that assigns
+    /// locations itself is asked for one, and may first add the namespace of the table if
+    /// `create_namespace` is set.
+    fn new_table_location(
+        &self,
+        name: &str,
+        _create_namespace: bool,
+    ) -> exn::Result<Option<String>, SqlError> {
+        Ok(self.default_table_location(name))
+    }
+
     fn read_only_catalog_for_table(&self, _name: &str) -> Option<String> {
         None
     }

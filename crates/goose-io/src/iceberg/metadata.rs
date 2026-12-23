@@ -585,7 +585,7 @@ impl IcebergTableMetadata {
         Self::parse_and_validate(raw, key)
     }
 
-    fn parse_and_validate(raw: &str, label: &str) -> exn::Result<Self, IoError> {
+    pub(super) fn parse_and_validate(raw: &str, label: &str) -> exn::Result<Self, IoError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "kebab-case")]
         struct MetadataHeader {

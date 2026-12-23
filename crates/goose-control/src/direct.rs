@@ -102,8 +102,8 @@ impl ControlPlane {
         }
         validate_optimize_record(&table.record)?;
         let format = match table.record.kind {
-            TableKind::Goose | TableKind::Iceberg
-                if table.record.kind == TableKind::Goose || table.record.namespace.is_some() =>
+            TableKind::Goose | TableKind::Iceberg | TableKind::IcebergRest
+                if table.record.kind != TableKind::Iceberg || table.record.namespace.is_some() =>
             {
                 let target = snapshot
                     .catalog
@@ -127,7 +127,7 @@ impl ControlPlane {
                 .storage_credentials()
                 .with_location_policy(snapshot.catalog.location_policy()),
             location: table.record.location,
-            s3_cas_catalog: None,
+            catalog: None,
         };
         snapshot.run_optimize(&target, options, None)
     }
@@ -348,9 +348,8 @@ fn validate_optimize_record(record: &TableRecord) -> exn::Result<(), ControlErro
         exn::bail!(ControlError::invalid_sql("Cannot optimize a sample table"));
     }
     if record.kind == TableKind::IcebergRest {
-        exn::bail!(ControlError::invalid_sql(
-            "Maintenance for REST catalog tables requires a catalog commit"
-        ));
+        // The record names the metadata file the catalog reported, not a pinned registration.
+        return Ok(());
     }
     if record.pinned_snapshot_id().is_some()
         || (record.namespace.is_none() && record.location.trim_end_matches('/').ends_with(".json"))

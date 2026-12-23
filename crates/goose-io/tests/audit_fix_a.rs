@@ -424,7 +424,7 @@ async fn compaction_cleanup_preserves_only_uncertain_uploads() {
             force_rewrite_all: true,
             ..Default::default()
         };
-        let plan = plan_data_compaction_s3_cas(location, &target, &config, &credentials).unwrap();
+        let plan = plan_data_compaction_catalog(location, &target, &config, &credentials).unwrap();
         let group = &plan.groups[0];
         for uncertain in [false, true] {
             let run = goose_io::new_run_id();
@@ -460,8 +460,9 @@ async fn compaction_cleanup_preserves_only_uncertain_uploads() {
                 // Loading a missing table fails before the manifest guard adopts the files.
                 attempt.name = "missing".into();
             }
-            let error = commit_data_compaction_s3_cas(&plan, &attempt, vec![outcome], &credentials)
-                .unwrap_err();
+            let error =
+                commit_data_compaction_catalog(&plan, &attempt, vec![outcome], &credentials)
+                    .unwrap_err();
             if uncertain {
                 assert!(store.put_errors.lock().is_empty(), "{error}");
                 assert_ne!(error.code, ErrorCode::CasConflict);

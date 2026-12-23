@@ -158,13 +158,16 @@ impl SessionContext {
         goose_io::iceberg::ownership::check_table_write(name, &properties, &self.write_origin)
     }
 
+    /// Checks that a catalog table is not a view and may be changed by this session. With
+    /// `drop_table`, whose value requests a purge, also drops a REST table and returns its
+    /// location.
     pub(in crate::context) fn catalog_mutation(
         &self,
         name: &str,
         m: &MountSpec,
         ns: Option<&str>,
         leaf: &str,
-        drop_table: bool,
+        drop_table: Option<bool>,
     ) -> exn::Result<Option<String>, IoError> {
         let id = directory_table_id(ns, leaf);
         let Some(store) = self.view_store(m)? else {
@@ -176,26 +179,17 @@ impl SessionContext {
             )));
         }
         match store {
-            Store::Rest(c) => {
-                let response = match goose_io::run_io(async move {
-                    c.load_table(&id.namespace.join("\x1f"), &id.name).await
-                }) {
-                    Ok(response) => response,
-                    Err(e) if e.code == ErrorCode::TableNotFound => return Ok(None),
-                    Err(e) => return Err(e),
+            Store::Rest(client) => {
+                let rest = RestTable::new(*client, id.namespace, id.name);
+                let Some(loaded) = rest.load()? else {
+                    return Ok(None);
                 };
-                self.check_owner(
-                    name,
-                    response
-                        .metadata
-                        .as_ref()
-                        .and_then(|md| md.pointer("/properties/goose.managed_by"))
-                        .and_then(|o| o.as_str()),
-                )?;
-                if drop_table {
-                    exn::bail!(IoError::invalid_sql(
-                        "REST catalog does not support DROP TABLE"
-                    ));
+                let owner = loaded.metadata.properties.get(MANAGED_BY);
+                self.check_owner(name, owner.map(String::as_str))?;
+                if let Some(purge) = drop_table
+                    && rest.drop_table(purge)?
+                {
+                    return Ok(Some(loaded.metadata.location));
                 }
             }
             Store::Cas(_) => {}

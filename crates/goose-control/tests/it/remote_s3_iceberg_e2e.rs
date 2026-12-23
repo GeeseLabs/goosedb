@@ -738,7 +738,8 @@ read_only=false"#
     })
     .await
     .unwrap();
-    assert_eq!(insert_err.code, ErrorCode::InvalidSql);
+    // This catalog omits the table metadata that a commit has to build on.
+    assert_eq!(insert_err.code, ErrorCode::DataCorruption);
     assert_eq!(compact_err.code, ErrorCode::InvalidSql);
     assert!(
         !std::path::Path::new("s3:").exists(),
