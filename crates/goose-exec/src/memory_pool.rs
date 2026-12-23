@@ -21,6 +21,7 @@
 //! releases all reserved bytes deterministically — even on error or panic unwind.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -159,6 +160,7 @@ pub struct MemoryPool {
     reserved_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
     rss_check_bytes: AtomicUsize,
+    rss_pressure_active: AtomicBool,
     released_bytes: AtomicUsize,
     release_epoch: AtomicU64,
     last_rss_sample_ns: AtomicU64,
@@ -197,6 +199,7 @@ impl MemoryPool {
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
             rss_check_bytes: AtomicUsize::new(0),
+            rss_pressure_active: AtomicBool::new(false),
             released_bytes: AtomicUsize::new(0),
             release_epoch: AtomicU64::new(0),
             last_rss_sample_ns: AtomicU64::new(UNSET_NS),
@@ -259,6 +262,7 @@ impl MemoryPool {
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
             rss_check_bytes: AtomicUsize::new(0),
+            rss_pressure_active: AtomicBool::new(false),
             released_bytes: AtomicUsize::new(0),
             release_epoch: AtomicU64::new(0),
             last_rss_sample_ns: AtomicU64::new(UNSET_NS),
@@ -386,9 +390,13 @@ impl MemoryPool {
         let last_ns = self.last_rss_sample_ns.load(Ordering::Acquire);
         let cached_rss = self.last_rss_bytes.load(Ordering::Acquire);
         let sampled_epoch = self.last_rss_release_epoch.load(Ordering::Acquire);
-        let sample_interval_ns = if last_ns == UNSET_NS || sampled_epoch != release_epoch {
+        let cached_breaches = cached_rss.saturating_add(bytes) > redline;
+        // Releasing memory cannot increase RSS; only bypass the sample cache when the cached
+        // reading would otherwise reject and a post-sample release may have reclaimed space.
+        let release_invalidated = cached_breaches && release_epoch > sampled_epoch;
+        let sample_interval_ns = if last_ns == UNSET_NS || release_invalidated {
             0
-        } else if cached_rss.saturating_add(bytes) <= redline {
+        } else if !cached_breaches {
             if cached_rss < redline / 4 * 3 {
                 RSS_HEALTHY_SAMPLE_INTERVAL_NS
             } else {
@@ -399,7 +407,7 @@ impl MemoryPool {
         };
 
         let mut rss = if last_ns != UNSET_NS
-            && sampled_epoch == release_epoch
+            && !release_invalidated
             && now_ns.saturating_sub(last_ns) < sample_interval_ns
         {
             cached_rss
@@ -413,7 +421,7 @@ impl MemoryPool {
             };
             self.last_rss_bytes.store(measured, Ordering::Release);
             self.last_rss_release_epoch
-                .store(release_epoch, Ordering::Release);
+                .fetch_max(release_epoch, Ordering::AcqRel);
             measured
         } else if last_ns != UNSET_NS {
             self.last_rss_bytes.load(Ordering::Acquire)
@@ -423,21 +431,27 @@ impl MemoryPool {
             };
             self.last_rss_bytes.store(measured, Ordering::Release);
             self.last_rss_release_epoch
-                .store(release_epoch, Ordering::Release);
+                .fetch_max(release_epoch, Ordering::AcqRel);
             measured
         };
 
         if rss.saturating_add(bytes) <= redline {
+            if rss < redline / 4 * 3 && self.rss_pressure_active.load(Ordering::Relaxed) {
+                self.rss_pressure_active.store(false, Ordering::Release);
+            }
             return Ok(());
+        }
+        if !self.rss_pressure_active.load(Ordering::Relaxed) {
+            self.rss_pressure_active.store(true, Ordering::Release);
         }
         let mut purged =
             ctx.purge_allocator_dirty_pages_with_cooldown(now_ns, RSS_PURGE_COOLDOWN_NS);
         if purged {
             self.last_purge_release_epoch
-                .store(release_epoch, Ordering::Release);
+                .fetch_max(release_epoch, Ordering::AcqRel);
         } else {
             let last_purge_epoch = self.last_purge_release_epoch.load(Ordering::Acquire);
-            if release_epoch != last_purge_epoch {
+            if release_epoch > last_purge_epoch {
                 let last_rel_ns = self.last_release_purge_ns.load(Ordering::Acquire);
                 let debounce_ok = last_rel_ns == UNSET_NS
                     || now_ns.saturating_sub(last_rel_ns) >= RSS_RELEASE_PURGE_DEBOUNCE_NS;
@@ -447,11 +461,18 @@ impl MemoryPool {
                         .compare_exchange(last_rel_ns, now_ns, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                 {
-                    // Record epoch before purging so concurrent releases during purge are not
-                    // swallowed.
-                    self.last_purge_release_epoch
-                        .store(release_epoch, Ordering::Release);
                     purged = ctx.purge_allocator_dirty_pages_with_cooldown(now_ns, 0);
+                    if purged {
+                        self.last_purge_release_epoch
+                            .fetch_max(release_epoch, Ordering::AcqRel);
+                    } else {
+                        let _ = self.last_release_purge_ns.compare_exchange(
+                            now_ns,
+                            last_rel_ns,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
+                    }
                 }
             }
         }
@@ -460,9 +481,12 @@ impl MemoryPool {
             self.last_rss_sample_ns
                 .store(ctx.monotonic_ns(), Ordering::Release);
             self.last_rss_release_epoch
-                .store(release_epoch, Ordering::Release);
+                .fetch_max(release_epoch, Ordering::AcqRel);
             rss = after_purge;
             if rss.saturating_add(bytes) <= redline {
+                if rss < redline / 4 * 3 && self.rss_pressure_active.load(Ordering::Relaxed) {
+                    self.rss_pressure_active.store(false, Ordering::Release);
+                }
                 return Ok(());
             }
         }
@@ -527,7 +551,10 @@ impl MemoryPool {
         if let Some(container) = &self.container {
             container.release(bytes);
         }
-        if self.parent.is_none() {
+        if self.parent.is_none()
+            && self.is_bounded()
+            && self.rss_pressure_active.load(Ordering::Relaxed)
+        {
             let prev_released = self.released_bytes.fetch_add(bytes, Ordering::Relaxed);
             if bytes >= RSS_RELEASE_EPOCH_BYTES
                 || prev_released / RSS_RELEASE_EPOCH_BYTES
