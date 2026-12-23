@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod approx_quantile;
 mod count_distinct;
 mod exec;
 mod filtered;

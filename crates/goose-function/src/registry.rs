@@ -1205,6 +1205,7 @@ impl FuncRegistry {
             (AggFunc::JsonObjectAgg, "JSON_OBJECT_AGG", true),
             (AggFunc::ApproxCountDistinct, "APPROX_COUNT_DISTINCT", false),
             (AggFunc::ApproxPercentile, "APPROX_PERCENTILE", true),
+            (AggFunc::ApproxQuantile, "APPROX_QUANTILE", true),
             (AggFunc::ApproxQuantiles, "APPROX_QUANTILES", true),
             (AggFunc::BitAndAgg, "BIT_AND_AGG", true),
             (AggFunc::BitOrAgg, "BIT_OR_AGG", true),

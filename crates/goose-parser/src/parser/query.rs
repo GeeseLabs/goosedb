@@ -326,6 +326,14 @@ pub(super) fn item(i: Grammar<'_>) -> Parsed<'_, SelectItem> {
             o.span = Some(span);
             SelectItem::QualifiedWildcard(n, o)
         });
+    let pattern = token_if(|t| t.kind == Kind::String, "Expected column name pattern");
+    let columns = spanned(rule! {"COLUMNS" ~ "(" ~ #pattern ~ ")" ~ #wildcard_options}).map(
+        |((_, _, pattern, _, mut o), span)| {
+            o.span = Some(span);
+            o.columns_pattern = Some(pattern.value());
+            SelectItem::Wildcard(o)
+        },
+    );
     let quoted = || {
         token_if(
             |t| t.kind == Kind::String && t.text.starts_with('\''),
@@ -342,7 +350,7 @@ pub(super) fn item(i: Grammar<'_>) -> Parsed<'_, SelectItem> {
         Some(alias) => SelectItem::ExprWithAlias { expr, alias },
         None => SelectItem::UnnamedExpr(expr),
     });
-    rule! {#star | #qualified | #term}.parse(i)
+    rule! {#star | #qualified | #columns | #term}.parse(i)
 }
 
 fn wildcard_options(i: Grammar<'_>) -> Parsed<'_, WildcardAdditionalOptions> {
@@ -377,6 +385,7 @@ fn wildcard_options(i: Grammar<'_>) -> Parsed<'_, WildcardAdditionalOptions> {
             |(opt_ilike, opt_exclude, opt_except, opt_replace, opt_rename)| {
                 WildcardAdditionalOptions {
                     span: None,
+                    columns_pattern: None,
                     opt_ilike,
                     opt_exclude,
                     opt_except,

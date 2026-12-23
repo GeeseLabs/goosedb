@@ -112,8 +112,9 @@ clap = { version = "4", features = ["derive"] }
 crc32fast = "1.5"
 crossbeam-deque = "0.8"
 crossterm = "0.29"
-datasketches = { version = "0.7.0", default-features = false, features = [
+datasketches = { version = "0.7.1", default-features = false, features = [
   "hll",
+  "uddsketch",
 ] }
 divan = { version = "0.1.21", default-features = false, features = ["help"] }
 exn = "0.4.0-rc.1"

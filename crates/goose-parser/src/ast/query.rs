@@ -121,6 +121,8 @@ pub enum SelectItem {
 #[derive(Clone, Debug, Default)]
 pub struct WildcardAdditionalOptions {
     pub span: Option<crate::SourceSpan>,
+    /// Regular expression from `COLUMNS('pattern')`, which selects matching column names.
+    pub columns_pattern: Option<String>,
     pub opt_ilike: Option<IlikeSelectItem>,
     pub opt_exclude: Option<ExcludeSelectItem>,
     pub opt_except: Option<ExceptSelectItem>,
@@ -129,7 +131,8 @@ pub struct WildcardAdditionalOptions {
 }
 impl PartialEq for WildcardAdditionalOptions {
     fn eq(&self, rhs: &Self) -> bool {
-        self.opt_ilike == rhs.opt_ilike
+        self.columns_pattern == rhs.columns_pattern
+            && self.opt_ilike == rhs.opt_ilike
             && self.opt_exclude == rhs.opt_exclude
             && self.opt_except == rhs.opt_except
             && self.opt_replace == rhs.opt_replace

@@ -1091,6 +1091,26 @@ fn wildcard_modifiers_named_windows_and_qualify() {
         ),
         ("SELECT * + 1 FROM t", "end of statement"),
         (
+            "SELECT COLUMNS('a')",
+            "SELECT COLUMNS requires a FROM clause",
+        ),
+        ("SELECT COLUMNS('[') FROM t", "Invalid regular expression"),
+        (
+            "SELECT COLUMNS('zz') FROM t",
+            "No columns matched COLUMNS('zz')",
+        ),
+        ("SELECT COLUMNS('a') + 1 FROM t", "end of statement"),
+        ("SELECT COLUMNS('a') AS x FROM t", "end of statement"),
+        (
+            "SELECT COLUMNS('a') EXCLUDE (b) FROM t",
+            "Unknown wildcard column 'b'",
+        ),
+        ("SELECT sum(COLUMNS('a')) FROM t", "whole SELECT item"),
+        (
+            "SELECT a FROM t WHERE COLUMNS('a') = 1",
+            "whole SELECT item",
+        ),
+        (
             "SELECT a, row_number() OVER w FROM t WINDOW w AS (ORDER BY a), w AS (ORDER BY b)",
             "Duplicate window 'w'",
         ),

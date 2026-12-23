@@ -166,7 +166,7 @@ impl AggSpec {
             AggFunc::ApproxCountDistinct => {
                 vec![Field::new(self.name.clone(), DataType::Variant, true)]
             }
-            AggFunc::ApproxPercentile | AggFunc::ApproxQuantiles => {
+            AggFunc::ApproxPercentile | AggFunc::ApproxQuantile | AggFunc::ApproxQuantiles => {
                 vec![Field::new(self.name.clone(), DataType::Binary, false)]
             }
             AggFunc::Count => vec![Field::new(self.name.clone(), DataType::Int64, false)],

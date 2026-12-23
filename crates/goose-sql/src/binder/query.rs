@@ -676,7 +676,15 @@ fn validate_select_shape(select: &Select) -> exn::Result<SelectDistinct<'_>, Sql
             _ => None,
         })
     {
-        exn::bail!(SqlError::invalid_sql("SELECT * requires a FROM clause").with_span(opts.span));
+        let item = if opts.columns_pattern.is_some() {
+            "COLUMNS"
+        } else {
+            "*"
+        };
+        exn::bail!(
+            SqlError::invalid_sql(format!("SELECT {item} requires a FROM clause"))
+                .with_span(opts.span)
+        );
     }
     Ok(distinct)
 }
