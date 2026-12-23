@@ -117,6 +117,7 @@ pub use glob_hive::contains_glob;
 pub use glob_hive::expand_locations_with_roots;
 pub use glob_hive::is_supported_data_extension;
 pub use glob_hive::is_text_data_extension;
+pub use global::build_http_client;
 pub use goose_db::GooseColumnWriteOptions;
 pub use goose_db::GooseFile;
 pub use goose_db::GooseFileWriter;

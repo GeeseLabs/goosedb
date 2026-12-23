@@ -465,16 +465,17 @@ impl Utf8AggTable {
         input_buffers: &[StringBuffer],
         hash: u64,
     ) -> u32 {
-        self.find_or_insert_view_with_base(input, input_buffers, None, hash)
+        self.find_or_insert_view_with_base_paged(input, input_buffers, None, hash, 1024 * 1024)
     }
 
     #[inline]
-    pub(in super::super) fn find_or_insert_view_with_base(
+    pub(in super::super) fn find_or_insert_view_with_base_paged(
         &mut self,
         input: StringView,
         input_buffers: &[StringBuffer],
         adopted_base: Option<u32>,
         hash: u64,
+        page_bytes: usize,
     ) -> u32 {
         self.find_or_insert_by(
             hash,
@@ -483,8 +484,13 @@ impl Utf8AggTable {
                     && eq_stored_str_view(tbl.keys.views[e], &tbl.keys.arena, input, input_buffers)
             },
             |keys| {
-                let stored =
-                    store_str_view_with_base(input, input_buffers, adopted_base, &mut keys.arena);
+                let stored = store_str_view_with_base_paged(
+                    input,
+                    input_buffers,
+                    adopted_base,
+                    &mut keys.arena,
+                    page_bytes,
+                );
                 keys.views.push(stored);
             },
         )
@@ -506,12 +512,17 @@ impl Utf8AggTable {
         out: &mut Vec<u32>,
     ) {
         #[inline(always)]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "Monomorphized probe loop avoids per-row branch overhead"
+        )]
         fn probe(
             table: &mut Utf8AggTable,
             buffers: &[StringBuffer],
             nulls: Option<&Bitmap>,
             hashes: &[u64],
             base: Option<u32>,
+            page_bytes: usize,
             rows: impl ExactSizeIterator<Item = (usize, StringView)>,
             out: &mut Vec<u32>,
         ) {
@@ -520,13 +531,17 @@ impl Utf8AggTable {
             match nulls {
                 None => {
                     for (r, v) in rows {
-                        out.push(table.find_or_insert_view_with_base(v, buffers, base, hashes[r]));
+                        out.push(table.find_or_insert_view_with_base_paged(
+                            v, buffers, base, hashes[r], page_bytes,
+                        ));
                     }
                 }
                 Some(bm) => {
                     for (r, v) in rows {
                         out.push(if bm.is_set(r) {
-                            table.find_or_insert_view_with_base(v, buffers, base, hashes[r])
+                            table.find_or_insert_view_with_base_paged(
+                                v, buffers, base, hashes[r], page_bytes,
+                            )
                         } else {
                             table.find_or_insert_null()
                         });
@@ -545,6 +560,14 @@ impl Utf8AggTable {
         let views = views.as_slice();
         let nulls = nulls.as_ref().filter(|_| check_nulls);
         let base = self.keys.arena.prepare_shared_input(buffers, headroom);
+        // Under a bounded memory pool, cap per-table string arena pages to 64 KiB
+        // (matching `RowTupleStore::VAR_PAGE_BYTES`) so partitioned Utf8 tables do
+        // not pre-reserve dozens of MiB of slack 1 MiB tail pages across drivers.
+        let page_bytes = if headroom == usize::MAX {
+            1024 * 1024
+        } else {
+            64 * 1024
+        };
         match selected {
             None => probe(
                 self,
@@ -552,6 +575,7 @@ impl Utf8AggTable {
                 nulls,
                 hashes,
                 base,
+                page_bytes,
                 views.iter().copied().enumerate(),
                 out,
             ),
@@ -561,6 +585,7 @@ impl Utf8AggTable {
                 nulls,
                 hashes,
                 base,
+                page_bytes,
                 rows.iter().map(|&r| (r, views[r])),
                 out,
             ),

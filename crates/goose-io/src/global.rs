@@ -394,18 +394,37 @@ impl IoGlobalContext {
             (HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback, false) => &self.confined_object_http,
         };
         pool.get_or_init(|| {
-            let builder = policy.configure_client(Client::builder());
-            let builder = if follow_redirects {
+            build_http_client(|| {
+                let builder = policy.configure_client(Client::builder());
+                let builder = if follow_redirects {
+                    builder
+                } else {
+                    builder.redirect(reqwest::redirect::Policy::none())
+                };
                 builder
-            } else {
-                builder.redirect(reqwest::redirect::Policy::none())
-            };
-            builder
-                .connect_timeout(Duration::from_secs(10))
-                .user_agent(concat!("goose-io/", env!("CARGO_PKG_VERSION")))
-                .build()
-                .expect("Failed to initialize shared HTTP client")
+                    .connect_timeout(Duration::from_secs(10))
+                    .user_agent(concat!("goose-io/", env!("CARGO_PKG_VERSION")))
+            })
+            .expect("Failed to initialize shared HTTP client")
         })
         .clone()
+    }
+}
+
+/// Builds a `reqwest::Client` using system CA certificates, falling back to an empty
+/// trust store when the host/container has no installed CA bundle.
+///
+/// This prevents client initialization from failing or panicking on plain `http://` / `ws://`
+/// workloads inside minimal container images without `ca-certificates`, while keeping
+/// `https://` / `wss://` strictly fail-closed (untrusted certificates are still rejected).
+pub fn build_http_client(
+    configure: impl Fn() -> reqwest::ClientBuilder,
+) -> Result<Client, reqwest::Error> {
+    match configure().build() {
+        Ok(client) => Ok(client),
+        Err(primary_err) => configure()
+            .tls_certs_only(std::iter::empty())
+            .build()
+            .map_err(|_| primary_err),
     }
 }

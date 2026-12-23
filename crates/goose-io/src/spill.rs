@@ -300,10 +300,20 @@ impl DiskSpillRuntime {
             }
         })?;
         let mut budget = goose_vector::ContainerMemory::current();
-        // Each open radix partition has a writer. In containers keep just a small
-        // sequential buffer per partition and return larger frame buffers after use.
-        let (buffer_capacity, max_queued_bytes) = if budget.is_some() {
-            (64 << 10, 0)
+        // Use compact 16 KiB synchronous per-partition buffers when constrained by a
+        // container cgroup or a small (<= 8 GiB) memory envelope so dozens of open radix
+        // writers do not exhaust the 8 MiB spill workspace reserve. Large non-cgroup hosts
+        // keep the full 128 KiB asynchronous spill pipeline charged to the normal budget,
+        // stepping down to a compact 16 KiB synchronous writer only if saturated.
+        const COMPACT_SPILL_BUDGET_LIMIT_BYTES: usize = 8 << 30;
+        let compact_container_spill = budget.as_ref().is_some_and(|b| {
+            goose_ir::GlobalContext::current()
+                .cgroup_memory_limit_bytes()
+                .is_some()
+                || b.limit() <= COMPACT_SPILL_BUDGET_LIMIT_BYTES
+        });
+        let (mut buffer_capacity, mut max_queued_bytes) = if compact_container_spill {
+            (16 << 10, 0)
         } else if tag == "exchange" || tag.starts_with("inbox_") {
             (
                 EXCHANGE_SPILL_BUF_WRITER_BYTES,
@@ -312,8 +322,25 @@ impl DiskSpillRuntime {
         } else {
             (SPILL_BUF_WRITER_BYTES, SPILL_ASYNC_QUEUE_BYTES)
         };
-        let mut buffers = IoMemoryCharge::spill_workspace(budget.clone());
-        buffers.grow_to(buffer_capacity, "Spill writer buffers")?;
+        let buffers = if !compact_container_spill && budget.is_some() {
+            let mut normal = IoMemoryCharge::new(budget.clone());
+            if normal
+                .grow_to(buffer_capacity, "Spill writer buffers")
+                .is_ok()
+            {
+                normal
+            } else {
+                buffer_capacity = 16 << 10;
+                max_queued_bytes = 0;
+                let mut compact = IoMemoryCharge::spill_workspace(budget.clone());
+                compact.grow_to(buffer_capacity, "Spill writer buffers")?;
+                compact
+            }
+        } else {
+            let mut compact = IoMemoryCharge::spill_workspace(budget.clone());
+            compact.grow_to(buffer_capacity, "Spill writer buffers")?;
+            compact
+        };
         if budget.is_some()
             && !crate::memory::memory_backed(&file)
                 .map_err(|error| crate::local_access_error(&path, error))?

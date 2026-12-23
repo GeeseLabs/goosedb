@@ -3214,3 +3214,105 @@ fn distributed_sort_releases_runs_for_shuffle_decode() {
     );
     assert_ordered_csv(&target, 32 * 1024, &payload);
 }
+
+#[test]
+fn tight_budget_wide_count_distinct_spills_stacked_hash_aggs() {
+    use goose_dataframe::Database;
+    use goose_dataframe::SessionContext;
+
+    let dir = crate::common::TestDir::new("wide_count_distinct_spill");
+    let config = ExecutionConfig::default()
+        .with_num_drivers(4)
+        .with_morsel_size(2048)
+        .with_batch_size(1024)
+        .with_memory_limit_bytes(Some(4 * 1024 * 1024));
+    let db = Database::from_context(SessionContext::with_config(config).with_spill_dir(dir.path()));
+
+    let parquet_path = dir.path().join("wide_keys.parquet");
+    let copy_sql = format!(
+        "COPY (
+            SELECT
+                concat('grp_', cast(100000 + (i % 12000) as varchar), '_', repeat('k', 180)) AS grp_key,
+                concat('dv_', cast(100000 + (i % 9000) as varchar), '_', repeat('d', 40)) AS distinct_val,
+                (i % 100) + 1 AS amt
+            FROM generate_series(1, 24000) AS t(i)
+        ) TO '{}' (FORMAT PARQUET)",
+        parquet_path.display()
+    );
+    db.query(&copy_sql, &[])
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+
+    let sql = format!(
+        "SELECT
+            COUNT(*) AS num_groups,
+            SUM(cnt) AS total_rows,
+            SUM(sum_amt) AS total_amt,
+            SUM(d_vals) AS sum_distinct
+        FROM (
+            SELECT
+                grp_key,
+                COUNT(*) AS cnt,
+                SUM(amt) AS sum_amt,
+                COUNT(DISTINCT distinct_val) AS d_vals
+            FROM read_parquet('{}')
+            GROUP BY grp_key
+        ) sub",
+        parquet_path.display()
+    );
+
+    // Confirm the optimizer plans the stacked ExpandExec -> HashAgg -> HashAgg topology.
+    let (explain_batches, _) = db
+        .query(&format!("EXPLAIN {sql}"), &[])
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let explain: String = explain_batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(|r| b.get_row(r)[0].to_string()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        explain.contains("ExpandExec"),
+        "expected ExpandExec in:\n{explain}"
+    );
+    assert!(
+        explain.matches("HashAggExec").count() >= 2,
+        "expected stacked HashAggExec in:\n{explain}"
+    );
+
+    let (batches, profile) = db.query(&sql, &[]).unwrap().collect_with_profile().unwrap();
+    assert!(
+        profile.spilled_bytes > 0,
+        "expected tight 4 MiB pool to force spill on wide stacked COUNT(DISTINCT)"
+    );
+    let rows: Vec<_> = batches
+        .iter()
+        .flat_map(|b| {
+            let dense = b.compact();
+            (0..dense.num_rows)
+                .map(|r| {
+                    dense
+                        .columns
+                        .iter()
+                        .map(|c| c.get_scalar(r))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(rows.len(), 1);
+    // 24,000 rows over 12,000 grp_keys (2 rows/group); lcm(12000, 9000) = 36000 > 24000,
+    // so every row has a distinct (grp_key, distinct_val) pair -> sum_distinct = 24,000.
+    // SUM((i % 100) + 1) for i in 1..=24000 = 240 * (100 * 101 / 2) = 1,212,000.
+    assert_eq!(
+        rows[0],
+        vec![
+            ScalarValue::Int64(12_000),
+            ScalarValue::Int64(24_000),
+            ScalarValue::Int64(1_212_000),
+            ScalarValue::Int64(24_000),
+        ]
+    );
+}
