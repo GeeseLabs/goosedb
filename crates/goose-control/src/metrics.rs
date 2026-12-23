@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use serde_json::Value;
 
@@ -294,6 +297,11 @@ impl ControlPlane {
             metric_header(&mut out, name, "counter", help);
             let _ = writeln!(out, "{name} {value}");
         }
+        let phases = PlanningTotals::current();
+        for phase in PlanningPhase::ALL {
+            let (name, help) = phase.family();
+            metric(&mut out, name, "counter", help, phases.seconds(phase));
+        }
         metric(
             &mut out,
             "goose_result_cache_bytes",
@@ -475,6 +483,112 @@ impl TenantUtilization {
             || self.leased_slots > 0
             || self.active_cpu_tasks > 0
             || self.active_io_permits > 0
+    }
+}
+
+/// Steps between accepting a statement and starting its execution. They run one after another on
+/// the statement's thread within `QueryTiming::planning_ns`, which also covers locks, routing
+/// and local admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanningPhase {
+    /// Elapsed time spent checking and reopening the tables a statement reads.
+    SourceRefresh,
+    /// Elapsed time until the pool grants workers or settles on local execution.
+    WorkerLease,
+    /// CPU time of the statement's thread in binding, optimization and physical planning. Hosts
+    /// without a thread CPU clock report elapsed time.
+    PlannerCpu,
+}
+
+impl PlanningPhase {
+    pub const ALL: [Self; 3] = [Self::SourceRefresh, Self::WorkerLease, Self::PlannerCpu];
+
+    pub(crate) fn profile_key(self) -> &'static str {
+        match self {
+            Self::SourceRefresh => "source_refresh_ns",
+            Self::WorkerLease => "worker_lease_ns",
+            Self::PlannerCpu => "planner_cpu_ns",
+        }
+    }
+
+    fn family(self) -> (&'static str, &'static str) {
+        match self {
+            Self::SourceRefresh => (
+                "goose_query_source_refresh_seconds_total",
+                "Elapsed seconds spent refreshing the tables read by queries.",
+            ),
+            Self::WorkerLease => (
+                "goose_query_worker_lease_seconds_total",
+                "Elapsed seconds queries waited for worker leases.",
+            ),
+            Self::PlannerCpu => (
+                "goose_query_planner_cpu_seconds_total",
+                "CPU seconds spent binding, optimizing and planning queries.",
+            ),
+        }
+    }
+
+    fn now_ns(self) -> u64 {
+        let host = goose_ir::GlobalContext::current();
+        match self {
+            Self::PlannerCpu => host.thread_cpu_time_ns(),
+            Self::SourceRefresh | Self::WorkerLease => None,
+        }
+        .unwrap_or_else(|| host.monotonic_ns())
+    }
+}
+
+/// Time one statement spent in each [`PlanningPhase`], summed over its attempts.
+#[derive(Default)]
+pub(crate) struct PlanningPhases([Cell<u64>; PlanningPhase::ALL.len()]);
+
+impl PlanningPhases {
+    /// Charges the time until the guard drops to `phase`, on failure too.
+    #[must_use]
+    pub(crate) fn enter(&self, phase: PlanningPhase) -> PhaseTimer<'_> {
+        PhaseTimer {
+            total: &self.0[phase as usize],
+            phase,
+            started: phase.now_ns(),
+        }
+    }
+
+    pub(crate) fn total_ns(&self, phase: PlanningPhase) -> u64 {
+        self.0[phase as usize].get()
+    }
+
+    /// Adds the statement to the totals of this host.
+    pub(crate) fn publish(&self) {
+        let totals = PlanningTotals::current();
+        for (total, phase) in totals.0.iter().zip(&self.0) {
+            total.fetch_add(phase.get(), Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) struct PhaseTimer<'a> {
+    total: &'a Cell<u64>,
+    phase: PlanningPhase,
+    started: u64,
+}
+
+impl Drop for PhaseTimer<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.phase.now_ns().saturating_sub(self.started);
+        self.total.set(self.total.get().saturating_add(elapsed));
+    }
+}
+
+#[derive(Default)]
+struct PlanningTotals([AtomicU64; PlanningPhase::ALL.len()]);
+
+impl PlanningTotals {
+    fn current() -> std::sync::Arc<Self> {
+        goose_ir::GlobalContext::current().extension_or_init(|_| Self::default())
+    }
+
+    fn seconds(&self, phase: PlanningPhase) -> f64 {
+        self.0[phase as usize].load(Ordering::Relaxed) as f64 / 1e9
     }
 }
 

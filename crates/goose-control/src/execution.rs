@@ -19,6 +19,8 @@ use goose_ir::display::ExplainNode;
 use goose_sql::ExplainOptions;
 
 use super::*;
+use crate::metrics::PlanningPhase;
+use crate::metrics::PlanningPhases;
 use crate::planning::AdmissionPlan;
 use crate::planning::PlanCapture;
 use crate::planning::PreparedSql;
@@ -249,6 +251,7 @@ impl ControlPlane {
         let _trace_span = Span::root("control_plane.execute_sql", SpanContext::random())
             .with_property(|| ("query_id", query_id.to_string()));
         let _active_guard = self.cluster.begin_query();
+        let phases = PlanningPhases::default();
 
         let mut chosen_route = RoutingMode::LocalScaleUp;
         let read_only = goose_sql::validate_read_only_sql(sql).is_ok();
@@ -293,6 +296,7 @@ impl ControlPlane {
                 )
             };
             let guards = lock_catalog();
+            let planner = phases.enter(PlanningPhase::PlannerCpu);
             self.sync_adhoc_epoch()?;
             let (reused_admission, candidate) = {
                 let live = self.catalog.read_state();
@@ -319,6 +323,7 @@ impl ControlPlane {
                     (lock_catalog(), prepared)
                 }
             };
+            drop(planner);
             let effective_cache_hint = if reused_admission { cache_hint } else { None };
             if let PreparedStatement::Plan(plan) = &prepared
                 && let Some(snapshot) = &plan.discovery_snapshot
@@ -342,6 +347,7 @@ impl ControlPlane {
                 stage_create,
                 max_scan_bytes,
                 &evicted_workers,
+                &phases,
                 effective_cache_hint,
             )?;
             if let Some(update) = post_commit {
@@ -397,8 +403,10 @@ impl ControlPlane {
                 return result;
             };
             // Release catalog locks before admission so cold workers can synchronize.
-            let (mut prepared, demand) =
-                self.admission_plan(sql, &pool.cfg, max_scan_bytes, cancel.clone())?;
+            let (mut prepared, demand) = {
+                let _planner = phases.enter(PlanningPhase::PlannerCpu);
+                self.admission_plan(sql, &pool.cfg, max_scan_bytes, cancel.clone())?
+            };
             // Check the snapshot-keyed result cache completely lock-free before leasing any
             // workers.
             let mut prechecked_cache: Option<Option<crate::result_cache::ResultCacheKey>> = None;
@@ -474,6 +482,7 @@ impl ControlPlane {
                                  is_retry: bool,
                                  oom_retry: bool,
                                  chosen_route: &mut RoutingMode| {
+                let leasing = phases.enter(PlanningPhase::WorkerLease);
                 let (lease, reason) = match pool.try_publish_warm(
                     &self.cluster,
                     job_id,
@@ -510,6 +519,7 @@ impl ControlPlane {
                         }
                     },
                 };
+                drop(leasing);
                 let addrs = lease
                     .as_ref()
                     .map_or(&[][..], |lease| lease.addrs.as_slice());
@@ -586,8 +596,21 @@ impl ControlPlane {
         } else {
             // Writes read their inputs too: an `INSERT ... SELECT` or CTAS must see the
             // latest commit of every source table, as a query does.
-            self.refresh_query_sources(sql).and_then(|()| run())
+            let refreshed = {
+                let _refresh = phases.enter(PlanningPhase::SourceRefresh);
+                self.refresh_query_sources(sql)
+            };
+            refreshed.and_then(|()| run())
         };
+        phases.publish();
+        goose_io::execution_log::event("planning_phases", || {
+            serde_json::json!({
+                "job_id":job_id,
+                "source_refresh_ns":phases.total_ns(PlanningPhase::SourceRefresh),
+                "worker_lease_ns":phases.total_ns(PlanningPhase::WorkerLease),
+                "planner_cpu_ns":phases.total_ns(PlanningPhase::PlannerCpu)
+            })
+        });
         // The engine also uses cancellation to interrupt work at the deadline.
         let res = res.map_err(|error| {
             if error.code == ErrorCode::Cancelled && deadline.remaining_ms() == Some(0) {
@@ -742,6 +765,7 @@ impl ControlPlane {
         stage_create: bool,
         max_scan_bytes: Option<u64>,
         evicted_workers: &std::cell::Cell<usize>,
+        phases: &PlanningPhases,
         cache_hint: Option<Option<crate::result_cache::ResultCacheKey>>,
     ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
         match prepared {
@@ -758,6 +782,7 @@ impl ControlPlane {
                 stage_create,
                 max_scan_bytes,
                 evicted_workers,
+                phases,
                 cache_hint,
             ),
             PreparedStatement::Direct(SqlStatement::LoadSample(spec)) => self
@@ -772,6 +797,7 @@ impl ControlPlane {
                     dispatch,
                     max_scan_bytes,
                     evicted_workers,
+                    phases,
                 ),
             PreparedStatement::Direct(stmt) => {
                 *chosen_route = RoutingMode::LocalScaleUp;
@@ -839,6 +865,7 @@ impl ControlPlane {
         dispatch: ExecutionDispatch<'_>,
         max_scan_bytes: Option<u64>,
         evicted_workers: &std::cell::Cell<usize>,
+        phases: &PlanningPhases,
     ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
         let tables = self.prepare_sample_load(&self.catalog.read_state(), spec, true)?;
         // Admission treats the procedure as direct SQL. Lease warm workers for its sink plans
@@ -908,6 +935,7 @@ impl ControlPlane {
                 false,
                 max_scan_bytes,
                 evicted_workers,
+                phases,
                 Some(None),
             );
             if route == RoutingMode::DistributedCluster {
@@ -966,6 +994,7 @@ impl ControlPlane {
         stage_create: bool,
         max_scan_bytes: Option<u64>,
         evicted_workers: &std::cell::Cell<usize>,
+        phases: &PlanningPhases,
         cache_hint: Option<Option<crate::result_cache::ResultCacheKey>>,
     ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
         let runs = prepared.explain.is_none_or(|options| options.analyze);
@@ -990,6 +1019,7 @@ impl ControlPlane {
             stage_create,
             max_scan_bytes,
             evicted_workers,
+            phases,
             cache_hint,
         );
         let note = goose_dataframe::context::settle_created_table(created, result.is_ok());
@@ -1025,6 +1055,7 @@ impl ControlPlane {
         stage_create: bool,
         max_scan_bytes: Option<u64>,
         evicted_workers: &std::cell::Cell<usize>,
+        phases: &PlanningPhases,
         cache_hint: Option<Option<crate::result_cache::ResultCacheKey>>,
     ) -> exn::Result<(QueryExecutionResponse, Option<Box<SinkRegistration>>), ControlError> {
         let target_workers = match dispatch {
@@ -1315,6 +1346,7 @@ impl ControlPlane {
                     emit: log_dispatch,
                 });
             }
+            let planner = phases.enter(PlanningPhase::PlannerCpu);
             let workers = exec_cfg.planning_workers(target_workers);
             let mut opt_res = guard
                 .optimizer()
@@ -1451,6 +1483,7 @@ impl ControlPlane {
                         false,
                     )
                     .map_err(ControlError::from_exec)?;
+            drop(planner);
             self.configure_shuffle(&mut exec_cfg)?;
             exec_cfg.query_deadline = goose_vector::QueryDeadline::current();
             exec_cfg.scan_byte_budget = goose_vector::ScanByteBudget::current();
@@ -1772,6 +1805,12 @@ impl ControlPlane {
                     "output_rows",
                     batches.iter().map(|b| b.active_rows()).sum::<usize>(),
                 );
+                if let Some(timing) = &profile.query_timing {
+                    tree.metric("planning_ns", timing.planning_ns);
+                }
+                for phase in PlanningPhase::ALL {
+                    tree.metric(phase.profile_key(), phases.total_ns(phase));
+                }
                 if let Some(plans) = plans {
                     tree.children.insert(0, plans);
                 }
