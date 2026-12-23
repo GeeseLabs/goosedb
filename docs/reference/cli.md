@@ -177,6 +177,7 @@ Administrators can edit a writable workspace through `/api/v1/workspace`. Send t
 | Flag | Alias / Env Var | TOML Key | Default | Description |
 | --- | --- | --- | --- | --- |
 | `--http <HOST:PORT>` | `--listen`, `--bind` / `GOOSE_HTTP_ADDR` | `[server].http` | `127.0.0.1:8080` | HTTP listener address for `/api/v1/*`, `/metrics`, and the Web Console. |
+| `--pg-port <PORT>` | `GOOSE_PG_PORT` | `[server].pg_port` | off | Accept [PostgreSQL clients](../guide/cluster/coordinator-and-workers.md#connect-postgresql-clients) on this port of the HTTP bind address. `0` picks a free port and prints it. |
 | `--workspace <FILE>` | `-w` / `GOOSE_WORKSPACE` | `[server].workspace` | none | Baseline `Goosefile` (`SIGHUP` reloads atomically on Unix). |
 | `--catalog <CATALOG>` / `[CATALOG]` | `GOOSE_CATALOG` | `[server].catalog` | none | Baseline catalog path or URI. |
 | `--token <TOKEN>` / `--token-file <PATH>` | `GOOSE_TOKEN` / `GOOSE_TOKEN_FILE` | `[auth].token_file` | none | Static client Bearer credential. |
@@ -270,7 +271,7 @@ goose perf export ./capture-dir --out report.html [--no-sql]
 | `goose job sql <REF> <SQL>` | `--alias <NAME>` (default `prior`), `--format <FMT>`, `--coordinator-id` | Runs a read query on the job's coordinator with the retained result bound as `prior`. |
 | `goose job fetch <REF>` | `--cache-dir`, `--cache-disk`, `--coordinator-id` | Downloads the retained result into `<cache_dir>/jobs/<state_id>/<job_id>.goose` and prints `{job_id, ref, path, cached}`. Results larger than `--cache-disk` are refused. |
 | `goose flock profiles` | `--node-size` (`--profile` alias), `--threads`, `--memory-limit`, `--workers`, `--format <table\|json>` | Lists recommended physical Flock node sizes and checks local host capacity without starting compute. |
-| `goose flock up <NAME>` | `--node-size` (`--profile` alias), `--threads`, `--memory-limit`, `--workers`, `--idle-exit <DURATION>`, `-w <FILE>`, `--format <table\|json>` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_STATE_HOME/goose/flocks`, fallback `~/.local/state/goose/flocks`; auto-exits on idle unless `--idle-exit 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
+| `goose flock up <NAME>` | `--node-size` (`--profile` alias), `--threads`, `--memory-limit`, `--workers`, `--idle-exit <DURATION>`, `-w <FILE>`, `--pg-port <PORT>`, `--format <table\|json>` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_STATE_HOME/goose/flocks`, fallback `~/.local/state/goose/flocks`; auto-exits on idle unless `--idle-exit 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
 | `goose flock ls` | `--format <table\|json>` | Lists running shared local Flocks. |
 | `goose flock status <NAME>` | `--format <table\|json>` | Queries live coordinator and healthy worker counts for a local Flock. |
 | `goose flock down <NAME>` | `--format <table\|json>` | Drains and stops a running local Flock and cleans up its state directory. |
@@ -324,7 +325,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | `[cache]` | `cache_dir`, `cache_disk`, `cache_memory` |
 | `[output]` | `timing` |
 | `[repl]` | `format`, `history_hints`, `edit_mode` (`"emacs"` \| `"vi"`), `completion` (`"list"` \| `"circular"`), `history_file`, `history_size`, `color`, `expanded` (`"off"` \| `"on"` \| `"auto"`), `show_types`, `max_col_width`, `float_digits` |
-| `[server]` | `http`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input`, `result_cache_bytes`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
+| `[server]` | `http`, `pg_port`, `workspace`, `catalog`, `allow_local_paths`, `read_only`, `cors_allow_origins`, `shuffle_mode`, `shuffle_uri`, `state_uri`, `job_store_tier`, `worker_transport`, `auto_compact`, `default_timeout`, `default_max_scan`, `max_cell_input_rows`, `max_cell_input`, `result_cache_bytes`, `notebooks_dir`, `drain_timeout`, `idle_exit` |
 | `[auth]` | `token_file`, `cluster_token_file`, `tokens` (`scopes` incl. `metrics:read`, `quota = { max_memory, max_timeout, max_scan, max_concurrency }`), `hmac_secret_file`, `hmac_issuer`, `hmac_audience`, `oidc_issuer`, `oidc_audience`, `oidc_jwks_uri`, `tenant_claim` |
 | `[access]` | Catalog-level role access rules: `default_deny`, `policies_dir`, and `[access.catalogs.<name>]` (`allow_roles`, `write_roles`) |
 | `[pool]` | `scale_out_threshold`, `max_local_scan` |

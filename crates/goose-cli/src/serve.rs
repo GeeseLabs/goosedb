@@ -25,6 +25,8 @@ use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::HttpControlServer;
 use goose_control::OptimizeOptions;
+use goose_control::PgWireServer;
+use goose_control::pgwire::serve_listeners;
 use goose_io::workspace::TrustPosture as WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
 
@@ -60,6 +62,7 @@ pub struct ResolvedServeConfig {
     cors_allow_origins: Vec<String>,
     warehouse: Option<String>,
     pub http_addr: String,
+    pub pg_port: Option<u16>,
     scratch_dir: Option<PathBuf>,
     auto_compact: bool,
     shuffle_mode: ShuffleModeArg,
@@ -165,6 +168,16 @@ pub fn resolve_serve_config(
         file.server.http.as_deref(),
     )
     .unwrap_or_else(|| "127.0.0.1:8080".into());
+    let pg_port = resolve_usize(
+        args.pg_port.map(usize::from),
+        "GOOSE_PG_PORT",
+        file.server.pg_port.map(usize::from),
+    )?
+    .map(|port| {
+        u16::try_from(port)
+            .map_err(|_| CliError::invalid_arg("The PostgreSQL port must be at most 65535"))
+    })
+    .transpose()?;
     let scratch_dir = resolve_scratch_dir(
         args.common.scratch_dir.as_deref(),
         file.server.scratch_dir.as_deref(),
@@ -299,6 +312,7 @@ pub fn resolve_serve_config(
         cors_allow_origins,
         warehouse,
         http_addr,
+        pg_port,
         scratch_dir,
         auto_compact,
         shuffle_mode,
@@ -553,6 +567,7 @@ pub(crate) fn format_restart_warning(fields: &[String]) -> Option<String> {
 #[derive(Clone, PartialEq)]
 struct StartupServeSnapshot {
     http_addr: String,
+    pg_port: Option<u16>,
     read_only: bool,
     allow_local_paths: bool,
     cors_allow_origins: Vec<String>,
@@ -585,6 +600,7 @@ impl StartupServeSnapshot {
     fn from_resolved(resolved: &ResolvedServeConfig, spec: &WorkspaceSpec) -> Self {
         Self {
             http_addr: resolved.http_addr.clone(),
+            pg_port: resolved.pg_port,
             read_only: resolved.read_only,
             allow_local_paths: resolved.allow_local_paths,
             cors_allow_origins: resolved.cors_allow_origins.clone(),
@@ -624,6 +640,9 @@ impl StartupServeSnapshot {
         let mut changed = Vec::new();
         if self.http_addr != next.http_addr {
             changed.push("server.http".into());
+        }
+        if self.pg_port != next.pg_port {
+            changed.push("server.pg_port".into());
         }
         if self.read_only != next.read_only {
             changed.push("server.read_only".into());
@@ -1229,6 +1248,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         shuffle_wire_compression: resolved.shuffle_compression.into(),
         shuffle_uri: resolved.shuffle_uri.clone(),
         spill_dir: resolved.scratch_dir.as_ref().map(|d| d.join("spill")),
+        pg_port: resolved.pg_port,
         ..Default::default()
     };
     if let Some(dir) = &config.spill_dir {
@@ -1312,6 +1332,10 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         .await
         .map_err(CliError::from_control)?;
 
+    let pg_server = PgWireServer::bind_beside(&http_server, &control)
+        .await
+        .map_err(CliError::from_control)?;
+
     let bound_http = http_server.local_addr();
     let listen_addr = bound_http.to_string();
     crate::execution_log::startup(
@@ -1388,9 +1412,17 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         }
         None => "open (no [access] policy)".to_owned(),
     };
+    let pg_summary = match &pg_server {
+        Some(server) => {
+            let addr = server.local_addr();
+            log::info!("PostgreSQL listener started: listen_addr={addr}");
+            format!("  PostgreSQL clients : {addr}\n")
+        }
+        None => String::new(),
+    };
     crate::output::stderr_line(format_args!(
         "Goose {} ({}) listening:\n\
-         \x20 Console & HTTP API : http://{bound_http}/\n  Worker join        : goose worker --join {local_http_url}\n  Execution          : {threads} threads, {} memory\n  Catalog access     : {access_summary}{workspace_hint}",
+         \x20 Console & HTTP API : http://{bound_http}/\n{pg_summary}  Worker join        : goose worker --join {local_http_url}\n  Execution          : {threads} threads, {} memory\n  Catalog access     : {access_summary}{workspace_hint}",
         goose_control::BUILD_VERSION,
         control.mode,
         crate::output::memory_limit(resolved.memory_limit_bytes),
@@ -1402,7 +1434,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         .auto_compact
         .then(|| spawn_auto_compact(control.clone(), AUTO_COMPACT_INTERVAL_SECS, guard.watch()));
 
-    let mut h_http = tokio::spawn(async move { http_server.serve(watch_http).await });
+    let mut h_http = tokio::spawn(serve_listeners(http_server, pg_server, watch_http));
     let reload = spawn_reloader_task(
         control.clone(),
         #[cfg(unix)]

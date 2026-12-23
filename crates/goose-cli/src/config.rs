@@ -421,6 +421,7 @@ pub struct ServerSection {
     pub catalog: Option<String>,
     pub workspace: Option<String>,
     pub http: Option<String>,
+    pub pg_port: Option<u16>,
     pub scratch_dir: Option<PathBuf>,
     pub auto_compact: Option<bool>,
     pub shuffle_mode: Option<ShuffleModeArg>,

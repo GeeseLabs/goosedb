@@ -28,6 +28,8 @@ use std::time::Duration;
 use fastant::Instant;
 use goose_control::ControlPlane;
 use goose_control::HttpControlServer;
+use goose_control::PgWireServer;
+use goose_control::pgwire::serve_listeners;
 use goose_exec::distributed::transport::RpcAuthToken;
 use goose_io::auth::Principal;
 use goose_io::auth::StaticTokens;
@@ -61,6 +63,9 @@ struct FlockRecord {
     generation: String,
     name: String,
     endpoint: String,
+    /// Address of the PostgreSQL listener, when enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pg_addr: Option<String>,
     coordinator_id: String,
     pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,6 +261,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             idle_exit,
             workspace,
             watch,
+            pg_port,
             format,
         } => {
             start_flock(StartFlockArgs {
@@ -267,6 +273,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 idle_secs: idle_exit.as_secs(),
                 workspace,
                 watch,
+                pg_port,
                 json: wants_json(format),
             })
             .await
@@ -284,6 +291,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
             state_dir,
             workspace,
             watch,
+            pg_port,
         } => {
             serve_internal(ServeFlockArgs {
                 name,
@@ -295,6 +303,7 @@ pub(crate) async fn handle_command(cmd: FlockCommand) -> exn::Result<(), CliErro
                 state_dir,
                 workspace,
                 watch,
+                pg_port,
             })
             .await
         }
@@ -310,6 +319,7 @@ struct StartFlockArgs {
     idle_secs: u64,
     workspace: Option<String>,
     watch: bool,
+    pg_port: Option<u16>,
     json: bool,
 }
 
@@ -323,6 +333,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
         idle_secs,
         workspace,
         watch,
+        pg_port,
         json,
     } = args;
     validate_name(&name)?;
@@ -367,6 +378,9 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
     if watch {
         cmd.arg("--watch");
     }
+    if let Some(port) = pg_port {
+        cmd.args(["--pg-port", &port.to_string()]);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(open_log(&name)?);
@@ -396,6 +410,7 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
                         "name": record.name,
                         "state": "Running",
                         "endpoint": record.endpoint,
+                        "pg_addr": record.pg_addr,
                         "coordinator_id": record.coordinator_id,
                         "pid": record.pid,
                         "profile": record.profile,
@@ -415,8 +430,15 @@ async fn start_flock(args: StartFlockArgs) -> exn::Result<(), CliError> {
             } else {
                 format!("idle {}s", record.idle_secs)
             };
+            let pg = match &record.pg_addr {
+                Some(addr) => format!(
+                    " PostgreSQL clients: {addr}, password in {}",
+                    record.reader_token_file.display()
+                ),
+                None => String::new(),
+            };
             return stdout_line(format_args!(
-                "Flock '{}' running at {} (coordinator {}, {} threads, {} memory/node, {} workers, {}). Join with: goose --connect flock://{}",
+                "Flock '{}' running at {} (coordinator {}, {} threads, {} memory/node, {} workers, {}). Join with: goose --connect flock://{}{pg}",
                 record.name,
                 record.endpoint,
                 record.coordinator_id,
@@ -472,6 +494,7 @@ fn list_flocks(json: bool) -> exn::Result<(), CliError> {
                     "name": r.name,
                     "state": "Running",
                     "endpoint": r.endpoint,
+                    "pg_addr": r.pg_addr,
                     "coordinator_id": r.coordinator_id,
                     "pid": r.pid,
                     "profile": r.profile,
@@ -535,6 +558,7 @@ async fn status_flock(name: &str, json: bool) -> exn::Result<(), CliError> {
                 "name": record.name,
                 "state": "Running",
                 "endpoint": record.endpoint,
+                "pg_addr": record.pg_addr,
                 "coordinator_id": record.coordinator_id,
                 "pid": record.pid,
                 "profile": record.profile,
@@ -635,6 +659,7 @@ struct ServeFlockArgs {
     state_dir: PathBuf,
     workspace: Option<String>,
     watch: bool,
+    pg_port: Option<u16>,
 }
 
 async fn serve_internal(args: ServeFlockArgs) -> exn::Result<(), CliError> {
@@ -667,6 +692,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         state_dir,
         workspace: workspace_path,
         watch: watch_enabled,
+        pg_port,
     } = args;
     let state_dir = state_dir.as_path();
     let limits = NodeLimits {
@@ -720,6 +746,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         num_threads: limits.threads,
         memory_limit_bytes: limits.memory_bytes,
         spill_dir: Some(spill_dir.clone()),
+        pg_port,
         ..Default::default()
     })
     .with_job_store(
@@ -852,6 +879,10 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
     let server = HttpControlServer::bind("127.0.0.1:0", control.clone())
         .await
         .map_err(CliError::from_control)?;
+    let pg_server = PgWireServer::bind_beside(&server, &control)
+        .await
+        .map_err(CliError::from_control)?;
+    let pg_addr = pg_server.as_ref().map(|pg| pg.local_addr().to_string());
     let endpoint = format!("http://{}", server.local_addr());
     control.set_coordinator_http_url(endpoint.clone());
 
@@ -879,7 +910,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
 
     let (shutdown, guard) = asyncband::shutdown::new();
     let watch = guard.watch();
-    let server_task = tokio::spawn(server.serve(watch));
+    let server_task = tokio::spawn(serve_listeners(server, pg_server, watch));
     let reload_task = crate::serve::spawn_reloader_task(
         control.clone(),
         #[cfg(unix)]
@@ -895,6 +926,7 @@ async fn serve_internal_inner(args: ServeFlockArgs, generation: &str) -> exn::Re
         generation: generation.to_owned(),
         name,
         endpoint,
+        pg_addr,
         coordinator_id: control.jobs.coordinator_id().to_owned(),
         pid: std::process::id(),
         profile,

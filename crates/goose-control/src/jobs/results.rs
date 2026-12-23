@@ -928,7 +928,7 @@ pub(crate) fn lossless_value(v: &ScalarValue) -> Value {
     }
 }
 
-fn logical_schema(fields: &[crate::FieldDto]) -> Result<Schema, PageError> {
+pub(crate) fn logical_schema(fields: &[crate::FieldDto]) -> Result<Schema, PageError> {
     let mut logical = Vec::with_capacity(fields.len());
     for f in fields {
         let dt = match f.data_type.as_str() {

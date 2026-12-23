@@ -82,6 +82,7 @@ mod local_admission;
 pub mod metrics;
 #[cfg(not(feature = "test-utils"))]
 mod metrics;
+pub mod pgwire;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod planning;
@@ -173,6 +174,7 @@ pub use http_server::HttpControlServer;
 pub use http_server::LocalDataFile;
 pub use http_server::LocalFilesResponse;
 pub use http_server::scan_local_data_files;
+pub use pgwire::PgWireServer;
 pub use pool::PoolConfig;
 pub use pool::PoolGuard;
 pub use result_cache::ResultCacheConfig;
@@ -239,6 +241,9 @@ pub struct ControlPlaneConfig {
     pub local_files_root: Option<PathBuf>,
     /// Bounded memory result cache for deterministic read-only queries.
     pub result_cache: ResultCacheConfig,
+    /// Port of the PostgreSQL protocol listener, which binds the HTTP listener's address.
+    /// Port 0 selects a free port and `None` disables the listener.
+    pub pg_port: Option<u16>,
 }
 
 impl std::fmt::Debug for ControlPlaneConfig {
@@ -286,6 +291,7 @@ impl Default for ControlPlaneConfig {
             spill_dir: None,
             local_files_root: None,
             result_cache: ResultCacheConfig::default(),
+            pg_port: None,
         }
     }
 }
@@ -436,6 +442,7 @@ pub struct ControlPlane {
     pub warehouse_location: Option<String>,
     pub spill_dir: Option<PathBuf>,
     pub local_files_root: Option<PathBuf>,
+    pg_port: Option<u16>,
     pub default_storage_credentials: goose_io::credentials::StorageCredentials,
     shuffle_credentials: Option<goose_io::credentials::StorageCredentials>,
     state_credentials: Option<goose_io::credentials::StorageCredentials>,
@@ -566,6 +573,7 @@ impl ControlPlane {
             warehouse_location: cfg.warehouse_location,
             spill_dir: cfg.spill_dir,
             local_files_root: cfg.local_files_root,
+            pg_port: cfg.pg_port,
             default_storage_credentials: cfg.default_storage_credentials,
             shuffle_credentials: cfg.shuffle_credentials,
             state_credentials: cfg.state_credentials,

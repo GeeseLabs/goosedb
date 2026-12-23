@@ -50,6 +50,7 @@ use parking_lot::Mutex;
 pub use results::PageError;
 pub(crate) use results::ResultData;
 use results::Results;
+pub(crate) use results::logical_schema;
 pub(crate) use results::lossless_value;
 use serde::Deserialize;
 use serde::Serialize;

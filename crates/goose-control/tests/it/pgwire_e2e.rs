@@ -1,0 +1,1001 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Speaks PostgreSQL protocol 3.0 to the listener over TCP, without a client library.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use goose_control::AuthState;
+use goose_control::BearerToken;
+use goose_control::ControlPlane;
+use goose_control::ControlPlaneConfig;
+use goose_control::JobOptions;
+use goose_control::MemoryJobStore;
+use goose_control::PgWireServer;
+use goose_control::jobs::Authenticator;
+use goose_io::auth::Principal;
+use goose_io::auth::StaticTokens;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+
+use crate::common::test_dir::TestDir;
+use crate::jobs_http::register_paced_source;
+
+const V3: i32 = 3 << 16;
+const SSL: i32 = 80_877_103;
+const CANCEL: i32 = 80_877_102;
+const PATIENCE: Duration = Duration::from_secs(20);
+
+struct Server {
+    addr: std::net::SocketAddr,
+    control: ControlPlane,
+    shutdown: asyncband::shutdown::Shutdown,
+    task: tokio::task::JoinHandle<exn::Result<(), goose_control::ControlError>>,
+}
+
+impl Server {
+    async fn start(control: ControlPlane) -> Self {
+        let server = PgWireServer::bind("127.0.0.1:0".parse().unwrap(), control.clone())
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let (shutdown, guard) = asyncband::shutdown::new();
+        let task = tokio::spawn(server.serve(guard.watch()));
+        Self {
+            addr,
+            control,
+            shutdown,
+            task,
+        }
+    }
+
+    async fn client(&self) -> Client {
+        self.login("").await
+    }
+
+    async fn login(&self, password: &str) -> Client {
+        let mut client = Client::open(self.addr).await;
+        let replies = client.start(V3, &[("user", "ada")], password).await;
+        assert_eq!(kinds(&replies).last(), Some(&'Z'), "{replies:?}");
+        client.key = replies
+            .iter()
+            .find(|r| r.kind == 'K')
+            .map(|r| r.body.clone())
+            .unwrap();
+        client
+    }
+}
+
+fn plane(config: ControlPlaneConfig, options: JobOptions) -> ControlPlane {
+    ControlPlane::new(ControlPlaneConfig {
+        mode: "serve".into(),
+        num_threads: 2,
+        ..config
+    })
+    .with_job_store(Arc::new(MemoryJobStore::new(100)), options)
+    .unwrap()
+}
+
+fn open_plane() -> ControlPlane {
+    plane(Default::default(), Default::default())
+}
+
+fn principal(subject: &str, scopes: &[&str]) -> Principal {
+    Principal {
+        subject: subject.into(),
+        tenant: "blue".into(),
+        scopes: scopes.iter().map(|s| s.to_string()).collect(),
+        ..Principal::operator()
+    }
+}
+
+fn tokens(entries: Vec<(&str, Principal)>) -> Authenticator {
+    let mut table = StaticTokens::default();
+    for (token, principal) in entries {
+        table.add(token, principal).unwrap();
+    }
+    Authenticator::Static(table)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Reply {
+    kind: char,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    /// The value of an error field, such as `C` for the SQLSTATE.
+    fn field(&self, code: char) -> Option<String> {
+        assert_eq!(self.kind, 'E', "{self:?}");
+        self.body
+            .split(|b| *b == 0)
+            .filter(|f| !f.is_empty())
+            .find(|f| f[0] == code as u8)
+            .map(|f| String::from_utf8(f[1..].to_vec()).unwrap())
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body)
+            .trim_end_matches('\0')
+            .replace('\0', "=")
+    }
+
+    fn values(&self) -> Vec<Option<Vec<u8>>> {
+        assert_eq!(self.kind, 'D');
+        let mut rest = &self.body[2..];
+        let mut values = Vec::new();
+        while !rest.is_empty() {
+            let length = i32::from_be_bytes(rest[..4].try_into().unwrap());
+            rest = &rest[4..];
+            values.push((length >= 0).then(|| rest[..length as usize].to_vec()));
+            rest = &rest[length.max(0) as usize..];
+        }
+        assert_eq!(
+            values.len(),
+            usize::from(u16::from_be_bytes([self.body[0], self.body[1]]))
+        );
+        values
+    }
+
+    /// `name:oid:modifier:format` for every described column.
+    fn columns(&self) -> Vec<String> {
+        assert_eq!(self.kind, 'T', "{self:?}");
+        let mut rest = &self.body[2..];
+        let mut columns = Vec::new();
+        while !rest.is_empty() {
+            let end = rest.iter().position(|b| *b == 0).unwrap();
+            let name = String::from_utf8(rest[..end].to_vec()).unwrap();
+            let fixed = &rest[end + 1..];
+            let oid = u32::from_be_bytes(fixed[6..10].try_into().unwrap());
+            let modifier = i32::from_be_bytes(fixed[12..16].try_into().unwrap());
+            columns.push(format!("{name}:{oid}:{modifier}:{}", fixed[17]));
+            rest = &fixed[18..];
+        }
+        columns
+    }
+}
+
+fn kinds(replies: &[Reply]) -> Vec<char> {
+    replies.iter().map(|r| r.kind).collect()
+}
+
+fn rows(replies: &[Reply]) -> Vec<Vec<String>> {
+    replies
+        .iter()
+        .filter(|r| r.kind == 'D')
+        .map(|r| {
+            r.values()
+                .into_iter()
+                .map(|v| v.map_or("NULL".into(), |v| String::from_utf8(v).unwrap()))
+                .collect()
+        })
+        .collect()
+}
+
+fn sqlstate(replies: &[Reply]) -> String {
+    let error = replies.iter().find(|r| r.kind == 'E');
+    error
+        .unwrap_or_else(|| panic!("expected an error: {replies:?}"))
+        .field('C')
+        .unwrap()
+}
+
+fn status(replies: &[Reply]) -> char {
+    let last = replies.last().unwrap();
+    assert_eq!(last.kind, 'Z', "{replies:?}");
+    last.body[0] as char
+}
+
+fn cstr(text: &str) -> Vec<u8> {
+    [text.as_bytes(), &[0]].concat()
+}
+
+fn frame(kind: char, body: &[u8]) -> Vec<u8> {
+    let length = (body.len() as i32 + 4).to_be_bytes();
+    [&[kind as u8], &length[..], body].concat()
+}
+
+fn parse(name: &str, sql: &str, types: &[u32]) -> Vec<u8> {
+    let mut body = [cstr(name), cstr(sql)].concat();
+    body.extend((types.len() as u16).to_be_bytes());
+    body.extend(types.iter().flat_map(|t| t.to_be_bytes()));
+    frame('P', &body)
+}
+
+/// Binds the unnamed portal. `binary` applies to every parameter and result column.
+fn bind(statement: &str, values: &[Option<&[u8]>], binary: bool) -> Vec<u8> {
+    let mut body = [cstr(""), cstr(statement)].concat();
+    let format = [0, 1, 0, u8::from(binary)];
+    body.extend(format);
+    body.extend((values.len() as u16).to_be_bytes());
+    for value in values {
+        body.extend(value.map_or(-1, |v| v.len() as i32).to_be_bytes());
+        body.extend(value.unwrap_or_default());
+    }
+    body.extend(format);
+    frame('B', &body)
+}
+
+fn describe(target: char, name: &str) -> Vec<u8> {
+    frame('D', &[&[target as u8], &cstr(name)[..]].concat())
+}
+
+fn execute(limit: i32) -> Vec<u8> {
+    frame('E', &[&cstr("")[..], &limit.to_be_bytes()].concat())
+}
+
+fn sync() -> Vec<u8> {
+    frame('S', &[])
+}
+
+struct Client {
+    stream: TcpStream,
+    key: Vec<u8>,
+}
+
+impl Client {
+    async fn open(addr: std::net::SocketAddr) -> Self {
+        Self {
+            stream: TcpStream::connect(addr).await.unwrap(),
+            key: Vec::new(),
+        }
+    }
+
+    async fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).await.unwrap();
+    }
+
+    async fn packet(&mut self, code: i32, body: &[u8]) {
+        let length = (body.len() as i32 + 8).to_be_bytes();
+        self.send(&[&length[..], &code.to_be_bytes(), body].concat())
+            .await;
+    }
+
+    /// Sends a startup packet and answers a password request. Reads until the server is
+    /// ready or closes the connection.
+    async fn start(&mut self, version: i32, params: &[(&str, &str)], password: &str) -> Vec<Reply> {
+        let mut body: Vec<u8> = params
+            .iter()
+            .flat_map(|(k, v)| [cstr(k), cstr(v)].concat())
+            .collect();
+        body.push(0);
+        self.packet(version, &body).await;
+        let mut replies = Vec::new();
+        while let Some(reply) = self.reply().await {
+            if reply.kind == 'R' && reply.body == 3_i32.to_be_bytes() {
+                self.send(&frame('p', &cstr(password))).await;
+            }
+            replies.push(reply);
+            if replies.last().unwrap().kind == 'Z' {
+                break;
+            }
+        }
+        replies
+    }
+
+    /// The next message, or `None` once the server has closed the connection.
+    async fn reply(&mut self) -> Option<Reply> {
+        let read = async {
+            let kind = self.stream.read_u8().await.ok()?;
+            let length = self.stream.read_i32().await.unwrap();
+            let mut body = vec![0; length as usize - 4];
+            self.stream.read_exact(&mut body).await.unwrap();
+            Some(Reply {
+                kind: kind as char,
+                body,
+            })
+        };
+        tokio::time::timeout(PATIENCE, read)
+            .await
+            .expect("no reply from the server")
+    }
+
+    async fn until_ready(&mut self) -> Vec<Reply> {
+        let mut replies = Vec::new();
+        while replies.last().is_none_or(|r: &Reply| r.kind != 'Z') {
+            let reply = self.reply().await;
+            replies.push(reply.unwrap_or_else(|| panic!("closed after {replies:?}")));
+        }
+        replies
+    }
+
+    async fn query(&mut self, sql: &str) -> Vec<Reply> {
+        self.send(&frame('Q', &cstr(sql))).await;
+        self.until_ready().await
+    }
+
+    async fn batch(&mut self, messages: &[Vec<u8>]) -> Vec<Reply> {
+        self.send(&messages.concat()).await;
+        self.until_ready().await
+    }
+
+    /// Asserts that the server reported a fatal error and closed the connection.
+    async fn closed_with(&mut self, code: &str) {
+        let error = self.reply().await.expect("an error before the close");
+        assert_eq!(error.field('C').as_deref(), Some(code), "{error:?}");
+        assert_eq!(error.field('S').as_deref(), Some("FATAL"));
+        assert_eq!(self.reply().await, None);
+    }
+}
+
+#[tokio::test]
+async fn startup_negotiates_encryption_versions_and_settings() {
+    let server = Server::start(open_plane()).await;
+    let mut client = Client::open(server.addr).await;
+    for code in [SSL, SSL + 1] {
+        client.packet(code, &[]).await;
+        assert_eq!(client.stream.read_u8().await.unwrap(), b'N');
+    }
+    let params = [("user", "ada"), ("application_name", "suite")];
+    let replies = client.start(V3, &params, "").await;
+    assert_eq!(replies[0].body, 0_i32.to_be_bytes());
+    let settings: Vec<_> = replies
+        .iter()
+        .filter(|r| r.kind == 'S')
+        .map(Reply::text)
+        .collect();
+    for expected in [
+        "client_encoding=UTF8",
+        "standard_conforming_strings=on",
+        "DateStyle=ISO, MDY",
+        "application_name=suite",
+    ] {
+        assert!(settings.iter().any(|s| s == expected), "{settings:?}");
+    }
+    assert!(settings.iter().any(|s| s.starts_with("server_version=")));
+    assert_eq!(replies[replies.len() - 2].kind, 'K');
+    assert_eq!(status(&replies), 'I');
+
+    // A newer minor version continues with 3.0. Options apply session settings.
+    let mut newer = Client::open(server.addr).await;
+    let params = [
+        ("user", "ada"),
+        ("_pq_.extra", "1"),
+        ("options", "-c default_transaction_read_only=on"),
+    ];
+    let replies = newer.start(V3 + 2, &params, "").await;
+    assert_eq!(replies[0].kind, 'v');
+    assert_eq!(status(&replies), 'I');
+    let replies = newer.query("CREATE VIEW v AS SELECT 1 AS x").await;
+    assert_eq!(sqlstate(&replies), "25006");
+
+    for (version, params, code) in [
+        (2 << 16, vec![("user", "ada")], "0A000"),
+        (V3, vec![("client_encoding", "'utf-8'")], "28000"),
+        (
+            V3,
+            vec![("user", "a"), ("client_encoding", "LATIN1")],
+            "22023",
+        ),
+        (
+            V3,
+            vec![("user", "a"), ("replication", "database")],
+            "0A000",
+        ),
+    ] {
+        let mut client = Client::open(server.addr).await;
+        let replies = client.start(version, &params, "").await;
+        assert_eq!(kinds(&replies), ['E'], "{params:?}");
+        assert_eq!(sqlstate(&replies), code);
+    }
+
+    // Shutdown tells idle clients and ends the listener.
+    server.shutdown.request_shutdown();
+    client.closed_with("57P01").await;
+    server.task.await.unwrap().unwrap();
+    assert!(TcpStream::connect(server.addr).await.is_err());
+}
+
+#[tokio::test]
+async fn authentication_scopes_and_read_only_mode_are_enforced() {
+    let options = JobOptions {
+        authenticator: Some(tokens(vec![
+            ("reader", principal("r", &["query:read"])),
+            ("writer", principal("w", &["query:read", "query:write"])),
+            ("metrics", principal("m", &["metrics:read"])),
+        ])),
+        cluster_auth: BearerToken::new("worker-key".into()).unwrap().into(),
+        ..Default::default()
+    };
+    let server = Server::start(plane(Default::default(), options)).await;
+    for (password, code) in [
+        ("wrong", "28P01"),
+        ("", "28P01"),
+        ("worker-key", "28P01"),
+        ("metrics", "42501"),
+    ] {
+        let mut client = Client::open(server.addr).await;
+        let replies = client.start(V3, &[("user", "r")], password).await;
+        assert_eq!(kinds(&replies), ['R', 'E'], "{password}");
+        assert_eq!(sqlstate(&replies), code, "{password}");
+        assert!(!format!("{replies:?}").contains("wrong"));
+    }
+    // A query sent instead of the password is refused.
+    let mut client = Client::open(server.addr).await;
+    client
+        .packet(V3, &[cstr("user"), cstr("r"), vec![0]].concat())
+        .await;
+    client.send(&frame('Q', &cstr("SELECT 1"))).await;
+    assert_eq!(client.reply().await.unwrap().kind, 'R');
+    client.closed_with("08P01").await;
+
+    let view = "CREATE VIEW v AS SELECT 1 AS x";
+    let mut reader = server.login("reader").await;
+    assert_eq!(rows(&reader.query("SELECT 41 + 1").await), [["42"]]);
+    assert_eq!(sqlstate(&reader.query(view).await), "42501");
+    let job = &server.control.jobs.store.list(None, 10)[0];
+    assert_eq!(
+        (job.tenant_id.as_str(), job.owner_subject.as_str()),
+        ("blue", "r")
+    );
+
+    // Removing a token ends the sessions that used it at their next request.
+    let auth = AuthState {
+        authenticator: Some(tokens(vec![("next", principal("n", &["query:read"]))])),
+        cluster_auth: BearerToken::new("worker-key".into()).unwrap().into(),
+        ..Default::default()
+    };
+    server
+        .control
+        .reload_server(None, &Default::default(), auth, None)
+        .unwrap();
+    reader.send(&frame('Q', &cstr("SELECT 1"))).await;
+    reader.closed_with("28P01").await;
+    assert_eq!(
+        rows(&server.login("next").await.query("SELECT 1").await),
+        [["1"]]
+    );
+
+    let options = JobOptions {
+        read_only: true,
+        auth: Some(BearerToken::new("secret".into()).unwrap()),
+        ..Default::default()
+    };
+    let server = Server::start(plane(Default::default(), options)).await;
+    let mut client = server.login("secret").await;
+    for sql in [
+        view,
+        "CREATE TABLE t (a INT)",
+        "DROP TABLE IF EXISTS t",
+        "INSERT INTO t VALUES (1)",
+        "COPY (SELECT 1 AS a) TO 'out.parquet'",
+    ] {
+        assert_eq!(sqlstate(&client.query(sql).await), "25006", "{sql}");
+        let messages = [
+            parse("", sql, &[]),
+            bind("", &[], false),
+            execute(0),
+            sync(),
+        ];
+        assert_eq!(sqlstate(&client.batch(&messages).await), "25006", "{sql}");
+    }
+    assert_eq!(rows(&client.query("SELECT 1").await), [["1"]]);
+
+    let open = PgWireServer::bind("0.0.0.0:0".parse().unwrap(), open_plane()).await;
+    assert!(open.is_err(), "an open listener must stay on loopback");
+}
+
+const TYPES: &str = "SELECT CAST(7 AS SMALLINT) AS i2, CAST(-5 AS INT) AS i4, \
+    CAST(9007199254740993 AS BIGINT) AS i8, CAST(1.5 AS REAL) AS f4, CAST(0.1 AS DOUBLE) AS f8, \
+    CAST('ü' AS VARCHAR) AS s, TRUE AS b, DATE '2024-02-29' AS d, \
+    TIMESTAMP '1999-12-31 23:59:59.25' AS ts, CAST(-12345.6700 AS DECIMAL(12,4)) AS n, \
+    X'00ff' AS bin, CAST(NULL AS INT) AS missing";
+
+#[tokio::test]
+async fn simple_queries_encode_types_and_recover_from_errors() {
+    let server = Server::start(open_plane()).await;
+    let mut client = server.client().await;
+    let replies = client.query(TYPES).await;
+    assert_eq!(kinds(&replies), ['T', 'D', 'C', 'Z']);
+    let modifier = ((12 << 16) | 4) + 4;
+    assert_eq!(
+        replies[0].columns(),
+        [
+            "i2:21:-1:0",
+            "i4:23:-1:0",
+            "i8:20:-1:0",
+            "f4:700:-1:0",
+            "f8:701:-1:0",
+            "s:25:-1:0",
+            "b:16:-1:0",
+            "d:1082:-1:0",
+            "ts:1114:-1:0",
+            &format!("n:1700:{modifier}:0"),
+            "bin:17:-1:0",
+            "missing:23:-1:0",
+        ]
+    );
+    assert_eq!(
+        rows(&replies),
+        [[
+            "7",
+            "-5",
+            "9007199254740993",
+            "1.5",
+            "0.1",
+            "ü",
+            "t",
+            "2024-02-29",
+            "1999-12-31 23:59:59.25",
+            "-12345.6700",
+            "\\x00ff",
+            "NULL",
+        ]]
+    );
+    assert_eq!(replies[2].text(), "SELECT 1");
+
+    let floats = "SELECT CAST('NaN' AS DOUBLE), CAST('-Infinity' AS DOUBLE), 1e300, FALSE";
+    assert_eq!(
+        rows(&client.query(floats).await),
+        [["NaN", "-Infinity", "1e300", "f"]]
+    );
+
+    for empty in ["", " ; ", "-- nothing"] {
+        assert_eq!(kinds(&client.query(empty).await), ['I', 'Z'], "{empty:?}");
+    }
+    let replies = client
+        .query("SELECT 1; SELECT 'a;b' AS s; SELECT 3 WHERE FALSE")
+        .await;
+    assert_eq!(
+        kinds(&replies),
+        ['T', 'D', 'C', 'T', 'D', 'C', 'T', 'C', 'Z']
+    );
+    assert_eq!(rows(&replies), [["1"], ["a;b"]]);
+
+    // The position counts characters across the whole query string.
+    let sql = "SELECT 'é'; SELECT nope FROM (SELECT 1 AS a) t; SELECT 2";
+    let replies = client.query(sql).await;
+    assert_eq!(kinds(&replies), ['T', 'D', 'C', 'E', 'Z']);
+    let position = replies[3].field('P').unwrap().parse::<usize>().unwrap();
+    let at: String = sql.chars().skip(position - 1).take(4).collect();
+    assert_eq!(at, "nope");
+    for (sql, code) in [
+        ("SELEC 1", "42601"),
+        ("SELECT * FROM absent", "42P01"),
+        ("SELECT 'a' + 1", "42804"),
+        ("SELECT 'unterminated", "42601"),
+        ("CREATE TEMP TABLE t AS SELECT 1 AS a", "42601"),
+    ] {
+        let replies = client.query(sql).await;
+        assert_eq!(sqlstate(&replies), code, "{sql}: {replies:?}");
+        assert_eq!(status(&replies), 'I');
+        assert_eq!(rows(&client.query("SELECT 1").await), [["1"]]);
+    }
+
+    // Results larger than one chunk arrive complete and in order.
+    let many = "SELECT i FROM generate_series(1, 50000) AS t(i) ORDER BY i";
+    let replies = client.query(many).await;
+    let values: Vec<i64> = rows(&replies)
+        .iter()
+        .map(|r| r[0].parse().unwrap())
+        .collect();
+    assert!(values.into_iter().eq(1..=50_000));
+    assert_eq!(replies[replies.len() - 2].text(), "SELECT 50000");
+}
+
+#[tokio::test]
+async fn extended_queries_bind_text_and_binary_parameters() {
+    let server = Server::start(open_plane()).await;
+    let mut client = server.client().await;
+    let sum = "SELECT $1 + $2 AS total";
+    let messages = [
+        parse("", sum, &[23, 23]),
+        bind("", &[Some(b"40"), Some(b"2")], false),
+        describe('P', ""),
+        execute(0),
+        sync(),
+    ];
+    let replies = client.batch(&messages).await;
+    assert_eq!(kinds(&replies), ['1', '2', 'T', 'D', 'C', 'Z']);
+    assert_eq!(replies[2].columns(), ["total:23:-1:0"]);
+    assert_eq!(rows(&replies), [["42"]]);
+
+    // A named statement is described before binding, then reused in binary.
+    let messages = [parse("sum", sum, &[20, 20]), describe('S', "sum"), sync()];
+    let replies = client.batch(&messages).await;
+    assert_eq!(kinds(&replies), ['1', 't', 'T', 'Z']);
+    assert_eq!(replies[1].body, [0, 2, 0, 0, 0, 20, 0, 0, 0, 20]);
+    for (a, b) in [(1_i64, 2_i64), (-9_000_000_000, 1)] {
+        let values = [a.to_be_bytes(), b.to_be_bytes()];
+        let values = [Some(&values[0][..]), Some(&values[1][..])];
+        let replies = client
+            .batch(&[bind("sum", &values, true), execute(0), sync()])
+            .await;
+        assert_eq!(replies[1].values(), [Some((a + b).to_be_bytes().to_vec())]);
+    }
+
+    // Every supported type reads back unchanged, in both formats.
+    let day = 8_825_i32.to_be_bytes();
+    let time = (-750_000_i64).to_be_bytes();
+    let half = 0.5_f64.to_be_bytes();
+    // -12345.67 as base-10000 groups with two decimal digits.
+    let number = [0, 3, 0, 1, 0x40, 0, 0, 2, 0, 1, 9, 0x29, 0x1a, 0x2c];
+    let cases: [(u32, &str, &[u8]); 9] = [
+        (16, "t", &[1]),
+        (21, "-3", &[0xff, 0xfd]),
+        (701, "0.5", &half),
+        (25, "it's $1", b"it's $1"),
+        (17, "\\x00ff", &[0, 0xff]),
+        (1082, "2024-02-29", &day),
+        (1114, "1999-12-31 23:59:59.25", &time),
+        (1700, "-12345.67", &number),
+        (23, "-2147483648", &[0x80, 0, 0, 0]),
+    ];
+    for (oid, text, binary) in cases {
+        for (value, format) in [(text.as_bytes(), false), (binary, true)] {
+            let messages = [
+                parse("", "SELECT $1 AS v", &[oid]),
+                bind("", &[Some(value)], format),
+                describe('P', ""),
+                execute(0),
+                sync(),
+            ];
+            let replies = client.batch(&messages).await;
+            assert_eq!(kinds(&replies), ['1', '2', 'T', 'D', 'C', 'Z'], "{oid}");
+            let column = format!("v:{oid}:-1:{}", u8::from(format));
+            assert_eq!(replies[2].columns(), [column]);
+            assert_eq!(replies[3].values(), [Some(value.to_vec())], "{oid}");
+        }
+        let messages = [
+            parse("", "SELECT $1 AS v", &[oid]),
+            bind("", &[None], true),
+            execute(0),
+            sync(),
+        ];
+        assert_eq!(client.batch(&messages).await[2].values(), [None], "{oid}");
+    }
+
+    // Types the client leaves open are found from how each parameter is used.
+    let sql = "SELECT s, i FROM (SELECT 'a' AS s, 1 AS i UNION ALL SELECT 'b', 2) t \
+        WHERE s = $1 AND i < $2 ORDER BY i LIMIT $3";
+    let messages = [parse("open", sql, &[]), describe('S', "open"), sync()];
+    let replies = client.batch(&messages).await;
+    assert_eq!(kinds(&replies), ['1', 't', 'T', 'Z'], "{replies:?}");
+    assert_eq!(
+        replies[1].body[2..],
+        [0, 0, 0, 25, 0, 0, 0, 20, 0, 0, 0, 20]
+    );
+    let values: [Option<&[u8]>; 3] = [Some(b"b"), Some(b"2.5"), Some(b"5")];
+    let open = |values| [bind("open", values, false), execute(0), sync()];
+    // The client was told that $2 is an integer.
+    assert_eq!(sqlstate(&client.batch(&open(&values)).await), "22P02");
+    let values: [Option<&[u8]>; 3] = [Some(b"b"), Some(b"3"), Some(b"5")];
+    assert_eq!(rows(&client.batch(&open(&values)).await), [["b", "2"]]);
+
+    // Otherwise the text of the value refines the type.
+    let messages = [
+        parse("", "SELECT $1 * 2 AS v", &[]),
+        bind("", &[Some(b"2.5")], false),
+        describe('P', ""),
+        execute(0),
+        sync(),
+    ];
+    let replies = client.batch(&messages).await;
+    assert_eq!(replies[2].columns(), ["v:1700:-1:0"]);
+    assert_eq!(rows(&replies), [["5.0"]]);
+    // Drivers append their UTC offset to dates and to timestamps without a time zone.
+    let sql = "SELECT 1 WHERE TIMESTAMP '2025-01-01 09:30:00' = $1 AND DATE '2025-01-01' = $2";
+    let values: [Option<&[u8]>; 2] = [Some(b"2025-01-01 09:30:00+08"), Some(b"2025-01-01 +08")];
+    for types in [&[][..], &[1114, 1082]] {
+        let messages = [
+            parse("", sql, types),
+            bind("", &values, false),
+            execute(0),
+            sync(),
+        ];
+        assert_eq!(rows(&client.batch(&messages).await), [["1"]]);
+    }
+
+    // DML and empty statements describe as returning no rows.
+    let messages = [
+        parse("", "", &[]),
+        bind("", &[], false),
+        describe('P', ""),
+        execute(0),
+        sync(),
+    ];
+    let replies = client.batch(&messages).await;
+    assert_eq!(kinds(&replies), ['1', '2', 'n', 'I', 'Z']);
+}
+
+#[tokio::test]
+async fn extended_errors_skip_to_sync_and_portals_page_rows() {
+    let server = Server::start(open_plane()).await;
+    let mut client = server.client().await;
+    let one = || bind("", &[], false);
+    for (messages, code) in [
+        (vec![parse("", "SELECT 1; SELECT 2", &[])], "42601"),
+        (vec![parse("", "SELEC 1", &[]), one(), execute(0)], "42601"),
+        (vec![bind("gone", &[], false)], "26000"),
+        (vec![execute(0)], "34000"),
+        (vec![describe('S', "gone")], "26000"),
+        (vec![parse("", "SELECT $1", &[23]), one()], "08P01"),
+        (
+            vec![
+                parse("", "SELECT $1", &[23]),
+                bind("", &[Some(b"x")], false),
+            ],
+            "22P02",
+        ),
+        (
+            vec![parse("", "SELECT $1", &[23]), bind("", &[Some(b"x")], true)],
+            "22P03",
+        ),
+        (
+            vec![
+                parse("", "SELECT $1", &[600]),
+                bind("", &[Some(b"x")], false),
+            ],
+            "0A000",
+        ),
+        (vec![parse("", "SELECT $70000", &[])], "54023"),
+        (vec![frame('B', b"\0")], "08P01"),
+        (vec![frame('P', b"unterminated")], "08P01"),
+    ] {
+        // The messages between the error and Sync are ignored.
+        let mut batch = messages.clone();
+        batch.extend([parse("", "SELECT 9", &[]), one(), execute(0), sync()]);
+        let replies = client.batch(&batch).await;
+        assert_eq!(sqlstate(&replies), code, "{replies:?}");
+        assert!(rows(&replies).is_empty());
+        assert_eq!(kinds(&replies).iter().filter(|k| **k == 'E').count(), 1);
+    }
+
+    let duplicate = [
+        parse("p", "SELECT 1", &[]),
+        parse("p", "SELECT 2", &[]),
+        sync(),
+    ];
+    assert_eq!(sqlstate(&client.batch(&duplicate).await), "42P05");
+    let close = [frame('C', b"Sp\0"), parse("p", "SELECT 2", &[]), sync()];
+    assert_eq!(kinds(&client.batch(&close).await), ['3', '1', 'Z']);
+
+    // Fetching in pages requires a transaction to keep the portal open across Sync.
+    client.query("BEGIN").await;
+    let series = "SELECT i FROM generate_series(1, 5) AS t(i) ORDER BY i";
+    let first = [parse("", series, &[]), one(), execute(2), sync()];
+    let replies = client.batch(&first).await;
+    assert_eq!(kinds(&replies), ['1', '2', 'D', 'D', 's', 'Z']);
+    let replies = client
+        .batch(&[execute(2), execute(2), execute(0), sync()])
+        .await;
+    assert_eq!(kinds(&replies), ['D', 'D', 's', 'D', 'C', 'C', 'Z']);
+    assert_eq!(rows(&replies), [["3"], ["4"], ["5"]]);
+    client.query("COMMIT").await;
+    assert_eq!(
+        sqlstate(&client.batch(&[execute(0), sync()]).await),
+        "34000"
+    );
+
+    // Flush delivers replies without ending the batch.
+    client
+        .send(&[parse("", "SELECT 1", &[]), frame('H', &[])].concat())
+        .await;
+    assert_eq!(client.reply().await.unwrap().kind, '1');
+    client.batch(&[sync()]).await;
+}
+
+#[tokio::test]
+async fn transactions_and_driver_probes_do_not_hide_writes() {
+    let dir = TestDir::new("pgwire-transactions");
+    let config = ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    };
+    let server = Server::start(plane(config, Default::default())).await;
+    let mut client = server.client().await;
+    for (sql, value) in [
+        ("SHOW transaction_isolation", "read committed"),
+        ("show transaction isolation level", "read committed"),
+        ("SHOW standard_conforming_strings;", "on"),
+        ("SELECT current_schema()", "main"),
+        ("/* probe */ SELECT pg_catalog.current_database()", "ada"),
+    ] {
+        let replies = client.query(sql).await;
+        assert_eq!(kinds(&replies), ['T', 'D', 'C', 'Z'], "{sql}");
+        assert_eq!(rows(&replies), [[value]], "{sql}");
+    }
+    let version = rows(&client.query("select pg_catalog.version()").await);
+    assert!(
+        version[0][0].starts_with("PostgreSQL 15.0 (GooseDB "),
+        "{version:?}"
+    );
+    for (sql, tag) in [
+        ("SET extra_float_digits = 3", "SET"),
+        ("SET some.unknown TO 'x'", "SET"),
+        ("SET TIME ZONE 'Europe/Paris'", "SET"),
+        ("RESET ALL", "RESET"),
+        ("DISCARD ALL", "DISCARD ALL"),
+        ("DEALLOCATE ALL", "DEALLOCATE"),
+        (
+            "SELECT oid FROM pg_type WHERE typname = 'hstore'",
+            "SELECT 0",
+        ),
+    ] {
+        let replies = client.query(sql).await;
+        let tags: Vec<_> = replies.iter().filter(|r| r.kind == 'C').collect();
+        assert_eq!(tags[0].text(), tag, "{sql}");
+    }
+    let replies = client.query("SET application_name TO 'it''s'").await;
+    assert_eq!(kinds(&replies), ['S', 'C', 'Z']);
+    assert_eq!(replies[0].text(), "application_name=it's");
+    for sql in ["SET client_encoding = LATIN1", "SET DateStyle TO 'German'"] {
+        assert_eq!(sqlstate(&client.query(sql).await), "22023", "{sql}");
+    }
+
+    let path = dir.path().join("rows.parquet");
+    let copy = format!(
+        "COPY (SELECT 1 AS a UNION ALL SELECT 2) TO '{}'",
+        path.display()
+    );
+    assert_eq!(status(&client.query("BEGIN").await), 'T');
+    assert_eq!(rows(&client.query("SELECT 1").await), [["1"]]);
+    // A write could not be rolled back, so it is refused and the transaction fails.
+    let replies = client.query(&copy).await;
+    assert_eq!(
+        (sqlstate(&replies).as_str(), status(&replies)),
+        ("0A000", 'E')
+    );
+    assert!(!path.exists());
+    assert_eq!(sqlstate(&client.query("SELECT 1").await), "25P02");
+    let replies = client.query("COMMIT").await;
+    assert_eq!(
+        (replies[0].text().as_str(), status(&replies)),
+        ("ROLLBACK", 'I')
+    );
+
+    // Returning to a savepoint revives a failed transaction.
+    assert_eq!(sqlstate(&client.query("SAVEPOINT a").await), "25P01");
+    client.query("BEGIN; SAVEPOINT a; SAVEPOINT b").await;
+    assert_eq!(status(&client.query("SELECT nope").await), 'E');
+    assert_eq!(
+        status(&client.query("ROLLBACK TO SAVEPOINT \"a\"").await),
+        'T'
+    );
+    assert_eq!(sqlstate(&client.query("RELEASE b").await), "3B001");
+    client.query("ROLLBACK").await;
+
+    client
+        .query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .await;
+    assert_eq!(
+        rows(&client.query("SHOW transaction_read_only").await),
+        [["on"]]
+    );
+    assert_eq!(sqlstate(&client.query(&copy).await), "25006");
+    client.query("ROLLBACK").await;
+
+    let replies = client.query(&copy).await;
+    assert_eq!(kinds(&replies), ['C', 'Z'], "{replies:?}");
+    assert_eq!(replies[0].text(), "COPY 2");
+    assert!(path.exists());
+    let count = format!("SELECT COUNT(*) FROM '{}'", path.display());
+    assert_eq!(rows(&client.query(&count).await), [["2"]]);
+    let messages = [parse("", &count, &[]), describe('S', ""), sync()];
+    assert_eq!(
+        client.batch(&messages).await[2].columns()[0]
+            .split(':')
+            .nth(1),
+        Some("20")
+    );
+}
+
+/// Waits until `count` jobs are queued or running.
+async fn active_jobs(control: &ControlPlane, count: usize) {
+    let wait = async {
+        while control.jobs.active_job_count() != count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, wait)
+        .await
+        .expect("job count");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_queries_stop_on_cancel_timeout_disconnect_and_limits() {
+    let mut limited = principal("limited", &["query:read"]);
+    limited.quota.max_scan_bytes = Some(1);
+    let options = JobOptions {
+        authenticator: Some(tokens(vec![
+            ("limited", limited),
+            ("free", principal("free", &["query:read"])),
+        ])),
+        ..Default::default()
+    };
+    let control = plane(Default::default(), options);
+    let source = register_paced_source(&control);
+    let server = Server::start(control.clone()).await;
+    let slow = "SELECT n FROM paced";
+    let mut limited = server.login("limited").await;
+    assert_eq!(sqlstate(&limited.query(slow).await), "53400");
+    assert_eq!(source.reads.load(Ordering::Relaxed), 0);
+
+    let mut client = server.login("free").await;
+    let mut other = server.login("free").await;
+    client.send(&frame('Q', &cstr(slow))).await;
+    active_jobs(&control, 1).await;
+    // A wrong secret does nothing and is indistinguishable from success.
+    let mut forged = client.key.clone();
+    forged[7] ^= 1;
+    for key in [forged, other.key.clone()] {
+        let mut request = Client::open(server.addr).await;
+        request.packet(CANCEL, &key).await;
+        assert_eq!(request.reply().await, None);
+    }
+    assert_eq!(control.jobs.active_job_count(), 1);
+    let mut request = Client::open(server.addr).await;
+    request.packet(CANCEL, &client.key).await;
+    let replies = client.until_ready().await;
+    assert_eq!(sqlstate(&replies), "57014", "{replies:?}");
+    assert_eq!(rows(&client.query("SELECT 1").await), [["1"]]);
+
+    client.query("SET statement_timeout = '200ms'").await;
+    assert_eq!(sqlstate(&client.query(slow).await), "57014");
+    active_jobs(&control, 0).await;
+
+    other.send(&frame('Q', &cstr(slow))).await;
+    active_jobs(&control, 1).await;
+    drop(other);
+    active_jobs(&control, 0).await;
+
+    // Shutdown stops a query that the coordinator did not drain.
+    let mut last = server.login("free").await;
+    last.send(&frame('Q', &cstr(slow))).await;
+    active_jobs(&control, 1).await;
+    server.shutdown.request_shutdown();
+    server.task.await.unwrap().unwrap();
+    active_jobs(&control, 0).await;
+}
+
+#[tokio::test]
+async fn malformed_and_oversized_frames_close_only_their_connection() {
+    let server = Server::start(open_plane()).await;
+    let mut healthy = server.client().await;
+    let too_long = (16_i32 << 20) + 1;
+    for length in [too_long, i32::MAX, 3, 0, -1] {
+        let mut client = server.client().await;
+        client
+            .send(&[b"Q", &length.to_be_bytes()[..]].concat())
+            .await;
+        client.closed_with("08P01").await;
+    }
+    for length in [10_001_i32, 7, -1, 0x4745_5420] {
+        let mut client = Client::open(server.addr).await;
+        client.send(&length.to_be_bytes()).await;
+        client.closed_with("08P01").await;
+    }
+    let mut client = server.client().await;
+    client.send(&frame('?', &[])).await;
+    client.closed_with("08P01").await;
+
+    // The largest accepted frame is read in full.
+    let comment = "x".repeat((16 << 20) - 4 - 1 - "SELECT 5 -- ".len());
+    let replies = healthy.query(&format!("SELECT 5 -- {comment}")).await;
+    assert_eq!(rows(&replies), [["5"]]);
+
+    // A peer that disappears mid-frame leaves the listener serving others.
+    let mut client = server.client().await;
+    client.send(b"Q\0\0\x01\0SEL").await;
+    drop(client);
+    healthy.send(&frame('X', &[])).await;
+    assert_eq!(healthy.reply().await, None);
+    assert_eq!(
+        rows(&server.client().await.query("SELECT 1").await),
+        [["1"]]
+    );
+}

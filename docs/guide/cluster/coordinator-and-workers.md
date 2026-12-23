@@ -100,6 +100,23 @@ curl -fsS "$GOOSE_CONNECT/api/v1/cluster"
 
 The job's `needed_workers` describes that query and `progress.pool_wait_ms` reports time spent waiting in the admission queue when workers were saturated. The cluster response field `metrics` summarizes healthy/draining workers, active/queued queries, and total cores.
 
+## Connect PostgreSQL clients
+
+`--pg-port` accepts clients that speak PostgreSQL protocol 3.0 on the HTTP bind address:
+
+```sh
+goose serve ./lake --pg-port 5432 --token-file /etc/goose-auth/client-token
+PGPASSWORD="$(cat /etc/goose-auth/client-token)" psql -h 127.0.0.1 -U analyst lake
+```
+
+The password is a client token. It alone selects the principal, so the user and database names are informational. Queries run as jobs with the same scopes, catalog rules, quotas, timeouts and read-only mode as HTTP. The token is checked again before each request. Without client authentication, the listener accepts only loopback binds unless `--insecure-no-auth` is set.
+
+- The listener does not offer TLS. Use a private network or a TLS tunnel for remote clients, because the token is sent in clear text.
+- `BEGIN`, `COMMIT` and `ROLLBACK` are accepted around queries, but each query reads its own snapshot. Statements that change data fail inside a transaction block, because they could not be rolled back. Enable autocommit in the driver to write.
+- `SET statement_timeout` and `SET default_transaction_read_only` take effect. Other session settings are accepted for compatibility and do not change query results.
+- `pg_catalog` and `information_schema` tables do not exist. SQL editors can run queries, but their schema browsers stay empty or report an error. Use `SHOW TABLES` and `DESCRIBE`.
+- `UINT64` columns are sent as `NUMERIC` and `VARIANT` columns as `JSON`. `TIMESTAMP` values have no time zone and are in UTC.
+
 ## Pool Routing & Lifecycle Flags
 
 Configure static pool routing via CLI flags, environment variables, or `[pool]` in `server.toml`:
