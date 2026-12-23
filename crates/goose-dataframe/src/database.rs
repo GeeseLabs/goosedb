@@ -195,6 +195,7 @@ impl Database {
         uri_or_path: &str,
         opts: DatabaseOptions,
     ) -> exn::Result<Arc<Self>, DataFrameError> {
+        crate::register_allocator_purge_hook();
         let global = goose_vector::ContainerMemory::fork_database_host(&GlobalContext::current());
         let _scope = global.enter();
         let memory_limit_bytes = opts

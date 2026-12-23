@@ -417,6 +417,30 @@ pub(crate) fn parse_cgroup_limit(raw: &str) -> Option<usize> {
 }
 
 /// Explicit host configuration and lazily initialized per-context services.
+type RssProbe = Arc<dyn Fn() -> Option<usize> + Send + Sync>;
+type PurgeHook = Arc<dyn Fn() + Send + Sync>;
+
+static ALLOCATOR_PURGE_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Registers the process-wide allocator dirty-page purge hook (e.g. jemalloc `arena.<all>.purge`).
+pub fn register_allocator_purge_hook(hook: fn()) {
+    let _ = ALLOCATOR_PURGE_HOOK.set(hook);
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_vmrss_bytes(status: &str) -> Option<usize> {
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    value
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse::<usize>()
+        .ok()?
+        .checked_mul(1024)
+}
+
 pub struct GlobalContext {
     host: HostMode,
     env: HashMap<OsString, Option<OsString>>,
@@ -428,6 +452,8 @@ pub struct GlobalContext {
     parallelism: Option<usize>,
     cgroup_limit: Option<Option<usize>>,
     open_file_limit: Option<Option<usize>>,
+    process_rss_probe: Option<RssProbe>,
+    allocator_purge: Option<PurgeHook>,
     files: HashMap<PathBuf, Vec<u8>>,
     cached_parallelism: OnceLock<usize>,
     cached_cgroup_limit: OnceLock<Option<usize>>,
@@ -472,6 +498,8 @@ impl GlobalContext {
             parallelism: self.parallelism,
             cgroup_limit: self.cgroup_limit,
             open_file_limit: self.open_file_limit,
+            process_rss_probe: self.process_rss_probe.clone(),
+            allocator_purge: self.allocator_purge.clone(),
             files: self.files.clone(),
             cached_parallelism: OnceLock::new(),
             cached_cgroup_limit: OnceLock::new(),
@@ -897,6 +925,35 @@ impl GlobalContext {
             .map(|bytes| bytes / 100 * 80 + bytes % 100 * 80 / 100)
     }
 
+    /// Current resident set size (RSS) of this process in bytes, when available.
+    pub fn process_rss_bytes(&self) -> Option<usize> {
+        if let Some(probe) = &self.process_rss_probe {
+            return probe();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let status = self.read_host_to_string("/proc/self/status").ok()?;
+            parse_proc_vmrss_bytes(&status)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    /// Attempts to return unused dirty allocator pages to the OS.
+    pub fn purge_allocator_dirty_pages(&self) -> bool {
+        if let Some(hook) = &self.allocator_purge {
+            hook();
+            return true;
+        }
+        if let Some(hook) = ALLOCATOR_PURGE_HOOK.get() {
+            hook();
+            return true;
+        }
+        false
+    }
+
     fn probe_memory_capacity_bytes(&self) -> Option<usize> {
         let cgroup = self.cgroup_memory_limit_bytes();
         let host = self.probe_host_memory_bytes();
@@ -1158,6 +1215,8 @@ impl GlobalContextBuilder {
             parallelism: None,
             cgroup_limit: None,
             open_file_limit: None,
+            process_rss_probe: None,
+            allocator_purge: None,
             files: HashMap::new(),
             cached_parallelism: OnceLock::new(),
             cached_cgroup_limit: OnceLock::new(),
@@ -1227,6 +1286,19 @@ impl GlobalContextBuilder {
 
     pub fn open_file_limit(mut self, limit: Option<usize>) -> Self {
         self.0.open_file_limit = Some(limit.filter(|&v| v > 0));
+        self
+    }
+
+    pub fn process_rss_probe(
+        mut self,
+        probe: Arc<dyn Fn() -> Option<usize> + Send + Sync>,
+    ) -> Self {
+        self.0.process_rss_probe = Some(probe);
+        self
+    }
+
+    pub fn allocator_purge_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.0.allocator_purge = Some(hook);
         self
     }
 

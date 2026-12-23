@@ -399,6 +399,7 @@ pub(crate) mod test_internal {
         pub speculative_stopped: AtomicBool,
         pub window_sem: Arc<Semaphore>,
         pub(super) byte_sem: Arc<Semaphore>,
+        pub(super) demand_bypass: Arc<Semaphore>,
         pub(super) byte_unit: usize,
         pub(super) byte_cap: usize,
         pub io_sem: Arc<Semaphore>,
@@ -587,6 +588,7 @@ impl MorselPrefetchHubInner {
             }
             charge = Some(Arc::new(memory));
         }
+        let is_demand = permits.is_none();
         // Construct before spawning so cancellation before the first poll is also covered.
         // Hold window and byte permits inside the task guard so an aborted slot only
         // returns its lookahead permits once its in-flight task actually unwinds.
@@ -602,7 +604,7 @@ impl MorselPrefetchHubInner {
             let result = crate::object_store::query_read(
                 &safety.inner.scan_budget,
                 safety.inner.deadline,
-                safety.inner.fetch(slot_id, &cols, charge),
+                safety.inner.fetch(slot_id, &cols, charge, is_demand),
             )
             .await;
             let permits = safety.permits.take();
@@ -661,11 +663,24 @@ impl MorselPrefetchHubInner {
         slot_id: usize,
         cols: &[(usize, u64, usize)],
         charge: Option<Arc<crate::memory::IoMemoryCharge>>,
+        is_demand: bool,
     ) -> exn::Result<Chunks, IoError> {
         let plan = &self.plans[slot_id];
         if cols.is_empty() {
             return Ok(HashMap::new());
         }
+        // Bound demand reads by the same prefetch byte budget as speculative lookahead,
+        // while keeping a 1-slot bypass permit so a demand read can never deadlock behind
+        // unconsumed speculative buffers.
+        let _demand_byte_permit = if is_demand {
+            let byte_permits = self.byte_permits_for(cols);
+            match Arc::clone(&self.byte_sem).try_acquire_owned(byte_permits) {
+                Some(permit) => Some(permit),
+                None => Some(Arc::clone(&self.demand_bypass).acquire_owned(1).await),
+            }
+        } else {
+            None
+        };
         // Demand reads use the same per-scan & global I/O caps without waiting for the lookahead
         // window.
         let _scan_permit = self.io_sem.acquire(1).await;
@@ -863,6 +878,7 @@ impl MorselPrefetchHub {
             speculative_stopped: AtomicBool::new(false),
             window_sem: Arc::new(Semaphore::new(window_cap)),
             byte_sem: Arc::new(Semaphore::new(byte_cap)),
+            demand_bypass: Arc::new(Semaphore::new(1)),
             byte_unit,
             byte_cap,
             io_sem: Arc::new(Semaphore::new(io_cap)),

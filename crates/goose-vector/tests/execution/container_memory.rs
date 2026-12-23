@@ -142,3 +142,28 @@ fn concurrent_reservations_share_the_envelope_until_released() {
     budget.try_reserve(100, "next query").unwrap();
     budget.release(100);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_cgroup_host_memory_enables_container_budget() {
+    let host = GlobalContext::isolated()
+        .host_file("/proc/meminfo", b"MemTotal:        102400 kB\n")
+        .build();
+    let _guard = host.enter();
+    assert_eq!(host.cgroup_memory_limit_bytes(), None);
+    let budget = ContainerMemory::current().expect("non-cgroup host must expose ContainerMemory");
+    // 102400 KiB = 100 MiB -> 80% = 80 MiB.
+    assert_eq!(budget.limit(), 80 * 1024 * 1024);
+    let headroom = (budget.limit() / 16).min(8 << 20) / 4096 * 4096;
+    let usable = budget.limit() - headroom;
+    budget.try_reserve(usable, "scan").unwrap();
+    assert!(budget.try_reserve(1, "overflow").is_err());
+    budget.release(usable);
+}
+
+#[test]
+fn hermetic_host_without_memory_info_has_no_container_budget() {
+    let host = GlobalContext::isolated().build();
+    let _guard = host.enter();
+    assert!(ContainerMemory::current().is_none());
+}

@@ -42,14 +42,7 @@ fn runtime_options_match_platform_policy() {
     assert_eq!(read_option(c"opt.background_thread"), [1]);
     let dirty_ms = isize::from_ne_bytes(read_option(c"opt.dirty_decay_ms"));
     let muzzy_ms = isize::from_ne_bytes(read_option(c"opt.muzzy_decay_ms"));
-    assert_eq!(
-        dirty_ms,
-        if cfg!(target_arch = "aarch64") {
-            1000
-        } else {
-            5000
-        }
-    );
+    assert_eq!(dirty_ms, 1000);
     assert_eq!(muzzy_ms, 0);
 
     // jemalloc sizes its arena set from the CPU affinity mask at startup.
@@ -83,4 +76,10 @@ fn rust_buffers_use_the_linked_allocator() {
     let len = buffer.len() as u64;
     drop(buffer);
     assert!(deallocated() - before >= len);
+}
+
+#[test]
+fn allocator_purge_hook_registers_and_runs_cleanly() {
+    goose_dataframe::register_allocator_purge_hook();
+    assert!(goose_ir::GlobalContext::current().purge_allocator_dirty_pages());
 }

@@ -119,6 +119,15 @@ pub(crate) fn spill_partitions(volume: usize, pool: Option<&MemoryPool>) -> usiz
         .next_power_of_two()
 }
 
+/// Sampling stride for the process RSS safety valve (one lightweight check per 4 MiB of
+/// cumulative root reservations, keeping the hot path to a single relaxed atomic add).
+const RSS_CHECK_STRIDE_BYTES: usize = 4 << 20;
+/// Process RSS redline relative to usable host/cgroup capacity (`86%` sits safely above the
+/// default `80%` `MemoryPool` cap and `14%` below OS OOM-kill).
+const RSS_REDLINE_PCT: usize = 86;
+/// Upper redline ceiling when a caller explicitly configures a pool limit above `86%`.
+const RSS_MAX_REDLINE_PCT: usize = 92;
+
 /// Thread-safe per-query memory budget shared across all operators and driver threads.
 #[derive(Debug)]
 pub struct MemoryPool {
@@ -131,6 +140,7 @@ pub struct MemoryPool {
     parent: Option<Arc<MemoryPool>>,
     reserved_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
+    rss_check_bytes: AtomicUsize,
     slabs: Box<[SlabShard; SLAB_SHARDS]>,
 }
 
@@ -161,6 +171,7 @@ impl MemoryPool {
             parent: None,
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
+            rss_check_bytes: AtomicUsize::new(0),
             slabs: new_slab_shards(),
         })
     }
@@ -215,6 +226,7 @@ impl MemoryPool {
             parent: Some(self.clone()),
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
+            rss_check_bytes: AtomicUsize::new(0),
             slabs: new_slab_shards(),
         })
     }
@@ -222,7 +234,7 @@ impl MemoryPool {
     /// Creates an unbounded tracking-only pool (`limit_bytes = usize::MAX`) that measures
     /// lock-free peak memory consumption without enforcing a hard cap.
     pub fn unbounded() -> Arc<Self> {
-        Self::new(usize::MAX)
+        Self::with_container(usize::MAX, None)
     }
 
     pub fn limit_bytes(&self) -> usize {
@@ -286,6 +298,7 @@ impl MemoryPool {
             return Ok(());
         }
         if let Some(container) = &self.container {
+            self.check_rss_safety_valve(bytes, operator)?;
             container
                 .try_reserve(bytes, operator)
                 .map_err(ExecError::from_vector)?;
@@ -295,9 +308,55 @@ impl MemoryPool {
             self.peak_bytes.fetch_max(next, Ordering::Relaxed);
             return Ok(());
         }
+        self.check_rss_safety_valve(bytes, operator)?;
         let next = self.reserve_query(bytes, operator)?;
         self.peak_bytes.fetch_max(next, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Periodic real-RSS safety valve on bounded root pools.
+    ///
+    /// Samples process RSS once per [`RSS_CHECK_STRIDE_BYTES`] of cumulative reservations. If
+    /// `rss + bytes` would breach the host/cgroup redline (default `86%` of capacity), forces an
+    /// allocator dirty-page purge (`arena.<all>.purge`) and re-checks before rejecting with
+    /// `MemoryLimitExceeded` so operators spill instead of tripping OS OOM-kill.
+    fn check_rss_safety_valve(&self, bytes: usize, operator: &str) -> exn::Result<(), ExecError> {
+        if !self.is_bounded() {
+            return Ok(());
+        }
+        let prev = self.rss_check_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let next = prev.wrapping_add(bytes);
+        if bytes < RSS_CHECK_STRIDE_BYTES
+            && prev / RSS_CHECK_STRIDE_BYTES == next / RSS_CHECK_STRIDE_BYTES
+        {
+            return Ok(());
+        }
+        let ctx = goose_ir::GlobalContext::current();
+        let Some(capacity) = ctx.memory_capacity_bytes().filter(|&c| c > 0) else {
+            return Ok(());
+        };
+        let Some(mut rss) = ctx.process_rss_bytes() else {
+            return Ok(());
+        };
+        let base_redline =
+            capacity / 100 * RSS_REDLINE_PCT + capacity % 100 * RSS_REDLINE_PCT / 100;
+        let max_redline =
+            capacity / 100 * RSS_MAX_REDLINE_PCT + capacity % 100 * RSS_MAX_REDLINE_PCT / 100;
+        let redline = base_redline.max(self.limit_bytes.min(max_redline));
+        if rss.saturating_add(bytes) <= redline {
+            return Ok(());
+        }
+        if ctx.purge_allocator_dirty_pages()
+            && let Some(after_purge) = ctx.process_rss_bytes()
+        {
+            rss = after_purge;
+            if rss.saturating_add(bytes) <= redline {
+                return Ok(());
+            }
+        }
+        exn::bail!(ExecError::memory_limit_exceeded(format!(
+            "{operator} rejected by process RSS safety valve (rss {rss} + requested {bytes} > redline {redline} of {capacity} bytes)"
+        )));
     }
 
     /// Adds `bytes` to this pool's own counter and returns the new total. The caller

@@ -45,6 +45,7 @@ pub use goose_common::WithGlobalContext;
 pub use goose_common::WithTenantTag;
 pub use goose_common::hash;
 pub use goose_common::parse_byte_size;
+pub use goose_common::register_allocator_purge_hook;
 pub use goose_common::runtime;
 pub use goose_common::sample_bits;
 pub use goose_common::task_path;

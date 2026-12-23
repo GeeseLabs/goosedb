@@ -133,6 +133,7 @@ fn raise_file_limit() {
 }
 
 pub fn main() {
+    goose_dataframe::register_allocator_purge_hook();
     let cli = match cli::parse_cli_from(std::env::args_os()) {
         Ok(c) => c,
         Err(e) => e.exit(),
