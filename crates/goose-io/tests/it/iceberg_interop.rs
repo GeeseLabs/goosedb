@@ -1808,10 +1808,11 @@ fn equality_delete_decoding_respects_container_memory_limit() {
     .unwrap();
     std::fs::write(dir.join("metadata/version-hint.text"), "1").unwrap();
 
-    // Under a tight ContainerMemory budget (256 KiB cgroup -> 128 KiB limit), decoding the
-    // ~900 KiB equality-delete set must fail cleanly with MemoryLimitExceeded.
+    // Under a tight ContainerMemory budget (160 KiB cgroup -> 128 KiB 80% budget), decoding
+    // and spilling the ~900 KiB equality-delete set (2 x 64 KiB partitions + 16 KiB writer
+    // buffer > 128 KiB) must fail cleanly with MemoryLimitExceeded.
     let tight = goose_ir::GlobalContext::isolated()
-        .cgroup_memory_limit_bytes(Some(256 * 1024))
+        .cgroup_memory_limit_bytes(Some(160 * 1024))
         .build();
     let err = {
         let _guard = tight.enter();
