@@ -15,7 +15,7 @@
 //! Tables of an Iceberg REST catalog as write targets.
 //!
 //! A writer stores data files and manifests under the table location with the credentials the
-//! catalog vended, then publishes them with one table commit. [`RestCommit`] derives the
+//! catalog vended, then publishes them with one table commit. `RestCommit` derives the
 //! commit from the difference between the metadata it loaded and the metadata it publishes,
 //! guarded by requirements on every identifier and snapshot reference it built on. A writer
 //! whose requirements fail reloads the table and rebuilds its snapshot on the current state.
