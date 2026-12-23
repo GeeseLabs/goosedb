@@ -59,7 +59,19 @@ pub struct MockS3Server {
     pub get_log: RwLock<Vec<String>>,
     pub get_ranges: RwLock<Vec<(String, Option<String>)>>,
     pub data_get_delay: RwLock<Duration>,
+    /// Runs before each LIST is answered, with the requested prefix.
+    pub on_list: Mutex<Option<Arc<ListHook>>>,
+    list_barrier: Mutex<Option<Arc<ListBarrier>>>,
     gate: Mutex<Option<Arc<RequestGate>>>,
+}
+
+pub type ListHook = dyn Fn(&MockS3Server, &str) + Send + Sync;
+
+/// Holds LIST requests until `expected` of them are waiting at once.
+struct ListBarrier {
+    expected: usize,
+    arrived: AtomicUsize,
+    full: ManualResetEvent,
 }
 
 #[derive(Default)]
@@ -103,6 +115,16 @@ impl MockS3Server {
         });
         *self.gate.lock() = Some(gate.clone());
         gate
+    }
+
+    /// Answers no LIST until `expected` are in flight together. A client that lists serially
+    /// is refused instead.
+    pub fn require_concurrent_lists(&self, expected: usize) {
+        *self.list_barrier.lock() = Some(Arc::new(ListBarrier {
+            expected,
+            arrived: AtomicUsize::new(0),
+            full: Default::default(),
+        }));
     }
 
     pub fn with_forced_etag(mut self, etag: impl Into<String>) -> Self {
@@ -561,6 +583,28 @@ async fn handle_s3_conn(
                         delimiter = goose_io::percent::decode_lossy(v);
                     }
                 }
+            }
+            let barrier = state.list_barrier.lock().clone();
+            if let Some(barrier) = barrier {
+                if barrier.arrived.fetch_add(1, Ordering::AcqRel) + 1 == barrier.expected {
+                    barrier.full.set();
+                }
+                if tokio::time::timeout(Duration::from_secs(5), barrier.full.wait())
+                    .await
+                    .is_err()
+                {
+                    // A retried request would count twice, so refuse with a status that is final.
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+            }
+            let hook = state.on_list.lock().clone();
+            if let Some(hook) = hook {
+                hook(state, &prefix);
             }
             let (contents_xml, common_prefixes_xml) = {
                 let objs = state.objects.read().unwrap();

@@ -39,6 +39,7 @@ mod remote_s3_iceberg_e2e;
 mod result_cache_e2e;
 mod sample_e2e;
 mod small_join_routing_e2e;
+mod source_refresh_e2e;
 mod unit;
 mod variant_control_e2e;
 mod worker_and_provisioners_e2e;

@@ -16,12 +16,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use asyncband::event::ManualResetEvent;
 use bytes::Bytes;
+use goose_control::ControlError;
 use goose_control::catalog_refresh::location_stamps;
+use goose_control::catalog_refresh::refresh_tables;
 use goose_control::catalog_refresh::stamp_probe_concurrency;
 use goose_io::BoxFuture;
 use goose_io::IoError;
 use goose_io::ObjectStore;
+use goose_ir::GlobalContext;
 
 /// Versions `s3://fixture/part-<n>` as length `n` and version `10 * n`, leaving part 13
 /// unversioned. Each probe yields once so concurrent probes overlap.
@@ -99,4 +103,129 @@ fn remote_location_stamps_probe_concurrently_and_stay_sorted() {
     );
     assert_eq!(store.probes.load(Ordering::Relaxed), 150);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Answers no probe until as many are in flight as one refresh may issue.
+#[derive(Default)]
+struct SaturatedStore {
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+    saturated: ManualResetEvent,
+}
+
+impl ObjectStore for SaturatedStore {
+    fn version<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, exn::Result<Option<(u64, u64)>, IoError>> {
+        Box::pin(async move {
+            let now = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak.fetch_max(now, Ordering::AcqRel);
+            if now == stamp_probe_concurrency() {
+                self.saturated.set();
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.saturated.wait())
+                .await
+                .expect("tables probe together up to the shared limit");
+            // Give probes over the limit, if any, a chance to start before this one ends.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            Ok(Some((1, 1)))
+        })
+    }
+
+    fn file_len<'a>(&'a self, _: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        _: &'a str,
+        _: u64,
+        _: usize,
+    ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+        Box::pin(async { Ok(Bytes::new()) })
+    }
+}
+
+/// Each table has half as many files as the limit, so the store saturates only when several
+/// tables probe at once, and exceeds the limit unless they share it.
+#[tokio::test(flavor = "multi_thread")]
+async fn tables_probe_concurrently_under_one_shared_limit() {
+    const TABLES: usize = 6;
+    let store = Arc::new(SaturatedStore::default());
+    let probed = Arc::clone(&store);
+    let stamps = tokio::task::spawn_blocking(move || {
+        let _host = GlobalContext::builder_from_host().build().enter();
+        refresh_tables(TABLES, TABLES, move |table| {
+            let files: Vec<_> = (0..stamp_probe_concurrency() / 2)
+                .map(|file| format!("s3://fixture/{table}/{file}"))
+                .collect();
+            let store = Arc::clone(&probed);
+            location_stamps(&files, |_| Ok(store as Arc<dyn ObjectStore>))
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        store.peak.load(Ordering::Acquire),
+        stamp_probe_concurrency()
+    );
+    assert_eq!(stamps.len(), TABLES);
+    for (table, files) in stamps.into_iter().enumerate() {
+        let files = files.unwrap();
+        assert_eq!(files.len(), stamp_probe_concurrency() / 2);
+        assert!(
+            files
+                .iter()
+                .all(|(uri, ..)| uri.starts_with(&format!("s3://fixture/{table}/")))
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_failing_table_decides_the_error() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&started);
+    let error = tokio::task::spawn_blocking(move || {
+        // Other tests must not hold the helper that this one waits for.
+        let _host = GlobalContext::builder_from_host().build().enter();
+        let claimed = parking_lot::Mutex::new(0);
+        let both_claimed = parking_lot::Condvar::new();
+        refresh_tables(64, 2, move |table| -> exn::Result<(), ControlError> {
+            seen.fetch_add(1, Ordering::AcqRel);
+            // Both workers hold a table before either fails.
+            let mut claimed = claimed.lock();
+            *claimed += 1;
+            both_claimed.notify_all();
+            let wait = both_claimed.wait_while_for(
+                &mut claimed,
+                |claimed| *claimed < 2,
+                std::time::Duration::from_secs(10),
+            );
+            assert!(!wait.timed_out(), "two tables refresh together");
+            exn::bail!(ControlError::internal(format!("table {table}")))
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.message, "table 0");
+    assert_eq!(started.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn tables_refresh_in_order_without_a_runtime() {
+    let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&order);
+    let refreshed = refresh_tables(5, 5, move |table| {
+        seen.lock().push(table);
+        Ok(table * 10)
+    })
+    .unwrap();
+    assert_eq!(refreshed, [0, 10, 20, 30, 40]);
+    assert_eq!(*order.lock(), [0, 1, 2, 3, 4]);
 }
