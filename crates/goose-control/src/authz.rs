@@ -50,6 +50,7 @@ pub trait TableAuthorizer: Send + Sync {
 pub struct CatalogAccessRule {
     pub public: bool,
     pub allow_roles: Vec<String>,
+    /// Effective writer grants. An empty list never grants writes.
     pub write_roles: Vec<String>,
 }
 
@@ -60,9 +61,7 @@ impl CatalogAccessRule {
             TableAccess::Show | TableAccess::Select => {
                 self.public || intersects(&self.allow_roles) || intersects(&self.write_roles)
             }
-            TableAccess::Write if !self.write_roles.is_empty() => intersects(&self.write_roles),
-            TableAccess::Write if !self.allow_roles.is_empty() => intersects(&self.allow_roles),
-            TableAccess::Write => false,
+            TableAccess::Write => intersects(&self.write_roles),
         }
     }
 }

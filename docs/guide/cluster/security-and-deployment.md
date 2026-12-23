@@ -67,14 +67,14 @@ JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cl
 | Scope | Permitted Operations |
 | --- | --- |
 | `query:read` | Read SQL (`SELECT`, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `CALL sample_query`), `GET /api/v1/tables`, table details, and the caller's own jobs |
-| `query:write` | Supported write SQL (`CREATE`, `DROP`, `INSERT`, `COPY`, `REGISTER`, `OPTIMIZE`, `CALL` sample loaders) |
+| `query:write` | Create and delete uploads, and run supported write SQL (`CREATE`, `DROP`, `INSERT`, `COPY`, `REGISTER`, `OPTIMIZE`, `CALL` sample loaders) |
 | `workspace:override` | Supply a non-empty workspace when submitting a job or validating a workspace |
 | `notebook:read` | List and read notebooks and check source versions |
 | `notebook:write` | Save and delete notebooks |
 | `metrics:read` | Read Prometheus `GET /metrics` without requiring `cluster:admin` |
 | `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/workers/{id}` (slots, drain, and undrain), `POST /api/v1/cluster/reload`, cross-caller job inspection and cancellation, and `X-Goose-Tenant*` headers |
 
-A write that reads a source table also requires `query:read`. Empty workspace validation accepts a query scope or the workspace scope. The `--read-only` flag blocks SQL writes, non-empty workspace overrides and notebook mutations.
+A write that reads a source table also requires `query:read`. Empty workspace validation accepts a query scope or the workspace scope. In `--read-only` mode, `query:write` alone cannot validate a workspace. This mode blocks SQL writes, upload creation and deletion, workspace edits, non-empty overrides and notebook mutations.
 
 Scopes are independent (`cluster:admin` does not grant `query:read` or `query:write`; missing scopes return `403`). Unsupported DML or DDL verbs (such as `ALTER`, `DELETE`, `UPDATE`, or `MERGE`) are also classified under `query:write` during pre-execution authorization before the SQL binder rejects them.
 
@@ -108,7 +108,13 @@ allow_roles = ["marketer", "analyst"]
 write_roles = ["marketing-etl"]
 ```
 
-When `[access]` is omitted, local/dev servers stay open by default. Once `[access]` is active (via `[access.catalogs.*]`, `policies_dir`, or `default_deny = true`), catalogs are **denied by default** across `SHOW CATALOGS`, `SHOW TABLES`, `GET /api/v1/tables`, `SELECT`, and writes unless a matching rule grants access (`public = true` permits reads for authenticated callers without granting writes; `allow_roles` permits visibility and reads; `write_roles` permits writes and reads, falling back to `allow_roles` when `write_roles` is empty). Role names are case-sensitive. The `cluster:admin` scope bypasses role checks. Read-only mounts still block writes.
+Omitting `[access]` leaves local development servers open by default. Configuring catalog rules, a policy directory or `default_deny = true` denies unlisted catalogs by default. The rules cover catalog and table listings, reads and writes.
+
+- `public = true` grants authenticated callers visibility and reads.
+- `allow_roles` grants visibility and reads to the listed roles.
+- `write_roles` grants reads and writes to the listed roles. Omitting it inherits `allow_roles`. Setting `write_roles = []` grants no role permission to write.
+
+Role names are case-sensitive. The `cluster:admin` scope bypasses role checks. Read-only mounts still block writes.
 
 GooseDB checks the server alias and every matching storage prefix, including direct paths and workspace aliases. Embedders can replace the default policy with a `TableAuthorizer` via `ControlPlane::with_table_authorizer`. Delegated catalogs (`type = "passthrough"` on Iceberg REST) receive the verified caller identity for fine-grained downstream governance.
 

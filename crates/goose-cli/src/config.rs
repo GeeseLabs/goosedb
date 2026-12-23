@@ -262,7 +262,7 @@ pub struct AccessSection {
 pub struct CatalogAccessSpec {
     pub public: bool,
     pub allow_roles: Vec<String>,
-    pub write_roles: Vec<String>,
+    pub write_roles: Option<Vec<String>>,
 }
 
 /// Composable policy fragment loaded from `access.policies_dir` (`policies.d/*.toml`).
@@ -779,10 +779,15 @@ fn insert_catalog_rules(
                 "Duplicate catalog access rule for '{name}' in {source} (already defined in {previous})"
             )));
         }
+        let allow_roles = validate_role_list(&spec.allow_roles, name, source)?;
         let rule = goose_control::CatalogAccessRule {
             public: spec.public,
-            allow_roles: validate_role_list(&spec.allow_roles, name, source)?,
-            write_roles: validate_role_list(&spec.write_roles, name, source)?,
+            // Only omission inherits the validated reader list. An explicit [] grants no writes.
+            write_roles: match &spec.write_roles {
+                Some(roles) => validate_role_list(roles, name, source)?,
+                None => allow_roles.clone(),
+            },
+            allow_roles,
         };
         origins.insert(name.to_owned(), source.to_owned());
         dest.insert(name.to_owned(), rule);

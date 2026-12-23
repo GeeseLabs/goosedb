@@ -950,13 +950,21 @@ impl AuthState {
         self.auth.is_some() || self.authenticator.is_some()
     }
 
+    // A worker key stays internal even if also configured as a client credential.
+    fn worker_credential(&self, header: Option<&str>) -> bool {
+        self.cluster_auth.count() != 0 && self.cluster_auth.authenticate(header)
+    }
+
     /// Checks a bearer credential without I/O before a large request body is read. It mirrors
     /// the route authorization: internal worker routes accept only the cluster token, and other
     /// routes accept only client credentials. A signed token is verified once the body has
-    /// arrived, so any non-empty bearer value passes here; `caller` makes the final decision.
+    /// arrived. The final client check happens in `caller`.
     pub(crate) fn may_authenticate(&self, internal: bool, header: Option<&str>) -> bool {
         if internal {
             return !self.requires_cluster_auth() || self.cluster_auth.authenticate(header);
+        }
+        if self.worker_credential(header) {
+            return false;
         }
         if !self.requires_auth() {
             return true;
@@ -985,9 +993,11 @@ impl AuthState {
         Option<goose_io::auth::CallerIdentity>,
     )> {
         use goose_io::auth::Principal;
+        if self.worker_credential(header) {
+            return None;
+        }
         if !self.requires_auth() {
-            return (!self.cluster_auth.authenticate(header))
-                .then(|| (Principal::operator(), None));
+            return Some((Principal::operator(), None));
         }
         let (scheme, value) = header?.split_once(' ')?;
         if !scheme.eq_ignore_ascii_case("Bearer") || value.is_empty() {

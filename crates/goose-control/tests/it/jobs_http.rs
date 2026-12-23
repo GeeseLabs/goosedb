@@ -3435,9 +3435,21 @@ async fn uploads_are_private_and_independent_of_cell_limits() {
         let mut p = Principal::operator();
         p.tenant = tenant.into();
         p.subject = subject.into();
-        p.scopes = ["query:read".to_owned()].into();
+        p.scopes = ["query:read".into(), "query:write".into()].into();
         tokens.add(key, p).unwrap();
     }
+    let reader = goose_io::auth::generate_dev_token().unwrap();
+    tokens
+        .add(
+            &reader,
+            Principal {
+                subject: "a".into(),
+                tenant: "team".into(),
+                scopes: ["query:read".into()].into(),
+                ..Principal::operator()
+            },
+        )
+        .unwrap();
     let opts = JobOptions {
         authenticator: Some(Authenticator::Static(tokens)),
         max_upload_bytes: Some(8),
@@ -3495,17 +3507,33 @@ async fn uploads_are_private_and_independent_of_cell_limits() {
             404
         );
     }
+    // A reader with the same subject can use the input but cannot delete it or write SQL.
+    let auth = format!("Bearer {reader}");
+    let read_headers = [("Authorization", auth.as_str())];
     assert_eq!(
-        call(
-            &base,
-            "POST",
-            path,
-            Some(body("CREATE TABLE denied AS SELECT * FROM raw"))
-        )
-        .await
-        .0,
+        http_request("DELETE", &delete, None, &read_headers)
+            .await
+            .unwrap()
+            .status,
         403
     );
+    for (request, status) in [
+        (body("CREATE TABLE denied AS SELECT * FROM raw"), 403),
+        (query.clone(), 200),
+    ] {
+        assert_eq!(
+            http_request(
+                "POST",
+                &format!("{base}{path}"),
+                Some(request.to_string().as_bytes()),
+                &read_headers
+            )
+            .await
+            .unwrap()
+            .status,
+            status
+        );
+    }
     let (_, job) = call(&base, "POST", path, Some(query.clone())).await;
     assert_eq!(job["total_rows"], 2, "{job}");
     assert_eq!(

@@ -6,6 +6,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Breaking Changes
 
+- Creating and deleting uploads requires `query:write` and a writable server. Grant this scope to clients that stage files.
+- Catalog rules with `write_roles = []` grant no writes. Omit the field to inherit `allow_roles`.
+- HTTP table samples require `TableAccess::Select`. Metadata-only callers can still describe tables without row-derived variant paths.
 - `SUMMARIZE` reports SQL type names (`BIGINT`), matching `DESCRIBE`.
 - `goose flock down`, SIGTERM and idle exit let running queries on a local Flock finish for up to 25 seconds. A coordinator that is shutting down stays up until clients have fetched the results of the jobs it drained.
 

@@ -888,6 +888,7 @@ pub struct CatalogView {
 }
 
 pub(crate) struct ResolvedCatalogTable {
+    pub mount_alias: Option<String>,
     pub record: TableRecord,
     pub source: Option<Arc<dyn TableSource>>,
     pub read_only: bool,
@@ -1019,6 +1020,7 @@ impl ControlPlane {
                 .map(|(m, _, _)| m.alias.as_str());
             control.authorize_table(TableAccess::Show, name, alias, Some(&record.location))?;
             return Ok(ResolvedCatalogTable {
+                mount_alias: alias.map(str::to_owned),
                 source: state.session.catalog().get(&record.name).cloned(),
                 read_only: record.kind == TableKind::View
                     || state.session.external_locations(name).is_some(),
@@ -1149,6 +1151,7 @@ fn mounted_table(
         Some(&resolved.location),
     )?;
     Ok(Some(ResolvedCatalogTable {
+        mount_alias: Some(mount.alias.clone()),
         source: Some(resolved.source.clone()),
         record: TableRecord::from_mounted_table(name, rest_namespace, mount, resolved),
         read_only: mount.read_only,

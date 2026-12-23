@@ -92,7 +92,7 @@ read_only=false"#,
                 CatalogAccessRule {
                     public: false,
                     allow_roles: vec!["auditor".into()],
-                    write_roles: Vec::new(),
+                    write_roles: vec!["auditor".into()],
                 },
             ),
             (
@@ -204,6 +204,20 @@ uri="s3://corp/hr""#,
                 },
             )
             .is_ok()
+    );
+    // An explicit empty writer list never inherits reader permissions.
+    assert!(
+        policy
+            .authorize(
+                &analyst,
+                TableAccess::Write,
+                &TableResource {
+                    table_name: "finance",
+                    mount_alias: Some("finance"),
+                    location: None,
+                }
+            )
+            .is_err()
     );
     // Unlisted mounted catalog and built-in `sample` catalog are denied by default.
     for (alias, loc) in [("hr", "s3://corp/hr"), ("sample", "sample://*")] {
