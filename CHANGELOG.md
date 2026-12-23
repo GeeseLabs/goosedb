@@ -4,6 +4,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+### Packaging
+
+- `pygoose[sqlalchemy]` supports SQLAlchemy 2 connections and schema inspection for embedded databases and HTTP coordinators.
+- The [Helm chart](deploy/helm/goosedb/) deploys a coordinator and workers with optional autoscaling and monitoring.
+
 ### Breaking Changes
 
 - Creating and deleting uploads requires `query:write` and a writable server. Grant this scope to clients that stage files.
