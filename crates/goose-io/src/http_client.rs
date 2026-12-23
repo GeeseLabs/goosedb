@@ -134,8 +134,12 @@ async fn request_with_policy(
             }
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|_| IoError::invalid_sql("Invalid HTTP request header"))?;
-            let value = HeaderValue::from_str(v)
+            let mut value = HeaderValue::from_str(v)
                 .map_err(|_| IoError::invalid_sql("Invalid HTTP request header"))?;
+            value.set_sensitive(
+                k.eq_ignore_ascii_case("authorization")
+                    || k.eq_ignore_ascii_case("x-amz-security-token"),
+            );
             if k.eq_ignore_ascii_case("content-type") {
                 has_content_type = true;
             }

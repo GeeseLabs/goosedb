@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use goose_io::test_utils::aws_credentials::sigv4::SigV4Verifier;
 use parking_lot::Mutex;
 use serde_json::Value;
 use serde_json::json;
@@ -132,6 +133,7 @@ struct CatalogState {
 /// An in-memory REST catalog that checks commit requirements and applies metadata updates.
 pub struct MockRestCatalog {
     storage: TableStorage,
+    signer: Option<SigV4Verifier>,
     state: Mutex<CatalogState>,
 }
 
@@ -139,13 +141,45 @@ impl MockRestCatalog {
     pub fn new(storage: TableStorage) -> Arc<Self> {
         Arc::new(Self {
             storage,
+            signer: None,
             state: Default::default(),
+        })
+    }
+
+    /// A catalog of the AWS service in `signer`, which refuses requests it did not sign.
+    pub fn signed(storage: TableStorage, signer: SigV4Verifier) -> Arc<Self> {
+        Arc::new(Self {
+            storage,
+            signer: Some(signer),
+            state: Default::default(),
+        })
+    }
+
+    /// Route prefix of the catalog, and the part of its configuration that advertises it.
+    fn prefix(&self) -> Option<(&'static str, &'static str)> {
+        let signer = self.signer.as_ref()?;
+        Some(match signer.service.as_str() {
+            "s3tables" => (
+                "arn%3Aaws%3As3tables%3Aeu-west-1%3A111122223333%3Abucket%2Flake",
+                "defaults",
+            ),
+            _ => ("catalogs/111122223333", "overrides"),
         })
     }
 
     pub async fn start(self: &Arc<Self>) -> MockIcebergRestServer {
         let catalog = Arc::clone(self);
         MockIcebergRestServer::start(move |_, method, path, request| {
+            if let Some(signer) = &catalog.signer
+                && let Err(mismatch) = signer.verify(request)
+            {
+                // AWS explains a mismatch by quoting what it signed.
+                let error = json!({"type": "SignatureDoesNotMatch", "message": request});
+                return (
+                    403,
+                    json!({"error": error, "mismatch": mismatch}).to_string(),
+                );
+            }
             let (head, body) = request.split_once("\r\n\r\n").unwrap();
             let body = serde_json::from_str(body).unwrap_or(Value::Null);
             // A racing client blocks until its own requests are served.
@@ -187,7 +221,18 @@ impl MockRestCatalog {
 
     fn reply(&self, method: &str, path: &str, head: &str, body: &Value) -> Reply {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
-        let parts: Vec<&str> = path.trim_start_matches("/v1/").split('/').collect();
+        let mut route = path.trim_start_matches("/v1/");
+        if let Some((prefix, section)) = self.prefix() {
+            if route == "config" {
+                assert!(query.starts_with("warehouse="), "{query}");
+                return (200, json!({section: {"prefix": prefix}}));
+            }
+            let Some(rest) = route.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) else {
+                return refuse(404, "Unknown catalog prefix");
+            };
+            route = rest;
+        }
+        let parts: Vec<&str> = route.split('/').collect();
         let delegated = head
             .to_ascii_lowercase()
             .contains("x-iceberg-access-delegation: vended-credentials");

@@ -155,7 +155,7 @@ Compaction uses the table's write settings. For Parquet, the default `balanced` 
 A writable `iceberg_rest` mount (`read_only = false`) supports `CREATE [OR REPLACE] TABLE`, `INSERT INTO`, `INSERT OVERWRITE`, `DROP TABLE [PURGE]` and `OPTIMIZE`.
 
 - **Location**: The catalog assigns the location of a new table, unless the statement names one with `LOCATION`. `CREATE TABLE` creates missing namespaces.
-- **Credentials**: GooseDB writes with the storage credentials the catalog vends for the table, and otherwise with those of the workspace.
+- **Credentials**: GooseDB writes with the storage credentials the catalog vends for the table, and otherwise with those of the workspace. See [AWS Glue and Amazon S3 Tables](../../guide/data-sources.md#aws-glue-and-amazon-s3-tables) for catalogs that require AWS request signatures.
 - **Conflicts**: `INSERT INTO` and `OPTIMIZE` rebase on a concurrent commit and retry, up to five commits in total. `INSERT OVERWRITE`, `CREATE OR REPLACE TABLE` and an `INSERT` with `expected_snapshot_id` fail on the first conflict. Data compaction also fails if the concurrent commit removed a file it rewrote or added deletes that apply to one.
 - **Unknown outcomes**: If the response to a commit is lost, GooseDB looks for its snapshot in the catalog. When that does not settle the outcome, the statement fails with an unknown commit outcome and leaves its files in place. Check the table before repeating the statement.
 - **Dropping**: `DROP TABLE` removes the table from the catalog. `PURGE` asks the catalog to delete its files too.

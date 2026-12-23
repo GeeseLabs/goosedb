@@ -182,10 +182,19 @@ impl Binding<'_> {
         let catalog = self.spec.catalogs.get(name);
         if kind == "iceberg_rest"
             && let Some(CatalogSpec::IcebergRest {
-                prefix, warehouse, ..
+                prefix,
+                warehouse,
+                sigv4_region,
+                sigv4_service,
+                ..
             }) = catalog
         {
-            for (key, value) in [("prefix", prefix), ("warehouse", warehouse)] {
+            for (key, value) in [
+                ("prefix", prefix),
+                ("warehouse", warehouse),
+                ("sigv4_region", sigv4_region),
+                ("sigv4_service", sigv4_service),
+            ] {
                 if let Some(value) = value {
                     props.insert(key.into(), value.clone());
                 }

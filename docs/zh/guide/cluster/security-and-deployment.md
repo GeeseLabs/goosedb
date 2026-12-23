@@ -70,7 +70,7 @@ quota = { max_memory = "1GiB", max_timeout = "30s", max_scan = "5GiB", max_concu
 
 ## 出站 Catalog 与对象存储身份委派
 
-使用 JWT 认证的调用方可将已验签身份向下游存储委派（静态令牌、`--dev-token`、集群令牌与匿名会话不可委派）。在 Iceberg REST 挂载上配置 `auth.passthrough` 可直接透传 JWT 或执行 RFC 8693 令牌交换（`token_exchange_uri`），将表级临时凭据下发给 Worker；在 S3 挂载上配置 `auth.oidc_sts` 可按调用方身份换取 STS 临时凭据。所有交换凭据仅在内存中按调用方令牌与最早过期时间隔离缓存，并强制执行 SSRF 校验（详见 [Goosefile 参考手册](../../reference/workspace-dsl.md)）。
+使用 JWT 认证的调用方可将已验签身份向下游存储委派（静态令牌、`--dev-token`、集群令牌与匿名会话不可委派）。在 Iceberg REST 挂载上配置 `auth.passthrough` 可直接透传 JWT 或执行 RFC 8693 令牌交换（`token_exchange_uri`），将表级临时凭据下发给 Worker；在 S3 挂载或使用 AWS 签名的 Iceberg REST 挂载上配置 `auth.oidc_sts` 可按调用方身份换取 STS 临时凭据。所有交换凭据仅在内存中按调用方令牌与最早过期时间隔离缓存，并强制执行 SSRF 校验（详见 [Goosefile 参考手册](../../reference/workspace-dsl.md)）。
 
 ## 精细权限作用域、多租户 WFQ 与传输层防护
 

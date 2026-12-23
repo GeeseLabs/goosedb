@@ -32,6 +32,8 @@ use crate::aws_credentials::chain::Contexts;
 use crate::aws_credentials::chain::Resolver;
 use crate::aws_credentials::chain::Role;
 use crate::aws_credentials::chain::Source;
+use crate::aws_credentials::sigv4::SigV4Auth;
+use crate::aws_credentials::sigv4::SigV4Scope;
 use crate::credentials::StorageCredentials;
 use crate::credentials::canonicalize_location_for_prefix;
 use crate::iceberg::rest_client::OAuthClientCredentials;
@@ -570,6 +572,41 @@ impl SecretSpec {
         ))
     }
 
+    /// Signs requests to the catalog at `endpoint` with this AWS identity. An object storage
+    /// scope limits the data these credentials reach, not the catalog bound to them by name.
+    pub(crate) fn sigv4_auth(
+        &self,
+        endpoint: &str,
+        scope: &SigV4Scope,
+    ) -> exn::Result<SigV4Auth, IoError> {
+        if let Some(resolver) = self.workload_resolver()? {
+            return SigV4Auth::with_workload(scope, endpoint, resolver);
+        }
+        let identity = self
+            .optional_aws_identity()?
+            .ok_or_else(|| IoError::auth_required("Mount secret has no AWS credentials"))?;
+        SigV4Auth::with_static(scope, endpoint, identity)
+    }
+
+    /// The provider chain of a workload secret. Its users share one cached credential.
+    fn workload_resolver(&self) -> exn::Result<Option<Arc<Resolver>>, IoError> {
+        let Some((chain, cell)) = &self.workload else {
+            return Ok(None);
+        };
+        if cell.get().is_none() {
+            let host = goose_ir::GlobalContext::current();
+            let contexts = Contexts::new(&host, &chain.sources)
+                .map_err(|_| IoError::auth_required("Cannot initialize AWS workload"))?;
+            let _ = cell.set(Arc::new(Resolver::new(chain.clone(), contexts, host)));
+        }
+        Ok(cell.get().cloned())
+    }
+
+    /// Whether these are object storage credentials whose scope includes `location`.
+    pub fn covers(&self, location: &str) -> bool {
+        self.kind.matches_object_uri(location) && self.check_scope(location).is_ok()
+    }
+
     pub fn storage_credentials(&self, location: &str) -> exn::Result<StorageCredentials, IoError> {
         self.check_scope(location)?;
         if !self.kind.matches_object_uri(location) {
@@ -577,7 +614,7 @@ impl SecretSpec {
                 "Secret type does not match object storage"
             ));
         }
-        let mut resolver = None;
+        let resolver = self.workload_resolver()?;
         let mut props = HashMap::new();
         let mut put = |key: &str, value: Option<String>| {
             if let Some(value) = value {
@@ -587,16 +624,8 @@ impl SecretSpec {
         match self.kind {
             SecretType::S3 | SecretType::Aws | SecretType::R2 => {
                 let region = self.option("region").map(str::to_owned);
-                if let Some((chain, cell)) = &self.workload {
-                    if cell.get().is_none() {
-                        let host = goose_ir::GlobalContext::current();
-                        let contexts = Contexts::new(&host, &chain.sources).map_err(|_| {
-                            IoError::auth_required("Cannot initialize AWS workload")
-                        })?;
-                        let _ = cell.set(Arc::new(Resolver::new(chain.clone(), contexts, host)));
-                    }
-                    resolver = cell.get().cloned();
-                    put("s3.region", Some(chain.region.clone()));
+                if let Some(resolver) = &resolver {
+                    put("s3.region", Some(resolver.config.region.clone()));
                 } else if let Some(credentials) = self.optional_aws_identity()? {
                     put("s3.access-key-id", Some(credentials.access_key_id));
                     put("s3.secret-access-key", Some(credentials.secret_access_key));

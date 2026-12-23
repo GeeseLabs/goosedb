@@ -51,6 +51,8 @@ A writer of a REST table stores data files, manifests and the manifest list unde
 
 When the catalog reports a conflict, an append reloads the table and rebuilds its manifest list and snapshot on the new parent. Its data files are reused. Data compaction does the same if all its inputs are still live and no newer deletes apply to them. A changed UUID ends the statement. The client session that may commit stays with the coordinator, and workers only receive storage credentials.
 
+A catalog on AWS authenticates each request by its signature. `SigV4Auth` signs the final URL, headers and body hash with the credentials of the mount, which it shares with object storage. It renews them once when AWS reports them as stale. Error messages carry a known AWS error code but no response text, because AWS can quote the signature there.
+
 ## The native `.goose` format
 
 `.goose` is GooseDB's immutable single-table columnar file format (`FILE_VERSION = 1`); files start and end with the magic `GOOSEDB1`. For SQL options and usage, see [Native `.goose` Format](../reference/formats/goose-format.md); for the binary wire layout, see [`.goose` Wire Specification](./goose-format-spec.md).

@@ -24,7 +24,10 @@ use serde::Serialize;
 use crate::HttpUrlPolicy;
 use crate::IoError;
 use crate::LocationPolicy;
+use crate::aws_credentials::sigv4::SigV4Scope;
 use crate::iceberg::rest_client::IcebergRestClient;
+use crate::iceberg::rest_client::RestCatalogAuth;
+use crate::iceberg::rest_client::SigV4Auth;
 use crate::secrets::SecretRegistry;
 use crate::secrets::SecretType;
 
@@ -114,6 +117,7 @@ pub struct MountSpec {
     pub endpoint: Option<String>,
     pub prefix: Option<String>,
     warehouse: Option<String>,
+    sigv4: SigV4Scope,
     sample: Option<SampleMountSpec>,
     pub(crate) http_policy: HttpUrlPolicy,
 }
@@ -158,14 +162,19 @@ impl MountSpec {
         let endpoint = options.remove("endpoint");
         let prefix = options.remove("prefix");
         let warehouse = options.remove("warehouse");
+        let sigv4 = SigV4Scope {
+            region: options.remove("sigv4_region"),
+            service: options.remove("sigv4_service"),
+        };
         let sample = if kind == MountKind::Sample {
             if secret_name.is_some()
                 || endpoint.is_some()
                 || prefix.is_some()
                 || warehouse.is_some()
+                || !sigv4.is_empty()
             {
                 exn::bail!(IoError::invalid_sql(
-                    "Sample mounts do not accept SECRET, ENDPOINT, PREFIX, or WAREHOUSE"
+                    "Sample mounts do not accept SECRET, ENDPOINT, PREFIX, WAREHOUSE, or SigV4 options"
                 ));
             }
             let spec = SampleMountSpec::from_mount_options(
@@ -196,6 +205,12 @@ impl MountSpec {
                 "WAREHOUSE requires an Iceberg REST mount"
             ));
         }
+        if !sigv4.is_empty() && kind != MountKind::IcebergRest {
+            exn::bail!(IoError::invalid_sql(
+                "SigV4 signing requires an Iceberg REST mount"
+            ));
+        }
+        sigv4.validate()?;
         if sample.is_none() && !options.is_empty() {
             exn::bail!(IoError::invalid_sql("Unsupported mount option"));
         }
@@ -228,6 +243,7 @@ impl MountSpec {
             endpoint,
             prefix,
             warehouse,
+            sigv4,
             sample,
             http_policy: policy.http,
         })
@@ -293,6 +309,11 @@ impl MountSpec {
         self.delegated_auth.is_some()
     }
 
+    /// Whether requests and table data use the AWS role that the caller assumes.
+    pub fn assumes_caller_role(&self) -> bool {
+        self.delegated_auth == Some(AuthMode::OidcSts)
+    }
+
     pub fn check_caller(
         &self,
         caller: Option<&crate::auth::CallerIdentity>,
@@ -329,10 +350,15 @@ impl MountSpec {
             crate::delegation::secure_url(endpoint, self.http_policy)?;
             let mount = self.clone();
             let identity_owned = identity.clone();
-            client = client.with_delegated_bearer(
-                crate::run_io(async move { mount.delegated_token(&identity_owned).await })?,
-                identity.expires,
-            );
+            let auth = if self.assumes_caller_role() {
+                let auth = SigV4Auth::for_caller(&self.sigv4, endpoint, mount, identity_owned)?;
+                RestCatalogAuth::SigV4(auth)
+            } else {
+                RestCatalogAuth::Bearer(crate::run_io(async move {
+                    mount.delegated_token(&identity_owned).await
+                })?)
+            };
+            client = client.with_delegated_auth(auth, identity.expires);
         } else {
             let secret = match self.secret_name.as_deref() {
                 Some(name) => {
@@ -354,8 +380,16 @@ impl MountSpec {
                         )
                 }),
             };
-            if let Some(secret) = secret {
-                client = client.with_auth(secret.rest_auth(endpoint)?);
+            match secret {
+                Some(secret) if matches!(secret.kind(), SecretType::S3 | SecretType::Aws) => {
+                    let auth = secret.sigv4_auth(endpoint, &self.sigv4)?;
+                    client = client.with_auth(RestCatalogAuth::SigV4(auth));
+                }
+                _ if !self.sigv4.is_empty() => exn::bail!(IoError::auth_required(
+                    "SigV4 signing requires a mount secret with AWS credentials"
+                )),
+                Some(secret) => client = client.with_auth(secret.rest_auth(endpoint)?),
+                None => {}
             }
         }
         if let Some(prefix) = self.prefix.as_ref() {
@@ -419,6 +453,10 @@ static SAMPLE_CATALOG: std::sync::LazyLock<MountSpec> = std::sync::LazyLock::new
     endpoint: None,
     prefix: None,
     warehouse: None,
+    sigv4: SigV4Scope {
+        region: None,
+        service: None,
+    },
     sample: None,
     http_policy: HttpUrlPolicy::default(),
 });

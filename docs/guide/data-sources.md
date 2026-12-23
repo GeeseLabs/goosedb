@@ -158,6 +158,39 @@ OPTIMIZE TABLE rest_lake.sales.orders (ALL);
 
 Both kinds of mount accept writes and maintenance when `read_only = false`. See [Iceberg REST catalog tables](../reference/sql/dml-and-ddl.md#iceberg-rest-catalog-tables) for how REST commits handle credentials and conflicts.
 
+#### AWS Glue and Amazon S3 Tables
+
+GooseDB signs requests to an `iceberg_rest` catalog with AWS Signature Version 4 when its `auth` names AWS credentials. Use `aws_chain` for the IAM role of the host, `s3` for explicit keys, or `oidc_sts` for a role that each JWT caller assumes.
+
+```toml
+[auth.aws]
+type = "aws_chain"
+region = "us-east-1"
+
+# Warehouse: the AWS account ID, or `<account>:s3tablescatalog/<table-bucket>`
+[catalogs.glue]
+type = "iceberg_rest"
+uri = "https://glue.us-east-1.amazonaws.com/iceberg"
+warehouse = "111122223333"
+auth = "aws"
+read_only = false
+
+# Warehouse: the ARN of the table bucket
+[catalogs.s3_tables]
+type = "iceberg_rest"
+uri = "https://s3tables.us-east-1.amazonaws.com/iceberg"
+warehouse = "arn:aws:s3tables:us-east-1:111122223333:bucket/analytics"
+auth = "aws"
+read_only = false
+```
+
+- **Signing scope**: The host name of an AWS endpoint supplies the region and service. Set `sigv4_region` and `sigv4_service` for any other host, such as a proxy or a custom domain. The service then defaults to `execute-api`, and the region to that of `auth`.
+- **Route prefix**: The catalog reports its prefix for the `warehouse`. If you set `prefix` yourself, write it as it appears in request paths, for example `catalogs/111122223333`.
+- **Table data**: GooseDB uses the storage credentials the catalog vends. Without them it uses an `[auth.<name>]` entry whose `scope` covers the table, and then the credentials that sign the catalog requests. Set `region` in `auth` to the region of the tables, and grant that identity access to their data.
+- **Credential renewal**: GooseDB renews temporary credentials before they expire. If AWS rejects a request because its credentials or signing time are stale, GooseDB signs and sends it once more.
+
+S3 Tables does not support staged table creation, so `CREATE TABLE` fails there. Create the table with an AWS tool first, then use `INSERT INTO`. S3 Tables also requires `DROP TABLE ... PURGE`.
+
 ### Way 3: Register Existing Iceberg Tables (`REGISTER TABLE`)
 
 Attach an existing Iceberg table directory (or a pinned `*.metadata.json` file) into a writable `iceberg` warehouse mount without copying data files:
