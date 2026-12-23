@@ -14,20 +14,29 @@
 
 # Authenticated Prometheus Operator ServiceMonitor for GooseDB /metrics.
 #
-# GET /metrics requires a bearer token with the `metrics:read` (or
-# `cluster:admin`) scope. Create a dedicated read-only scrape credential in your
-# server TOML config:
+# GET /metrics requires a bearer token with the `cluster:admin` scope.
 #
-#   [[auth.tokens]]
-#   subject = "prometheus"
-#   token = "<random-metrics-token>"
-#   scopes = ["metrics:read"]
+# Note: `goose serve` rejects combining `--token-file` with `[[auth.tokens]]`
+# in `--config`. Choose one of the two authentication modes:
 #
-# Store that token in a Secret and apply this manifest:
+# 1. Single static token (`--token-file /etc/goose-auth/token`, default in
+#    deploy/k8s/coordinator.yaml): point `credentials.name` below directly to
+#    `goose-auth` (key: `token`) or copy that token into `goose-metrics-auth`.
 #
-#   kubectl create secret generic goose-metrics-auth \
-#     --from-file=token=/secure/path/to/metrics-token
-#   kubectl apply -f deploy/k8s/servicemonitor.yaml
+# 2. Scoped multi-token config: remove `--token-file` from `coordinator.yaml`,
+#    pass `--config /etc/goose/server.toml`, and define a dedicated token entry:
+#
+#      [[auth.tokens]]
+#      subject = "prometheus"
+#      tenant = "default"
+#      token = "<random-metrics-token>"
+#      scopes = ["cluster:admin"]
+#
+#    Store that token in a Secret and apply this manifest:
+#
+#      kubectl create secret generic goose-metrics-auth \
+#        --from-file=token=/secure/path/to/metrics-token
+#      kubectl apply -f deploy/k8s/servicemonitor.yaml
 #
 # Plain Prometheus (without Prometheus Operator) scrape_configs equivalent:
 #

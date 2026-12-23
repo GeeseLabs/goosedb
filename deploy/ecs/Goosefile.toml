@@ -24,7 +24,6 @@
 #     --value file://deploy/ecs/Goosefile.toml
 
 [auth.aws_state]
-internal = true
 region = "us-east-1"
 scope = "s3://your-lakehouse-bucket/goose-state/"
 type = "aws_chain"

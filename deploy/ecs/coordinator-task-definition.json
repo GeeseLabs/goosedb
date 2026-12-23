@@ -20,9 +20,42 @@
   ],
   "containerDefinitions": [
     {
+      "name": "init-scratch",
+      "image": "ghcr.io/geeselabs/goosedb:v1.0.0",
+      "essential": false,
+      "user": "0:0",
+      "readonlyRootFilesystem": true,
+      "entryPoint": [
+        "/bin/sh",
+        "-ec",
+        "chown 10001:10001 /scratch && chmod 0700 /scratch"
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "scratch",
+          "containerPath": "/scratch",
+          "readOnly": false
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/goose-coordinator",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "init-scratch"
+        }
+      }
+    },
+    {
       "name": "coordinator",
       "image": "ghcr.io/geeselabs/goosedb:v1.0.0",
       "essential": true,
+      "dependsOn": [
+        {
+          "containerName": "init-scratch",
+          "condition": "SUCCESS"
+        }
+      ],
       "user": "10001:10001",
       "readonlyRootFilesystem": true,
       "stopTimeout": 45,
@@ -51,7 +84,7 @@
         "/scratch",
         "--http",
         "0.0.0.0:8080",
-        "--drain-timeout",
+        "--drain-timeout-secs",
         "30s"
       ],
       "environment": [
