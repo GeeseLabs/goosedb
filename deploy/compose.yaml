@@ -14,8 +14,13 @@
 
 # Local GooseDB cluster (1 coordinator + 2 direct-TCP workers).
 #
-# Quickstart:
-#   docker compose -f deploy/compose.yaml up --build
+# Quickstart using published GHCR images (pin a release tag with GOOSE_VERSION,
+# or override the full reference with GOOSE_IMAGE):
+#   docker compose -f deploy/compose.yaml up -d
+#   GOOSE_VERSION=v1.0.0-rc1 docker compose -f deploy/compose.yaml up -d
+#
+# Build from local source instead of pulling GHCR:
+#   docker compose -f deploy/compose.yaml -f deploy/compose.local.yaml up --build
 #
 # Then open the embedded Web Console at http://127.0.0.1:8080 (default dev token:
 # "goose-dev-token"; override via GOOSE_CLIENT_TOKEN and GOOSE_CLUSTER_TOKEN).
@@ -37,10 +42,7 @@ x-local-entrypoint: &local-entrypoint
 
 services:
   coordinator:
-    build:
-      context: ..
-      dockerfile: Dockerfile
-    image: goose:local
+    image: "${GOOSE_IMAGE:-ghcr.io/geeselabs/goosedb:${GOOSE_VERSION:-latest}}"
     entrypoint: *local-entrypoint
     read_only: true
     security_opt:
@@ -74,10 +76,8 @@ services:
     stop_grace_period: 35s
 
   worker:
-    image: goose:local
+    image: "${GOOSE_IMAGE:-ghcr.io/geeselabs/goosedb:${GOOSE_VERSION:-latest}}"
     entrypoint: *local-entrypoint
-    # The coordinator build produces the shared image locally.
-    pull_policy: never
     depends_on:
       coordinator:
         condition: service_healthy

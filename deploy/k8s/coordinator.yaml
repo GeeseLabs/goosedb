@@ -18,7 +18,17 @@ metadata:
   name: goose-workspace
 data:
   Goosefile: |
-    # Define the catalog mounts and settings shared by coordinator sessions.
+    # Declare shared credentials under [auth.<name>] and catalogs under [catalogs.<name>].
+    #
+    # [auth.warehouse_s3]
+    # type = "aws_chain"
+    # region = "us-east-1"
+    # scope = "s3://example-bucket/"
+    #
+    # [catalogs.warehouse]
+    # type = "iceberg"
+    # uri = "s3://example-bucket/warehouse"
+    # auth = "warehouse_s3"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -28,11 +38,12 @@ metadata:
     app: goose-coordinator
 spec:
   replicas: 1
+  # Keep Recreate whenever --state-uri is configured so a surging pod cannot
+  # preempt the object-store state lease and cancel in-flight jobs on the old
+  # coordinator. Stateless in-memory coordinators without --state-uri may use
+  # RollingUpdate (maxUnavailable: 0, maxSurge: 1).
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
+    type: Recreate
   selector:
     matchLabels:
       app: goose-coordinator
@@ -40,10 +51,9 @@ spec:
     metadata:
       labels:
         app: goose-coordinator
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
-        prometheus.io/path: "/metrics"
+      # /metrics requires bearer authentication (cluster:admin).
+      # Do not use unauthenticated prometheus.io/* pod annotations; apply
+      # deploy/k8s/servicemonitor.yaml instead.
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 40
@@ -72,7 +82,8 @@ spec:
                 path: token
       containers:
         - name: coordinator
-          image: goose:local
+          # Pin to a published release tag (for example v1.0.0-rc1 or v1.0.0).
+          image: ghcr.io/geeselabs/goosedb:v1.0.0
           imagePullPolicy: IfNotPresent
           securityContext:
             readOnlyRootFilesystem: true
@@ -100,6 +111,12 @@ spec:
             - "/scratch"
             - "--http"
             - "0.0.0.0:8080"
+            # Uncomment to persist job state and results in object storage
+            # (keep strategy.type=Recreate above to prevent lease preemption):
+            # - "--job-store-tier"
+            # - "object-store"
+            # - "--state-uri"
+            # - "s3://example-bucket/goose-state"
           ports:
             - name: http
               containerPort: 8080

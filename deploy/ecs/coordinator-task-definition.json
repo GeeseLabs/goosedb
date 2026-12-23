@@ -1,0 +1,144 @@
+{
+  "family": "goose-coordinator",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "2048",
+  "memory": "4096",
+  "runtimePlatform": {
+    "cpuArchitecture": "ARM64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "executionRoleArn": "arn:aws:iam::123456789012:role/goose-ecs-execution-role",
+  "taskRoleArn": "arn:aws:iam::123456789012:role/goose-ecs-task-role",
+  "ephemeralStorage": {
+    "sizeInGiB": 30
+  },
+  "volumes": [
+    {
+      "name": "scratch"
+    }
+  ],
+  "containerDefinitions": [
+    {
+      "name": "init-scratch",
+      "image": "ghcr.io/geeselabs/goosedb:v1.0.0",
+      "essential": false,
+      "user": "0:0",
+      "readonlyRootFilesystem": true,
+      "entryPoint": [
+        "/bin/sh",
+        "-ec",
+        "chown 10001:10001 /scratch && chmod 0700 /scratch"
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "scratch",
+          "containerPath": "/scratch",
+          "readOnly": false
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/goose-coordinator",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "init-scratch"
+        }
+      }
+    },
+    {
+      "name": "coordinator",
+      "image": "ghcr.io/geeselabs/goosedb:v1.0.0",
+      "essential": true,
+      "dependsOn": [
+        {
+          "containerName": "init-scratch",
+          "condition": "SUCCESS"
+        }
+      ],
+      "user": "10001:10001",
+      "readonlyRootFilesystem": true,
+      "stopTimeout": 45,
+      "linuxParameters": {
+        "capabilities": {
+          "drop": ["ALL"]
+        }
+      },
+      "entryPoint": [
+        "/bin/sh",
+        "-ec",
+        "umask 077\nmkdir -p /scratch/.run\nprintf '%s' \"$GOOSE_CLIENT_TOKEN\" > /scratch/.run/client-token\nprintf '%s' \"$GOOSE_CLUSTER_TOKEN\" > /scratch/.run/cluster-token\nprintf '%s\\n' \"$GOOSE_WORKSPACE_TOML\" > /scratch/.run/Goosefile.toml\nunset GOOSE_CLIENT_TOKEN GOOSE_CLUSTER_TOKEN GOOSE_WORKSPACE_TOML\nexec /usr/local/bin/goose \"$@\"",
+        "goose"
+      ],
+      "command": [
+        "serve",
+        "--log-format",
+        "json",
+        "--workspace",
+        "/scratch/.run/Goosefile.toml",
+        "--token-file",
+        "/scratch/.run/client-token",
+        "--cluster-token-file",
+        "/scratch/.run/cluster-token",
+        "--scratch-dir",
+        "/scratch",
+        "--http",
+        "0.0.0.0:8080",
+        "--drain-timeout-secs",
+        "30s"
+      ],
+      "environment": [
+        {
+          "name": "GOOSE_LOG_LEVEL",
+          "value": "info"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "GOOSE_CLIENT_TOKEN",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:123456789012:secret:goose/client-token"
+        },
+        {
+          "name": "GOOSE_CLUSTER_TOKEN",
+          "valueFrom": "arn:aws:secretsmanager:us-east-1:123456789012:secret:goose/cluster-token"
+        },
+        {
+          "name": "GOOSE_WORKSPACE_TOML",
+          "valueFrom": "arn:aws:ssm:us-east-1:123456789012:parameter/goose/Goosefile.toml"
+        }
+      ],
+      "portMappings": [
+        {
+          "name": "http",
+          "containerPort": 8080,
+          "protocol": "tcp"
+        }
+      ],
+      "mountPoints": [
+        {
+          "sourceVolume": "scratch",
+          "containerPath": "/scratch",
+          "readOnly": false
+        }
+      ],
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:8080/readyz || exit 1"
+        ],
+        "interval": 10,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 10
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/goose-coordinator",
+          "awslogs-region": "us-east-1",
+          "awslogs-stream-prefix": "coordinator"
+        }
+      }
+    }
+  ]
+}

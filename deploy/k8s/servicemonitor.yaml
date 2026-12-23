@@ -1,0 +1,70 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Authenticated Prometheus Operator ServiceMonitor for GooseDB /metrics.
+#
+# GET /metrics requires a bearer token with the `cluster:admin` scope.
+#
+# Note: `goose serve` rejects combining `--token-file` with `[[auth.tokens]]`
+# in `--config`. Choose one of the two authentication modes:
+#
+# 1. Single static token (`--token-file /etc/goose-auth/token`, default in
+#    deploy/k8s/coordinator.yaml): point `credentials.name` below directly to
+#    `goose-auth` (key: `token`) or copy that token into `goose-metrics-auth`.
+#
+# 2. Scoped multi-token config: remove `--token-file` from `coordinator.yaml`,
+#    pass `--config /etc/goose/server.toml`, and define a dedicated token entry:
+#
+#      [[auth.tokens]]
+#      subject = "prometheus"
+#      tenant = "default"
+#      token = "<random-metrics-token>"
+#      scopes = ["cluster:admin"]
+#
+#    Store that token in a Secret and apply this manifest:
+#
+#      kubectl create secret generic goose-metrics-auth \
+#        --from-file=token=/secure/path/to/metrics-token
+#      kubectl apply -f deploy/k8s/servicemonitor.yaml
+#
+# Plain Prometheus (without Prometheus Operator) scrape_configs equivalent:
+#
+#   - job_name: goose-coordinator
+#     metrics_path: /metrics
+#     authorization:
+#       type: Bearer
+#       credentials_file: /etc/prometheus/secrets/goose-metrics-token
+#     static_configs:
+#       - targets: ["goose-coordinator.default.svc:8080"]
+
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: goose-coordinator
+  labels:
+    app: goose-coordinator
+spec:
+  selector:
+    matchLabels:
+      app: goose-coordinator
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+      authorization:
+        type: Bearer
+        credentials:
+          name: goose-metrics-auth
+          key: token
