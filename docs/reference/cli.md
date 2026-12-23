@@ -7,6 +7,7 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 | Subcommand | Purpose |
 | --- | --- |
 | `goose inspect` | Inspect a local path, remote URI, or workspace table/view/catalog relation. |
+| `goose mcp` | Serve bounded SQL and catalog tools over standard input and output. |
 | `goose copy` | Copy a local file or `stdin` (`-`) into a local or remote table. |
 | `goose sql` (default) | Interactive SQL REPL (invoked directly by bare `goose`) and non-interactive local or remote query runner. |
 | `goose ui` | Opens the local Web Console on `127.0.0.1`. |
@@ -34,6 +35,21 @@ Configuration and authentication flags apply across `goose sql`, `goose config s
 | `--version` (`-V`) | — | — | Prints the build version and short Git commit SHA (`0.1.0 (<git_sha>)`). |
 
 ## Subcommand Flags
+
+### `goose mcp`
+
+Configure a Model Context Protocol (MCP) client to start one of these commands. Each line on standard output is a JSON-RPC response. Diagnostics go to standard error.
+
+```sh
+goose mcp --workspace Goosefile.toml --profile dev --max-scan-bytes 64MiB
+goose mcp --url http://127.0.0.1:8080 --token-file ./client.token
+```
+
+Without an endpoint, GooseDB discovers the local workspace and keeps one embedded session open. Remote connections also accept `--connect` and `--token`. Read-only mode is the default. Only use `--allow-writes` with a trusted client. Local SQL can read files accessible to the process.
+
+Start with `workspace_status` and `list_catalogs`. Filter `list_tables` by catalog, schema or a SQL LIKE pattern. Pass a qualified table name to `describe_table` and request up to five sample rows. Use `explain_query` to check the plan before sending one statement to `query`.
+
+Tool replies contain JSON in a text block. `row_count` counts returned rows. Check `truncated` for clipped cells, rows or plans. The default is 100 rows, adjustable up to 1,000 with `--max-rows`. The encoded tool reply defaults to 32,768 bytes with a minimum of 256 via `--max-output-bytes`. These output limits do not cap scan work. Set `--max-scan-bytes` or `GOOSE_DEFAULT_MAX_SCAN` to bound each scan budget.
 
 ### `goose inspect`
 

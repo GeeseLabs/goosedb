@@ -780,6 +780,31 @@ impl Remote {
         if !inputs.is_empty() {
             body["inputs"] = json!(inputs);
         }
+        self.submit_body(body, coordinator_id).await
+    }
+
+    pub(crate) async fn query_page(
+        &self,
+        sql: &str,
+        max_scan_bytes: Option<u64>,
+        limit: usize,
+    ) -> exn::Result<crate::output::QueryOutput, CliError> {
+        let body = json!({"sql":sql,"wait_ms":0,"limits":{"max_scan_bytes":max_scan_bytes}});
+        let (job, _) = self.submit_body(body, None).await?;
+        let record = self
+            .wait_with_progress(&job, 1000, None, &mut |_, _, _| {})
+            .await?;
+        let (output, ..) = self
+            .decode_job_output(&job, Some((0, limit)), record)
+            .await?;
+        Ok(output)
+    }
+
+    async fn submit_body(
+        &self,
+        body: Value,
+        coordinator_id: Option<&str>,
+    ) -> exn::Result<(JobRef, Option<String>), CliError> {
         let record = self
             .call_on(Method::POST, "/api/v1/jobs", Some(&body), coordinator_id)
             .await?;

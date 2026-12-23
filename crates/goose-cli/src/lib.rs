@@ -25,6 +25,7 @@ mod flock;
 mod inspect;
 mod job;
 mod job_ref;
+mod mcp;
 mod output;
 mod platform;
 mod profile;

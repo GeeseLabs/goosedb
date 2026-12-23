@@ -1,0 +1,447 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::io;
+use std::io::BufRead;
+use std::io::Write;
+use std::path::PathBuf;
+
+use goose_dataframe::Database;
+use goose_dataframe::DatabaseOptions;
+use goose_dataframe::Session;
+use goose_dataframe::SessionOptions;
+use goose_vector::ScanByteBudget;
+use serde::Deserialize;
+use serde_json::Value;
+use serde_json::json;
+
+use crate::client::Remote;
+use crate::config;
+use crate::config::ByteSize;
+use crate::error::CliError;
+use crate::workspace;
+
+#[derive(Debug, clap::Args)]
+pub struct Options {
+    /// Local Goosefile (otherwise discover in the current directory)
+    #[arg(short = 'w', long)]
+    workspace: Option<String>,
+    /// Goosefile profile (env: GOOSE_PROFILE)
+    #[arg(long)]
+    profile: Option<String>,
+    /// HTTP(S) coordinator instead of local execution
+    #[arg(long, visible_alias = "connect", conflicts_with_all = ["workspace", "profile"])]
+    url: Option<String>,
+    /// Coordinator bearer token (env: GOOSE_TOKEN)
+    #[arg(
+        long,
+        requires = "url",
+        conflicts_with = "token_file",
+        allow_hyphen_values = true
+    )]
+    token: Option<String>,
+    /// File containing a bearer token (env: GOOSE_TOKEN_FILE)
+    #[arg(long, requires = "url")]
+    token_file: Option<PathBuf>,
+    /// Reject SQL writes (default)
+    #[arg(long, conflicts_with = "allow_writes")]
+    read_only: bool,
+    /// Permit DDL and DML subject to workspace and server policy
+    #[arg(long)]
+    allow_writes: bool,
+    /// Per-query scan ceiling (env: GOOSE_DEFAULT_MAX_SCAN)
+    #[arg(long)]
+    max_scan_bytes: Option<ByteSize>,
+    /// Maximum rows per result (1 to 1000)
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    max_rows: u32,
+    /// Maximum encoded tool reply including JSON-RPC framing
+    #[arg(long, default_value_t = 32768, value_parser = clap::value_parser!(u32).range(256..))]
+    max_output_bytes: u32,
+}
+
+enum Backend {
+    Local(Box<Session>),
+    Remote(Box<Remote>),
+}
+
+struct Server {
+    backend: Backend,
+    source: &'static str,
+    profile: Option<String>,
+    read_only: bool,
+    scan: Option<u64>,
+    rows: usize,
+    bytes: usize,
+}
+
+pub async fn run(opts: Options) -> exn::Result<(), CliError> {
+    let read_only = opts.read_only || !opts.allow_writes;
+    let mut scan =
+        crate::platform::resolve_size(opts.max_scan_bytes, "GOOSE_DEFAULT_MAX_SCAN", None)?
+            .map(ByteSize::as_u64);
+    if scan == Some(0) {
+        exn::bail!(CliError::invalid_arg("Scan limit must be positive"));
+    }
+    let (backend, source, profile) = if let Some(url) = opts.url {
+        let token = config::resolve_bearer_credential(
+            opts.token.as_deref(),
+            opts.token_file.as_deref(),
+            || Ok(None),
+        )?;
+        let remote = Remote::from_endpoint_and_token(&url, token)?;
+        (Backend::Remote(Box::new(remote)), "remote", None)
+    } else {
+        let explicit =
+            opts.workspace.is_some() || config::non_empty_env("GOOSE_WORKSPACE").is_some();
+        let path = workspace::location(opts.workspace, None, true)?;
+        let posture = crate::sql::local_workspace_posture(path.is_some(), explicit)?;
+        let spec =
+            workspace::load_with_profile(path.as_deref(), opts.profile.as_deref(), posture).await?;
+        scan = scan.into_iter().chain(spec.limits.max_scan_bytes).min();
+        let db = Database::open(":memory:", DatabaseOptions::new().with_workspace(spec))
+            .map_err(CliError::from_dataframe)?;
+        let session = db
+            .session(SessionOptions::new().with_read_only(read_only))
+            .map_err(CliError::from_dataframe)?;
+        session.set_stdin_available(false);
+        let source = if path.is_some() {
+            "Goosefile"
+        } else {
+            "memory"
+        };
+        let profile = path.and_then(|_| workspace::profile(opts.profile.as_deref()));
+        (Backend::Local(Box::new(session)), source, profile)
+    };
+    let server = Server {
+        backend,
+        source,
+        profile,
+        read_only,
+        scan,
+        rows: opts.max_rows as usize,
+        bytes: opts.max_output_bytes as usize,
+    };
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().split(b'\n') {
+        let line = line.map_err(|e| CliError::transport(e.to_string()))?;
+        let reply = match serde_json::from_slice(&line) {
+            Ok(request) => server.dispatch(request).await,
+            Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
+        };
+        if let Some(reply) = reply {
+            writeln!(out, "{reply}")
+                .and_then(|_| out.flush())
+                .map_err(CliError::from_output)?;
+        }
+    }
+    Ok(())
+}
+
+fn error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+fn tools() -> Value {
+    let string = json!({"type":"string","minLength":1});
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        json!({"name":name,"description":description,"inputSchema":{
+            "type":"object","properties":properties,"required":required,"additionalProperties":false
+        }})
+    };
+    json!({"tools":[
+        tool("list_catalogs","List mounted catalogs, kinds and schemas.",json!({}),&[]),
+        tool("list_tables","List tables and views. Pattern uses SQL LIKE (% and _).",
+            json!({"catalog":string,"schema":string,"pattern":string}),&[]),
+        tool("describe_table","Get column types, nullability and optional sample rows for a qualified table.",
+            json!({"table":string,"sample_rows":{"type":"integer","minimum":0,"maximum":5}}),&["table"]),
+        tool("explain_query","Plan a query without running it. Inspect scans and pruning.",json!({"sql":string}),&["sql"]),
+        tool("query","Execute one SQL statement and return a bounded result.",json!({"sql":string}),&["sql"]),
+        tool("workspace_status","Show source, profile, catalogs and limits without credentials.",json!({}),&[])
+    ]})
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "name",
+    content = "arguments",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum Tool {
+    ListCatalogs {},
+    ListTables {
+        catalog: Option<String>,
+        schema: Option<String>,
+        pattern: Option<String>,
+    },
+    DescribeTable {
+        table: String,
+        #[serde(default)]
+        sample_rows: u8,
+    },
+    ExplainQuery {
+        sql: String,
+    },
+    Query {
+        sql: String,
+    },
+    WorkspaceStatus {},
+}
+
+impl Server {
+    async fn dispatch(&self, mut request: Value) -> Option<Value> {
+        let params = request.as_object_mut().and_then(|r| r.remove("params"));
+        let id = &request["id"];
+        if request["jsonrpc"] != "2.0"
+            || !request["method"].is_string()
+            || !(id.is_null() || id.is_string() || id.is_number())
+        {
+            return Some(error(&Value::Null, -32600, "Invalid request"));
+        }
+        request.get("id")?;
+        let invalid = || Some(error(id, -32602, "Invalid params"));
+        let mut params = params.unwrap_or_else(|| json!({}));
+        if !params.is_object() {
+            return invalid();
+        }
+        let result = match request["method"].as_str()? {
+            "initialize" => {
+                let version = match params["protocolVersion"].as_str() {
+                    Some("2024-11-05") => "2024-11-05",
+                    Some(_) => "2025-03-26",
+                    None => return invalid(),
+                };
+                json!({"protocolVersion":version,"capabilities":{"tools":{}},
+                    "serverInfo":{"name":"goosedb","version":env!("CARGO_PKG_VERSION")}})
+            }
+            "ping" => json!({}),
+            "tools/list" => tools(),
+            "tools/call" => {
+                if params.get("arguments").is_none() {
+                    params["arguments"] = json!({});
+                }
+                let Some(args) = params["arguments"].as_object() else {
+                    return invalid();
+                };
+                if args.iter().any(|(key, value)| match key.as_str() {
+                    "sample_rows" => value.as_u64().is_none_or(|n| n > 5),
+                    _ => value.as_str().is_none_or(|s| s.trim().is_empty()),
+                }) {
+                    return invalid();
+                }
+                params.as_object_mut()?.remove("_meta");
+                let Ok(tool) = serde_json::from_value(params) else {
+                    return invalid();
+                };
+                return Some(self.reply(id, tool).await);
+            }
+            _ => return Some(error(id, -32601, "Method not found")),
+        };
+        Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
+
+    async fn reply(&self, id: &Value, tool: Tool) -> Value {
+        let encode = |data: &Value, failed: bool| {
+            json!({"jsonrpc":"2.0","id":id,"result":{
+                "content":[{"type":"text","text":data.to_string()}],"isError":failed
+            }})
+        };
+        let overflow = encode(
+            &json!({"error":{"code":"output_limit","message":"Reply too large","hint":"Increase --max-output-bytes."}}),
+            true,
+        );
+        if overflow.to_string().len() >= self.bytes {
+            return error(&Value::Null, -32600, "Request id too long");
+        }
+        let outcome = self.call(tool).await;
+        let failed = outcome.is_err();
+        let mut data = outcome.unwrap_or_else(|e| {
+            let message = goose_io::redact_uri_in_text(&e.message);
+            let message = message.lines().next().unwrap_or_default();
+            let message = message.strip_prefix("Read-only guardrail: ")
+                .filter(|s| s.starts_with("SQL parse error")).unwrap_or(message);
+            let (code, hint) = crate::diagnostic::classify_agent_error(e.code, message, false);
+            let hint = if message.contains("max_scan") || message.contains("scan budget") {
+                "Use explain_query, project fewer columns or filter partitions before increasing --max-scan-bytes."
+            } else if message.starts_with("Read-only guardrail:") {
+                "Check the query syntax. Writes require --allow-writes."
+            } else {
+                hint.unwrap_or("Check the SQL and workspace with list_tables and describe_table.")
+            };
+            json!({"error":{"code":code,"message":message,"hint":hint}})
+        });
+        // Include both layers of JSON escaping, the request id and the newline.
+        loop {
+            let reply = encode(&data, failed);
+            if reply.to_string().len() < self.bytes {
+                return reply;
+            }
+            data["truncated"] = json!(true);
+            if let Some(key) = ["rows", "schemas", "catalogs"]
+                .into_iter()
+                .find(|&key| data[key].as_array().is_some_and(|a| !a.is_empty()))
+            {
+                let rows = data[key].as_array_mut().unwrap();
+                rows.truncate(rows.len() / 2);
+                if key == "rows" {
+                    data["row_count"] = json!(rows.len());
+                }
+            } else if let Some(plan) = data["plan"].as_str().filter(|s| !s.is_empty()) {
+                data["plan"] = json!(&plan[..plan.floor_char_boundary(plan.len() / 2)]);
+            } else {
+                return overflow;
+            }
+        }
+    }
+
+    async fn call(&self, tool: Tool) -> exn::Result<Value, CliError> {
+        let sql = match tool {
+            Tool::WorkspaceStatus {} | Tool::ListCatalogs {} => {
+                let mut data = self
+                    .execute("SHOW CATALOGS")
+                    .await
+                    .map_err(|e| CliError::new(e.code, "Unable to list catalogs"))?;
+                // Never forward the location column, even for local catalogs.
+                let rows = data["rows"]
+                    .as_array()
+                    .ok_or_else(|| CliError::internal("Invalid catalog response"))?;
+                let catalogs: Vec<_> = rows.iter().map(|row| {
+                    json!({"name":row[0],"kind":row[1],"read_only":row[3],"is_default":row[4]})
+                }).collect();
+                let mut summary = json!({"catalogs":catalogs,"truncated":data["truncated"]});
+                if matches!(tool, Tool::WorkspaceStatus {}) {
+                    summary["source"] = json!(self.source);
+                    summary["profile"] = json!(self.profile);
+                    summary["read_only"] = json!(self.read_only);
+                    summary["max_scan_bytes"] = json!(self.scan);
+                    summary["max_rows"] = json!(self.rows);
+                    summary["max_output_bytes"] = json!(self.bytes);
+                } else {
+                    data = self.execute("SHOW SCHEMAS").await?;
+                    summary["schemas"] = data["rows"].take();
+                    summary["truncated"] =
+                        json!(summary["truncated"] == true || data["truncated"] == true);
+                }
+                return Ok(summary);
+            }
+            Tool::ListTables {
+                catalog,
+                schema,
+                pattern,
+            } => {
+                let mut sql = String::from(
+                    "SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables WHERE TRUE",
+                );
+                for (predicate, value) in [
+                    ("table_catalog =", catalog),
+                    ("table_schema =", schema),
+                    ("table_name LIKE", pattern),
+                ] {
+                    if let Some(value) = value {
+                        sql.push_str(&format!(" AND {predicate} '{}'", value.replace('\'', "''")));
+                    }
+                }
+                sql.push_str(" ORDER BY 1, 2, 3");
+                sql
+            }
+            Tool::DescribeTable { table, sample_rows } => {
+                let table = crate::repl::quote_table(&table)?;
+                format!("SELECT * FROM {table} LIMIT {sample_rows}")
+            }
+            Tool::ExplainQuery { sql } => {
+                if !matches!(
+                    goose_parser::parse(&sql),
+                    Ok(goose_parser::ast::Statement::Query(_))
+                ) {
+                    exn::bail!(CliError::invalid_arg(
+                        "Expected one query without EXPLAIN or ANALYZE"
+                    ));
+                }
+                format!("EXPLAIN {sql}")
+            }
+            Tool::Query { sql } => sql,
+        };
+        self.execute(&sql).await
+    }
+
+    async fn execute(&self, sql: &str) -> exn::Result<Value, CliError> {
+        let ranges = goose_control::split_sql_statement_ranges(sql);
+        let [range] = ranges.as_slice() else {
+            exn::bail!(CliError::invalid_arg("Expected exactly one SQL statement"));
+        };
+        let sql = &sql[range.clone()];
+        if self.read_only {
+            goose_control::validate_read_only_sql(sql)
+                .map_err(|e| CliError::invalid_arg(e.message.clone()))?;
+        }
+        let clock = goose_ir::GlobalContext::current();
+        let start = clock.monotonic_ns();
+        let (schema, batches, total, scanned, plan) = match &self.backend {
+            Backend::Local(session) => {
+                let _budget = ScanByteBudget::new(self.scan).enter();
+                let mut stream = session.query(sql, &[]).map_err(CliError::from_dataframe)?;
+                let mut batches = Vec::new();
+                let mut count = 0;
+                while let Some(batch) = stream.next_batch().map_err(CliError::from_dataframe)? {
+                    count += batch.active_rows();
+                    batches.push(batch);
+                    if count > self.rows {
+                        break;
+                    }
+                }
+                (
+                    stream.schema().clone(),
+                    batches,
+                    count,
+                    stream.profile().map_or_else(
+                        || session.progress().bytes_scanned,
+                        goose_control::aggregate_bytes_scanned,
+                    ),
+                    stream.explain_text().map(str::to_owned),
+                )
+            }
+            Backend::Remote(remote) => {
+                let result = remote.query_page(sql, self.scan, self.rows).await?;
+                (
+                    result.schema,
+                    result.batches,
+                    result.total_rows,
+                    result.bytes_scanned,
+                    result.explain_text,
+                )
+            }
+        };
+        if let Some(plan) = plan {
+            return Ok(json!({"plan":plan,"truncated":false}));
+        }
+        let columns = goose_control::catalog::schema_to_field_dtos(&schema);
+        // Convert only the prefix we can send, even for repeated wide values.
+        let rows = batches.into_iter().flat_map(|batch| {
+            let batch = batch.into_compact();
+            (0..batch.num_rows).map(move |i| {
+                batch
+                    .get_row(i)
+                    .iter()
+                    .map(goose_control::scalar_to_json)
+                    .collect()
+            })
+        });
+        let (rows, clipped) = crate::output::bound_agent_rows(rows.take(self.rows), self.bytes);
+        Ok(
+            json!({"columns":columns,"rows":rows,"row_count":rows.len(),"truncated":clipped || total > rows.len(),
+            "elapsed_ms":clock.monotonic_ns().saturating_sub(start) as f64 / 1e6,"bytes_scanned":scanned}),
+        )
+    }
+}

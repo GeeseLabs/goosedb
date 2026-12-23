@@ -138,7 +138,7 @@ impl SqlDiagnostic {
     }
 }
 
-fn classify_agent_error(
+pub(crate) fn classify_agent_error(
     code: ErrorCode,
     message: &str,
     has_location: bool,
