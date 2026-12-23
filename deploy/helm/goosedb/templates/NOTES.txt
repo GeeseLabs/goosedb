@@ -1,0 +1,5 @@
+Ensure Secret {{ .Values.coordinator.authSecret }} in {{ .Release.Namespace }} contains distinct token and cluster-token keys.
+Forward the coordinator port and open http://localhost:8080/
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "goosedb.name" . }}-coordinator 8080:8080
+Use TLS for external clients. With multiple coordinators, configure sticky routing
+at the proxy so job polling and results reach the coordinator that accepted the job.

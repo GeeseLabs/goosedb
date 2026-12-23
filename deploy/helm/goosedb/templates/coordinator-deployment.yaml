@@ -1,0 +1,109 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- $name := include "goosedb.name" . }}
+{{- $file := .Values.goosefile }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}-coordinator
+spec:
+  replicas: {{ .Values.coordinator.replicas }}
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: {{ $name }}-coordinator}
+  template:
+    metadata:
+      labels: {app: {{ $name }}-coordinator}
+      {{- if not $file.watch }}
+      annotations:
+        checksum/workspace: {{ $file.content | sha256sum | quote }}
+      {{- end }}
+    spec:
+      {{- include "goosedb.pod" . | nindent 6 }}
+      {{- if $file.s3Uri }}
+      {{- if not (hasPrefix "s3://" $file.s3Uri) }}{{ fail "Expected an s3:// Goosefile URI" }}{{ end }}
+      initContainers:
+        - name: fetch-workspace
+          image: {{ $file.s3Image | quote }}
+          securityContext: {{ .Values.containerSecurityContext | toJson }}
+          {{- if $file.watch }}
+          restartPolicy: Always
+          startupProbe:
+            exec: {command: ["/bin/sh", "-c", "test -s /tmp/Goosefile.toml"]}
+            failureThreshold: 12
+          {{- end }}
+          {{- if $file.s3EnvSecret }}
+          envFrom:
+            - secretRef: {name: {{ $file.s3EnvSecret | quote }}}
+          {{- end }}
+          env:
+            - {name: HOME, value: /tmp}
+            - {name: SOURCE, value: {{ $file.s3Uri | quote }}}
+          volumeMounts:
+            - {name: workspace, mountPath: /tmp}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              while true; do
+                aws s3 cp --only-show-errors "$SOURCE" /tmp/incoming
+                test -s /tmp/incoming
+                mv /tmp/incoming /tmp/Goosefile.toml
+                {{ if $file.watch }}sleep 60{{ else }}exit 0{{ end }}
+              done
+      {{- end }}
+      volumes:
+        {{- include "goosedb.volumes" (dict "root" . "coordinator" true) | nindent 8 }}
+        - name: workspace
+          {{- if $file.s3Uri }}
+          emptyDir: {sizeLimit: 32Mi}
+          {{- else if $file.existingSecret }}
+          secret:
+            secretName: {{ $file.existingSecret | quote }}
+            defaultMode: 0400
+            items: [{key: Goosefile.toml, path: Goosefile.toml}]
+          {{- else }}
+          configMap:
+            name: {{ default (printf "%s-workspace" $name) $file.existingConfigMap | quote }}
+          {{- end }}
+      containers:
+        - name: coordinator
+          {{- include "goosedb.container" . | nindent 10 }}
+            - {name: workspace, mountPath: /etc/goose, readOnly: true}
+          args:
+            - serve
+            - --http
+            - "0.0.0.0:8080"
+            - --workspace
+            - /etc/goose/Goosefile.toml
+            {{- if $file.watch }}
+            - --watch
+            {{- end }}
+            {{- if .Values.coordinator.readOnly }}
+            - --read-only
+            {{- end }}
+            - --token-file
+            - /etc/goose-auth/token
+            - --cluster-token-file
+            - /etc/goose-auth/cluster-token
+            - --scratch-dir
+            - /scratch
+          ports:
+            - {name: http, containerPort: 8080}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          resources: {{ .Values.coordinator.resources | toJson }}

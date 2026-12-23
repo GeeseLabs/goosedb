@@ -25,6 +25,15 @@ readme = "README.md"
 requires-python = ">=3.10"
 version = "0.1.0"
 
+[project.entry-points."sqlalchemy.dialects"]
+goosedb = "pygoose.sqlalchemy:GooseDBDialect"
+"goosedb.embedded" = "pygoose.sqlalchemy:GooseDBDialect"
+"goosedb.http" = "pygoose.sqlalchemy:GooseDBDialect"
+"goosedb.https" = "pygoose.sqlalchemy:GooseDBDialect"
+
+[project.optional-dependencies]
+sqlalchemy = ["sqlalchemy>=2.0"]
+
 [project.urls]
 Changelog = "https://github.com/GeeseLabs/GooseDB/blob/main/CHANGELOG.md"
 Documentation = "https://goosedb.org/guide/embed/python"

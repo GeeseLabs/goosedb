@@ -4,6 +4,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+### Packaging
+
+- `pygoose[sqlalchemy]` supports SQLAlchemy 2 connections and schema inspection for embedded databases and HTTP coordinators.
+- The [Helm chart](deploy/helm/goosedb/) deploys a coordinator and workers with optional autoscaling and monitoring.
+
 ### Breaking Changes
 
 - `SUMMARIZE` reports SQL type names (`BIGINT`), matching `DESCRIBE`.

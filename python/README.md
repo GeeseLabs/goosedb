@@ -36,6 +36,21 @@ For a remote-only installation from source, run `GOOSE_NO_BUNDLE_LIB=1 python3 -
 
 The library lookup order is `GOOSE_LIB_PATH` → bundled `pygoose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.
 
+## SQLAlchemy 2
+
+Install `pygoose[sqlalchemy]`. Each statement commits independently, so rollback cannot undo writes.
+
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine("goosedb:///:memory:")
+    with engine.connect() as conn:
+        print(conn.execute(text("SELECT :n + 1"), {"n": 41}).scalar_one())
+    engine.dispose()
+
+Use `goosedb:///path/to/Goosefile.toml` for a relative workspace or four slashes for an absolute path. Mounted schemas appear as `catalog.schema`.
+
+A host selects HTTP (`goosedb://db:8080/` or `goosedb+http://db:8080/`). For authenticated connections use `goosedb+https://db:8443/` and pass `connect_args={"token": provider}` with a callable returning the credential. A token query parameter is also accepted. Keep the original URL private because URL parsers can print query values before the dialect runs.
+
 ## Join a shared Flock
 
 A Flock is a managed compute pool (hosted by an operator or started locally with a matching `goose` CLI / `GOOSE_BIN`). Clients join a Flock with `pygoose.connect(flock=...)` and leave when done without owning the pool's lifecycle.

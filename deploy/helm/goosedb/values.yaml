@@ -1,0 +1,93 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+image:
+  repository: ghcr.io/geeselabs/goosedb
+  tag: v1.0.0
+  pullPolicy: IfNotPresent
+
+coordinator:
+  replicas: 1
+  # Existing Secret with separate token and cluster-token keys.
+  authSecret: goose-auth
+  readOnly: false
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: "4", memory: 4Gi}
+
+worker:
+  replicas: 2
+  # Select nodes with NVMe-backed ephemeral storage for spill and cache.
+  nodeSelector: {}
+  resources:
+    requests: {cpu: "4", memory: 4Gi}
+    limits: {cpu: "4", memory: 4Gi}
+
+# Per pod, disk-backed emptyDir mounted at /scratch.
+scratchSize: 8Gi
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile: {type: RuntimeDefault}
+containerSecurityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities: {drop: [ALL]}
+
+goosefile:
+  # Choose inline TOML or an existing resource with key Goosefile.toml.
+  # Inline TOML creates a ConfigMap. Keep sensitive settings in a Secret.
+  content: ""
+  existingSecret: ""
+  existingConfigMap: ""
+  watch: true
+  # Alternatively sync s3://bucket/key to a local file. With watch enabled
+  # this requires native sidecars (Kubernetes 1.29+) and polls every 60s.
+  s3Uri: ""
+  s3Image: public.ecr.aws/aws-cli/aws-cli:2.27.49
+  # Optional Secret of AWS environment variables for the sync container only.
+  s3EnvSecret: ""
+
+# Restrict worker RPC ingress to this release.
+networkPolicy: true
+pdb:
+  enabled: true
+  maxUnavailable: 1
+
+# Requires KEDA and the resource metrics API. KEDA owns worker replicas.
+keda:
+  enabled: false
+  minReplicaCount: 2
+  maxReplicaCount: 10
+  cpuUtilization: 70
+
+# Requires the Prometheus Operator. Scrapes use the coordinator client token.
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  labels: {}
+
+# Terminate HTTPS at the ingress controller or an existing Gateway.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: goose.example.com
+  tlsSecret: ""
+httpRoute:
+  enabled: false
+  gateway: ""
+  host: goose.example.com
