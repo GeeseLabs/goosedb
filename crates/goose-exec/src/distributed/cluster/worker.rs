@@ -20,7 +20,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::thread::JoinHandle;
 
 use exn::Exn;
 use goose_ir::ErrorCode;
@@ -61,6 +60,7 @@ use crate::distributed::shuffle::with_streaming_shuffle_with_transport;
 use crate::distributed::slots::WorkerSlots;
 use crate::distributed::slots::worker_capacity;
 use crate::distributed::stage_sessions::StageSessions;
+use crate::distributed::transport::ListenerThread;
 use crate::distributed::transport::RpcAuthScope;
 use crate::distributed::transport::RpcAuthToken;
 use crate::distributed::transport::TUNNEL_FRAME_REPLY;
@@ -89,7 +89,7 @@ pub struct WorkerNode {
     addr: Option<SocketAddr>,
     pub(crate) state: Arc<WorkerState>,
     shutdown: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    listener: Option<ListenerThread>,
 }
 
 type TunnelStageCall = (u64, WireMessage, Option<Arc<PendingCall>>);
@@ -691,11 +691,11 @@ impl WorkerNode {
             active_result_sockets: Mutex::default(),
         });
 
-        let handle = match listener {
+        let listener = match listener {
             Some((listener, _)) => {
                 let st = Arc::clone(&state);
                 let sh = Arc::clone(&shutdown);
-                let handle = start_stage_listener_with_data(
+                let listener = start_stage_listener_with_data(
                     listener,
                     Arc::clone(&shutdown),
                     false,
@@ -710,7 +710,7 @@ impl WorkerNode {
                     },
                 )
                 .map_err(|e| DistributedError::transport(format!("Worker listen error: {e}")))?;
-                Some(handle)
+                Some(listener)
             }
             None => None,
         };
@@ -719,7 +719,7 @@ impl WorkerNode {
             addr,
             state,
             shutdown,
-            handle,
+            listener,
         })
     }
 
@@ -751,9 +751,8 @@ impl WorkerNode {
     pub fn stop(&mut self) {
         self.state.signal_shutdown();
         self.shutdown.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            h.thread().unpark();
-            let _ = h.join();
+        if let Some(listener) = self.listener.take() {
+            listener.stop();
         }
     }
 }

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use goose_control::batches_to_json_rows;
 use goose_control::catalog::FieldDto;
@@ -127,72 +128,87 @@ fn assert_same_tpch(label: &str, expected: &[QuerySignature], actual: &[QuerySig
     }
 }
 
-#[test]
-fn sample_tpch_queries_match_virtual_and_imported_data_in_all_execution_modes() {
-    let dir = TestDir::new("sample-tpch");
-    let goose_dir = dir.join("goose_lake");
-    let warehouse = dir.join("lake");
-    std::fs::create_dir(&goose_dir).unwrap();
-    std::fs::create_dir(&warehouse).unwrap();
+fn tpch_config(drivers: usize) -> ExecutionConfig {
+    ExecutionConfig::default()
+        .with_num_drivers(drivers)
+        .with_morsel_size(512)
+}
 
-    let mut local = SessionContext::new();
-    let location = goose_dir.to_str().unwrap().replace('\'', "''");
-    let load_goose =
-        format!("CALL load_sample('tpch', sf = 0.01, format = 'goose', location = '{location}')");
-    assert_load_output(local.execute_etl_sql(&load_goose).unwrap());
-    let attach_goose_dir = attach_warehouse(&goose_dir);
-    let attach_directory = attach_warehouse(&warehouse);
-    let mut local = SessionContext::new();
-    local
-        .apply_workspace(
-            &crate::common::workspace(&attach_directory),
-            goose_io::workspace::TrustPosture::TrustedHost,
-        )
-        .unwrap();
-    assert_load_output(local.execute_etl_sql(LOAD_TPCH).unwrap());
-    drop(local);
+/// Single-threaded results over the built-in catalog, computed once for all storage tests.
+fn tpch_reference() -> &'static [QuerySignature] {
+    static REFERENCE: OnceLock<Vec<QuerySignature>> = OnceLock::new();
+    REFERENCE.get_or_init(|| {
+        let ctx = SessionContext::with_config(tpch_config(1));
+        run_tpch(&ctx, "single-threaded, built-in catalog", &[])
+    })
+}
 
+/// Checks all 22 queries over one storage form against the reference in every execution mode.
+/// `prepare` makes the tables visible to a fresh session.
+fn assert_tpch_in_all_execution_modes(source: &str, prepare: impl Fn(&mut SessionContext)) {
     let workers = [start_local_worker(2), start_local_worker(2)];
     let addrs: Vec<_> = workers.iter().map(|worker| worker.addr()).collect();
     let tcp = ExecutionMode::DistributedTcp {
         worker_addrs: addrs.clone(),
     };
-    let mut reference: Option<Vec<QuerySignature>> = None;
     for (label, drivers, mode, expected_workers) in [
         ("single-threaded", 1, ExecutionMode::Local, &[][..]),
         ("morsel-parallel", 4, ExecutionMode::Local, &[][..]),
         ("two TCP workers", 2, tcp, addrs.as_slice()),
     ] {
-        let config = ExecutionConfig::default()
-            .with_num_drivers(drivers)
-            .with_morsel_size(512)
-            .with_execution_mode(mode);
-        for (source, setup) in [
-            ("built-in catalog", ""),
-            ("virtual mount", MOUNT_TPCH),
-            ("temporary tables", LOAD_TPCH),
-            ("reopened .goose directory", &attach_goose_dir),
-            ("reopened directory", &attach_directory),
-        ] {
-            let mut ctx = SessionContext::with_config(config.clone());
-            if source == "temporary tables" {
-                assert_load_output(ctx.execute_etl_sql(setup).unwrap());
-            } else if !setup.is_empty() {
-                ctx.apply_workspace(
-                    &crate::common::workspace(setup),
-                    goose_io::workspace::TrustPosture::TrustedHost,
-                )
-                .unwrap();
-            }
-            let report_label = format!("{label}, {source}");
-            let actual = run_tpch(&ctx, &report_label, expected_workers);
-            if let Some(expected) = &reference {
-                assert_same_tpch(&report_label, expected, &actual);
-            } else {
-                reference = Some(actual);
-            }
-        }
+        let mut ctx = SessionContext::with_config(tpch_config(drivers).with_execution_mode(mode));
+        prepare(&mut ctx);
+        let label = format!("{label}, {source}");
+        let actual = run_tpch(&ctx, &label, expected_workers);
+        assert_same_tpch(&label, tpch_reference(), &actual);
     }
+}
+
+fn attach(ctx: &mut SessionContext, workspace: &str) {
+    ctx.apply_workspace(
+        &crate::common::workspace(workspace),
+        goose_io::workspace::TrustPosture::TrustedHost,
+    )
+    .unwrap();
+}
+
+#[test]
+fn sample_tpch_queries_match_over_the_built_in_catalog() {
+    assert_tpch_in_all_execution_modes("built-in catalog", |_| {});
+}
+
+#[test]
+fn sample_tpch_queries_match_over_a_virtual_mount() {
+    assert_tpch_in_all_execution_modes("virtual mount", |ctx| attach(ctx, MOUNT_TPCH));
+}
+
+#[test]
+fn sample_tpch_queries_match_over_temporary_tables() {
+    assert_tpch_in_all_execution_modes("temporary tables", |ctx| {
+        assert_load_output(ctx.execute_etl_sql(LOAD_TPCH).unwrap());
+    });
+}
+
+#[test]
+fn sample_tpch_queries_match_over_a_reopened_goose_directory() {
+    let dir = TestDir::new("sample-tpch-goose");
+    let location = dir.path().to_str().unwrap().replace('\'', "''");
+    let load =
+        format!("CALL load_sample('tpch', sf = 0.01, format = 'goose', location = '{location}')");
+    assert_load_output(SessionContext::new().execute_etl_sql(&load).unwrap());
+    let workspace = attach_warehouse(dir.path());
+    assert_tpch_in_all_execution_modes("reopened .goose directory", |ctx| attach(ctx, &workspace));
+}
+
+#[test]
+fn sample_tpch_queries_match_over_a_reopened_directory() {
+    let dir = TestDir::new("sample-tpch-directory");
+    let workspace = attach_warehouse(dir.path());
+    let mut writer = SessionContext::new();
+    attach(&mut writer, &workspace);
+    assert_load_output(writer.execute_etl_sql(LOAD_TPCH).unwrap());
+    drop(writer);
+    assert_tpch_in_all_execution_modes("reopened directory", |ctx| attach(ctx, &workspace));
 }
 
 #[test]

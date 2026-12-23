@@ -18,7 +18,6 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::thread::JoinHandle;
 
 use goose_ir::ErrorCode;
 use parking_lot::Mutex;
@@ -29,6 +28,7 @@ use super::NEXT_DISTRIBUTED_ID;
 use crate::distributed::DistributedError;
 use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::ListenerThread;
 use crate::distributed::transport::TUNNEL_COORDINATOR_ADDR;
 use crate::distributed::transport::is_tunnel_addr;
 use crate::distributed::transport::start_listener_with_auth;
@@ -45,8 +45,7 @@ type CreditJobs = Arc<RwLock<HashMap<u64, Arc<ScanLedger>>>>;
 pub struct CreditServer {
     pub endpoint: ScanCreditEndpoint,
     pub jobs: CreditJobs,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    listener: Option<ListenerThread>,
 }
 
 pub struct CreditJob {
@@ -254,8 +253,7 @@ impl CreditServer {
                 instance: NEXT_DISTRIBUTED_ID.fetch_add(1, Ordering::Relaxed),
             },
             jobs: CreditJobs::default(),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            handle: None,
+            listener: None,
         }
     }
 
@@ -288,8 +286,8 @@ impl CreditServer {
         let jobs = CreditJobs::default();
         let registered = Arc::clone(&jobs);
         let respond = move |msg| charge(msg, &registered);
-        let handle = start_listener_with_auth(listener, Arc::clone(&shutdown), true, auth, respond)
-            .map_err(|e| {
+        let listener =
+            start_listener_with_auth(listener, shutdown, true, auth, respond).map_err(|e| {
                 DistributedError::transport(format!(
                     "Failed to start scan credit listener thread: {e}"
                 ))
@@ -297,18 +295,15 @@ impl CreditServer {
         Ok(Self {
             endpoint,
             jobs,
-            shutdown,
-            handle: Some(handle),
+            listener: Some(listener),
         })
     }
 }
 
 impl Drop for CreditServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            h.thread().unpark();
-            let _ = h.join();
+        if let Some(listener) = self.listener.take() {
+            listener.stop();
         }
     }
 }

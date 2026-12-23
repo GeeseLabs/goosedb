@@ -38,7 +38,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use goose_ir::ErrorCode;
@@ -57,6 +56,7 @@ use super::pull_stream::PullShuffleStats;
 use super::pull_stream::PullShuffleStream;
 use super::pull_stream::ShuffleChunkFetcher;
 use super::stage_sessions::StageSessions;
+use super::transport::ListenerThread;
 use super::transport::RpcAuthScope;
 use super::transport::RpcAuthToken;
 use super::transport::send_control_rpc;
@@ -388,8 +388,7 @@ impl WorkLeaseRegistry {
 pub struct WorkLeaseServer {
     addr: String,
     registry: Arc<WorkLeaseRegistry>,
-    shutdown: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    listener: Option<ListenerThread>,
 }
 
 impl WorkLeaseServer {
@@ -434,18 +433,16 @@ impl WorkLeaseServer {
         let registry = WorkLeaseRegistry::new();
         let reg_ref = Arc::clone(&registry);
         let shutdown = Arc::new(AtomicBool::new(false));
-        let handle =
-            start_listener_with_auth(listener, Arc::clone(&shutdown), true, auth, move |msg| {
-                reg_ref.handle_message(msg)
-            })
-            .map_err(|e| {
-                DistributedError::transport(format!("Failed to start work lease listener: {e}"))
-            })?;
+        let listener = start_listener_with_auth(listener, shutdown, true, auth, move |msg| {
+            reg_ref.handle_message(msg)
+        })
+        .map_err(|e| {
+            DistributedError::transport(format!("Failed to start work lease listener: {e}"))
+        })?;
         Ok(Self {
             addr,
             registry,
-            shutdown,
-            handle: Some(handle),
+            listener: Some(listener),
         })
     }
 
@@ -462,10 +459,8 @@ impl WorkLeaseServer {
 
 impl Drop for WorkLeaseServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(h) = self.handle.take() {
-            h.thread().unpark();
-            let _ = h.join();
+        if let Some(listener) = self.listener.take() {
+            listener.stop();
         }
     }
 }

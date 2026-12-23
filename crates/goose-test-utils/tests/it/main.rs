@@ -23,8 +23,9 @@ use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionMode;
 use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::fixtures::TestWorkerCluster;
+use sql_logic::run_standard_suite;
 use sql_logic::run_suite;
-use sql_logic::run_suites;
+use sql_logic::slt_tests;
 
 #[test]
 fn iceberg_partition_transforms_round_trip_locally() {
@@ -72,31 +73,39 @@ fn shared_ctes_and_hash_aggregates_work_in_process() {
     }
 }
 
-#[test]
-fn sqllogictest_forced_spill() {
+fn run_with_forced_spill(name: &str) {
     let scratch = TestDir::new("slt_spill");
-    run_suites(
+    run_standard_suite(
         ExecutionConfig::default()
             .with_num_drivers(2)
             .with_batch_size(8)
             .with_morsel_size(16)
             .with_memory_limit_bytes(Some(512 * 1024)),
         Some(scratch.path()),
+        name,
     );
 }
 
-#[test]
-fn sqllogictest_tcp_workers() {
+fn run_on_tcp_workers(name: &str) {
     let worker_config = ExecutionConfig::default()
         .with_num_drivers(2)
         .with_batch_size(16)
         .with_morsel_size(32);
     let workers =
         TestWorkerCluster::with_storage(2, &worker_config, &goose_io::io_storage_provider());
-    run_suites(
+    run_standard_suite(
         worker_config.with_execution_mode(ExecutionMode::DistributedTcp {
             worker_addrs: workers.addresses(),
         }),
         None,
+        name,
     );
+}
+
+mod sqllogictest_forced_spill {
+    super::slt_tests!(super::run_with_forced_spill);
+}
+
+mod sqllogictest_tcp_workers {
+    super::slt_tests!(super::run_on_tcp_workers);
 }

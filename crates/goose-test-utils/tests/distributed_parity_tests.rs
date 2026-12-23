@@ -676,65 +676,201 @@ fn scalar_oracle_checks_signed_arithmetic_and_null_logic() {
     assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
 }
 
+/// The same TPC-H rows as Parquet and Iceberg tables behind the five executions that must
+/// agree with the row interpreter. Each test owns its files and workers.
+struct OracleContexts {
+    serial: SessionContext,
+    parallel: SessionContext,
+    iceberg: SessionContext,
+    in_process: SessionContext,
+    tcp: SessionContext,
+    _workers: TestWorkerCluster,
+    _dir: TestDir,
+}
+
+impl OracleContexts {
+    fn new() -> Self {
+        let dir = TestDir::new("diff_oracle");
+        let paths = write_tpch_parquet_and_iceberg(&dir, 5_000, 1_000).unwrap();
+        let parquet = |config| {
+            let mut ctx = SessionContext::with_config(config);
+            for (name, path) in [
+                ("lineitem", &paths.lineitem_parquet),
+                ("orders", &paths.orders_parquet),
+                ("customer", &paths.customer_parquet),
+            ] {
+                ctx.register_parquet(name, vec![path.clone()]).unwrap();
+            }
+            ctx
+        };
+        let iceberg = |config| {
+            let mut ctx = SessionContext::with_config(config);
+            for (name, path) in [
+                ("lineitem", &paths.lineitem_iceberg),
+                ("orders", &paths.orders_iceberg),
+                ("customer", &paths.customer_iceberg),
+            ] {
+                ctx.register_iceberg(name, path, None).unwrap();
+            }
+            ctx
+        };
+        let two_drivers = ExecutionConfig::default().with_num_drivers(2);
+        let workers =
+            TestWorkerCluster::with_storage(2, &two_drivers, &goose_io::io_storage_provider());
+        Self {
+            serial: parquet(ExecutionConfig::default().with_num_drivers(1)),
+            parallel: parquet(
+                ExecutionConfig::default()
+                    .with_num_drivers(8)
+                    .with_batch_size(31)
+                    .with_morsel_size(512),
+            ),
+            iceberg: iceberg(ExecutionConfig::default().with_num_drivers(4)),
+            in_process: iceberg(
+                two_drivers
+                    .clone()
+                    .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 2 }),
+            ),
+            tcp: iceberg(
+                two_drivers.with_execution_mode(ExecutionMode::DistributedTcp {
+                    worker_addrs: workers.addresses(),
+                }),
+            ),
+            _workers: workers,
+            _dir: dir,
+        }
+    }
+
+    fn check(&self, sql: &str, columns: &[ColumnPolicy]) {
+        compare_with_oracle_under(
+            &self.serial,
+            &[
+                &self.serial,
+                &self.parallel,
+                &self.iceberg,
+                &self.in_process,
+                &self.tcp,
+            ],
+            sql,
+            columns,
+        )
+        .unwrap();
+    }
+}
+
+fn assert_oracle_equivalence(queries: &[&str]) {
+    let contexts = OracleContexts::new();
+    for sql in queries {
+        contexts.check(sql, &[]);
+    }
+}
+
 #[test]
-fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
-    let dir = TestDir::new("diff_oracle");
-    let paths = write_tpch_parquet_and_iceberg(&dir, 5_000, 1_000).unwrap();
+fn oracle_equivalence_for_full_joins_on_mixed_decimal_keys() {
+    assert_oracle_equivalence(&[
+        "SELECT l.l_orderkey, o.o_orderkey FROM lineitem l FULL OUTER JOIN orders o ON CAST(l.l_orderkey AS DECIMAL(14,2))=CAST(o.o_orderkey AS DECIMAL(15,3)) AND o.o_shippriority=1",
+    ]);
+}
 
-    let reg_parquet = |ctx: &mut SessionContext| {
-        ctx.register_parquet("lineitem", vec![paths.lineitem_parquet.clone()])
-            .unwrap();
-        ctx.register_parquet("orders", vec![paths.orders_parquet.clone()])
-            .unwrap();
-        ctx.register_parquet("customer", vec![paths.customer_parquet.clone()])
-            .unwrap();
-    };
-    let reg_iceberg = |ctx: &mut SessionContext| {
-        ctx.register_iceberg("lineitem", &paths.lineitem_iceberg, None)
-            .unwrap();
-        ctx.register_iceberg("orders", &paths.orders_iceberg, None)
-            .unwrap();
-        ctx.register_iceberg("customer", &paths.customer_iceberg, None)
-            .unwrap();
-    };
+#[test]
+fn oracle_equivalence_for_inner_joins_on_decimal_and_integer_keys() {
+    assert_oracle_equivalence(&[
+        "SELECT l.l_orderkey, o.o_orderkey FROM lineitem l JOIN orders o ON CAST(l.l_orderkey AS DECIMAL(14,2))=o.o_orderkey",
+    ]);
+}
 
-    let mut ctx_1t = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
-    reg_parquet(&mut ctx_1t);
+#[test]
+fn oracle_equivalence_for_filtered_left_joins() {
+    assert_oracle_equivalence(&[
+        // Left outer join with left-side filter and post-join right-side filter
+        "SELECT o.o_orderstatus, COUNT(*) AS cnt
+         FROM orders o
+         LEFT JOIN customer c ON o.o_custkey = c.c_custkey
+         WHERE o.o_shippriority >= 1
+         GROUP BY o.o_orderstatus
+         ORDER BY o.o_orderstatus",
+    ]);
+}
 
-    let mut ctx_8t = SessionContext::with_config(
-        ExecutionConfig::default()
-            .with_num_drivers(8)
-            .with_batch_size(31)
-            .with_morsel_size(512),
+#[test]
+fn oracle_equivalence_for_set_operations() {
+    let contexts = OracleContexts::new();
+    for sql in [
+        "SELECT CAST(o_shippriority AS DECIMAL(10,2)) FROM orders INTERSECT ALL SELECT CAST(l_quantity AS DECIMAL(10,2)) FROM lineitem",
+        "SELECT o_shippriority FROM orders UNION SELECT o_shippriority FROM orders",
+        "SELECT o_custkey FROM orders EXCEPT ALL SELECT c_custkey FROM customer",
+    ] {
+        contexts.check(sql, &[]);
+    }
+
+    // Direct SQL INTERSECT ALL across distinct alias names matches 1-thread, in-process, and TCP.
+    let expected = collect_formatted(
+        &contexts.serial,
+        "SELECT o_custkey FROM orders INTERSECT ALL SELECT c_custkey FROM customer",
     );
-    reg_parquet(&mut ctx_8t);
+    assert!(!expected.is_empty());
+    for ctx in [&contexts.serial, &contexts.in_process, &contexts.tcp] {
+        let actual = collect_formatted(
+            ctx,
+            "SELECT o_custkey AS left_key FROM orders INTERSECT ALL SELECT c_custkey AS right_key FROM customer",
+        );
+        assert_eq!(actual, expected);
+    }
+}
 
-    let mut ctx_ice = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(4));
-    reg_iceberg(&mut ctx_ice);
+#[test]
+fn oracle_equivalence_for_scalar_expressions_and_subqueries() {
+    assert_oracle_equivalence(&[
+        "SELECT o_orderstatus, COUNT(*) FROM orders GROUP BY o_orderstatus ORDER BY SUM(o_custkey) DESC",
+        "WITH c(k, name) AS (SELECT c_custkey,c_mktsegment FROM customer) SELECT SUBSTR(name,1,2), CONCAT('x',NULL,name), ROUND(CAST(k AS DECIMAL(10,1)),0), NULLIF(k,1) FROM c WHERE name LIKE '%U%' AND (k,1) IN ((1,1),(2,1),(3,1))",
+        "SELECT o_orderkey, DATE_ADD(month,1,o_orderdate), o_orderdate - INTERVAL 1 DAY, EXTRACT(MONTH FROM o_orderdate), EXTRACT(DAY FROM o_orderdate), o_orderstatus || o_orderstatus FROM orders ORDER BY o_orderkey LIMIT 10",
+        "WITH l AS (SELECT o_orderkey AS k, o_shippriority AS v FROM orders WHERE o_orderkey<8), r(x,y) AS (VALUES (1,2),(2,NULL),(4,4)) SELECT k, v IN (SELECT y FROM r WHERE x=k), v NOT IN (SELECT y FROM r), EXISTS(SELECT 1 FROM r WHERE x=k AND y<>v), (SELECT MAX(y) FROM r WHERE x=k), (SELECT COUNT(*)+2 FROM r WHERE x=k) FROM l ORDER BY k",
+        "WITH r(x) AS (VALUES (2),(4),(NULL)) SELECT CASE WHEN EXISTS(SELECT 1 FROM r WHERE x IN (SELECT 4)) THEN (SELECT COUNT(*) FROM r) ELSE 0 END",
+    ]);
+}
 
-    let mut ctx_inproc = SessionContext::with_config(
-        ExecutionConfig::default()
-            .with_num_drivers(2)
-            .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 2 }),
-    );
-    reg_iceberg(&mut ctx_inproc);
+#[test]
+fn oracle_equivalence_for_grouping_sets() {
+    assert_oracle_equivalence(&[
+        "SELECT COUNT(*),COUNT(DISTINCT o_custkey) FROM orders WHERE o_orderkey<0 GROUP BY GROUPING SETS ((),(),(),(),(),(),(),())",
+        // Default totals must appear once across the two hash-exchange owners,
+        // even when the partial workers see no rows or all real keys are NULL.
+        "SELECT o_orderstatus,o_shippriority,GROUPING(o_orderstatus,o_shippriority),GROUPING(o_shippriority,o_orderstatus),COUNT(*),SUM(o_custkey) FROM orders GROUP BY CUBE(o_orderstatus,o_shippriority)",
+        "SELECT COUNT(*),COUNT(DISTINCT o_custkey),SUM(o_custkey),AVG(o_custkey),MIN(o_orderkey),MAX(o_orderkey) FROM orders WHERE o_orderkey<0 GROUP BY ROLLUP(o_shippriority)",
+        "SELECT GROUPING(o_orderstatus,o_shippriority),COUNT(*),SUM(o_custkey) FROM orders WHERE o_orderkey<0 GROUP BY CUBE(o_orderstatus,o_shippriority)",
+        "SELECT COUNT(*),SUM(o_custkey) FROM orders WHERE o_orderkey<0 GROUP BY GROUPING SETS ((),())",
+        "SELECT COUNT(*) FROM orders WHERE o_orderkey<0 GROUP BY GROUPING SETS ((o_orderstatus))",
+        "SELECT COUNT(*) FROM orders WHERE o_orderkey<0 GROUP BY () HAVING COUNT(*)=0",
+        "SELECT COUNT(*) FROM orders WHERE o_orderkey<0 GROUP BY ROLLUP(o_orderstatus) HAVING COUNT(*)>0",
+        "SELECT o_orderstatus,o_shippriority,GROUPING(o_orderstatus,o_shippriority),COUNT(*) FROM orders GROUP BY o_orderstatus,ROLLUP(o_shippriority)",
+        "SELECT o_orderstatus,COUNT(*) FROM orders GROUP BY GROUPING SETS ((o_orderstatus),(o_orderstatus),(),())",
+        "SELECT a,GROUPING(a),COUNT(*) FROM (SELECT NULLIF(o_shippriority,0) AS a FROM orders) t GROUP BY ROLLUP(a)",
+    ]);
+}
 
-    let worker_cfg = ExecutionConfig::default().with_num_drivers(2);
-    let workers = TestWorkerCluster::with_storage(2, &worker_cfg, &goose_io::io_storage_provider());
-    let mut ctx_tcp = SessionContext::with_config(
-        ExecutionConfig::default()
-            .with_num_drivers(2)
-            .with_execution_mode(ExecutionMode::DistributedTcp {
-                worker_addrs: workers.addresses(),
-            }),
-    );
-    reg_iceberg(&mut ctx_tcp);
+#[test]
+fn oracle_equivalence_for_windows() {
+    assert_oracle_equivalence(&[
+        "SELECT o_orderstatus AS status, COUNT(*) AS n, RANK() OVER (PARTITION BY GROUPING(o_orderstatus) ORDER BY COUNT(*) DESC) AS r FROM orders GROUP BY ROLLUP(o_orderstatus) HAVING GROUPING(o_orderstatus)=1 OR COUNT(*)>1 ORDER BY GROUPING(o_orderstatus)+n,r,status",
+        // Multiple physical window stages over hash-partitioned and gathered rows.
+        "SELECT o_orderkey, COUNT(*) OVER (), SUM(CAST(o_custkey AS DECIMAL(16,2))) OVER (PARTITION BY o_orderstatus ORDER BY o_orderkey ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), DENSE_RANK() OVER (PARTITION BY o_orderstatus ORDER BY o_shippriority DESC) FROM orders WHERE o_orderkey<100",
+        "SELECT * FROM (SELECT o_orderkey, RANK() OVER (PARTITION BY o_orderstatus ORDER BY o_shippriority) AS r FROM orders) x WHERE r<=3",
+        "SELECT o_orderstatus, AVG(SUM(o_custkey)) OVER (), ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC,o_orderstatus) FROM orders GROUP BY o_orderstatus HAVING COUNT(*)>1",
+        "SELECT o_orderkey, SUM(o_custkey) OVER (PARTITION BY o_orderstatus ORDER BY o_shippriority RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM orders WHERE o_orderkey<80",
+    ]);
+}
 
+#[test]
+fn oracle_equivalence_for_float_reductions_with_scan_pruning() {
+    let contexts = OracleContexts::new();
     // Class 2: these float SUM and STDDEV_SAMP columns reduce in driver- and worker-dependent
     // order. A sum of at most 5,000 positive lineitem products stays within the (n - 1)u
-    // recursive summation bound of the interpreter's serial result (4,999 * 2^-53 < 5.6e-13);
-    // moment merges stay within a few ULPs. Every other column of these queries, and every
-    // column of the remaining queries, compares exactly.
+    // recursive summation bound of the interpreter's serial result (4,999 * 2^-53 < 5.6e-13).
+    // Updating centered moments has a relative variance error of about n * k * u, where
+    // k = sqrt(1 + mean^2 / variance). Values are centered on the first of at most 1,250 keys in
+    // 1..=250 with a deviation above 72, so k < 3.7 and the square root halves the error:
+    // 1,250 * 3.7 * 2^-53 / 2 < 2.6e-13. Every other column of these queries, and every column
+    // of the remaining queries, compares exactly.
     const SUM_ORDER: &str = "positive float products summed in driver-dependent order";
     const MOMENT_ORDER: &str = "sample deviation merges driver moments in arbitrary order";
     let sum = |column| ColumnPolicy {
@@ -746,8 +882,8 @@ fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
     };
     let moments = |column| ColumnPolicy {
         column,
-        comparison: Comparison::Ulp {
-            max: 4,
+        comparison: Comparison::Relative {
+            max: 2.6e-13,
             justification: MOMENT_ORDER,
         },
     };
@@ -804,94 +940,21 @@ fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
             moments(0),
         ),
     ];
-    let queries = [
-        "SELECT o_orderstatus, COUNT(*) FROM orders GROUP BY o_orderstatus ORDER BY SUM(o_custkey) DESC",
-        "SELECT l.l_orderkey, o.o_orderkey FROM lineitem l FULL OUTER JOIN orders o ON CAST(l.l_orderkey AS DECIMAL(14,2))=CAST(o.o_orderkey AS DECIMAL(15,3)) AND o.o_shippriority=1",
-        "SELECT CAST(o_shippriority AS DECIMAL(10,2)) FROM orders INTERSECT ALL SELECT CAST(l_quantity AS DECIMAL(10,2)) FROM lineitem",
-        "SELECT o_shippriority FROM orders UNION SELECT o_shippriority FROM orders",
-        "SELECT l.l_orderkey, o.o_orderkey FROM lineitem l JOIN orders o ON CAST(l.l_orderkey AS DECIMAL(14,2))=o.o_orderkey",
-        "SELECT o_custkey FROM orders EXCEPT ALL SELECT c_custkey FROM customer",
-        "WITH c(k, name) AS (SELECT c_custkey,c_mktsegment FROM customer) SELECT SUBSTR(name,1,2), CONCAT('x',NULL,name), ROUND(CAST(k AS DECIMAL(10,1)),0), NULLIF(k,1) FROM c WHERE name LIKE '%U%' AND (k,1) IN ((1,1),(2,1),(3,1))",
-        "SELECT o_orderkey, DATE_ADD(month,1,o_orderdate), o_orderdate - INTERVAL 1 DAY, EXTRACT(MONTH FROM o_orderdate), EXTRACT(DAY FROM o_orderdate), o_orderstatus || o_orderstatus FROM orders ORDER BY o_orderkey LIMIT 10",
-        "WITH l AS (SELECT o_orderkey AS k, o_shippriority AS v FROM orders WHERE o_orderkey<8), r(x,y) AS (VALUES (1,2),(2,NULL),(4,4)) SELECT k, v IN (SELECT y FROM r WHERE x=k), v NOT IN (SELECT y FROM r), EXISTS(SELECT 1 FROM r WHERE x=k AND y<>v), (SELECT MAX(y) FROM r WHERE x=k), (SELECT COUNT(*)+2 FROM r WHERE x=k) FROM l ORDER BY k",
-        "WITH r(x) AS (VALUES (2),(4),(NULL)) SELECT CASE WHEN EXISTS(SELECT 1 FROM r WHERE x IN (SELECT 4)) THEN (SELECT COUNT(*) FROM r) ELSE 0 END",
-        "SELECT COUNT(*),COUNT(DISTINCT o_custkey) FROM orders WHERE o_orderkey<0 GROUP BY GROUPING SETS ((),(),(),(),(),(),(),())",
-        // Default totals must appear once across the two hash-exchange owners,
-        // even when the partial workers see no rows or all real keys are NULL.
-        "SELECT o_orderstatus,o_shippriority,GROUPING(o_orderstatus,o_shippriority),GROUPING(o_shippriority,o_orderstatus),COUNT(*),SUM(o_custkey) FROM orders GROUP BY CUBE(o_orderstatus,o_shippriority)",
-        "SELECT COUNT(*),COUNT(DISTINCT o_custkey),SUM(o_custkey),AVG(o_custkey),MIN(o_orderkey),MAX(o_orderkey) FROM orders WHERE o_orderkey<0 GROUP BY ROLLUP(o_shippriority)",
-        "SELECT GROUPING(o_orderstatus,o_shippriority),COUNT(*),SUM(o_custkey) FROM orders WHERE o_orderkey<0 GROUP BY CUBE(o_orderstatus,o_shippriority)",
-        "SELECT COUNT(*),SUM(o_custkey) FROM orders WHERE o_orderkey<0 GROUP BY GROUPING SETS ((),())",
-        "SELECT COUNT(*) FROM orders WHERE o_orderkey<0 GROUP BY GROUPING SETS ((o_orderstatus))",
-        "SELECT COUNT(*) FROM orders WHERE o_orderkey<0 GROUP BY () HAVING COUNT(*)=0",
-        "SELECT COUNT(*) FROM orders WHERE o_orderkey<0 GROUP BY ROLLUP(o_orderstatus) HAVING COUNT(*)>0",
-        "SELECT o_orderstatus,o_shippriority,GROUPING(o_orderstatus,o_shippriority),COUNT(*) FROM orders GROUP BY o_orderstatus,ROLLUP(o_shippriority)",
-        "SELECT o_orderstatus,COUNT(*) FROM orders GROUP BY GROUPING SETS ((o_orderstatus),(o_orderstatus),(),())",
-        "SELECT a,GROUPING(a),COUNT(*) FROM (SELECT NULLIF(o_shippriority,0) AS a FROM orders) t GROUP BY ROLLUP(a)",
-        "SELECT o_orderstatus AS status, COUNT(*) AS n, RANK() OVER (PARTITION BY GROUPING(o_orderstatus) ORDER BY COUNT(*) DESC) AS r FROM orders GROUP BY ROLLUP(o_orderstatus) HAVING GROUPING(o_orderstatus)=1 OR COUNT(*)>1 ORDER BY GROUPING(o_orderstatus)+n,r,status",
-        // Multiple physical window stages over hash-partitioned and gathered rows.
-        "SELECT o_orderkey, COUNT(*) OVER (), SUM(CAST(o_custkey AS DECIMAL(16,2))) OVER (PARTITION BY o_orderstatus ORDER BY o_orderkey ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), DENSE_RANK() OVER (PARTITION BY o_orderstatus ORDER BY o_shippriority DESC) FROM orders WHERE o_orderkey<100",
-        "SELECT * FROM (SELECT o_orderkey, RANK() OVER (PARTITION BY o_orderstatus ORDER BY o_shippriority) AS r FROM orders) x WHERE r<=3",
-        "SELECT o_orderstatus, AVG(SUM(o_custkey)) OVER (), ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC,o_orderstatus) FROM orders GROUP BY o_orderstatus HAVING COUNT(*)>1",
-        "SELECT o_orderkey, SUM(o_custkey) OVER (PARTITION BY o_orderstatus ORDER BY o_shippriority RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM orders WHERE o_orderkey<80",
-        // Left outer join with left-side filter and post-join right-side filter
-        "SELECT o.o_orderstatus, COUNT(*) AS cnt
-         FROM orders o
-         LEFT JOIN customer c ON o.o_custkey = c.c_custkey
-         WHERE o.o_shippriority >= 1
-         GROUP BY o.o_orderstatus
-         ORDER BY o.o_orderstatus",
-    ];
-
-    for sql in queries {
-        compare_with_oracle(
-            &ctx_1t,
-            &[&ctx_1t, &ctx_8t, &ctx_ice, &ctx_inproc, &ctx_tcp],
-            sql,
-        )
-        .unwrap();
-    }
-    for (sql, policy) in float_reductions {
-        compare_with_oracle_under(
-            &ctx_1t,
-            &[&ctx_1t, &ctx_8t, &ctx_ice, &ctx_inproc, &ctx_tcp],
-            sql,
-            &[policy],
-        )
-        .unwrap();
-    }
-
-    // Direct SQL INTERSECT ALL across distinct alias names matches 1-thread, in-process, and TCP.
-    let expected = collect_formatted(
-        &ctx_1t,
-        "SELECT o_custkey FROM orders INTERSECT ALL SELECT c_custkey FROM customer",
-    );
-    assert!(!expected.is_empty());
-    for ctx in [&ctx_1t, &ctx_inproc, &ctx_tcp] {
-        let actual = collect_formatted(
-            ctx,
-            "SELECT o_custkey AS left_key FROM orders INTERSECT ALL SELECT c_custkey AS right_key FROM customer",
-        );
-        assert_eq!(actual, expected);
+    for (sql, policy) in &float_reductions {
+        contexts.check(sql, std::slice::from_ref(policy));
     }
 
     // Verify Q6 actually pruned row groups on Parquet and files on Iceberg!
-    let (_, prof_pq) = ctx_8t
-        .fixture_query(float_reductions[0].0)
-        .unwrap()
-        .collect_with_profile()
-        .unwrap();
-    let (_, prof_ice) = ctx_ice
-        .fixture_query(float_reductions[0].0)
-        .unwrap()
-        .collect_with_profile()
-        .unwrap();
+    let profile = |ctx: &SessionContext| {
+        let query = ctx.fixture_query(float_reductions[0].0).unwrap();
+        query.collect_with_profile().unwrap().1
+    };
     assert!(
-        prof_pq.aggregate_pruned_row_groups() > 0,
+        profile(&contexts.parallel).aggregate_pruned_row_groups() > 0,
         "Expected Parquet row-group pruning on Q6"
     );
     assert!(
-        prof_ice.aggregate_pruned_files() > 0,
+        profile(&contexts.iceberg).aggregate_pruned_files() > 0,
         "Expected Iceberg partition/bounds file pruning on Q6"
     );
 }

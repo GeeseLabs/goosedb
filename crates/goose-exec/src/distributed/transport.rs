@@ -64,6 +64,7 @@ pub(super) use framing::pool_sizes;
 pub use framing::read_frame;
 pub(crate) use framing::read_frame_bounded;
 pub use framing::write_frame;
+pub(crate) use listener::ListenerThread;
 pub(crate) use listener::TransferScopes;
 pub(crate) use listener::start_listener_with_auth;
 pub(crate) use listener::start_stage_listener_with_data;
