@@ -17,24 +17,19 @@
 //! metadata reused across local and object-store spill runtimes.
 
 use std::fmt::Display;
+use std::sync::Arc;
 
 use goose_ir::ErrorCode;
 use goose_vector::GooseFrame;
 use goose_vector::MutableAlignedSlab;
 use goose_vector::RowVector;
-use parking_lot::RwLock;
+use goose_vector::SpillPermit;
+use goose_vector::SpillWorkspace;
 
 use crate::error::IoError;
-use crate::memory::IoMemoryCharge;
 
 /// Maximum uncompressed bytes per LZ4 compression block (`4 MiB`).
 pub(crate) const SPILL_LZ4_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-
-/// Coordinates concurrent metered spill encoders. Uncontended frames encode in parallel
-/// under a shared read guard; when transient peer workspaces saturate the container spill
-/// reserve, the contended caller acquires an exclusive write guard so in-flight encoders
-/// finish and release their temporary workspaces before retrying or subdividing.
-static METERED_ENCODE_LOCK: RwLock<()> = RwLock::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChunkIndex {
@@ -102,111 +97,64 @@ fn encode_and_compress_bound(batch: &RowVector) -> usize {
     encode_bound.max(compression_bound)
 }
 
-/// Encodes and compresses `batch` into 4 MiB LZ4 blocks, streaming one compressed block at a
-/// time to `emit_block(compressed, uncompressed_len, crc32)` and finalizing each encoded batch
-/// via `finish_batch(active_rows, total_uncompressed, chunks)`. When `streaming` is true and a
-/// metered container workspace rejects the full batch encoding bound, serializes against peer
-/// metered encoders and subdivides recursively in row order if still too large.
+/// Acquires a FIFO [`SpillPermit`] from `workspace` (when metered) and encodes `batch` into
+/// 4 MiB LZ4 blocks. When `streaming` is true and the batch's worst-case encoding bound
+/// exceeds the dedicated workspace's available scratch capacity (`TooLarge`), subdivides
+/// recursively in row order while holding zero permits.
+pub(crate) fn encode_row_batch_with_workspace<B, F>(
+    batch: &RowVector,
+    streaming: bool,
+    frame_scratch: &mut Vec<u8>,
+    workspace: Option<&Arc<SpillWorkspace>>,
+    emit_block: &mut B,
+    finish_batch: &mut F,
+) -> exn::Result<u64, IoError>
+where
+    B: FnMut(&[u8], u32, u32) -> exn::Result<ChunkIndex, IoError>,
+    F: FnMut(usize, usize, Vec<ChunkIndex>, u64),
+{
+    let Some(workspace) = workspace else {
+        return encode_unmetered_batch(batch, frame_scratch, emit_block, finish_batch);
+    };
+
+    let upfront = encode_and_compress_bound(batch);
+    match workspace.acquire_permit(upfront, "Spill frame encoding") {
+        Ok(mut permit) => {
+            encode_row_batch(batch, frame_scratch, &mut permit, emit_block, finish_batch)
+        }
+        Err(error) if error.code == ErrorCode::MemoryLimitExceeded => {
+            if !streaming || batch.active_rows() <= 1 {
+                return Err(IoError::from_vector(error));
+            }
+            // Subdivide while holding ZERO permits so recursive retries never re-enter
+            // SpillWorkspace::acquire_permit or stall peer encoders.
+            let middle = batch.num_rows / 2;
+            let mut written = 0;
+            for (offset, len) in [(0, middle), (middle, batch.num_rows - middle)] {
+                let part = batch.slice(offset, len);
+                if part.active_rows() != 0 {
+                    written += encode_row_batch_with_workspace(
+                        &part,
+                        true,
+                        frame_scratch,
+                        Some(workspace),
+                        emit_block,
+                        finish_batch,
+                    )?;
+                }
+            }
+            Ok(written)
+        }
+        Err(error) => Err(IoError::from_vector(error)),
+    }
+}
+
+/// Encodes and compresses `batch` under an explicitly held [`SpillPermit`], shrinking or
+/// resizing the permit to the exact post-encode compression scratch requirement.
 pub(crate) fn encode_row_batch<B, F>(
     batch: &RowVector,
-    streaming: bool,
     frame_scratch: &mut Vec<u8>,
-    buffers: &IoMemoryCharge,
-    emit_block: &mut B,
-    finish_batch: &mut F,
-) -> exn::Result<u64, IoError>
-where
-    B: FnMut(&[u8], u32, u32) -> exn::Result<ChunkIndex, IoError>,
-    F: FnMut(usize, usize, Vec<ChunkIndex>, u64),
-{
-    if !buffers.is_metered() {
-        return encode_admitted_batch(
-            batch,
-            buffers.temporary_workspace(),
-            frame_scratch,
-            emit_block,
-            finish_batch,
-        );
-    }
-
-    let upfront = encode_and_compress_bound(batch);
-    {
-        let _shared = METERED_ENCODE_LOCK.read();
-        let mut workspace = buffers.temporary_workspace();
-        match workspace.grow_to(upfront, "Spill frame encoding") {
-            Ok(()) => {
-                return encode_admitted_batch(
-                    batch,
-                    workspace,
-                    frame_scratch,
-                    emit_block,
-                    finish_batch,
-                );
-            }
-            Err(error) if error.code == ErrorCode::MemoryLimitExceeded => {}
-            Err(error) => return Err(error),
-        }
-    }
-
-    // Transient peer encoders may have saturated the shared container spill workspace.
-    // Wait for all active read-guarded encoders to release their temporary workspaces
-    // before retrying or subdividing.
-    let _exclusive = METERED_ENCODE_LOCK.write();
-    encode_row_batch_serialized(
-        batch,
-        streaming,
-        frame_scratch,
-        buffers,
-        emit_block,
-        finish_batch,
-    )
-}
-
-fn encode_row_batch_serialized<B, F>(
-    batch: &RowVector,
-    streaming: bool,
-    frame_scratch: &mut Vec<u8>,
-    buffers: &IoMemoryCharge,
-    emit_block: &mut B,
-    finish_batch: &mut F,
-) -> exn::Result<u64, IoError>
-where
-    B: FnMut(&[u8], u32, u32) -> exn::Result<ChunkIndex, IoError>,
-    F: FnMut(usize, usize, Vec<ChunkIndex>, u64),
-{
-    let mut workspace = buffers.temporary_workspace();
-    let upfront = encode_and_compress_bound(batch);
-    if let Err(error) = workspace.grow_to(upfront, "Spill frame encoding") {
-        drop(workspace);
-        if !streaming || batch.active_rows() <= 1 {
-            return Err(error);
-        }
-        // Only subdivide before any part of this frame is appended.
-        // Readers stream the resulting frames in their original row order.
-        let middle = batch.num_rows / 2;
-        let mut written = 0;
-        for (offset, len) in [(0, middle), (middle, batch.num_rows - middle)] {
-            let part = batch.slice(offset, len);
-            if part.active_rows() != 0 {
-                written += encode_row_batch_serialized(
-                    &part,
-                    true,
-                    frame_scratch,
-                    buffers,
-                    emit_block,
-                    finish_batch,
-                )?;
-            }
-        }
-        return Ok(written);
-    }
-    encode_admitted_batch(batch, workspace, frame_scratch, emit_block, finish_batch)
-}
-
-fn encode_admitted_batch<B, F>(
-    batch: &RowVector,
-    mut workspace: IoMemoryCharge,
-    frame_scratch: &mut Vec<u8>,
+    permit: &mut SpillPermit,
     emit_block: &mut B,
     finish_batch: &mut F,
 ) -> exn::Result<u64, IoError>
@@ -225,8 +173,13 @@ where
         .capacity()
         .saturating_add(lz4_flex::block::get_maximum_output_size(chunk_bytes))
         .saturating_add(4096 * size_of::<u32>());
-    workspace.shrink_to(compression_bytes);
-    workspace.grow_to(compression_bytes, "Spill compression")?;
+    if compression_bytes <= permit.bytes() {
+        permit.shrink_to(compression_bytes);
+    } else {
+        permit
+            .resize(compression_bytes, "Spill compression")
+            .map_err(IoError::from_vector)?;
+    }
 
     let mut chunks = Vec::with_capacity(total_uncompressed.div_ceil(SPILL_LZ4_CHUNK_BYTES));
     let mut batch_compressed_bytes = 0u64;
@@ -237,9 +190,41 @@ where
         batch_compressed_bytes += u64::from(block.compressed_len);
         chunks.push(block);
     }
-    if !workspace.is_metered() {
-        *frame_scratch = frame;
+    // Metered writers do not retain `frame` in `frame_scratch` across batches.
+    drop(frame);
+    finish_batch(
+        batch.active_rows(),
+        total_uncompressed,
+        chunks,
+        batch_compressed_bytes,
+    );
+    Ok(batch_compressed_bytes)
+}
+
+fn encode_unmetered_batch<B, F>(
+    batch: &RowVector,
+    frame_scratch: &mut Vec<u8>,
+    emit_block: &mut B,
+    finish_batch: &mut F,
+) -> exn::Result<u64, IoError>
+where
+    B: FnMut(&[u8], u32, u32) -> exn::Result<ChunkIndex, IoError>,
+    F: FnMut(usize, usize, Vec<ChunkIndex>, u64),
+{
+    let mut frame = std::mem::take(frame_scratch);
+    frame.clear();
+    GooseFrame::try_encode_batch_into(batch, &mut frame).map_err(IoError::from_vector)?;
+    let total_uncompressed = frame.len();
+    let mut chunks = Vec::with_capacity(total_uncompressed.div_ceil(SPILL_LZ4_CHUNK_BYTES));
+    let mut batch_compressed_bytes = 0u64;
+    for slice in frame.chunks(SPILL_LZ4_CHUNK_BYTES) {
+        let compressed = lz4_flex::block::compress(slice);
+        let crc = crc32fast::hash(&compressed);
+        let block = emit_block(&compressed, slice.len() as u32, crc)?;
+        batch_compressed_bytes += u64::from(block.compressed_len);
+        chunks.push(block);
     }
+    *frame_scratch = frame;
     finish_batch(
         batch.active_rows(),
         total_uncompressed,

@@ -41,7 +41,7 @@ fn workers_share_one_envelope_with_existing_io_and_restore_it_on_release() {
     assert_eq!(large.limit(), 5000);
     small.try_reserve(4500, "stage").unwrap();
     drop(large);
-    io.try_reserve_spill_workspace(500, "codec").unwrap();
+    io.try_reserve(500, "io data").unwrap();
     assert!(same.try_reserve(1, "other stage").is_err());
     io.release(500);
     drop(same);
@@ -52,27 +52,34 @@ fn workers_share_one_envelope_with_existing_io_and_restore_it_on_release() {
 }
 
 #[test]
-fn spill_workspace_can_make_progress_without_exceeding_the_total() {
+fn spill_workspace_is_physically_isolated_from_saturated_data_pool() {
     let budget = isolated_budget(1 << 20);
-    let headroom = budget.limit() / 16;
+    let spill_limit = budget.spill_limit();
+    let data_limit = budget.data_limit();
+    assert_eq!(spill_limit, (1 << 20) / 16);
+    assert_eq!(data_limit + spill_limit, budget.limit());
+
+    // Saturate the operator data pool to 100%.
     budget
-        .try_reserve(budget.limit() - headroom, "operators and pages")
+        .try_reserve(data_limit, "operators and pages")
         .unwrap();
+    assert_eq!(budget.data_active(), data_limit);
     assert!(budget.try_reserve(1, "tmpfs pages").is_err());
-    budget
-        .try_reserve_spill_workspace(headroom, "codec")
-        .unwrap();
-    assert!(
-        budget
-            .try_reserve_spill_workspace(1, "another writer")
-            .is_err()
-    );
-    budget.release(headroom);
-    budget.release(budget.limit() - headroom);
-    budget
-        .try_reserve_spill_workspace(budget.limit(), "large frame")
-        .unwrap();
-    budget.release(budget.limit());
+
+    // Spill workspace makes full progress without changing data_active.
+    let ws = budget.spill_workspace();
+    ws.enable_trace();
+    assert_eq!(ws.total_bytes(), spill_limit);
+    // Oversize request above dedicated spill capacity fails immediately without touching data pool.
+    assert!(ws.acquire_permit(spill_limit + 1, "too large").is_err());
+    assert_eq!(budget.data_active(), data_limit);
+    let permit = ws.acquire_permit(spill_limit, "codec").unwrap();
+    assert_eq!(budget.data_active(), data_limit);
+    drop(permit);
+    check_trace_quiescent(&ws.take_trace()).unwrap();
+
+    budget.release(data_limit);
+    assert_eq!(budget.data_active(), 0);
 }
 
 #[test]
@@ -154,11 +161,25 @@ fn non_cgroup_host_memory_enables_container_budget() {
     let budget = ContainerMemory::current().expect("non-cgroup host must expose ContainerMemory");
     // 102400 KiB = 100 MiB -> 80% = 80 MiB.
     assert_eq!(budget.limit(), 80 * 1024 * 1024);
-    let headroom = (budget.limit() / 16).min(8 << 20) / 4096 * 4096;
+    let headroom = (budget.limit() / 16).min(64 << 20) & !4095;
+    assert_eq!(budget.spill_limit(), headroom);
     let usable = budget.limit() - headroom;
     budget.try_reserve(usable, "scan").unwrap();
     assert!(budget.try_reserve(1, "overflow").is_err());
     budget.release(usable);
+
+    // Large host (>= 2 GiB) caps dedicated SpillWorkspace at 64 MiB so wide single-row
+    // and multi-MiB atomic spill frames fit without borrowing from the data pool.
+    let large_host = GlobalContext::isolated()
+        .host_file("/proc/meminfo", b"MemTotal:        16777216 kB\n")
+        .build();
+    let _large_guard = large_host.enter();
+    let large_budget = ContainerMemory::current().unwrap();
+    assert_eq!(large_budget.spill_limit(), 64 << 20);
+    assert_eq!(
+        large_budget.data_limit() + large_budget.spill_limit(),
+        large_budget.limit()
+    );
 }
 
 #[test]

@@ -35,14 +35,26 @@ use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
+use goose_vector::SpillWriterCharge;
 use goose_vector::Vector;
+use goose_vector::check_trace_quiescent;
 
 fn assert_released() {
-    // A full-limit reservation succeeds only if the active byte counter is zero.
     let pool = ContainerMemory::current().unwrap();
-    pool.try_reserve_spill_workspace(pool.limit(), "check released memory")
+    assert_eq!(pool.data_active(), 0, "data pool leaked bytes");
+    let ws = pool.spill_workspace();
+    assert_eq!(ws.writer_bytes(), 0, "spill writer buffer leaked bytes");
+    assert_eq!(
+        ws.active_scratch_bytes(),
+        0,
+        "spill scratch permit leaked bytes"
+    );
+    assert_eq!(ws.waiter_count(), 0, "spill workspace left queued waiters");
+    // Verify the full data pool can be reserved cleanly.
+    let data_limit = pool.data_limit();
+    pool.try_reserve(data_limit, "check released data memory")
         .unwrap();
-    pool.release(pool.limit());
+    pool.release(data_limit);
 }
 
 #[test]
@@ -77,18 +89,17 @@ fn spill_owners_release_buffers_and_file_charges() {
     let mut writer = runtime.create_disk_spill_file("abandoned").unwrap();
     writer.write_batch(&batch).unwrap();
     let pool = ContainerMemory::current().unwrap();
-    assert!(
-        pool.try_reserve_spill_workspace(pool.limit(), "live writer")
-            .is_err()
-    );
+    let ws = pool.spill_workspace();
+    assert!(ws.writer_bytes() > 0);
     drop(writer);
     assert_eq!(runtime.account().total_accounted_bytes(), 0);
     assert_released();
-    pool.try_reserve_spill_workspace(pool.limit(), "pressure")
-        .unwrap();
+    // Fill the entire dedicated spill workspace with writer buffers; opening another writer fails.
+    let mut pressure = SpillWriterCharge::new(Some(Arc::clone(&ws)));
+    pressure.grow_to(ws.total_bytes(), "pressure").unwrap();
     let denied = runtime.create_disk_spill_file("denied");
     assert_eq!(denied.err().unwrap().code, ErrorCode::MemoryLimitExceeded);
-    pool.release(pool.limit());
+    drop(pressure);
     assert_released();
 }
 
@@ -194,10 +205,12 @@ fn concurrent_metered_spill_encoders_survive_tight_container_workspace() {
         .build();
     let _scope = host.enter();
     let pool = ContainerMemory::current().unwrap();
-    let reserve = (pool.limit() / 16).min(8 << 20) / 4096 * 4096;
-    let operator_fill = pool.limit() - reserve;
+    let ws = pool.spill_workspace();
+    ws.enable_trace();
+    let operator_fill = pool.data_limit();
     pool.try_reserve(operator_fill, "saturated operator")
         .unwrap();
+    assert_eq!(pool.data_active(), operator_fill);
 
     // Place spill files under CARGO_TARGET_TMPDIR when available so the test uses
     // disk-backed storage even in container environments where `/tmp` is tmpfs.
@@ -272,9 +285,80 @@ fn concurrent_metered_spill_encoders_survive_tight_container_workspace() {
         }
         assert_eq!(decoded_rows, rows * 3);
     }
+    // Data pool must remain strictly untouched (0 delta) throughout concurrent spilling.
+    assert_eq!(pool.data_active(), operator_fill);
     drop(readers);
     drop(idle_writers);
+    assert_eq!(pool.data_active(), operator_fill);
+    check_trace_quiescent(&ws.take_trace()).unwrap();
     pool.release(operator_fill);
+    assert_eq!(runtime.account().total_accounted_bytes(), 0);
+    assert_released();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn large_non_cgroup_host_keeps_128kib_async_spill_and_steps_down_to_compact_workspace_when_saturated()
+ {
+    // 16 GiB non-cgroup host -> 12.8 GiB ContainerMemory (> 8 GiB threshold).
+    let host = GlobalContext::isolated()
+        .host_file("/proc/meminfo", b"MemTotal:        16777216 kB\n")
+        .build();
+    let _scope = host.enter();
+    assert_eq!(host.cgroup_memory_limit_bytes(), None);
+
+    let pool = ContainerMemory::current().unwrap();
+    assert!(pool.limit() > (8 << 30));
+    let ws = pool.spill_workspace();
+    ws.enable_trace();
+
+    let dir = match option_env!("CARGO_TARGET_TMPDIR") {
+        Some(base) => {
+            fs::create_dir_all(base).unwrap();
+            tempfile::tempdir_in(base).unwrap()
+        }
+        None => tempfile::tempdir().unwrap(),
+    };
+    let runtime = DiskSpillRuntime::new(dir.path());
+
+    // 1. With available data-pool headroom, large non-cgroup hosts keep the 128 KiB async spill
+    //    writer charged to the data pool rather than SpillWorkspace.
+    let mut async_writer = runtime.create_disk_spill_file("large_async").unwrap();
+    assert!(
+        async_writer.retained_bytes() >= (128 << 10),
+        "expected 128 KiB async writer buffer, got {}",
+        async_writer.retained_bytes()
+    );
+    assert_eq!(pool.data_active(), 128 << 10);
+    assert_eq!(ws.writer_bytes(), 0);
+
+    let batch = RowVector::new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Vector::new_constant(ScalarValue::Int64(7), 128)],
+    )
+    .unwrap();
+    async_writer.write_streaming_batch(&batch).unwrap();
+    let reader = async_writer.finish_disk().unwrap();
+    assert_eq!(reader.read_batch(0).unwrap(), batch);
+    drop(reader);
+    assert_eq!(pool.data_active(), 0);
+
+    // 2. When the data pool is 100% saturated, opening a spill writer gracefully steps down to the
+    //    16 KiB synchronous compact writer charged to SpillWorkspace (0 data pool delta).
+    let data_limit = pool.data_limit();
+    pool.try_reserve(data_limit, "saturate data pool").unwrap();
+    let mut compact_writer = runtime.create_disk_spill_file("fallback_compact").unwrap();
+    assert_eq!(pool.data_active(), data_limit);
+    assert_eq!(ws.writer_bytes(), 16 << 10);
+    assert_eq!(compact_writer.retained_bytes(), 16 << 10);
+    compact_writer.write_streaming_batch(&batch).unwrap();
+    let reader = compact_writer.finish_disk().unwrap();
+    assert_eq!(reader.read_batch(0).unwrap(), batch);
+    drop(reader);
+    assert_eq!(pool.data_active(), data_limit);
+    check_trace_quiescent(&ws.take_trace()).unwrap();
+
+    pool.release(data_limit);
     assert_eq!(runtime.account().total_accounted_bytes(), 0);
     assert_released();
 }

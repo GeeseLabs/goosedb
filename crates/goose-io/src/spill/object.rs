@@ -31,6 +31,7 @@ use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
+use goose_vector::SpillWorkspace;
 use goose_vector::WireChunkSpan;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
@@ -38,7 +39,6 @@ use parking_lot::Mutex;
 use crate::ObjectStore;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
-use crate::memory::IoMemoryCharge;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::spill::codec;
 use crate::spill::codec::BatchIndex;
@@ -725,7 +725,7 @@ impl ObjectStoreSpillRuntime {
         let file_prefix = format!("{}/{safe_tag}_{file_seq}", self.shared.prefix);
         self.shared.files_created.fetch_add(1, Ordering::Relaxed);
         self.shared.open_writers.fetch_add(1, Ordering::AcqRel);
-        let buffers = IoMemoryCharge::spill_workspace(goose_vector::ContainerMemory::current());
+        let spill_workspace = goose_vector::ContainerMemory::current().map(|b| b.spill_workspace());
         Ok(ObjectSpillFileWriter {
             shared: Arc::clone(&self.shared),
             file_prefix,
@@ -734,7 +734,7 @@ impl ObjectStoreSpillRuntime {
             staging: Vec::new(),
             staging_reserved_workspace: 0,
             staging_reserved_quota: 0,
-            buffers,
+            spill_workspace,
             frame_scratch: Vec::new(),
             index: Vec::new(),
             index_chunks_bytes: 0,
@@ -791,7 +791,7 @@ pub struct ObjectSpillFileWriter {
     staging: Vec<u8>,
     staging_reserved_workspace: usize,
     staging_reserved_quota: u64,
-    buffers: IoMemoryCharge,
+    spill_workspace: Option<Arc<SpillWorkspace>>,
     frame_scratch: Vec<u8>,
     index: Vec<RemoteBatchEntry>,
     index_chunks_bytes: usize,
@@ -1084,11 +1084,11 @@ impl ObjectSpillFileWriter {
                                     _compressed: u64| {
                 batch_spans.push((rows, total_uncompressed, chunks.len()));
             };
-            codec::encode_row_batch(
+            codec::encode_row_batch_with_workspace(
                 batch,
                 streaming,
                 &mut frame_scratch,
-                &self.buffers,
+                self.spill_workspace.as_ref(),
                 &mut emit_block,
                 &mut finish_batch,
             )

@@ -2129,6 +2129,119 @@ fn check_discarded_reservation_allowlist(
     Ok(())
 }
 
+/// Exact allowlist of `IoMemoryCharge::new` calls inside spill production sources.
+/// Only `crates/goose-io/src/spill.rs` may charge the operator data pool directly, and only for:
+/// (1) large non-cgroup host (`> 8 GiB`) opportunistic 128 KiB async writer buffers (falling back
+///     to compact `SpillWriterCharge` on saturation), and
+/// (2) `tmpfs`/`ramfs` memory-backed spill file pages.
+const SPILL_DATA_POOL_CHARGE_ALLOWLIST: &[(&str, usize)] = &[("crates/goose-io/src/spill.rs", 2)];
+
+fn is_spill_isolation_path(path: &str) -> bool {
+    path == "crates/goose-io/src/spill.rs"
+        || path.starts_with("crates/goose-io/src/spill/")
+        || path == "crates/goose-exec/src/spill_arbiter.rs"
+}
+
+fn spill_data_pool_charge_sites(tokens: &[Token<'_>]) -> Vec<usize> {
+    let mut sites = Vec::new();
+    for index in 0..tokens.len() {
+        if tokens[index].text == "IoMemoryCharge"
+            && text_at(tokens, index + 1) == ":"
+            && text_at(tokens, index + 2) == ":"
+            && text_at(tokens, index + 3) == "new"
+            && call_open(tokens, index + 4).is_some()
+        {
+            sites.push(tokens[index].offset);
+        }
+    }
+    sites
+}
+
+fn check_spill_isolation(path: &str, source: &str, tokens: &[Token<'_>]) -> Result<(), String> {
+    if !is_spill_isolation_path(path) {
+        return Ok(());
+    }
+    for (index, token) in tokens.iter().enumerate() {
+        if token.text == "try_reserve_spill_workspace" {
+            return Err(source_violation(
+                path,
+                source,
+                token.offset,
+                "spill code must use SpillWorkspace / SpillPermit / SpillWriterCharge instead of try_reserve_spill_workspace",
+            ));
+        }
+        if token.text == "METERED_ENCODE_LOCK" {
+            return Err(source_violation(
+                path,
+                source,
+                token.offset,
+                "spill code must use the FIFO SpillWorkspace protocol instead of non-FIFO METERED_ENCODE_LOCK",
+            ));
+        }
+        if token.text == "try_reserve"
+            && index > 0
+            && (tokens[index - 1].text == "."
+                || (index >= 2 && tokens[index - 1].text == ":" && tokens[index - 2].text == ":"))
+            && call_open(tokens, index + 1).is_some()
+        {
+            return Err(source_violation(
+                path,
+                source,
+                token.offset,
+                "spill code must not bypass SpillWorkspace by calling try_reserve directly on ContainerMemory",
+            ));
+        }
+    }
+
+    let allowed = SPILL_DATA_POOL_CHARGE_ALLOWLIST
+        .iter()
+        .find(|(entry, _)| *entry == path)
+        .map_or(0, |&(_, count)| count);
+    let sites = spill_data_pool_charge_sites(tokens);
+    if sites.len() > allowed {
+        let offset = sites[allowed];
+        return Err(source_violation(
+            path,
+            source,
+            offset,
+            &format!(
+                "spill code must use SpillWriterCharge / SpillPermit (backed by SpillWorkspace) instead of charging the data pool via IoMemoryCharge::new ({allowed} reviewed in this file; see SPILL_DATA_POOL_CHARGE_ALLOWLIST in xtask/src/policy.rs)"
+            ),
+        ));
+    }
+    if sites.len() == allowed {
+        return Ok(());
+    }
+    let found = sites.len();
+    let fix = if found == 0 {
+        "remove the entry".to_owned()
+    } else {
+        format!("lower the entry to (\"{path}\", {found})")
+    };
+    Err(format!(
+        "{path}: {found} IoMemoryCharge::new call sites remain, fewer than the {allowed} reviewed in SPILL_DATA_POOL_CHARGE_ALLOWLIST in xtask/src/policy.rs; {fix}"
+    ))
+}
+
+fn check_spill_isolation_allowlist(
+    allowlist: &[(&str, usize)],
+    checked_src: &BTreeSet<&str>,
+) -> Result<(), String> {
+    for &(path, count) in allowlist {
+        if !checked_src.contains(path) || !is_spill_isolation_path(path) {
+            return Err(format!(
+                "{path}: SPILL_DATA_POOL_CHARGE_ALLOWLIST in xtask/src/policy.rs names a missing or non-spill production source; remove the entry"
+            ));
+        }
+        if count == 0 {
+            return Err(format!(
+                "{path}: SPILL_DATA_POOL_CHARGE_ALLOWLIST in xtask/src/policy.rs reviews no call site; remove the entry"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn check_source(path: &str, source: &str) -> Result<(), String> {
     check_file(path, source, false)
@@ -2152,6 +2265,7 @@ fn check_file(path: &str, source: &str, test_only: bool) -> Result<(), String> {
     }
     let tokens = production_tokens(source);
     check_discarded_reservations(path, source, &tokens)?;
+    check_spill_isolation(path, source, &tokens)?;
     if counts_unmanaged(path, test_only) {
         check_unmanaged(path, source, &tokens)?;
     }
@@ -2449,6 +2563,7 @@ fn check_repository() -> Result<(), String> {
     }
     check_unmanaged_allowlist(UNMANAGED_ALLOWLIST, &counted)?;
     check_discarded_reservation_allowlist(DISCARDED_RESERVATION_ALLOWLIST, &checked_src)?;
+    check_spill_isolation_allowlist(SPILL_DATA_POOL_CHARGE_ALLOWLIST, &checked_src)?;
     for path in git_files(&[
         "--cached",
         "--others",
@@ -3512,5 +3627,66 @@ mod tests {
             .is_err()
         );
         assert!(check_discarded_reservation_allowlist(&[(path, 0)], &checked).is_err());
+    }
+
+    #[test]
+    fn spill_isolation_blocks_bypass_and_enforces_exact_allowlist() {
+        for path in [
+            "crates/goose-io/src/spill/codec.rs",
+            "crates/goose-io/src/spill/object.rs",
+            "crates/goose-exec/src/spill_arbiter.rs",
+        ] {
+            for bad in [
+                "fn f(b: &ContainerMemory) { let _ = b.try_reserve(64, \"spill\"); }",
+                "fn f(b: &ContainerMemory) { let _ = ContainerMemory::try_reserve(b, 64, \"spill\"); }",
+                "fn f(b: &ContainerMemory) { let _ = b.try_reserve_spill_workspace(64, \"spill\"); }",
+                "static METERED_ENCODE_LOCK: () = ();",
+                "fn f(b: Option<ContainerMemory>) { let _ = IoMemoryCharge::new(b); }",
+            ] {
+                assert!(
+                    check_spill_isolation(path, bad, &production_tokens(bad)).is_err(),
+                    "{path}: expected rejection for `{bad}`"
+                );
+            }
+
+            for good in [
+                "fn f(ws: &Arc<SpillWorkspace>) { let _ = ws.acquire_permit(64, \"encode\"); }",
+                "fn f(ws: Option<Arc<SpillWorkspace>>) { let _ = SpillWriterCharge::new(ws); }",
+                "fn f(x: &Budget) { let _ = x.try_reserve_staging(64, 1); let _ = x.try_reserve_quota(64); }",
+                "// b.try_reserve(64, \"x\"); METERED_ENCODE_LOCK\nconst DOC: &str = \"try_reserve_spill_workspace\";",
+            ] {
+                assert!(
+                    check_spill_isolation(path, good, &production_tokens(good)).is_ok(),
+                    "{path}: expected allow for `{good}`"
+                );
+            }
+        }
+
+        let spill_rs = "crates/goose-io/src/spill.rs";
+        let two_charges = "fn f(b: Option<ContainerMemory>) { let _ = IoMemoryCharge::new(b.clone()); let _ = IoMemoryCharge::new(b); }";
+        assert!(
+            check_spill_isolation(spill_rs, two_charges, &production_tokens(two_charges)).is_ok()
+        );
+        let three_charges = format!(
+            "{two_charges} fn g(b: Option<ContainerMemory>) {{ let _ = IoMemoryCharge::new(b); }}"
+        );
+        assert!(
+            check_spill_isolation(spill_rs, &three_charges, &production_tokens(&three_charges))
+                .is_err()
+        );
+        let one_charge = "fn f(b: Option<ContainerMemory>) { let _ = IoMemoryCharge::new(b); }";
+        assert!(
+            check_spill_isolation(spill_rs, one_charge, &production_tokens(one_charge)).is_err()
+        );
+
+        let checked: BTreeSet<_> = [spill_rs].into_iter().collect();
+        assert!(
+            check_spill_isolation_allowlist(SPILL_DATA_POOL_CHARGE_ALLOWLIST, &checked).is_ok()
+        );
+        assert!(
+            check_spill_isolation_allowlist(&[("crates/goose-io/src/other.rs", 1)], &checked)
+                .is_err()
+        );
+        assert!(check_spill_isolation_allowlist(&[(spill_rs, 0)], &checked).is_err());
     }
 }

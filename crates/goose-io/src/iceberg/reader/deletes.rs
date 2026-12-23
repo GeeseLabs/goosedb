@@ -65,6 +65,7 @@ use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
 use crate::iceberg::writer::POS_DELETE_POS_FIELD_ID;
 use crate::memory::IoMemoryCharge;
+use crate::memory::SpillWriterCharge;
 use crate::object_store::admitted_hot_bytes_async;
 use crate::object_store::meta_pipeline::run_interleaved_fetch_decode;
 use crate::parquet_reader::decode_rg_column_slice;
@@ -557,7 +558,7 @@ struct SpillWriter {
     root: tempfile::TempDir,
     chunks: Vec<Vec<usize>>,
     buffers: Vec<Vec<u8>>,
-    charge: IoMemoryCharge,
+    charge: SpillWriterCharge,
 }
 
 struct SpillKeys {
@@ -574,12 +575,13 @@ impl SpillWriter {
     fn new() -> exn::Result<Self, IoError> {
         let budget = ContainerMemory::current();
         let count = budget.as_ref().map_or(128, |b| {
-            (b.limit() / 32 / SPILL_BLOCK)
-                .clamp(2, 128)
-                .next_power_of_two()
+            let max_parts = (b.spill_limit() / 4 / SPILL_BLOCK).clamp(2, 32);
+            1usize << (usize::BITS - 1 - max_parts.leading_zeros())
         });
-        let mut charge = IoMemoryCharge::spill_workspace(budget);
-        charge.grow_to(count * SPILL_BLOCK, "Equality delete spill partitions")?;
+        let mut charge = SpillWriterCharge::new(budget.map(|b| b.spill_workspace()));
+        charge
+            .grow_to(count * SPILL_BLOCK, "Equality delete spill partitions")
+            .map_err(IoError::from_vector)?;
         let root = tempfile::tempdir().map_err(|err| {
             IoError::internal(format!(
                 "Cannot create equality delete scratch directory: {err}"
@@ -617,7 +619,8 @@ impl SpillWriter {
         let capacity = self.chunks.len() * SPILL_BLOCK;
         if size > SPILL_BLOCK {
             self.charge
-                .grow_to(capacity + size, "Equality delete spill key")?;
+                .grow_to(capacity + size, "Equality delete spill key")
+                .map_err(IoError::from_vector)?;
         }
         let buf = &mut self.buffers[part];
         if buf.capacity() < size {
@@ -649,10 +652,13 @@ impl SpillKeys {
     // Route surviving probes in bounded windows. Read only matching partitions,
     // one checksummed block at a time, and verify full bytes even on hash ties.
     fn remove(&self, columns: &[Vector], keep: &mut MutableBitmap) -> exn::Result<bool, IoError> {
-        let mut charge = IoMemoryCharge::spill_workspace(ContainerMemory::current());
+        let mut charge =
+            SpillWriterCharge::new(ContainerMemory::current().map(|b| b.spill_workspace()));
         let window = keep.len().min(4096);
         let index_bytes = window * std::mem::size_of::<(u64, usize)>();
-        charge.grow_to(index_bytes, "Equality delete probe index")?;
+        charge
+            .grow_to(index_bytes, "Equality delete probe index")
+            .map_err(IoError::from_vector)?;
         let mut probes = Vec::with_capacity(window);
         let mut scratch = KeyBuffer::default();
         let mut changed = false;
@@ -678,7 +684,9 @@ impl SpillKeys {
                         .reader
                         .read_working_bytes(idx)
                         .expect("spill block exists");
-                    charge.grow_to(index_bytes + bytes, "Equality delete probe block")?;
+                    charge
+                        .grow_to(index_bytes + bytes, "Equality delete probe block")
+                        .map_err(IoError::from_vector)?;
                     let block = self.reader.read_wire_chunk(idx)?;
                     let mut remaining = block.as_slice();
                     while !remaining.is_empty() {
