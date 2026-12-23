@@ -227,25 +227,55 @@ pub(crate) fn resolve_path(
         .or_else(|| toml.map(Path::to_path_buf))
 }
 
+/// `--cache-dir auto` looks for instance storage instead of naming a directory.
+const AUTO_CACHE_DIR: &str = "auto";
+
+/// Resolves the object cache in this order:
+/// 1. A disk budget of zero disables it, whatever directory is configured.
+/// 2. An explicit cache directory wins. `auto` stands for detected instance storage.
+/// 3. A scratch directory provides `<scratch>/cache`.
 pub fn resolve_cache_settings(
     cli: &ObjectCacheArgs,
     toml: &config::CacheSection,
     scratch_dir: Option<&Path>,
 ) -> exn::Result<goose_io::caching::CacheSettings, CliError> {
-    let mut settings = goose_io::caching::CacheSettings {
-        cache_dir: resolve_path(
-            cli.cache_dir.as_deref(),
-            "GOOSE_CACHE_DIR",
-            toml.cache_dir.as_deref(),
-        )
-        .or_else(|| scratch_dir.and_then(goose_io::CacheSettings::implicit_cache_dir)),
-        ..Default::default()
-    };
+    let mut settings = goose_io::caching::CacheSettings::default();
     if let Some(sz) = resolve_size(cli.cache_disk, "GOOSE_CACHE_DISK", toml.cache_disk)? {
         settings.cache_disk_bytes = sz.as_u64();
     }
     if let Some(sz) = resolve_size(cli.cache_memory, "GOOSE_CACHE_MEMORY", toml.cache_memory)? {
         settings.set_memory_budget(sz.as_usize()?);
+    }
+    if settings.cache_disk_bytes == 0 {
+        return Ok(settings);
+    }
+    settings.cache_dir = resolve_path(
+        cli.cache_dir.as_deref(),
+        "GOOSE_CACHE_DIR",
+        toml.cache_dir.as_deref(),
+    );
+    if settings.cache_dir.as_deref() == Some(Path::new(AUTO_CACHE_DIR)) {
+        settings.cache_dir = None;
+        settings.detect_cache_dir();
+    }
+    if settings.cache_dir.is_none() {
+        settings.cache_dir = scratch_dir.and_then(goose_io::CacheSettings::implicit_cache_dir);
+    }
+    Ok(settings)
+}
+
+/// [`resolve_cache_settings`] for a long-running coordinator or worker, which also uses
+/// detected instance storage when nothing names a directory. One-shot commands do not, since
+/// they would compete for the volume with the node they run next to.
+pub fn resolve_node_cache_settings(
+    cli: &ObjectCacheArgs,
+    toml: &config::CacheSection,
+    scratch_dir: Option<&Path>,
+) -> exn::Result<goose_io::caching::CacheSettings, CliError> {
+    let mut settings = resolve_cache_settings(cli, toml, scratch_dir)?;
+    // A memory-backed scratch directory declines the cache. Do not look elsewhere then.
+    if scratch_dir.is_none() {
+        settings.detect_cache_dir();
     }
     Ok(settings)
 }
@@ -295,17 +325,35 @@ pub(crate) async fn open_cache(
     use goose_io::caching::CachingObjectStore;
     use goose_io::caching::LocalFileStore;
     use goose_io::caching::install_process_cache;
-    if c.cache_memory_bytes == 0 {
+    if c.disabled() {
         return Ok(());
     }
     if let Some(dir) = &c.cache_dir {
-        let store = CachingObjectStore::open(
+        let opened = CachingObjectStore::open(
             &dir.join(scope),
             c,
             std::sync::Arc::new(LocalFileStore::default()),
         )
-        .await
-        .map_err(CliError::from_io)?;
+        .await;
+        let store = match opened {
+            Ok(store) => store,
+            // Nobody asked for this directory, so it must not keep the node from starting.
+            Err(error) if c.cache_dir_detected => {
+                eprintln!(
+                    "warning: object cache on instance storage {} skipped: {}",
+                    dir.display(),
+                    error.message
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(CliError::from_io(error)),
+        };
+        if c.cache_dir_detected {
+            eprintln!(
+                "Object cache: using instance storage {} (--cache-disk 0 disables it)",
+                dir.display()
+            );
+        }
         install_process_cache(std::sync::Arc::new(store)).map_err(CliError::from_io)?;
     }
     Ok(())

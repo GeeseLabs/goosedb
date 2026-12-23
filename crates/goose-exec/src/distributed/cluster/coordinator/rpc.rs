@@ -149,7 +149,12 @@ pub(super) fn send_stage_rpc(
                 msg,
                 output,
                 env.stages.coordinator_pool.clone(),
-                |error| first_failure = env.stages.record_first_failure(error.clone()).1,
+                |error| {
+                    // Rows of an attempt that lost its fragment are refused by design.
+                    if !goose_vector::io_scheduler::interrupted() {
+                        first_failure = env.stages.record_first_failure(error.clone()).1;
+                    }
+                },
             );
             if first_failure {
                 broadcast_job_control(

@@ -166,6 +166,7 @@ fn fix_g_worker_shutdown_interrupts_stalled_result_stream_credit_wait() {
             memory_limit_bytes: None,
             max_scan_bytes: None,
             stream_results: true,
+            attempt: None,
             deadline: QueryDeadline::default(),
             query_deadline: QueryDeadline::default(),
             tenant: goose_ir::TenantTag::default(),

@@ -480,6 +480,7 @@ mod scan_projection_tests {
                 let requests = [
                     WireMessage::RunStage {
                         stream_results: false,
+                        attempt: None,
                         job_id: 12,
                         stage_id: 1,
                         worker_id: 0,
@@ -564,6 +565,7 @@ mod scan_projection_tests {
         };
         let stage = |deadline, query_deadline, tenant| WireMessage::RunStage {
             stream_results: false,
+            attempt: None,
             job_id: 12,
             stage_id: 1,
             worker_id: 0,
@@ -1304,6 +1306,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         incoming_object_store_exchanges: vec![],
         incoming_exchanges: vec![],
         stream_results: false,
+        attempt: None,
         split_policy: None,
         memory_limit_bytes: None,
         deadline: Default::default(),
@@ -1346,6 +1349,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             incoming_object_store_exchanges: vec![],
             incoming_exchanges: vec![],
             stream_results: false,
+            attempt: None,
             split_policy: None,
             memory_limit_bytes: None,
             deadline: Default::default(),
@@ -1381,6 +1385,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         incoming_object_store_exchanges: vec![],
         incoming_exchanges: vec![],
         stream_results: false,
+        attempt: None,
         split_policy: None,
         memory_limit_bytes: None,
         deadline: Default::default(),
@@ -1410,6 +1415,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         incoming_object_store_exchanges: vec![],
         incoming_exchanges: vec![],
         stream_results: false,
+        attempt: None,
         split_policy: None,
         memory_limit_bytes: None,
         deadline: Default::default(),
@@ -2060,6 +2066,7 @@ fn coalesce_shuffle_segments_and_mixed_incoming_exchanges_roundtrip() {
         incoming_object_store_exchanges: vec![7, 11],
         incoming_exchanges: vec![],
         stream_results: false,
+        attempt: None,
         split_policy: None,
         memory_limit_bytes: None,
         deadline: Default::default(),
@@ -2236,6 +2243,7 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
         out.track_null_key = true;
         let msg = WireMessage::RunStage {
             stream_results: false,
+            attempt: None,
             job_id: 1,
             stage_id: 2,
             worker_id: 0,
@@ -2282,6 +2290,7 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
     // Empty build cannot also report a NULL key.
     let bad_run = WireMessage::RunStage {
         stream_results: false,
+        attempt: None,
         job_id: 1,
         stage_id: 2,
         worker_id: 0,
@@ -2524,6 +2533,7 @@ fn typed_key_range_and_composite_bloom_wire_roundtrip_and_compaction() {
         tenant: goose_ir::TenantTag::current(),
         max_scan_bytes: None,
         stream_results: false,
+        attempt: None,
     };
     assert_eq!(
         WireMessage::decode(&bad_msg.encode()).unwrap_err().code,

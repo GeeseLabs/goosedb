@@ -262,6 +262,7 @@ fn stage_rpc_stops_waiting_for_a_silent_worker_at_the_query_deadline() {
     let addr = listener.local_addr().unwrap().to_string();
     let msg = WireMessage::RunStage {
         stream_results: false,
+        attempt: None,
         job_id: 1,
         stage_id: 1,
         worker_id: 0,
@@ -959,6 +960,7 @@ fn stage_pool_prevents_shuffle_deadlock_above_rpc_pool_size() {
                     &mut stream,
                     &WireMessage::RunStage {
                         stream_results: false,
+                        attempt: None,
                         job_id: i as u64 + 1,
                         stage_id: 1,
                         worker_id: 0,

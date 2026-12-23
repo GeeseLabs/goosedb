@@ -16,9 +16,11 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use goose_ir::GlobalContext;
+use parking_lot::Mutex;
 
 use crate::distributed::stage_sessions::StageSessions;
 use crate::distributed::transport::ConnectionPool;
+use crate::metrics::SpeculationCounters;
 use crate::pool::MorselThreadPool;
 
 pub(crate) type PullPrefetchTask = Box<dyn FnOnce(bool) + Send>;
@@ -35,6 +37,8 @@ pub struct ExecGlobalContext {
     rpc_pool: OnceLock<Arc<ConnectionPool>>,
     receive_pool: OnceLock<Arc<crate::MemoryPool>>,
     pull_prefetch_pool: OnceLock<Arc<StageSessions<PullPrefetchTask>>>,
+    /// Totals across the queries that this context coordinated.
+    speculation: Mutex<SpeculationCounters>,
 }
 
 impl ExecGlobalContext {
@@ -66,6 +70,15 @@ impl ExecGlobalContext {
     pub fn with_isolated_rpc_pool(mut self) -> Self {
         self.rpc_pool = OnceLock::from(Arc::new(ConnectionPool::default()));
         self
+    }
+
+    /// Backup fragment executions of every query coordinated in this context.
+    pub fn speculation(&self) -> SpeculationCounters {
+        *self.speculation.lock()
+    }
+
+    pub(crate) fn record_speculation(&self, record: impl FnOnce(&mut SpeculationCounters)) {
+        record(&mut self.speculation.lock());
     }
 
     pub(crate) fn morsel_pool(&self) -> Arc<MorselThreadPool> {

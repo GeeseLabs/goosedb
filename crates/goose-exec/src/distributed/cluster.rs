@@ -20,6 +20,7 @@ pub(crate) mod coordinator;
 pub(crate) mod exchange_stream;
 pub(crate) mod join_filter;
 pub(crate) mod scan_credit;
+pub(crate) mod speculation;
 mod stacked_witness;
 pub(crate) mod stage_dag;
 pub(crate) mod stage_join;

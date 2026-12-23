@@ -41,11 +41,11 @@ use crate::platform::close_cache;
 use crate::platform::default_threads;
 use crate::platform::open_cache;
 use crate::platform::prepare_local_warehouse;
-use crate::platform::resolve_cache_settings;
 use crate::platform::resolve_default_timeout;
 use crate::platform::resolve_drain_timeout;
 use crate::platform::resolve_idle_exit;
 use crate::platform::resolve_memory_limit_bytes;
+use crate::platform::resolve_node_cache_settings;
 use crate::platform::resolve_optional_threads;
 use crate::platform::resolve_scratch_dir;
 use crate::platform::resolve_size;
@@ -304,7 +304,7 @@ pub fn resolve_serve_config(
         .transpose()?,
         memory_limit_bytes,
     );
-    let cache = resolve_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
+    let cache = resolve_node_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
 
     Ok(ResolvedServeConfig {
         allow_local_paths,

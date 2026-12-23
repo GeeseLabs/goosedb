@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 pub use goose_ir::StageExecutionMode;
 
@@ -440,6 +441,61 @@ pub struct PlanOverrides {
     pub aggregate_phases: AggregatePhases,
 }
 
+/// When a distributed stage runs a second copy of a straggling fragment on another worker.
+///
+/// A fragment of a stage with `n` fragments qualifies once `c` of them have completed with
+/// median duration `m`, where `c >= 2` and `c / n >= min_completed_fraction`, and it has run
+/// for longer than `max(min_delay, slowdown * m)`. Each fragment gets at most one backup and
+/// each stage at most [`Self::max_backups`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpeculationConfig {
+    pub enabled: bool,
+    pub min_completed_fraction: f64,
+    /// Fragments shorter than this never qualify, so fast stages pay nothing.
+    pub min_delay: Duration,
+    /// Multiple of the median completed duration that marks a straggler.
+    pub slowdown: f64,
+    /// Upper bound on backups as a fraction of the stage's fragments.
+    pub max_stage_fraction: f64,
+}
+
+impl Default for SpeculationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_completed_fraction: 0.75,
+            min_delay: Duration::from_millis(500),
+            slowdown: 2.5,
+            max_stage_fraction: 0.10,
+        }
+    }
+}
+
+impl SpeculationConfig {
+    /// Fragments that must complete before their median is evidence of a straggler.
+    pub fn required_completions(&self, fragments: usize) -> usize {
+        ((fragments as f64 * self.min_completed_fraction).ceil() as usize).max(2)
+    }
+
+    /// Backups allowed in a stage. A stage too narrow for the fraction to allow a whole
+    /// fragment may still back up one.
+    pub fn max_backups(&self, fragments: usize) -> usize {
+        ((fragments as f64 * self.max_stage_fraction) as usize).max(1)
+    }
+
+    /// How long a fragment may run once its completed peers had these `durations`.
+    pub fn threshold(&self, durations: &mut [Duration]) -> Duration {
+        if durations.is_empty() {
+            return Duration::MAX;
+        }
+        let middle = (durations.len() - 1) / 2;
+        let (_, median, _) = durations.select_nth_unstable(middle);
+        Duration::try_from_secs_f64(median.as_secs_f64() * self.slowdown)
+            .unwrap_or(Duration::MAX)
+            .max(self.min_delay)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutionConfig {
     /// Correlate an external job with each distributed execution, including restarts.
@@ -497,6 +553,8 @@ pub struct ExecutionConfig {
     /// object-store shuffle coalescing. Larger cells already issue multi-megabyte range GETs
     /// directly without paying an extra read/write pass.
     pub object_store_coalesce_max_cell_bytes: u64,
+    /// Backup execution of straggling fragments in replayable distributed stages.
+    pub speculation: SpeculationConfig,
     /// Optional hex hash of the query SQL text (used in execution flow sampling headers without
     /// embedding raw query text or user literals).
     pub query_hash: Option<String>,
@@ -568,7 +626,8 @@ pub const DEFAULT_AQE_SWAP_BUILD_RATIO: u64 = 3;
 pub const DEFAULT_RESULT_PAGE_INLINE_THRESHOLD_BYTES: u64 = 1024 * 1024;
 
 /// Experiment switches read once per default configuration: `GOOSE_AQE_DISABLE=1` turns off
-/// adaptive stage planning and `GOOSE_AQE_SWAP_BUILD=0` disables the committed-input build swap.
+/// adaptive stage planning, `GOOSE_AQE_SWAP_BUILD=0` disables the committed-input build swap and
+/// `GOOSE_SPECULATION_DISABLE=1` turns off backup execution of straggling fragments.
 fn env_flag(name: &str) -> bool {
     goose_ir::GlobalContext::current().env_var(name).as_deref() == Some("1")
 }
@@ -624,6 +683,10 @@ impl Default for ExecutionConfig {
             shuffle_credentials: Vec::new(),
             object_store_coalesce_min_producers: 16,
             object_store_coalesce_max_cell_bytes: 4 * 1024 * 1024,
+            speculation: SpeculationConfig {
+                enabled: !env_flag("GOOSE_SPECULATION_DISABLE"),
+                ..SpeculationConfig::default()
+            },
             query_hash: None,
             distributed_worker_cores: None,
             distributed_worker_memory_limit_bytes: None,

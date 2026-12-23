@@ -600,6 +600,7 @@ fn finish_physical_profile(
         stage_telemetry: Vec::new(),
         exchange_profiles: HashMap::new(),
         aqe: Default::default(),
+        speculation: Default::default(),
     };
     profile.spilled_bytes = profile.aggregate_spilled_bytes();
     profile.spill_files = profile.aggregate_spill_files();

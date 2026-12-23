@@ -802,6 +802,9 @@ pub enum WireMessage {
         #[rkyv(with = rkyv::with::AsBox)]
         max_scan_bytes: Option<u64>,
         tenant: goose_ir::TenantTag,
+        /// Identifies this execution of the fragment to [`Self::CancelAttempt`].
+        #[rkyv(with = rkyv::with::AsBox)]
+        attempt: Option<u64>,
     },
     StageResult {
         #[rkyv(with = rkyv::with::AsBox)]
@@ -968,13 +971,19 @@ pub enum WireMessage {
         unit_ids: Vec<u32>,
         exhausted: bool,
     },
+    /// Stops one execution of a fragment and drops its output, leaving the job and its other
+    /// stages untouched. Valid before, during and after the execution.
+    CancelAttempt {
+        job_id: u64,
+        attempt: u64,
+    },
 }
 
 /// Current worker RPC envelope version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Peers must agree on the derived `rkyv` control layout (`X7RK`).
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X7RK");
+/// Peers must agree on the derived `rkyv` control layout (`X8RK`).
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X8RK");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

@@ -213,6 +213,7 @@ impl PendingCall {
             if cancelled.is_some_and(|c| c.load(Ordering::Acquire))
                 || shutdown.is_some_and(|s| s.load(Ordering::Acquire))
                 || QueryDeadline::current().remaining_ms() == Some(0)
+                || goose_vector::io_scheduler::interrupted()
             {
                 exn::bail!(DistributedError::cancelled("Control tunnel call cancelled"));
             }

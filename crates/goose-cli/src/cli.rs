@@ -708,10 +708,14 @@ pub struct ExecutionArgs {
 
 #[derive(Debug, Default, Args)]
 pub struct ObjectCacheArgs {
-    /// Local object-cache directory (env: GOOSE_CACHE_DIR)
+    /// Local object-cache directory, or `auto` for `goose-cache` on mounted cloud instance
+    /// storage (NVMe). Defaults to `<scratch-dir>/cache`. Without a scratch directory, `serve`
+    /// and `worker` default to `auto` and other commands use no disk cache (env:
+    /// GOOSE_CACHE_DIR)
     #[arg(help_heading = "Execution & Output", long, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
-    /// Disk cache capacity (e.g. 1GiB, 10GiB; env: GOOSE_CACHE_DISK)
+    /// Disk cache capacity (e.g. 1GiB, 10GiB). 0 disables the object cache even with a cache
+    /// or scratch directory (env: GOOSE_CACHE_DISK)
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub cache_disk: Option<ByteSize>,
     /// In-memory cache capacity (e.g. 256MiB, 2GiB; env: GOOSE_CACHE_MEMORY)
@@ -1356,8 +1360,8 @@ pub struct WorkerArgs {
     #[command(flatten)]
     pub files: ConfigFiles,
     /// Optional single local scratch directory (derives `<DIR>/cache` and `<DIR>/spill` when
-    /// unset; env: GOOSE_SCRATCH_DIR; omitting keeps local disk untouched for
-    /// `readOnlyRootFilesystem: true`)
+    /// unset; env: GOOSE_SCRATCH_DIR; omitting it leaves the root filesystem
+    /// untouched for `readOnlyRootFilesystem: true`)
     #[arg(help_heading = "Execution & Output", long, value_name = "DIR")]
     pub scratch_dir: Option<PathBuf>,
     #[command(flatten)]

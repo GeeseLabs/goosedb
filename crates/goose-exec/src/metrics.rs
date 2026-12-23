@@ -669,6 +669,15 @@ pub struct AqeCounters {
     pub auto_materialization_barriers: u64,
 }
 
+/// Backup executions of straggling stage fragments during one query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpeculationCounters {
+    /// Backup executions sent to a worker.
+    pub speculative_tasks_launched: u64,
+    /// Backup executions whose output was used in place of the original's.
+    pub speculative_tasks_won: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionProfile {
     /// None if the query did not request a distributed shuffle profile.
@@ -685,6 +694,7 @@ pub struct ExecutionProfile {
     pub stage_telemetry: Vec<StageExecutionSummary>,
     pub exchange_profiles: HashMap<u64, ExecutionProfileNode>,
     pub aqe: AqeCounters,
+    pub speculation: SpeculationCounters,
 }
 
 impl ExecutionProfile {

@@ -1478,6 +1478,7 @@ async fn wider_follower_rejects_version_change_between_fallback_gets() {
 fn sized_settings(disk: u64, memory: usize) -> CacheSettings {
     CacheSettings {
         cache_dir: None,
+        cache_dir_detected: false,
         cache_disk_bytes: disk,
         cache_memory_bytes: memory,
         cache_l1_bytes: memory / 8,
@@ -1598,6 +1599,7 @@ fn large_disks_with_little_memory_fall_back_to_smaller_regions() {
     const GIB: u64 = 1 << 30;
     let settings = CacheSettings {
         cache_dir: None,
+        cache_dir_detected: false,
         cache_disk_bytes: 1200 * GIB,
         cache_memory_bytes: 256 << 20,
         cache_l1_bytes: 32 << 20,
@@ -1641,6 +1643,7 @@ fn non_default_block_sizes_keep_regions_aligned() {
         for disk in [256 << 20, 10 * GIB, 100 * GIB] {
             let settings = CacheSettings {
                 cache_dir: None,
+                cache_dir_detected: false,
                 cache_disk_bytes: disk,
                 cache_memory_bytes: 4 << 30,
                 cache_l1_bytes: 512 << 20,
@@ -1761,6 +1764,7 @@ fn constrained_memory_falls_back_to_two_block_regions() {
     ] {
         let tier = |memory: usize| CacheSettings {
             cache_dir: None,
+            cache_dir_detected: false,
             cache_disk_bytes: disk,
             cache_memory_bytes: memory,
             cache_l1_bytes: 0,
@@ -1833,6 +1837,7 @@ async fn enlarged_regions_and_several_append_shards_survive_warm_reopen_and_geom
     let key = path.to_string_lossy().into_owned();
     let shaped = |block: usize| CacheSettings {
         cache_dir: None,
+        cache_dir_detected: false,
         cache_disk_bytes: 96 << 20,
         cache_memory_bytes: 192 << 20,
         cache_l1_bytes: 24 << 20,

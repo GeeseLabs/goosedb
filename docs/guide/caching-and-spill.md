@@ -5,7 +5,7 @@ description: Configure per-query memory limits, two-tier object caching, and LZ4
 
 # Memory Budgets, Cache & Spill
 
-GooseDB performs zero local disk writes by default unless you configure `--scratch-dir` or `--cache-dir`. Every query runs inside an explicit memory budget and either spills intermediate operator state to compressed scratch files or fails cleanly with `MemoryLimitExceeded` before exhausting host RAM.
+`goose sql` and embedded databases write nothing to local disk unless you configure `--scratch-dir` or `--cache-dir`. `goose serve` and `goose worker` can also place an object cache on [cloud instance storage](#cache-directory-selection). Every query runs inside an explicit memory budget and either spills intermediate operator state to compressed scratch files or fails cleanly with `MemoryLimitExceeded` before exhausting host RAM.
 
 ## Quick Configuration Examples
 
@@ -63,6 +63,21 @@ To prevent lock contention on shared hosts, CLI commands scope cache files under
 - `goose serve`: `<cache_dir>/coordinator/`
 - `goose worker`: `<cache_dir>/workers/<blake3>/`
 - Embedded `pygoose` / `goose-dataframe`: `<scratch_dir>/cache/` per `Database` handle
+
+### Cache directory selection
+
+The first matching rule decides where the object cache goes:
+
+1. `--cache-disk 0` (`GOOSE_CACHE_DISK=0`) disables the object cache, even with a cache or scratch directory. Use it to measure cold object storage reads.
+2. `--cache-dir <DIR>` uses that directory. `--cache-dir auto` looks for instance storage and continues with rule 3 if there is none.
+3. `--scratch-dir <DIR>` uses `<DIR>/cache`.
+4. `goose serve` and `goose worker` look for instance storage. Other commands use no disk cache.
+
+Each option resolves from its flag, then its environment variable, then the configuration file, before these rules apply.
+
+Instance storage is a mounted local NVMe device that comes with a cloud instance. GooseDB recognizes it on Linux by its device model on AWS, Google Cloud and Azure, including a software RAID made only of such devices. It uses `goose-cache` at the root of the largest such volume. The volume must hold at least 32 GiB, be writable by the process and be separate from the root filesystem. Network disks, other local disks, `tmpfs` and bind mounts never qualify; name a directory on them with `--cache-dir`.
+
+Without `--cache-disk`, a detected volume contributes at most a quarter of its capacity and at most half of the free space that remains after the spill reserve. The node logs the directory that it chose. If the cache cannot open there, the node runs without it.
 
 ## Two-Tier Object Cache
 
