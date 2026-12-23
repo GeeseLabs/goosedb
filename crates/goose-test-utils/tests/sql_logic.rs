@@ -21,8 +21,9 @@ use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::register_tpch_memory;
+use sql_logic::run_standard_suite;
 use sql_logic::run_suite;
-use sql_logic::run_suites;
+use sql_logic::slt_tests;
 
 #[test]
 fn sqllogictest_optimizer_plans() {
@@ -32,14 +33,20 @@ fn sqllogictest_optimizer_plans() {
     run_suite(&mut ctx, dir.path(), "rbo.slt");
 }
 
-#[test]
-fn sqllogictest_local() {
-    run_suites(ExecutionConfig::default().with_num_drivers(1), None);
+fn run_locally(name: &str) {
+    run_standard_suite(ExecutionConfig::default().with_num_drivers(1), None, name);
 }
 
-#[test]
-fn sqllogictest_parallel() {
-    run_suites(ExecutionConfig::default().with_num_drivers(4), None);
+fn run_in_parallel(name: &str) {
+    run_standard_suite(ExecutionConfig::default().with_num_drivers(4), None, name);
+}
+
+mod sqllogictest_local {
+    super::slt_tests!(super::run_locally);
+}
+
+mod sqllogictest_parallel {
+    super::slt_tests!(super::run_in_parallel);
 }
 
 /// Each tolerated defect still breaks verification after the named rule. Remove the entry

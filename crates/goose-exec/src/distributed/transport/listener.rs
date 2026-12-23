@@ -351,6 +351,23 @@ fn return_idle_conn(
     });
 }
 
+/// A running listener whose reactor can be woken to stop.
+pub struct ListenerThread {
+    thread: JoinHandle<()>,
+    shutdown: Arc<AtomicBool>,
+    reactor: Arc<IdleReturn>,
+}
+
+impl ListenerThread {
+    /// Stops accepting requests and joins the listener and its request threads. The reactor
+    /// blocks in `poll`, so setting the flag alone would wait out its poll interval.
+    pub fn stop(self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.reactor.close();
+        let _ = self.thread.join();
+    }
+}
+
 #[cfg(feature = "test-utils")]
 pub fn start_listener(
     listener: TcpListener,
@@ -358,7 +375,14 @@ pub fn start_listener(
     credit_server: bool,
     respond: impl Fn(WireMessage) -> WireMessage + Send + Sync + 'static,
 ) -> io::Result<JoinHandle<()>> {
-    start_listener_with_auth(listener, shutdown, credit_server, None, respond)
+    start_stage_listener(
+        listener,
+        shutdown,
+        credit_server,
+        None,
+        None,
+        move |msg, _| respond(msg),
+    )
 }
 
 pub fn start_listener_with_auth(
@@ -367,17 +391,19 @@ pub fn start_listener_with_auth(
     credit_server: bool,
     auth: Option<RpcAuthToken>,
     respond: impl Fn(WireMessage) -> WireMessage + Send + Sync + 'static,
-) -> io::Result<JoinHandle<()>> {
-    start_stage_listener(
+) -> io::Result<ListenerThread> {
+    start_stage_listener_with_data(
         listener,
         shutdown,
         credit_server,
         auth,
         None,
+        None,
         move |msg, _| respond(msg),
     )
 }
 
+#[cfg(feature = "test-utils")]
 pub fn start_stage_listener(
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
@@ -395,6 +421,7 @@ pub fn start_stage_listener(
         None,
         respond,
     )
+    .map(|listener| listener.thread)
 }
 
 pub(crate) fn start_stage_listener_with_data(
@@ -405,9 +432,11 @@ pub(crate) fn start_stage_listener_with_data(
     scopes: Option<TransferScopes>,
     data_server: Option<Arc<data_server::DataFetchServer>>,
     respond: impl Fn(WireMessage, Option<TcpStream>) -> WireMessage + Send + Sync + 'static,
-) -> io::Result<JoinHandle<()>> {
+) -> io::Result<ListenerThread> {
     listener.set_nonblocking(true)?;
     let (idle_return, mut idle_rx) = IdleReturn::channel(MAX_QUEUED_CONNECTIONS)?;
+    let reactor = Arc::clone(&idle_return);
+    let stop = Arc::clone(&shutdown);
     let respond = Arc::new(respond);
     let (stage_threads, transfer_threads) = pool_sizes(host_cpus());
     let pool_size = if credit_server {
@@ -434,7 +463,7 @@ pub(crate) fn start_stage_listener_with_data(
         "goose-worker-listener"
     };
     let context = goose_ir::GlobalContext::current();
-    thread::Builder::new()
+    let thread = thread::Builder::new()
         .name(listener_name.into())
         .spawn(move || {
             let _context = context.enter();
@@ -615,5 +644,10 @@ pub(crate) fn start_stage_listener_with_data(
             if let Some(data_server) = &policy.data_server {
                 data_server.close();
             }
-        })
+        })?;
+    Ok(ListenerThread {
+        thread,
+        shutdown: stop,
+        reactor,
+    })
 }

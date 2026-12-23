@@ -498,8 +498,7 @@ fn combine_set_operation(
                 })
                 .collect(),
         );
-        let mut inputs = Vec::new();
-        let mut push_union_branch = |mut branch: LogicalPlan| {
+        let union_inputs = |mut branch: LogicalPlan| {
             if !all
                 && branch.is_distinct_aggregate()
                 && let LogicalPlan::Aggregate { input, .. } = &mut branch
@@ -507,14 +506,14 @@ fn combine_set_operation(
                 branch = input.take();
             }
             match &mut branch {
-                LogicalPlan::Union {
-                    inputs: children, ..
-                } => inputs.extend(std::mem::take(children)),
-                _ => inputs.push(branch),
+                LogicalPlan::Union { inputs, .. } => std::mem::take(inputs),
+                _ => vec![branch],
             }
         };
-        push_union_branch(left);
-        push_union_branch(right);
+        // Append to the left branch's own vector. Chains are left-deep, so collecting into a
+        // new vector would move every earlier input again at each operator.
+        let mut inputs = union_inputs(left);
+        inputs.extend(union_inputs(right));
         let union = LogicalPlan::Union { inputs, schema };
         return if all {
             union

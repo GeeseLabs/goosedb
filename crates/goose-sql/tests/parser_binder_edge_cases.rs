@@ -237,20 +237,32 @@ fn long_flat_chains_bind_without_recursion_limits() {
             .collect::<Vec<_>>()
             .join(", ");
         assert_eq!(columns(&format!("SELECT {wide} FROM t")).len(), n);
-        // Set operators build a left-deep syntax tree that is released iteratively.
-        for (op, n) in [
-            ("UNION ALL", 100_000),
-            ("UNION", n),
-            ("EXCEPT", n),
-            ("INTERSECT", n),
-        ] {
-            let sql = format!(
-                "SELECT a FROM t {}",
-                vec![format!("{op} SELECT a FROM t"); n].join(" ")
-            );
-            assert_eq!(names(&sql), ["a"], "{op}");
-        }
     });
+}
+
+fn assert_set_operator_chain_binds(op: &'static str, n: usize) {
+    on_worker_stack(move || {
+        let sql = format!(
+            "SELECT a FROM t{}",
+            format!(" {op} SELECT a FROM t").repeat(n)
+        );
+        assert_eq!(names(&sql), ["a"], "{op}");
+    });
+}
+
+// Set operators build a left-deep syntax tree that is released iteratively.
+#[test]
+fn long_set_operator_chains_bind_without_recursion_limits() {
+    for op in ["UNION", "EXCEPT", "INTERSECT"] {
+        assert_set_operator_chain_binds(op, 5_000);
+    }
+}
+
+// Each operator appends to one flat union. Moving the earlier inputs at every operator would
+// make this length take minutes in a debug build.
+#[test]
+fn a_hundred_thousand_union_all_branches_bind_without_recursion_limits() {
+    assert_set_operator_chain_binds("UNION ALL", 100_000);
 }
 
 #[test]

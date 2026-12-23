@@ -1177,28 +1177,41 @@ fn unordered_decimal_window_aggregates_group_null_keys_and_all_null_partitions()
     }
 }
 
-#[test]
-fn spilled_windows_match_the_reference_for_every_frame() {
-    let (catalog, schema, rows) = float_input(6_000, 37, 99);
-    let mut spilled = 0;
-    for agg in [Agg::Sum, Agg::Min, Agg::Last] {
-        for (start, end) in [FRAMES[0], FRAMES[1], FRAMES[2], FRAMES[5]] {
-            let plan = frame_plan(&schema, agg, start, end);
-            let expected = multiset(&reference_rows_frame(&rows, agg, start, end));
-            for mode in [Mode::Serial, Mode::Tight(192 << 10)] {
-                let outcome = execute(&plan, &catalog, mode);
-                let got = outcome
-                    .rows
-                    .unwrap_or_else(|e| panic!("{mode:?} failed: {e:?}"));
-                assert_eq!(multiset(&got), expected, "{mode:?} returned wrong rows");
-                spilled += outcome.spilled;
-            }
+/// Checks one aggregate over growing, sliding, trailing and whole-partition frames, serially
+/// and under a pool small enough that every frame spills. A partition averages 150 rows, so
+/// frames cross the 64-row batches of the bounded mode.
+fn assert_spilled_frames_match(agg: Agg) {
+    let (catalog, schema, rows) = float_input(3_000, 18, 99);
+    for (start, end) in [FRAMES[0], FRAMES[1], FRAMES[2], FRAMES[5]] {
+        let plan = frame_plan(&schema, agg, start, end);
+        let expected = multiset(&reference_rows_frame(&rows, agg, start, end));
+        for mode in [Mode::Serial, Mode::Tight(96 << 10)] {
+            let outcome = execute(&plan, &catalog, mode);
+            let got = outcome
+                .rows
+                .unwrap_or_else(|e| panic!("{mode:?} failed: {e:?}"));
+            assert_eq!(multiset(&got), expected, "{mode:?} returned wrong rows");
+            assert!(
+                matches!(mode, Mode::Serial) || outcome.spilled > 0,
+                "the bounded pool must force {start:?}..{end:?} to spill"
+            );
         }
     }
-    assert!(
-        spilled > 0,
-        "the bounded pool must force the window to spill"
-    );
+}
+
+#[test]
+fn spilled_sum_windows_match_the_reference_for_every_frame() {
+    assert_spilled_frames_match(Agg::Sum);
+}
+
+#[test]
+fn spilled_min_windows_match_the_reference_for_every_frame() {
+    assert_spilled_frames_match(Agg::Min);
+}
+
+#[test]
+fn spilled_last_value_windows_match_the_reference_for_every_frame() {
+    assert_spilled_frames_match(Agg::Last);
 }
 
 // ---------------------------------------------------------------------------

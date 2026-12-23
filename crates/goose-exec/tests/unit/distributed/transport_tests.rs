@@ -251,9 +251,28 @@ fn direct_rpc_auth_precedes_requests_and_limits_pool_reuse() {
         let _scope = RpcAuthScope::enter(Some(&wrong));
         assert_denied();
     }
-    shutdown.store(true, Ordering::Release);
-    server.thread().unpark();
-    server.join().unwrap();
+    server.stop();
+    assert!(shutdown.load(Ordering::Acquire));
+}
+
+#[test]
+fn stop_wakes_an_idle_listener() {
+    // Without a wake, each idle reactor finishes its 200 ms poll first: 6 s in total.
+    let started = Instant::now();
+    for _ in 0..30 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server =
+            start_listener_with_auth(listener, shutdown, true, None, |_| WireMessage::Ack).unwrap();
+        // A reply shows that the reactor is running.
+        assert!(matches!(
+            send_rpc(&addr, &WireMessage::ping()).unwrap(),
+            WireMessage::Ack
+        ));
+        server.stop();
+    }
+    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[test]

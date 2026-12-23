@@ -56,34 +56,96 @@ pub fn run_suite(ctx: &mut SessionContext, root: &std::path::Path, name: &str) {
     run_slt_str(ctx, &content, name).unwrap();
 }
 
-pub fn run_suites(config: ExecutionConfig, spill_dir: Option<&std::path::Path>) {
-    let slt_dir = workspace_root().join("tests/sqllogictest");
-    let mut files = std::fs::read_dir(&slt_dir)
+/// Declares one `#[test]` per standard suite, so suites run concurrently and fail by name.
+/// `$run` takes the file name and must build its own session, workers and directories.
+macro_rules! slt_tests {
+    ($run:path) => {
+        $crate::sql_logic::slt_tests! {
+            $run:
+            aggregates,
+            analytical_queries,
+            basic,
+            column_write_options,
+            ddl_and_try,
+            describe_views_and_ctes,
+            distinct_and_try,
+            exploratory,
+            expressions_and_decimals,
+            function_overloads,
+            grouped_distinct_replay,
+            grouping,
+            hash_aggregate_oracle,
+            iceberg_parquet,
+            joins,
+            joins_and_null_semantics,
+            marks_and_completed_groups,
+            nested_cte_bindings,
+            numeric_ordering_regressions,
+            product_api_pr3,
+            product_api_r2,
+            quantile_columns_json,
+            quoted_and_builtin_functions,
+            quoted_identifiers,
+            scalar_functions_batch1,
+            scope_and_contracts,
+            subqueries_and_set_ops,
+            variant,
+            variant_flatten_batch3,
+            window_and_agg_batch2,
+            windows,
+        }
+    };
+    ($run:path: $($suite:ident,)+) => {
+        $(
+            #[test]
+            fn $suite() {
+                $run(concat!(stringify!($suite), ".slt"));
+            }
+        )+
+
+        #[test]
+        fn every_suite_file_has_a_test() {
+            $crate::sql_logic::assert_suites_match_files(&[
+                $(concat!(stringify!($suite), ".slt")),+
+            ]);
+        }
+    };
+}
+pub(crate) use slt_tests;
+
+/// Fails when a top-level `.slt` file has no test in [`slt_tests`].
+pub fn assert_suites_match_files(suites: &[&str]) {
+    let mut files = std::fs::read_dir(workspace_root().join("tests/sqllogictest"))
         .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "slt"))
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        // Plan expectations in rbo.slt are specific to the single-driver optimizer test.
+        .filter(|name| name.ends_with(".slt") && name != "rbo.slt")
         .collect::<Vec<_>>();
     files.sort();
-    assert!(!files.is_empty(), "missing SQL logic suites in {slt_dir:?}");
+    assert_eq!(suites, files, "list every .slt file in slt_tests!");
+}
 
-    for path in files {
-        let name = path.file_name().unwrap().to_str().unwrap();
-        if name == "rbo.slt" {
-            // Plan expectations are specific to the single-driver optimizer test.
-            continue;
-        }
-        let dir = TestDir::new("slt_io");
-        let mut ctx = SessionContext::with_config(config.clone());
-        if let Some(root) = spill_dir {
-            ctx = ctx.with_spill_dir(root.join(name));
-        }
-        match name {
-            "grouped_distinct_replay.slt" => register_build_table(&mut ctx),
-            "iceberg_parquet.slt" => register_storage_tables(&mut ctx, dir.path(), &slt_dir),
-            _ => register_tpch_memory(&mut ctx, 1000),
-        }
-        run_suite(&mut ctx, dir.path(), name);
+/// Runs one standard suite in its own session and scratch directory.
+pub fn run_standard_suite(
+    config: ExecutionConfig,
+    spill_dir: Option<&std::path::Path>,
+    name: &str,
+) {
+    let dir = TestDir::new("slt_io");
+    let mut ctx = SessionContext::with_config(config);
+    if let Some(root) = spill_dir {
+        ctx = ctx.with_spill_dir(root.to_path_buf());
     }
+    match name {
+        "grouped_distinct_replay.slt" => register_build_table(&mut ctx),
+        "iceberg_parquet.slt" => register_storage_tables(
+            &mut ctx,
+            dir.path(),
+            &workspace_root().join("tests/sqllogictest"),
+        ),
+        _ => register_tpch_memory(&mut ctx, 1000),
+    }
+    run_suite(&mut ctx, dir.path(), name);
 }
 
 fn register_build_table(ctx: &mut SessionContext) {

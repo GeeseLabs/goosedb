@@ -303,8 +303,13 @@ pub mod unix {
         let mut returned: Vec<QueuedConn> = Vec::new();
         let mut pollfds: Vec<PollFd> = Vec::new();
 
-        while !shutdown.load(Ordering::Acquire) {
+        loop {
+            // A stop sets the flag before it writes a wake byte. Reading the flag after the
+            // drain means that consuming that byte cannot hide the stop until the next poll.
             idle_rx.drain_into(&mut returned);
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
             for conn in returned.drain(..) {
                 if watched.len() >= max_connections {
                     // Prefer keeping the freshly active socket over the oldest idle keep-alive.

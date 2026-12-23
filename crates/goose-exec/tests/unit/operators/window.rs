@@ -1255,15 +1255,20 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
     assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
     assert!(pool.peak_bytes() <= 32 << 20);
     assert_eq!(pool.reserved_bytes(), 0);
+}
 
-    // Constant 4 KiB string over 65,536 rows flattens with shared payload (~1 MiB, not 257 MiB)
-    // and therefore succeeds cleanly under a 32 MiB bounded pool.
-    let const_batch = RowVector::new(
-        Arc::new(input_schema.clone()),
-        vec![Vector::new_constant(ScalarValue::Utf8("k".repeat(4096)), n)],
-    )
-    .unwrap();
-    let const_exprs = vec![WindowExpr {
+// Constant 4 KiB string over 65,536 rows flattens with shared payload (~1 MiB, not 257 MiB)
+// and therefore succeeds cleanly under a 32 MiB bounded pool.
+#[test]
+fn bounded_window_shares_a_constant_payload_across_rows() {
+    let input_schema = Schema::new(vec![Field::new("s", DataType::Utf8, false)]);
+    let out_schema = Schema::new(vec![
+        Field::new("s", DataType::Utf8, false),
+        Field::new("rn", DataType::Int64, false),
+    ]);
+    let constant = Vector::new_constant(ScalarValue::Utf8("k".repeat(4096)), 65_536);
+    let batch = RowVector::new(Arc::new(input_schema.clone()), vec![constant]).unwrap();
+    let exprs = [WindowExpr {
         func: WindowFunc::RowNumber,
         args: vec![],
         partition_by: vec![col("s")],
@@ -1273,97 +1278,83 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         data_type: DataType::Int64,
         ignore_nulls: false,
     }];
-    let const_pool = MemoryPool::new(32 << 20);
-    let const_out = execute_batches_with_pool(
-        std::slice::from_ref(&const_batch),
-        &input_schema,
-        &const_exprs,
-        None,
-        &out_schema,
-        &cfg,
-        Some(const_pool.clone()),
-    )
-    .unwrap();
-    let const_rows: usize = const_out.iter().map(|b| b.num_rows).sum();
-    assert_eq!(const_rows, n);
-    assert!(const_pool.peak_bytes() <= 32 << 20);
-    assert_eq!(const_pool.reserved_bytes(), 0);
+    assert_bounded_window(&batch, &input_schema, &exprs, &out_schema, 32 << 20);
+}
 
-    // Bounded Window chunks compact referenced dictionaries and preserve dictionary evaluation
-    // for `LENGTH(REPEAT(s, 1024))` on 32,768 rows (> 50% density) without 8 GiB amplification.
-    let mut wide_dict_vals = Vec::with_capacity(16_385);
-    wide_dict_vals.push(ScalarValue::Utf8("z".repeat(512)));
-    for i in 1..16_385_u32 {
-        wide_dict_vals.push(ScalarValue::Utf8(format!("{i:04}")));
-    }
-    let wide_dict_vec = Arc::new(
-        Vector::from_scalars(&DataType::Utf8, &wide_dict_vals)
-            .unwrap()
-            .to_flat(),
-    );
-    let mut wide_codes = vec![0_u32; 16_384];
-    wide_codes.extend(1_u32..16_385);
-    let wide_batch = RowVector::new(
-        Arc::new(input_schema.clone()),
-        vec![Vector::Dictionary(goose_vector::DictionaryVector {
-            indices: goose_vector::AlignedBuffer::from_slice(&wide_codes),
-            values: wide_dict_vec,
-            nulls: None,
-        })],
+/// 32,768 rows over 16,385 entries: half the rows repeat one 512-byte value and the rest are
+/// distinct, so more than half of the dictionary entries are referenced.
+fn wide_dictionary() -> Vector {
+    let mut values = Vec::with_capacity(16_385);
+    values.push(ScalarValue::Utf8("z".repeat(512)));
+    values.extend((1..16_385_u32).map(|i| ScalarValue::Utf8(format!("{i:04}"))));
+    let mut codes = vec![0_u32; 16_384];
+    codes.extend(1_u32..16_385);
+    Vector::Dictionary(goose_vector::DictionaryVector {
+        indices: goose_vector::AlignedBuffer::from_slice(&codes),
+        values: Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &values)
+                .unwrap()
+                .to_flat(),
+        ),
+        nulls: None,
+    })
+}
+
+fn length_of_repeated_input(count: Expr) -> Expr {
+    use goose_ir::ScalarFunc;
+    use goose_ir::scalar_fn;
+
+    scalar_fn(
+        ScalarFunc::Length,
+        vec![scalar_fn(ScalarFunc::Repeat, vec![col("s"), count])],
     )
-    .unwrap();
-    let wide_exprs = vec![WindowExpr {
+}
+
+// Bounded Window chunks compact referenced dictionaries and preserve dictionary evaluation
+// for `LENGTH(REPEAT(s, 1024))` on 32,768 rows (> 50% density) without 8 GiB amplification.
+#[test]
+fn bounded_window_compacts_referenced_dictionary_values() {
+    let input_schema = Schema::new(vec![Field::new("s", DataType::Utf8, false)]);
+    let out_schema = Schema::new(vec![
+        Field::new("s", DataType::Utf8, false),
+        Field::new("rn", DataType::Int64, false),
+    ]);
+    let batch = RowVector::new(Arc::new(input_schema.clone()), vec![wide_dictionary()]).unwrap();
+    let exprs = [WindowExpr {
         func: WindowFunc::RowNumber,
         args: vec![],
-        partition_by: vec![scalar_fn(
-            ScalarFunc::Length,
-            vec![scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(1024_i64)])],
-        )],
+        partition_by: vec![length_of_repeated_input(goose_ir::lit(1024_i64))],
         order_by: vec![],
         frame: None,
         filter: None,
         data_type: DataType::Int64,
         ignore_nulls: false,
     }];
-    let wide_pool = MemoryPool::new(32 << 20);
-    let wide_out = execute_batches_with_pool(
-        std::slice::from_ref(&wide_batch),
-        &input_schema,
-        &wide_exprs,
-        None,
-        &out_schema,
-        &cfg,
-        Some(wide_pool.clone()),
-    )
-    .unwrap();
-    let wide_rows: usize = wide_out.iter().map(|b| b.num_rows).sum();
-    assert_eq!(wide_rows, 32_768);
-    assert!(wide_pool.peak_bytes() <= 32 << 20);
-    assert_eq!(wide_pool.reserved_bytes(), 0);
+    assert_bounded_window(&batch, &input_schema, &exprs, &out_schema, 32 << 20);
+}
 
-    // Filtered window argument (`FILTER (WHERE keep)`) compacts dictionary against the
-    // effective selection so 16,384 repeated rows collapse to 1 active code instead of 8 GiB.
-    let keep_vals: Vec<ScalarValue> = (0..32_768)
-        .map(|i| ScalarValue::Boolean(i < 16_384))
-        .collect();
-    let filt_schema = Schema::new(vec![
+fn assert_filtered_argument_fits(keep: impl Fn(usize) -> bool) {
+    let schema = Schema::new(vec![
         Field::new("s", DataType::Utf8, false),
         Field::new("keep", DataType::Boolean, false),
     ]);
-    let filt_batch = RowVector::new(
-        Arc::new(filt_schema.clone()),
+    let out_schema = Schema::new(vec![
+        Field::new("s", DataType::Utf8, false),
+        Field::new("keep", DataType::Boolean, false),
+        Field::new("cnt", DataType::Int64, false),
+    ]);
+    let keep: Vec<_> = (0..32_768).map(|i| ScalarValue::Boolean(keep(i))).collect();
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
         vec![
-            wide_batch.column(0).clone(),
-            Vector::from_scalars(&DataType::Boolean, &keep_vals).unwrap(),
+            wide_dictionary(),
+            Vector::from_scalars(&DataType::Boolean, &keep).unwrap(),
         ],
     )
     .unwrap();
-    let filt_exprs = vec![WindowExpr {
+    let exprs = [WindowExpr {
         func: WindowFunc::Count,
-        args: vec![scalar_fn(
-            ScalarFunc::Length,
-            vec![scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(1024_i64)])],
-        )],
+        args: vec![length_of_repeated_input(goose_ir::lit(1024_i64))],
         partition_by: vec![],
         order_by: vec![],
         frame: None,
@@ -1371,104 +1362,91 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         data_type: DataType::Int64,
         ignore_nulls: false,
     }];
-    let filt_out_schema = Schema::new(vec![
-        Field::new("s", DataType::Utf8, false),
-        Field::new("keep", DataType::Boolean, false),
-        Field::new("cnt", DataType::Int64, false),
-    ]);
-    let filt_pool = MemoryPool::new(16 << 20);
-    let filt_out = execute_batches_with_pool(
-        std::slice::from_ref(&filt_batch),
-        &filt_schema,
-        &filt_exprs,
-        None,
-        &filt_out_schema,
-        &cfg,
-        Some(filt_pool.clone()),
-    )
-    .unwrap();
-    let filt_rows: usize = filt_out.iter().map(|b| b.num_rows).sum();
-    assert_eq!(filt_rows, 32_768);
-    assert!(filt_pool.peak_bytes() <= 16 << 20);
-    assert_eq!(filt_pool.reserved_bytes(), 0);
+    assert_bounded_window(&batch, &schema, &exprs, &out_schema, 16 << 20);
+}
 
-    // Filtered window argument with ALL 32,768 rows selected also adaptively slices inside
-    // 16 MiB without materializing the 70 MiB whole-batch intermediate.
-    let all_keep_vals = vec![ScalarValue::Boolean(true); 32_768];
-    let all_filt_batch = RowVector::new(
-        Arc::new(filt_schema.clone()),
-        vec![
-            wide_batch.column(0).clone(),
-            Vector::from_scalars(&DataType::Boolean, &all_keep_vals).unwrap(),
-        ],
-    )
-    .unwrap();
-    let all_filt_pool = MemoryPool::new(16 << 20);
-    let all_filt_out = execute_batches_with_pool(
-        std::slice::from_ref(&all_filt_batch),
-        &filt_schema,
-        &filt_exprs,
-        None,
-        &filt_out_schema,
-        &cfg,
-        Some(all_filt_pool.clone()),
-    )
-    .unwrap();
-    let all_filt_rows: usize = all_filt_out.iter().map(|b| b.num_rows).sum();
-    assert_eq!(all_filt_rows, 32_768);
-    assert!(all_filt_pool.peak_bytes() <= 16 << 20);
-    assert_eq!(all_filt_pool.reserved_bytes(), 0);
+// Filtered window argument (`FILTER (WHERE keep)`) compacts dictionary against the
+// effective selection so 16,384 repeated rows collapse to 1 active code instead of 8 GiB.
+#[test]
+fn bounded_window_filter_compacts_to_selected_dictionary_values() {
+    assert_filtered_argument_fits(|row| row < 16_384);
+}
 
-    // Bounded Window FILTER (WHERE LENGTH(REPEAT(s, n)) > 0) meters live in the kernel
-    // and slices 8,192 4-byte rows * 65536 (2 GiB raw) strictly inside an 8 MiB pool.
-    let wf_schema = Schema::new(vec![
+// With all 32,768 rows selected the argument is adaptively sliced inside 16 MiB without
+// materializing the 70 MiB whole-batch intermediate.
+#[test]
+fn bounded_window_slices_a_fully_selected_filtered_argument() {
+    assert_filtered_argument_fits(|_| true);
+}
+
+// Bounded Window FILTER (WHERE LENGTH(REPEAT(s, n)) > 0) meters live in the kernel
+// and slices 8,192 4-byte rows * 65536 (2 GiB raw) strictly inside an 8 MiB pool.
+#[test]
+fn bounded_window_meters_a_filter_that_expands_every_row() {
+    let schema = Schema::new(vec![
         Field::new("s", DataType::Utf8, false),
         Field::new("n", DataType::Int64, false),
     ]);
-    let wf_s: Vec<_> = (0..8192_u32)
+    let out_schema = Schema::new(vec![
+        Field::new("s", DataType::Utf8, false),
+        Field::new("n", DataType::Int64, false),
+        Field::new("cnt", DataType::Int64, false),
+    ]);
+    let values: Vec<_> = (0..8192_u32)
         .map(|i| ScalarValue::Utf8(format!("{i:04}")))
         .collect();
-    let wf_n = vec![ScalarValue::Int64(65_536); 8192];
-    let wf_batch = RowVector::new(
-        Arc::new(wf_schema.clone()),
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
         vec![
-            Vector::from_scalars(&DataType::Utf8, &wf_s).unwrap(),
-            Vector::from_scalars(&DataType::Int64, &wf_n).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &vec![ScalarValue::Int64(65_536); 8192])
+                .unwrap(),
         ],
     )
     .unwrap();
-    let wf_pred = scalar_fn(
-        ScalarFunc::Length,
-        vec![scalar_fn(ScalarFunc::Repeat, vec![col("s"), col("n")])],
-    )
-    .gt(lit(0_i32));
-    let wf_exprs = vec![WindowExpr {
+    let exprs = [WindowExpr {
         func: WindowFunc::Count,
         args: vec![],
         partition_by: vec![],
         order_by: vec![],
         frame: None,
-        filter: Some(Box::new(wf_pred)),
+        filter: Some(Box::new(
+            length_of_repeated_input(col("n")).gt(goose_ir::lit(0_i32)),
+        )),
         data_type: DataType::Int64,
         ignore_nulls: false,
     }];
-    let wf_out_schema = Schema::new(vec![
-        Field::new("s", DataType::Utf8, false),
-        Field::new("n", DataType::Int64, false),
-        Field::new("cnt", DataType::Int64, false),
-    ]);
-    let wf_pool = MemoryPool::new(8 << 20);
-    let wf_out = execute_batches_with_pool(
-        std::slice::from_ref(&wf_batch),
-        &wf_schema,
-        &wf_exprs,
+    let out = assert_bounded_window(&batch, &schema, &exprs, &out_schema, 8 << 20);
+    assert_eq!(out[0].column(2).get_scalar(0), ScalarValue::Int64(8192));
+}
+
+/// Runs four drivers under a pool of `limit` bytes and checks that every row returns, the
+/// peak stays within the limit and no reservation leaks.
+fn assert_bounded_window(
+    batch: &RowVector,
+    input_schema: &Schema,
+    exprs: &[WindowExpr],
+    out_schema: &Schema,
+    limit: usize,
+) -> Vec<RowVector> {
+    let cfg = ExecutionConfig {
+        num_drivers: 4,
+        ..ExecutionConfig::default()
+    };
+    let pool = MemoryPool::new(limit);
+    let out = execute_batches_with_pool(
+        std::slice::from_ref(batch),
+        input_schema,
+        exprs,
         None,
-        &wf_out_schema,
+        out_schema,
         &cfg,
-        Some(wf_pool.clone()),
+        Some(pool.clone()),
     )
     .unwrap();
-    assert_eq!(wf_out[0].column(2).get_scalar(0), ScalarValue::Int64(8192));
-    assert!(wf_pool.peak_bytes() <= 8 << 20);
-    assert_eq!(wf_pool.reserved_bytes(), 0);
+    let rows: usize = out.iter().map(|b| b.num_rows).sum();
+    assert_eq!(rows, batch.num_rows);
+    assert!(pool.peak_bytes() <= limit);
+    assert_eq!(pool.reserved_bytes(), 0);
+    out
 }
