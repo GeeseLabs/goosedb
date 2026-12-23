@@ -14,11 +14,21 @@
 
 """Check the archive layout and metadata before installation or publication."""
 
+import re
 import sys
 import tarfile
 import zipfile
 from email import message_from_bytes
 from pathlib import Path
+
+
+def _is_optional_extra(requirement):
+    if ";" not in requirement:
+        return False
+    _, marker = requirement.split(";", 1)
+    if re.search(r"\bor\b", marker):
+        return False
+    return re.search(r'\bextra\s*==\s*[\'"][^\'"]+[\'"]', marker) is not None
 
 
 def verify_wheel(path):
@@ -38,8 +48,14 @@ def verify_wheel(path):
         if metadata["Root-Is-Purelib"] != "false" or f"py3-none-{platform}" not in metadata.get_all("Tag", []):
             raise ValueError(f"Wheel metadata does not match {path.name}")
         package = message_from_bytes(wheel.read(metadata_path.removesuffix("WHEEL") + "METADATA"))
-        if package.get_all("Requires-Dist"):
-            raise ValueError("Goose must install without Python runtime dependencies")
+        runtime_deps = [
+            dep for dep in (package.get_all("Requires-Dist") or [])
+            if not _is_optional_extra(dep)
+        ]
+        if runtime_deps:
+            raise ValueError(
+                f"Goose must install without Python runtime dependencies: {runtime_deps}"
+            )
 
 
 def verify_sdist(path):
