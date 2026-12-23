@@ -480,6 +480,7 @@ pub struct StageExchanges<'a> {
     pub(super) auto_shuffle_spec: Option<ObjectStoreShuffleSpec>,
     pub(super) shuffle_used: Arc<AtomicBool>,
     pub aqe: Mutex<crate::metrics::AqeCounters>,
+    pub speculation: Mutex<crate::metrics::SpeculationCounters>,
 }
 
 impl<'a> StageExchanges<'a> {
@@ -534,6 +535,7 @@ impl<'a> StageExchanges<'a> {
             auto_shuffle_spec: None,
             shuffle_used: Arc::new(AtomicBool::new(false)),
             aqe: Mutex::default(),
+            speculation: Mutex::default(),
         }
     }
 

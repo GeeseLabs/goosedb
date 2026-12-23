@@ -41,9 +41,9 @@ use crate::platform::ShutdownSignal;
 use crate::platform::close_cache;
 use crate::platform::derive_memory_envelope;
 use crate::platform::open_cache;
-use crate::platform::resolve_cache_settings;
 use crate::platform::resolve_drain_timeout;
 use crate::platform::resolve_idle_exit;
+use crate::platform::resolve_node_cache_settings;
 use crate::platform::resolve_scratch_dir;
 use crate::platform::resolve_size;
 use crate::platform::resolve_threads;
@@ -134,7 +134,7 @@ pub fn resolve_worker_config(
         args.scratch_dir.as_deref(),
         file.server.scratch_dir.as_deref(),
     );
-    let cache = resolve_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
+    let cache = resolve_node_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
     let threads = resolve_threads(args.threads, file.execution.threads)?;
     // Keep per-stage memory_limit_bytes explicit-only so worker_capacity() stays at full
     // transport concurrency by default while WorkerNode's shared root pool enforces 80% of

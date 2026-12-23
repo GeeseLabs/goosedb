@@ -63,6 +63,7 @@ use crate::spill::volume::OsVolumeProbe;
 use crate::spill::volume::SpillVolumeProbe;
 use crate::spill::volume::SpillVolumeSnapshot;
 
+mod instance_storage;
 pub(crate) mod origins;
 pub(crate) mod refill;
 mod suffix;
@@ -115,7 +116,12 @@ pub enum CacheHint {
 #[serde(default, deny_unknown_fields)]
 pub struct CacheSettings {
     pub cache_dir: Option<PathBuf>,
-    /// Absolute byte budget or [`Self::AUTO_DISK_BYTES`] for volume-based sizing.
+    /// Whether [`Self::detect_cache_dir`] chose `cache_dir`. Volume-based sizing then leaves
+    /// more of the volume free, because nobody dedicated it to the cache.
+    #[serde(skip)]
+    pub cache_dir_detected: bool,
+    /// Absolute byte budget, [`Self::AUTO_DISK_BYTES`] for volume-based sizing, or zero for no
+    /// disk cache in any directory.
     pub cache_disk_bytes: u64,
     pub cache_memory_bytes: usize,
     pub cache_l1_bytes: usize,
@@ -136,6 +142,7 @@ impl CacheSettings {
         let memory = limit.map_or(256 << 20, |n| (n / 8).max((n / 4).min(32 << 20)));
         let mut settings = Self {
             cache_dir: None,
+            cache_dir_detected: false,
             cache_disk_bytes: Self::AUTO_DISK_BYTES,
             cache_memory_bytes: memory,
             cache_l1_bytes: memory / 8,
@@ -173,6 +180,46 @@ impl CacheSettings {
         Some(scratch.join("cache"))
     }
 
+    /// Uses `goose-cache` on the largest mounted instance storage volume, if this process can
+    /// write to one. Does nothing when a directory is already set or the cache is disabled, so
+    /// an explicit choice always wins. Returns whether it chose a directory.
+    pub fn detect_cache_dir(&mut self) -> bool {
+        self.detect_cache_dir_with(&OsVolumeProbe)
+    }
+
+    /// [`Self::detect_cache_dir`] with volume capacities from `probe`.
+    pub fn detect_cache_dir_with(&mut self, probe: &dyn SpillVolumeProbe) -> bool {
+        if self.cache_dir.is_some() || self.disabled() {
+            return false;
+        }
+        self.cache_dir = instance_storage::detect(probe);
+        self.cache_dir_detected = self.cache_dir.is_some();
+        self.cache_dir_detected
+    }
+
+    /// Whether the settings ask for no object cache, whatever directory is available.
+    pub fn disabled(&self) -> bool {
+        self.cache_disk_bytes == 0 || self.cache_memory_bytes == 0
+    }
+
+    /// The disk budget that volume-based sizing starts from: half the free space beyond the
+    /// spill reserve, within 70% of the volume. A detected volume contributes at most a
+    /// quarter of its capacity.
+    pub fn volume_disk_bytes(&self, volume: &SpillVolumeSnapshot) -> u64 {
+        let reserve = SpillCapacityPolicy::default().reserve_headroom(volume);
+        let usable = volume.available_bytes.saturating_sub(reserve);
+        let mut disk = (usable / 2).min(volume.total_bytes / 10 * 7);
+        if self.cache_dir_detected {
+            disk = disk.min(volume.total_bytes / 4);
+        }
+        if volume.memory_backed {
+            disk = disk.min(self.cache_memory_bytes as u64);
+        }
+        // Keep the warm layout stable across small changes in available space.
+        let quantum = (disk / 32).next_power_of_two();
+        disk / quantum * quantum
+    }
+
     /// Size the metadata L1 within the requested total cache budget.
     pub fn set_memory_budget(&mut self, bytes: usize) {
         self.cache_memory_bytes = bytes;
@@ -180,7 +227,8 @@ impl CacheSettings {
     }
 
     pub fn validate(&self) -> exn::Result<(), IoError> {
-        if self.cache_memory_bytes == 0 && self.cache_l1_bytes == 0 {
+        if self.cache_disk_bytes == 0 || (self.cache_memory_bytes == 0 && self.cache_l1_bytes == 0)
+        {
             return Ok(());
         }
         self.configs().map(drop)
@@ -219,15 +267,7 @@ impl CacheSettings {
     ) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
         let mut settings = self.clone();
         if let Some(volume) = volume {
-            let reserve = SpillCapacityPolicy::default().reserve_headroom(&volume);
-            let usable = volume.available_bytes.saturating_sub(reserve);
-            let mut disk = (usable / 2).min(volume.total_bytes / 10 * 7);
-            if volume.memory_backed {
-                disk = disk.min(self.cache_memory_bytes as u64);
-            }
-            // Keep the warm layout stable across small changes in available space.
-            let quantum = (disk / 32).next_power_of_two();
-            settings.cache_disk_bytes = disk / quantum * quantum;
+            settings.cache_disk_bytes = self.volume_disk_bytes(&volume);
         }
         // Large volumes can require more index memory than a small container
         // owns. Reduce only the automatic disk allocation until both tiers fit.
@@ -944,6 +984,8 @@ pub(crate) use replay_internal::REPLAY_SOURCE;
 
 pub struct CachingObjectStore {
     allow_scan_fill: bool,
+    /// Reads around a tier that cannot open, for a directory that nobody asked for.
+    bypass_failed_open: bool,
     inner: Arc<dyn ObjectStore>,
     origins: Arc<origins::CacheOrigins>,
     pub(crate) hot: Arc<LazyTier>,
@@ -1014,6 +1056,7 @@ impl CachingObjectStore {
         Ok(Self {
             origins,
             allow_scan_fill: true,
+            bypass_failed_open: settings.cache_dir_detected,
             inner,
             hot: Arc::new(LazyTier::new(dir.join("metadata.cache"), meta_config)),
             scan: Arc::new(LazyTier::new(dir.join("blocks.cache"), data_config)),
@@ -1035,6 +1078,7 @@ impl CachingObjectStore {
         Arc::new(Self {
             origins: self.origins.clone(),
             allow_scan_fill,
+            bypass_failed_open: self.bypass_failed_open,
             inner,
             hot: Arc::clone(&self.hot),
             scan: Arc::clone(&self.scan),
@@ -1502,7 +1546,9 @@ impl CachingObjectStore {
         };
         let cache = match tier.open().await {
             Ok(cache) => cache,
-            Err(error) if error.code == ErrorCode::MemoryLimitExceeded => {
+            Err(error)
+                if self.bypass_failed_open || error.code == ErrorCode::MemoryLimitExceeded =>
+            {
                 self.bypasses.fetch_add(1, Ordering::Relaxed);
                 return read_origin(opts).await;
             }

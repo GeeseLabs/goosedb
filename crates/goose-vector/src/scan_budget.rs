@@ -51,6 +51,8 @@ pub struct ScanByteBudget(
     Arc<[RemoteScanCharge]>,
     Option<Arc<work::ShardAttempt>>,
     Option<Arc<std::sync::OnceLock<ReadAdmission>>>,
+    /// Stops this operation's reads in place of the flag it was tracked with.
+    Option<Arc<AtomicBool>>,
 );
 
 /// Debits the coordinator's ledger before a distributed reader accepts bytes.
@@ -375,7 +377,15 @@ impl ScanByteBudget {
             self.2.clone(),
             self.3.clone(),
             self.4.clone(),
+            self.5.clone(),
         )
+    }
+
+    /// Stops this operation's reads with `cancelled`, which must also be set whenever the
+    /// flag that the budget was tracked with is.
+    pub fn with_cancellation(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.5 = Some(cancelled);
+        self
     }
 
     pub fn new(limit: Option<u64>) -> Self {
@@ -475,7 +485,9 @@ impl ScanByteBudget {
     }
 
     pub fn read_cancellation(&self) -> Option<&AtomicBool> {
-        self.1.as_ref()?.cancelled.as_deref()
+        self.5
+            .as_deref()
+            .or_else(|| self.1.as_ref()?.cancelled.as_deref())
     }
 
     /// Uses this observer with the entered caller's shared byte limit.
@@ -495,6 +507,7 @@ impl ScanByteBudget {
             },
             self.3.clone(),
             self.4.clone(),
+            self.5.clone(),
         )
     }
 

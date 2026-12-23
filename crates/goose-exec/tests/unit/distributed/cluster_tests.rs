@@ -115,6 +115,7 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
         incoming_object_store_exchanges: vec![],
         outgoing: None,
         stream_results: false,
+        attempt: None,
         stage_scans: Vec::new(),
         split_policy: None,
         deadline: Default::default(),

@@ -51,6 +51,7 @@ use super::exchange_stream::StageExchanges;
 use super::exchange_stream::StageInboxes;
 use super::exchange_stream::read_exchange;
 use super::merge_optional_profile;
+use super::speculation::StageRace;
 use super::worker_stage_sample;
 use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
@@ -512,6 +513,7 @@ fn finalize_execution_profile_ns(
         stage_telemetry: stages.stage_telemetry.into_inner(),
         exchange_profiles: stages.exchange_profiles.into_inner(),
         aqe: stages.aqe.into_inner(),
+        speculation: stages.speculation.into_inner(),
     };
     finalize_execution_profile_fields(&mut profile);
     profile
@@ -2686,7 +2688,17 @@ impl Coordinator {
                 })
                 .unwrap_or_default(),
         );
+        // Only a stage that `run_fragment` could replay may run a fragment twice. Dynamically
+        // leased scan units would differ between the copies, and a scan byte limit would be
+        // charged for both.
+        let race = (materialized
+            && input_plan.reserved_stage.is_none()
+            && env.credit_job.is_none()
+            && stage_work_lease.as_ref().is_none_or(|l| l.is_static))
+        .then(|| StageRace::new(env.config.speculation, active_workers))
+        .flatten();
         let run = |wid: usize, addr: &str| {
+            let _close = race.as_ref().map(|race| race.close_on_drop(wid));
             let wt0 = Instant::now();
             let mut out_opt = outgoing.clone();
             if let Some(out) = &mut out_opt {
@@ -2789,11 +2801,13 @@ impl Coordinator {
             let msg = if let Some(sink) = sink {
                 request!(RunSinkStage,run_id:sink.run_id.to_owned(),sink_credentials:sink.credentials.to_vec())
             } else {
-                request!(RunStage,outgoing:out_opt.map(Box::new),stream_results:stream_results,query_deadline:env.config.query_deadline)
+                request!(RunStage,outgoing:out_opt.map(Box::new),stream_results:stream_results,attempt:attempt_id,query_deadline:env.config.query_deadline)
             };
 
             let (actual, resp) = if materialized {
-                env.roster.run_fragment(env, stage_id, addr, msg, pinned)?
+                let racing = race.as_ref().map(|race| (race, wid));
+                env.roster
+                    .run_fragment(env, stage_id, addr, msg, pinned, racing)?
             } else {
                 (
                     addr.to_owned(),
@@ -2890,12 +2904,15 @@ impl Coordinator {
                 }
             }
             let pull_table = partition_table.map(|t| (actual.clone(), t));
-            let mut sample =
-                worker_stage_sample(actual, wt0.elapsed().as_secs_f64() * 1000., &profile, peak);
+            let wall_ms = wt0.elapsed().as_secs_f64() * 1000.;
+            let mut sample = worker_stage_sample(actual.clone(), wall_ms, &profile, peak);
             sample.remote_memory = Some(crate::metrics::RemoteStageMemory {
                 dispatched_bytes: env.config.remote_stage_memory_limit_bytes.map(|n| n as u64),
                 effective_bytes: effective_limit,
             });
+            if let Some(race) = &race {
+                env.roster.host_backups(env, stage_id, race, wid, &actual);
+            }
             Ok((batches, stats, pull_table, outcome, profile, sample))
         };
         let responses = env.run_tasks(

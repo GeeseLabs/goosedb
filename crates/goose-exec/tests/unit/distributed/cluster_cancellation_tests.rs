@@ -335,6 +335,7 @@ fn prepared_pipeline_reads_with_the_registered_job_limit() {
         incoming_object_store_exchanges: Vec::new(),
         incoming_exchanges: Vec::new(),
         stream_results: false,
+        attempt: None,
         memory_limit_bytes: None,
         deadline: Default::default(),
         query_deadline: Default::default(),

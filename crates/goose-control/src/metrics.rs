@@ -199,8 +199,19 @@ impl ControlPlane {
         let shuffle = goose_io::IoGlobalContext::current()
             .shuffle_metrics
             .snapshot();
+        let speculation = goose_exec::ExecGlobalContext::current().speculation();
         let result_cache = self.result_cache.stats();
         for (name, help, value) in [
+            (
+                "goose_speculative_tasks_launched_total",
+                "Backup executions started for straggling stage fragments.",
+                speculation.speculative_tasks_launched,
+            ),
+            (
+                "goose_speculative_tasks_won_total",
+                "Backup executions that finished before the straggler.",
+                speculation.speculative_tasks_won,
+            ),
             (
                 "goose_result_cache_hits_total",
                 "Queries answered from the coordinator result cache.",

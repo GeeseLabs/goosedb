@@ -300,7 +300,7 @@ impl Database {
                     .as_deref()
                     .and_then(goose_io::CacheSettings::implicit_cache_dir)
             })
-            .filter(|_| settings.cache_memory_bytes > 0);
+            .filter(|_| !settings.disabled());
         if let Some(dir) = opts.scratch_dir {
             if dir.as_os_str().is_empty() || (dir.exists() && !dir.is_dir()) {
                 exn::bail!(DataFrameError::invalid_sql(

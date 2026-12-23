@@ -138,8 +138,8 @@ goose sql [CATALOG] [SQL] [OPTIONS]
 | `--threads <N>` | — | `GOOSE_THREADS` | Host CPUs | Morsel execution thread count (`>= 1`). |
 | `--memory-limit <SIZE>` | — | `GOOSE_MEMORY_LIMIT` | `80%` of host/cgroup RAM `M` | Per-query execution memory pool cap. |
 | `--scratch-dir <DIR>` | — | `GOOSE_SCRATCH_DIR` | none (zero disk writes) | The explicit SQL flag also retains result files. Enables `<DIR>/spill` and defaults `<DIR>/cache` (except on Linux `tmpfs`/`ramfs`). |
-| `--cache-dir <DIR>` | — | `GOOSE_CACHE_DIR` | `<scratch-dir>/cache` | L2 disk object cache directory. |
-| `--cache-disk <SIZE>` | — | `GOOSE_CACHE_DISK` | `M / 8`, at most `8GiB` (`1GiB` if `M` is unknown) | L2 disk object cache capacity (`256 KiB` blocks). `M` is the cgroup limit, otherwise host memory. |
+| `--cache-dir <DIR>` | — | `GOOSE_CACHE_DIR` | `<scratch-dir>/cache`, else `auto` for `serve` and `worker` | L2 disk object cache directory. `auto` uses [mounted cloud instance storage](../guide/caching-and-spill.md#cache-directory-selection). |
+| `--cache-disk <SIZE>` | — | `GOOSE_CACHE_DISK` | `M / 8`, at most `8GiB` (`1GiB` if `M` is unknown) | L2 disk object cache capacity (`256 KiB` blocks). `0` disables the object cache even with a cache or scratch directory. `M` is the cgroup limit, otherwise host memory. |
 | `--cache-memory <SIZE>` | — | `GOOSE_CACHE_MEMORY` | `M / 16` clamped to `256MiB`–`2GiB`; `M / 4` if `M` ≤ `1GiB` (`256MiB` if `M` is unknown) | In-RAM object cache capacity. |
 
 #### Elapsed time in scripts

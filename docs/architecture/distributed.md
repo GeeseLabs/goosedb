@@ -140,6 +140,28 @@ Adaptive execution changes the plan while it runs, using observed sizes. It work
 
 An opt-in rule (`aqe_swap_build_ratio`, or `GOOSE_AQE_SWAP_BUILD=1` for the default configuration) swaps the build and probe inputs of an inner, left or left semi hash join when both inputs are committed hash exchanges with the same bucket count and the observed build bytes are at least that multiple of the probe bytes (default 3, with a 1 MiB build minimum). It reads only completed exchange statistics, so it adds no stage boundary. `GOOSE_AQE_DISABLE=1` turns adaptive execution off for the default configuration. Each query's `ExecutionProfile::aqe` counts the promotions, declined promotions, skew splits, coalesced stages, single-fragment leaf stages and build swaps it applied.
 
+## Backup execution of stragglers
+
+One slow worker can hold up a stage whose other fragments are done. The coordinator then runs a second copy of the slow fragment on another worker and uses whichever copy finishes first.
+
+A fragment of a stage with `n` fragments qualifies when all of these hold:
+
+- `c` fragments have completed, with `c >= 2` and `c / n >= 0.75`. By default a stage therefore needs at least four fragments.
+- It has run for longer than `max(500 ms, 2.5 * m)`, where `m` is the median duration of the completed fragments.
+- It has no backup yet, and the stage has started fewer than `max(1, floor(0.10 * n))` backups.
+
+The backup goes to the fastest worker that has completed its own fragment of the stage and hosts no other backup.
+
+The first copy to complete the fragment claims it. In a root stage that streams rows, delivering the first row claims it. The coordinator refuses everything from the other copy, so each fragment contributes its rows exactly once even if both copies finish. The losing worker receives `CancelAttempt`, which stops that execution and drops its output. The job and its other stages on that worker continue.
+
+These stages never start a backup:
+
+- stages that write a sink;
+- stages with pipelined input or output, whose streams are consumed once. With direct TCP shuffle, `auto` stage mode often pipelines the last exchange of a query. `batch` mode and object store shuffle materialize every exchange;
+- scans whose units are leased dynamically, because the two copies would read different units;
+- queries with a scan byte limit, because both copies would be charged.
+
+`ExecutionConfig::speculation` holds the thresholds, and `GOOSE_SPECULATION_DISABLE=1` turns backups off for the default configuration. `ExecutionProfile::speculation` counts `speculative_tasks_launched` and `speculative_tasks_won` for each query. The coordinator exports the totals as `goose_speculative_tasks_launched_total` and `goose_speculative_tasks_won_total`.
 
 ## Root result streaming
 

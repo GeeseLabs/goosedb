@@ -39,6 +39,7 @@ pub mod client {
 }
 pub mod config {
     pub use crate::config::ByteSize;
+    pub use crate::config::CacheSection;
     pub use crate::config::CompletionStyle;
     pub use crate::config::ExpandedMode;
     pub use crate::config::ServerConfigFile;
@@ -103,6 +104,7 @@ pub mod platform {
     pub use crate::platform::derive_memory_envelope;
     pub use crate::platform::resolve_cache_settings;
     pub use crate::platform::resolve_memory_limit_bytes;
+    pub use crate::platform::resolve_node_cache_settings;
 }
 pub mod profile {
     pub use crate::profile::finish_reports;

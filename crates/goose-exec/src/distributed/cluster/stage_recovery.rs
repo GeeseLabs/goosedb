@@ -32,19 +32,25 @@ use parking_lot::Mutex;
 use super::StageMembership;
 use super::TcpExecEnv;
 use super::coordinator::send_tracked_stage;
+use super::speculation::Completion;
+use super::speculation::Entrant;
+use super::speculation::StageRace;
 use crate::distributed::DistributedError;
 use crate::distributed::partition_store::CompactPartitionTable;
 use crate::distributed::partition_store::ExchangeDirectory;
 use crate::distributed::protocol::BucketStat;
 use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::InterruptScope;
 use crate::distributed::transport::probe_worker;
 use crate::distributed::transport::send_rpc_typed;
 use crate::distributed::transport::spawn_rpc;
+use crate::metrics::SpeculationCounters;
 
 // Allow two replacements. Only recovery, never the initial scan, spends this budget.
 const MAX_FRAGMENT_ATTEMPTS: usize = 3;
 const FRAGMENT_RETRY_WINDOW: Duration = Duration::from_secs(3);
+const CANCEL_ATTEMPT_WAIT: Duration = Duration::from_secs(1);
 
 pub struct Members {
     opened: Vec<String>,
@@ -62,6 +68,48 @@ impl Members {
             .copied()
             .unwrap_or_else(|| crate::engine::affinity::path_hash(addr))
     }
+}
+
+/// How one or more attempts of a fragment are sent.
+#[derive(Clone, Copy)]
+struct Launch<'a> {
+    stage: u64,
+    /// Restores output whose filter summaries the consumer already has.
+    replay: bool,
+    /// An earlier attempt of this fragment was sent.
+    repeat: bool,
+    pinned: Option<u64>,
+    entrant: Option<&'a Entrant>,
+}
+
+impl Launch<'_> {
+    fn first(stage: u64) -> Self {
+        Self {
+            stage,
+            replay: false,
+            repeat: false,
+            pinned: None,
+            entrant: None,
+        }
+    }
+}
+
+fn superseded() -> DistributedError {
+    DistributedError::cancelled("Another attempt completed this fragment")
+}
+
+/// Releases a losing attempt's CPU, memory and output on its worker. The worker may be the
+/// reason that the attempt lost, so waiting for it is bounded; `ClearJob` stops an attempt
+/// that this message did not reach.
+fn cancel_attempt(env: &TcpExecEnv<'_>, addr: &str, attempt: u64) {
+    let _deadline = QueryDeadline::after_ms(Some(CANCEL_ATTEMPT_WAIT.as_millis() as u64)).enter();
+    let _ = send_rpc_typed(
+        addr,
+        &WireMessage::CancelAttempt {
+            job_id: env.job_id,
+            attempt,
+        },
+    );
 }
 
 #[derive(Default)]
@@ -100,7 +148,7 @@ impl FragmentFailures {
 
 pub struct Fragment {
     stage: u64,
-    request: WireMessage,
+    request: Arc<WireMessage>,
     holder: String,
     instance: u64,
     output: Vec<BucketStat>,
@@ -122,7 +170,7 @@ impl Fragment {
             outgoing: Some(out),
             split_policy,
             ..
-        } = &self.request
+        } = &*self.request
         else {
             return false;
         };
@@ -421,11 +469,13 @@ impl<'a> StageRoster<'a> {
                     // repair.
                     let (holder, instance, response) = self.dispatch(
                         env,
-                        source.stage,
                         &source.holder,
                         &source.request,
-                        true,
-                        None,
+                        Launch {
+                            replay: true,
+                            repeat: true,
+                            ..Launch::first(source.stage)
+                        },
                     )?;
                     let WireMessage::StageResult {
                         bucket_stats,
@@ -523,15 +573,152 @@ impl<'a> StageRoster<'a> {
         Ok(())
     }
 
+    /// Sends one attempt of a fragment to `addr` under a new attempt identity.
+    fn launch(
+        &self,
+        env: &TcpExecEnv<'_>,
+        addr: &str,
+        message: &mut WireMessage,
+        launch: Launch<'_>,
+    ) -> (u64, Result<WireMessage, DistributedError>) {
+        let Launch {
+            stage,
+            replay,
+            repeat,
+            pinned,
+            entrant,
+        } = launch;
+        let WireMessage::RunStage {
+            outgoing,
+            worker_id,
+            num_workers,
+            split_policy,
+            attempt: message_attempt,
+            stream_results,
+            ..
+        } = message
+        else {
+            return (
+                0,
+                Err(DistributedError::internal(
+                    "Replay requires a fixed logical fragment",
+                )),
+            );
+        };
+        let instance = {
+            let members = self.members.lock();
+            if let Some(policy) = split_policy {
+                policy.replay_off_owner = policy
+                    .worker_ring
+                    .get(*worker_id)
+                    .is_some_and(|expected| *expected != members.affinity_id(addr));
+            }
+            pinned
+                .or_else(|| members.instances.get(addr).copied())
+                .unwrap_or_default()
+        };
+
+        let attempt = super::next_distributed_job_id();
+        *message_attempt = Some(attempt);
+        let object_write = outgoing
+            .as_ref()
+            .is_some_and(|out| out.object_store.is_some());
+        if let Some(out) = outgoing {
+            if let Some(store) = env.shuffle_store {
+                store.register_attempt(goose_vector::ShuffleSegmentId {
+                    job: env.job_id,
+                    attempt,
+                    fragment: *worker_id as u32,
+                });
+            }
+            out.attempt = Some(attempt);
+            if replay {
+                out.filter_keys.clear();
+                out.composite_filter_keys.clear();
+            }
+            out.local_target_idx = if out.object_store.is_none() {
+                out.target_addrs.iter().position(|target| target == addr)
+            } else {
+                None
+            };
+        }
+        let (shard, width) = (*worker_id, *num_workers);
+        let gated = entrant
+            .zip(env.output.filter(|_| *stream_results))
+            .map(|(entrant, sink)| entrant.gate(sink));
+        let gated_env = TcpExecEnv {
+            output: gated.as_ref().or(env.output),
+            ..*env
+        };
+        let mut response = {
+            let stop = entrant.map(Entrant::stop);
+            let _stop = stop.as_ref().map(|flag| InterruptScope::enter(&[flag]));
+            if let Some(entrant) = entrant {
+                entrant.dispatched(addr);
+            }
+            send_tracked_stage(&gated_env, addr, message, Some(attempt), repeat)
+        };
+        if let Some(entrant) = entrant {
+            if response.is_ok() && !entrant.complete() {
+                response = Err(superseded());
+            }
+            if entrant.stopped() {
+                cancel_attempt(env, addr, attempt);
+            }
+        }
+        let (committed, scanned_splits, output_chunks) = match &response {
+            Ok(WireMessage::StageResult {
+                profile,
+                bucket_stats,
+                ..
+            }) => (
+                true,
+                profile.sum_scan_metric(|m| m.morsels_processed),
+                bucket_stats
+                    .iter()
+                    .filter_map(|s| s.output)
+                    .map(|r| r.count)
+                    .sum(),
+            ),
+            _ => (false, 0, 0),
+        };
+        let failed_at_ms = response.as_mut().err().map(|error| {
+            let time = GlobalContext::current().now_unix_millis().max(0) as u64;
+            if object_write {
+                error.message = format!(
+                    "{} (attempt {attempt} failed at {time} ms since epoch)",
+                    error.message
+                );
+            }
+            time
+        });
+        goose_vector::ScanByteBudget::current().record_fragment(goose_vector::FragmentAttempt {
+            stage,
+            shard,
+            width,
+            attempt,
+            worker: addr.to_owned(),
+            replay: repeat,
+            committed,
+            error: response
+                .as_ref()
+                .err()
+                .map(|e| goose_ir::error::truncate_utf8(&e.message, 2048)),
+            failed_at_ms,
+            scanned_splits,
+            output_chunks,
+        });
+        (instance, response)
+    }
+
     fn dispatch(
         &self,
         env: &TcpExecEnv<'_>,
-        stage: u64,
         preferred: &str,
         template: &WireMessage,
-        replay: bool,
-        pinned: Option<u64>,
-    ) -> Result<(String, u64, WireMessage), DistributedError> {
+        launch: Launch<'_>,
+    ) -> Result<Completion, DistributedError> {
+        let Launch { replay, pinned, .. } = launch;
         let dynamic_lease = matches!(
             template,
             WireMessage::RunStage {
@@ -559,6 +746,9 @@ impl<'a> StageRoster<'a> {
         let mut read_views = HashSet::new();
         for number in 1..=MAX_FRAGMENT_ATTEMPTS {
             env.stages.check_aborted()?;
+            if launch.entrant.is_some_and(Entrant::stopped) {
+                return Err(superseded());
+            }
             if recovery.as_ref().is_some_and(|&(start, _)| expired(start)) {
                 break;
             }
@@ -573,11 +763,7 @@ impl<'a> StageRoster<'a> {
             workers.sort_by_key(|w| w != preferred);
             let mut message = template.clone();
             let WireMessage::RunStage {
-                outgoing,
-                worker_id,
-                num_workers,
                 incoming_exchanges,
-                split_policy,
                 deadline,
                 ..
             } = &mut message
@@ -605,89 +791,13 @@ impl<'a> StageRoster<'a> {
                     DistributedError::transport("No worker can complete this fragment")
                 }));
             };
-            let instance = {
-                let members = self.members.lock();
-                if let Some(policy) = split_policy {
-                    policy.replay_off_owner = policy
-                        .worker_ring
-                        .get(*worker_id)
-                        .is_some_and(|expected| *expected != members.affinity_id(&addr));
-                }
-                pinned
-                    .or_else(|| members.instances.get(&addr).copied())
-                    .unwrap_or_default()
-            };
-
-            let attempt = super::next_distributed_job_id();
-            if let Some(out) = outgoing {
-                if let Some(store) = env.shuffle_store {
-                    store.register_attempt(goose_vector::ShuffleSegmentId {
-                        job: env.job_id,
-                        attempt,
-                        fragment: *worker_id as u32,
-                    });
-                }
-                out.attempt = Some(attempt);
-                if replay {
-                    out.filter_keys.clear();
-                    out.composite_filter_keys.clear();
-                }
-                out.local_target_idx = if out.object_store.is_none() {
-                    out.target_addrs.iter().position(|target| target == &addr)
-                } else {
-                    None
-                };
-            }
-            let (shard, width) = (*worker_id, *num_workers);
-            let mut response = send_tracked_stage(
+            let (instance, response) = self.launch(
                 env,
                 &addr,
-                &message,
-                Some(attempt),
-                replay || recovery.is_some(),
-            );
-            let (committed, scanned_splits, output_chunks) = match &response {
-                Ok(WireMessage::StageResult {
-                    profile,
-                    bucket_stats,
-                    ..
-                }) => (
-                    true,
-                    profile.sum_scan_metric(|m| m.morsels_processed),
-                    bucket_stats
-                        .iter()
-                        .filter_map(|s| s.output)
-                        .map(|r| r.count)
-                        .sum(),
-                ),
-                _ => (false, 0, 0),
-            };
-            let failed_at_ms = response.as_mut().err().map(|error| {
-                let time = GlobalContext::current().now_unix_millis().max(0) as u64;
-                if object_write {
-                    error.message = format!(
-                        "{} (attempt {attempt} failed at {time} ms since epoch)",
-                        error.message
-                    );
-                }
-                time
-            });
-            goose_vector::ScanByteBudget::current().record_fragment(
-                goose_vector::FragmentAttempt {
-                    stage,
-                    shard,
-                    width,
-                    attempt,
-                    worker: addr.clone(),
-                    replay: replay || recovery.is_some(),
-                    committed,
-                    error: response
-                        .as_ref()
-                        .err()
-                        .map(|e| goose_ir::error::truncate_utf8(&e.message, 2048)),
-                    failed_at_ms,
-                    scanned_splits,
-                    output_chunks,
+                &mut message,
+                Launch {
+                    repeat: replay || recovery.is_some(),
+                    ..launch
                 },
             );
             match response {
@@ -764,9 +874,29 @@ impl<'a> StageRoster<'a> {
         preferred: &str,
         request: WireMessage,
         pinned: Option<u64>,
+        race: Option<(&Arc<StageRace>, usize)>,
     ) -> Result<(String, WireMessage), DistributedError> {
-        let (holder, instance, response) =
-            self.dispatch(env, stage, preferred, &request, false, pinned)?;
+        let request = Arc::new(request);
+        let first = Launch {
+            pinned,
+            ..Launch::first(stage)
+        };
+        let (holder, instance, response) = match race {
+            Some((race, shard)) => {
+                let entrant = race.begin(shard, Arc::clone(&request));
+                let result = self.dispatch(
+                    env,
+                    preferred,
+                    &request,
+                    Launch {
+                        entrant: Some(&entrant),
+                        ..first
+                    },
+                );
+                race.finish_primary(shard, result)?
+            }
+            None => self.dispatch(env, preferred, &request, first)?,
+        };
         if let WireMessage::StageResult {
             bucket_stats,
             partition_table,
@@ -801,5 +931,54 @@ impl<'a> StageRoster<'a> {
                 .insert(attempt, Arc::new(Mutex::new(entry)));
         }
         Ok((holder, response))
+    }
+
+    /// Runs backups of the stage's stragglers on `addr`, the worker that completed fragment
+    /// `shard`, until the stage can start no more.
+    pub(super) fn host_backups(
+        &self,
+        env: &TcpExecEnv<'_>,
+        stage: u64,
+        race: &Arc<StageRace>,
+        shard: usize,
+        addr: &str,
+    ) {
+        while !self.members.lock().lost.contains(addr)
+            && !env.stages.cancelled.load(Ordering::Acquire)
+            && let Some(task) = race.next_backup(shard)
+        {
+            let mut message = (*task.request).clone();
+            let refreshed = env
+                .stages
+                .check_aborted()
+                .and_then(|()| match &mut message {
+                    WireMessage::RunStage {
+                        incoming_exchanges, ..
+                    } => self.refresh_inputs(env, incoming_exchanges),
+                    _ => Ok(()),
+                });
+            let result = refreshed.and_then(|()| {
+                let context = crate::ExecGlobalContext::current();
+                let count = |record: fn(&mut SpeculationCounters)| {
+                    record(&mut env.stages.speculation.lock());
+                    context.record_speculation(record);
+                };
+                count(|c| c.speculative_tasks_launched += 1);
+                let (instance, response) = self.launch(
+                    env,
+                    addr,
+                    &mut message,
+                    Launch {
+                        repeat: true,
+                        entrant: Some(&task.entrant),
+                        ..Launch::first(stage)
+                    },
+                );
+                let response = response?;
+                count(|c| c.speculative_tasks_won += 1);
+                Ok((addr.to_owned(), instance, response))
+            });
+            task.finish(result);
+        }
     }
 }

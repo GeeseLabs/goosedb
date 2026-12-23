@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod unit {
+    mod cache_settings;
     mod cli;
     mod client;
     mod config_diagnostic;

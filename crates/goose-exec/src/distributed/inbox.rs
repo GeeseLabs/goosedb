@@ -43,6 +43,8 @@ struct PipelineSeat {
 
 struct Job {
     cancelled: Arc<AtomicBool>,
+    /// Stop flags of attempts that are running, or that were cancelled before they arrived.
+    attempts: HashMap<u64, Arc<AtomicBool>>,
     deadline: Option<goose_vector::QueryDeadline>,
     active_stages: usize,
     spill_runtime: Option<Arc<dyn SpillRuntime>>,
@@ -62,6 +64,7 @@ impl Job {
             goose_vector::ScanByteBudget::tracked_with_cancellation(None, Some(cancelled.clone()));
         Self {
             cancelled,
+            attempts: HashMap::new(),
             deadline: None,
             active_stages: 0,
             spill_runtime,
@@ -72,6 +75,14 @@ impl Job {
             stage_pools: Vec::new(),
             stage_spills: Vec::new(),
             pipeline_tickets: HashMap::new(),
+        }
+    }
+
+    /// Stops the job and every attempt running for it.
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        for attempt in self.attempts.values() {
+            attempt.store(true, Ordering::Release);
         }
     }
 }
@@ -140,7 +151,76 @@ impl Drop for WorkerStageGuard<'_> {
     }
 }
 
+/// Keeps one attempt addressable by `CancelAttempt` while its stage runs.
+pub(super) struct AttemptGuard<'a> {
+    inbox: &'a WorkerInbox,
+    job_id: u64,
+    attempt: Option<u64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl AttemptGuard<'_> {
+    /// Set when either this attempt or its whole job is cancelled.
+    pub(super) fn cancelled(&self) -> &Arc<AtomicBool> {
+        &self.cancelled
+    }
+}
+
+impl Drop for AttemptGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(attempt) = self.attempt
+            && let Some(job) = self.inbox.inner.lock().jobs.get_mut(&self.job_id)
+        {
+            job.attempts.remove(&attempt);
+        }
+    }
+}
+
 impl WorkerInbox {
+    /// Registers a fragment execution of an open job. An execution without an identity stops
+    /// only with its job.
+    pub(super) fn enter_attempt(
+        &self,
+        job_id: u64,
+        attempt: Option<u64>,
+    ) -> Result<AttemptGuard<'_>, DistributedError> {
+        let mut inner = self.inner.lock();
+        let job_flag = inner.flag(job_id)?;
+        let cancelled = match attempt {
+            Some(id) => Arc::clone(
+                inner
+                    .jobs
+                    .get_mut(&job_id)
+                    .expect("open job")
+                    .attempts
+                    .entry(id)
+                    .or_default(),
+            ),
+            None => job_flag,
+        };
+        drop(inner);
+        let guard = AttemptGuard {
+            inbox: self,
+            job_id,
+            attempt,
+            cancelled,
+        };
+        if guard.cancelled.load(Ordering::Acquire) {
+            return Err(DistributedError::cancelled("Stage attempt cancelled"));
+        }
+        Ok(guard)
+    }
+
+    /// Stops one attempt. If its stage has yet to arrive, the stage is refused on arrival.
+    pub(super) fn cancel_attempt(&self, job_id: u64, attempt: u64) {
+        if let Some(job) = self.inner.lock().jobs.get_mut(&job_id) {
+            job.attempts
+                .entry(attempt)
+                .or_default()
+                .store(true, Ordering::Release);
+        }
+    }
+
     pub(super) fn set_pipeline_ticket(
         self: &Arc<Self>,
         job: u64,
@@ -429,7 +509,7 @@ impl WorkerInbox {
     pub fn cancel_all(&self) {
         let inner = self.inner.lock();
         for job in inner.jobs.values() {
-            job.cancelled.store(true, Ordering::Release);
+            job.cancel();
         }
         self.stage_done_cv.notify_all();
     }
@@ -444,7 +524,7 @@ impl WorkerInbox {
             return Ok(());
         };
         let cancelled = Arc::clone(&job.cancelled);
-        cancelled.store(true, Ordering::Release);
+        job.cancel();
         self.stage_done_cv.notify_all();
         let start_ns = GlobalContext::current().monotonic_ns();
         let timeout_ns = timeout.as_nanos().min(u128::from(u64::MAX)) as u64;

@@ -865,17 +865,26 @@ fn dispatch_worker_request(
         }
         _ => None,
     };
+    let attempt = match &msg {
+        WireMessage::RunStage {
+            job_id, attempt, ..
+        } => match state.inbox.enter_attempt(*job_id, *attempt) {
+            Ok(guard) => Some(guard),
+            Err(e) => return WireMessage::error(e.code, e.message),
+        },
+        WireMessage::RunSinkStage { job_id, .. } => {
+            match state.inbox.enter_attempt(*job_id, None) {
+                Ok(guard) => Some(guard),
+                Err(e) => return WireMessage::error(e.code, e.message),
+            }
+        }
+        _ => None,
+    };
     let _cpu = MorselThreadPool::enter_worker(Some(state.cpu_pool.clone()));
     let _stage_ticket = if let Some(work) = msg.stage_identity() {
-        let cancelled = match &msg {
-            WireMessage::RunStage { job_id, .. } | WireMessage::RunSinkStage { job_id, .. } => {
-                match state.inbox.flag(*job_id) {
-                    Ok(flag) => flag,
-                    Err(e) => return WireMessage::error(e.code, e.message),
-                }
-            }
-            _ => Arc::new(AtomicBool::new(false)),
-        };
+        let cancelled = attempt
+            .as_ref()
+            .map_or_else(Arc::default, |attempt| Arc::clone(attempt.cancelled()));
         let reserved = match state.inbox.take_pipeline_ticket(work.0, work.1) {
             Ok(None) if work.1 & super::PREPARED_STAGE != 0 => {
                 return WireMessage::error(
@@ -948,6 +957,10 @@ fn dispatch_worker_request(
     };
     let scan_budget = match msg.stage_identity() {
         Some((job, _)) => scan_budget.with_remote_charge(state.inbox.scan_charge(job)),
+        None => scan_budget,
+    };
+    let scan_budget = match &attempt {
+        Some(attempt) => scan_budget.with_cancellation(Arc::clone(attempt.cancelled())),
         None => scan_budget,
     };
     scan_budget.set_cpu_capacity(state.cpu_cores());
@@ -1123,6 +1136,13 @@ fn dispatch_worker_request(
                 }
             })
         }
+        WireMessage::CancelAttempt { job_id, attempt } => {
+            // Flag it before dropping sealed output, so an execution that is still running
+            // cannot commit afterwards and one that already committed is released here.
+            state.inbox.cancel_attempt(job_id, attempt);
+            state.partition_store.discard_attempt(job_id, attempt);
+            WireMessage::Ack
+        }
         WireMessage::FetchShuffleChunk { req } => {
             crate::distributed::transport::data_server::handle_fetch_chunk(
                 &state.partition_store,
@@ -1170,7 +1190,11 @@ fn dispatch_worker_request(
                 },
                 _ => Default::default(),
             };
-            execute_worker_stage(state, stage, socket)
+            let cancelled = attempt
+                .as_ref()
+                .expect("a stage has an attempt")
+                .cancelled();
+            execute_worker_stage(state, stage, socket, Arc::clone(cancelled))
                 .unwrap_or_else(|e| WireMessage::from_distributed(e.with_context(origin)))
         }
         WireMessage::RunCompactionTask {
@@ -1330,6 +1354,7 @@ struct PreparedWorkerStageEnv {
 
 struct WorkerStageEnvParams<'a> {
     job_id: u64,
+    cancelled: Arc<AtomicBool>,
     worker_id: usize,
     num_workers: usize,
     plan: &'a mut PhysicalPlan,
@@ -1348,7 +1373,7 @@ fn prepare_worker_stage_env(
     state: &WorkerState,
     params: WorkerStageEnvParams<'_>,
 ) -> Result<PreparedWorkerStageEnv, DistributedError> {
-    let cancelled = state.inbox.flag(params.job_id)?;
+    let cancelled = params.cancelled;
     if params.num_workers == 0 || params.worker_id >= params.num_workers {
         return Err(DistributedError::internal(
             "Worker index is outside the stage worker count",
@@ -1496,6 +1521,7 @@ fn execute_worker_stage(
     state: &WorkerState,
     mut message: WireMessage,
     socket: Option<ResultChannel>,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<WireMessage, DistributedError> {
     let task_clock = message
         .stage_identity()
@@ -1526,9 +1552,11 @@ fn execute_worker_stage(
             "Missing root result connection",
         ));
     }
-    let outgoing = match &mut message {
-        WireMessage::RunStage { outgoing, .. } => outgoing.take(),
-        _ => None,
+    let (outgoing, attempt) = match &mut message {
+        WireMessage::RunStage {
+            outgoing, attempt, ..
+        } => (outgoing.take(), *attempt),
+        _ => (None, None),
     };
     if outgoing
         .as_ref()
@@ -1591,6 +1619,7 @@ fn execute_worker_stage(
         state,
         WorkerStageEnvParams {
             job_id,
+            cancelled: Arc::clone(&cancelled),
             worker_id,
             num_workers,
             plan: &mut plan,
@@ -1671,7 +1700,7 @@ fn execute_worker_stage(
     let mut uncommitted = UncommittedAttempt {
         partition_store: &state.partition_store,
         job: job_id,
-        attempt: outgoing.as_ref().and_then(|out| out.attempt),
+        attempt: outgoing.as_ref().and_then(|out| out.attempt).or(attempt),
     };
     drop(setup_wait);
     let (batches, profile, peak_memory_bytes, bucket_stats, sealed, partition_table) =
@@ -1740,7 +1769,7 @@ fn execute_worker_stage(
                         || (store_limit as u64) >= threshold.saturating_mul(4))
             }) {
                 let (rows, profile, ptable) = execute_paged_root_stage(
-                    state, job_id, worker_id, threshold, &plan, &ctx, &env,
+                    state, job_id, worker_id, attempt, threshold, &plan, &ctx, &env,
                 )?;
                 let peak = profile.peak_memory_bytes.max(env.pool.peak_bytes() as u64);
                 let root = profile
@@ -1819,6 +1848,11 @@ fn execute_worker_stage(
     if let Some(out) = outgoing {
         retain_completion(state, job_id, sealed, &out, &response)?;
     }
+    // A cancellation that found nothing to discard, because this output was not sealed yet,
+    // leaves the flag set. The guard then drops the output here.
+    if cancelled.load(Ordering::Acquire) {
+        return Err(DistributedError::cancelled("Stage attempt cancelled"));
+    }
     uncommitted.attempt = None;
     Ok(response)
 }
@@ -1837,10 +1871,15 @@ impl Drop for UncommittedAttempt<'_> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Paged root execution carries the job, shard and attempt identities, threshold, plan and prepared environment"
+)]
 fn execute_paged_root_stage(
     state: &WorkerState,
     job_id: u64,
     worker_id: usize,
+    attempt: Option<u64>,
     inline_threshold_bytes: u64,
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
@@ -1942,7 +1981,7 @@ fn execute_paged_root_stage(
                 st.inline_batches.push(batch);
                 return Ok(());
             }
-            let attempt = super::next_distributed_job_id();
+            let attempt = attempt.unwrap_or_else(super::next_distributed_job_id);
             let writer = partition_store
                 .begin_attempt(
                     job_id,
