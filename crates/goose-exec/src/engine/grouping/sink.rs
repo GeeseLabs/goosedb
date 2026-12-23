@@ -114,15 +114,27 @@ impl AggregateDriver {
             return Ok(());
         };
         if stage.sealed_bytes() > 0 {
-            spill.spill_radix_sealed(stage)?;
+            if let Err(error) = spill.spill_radix_sealed(stage) {
+                self.state = Err((*error).clone());
+                return Err(error);
+            }
             match state.charge_to(&mut self.reservation) {
                 Err(err) if err.code == ErrorCode::MemoryLimitExceeded && state.has_groups() => {
                     return self.spill_groups(None);
                 }
-                result => return result,
+                Err(err) => return Err(err),
+                Ok(()) => {}
+            }
+            if self
+                .reservation
+                .pool()
+                .is_some_and(|p| p.available_bytes() >= limit / 4)
+            {
+                return Ok(());
             }
         }
-        if stage.has_groups() && self.reservation.bytes() >= (limit / 16).max(4 << 20) {
+        let spill_threshold = (limit / 16).max((4 << 20).min(limit / 4));
+        if state.has_groups() && self.reservation.releasable_charge() >= spill_threshold {
             return self.spill_groups(None);
         }
         Ok(())

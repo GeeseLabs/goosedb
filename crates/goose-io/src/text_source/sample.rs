@@ -84,7 +84,9 @@ pub(super) fn sample_file(
         .as_ref()
         .filter(|_| {
             cfg!(unix)
-                && goose_vector::ContainerMemory::current().is_none()
+                && goose_ir::GlobalContext::current()
+                    .cgroup_memory_limit_bytes()
+                    .is_none()
                 && options_fit(&entry.key, options)
         })
         .and_then(AdmittedFile::regular_file_version)

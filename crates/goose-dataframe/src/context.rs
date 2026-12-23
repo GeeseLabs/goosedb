@@ -887,6 +887,7 @@ impl SessionContext {
     }
 
     pub fn with_config(config: ExecutionConfig) -> Self {
+        crate::register_allocator_purge_hook();
         let optimizer = Self::optimizer_for(&config);
         let global = goose_ir::GlobalContext::current();
         Self {

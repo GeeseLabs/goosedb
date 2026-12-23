@@ -23,6 +23,7 @@ use goose_exec::engine::execute_physical_plan_stream;
 use goose_exec::memory_pool::MemoryPool;
 use goose_exec::memory_pool::MemoryReservation;
 use goose_exec::planner::PhysicalPlanner;
+use goose_io::MemoryTableSource;
 use goose_io::RangeTableSource;
 use goose_io::spill::DiskSpillRuntime;
 use goose_io::table_source::TableSource;
@@ -36,7 +37,11 @@ use goose_ir::Schema;
 use goose_ir::TableScanSpec;
 use goose_ir::col;
 use goose_ir::count_star;
+use goose_ir::runtime::SimClock;
+use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
+use goose_vector::StringViewBuilder;
+use goose_vector::Vector;
 
 #[test]
 fn rss_safety_valve_purges_dirty_pages_and_admits_when_rss_recovers() {
@@ -174,6 +179,166 @@ fn radix_hash_agg_spills_early_under_tight_memory_and_matches_exact_results() {
     assert!(
         runtime.bytes_spilled() > 0,
         "expected tight-memory radix HashAgg to spill to disk"
+    );
+    assert!(pool.peak_bytes() <= LIMIT);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn rss_safety_valve_enforces_purge_cooldown_and_recovers_after_window() {
+    let clock = Arc::new(SimClock::new(1_000_000_000));
+    let rss = Arc::new(AtomicUsize::new(90 << 20));
+    let purges = Arc::new(AtomicUsize::new(0));
+    let rss_for_probe = Arc::clone(&rss);
+    let rss_for_purge = Arc::clone(&rss);
+    let purges_for_hook = Arc::clone(&purges);
+
+    let host = GlobalContext::isolated()
+        .monotonic_clock(clock.clone())
+        .cgroup_memory_limit_bytes(Some(100 << 20))
+        .process_rss_probe(Arc::new(move || {
+            Some(rss_for_probe.load(Ordering::Acquire))
+        }))
+        .allocator_purge_hook(Arc::new(move || {
+            let count = purges_for_hook.fetch_add(1, Ordering::AcqRel) + 1;
+            if count >= 2 {
+                rss_for_purge.store(70 << 20, Ordering::Release);
+            }
+        }))
+        .build();
+    let _guard = host.enter();
+
+    let pool = MemoryPool::new(80 << 20);
+    let mut res = MemoryReservation::new(Some(pool), "RssCooldownTest");
+
+    // First breach invokes purge once; RSS remains above redline -> rejected.
+    let err = res.try_grow(4 << 20).expect_err("first breach must reject");
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    assert_eq!(purges.load(Ordering::Acquire), 1);
+
+    // Retry within 500 ms cooldown must reject without invoking purge again.
+    clock.advance_by(100_000_000);
+    let err = res
+        .try_grow(4 << 20)
+        .expect_err("breach during cooldown must still reject");
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    assert_eq!(purges.load(Ordering::Acquire), 1);
+
+    clock.advance_by(399_000_000);
+    let err = res
+        .try_grow(4 << 20)
+        .expect_err("breach 1 ms before cooldown expires must not re-purge");
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    assert_eq!(purges.load(Ordering::Acquire), 1);
+
+    // Once 500 ms cooldown has elapsed, purge fires a second time and drops RSS below redline.
+    clock.advance_by(1_000_000);
+    res.try_grow(4 << 20)
+        .expect("purge after cooldown should reclaim RSS and admit reservation");
+    assert_eq!(purges.load(Ordering::Acquire), 2);
+    assert_eq!(res.bytes(), 4 << 20);
+}
+
+#[test]
+fn hermetic_context_skips_global_allocator_purge_fallback() {
+    let host = GlobalContext::isolated().build();
+    assert!(
+        !host.purge_allocator_dirty_pages(),
+        "isolated GlobalContext without explicit hook must not invoke global purge fallback"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_statm_rss_parsing_reads_resident_pages_via_host_file() {
+    let host = GlobalContext::isolated()
+        .host_file("/proc/self/statm", b"2048 1024 128 16 0 512 0\n")
+        .build();
+    let rss = host
+        .process_rss_bytes()
+        .expect("linux statm host_file should parse resident pages");
+    assert!(rss >= 1024 * 4096);
+    assert_eq!(rss % 1024, 0);
+}
+
+#[test]
+fn radix_hash_agg_utf8_slabs_trigger_early_spill_and_match_exact_results() {
+    const BATCHES: usize = 64;
+    const ROWS_PER_BATCH: usize = 512;
+    const TOTAL_ROWS: usize = BATCHES * ROWS_PER_BATCH;
+    const LIMIT: usize = 4 * 1024 * 1024;
+
+    let host = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(64 << 20))
+        .process_rss_probe(Arc::new(|| Some(8 << 20)))
+        .build();
+    let _guard = host.enter();
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
+    let mut batches = Vec::with_capacity(BATCHES);
+    for b in 0..BATCHES {
+        // Each batch gets its own backing StringBuffer (~200 KiB of out-of-line strings) so
+        // driver memory is dominated by Utf8 slabs while private StringView vectors stay small.
+        let mut builder = StringViewBuilder::with_capacity(ROWS_PER_BATCH);
+        for r in 0..ROWS_PER_BATCH {
+            let id = b * ROWS_PER_BATCH + r;
+            let payload = format!("utf8_slab_group_key_{id:08}_{}", "x".repeat(384));
+            builder.append_str(&payload);
+        }
+        let vec = Vector::Flat(builder.finish());
+        batches.push(RowVector::new(Arc::clone(&schema), vec![vec]).unwrap());
+    }
+
+    let source = MemoryTableSource::new("utf8_slabs", (*schema).clone(), batches);
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        source.name().to_owned(),
+        Arc::new(source) as Arc<dyn TableSource>,
+    )]);
+    let logical = LogicalPlan::Aggregate {
+        grouping_sets: vec![],
+        default_groups: vec![],
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "utf8_slabs",
+            (*schema).clone(),
+        ))),
+        group_exprs: vec![col("k")],
+        aggr_exprs: vec![count_star()],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Utf8, false),
+            Field::new("COUNT(*)", DataType::Int64, false),
+        ]),
+    };
+
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(4)
+        .with_batch_size(512)
+        .with_morsel_size(1024)
+        .with_memory_limit_bytes(Some(LIMIT));
+    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+    let pool = MemoryPool::new(LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(DiskSpillRuntime::new(dir.path()));
+    let ctx = ExecutionContext::local(&cfg, &catalog)
+        .with_memory_pool(Arc::clone(&pool))
+        .with_spill_runtime(runtime.clone());
+
+    let mut emitted = 0usize;
+    let mut sum_counts = 0i64;
+    for result in execute_physical_plan_stream(&plan, &ctx).unwrap() {
+        let batch = result.unwrap().compact();
+        for row in 0..batch.num_rows {
+            let ScalarValue::Int64(c) = batch.column(1).get_scalar(row) else {
+                panic!("expected Int64 count");
+            };
+            sum_counts += c;
+            emitted += 1;
+        }
+    }
+    assert_eq!(emitted, TOTAL_ROWS);
+    assert_eq!(sum_counts, TOTAL_ROWS as i64);
+    assert!(
+        runtime.bytes_spilled() > 0,
+        "expected tight-memory Utf8-slab radix HashAgg to spill to disk"
     );
     assert!(pool.peak_bytes() <= LIMIT);
     assert_eq!(pool.reserved_bytes(), 0);

@@ -44,8 +44,10 @@ impl SlotCredit {
         retained: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
         if self.radix {
-            let (private, _) = state.memory_breakdown();
-            let growth = private.saturating_sub(retained.bytes());
+            let DriverAggState::Radix(stage) = state else {
+                return Ok(());
+            };
+            let growth = stage.approx_memory_bytes().saturating_sub(self.old_slots);
             let transfer = growth.min(self.charge.bytes());
             if transfer > 0 {
                 retained.take_charge(&mut self.charge, transfer)?;
@@ -103,15 +105,23 @@ fn admit_radix(
     batch: &RowVector,
     charge: &mut MemoryReservation,
 ) -> exn::Result<Option<SlotCredit>, ExecError> {
+    let Some(pool) = charge.pool().filter(|p| p.is_bounded()) else {
+        return Ok(None);
+    };
+    let limit = pool.limit_bytes();
+    if pool.available_bytes() >= limit / 2 {
+        return Ok(None);
+    }
     let growth = stage.estimate_scatter_growth_bytes(batch.active_rows(), columns);
     if growth == 0 {
         return Ok(None);
     }
-    let mut credit = MemoryReservation::new(charge.pool().cloned(), "HashAggRadixBatch");
+    let old_bytes = stage.approx_memory_bytes();
+    let mut credit = MemoryReservation::new(Some(std::sync::Arc::clone(pool)), "HashAggRadixBatch");
     credit.try_grow(growth)?;
     Ok(Some(SlotCredit {
         charge: credit,
-        old_slots: 0,
+        old_slots: old_bytes,
         old_charge: charge.bytes(),
         radix: true,
     }))

@@ -21,6 +21,7 @@
 //! releases all reserved bytes deterministically — even on error or panic unwind.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -127,6 +128,16 @@ const RSS_CHECK_STRIDE_BYTES: usize = 4 << 20;
 const RSS_REDLINE_PCT: usize = 86;
 /// Upper redline ceiling when a caller explicitly configures a pool limit above `86%`.
 const RSS_MAX_REDLINE_PCT: usize = 92;
+/// Minimum interval between `/proc/self/statm` refreshes when cached RSS is well below redline
+/// (`< 75%` of redline), avoiding procfs contention on high-core-count machines.
+const RSS_HEALTHY_SAMPLE_INTERVAL_NS: u64 = 100_000_000;
+/// Refresh interval when cached RSS is warm (`>= 75%` of redline) but still below redline.
+const RSS_WARM_SAMPLE_INTERVAL_NS: u64 = 25_000_000;
+/// Refresh interval when cached RSS is already above redline during spill/retry loops.
+const RSS_PRESSURE_SAMPLE_INTERVAL_NS: u64 = 5_000_000;
+/// Minimum cooldown between process-wide allocator dirty-page purges (`arena.4096.purge`).
+const RSS_PURGE_COOLDOWN_NS: u64 = 500_000_000;
+const UNSET_NS: u64 = u64::MAX;
 
 /// Thread-safe per-query memory budget shared across all operators and driver threads.
 #[derive(Debug)]
@@ -141,6 +152,8 @@ pub struct MemoryPool {
     reserved_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
     rss_check_bytes: AtomicUsize,
+    last_rss_sample_ns: AtomicU64,
+    last_rss_bytes: AtomicUsize,
     slabs: Box<[SlabShard; SLAB_SHARDS]>,
 }
 
@@ -172,6 +185,8 @@ impl MemoryPool {
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
             rss_check_bytes: AtomicUsize::new(0),
+            last_rss_sample_ns: AtomicU64::new(UNSET_NS),
+            last_rss_bytes: AtomicUsize::new(0),
             slabs: new_slab_shards(),
         })
     }
@@ -227,6 +242,8 @@ impl MemoryPool {
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
             rss_check_bytes: AtomicUsize::new(0),
+            last_rss_sample_ns: AtomicU64::new(UNSET_NS),
+            last_rss_bytes: AtomicUsize::new(0),
             slabs: new_slab_shards(),
         })
     }
@@ -316,10 +333,11 @@ impl MemoryPool {
 
     /// Periodic real-RSS safety valve on bounded root pools.
     ///
-    /// Samples process RSS once per [`RSS_CHECK_STRIDE_BYTES`] of cumulative reservations. If
-    /// `rss + bytes` would breach the host/cgroup redline (default `86%` of capacity), forces an
-    /// allocator dirty-page purge (`arena.<all>.purge`) and re-checks before rejecting with
-    /// `MemoryLimitExceeded` so operators spill instead of tripping OS OOM-kill.
+    /// Samples process RSS via lightweight `/proc/self/statm` at most once per stride and
+    /// watermark-scaled time interval so high-core-count runs do not contend on procfs. When
+    /// `rss + bytes` breaches the host/cgroup redline (default `86%`), invokes a cooldown-gated
+    /// allocator dirty-page purge (`arena.<all>.purge`, `500 ms` cooldown) and re-checks before
+    /// rejecting with `MemoryLimitExceeded` so operators spill instead of tripping OS OOM-kill.
     fn check_rss_safety_valve(&self, bytes: usize, operator: &str) -> exn::Result<(), ExecError> {
         if !self.is_bounded() {
             return Ok(());
@@ -335,20 +353,59 @@ impl MemoryPool {
         let Some(capacity) = ctx.memory_capacity_bytes().filter(|&c| c > 0) else {
             return Ok(());
         };
-        let Some(mut rss) = ctx.process_rss_bytes() else {
-            return Ok(());
-        };
         let base_redline =
             capacity / 100 * RSS_REDLINE_PCT + capacity % 100 * RSS_REDLINE_PCT / 100;
         let max_redline =
             capacity / 100 * RSS_MAX_REDLINE_PCT + capacity % 100 * RSS_MAX_REDLINE_PCT / 100;
         let redline = base_redline.max(self.limit_bytes.min(max_redline));
+
+        let now_ns = ctx.monotonic_ns();
+        let last_ns = self.last_rss_sample_ns.load(Ordering::Acquire);
+        let cached_rss = self.last_rss_bytes.load(Ordering::Acquire);
+        let sample_interval_ns = if last_ns == UNSET_NS {
+            0
+        } else if cached_rss.saturating_add(bytes) <= redline {
+            if cached_rss < redline / 4 * 3 {
+                RSS_HEALTHY_SAMPLE_INTERVAL_NS
+            } else {
+                RSS_WARM_SAMPLE_INTERVAL_NS
+            }
+        } else {
+            RSS_PRESSURE_SAMPLE_INTERVAL_NS
+        };
+
+        let mut rss = if last_ns != UNSET_NS && now_ns.saturating_sub(last_ns) < sample_interval_ns
+        {
+            cached_rss
+        } else if self
+            .last_rss_sample_ns
+            .compare_exchange(last_ns, now_ns, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let Some(measured) = ctx.process_rss_bytes() else {
+                return Ok(());
+            };
+            self.last_rss_bytes.store(measured, Ordering::Release);
+            measured
+        } else if last_ns != UNSET_NS {
+            self.last_rss_bytes.load(Ordering::Acquire)
+        } else {
+            let Some(measured) = ctx.process_rss_bytes() else {
+                return Ok(());
+            };
+            self.last_rss_bytes.store(measured, Ordering::Release);
+            measured
+        };
+
         if rss.saturating_add(bytes) <= redline {
             return Ok(());
         }
-        if ctx.purge_allocator_dirty_pages()
+        if ctx.purge_allocator_dirty_pages_with_cooldown(now_ns, RSS_PURGE_COOLDOWN_NS)
             && let Some(after_purge) = ctx.process_rss_bytes()
         {
+            self.last_rss_bytes.store(after_purge, Ordering::Release);
+            self.last_rss_sample_ns
+                .store(ctx.monotonic_ns(), Ordering::Release);
             rss = after_purge;
             if rss.saturating_add(bytes) <= redline {
                 return Ok(());

@@ -86,6 +86,43 @@ pub(super) fn remap_view(mut v: StringView, remap: &[u32]) -> StringView {
     v
 }
 
+fn unadopted_flat_buffers(flat: &FlatVector, slabs: &DriverUtf8Slabs) -> usize {
+    let (FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. }) = flat else {
+        return 0;
+    };
+    if slabs
+        .last_arc
+        .as_ref()
+        .is_some_and(|(w, _, _)| w.upgrade().is_some_and(|p| Arc::ptr_eq(&p, buffers)))
+    {
+        return 0;
+    }
+    buffers.iter().fold(0usize, |acc, buf| {
+        if slabs.id_to_idx.contains_key(&buf.identity_key()) {
+            acc
+        } else {
+            acc.saturating_add(buf.as_slice().len())
+        }
+    })
+}
+
+/// Estimates newly adopted backing string/binary slab bytes in O(source_buffers) without
+/// scanning per-row `StringView` descriptors.
+fn unadopted_string_buffer_bytes(vec: &Vector, slabs: Option<&DriverUtf8Slabs>) -> usize {
+    let Some(slabs) = slabs else {
+        return 0;
+    };
+    match vec {
+        Vector::Flat(flat) => unadopted_flat_buffers(flat, slabs),
+        Vector::Dictionary(dict) => unadopted_flat_buffers(&dict.values, slabs),
+        Vector::Constant(_) => match vec.get_scalar(0) {
+            ScalarValue::Utf8(s) if s.len() > StringView::INLINE_MAX => s.len(),
+            ScalarValue::Binary(b) if b.len() > StringView::INLINE_MAX => b.len(),
+            _ => 0,
+        },
+    }
+}
+
 /// Columnar staging buffer for one radix partition of one driver.
 pub(in crate::operators) enum StageCol {
     Values(ColumnBuilder),
@@ -437,8 +474,9 @@ impl DriverRadixStage {
         self.sealed_bytes
     }
 
-    /// Estimates the worst-case heap growth (including `Vec` doubling transients) required to
-    /// scatter `active_rows` into this driver's radix buffers before mutating any partition.
+    /// Estimates the worst-case heap growth (including `Vec` doubling transients and newly
+    /// adopted string slabs) required to scatter `active_rows` into this driver's radix buffers
+    /// before mutating any partition, in O(columns + source_buffers) without per-row scanning.
     pub fn estimate_scatter_growth_bytes(&self, active_rows: usize, key_vecs: &[Vector]) -> usize {
         if active_rows == 0 {
             return 0;
@@ -448,17 +486,25 @@ impl DriverRadixStage {
         } else {
             0
         };
-        let key_bytes: usize = key_vecs
-            .iter()
-            .zip(&self.key_types)
-            .map(|(vec, dt)| match dt {
-                DataType::Utf8 | DataType::Binary => active_rows
-                    .saturating_mul(size_of::<StringView>())
-                    .saturating_add(vec.decoded_bytes()),
-                DataType::Decimal(_, _) | DataType::Variant => active_rows.saturating_mul(16),
-                _ => active_rows.saturating_mul(8),
-            })
-            .sum();
+        let mut key_vec_bytes = 0usize;
+        let mut unadopted_slab_bytes = 0usize;
+        for (idx, (vec, dt)) in key_vecs.iter().zip(&self.key_types).enumerate() {
+            match dt {
+                DataType::Utf8 | DataType::Binary => {
+                    key_vec_bytes = key_vec_bytes
+                        .saturating_add(active_rows.saturating_mul(size_of::<StringView>()));
+                    let slabs = self.key_slabs.get(idx).and_then(Option::as_ref);
+                    unadopted_slab_bytes = unadopted_slab_bytes
+                        .saturating_add(unadopted_string_buffer_bytes(vec, slabs));
+                }
+                DataType::Decimal(_, _) | DataType::Variant => {
+                    key_vec_bytes = key_vec_bytes.saturating_add(active_rows.saturating_mul(16));
+                }
+                _ => {
+                    key_vec_bytes = key_vec_bytes.saturating_add(active_rows.saturating_mul(8));
+                }
+            }
+        }
         let arg_bytes: usize = self
             .arg_types
             .iter()
@@ -470,12 +516,14 @@ impl DriverRadixStage {
             })
             .sum();
         let scratch_bytes = active_rows.saturating_mul(size_of::<usize>().saturating_add(8));
-        // Factor of 2 covers worst-case `Vec` capacity doubling across active `StagePart`s.
+        // Factor of 2 covers worst-case `Vec` capacity doubling across active `StagePart`s;
+        // adopted `StringBuffer` slabs are Arc-shared without doubling.
         hash_bytes
-            .saturating_add(key_bytes)
+            .saturating_add(key_vec_bytes)
             .saturating_add(arg_bytes)
             .saturating_mul(2)
             .saturating_add(scratch_bytes)
+            .saturating_add(unadopted_slab_bytes)
     }
 
     /// Drains all already-sealed radix chunks into `emit`, releasing their heap memory in place

@@ -32,6 +32,8 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -421,6 +423,7 @@ type RssProbe = Arc<dyn Fn() -> Option<usize> + Send + Sync>;
 type PurgeHook = Arc<dyn Fn() + Send + Sync>;
 
 static ALLOCATOR_PURGE_HOOK: OnceLock<fn()> = OnceLock::new();
+const UNSET_PURGE_NS: u64 = u64::MAX;
 
 /// Registers the process-wide allocator dirty-page purge hook (e.g. jemalloc `arena.<all>.purge`).
 pub fn register_allocator_purge_hook(hook: fn()) {
@@ -428,17 +431,29 @@ pub fn register_allocator_purge_hook(hook: fn()) {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_proc_vmrss_bytes(status: &str) -> Option<usize> {
-    let value = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))?;
-    value
-        .trim()
-        .strip_suffix("kB")?
-        .trim()
-        .parse::<usize>()
-        .ok()?
-        .checked_mul(1024)
+fn native_page_size() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        use std::ffi::c_int;
+        use std::ffi::c_long;
+        // `_SC_PAGESIZE` is 30 across Linux x86_64/aarch64 glibc and musl.
+        const SC_PAGESIZE: c_int = 30;
+        unsafe extern "C" {
+            fn sysconf(name: c_int) -> c_long;
+        }
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a read-only POSIX query returning OS page size.
+        let size = unsafe { sysconf(SC_PAGESIZE) };
+        usize::try_from(size)
+            .ok()
+            .filter(|&v| v > 0)
+            .unwrap_or(4096)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_statm_rss_bytes(statm: &str, page_size: usize) -> Option<usize> {
+    let resident_pages = statm.split_whitespace().nth(1)?.parse::<usize>().ok()?;
+    resident_pages.checked_mul(page_size)
 }
 
 pub struct GlobalContext {
@@ -454,6 +469,7 @@ pub struct GlobalContext {
     open_file_limit: Option<Option<usize>>,
     process_rss_probe: Option<RssProbe>,
     allocator_purge: Option<PurgeHook>,
+    last_allocator_purge_ns: Arc<AtomicU64>,
     files: HashMap<PathBuf, Vec<u8>>,
     cached_parallelism: OnceLock<usize>,
     cached_cgroup_limit: OnceLock<Option<usize>>,
@@ -500,6 +516,7 @@ impl GlobalContext {
             open_file_limit: self.open_file_limit,
             process_rss_probe: self.process_rss_probe.clone(),
             allocator_purge: self.allocator_purge.clone(),
+            last_allocator_purge_ns: Arc::clone(&self.last_allocator_purge_ns),
             files: self.files.clone(),
             cached_parallelism: OnceLock::new(),
             cached_cgroup_limit: OnceLock::new(),
@@ -932,13 +949,18 @@ impl GlobalContext {
         }
         #[cfg(target_os = "linux")]
         {
-            let status = self.read_host_to_string("/proc/self/status").ok()?;
-            parse_proc_vmrss_bytes(&status)
+            let statm = self.read_host_to_string("/proc/self/statm").ok()?;
+            parse_proc_statm_rss_bytes(&statm, native_page_size())
         }
         #[cfg(not(target_os = "linux"))]
         {
             None
         }
+    }
+
+    fn has_allocator_purge_hook(&self) -> bool {
+        self.allocator_purge.is_some()
+            || (!matches!(self.host, HostMode::Hermetic) && ALLOCATOR_PURGE_HOOK.get().is_some())
     }
 
     /// Attempts to return unused dirty allocator pages to the OS.
@@ -947,11 +969,34 @@ impl GlobalContext {
             hook();
             return true;
         }
+        if matches!(self.host, HostMode::Hermetic) {
+            return false;
+        }
         if let Some(hook) = ALLOCATOR_PURGE_HOOK.get() {
             hook();
             return true;
         }
         false
+    }
+
+    /// Rate-limited variant of [`Self::purge_allocator_dirty_pages`] that enforces at least
+    /// `cooldown_ns` between allocator purges across all callers sharing this context.
+    pub fn purge_allocator_dirty_pages_with_cooldown(&self, now_ns: u64, cooldown_ns: u64) -> bool {
+        if !self.has_allocator_purge_hook() {
+            return false;
+        }
+        let prev = self.last_allocator_purge_ns.load(Ordering::Acquire);
+        if prev != UNSET_PURGE_NS && now_ns.saturating_sub(prev) < cooldown_ns {
+            return false;
+        }
+        if self
+            .last_allocator_purge_ns
+            .compare_exchange(prev, now_ns, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.purge_allocator_dirty_pages()
     }
 
     fn probe_memory_capacity_bytes(&self) -> Option<usize> {
@@ -1217,6 +1262,7 @@ impl GlobalContextBuilder {
             open_file_limit: None,
             process_rss_probe: None,
             allocator_purge: None,
+            last_allocator_purge_ns: Arc::new(AtomicU64::new(UNSET_PURGE_NS)),
             files: HashMap::new(),
             cached_parallelism: OnceLock::new(),
             cached_cgroup_limit: OnceLock::new(),
