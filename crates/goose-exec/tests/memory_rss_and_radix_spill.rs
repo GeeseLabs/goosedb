@@ -301,10 +301,23 @@ fn rss_safety_valve_breaks_cooldown_after_large_release_and_debounces_burst() {
     let _guard = host.enter();
 
     let pool = MemoryPool::new(80 << 20);
+    // Adaptive stride on an 80 MiB pool is 80 MiB / 64 = 1.25 MiB:
+    // - held_a (1.5 MiB) advances release_epoch by 1 (breaks 500 ms cooldown immediately)
+    // - held_b (1.5 MiB, total 3.0 MiB -> floor(3.0/1.25)=2) advances release_epoch by 1 (50 ms
+    //   debounce)
+    // - held_major (4 MiB) advances release_epoch by >= 3 (>= 2x stride -> 10 ms debounce)
     let mut held_a = MemoryReservation::new(Some(pool.clone()), "HeldStateA");
     let mut held_b = MemoryReservation::new(Some(pool.clone()), "HeldStateB");
-    held_a.try_grow(4 << 20).expect("initial healthy reserve A");
-    held_b.try_grow(4 << 20).expect("initial healthy reserve B");
+    let mut held_major = MemoryReservation::new(Some(pool.clone()), "HeldStateMajor");
+    held_a
+        .try_grow(1536 << 10)
+        .expect("initial healthy reserve A");
+    held_b
+        .try_grow(1536 << 10)
+        .expect("initial healthy reserve B");
+    held_major
+        .try_grow(4 << 20)
+        .expect("initial healthy reserve major");
     assert_eq!(
         probe_calls.load(Ordering::Acquire),
         1,
@@ -346,8 +359,8 @@ fn rss_safety_valve_breaks_cooldown_after_large_release_and_debounces_burst() {
     assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
     assert_eq!(purges.load(Ordering::Acquire), 1);
 
-    // Dropping a large reservation under pressure advances release_epoch; the next retry breaks
-    // the 500 ms cooldown immediately (even 1 ms later) and triggers purge #2.
+    // Dropping a single-stride reservation (2 MiB >= 1.25 MiB) under pressure advances
+    // release_epoch; the next retry breaks the 500 ms cooldown immediately and triggers purge #2.
     drop(held_a);
     clock.advance_by(1_000_000);
     let err = probe
@@ -356,23 +369,32 @@ fn rss_safety_valve_breaks_cooldown_after_large_release_and_debounces_burst() {
     assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
     assert_eq!(purges.load(Ordering::Acquire), 2);
 
-    // Subsequent release-triggered purges are debounced (25 ms) to prevent multi-core storms.
+    // Subsequent single-stride release purges are debounced (50 ms) to prevent arena-lock churn.
     drop(held_b);
-    drop_on_next_purge.store(true, Ordering::Release);
-    clock.advance_by(5_000_000);
+    clock.advance_by(15_000_000);
     let err = probe
         .try_grow(4 << 20)
-        .expect_err("second release purge inside 25 ms debounce must be deferred");
+        .expect_err("second single-stride release purge inside 50 ms debounce must be deferred");
     assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
     assert_eq!(purges.load(Ordering::Acquire), 2);
 
-    // Once the 25 ms release debounce expires, the pending release epoch triggers purge #3,
-    // drops RSS below 75% redline, admits the reservation, and clears pressure mode.
-    clock.advance_by(20_000_000);
+    // Once the 50 ms debounce expires, purge #3 fires.
+    clock.advance_by(35_000_000);
+    let err = probe
+        .try_grow(4 << 20)
+        .expect_err("still above redline without RSS drop");
+    assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
+    assert_eq!(purges.load(Ordering::Acquire), 3);
+
+    // A major release (>= 2x stride = 4 MiB) uses the shorter 10 ms debounce so back-to-back
+    // spill drops recover promptly without false rejection.
+    drop(held_major);
+    drop_on_next_purge.store(true, Ordering::Release);
+    clock.advance_by(10_000_000);
     probe
         .try_grow(4 << 20)
-        .expect("release purge after 25 ms debounce should reclaim RSS and admit");
-    assert_eq!(purges.load(Ordering::Acquire), 3);
+        .expect("major release after 10 ms debounce should reclaim RSS and admit");
+    assert_eq!(purges.load(Ordering::Acquire), 4);
 
     // After recovering below 75% redline, releases again stay on the 100 ms sample cache.
     let probes_after_recovery = probe_calls.load(Ordering::Acquire);
@@ -468,6 +490,77 @@ fn radix_hash_agg_utf8_slabs_trigger_early_spill_and_match_exact_results() {
         runtime.bytes_spilled() > 0,
         "expected tight-memory Utf8-slab radix HashAgg to spill to disk"
     );
+    assert!(pool.peak_bytes() <= LIMIT);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn tiny_container_high_core_hash_agg_caps_partitions_within_spill_workspace() {
+    // 16 MiB cgroup -> 12.8 MiB shared limit -> ~816 KiB SpillWorkspace (cap <= 8 partitions),
+    // even when configured with 16 driver threads.
+    const ROWS: usize = 60_000;
+    const LIMIT: usize = 2 * 1024 * 1024;
+
+    let host = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(16 << 20))
+        .process_rss_probe(Arc::new(|| Some(4 << 20)))
+        .build();
+    let _guard = host.enter();
+
+    let source = RangeTableSource::from_scan_query(
+        "generated",
+        "range",
+        &format!("start=0&stop={ROWS}&step=1"),
+    )
+    .unwrap();
+    let schema = source.schema().clone();
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
+        source.name().to_owned(),
+        Arc::new(source) as Arc<dyn TableSource>,
+    )]);
+    let logical = LogicalPlan::Aggregate {
+        grouping_sets: vec![],
+        default_groups: vec![],
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "generated",
+            schema,
+        ))),
+        group_exprs: vec![col("range")],
+        aggr_exprs: vec![count_star()],
+        schema: Schema::new(vec![
+            Field::new("range", DataType::Int64, false),
+            Field::new("COUNT(*)", DataType::Int64, false),
+        ]),
+    };
+
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(16)
+        .with_batch_size(512)
+        .with_morsel_size(1024)
+        .with_memory_limit_bytes(Some(LIMIT));
+    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+    let pool = MemoryPool::new(LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(DiskSpillRuntime::new(dir.path()));
+    let ctx = ExecutionContext::local(&cfg, &catalog)
+        .with_memory_pool(Arc::clone(&pool))
+        .with_spill_runtime(runtime.clone());
+
+    let mut emitted = 0usize;
+    let mut sum_counts = 0i64;
+    for result in execute_physical_plan_stream(&plan, &ctx).unwrap() {
+        let batch = result.unwrap().compact();
+        for row in 0..batch.num_rows {
+            let ScalarValue::Int64(c) = batch.column(1).get_scalar(row) else {
+                panic!("expected Int64 count");
+            };
+            sum_counts += c;
+            emitted += 1;
+        }
+    }
+    assert_eq!(emitted, ROWS);
+    assert_eq!(sum_counts, ROWS as i64);
+    assert!(runtime.bytes_spilled() > 0);
     assert!(pool.peak_bytes() <= LIMIT);
     assert_eq!(pool.reserved_bytes(), 0);
 }

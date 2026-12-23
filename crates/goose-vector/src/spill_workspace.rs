@@ -1446,6 +1446,43 @@ impl SpillWorkspace {
         }
     }
 
+    /// Non-blocking, atomic check-and-reserve for opportunistic writer buffer tiers.
+    /// Succeeds only when `writer_bytes + delta_bytes <= max_writer_bytes` and enough free
+    /// workspace capacity exists without waiting on transient permits.
+    pub(crate) fn try_reserve_writer_buffer_within(
+        &self,
+        delta_bytes: usize,
+        max_writer_bytes: usize,
+    ) -> bool {
+        if delta_bytes == 0 {
+            return true;
+        }
+        let mut guard = self.lock();
+        let used_writers = guard.core.writer_bytes();
+        if used_writers.saturating_add(delta_bytes) > max_writer_bytes {
+            return false;
+        }
+        if used_writers
+            .saturating_add(guard.core.active_scratch_bytes())
+            .saturating_add(delta_bytes)
+            > guard.core.total_bytes()
+        {
+            return false;
+        }
+        let read_data = || self.data_pool_active_bytes();
+        match guard
+            .core
+            .step_with_data_pool(SpillEvent::ReserveWriterBuffer { delta_bytes }, read_data)
+        {
+            SpillAction::Resized { .. } => {
+                self.drain_ready_waiters(&mut guard);
+                self.cv.notify_all();
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn release_writer_buffer(&self, delta_bytes: usize) {
         if delta_bytes == 0 {
             return;
@@ -1577,6 +1614,20 @@ impl SpillWriterCharge {
             self.bytes = self.bytes.max(bytes);
         }
         Ok(())
+    }
+
+    /// Non-blocking variant of [`Self::grow_to`] that atomically enforces
+    /// `writer_bytes + delta <= max_writer_bytes` and available workspace headroom without
+    /// waiting on transient permits, so callers can immediately step down to a smaller tier.
+    pub fn try_grow_to_within(&mut self, bytes: usize, max_writer_bytes: usize) -> bool {
+        if let Some(workspace) = &self.workspace {
+            let delta = bytes.saturating_sub(self.bytes);
+            if !workspace.try_reserve_writer_buffer_within(delta, max_writer_bytes) {
+                return false;
+            }
+            self.bytes = self.bytes.max(bytes);
+        }
+        true
     }
 
     pub fn shrink_to(&mut self, bytes: usize) {

@@ -131,6 +131,16 @@ fn read_partial(
 
 type EmitPartition<'a> = dyn FnMut(RowVector) -> exn::Result<(), ExecError> + 'a;
 
+/// Upper bound on concurrent radix spill partitions so compact writer buffers (`16 KiB` each)
+/// stay within a quarter of the container's dedicated `SpillWorkspace`.
+fn container_spill_partition_cap() -> Option<usize> {
+    goose_vector::ContainerMemory::current().map(|budget| {
+        let max_writer_share = budget.spill_limit() / 4;
+        let raw = (max_writer_share / (16 << 10)).max(2);
+        (1usize << raw.ilog2()).clamp(2, 64)
+    })
+}
+
 /// Shared coordinator managing radix-partitioned spill files for a single `HashAggExec`.
 pub struct AggSpillCoordinator {
     pub(super) exec: Arc<HashAggExec>,
@@ -153,13 +163,32 @@ impl AggSpillCoordinator {
         pool: Option<&MemoryPool>,
         drivers: usize,
     ) -> Self {
-        let parts = spill_partitions(
+        // Size initial radix fanout large enough that high-cardinality spills fit in memory
+        // on the first replay pass and execute across all driver threads in parallel, while
+        // capping partition count by `spill_limit / 4` (at 16 KiB/writer) so tiny containers
+        // never exhaust the dedicated `SpillWorkspace`.
+        let spill_limit_cap = container_spill_partition_cap();
+        let desired_min_parts = match pool.filter(|p| p.is_bounded()) {
+            Some(p) if p.limit_bytes() >= 64 << 20 => {
+                drivers.saturating_mul(8).clamp(32, 64).next_power_of_two()
+            }
+            Some(p) if p.limit_bytes() >= 16 << 20 => {
+                drivers.saturating_mul(2).clamp(8, 16).next_power_of_two()
+            }
+            Some(_) => drivers.clamp(2, 4).next_power_of_two(),
+            None => drivers.clamp(4, 64).next_power_of_two(),
+        };
+        let min_parts = spill_limit_cap.map_or(desired_min_parts, |cap| desired_min_parts.min(cap));
+        let mut parts = spill_partitions(
             batch_size
                 .saturating_mul(exec.est_entry_bytes)
                 .saturating_mul(exec.num_partitions),
             pool,
         )
-        .max(drivers.clamp(1, 64).next_power_of_two());
+        .max(min_parts);
+        if let Some(cap) = spill_limit_cap {
+            parts = parts.min(cap);
+        }
         let partial_schema = exec.partial_state_schema();
         let writers = (0..parts)
             .map(|_| {
@@ -644,10 +673,13 @@ impl AggSpillCoordinator {
     ) -> exn::Result<(), ExecError> {
         let num_keys = self.exec.group_exprs.len();
         let seed = next_depth as u64;
-        let parts = spill_partitions(
+        let mut parts = spill_partitions(
             spill_working_bytes(reader.as_ref(), 2).unwrap_or(0),
             memory_pool.as_deref(),
         );
+        if let Some(cap) = container_spill_partition_cap() {
+            parts = parts.min(cap);
+        }
         let mut sub_writers: Vec<_> = (0..parts)
             .map(|_| StagedSpillPartition::new(memory_pool.clone(), parts, "HashAggSpillStaging"))
             .collect();
@@ -697,20 +729,58 @@ impl AggSpillCoordinator {
             );
         }
 
-        for reader_opt in sub_readers {
-            let Some(sub_reader) = reader_opt else {
-                continue;
-            };
-            check_cancelled(cancelled, parent_cancelled)?;
-            self.process_partition(
-                sub_reader,
-                next_depth,
-                false,
-                memory_pool.clone(),
-                cancelled,
-                parent_cancelled,
-                emit,
+        let active_readers: Vec<Box<dyn SpillFileReader>> =
+            sub_readers.into_iter().flatten().collect();
+        if self.drivers > 1 && active_readers.len() > 1 {
+            let sub_count = active_readers.len();
+            let stream = finish_spill_partitions(
+                active_readers,
+                self.drivers,
+                memory_pool.as_deref(),
+                |reader| spill_working_bytes(reader.as_ref(), 3),
+                |sub_reader, parallel| {
+                    check_cancelled(cancelled, parent_cancelled)?;
+                    let mut out = SpillableBatchBuffer::new(
+                        memory_pool.clone(),
+                        Some(self.spill_runtime.clone()),
+                        self.exec.metrics.clone(),
+                        "HashAggSpillOutput",
+                    )
+                    .split_budget(sub_count);
+                    if let Some(sub_reader) = self.process_partition(
+                        sub_reader,
+                        next_depth,
+                        parallel,
+                        memory_pool.clone(),
+                        cancelled,
+                        parent_cancelled,
+                        &mut |batch| out.push(batch),
+                    )? {
+                        return Ok(PartitionResult::Retry(sub_reader));
+                    }
+                    Ok(PartitionResult::Complete(out.finish()?))
+                },
             )?;
+            while let Some((batch, _charge)) = stream.next_charged_batch_checking(
+                memory_pool.clone(),
+                "HashAggSubPartitionEmit",
+                &|| check_cancelled(cancelled, parent_cancelled),
+            )? {
+                emit(batch)?;
+            }
+        } else {
+            for sub_reader in active_readers {
+                check_cancelled(cancelled, parent_cancelled)?;
+                self.process_partition(
+                    sub_reader,
+                    next_depth,
+                    false,
+                    memory_pool.clone(),
+                    cancelled,
+                    parent_cancelled,
+                    emit,
+                )?;
+            }
         }
         Ok(())
     }
@@ -842,7 +912,16 @@ impl DistinctAggregation<'_> {
             Err(e) if e.code == ErrorCode::MemoryLimitExceeded => (),
             Err(e) => return Err(e),
         }
-        let fan = spill_partitions(state.approx_memory_bytes(), self.resources.pool.as_deref());
+        let pool_ref = self.resources.pool.as_deref();
+        let volume = state
+            .approx_memory_bytes()
+            .max(pool_ref.map_or(0, MemoryPool::limit_bytes));
+        let min_fan = if pool_ref.is_some_and(|p| p.is_bounded() && p.limit_bytes() >= 64 << 20) {
+            16
+        } else {
+            4
+        };
+        let fan = spill_partitions(volume, pool_ref).max(min_fan);
         drop(state);
         drop(charge);
         if self.exec.group_exprs.is_empty() {

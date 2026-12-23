@@ -139,13 +139,25 @@ const RSS_PRESSURE_SAMPLE_INTERVAL_NS: u64 = 5_000_000;
 /// Minimum cooldown between steady-state process-wide allocator dirty-page purges
 /// (`thread.tcache.flush` + `arena.4096.purge`) when no significant memory was released.
 const RSS_PURGE_COOLDOWN_NS: u64 = 500_000_000;
-/// Cumulative root-pool release stride that advances `release_epoch` so the safety valve can
-/// break the steady-state purge cooldown after a spill or state drop frees memory.
-const RSS_RELEASE_EPOCH_BYTES: usize = 1 << 20;
-/// Short debounce between consecutive release-triggered purges to prevent multi-core storms
-/// while allowing the first post-release purge immediately after a steady-state rejection.
-const RSS_RELEASE_PURGE_DEBOUNCE_NS: u64 = 25_000_000;
+/// Minimum cumulative root-pool release stride (`1 MiB`) for advancing `release_epoch` on
+/// small pools/containers.
+const RSS_RELEASE_EPOCH_MIN_BYTES: usize = 1 << 20;
+/// Maximum cumulative root-pool release stride (`8 MiB`) on large pools so steady-state
+/// high-core-count workloads keep epoch updates infrequent.
+const RSS_RELEASE_EPOCH_MAX_BYTES: usize = 8 << 20;
+/// Debounce between consecutive single-stride release-triggered purges (`50 ms`) to prevent
+/// high-frequency `MADV_DONTNEED` arena-lock churn while allowing the first post-release
+/// purge immediately.
+const RSS_RELEASE_PURGE_DEBOUNCE_NS: u64 = 50_000_000;
+/// Shorter debounce (`10 ms`) when multiple release strides (`>= 2x` stride, e.g., back-to-back
+/// spill drops in `SpillArbiter::retry`) freed substantial memory since the last purge.
+const RSS_MAJOR_RELEASE_PURGE_DEBOUNCE_NS: u64 = 10_000_000;
 const UNSET_NS: u64 = u64::MAX;
+
+#[inline]
+fn rss_release_epoch_bytes(limit_bytes: usize) -> usize {
+    (limit_bytes / 64).clamp(RSS_RELEASE_EPOCH_MIN_BYTES, RSS_RELEASE_EPOCH_MAX_BYTES)
+}
 
 /// Thread-safe per-query memory budget shared across all operators and driver threads.
 #[derive(Debug)]
@@ -453,8 +465,13 @@ impl MemoryPool {
             let last_purge_epoch = self.last_purge_release_epoch.load(Ordering::Acquire);
             if release_epoch > last_purge_epoch {
                 let last_rel_ns = self.last_release_purge_ns.load(Ordering::Acquire);
-                let debounce_ok = last_rel_ns == UNSET_NS
-                    || now_ns.saturating_sub(last_rel_ns) >= RSS_RELEASE_PURGE_DEBOUNCE_NS;
+                let debounce_ns = if release_epoch.saturating_sub(last_purge_epoch) >= 2 {
+                    RSS_MAJOR_RELEASE_PURGE_DEBOUNCE_NS
+                } else {
+                    RSS_RELEASE_PURGE_DEBOUNCE_NS
+                };
+                let debounce_ok =
+                    last_rel_ns == UNSET_NS || now_ns.saturating_sub(last_rel_ns) >= debounce_ns;
                 if debounce_ok
                     && self
                         .last_release_purge_ns
@@ -555,12 +572,16 @@ impl MemoryPool {
             && self.is_bounded()
             && self.rss_pressure_active.load(Ordering::Relaxed)
         {
+            let stride = rss_release_epoch_bytes(self.limit_bytes);
             let prev_released = self.released_bytes.fetch_add(bytes, Ordering::Relaxed);
-            if bytes >= RSS_RELEASE_EPOCH_BYTES
-                || prev_released / RSS_RELEASE_EPOCH_BYTES
-                    != prev_released.wrapping_add(bytes) / RSS_RELEASE_EPOCH_BYTES
-            {
-                self.release_epoch.fetch_add(1, Ordering::Release);
+            let steps = prev_released.wrapping_add(bytes) / stride - prev_released / stride;
+            let bump = if bytes >= stride {
+                (bytes / stride).max(steps) as u64
+            } else {
+                steps as u64
+            };
+            if bump > 0 {
+                self.release_epoch.fetch_add(bump, Ordering::Release);
             }
         }
         debug_assert!(
