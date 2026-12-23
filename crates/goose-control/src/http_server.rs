@@ -317,10 +317,27 @@ fn audit_auth_failure(
     reason: &str,
     auth_header: Option<&str>,
 ) {
+    audit_auth_failure_scheme(
+        status,
+        method,
+        path,
+        peer,
+        reason,
+        redacted_auth_scheme(auth_header),
+    );
+}
+
+fn audit_auth_failure_scheme(
+    status: u16,
+    method: &str,
+    path: &str,
+    peer: Option<SocketAddr>,
+    reason: &str,
+    auth_scheme: &'static str,
+) {
     let source = peer.map(|addr| addr.ip().to_string());
-    let auth_scheme = redacted_auth_scheme(auth_header);
     log::warn!(
-        "http_auth_denied status={} method={} path={} reason={} source={} auth={}",
+        "http_auth_denied status={} method={} path={:?} reason={} source={} auth={}",
         status,
         method,
         path,
@@ -355,21 +372,10 @@ async fn handle_http_connection(
     let options = &control.jobs.options;
     let refuses_credential = |path: &str, authorization: Option<&str>| {
         let internal = path.starts_with(WORKER_PREFIX);
-        let refused = (path == "/api/v1" || path.starts_with("/api/v1/") || path == "/metrics")
+        (path == "/api/v1" || path.starts_with("/api/v1/") || path == "/metrics")
             && !control
                 .auth_state()
-                .may_authenticate(internal, authorization);
-        if refused {
-            let reason = if internal {
-                "invalid_cluster_credential"
-            } else if authorization.is_none() {
-                "missing_bearer_token"
-            } else {
-                "invalid_bearer_token"
-            };
-            audit_auth_failure(401, "POST", path, Some(peer), reason, authorization);
-        }
-        refused
+                .may_authenticate(internal, authorization)
     };
     loop {
         // Held until the response is written.
@@ -492,15 +498,31 @@ async fn handle_http_connection(
                 (response, ka, chunked)
             }
             Ok(Ok(None)) => return Ok(()),
-            Ok(Err(e @ crate::http_protocol::HttpFrameError::Unauthorized)) => (
-                HttpOut::error_with_status(
-                    e.http_status(),
-                    &ControlError::auth_required(e.to_string()),
+            Ok(Err(
+                ref e @ crate::http_protocol::HttpFrameError::Unauthorized {
+                    ref method,
+                    ref path,
+                    auth_scheme,
+                },
+            )) => {
+                let reason = if path.starts_with(WORKER_PREFIX) {
+                    "invalid_cluster_credential"
+                } else if auth_scheme == "none" {
+                    "missing_bearer_token"
+                } else {
+                    "invalid_bearer_token"
+                };
+                audit_auth_failure_scheme(401, method, path, Some(peer), reason, auth_scheme);
+                (
+                    HttpOut::error_with_status(
+                        e.http_status(),
+                        &ControlError::auth_required(e.to_string()),
+                    )
+                    .with_header("WWW-Authenticate", "Bearer"),
+                    false,
+                    true,
                 )
-                .with_header("WWW-Authenticate", "Bearer"),
-                false,
-                true,
-            ),
+            }
             Ok(Err(e)) => (
                 HttpOut::error_with_status(
                     e.http_status(),

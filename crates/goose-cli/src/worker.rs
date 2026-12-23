@@ -839,12 +839,13 @@ async fn drain_worker(
 fn validate_worker_id_arg(id: &str) -> exn::Result<&str, CliError> {
     let trimmed = id.trim();
     if trimmed.is_empty()
+        || matches!(trimmed, "." | "..")
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         exn::bail!(CliError::invalid_arg(
-            "Worker ID must contain only letters, digits, hyphens, underscores, or dots"
+            "Worker ID must contain only letters, digits, hyphens, underscores, or dots (and cannot be '.' or '..')"
         ));
     }
     Ok(trimmed)

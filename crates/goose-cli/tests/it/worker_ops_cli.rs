@@ -329,21 +329,26 @@ fn cli_worker_ops_end_to_end_and_structured_json_logs() {
         .unwrap();
     assert!(!missing_undrain.status.success());
 
-    let invalid_id = Command::new(bin)
-        .env("HOME", &fixture.0)
-        .args([
-            "worker",
-            "drain",
-            "bad/worker",
-            "--no-config",
-            "--connect",
-            &coord_url,
-            "--token",
-            token,
-        ])
-        .output()
-        .unwrap();
-    assert!(!invalid_id.status.success());
+    for bad_id in ["bad/worker", ".", ".."] {
+        let invalid_id = Command::new(bin)
+            .env("HOME", &fixture.0)
+            .args([
+                "worker",
+                "drain",
+                bad_id,
+                "--no-config",
+                "--connect",
+                &coord_url,
+                "--token",
+                token,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !invalid_id.status.success(),
+            "expected rejection for {bad_id}"
+        );
+    }
 
     let missing_connect = Command::new(bin)
         .env("HOME", &fixture.0)

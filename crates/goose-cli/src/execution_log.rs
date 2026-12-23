@@ -140,7 +140,7 @@ pub(super) fn install(
     let default_spec = if daemon {
         "warn,goose_execution=info"
     } else {
-        "warn"
+        "off"
     };
     match (format, level) {
         (LogFormatArg::Json, Some(lvl)) => {

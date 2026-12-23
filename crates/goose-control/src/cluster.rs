@@ -517,6 +517,7 @@ impl ClusterState {
 
     pub(crate) fn valid_worker_id(id: &str) -> bool {
         !id.is_empty()
+            && !matches!(id, "." | "..")
             && id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
