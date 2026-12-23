@@ -34,6 +34,7 @@ use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::PartitionField;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::legacy_partition_fields;
+use crate::iceberg::stored_type::StoredType;
 
 #[derive(Debug, Clone)]
 pub struct ManifestListEntry {
@@ -237,6 +238,31 @@ fn partition_field_avro_type(pf: &PartitionField, ice_schema: &IcebergSchema) ->
                 "precision": p,
                 "scale": s,
             });
+        }
+        match f.stored_type() {
+            Some(StoredType::Uuid) => {
+                return serde_json::json!({
+                    "type": "fixed",
+                    "name": format!("uuid_{}", pf.field_id),
+                    "size": 16,
+                    "logicalType": "uuid",
+                });
+            }
+            Some(StoredType::Fixed(width)) => {
+                return serde_json::json!({
+                    "type": "fixed",
+                    "name": format!("fixed_{}", pf.field_id),
+                    "size": width,
+                });
+            }
+            Some(StoredType::TimestampNanos { utc }) => {
+                return serde_json::json!({
+                    "type": "long",
+                    "logicalType": "timestamp-nanos",
+                    "adjust-to-utc": utc,
+                });
+            }
+            None => {}
         }
         return match pt.to_ascii_lowercase().as_str() {
             "boolean" => serde_json::json!("boolean"),
@@ -500,7 +526,10 @@ pub(crate) fn write_manifest_file_to_bytes_with_partition_schema(
     let names = partition_avro_names(fields);
     let result_types: Vec<_> = fields
         .iter()
-        .map(|field| field.resolve(&partition_schema.fields).map(|(_, _, ty)| ty))
+        .map(|field| {
+            let (source, transform, ty) = field.resolve(&partition_schema.fields)?;
+            Some((ty, identity_stored_type(source, transform)))
+        })
         .collect();
     let part_specs: Vec<spec_raw::RawPartitionFieldSpec> = fields
         .iter()
@@ -566,8 +595,20 @@ pub(crate) fn write_manifest_file_to_bytes_with_partition_schema(
             };
             let sv = raw.as_ref().filter(|v| !v.is_null());
             let value = match (sv, ty) {
-                (Some(value), Some(target)) => {
-                    scalar_to_raw_partition(normalize_partition_value(value, target)?.as_ref())
+                (Some(value), Some((target, stored))) => {
+                    let value = normalize_partition_value(value, target)?;
+                    match stored {
+                        Some(stored) => spec_raw::RawPartitionValue::Fixed(
+                            stored.encode(&value).ok_or_else(|| {
+                                IoError::invalid_sql(format!(
+                                    "Invalid Iceberg partition value for field '{}' of type {}",
+                                    pf.name,
+                                    stored.name()
+                                ))
+                            })?,
+                        ),
+                        None => scalar_to_raw_partition(&value),
+                    }
                 }
                 (Some(_), None) => exn::bail!(IoError::invalid_sql(format!(
                     "Cannot write unsupported Iceberg partition field '{}'",
@@ -623,6 +664,16 @@ pub(crate) fn write_manifest_file_to_bytes_with_partition_schema(
             )))
         },
     )
+}
+
+/// The stored type of partition values that keep the type of their source.
+pub(super) fn identity_stored_type(
+    source: &IcebergField,
+    transform: PartitionTransform,
+) -> Option<StoredType> {
+    source
+        .stored_type()
+        .filter(|_| transform == PartitionTransform::Identity)
 }
 
 fn scalar_to_raw_partition(sv: &ScalarValue) -> spec_raw::RawPartitionValue {
@@ -862,11 +913,16 @@ pub(crate) fn parse_manifest_file_bytes(
                 .as_ref()
                 .and_then(|s| field.resolve(&s.fields))
                 .map(|(_, _, ty)| ty);
+            let stored = schema
+                .as_ref()
+                .and_then(|s| field.source(&s.fields))
+                .zip(transform)
+                .and_then(|(source, transform)| identity_stored_type(source, transform));
             let name = header
                 .partition_field_ids
                 .get(&field.field_id)
                 .unwrap_or(&field.name);
-            partition_fields.insert(name.clone(), (field.name, transform, result_type));
+            partition_fields.insert(name.clone(), (field.name, transform, result_type, stored));
         }
     }
 
@@ -876,11 +932,12 @@ pub(crate) fn parse_manifest_file_bytes(
         let mut partition = HashMap::new();
         for (k, v) in df.partition {
             let field = partition_fields.get(&k);
-            let name = field.map_or(&k, |(name, _, _)| name);
+            let name = field.map_or(&k, |(name, ..)| name);
+            let stored = field.and_then(|(.., stored)| *stored);
             let value = match v {
                 spec_raw::RawPartitionValue::Null => None,
                 spec_raw::RawPartitionValue::Int(days)
-                    if matches!(field, Some((_, Some(PartitionTransform::Day), _))) =>
+                    if matches!(field, Some((_, Some(PartitionTransform::Day), ..))) =>
                 {
                     Some(ScalarValue::Date32(days))
                 }
@@ -890,7 +947,7 @@ pub(crate) fn parse_manifest_file_bytes(
                     scale,
                 } => {
                     let decimal_ty = match field {
-                        Some((_, _, Some(DataType::Decimal(p, s)))) => Some((*p, *s)),
+                        Some((_, _, Some(DataType::Decimal(p, s)), _)) => Some((*p, *s)),
                         _ => header
                             .partition_decimals
                             .get(&k)
@@ -906,14 +963,17 @@ pub(crate) fn parse_manifest_file_bytes(
                             )
                             .map_err(IoError::from)?,
                         ),
-                        (None, Some((_, None, _))) => Some(ScalarValue::Binary(bytes)),
+                        (None, Some((_, None, ..))) => Some(ScalarValue::Binary(bytes)),
                         _ => exn::bail!(IoError::data_corruption("Missing decimal partition type")),
                     }
                 }
                 spec_raw::RawPartitionValue::Boolean(b) => Some(ScalarValue::Boolean(b)),
                 spec_raw::RawPartitionValue::Int(i) => Some(ScalarValue::Int32(i)),
                 spec_raw::RawPartitionValue::Date(d) => Some(ScalarValue::Date32(d)),
-                spec_raw::RawPartitionValue::Long(l) => Some(ScalarValue::Int64(l)),
+                spec_raw::RawPartitionValue::Long(l) => match stored {
+                    Some(stored) => stored.decode(&l.to_le_bytes()),
+                    None => Some(ScalarValue::Int64(l)),
+                },
                 spec_raw::RawPartitionValue::TimestampMicros(l) => {
                     Some(ScalarValue::TimestampMicros(l))
                 }
@@ -922,9 +982,18 @@ pub(crate) fn parse_manifest_file_bytes(
                 spec_raw::RawPartitionValue::Double(d) => Some(ScalarValue::Float64(d)),
                 spec_raw::RawPartitionValue::String(s) => Some(ScalarValue::Utf8(s)),
                 spec_raw::RawPartitionValue::Bytes(b) | spec_raw::RawPartitionValue::Fixed(b) => {
-                    Some(ScalarValue::Binary(b))
+                    match stored {
+                        Some(stored) => Some(stored.decode(&b).ok_or_else(|| {
+                            IoError::data_corruption(format!(
+                                "Invalid length {} of Iceberg partition value '{name}' of type {}",
+                                b.len(),
+                                stored.name()
+                            ))
+                        })?),
+                        None => Some(ScalarValue::Binary(b)),
+                    }
                 }
-                spec_raw::RawPartitionValue::Uuid(u) => Some(ScalarValue::Binary(u.to_vec())),
+                spec_raw::RawPartitionValue::Uuid(u) => StoredType::Uuid.decode(&u),
             };
             if partition.insert(name.clone(), value).is_some() {
                 exn::bail!(IoError::data_corruption(format!(

@@ -85,7 +85,9 @@ use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::WRITE_FORMAT_DEFAULT;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
-use crate::iceberg::partition::transform_value;
+use crate::iceberg::stored_type::StoredType;
+use crate::iceberg::stored_type::conform_batch;
+use crate::iceberg::stored_type::transform_stored_value;
 use crate::iceberg::writer::DEFAULT_ICEBERG_FORMAT_VERSION;
 use crate::iceberg::writer::IcebergCommitMode;
 use crate::iceberg::writer::IcebergTableWriter;
@@ -1452,6 +1454,8 @@ pub struct DriverSinkWriter {
     driver_id: usize,
     partitions: Vec<hive::PartitionColumn>,
     time_indices: Vec<usize>,
+    /// Stored type of each Iceberg column, where it differs from the execution type.
+    stored_types: Vec<Option<StoredType>>,
     last_use: u64,
     file_seq: usize,
     active_writers: HashMap<Vec<Option<String>>, ActivePartWriter>,
@@ -1619,6 +1623,12 @@ impl DriverSinkWriter {
             .filter_map(|(idx, field)| (field.primitive_type() == Some("time")).then_some(idx))
             .collect();
 
+        let stored_types = iceberg_write_schema
+            .iter()
+            .flat_map(|ice| ice.fields.iter())
+            .map(|field| field.stored_type())
+            .collect();
+
         Ok(Self {
             config,
             schema,
@@ -1638,6 +1648,7 @@ impl DriverSinkWriter {
             driver_id,
             partitions,
             time_indices,
+            stored_types,
             last_use: 0,
             file_seq: 0,
             active_writers: HashMap::new(),
@@ -1675,11 +1686,14 @@ impl DriverSinkWriter {
     /// Streams a `RowVector` (compacted or with an active selection vector) into staged file(s).
     pub fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
         self.check_cancelled()?;
-        let compact = batch.compact();
+        let mut compact = batch.compact();
         if compact.num_rows == 0 {
             return Ok(());
         }
 
+        if let Some(ice) = &self.iceberg_write_schema {
+            compact = conform_batch(&ice.fields, &self.stored_types, compact)?;
+        }
         for &idx in &self.time_indices {
             let column = compact.column(idx);
             for row in 0..compact.num_rows {
@@ -1757,7 +1771,8 @@ impl DriverSinkWriter {
             .iter()
             .map(|column| {
                 let sv = batch.column(column.source).get_scalar(row);
-                let value = transform_value(column.transform, sv)?;
+                let stored = self.stored_types.get(column.source).copied().flatten();
+                let value = transform_stored_value(stored, column.transform, sv)?;
                 Ok(scalar_to_partition_string(&value))
             })
             .collect()

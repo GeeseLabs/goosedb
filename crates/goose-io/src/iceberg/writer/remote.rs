@@ -48,6 +48,7 @@ use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::rest_table::MAX_COMMIT_ATTEMPTS;
 use crate::iceberg::rest_table::commit_backoff;
+use crate::iceberg::s3_cas_catalog::ConflictOutcome;
 use crate::object_store::ObjectStore;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
@@ -68,8 +69,8 @@ impl IcebergTableWriter {
     /// For remote URIs, Parquet data files, Avro manifests, and the manifest list are uploaded via
     /// `OpenDalObjectStore::write_all`, and `metadata/v{next}.metadata.json` is published
     /// atomically via `OpenDalObjectStore::write_if_not_exists`. On `Append`, bounded optimistic
-    /// CAS retries (`<= 3` attempts) handle concurrent writers; uncommitted remote objects are
-    /// cleaned up on failure.
+    /// CAS retries handle concurrent writers (`<= 3` attempts without a catalog, `<= 5` with
+    /// one); uncommitted remote objects are cleaned up on failure.
     pub fn commit_parquet_files_location(
         location: &str,
         schema: &Schema,
@@ -244,7 +245,7 @@ impl IcebergTableWriter {
         let mut uploaded = None;
         let max_attempts = match &catalog {
             None if rebase => MAX_REMOTE_CAS_ATTEMPTS,
-            Some(CatalogCommit::Rest(_)) if rebase => MAX_COMMIT_ATTEMPTS,
+            Some(_) if rebase => MAX_COMMIT_ATTEMPTS,
             _ => 1,
         };
 
@@ -284,12 +285,18 @@ impl IcebergTableWriter {
             // A stale replay may refer to already published objects. Reuse uploads on retries.
             let (uploaded_files, committed_files) = match &uploaded {
                 Some(files) => files,
-                None => uploaded.insert(upload_staged_files(
-                    &store,
-                    &base_uri,
-                    staged_files,
-                    &mut uploaded_data_artifacts,
-                )?),
+                None => {
+                    let files = upload_staged_files(
+                        &store,
+                        &base_uri,
+                        staged_files,
+                        &mut uploaded_data_artifacts,
+                    )?;
+                    if matches!(&catalog, Some(CatalogCommit::S3Cas(commit)) if commit.is_stale()) {
+                        retain_worker_files(worker_uris(), &mut uploaded_data_artifacts.keys);
+                    }
+                    uploaded.insert(files)
+                }
             };
             let prepared = prepare_uploaded_entries(uploaded_files, schema, &state.active_schema)?;
 
@@ -317,21 +324,57 @@ impl IcebergTableWriter {
             )?;
 
             let meta_bytes = serialize_iceberg_metadata_json(&metadata, prior_log)?;
-            if let Some(catalog @ CatalogCommit::S3Cas(_)) = &catalog {
-                attempt_artifacts.keys.clear();
-                uploaded_data_artifacts.keys.clear();
-                if let Err(err) = catalog.publish(meta_bytes) {
-                    crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
-                    if err.code == goose_ir::ErrorCode::CommitUnknown {
-                        let detail = err.message.clone();
-                        return Err(err.raise(IoError::commit_unknown(format!(
-                            "Iceberg catalog commit outcome unknown for snapshot_id={}: {detail}",
-                            result.snapshot_id
-                        ))));
+            if let Some(CatalogCommit::S3Cas(commit)) = &mut catalog {
+                // Published metadata can reference these objects. Keep cleanup disarmed until
+                // the catalog shows that this attempt did not commit.
+                let attempts = std::mem::take(&mut attempt_artifacts.keys);
+                let mut uploads = std::mem::take(&mut uploaded_data_artifacts.keys);
+                let Err(err) = commit.publish(meta_bytes) else {
+                    return Ok(result);
+                };
+                let outcome = if err.code == goose_ir::ErrorCode::CasConflict {
+                    commit.conflict_outcome(result.snapshot_id)
+                } else {
+                    ConflictOutcome::Unknown
+                };
+                match outcome {
+                    ConflictOutcome::Landed => return Ok(result),
+                    ConflictOutcome::NotCommitted => {
+                        attempt_artifacts.keys = attempts;
+                        if rebase && attempt + 1 < max_attempts {
+                            // The next attempt references the same data files.
+                            let rebased = commit_backoff(attempt).and_then(|()| commit.reload());
+                            if rebased.is_ok() {
+                                uploaded_data_artifacts.keys = uploads;
+                                retry_id = Some(result.snapshot_id);
+                                continue;
+                            }
+                            retain_worker_files(worker_uris(), &mut uploads);
+                            uploaded_data_artifacts.keys = uploads;
+                            return Err(rebased.unwrap_err());
+                        }
+                        retain_worker_files(worker_uris(), &mut uploads);
+                        uploaded_data_artifacts.keys = uploads;
+                        if rebase {
+                            return Err(err.raise(IoError::cas_conflict(format!(
+                                "Iceberg append to '{}' lost {max_attempts} commit attempts to \
+                                 concurrent writers",
+                                redact_uri(&base_uri)
+                            ))));
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
+                    ConflictOutcome::Unknown => {}
                 }
-                return Ok(result);
+                crate::IoGlobalContext::current().retain_uncertain_uploads(worker_uris());
+                if err.code == goose_ir::ErrorCode::CommitUnknown {
+                    let detail = err.message.clone();
+                    return Err(err.raise(IoError::commit_unknown(format!(
+                        "Iceberg catalog commit outcome unknown for snapshot_id={}: {detail}",
+                        result.snapshot_id
+                    ))));
+                }
+                return Err(err);
             }
             let meta_uri = child_uri(
                 &metadata.location,
@@ -355,10 +398,7 @@ impl IcebergTableWriter {
                 RemoteMetadataPublish::DefiniteConflict(error) => {
                     attempt_artifacts.keys = attempts;
                     if error_if_exists || options.iceberg_expected_snapshot_id.is_some() {
-                        let workers = worker_uris().collect::<HashSet<_>>();
-                        crate::IoGlobalContext::current()
-                            .retain_uncertain_uploads(workers.iter().copied());
-                        uploads.retain(|uri| !workers.contains(uri.as_str()));
+                        retain_worker_files(worker_uris(), &mut uploads);
                     }
                     uploaded_data_artifacts.keys = uploads;
                     if mode == IcebergCommitMode::Append && attempt + 1 < max_attempts {
@@ -394,6 +434,14 @@ impl IcebergTableWriter {
             redact_uri(&base_uri)
         ))))
     }
+}
+
+/// Drops worker files from the cleanup list `uploads`. A stale replay may refer to files that
+/// the table already publishes.
+fn retain_worker_files<'a>(workers: impl Iterator<Item = &'a str>, uploads: &mut Vec<String>) {
+    let workers = workers.collect::<HashSet<_>>();
+    crate::IoGlobalContext::current().retain_uncertain_uploads(workers.iter().copied());
+    uploads.retain(|uri| !workers.contains(uri.as_str()));
 }
 
 /// The snapshot operation of a write mode, and whether the table must not exist yet.

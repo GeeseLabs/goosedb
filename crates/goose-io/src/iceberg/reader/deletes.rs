@@ -51,7 +51,6 @@ use super::eq_delete_applies;
 use super::evolution::find_parquet_col;
 use super::evolution::match_parquet_column;
 use super::evolution::promote_vector;
-use super::evolution::validate_iceberg_type_compat;
 use super::normalize_data_file_key;
 use super::pos_delete_applies;
 use crate::error::IoError;
@@ -62,6 +61,8 @@ use crate::iceberg::deletion_vector::read_puffin_deletion_vector_from_store;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::stored_type::StoredType;
+use crate::iceberg::stored_type::check_parquet_column;
 use crate::iceberg::writer::POS_DELETE_FILE_PATH_FIELD_ID;
 use crate::iceberg::writer::POS_DELETE_POS_FIELD_ID;
 use crate::memory::IoMemoryCharge;
@@ -69,7 +70,6 @@ use crate::memory::SpillWriterCharge;
 use crate::object_store::admitted_hot_bytes_async;
 use crate::object_store::meta_pipeline::run_interleaved_fetch_decode;
 use crate::parquet_reader::decode_rg_column_slice;
-use crate::parquet_reader::map_parquet_type;
 use crate::prefetch::ObjectStoreScanMode;
 
 pub(super) type PosDeleteMap = HashMap<String, Arc<RoaringTreemap>>;
@@ -1682,8 +1682,17 @@ impl IcebergTableSource {
                         ice_field.name
                     ))
                 })?;
-            let file_dt = map_parquet_type(&pq_cols[file_col_idx])?;
-            validate_iceberg_type_compat(&file_dt, &target_dt, &ice_field.name)?;
+            // Keys compare in microseconds and could match rows of another nanosecond.
+            if matches!(
+                ice_field.stored_type(),
+                Some(StoredType::TimestampNanos { .. })
+            ) {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Equality deletes on nanosecond timestamp column '{}' are not supported",
+                    ice_field.name
+                )));
+            }
+            let file_dt = check_parquet_column(&pq_cols[file_col_idx], &ice_field, &target_dt)?;
             col_bindings.push((file_col_idx, file_dt, target_dt));
         }
 

@@ -63,7 +63,6 @@ use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::ROW_ID;
-use crate::iceberg::manifest::decode_iceberg_bound;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at;
 use crate::iceberg::metadata::IcebergDataFormat;
@@ -77,6 +76,7 @@ use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::iceberg::metadata::local_iceberg_path;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::resolve_iceberg_path_with_location;
+use crate::iceberg::stored_type::StoredType;
 use crate::local_scan::LocalUringDriver;
 use crate::object_store::ObjectStore;
 use crate::object_store::load_parquet_metadata_and_tail_with_len;
@@ -1258,6 +1258,12 @@ impl IcebergTableSource {
                     Some(lt) if *lt == LogicalType::timestamp(false, TimeUnit::MICROS) => {
                         Some(IcebergTemporalType::Timestamp)
                     }
+                    Some(lt) if *lt == LogicalType::timestamp(true, TimeUnit::NANOS) => {
+                        Some(IcebergTemporalType::TimestamptzNs)
+                    }
+                    Some(lt) if *lt == LogicalType::timestamp(false, TimeUnit::NANOS) => {
+                        Some(IcebergTemporalType::TimestampNs)
+                    }
                     _ => None,
                 };
                 (id, temporal)
@@ -1507,7 +1513,7 @@ impl IcebergTableSource {
         if summaries.len() != spec.fields.len() || spec.fields.is_empty() {
             return false;
         }
-        let mut pruner = PartitionPruner::new(&self.schema);
+        let mut pruner = PartitionPruner::new(&self.schema).with_fields(&self.ice_fields);
         for (field, summary) in spec.fields.iter().zip(summaries) {
             if let (Some(&column), Some(transform)) = (
                 field
@@ -1649,7 +1655,7 @@ impl IcebergTableSource {
         if filters.is_empty() || spec.fields.is_empty() {
             return false;
         }
-        let mut pruner = PartitionPruner::new(&self.schema);
+        let mut pruner = PartitionPruner::new(&self.schema).with_fields(&self.ice_fields);
         for field in &spec.fields {
             if let (Some(&column), Some(transform), Some(value)) = (
                 field
@@ -1669,14 +1675,17 @@ impl IcebergTableSource {
 
         for (&field_id, &col_idx) in &self.id_to_col_idx {
             let dt = &self.schema.field(col_idx).data_type;
-            let min = df
-                .lower_bounds
-                .get(&field_id)
-                .and_then(|b| decode_iceberg_bound(b, dt));
-            let max = df
-                .upper_bounds
-                .get(&field_id)
-                .and_then(|b| decode_iceberg_bound(b, dt));
+            let decode = |bounds: &HashMap<i32, Vec<u8>>| {
+                self.ice_fields[col_idx].decode_bound(bounds.get(&field_id)?, dt)
+            };
+            let (mut min, mut max) = (decode(&df.lower_bounds), decode(&df.upper_bounds));
+            // Some writers order UUID bounds as signed integers. Reversed bounds prove nothing.
+            if self.ice_fields[col_idx].stored_type() == Some(StoredType::Uuid)
+                && let (Some(lo), Some(hi)) = (&min, &max)
+                && lo > hi
+            {
+                (min, max) = (None, None);
+            }
             let null_count = df
                 .null_value_counts
                 .get(&field_id)
@@ -1890,7 +1899,7 @@ impl IcebergTableSource {
             {
                 return None;
             }
-            decode_iceberg_bound(bytes, ty)
+            field.decode_bound(bytes, ty)
         };
         crate::stats::planning_stats(files.map(|file| {
             let min = file.lower_bounds.get(&field.id).and_then(decode);

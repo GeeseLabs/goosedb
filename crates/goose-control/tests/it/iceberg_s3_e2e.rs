@@ -290,7 +290,7 @@ async fn iceberg_s3_sql_end_to_end_lifecycle_time_travel_metadata_diff_optimize(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn iceberg_s3_concurrent_sql_writers_cas_conflict_and_retry() {
+async fn iceberg_s3_concurrent_sql_writers_rebase_after_cas_conflicts() {
     let state = Arc::new(MockS3Server::new(HashMap::new()));
     let (addr, shutdown, handle) = common::mock_s3::start(Arc::clone(&state), BUCKET, None).await;
     let state_check = Arc::clone(&state);
@@ -334,17 +334,16 @@ async fn iceberg_s3_concurrent_sql_writers_cas_conflict_and_retry() {
     .await
     .unwrap();
 
-    // Release Writer 1: its stale If-Match must fail with 412 -> ErrorCode::CasConflict and clean
-    // up its orphan metadata JSON.
+    // Release Writer 1: its stale If-Match fails with 412. The append then rebases onto Writer 2's
+    // snapshot and commits, and the metadata JSON of its first attempt is deleted.
     gate.release.set();
-    let w1_err = w1.await.unwrap().unwrap_err();
-    assert_eq!(w1_err.code, ErrorCode::CasConflict);
+    w1.await.unwrap().unwrap();
     assert!(state_check.if_match_conflicts.load(Ordering::Relaxed) >= 1);
     assert_eq!(
         state_check
             .keys_with_prefix("warehouse/concurrent/events/metadata/v")
             .len(),
-        2 // v1 (create) + v2 (writer 2); writer 1's orphan metadata JSON was deleted
+        3 // v1 (create) + v2 (writer 2) + v3 (writer 1)
     );
 
     // Phase 2: 4 concurrent SQL writers racing with retry on CasConflict -> 0 lost writes.
@@ -397,14 +396,14 @@ async fn iceberg_s3_concurrent_sql_writers_cas_conflict_and_retry() {
             .unwrap();
         assert_eq!(
             query_rows(&mut verify, "SELECT COUNT(*) FROM lake.concurrent.events"),
-            vec![vec![ScalarValue::Int64(1 + (WRITERS * BATCHES) as i64)]]
+            vec![vec![ScalarValue::Int64(2 + (WRITERS * BATCHES) as i64)]]
         );
-        // 1 initial + 1 from phase 1 + 8 from phase 2 = 10 metadata files, 0 orphans.
+        // 1 initial + 2 from phase 1 + 8 from phase 2 = 11 metadata files, 0 orphans.
         assert_eq!(
             state_check
                 .keys_with_prefix("warehouse/concurrent/events/metadata/v")
                 .len(),
-            10
+            11
         );
     })
     .await

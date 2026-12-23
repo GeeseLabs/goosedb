@@ -31,6 +31,8 @@ use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::stored_type::StoredType;
+use crate::iceberg::stored_type::check_parquet_column;
 use crate::parquet_reader::extract_rg_col_stats_with_order;
 use crate::parquet_reader::map_parquet_type;
 use crate::stats::ColumnStats;
@@ -129,7 +131,7 @@ pub(super) fn match_parquet_column(
     })
 }
 
-pub(super) fn validate_iceberg_type_compat(
+pub(crate) fn validate_iceberg_type_compat(
     file_dt: &DataType,
     target_dt: &DataType,
     col_name: &str,
@@ -211,8 +213,8 @@ pub(super) fn build_file_column_mapping(
             parquet_root_matches(root, root_idx, any_has_id, ice_field, name_mapping)
                 .then(|| ranges[root_idx].start)
         }) {
-            let file_dt = map_parquet_type(&pq_cols[file_col_idx])?;
-            validate_iceberg_type_compat(&file_dt, &field.data_type, &field.name)?;
+            let file_dt =
+                check_parquet_column(&pq_cols[file_col_idx], ice_field, &field.data_type)?;
             if file_dt == field.data_type {
                 if file_col_idx != table_idx {
                     is_identity = false;
@@ -408,6 +410,21 @@ pub(super) fn promote_vector(vec: &Vector, target_dt: &DataType) -> exn::Result<
             scale,
             precision: *p,
         })),
+        // Only 16-byte values of a UUID column without the UUID annotation convert to text.
+        (stored @ FlatVector::Binary { .. }, DataType::Utf8) => {
+            let texts = (0..stored.len())
+                .map(|row| {
+                    let value = stored.get_scalar(row);
+                    if value.is_null() {
+                        return Ok(ScalarValue::Null(DataType::Utf8));
+                    }
+                    widen_scalar_stat(value, target_dt).ok_or_else(|| {
+                        IoError::data_corruption("Invalid Iceberg UUID length").into()
+                    })
+                })
+                .collect::<exn::Result<Vec<_>, IoError>>()?;
+            Vector::from_scalars(target_dt, &texts).map_err(IoError::from_vector)
+        }
         (
             FlatVector::Utf8 {
                 views,
@@ -446,6 +463,7 @@ pub(super) fn widen_scalar_stat(sv: ScalarValue, target_dt: &DataType) -> Option
         (v @ ScalarValue::Decimal128(..), dt @ DataType::Decimal(..)) => v.cast_to(dt).ok(),
         (ScalarValue::Int32(v), DataType::Int64) => Some(ScalarValue::Int64(i64::from(v))),
         (ScalarValue::Float32(v), DataType::Float64) => Some(ScalarValue::Float64(f64::from(v))),
+        (ScalarValue::Binary(id), DataType::Utf8) => StoredType::Uuid.decode(&id),
         _ => None,
     }
 }

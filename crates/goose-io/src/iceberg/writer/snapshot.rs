@@ -35,6 +35,7 @@ use crate::iceberg::manifest::ManifestEntry;
 use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::PartitionFieldSummary;
 use crate::iceberg::manifest::encode_iceberg_bound;
+use crate::iceberg::manifest::identity_stored_type;
 use crate::iceberg::manifest::normalize_partition_value;
 use crate::iceberg::manifest::write_manifest_file_to_bytes;
 use crate::iceberg::manifest::write_manifest_list_to_bytes;
@@ -43,6 +44,7 @@ use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
+use crate::iceberg::stored_type::transform_stored_value;
 
 /// A data file stored at its final location, ready to enter the snapshot's manifest.
 pub(super) struct PreparedStagedEntry<'a> {
@@ -258,12 +260,10 @@ pub(crate) fn validate_staged_partition_map(
                 stats.upper_bounds.get(&source_field.id),
                 crate::iceberg::metadata::iceberg_type_to_ir(&source_field.field_type),
             ) {
+                let stored = source_field.stored_type();
                 if lo == hi {
-                    if let Some(singleton) =
-                        crate::iceberg::manifest::decode_iceberg_bound(lo, &src_dt)
-                    {
-                        let computed =
-                            crate::iceberg::partition::transform_value(transform, singleton)?;
+                    if let Some(singleton) = source_field.decode_bound(lo, &src_dt) {
+                        let computed = transform_stored_value(stored, transform, singleton)?;
                         let expected = crate::iceberg::manifest::normalize_partition_value(
                             &computed, &target,
                         )?;
@@ -276,12 +276,12 @@ pub(crate) fn validate_staged_partition_map(
                     }
                 } else if !matches!(transform, goose_ir::PartitionTransform::Bucket(_))
                     && let (Some(lo_val), Some(hi_val)) = (
-                        crate::iceberg::manifest::decode_iceberg_bound(lo, &src_dt),
-                        crate::iceberg::manifest::decode_iceberg_bound(hi, &src_dt),
+                        source_field.decode_bound(lo, &src_dt),
+                        source_field.decode_bound(hi, &src_dt),
                     )
                 {
-                    let raw_lo = crate::iceberg::partition::transform_value(transform, lo_val)?;
-                    let raw_hi = crate::iceberg::partition::transform_value(transform, hi_val)?;
+                    let raw_lo = transform_stored_value(stored, transform, lo_val)?;
+                    let raw_hi = transform_stored_value(stored, transform, hi_val)?;
                     let t_lo =
                         crate::iceberg::manifest::normalize_partition_value(&raw_lo, &target)?;
                     let t_hi =
@@ -486,7 +486,7 @@ pub fn compute_partition_summaries(
     };
     let mut summaries = Vec::with_capacity(ps.fields.len());
     for pf in &ps.fields {
-        let Some((_, _, target)) = pf.resolve(&schema.fields) else {
+        let Some((source, transform, target)) = pf.resolve(&schema.fields) else {
             // An unknown result type cannot supply trustworthy bounds.
             return Ok(None);
         };
@@ -515,11 +515,16 @@ pub fn compute_partition_summaries(
                 max_v = Some(value);
             }
         }
+        let stored = identity_stored_type(source, transform);
+        let encode = |value: &ScalarValue| match stored {
+            Some(stored) => stored.encode(value),
+            None => encode_iceberg_bound(value),
+        };
         summaries.push(PartitionFieldSummary {
             contains_null,
             contains_nan: Some(contains_nan),
-            lower_bound: min_v.as_deref().and_then(encode_iceberg_bound),
-            upper_bound: max_v.as_deref().and_then(encode_iceberg_bound),
+            lower_bound: min_v.as_deref().and_then(encode),
+            upper_bound: max_v.as_deref().and_then(encode),
         });
     }
     Ok(Some(summaries))

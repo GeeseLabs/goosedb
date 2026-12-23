@@ -36,6 +36,7 @@ use crate::iceberg::metadata::iceberg_type_to_ir;
 use crate::iceberg::metadata::ir_type_to_iceberg;
 use crate::iceberg::metadata::is_iceberg_table_dir;
 use crate::iceberg::metadata::reject_nested_fields;
+use crate::iceberg::stored_type::StoredType;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
@@ -119,7 +120,8 @@ fn matches_logical_type(field: &IcebergField, options: &SinkOptions) -> bool {
     };
     match options.iceberg_temporal_columns.get(&field.name) {
         Some(declared) => declared.as_str() == ty,
-        None => ty != "time",
+        // An undeclared overwrite may hold values that these narrower types cannot store.
+        None => ty != "time" && field.stored_type().is_none(),
     }
 }
 
@@ -261,6 +263,25 @@ pub fn evolve_overwrite_partition_spec(
     Ok(ps)
 }
 
+/// Nanosecond timestamps exist from format version 3.
+pub(super) fn validate_type_versions(
+    schema: &IcebergSchema,
+    format_version: u8,
+) -> exn::Result<(), IoError> {
+    if format_version < 3
+        && let Some(field) = schema
+            .fields
+            .iter()
+            .find(|f| matches!(f.stored_type(), Some(StoredType::TimestampNanos { .. })))
+    {
+        exn::bail!(IoError::invalid_sql(format!(
+            "Iceberg column '{}' of type {} requires format version 3",
+            field.name, field.field_type
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn ir_schema_to_iceberg(
     schema: &Schema,
     schema_id: i32,
@@ -279,9 +300,10 @@ pub(super) fn ir_schema_to_iceberg(
                     if let Some(ty) = options.iceberg_temporal_columns.get(&f.name) {
                         let expected = match ty {
                             IcebergTemporalType::Time => DataType::Int64,
-                            IcebergTemporalType::Timestamp | IcebergTemporalType::Timestamptz => {
-                                DataType::TimestampMicros
-                            }
+                            IcebergTemporalType::Timestamp
+                            | IcebergTemporalType::Timestamptz
+                            | IcebergTemporalType::TimestampNs
+                            | IcebergTemporalType::TimestamptzNs => DataType::TimestampMicros,
                         };
                         if f.data_type != expected {
                             exn::bail!(IoError::invalid_sql(format!(
@@ -375,6 +397,14 @@ pub fn build_partition_spec(
             && matches!(transform, PartitionTransform::Truncate(_))
         {
             exn::bail!(IoError::invalid_sql("Cannot truncate Iceberg TIME"));
+        }
+        if let Some(stored) = source.stored_type()
+            && !source.supports_transform(transform)
+        {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Cannot truncate Iceberg {}",
+                stored.name()
+            )));
         }
         let transform_str = transform.to_string();
         if fields

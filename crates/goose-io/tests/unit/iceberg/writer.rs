@@ -967,9 +967,7 @@ fn commit_staged_clock<T: parquet::data_type::DataType>(
     let table = root.path().join("clocks");
     let dt = match ty {
         None | Some(IcebergTemporalType::Time) => DataType::Int64,
-        Some(IcebergTemporalType::Timestamp | IcebergTemporalType::Timestamptz) => {
-            DataType::TimestampMicros
-        }
+        Some(_) => DataType::TimestampMicros,
     };
     let schema = Schema::new(vec![Field::new("clock", dt, true)]);
     let mut options = SinkOptions::default();

@@ -71,6 +71,7 @@ use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::find_latest_metadata_location_in_store;
 use crate::iceberg::metadata::path_to_file_uri;
+use crate::iceberg::metadata::reject_nanosecond_fields;
 use crate::iceberg::metadata::reject_nested_fields;
 use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::resolve_iceberg_path_with_location;
@@ -1007,6 +1008,7 @@ fn validate_output_spec(metadata: &IcebergTableMetadata, id: i32) -> exn::Result
     validate_maintenance_version(metadata)?;
     let schema = metadata.current_schema()?;
     reject_nested_fields(&schema.fields)?;
+    reject_nanosecond_fields(&schema.fields)?;
     partition_spec(metadata, id)?.validate_for_write(schema)
 }
 

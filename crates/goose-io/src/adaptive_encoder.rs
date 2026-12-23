@@ -30,14 +30,20 @@ use goose_ir::DataType;
 use goose_ir::Schema;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
+use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::basic::Compression;
 use parquet::basic::Encoding;
 use parquet::basic::GzipLevel;
+use parquet::basic::LogicalType;
+use parquet::basic::Type as PhysicalType;
 use parquet::basic::ZstdLevel;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
+use parquet::schema::types::SchemaDescriptor;
+use parquet::schema::types::Type;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -46,6 +52,7 @@ use crate::error::IoError;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::stored_type::StoredType;
 use crate::local_io::AdmittedFile;
 use crate::parquet_writer::to_arrow_schema_with_field_ids;
 
@@ -566,11 +573,54 @@ impl ActiveAdaptiveArrowWriter {
     }
 }
 
+/// The Parquet schema of `arrow` with the UUID annotation on `uuid` columns, or `None` when
+/// there are none.
+fn annotate_uuids(
+    arrow: &ArrowSchema,
+    columns: &[IcebergField],
+) -> exn::Result<Option<SchemaDescriptor>, IoError> {
+    let is_uuid = |column: &IcebergField| column.stored_type() == Some(StoredType::Uuid);
+    if !columns.iter().any(is_uuid) {
+        return Ok(None);
+    }
+    let invalid = |e| IoError::internal(format!("Invalid Parquet UUID schema: {e}"));
+    let converted = ArrowSchemaConverter::new()
+        .convert(arrow)
+        .map_err(invalid)?;
+    let root = converted.root_schema();
+    let fields = root
+        .get_fields()
+        .iter()
+        .zip(columns)
+        .map(|(field, column)| {
+            if !is_uuid(column) {
+                return Ok(Arc::clone(field));
+            }
+            let info = field.get_basic_info();
+            Type::primitive_type_builder(field.name(), PhysicalType::FIXED_LEN_BYTE_ARRAY)
+                .with_length(16)
+                .with_repetition(info.repetition())
+                .with_logical_type(Some(LogicalType::Uuid))
+                .with_id(info.has_id().then(|| info.id()))
+                .build()
+                .map(Arc::new)
+        })
+        .collect::<parquet::errors::Result<Vec<_>>>()
+        .map_err(invalid)?;
+    let root = Type::group_type_builder(root.name())
+        .with_fields(fields)
+        .build()
+        .map_err(invalid)?;
+    Ok(Some(SchemaDescriptor::new(Arc::new(root))))
+}
+
 /// Streaming Parquet writer with deterministic schema and profile-based layout.
 pub struct AdaptiveParquetWriter {
     target: AdaptiveTarget,
     schema: Schema,
     arrow_schema: Arc<ArrowSchema>,
+    /// Set when a column needs an annotation that the Arrow schema cannot express.
+    parquet_schema: Option<SchemaDescriptor>,
     config: AdaptiveEncoderConfig,
     start_instant: Instant,
     buffered_batches: Vec<RowVector>,
@@ -596,16 +646,47 @@ impl AdaptiveParquetWriter {
                 "Iceberg and Parquet schema widths differ"
             ));
         }
-        if !columns
-            .iter()
-            .any(|c| matches!(c.primitive_type(), Some("time" | "timestamptz")))
-        {
+        if !columns.iter().any(|c| {
+            c.stored_type().is_some() || matches!(c.primitive_type(), Some("time" | "timestamptz"))
+        }) {
             return Ok(());
+        }
+        for column in columns {
+            // Length-prefixed encodings do not apply to fixed-width storage.
+            if matches!(
+                column.stored_type(),
+                Some(StoredType::Uuid | StoredType::Fixed(_))
+            ) && let Some(decision) = self.plan.columns.iter().find(|c| c.column == column.name)
+                && decision.fallback_encoding == Encoding::DELTA_LENGTH_BYTE_ARRAY.to_string()
+            {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Parquet encoding '{}' is unsupported for Iceberg column '{}' ({})",
+                    decision.fallback_encoding, column.name, column.field_type
+                )));
+            }
         }
         let schema = Arc::make_mut(&mut self.arrow_schema);
         let mut fields = schema.fields.to_vec();
         for (field, column) in fields.iter_mut().zip(columns) {
             let ty = match (column.primitive_type(), field.data_type()) {
+                (Some(name), ty) if let Some(stored) = StoredType::parse(name) => {
+                    match (stored, ty) {
+                        (StoredType::Uuid, ArrowDataType::Utf8) => {
+                            ArrowDataType::FixedSizeBinary(16)
+                        }
+                        (StoredType::Fixed(width), ArrowDataType::Binary) => {
+                            ArrowDataType::FixedSizeBinary(width as i32)
+                        }
+                        (
+                            StoredType::TimestampNanos { utc },
+                            ArrowDataType::Timestamp(TimeUnit::Microsecond, _),
+                        ) => ArrowDataType::Timestamp(
+                            TimeUnit::Nanosecond,
+                            utc.then(|| "UTC".into()),
+                        ),
+                        _ => exn::bail!(IoError::internal("Incompatible Iceberg column type")),
+                    }
+                }
                 (Some("time"), ArrowDataType::Int64) => {
                     ArrowDataType::Time64(TimeUnit::Microsecond)
                 }
@@ -620,6 +701,7 @@ impl AdaptiveParquetWriter {
             *field = Arc::new(field.as_ref().clone().with_data_type(ty));
         }
         schema.fields = fields.into();
+        self.parquet_schema = annotate_uuids(&self.arrow_schema, columns)?;
         Ok(())
     }
 
@@ -732,6 +814,7 @@ impl AdaptiveParquetWriter {
             target,
             schema: schema.clone(),
             arrow_schema,
+            parquet_schema: None,
             config,
             start_instant: Instant::now(),
             buffered_batches: Vec::new(),
@@ -943,12 +1026,16 @@ impl AdaptiveParquetWriter {
         &mut self,
         props: WriterProperties,
     ) -> exn::Result<ActiveAdaptiveArrowWriter, IoError> {
+        let mut options = ArrowWriterOptions::new().with_properties(props);
+        if let Some(schema) = &self.parquet_schema {
+            options = options.with_parquet_schema(schema.clone());
+        }
         Ok(match &mut self.target {
             AdaptiveTarget::Remote(upload) => ActiveAdaptiveArrowWriter::Remote(
-                ArrowWriter::try_new(
+                ArrowWriter::try_new_with_options(
                     upload.take().expect("initialize once"),
                     self.arrow_schema.clone(),
-                    Some(props),
+                    options,
                 )
                 .map_err(crate::parquet_writer::write_error)?,
             ),
@@ -965,22 +1052,29 @@ impl AdaptiveParquetWriter {
                 }
                 let file = AdmittedFile::create_with(&*path, *exclusive_create)
                     .map_err(|e| crate::local_access_error(path, e))?;
-                let w = ArrowWriter::try_new(file, Arc::clone(&self.arrow_schema), Some(props))
-                    .map_err(|e| {
-                        crate::parquet_writer::storage_error(&e).unwrap_or_else(|| {
-                            IoError::internal(format!("ArrowWriter init error: {e}"))
-                        })
-                    })?;
+                let w = ArrowWriter::try_new_with_options(
+                    file,
+                    Arc::clone(&self.arrow_schema),
+                    options,
+                )
+                .map_err(|e| {
+                    crate::parquet_writer::storage_error(&e).unwrap_or_else(|| {
+                        IoError::internal(format!("ArrowWriter init error: {e}"))
+                    })
+                })?;
                 ActiveAdaptiveArrowWriter::File(w)
             }
             AdaptiveTarget::Memory => {
-                let w =
-                    ArrowWriter::try_new(Vec::new(), Arc::clone(&self.arrow_schema), Some(props))
-                        .map_err(|e| {
-                        crate::parquet_writer::storage_error(&e).unwrap_or_else(|| {
-                            IoError::internal(format!("ArrowWriter init error: {e}"))
-                        })
-                    })?;
+                let w = ArrowWriter::try_new_with_options(
+                    Vec::new(),
+                    Arc::clone(&self.arrow_schema),
+                    options,
+                )
+                .map_err(|e| {
+                    crate::parquet_writer::storage_error(&e).unwrap_or_else(|| {
+                        IoError::internal(format!("ArrowWriter init error: {e}"))
+                    })
+                })?;
                 ActiveAdaptiveArrowWriter::Memory(w)
             }
         })
