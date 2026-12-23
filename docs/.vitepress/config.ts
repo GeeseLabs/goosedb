@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { defineConfig, type SiteConfig } from 'vitepress'
+import { writeBlogOgImages } from './og'
 import { writeRssFeed } from './rss'
 import { navEn, sidebarEn } from './sidebar/en'
 import { navZh, sidebarZh } from './sidebar/zh'
@@ -57,12 +58,6 @@ export default defineConfig({
     ['link', { rel: 'alternate', type: 'application/rss+xml', title: 'GooseDB Blog', href: '/feed.xml' }],
     ['link', { rel: 'alternate', type: 'application/rss+xml', title: 'GooseDB 博客', href: '/zh/feed.xml' }],
     ['meta', { property: 'og:site_name', content: 'GooseDB' }],
-    ['meta', { property: 'og:image', content: `${SITE}/og-image-1200x630.png?v=2` }],
-    ['meta', { property: 'og:image:width', content: '1200' }],
-    ['meta', { property: 'og:image:height', content: '630' }],
-    ['meta', { property: 'og:image:alt', content: 'GooseDB — Fast SQL for open data' }],
-    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
-    ['meta', { name: 'twitter:image', content: `${SITE}/og-image-1200x630.png?v=2` }],
   ],
   markdown: {
     theme: { light: 'github-light', dark: 'github-dark' },
@@ -161,6 +156,7 @@ export default defineConfig({
   async buildEnd(config) {
     writeBlogMarkdownMirrors(config)
     writeLlmsTxt(config, DESCRIPTION_EN)
+    await writeBlogOgImages(config)
     await writeRssFeed(config, SITE, 'blog/2*/**/*.md', 'feed.xml', 'en-US')
     await writeRssFeed(config, SITE, 'zh/blog/2*/**/*.md', 'zh/feed.xml', 'zh-CN')
   },
