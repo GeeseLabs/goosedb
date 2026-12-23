@@ -1056,6 +1056,7 @@ fn try_build_existence_int_bitset(
             right_col_map: None,
             index: Some(index),
             composite_bloom: None,
+            range: None,
             probe_programs: Default::default(),
             probe_pool: memory_pool.clone(),
             residual: PreparedFilter::new(memory_pool.as_ref()),
@@ -1114,6 +1115,7 @@ fn try_build_existence_int_bitset(
             null_matches,
         )),
         composite_bloom: None,
+        range: None,
         probe_programs: Default::default(),
         probe_pool: memory_pool.clone(),
         residual: PreparedFilter::new(memory_pool.as_ref()),
@@ -1426,7 +1428,9 @@ impl HashJoinTable {
         // - Keep small narrow varlen builds (<= 3 cols, <= 65,536 rows) columnar so build-side
         //   dictionary encoding and direct columnar gather stay active without row pack/unpack.
         const NARROW_VARLEN_COLUMNAR_MAX_ROWS: usize = 65_536;
-        let use_tuple_store = n > TUPLE_STORE_MIN_ROWS
+        // Keyless probes can search the original bound columns by row ID.
+        let use_tuple_store = !build_key_exprs.is_empty()
+            && n > TUPLE_STORE_MIN_ROWS
             && ((kept_orig.len() >= 4
                 && !(preserves_dict_utf8 && !has_plain_varlen_kept && kept_orig.len() <= 6))
                 || (kept_orig.len() >= 2
@@ -1953,6 +1957,7 @@ impl HashJoinTable {
                 right_col_map,
                 index: None,
                 composite_bloom: None,
+                range: None,
                 probe_programs: Default::default(),
                 probe_pool: memory_pool.clone(),
                 residual: PreparedFilter::new(memory_pool.as_ref()),
@@ -2075,6 +2080,7 @@ impl HashJoinTable {
             build_batch,
             tuple_store: tuple_store_opt,
             right_col_map,
+            range: None,
             probe_programs: Default::default(),
             probe_pool: memory_pool.clone(),
             residual: PreparedFilter::new(memory_pool.as_ref()),

@@ -704,6 +704,7 @@ pub(super) fn apply_steps_and_feed_with_fanout(
                     batch_size: *batch_size,
                 };
                 if let Some(fanout) = cross_fanout
+                    && table.range.is_none()
                     && (table.join_type == JoinType::Cross
                         || (table.join_type == JoinType::Inner && probe_keys.is_empty()))
                     && fanout.try_probe_cross(table, &batch, &spec, &steps[idx + 1..])?
@@ -711,11 +712,11 @@ pub(super) fn apply_steps_and_feed_with_fanout(
                     return Ok(());
                 }
                 let tail = &steps[idx + 1..];
-                return table.probe_with_scratch_until(
+                table.probe_with_scratch_until(
                     &batch,
                     &spec,
                     &mut cur_slice[0],
-                    || pipeline_limit_exhausted(tail),
+                    || pipeline_limit_exhausted(tail) || ctx.check_cancelled().is_err(),
                     |chunk| {
                         ctx.check_cancelled()?;
                         let out_bytes = track_flow_bytes.then(|| {
@@ -734,7 +735,8 @@ pub(super) fn apply_steps_and_feed_with_fanout(
                             cross_fanout,
                         )
                     },
-                );
+                )?;
+                return ctx.check_cancelled();
             }
             StreamStep::NotIn(join) => {
                 let mut visit = |input| {

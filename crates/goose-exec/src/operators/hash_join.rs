@@ -18,6 +18,7 @@ pub mod filter;
 pub mod lookup;
 pub(crate) mod lookup_pack;
 pub mod probe;
+mod range_join;
 pub mod spill;
 pub(crate) mod tuple_store;
 
@@ -215,6 +216,7 @@ pub struct HashJoinTable {
     residual: crate::operators::exchange::PreparedFilter,
     pub right_col_map: Option<Vec<usize>>,
     pub index: Option<Lookup>,
+    pub(crate) range: Option<range_join::RangeIndex>,
     pub(super) composite_bloom: Option<filter::CompositeBloomFilter>,
     pub rf_reservation: Mutex<MemoryReservation>,
     pub(super) rf_pool: Option<Arc<MemoryPool>>,

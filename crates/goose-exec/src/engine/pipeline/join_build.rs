@@ -399,6 +399,9 @@ pub fn build_one_join(
         Err(err) => return Err(err),
     };
     ht.set_probe_pool(ctx.memory_pool.as_ref());
+    if let Some(range) = node.range_spec() {
+        ht.build_range(range, &|| ctx.check_cancelled())?;
+    }
     let filters = {
         let _flow_op = crate::flow::enter_op(&join_metrics);
         collect_join_advisory_filters(&ht, right, on.len() > 1, spec, scan_proj_schema, ctx)
@@ -502,6 +505,11 @@ pub(super) fn full_join_step(
         unreachable!()
     };
     let left_schema = left.schema();
+    let operator = if table.range.is_some() {
+        "RangeJoinExec"
+    } else {
+        "HashJoinExec"
+    };
     StreamStep::HashJoinProbe {
         table,
         probe_keys,
@@ -512,8 +520,8 @@ pub(super) fn full_join_step(
         batch_size: ctx.config.batch_size,
         early_stop: false,
         name: match filtered {
-            Some(applied) => format!("HashJoinExec ({join_type}, build scan filtered={applied})"),
-            None => format!("HashJoinExec ({join_type})"),
+            Some(applied) => format!("{operator} ({join_type}, build scan filtered={applied})"),
+            None => format!("{operator} ({join_type})"),
         },
         right_profile,
     }

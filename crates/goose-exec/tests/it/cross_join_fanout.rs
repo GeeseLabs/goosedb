@@ -51,6 +51,9 @@ fn rows(config: &ExecutionConfig, sql: &str) -> Vec<String> {
 fn cross_join_fanout_matches_single_driver() {
     let t = "WITH t AS (SELECT value AS i FROM generate_series(2, 40) g(value))";
     let queries = [
+        // Force a Cartesian product large enough to tile even when all eligible
+        // inequalities in the other queries use an index.
+        "SELECT SUM(a.i % b.j) FROM generate_series(1,512) a(i) CROSS JOIN generate_series(1,512) b(j)".to_owned(),
         // Cascading cross joins with residuals, the shape of #683 at a smaller scale.
         format!(
             "{t}, t4 AS (

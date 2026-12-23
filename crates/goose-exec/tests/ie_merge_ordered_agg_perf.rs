@@ -540,8 +540,8 @@ fn ie_join_two_inequalities_all_types_nulls_floats_and_join_types() {
         let (out, prof) =
             execute_physical_plan(&plan, &ExecutionContext::local(&cfg, &catalog)).unwrap();
         assert!(
-            profile_has_operator(&prof.root, "IEJoinExec"),
-            "expected IEJoinExec for BETWEEN {join_type}, got {:?}",
+            profile_has_operator(&prof.root, "RangeJoinExec"),
+            "expected RangeJoinExec for BETWEEN {join_type}, got {:?}",
             profile_op_name(&prof.root)
         );
         let expected = ref_join(&left_rows, &right_rows, &right_types, join_type, |l, r| {
@@ -600,7 +600,7 @@ fn ie_join_two_inequalities_all_types_nulls_floats_and_join_types() {
         };
         let (out, prof) =
             execute_physical_plan(&plan, &ExecutionContext::local(&cfg, &catalog)).unwrap();
-        assert!(profile_has_operator(&prof.root, "IEJoinExec"));
+        assert!(profile_has_operator(&prof.root, "RangeJoinExec"));
         let expected = ref_join(&left_rows, &right_rows, &right_types, join_type, |l, r| {
             l[4].sql_partial_cmp(&r[4]).is_some_and(|o| o.is_lt())
                 && l[5].sql_partial_cmp(&r[5]).is_some_and(|o| o.is_gt())
@@ -3282,7 +3282,7 @@ fn bench_d2b_release_suite() {
     let cfg = ExecutionConfig::default().with_num_drivers(4);
 
     // -------------------------------------------------------------------------
-    // 1. 100K x 100K Interval-Overlap IEJoin (`a.ts BETWEEN b.start AND b.end`)
+    // 1. 100K x 100K Interval-Overlap RangeJoin (`a.ts BETWEEN b.start AND b.end`)
     // -------------------------------------------------------------------------
     let n_ie = 100_000usize;
     let chunk = 4096usize;
@@ -3390,7 +3390,7 @@ fn bench_d2b_release_suite() {
         execute_physical_plan(&ie_plan, &ExecutionContext::local(&cfg, &ie_cat)).unwrap();
     let ie_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let ie_matches: usize = ie_out.iter().map(RowVector::active_rows).sum();
-    assert!(profile_has_operator(&ie_prof.root, "IEJoinExec"));
+    assert!(profile_has_operator(&ie_prof.root, "RangeJoinExec"));
 
     // Baseline nested-loop on 2,000 x 100,000 (scaled x50 to 100K x 100K to keep bench fast).
     let sample_l = 2_000usize;
@@ -3406,7 +3406,7 @@ fn bench_d2b_release_suite() {
     let nl_scaled_ms = t0b.elapsed().as_secs_f64() * 1000.0 * (n_ie as f64 / sample_l as f64);
     assert!(nl_hits > 0 && ie_matches > 0);
     eprintln!(
-        "[D2B-BENCH] 1. 100K x 100K Interval-Overlap IEJoin ({ie_matches} matches): ie_join={ie_ms:.2} ms vs nested_loop_est={nl_scaled_ms:.2} ms ({:.1}x)",
+        "[D2B-BENCH] 1. 100K x 100K Interval-Overlap RangeJoin ({ie_matches} matches): range_join={ie_ms:.2} ms vs nested_loop_est={nl_scaled_ms:.2} ms ({:.1}x)",
         nl_scaled_ms / ie_ms
     );
 
