@@ -123,9 +123,11 @@ fn job_commands_require_url_safe_ids() {
 
 #[test]
 fn clap_command_tree_exposes_the_supported_subcommands() {
-    assert!(api::cli::parse_cli_from(["goose", "mcp"]).is_err());
+    assert!(api::cli::parse_cli_from(["goose", "mcp"]).is_ok());
     for args in [
-        &["goose", "serve", "--provisioner", "manual"][..],
+        &["goose", "mcp", "--read-only", "--allow-writes"][..],
+        &["goose", "mcp", "--max-rows", "1001"],
+        &["goose", "serve", "--provisioner", "manual"],
         &[
             "goose",
             "serve",
@@ -150,6 +152,7 @@ fn clap_command_tree_exposes_the_supported_subcommands() {
     assert_eq!(
         names,
         vec![
+            "mcp",
             "inspect",
             "copy",
             "sql",

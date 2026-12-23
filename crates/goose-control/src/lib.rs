@@ -42,6 +42,7 @@ pub use goose_sql::prepare_remote_sql;
 pub use goose_sql::split_sql_prefix;
 pub use goose_sql::split_sql_statement_ranges;
 pub use goose_sql::split_sql_statements;
+pub use goose_sql::validate_read_only_sql;
 pub use goose_sql::validate_sql_syntax;
 pub use jobs::AuthState;
 pub use jobs::BearerToken;

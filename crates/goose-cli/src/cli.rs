@@ -126,6 +126,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "flock",
     "workspace",
     "inspect",
+    "mcp",
 ];
 
 /// Parses SQL shorthand and opens a positional Goose catalog.
@@ -239,7 +240,7 @@ where
         .and_then(|arg| arg.to_str())
     {
         let command_len = match subcommand {
-            "sql" | "serve" | "ui" | "perf" | "inspect" | "copy" => 1,
+            "sql" | "serve" | "ui" | "perf" | "inspect" | "copy" | "mcp" => 1,
             "worker"
                 if raw
                     .get(index + 1)
@@ -439,6 +440,8 @@ fn is_catalog_shorthand(arg: &str) -> bool {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Serve GooseDB tools over Model Context Protocol stdio
+    Mcp(crate::mcp::Options),
     /// Inspect a local file, directory or workspace relation
     Inspect(crate::inspect::Inspect),
     /// Copy a local file or stdin into a local or remote table

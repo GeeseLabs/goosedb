@@ -75,6 +75,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### CLI, Profiling, Security & Web Console
 
 - Servers can watch remote Goosefiles and save S3 edits conditionally. Concurrent edits return HTTP 409. Remote workspaces reject local paths and includes.
+- `goose mcp` serves catalog discovery, query plans and bounded SQL results over stdio for local workspaces and remote coordinators. Writes require `--allow-writes`.
 
 - **CLI & agent-native job loop**: Added layered TOML config (`goose config show`, `--connection`), offline `Goosefile` tooling (`goose workspace init/check/plan/diff/schema`), detached job workflows (`goose sql --detach --format json`, `goose job list/status/wait/preview/result/cancel`, `goose sql --input ALIAS=JOB_ID`), unified `bsize` byte-size parsing, live stderr scan progress and CPU utilization history, and unified local/remote REPL prompts.
 - **Profiling**: Added `goose profile` local capture and `goose sql --profile --export FILE` self-contained offline HTML/SVG timelines (with `--no-sql` redaction), unified `EXPLAIN ANALYZE` operator trees, and distributed critical-path / driver-spread / stage-wait analysis.

@@ -21,6 +21,7 @@ mod goose_database_cli;
 mod idle_exit_cli;
 mod job_workflow;
 mod jsonl_streaming_cli;
+mod mcp;
 mod repl_cli;
 mod workbench;
 mod worker_ops_cli;

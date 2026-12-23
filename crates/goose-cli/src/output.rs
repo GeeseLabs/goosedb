@@ -1543,10 +1543,11 @@ pub(crate) fn truncate_agent_value(value: serde_json::Value) -> (serde_json::Val
 }
 
 pub(crate) fn bound_agent_rows(
-    rows: Vec<Vec<serde_json::Value>>,
+    rows: impl IntoIterator<Item = Vec<serde_json::Value>>,
     max_bytes: usize,
 ) -> (Vec<Vec<serde_json::Value>>, bool) {
-    let mut bounded = Vec::with_capacity(rows.len());
+    let rows = rows.into_iter();
+    let mut bounded = Vec::with_capacity(rows.size_hint().0);
     let mut truncated = false;
     let mut used_bytes = 0usize;
     for row in rows {
