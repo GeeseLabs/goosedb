@@ -63,7 +63,7 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
         table_name: "wide".into(),
         schema: schema.clone(),
         kind_tag: goose_vector::STAGE_SOURCE_KIND_IO,
-        payload: source.encode_stage_source(&[]).unwrap().unwrap(),
+        payload: source.encode_stage_source(&[]).unwrap().unwrap().into(),
         credentials: vec![],
     };
     let plan = PhysicalPlan::Scan {
@@ -134,7 +134,7 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
                 stage_id: 1,
                 worker_id,
                 num_workers: addrs.len(),
-                plan: plan.clone(),
+                plan: Arc::new(plan.clone()),
                 stage_scans: vec![scan.clone()],
                 outgoing: None,
                 incoming_shuffle: None,

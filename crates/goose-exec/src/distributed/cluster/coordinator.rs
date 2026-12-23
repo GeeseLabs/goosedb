@@ -2521,6 +2521,9 @@ impl Coordinator {
             Some(scans) => scans,
             None => encode_stage_scans_for_plan(stage_plan, env.stages.catalog)?,
         };
+        // Every worker's request, and each request retained for replay, shares one plan and one
+        // set of scan payloads.
+        let shared_plan = Arc::new(stage_plan.clone());
         let _progress_stage = goose_vector::ScanByteBudget::current().enter_stage();
         let stage_id = input_plan
             .reserved_stage
@@ -2783,7 +2786,7 @@ impl Coordinator {
                 stage_id: if pinned.is_some() { stage_id | super::PREPARED_STAGE } else { stage_id },
                 worker_id: wid,
                 num_workers: active_workers,
-                plan: stage_plan.clone(),
+                plan: Arc::clone(&shared_plan),
                 stage_scans: stage_scans.clone(),
                 $($name: $value),+,
                 incoming_shuffle,

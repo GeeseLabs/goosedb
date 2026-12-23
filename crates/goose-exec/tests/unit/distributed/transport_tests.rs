@@ -267,10 +267,10 @@ fn stage_rpc_stops_waiting_for_a_silent_worker_at_the_query_deadline() {
         stage_id: 1,
         worker_id: 0,
         num_workers: 1,
-        plan: goose_exec::PhysicalPlan::EmptyRelation {
+        plan: Arc::new(goose_exec::PhysicalPlan::EmptyRelation {
             produce_one_row: false,
             schema: goose_ir::Schema::empty(),
-        },
+        }),
         stage_scans: vec![],
         outgoing: None,
         incoming_shuffle: None,
@@ -687,7 +687,7 @@ fn reused_socket_closed_for_writing_retries_on_a_fresh_connection() {
     let (prefix, body) = ping.payload_parts();
     let deadline = Instant::now() + FRAME_TIMEOUT;
     let (_fresh, reused) = pool
-        .send_request(&addr, &scope, &prefix, body, deadline)
+        .send_request(&addr, &scope, &prefix, &body, deadline)
         .unwrap();
     assert!(!reused);
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
@@ -965,7 +965,7 @@ fn stage_pool_prevents_shuffle_deadlock_above_rpc_pool_size() {
                         stage_id: 1,
                         worker_id: 0,
                         num_workers: 1,
-                        plan,
+                        plan: plan.into(),
                         stage_scans: Vec::new(),
                         outgoing: None,
                         incoming_shuffle: None,
@@ -1496,7 +1496,7 @@ fn a_spent_attempt_deadline_fails_at_once_without_connecting() {
             &addr,
             &ConnectionScope::default(),
             &prefix,
-            body,
+            &body,
             Instant::now(),
         )
         .err()
@@ -1541,7 +1541,7 @@ fn connecting_and_authenticating_stay_within_the_attempt_deadline() {
                 &addr,
                 &ConnectionScope::current(None),
                 &prefix,
-                body,
+                &body,
                 Instant::now() + Duration::from_millis(200),
             )
             .err()
@@ -1766,7 +1766,7 @@ fn a_transfer_waiting_for_admission_holds_no_connection() {
                 &addr,
                 &ConnectionScope::default(),
                 &prefix,
-                body,
+                &body,
                 Instant::now() + Duration::from_millis(200),
             )
             .err()
@@ -1785,7 +1785,7 @@ fn a_transfer_waiting_for_admission_holds_no_connection() {
             &addr,
             &ConnectionScope::default(),
             &prefix,
-            body,
+            &body,
             Instant::now() + TEST_STEP,
         )
         .unwrap();

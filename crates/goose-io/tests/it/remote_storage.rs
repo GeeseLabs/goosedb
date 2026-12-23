@@ -1181,3 +1181,91 @@ async fn staged_put_replays_identical_bytes_after_slow_down() {
     assert_eq!(out.rows_written, 1);
     server.await.unwrap();
 }
+
+/// A worker reads the footer named by a `.goose` stage descriptor in one request, and later
+/// stages over the same file reuse the decoded footer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn goose_stage_workers_read_each_footer_once() {
+    use std::sync::atomic::Ordering;
+
+    use goose_io::GooseFileWriter;
+    use goose_io::GooseTableSource;
+    use goose_io::GooseWriteOptions;
+    use goose_vector::TableSource;
+
+    let dir = TestDir::new("goose_stage_footer");
+    let path = dir.path().join("rows.goose");
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let mut writer = GooseFileWriter::create(
+        &path,
+        &schema,
+        GooseWriteOptions {
+            stripe_rows: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ids: Vec<_> = (0..2_000).map(ScalarValue::Int64).collect();
+    writer
+        .write_batch(
+            &RowVector::new(
+                Arc::new(schema.clone()),
+                vec![Vector::from_scalars(&DataType::Int64, &ids).unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    writer.finish().unwrap();
+    let state = Arc::new(MockS3Server::new(HashMap::from([(
+        "rows.goose".into(),
+        std::fs::read(&path).unwrap(),
+    )])));
+    let (addr, shutdown, handle) = mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+    tokio::task::spawn_blocking(move || {
+        let credentials = s3_creds(addr);
+        let source = GooseTableSource::open_location(
+            "t",
+            &format!("s3://{BUCKET}/rows.goose"),
+            credentials.clone(),
+        )
+        .unwrap();
+        let payload = source.encode_stage_source(&[]).unwrap().unwrap();
+        assert!(payload.len() < 4 << 10, "{}", payload.len());
+        let requests = || {
+            (
+                state.get_requests.load(Ordering::Relaxed),
+                state.head_requests.load(Ordering::Relaxed),
+            )
+        };
+        let open = || {
+            goose_io::stage_scan::decode_stage_source(
+                "t",
+                &schema,
+                &payload,
+                credentials.to_wire_entries(),
+            )
+            .unwrap()
+        };
+        let before = requests();
+        let worker = open();
+        let opened = requests();
+        assert!(opened.0 - before.0 <= 1 && opened.1 == before.1);
+        assert_eq!(worker.row_count_upper_bound(), Some(2_000));
+        assert_eq!(
+            worker.plan_morsels(None, &[], 1_024).unwrap().0.len(),
+            2_000
+        );
+        open();
+        assert_eq!(requests(), opened);
+
+        let filter = [goose_ir::col("id").eq(goose_ir::lit(1_234_i64))];
+        let (morsels, _) = worker.plan_morsels(None, &filter, 1_024).unwrap();
+        assert_eq!(morsels.len(), 1);
+        let rows = worker.read_morsel(&morsels[0], 1_024).unwrap();
+        assert_eq!(rows[0].get_row(0), [ScalarValue::Int64(1_234)]);
+    })
+    .await
+    .unwrap();
+    shutdown.request_shutdown();
+    handle.await.unwrap();
+}

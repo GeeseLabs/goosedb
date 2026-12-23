@@ -13,14 +13,12 @@
 // limitations under the License.
 
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use exn::Result;
-use goose_format::file::GooseFileFooter;
 use goose_format::predicate::EarlyPredicate;
 use goose_ir::Expr;
 use goose_ir::Schema;
@@ -39,8 +37,6 @@ use super::GooseFilterStage;
 use super::GooseMorsel;
 use super::GooseMorselLease;
 use super::GooseMorselSourceCtx;
-use super::GooseStageFileEntry;
-use super::GooseStageScan;
 use super::GooseTableSource;
 use super::SharedStripeMeta;
 use super::SortedStripeBounds;
@@ -49,7 +45,6 @@ use super::prefetch::check_coalesce_whole_col;
 use super::prefetch::estimate_col_selectivity;
 use super::with_goose_delete_positions;
 use crate::IoError;
-use crate::goose_db::catalog::MergedColumnSummary;
 use crate::goose_db::paged::V2_PAGE_ROWS;
 use crate::goose_db::root::LocationReader;
 use crate::goose_db::skip_index::bloom_can_prune;
@@ -317,50 +312,13 @@ impl TableSource for GooseTableSource {
     }
 
     fn encode_stage_source(&self, filters: &[Expr]) -> Result<Option<Vec<u8>>, IoError> {
-        let mut pre_pruned = self.pre_pruned;
-        let mut stage_files = Vec::with_capacity(self.files.len());
-        for f in &self.files {
-            let mut kept_stripes = Vec::new();
-            let mut file_pruned = 0usize;
-            let mut column_summaries = vec![MergedColumnSummary::default(); self.schema.len()];
-            for s_idx in 0..f.file.num_stripes() {
-                let sv = f.file.stripe(s_idx)?;
-                if self.prune(sv, filters)? {
-                    file_pruned += 1;
-                } else {
-                    let owned = sv.to_owned_meta(&self.schema)?;
-                    for (summary, c) in column_summaries.iter_mut().zip(&owned.columns) {
-                        summary.record_stripe_col(c, owned.num_rows, None);
-                    }
-                    kept_stripes.push(owned);
-                }
-            }
-            pre_pruned += file_pruned;
-            // Unpruned files keep their recorded summaries, including distinct-count sketches.
-            if file_pruned == 0 && f.file.column_summaries.len() == self.schema.len() {
-                column_summaries.clone_from(&f.file.column_summaries);
-            }
-            let footer = GooseFileFooter::from_owned_stripes(
-                &self.schema,
-                &kept_stripes,
-                &column_summaries,
-                Default::default(),
-                BTreeMap::new(),
-                Vec::new(),
-            )?;
-            stage_files.push(GooseStageFileEntry {
-                location: f.location.clone(),
-                data_end: f.data_end,
-                footer_bytes: footer.encode_raw()?,
-            });
+        // Stripe positions in a descriptor refer to the whole file, not to the subset that a
+        // decoded stage scan exposes.
+        if self.files.iter().any(|f| f.file.is_stripe_selection()) {
+            return Ok(None);
         }
-        let scan = GooseStageScan {
-            pre_pruned,
-            files: stage_files,
-        };
-        let payload = IoStageScanPayload::Goose(scan);
         Ok(Some(encode_io_stage_scan(
-            &payload,
+            &IoStageScanPayload::Goose(self.stage_scan(filters)?),
             &[],
             self.credentials.location_policy().http,
         )?))

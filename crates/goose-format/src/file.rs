@@ -303,26 +303,6 @@ pub struct GooseFileFooter {
 }
 
 impl GooseFileFooter {
-    /// Builds a footer from an explicit set of surviving stripes (used for distributed stage
-    /// worker handoff and synthetic footers).
-    pub fn from_owned_stripes(
-        schema: &Schema,
-        stripes: &[StripeMeta],
-        column_summaries: &[MergedColumnSummary],
-        options: WriteOptions,
-        metadata: BTreeMap<String, String>,
-        sort_keys: Vec<SortKey>,
-    ) -> Result<Self, IoError> {
-        Self::from_owned_stripes_with_schema(
-            GooseSchema::from_ir(schema),
-            stripes,
-            column_summaries,
-            options,
-            metadata,
-            sort_keys,
-        )
-    }
-
     /// Builds a footer using an explicit [`GooseSchema`] (preserving custom field IDs, extension
     /// types, and per-field metadata).
     pub fn from_owned_stripes_with_schema(
@@ -359,7 +339,7 @@ impl GooseFileFooter {
         })
     }
 
-    /// Serializes the uncompressed `rkyv` footer payload (used for distributed stage handoff).
+    /// Serializes the uncompressed `rkyv` footer payload.
     pub fn encode_raw(&self) -> Result<Vec<u8>, IoError> {
         if self.stripes.stripe_ids.len() > MAX_STRIPES || self.schema.fields.len() > MAX_FIELDS {
             exn::bail!(IoError::overflow("Goose footer count exceeds limit"));
@@ -410,6 +390,8 @@ pub struct GooseFileView {
     pub column_summaries: Vec<MergedColumnSummary>,
     pub extensions: Extensions,
     ordered_skip_indexes: bool,
+    /// Footer positions of the stripes this view exposes, or `None` for all of them.
+    selected: Option<Arc<[u32]>>,
 }
 
 impl GooseFileView {
@@ -494,7 +476,7 @@ impl GooseFileView {
     }
 
     /// Reconstructs a validated [`GooseFileView`] from an uncompressed `rkyv` footer payload
-    /// (e.g., sent from a coordinator to a distributed stage worker) bounded by `data_end`.
+    /// bounded by `data_end`.
     pub fn from_footer_bytes(bytes: &[u8], data_end: u64) -> Result<Self, IoError> {
         if bytes.is_empty() || bytes.len() > MAX_FOOTER_BYTES {
             exn::bail!(IoError::data_corruption(
@@ -580,7 +562,63 @@ impl GooseFileView {
             column_summaries,
             extensions,
             ordered_skip_indexes,
+            selected: None,
         })
+    }
+
+    /// A view of only the stripes in `ranges`, which are ascending, disjoint, half-open ranges
+    /// of stripe positions. It shares this view's footer buffer, and its row, byte and column
+    /// totals cover the selected stripes.
+    pub fn select_stripes(&self, ranges: &[(u32, u32)]) -> Result<Self, IoError> {
+        let mut selected = Vec::new();
+        let mut next = 0u32;
+        for &(start, end) in ranges {
+            if start < next || start >= end || end as usize > self.total_stripes {
+                exn::bail!(IoError::data_corruption("Invalid Goose stripe selection"));
+            }
+            selected.extend((start..end).map(|idx| self.footer_position(idx as usize) as u32));
+            next = end;
+        }
+        let mut view = Self {
+            bytes: Arc::clone(&self.bytes),
+            trailer: self.trailer,
+            file_len: self.file_len,
+            schema: self.schema.clone(),
+            ir_schema: Arc::clone(&self.ir_schema),
+            total_rows: 0,
+            total_storage_bytes: 0,
+            total_stripes: selected.len(),
+            options: self.options.clone(),
+            metadata: self.metadata.clone(),
+            sort_keys: self.sort_keys.clone(),
+            column_summaries: vec![MergedColumnSummary::default(); self.ir_schema.len()],
+            extensions: self.extensions.clone(),
+            ordered_skip_indexes: self.ordered_skip_indexes,
+            selected: Some(selected.into()),
+        };
+        for idx in 0..view.total_stripes {
+            let stripe = view.stripe(idx)?.to_owned_meta(&view.ir_schema)?;
+            view.total_rows = view.total_rows.saturating_add(stripe.num_rows);
+            for (summary, column) in view.column_summaries.iter_mut().zip(&stripe.columns) {
+                summary.record_stripe_col(column, stripe.num_rows, None);
+                view.total_storage_bytes = view
+                    .total_storage_bytes
+                    .saturating_add(column.storage_bytes());
+            }
+        }
+        Ok(view)
+    }
+
+    /// Whether this view exposes a subset of its file's stripes.
+    pub fn is_stripe_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    fn footer_position(&self, idx: usize) -> usize {
+        match &self.selected {
+            Some(selected) => selected.get(idx).map_or(usize::MAX, |&at| at as usize),
+            None => idx,
+        }
     }
 
     #[inline]
@@ -634,7 +672,7 @@ impl GooseFileView {
     pub fn stripe(&self, idx: usize) -> Result<StripeView<'_>, IoError> {
         StripeView::new(
             &self.archived().stripes,
-            idx,
+            self.footer_position(idx),
             DATA_START,
             self.trailer.footer_offset,
             self.ordered_skip_indexes,

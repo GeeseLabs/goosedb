@@ -104,12 +104,12 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
         stage_id: stage,
         worker_id: 0,
         num_workers: 1,
-        plan: PhysicalPlan::ExchangeSource {
+        plan: Arc::new(PhysicalPlan::ExchangeSource {
             has_filter_or_reduction: false,
             estimated_base_rows: None,
             exchange_id: 7,
             schema: goose_ir::Schema::empty(),
-        },
+        }),
         incoming_exchanges: vec![super::IncomingExchangeSpec::assigned(7, 1, false, vec![0])],
         incoming_shuffle: None,
         incoming_object_store_exchanges: vec![],
@@ -149,10 +149,10 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
         ..
     } = &mut next
     {
-        *plan = PhysicalPlan::EmptyRelation {
+        *plan = Arc::new(PhysicalPlan::EmptyRelation {
             produce_one_row: false,
             schema: goose_ir::Schema::empty(),
-        };
+        });
         incoming_exchanges.clear();
     }
     assert!(matches!(
@@ -1456,10 +1456,8 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                 // evaluation keeps the same row count and duplicates, with visibly
                 // different keys so a mixed read cannot satisfy the result oracle.
                 if failed.load(Ordering::Acquire)
-                    && let WireMessage::RunStage {
-                        plan: PhysicalPlan::Limit { input, .. },
-                        ..
-                    } = &mut msg
+                    && let WireMessage::RunStage { plan, .. } = &mut msg
+                    && let PhysicalPlan::Limit { input, .. } = Arc::make_mut(plan)
                     && let PhysicalPlan::Values { rows, .. } = input.as_mut()
                 {
                     for row in rows {

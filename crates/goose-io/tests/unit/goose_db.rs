@@ -31,6 +31,7 @@ mod pages;
 mod remote;
 mod selective_scan;
 mod skip_indexes;
+mod stage;
 
 use std::collections::BTreeMap;
 use std::io::Cursor;

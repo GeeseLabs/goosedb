@@ -592,7 +592,7 @@ impl TimeoutCache {
         &mut self,
         stream: &mut TcpStream,
         prefix: &[u8],
-        body: &[u8],
+        body: &[&[u8]],
         deadline: Instant,
     ) -> exn::Result<(), DistributedError> {
         let length = payload_length(prefix, body)?;
@@ -607,13 +607,15 @@ impl TimeoutCache {
         &mut self,
         stream: &mut TcpStream,
         prefix: &[u8],
-        body: &[u8],
+        body: &[&[u8]],
         disconnected_before_write: &mut bool,
         deadline: Instant,
     ) -> exn::Result<(), DistributedError> {
         let length = payload_length(prefix, body)?;
         let len = (length as u32).to_le_bytes();
-        let mut slices: [&[u8]; 3] = [&len, prefix, body];
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(2 + body.len());
+        slices.extend([&len[..], prefix]);
+        slices.extend_from_slice(body);
         self.write_slices_before(stream, &mut slices, deadline)
             .map_err(|e| {
                 *disconnected_before_write = slices[0].len() == len.len()
@@ -784,13 +786,18 @@ impl TimeoutCache {
             Some(deadline) => deadline,
             None => deadline_after(frame_timeout(prefix.first().copied()))?,
         };
-        self.write_payload_parts(stream, &prefix, body, deadline)
+        self.write_payload_parts(stream, &prefix, &body, deadline)
     }
 }
 
 /// The length of a frame of `prefix` and `body`, which must fit [`MAX_FRAME_BYTES`].
-pub(super) fn payload_length(prefix: &[u8], body: &[u8]) -> exn::Result<usize, DistributedError> {
-    let length = prefix.len().saturating_add(body.len());
+pub(super) fn payload_length(
+    prefix: &[u8],
+    body: &[&[u8]],
+) -> exn::Result<usize, DistributedError> {
+    let length = body
+        .iter()
+        .fold(prefix.len(), |sum, part| sum.saturating_add(part.len()));
     if length > MAX_FRAME_BYTES {
         exn::bail!(DistributedError::transport(format!(
             "TCP frame exceeds {MAX_FRAME_BYTES} bytes"

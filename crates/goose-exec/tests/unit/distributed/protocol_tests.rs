@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use goose_exec::ProfileHashAggMode;
 use goose_exec::ProfileOperatorKind;
 use goose_exec::ProfileRuntimeFilterMeta;
@@ -41,6 +43,9 @@ fn owned_committed_response_keeps_its_socket_buffer_through_forwarding() {
     drop(message);
     let (header, body) = forwarded.payload_parts();
     assert_eq!(header, [WireMessage::RESULT_BATCH_TAG, 3, 0, 0, 0]);
+    let [body] = body[..] else {
+        panic!("expected one result body")
+    };
     assert_eq!(body, [11, 13, 17]);
     assert_eq!(body.as_ptr(), original_body);
 
@@ -485,7 +490,7 @@ mod scan_projection_tests {
                         stage_id: 1,
                         worker_id: 0,
                         num_workers: 2,
-                        plan: plan.clone(),
+                        plan: Arc::new(plan.clone()),
                         stage_scans: vec![],
                         incoming_shuffle: None,
                         incoming_object_store_exchanges: vec![],
@@ -503,7 +508,7 @@ mod scan_projection_tests {
                         stage_id: 1,
                         worker_id: 0,
                         num_workers: 2,
-                        plan: plan.clone(),
+                        plan: Arc::new(plan.clone()),
                         stage_scans: vec![],
                         incoming_shuffle: None,
                         incoming_object_store_exchanges: vec![],
@@ -570,7 +575,7 @@ mod scan_projection_tests {
             stage_id: 1,
             worker_id: 0,
             num_workers: 2,
-            plan: plan.clone(),
+            plan: Arc::new(plan.clone()),
             stage_scans: vec![],
             incoming_shuffle: None,
             incoming_object_store_exchanges: vec![],
@@ -1296,10 +1301,10 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         stage_id: 2,
         worker_id: 0,
         num_workers: 1,
-        plan: PhysicalPlan::EmptyRelation {
+        plan: Arc::new(PhysicalPlan::EmptyRelation {
             produce_one_row: false,
             schema: Default::default(),
-        },
+        }),
         stage_scans: vec![],
         outgoing: Some(Box::new(out.clone())),
         incoming_shuffle: None,
@@ -1339,10 +1344,10 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             stage_id: 2,
             worker_id: 0,
             num_workers: 1,
-            plan: PhysicalPlan::EmptyRelation {
+            plan: Arc::new(PhysicalPlan::EmptyRelation {
                 produce_one_row: false,
                 schema: Default::default(),
-            },
+            }),
             stage_scans: vec![],
             outgoing: Some(Box::new(p_out)),
             incoming_shuffle: None,
@@ -1375,10 +1380,10 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         stage_id: 2,
         worker_id: 0,
         num_workers: 1,
-        plan: PhysicalPlan::EmptyRelation {
+        plan: Arc::new(PhysicalPlan::EmptyRelation {
             produce_one_row: false,
             schema: Default::default(),
-        },
+        }),
         stage_scans: vec![],
         outgoing: Some(Box::new(dup_out)),
         incoming_shuffle: None,
@@ -1405,10 +1410,10 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         stage_id: 2,
         worker_id: 0,
         num_workers: 1,
-        plan: PhysicalPlan::EmptyRelation {
+        plan: Arc::new(PhysicalPlan::EmptyRelation {
             produce_one_row: false,
             schema: Default::default(),
-        },
+        }),
         stage_scans: vec![],
         outgoing: Some(Box::new(over_out)),
         incoming_shuffle: None,
@@ -2053,10 +2058,10 @@ fn coalesce_shuffle_segments_and_mixed_incoming_exchanges_roundtrip() {
         stage_id: 3,
         worker_id: 1,
         num_workers: 4,
-        plan: PhysicalPlan::EmptyRelation {
+        plan: Arc::new(PhysicalPlan::EmptyRelation {
             produce_one_row: false,
             schema: Default::default(),
-        },
+        }),
         stage_scans: vec![],
         outgoing: None,
         incoming_shuffle: Some(ObjectStoreShuffleSpec {
@@ -2248,10 +2253,10 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
             stage_id: 2,
             worker_id: 0,
             num_workers: 4,
-            plan: PhysicalPlan::EmptyRelation {
+            plan: Arc::new(PhysicalPlan::EmptyRelation {
                 produce_one_row: false,
                 schema: Schema::empty(),
-            },
+            }),
             stage_scans: vec![],
             outgoing: Some(Box::new(out)),
             incoming_shuffle: None,
@@ -2295,10 +2300,10 @@ fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
         stage_id: 2,
         worker_id: 0,
         num_workers: 4,
-        plan: PhysicalPlan::EmptyRelation {
+        plan: Arc::new(PhysicalPlan::EmptyRelation {
             produce_one_row: false,
             schema: Schema::empty(),
-        },
+        }),
         stage_scans: vec![],
         outgoing: None,
         incoming_shuffle: None,
@@ -2517,10 +2522,10 @@ fn typed_key_range_and_composite_bloom_wire_roundtrip_and_compaction() {
         stage_id: 1,
         worker_id: 0,
         num_workers: 1,
-        plan: goose_exec::PhysicalPlan::Values {
+        plan: Arc::new(goose_exec::PhysicalPlan::Values {
             schema: goose_ir::Schema::empty(),
             rows: vec![],
-        },
+        }),
         stage_scans: vec![],
         outgoing: None,
         incoming_shuffle: None,

@@ -1590,7 +1590,7 @@ fn execute_worker_stage(
         job_id,
         worker_id,
         num_workers,
-        mut plan,
+        plan,
         stage_scans,
         incoming_shuffle,
         incoming_object_store_exchanges,
@@ -1603,7 +1603,7 @@ fn execute_worker_stage(
         job_id,
         worker_id,
         num_workers,
-        mut plan,
+        plan,
         stage_scans,
         incoming_shuffle,
         incoming_object_store_exchanges,
@@ -1615,6 +1615,7 @@ fn execute_worker_stage(
     else {
         unreachable!()
     };
+    let mut plan = Arc::unwrap_or_clone(plan);
     let env = prepare_worker_stage_env(
         state,
         WorkerStageEnvParams {
