@@ -1445,18 +1445,24 @@ pub(crate) fn finish_sort_states_for_output(
         ) {
             Ok(sorted) => {
                 drop(all_batches);
-                probe_res.shrink(
-                    probe_res
-                        .bytes()
-                        .saturating_sub(estimate_batches_bytes(&sorted)),
-                );
+                let sorted_bytes = estimate_batches_bytes(&sorted);
+                probe_res.shrink(probe_res.bytes().saturating_sub(sorted_bytes));
+                // Only force-spill an already-in-memory sorted result when it consumes a material
+                // share of the bounded pool (> limit / 8) or pool headroom is below half; small
+                // sorted inputs on large hosts stay in memory instead of writing kilobytes to disk.
+                let force_spill = output == SortOutput::Spill
+                    && params.memory_pool.as_ref().is_some_and(|pool| {
+                        pool.is_bounded()
+                            && (sorted_bytes > pool.limit_bytes() / 8
+                                || pool.available_bytes() < pool.limit_bytes() / 2)
+                    });
                 let mut out = SpillableBatchBuffer::new(
                     params.memory_pool,
                     params.spill_runtime,
                     Arc::clone(params.metrics),
                     "SortOutput",
                 )
-                .spill_output(output == SortOutput::Spill);
+                .spill_output(force_spill);
                 for batch in sorted {
                     if crate::flow::is_active() {
                         params
