@@ -101,13 +101,14 @@ pub async fn connect_websocket(
     let key = random_websocket_key()?;
     let expected_accept = websocket_accept_key(&key);
 
-    let client = reqwest::Client::builder()
-        .http1_only()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout)
-        .timeout(connect_timeout)
-        .build()
-        .map_err(|e| IoError::transport(format!("WebSocket HTTP client error: {e}")))?;
+    let client = crate::build_http_client(|| {
+        reqwest::Client::builder()
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(connect_timeout)
+            .timeout(connect_timeout)
+    })
+    .map_err(|e| IoError::transport(format!("WebSocket HTTP client error: {e}")))?;
 
     let mut req = client
         .get(&http_url)

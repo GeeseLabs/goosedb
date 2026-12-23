@@ -305,17 +305,18 @@ pub(super) fn context(
         keys,
         profile: matches!(target, Target::Sts) && sources.contains(&Source::Profile),
     };
-    let builder = reqwest::Client::builder();
-    let builder = if matches!(target, Target::Sts) {
-        crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback.configure_client(builder)
-    } else {
-        builder.no_proxy().connect_timeout(Duration::from_secs(2))
-    };
-    let client = builder
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| Error::config_invalid("cannot initialize AWS credential transport"))?;
+    let client = crate::build_http_client(|| {
+        let builder = reqwest::Client::builder();
+        let builder = if matches!(target, Target::Sts) {
+            crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback.configure_client(builder)
+        } else {
+            builder.no_proxy().connect_timeout(Duration::from_secs(2))
+        };
+        builder
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+    })
+    .map_err(|_| Error::config_invalid("cannot initialize AWS credential transport"))?;
     let ctx = Context::new()
         .with_env(env)
         .with_http_send(Transport { target, client });

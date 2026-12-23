@@ -182,3 +182,135 @@ fn malformed_inputs_fail_without_retaining_memory() {
         assert_released();
     }
 }
+
+#[test]
+fn concurrent_metered_spill_encoders_survive_tight_container_workspace() {
+    // 16 MiB cgroup -> 12.8 MiB ContainerMemory budget -> ~800 KiB spill_workspace reserve.
+    // Fill the entire normal operator budget, open 16 writers (16 * 16 KiB = 256 KiB),
+    // and have 4 threads concurrently encode wide-string streaming batches whose combined
+    // worst-case encode bounds exceed the remaining ~544 KiB workspace.
+    let host = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(16 << 20))
+        .build();
+    let _scope = host.enter();
+    let pool = ContainerMemory::current().unwrap();
+    let reserve = (pool.limit() / 16).min(8 << 20) / 4096 * 4096;
+    let operator_fill = pool.limit() - reserve;
+    pool.try_reserve(operator_fill, "saturated operator")
+        .unwrap();
+
+    // Place spill files under CARGO_TARGET_TMPDIR when available so the test uses
+    // disk-backed storage even in container environments where `/tmp` is tmpfs.
+    let dir = match option_env!("CARGO_TARGET_TMPDIR") {
+        Some(base) => {
+            fs::create_dir_all(base).unwrap();
+            tempfile::tempdir_in(base).unwrap()
+        }
+        None => tempfile::tempdir().unwrap(),
+    };
+    let runtime = Arc::new(DiskSpillRuntime::new(dir.path()));
+    let idle_writers: Vec<_> = (0..12)
+        .map(|i| {
+            runtime
+                .create_disk_spill_file(&format!("idle_{i}"))
+                .unwrap()
+        })
+        .collect();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let rows = 512usize;
+    let keys: Vec<ScalarValue> = (0..rows)
+        .map(|i| ScalarValue::Utf8(format!("key_{i:06}_{}", "x".repeat(180))))
+        .collect();
+    let vals: Vec<ScalarValue> = (0..rows).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let batch = RowVector::new(
+        schema,
+        vec![
+            Vector::from_scalars(&DataType::Utf8, &keys).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let active_writers: Vec<_> = (0..4)
+        .map(|i| {
+            runtime
+                .create_disk_spill_file(&format!("active_{i}"))
+                .unwrap()
+        })
+        .collect();
+    let barrier = Arc::new(std::sync::Barrier::new(active_writers.len()));
+    let readers: Vec<_> = std::thread::scope(|scope| {
+        active_writers
+            .into_iter()
+            .map(|mut writer| {
+                let host = Arc::clone(&host);
+                let barrier = Arc::clone(&barrier);
+                let batch = batch.clone();
+                scope.spawn(move || {
+                    let _guard = host.enter();
+                    barrier.wait();
+                    for _ in 0..3 {
+                        writer.write_streaming_batch(&batch).unwrap();
+                    }
+                    writer.finish_disk().unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect()
+    });
+
+    for reader in &readers {
+        let mut decoded_rows = 0usize;
+        for idx in 0..reader.num_batches() {
+            decoded_rows += reader.read_batch(idx).unwrap().num_rows;
+        }
+        assert_eq!(decoded_rows, rows * 3);
+    }
+    drop(readers);
+    drop(idle_writers);
+    pool.release(operator_fill);
+    assert_eq!(runtime.account().total_accounted_bytes(), 0);
+    assert_released();
+}
+
+#[test]
+fn build_http_client_serves_plain_http_with_fallback_builder() {
+    use std::io::Read;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req = [0u8; 512];
+        let _ = stream.read(&mut req);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    });
+
+    // Verify the helper succeeds and handles plain HTTP traffic cleanly.
+    let client = goose_io::build_http_client(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+    })
+    .unwrap();
+    let body = goose_io::run_io(async move {
+        client
+            .get(format!("http://{addr}/ping"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    });
+    assert_eq!(body, "ok");
+    server.join().unwrap();
+}

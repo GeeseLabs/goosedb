@@ -225,12 +225,13 @@ impl Remote {
         token: Option<String>,
     ) -> exn::Result<Self, CliError> {
         let url = coordinator_url(endpoint)?;
-        let http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .read_timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|e| CliError::transport(e.to_string()))?;
+        let http = goose_io::build_http_client(|| {
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(30))
+        })
+        .map_err(|e| CliError::transport(e.to_string()))?;
         Ok(Self {
             http,
             base: url.as_str().trim_end_matches('/').into(),
@@ -392,11 +393,12 @@ impl Remote {
         coordinator: Option<&str>,
     ) -> exn::Result<(String, String), CliError> {
         // Uploads can legitimately outlive the control client's response deadline.
-        let http = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|e| request_error(&self.base, e))?;
+        let http = goose_io::build_http_client(|| {
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(15))
+        })
+        .map_err(|e| request_error(&self.base, e))?;
         let req = http
             .post(format!("{}/api/v1/uploads?format={format}", self.base))
             .body(tokio::fs::File::from_std(file));
@@ -1348,12 +1350,13 @@ async fn fetch_oauth2_token(
         form.push_str("&audience=");
         form.push_str(&percent_encode_form(audience));
     }
-    let http = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| CliError::transport(format!("Could not create HTTP client: {e}")))?;
+    let http = goose_io::build_http_client(|| {
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(30))
+    })
+    .map_err(|e| CliError::transport(format!("Could not create HTTP client: {e}")))?;
     let response = http
         .post(token_url)
         .header(reqwest::header::ACCEPT, "application/json")

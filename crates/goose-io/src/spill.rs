@@ -300,10 +300,12 @@ impl DiskSpillRuntime {
             }
         })?;
         let mut budget = goose_vector::ContainerMemory::current();
-        // Each open radix partition has a writer. In containers keep just a small
-        // sequential buffer per partition and return larger frame buffers after use.
+        // Each open radix partition has a writer. In containers keep a compact
+        // sequential buffer per partition (16 KiB = 4 OS pages) so dozens of open
+        // radix writers do not exhaust the shared spill workspace headroom needed
+        // by frame encoding, and return larger frame buffers after use.
         let (buffer_capacity, max_queued_bytes) = if budget.is_some() {
-            (64 << 10, 0)
+            (16 << 10, 0)
         } else if tag == "exchange" || tag.starts_with("inbox_") {
             (
                 EXCHANGE_SPILL_BUF_WRITER_BYTES,

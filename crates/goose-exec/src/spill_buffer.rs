@@ -899,7 +899,9 @@ impl SpillableBatchBuffer {
             let mut writer = runtime
                 .create_spill_file(self.label)
                 .map_err(ExecError::from_io)?;
-            let bytes = writer.write_batch(&batch).map_err(ExecError::from_io)?;
+            let bytes = writer
+                .write_streaming_batch(&batch)
+                .map_err(ExecError::from_io)?;
             self.metrics.add_spill_files(1);
             self.metrics.add_spilled_bytes(bytes);
             self.writer = Some(writer);
@@ -928,7 +930,9 @@ impl SpillableBatchBuffer {
             return Ok(());
         }
         if let Some(writer) = &mut self.writer {
-            let bytes = writer.write_batch(&batch).map_err(ExecError::from_io)?;
+            let bytes = writer
+                .write_streaming_batch(&batch)
+                .map_err(ExecError::from_io)?;
             self.metrics.add_spilled_bytes(bytes);
         } else {
             let private = batch_private_bytes(&batch);
@@ -969,7 +973,9 @@ impl SpillableBatchBuffer {
                 let mut writer = runtime
                     .create_spill_file(self.label)
                     .map_err(ExecError::from_io)?;
-                let bytes = writer.write_batch(&batch).map_err(ExecError::from_io)?;
+                let bytes = writer
+                    .write_streaming_batch(&batch)
+                    .map_err(ExecError::from_io)?;
                 self.metrics.add_spill_files(1);
                 self.metrics.add_spilled_bytes(bytes);
                 self.writer = Some(writer);
@@ -1001,11 +1007,14 @@ impl SpillableBatchBuffer {
 
     pub fn finish(self) -> exn::Result<BatchStream, ExecError> {
         let mut segments = VecDeque::new();
+        let mem_batches = self.in_memory.len();
         if !self.in_memory.is_empty() {
             segments.push_back((Segment::Memory(self.in_memory), BatchTransform::default()));
         }
+        let mut disk_batches = 0usize;
         if let Some(writer) = self.writer {
             let reader = writer.finish().map_err(ExecError::from_io)?;
+            disk_batches = reader.num_batches();
             segments.push_back((
                 Segment::Indexed(BatchCursor {
                     backing: BatchBacking::Disk(Arc::from(reader)),
@@ -1019,7 +1028,7 @@ impl SpillableBatchBuffer {
         }
         Ok(BatchStream {
             segments: RwLock::new(segments),
-            batches: self.batches,
+            batches: mem_batches.saturating_add(disk_batches),
             rows: self.rows,
             transform: BatchTransform::default(),
         })

@@ -342,3 +342,116 @@ fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
     assert_eq!(err.code, ErrorCode::InvalidSql);
     assert!(err.message.contains("ORDER BY"), "{err}");
 }
+
+#[test]
+fn wide_varlen_keys_pre_admit_without_false_rejection_on_duplicates() {
+    use goose_exec::test_utils::operators::hash_agg::Ingest;
+
+    // 256 KiB pool: smaller than a single 1,024-row batch of 512 B strings (~512 KiB).
+    let pool = MemoryPool::new(256 * 1024);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Utf8, false),
+        Field::new("k2", DataType::Utf8, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Utf8, false),
+        Field::new("k2", DataType::Utf8, false),
+        Field::new("c", DataType::Int64, false),
+    ]));
+    let count_expr = Expr::Aggregate {
+        func: AggFunc::Count,
+        args: vec![],
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+        data_type: DataType::Int64,
+        ignore_nulls: false,
+        limit: None,
+    };
+    let exec = HashAggExec::new(
+        vec![col("k1"), col("k2")],
+        &[count_expr],
+        &schema,
+        HashAggMode::Single,
+        out_schema,
+        4,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+
+    // 1. Unique wide batch (~512 KiB of strings) must be denied upfront BEFORE mutating `state` so
+    //    callers can spill or subdivide without overflowing the 256 KiB pool.
+    let n = 1024usize;
+    let unique_k1: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Utf8(format!("k1_{i:06}_{}", "a".repeat(380))))
+        .collect();
+    let unique_k2: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Utf8(format!("k2_{i:06}_{}", "b".repeat(120))))
+        .collect();
+    let vals = vec![ScalarValue::Int64(1); n];
+    let unique_batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Vector::from_scalars(&DataType::Utf8, &unique_k1).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &unique_k2).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
+        ],
+    )
+    .unwrap();
+    let mut state = exec.new_driver_state();
+    let mut reservation = MemoryReservation::new(Some(pool.clone()), "VarlenAdmitTest");
+    let outcome = exec
+        .try_ingest_batch(
+            &mut state,
+            &unique_batch,
+            false,
+            false,
+            false,
+            Some(&mut reservation),
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, Ingest::Denied(ref e) if e.code == ErrorCode::MemoryLimitExceeded),
+        "oversized unique varlen batch must be denied before allocating into RowTupleStore"
+    );
+    assert!(
+        !state.has_groups(),
+        "denied varlen batch must leave state untouched"
+    );
+
+    // 2. Duplicate-heavy wide batch (same 1,024 rows of 512 B strings, only 4 distinct keys = ~2
+    //    KiB real state) must still succeed without false MemoryLimitExceeded.
+    let dup_k1: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Utf8(format!("k1_{:06}_{}", i % 4, "a".repeat(380))))
+        .collect();
+    let dup_k2: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Utf8(format!("k2_{:06}_{}", i % 4, "b".repeat(120))))
+        .collect();
+    let dup_batch = RowVector::new(
+        schema,
+        vec![
+            Vector::from_scalars(&DataType::Utf8, &dup_k1).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &dup_k2).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
+        ],
+    )
+    .unwrap();
+    let outcome = exec
+        .try_ingest_batch(
+            &mut state,
+            &dup_batch,
+            false,
+            false,
+            false,
+            Some(&mut reservation),
+        )
+        .unwrap();
+    assert!(matches!(outcome, Ingest::Applied));
+    state.charge_to(&mut reservation).unwrap();
+    assert!(pool.peak_bytes() <= pool.limit_bytes());
+    drop(state);
+    drop(reservation);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
